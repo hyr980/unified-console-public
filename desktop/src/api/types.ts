@@ -1,0 +1,217 @@
+export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings';
+
+export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin';
+
+export interface ServiceStatusItem {
+  id: ServiceId;
+  label: string;
+  phase: 'ready' | 'starting' | 'stopped' | 'error';
+  port: number;
+  pid?: number | null;
+}
+
+export interface AgentMood {
+  valence: number;
+  arousal: number;
+  dominance: number;
+  label: string;
+  moodLabel?: string;
+  cause?: string;
+  empty?: boolean;
+}
+
+export interface OfficeMember {
+  id: string;
+  name: string;
+  short: string;
+  avatarUrl?: string;
+  online: boolean;
+  busy?: boolean;
+  workspace: string;
+  sessionId: string;
+  mood: AgentMood;
+}
+
+export interface AgentWorkspaceSession {
+  sessionId: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AgentWorkspaceGroup {
+  path: string;
+  name: string;
+  updatedAt: number;
+  sessions: AgentWorkspaceSession[];
+}
+
+export interface OfficeImageAttachment {
+  path: string;
+  name: string;
+  dataUrl?: string;
+}
+
+export interface MemberProfileEntry {
+  avatarDataUrl?: string;
+  nick?: string;
+}
+
+export type MemberProfileMap = Record<string, MemberProfileEntry>;
+
+export interface OfficeMessage {
+  seq: number;
+  id: string;
+  source: string;
+  sourceName: string;
+  to: string[];
+  type: 'chat.message' | 'task.assign' | 'task.status' | 'task.ack';
+  text: string;
+  images?: OfficeImageAttachment[];
+  time: string;
+  isBoss?: boolean;
+}
+
+export interface OfficeTask {
+  id: string;
+  title: string;
+  owner: string;
+  assignee: string;
+  status: 'running' | 'done' | 'cancelled' | 'blocked';
+  updatedAt: string;
+}
+
+export interface OfficeAlert {
+  subId: string;
+  agent: string;
+  reason: string;
+  time: string;
+}
+
+export interface MemoryAttachment {
+  name: string;
+  path: string;
+  size: string;
+}
+
+export interface GraphMemoryNode {
+  id: number;
+  title: string;
+  category: string;
+  date: string;
+  heat: number;
+  tier: 'hot' | 'cold';
+  x: number;
+  y: number;
+  cluster: number;
+  markdown: string;
+  attachments: MemoryAttachment[];
+}
+
+export interface GraphMemoryEdge {
+  src: number;
+  dst: number;
+  kind: 'semantic' | 'same_incident' | 'same_cluster' | 'abstract_of';
+  weight: number;
+}
+
+export interface PermanentMemo {
+  id: number;
+  topic: string;
+  content: string;
+  owner: string;
+  updatedAt: string;
+  locked?: boolean;
+  source?: string;
+  countsAgainstBudget?: boolean;
+}
+
+export type PoolKind = 'pitfall' | 'work' | 'fact' | 'todo' | 'rule' | 'said';
+
+export interface PoolMemoryItem {
+  id: number;
+  authorId: string;
+  authorName: string;
+  workspace: string;
+  kind: PoolKind;
+  tier: 'buffer' | 'dynamic';
+  heat: number; // 0..100
+  hits: number;
+  time: string;
+  ts: number;
+  text: string;
+}
+
+export interface HandoverItem {
+  id: number;
+  title: string;
+  workspace: string;
+  category: string;
+  authorId: string;
+  authorName: string;
+  date: string;
+  ts: number;
+  summary: string;
+}
+
+export interface MemoryRuntimeMetrics {
+  totalHours: number;
+  sessionMs: number;
+  effectiveHours: number;
+  bufferTotal: number;
+  sinkPct: number;
+  refineNoteCount: number;
+}
+
+export interface MediaState {
+  bili: {
+    loggedIn: boolean;
+    nick: string;
+    uid: string;
+    dmWatch: boolean;
+    subtitleRead: boolean;
+    publicWrite: boolean;
+  };
+  douyin: {
+    isolatedEnabled: boolean;
+    authorized: boolean;
+    nick: string;
+    switches: {
+      enabled: boolean;
+      login: boolean;
+      read: boolean;
+      write: boolean;
+      avatar: boolean;
+    };
+  };
+}
+
+export interface LogEntry {
+  seq: number;
+  ts: string;
+  service: ServiceId;
+  level: 'INFO' | 'WARN' | 'ERROR';
+  message: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface DotWakeSettings {
+  enabled: boolean;
+  from: string;
+  to: string;
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+}
+
+export interface AppSettings {
+  address: string;
+  theme: 'dark' | 'system';
+  minimizeToTray: boolean;
+  closingReminder: boolean;
+  debugMode: boolean;
+  ports: Record<ServiceId, number>;
+  mcpAliveMin: number;
+  dataRoot: string;
+  dotWake: DotWakeSettings;
+}

@@ -1,0 +1,52 @@
+:root {
+  /* Pure Neutral Obsidian Canvas (zero blue cast) */
+  --bg-canvas: #0a0a0b;
+
+  /* Clean Neutral Optical Frosted Glass Surfaces */
+  --bg-elevated: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.01) 38%, rgba(0, 0, 0, 0) 100%), rgba(22, 22, 24, 0.58);
+  --bg-elevated-strong: linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.015) 40%, rgba(0, 0, 0, 0) 100%), rgba(24, 24, 27, 0.76);
+  --bg-terminal: rgba(13, 13, 15, 0.78);
+  --bg-bubble: rgba(26, 26, 29, 0.62);
+  --bg-bubble-mine: rgba(44, 44, 49, 0.74);
+  --bg-hover: rgba(255, 255, 255, 0.075);
+  --bg-active: rgba(255, 255, 255, 0.135);
+
+  /* Crisp Glass Refraction Borders & Top Specular Edge */
+  --border-glass: rgba(255, 255, 255, 0.135);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --specular-top: rgba(255, 255, 255, 0.28);
+  --hairline: rgba(255, 255, 255, 0.085);
+
+  /* Typography Colors */
+  --text-primary: #f3f5f8;
+  --text-secondary: #98a1b5;
+  --text-muted: #6c758a;
+
+  /* Restrained Semantic Accents */
+  --accent-white: #ffffff;
+  --accent-blue: #9fcaff;
+  --accent-blue-soft: rgba(159, 202, 255, 0.16);
+  --accent-green: #45dfa4;
+  --accent-green-glow: rgba(69, 223, 164, 0.6);
+  --accent-amber: #fbbf24;
+  --accent-amber-soft: rgba(251, 191, 36, 0.16);
+  --accent-red: #f87171;
+  --accent-red-bg: rgba(248, 113, 113, 0.09);
+  --accent-red-border: rgba(248, 113, 113, 0.38);
+
+  /* Geometry & Motion */
+  --radius-island: 22px;
+  --radius-card: 18px;
+  --radius-control: 12px;
+  --radius-pill: 999px;
+  --blur-glass: blur(18px) saturate(160%);
+  --shadow-island:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 18px 46px rgba(0, 0, 0, 0.48);
+  --spring: cubic-bezier(0.22, 1.24, 0.36, 1);
+  --ease-smooth: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Font Stacks */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}

@@ -95,7 +95,7 @@ async function handleHook(input) {
     let reminder = ''
     try { reminder = promptReminder(cfg, input) } catch { /* Usage unavailable; continue the wake. */ }
     const opening = prompt === '看交接（自动）'
-      ? `先读 ${join(REPO_ROOT, 'README.md')} 的「新会话先读这里」。核对身份，读当前工作区的竞争档和自己的交接，读完后用当前会话 ID 接管办公室。目录中的工具通过 memory_call 调用。`
+      ? '按永久层内置「开场与协作规矩」接手：核对身份，查当前工作区竞争档与自己最新一条交接（跳过【作废】），读完后用当前会话 ID 接管办公室并只拉近期 10 条消息。'
       : ''
     const additionalContext = [moodText, reminder, opening].filter(Boolean).join('\n\n')
     if (!additionalContext) return {}

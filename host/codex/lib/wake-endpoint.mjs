@@ -24,6 +24,7 @@ import {
   queueDbPath,
   queueMessage,
 } from './codex-queue.mjs'
+import { collectCodexWorkspaces } from './workspaces.mjs'
 
 function readJson(file, fallback) {
   try {
@@ -232,6 +233,15 @@ export async function startWakeServer(cfg) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const p = url.pathname
+
+    if (req.method === 'GET' && p === '/console/workspaces') {
+      try {
+        const workspaces = collectCodexWorkspaces(cfg.codexHome)
+        return jsonRes(res, 200, { ok: true, agentId, updatedAt: Date.now(), workspaces })
+      } catch (e) {
+        return jsonRes(res, 500, { ok: false, error: String(e?.message || e), workspaces: [] })
+      }
+    }
 
     if (req.method === 'GET' && p === '/console/status') {
       return jsonRes(res, 200, {

@@ -10,8 +10,19 @@
  * ⚠️ 别用 `Start-Process` 从命令里起，也别用会随命令结束就被清掉的方式
  *    （本机进程树限制，见 AGENTS.md 第 9 条）。
  */
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import {
+  DEFAULT_IDLE_WRAPUP_EXCLUDES,
+  idleWrapupPromptText,
+  isIdleWrapupExcluded,
+} from '../plugin/lib/reminder.js'
 import { loadConfig } from './lib/codex-config.mjs'
+import { queueDbPath, queueMessage } from './lib/codex-queue.mjs'
 import { registerSessionWithConsole, registerWithConsole, startWakeServer } from './lib/wake-endpoint.mjs'
+import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
 const cfg = loadConfig()
 const claimed = new Set()
@@ -41,10 +52,67 @@ if (srv.hostPort) {
     const rs = await registerSessionWithConsole({ ...cfg, hostPort: srv.hostPort }, sid)
     log('register-session', { sessionId: sid, ok: rs.ok, status: rs.status })
   }
+  const pushWorkspaces = async () => {
+    try {
+      const workspaces = collectCodexWorkspaces(cfg.codexHome)
+      await fetch(`${cfg.consoleUrl}/agents/${encodeURIComponent(cfg.agentId)}/workspaces`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaces, updatedAt: Date.now() }),
+        signal: AbortSignal.timeout(4000),
+      })
+    } catch { /* 上报失败不影响主流程 */ }
+  }
+  pushWorkspaces().catch(() => {})
   // 定期重报门牌号：控制面会记 lastSeenAt，办公室按时间挑最新的那个
   setInterval(() => {
     registerWithConsole(cfg, srv.hostPort).catch(() => {})
+    pushWorkspaces().catch(() => {})
   }, 60000).unref?.()
+
+  // 5 分钟静默空闲自动收尾扫描（单次触发，除非用户再次回到该会话说话）
+  if (cfg.idleWrapupEnabled !== false) {
+    const idleMs = Math.max(60_000, Number(cfg.idleWrapupMs) || (5 * 60 * 1000))
+    const scanMs = Math.max(10_000, Number(cfg.idleWrapupScanMs) || 30_000)
+    const excludes = Array.isArray(cfg.idleWrapupExcludeWorkspaces)
+      ? cfg.idleWrapupExcludeWorkspaces
+      : DEFAULT_IDLE_WRAPUP_EXCLUDES
+    const wrapupDbFile = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'unified-console-state', 'wrapup.db')
+    setInterval(() => {
+      try {
+        if (!existsSync(wrapupDbFile)) return
+        const db = new DatabaseSync(wrapupDbFile)
+        try {
+          db.exec('PRAGMA busy_timeout = 2000;')
+          const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='idle_sessions'").get()
+          if (!hasTable) return
+          const cutoff = Date.now() - idleMs
+          const rows = db.prepare(
+            'SELECT session, workspace, last_active FROM idle_sessions WHERE dirty = 1 AND triggered = 0 AND in_idle = 0 AND last_active <= ?'
+          ).all(cutoff)
+          for (const row of rows) {
+            if (isIdleWrapupExcluded(row.workspace, excludes)) {
+              db.prepare('UPDATE idle_sessions SET dirty = 0, triggered = 1 WHERE session = ?').run(row.session)
+              continue
+            }
+            const changed = db.prepare(
+              'UPDATE idle_sessions SET dirty = 0, triggered = 1, in_idle = 1 WHERE session = ? AND dirty = 1 AND triggered = 0'
+            ).run(row.session)
+            if (!changed.changes) continue
+            try {
+              queueMessage(queueDbPath(cfg.codexHome), row.session, idleWrapupPromptText())
+              log('idle-wrapup-sent', { sessionId: row.session, workspace: row.workspace })
+            } catch (e) {
+              db.prepare('UPDATE idle_sessions SET in_idle = 0 WHERE session = ?').run(row.session)
+              log('idle-wrapup-failed', { sessionId: row.session, error: String(e?.message || e) })
+            }
+          }
+        } finally {
+          db.close()
+        }
+      } catch { /* 空闲扫描失败不影响主唤醒服务 */ }
+    }, scanMs).unref?.()
+  }
 } else {
   log('fatal', { error: '回调端点没起来，唤醒不可用' })
   process.exitCode = 1

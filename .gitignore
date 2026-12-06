@@ -83,7 +83,12 @@ wpfui/**/bin/
 # 修复方案交接文档（dot 给的施工参考，不随仓库发布）
 docs/README-repair-handoff-*.md
 
-# Private runtime and lexicon assets
+# Rust 重构：项目内的本地数据与模型根目录，整棵不发布
 /local/
-/backend/memory/models/
-**/emotion-word-vad.json
+/rust/target/
+
+# UC 桌面端（Tauri 2 + React/Vite）构建产物
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+*.tsbuildinfo

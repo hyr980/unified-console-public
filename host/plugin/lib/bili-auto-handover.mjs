@@ -123,14 +123,15 @@ export function handoverLabelFor(state) {
 export function biliAutoReminderText(opts = {}) {
   // 称呼走 {user} 占位（见 shared/address.mjs）；同一进程内读到的值稳定，句子仍是固定串
   const base = addressTemplate('【自动交接｜不是{user}发的】上下文快满了：先把这条 B 站私信处理完并回复。')
+  const spec = '用 memory_write(domain="handover", workspace="<绝对路径>") 写精炼交接（只写当前进度、未完待办、关键路径/编号与下一步入口，不塞原始长日志）'
   if (opts.switch === false) {
     // 只提醒不换。说清"这次不换"，否则 Agent 会自己找工具去换
-    return `${base}本轮结束时写交接。（本轮**不换会话**，写完交接继续用当前会话。）`
+    return `${base}本轮结束时${spec}。（本轮**不换会话**，写完交接继续用当前会话。）`
   }
   if (!opts.labeled) {
-    return `${base}本轮结束时写交接；**交接写完，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+    return `${base}本轮结束时${spec}；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
   }
-  return `${base}本轮结束时写交接，标题带上「${BILI_AUTO_DEFAULTS.label}」；**交接写完，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+  return `${base}本轮结束时${spec}，标题带上「${BILI_AUTO_DEFAULTS.label}」；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
 }
 
 /**

@@ -143,7 +143,7 @@ const hooksJson = {
 }
 
 const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
-- New sessions: read \`${join(REPO_ROOT, 'README.md')}\` ("新会话先读这里") for identity, handover, and office binding.
+- New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, wrap-up reminder, and office binding.
 - Rebind office with Hook-injected \`sessionId\` via \`console_bind_session(sessionId, purpose="office")\`; read recent messages via \`office_call(tool="read_messages", args={limit: 10})\`.
 - Proactively persist learned general rules/fixes into persistent rules.
 `

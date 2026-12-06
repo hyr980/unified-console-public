@@ -27,7 +27,7 @@
 - **项目仓库**：https://github.com/lepoco/wpfui
 - 作者：Leszek Pomianowski 与 WPF UI Contributors
 - 官网：https://lepo.co/
-- 许可：MIT，副本见 [`desktop/LICENSE-WPFUI.txt`](../desktop/LICENSE-WPFUI.txt)
+- 许可：MIT（旧版 WPF 桌面端时期使用，4.0 已切换为 Tauri 2 + React 19，原 `desktop/LICENSE-WPFUI.txt` 随旧壳移出）
 - **使用方式**：通过 NuGet 包引用，**未复制其源码**
 
 引用的三个包（版本 4.3.0）：
@@ -153,7 +153,7 @@
 
 ## 五、模型文件
 
-**本仓库不随包分发任何模型权重。** `backend/memory/models/` 整个目录被 `.gitignore` 排除。
+**本项目不随包分发任何模型权重。** 当前的 `local/models/` 随整个 `local/` 被 Git 忽略；旧版模型路径仅作历史记录。发布规则见 [分发清单](docs/distribution.md)。
 
 ### 为什么一个都不打包
 
@@ -167,8 +167,8 @@
 
 | 模型 | 大小 | 用途 | 来源 | 许可 | 能否分发 |
 |---|---|---|---|---|---|
-| `bge-small-zh-v1.5` | 23 MB | 语义检索嵌入 | [BAAI](https://huggingface.co/BAAI/bge-small-zh-v1.5) | **MIT** | 可以，但不打包 |
-| `emomult-v1` | 289 MB | 中文 28 类情绪分类 | [Horizon-Labs/multilingual-emotions-small](https://huggingface.co/Horizon-Labs/multilingual-emotions-small) | **Apache-2.0** | 可以，但体积过大 |
+| `bge-small-zh-v1.5` | 23 MB | 语义检索嵌入 | [BAAI](https://huggingface.co/BAAI/bge-small-zh-v1.5) | **MIT（表中链接的底座）** | 不打包；实际 ONNX 文件与配套文件另核 |
+| `emomult-v1` | 289 MB | 中文 28 类情绪分类 | [Horizon-Labs/multilingual-emotions-small](https://huggingface.co/Horizon-Labs/multilingual-emotions-small) | **Apache-2.0（上游声明）** | 不打包；按实际版本与文件复核 |
 | `goemotions-v1` | 83 MB | 轮次成果判定 | 本项目自训（RoBERTa 架构，`config.json` 显示 6 层 / 768 隐藏 / 词表 50265，与 `roberta-base` 同形） | **未知** | ❌ 来路不清 |
 | `nrc-vad` | 13 MB | 情感词表 | [NRC-VAD v2.1](http://saifmohammad.com/WebPages/nrc-vad.html) | NRC 自定义 | ❌ **禁止再分发** |
 | `emotion-word-vad.json` | 4 KB | 由 NRC-VAD 派生的 28 词表 | 同上 | 同上 | ❌ **禁止再分发** |
@@ -183,9 +183,11 @@
 
 同时第 1 条限定为「非商业研究」与教育用途。⇒ 不能发，也不能改个名字发。
 
-**`emotion-word-vad.json`**——它只有 4 KB，是 28 个情绪词的 V/A/D 数值，看着像自己写的；但那些数值直接取自 NRC-VAD，属于**派生数据**，同样受「禁止再分发」约束。
+**`emotion-word-vad.json`**——它只有 4 KB，是 28 个情绪词的 V/A/D 数值，看着像自己写的；但那些数值直接取自 NRC-VAD，属于**派生数据**，本项目按保守规则一并禁止打包或上传。
 
 **`goemotions-v1`**——目录里没有任何 LICENSE/NOTICE 文件，模型清单也没写清底座与训练数据的确切来源。`config.json` 显示的架构与 `roberta-base` 同形，但**这只是推断、未经证实**（底座是否真是 `roberta-base`、训练数据是哪个 GoEmotions 版本，都没有记录可查）。在自己能拿出完整来源链之前，按不可分发处理。
+
+当前 Rust 可选读取本机模型目录中的 `emotion-word-vad.json`。项目不提供该文件，不把其内容编译进程序，也不随包分发；缺文件或格式无效时只使用原有任务信号。旧提交与旧构建仍需按其实际内容核查。
 
 ### 缺模型时的行为
 
@@ -201,7 +203,7 @@
 
 ### 需要完整功能时
 
-按 [`backend/memory/models/模型清单.md`](../backend/memory/models/模型清单.md) 自行获取并放置。该文件也在忽略范围内，可从上方 HF 链接重建目录结构。
+按 [模型指南](docs/models.md) 自行获取并放置。旧版路径 `backend/memory/models/模型清单.md` 已随 4.0 移出，可从上方 HF 链接重建目录结构。
 
 ---
 
@@ -221,7 +223,7 @@
 
 ## 免责
 
-本项目按 MIT 许可「原样」提供，不附带任何明示或暗示的担保。
+本项目按 GNU GPLv3 许可「原样」提供，不附带任何明示或暗示的担保。
 
 - B 站相关代码依赖其网页接口的现行行为，接口调整后可能失效。使用前请自行确认符合《哔哩哔哩用户协议》与服务条款；频次限制、账号风险由使用者承担。
 - 本项目与哔哩哔哩官方无任何关联，未获其授权或认可。
@@ -229,4 +231,4 @@
 - 记忆库与办公室存储的是使用者自己的数据，请自行备份。
 - 若上述来源方认为本项目的使用方式不当，请联系删除或调整。
 
-本项目自身采用 MIT 许可，详见 [LICENSE](LICENSE)。
+本项目自身采用 GNU GPLv3（GPL-3.0-only）许可，衍生修改须按同协议开源，详见 [LICENSE](LICENSE)。

@@ -5,12 +5,13 @@ import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { settleRound } from '../plugin/lib/reminder.js'
+import { addressTemplate } from '../../shared/address.mjs'
 import { loadConfig } from './lib/codex-config.mjs'
 import { handoverRound, noteHandover } from './lib/bili-auto.mjs'
 
-const memoryCheck = '先判断本轮有没有可复用的结论、踩坑或待办。有就用 unified_console_v4 的 memory_call 转发 pool_write，' +
-  'args 填当前工作区绝对路径 workspace、事件类别 kind 和简短正文 body。' +
-  '跳过重复内容、敏感信息和临时过程。确实没有值得记的内容才直接收尾。'
+const memoryCheck = addressTemplate('（必须自觉执行，不要询问{user}）先判断本轮有没有可复用的结论、踩坑或待办。有就用 unified_console_v4 的 memory_call 转发 pool_write，' +
+  'args 填当前工作区绝对路径 workspace、事件类别 kind（rule|pitfall|fact|todo|work|said）和简短正文 body。' +
+  '跳过重复内容、敏感信息和临时过程。确实没有值得记的内容才直接收尾。')
 
 function recordedMemory(input) {
   const directWrite = /^mcp__unified_console_v4__(memory_write|pool_write)$/.test(input.tool_name)
@@ -70,6 +71,10 @@ function reminder(input) {
       CREATE TABLE IF NOT EXISTS gates (
         session TEXT PRIMARY KEY, turn TEXT, worked INTEGER, last_remind INTEGER
       );
+      CREATE TABLE IF NOT EXISTS idle_sessions (
+        session TEXT PRIMARY KEY, workspace TEXT, last_active INTEGER,
+        dirty INTEGER DEFAULT 0, triggered INTEGER DEFAULT 0, in_idle INTEGER DEFAULT 0
+      );
     `)
     const gate = db.prepare('SELECT * FROM gates WHERE session = ?').get(session)
     let output = {}
@@ -95,6 +100,24 @@ function reminder(input) {
         const handover = round.wroteHandover ? handoverRound(cfg, session) : null
         switched = handover?.turn === turn && Boolean(handover.switched)
       } catch { /* Keep ordinary wrap-up available. */ }
+      const idleRow = db.prepare('SELECT in_idle FROM idle_sessions WHERE session = ?').get(session)
+      if (idleRow && idleRow.in_idle === 1) {
+        // 本轮正是 5 分钟空闲自动收尾唤醒本身：收尾后直接锁定，除非用户再次回来说话
+        db.prepare('UPDATE idle_sessions SET in_idle = 0, dirty = 0, triggered = 1, last_active = ? WHERE session = ?')
+          .run(Date.now(), session)
+      } else {
+        const settled = Boolean(round.wroteMemory || round.wroteHandover || (result.remind && !switched) || switched)
+        db.prepare(`
+          INSERT INTO idle_sessions (session, workspace, last_active, dirty, triggered, in_idle)
+          VALUES (?, ?, ?, ?, ?, 0)
+          ON CONFLICT(session) DO UPDATE SET
+            workspace = excluded.workspace,
+            last_active = excluded.last_active,
+            dirty = excluded.dirty,
+            triggered = excluded.triggered,
+            in_idle = 0
+        `).run(session, input.cwd, Date.now(), settled ? 0 : 1, settled ? 1 : 0)
+      }
       if (result.remind && !switched) {
         const reason = result.code === 'handover' ? '本轮已写交接。' : '最近几轮已完成多次工具操作。'
         output = { decision: 'block', reason: '【统一控制台 · 收尾提醒】' + reason + memoryCheck }

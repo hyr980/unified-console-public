@@ -23,11 +23,18 @@
 //   // → { ok, started, instanceId, status }
 
 import { spawn } from 'node:child_process'
-import { openSync, closeSync, mkdirSync } from 'node:fs'
+import { openSync, closeSync, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { PORTS, HOST, DATA_ROOT, REPO_ROOT } from './env.mjs'
 
-const SUPERVISOR_ENTRY = join(REPO_ROOT, 'supervisor', 'index.mjs')
+function resolveSupervisorBin() {
+  const exe = process.platform === 'win32' ? 'console-supervisor.exe' : 'console-supervisor'
+  const rel = join(REPO_ROOT, 'rust', 'target', 'release', exe)
+  if (existsSync(rel)) return rel
+  const dbg = join(REPO_ROOT, 'rust', 'target', 'debug', exe)
+  if (existsSync(dbg)) return dbg
+  return rel
+}
 const SUPERVISOR_LOG = join(DATA_ROOT, 'control', 'logs', 'supervisor.log')
 
 /** 问一次控制面：在跑吗？ */
@@ -70,11 +77,12 @@ export async function ensureSupervisor({ timeoutMs = 40000, force = false } = {}
     return { ok: false, started: false, error: `托管日志打不开：${String(e.message || e)}` }
   }
 
+  const bin = resolveSupervisorBin()
   let child
   try {
-    child = spawn(process.execPath, [SUPERVISOR_ENTRY], {
+    child = spawn(bin, [], {
       cwd: REPO_ROOT,
-      env: { ...process.env },
+      env: { ...process.env, CONSOLE_DATA_ROOT: DATA_ROOT },
       // ⚠️ detached：托管必须活得比拉起它的进程久（见文件头第②条）
       detached: true,
       // ⚠️ 文件而不是管道：接管道就等于把托管的命挂在上游（见文件头第③条）

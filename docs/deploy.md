@@ -1,0 +1,40 @@
+# Windows 本地部署
+
+## 1. 装好工具并编译后端
+
+安装 Rust stable、Windows MSVC 构建工具与 Windows SDK。用 PowerShell 从仓库根运行：
+
+```powershell
+git clone https://github.com/hyr980/unified-console-public.git
+Set-Location unified-console
+cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
+cargo test --locked --workspace --manifest-path rust/Cargo.toml
+```
+
+> 若仓库位于含中文路径下、编译时遇到构建脚本 `0xc0000142` 错误，可临时将 `$env:CARGO_TARGET_DIR` 指向纯 ASCII 目录（如 `$env:TEMP\uc-rust-target`），编译后再将 `console-*.exe` 拷回 `rust/target/release/`。
+
+## 2. 准备目录并启动
+
+单机首次安装可用下列目录。旧版已经在用时，不要共写数据，也不要抢它的监听端口；先按[隔离与迁移指南](rust-integration.md)在副本上测试。如果搬动二进制，保留各后端程序和控制面在同一个产物目录，并明确设置项目数据与模型目录。
+
+```powershell
+$root = (Get-Location).Path
+$env:CONSOLE_DATA_ROOT = Join-Path $root 'local/data'
+$env:CONSOLE_MODELS_ROOT = Join-Path $root 'local/models'
+$env:CONSOLE_ENABLE_DOUYIN = '0'
+& ./rust/target/release/console-supervisor.exe
+```
+
+在第二个窗口访问 `http://127.0.0.1:19395/health` 与 `/status`（自定端口时替换为测试值）。只看到服务名称不算通过：核对监听进程确为本次 Rust 程序、实例 ID 和数据根一致，再在测试数据上检查办公室和记忆库。不要把控制面或内部令牌暴露到公网。模型可选，见[模型指南](models.md)。
+
+## 3. 桌面端与插件
+
+桌面端需要 Node.js 22.19+ 和 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。从仓库根目录构建：
+
+```powershell
+npm --prefix desktop ci
+npm --prefix desktop run build
+cargo build --locked --release --features custom-protocol --manifest-path desktop/src-tauri/Cargo.toml
+```
+
+产物为 `desktop/src-tauri/target/release/uc-desktop.exe`；当前 Tauri 配置关闭了安装包构建。关掉 Vite 再验证桌面程序，确认连到刚才那套实例。宿主应按[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。

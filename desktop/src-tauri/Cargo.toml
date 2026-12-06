@@ -1,0 +1,24 @@
+[package]
+name = "uc-desktop"
+version = "0.1.0"
+description = "UC — Unified Console Desktop"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[lib]
+name = "uc_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+base64 = "0.22"

@@ -1,0 +1,326 @@
+use crate::bridge::{CallOpts, InvokeError, OfficeBridge};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::time::Duration;
+
+const PLAIN_NOTICE: &str = "成员一律通过「接入插件」连进来，不要直连。还没连上就先在插件面板点「连接」；详见项目根 README 第一屏。";
+
+#[derive(Clone)]
+pub struct AppState {
+    pub bridge: OfficeBridge,
+    pub port: u16,
+}
+
+fn check_cors(headers: &HeaderMap, port: u16) -> Result<Option<String>, Response> {
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    let self_origin = format!("http://127.0.0.1:{port}");
+    if origin == "null" || origin == self_origin {
+        Ok(Some(origin.to_string()))
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "跨源请求被拒：只接受本机界面（file:// 或本服务自己发的页面）与不带 Origin 的接入端"
+            })),
+        )
+            .into_response())
+    }
+}
+
+fn with_cors(mut resp: Response, cors: Option<String>) -> Response {
+    if let Some(origin) = cors {
+        let h = resp.headers_mut();
+        if let Ok(v) = HeaderValue::from_str(&origin) {
+            h.insert("access-control-allow-origin", v);
+            h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, OPTIONS"));
+            h.insert("access-control-allow-headers", HeaderValue::from_static("Content-Type, X-Office-UI"));
+        }
+    }
+    resp
+}
+
+pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
+    let state = AppState { bridge, port };
+    Router::new()
+        .route("/", get(root_info))
+        .route("/health", get(health))
+        .route("/api/tools", get(api_tools))
+        .route("/api/state", get(api_state))
+        .route("/api/alive", get(api_alive))
+        .route("/api/call", post(api_call).options(api_options))
+        .route("/api/message", post(api_message).options(api_options))
+        .route("/api/members", get(api_members).options(api_options))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .with_state(state)
+}
+
+async fn api_options(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    match check_cors(&headers, st.port) {
+        Ok(cors) => with_cors(StatusCode::NO_CONTENT.into_response(), cors.or_else(|| Some("null".into()))),
+        Err(e) => e,
+    }
+}
+
+async fn root_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let tools: Vec<String> = st
+        .bridge
+        .list_tools()
+        .into_iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    with_cors(
+        Json(json!({
+            "service": "office-bridge HTTP 口（M8 对外接口）",
+            "endpoints": [
+                "GET  /health",
+                "GET  /api/tools",
+                "GET  /api/alive?memberId=",
+                "POST /api/call        { memberId, tool, args }",
+                "POST /api/message     { memberId, envelope }",
+                "GET  /api/members?byMemberId=",
+            ],
+            "tools": tools,
+        }))
+        .into_response(),
+        cors,
+    )
+}
+
+async fn health(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    with_cors(
+        Json(json!({
+            "ok": true,
+            "service": "office-bridge",
+            "pid": std::process::id(),
+            "time": Utc::now().to_rfc3339(),
+            "notice": PLAIN_NOTICE,
+            "dataRoot": st.bridge.dl.data_dir.to_string_lossy(),
+        }))
+        .into_response(),
+        cors,
+    )
+}
+
+async fn api_tools(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let tools = st.bridge.list_tools();
+    with_cors(
+        Json(json!({
+            "ok": true,
+            "count": tools.len(),
+            "tools": tools,
+            "notice": PLAIN_NOTICE,
+        }))
+        .into_response(),
+        cors,
+    )
+}
+
+async fn api_state(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    with_cors(
+        Json(json!({
+            "ok": true,
+            "state": st.bridge.get_state(),
+            "notice": PLAIN_NOTICE,
+        }))
+        .into_response(),
+        cors,
+    )
+}
+
+#[derive(Deserialize)]
+struct AliveQuery {
+    #[serde(rename = "memberId")]
+    member_id: Option<String>,
+}
+
+struct AliveGuard {
+    bridge: OfficeBridge,
+    conn_id: u64,
+}
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.bridge.detach_alive(self.conn_id);
+    }
+}
+
+async fn api_alive(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AliveQuery>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let member_id = q.member_id.unwrap_or_default();
+    let conn_id = st.bridge.attach_alive(&member_id);
+    let guard = AliveGuard {
+        bridge: st.bridge.clone(),
+        conn_id,
+    };
+    let stream = async_stream(guard);
+    let resp = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(1)).text("ping"))
+        .into_response();
+    with_cors(resp, cors)
+}
+
+fn async_stream(guard: AliveGuard) -> impl Stream<Item = Result<Event, Infallible>> {
+    futures::stream::unfold(Some(guard), |g| async move {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        let _keep = &g;
+        Some((Ok(Event::default().comment("ping")), g))
+    })
+}
+
+fn extract_opts(headers: &HeaderMap) -> CallOpts {
+    CallOpts {
+        ui_token: headers
+            .get("x-office-ui")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+        internal_token: headers
+            .get("x-console-internal")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from),
+    }
+}
+
+async fn api_call(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    _method: Method,
+    Json(body): Json<Value>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let member_id = body.get("memberId").and_then(|v| v.as_str()).unwrap_or("");
+    let tool = body.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+    if member_id.is_empty() {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺 memberId（谁在调）" }))).into_response(),
+            cors,
+        );
+    }
+    if tool.is_empty() {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺 tool（工具名，不带点号）" }))).into_response(),
+            cors,
+        );
+    }
+    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+    let opts = extract_opts(&headers);
+    let resp = match st.bridge.invoke_tool(member_id, tool, &args, &opts).await {
+        Ok(r) => {
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let code = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+            (code, Json(r)).into_response()
+        }
+        Err(InvokeError::StaleInternalToken(payload)) => {
+            (StatusCode::UNAUTHORIZED, Json(payload)).into_response()
+        }
+    };
+    with_cors(resp, cors)
+}
+
+async fn api_message(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let member_id = body.get("memberId").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(envelope) = body.get("envelope").cloned() else {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺 envelope（01 §2 信封）" }))).into_response(),
+            cors,
+        );
+    };
+    if member_id.is_empty() {
+        return with_cors(
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "缺 memberId（谁在发）" }))).into_response(),
+            cors,
+        );
+    }
+    let opts = extract_opts(&headers);
+    let args = json!({ "memberId": member_id, "envelope": envelope });
+    let resp = match st.bridge.invoke_tool(member_id, "send_message", &args, &opts).await {
+        Ok(r) => {
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let code = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+            (code, Json(r)).into_response()
+        }
+        Err(InvokeError::StaleInternalToken(payload)) => {
+            (StatusCode::UNAUTHORIZED, Json(payload)).into_response()
+        }
+    };
+    with_cors(resp, cors)
+}
+
+#[derive(Deserialize)]
+struct MembersQuery {
+    #[serde(rename = "byMemberId")]
+    by_member_id: Option<String>,
+}
+
+async fn api_members(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MembersQuery>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let by = q.by_member_id.unwrap_or_default();
+    let caller = if by.is_empty() { "boss" } else { by.as_str() };
+    let opts = extract_opts(&headers);
+    let resp = match st
+        .bridge
+        .invoke_tool(caller, "list_members", &json!({ "byMemberId": by }), &opts)
+        .await
+    {
+        Ok(r) => {
+            let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let code = if ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+            (code, Json(r)).into_response()
+        }
+        Err(InvokeError::StaleInternalToken(payload)) => {
+            (StatusCode::UNAUTHORIZED, Json(payload)).into_response()
+        }
+    };
+    with_cors(resp, cors)
+}

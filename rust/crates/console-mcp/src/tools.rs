@@ -1,0 +1,460 @@
+//! Exact tool definitions, fixed `CORE_NAMES` prompt-cache prefix order, catalog metadata, and Bili/Douyin op tables.
+//! CRITICAL: `visible_tools(agent_id)` MUST emit the exact 16 tools in the exact same order and schema
+//! as `control/mcp.mjs` so LLM prompt-cache prefixes are NEVER invalidated!
+
+use console_shared::address::address_template;
+use serde_json::{json, Value};
+use std::path::Path;
+
+pub const SERVER_NAME: &str = "console";
+pub const SERVER_VERSION: &str = "0.1.0";
+pub const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Exact order returned by `control/mcp.mjs`'s `visibleTools()` (TOOLS filtered by CORE_NAMES + CATALOG_TOOL appended).
+pub const VISIBLE_CORE_ORDER: &[&str] = &[
+    "now",
+    "console_status",
+    "console_whoami",
+    "console_register_session",
+    "console_bind_session",
+    "memory_search",
+    "memory_get",
+    "memory_write",
+    "memory_call",
+    "office_call",
+    "office_tools",
+    "bili_call",
+    "bili_ops",
+    "douyin_call",
+    "douyin_ops",
+    "console_catalog",
+];
+
+pub const CATALOG_MEMORY_NAMES: &[&str] = &[
+    "memory_list",
+    "memory_edit",
+    "memory_budget",
+    "pool_write",
+    "pool_search",
+    "feel",
+    "console_switch_session",
+];
+
+pub const CATALOG_CONSOLE_NAMES: &[&str] = &[
+    "open_account",
+    "console_ensure",
+    "console_list_agents",
+    "console_list_sessions",
+    "console_unbind_session",
+    "console_remove_agent",
+];
+
+pub const CATALOG_OFFICE_NAMES: &[&str] = &[
+    "office_members",
+    "office_send",
+    "office_send_image",
+];
+
+pub fn is_known_tool(name: &str) -> bool {
+    VISIBLE_CORE_ORDER.contains(&name)
+        || CATALOG_MEMORY_NAMES.contains(&name)
+        || CATALOG_CONSOLE_NAMES.contains(&name)
+        || CATALOG_OFFICE_NAMES.contains(&name)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CatalogBrief {
+    pub name: &'static str,
+    pub what: &'static str,
+    pub args: &'static str,
+}
+
+pub const CATALOG_CONSOLE_BRIEFS: &[CatalogBrief] = &[
+    CatalogBrief { name: "open_account", what: "一次性开户：在控制面注册身份、在办公室发成员卡、在记忆库建私有永久层", args: "nick? model?" },
+    CatalogBrief { name: "console_ensure", what: "确保办公室与记忆库后端已就绪", args: "" },
+    CatalogBrief { name: "console_list_agents", what: "列所有已在控制面注册的 agent", args: "" },
+    CatalogBrief { name: "console_list_sessions", what: "列我自己已登记的会话（绑定只能从这里面选）", args: "" },
+    CatalogBrief { name: "console_unbind_session", what: "解除我自己的某条会话绑定", args: "purpose expectedVersion?" },
+    CatalogBrief { name: "console_remove_agent", what: "抹掉一个 agent 的身份卡（连带它的会话登记与绑定）", args: "agentId force?" },
+];
+
+pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
+    CatalogBrief { name: "memory_list", what: "列记忆库类目或条目清单", args: "categories? category? domain? limit?" },
+    CatalogBrief { name: "memory_edit", what: "改一条已有记忆（追加／片段替换／改标题摘要类目），支持 expectedVersion 乐观锁", args: "id append? replace? body? newTitle? summary? category? status? expectedVersion? note?" },
+    CatalogBrief { name: "memory_budget", what: "查看或调整我自己的会话注入字数预算（500–200000，默认 8000）", args: "newChars? reset?" },
+    CatalogBrief { name: "pool_write", what: "往竞争档（短期记忆池）记一条：工作区＋事件类别＋正文", args: "workspace kind body dryRun?" },
+    CatalogBrief { name: "pool_search", what: "检索竞争档（短期记忆池）", args: "workspace? kind? q? limit?" },
+    CatalogBrief { name: "feel", what: "上报当前情绪事件（写入本 agent 独立情绪库）", args: "who goal? good strength? scope? reason?" },
+    CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）", args: "workspace? fromSessionId?" },
+];
+
+pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
+    CatalogBrief { name: "office_members", what: "列办公室全体成员卡与在线/忙闲状态", args: "" },
+    CatalogBrief { name: "office_send", what: "向办公室发送一条信封消息（入账＋定向唤醒）", args: "to type data" },
+    CatalogBrief { name: "office_send_image", what: "把本地图片/base64/图片链接存成办公室附件并发送消息", args: "to filePath? base64? imageUrl? text? type?" },
+];
+
+#[derive(Debug, Clone, Copy)]
+pub struct OpSpec {
+    pub op: &'static str,
+    pub path: &'static str,
+    pub method: &'static str,
+    pub what: &'static str,
+    pub args: &'static str,
+    pub needs_login: bool,
+    pub per_agent: bool,
+    pub self_sender: bool,
+}
+
+pub const BILI_OPS: &[OpSpec] = &[
+    OpSpec { op: "video", path: "/api/video", method: "POST", what: "视频基本信息（标题、UP、分P、cid）", args: "bvid? url?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "subtitle", path: "/api/subtitle", method: "POST", what: "字幕全文", args: "bvid? url? cid? part?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "subtitle_has", path: "/api/subtitle/has", method: "POST", what: "这个视频有没有字幕（硬判据：接口回 2 字节＝没有）", args: "bvid? url? part?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "search", path: "/api/search", method: "POST", what: "搜视频（按关键词）", args: "keyword page? limit?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "recommend", path: "/api/recommend", method: "POST", what: "B 站首页推荐流（账号级，要登录；连刷每次整批换新）", args: "limit? count? freshIdx?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "comments", path: "/api/comments", method: "POST", what: "评论（默认按热度）", args: "bvid? url? limit? sort?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "danmaku", path: "/api/danmaku", method: "POST", what: "弹幕（免登录）", args: "bvid? url? part? limit? maxChars?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "frames", path: "/api/frames", method: "POST", what: "抽帧看画面（靠本机 ffmpeg，慢）", args: "bvid? url? count? timestamps? part?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "im_sessions", path: "/api/im/sessions", method: "POST", what: "私信会话列表（最近谁找过我、有没有未读）", args: "size? unreadOnly?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "im_messages", path: "/api/im/messages", method: "POST", what: "某个人跟我的私信全文（从旧到新，可往前翻页）", args: "talkerId size? endSeqno?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "im_unread", path: "/api/im/unread", method: "POST", what: "只看未读几条（最轻的一次问）", args: "", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "im_inbox", path: "/api/im/inbox", method: "POST", what: "⭐ 未读私信 + 里面的 BV 号（一条命令拿\"他扔过来的视频\"）", args: "perSession? maxSessions?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "im_send", path: "/api/im/send", method: "POST", what: "回一条私信（末尾自动带「—— 昵称（agentId）」署名）", args: "talkerId text sign? dry?", needs_login: true, per_agent: false, self_sender: true },
+    OpSpec { op: "im_check", path: "/api/im/check", method: "POST", what: "立刻查一次有没有新私信（通常不用手动调，看守会自动跑）", args: "notify? force? targets?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "seen_mark", path: "/api/seen/mark", method: "POST", what: "记一条看片记录", args: "bvid title? score? note? tags? duration?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "seen_list", path: "/api/seen/list", method: "POST", what: "列我看过的", args: "limit?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "seen_has", path: "/api/seen/has", method: "POST", what: "我看过这个没有", args: "bvid", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "profile_get", path: "/api/profile/get", method: "POST", what: "读我的画像", args: "", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "profile_update", path: "/api/profile/update", method: "POST", what: "改我的画像（关键词、备注）", args: "keywords? note?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "digest_write", path: "/api/digest/write", method: "POST", what: "写我的日报", args: "date? items? header?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "digest_list", path: "/api/digest/list", method: "POST", what: "列我的日报", args: "", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "pick", path: "/api/pick", method: "POST", what: "挑一批我没看过的（按画像关键词）", args: "limit? pages?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "login_qr", path: "/api/login/qr", method: "POST", what: "拉登录二维码", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "login_poll", path: "/api/login/poll", method: "POST", what: "问一次扫了没（调用方自己隔 2 秒问一次）", args: "qrcodeKey", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "status", path: "/api/status", method: "GET", what: "后端在不在、登录态如何、开关状态", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "config_get", path: "/api/config", method: "GET", what: "读 B 站功能开关（总开关/推荐/搜索/看视频/登录）", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改 B 站功能开关（只给要改的那几个，值只能是 true/false）", args: "enabled? recommend? search? watch? im? login?", needs_login: false, per_agent: false, self_sender: false },
+];
+
+pub const DOUYIN_OPS: &[OpSpec] = &[
+    OpSpec { op: "auth_status", path: "/api/auth/status", method: "POST", what: "查抖音登录状态、有效期与缺失权限", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "auth_login_begin", path: "/api/auth/login/begin", method: "POST", what: "发起扫码登录（返回二维码 PNG 路径与有效期，不阻塞）", args: "force?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "auth_login_complete", path: "/api/auth/login/complete", method: "POST", what: "轮询扫码授权结果（后端自动串行防并发）", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "auth_logout", path: "/api/auth/logout", method: "POST", what: "退出当前抖音本地登录态", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "search_all", path: "/api/search/all", method: "POST", what: "V3 综合搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "search_video", path: "/api/search/video", method: "POST", what: "V3 视频搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "search_image_text", path: "/api/search/image-text", method: "POST", what: "V3 图文搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "search_users", path: "/api/search/users", method: "POST", what: "V3 用户搜索", args: "keyword count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_list", path: "/api/video/list", method: "POST", what: "查自己已发布的抖音作品列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_get", path: "/api/video/get", method: "POST", what: "查单个作品详情", args: "videoId? itemId?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_text", path: "/api/video/text", method: "POST", what: "获取作品文本/口播内容", args: "videoId? itemId?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_upload", path: "/api/video/upload", method: "POST", what: "上传本地视频文件（写操作，需开启 write 开关）", args: "file dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_upload_image", path: "/api/video/upload-image", method: "POST", what: "上传视频封面图（写操作，需开启 write 开关）", args: "file dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_publish", path: "/api/video/publish", method: "POST", what: "投稿发布抖音作品（写操作，需确认后开 write 并传 yes）", args: "videoId title? coverId? dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "comment_list", path: "/api/comment/list", method: "POST", what: "查作品评论列表", args: "itemId count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "comment_reply_list", path: "/api/comment/reply-list", method: "POST", what: "查某条评论的回复列表", args: "itemId commentId count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "comment_create", path: "/api/comment/create", method: "POST", what: "发表评论（写操作，需开启 write 开关）", args: "itemId content dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "comment_reply", path: "/api/comment/reply", method: "POST", what: "回复评论（写操作，需开启 write 开关）", args: "itemId commentId content dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_profile", path: "/api/user/profile", method: "POST", what: "查当前授权账号资料与昵称", args: "", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_follower_count", path: "/api/user/follower-count", method: "POST", what: "查当前粉丝数", args: "", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_likes", path: "/api/user/likes", method: "POST", what: "查喜欢的作品", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_favorites", path: "/api/user/favorites", method: "POST", what: "查收藏的作品", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_following", path: "/api/user/following", method: "POST", what: "查关注列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "user_mutuals", path: "/api/user/mutuals", method: "POST", what: "查互关好友列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "history_video", path: "/api/history/video", method: "POST", what: "查视频观看历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "history_live", path: "/api/history/live", method: "POST", what: "查直播观看历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "history_comment", path: "/api/history/comment", method: "POST", what: "查评论历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "history_search", path: "/api/history/search", method: "POST", what: "查搜索历史词", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "avatar_call", path: "/api/avatar/call", method: "POST", what: "调 AI 分身子命令（args 数组以 avatar 或 high-code-avatar 开头）", args: "args", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "status", path: "/api/status", method: "GET", what: "抖音后端状态、CLI 版本与当前开关", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "config_get", path: "/api/config", method: "GET", what: "读抖音功能开关", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改抖音功能开关（enabled / login / read / write / avatar）", args: "enabled? login? read? write? avatar?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "cli_version", path: "/api/cli/version", method: "POST", what: "查看本地 douyin-open-cli 版本", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "cli_check_update", path: "/api/cli/check-update", method: "POST", what: "检查官方 douyin-open-cli 是否有新版", args: "", needs_login: false, per_agent: false, self_sender: false },
+];
+
+pub fn find_bili_op(op: &str) -> Option<&'static OpSpec> {
+    BILI_OPS.iter().find(|x| x.op == op)
+}
+
+pub fn find_douyin_op(op: &str) -> Option<&'static OpSpec> {
+    DOUYIN_OPS.iter().find(|x| x.op == op)
+}
+
+/// Deterministic `tools/list` definitions matching `control/mcp.mjs` verbatim to preserve prompt-cache prefixes.
+pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
+    let is_fish = agent_id == "fish";
+    let office_call_desc = if is_fish {
+        "调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。普通回信用 tool=reply，另填 to 和 text，不传信封。"
+    } else {
+        "调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。"
+    };
+    let office_call_props = if is_fish {
+        json!({
+            "tool": { "type": "string", "description": "工具名，如 list_tasks / next_task_id / over" },
+            "args": { "type": "object", "description": "工具参数" },
+            "to": { "type": "string", "description": "tool=reply 时填写收件人 id，例如 codex" },
+            "text": { "type": "string", "description": "tool=reply 时填写短回信正文" }
+        })
+    } else {
+        json!({
+            "tool": { "type": "string", "description": "工具名，如 list_tasks / next_task_id / over" },
+            "args": { "type": "object", "description": "工具参数" }
+        })
+    };
+
+    vec![
+        json!({
+            "name": "now",
+            "description": "读当前系统时间（含星期与时区）。凡说「几点/多久/哪天」先调它，禁估算。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "console_status",
+            "description": "查托管实例、办公室与记忆库状态及数据目录。启动先调。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "console_whoami",
+            "description": "查我的注册信息与当前办公/维护绑定。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "console_register_session",
+            "description": "将当前会话登记到控制面（绑定前必先登记，否则收不到唤醒）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string", "description": "会话 id（宿主给的）" },
+                    "workspace": { "type": "string", "description": "可选：这个会话所在的工作区标识" },
+                    "host": { "type": "string", "description": "可选：宿主端点 host:port" }
+                },
+                "required": ["sessionId"]
+            }
+        }),
+        json!({
+            "name": "console_bind_session",
+            "description": "绑定当前会话为 office 或 maintenance 入口。带 expectedVersion 作乐观锁；host/workspace 不传则沿用原值。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string", "description": "要绑定的会话 id" },
+                    "purpose": { "type": "string", "enum": ["office", "maintenance"], "description": "用途：office / maintenance" },
+                    "workspace": { "type": "string", "description": "工作区标识；不传沿用原值，传 null 清空" },
+                    "host": { "type": "string", "description": "宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空" },
+                    "expectedVersion": { "type": "number", "description": "乐观锁版本号" }
+                },
+                "required": ["sessionId", "purpose"]
+            }
+        }),
+        json!({
+            "name": "memory_search",
+            "description": "检索共享记忆库。domain=memory(默认) 查知识，handover 查交接（默认 mine=true 只看自己，传 false 看全部）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "查什么" },
+                    "topK": { "type": "number", "description": "条数，默认 5 上限 20" },
+                    "mode": { "type": "string", "enum": ["related", "diverse", "vector"], "description": "默认 related" },
+                    "domain": { "type": "string", "enum": ["memory", "handover", "all"], "description": "默认 memory" },
+                    "category": { "type": "string", "description": "可选类目过滤" },
+                    "mine": { "type": "boolean", "description": "handover 默认 true 只看自己；传 false 看全部" }
+                },
+                "required": ["query"]
+            }
+        }),
+        json!({
+            "name": "memory_get",
+            "description": "按 id 或标题读记忆正文（计入阅读热度）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "number", "description": "条目 id" },
+                    "title": { "type": "string", "description": "或者用标题找" },
+                    "domain": { "type": "string", "enum": ["memory", "handover"] }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "memory_write",
+            "description": "写共享记忆（后端按身份署名）。domain=handover 仅换会话或收官时写，且必填 workspace。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "要记的内容" },
+                    "title": { "type": "string", "description": "可选标题（默认取正文首行）" },
+                    "category": { "type": "string", "description": "可选类目" },
+                    "domain": { "type": "string", "enum": ["memory", "handover"], "description": "默认 memory" },
+                    "workspace": { "type": "string", "description": "交接必填工作区绝对路径（落入 交接\\<目录名>）" },
+                    "createCategory": { "type": "boolean", "description": "类目不存在时是否新建（默认 false）" },
+                    "requestId": { "type": "string", "description": "可选幂等请求键" }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "memory_call",
+            "description": "调记忆库其余工具（pool_search / pool_write / memory_list / memory_edit / memory_budget / feel / console_switch_session）；清单见 console_catalog({group:\"memory\"})。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool": { "type": "string", "description": "工具名，如 pool_search / pool_write / memory_list / memory_edit / memory_budget / feel" },
+                    "args": { "type": "object", "description": "该工具的参数（见 console_catalog 返回的 args）" }
+                },
+                "required": ["tool"]
+            }
+        }),
+        json!({
+            "name": "office_call",
+            "description": office_call_desc,
+            "inputSchema": {
+                "type": "object",
+                "properties": office_call_props,
+                "required": ["tool"]
+            }
+        }),
+        json!({
+            "name": "office_tools",
+            "description": "列办公室可用工具清单。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "bili_call",
+            "description": "调 B 站后端操作（video / search / im_inbox / im_send 等，清单见 bili_ops；身份字段由工具自动补全）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "description": "操作名，如 video / subtitle / search / comments / danmaku / frames / im_inbox / seen_mark / pick / login_qr" },
+                    "args": { "type": "object", "description": "该操作的参数（见 bili_ops 返回的 args）" }
+                },
+                "required": ["op"]
+            }
+        }),
+        json!({
+            "name": "bili_ops",
+            "description": "列 B 站后端可用 op 及参数（先查再调 bili_call）。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "douyin_call",
+            "description": "调抖音后端操作（auth_status / search_video / video_list / video_publish 等，清单见 douyin_ops；写操作和 AI 分身受开关保护）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "description": "操作名，如 auth_status / auth_login_begin / search_video / video_list / user_profile / config_get" },
+                    "args": { "type": "object", "description": "该操作的参数（见 douyin_ops 返回的 args）" }
+                },
+                "required": ["op"]
+            }
+        }),
+        json!({
+            "name": "douyin_ops",
+            "description": "列抖音后端可用 op 及参数（先查再调 douyin_call）。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "console_catalog",
+            "description": "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": { "type": "string", "enum": ["console", "memory", "office", "bili", "douyin"], "description": "域：console / memory / office / bili / douyin" }
+                },
+                "required": []
+            }
+        }),
+    ]
+}
+
+fn briefs_to_json(list: &[CatalogBrief]) -> Vec<Value> {
+    list.iter()
+        .map(|b| json!({ "name": b.name, "what": b.what, "args": b.args }))
+        .collect()
+}
+
+pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, (String, String)> {
+    let Some(g) = group else {
+        return Ok(json!({
+            "ok": true,
+            "resident": VISIBLE_CORE_ORDER,
+            "note": "这些是开机常驻的（请求前部，永不改动）。其余工具在目录里，按名字直接调即可。",
+            "domains": [
+                { "group": "console", "what": "控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡", "count": CATALOG_CONSOLE_NAMES.len() },
+                { "group": "memory", "what": "记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）", "count": CATALOG_MEMORY_NAMES.len() },
+                { "group": "office", "what": "办公室其余入口：成员卡、发消息、发图", "count": CATALOG_OFFICE_NAMES.len() },
+                { "group": "bili", "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）", "count": 0 },
+                { "group": "douyin", "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）", "count": 0 },
+            ],
+            "hint": "看某个域的具体工具：console_catalog({group:\"office\"})",
+        }));
+    };
+    let _ = address_template(data_root, "{user}");
+    match g {
+        "console" => Ok(json!({
+            "ok": true,
+            "group": "console",
+            "what": "控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡",
+            "tools": briefs_to_json(CATALOG_CONSOLE_BRIEFS),
+            "howToCall": "按名字直接调；参数见上面的 args（`?` 结尾的是可选）。",
+            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+        })),
+        "memory" => Ok(json!({
+            "ok": true,
+            "group": "memory",
+            "what": "记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）",
+            "tools": briefs_to_json(CATALOG_MEMORY_BRIEFS),
+            "howToCall": "⚠️ 这一域的工具**不能按名字直接调**（宿主会回 unknown tool）。统一走 memory_call：memory_call({tool:\"<名字>\", args:{…}})；参数见上面的 args。常驻的 memory_search / memory_get / memory_write 直接调即可，不用过这里。",
+            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜）。它们靠 memory_call 转发调用，不是被藏起来。",
+        })),
+        "office" => Ok(json!({
+            "ok": true,
+            "group": "office",
+            "what": "办公室其余入口：成员卡、发消息、发图",
+            "tools": briefs_to_json(CATALOG_OFFICE_BRIEFS),
+            "howToCall": "按名字直接调；参数见上面的 args（`?` 结尾的是可选）。",
+            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+        })),
+        "bili" => Ok(json!({
+            "ok": true,
+            "group": "bili",
+            "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）",
+            "tools": [],
+            "seeAlso": ["bili_ops"],
+            "howToCall": "这个域没有独立工具：调 bili_ops 看清单，再按清单用 bili_call 的 op 参数走。",
+            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+        })),
+        "douyin" => Ok(json!({
+            "ok": true,
+            "group": "douyin",
+            "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）",
+            "tools": [],
+            "seeAlso": ["douyin_ops"],
+            "howToCall": "这个域没有独立工具：调 douyin_ops 看清单，再按清单用 douyin_call 的 op 参数走。",
+            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+        })),
+        _ => Err((
+            "bad-args".to_string(),
+            format!("没有这个目录：{g}（有：console / memory / office / bili / douyin）"),
+        )),
+    }
+}
+
+pub fn sniff_image_ext(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 8 && &buf[0..4] == b"\x89PNG" {
+        return Some(".png");
+    }
+    if buf.len() >= 3 && buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff {
+        return Some(".jpg");
+    }
+    if buf.len() >= 6 && (&buf[0..6] == b"GIF87a" || &buf[0..6] == b"GIF89a") {
+        return Some(".gif");
+    }
+    if buf.len() >= 2 && &buf[0..2] == b"BM" {
+        return Some(".bmp");
+    }
+    if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WEBP" {
+        return Some(".webp");
+    }
+    None
+}

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { REPO_ROOT, loadConfig, statePaths } from './lib/config.mjs'
 import { checkServicesAndEnsure, registerAgent, registerSession, startCallbackServer } from './lib/core.mjs'
@@ -42,7 +43,11 @@ const childEnv = {
   ...(cb.hostPort ? { CONSOLE_HOST_PORT: cb.hostPort } : {}),
 }
 
-const child = spawn(process.execPath, [join(REPO_ROOT, 'control', 'mcp.mjs')], {
+const mcpExe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
+const mcpRel = join(REPO_ROOT, 'rust', 'target', 'release', mcpExe)
+const mcpBin = existsSync(mcpRel) ? mcpRel : join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
+
+const child = spawn(mcpBin, [], {
   cwd: REPO_ROOT,
   env: childEnv,
   stdio: ['pipe', 'pipe', 'inherit'],

@@ -1,0 +1,55 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/console-shared",
+    "crates/console-office",
+    "crates/console-memory",
+    "crates/console-bili",
+    "crates/console-douyin",
+    "crates/console-supervisor",
+    "crates/console-mcp",
+]
+
+[workspace.package]
+version = "4.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+axum = "0.7"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+hex = "0.4"
+rand = "0.8"
+# ⚠️⚠️ 必须带解压特性（gzip / brotli / deflate / zstd）。
+#
+#    2026-12-06 实测撞到：B 站弹幕接口（`x/v1/dm/list.so`）返回的是
+#    deflate 压缩的 XML，且**没有 content-encoding 头**。
+#    没有解压特性时拿到的是乱码；后来发现更前面还有一道问题见下面 TLS 那条。
+#
+# ⚠️⚠️ TLS 后端改成 **native-tls**（不是 rustls）。
+#
+#    2026-12-06 实测：同一条 URL、同一个 UA/Referer/Accept，
+#    Node（OpenSSL）拿到 48635 字节，Rust（rustls）拿到 **0 字节**。
+#    上游按 TLS 指纹做了区分 —— 这解释了为什么"大部分接口正常、
+#    只有这条空"：小响应不触发，大响应才走那条路。
+#
+#    换 native-tls 后与 Node 走同一套系统 TLS 栈，行为一致。
+#    （代价：多依赖系统库；Windows 上走 SChannel，无需额外安装。）
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "native-tls",
+    "gzip",
+    "brotli",
+    "deflate",
+    "zstd",
+] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+url = "2"
+urlencoding = "2"

@@ -1,0 +1,789 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Only chat bubble text and inputs allow text selection, using UC custom frosted selection tint */
+input,
+textarea,
+.bubble-selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+::selection {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  outline: none;
+}
+
+button {
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+
+/* Hairline Auto-Hide Scrollbar for secondary lists */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 999px;
+}
+*:hover::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+}
+*:hover::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.32);
+}
+
+/* Hide native scrollbar on main chat stream (replaced by custom pointer-friendly overlay thumb) */
+.chat-scroll-hidden {
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.chat-scroll-hidden::-webkit-scrollbar {
+  display: none;
+}
+
+/* Chat bubble hover reveal for timestamp & quick actions */
+.bubble-row .bubble-hover-meta {
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.bubble-row:hover .bubble-hover-meta {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Composer Popover & Task Drawer Spring Motions */
+@keyframes ucPopoverUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.popover-up {
+  transform-origin: bottom left;
+  animation: ucPopoverUp 0.24s var(--spring) both;
+}
+
+.task-drawer-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(6px);
+  transition:
+    grid-template-rows 0.32s var(--spring),
+    opacity 0.22s ease,
+    transform 0.3s var(--spring);
+}
+.task-drawer-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+.task-drawer-inner {
+  overflow: hidden;
+}
+
+.composer-chip {
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.16s ease,
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1),
+    box-shadow 0.2s ease,
+    filter 0.18s ease;
+}
+.composer-chip:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 6px 16px rgba(0, 0, 0, 0.28);
+}
+.composer-chip:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.93);
+  filter: brightness(0.94);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition-duration: 0.06s;
+}
+
+/* Modal & Backdrop Crisp Spring Animations */
+@keyframes ucBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ucModalPop {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.93);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.backdrop-in {
+  animation: ucBackdropIn 0.22s ease both;
+}
+
+.modal-pop {
+  animation: ucModalPop 0.34s var(--spring) both;
+}
+
+/* Smooth Accordion Drawer (used in Permanent Layer, History Versions, Log Meta) */
+.accordion-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.28s var(--spring),
+    opacity 0.2s ease;
+}
+.accordion-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.accordion-inner {
+  overflow: hidden;
+}
+
+/* Live Breathing Pulse Dot */
+@keyframes ucLivePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(69, 223, 164, 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(69, 223, 164, 0);
+  }
+}
+.dot-pulse {
+  animation: ucLivePulse 2.1s ease-in-out infinite;
+}
+
+/* Subtle Card Hover Lift */
+.pool-card {
+  transition:
+    transform 0.2s var(--spring),
+    border-color 0.2s ease,
+    box-shadow 0.22s ease;
+}
+.pool-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
+}
+.pool-card.low-heat:hover {
+  border-color: rgba(248, 113, 113, 0.62);
+  box-shadow: 0 18px 44px rgba(248, 113, 113, 0.14);
+}
+
+/* Clean Crisp Frosted Glass Surface (zero muddy noise overlay) */
+.glass-island {
+  position: relative;
+  background: var(--bg-elevated);
+  backdrop-filter: var(--blur-glass);
+  -webkit-backdrop-filter: var(--blur-glass);
+  border: 1px solid var(--border-glass);
+  box-shadow: var(--shadow-island);
+  border-radius: var(--radius-island);
+}
+
+.glass-island-strong {
+  position: relative;
+  background: var(--bg-elevated-strong);
+  backdrop-filter: blur(22px) saturate(175%);
+  -webkit-backdrop-filter: blur(22px) saturate(175%);
+  border: 1px solid var(--border-strong);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 24px 58px rgba(0, 0, 0, 0.58);
+  border-radius: var(--radius-island);
+}
+
+/* Subtle Neutral White Ambient Backlight (zero blue tint, matches pure black splash) */
+.ambient-backlight {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.9s ease;
+  background:
+    radial-gradient(640px circle at 18% 22%, rgba(255, 255, 255, 0.032), transparent 62%),
+    radial-gradient(620px circle at 82% 28%, rgba(255, 255, 255, 0.026), transparent 60%),
+    radial-gradient(720px circle at 50% 82%, rgba(255, 255, 255, 0.022), transparent 64%);
+}
+.workspace-entered .ambient-backlight {
+  opacity: 1;
+}
+
+.hairline {
+  height: 1px;
+  background: var(--hairline);
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Status Dots */
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #52596b;
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+.status-dot.online {
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green-glow);
+}
+.status-dot.warn {
+  background: var(--accent-amber);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.45);
+}
+.status-dot.error {
+  background: var(--accent-red);
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.5);
+}
+
+/* Universal 4-State Tactile Button Physics (Idle -> Hover Lift -> Crisp Press -> Spring Release) */
+button:not(:disabled) {
+  transition:
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1),
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.16s ease,
+    box-shadow 0.2s ease,
+    opacity 0.18s ease,
+    filter 0.18s ease;
+}
+button:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+button:active:not(:disabled) {
+  transform: scale(0.95);
+  filter: brightness(0.94);
+  transition-duration: 0.06s;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+  transform: none !important;
+  filter: none !important;
+}
+
+/* Buttons */
+.ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-glass);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.ghost-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.095);
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    0 6px 18px rgba(0, 0, 0, 0.28);
+}
+.ghost-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.055);
+  transform: translateY(0.5px) scale(0.95);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition-duration: 0.06s;
+}
+.ghost-btn.danger:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.15);
+  border-color: var(--accent-red-border);
+  color: var(--accent-red);
+  box-shadow: 0 6px 18px rgba(248, 113, 113, 0.16);
+}
+.ghost-btn.danger:active:not(:disabled) {
+  background: rgba(248, 113, 113, 0.22);
+  transform: translateY(0.5px) scale(0.95);
+  transition-duration: 0.06s;
+}
+
+.primary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: #ffffff;
+  color: #0b0d11;
+  font-weight: 600;
+  font-size: 12.5px;
+  box-shadow: 0 6px 18px rgba(255, 255, 255, 0.16);
+}
+.primary-btn:hover:not(:disabled) {
+  transform: translateY(-1.5px) scale(1.015);
+  box-shadow: 0 10px 26px rgba(255, 255, 255, 0.26);
+}
+.primary-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.94);
+  box-shadow: 0 2px 8px rgba(255, 255, 255, 0.12);
+  transition-duration: 0.06s;
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  transform: scale(1.06);
+}
+.icon-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  transform: scale(0.88);
+  transition-duration: 0.06s;
+}
+.icon-btn.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+/* Segmented Pill */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border-glass);
+}
+.segmented-btn {
+  padding: 5px 13px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.segmented-btn:hover:not(:disabled) {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.06);
+}
+.segmented-btn:active:not(:disabled) {
+  transform: scale(0.94);
+  transition-duration: 0.06s;
+}
+.segmented-btn.active {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15);
+}
+
+/* Apple-style Dark Toggle Switch with Tactile Press Stretch */
+.toggle-switch {
+  position: relative;
+  width: 40px;
+  height: 23px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+.toggle-switch:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.17);
+  transform: none;
+}
+.toggle-switch:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: 0.06s;
+}
+.toggle-switch[data-checked="true"] {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(255, 255, 255, 0.95);
+}
+.toggle-switch[data-checked="true"]:hover:not(:disabled) {
+  background: #ffffff;
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.22);
+}
+.toggle-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  background: #e2e6ef;
+  transition:
+    transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1),
+    width 0.16s ease,
+    left 0.16s ease,
+    background 0.18s ease;
+}
+.toggle-switch:active:not(:disabled)::after {
+  width: 21px;
+}
+.toggle-switch[data-checked="true"]::after {
+  transform: translateX(17px);
+  background: #0b0d11;
+}
+.toggle-switch[data-checked="true"]:active:not(:disabled)::after {
+  transform: translateX(13px);
+  width: 21px;
+}
+
+/* Sidebar Nav & Member Row 4-State Hover/Press/Release */
+.nav-item-btn {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  box-shadow: none;
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    color 0.16s ease,
+    box-shadow 0.2s ease,
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.nav-item-btn svg {
+  transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.nav-item-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.09);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  filter: none;
+}
+.nav-item-btn:hover:not(:disabled) svg {
+  transform: translateX(1.5px);
+}
+.nav-item-btn:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  transform: scale(0.965);
+  transition-duration: 0.06s;
+}
+.nav-item-btn.active {
+  background: var(--bg-active);
+  border-color: rgba(255, 255, 255, 0.11);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.nav-item-btn.active:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+.service-capsule-btn {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border-glass);
+  transition:
+    background 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.2s ease,
+    transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.service-capsule-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.095);
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 6px 18px rgba(0, 0, 0, 0.28);
+  filter: none;
+}
+.service-capsule-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.95);
+  transition-duration: 0.06s;
+}
+.service-capsule-btn.active {
+  background: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+/* Staggered Spring Reveal for Newly Loaded Older History Bubbles */
+@keyframes ucOlderBubbleIn {
+  from {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+.bubble-older-in {
+  animation: ucOlderBubbleIn 0.38s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Load More Pill Spring Reveal & Hover Arrow Float */
+@keyframes ucSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+.uc-spin {
+  animation: ucSpin 0.8s linear infinite;
+}
+.load-more-pill {
+  transition:
+    opacity 0.24s ease,
+    transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1),
+    background 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.2s ease;
+}
+.load-more-pill .load-more-arrow {
+  transition: transform 0.24s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.load-more-pill:hover:not(:disabled) {
+  background: rgba(34, 35, 42, 0.92);
+  border-color: rgba(255, 255, 255, 0.3);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 10px 26px rgba(0, 0, 0, 0.45);
+}
+.load-more-pill:hover:not(:disabled) .load-more-arrow {
+  transform: translateY(-2.5px);
+}
+.load-more-pill:active:not(:disabled) {
+  transform: translateY(1px) scale(0.94) !important;
+  transition-duration: 0.06s;
+}
+
+/* Toast Feedback */
+.uc-toast {
+  position: fixed;
+  top: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 90;
+  padding: 7px 16px;
+  border-radius: 999px;
+  background: rgba(24, 28, 36, 0.88);
+  border: 1px solid var(--border-strong);
+  backdrop-filter: blur(20px);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  animation: toastIn 0.22s var(--spring);
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* Workspace Entrance Edge-Proximity Springs */
+.edge-left {
+  opacity: 0;
+  transform: translateX(-260px) scale(0.96);
+  transition:
+    transform 0.68s var(--spring),
+    opacity 0.42s ease,
+    width 0.26s var(--spring);
+}
+.workspace-entered .edge-left {
+  opacity: 1;
+  transform: translateX(0) scale(1);
+}
+
+.edge-right {
+  opacity: 0;
+  transform: translateX(320px) scale(0.96);
+  transition:
+    transform 0.7s var(--spring) 0.04s,
+    opacity 0.42s ease 0.04s;
+}
+.workspace-entered .edge-right {
+  opacity: 1;
+  transform: translateX(0) scale(1);
+}
+
+.edge-bottom {
+  opacity: 0;
+  transform: translate(-50%, 150px) scale(0.96);
+  transition:
+    transform 0.7s var(--spring) 0.07s,
+    opacity 0.42s ease 0.07s;
+}
+.workspace-entered .edge-bottom {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+}
+
+.edge-fade {
+  opacity: 0;
+  transform: translateY(18px);
+  transition:
+    transform 0.55s var(--ease-smooth) 0.1s,
+    opacity 0.4s ease 0.1s;
+}
+.workspace-entered .edge-fade {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Per-Page Edge-Proximity Spring Entrances (triggers cleanly on every tab switch) */
+@keyframes ucEnterTop {
+  from {
+    opacity: 0;
+    transform: translateY(-48px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ucEnterTopCentered {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -44px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes ucEnterBottom {
+  from {
+    opacity: 0;
+    transform: translateY(56px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ucEnterBottomCentered {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 54px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes ucEnterLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-64px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes ucEnterRight {
+  from {
+    opacity: 0;
+    transform: translateX(64px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes ucEnterPop {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.enter-top {
+  animation: ucEnterTop 0.54s var(--spring) both;
+}
+.enter-top-center {
+  animation: ucEnterTopCentered 0.52s var(--spring) both;
+}
+.enter-bottom {
+  animation: ucEnterBottom 0.56s var(--spring) both;
+}
+.enter-bottom-center {
+  animation: ucEnterBottomCentered 0.54s var(--spring) both;
+}
+.enter-left {
+  animation: ucEnterLeft 0.56s var(--spring) both;
+}
+.enter-right {
+  animation: ucEnterRight 0.56s var(--spring) both;
+}
+.enter-pop {
+  animation: ucEnterPop 0.48s var(--ease-smooth) both;
+}

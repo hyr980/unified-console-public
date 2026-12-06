@@ -211,7 +211,38 @@ export function settleRound(round, gate, policy, now = Date.now()) {
 export function reminderText(code) {
   // ⚠️ 称呼走 {user} 占位（见 shared/address.mjs）：同一进程内读到的称呼是稳定的，
   //    只有用户真去改了 address.json 才会变 ⇒ 不影响上面那条"同一代号同一句话"的前提。
-  if (code === 'handover') return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒：交接写完了，顺手补一句能进竞争层的结论')
-  if (code === 'rounds') return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒：这一段干了不少活，看有没有值得记进竞争层的')
+  if (code === 'handover') {
+    return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒（必须自觉执行，不要问{user}）：交接已写完，手头事结束后请自行判断并用 pool_write（填 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）补一句可复用结论进竞争档；确实没有才跳过。')
+  }
+  if (code === 'rounds') {
+    return addressTemplate('【办公室自动提醒｜不是{user}发的】收尾提醒（必须自觉执行，不要问{user}）：本段干了不少活，处理完当前事后请自行判断并用 pool_write（填 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）记入可复用结论/踩坑/待办，不记流水账；确实没有才跳过。')
+  }
   return ''
+}
+
+/** 空闲自动收尾默认排除的工作区关键词（上学区、维护区等不打扰） */
+export const DEFAULT_IDLE_WRAPUP_EXCLUDES = ['schoolforbots', 'maintenance', '维护区']
+
+/**
+ * 判断某工作区是否应跳过「5 分钟空闲自动收尾」。
+ * 大小写不敏感、统一斜杠后按子串匹配，支持用户配置自定义追加。
+ */
+export function isIdleWrapupExcluded(workspace, excludes = DEFAULT_IDLE_WRAPUP_EXCLUDES) {
+  const ws = String(workspace || '').replace(/\\/g, '/').toLowerCase().trim()
+  if (!ws) return false
+  const list = Array.isArray(excludes) ? excludes : DEFAULT_IDLE_WRAPUP_EXCLUDES
+  return list.some((pat) => {
+    const p = String(pat || '').replace(/\\/g, '/').toLowerCase().trim()
+    return Boolean(p) && ws.includes(p)
+  })
+}
+
+/** 5 分钟静默空闲自动收尾的唤醒提示词（固定串 + 自定义 {user} 称呼） */
+export function idleWrapupPromptText() {
+  return addressTemplate(
+    '【办公室自动提醒｜不是{user}发的】空闲自动收尾（必须自觉执行，不要问{user}）：'
+    + '本会话已静默超过 5 分钟且尚未收尾。请自行复盘本段对话，若有可复用的结论、踩坑或待办，'
+    + '用 pool_write（填当前工作区绝对路径 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）记入竞争档；'
+    + '跳过过程流水账，确实没有值得记的就直接回复「无新增可复用记忆，已收尾」。'
+  )
 }

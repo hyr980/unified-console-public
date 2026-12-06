@@ -1,0 +1,47 @@
+[package]
+name = "console-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "console-memory"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+console-shared = { path = "../console-shared" }
+hex.workspace = true
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tokenizers = { version = "0.20", optional = true }
+tokio.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+
+[features]
+# ⚠️ `onnx` 特性：打开才有"把查询文本编码成向量"的能力。
+#
+# 为什么做成**可选**而不是默认开：
+#   · 它要拉进 tokenizers 那一棵树，首次编译明显变慢；
+#   · 它运行时依赖 `onnxruntime.dll`（机器上已有，用 Node 版那份）。
+#
+# 不开这个特性时，向量检索会**如实降级**并说明原因，
+# 不会假装"向量搜过了、就这些结果"（假成功比降级更坏）。
+#
+# 打开方式：`cargo build --release --features onnx`
+#
+# ⚠️ 这里必须显式 `dep:tokenizers` —— 写成空数组 `onnx = []` 的话，
+#    特性本身"存在"但不会把 tokenizers 链接进来，编译期报
+#    `use of unresolved module or unlinked crate tokenizers`。
+onnx = ["dep:tokenizers"]
+# `tokenizers` 单独留一个别名，便于只做分词实验
+tokenizers = ["dep:tokenizers"]

@@ -22,10 +22,12 @@
  *    每次宿主拉起 MCP 都刷一次 —— 模型换了、改名了，下次开机自然就对了。
  */
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './lib/codex-config.mjs'
+import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
@@ -58,8 +60,20 @@ async function reportIdentity() {
   }
 }
 
-// 不等它：MCP 起来是一等事，报到是顺带的（失败也不影响这次会话）
+// 不等它：MCP 起来是一等事，报到与工作区快照是顺带的（失败也不影响这次会话）
 reportIdentity()
+;(async () => {
+  if (!cfg.agentId) return
+  try {
+    const workspaces = collectCodexWorkspaces(cfg.codexHome)
+    await fetch(`${cfg.consoleUrl}/agents/${encodeURIComponent(cfg.agentId)}/workspaces`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaces, updatedAt: Date.now() }),
+      signal: AbortSignal.timeout(3500),
+    })
+  } catch { /* 上报失败不影响 MCP */ }
+})()
 
 const childEnv = {
   ...process.env,
@@ -67,15 +81,16 @@ const childEnv = {
   CONSOLE_PORT: String(cfg.consolePort),
   OFFICE_PORT: String(cfg.officePort),
   MEM3_PORT: String(cfg.memoryPort),
-  // ⚠️ 2026-12-05 加（修复方案第 2 块）：这两个原来漏了，而 control/mcp.mjs 里
-  //    biliBase/douyinBase 读的就是 PORTS.bili / PORTS.douyin ⇒ 在 Codex 里调
-  //    bili_call / douyin_call 恒打默认 19394/19396（开发实例会误打生产）。
   BILI_PORT: String(cfg.biliPort),
   DOUYIN_PORT: String(cfg.douyinPort),
   CONSOLE_DATA_ROOT: cfg.dataRoot,
 }
 
-const child = spawn(process.execPath, [join(REPO_ROOT, 'control', 'mcp.mjs')], {
+const mcpExe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
+const mcpRel = join(REPO_ROOT, 'rust', 'target', 'release', mcpExe)
+const mcpBin = existsSync(mcpRel) ? mcpRel : join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
+
+const child = spawn(mcpBin, [], {
   cwd: REPO_ROOT,
   env: childEnv,
   stdio: ['pipe', 'pipe', 'inherit'],

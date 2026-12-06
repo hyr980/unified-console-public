@@ -1,0 +1,25 @@
+[package]
+name = "console-bili"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "console-bili"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+console-shared = { path = "../console-shared" }
+flate2 = "1.1.11"
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+console-office = { path = "../console-office" }
+tempfile.workspace = true

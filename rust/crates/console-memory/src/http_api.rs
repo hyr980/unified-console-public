@@ -1,0 +1,3575 @@
+use crate::buckets::{self, canonical_agent};
+use crate::db::{ensure_handover_id_floor, open_sqlite, MemoryPaths, HANDOVER_ID_FLOOR};
+use crate::domain::{
+    classify_domain, domain_of_category, handover_category, handover_workspace_from_row,
+    handover_workspace_label,
+};
+use crate::emotion;
+use crate::inject::{decide_reinject, inject_version, select_injections};
+use crate::notices;
+use crate::pool;
+use crate::readonly;
+use crate::tasks;
+use crate::toolcalls;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use chrono::Utc;
+use console_shared::address::address_template;
+use console_shared::env::{constant_time_eq, read_internal_token};
+use console_shared::identity::{is_valid_agent_id, normalize_agent_id};
+use rand::Rng;
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+pub struct MemoryState {
+    pub paths: MemoryPaths,
+    pub main_db: Arc<Mutex<Connection>>,
+    pub handover_db: Arc<Mutex<Connection>>,
+    pub started_at: i64,
+    pub last_nightly_ms: Arc<Mutex<i64>>,
+    pub internal_token_env: String,
+}
+
+impl MemoryState {
+    pub fn open(paths: MemoryPaths) -> rusqlite::Result<Self> {
+        let main_db = open_sqlite(&paths.main_db())?;
+        let handover_db = open_sqlite(&paths.handover_db())?;
+        ensure_handover_id_floor(&handover_db, HANDOVER_ID_FLOOR);
+        let internal_token_env = std::env::var("CONSOLE_INTERNAL_TOKEN").unwrap_or_default();
+        Ok(Self {
+            paths,
+            main_db: Arc::new(Mutex::new(main_db)),
+            handover_db: Arc::new(Mutex::new(handover_db)),
+            started_at: Utc::now().timestamp_millis(),
+            last_nightly_ms: Arc::new(Mutex::new(0)),
+            internal_token_env,
+        })
+    }
+
+    fn expected_internal_token(&self) -> String {
+        if !self.internal_token_env.is_empty() {
+            return self.internal_token_env.clone();
+        }
+        read_internal_token(&self.paths.data_root)
+    }
+
+    fn verify_internal_token(&self, headers: &HeaderMap) -> bool {
+        let want = self.expected_internal_token();
+        if want.is_empty() {
+            return false;
+        }
+        let got = headers
+            .get("x-console-internal")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        !got.is_empty() && constant_time_eq(got, &want)
+    }
+}
+
+fn resolve_author(headers: &HeaderMap) -> (Option<String>, Option<String>) {
+    let raw_id = headers
+        .get("x-mem3-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_agent_id)
+        .filter(|s| !s.is_empty());
+    let name = headers
+        .get("x-mem3-agent-name-b64")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .filter(|s| !s.trim().is_empty());
+    (raw_id, name)
+}
+
+/// Exact Node.js authorization rule for `/bucket/*` and `/agent/budget`:
+///   - If `?agentId=` or `?agent=` is specified: MUST provide valid `x-console-internal` (else 403 `internal-token-required`),
+///     and normalized id must be valid (else 400 `invalid-agent-id`).
+///   - Otherwise: MUST provide valid `x-mem3-agent` header (else 400 `no-identity`).
+///   - NEVER reads `body.agentId`.
+fn authorize_scoped_agent(
+    st: &MemoryState,
+    headers: &HeaderMap,
+    q: &HashMap<String, String>,
+    purpose_label: &str,
+) -> Result<String, Response> {
+    let qs_agent = q
+        .get("agentId")
+        .or_else(|| q.get("agent"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(raw_qs) = qs_agent {
+        if !st.verify_internal_token(headers) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "code": "internal-token-required",
+                    "error": format!("点名读写别人的{purpose_label}需要内部凭条（x-console-internal）；读写自己的只需 x-mem3-agent"),
+                })),
+            )
+                .into_response());
+        }
+        let norm = normalize_agent_id(raw_qs);
+        if !is_valid_agent_id(&norm) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "invalid-agent-id",
+                    "error": format!("?agentId= 算不出合法 id：{raw_qs:?}"),
+                })),
+            )
+                .into_response());
+        }
+        return Ok(norm);
+    }
+
+    let hdr_raw = headers
+        .get("x-mem3-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let me = normalize_agent_id(hdr_raw);
+    if hdr_raw.is_empty() || !is_valid_agent_id(&me) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": format!("{purpose_label}要有主人：要么带 x-mem3-agent（自己的），要么用 ?agentId= 加内部凭条（读写别人的）"),
+            })),
+        )
+            .into_response());
+    }
+    Ok(me)
+}
+
+pub fn build_router(state: MemoryState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/stats", get(stats))
+        .route("/inject", get(handle_inject).post(handle_inject))
+        .route("/recall", get(handle_recall).post(handle_recall))
+        // ⚠️ 2026-12-06 修（结构比对发现，真差异）：`/find` 原来**直接指向 handle_recall**。
+        //    正本里它们是两套东西：
+        //      · `/recall` → 给"注入"用（简短、带 `<memory-recall>` 块）
+        //      · `/find`   → 给"人搜东西"用（tier 加权、双路加成 ★、一跳扩展、沉底嫌疑、耗时）
+        //    两者的错误文案也不同：/find 是 `{"ok":false,"error":"缺少 q（查询词）"}`，
+        //    /recall 是 `{"error":"query 必填"}`。
+        .route("/find", get(handle_find).post(handle_find))
+        .route("/get", get(handle_get))
+        .route("/list", get(handle_list))
+        .route("/remember", post(handle_remember))
+        .route("/write", post(handle_remember))
+        .route("/save", post(handle_remember))
+        .route("/edit", post(handle_edit))
+        .route("/pool", get(handle_pool_get).post(handle_pool_post))
+        .route("/pool/stats", get(handle_pool_stats))
+        .route("/account/open", post(handle_account_open))
+        .route("/agent/budget", get(handle_agent_budget_get).post(handle_agent_budget_post))
+        .route("/agents", get(handle_agents))
+        .route("/bucket/:which", get(handle_bucket_default).post(handle_bucket_save))
+        .route("/bucket/:which/:action", get(handle_bucket_action).post(handle_bucket_action))
+        .route("/tasks", get(handle_tasks_list))
+        .route("/tasks/create", post(handle_tasks_create))
+        .route("/tasks/expire", post(handle_tasks_expire))
+        .route("/tasks/notify/pending", get(handle_tasks_notify_pending))
+        .route("/tasks/notify/claim", post(handle_tasks_notify_claim))
+        .route("/tasks/notify/:id", post(handle_tasks_notify_mark))
+        .route("/tasks/notify/:id/pause", post(handle_tasks_notify_pause))
+        .route("/tasks/:id", get(handle_tasks_get))
+        .route("/tasks/:id/prompt", get(handle_tasks_prompt))
+        .route("/tasks/:id/claim", post(handle_tasks_claim))
+        .route("/tasks/:id/renew", post(handle_tasks_renew))
+        .route("/tasks/:id/submit", post(handle_tasks_submit))
+        .route("/tasks/:id/apply", post(handle_tasks_apply))
+        .route("/tasks/:id/complete", post(handle_tasks_complete))
+        .route("/tasks/:id/fail", post(handle_tasks_fail))
+        .route("/tasks/:id/cancel", post(handle_tasks_cancel))
+        .route("/dream/pending", get(handle_dream_pending))
+        .route("/nightly", get(handle_nightly).post(handle_nightly))
+        .route("/revive", get(handle_revive_list))
+        // ⚠️ 2026-12-06 补：沉降机制（正本 `lib/protocol/lifecycle.mjs`）。
+        //    这块原来整块缺失 —— 记忆只会在库里躺着，永远不会因为"很久没被用到"
+        //    而沉淀，也永远不会因为"刚被看过"而回血。不报错，只是分层永远停在
+        //    入库那一刻的样子。
+        .route("/lifecycle", get(handle_lifecycle))
+        .route("/lifecycle/config", get(handle_lifecycle_config_get).post(handle_lifecycle_config_post))
+        // ⚠️ 2026-12-06 补：里程（正本 `lib/protocol/uptime.mjs`）。
+        //    "里程＝后端真在跑的时间；关了就停、再开接着涨。墙钟不参与沉降"——用户 2026-11-03 定。
+        .route("/uptime", get(handle_uptime))
+        // ⚠️ 2026-12-06 补：缓冲区（给子代理取料 + 收消化结果）。
+        //    这是**唯一**能让条目离开缓冲区的口，源条目只改 status 不真删。
+        .route("/buffer", get(handle_buffer))
+        .route("/buffer/digested", post(handle_buffer_digested))
+        // ⚠️ 2026-12-06 补：老条目发现（正本 `lib/items.mjs` 的 `listStale`）。
+        //    用户 2026-10-31：「翻到过期的就该去改，所以得能先把老的捞出来」。
+        .route("/stale", get(handle_stale))
+        // ⚠️ 2026-12-06 补：待提炼候选簇（正本 `index.mjs` 的 `/pending`）。
+        //    ⚠️ 类目 ≠ 簇：类目内还要按标题 bigram Jaccard 贪心聚类。
+        //       实测「项目流水」926 条会被当成一个簇，但它们讲的是互不相干的事。
+        .route("/pending", get(handle_pending))
+        // ⚠️ 2026-12-06 补：合并（正本 `lib/items.mjs` 的 `consolidateItems`）。
+        //    源条目只改 status 不真删，可以 /edit 改回。默认 dryRun。
+        .route("/consolidate", post(handle_consolidate))
+        // ⚠️ 2026-12-06 补：附件（正本 `lib/attachments.mjs`）。
+        //    附件不写进 body，导出时动态渲染 —— 这样改附件不用重算向量。
+        .route("/attach/list", get(handle_attach_list))
+        .route("/attach/remove", post(handle_attach_remove))
+        .route("/attach/gc", post(handle_attach_gc))
+        // ⚠️ 2026-12-06 补：导出与类目说明（正本 `lib/exports.mjs`）。
+        //    这些产物是**给人看的**；读内容一律走 /get，不直接读文件。
+        .route("/export", post(handle_export))
+        .route("/describe", get(handle_describe).post(handle_describe))
+        // ⚠️ 2026-12-06 补：常驻层寿命分析（正本 `lib/protocol/resident.mjs`）。
+        //    需要读**外部** memento 库做交叉分析，拿不到就如实报缺哪个文件。
+        .route("/resident", get(handle_resident))
+        .route("/revive/set", post(handle_revive_set))
+        .route("/revive/clear", post(handle_revive_clear))
+        .route("/emotion2/round", post(handle_emo2_round))
+        .route("/emotion2/event", post(handle_emo2_event))
+        .route("/emotion2/state", get(handle_emo2_state))
+        .route("/emotion2/agents", get(handle_emo2_agents))
+        .route("/emotion2/model", get(handle_emo2_model))
+        // ⚠️ 2026-12-06 补：GAMYGDALA v1 的两条。
+        //    **正本自己标了「已废弃」**（lib/emotion.mjs 文件头：4.0 里没有任何调用方，
+        //    实测生产日志 0 次调用）。用户原话「加个已废弃就好了…别乱删」。
+        //    ⇒ 实现它们是为了"与 main 完全一致"，**不往这里加任何新功能**。
+        .route("/emotion/appraise", post(handle_emotion_appraise))
+        .route("/emotion/goals", get(handle_emotion_goals).post(handle_emotion_goals))
+        .route("/emotion", get(handle_emo2_state))
+        .route("/checkup", get(handle_checkup).post(handle_checkup))
+        // ⚠️ 2026-12-06 修（结构比对发现，真差异）：
+        //    `/tree` 和 `/catalog` 原来都**误挂到 `handle_list` 上**。
+        //    在 `/list` 加上"三选一否则 400"的校验之后，这两条也跟着一起 400 了
+        //    —— 实测 Node 200 / Rust 400。
+        //    它们是**独立接口**，各有各的正本（`/catalog` → `buildCatalog`，
+        //    `/tree` → `tree.mjs` 的 `ls`），不该共用 `/list` 的处理函数。
+        .route("/tree", get(handle_tree))
+        .route("/catalog", get(handle_catalog).post(handle_catalog))
+        // ───────────────────── 只读接口（正本 backend/memory/service/index.mjs）─────────────────────
+        // ⚠️ 这一批全部是**只读**：不改库、不改文件、不建表（唯一例外见下面 /audit 的说明）。
+        //    实现集中在 `readonly.rs`，每条都标了正本行号。字段名/状态码/奇怪的格式
+        //    都是照抄 —— 详细的"为什么"写在 `readonly.rs` 对应的函数头上。
+        .route("/card", get(handle_card))
+        .route("/where", get(handle_where))
+        .route("/write-spec", get(handle_write_spec))
+        .route("/timeline", get(handle_timeline))
+        .route("/logs", get(handle_logs))
+        .route("/audit", get(handle_audit))
+        .route("/vectors", get(handle_vectors))
+        .route("/retrievers", get(handle_retrievers))
+        .route("/selfrecall", get(handle_selfrecall))
+        // ─────────────────── 热度 / 遗忘曲线 / 多维检索 / 向量回填（正本见各模块）───────────────────
+        // ⚠️ `/heat` `/forgetting` 走 `heat.rs`：那两个数（strength / recallNow / 半衰期）
+        //    是 FSRS-6 公式的输出，必须与 ts-fsrs 逐位对齐，不能"按论文推一遍"。
+        .route("/heat", get(handle_heat))
+        .route("/forgetting", get(handle_forgetting))
+        // ⚠️ `/multi` 走 `multi.rs`：四组结果来自三种不同量纲的检索路，
+        //    正本为它们定的规矩（池子不进、superseded 分区、事实题跳过向量）逐条照抄。
+        .route("/multi", get(handle_multi).post(handle_multi))
+        // ⚠️ `/embed/backfill` 与 `/reload` 只认 POST（正本 `req.method === 'POST'`）——
+        //    放开 GET 会让"误点一个链接"变成一次全库重算。
+        //
+        // ⚠️ 用 `any(...)` 而不是 `post(...)`，是照抄正本的**方法语义**：
+        //    `index.mjs` 是"先判 path、再判 method"的大 if 链，所以 `GET /reload`
+        //    不会停在"方法不对"，它会一路掉到末尾那条
+        //    `404 {error:'not found', path}`。而 axum 对"路径存在但方法不对"
+        //    默认回 **405** —— 状态码就不一样了。方法判断放在 handler 里。
+        .route("/embed/backfill", any(handle_embed_backfill))
+        .route("/reload", any(handle_reload))
+        // ─────────── 注入成本 / 冻结快照 / 维护提醒 / Marvis 队列 / 云同步 / 真删 / 域同步 ───────────
+        // 正本：`index.mjs` 的 `/budget`(680) `/snapshot`(347) `/cloudsync/*`(367)
+        //       `/marvis/*`(2386) `/remember/classify`(2458) `/remind`(1930)
+        //       `/remove`(2084) `/domain/sync`(2656)。
+        //
+        // ⚠️ 两条**只认特定方法**的，必须在 handler 里判方法而不是靠 `post(...)`：
+        //    `POST /remove`、`POST /marvis/pack` 在正本里带 `req.method === 'POST'` 守卫，
+        //    别的方法会一路掉到块尾那条 `404 {error:'not found', path}`；
+        //    用 `post()` 注册的话 axum 会回 **405**，状态码就不一样了。
+        //    （理由与上面 `/reload` 那段同源。）
+        //
+        // ⚠️ `/snapshot` `/remind` `/budget` `/remember/classify` `/domain/sync`
+        //    `/marvis/status` `/marvis/result` `/cloudsync/*` 在正本里**没有**方法守卫 ——
+        //    任何方法都照常处理，所以这里用 `any(...)`。
+        .route("/budget", any(handle_budget))
+        .route("/snapshot", any(handle_snapshot))
+        .route("/remind", any(handle_remind))
+        .route("/remove", any(handle_remove))
+        .route("/remember/classify", any(handle_remember_classify))
+        .route("/domain/sync", any(handle_domain_sync))
+        .route("/cloudsync/status", any(handle_cloudsync_status))
+        .route("/cloudsync/push", any(handle_cloudsync_push))
+        .route("/marvis/pack", any(handle_marvis_pack))
+        .route("/marvis/status", any(handle_marvis_status))
+        .route("/marvis/result", any(handle_marvis_result))
+        // ──────────────── 工具调用留痕 / 工具经验候选 / 系统通知 ────────────────
+        // 正本＝旧 Node `lib/toolcalls.mjs`、`lib/lessons.mjs`、`lib/protocol/tasks.mjs`。
+        //
+        // ⚠️ 这里全部用 `any(...)` 而不是 `get(...).post(...)`，**是照抄正本的方法语义**：
+        //    正本这几条里，只有 `/tool_calls/prune`、`/tool_lessons/analyze`、
+        //    `/tool_lessons/review`、`/tool_lessons/link`、`/notices/ack` 带
+        //    `req.method === 'POST'` 守卫（其余方法会落到块尾那条 **404**）；
+        //    而 `/tool_calls`、`/tool_calls/stats`、`/tool_lessons`、`/notices/pending`、
+        //    `/notices/undelivered` **没有**方法守卫 —— 任何方法都照常处理。
+        //    用 `get()` 注册的话，PUT/PATCH 会被 axum 回 **405**，而正本回 200 ⇒ 不等价。
+        //    方法判断放在各自的 handler 里，见各函数头注。
+        //
+        // ⚠️ 这两组路由都**不在** `/tasks` 那个前缀块下面（正本 2026-11-18 实撞过：
+        //    写进 `/tasks` 块里会被块条件吃掉，全部落到 404，症状是"写的时候说留下了、
+        //    查的时候永远 0 条"）。这里是平级的独立路由。
+        .route("/tool_calls", any(toolcalls::handle_tool_calls))
+        .route("/tool_calls/stats", any(toolcalls::handle_tool_calls_stats))
+        .route("/tool_calls/prune", any(toolcalls::handle_tool_calls_prune))
+        .route("/tool_lessons", any(toolcalls::handle_lessons_list))
+        .route("/tool_lessons/analyze", any(toolcalls::handle_lessons_analyze))
+        .route("/tool_lessons/review", any(toolcalls::handle_lessons_review))
+        .route("/tool_lessons/link", any(toolcalls::handle_lessons_link))
+        .route("/notices/pending", any(notices::handle_notices_pending))
+        .route("/notices/ack", any(notices::handle_notices_ack))
+        .route("/notices/undelivered", any(notices::handle_notices_undelivered))
+        .with_state(state)
+}
+
+async fn health(State(st): State<MemoryState>) -> Json<Value> {
+    // ⚠️ 条目数不在这里算 —— 正本 health 没有那几个字段（要看统计走 `/stats`）。
+    Json(json!({
+        "ok": true,
+        "service": "memory3",
+        // ⚠️ 2026-12-06 补（结构比对发现）：正本 health 还有这几个字段，
+        //    前端/探针按 `model.loaded` 判"模型加载了没"、按 `db` 看它到底读的哪个库。
+        //    少了它们，探活只能知道"服务活着"，不知道"它读对库了没"。
+        "version": "0.1.0",
+        "model": {
+            "loaded": models_root_of(&st)
+                .join("bge-small-zh-v1.5").join("onnx").join("model_quantized.onnx").exists(),
+            "dim": 512,
+            "maxLen": 512,
+        },
+        "db": st.paths.main_db().to_string_lossy(),
+        "root": st.paths.memory_dir.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        "pid": std::process::id(),
+        "dataRoot": st.paths.memory_dir.to_string_lossy(),
+        "uptimeMs": Utc::now().timestamp_millis() - st.started_at,
+        // ⚠️ 2026-12-06：`items` / `handoverItems` / `handoverSplit` 是我自己加的
+        //    （看起来有用，但正本没有）。结构比对里它们是"rust 独有"的键。
+        //    要做到**与 Node 完全等价**就不能留 —— 前端若按"有这个键"做分支，
+        //    两个版本行为会不一样。条目数看 `/stats`（那儿本来就是正本的字段）。
+        //
+        //    保留的理由不是"没人看"，而是"契约要一样"。
+    }))
+}
+
+/// `/stats` —— 库的统计。
+///
+/// ⚠️ 2026-12-06 修（结构比对发现，真差异）：这里原来直接 `health(State(st)).await`，
+///    于是 `/stats` 回的是 **health 的内容**（`{ok,service,pid,dataRoot,...}`），
+///    跟正本完全是两回事。正本回的是
+///    `{items,vectors,categories,archived,superseded,active,handover,memory,memoryActive,dbSizeMB,model}`。
+async fn stats(State(st): State<MemoryState>) -> Json<Value> {
+    let (mut body, db_path) = {
+        let db = st.main_db.lock().unwrap();
+        (crate::statsmod::db_stats(&db), st.paths.main_db())
+    };
+    // 库文件大小（MB）
+    if let Some(o) = body.as_object_mut() {
+        o.insert(
+            "dbSizeMB".into(),
+            json!(crate::statsmod::db_size_mb(&db_path)),
+        );
+        // `model`：与正本同形（是否加载 / 维度 / 最大长度）
+        let models_root = models_root_of(&st);
+        let loaded = models_root
+            .join("bge-small-zh-v1.5")
+            .join("onnx")
+            .join("model_quantized.onnx")
+            .exists();
+        o.insert(
+            "model".into(),
+            json!({ "loaded": loaded, "dim": 512, "maxLen": 512 }),
+        );
+    }
+    Json(body)
+}
+
+async fn handle_inject(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let (hdr_agent, _) = resolve_author(&headers);
+    let agent_id = hdr_agent
+        .or_else(|| q.get("agentId").cloned())
+        .or_else(|| b.get("agentId").and_then(|v| v.as_str()).map(String::from))
+        .map(|s| canonical_agent(Some(&s)))
+        .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
+
+    let since = q
+        .get("since")
+        .cloned()
+        .or_else(|| b.get("since").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let ctx_tokens = q
+        .get("ctxTokens")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| b.get("ctxTokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let prev_ctx_tokens = q
+        .get("prevCtxTokens")
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| b.get("prevCtxTokens").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let budget_override = q
+        .get("budgetChars")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| b.get("budgetChars").and_then(|v| v.as_u64()).map(|n| n as usize));
+
+    let db = st.main_db.lock().unwrap();
+    let version = inject_version(&db, &st.paths, &agent_id);
+    let decision = decide_reinject(&since, &version, ctx_tokens, prev_ctx_tokens, 0.8);
+    if decision["needInject"].as_bool() == Some(false) {
+        return Json(json!({
+            "ok": true,
+            "agentId": agent_id,
+            "version": version,
+            "needInject": false,
+            "reason": decision["reason"],
+            "text": "",
+        }));
+    }
+    let mut sel = select_injections(&db, &st.paths, &agent_id, budget_override);
+    if let Some(obj) = sel.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        obj.insert("agentId".into(), json!(agent_id));
+        obj.insert("version".into(), json!(version));
+        obj.insert("needInject".into(), json!(true));
+        obj.insert("reason".into(), decision["reason"].clone());
+    }
+    Json(sel)
+}
+
+fn score_lexical(query: &str, title: &str, summary: &str, body: &str, category: &str) -> f64 {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return 0.1;
+    }
+    let tl = title.to_lowercase();
+    let sl = summary.to_lowercase();
+    let bl = body.to_lowercase();
+    let cl = category.to_lowercase();
+
+    let mut score = 0.0;
+    if tl.contains(&q) {
+        score += 10.0;
+    }
+    if sl.contains(&q) {
+        score += 6.0;
+    }
+    if cl.contains(&q) {
+        score += 4.0;
+    }
+    if bl.contains(&q) {
+        score += 3.0;
+    }
+    for tok in q.split_whitespace().filter(|t| !t.is_empty()) {
+        if tl.contains(tok) {
+            score += 3.0;
+        }
+        if sl.contains(tok) {
+            score += 2.0;
+        }
+        if bl.contains(tok) {
+            score += 1.0;
+        }
+    }
+    let chars: Vec<char> = q.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.len() >= 2 && score == 0.0 {
+        let mut hits = 0usize;
+        let total = chars.len() - 1;
+        for w in chars.windows(2) {
+            let bg: String = w.iter().collect();
+            if tl.contains(&bg) || sl.contains(&bg) || bl.contains(&bg) {
+                hits += 1;
+            }
+        }
+        if hits > 0 {
+            score += (hits as f64 / total as f64) * 5.0;
+        }
+    }
+    score
+}
+
+pub(crate) fn query_db_items(
+    db: &Connection,
+    q: &str,
+    mine_author: Option<&str>,
+    workspace_filter: Option<&str>,
+    latest_only: bool,
+    is_handover_db: bool,
+) -> Vec<(f64, bool, Value)> {
+    let now_ms = Utc::now().timestamp_millis();
+    let revive_ids: std::collections::HashSet<i64> = db
+        .prepare("SELECT item_id FROM revive_window WHERE until > ?")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![now_ms], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+
+    let sql = r#"
+        SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''),
+               status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
+               COALESCE(workspace_key,''), indexed_at
+        FROM items
+        WHERE status IN ('active', 'superseded')
+        ORDER BY indexed_at DESC, id DESC
+    "#;
+    let Ok(mut stmt) = db.prepare(sql) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let want_ws_label = workspace_filter
+        .filter(|s| !s.trim().is_empty())
+        .map(handover_workspace_label);
+
+    if let Ok(rows) = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, Option<String>>(10)?,
+            r.get::<_, Option<String>>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, i64>(13)?,
+        ))
+    }) {
+        for r in rows.flatten() {
+            let is_superseded = r.6 == "superseded";
+            if latest_only && is_superseded {
+                continue;
+            }
+            if is_handover_db {
+                if let Some(me) = mine_author {
+                    if r.10.as_deref() != Some(me) {
+                        continue;
+                    }
+                }
+                if let Some(ref wl) = want_ws_label {
+                    let row_ws = handover_workspace_from_row(Some(&r.12), &r.2);
+                    if handover_workspace_label(&row_ws) != *wl {
+                        continue;
+                    }
+                }
+            }
+            let base_score = score_lexical(q, &r.1, &r.3, &r.5, &r.2);
+            if !q.trim().is_empty() && base_score <= 0.0 {
+                continue;
+            }
+            let revived = revive_ids.contains(&r.0);
+            let final_score = if revived { base_score * 1.2 } else { base_score };
+            out.push((
+                final_score,
+                is_superseded,
+                json!({
+                    "id": r.0,
+                    "title": r.1,
+                    "category": r.2,
+                    "summary": if r.3.is_empty() { r.4 } else { r.3 },
+                    "status": r.6,
+                    "version": r.7,
+                    "domain": r.8,
+                    "mtime": r.9,
+                    "authorId": r.10,
+                    "authorName": r.11,
+                    "workspace": if is_handover_db { Some(handover_workspace_from_row(Some(&r.12), &r.2)) } else { None },
+                    "score": (final_score * 1000.0).round() / 1000.0,
+                    "revived": revived,
+                }),
+            ));
+        }
+    }
+    out
+}
+
+async fn handle_recall(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let query = q
+        .get("q")
+        .cloned()
+        .or_else(|| b.get("query").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    // ⚠️⚠️ 2026-12-06 修（结构比对发现，真差异）：
+    //    正本 `index.mjs` 里 `/find`、`/recall` 都是
+    //    `if (!q.trim()) return send(res, 400, { ok:false, error:'缺少 q（查询词）' })`。
+    //
+    //    我原来**没有这道校验** ⇒ 不传 q 时词面匹配那把 `score_lexical("")` 返回 0.1，
+    //    于是「啥也不传」把**整库条目**都捞回来了（实测返回几十条）。
+    //    那不只是"多返回几条"：调用方少传一个参数，就会把全库记忆灌进上下文。
+    if query.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            // ⚠️ 注意：`/recall` 与 `/find` 的**文案和形状本来就不同**（实测正本）：
+            //      /recall → {"error":"query 必填"}          （没有 ok）
+            //      /find   → {"ok":false,"error":"缺少 q（查询词）"}
+            //    别"统一"成一样 —— 前端可能按形状分支。
+            Json(json!({ "error": "query 必填" })),
+        )
+            .into_response();
+    }
+    let domain = q
+        .get("domain")
+        .cloned()
+        .or_else(|| b.get("domain").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| "memory".to_string());
+    let top_k = q
+        .get("topK")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| b.get("topK").and_then(|v| v.as_u64()).map(|n| n as usize))
+        .unwrap_or(5)
+        .clamp(1, 20);
+    let mine = matches!(q.get("mine").map(String::as_str), Some("1" | "true"));
+    let latest_only = matches!(
+        q.get("latest_only").or_else(|| q.get("latestOnly")).map(String::as_str),
+        Some("1" | "true")
+    );
+    let workspace = q
+        .get("workspace")
+        .cloned()
+        .or_else(|| b.get("workspace").and_then(|v| v.as_str()).map(String::from));
+
+    let (caller_id, _) = resolve_author(&headers);
+    let mine_author = if mine { caller_id.as_deref() } else { None };
+
+    let mut rows: Vec<(f64, bool, Value)> = Vec::new();
+    let mut vec_status: Value = json!({ "used": false });
+    if domain == "memory" || domain == "all" {
+        let db = st.main_db.lock().unwrap();
+        rows.extend(query_db_items(&db, &query, None, None, latest_only, false));
+
+        // ⚠️⚠️ 2026-12-06 加（复审未实现项「向量检索」）：
+        //    以前这里只有词面匹配 —— 换个说法就搜不到。而库里**向量早就有了**
+        //    （生产实测 2671 条 512 维），只是从来没读过。
+        //
+        //    三条规则照旧 Node `recall.mjs`：
+        //      ① pool 不进向量池（`vector::load_vectors` 里收口）；
+        //      ② superseded 降权不剔除（`rank_by_vector` 里分区）；
+        //      ③ **事实式查询跳过向量路** —— 这条最反直觉，但实测：
+        //         仅 BM25 @5 74.1% / 仅向量 @5 19.7% / 两者 RRF @5 61.8%（比单 BM25 还差）。
+        //         根因：向量只编码「标题＋首段＋关键词」，正文里的事实没进去，
+        //         语义相似的噪声一混就把真正命中正文的那条挤下去。
+        if !query.trim().is_empty() {
+            let is_fact = crate::vector::is_fact_query(&query);
+            if is_fact {
+                vec_status = json!({ "used": false, "reason": "事实式查询跳过向量路（实测融合反而更差）" });
+            } else {
+                let repo_root = st.paths.data_root.clone();
+                let models_root = models_root_of(&st);
+                match crate::encoder::encode(&repo_root, &models_root, &query) {
+                    Ok(qv) => {
+                        let vrows = crate::vector::load_vectors(&db).unwrap_or_default();
+                        let ok_count = vrows.len();
+                        let hits = crate::vector::rank_by_vector(&vrows, &qv, 40, latest_only);
+                        let n = hits.len();
+
+                        // ── 融合：**RRF（Reciprocal Rank Fusion）** ──────────────
+                        //
+                        // ⚠️⚠️ 2026-12-06 重写（第一版融合方式是错的）。
+                        //    第一版是把两种分数**相加**：词面分（10 量级）+ 向量分（≤6）。
+                        //    实测后果：只要词面命中，那条的分数就远高于纯向量命中，
+                        //    于是纯向量捞出来的条目**永远排在后面、翻不进 top-K** ——
+                        //    向量那一路等于白跑（严格验证只拿到 1/3）。
+                        //
+                        //    RRF 的做法是**丢掉绝对分数、只看名次**：
+                        //        score = Σ 1 / (k + rank_i)     （k 常取 60）
+                        //    这样两路各按各的名次贡献，量纲问题自动消失 ——
+                        //    这正是它被用来融合异构检索器（BM25 / 向量）的原因。
+                        //
+                        // ⚠️ 这里用 k=15 而不是论文里的 60：我们的候选池很小
+                        //    （向量只取 40 条、词面也就几十条），k 太大会把名次差异压平，
+                        //    变成"两路都命中就赢"的粗暴加成。
+                        const RRF_K: f64 = 15.0;
+
+                        // 词面那一路的既有名次：`rows` 现在已经是词面命中的列表，
+                        // 但还没排序（下一步才排），所以先按当前分数定名次。
+                        let mut lex_order: Vec<usize> = (0..rows.len()).collect();
+                        lex_order.sort_by(|&a, &b| {
+                            rows[b].0.partial_cmp(&rows[a].0).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        let mut lex_rank: std::collections::HashMap<i64, usize> =
+                            std::collections::HashMap::new();
+                        for (rank, &idx) in lex_order.iter().enumerate() {
+                            if let Some(id) = rows[idx].2.get("id").and_then(|v| v.as_i64()) {
+                                lex_rank.entry(id).or_insert(rank);
+                            }
+                        }
+
+                        // 向量那一路的名次（`rank_by_vector` 已经排好）
+                        let mut vec_rank: std::collections::HashMap<i64, usize> =
+                            std::collections::HashMap::new();
+                        let mut vec_meta: std::collections::HashMap<i64, Value> =
+                            std::collections::HashMap::new();
+                        for (rank, h) in hits.iter().enumerate() {
+                            let id = h.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                            vec_rank.entry(id).or_insert(rank);
+                            vec_meta.entry(id).or_insert_with(|| h.clone());
+                        }
+
+                        // 先把已有的词面条目改成分数=RFF、并标好它被哪几路命中
+                        for row in rows.iter_mut() {
+                            let id = match row.2.get("id").and_then(|v| v.as_i64()) {
+                                Some(i) => i,
+                                None => continue,
+                            };
+                            let mut score = 0.0;
+                            let mut vias: Vec<&str> = Vec::new();
+                            if let Some(&r) = lex_rank.get(&id) {
+                                score += 1.0 / (RRF_K + r as f64);
+                                vias.push("lexical");
+                            }
+                            if let Some(&r) = vec_rank.get(&id) {
+                                score += 1.0 / (RRF_K + r as f64);
+                                vias.push("vector");
+                            }
+                            row.0 = score;
+                            if let Some(obj) = row.2.as_object_mut() {
+                                obj.insert("score".into(), json!((score * 1000.0).round() / 1000.0));
+                                obj.insert("via".into(), json!(vias.join("+")));
+                            }
+                        }
+
+                        // 再把"只有向量命中"的条目补进来
+                        let mut added = 0usize;
+                        let existing_ids: std::collections::HashSet<i64> = rows
+                            .iter()
+                            .filter_map(|(_, _, v)| v.get("id").and_then(|x| x.as_i64()))
+                            .collect();
+                        for (id, rank) in vec_rank.iter() {
+                            if existing_ids.contains(id) {
+                                continue;
+                            }
+                            // ⚠️ 稀有度闸：纯向量命中只有在**余弦够高**时才并进来。
+                            //    余弦 0.5 以下基本是"沾点边但不对题"，并进来只会稀释结果。
+                            let raw = vec_meta
+                                .get(id)
+                                .and_then(|h| h.get("score"))
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(0.0);
+                            if raw < 0.55 {
+                                continue;
+                            }
+                            let score = 1.0 / (RRF_K + *rank as f64);
+                            let m = vec_meta.get(id).cloned().unwrap_or(json!({}));
+                            rows.push((
+                                score,
+                                m.get("superseded").and_then(|v| v.as_bool()).unwrap_or(false),
+                                json!({
+                                    "id": id,
+                                    "title": m.get("title").cloned().unwrap_or(json!("")),
+                                    "status": m.get("status").cloned().unwrap_or(json!("active")),
+                                    "superseded": m.get("superseded").cloned().unwrap_or(json!(false)),
+                                    "score": (score * 1000.0).round() / 1000.0,
+                                    "via": "vector",
+                                }),
+                            ));
+                            added += 1;
+                        }
+
+                        vec_status = json!({
+                            "used": true,
+                            "poolSize": ok_count,
+                            "hits": n,
+                            "fusion": "rrf",
+                            "vectorOnlyAdded": added,
+                        });
+                    }
+                    Err(e) => {
+                        // ⚠️ 降级要**说出来**，不能假装"向量搜过了、就这些结果"。
+                        //    假成功比降级更坏：调用方会以为真的只有这么多。
+                        vec_status = json!({ "used": false, "reason": e });
+                    }
+                }
+            }
+        }
+    }
+    if domain == "handover" || domain == "all" {
+        let hdb = st.handover_db.lock().unwrap();
+        rows.extend(query_db_items(&hdb, &query, mine_author, workspace.as_deref(), latest_only, true));
+    }
+
+    rows.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    rows.truncate(top_k);
+
+    // ⚠️ 2026-12-06 加：**看见了就回血**（depth=2 ＝ 看了摘要）。
+    //
+    //    没有这一步，热度就只降不升 —— 所有条目迟早沉底，再也不会因为
+    //    "刚被用过"而回来。那是单向漏斗，不是记忆。
+    //
+    //    ⚠️ 只记前 10 条（`record_sightings` 内部截断）：一次检索回来几十条，
+    //       全记等于把整库刷一遍热度。
+    //    ⚠️ 只对主库做：交接库的生命周期不在这一层（交接是时间+关键词那套）。
+    if domain == "memory" || domain == "all" {
+        let sight_ids: Vec<i64> = rows
+            .iter()
+            .filter_map(|(_, _, v)| v.get("id").and_then(|x| x.as_i64()))
+            .collect();
+        if !sight_ids.is_empty() {
+            if let Ok(db) = st.main_db.lock() {
+                crate::lifecycle::record_sightings(
+                    &db,
+                    &sight_ids,
+                    2,
+                    Utc::now().timestamp_millis(),
+                    &crate::lifecycle::LifecycleCfg::default(),
+                );
+            }
+        }
+    }
+
+    let items: Vec<Value> = rows.into_iter().map(|(_, _, v)| v).collect();
+    let block_lines: Vec<String> = items
+        .iter()
+        .map(|it| {
+            let id = it["id"].as_i64().unwrap_or(0);
+            let title = it["title"].as_str().unwrap_or("");
+            let sum = it["summary"].as_str().unwrap_or("");
+            let rev = if it["revived"].as_bool() == Some(true) { " [回升↑]" } else { "" };
+            format!("- #{id}{rev} {title} — {sum}")
+        })
+        .collect();
+    let block = if block_lines.is_empty() {
+        String::new()
+    } else {
+        format!("<memory-recall>\n{}\n</memory-recall>", block_lines.join("\n"))
+    };
+
+    Json(json!({
+        "ok": true,
+        "query": query,
+        "domain": domain,
+        "count": items.len(),
+        "items": items,
+        "block": block,
+        // ⚠️ 2026-12-06 加：向量那一路到底跑没跑、为什么没跑。
+        //    没有这一格，调用方看到结果少会以为"库里就这些"，
+        //    而实际可能是降级了 —— 假成功比降级更坏。
+        "vector": vec_status,
+    }))
+    .into_response()
+}
+
+/// 模型根目录：`CONSOLE_MODELS_ROOT` / `MEM3_MODELS_ROOT` / `<data_root>/../models`
+fn models_root_of(st: &MemoryState) -> std::path::PathBuf {
+    for k in ["CONSOLE_MODELS_ROOT", "MEM3_MODELS_ROOT"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return std::path::PathBuf::from(v);
+            }
+        }
+    }
+    // 默认：数据根的兄弟目录 `models/`（本机真实布局）
+    st.paths
+        .data_root
+        .parent()
+        .map(|p| p.join("models"))
+        .unwrap_or_else(|| std::path::PathBuf::from("models"))
+}
+
+fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool) -> Option<Value> {
+    let row = db
+        .query_row(
+            "SELECT id, title, category, COALESCE(summary,''), COALESCE(body,''), status, version,
+                    COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
+                    COALESCE(read_count,0), verified_at, COALESCE(workspace_key,''),
+                    COALESCE(scope,'user-global'), COALESCE(agent_key,'')
+             FROM items WHERE id = ?",
+            params![id],
+            |r| {
+                Ok(json!({
+                    "ok": true,
+                    "id": r.get::<_, i64>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "category": r.get::<_, String>(2)?,
+                    "summary": r.get::<_, String>(3)?,
+                    "body": r.get::<_, String>(4)?,
+                    "status": r.get::<_, String>(5)?,
+                    "version": r.get::<_, i64>(6)?,
+                    "domain": r.get::<_, String>(7)?,
+                    "mtime": r.get::<_, String>(8)?,
+                    "authorId": r.get::<_, Option<String>>(9)?,
+                    "authorName": r.get::<_, Option<String>>(10)?,
+                    "readCount": r.get::<_, i64>(11)?,
+                    "verifiedAt": r.get::<_, Option<i64>>(12)?,
+                    "workspaceKey": r.get::<_, String>(13)?,
+                    // ⚠️ 2026-12-06 加：这两个是 `/get` 做归属校验的判据（见 `item_visible_to`）。
+                    //    不返回它们，那道闸就只能盲判 —— 盲判的结果是"要么全放、要么全拦"。
+                    "scope": r.get::<_, String>(14)?,
+                    "agentKey": r.get::<_, String>(15)?,
+                }))
+            },
+        )
+        .ok()?;
+
+    if !noheat {
+        let now = Utc::now().timestamp_millis();
+        let _ = db.execute(
+            "UPDATE items SET read_at = ?, read_count = COALESCE(read_count, 0) + 1 WHERE id = ?",
+            params![now, id],
+        );
+        // ⚠️ 2026-12-06 加：读了正文 ⇒ 回血 depth=3（最重的一档）。
+        //
+        //    ⚠️ **只在 `!noheat` 时做**：`noheat` 的语义是"只看不记"（`/get?noheat=1`），
+        //       做梦那条路用它批量读原文 —— 如果那里也回血，一次做梦会把
+        //       几百条的热度全部刷满，沉降就再也沉不下去了。
+        //       旧 Node 的注释点名过这个：架构 §5 写着做梦「其余仅更新时间，
+        //       **不提高实际使用热度**」。
+        crate::lifecycle::record_sightings(
+            db,
+            &[id],
+            3,
+            now,
+            &crate::lifecycle::LifecycleCfg::default(),
+        );
+    }
+    Some(row)
+}
+
+fn fetch_row_by_title(db: &Connection, title: &str, noheat: bool) -> Option<Value> {
+    let id: i64 = db
+        .query_row("SELECT id FROM items WHERE title = ? LIMIT 1", params![title], |r| r.get(0))
+        .ok()?;
+    fetch_row_by_id(db, id, noheat)
+}
+
+async fn handle_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let domain = q.get("domain").map(String::as_str).unwrap_or("");
+    let noheat = matches!(q.get("noheat").map(String::as_str), Some("1" | "true"));
+    let id = q.get("id").and_then(|s| s.parse::<i64>().ok());
+    let title = q.get("title").map(String::as_str);
+    // ⚠️ 2026-12-06 加：调用者身份（可选）。给了才做归属校验，没给保持原来的全局可读。
+    //
+    // 为什么要这道闸：`/get` 原来**完全不看归属** —— 拿到 id 就能读正文，不管那条
+    // 是不是自己的。旧 Node 也是这样（`index.mjs:2527` 直接 `getItem`），属于**继承下来的洞**，
+    // 但对"私有条目"来说是不能留的：实测 `codex` 拿 id 读到了 `fish` 写的正文。
+    //
+    // 判据照 `lib/protocol/visibility.mjs`：
+    //   · `scope='user-global'` ⇒ 全局可见，谁都读得到（这是设计如此，不是漏洞）；
+    //   · 其余（`scope='workspace'` 或私有）⇒ 只有 `agent_key` 对得上的才给。
+    // ⚠️ 不给 `agent` 参数时**维持原样**（不校验）—— 界面/CLI 那条路就是这么调的，
+    //    贸然收紧会让它们全部 404。这是"补一道能补的"，不是"一次收紧到底"。
+    let caller = q.get("agent").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    let find_in = |db: &Connection| -> Option<Value> {
+        if let Some(i) = id {
+            fetch_row_by_id(db, i, noheat)
+        } else if let Some(t) = title {
+            fetch_row_by_title(db, t, noheat)
+        } else {
+            None
+        }
+    };
+
+    // ⚠️ 2026-12-06 修（结构比对发现，真差异）：正本要求
+    //    `if (!id && !title) return send(res, 400, { error: 'id 或 title 至少给一个' })`。
+    //    我原来没有这道 —— 两个都不给时走到 `hit=None` ⇒ 回 **404「条目不存在」**。
+    //    404 和 400 对调用方含义完全不同：前者是"要的东西没有"，
+    //    后者是"你调用方式错了"。混成 404 会让人去查数据，其实该改参数。
+    if id.is_none() && title.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "id 或 title 至少给一个" })),
+        )
+            .into_response();
+    }
+
+    let hit = match domain {
+        "handover" => find_in(&st.handover_db.lock().unwrap()),
+        "memory" => find_in(&st.main_db.lock().unwrap()),
+        _ => find_in(&st.main_db.lock().unwrap()).or_else(|| find_in(&st.handover_db.lock().unwrap())),
+    };
+
+    // 归属校验（只在调用者报了身份时生效）
+    if let (Some(v), Some(who)) = (&hit, &caller) {
+        if !item_visible_to(v, who) {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "条目不存在" })),
+            )
+                .into_response();
+        }
+    }
+
+    match hit {
+        Some(v) => Json(v).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "条目不存在" }))).into_response(),
+    }
+}
+
+/// 一条 `items` 行对某个调用者是否可见。
+///
+/// 判据照旧 Node `lib/protocol/visibility.mjs`：
+///   · `scope='user-global'` ⇒ 全局可见（这是设计，不算泄露）；
+///   · 其余 scope ⇒ 要求 `agent_key` 为空（历史遗留的"大家都能看"）或等于调用者。
+///
+/// ⚠️ `agent_key` 为空算可见：老条目大多没写这一格，把它当"私有不给"会让
+///    历史条目对所有 agent 一次性消失 —— 那是比"读得到"更坏的结果。
+fn item_visible_to(item: &Value, who: &str) -> bool {
+    let scope = item.get("scope").and_then(|v| v.as_str()).unwrap_or("user-global");
+    if scope == "user-global" {
+        return true;
+    }
+    let key = item.get("agentKey").and_then(|v| v.as_str()).unwrap_or("");
+    key.is_empty() || key == who
+}
+
+/// `/find` —— 融合检索（给"人搜东西"用，与 `/recall` 分开）。
+///
+/// 正本＝`index.mjs` 的 `/find` 段。核心（说明书 6.1）：
+///   **分层只影响排序加权，不决定能不能被搜到**。
+/// 返回：`{ok, query, tookMs, byTier, linked, hits, note, suspectSunk, sunkNote}`
+async fn handle_find(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let query = b
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| q.get("q").cloned())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    // ⚠️ `/find` 的错误文案与 `/recall` **不同**（实测正本）：
+    //      /find   → {"ok":false,"error":"缺少 q（查询词）"}
+    //      /recall → {"error":"query 必填"}
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "缺少 q（查询词）" })),
+        )
+            .into_response();
+    }
+
+    let top_k = q
+        .get("k")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(5);
+    let recall_n = q
+        .get("n")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(20);
+    let t0 = std::time::Instant::now();
+
+    let db = st.main_db.lock().unwrap();
+
+    // ① 先做词面召回（正本是 BM25 全表 + 向量全库 → RRF 融合；
+    //    这里的词面分就是那一路的来源。向量那一路见 `/recall` 的 RRF 实现）
+    let mut hits: Vec<Value> = crate::http_api::query_db_items(&db, &query, None, None, false, false)
+        .into_iter()
+        .map(|(score, _superseded, v)| {
+            let mut h = v;
+            if let Some(o) = h.as_object_mut() {
+                o.insert("score".into(), json!(score));
+                o.insert("sources".into(), json!(["bm25"]));
+            }
+            h
+        })
+        .collect();
+    hits.truncate(recall_n);
+
+    // ② 分层加权 + 双路加成 + 重排
+    crate::find::apply_tier_boost(&db, &mut hits);
+
+    // ③ 统计每层几条
+    let mut tier_count = serde_json::Map::new();
+    for h in &hits {
+        let t = h.get("tier").and_then(|v| v.as_str()).unwrap_or("dynamic");
+        let n = tier_count.get(t).and_then(|v| v.as_u64()).unwrap_or(0) + 1;
+        tier_count.insert(t.to_string(), json!(n));
+    }
+
+    // ④ 一跳扩展（直接邻居、上限 5、绝不递归）
+    let seed_ids: Vec<i64> = hits
+        .iter()
+        .take(10)
+        .filter_map(|h| h.get("id").and_then(|v| v.as_i64()))
+        .collect();
+    let linked = crate::find::expand_one_hop(&db, &seed_ids, 5);
+
+    // ⑤ 看见了就回血（与 /recall 同口径）
+    let sight_ids: Vec<i64> = hits
+        .iter()
+        .map(|h| h.get("id").and_then(|v| v.as_i64()).unwrap_or(0))
+        .collect();
+    if !sight_ids.is_empty() {
+        crate::lifecycle::record_sightings(
+            &db,
+            &sight_ids,
+            2,
+            Utc::now().timestamp_millis(),
+            &crate::lifecycle::LifecycleCfg::default(),
+        );
+    }
+
+    // ⑥ 两路都空 ⇒ 把"沉底嫌疑"给出来（说明书 6.3 应急入口）
+    let mut suspect = Vec::new();
+    let mut sunk_note = Value::Null;
+    if hits.is_empty() {
+        suspect = crate::find::suspect_sunk(&db, 5, Utc::now().timestamp_millis());
+        if !suspect.is_empty() {
+            sunk_note = json!(
+                "两路都空。下面是沉在静态层（静态热/冷）、最久没被看见的几条 —— \
+                 可能被冤沉，也可能是你记的措辞不同，值得翻一眼（说明书 6.3 应急回访）"
+            );
+        }
+    }
+
+    let top: Vec<Value> = hits
+        .iter()
+        .take(top_k)
+        .map(|h| {
+            json!({
+                "id": h.get("id").cloned().unwrap_or(Value::Null),
+                "title": h.get("title").cloned().unwrap_or(json!("")),
+                "category": h.get("category").cloned().unwrap_or(json!("")),
+                "categorySeq": Value::Null,
+                "head": h.get("summary").cloned().unwrap_or(json!("")),
+                "tier": h.get("tier").cloned().unwrap_or(json!("dynamic")),
+                "roads": h.get("roads").cloned().unwrap_or(json!(1)),
+                // ⚠️ 字段名叫 `star`（不是 both）—— 正本如此
+                "star": h.get("both").cloned().unwrap_or(json!(false)),
+                "score": h.get("score").cloned().unwrap_or(json!(0.0)),
+                "baseScore": h.get("baseScore").cloned().unwrap_or(json!(0.0)),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "suspectSunk": suspect,
+        "sunkNote": sunk_note,
+        "ok": true,
+        "query": query,
+        "tookMs": t0.elapsed().as_millis() as u64,
+        "byTier": Value::Object(tier_count),
+        "linked": linked,
+        "hits": top,
+        "note": "BM25 全表 ＋ 向量全库 → RRF k=60；分层只加权不排除；star=两路都命中；linked=一跳扩展（不递归）",
+    }))
+    .into_response()
+}
+
+/// `/catalog?full=1` —— 生成两份索引（记忆一份、交接一份，各写各的），并把内容回执前 600 字。
+///
+/// ⭐ 用户定的「所有交接单独建索引，不要跟记忆的混一起」——
+///    所以是**两个文件**：`_总索引.md` 与 `交接/_交接索引.md`。
+async fn handle_catalog(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    // 默认写文件；传 write:false 只返回文本
+    let write = b.get("write").and_then(|v| v.as_bool()).unwrap_or(true);
+    let full = q.get("full").map(|s| s == "1").unwrap_or(false);
+    let out_dir = crate::exports::default_out_dir(&st.paths);
+    if write {
+        let _ = std::fs::create_dir_all(&out_dir);
+    }
+
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+
+    let (mem_text, mem_count, mem_cats) = crate::exports::build_catalog(&main, "memory");
+    // ⚠️ 交接索引要读**交接库**，不是主库（主库里交接早就搬走了）
+    let (ho_text, ho_count, ho_ws) = crate::exports::build_handover_catalog(&handover);
+
+    let mem_file = out_dir.join("_总索引.md");
+    let ho_file = out_dir.join("交接").join("_交接索引.md");
+    if write {
+        if let Some(p) = ho_file.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let _ = std::fs::write(&mem_file, &mem_text);
+        let _ = std::fs::write(&ho_file, &ho_text);
+    }
+
+    let preview: String = if full {
+        mem_text.clone()
+    } else {
+        mem_text.chars().take(600).collect()
+    };
+
+    Json(json!({
+        "ok": true,
+        "memory": {
+            "count": mem_count,
+            "categories": mem_cats,
+            "file": if write { json!(mem_file.to_string_lossy()) } else { Value::Null },
+        },
+        "handover": {
+            "count": ho_count,
+            "workspaces": ho_ws,
+            "file": if write { json!(ho_file.to_string_lossy()) } else { Value::Null },
+        },
+        // ⚠️ 正本还有这个字段（两个文件都写了才算 written=true）——
+        //    调用方靠它判断"到底落盘没有"，少了会以为一定写了
+        "written": write,
+        "preview": preview,
+    }))
+    .into_response()
+}
+
+/// `/tree?path=&limit=&offset=` —— 目录树。
+///
+/// ⚠️ 2026-12-06：这条**还没实现完**。正本走 `lib/tree.mjs` 的 `ls()`
+///    （整库一级级往下浏览：动态层/静态层/桶/交接工作区/条目…），
+///    那是一套完整的分层浏览逻辑，目前只做了路径解析与节点骨架。
+///
+///    ⇒ 现在**如实回 501**，不假装返回一个空树 ——
+///      空树会让前端以为"库里什么都没有"，那比报错糟糕得多。
+/// `/tree?path=&limit=&offset=&agentId=` —— 把记忆库当文件系统逛。
+///
+/// 正本＝`lib/tree.mjs` 的 `ls()`。三条设计要点见 `treeview.rs` 文件头。
+///
+/// ⚠️ 无状态：每次请求都带完整路径，后端不记"你现在在哪"（用户明确要的）。
+async fn handle_tree(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let path = q.get("path").map(|s| s.as_str()).unwrap_or("");
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(30);
+    let offset = q
+        .get("offset")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    // agent 桶 / user 桶：读不到就是 None（`ls` 会回"库不存在"而不是崩）
+    let agent = crate::treeview::open_read(&st.paths.agent_db(crate::buckets::DEFAULT_AGENT));
+    let user = crate::treeview::open_read(&st.paths.user_db());
+
+    let ctx = crate::treeview::TreeCtx {
+        main_db: &main,
+        handover_db: &handover,
+        agent_db: agent.as_ref(),
+        user_db: user.as_ref(),
+        data_root: Some(&st.paths.data_root),
+    };
+    let (code, body) = crate::treeview::ls(&ctx, path, limit, offset);
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+    (status, Json(body)).into_response()
+}
+
+async fn handle_list(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let domain = q.get("domain").map(String::as_str).unwrap_or("memory");
+    let categories_only = matches!(q.get("categories").map(String::as_str), Some("1" | "true"));
+    let category = q.get("category").map(String::as_str).filter(|s| !s.is_empty());
+    let kw = q.get("q").map(String::as_str).filter(|s| !s.is_empty());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .min(500);
+
+    // ⚠️ 2026-12-06 改：交给 `listing::handle`（正本的三选一 + 分域合并都在那儿）。
+    //    原来这里是"没有条件就列全部" + 固定返回形状，与正本差三处，见 listing.rs 文件头。
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    let (code, body) = crate::listing::handle(
+        &main,
+        &handover,
+        false,
+        domain,
+        categories_only,
+        category,
+        kw,
+        limit,
+    );
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+    (status, Json(body)).into_response()
+}
+
+async fn handle_remember(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let text = body
+        .get("text")
+        .or_else(|| body.get("body"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if text.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "text 必填" }))).into_response();
+    }
+    if text.chars().count() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "text 太短，至少给一句能读懂的话" })),
+        )
+            .into_response();
+    }
+
+    let (auto_dom, _) = classify_domain(text);
+    let domain = body
+        .get("domain")
+        .or_else(|| body.get("域"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(auto_dom);
+
+    // Match Node.js index.mjs:2123-2124 workspace aliases + x-console-workspace header
+    let workspace = body
+        .get("workspace")
+        .or_else(|| body.get("ws"))
+        .or_else(|| body.get("工作区"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-console-workspace")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let category = if let Some(explicit_cat) = body.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        let cat_dom = domain_of_category(explicit_cat);
+        if cat_dom != domain {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("类目「{explicit_cat}」属于 {cat_dom} 域，跟本条声明的 {domain} 域不一致。")
+                })),
+            )
+                .into_response();
+        }
+        explicit_cat.to_string()
+    } else if domain == "handover" {
+        handover_category(workspace)
+    } else {
+        "方法论".to_string()
+    };
+
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(text)
+        .trim_start_matches(['#', '>', '*', '-', ' '])
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let title = body
+        .get("title")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().chars().take(80).collect::<String>())
+        .unwrap_or(first_line);
+
+    let (hdr_id, hdr_name) = resolve_author(&headers);
+    let by = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
+    let now = Utc::now().timestamp_millis();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let rnd: u32 = rand::thread_rng().gen();
+    let rel = format!("{domain}://{now}-{rnd:08x}");
+
+    let ho_mark = "给下一个我：开机后先按这份交接";
+    let final_body = if domain == "handover" && !text.contains(ho_mark) {
+        format!(
+            "{text}{}",
+            address_template(
+                &st.paths.data_root,
+                "\n\n---\n（给下一个我：开机后先按这份交接 ＋ 当前工作区 ＋ {user}第一句话，去记忆库搜相关条目再动手。竞争档不进常量注入了 —— 不搜就等于失忆，而且自己不觉得。）"
+            )
+        )
+    } else {
+        text.to_string()
+    };
+    let summary_head: String = title.chars().take(60).collect();
+
+    let db_guard = if domain == "handover" {
+        st.handover_db.lock().unwrap()
+    } else {
+        st.main_db.lock().unwrap()
+    };
+
+    // ── 结构化字段（2026-12-06 补：原来全丢，只剩建表默认值）──
+    //
+    // 取值口径与旧 Node `saveItem` 一致，字段名两种写法都认（驼峰／下划线）。
+    // ⚠️ 值域收紧要挡住非法输入，否则写进库里的 `tier` 会让 `inject` 选不中任何条目。
+    let tag = body
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("常规");
+    let inject_kind = body
+        .get("injectKind")
+        .or_else(|| body.get("inject_kind"))
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "none" | "index" | "always"))
+        .unwrap_or("none");
+    let importance = body
+        .get("importance")
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(1, 5))
+        .unwrap_or(3);
+    let pinned = body
+        .get("pinned")
+        .and_then(|v| v.as_bool())
+        .map(|b| if b { 1i64 } else { 0i64 })
+        .unwrap_or(0);
+    let tier = body
+        .get("tier")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "dynamic" | "buffer" | "hot" | "cold"))
+        .unwrap_or("dynamic");
+    let track = body
+        .get("track")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agent");
+    let scope = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("user-global");
+    // ⚠️⚠️ 2026-12-06 加（隐私，复审最严重那一类的另一半）：
+    //    `agent_key` 是**私有可见性的唯一判据**（旧 Node `lib/protocol/visibility.mjs:60`），
+    //    而原来这条 INSERT **压根没写这一列** ⇒ 落库永远是 `''`。
+    //    后果：任何"只给本人看"的条目，`agent_key=''` 在 SQL 里被当成"大家都能看"
+    //    （`visibility.mjs:64` 那个分支）⇒ **私有隔离根本没生效，而且不报错**。
+    //    实测：fish 写的条码，codex 拿 id 直接读到了正文。
+    //    取值：显式 `agentKey`/`agent_key` 优先，否则用调用者 `agent`。
+    let agent_key = body
+        .get("agentKey")
+        .or_else(|| body.get("agent_key"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            body.get("agent")
+                .or_else(|| body.get("authorId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default();
+    if domain == "handover" {
+        ensure_handover_id_floor(&db_guard, HANDOVER_ID_FLOOR);
+    }
+
+    let res = db_guard.execute(
+        // ⚠️⚠️ 2026-12-06 补（复审发现，阻断 B2「永久层/动态层有读无写」）。
+        //
+        //    原来这条 INSERT 完全不写 `inject_kind` / `importance` / `pinned` / `tier` /
+        //    `track` / `scope`，全部落到建表默认值（`none` / `3` / `0` / `dynamic`）。
+        //    后果：
+        //      · 永久层靠 `pinned=1 || inject_kind='always'` 选，而**没有任何写入路径能设它**
+        //        ⇒ 永久层只有读、没有写，四层模型名存实亡；
+        //      · `tier` 是只写不读的死列（lifecycle 也没实现），层与层永不流动；
+        //      · 调用方传 `importance:5` 想标重要，落库仍是 3，`silent` 丢弃。
+        //    旧 Node 的 `/save` 认这些字段，`/remember` 也认其中一部分。
+        "INSERT INTO items (rel, title, category, tag, mtime, summary, summary_head, body, status, version, source, domain, workspace_key, indexed_at, author_id, author_name, inject_kind, importance, pinned, tier, track, scope, agent_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![
+            rel,
+            title,
+            category,
+            tag,
+            today,
+            title,
+            summary_head,
+            final_body,
+            format!("填表:{by}"),
+            domain,
+            workspace.unwrap_or(""),
+            now,
+            hdr_id,
+            hdr_name,
+            inject_kind,
+            importance,
+            pinned,
+            tier,
+            track,
+            scope,
+            agent_key
+        ],
+    );
+    match res {
+        Ok(_) => {
+            let id = db_guard.last_insert_rowid();
+            let mut resp = json!({
+                "ok": true,
+                "mode": "created",
+                "action": "create",
+                "id": id,
+                "title": title,
+                "category": category,
+                "domain": domain,
+                "summary": summary_head,
+                "chars": text.chars().count(),
+                "author": hdr_id,
+                "authorId": hdr_id,
+                "authorName": hdr_name,
+            });
+            if domain == "handover" {
+                resp["table"] = json!("items@handover.db(handover)");
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    }
+}
+
+/// Optimistic-lock edit (`POST /edit`): atomic `WHERE id=? AND version=?` -> HTTP 409 on conflict.
+async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
+    let Some(id) = body.get("id").and_then(|v| v.as_i64()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id 必填" }))).into_response();
+    };
+    let expected_ver = body.get("expectedVersion").and_then(|v| v.as_i64());
+
+    let in_main = st
+        .main_db
+        .lock()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM items WHERE id = ?", params![id], |r| r.get::<_, i64>(0))
+        .unwrap_or(0)
+        > 0;
+    let db = if in_main {
+        st.main_db.lock().unwrap()
+    } else {
+        st.handover_db.lock().unwrap()
+    };
+
+    let Ok((cur_title, cur_summary, cur_body, cur_cat, cur_status, cur_ver)) = db
+        .query_row::<(String, String, String, String, String, i64), _, _>(
+            "SELECT title, COALESCE(summary,''), COALESCE(body,''), category, status, version FROM items WHERE id = ?",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+    else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("条目不存在：{id}") }))).into_response();
+    };
+
+    if let Some(exp) = expected_ver {
+        if exp != cur_ver {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "code": "version-conflict",
+                    "error": format!("版本冲突：提交的 v{exp} 与当前 v{cur_ver} 不一致，未写入"),
+                    "current": { "id": id, "version": cur_ver, "title": cur_title, "body": cur_body },
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut new_body = body
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or(cur_body.clone());
+    if let Some(reps) = body.get("replace").and_then(|v| v.as_array()) {
+        for r in reps {
+            let find = r.get("find").and_then(|v| v.as_str()).unwrap_or("");
+            let with = r.get("with").and_then(|v| v.as_str()).unwrap_or("");
+            if find.is_empty() || !new_body.contains(find) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("正文里找不到要替换的片段：{find:?}") })),
+                )
+                    .into_response();
+            }
+            new_body = new_body.replacen(find, with, 1);
+        }
+    }
+    if let Some(app) = body.get("append").and_then(|v| v.as_str()) {
+        new_body.push_str(app);
+    }
+
+    let new_title = body.get("newTitle").and_then(|v| v.as_str()).unwrap_or(&cur_title);
+    let new_summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or(&cur_summary);
+    let new_cat = body.get("category").and_then(|v| v.as_str()).unwrap_or(&cur_cat);
+    let new_status = body.get("status").and_then(|v| v.as_str()).unwrap_or(&cur_status);
+    let new_ver = cur_ver + 1;
+    let now = Utc::now().timestamp_millis();
+
+    let changed = db
+        .execute(
+            "UPDATE items SET title=?, summary=?, body=?, category=?, status=?, version=?, indexed_at=?
+             WHERE id=? AND version=?",
+            params![new_title, new_summary, new_body, new_cat, new_status, new_ver, now, id, cur_ver],
+        )
+        .unwrap_or(0);
+    if changed == 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "code": "version-conflict", "error": "并发更新冲突，未写入" })),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "ok": true,
+        "id": id,
+        "version": new_ver,
+        "changed": true,
+        "bodyLength": new_body.chars().count(),
+    }))
+    .into_response()
+}
+
+async fn handle_pool_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    let lim = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(5);
+    Json(pool::pool_search(
+        &db,
+        q.get("workspace").map(String::as_str),
+        q.get("kind").map(String::as_str),
+        q.get("q").map(String::as_str),
+        lim,
+    ))
+}
+
+async fn handle_pool_post(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (hdr_id, hdr_name) = resolve_author(&headers);
+    let ws = body
+        .get("workspace")
+        .or_else(|| body.get("workspace_key"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let kind = body
+        .get("kind")
+        .or_else(|| body.get("event_kind"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let text = body
+        .get("body")
+        .or_else(|| body.get("text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let by = body.get("by").and_then(|v| v.as_str()).unwrap_or("pool");
+    let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let db = st.main_db.lock().unwrap();
+    let r = pool::pool_write(&db, ws, kind, text, by, dry_run, hdr_id.as_deref(), hdr_name.as_deref());
+    let code = if r["ok"].as_bool() == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (code, Json(r)).into_response()
+}
+
+/// `/pool/stats` —— 竞争档分布统计。
+///
+/// ⚠️ 2026-12-06 重写（结构比对发现）：原来 `pool::pool_stats` 只回 `{ok,total}`，
+///    而正本回的是 `{ok,total,formatted,legacy,byKind,byWorkspace,kinds}` ——
+///    前端要按 `byKind` 画分布、按 `byWorkspace` 分组，只有 total 什么也画不出来。
+async fn handle_pool_stats(State(st): State<MemoryState>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    Json(crate::statsmod::pool_stats(&db))
+}
+
+async fn handle_account_open(State(st): State<MemoryState>, headers: HeaderMap) -> Response {
+    let (hdr_id, _) = resolve_author(&headers);
+    let Some(aid) = hdr_id else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "no-identity", "error": "缺 x-mem3-agent 身份头" })),
+        )
+            .into_response();
+    };
+    match buckets::open_account(&st.paths, &aid) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_agent_budget_get(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let who = match authorize_scoped_agent(&st, &headers, &q, "预算") {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    Json(buckets::get_inject_budget(&st.paths, &who)).into_response()
+}
+
+async fn handle_agent_budget_post(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let who = match authorize_scoped_agent(&st, &headers, &q, "预算") {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let reset = body.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let chars = body.get("chars").and_then(|v| v.as_i64());
+    match buckets::set_inject_budget(&st.paths, &who, chars, reset) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(e)).into_response(),
+    }
+}
+
+/// `/agents` —— 列出所有 agent 桶。
+///
+/// ⚠️ 2026-12-06 重写（结构比对发现）：原来只回一个 id 字符串数组
+///    `{ok, agents: ["codex","dot"]}`，而正本回的是**带元信息的对象数组**：
+///    `{ok, default, agents: [{id, db, existed, injectBudget, injectBudgetSource}]}`。
+///    前端按 `a.injectBudget` 取值会拿到 undefined。
+async fn handle_agents(State(st): State<MemoryState>) -> Json<Value> {
+    Json(crate::statsmod::list_agents(
+        &st.paths.memory_dir,
+        crate::buckets::DEFAULT_AGENT,
+    ))
+}
+
+async fn handle_bucket_default(
+    State(st): State<MemoryState>,
+    AxumPath(which): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    handle_bucket_action(State(st), AxumPath((which, "list".to_string())), headers, Query(q), None).await
+}
+
+async fn handle_bucket_save(
+    State(st): State<MemoryState>,
+    AxumPath(which): AxumPath<String>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    handle_bucket_action(State(st), AxumPath((which, "save".to_string())), headers, Query(q), body).await
+}
+
+async fn handle_bucket_action(
+    State(st): State<MemoryState>,
+    AxumPath((which, action)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if which != "user" && which != "agent" {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("未知桶：{which}") })),
+        )
+            .into_response();
+    }
+    let agent_id = match authorize_scoped_agent(&st, &headers, &q, "永久层") {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+
+    match action.as_str() {
+        "list" => match buckets::list_memos(&st.paths, &which, &agent_id, false) {
+            Ok(items) => Json(json!({
+                "ok": true,
+                "bucket": which,
+                "agentId": agent_id,
+                "count": items.len(),
+                "items": items,
+                "stats": buckets::stats_memo(&st.paths, &which, &agent_id),
+            }))
+            .into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        },
+        "find" => {
+            let needle = q.get("q").map(String::as_str).unwrap_or("");
+            let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+            match buckets::find_memos(&st.paths, &which, &agent_id, needle, limit) {
+                Ok(items) => Json(json!({
+                    "ok": true,
+                    "bucket": which,
+                    "agentId": agent_id,
+                    "q": needle,
+                    "count": items.len(),
+                    "items": items,
+                }))
+                .into_response(),
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+            }
+        }
+        "stats" => Json(json!({
+            "ok": true,
+            "bucket": which,
+            "agentId": agent_id,
+            "stats": buckets::stats_memo(&st.paths, &which, &agent_id),
+        }))
+        .into_response(),
+        "save" => {
+            let topic = b.get("topic").and_then(|v| v.as_str()).unwrap_or("");
+            let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let detail = b.get("detail").and_then(|v| v.as_str());
+            let keywords = b.get("keywords").and_then(|v| v.as_str());
+            let source_item_id = b.get("sourceItemId").and_then(|v| v.as_i64());
+            let shared = b.get("shared").and_then(|v| v.as_bool()).unwrap_or(false);
+            match buckets::save_memo(&st.paths, &which, &agent_id, topic, content, detail, keywords, source_item_id, shared) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("bucket".into(), json!(which));
+                        obj.insert("agentId".into(), json!(agent_id));
+                        obj.insert("stats".into(), buckets::stats_memo(&st.paths, &which, &agent_id));
+                    }
+                    Json(v).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+            }
+        }
+        "edit" => {
+            let Some(id) = b.get("id").and_then(|v| v.as_i64()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "id-required", "error": "edit 要带 id" }))).into_response();
+            };
+            match buckets::edit_memo(
+                &st.paths,
+                &which,
+                &agent_id,
+                id,
+                b.get("topic").and_then(|v| v.as_str()),
+                b.get("content").and_then(|v| v.as_str()),
+                b.get("detail").and_then(|v| v.as_str()),
+                b.get("keywords").and_then(|v| v.as_str()),
+                b.get("shared").and_then(|v| v.as_bool()),
+            ) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("bucket".into(), json!(which));
+                        obj.insert("agentId".into(), json!(agent_id));
+                        obj.insert("stats".into(), buckets::stats_memo(&st.paths, &which, &agent_id));
+                    }
+                    Json(v).into_response()
+                }
+                Err((code, err)) => {
+                    let st_code = if code == "no-memo" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+                    (st_code, Json(json!({ "ok": false, "bucket": which, "agentId": agent_id, "code": code, "error": err }))).into_response()
+                }
+            }
+        }
+        "supersede" => {
+            let Some(old_id) = b.get("id").or_else(|| b.get("oldId")).and_then(|v| v.as_i64()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "id-required", "error": "supersede 要带 id" }))).into_response();
+            };
+            let new_id = b.get("byId").or_else(|| b.get("newId")).and_then(|v| v.as_i64());
+            match buckets::supersede_memo(&st.paths, &which, &agent_id, old_id, new_id) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("bucket".into(), json!(which));
+                        obj.insert("agentId".into(), json!(agent_id));
+                        obj.insert("stats".into(), buckets::stats_memo(&st.paths, &which, &agent_id));
+                    }
+                    Json(v).into_response()
+                }
+                Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+            }
+        }
+        "versions" => {
+            let Some(id) = q.get("id").and_then(|s| s.parse::<i64>().ok()).or_else(|| b.get("id").and_then(|v| v.as_i64())) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "id-required", "error": "versions 要带 ?id=" }))).into_response();
+            };
+            match buckets::list_versions(&st.paths, &which, &agent_id, id) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("bucket".into(), json!(which));
+                        obj.insert("agentId".into(), json!(agent_id));
+                    }
+                    Json(v).into_response()
+                }
+                Err((code, err)) => {
+                    let st_code = if code == "no-memo" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+                    (st_code, Json(json!({ "ok": false, "bucket": which, "agentId": agent_id, "code": code, "error": err }))).into_response()
+                }
+            }
+        }
+        "restore" => {
+            let Some(id) = b.get("id").and_then(|v| v.as_i64()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "id-required", "error": "id 必填" }))).into_response();
+            };
+            let Some(ver) = b.get("version").and_then(|v| v.as_i64()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "version 必填" }))).into_response();
+            };
+            match buckets::restore_version(&st.paths, &which, &agent_id, id, ver) {
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("bucket".into(), json!(which));
+                        obj.insert("agentId".into(), json!(agent_id));
+                        obj.insert("stats".into(), buckets::stats_memo(&st.paths, &which, &agent_id));
+                    }
+                    Json(v).into_response()
+                }
+                Err((code, err)) => {
+                    let st_code = if code == "no-memo" || code == "no-such-version" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+                    (st_code, Json(json!({ "ok": false, "bucket": which, "agentId": agent_id, "code": code, "error": err }))).into_response()
+                }
+            }
+        }
+        "budget" => {
+            let cid = q.get("id").and_then(|s| s.parse::<i64>().ok());
+            Json(json!({
+                "ok": true,
+                "bucket": which,
+                "agentId": agent_id,
+                "budget": buckets::budget_report(&st.paths, &which, &agent_id, cid),
+            }))
+            .into_response()
+        }
+        "inject" => {
+            let max_chars = q.get("maxChars").and_then(|s| s.parse::<usize>().ok());
+            let r = buckets::render_inject(&st.paths, &which, &agent_id, max_chars);
+            Json(json!({
+                "ok": true,
+                "bucket": which,
+                "agentId": agent_id,
+                "text": r.text,
+                "chars": r.chars,
+                "includedIds": r.included_ids,
+                "skippedIds": r.skipped_ids,
+            }))
+            .into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("未知桶操作：{action}") }))).into_response(),
+    }
+}
+
+async fn handle_tasks_list(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::list_tasks(&db, q.get("state").map(String::as_str), q.get("kind").map(String::as_str)))
+}
+
+async fn handle_tasks_get(State(st): State<MemoryState>, AxumPath(id): AxumPath<String>) -> Response {
+    let db = st.main_db.lock().unwrap();
+    match tasks::get_task(&db, &id) {
+        Some(t) => Json(json!({ "ok": true, "task": t })).into_response(),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{id}") }))).into_response(),
+    }
+}
+
+async fn handle_tasks_prompt(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let db = st.main_db.lock().unwrap();
+    let Some(t) = tasks::get_task(&db, &id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{id}") })),
+        )
+            .into_response();
+    };
+    let kind = t.get("kind").and_then(|v| v.as_str()).unwrap_or("digest");
+    let total = t.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+    let agent_id = headers
+        .get("x-mem3-agent")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| q.get("agent").map(|s| s.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("maintenance-agent");
+    let memory_base = q
+        .get("base")
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("host")
+                .and_then(|v| v.to_str().ok())
+                .map(|h| format!("http://{h}"))
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:19391".to_string());
+    let rendered = tasks::render_task_prompt(kind, &id, total, &memory_base, agent_id, &st.paths.data_root);
+    Json(rendered).into_response()
+}
+
+async fn handle_tasks_create(State(st): State<MemoryState>, Json(body): Json<Value>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let cands = body
+        .get("candidates")
+        .or_else(|| body.get("payload"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let dedupe_key = body.get("dedupeKey").and_then(|v| v.as_str());
+    Json(tasks::create_task(&db, kind, &cands, dedupe_key))
+}
+
+async fn handle_tasks_claim(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let (hdr_id, _) = resolve_author(&headers);
+    let owner = hdr_id
+        .or_else(|| b.get("owner").or_else(|| b.get("agentId")).and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| "unknown".to_string());
+    let ttl_ms = b.get("ttlMs").and_then(|v| v.as_i64());
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::claim_task(&db, &id, &owner, ttl_ms);
+    let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_renew(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let token = body.get("token").or_else(|| body.get("claimToken")).and_then(|v| v.as_str()).unwrap_or("");
+    let ttl_ms = body.get("ttlMs").and_then(|v| v.as_i64());
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::renew_lease(&db, &id, token, ttl_ms);
+    let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_submit(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let token = body
+        .get("token")
+        .or_else(|| body.get("claimToken"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let result = body.get("result").cloned().unwrap_or_else(|| json!({}));
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::submit_task(&db, &id, token, &result);
+    let code = if r["ok"].as_bool() == Some(true) {
+        StatusCode::OK
+    } else if r["code"].as_str() == Some("invalid-result") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::CONFLICT
+    };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_apply(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let (hdr_id, _) = resolve_author(&headers);
+    let reviewer = b.get("reviewer").and_then(|v| v.as_str()).or(hdr_id.as_deref());
+    let allow_archive = b.get("allowArchive").and_then(|v| v.as_bool()).unwrap_or(false);
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::apply_task(&db, &id, reviewer, allow_archive))
+}
+
+async fn handle_tasks_complete(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let notify: Vec<String> = b
+        .get("notify")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("maintenance");
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::complete_task(&db, &id, &notify, kind);
+    let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_fail(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let token = body.get("token").or_else(|| body.get("claimToken")).and_then(|v| v.as_str()).unwrap_or("");
+    let error = body.get("error").and_then(|v| v.as_str()).unwrap_or("failed");
+    let requeue = body.get("requeue").and_then(|v| v.as_bool()).unwrap_or(true);
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::fail_task(&db, &id, token, error, requeue);
+    let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_cancel(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let reason = body
+        .and_then(|b| b.0.get("reason").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| "cancelled".to_string());
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::cancel_task(&db, &id, &reason))
+}
+
+async fn handle_tasks_expire(State(st): State<MemoryState>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::expire_leases(&db))
+}
+
+async fn handle_tasks_notify_pending(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let lim = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::pending_notifications(&db, lim))
+}
+
+async fn handle_tasks_notify_claim(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let (hdr_id, _) = resolve_author(&headers);
+    let owner = b
+        .get("owner")
+        .and_then(|v| v.as_str())
+        .or(hdr_id.as_deref())
+        .unwrap_or("worker");
+    let lim = b.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::claim_notifications(&db, owner, lim))
+}
+
+async fn handle_tasks_notify_mark(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let ok = body.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
+    let ntok = body.get("notifyToken").and_then(|v| v.as_str());
+    let err = body.get("error").and_then(|v| v.as_str());
+    let db = st.main_db.lock().unwrap();
+    let r = tasks::mark_notified(&db, id, ok, ntok, err);
+    let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
+    (code, Json(r)).into_response()
+}
+
+async fn handle_tasks_notify_pause(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<i64>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let paused = body
+        .and_then(|b| b.0.get("paused").and_then(|v| v.as_bool()))
+        .unwrap_or(true);
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::pause_notification(&db, id, paused))
+}
+
+async fn handle_dream_pending(State(st): State<MemoryState>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    Json(tasks::list_dream_pending(&db))
+}
+
+async fn handle_nightly(State(st): State<MemoryState>) -> Json<Value> {
+    let last = *st.last_nightly_ms.lock().unwrap();
+    let db = st.main_db.lock().unwrap();
+    let gate = tasks::check_nightly_gate(&db, last);
+    Json(json!({ "ok": true, "gate": gate }))
+}
+
+/// `/resident?threshold=50` —— 常驻层寿命分析。
+///
+/// ⚠️ 这条要读**外部** memento 库（`dsh-memento/memory.db`）做交叉分析：
+///    判断"池子里有没有能覆盖它的条目"，那必须看两边。
+///
+/// ⚠️ 拿不到 memento 库时**如实报缺哪个文件**，不假装"没有可沉的条目" ——
+///    后者会让人以为常驻层很健康。
+async fn handle_resident(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let threshold = q
+        .get("threshold")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(50);
+    let stale_days = 30i64;
+
+    // 找 memento 库：环境变量 → `$DSH_HOME/dsh-memento/memory.db` → `<数据根>/../dsh-memento/memory.db`
+    let memento_path = std::env::var("MEMENTO_DB")
+        .ok()
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var("DSH_HOME").ok().and_then(|h| {
+                let p = std::path::PathBuf::from(h).join("dsh-memento").join("memory.db");
+                p.exists().then_some(p)
+            })
+        })
+        .or_else(|| {
+            let p = st
+                .paths
+                .data_root
+                .parent()
+                .map(|x| x.join("dsh-memento").join("memory.db"))?;
+            p.exists().then_some(p)
+        });
+
+    let Some(mpath) = memento_path else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "code": "no-memento-db",
+                "error": "找不到常驻层的 memento 库（试着找过 MEMENTO_DB / $DSH_HOME/dsh-memento/memory.db）。\
+                          这条接口要读它做交叉分析 —— 读不到就不能说「没有该沉的条目」",
+            })),
+        )
+            .into_response();
+    };
+
+    // ⚠️ **只读**打开：绝不动 memento 的库
+    let mdb = match rusqlite::Connection::open_with_flags(
+        &mpath,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("打开 memento 失败：{e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let now = Utc::now().timestamp_millis();
+    let db = st.main_db.lock().unwrap();
+    match crate::resident::analyze_resident(&mdb, &db, stale_days, now) {
+        Ok(all) => {
+            let r = crate::resident::resident_reminders(&all, threshold);
+            Json(json!({
+                "ok": true,
+                "threshold": threshold,
+                "count": r["count"],
+                "canDemoteNow": r["canDemoteNow"],
+                "needSubmitFirst": r["needSubmitFirst"],
+                // ⚠️ 字段名是 `ranking`（不是 `all`）—— 正本如此，前端按名取值
+                "ranking": all,
+                "note": r["note"],
+                "warning": "⚠️ recall_count 是「注入次数」不是「真实使用次数」——每条每轮都涨，不能当使用热度看",
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /export { domain?, outDir? }` —— 把整库导出成 md 文件夹。
+///
+/// ⚠️ 交接会走**另一套目录**（`exports/交接/<工作区>/`），不进类目编号序列 ——
+///    用户定的「所有交接单独建索引，不要跟记忆的混一起」。
+async fn handle_export(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
+    let domain = body
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("memory");
+    let out_dir = body
+        .get("outDir")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::exports::default_out_dir(&st.paths));
+
+    let att_root = attachments_root(&st);
+    let db = st.main_db.lock().unwrap();
+    match crate::exports::export_all(&db, &att_root, &out_dir, domain) {
+        Ok(r) => {
+            let mut v = r;
+            if let Some(o) = v.as_object_mut() {
+                o.insert("ok".into(), json!(true));
+            }
+            Json(v).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// `/describe?category=xxx`（GET）或 `POST { category, existingText?, write? }`
+///
+/// ⚠️ 手写正文**优先用调用方给的** `existingText`；没给才读现成文件。
+///    从旧文件读会因文件名不同而读空 ⇒ 手写正文丢失（旧 Node 踩过）。
+async fn handle_describe(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let category = b
+        .get("category")
+        .and_then(|v| v.as_str())
+        .or_else(|| q.get("category").map(|s| s.as_str()))
+        .map(|s| s.trim())
+        .unwrap_or("")
+        .to_string();
+    if category.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "category 必填" })),
+        )
+            .into_response();
+    }
+    let existing = b
+        .get("existingText")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // ⚠️ `write` 默认 true（旧 Node `body.write !== false`）
+    let write = b.get("write").and_then(|v| v.as_bool()).unwrap_or(true);
+    let out_dir = crate::exports::default_out_dir(&st.paths);
+
+    let db = st.main_db.lock().unwrap();
+    match crate::exports::describe_category(&db, &category, &existing, write, &out_dir) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+/// 附件根目录：`<数据根>/attachments`（与旧 Node `paths.mjs` 的 `attachmentsDir()` 同位置）
+fn attachments_root(st: &MemoryState) -> std::path::PathBuf {
+    st.paths.data_root.join("attachments")
+}
+
+/// `GET /attach/list?item=<id>` —— 列某个条目的附件
+async fn handle_attach_list(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(item_id) = q.get("item").and_then(|s| s.trim().parse::<i64>().ok()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "缺 item（条目 id）" })),
+        )
+            .into_response();
+    };
+    let db = st.main_db.lock().unwrap();
+    let list = crate::attachments::list_attachments(&db, &attachments_root(&st), item_id);
+    Json(json!({ "ok": true, "count": list.len(), "itemId": item_id, "items": list }))
+        .into_response()
+}
+
+/// `POST /attach/remove { item, filename }`
+async fn handle_attach_remove(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
+    let Some(item_id) = body.get("item").and_then(|v| v.as_i64()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "缺 item（条目 id）" })),
+        )
+            .into_response();
+    };
+    let filename = body.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+    if filename.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "缺 filename" })),
+        )
+            .into_response();
+    }
+    let db = st.main_db.lock().unwrap();
+    let ok = crate::attachments::remove_attachment(&db, &attachments_root(&st), item_id, filename);
+    if ok {
+        Json(json!({ "ok": true, "itemId": item_id, "filename": filename })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "没有这个附件" })),
+        )
+            .into_response()
+    }
+}
+
+/// `POST /attach/gc { dryRun }` —— 清理孤儿文件/死记录/孤儿目录。
+///
+/// ⚠️ 默认 `dryRun=true` 只报告不动手；要真删必须显式 `dryRun:false`。
+async fn handle_attach_gc(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
+    let dry = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true);
+    let db = st.main_db.lock().unwrap();
+    Json(crate::attachments::gc_attachments(&db, &attachments_root(&st), dry)).into_response()
+}
+
+/// `POST /consolidate` —— 把几条并成一条。
+///
+/// ⚠️ 默认 `dryRun`（预览），要真做必须显式 `dryRun: false`。
+/// ⚠️ 校验失败时旧 Node 是 throw（路由层转 500）；这里保持同样的状态码，
+///    文案逐字照抄 —— 前端可能按文案提示。
+async fn handle_consolidate(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
+    let ids: Vec<i64> = {
+        let mut v: Vec<i64> = body
+            .get("ids")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|y| y.as_i64()).collect())
+            .unwrap_or_default();
+        // 去重（旧 Node 用 Set）
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let now = Utc::now().timestamp_millis();
+    let db = st.main_db.lock().unwrap();
+
+    let rows = match crate::consolidate::validate(&db, &ids, &body) {
+        Ok(r) => r,
+        // ⚠️ 旧 Node 是 throw ⇒ 路由层 500。这里保持一致。
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response()
+        }
+    };
+
+    let dry = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true);
+    if dry {
+        return Json(crate::consolidate::preview(&rows, &body)).into_response();
+    }
+
+    match crate::consolidate::apply(&db, &rows, &body, now) {
+        Ok((nid, marked)) => {
+            let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("supersede");
+            let title = body
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    rows.first()
+                        .and_then(|r| r.get("title"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                });
+            let sources: Vec<i64> = rows
+                .iter()
+                .filter_map(|r| r.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            Json(json!({
+                "ok": true,
+                "dryRun": false,
+                "id": nid,
+                "title": title,
+                "category": crate::consolidate::effective_category_pub(&rows, &body),
+                "sources": sources,
+                "marked": marked,
+                "mode": mode,
+                "note": format!(
+                    "已合并成 #{nid}；源条目 {} 条置为 {}（没删，可 /edit 改回）",
+                    marked.len(),
+                    if mode == "supersede" { "superseded" } else { "archived" }
+                ),
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// `/pending` —— 待提炼的候选簇。
+///
+/// ⚠️ 三个可选参数的作用完全不同，别搞混：
+///    `?ids=1,2,3` ⇒ 导出这几条的完整内容（喂给 Marvis 出压缩稿）
+///    `?brief=1`    ⇒ 只要一句话摘要
+///    （都不给）    ⇒ 回簇列表
+async fn handle_pending(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let min_cluster = q
+        .get("min")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(3);
+    let max_clusters = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(10);
+    let only_cat = q.get("category").map(|s| s.as_str()).unwrap_or("");
+    let sim = q
+        .get("sim")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.4);
+    let ids_param = q.get("ids").map(|s| s.as_str());
+    let brief = q.get("brief").map(|s| s == "1").unwrap_or(false);
+
+    let db = st.main_db.lock().unwrap();
+    Json(crate::pending::pending(
+        &db,
+        min_cluster,
+        max_clusters,
+        only_cat,
+        sim,
+        ids_param,
+        brief,
+    ))
+}
+
+/// `/stale` —— 老条目：可能已经过期、值得去核一遍的那些。
+///
+/// ⚠️ 只是**给候选**，不是"过期判定器"：正文里的日期可能是引用别处的日期，
+///    到底算不算过期得人读一眼正文自己判断（旧 Node 注释里点名过）。
+async fn handle_stale(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(20)
+        .min(500);
+    // ⚠️⚠️ `days` 的非法值与"没传"**不是一回事**：
+    //    正本写 `days: days != null ? Number(days) : null`，`Number('abc')` = **NaN**，
+    //    而 `s.ageDays >= NaN` 恒 false ⇒ **一条也不返回**。
+    //    我原来把非法值 `.ok()` 成 None（当成没传）⇒ 回 20 条。
+    //
+    //    ⇒ 非法时给一个"永远筛不出东西"的值（i64::MAX），效果与 NaN 相同。
+    let days = match q.get("days") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(n) => Some(n),
+            // NaN 语义：比什么都大 ⇒ 什么也筛不出来
+            Err(_) => Some(i64::MAX),
+        },
+    };
+    let category = q.get("category").map(|s| s.as_str()).filter(|s| !s.is_empty());
+    let include_archived = q.get("archived").map(|s| s == "1").unwrap_or(false);
+    let domain = q.get("domain").map(|s| s.as_str()).unwrap_or("memory");
+
+    // ⚠️ 分库：过期条目也要按域选库（domain=handover 查交接库）
+    let items = if domain == "handover" {
+        let hdb = st.handover_db.lock().unwrap();
+        crate::stale::list_stale(&hdb, limit, category, days, include_archived, domain)
+    } else if domain == "all" {
+        let m = {
+            let db = st.main_db.lock().unwrap();
+            crate::stale::list_stale(&db, limit, category, days, include_archived, "all")
+        };
+        let h = {
+            let hdb = st.handover_db.lock().unwrap();
+            crate::stale::list_stale(&hdb, limit, category, days, include_archived, "all")
+        };
+        let mut all = m;
+        all.extend(h);
+        all.truncate(limit);
+        all
+    } else {
+        let db = st.main_db.lock().unwrap();
+        crate::stale::list_stale(&db, limit, category, days, include_archived, domain)
+    };
+
+    Json(json!({
+        "ok": true,
+        "count": items.len(),
+        "domain": domain,
+        "note": "按日期升序（最老在前）。ageDays＝距今天数；这些是\"可能已经过期、值得去核一遍\"的条目。",
+        "items": items,
+    }))
+}
+
+/// `/buffer` —— 给子代理取料。
+///
+/// 不带 `ws`/`kind` 时回总览（分组计数）；带了就回那一桶的正文。
+async fn handle_buffer(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let ws = q
+        .get("ws")
+        .or_else(|| q.get("workspace"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let kind = q.get("kind").map(|s| s.as_str()).unwrap_or("");
+    // limit 缺省 500，夹在 1..=500（与旧 Node 同口径）
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(500)
+        .clamp(1, 500);
+    let all = q.get("all").map(|s| s == "1").unwrap_or(false);
+    let now = Utc::now().timestamp_millis();
+    let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
+    let db = st.main_db.lock().unwrap();
+    Json(crate::buffer::buffer_view_with_cfg(&db, ws, kind, limit, all, now, &cfg))
+}
+
+/// `POST /buffer/digested` —— 子代理交回的消化结果落库。
+///
+/// ⚠️ `dryRun` 的默认值是 **true**（预览），要真做必须显式 `dryRun: false`。
+///    这是旧 Node 的规矩：这条接口会改数据状态，误触代价太大。
+async fn handle_buffer_digested(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let now = Utc::now().timestamp_millis();
+    let ids: Vec<i64> = body
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let keep = body.get("keep").and_then(|v| v.as_str()).unwrap_or("event");
+    // ⚠️ 默认 true（预览）—— 见函数头
+    let dry = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true);
+
+    let db = st.main_db.lock().unwrap();
+    if let Err((code, payload)) = crate::buffer::validate_digest(&db, &ids, keep, &body, dry) {
+        let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
+        return (status, Json(payload)).into_response();
+    }
+    if dry {
+        return Json(crate::buffer::digest_preview(&ids, keep, &body)).into_response();
+    }
+    match crate::buffer::apply_digest(&db, &ids, keep, &body, now) {
+        Ok((new_id, done)) => {
+            // 消化完要让检索缓存失效（BM25/向量缓存），否则刚归档的条目还能被搜到
+            let note = if keep == "garbage" {
+                format!("已把 {} 条当垃圾归档（没删，audit 留痕）", done.len())
+            } else {
+                format!(
+                    "已写成 #{}；源条目 {} 条置 superseded（没删，可回）",
+                    new_id.unwrap_or(0),
+                    done.len()
+                )
+            };
+            Json(json!({
+                "ok": true,
+                "dryRun": false,
+                "keep": keep,
+                "newId": new_id,
+                "marked": done,
+                "note": note,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// `/uptime` —— 里程
+async fn handle_uptime(State(st): State<MemoryState>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    let now = Utc::now().timestamp_millis();
+    // 读之前先确保有那一行（第一次访问时建出来）
+    let _ = crate::uptime::ensure(&db, now);
+    Json(crate::uptime::uptime_payload(&db))
+}
+
+/// `/lifecycle` —— 沉降机制的对外口子。
+///
+/// 正本＝旧 Node `index.mjs` 里那段（搜 `path === '/lifecycle'`）。
+/// 返回结构与字段名**逐字照抄**，包括那个 `note` 说明。
+///
+/// ⚠️ `?apply=1` 才改库；不带就只算不落 —— 这是旧 Node 的规矩，
+///    因为 scan 本身是"算出该往哪走"，落库是另一回事。
+async fn handle_lifecycle_config_get(State(st): State<MemoryState>) -> Json<Value> {
+    let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
+    Json(json!({ "ok": true, "config": cfg.to_json() }))
+}
+
+async fn handle_lifecycle_config_post(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    match crate::lifecycle::LifecycleCfg::save_to_dir(&st.paths.memory_dir, &body) {
+        Ok(cfg) => Json(json!({ "ok": true, "config": cfg.to_json() })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+    }
+}
+
+async fn handle_lifecycle(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let now = Utc::now().timestamp_millis();
+    let do_apply = q.get("apply").map(|s| s == "1").unwrap_or(false);
+    let do_reseed = q.get("reseed").map(|s| s == "1").unwrap_or(false);
+    let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
+    let db = st.main_db.lock().unwrap();
+
+    let (inserted, seeded_n): (u64, u64) = if do_reseed {
+        let r = crate::lifecycle::reseed(&db, now, &cfg);
+        (
+            r.get("inserted").and_then(|v| v.as_u64()).unwrap_or(0),
+            r.get("seeded").and_then(|v| v.as_u64()).unwrap_or(0),
+        )
+    } else {
+        let (a, b) = crate::lifecycle::init_seen(&db, now, &cfg);
+        (a as u64, b as u64)
+    };
+
+    let plan = crate::lifecycle::scan(&db, now, &cfg);
+    let applied = if do_apply {
+        let m = crate::lifecycle::apply_plan(&db, &plan);
+        json!({ "toDynamic": m.0, "toBuffer": m.1, "toHot": m.2, "toCold": m.3 })
+    } else {
+        Value::Null
+    };
+
+    // 每条最多列 10 个（旧 Node 是 slice(0,10)）
+    let take = |v: &[crate::lifecycle::MoveItem]| -> Vec<Value> {
+        v.iter()
+            .take(10)
+            .map(|x| {
+                json!({
+                    "id": x.id, "title": x.title, "pct": x.pct,
+                    "from": x.from, "to": x.to, "hours": x.hours,
+                })
+            })
+            .collect()
+    };
+
+    // ⚠️ 这个字段是旧 Node 里就有的，别漏 —— 前端拿它算"服务活了多久"
+    let _ = crate::uptime::ensure(&db, now);
+    let uptime_hours = ((crate::uptime::uptime(&db) as f64 / 3_600_000.0) * 100.0).round() / 100.0;
+
+    Json(json!({
+        "ok": true,
+        "uptimeHours": uptime_hours,
+        "seeded": if do_reseed {
+            json!({ "cleared": inserted, "seeded": seeded_n })
+        } else {
+            json!({ "inserted": inserted, "seeded": seeded_n })
+        },
+        "plan": {
+            "activeHours": plan.active_hours,
+            "oldestHours": plan.max_hours,
+            "minPct": (plan.min_pct * 10.0).round() / 10.0,
+            "toDynamic": take(&plan.to_dynamic),
+            "toDynamicCount": plan.to_dynamic.len(),
+            "toBuffer": take(&plan.to_buffer),
+            "toBufferCount": plan.to_buffer.len(),
+            "pendingBuffer": plan.pending_total[1],
+            "toHot": take(&plan.to_hot),
+            "toHotCount": plan.to_hot.len(),
+            "pendingHot": plan.pending_total[2],
+            "toCold": take(&plan.to_cold),
+            "toColdCount": plan.to_cold.len(),
+            "pendingCold": plan.pending_total[3],
+            "belowSink": plan.below_sink,
+            "sinkPct": cfg.sink_pct,
+            "refineNeed": cfg.refine_note_count,
+            "refineDue": plan.below_sink >= cfg.refine_note_count,
+        },
+        "applied": applied,
+        "note": "热度按指数衰减（半衰期 90 有效小时）；t 只算 events 有记录的小时；加 ?apply=1 才改库",
+    }))
+}
+
+async fn handle_revive_list(State(st): State<MemoryState>) -> Json<Value> {
+    let now = Utc::now().timestamp_millis();
+    let db = st.main_db.lock().unwrap();
+    let items: Vec<Value> = db
+        .prepare("SELECT item_id, until, task_id, verdict, reason, reviewer FROM revive_window WHERE until > ?")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map(params![now], |r| {
+                Ok(json!({
+                    "itemId": r.get::<_, i64>(0)?,
+                    "until": r.get::<_, i64>(1)?,
+                    "expiresAt": r.get::<_, i64>(1)?,
+                    "taskId": r.get::<_, Option<String>>(2)?,
+                    "verdict": r.get::<_, Option<String>>(3)?,
+                    "reason": r.get::<_, Option<String>>(4)?,
+                    "reviewer": r.get::<_, Option<String>>(5)?,
+                }))
+            })
+            .ok()
+            .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "items": items }))
+}
+
+async fn handle_revive_set(State(st): State<MemoryState>, Json(body): Json<Value>) -> Json<Value> {
+    let Some(item_id) = body.get("itemId").or_else(|| body.get("id")).and_then(|v| v.as_i64()) else {
+        return Json(json!({ "ok": false, "error": "itemId 必填" }));
+    };
+    let now = Utc::now().timestamp_millis();
+    let days = body.get("days").and_then(|v| v.as_i64()).unwrap_or(tasks::DEFAULT_REVIVE_DAYS).max(1);
+    let until = now + days * 24 * 3600 * 1000;
+    let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("manual");
+    let verdict = body.get("verdict").and_then(|v| v.as_str()).unwrap_or("revive");
+    let db = st.main_db.lock().unwrap();
+    let _ = db.execute(
+        "INSERT OR REPLACE INTO revive_window (item_id, until, verdict, reason, created_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params![item_id, until, verdict, reason, now, now],
+    );
+    Json(json!({ "ok": true, "itemId": item_id, "until": until }))
+}
+
+async fn handle_revive_clear(State(st): State<MemoryState>, Json(body): Json<Value>) -> Json<Value> {
+    let db = st.main_db.lock().unwrap();
+    let now = Utc::now().timestamp_millis();
+    if let Some(id) = body.get("itemId").or_else(|| body.get("id")).and_then(|v| v.as_i64()) {
+        let _ = db.execute("UPDATE revive_window SET until = ? WHERE item_id = ?", params![now, id]);
+    } else {
+        let _ = db.execute("UPDATE revive_window SET until = ?", params![now]);
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn handle_emo2_round(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let (hdr_id, _) = resolve_author(&headers);
+    let aid = hdr_id
+        .or_else(|| body.get("agentId").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
+    Json(emotion::record_round_with_models(&st.paths, &aid, &body, &models_root_of(&st)))
+}
+
+async fn handle_emo2_event(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let (hdr_id, _) = resolve_author(&headers);
+    let aid = hdr_id
+        .or_else(|| body.get("agentId").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
+    Json(emotion::record_event(&st.paths, &aid, &body))
+}
+
+async fn handle_emo2_state(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (hdr_id, _) = resolve_author(&headers);
+    // ⚠️ 2026-12-06 修（结构比对发现，真差异）：
+    //    正本要求**情绪要有主人** —— 要么带 `x-mem3-agent`（自己的），
+    //    要么用 `?agent=` 加内部凭条（看/管别人的）；两者都没有就 **400 no-identity**。
+    //
+    //    我原来没有这道，谁都不报也照跑，回退到默认 agent 并给一堆零值
+    //    ⇒ 看起来像"情绪状态很平静"，其实**根本没读到任何人的情绪**。
+    //    这种"安静的成功"比报错更糟：调用方会以为查到了。
+    let q_agent = q.get("agent").or_else(|| q.get("agentId")).cloned();
+    // 内部凭条：`?agent=` 那条路要求它
+    let internal_ok = {
+        let want = if !st.internal_token_env.is_empty() {
+            st.internal_token_env.clone()
+        } else {
+            console_shared::env::read_internal_token(&st.paths.data_root)
+        };
+        let got = headers
+            .get("x-console-internal")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        !want.is_empty() && got == want
+    };
+    let aid = match crate::statsmod::require_emotion_identity(
+        hdr_id.as_deref(),
+        q_agent.as_deref(),
+        internal_ok,
+    ) {
+        Ok(a) => a,
+        Err((code, payload)) => {
+            return (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(payload))
+                .into_response()
+        }
+    };
+    Json(emotion::read_state(&st.paths, &aid)).into_response()
+}
+
+/// `POST /emotion/appraise` —— GAMYGDALA v1 评估（**已废弃**，见 `emotion_v1.rs` 文件头）
+async fn handle_emotion_appraise(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let now = Utc::now().timestamp_millis();
+    let db = st.main_db.lock().unwrap();
+    let r = crate::emotion_v1::appraise(&db, &body, now);
+    // 正本还顺手把"评完之后 PAD 变成什么样"一起回了（作为将来做梦归纳的素材）
+    let state = crate::emotion_v1::emotion_state(&db, now);
+    Json(json!({
+        "ok": true,
+        "produced": r["produced"],
+        "tookGoals": r["tookGoals"],
+        "pad": state["pad"],
+    }))
+}
+
+/// `/emotion/goals` —— 列/设目标（**已废弃**）
+async fn handle_emotion_goals(
+    State(st): State<MemoryState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let now = Utc::now().timestamp_millis();
+    let _ = now;
+    let db = st.main_db.lock().unwrap();
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    // POST 带 name ⇒ 设目标
+    if let Some(name) = b.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        let utility = b.get("utility").and_then(|v| v.as_f64());
+        let note = b.get("note").and_then(|v| v.as_str());
+        let r = crate::emotion_v1::set_goal(&db, name, utility, note);
+        return Json(json!({
+            "ok": true,
+            "name": r["name"],
+            "utility": r["utility"],
+            "created": r["created"],
+            "goals": crate::emotion_v1::list_goals(&db),
+        }))
+        .into_response();
+    }
+    // 没有 name 但是 POST ⇒ 400（正本 `if (!body.name) return 400`）
+    if b.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "name 必填" })),
+        )
+            .into_response();
+    }
+    Json(json!({ "ok": true, "goals": crate::emotion_v1::list_goals(&db) })).into_response()
+}
+
+async fn handle_emo2_agents(State(st): State<MemoryState>) -> Json<Value> {
+    Json(emotion::list_emotion_agents(&st.paths))
+}
+
+async fn handle_emo2_model() -> Json<Value> {
+    Json(json!({ "ok": true, "mode": "arithmetic-fallback", "loaded": false }))
+}
+
+async fn handle_checkup(State(st): State<MemoryState>) -> Json<Value> {
+    health(State(st)).await
+}
+
+// ═════════════════════════ 只读路由的 handler 外壳 ═════════════════════════
+// 真正的实现在 `readonly.rs`（正本行号都标在那里）。这里只做三件事：
+//   ① 取 Query 参数
+//   ② 按需拿库锁（主库 / 交接库）
+//   ③ 转成 Response
+//
+// ⚠️ 这些 handler 全部**不写库**。唯一的例外是 `/audit` —— 它会在读之前
+//    幂等建一次 `audit` 表，原因写在 `readonly::ensure_audit_table` 的注释里
+//    （正本 Node 在启动时建过，Rust 侧没有那一步，不补建的话全新库上
+//    `/audit` 会 500，而同样场景 Node 是 200 + 空列表）。
+
+async fn handle_card(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    readonly::handle_card(&main, &handover, &st.paths, &q)
+}
+
+/// `/where` —— 纯静态目录表，不碰库（正本 `lib/tree.mjs` 的 `TREE`）
+async fn handle_where(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    readonly::handle_where(&st.paths, q.get("path").map(String::as_str))
+}
+
+/// `/write-spec` —— 同上，只回答"这个目录接受哪些参数"
+async fn handle_write_spec(Query(q): Query<HashMap<String, String>>) -> Response {
+    readonly::handle_write_spec(q.get("path").map(String::as_str))
+}
+
+async fn handle_timeline(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    readonly::handle_timeline(&main, &handover, &q)
+}
+
+async fn handle_logs(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    readonly::handle_logs(&main, &q)
+}
+
+async fn handle_audit(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    readonly::handle_audit(&main, &handover, &q)
+}
+
+async fn handle_vectors(State(st): State<MemoryState>) -> Response {
+    let main = st.main_db.lock().unwrap();
+    readonly::handle_vectors(&main)
+}
+
+/// `/retrievers` —— 不是探测本机能力，是"注册表里注册了什么"（恒定两条）
+async fn handle_retrievers() -> Response {
+    readonly::handle_retrievers()
+}
+
+async fn handle_selfrecall(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    readonly::handle_selfrecall(&main, &q)
+}
+
+// ───────────────── 热度 / 遗忘曲线 / 多维检索 / 向量回填 / 重建缓存 ─────────────────
+
+/// `/heat` —— 热度排行与统计（**两个维度分开**：读过几次 vs 记忆强度）
+///
+/// ⚠️ 这里把 `(u16, Value)` 翻成 `Response` 的原因：正本这条路的失败形态是
+///    **500 `{"error":"datatype mismatch"}`**（`?limit=abc` ⇒ `Number()` 是 NaN
+///    ⇒ 绑进 `LIMIT ?` 被 SQLite 拒）。用 `Json<Value>` 返回就只能是 200，
+///    那等于把"参数错了"变成"参数对了但库是空的"。
+async fn handle_heat(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Response {
+    let main = st.main_db.lock().unwrap();
+    let (code, body) = crate::heat::handle_heat(&main, &q);
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(body)).into_response()
+}
+
+/// `/forgetting` —— 单条（给 id）/ 全库概览（不给 id）
+async fn handle_forgetting(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    let (code, body) = crate::heat::handle_forgetting(&main, &handover, &q);
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(body)).into_response()
+}
+
+/// `/multi` —— 一次返回 related / diverse / recent / 同类 四组
+///
+/// ⚠️ `query 必填` 是 **400**（正本 `if (!q) return send(res, 400, {error:'query 必填'})`），
+///    而且那个 400 的 body **只有 `error`**，没有 `ok:false` —— 跟别的接口不一样，照抄。
+async fn handle_multi(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    // `String(body.query || url.searchParams.get('q') || '').trim()`
+    let query = b
+        .get("query")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| q.get("q").map(String::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if query.is_empty() {
+        // ⚠️ 这条 400 的 body **不带 ok 字段**（正本 `send(res, 400, { error: 'query 必填' })`）。
+        //    别顺手加 `ok:false` —— 那会让"照抄形状"的调用方对不上。
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "query 必填" }))).into_response();
+    }
+
+    // `Math.min(Number(body.perGroup || q || 5), 20)`
+    let per_raw = b
+        .get("perGroup")
+        .and_then(|v| match v {
+            Value::Number(n) => n.as_f64().map(|x| x.to_string()),
+            Value::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| q.get("perGroup").cloned().filter(|s| !s.is_empty()));
+    let per_group = match crate::multi::parse_per_group(per_raw.as_deref()) {
+        Ok(n) => n,
+        // NaN / 小数绑进 LIMIT 是 `datatype mismatch`；正本走兜底 catch ⇒ 500
+        Err(()) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "datatype mismatch" })))
+                .into_response()
+        }
+    };
+
+    let category_hint = b
+        .get("category")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| q.get("category").cloned().filter(|s| !s.is_empty()));
+    // ⭐ 分域：`body.domain || q.domain || 'memory'`
+    let domain = b
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| q.get("domain").cloned().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "memory".to_string());
+
+    let data_root = st.paths.data_root.clone();
+    let models_root = models_root_of(&st);
+    // ⚠️ 检索在锁里跑：`multi` 要反复读 items（建 BM25 一次就要全表扫一遍），
+    //    放开锁会让同一条查询的两个不同步快照混在一个结果里。
+    let main = st.main_db.lock().unwrap();
+    let mut r = crate::multi::search_multi(
+        &main,
+        &data_root,
+        &models_root,
+        &query,
+        per_group as usize,
+        category_hint.as_deref(),
+        &domain,
+    );
+    // `logEventAs(db, 'multi', {q: q.slice(0,60), perGroup, took, domain})`
+    if let Value::Object(ref mut m) = r {
+        let took = m.get("tookMs").cloned().unwrap_or(json!(0));
+        let _ = main.execute(
+            "INSERT INTO events (ts, type, payload) VALUES (?, 'multi', ?)",
+            params![
+                Utc::now().timestamp_millis(),
+                json!({
+                    "q": query.chars().take(60).collect::<String>(),
+                    "perGroup": per_group,
+                    "took": took,
+                    "domain": domain,
+                    "who": "agent",
+                })
+                .to_string()
+            ],
+        );
+        m.insert("domain".into(), json!(domain));
+    }
+    Json(r).into_response()
+}
+
+/// `/embed/backfill` —— 批量补向量
+///
+/// ⚠️ 只有 POST（正本 `req.method === 'POST'`）；别的方法走末尾那条
+///    `404 {error:'not found', path}`，**不是 405**（理由见路由注册处那段注释）。
+async fn handle_embed_backfill(
+    State(st): State<MemoryState>,
+    method: axum::http::Method,
+    body: Option<Json<Value>>,
+) -> Response {
+    if method != axum::http::Method::POST {
+        return not_found_fallthrough("/embed/backfill");
+    }
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let data_root = st.paths.data_root.clone();
+    let models_root = models_root_of(&st);
+    let main = st.main_db.lock().unwrap();
+    let handover = st.handover_db.lock().unwrap();
+    let (code, payload) =
+        crate::backfill::handle_embed_backfill(&main, &handover, &b, &data_root, &models_root);
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(payload)).into_response()
+}
+
+/// `/reload` —— 重建索引缓存（外部改了库以后调）
+///
+/// ⚠️ 同样只有 POST；别的方法 404 而不是 405。
+async fn handle_reload(method: axum::http::Method) -> Response {
+    if method != axum::http::Method::POST {
+        return not_found_fallthrough("/reload");
+    }
+    let (code, body) = crate::backfill::handle_reload();
+    (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(body)).into_response()
+}
+
+/// `/budget` —— 这一轮进多少字（正本 `index.mjs:680`）
+///
+/// ⚠️ `sample` 里那个检索**必须是**与 `/recall` 同口径的混合检索（向量 + BM25 + RRF），
+///    因为它报的 `estimateChars` / `packedKept` 全是**按融合名次从前往后装**算出来的。
+///    自己另拼一条"差不多的"检索 = 造第二套名次 ⇒ 报的数跟真实检索对不上，而且不报错。
+///
+/// ⚠️ `q` 缺省是字面量 **`测试`**（不是空串）：没给 q 就试算"测试"这个词。
+async fn handle_budget(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let limits = crate::budget::limits_from_env();
+    // `url.searchParams.get('q') || '测试'` —— ⚠️ 空串也会落到 '测试'（JS 的 || 判假）
+    let query = q
+        .get("q")
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("测试")
+        .to_string();
+
+    let data_root = st.paths.data_root.clone();
+    let models_root = models_root_of(&st);
+    let top_k = limits.default_top_k;
+    let hits = {
+        let main = st.main_db.lock().unwrap();
+        // `limits.defaultTopK` 可能被环境变量设成小数 ⇒ 按 `usize` 取整（检索层只要条数）
+        let k = if top_k.is_finite() && top_k > 0.0 {
+            top_k as usize
+        } else {
+            5
+        };
+        crate::multi::hybrid_meta_for_budget(&main, &data_root, &models_root, &query, k)
+    };
+
+    // head 是 `COALESCE(summary_head,'')` —— 正本 `head: i.head || ''`
+    let est = crate::budget::estimate_recall_chars(
+        &hits,
+        limits.summary_head_chars,
+        20.0,
+    );
+    let (kept, omitted, packed_chars, _full) = crate::budget::pack_by_budget(
+        &hits,
+        limits.max_inline_chars,
+        limits.summary_head_chars,
+        20.0,
+    );
+
+    // `est > limits.maxInlineChars`
+    let verdict = if est as f64 > limits.max_inline_chars {
+        format!(
+            "超了 {} 字符，会少给 {} 条",
+            js_num_text(est as f64 - limits.max_inline_chars),
+            omitted
+        )
+    } else {
+        format!(
+            "装得下（用 {}/{}）",
+            js_num_text(est as f64),
+            js_num_text(limits.max_inline_chars)
+        )
+    };
+
+    Json(json!({
+        "ok": true,
+        "limits": limits.to_json(),
+        "sample": {
+            "query": query,
+            "hits": hits.len() as i64,
+            "estimateChars": est,
+            "packedKept": kept as i64,
+            "packedOmitted": omitted as i64,
+            "chars": packed_chars,
+        },
+        "verdict": verdict,
+        "note": "3.0 的预算是「这一轮进多少字」，不是「库里有几个字」",
+    }))
+    .into_response()
+}
+
+/// 数字的 JS 文本形态（拼 `verdict` 用）：整数不带小数点
+fn js_num_text(v: f64) -> String {
+    if v.is_finite() && v.fract() == 0.0 && v.abs() < 9.007_199_254_740_992e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+/// `/snapshot` —— 冻结快照（正本 `index.mjs:347`）
+///
+/// ⚠️ `ws` 缺省是 `DSH_DATA_HOME`（或 `dsh-data`）**把反斜杠换成斜杠**后的串 ——
+///    不是 memory_dir、也不是空串。这个默认值决定了"哪些 workspace 条目可见"。
+async fn handle_snapshot(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let ws = q.get("ws").map(|s| s.as_str()).filter(|s| !s.is_empty()).unwrap_or("").to_string();
+    let ws = if ws.is_empty() {
+        // `(process.env.DSH_DATA_HOME || 'dsh-data').replace(/\\/g, '/')`
+        let raw = std::env::var("DSH_DATA_HOME").unwrap_or_default();
+        let base = if raw.trim().is_empty() {
+            "dsh-data".to_string()
+        } else {
+            raw
+        };
+        base.replace('\\', "/")
+    } else {
+        ws
+    };
+    let ag = q.get("agent").map(|s| s.as_str()).unwrap_or("").to_string();
+    let db = st.main_db.lock().unwrap();
+    Json(crate::snapshot::snapshot_payload(&db, &st.paths.data_root, &ws, &ag))
+}
+
+/// `/remind` —— 维护提醒（正本 `index.mjs:1930`）
+///
+/// ⚠️ `reset` 判据是 `url.searchParams.get('reset') !== '0'` ——
+///    **不传也算 true**（会重置倒计时）。只有显式 `?reset=0` 才不打扰。
+async fn handle_remind(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    let reset = crate::remind::reset_from_query(q.get("reset").map(|s| s.as_str()));
+    Json(crate::remind::remind_payload(reset))
+}
+
+/// `POST /remove` —— 真删（正本 `index.mjs:2084`）
+///
+/// ⚠️ 方法守卫：正本是 `path === '/remove' && req.method === 'POST'`。
+///    非 POST 落到块尾的 404，不是 405。
+///
+/// ⚠️ 分库：先按"主库试查"定它属于哪个库，再用**那个库**的连接删。
+///    判据与正本一致（`findByIdEitherDb(...).name === 'handover.db'`）。
+async fn handle_remove(
+    State(st): State<MemoryState>,
+    method: axum::http::Method,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    if method != axum::http::Method::POST {
+        return not_found_fallthrough("/remove");
+    }
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let att_root = attachments_root(&st);
+    // `body.id != null` —— 注意 null 与"没给"都是假值
+    let has_id = b.get("id").map(|v| !v.is_null()).unwrap_or(false);
+    let in_handover = if has_id {
+        let id = b.get("id").and_then(|v| v.as_i64());
+        match id {
+            Some(n) => {
+                let in_main = {
+                    let main = st.main_db.lock().unwrap();
+                    main.query_row("SELECT id FROM items WHERE id = ?", params![n], |_| Ok(true))
+                        .unwrap_or(false)
+                };
+                if in_main {
+                    false
+                } else {
+                    let hdb = st.handover_db.lock().unwrap();
+                    hdb.query_row("SELECT id FROM items WHERE id = ?", params![n], |_| Ok(true))
+                        .unwrap_or(false)
+                }
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+
+    let (code, payload) = if in_handover {
+        let hdb = st.handover_db.lock().unwrap();
+        crate::removal::remove_item(&hdb, &att_root, &b)
+    } else {
+        let main = st.main_db.lock().unwrap();
+        crate::removal::remove_item(&main, &att_root, &b)
+    };
+    // ⚠️ `q` 只为对齐签名（正本这条不吃 query string）；显式丢弃避免 unused 告警
+    let _ = &q;
+    (
+        StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
+        Json(payload),
+    )
+        .into_response()
+}
+
+/// `/remember/classify` —— 分类试算（只读）
+async fn handle_remember_classify(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+    Json(crate::removal::classify_payload(q.get("text").map(|s| s.as_str())))
+}
+
+/// `/domain/sync` —— 按类目重算 memory/handover（幂等）
+///
+/// ⚠️ `write` 的判据是 **两个条件同时成立**：`?dry` 不为 `'1'` **且** 方法**不是 GET**。
+///    ⇒ `GET /domain/sync` 永远只算不改（哪怕没带 dry=1）。
+async fn handle_domain_sync(
+    State(st): State<MemoryState>,
+    method: axum::http::Method,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let dry = q.get("dry").map(|s| s.as_str() == "1").unwrap_or(false);
+    let write = crate::removal::domain_sync_write(dry, method == axum::http::Method::GET);
+    let db = st.main_db.lock().unwrap();
+    let r = crate::removal::sync_domain(&db, write);
+    let m = r.as_object().cloned().unwrap_or_default();
+    let mut out = serde_json::Map::new();
+    out.insert("ok".into(), json!(true));
+    for (k, v) in m {
+        out.insert(k, v);
+    }
+    out.insert(
+        "note".into(),
+        json!("交接＝类目以「交接」开头的；其余都是记忆"),
+    );
+    Json(Value::Object(out))
+}
+
+/// `/cloudsync/status` —— 云同步状态（正本 `index.mjs:367`）
+async fn handle_cloudsync_status() -> Json<Value> {
+    Json(crate::cloudsync::status_payload())
+}
+
+/// `/cloudsync/push` —— 手动推一次（正本 `index.mjs:370`）
+///
+/// ⚠️ 闸关着时回 `{ok:false, reason:'disabled', disabled:true}` 且**状态码 500**
+///    （正本 `send(res, r.ok ? 200 : 500, r)`）。这与"什么都没做"的直觉相反 ——
+///    照抄：关掉的实例被点了"推一下"，确实是一次失败。
+async fn handle_cloudsync_push(Query(q): Query<HashMap<String, String>>) -> Response {
+    let force = q.get("force").map(|s| s.as_str() == "1").unwrap_or(false);
+    let r = crate::cloudsync::push_once(force);
+    let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        },
+        Json(r),
+    )
+        .into_response()
+}
+
+/// `POST /marvis/pack` —— 派活（正本 `index.mjs:2388`）
+///
+/// ⚠️ 方法守卫同 `/remove`：非 POST ⇒ 404 not found，不是 405。
+/// ⚠️ 状态码是 `r.ok ? 200 : 400`（"没有待提炼的条目"是 **400**，不是 500）。
+async fn handle_marvis_pack(
+    State(st): State<MemoryState>,
+    method: axum::http::Method,
+    body: Option<Json<Value>>,
+) -> Response {
+    if method != axum::http::Method::POST {
+        return not_found_fallthrough("/marvis/pack");
+    }
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    // `body.limit` 交给 JS 语义数字（数字或字符串都认）
+    let limit = b.get("limit").and_then(|v| match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => crate::jscompat::js_number(s),
+        _ => None,
+    });
+    let category = b
+        .get("category")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let dry = b.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let root = crate::marvis::marvis_root();
+    let data_root = st.paths.data_root.clone();
+    let r = {
+        let main = st.main_db.lock().unwrap();
+        crate::marvis::pack_queued(&main, &data_root, &root, limit, category, dry)
+    };
+    // ⚠️ SQL 层炸了（NaN 的 limit 之类）正本是兜底 catch ⇒ 500
+    if r.get("__sqlError").and_then(|v| v.as_bool()) == Some(true)
+        || r.get("__fsError").and_then(|v| v.as_bool()) == Some(true)
+    {
+        let msg = r
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("internal error")
+            .to_string();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response();
+    }
+    let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        },
+        Json(r),
+    )
+        .into_response()
+}
+
+/// `/marvis/status` —— 队列状态（正本 `index.mjs:2396`）
+async fn handle_marvis_status() -> Response {
+    let root = crate::marvis::marvis_root();
+    Json(crate::marvis::queue_status(&root)).into_response()
+}
+
+/// `/marvis/result?batch=...` —— 读回一批结果（正本 `index.mjs:2400`）
+///
+/// ⚠️ 缺 `batch` 是 **400**，而且 body 只有 `{ok:false, error:'batch 必填'}`
+///    （这条带 `ok:false`，跟 `/multi` 那种裸 `{error}` 不同）。
+async fn handle_marvis_result(Query(q): Query<HashMap<String, String>>) -> Response {
+    let batch = q.get("batch").map(|s| s.as_str()).filter(|s| !s.is_empty());
+    let Some(batch) = batch else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "batch 必填" })),
+        )
+            .into_response();
+    };
+    let root = crate::marvis::marvis_root();
+    // ⚠️ 找不到批次也是 **200**（正本 `send(res, 200, readResult(...))`），
+    //    靠 body 里的 ok:false 表达"还没交回"。
+    Json(crate::marvis::read_result(&root, batch)).into_response()
+}
+
+/// 正本末尾那条兜底：`send(res, 404, { error: 'not found', path })`
+///
+/// ⚠️ body 里**只有** `error` 和 `path` 两个键，没有 `ok:false` ——
+///    跟 `/multi` 的 `query 必填` 一样，都是"不带 ok"的那一类。照抄。
+fn not_found_fallthrough(path: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "not found", "path": path })),
+    )
+        .into_response()
+}
+
+

@@ -10,6 +10,7 @@
 
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 // 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
 import crypto from 'node:crypto'
@@ -17,7 +18,9 @@ import crypto from 'node:crypto'
 import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 // 收尾提醒的判据与文案全在 lib/reminder.js（那份是从 3.0 移植的，文件头有完整出处）
 import {
-  REMINDER_DEFAULTS, classifyMemoryTool, newRoundState, sessionKeyOf, settleRound, reminderText,
+  REMINDER_DEFAULTS, DEFAULT_IDLE_WRAPUP_EXCLUDES, classifyMemoryTool,
+  newRoundState, sessionKeyOf, settleRound, reminderText,
+  isIdleWrapupExcluded, idleWrapupPromptText,
 } from './reminder.js'
 // B 站私信自动交接的判据（`docs/B站私信自动交接/README.md`），纯函数，接线在本文件
 import {
@@ -26,6 +29,8 @@ import {
 } from './bili-auto-handover.mjs'
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
+// 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
+import { collectDshWorkspaces } from './workspaces.mjs'
 
 export const name = 'console-host'
 
@@ -133,20 +138,29 @@ const DEFAULTS = {
    *    真跑起来一个文件都不写，而我还以为有日志可查（第一次验证就是这么扑空的）。
    */
   reminderDiagFile: null,
+  /** 5 分钟静默空闲自动收尾开关：未归档且未触发交接自动收尾的会话，静默满阈值唤醒收尾一次 */
+  idleWrapupEnabled: true,
+  /** 空闲自动收尾静默阈值（毫秒，默认 5 分钟） */
+  idleWrapupMs: 5 * 60 * 1000,
+  /** 空闲自动收尾扫描间隔（毫秒，默认 30 秒） */
+  idleWrapupScanMs: 30 * 1000,
+  /** 空闲自动收尾排除的工作区关键词列表（默认跳过上学区 schoolforbots 与维护区） */
+  idleWrapupExcludeWorkspaces: [...DEFAULT_IDLE_WRAPUP_EXCLUDES],
   /**
    * ⭐ 专用维护工作区（消化／做梦任务的落点）。
    *
-   * ⚠️ 为什么是**写死一个绝对路径**、不做成"当前工作区"：
-   *    维护任务要是插进正在做事的会话，那就跟用户定的「专门开一个工作区就为了不让
-   *    维护任务插到正在做的事中间」正好相反。所以它必须是**另一个**目录。
-   *    写成绝对路径而不是相对仓库：换磁盘布局时路径变了要人来改，
-   *    而"悄悄落到别处"比报错更难查。
-   *
-   * ⚠️ 空串＝不开这个功能（维护任务照旧能建、能领，只是没人被主动叫醒）。
+   * 留空时默认自动推导到统一控制台的通用维护取料区（优先使用后端返回的 `<dataRoot>/maintenance`，
+   * 回退到 `<仓库>/local/maintenance`）并自动建目录，天然在沙箱内且不污染 Git。
+   * 如需显式禁用维护通知轮询，可设为 `false`。
    */
   maintenanceWorkspace: '',
   /** 维护工作区那个会话的用途标记：绑定它时用这个 purpose，别跟 office 混 */
   maintenancePurpose: 'maintenance',
+  /**
+   * 每次收到新维护任务（提炼整理 / 做梦）时自动新建一个干净的维护会话并接管绑定，
+   * 避免长期复用同一个旧维护会话导致旧提示词与历史上下文越滚越脏。
+   */
+  freshMaintenanceSession: true,
   /**
    * ⭐ 维护任务的轮询间隔（毫秒）。0＝只靠开机那一次，不轮询。
    *
@@ -1003,7 +1017,20 @@ export function apply(ctx, rawConfig) {
   const remBucket = (key) => {
     let b = remStates.get(key)
     if (!b) {
-      b = { round: null, gate: { workedSinceRemind: 0, lastRemindAt: 0 }, pending: null, touchedAt: Date.now() }
+      b = {
+        round: null,
+        gate: { workedSinceRemind: 0, lastRemindAt: 0 },
+        pending: null,
+        touchedAt: Date.now(),
+        idle: {
+          sessionId: '',
+          workspace: '',
+          lastActiveAt: 0,
+          dirty: false,
+          triggered: false,
+          inIdleTurn: false,
+        },
+      }
       remStates.set(key, b)
       if (remStates.size > REM_STATE_CAP) {
         let oldestKey = null
@@ -1075,6 +1102,11 @@ export function apply(ctx, rawConfig) {
       const b = remBucket(key)
       if (!b.round) b.round = newRoundState(key, null)
       b.round.toolCalls++
+      if (b.idle && !b.idle.inIdleTurn) {
+        const sid = sessionIdOf(exec)
+        if (sid) b.idle.sessionId = sid
+        b.idle.lastActiveAt = Date.now()
+      }
       const r = classifyMemoryTool(exec && exec.name, exec && exec.arguments)
       // ⚠️ 写交接**不算**「已记过」：否则「写了交接 ⇒ 该补一句结论」永远进不去，
       //    会被"已记过"先挡掉（3.0 测试③抓到的逻辑矛盾，原样照抄结论）。
@@ -1097,15 +1129,55 @@ export function apply(ctx, rawConfig) {
       //    清在这里而不是注入时清 —— 注入一轮可能被调用好几次，
       //    在那里清会导致同一轮第二次组装就看不见了（3.0 原注）。
       b.pending = null
-      if (!b.round) return
+      const sid = sessionIdOf(payload)
+      const now = Date.now()
+      if (sid && b.idle) b.idle.sessionId = sid
+
+      // 如果这一轮正是空闲自动收尾唤醒本身，收尾后直接锁定，绝不再重新武装（防死循环）。
+      if (b.idle && b.idle.inIdleTurn) {
+        b.idle.inIdleTurn = false
+        b.idle.dirty = false
+        b.idle.triggered = true
+        b.round = null
+        remindDiag('idle_wrapup_done', { key, sessionId: b.idle.sessionId || sid || null })
+        return
+      }
+
+      if (!b.round) {
+        // 纯文字对话轮（无工具调用）也算用户来过说话：记录活跃时间并武装 5 分钟空闲检查
+        if (b.idle && (b.idle.sessionId || sid)) {
+          b.idle.lastActiveAt = now
+          b.idle.dirty = true
+          b.idle.triggered = false
+          const targetSid = b.idle.sessionId || sid
+          if (targetSid && !b.idle.workspace) {
+            resolveWorkspace(targetSid).then(({ cwd }) => { if (cwd) b.idle.workspace = cwd }).catch(() => {})
+          }
+        }
+        return
+      }
       const turn = payload && payload.turn
       b.round.turn = Number.isFinite(turn) ? turn : b.round.turn
 
-      const r = settleRound(b.round, b.gate, reminderPolicy(), Date.now())
+      const r = settleRound(b.round, b.gate, reminderPolicy(), now)
       b.gate = r.nextGate
       if (r.remind) {
         b.pending = r.code
         b.round.reminded = true
+      }
+
+      // 更新 5 分钟空闲自动收尾状态：
+      // 已写竞争档、已写交接、或已触发交接后自动收尾 ⇒ 本轮已收尾，不需要 5 分钟后再唤醒；
+      // 否则（普通干活/对话结束）⇒ 武装一次 5 分钟静默收尾（除非用户再回来说话，否则只触发一次）。
+      if (b.idle && (b.idle.sessionId || sid)) {
+        b.idle.lastActiveAt = now
+        const settledAlready = Boolean(b.round.wroteMemory || b.round.wroteHandover || r.code === 'handover')
+        b.idle.dirty = !settledAlready
+        b.idle.triggered = settledAlready
+        const targetSid = b.idle.sessionId || sid
+        if (targetSid && !b.idle.workspace) {
+          resolveWorkspace(targetSid).then(({ cwd }) => { if (cwd) b.idle.workspace = cwd }).catch(() => {})
+        }
       }
       remindDiag('turn_stop', {
         key,
@@ -1139,6 +1211,91 @@ export function apply(ctx, rawConfig) {
     } catch { return '' }
   }
 
+  /** 判断某 DSH 会话是否已被删除或归档（不依赖外挂插件，直接检查原生目录） */
+  const isSessionArchivedOrMissing = (sid) => {
+    if (!sid || !/^session-[0-9a-zA-Z_-]{8,}$/.test(sid)) return true
+    try {
+      const dshRoot = path.join(os.homedir(), '.dsh')
+      const sessionsRoot = process.env.DSH_SESSIONS_DIR || path.join(dshRoot, 'sessions')
+      // 检查是否已被归档到 dsh-session-archive
+      const archiveDir = path.join(dshRoot, 'dsh-session-archive')
+      if (fs.existsSync(archiveDir)) {
+        for (const ent of fs.readdirSync(archiveDir)) {
+          if (ent.includes(sid)) return true
+        }
+      }
+      // 检查会话目录是否仍存在于 sessions/ 下
+      if (fs.existsSync(sessionsRoot)) {
+        for (const ent of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue
+          if (fs.existsSync(path.join(sessionsRoot, ent.name, sid))) return false
+        }
+        return true
+      }
+    } catch { /* 读取失败时保守返回 false，不误杀 */ }
+    return false
+  }
+
+  /** 扫描并触发一次 5 分钟空闲自动收尾（单次触发，除非用户再回去说话） */
+  const scanIdleWrapups = async () => {
+    if (cfg.idleWrapupEnabled === false || st.stopped) return
+    const idleMs = Math.max(60_000, Number(cfg.idleWrapupMs) || (5 * 60 * 1000))
+    const excludes = Array.isArray(cfg.idleWrapupExcludeWorkspaces)
+      ? cfg.idleWrapupExcludeWorkspaces
+      : DEFAULT_IDLE_WRAPUP_EXCLUDES
+    const sc = ctx.get('sessionController')
+    if (!sc || typeof sc.prompt !== 'function') return
+    const now = Date.now()
+    for (const [key, b] of remStates.entries()) {
+      const idle = b && b.idle
+      if (!idle || !idle.dirty || idle.triggered || idle.inIdleTurn) continue
+      if (!idle.sessionId || !idle.lastActiveAt) continue
+      if (now - idle.lastActiveAt < idleMs) continue
+
+      let ws = idle.workspace
+      if (!ws) {
+        try {
+          const r = await resolveWorkspace(idle.sessionId)
+          if (r && r.cwd) { ws = r.cwd; idle.workspace = ws }
+        } catch { /* 查不到工作区时继续检查 */ }
+      }
+      // 跳过上学工作区（schoolforbots）、维护区及用户配置的排除目录
+      if (isIdleWrapupExcluded(ws, excludes)) {
+        idle.dirty = false
+        idle.triggered = true
+        remindDiag('idle_wrapup_excluded', { key, sessionId: idle.sessionId, workspace: ws })
+        continue
+      }
+      // 跳过已归档或已删除会话
+      if (isSessionArchivedOrMissing(idle.sessionId)) {
+        idle.dirty = false
+        idle.triggered = true
+        remindDiag('idle_wrapup_archived', { key, sessionId: idle.sessionId })
+        continue
+      }
+
+      // 先锁定状态防止重入或重复触发；之后除非用户再回去说话，否则永不重发
+      idle.triggered = true
+      idle.dirty = false
+      idle.inIdleTurn = true
+      try {
+        await sc.prompt({
+          requestId: `console-idle-wrapup-${idle.sessionId}-${idle.lastActiveAt}`,
+          sessionId: idle.sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text: idleWrapupPromptText() }],
+          clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        }, AbortSignal.timeout(15000))
+        remindDiag('idle_wrapup_sent', { key, sessionId: idle.sessionId, workspace: ws || null })
+      } catch (e) {
+        idle.inIdleTurn = false
+        remindDiag('idle_wrapup_failed', {
+          key, sessionId: idle.sessionId, error: String((e && e.message) || e),
+        })
+      }
+    }
+  }
+
   const registerReminder = () => {
     if (cfg.reminderEnabled === false) return null
     if (typeof ctx.on !== 'function') return null
@@ -1163,7 +1320,17 @@ export function apply(ctx, rawConfig) {
       remindDiag('no_context_service', {})
     }
 
+    let idleTimer = null
+    if (cfg.idleWrapupEnabled !== false) {
+      const scanMs = Math.max(10_000, Number(cfg.idleWrapupScanMs) || 30_000)
+      idleTimer = setInterval(() => {
+        scanIdleWrapups().catch(() => {})
+      }, scanMs)
+      if (typeof idleTimer.unref === 'function') idleTimer.unref()
+    }
+
     return () => {
+      if (idleTimer) { try { clearInterval(idleTimer) } catch { /* 已清 */ } idleTimer = null }
       for (const off of offs) { try { off() } catch { /* 已释放 */ } }
     }
   }
@@ -1586,7 +1753,12 @@ export function apply(ctx, rawConfig) {
   }
 
   async function doPullMaintenanceNotices() {
-    if (!cfg.maintenanceWorkspace) return { ok: false, reason: 'disabled' }
+    if (cfg.maintenanceWorkspace === false) return { ok: false, reason: 'disabled' }
+    const defaultMaintDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../local/maintenance')
+    const maintWorkspace = (typeof cfg.maintenanceWorkspace === 'string' && cfg.maintenanceWorkspace.trim())
+      ? cfg.maintenanceWorkspace.trim()
+      : defaultMaintDir
+    try { fs.mkdirSync(maintWorkspace, { recursive: true }) } catch { /* 建目录失败后面照常报错 */ }
     try {
       const mb = await memoryBase()
       if (!mb) return { ok: false, reason: 'no-memory-backend' }
@@ -1617,15 +1789,21 @@ export function apply(ctx, rawConfig) {
         const binding = reply.data.bindings.find(
           (entry) => entry?.agentId === cfg.agentId && entry.purpose === cfg.maintenancePurpose,
         )
-        target = binding?.sessionId || null
+        const prevSessionId = binding?.sessionId || null
+        const wantFresh = cfg.freshMaintenanceSession !== false
         sc = ctx.get('sessionController')
-        if (target) {
+        if (!wantFresh && prevSessionId) {
+          target = prevSessionId
           unboundMaintenanceSession = null
         } else if (!sc || typeof sc.create !== 'function' || typeof sc.prompt !== 'function') {
-          targetErr = 'no-session-controller'
+          if (prevSessionId && sc && typeof sc.prompt === 'function') {
+            target = prevSessionId
+          } else {
+            targetErr = 'no-session-controller'
+          }
         } else {
           if (!unboundMaintenanceSession) {
-            const made = await sc.create({ cwd: cfg.maintenanceWorkspace })
+            const made = await sc.create({ cwd: maintWorkspace })
             const id = made?.sessionId || made?.session?.id || made?.id
             if (typeof id !== 'string' || !id) throw new Error('create-returned-no-session')
             unboundMaintenanceSession = id
@@ -1651,28 +1829,71 @@ export function apply(ctx, rawConfig) {
           }
           target = sessionId
           unboundMaintenanceSession = null
+          // 新维护会话成功接管绑定后，直接清理 DSH 原生会话目录下的旧维护会话文件夹
+          // （~/.dsh/sessions/<workspace>/<prevSessionId>），不依赖任何外挂删除插件。
+          if (prevSessionId && prevSessionId !== sessionId && /^session-[0-9a-zA-Z_-]{8,}$/.test(prevSessionId)) {
+            const sessionsRoot = process.env.DSH_SESSIONS_DIR
+              || path.join(os.homedir(), '.dsh', 'sessions')
+            try {
+              if (fs.existsSync(sessionsRoot)) {
+                let removed = 0
+                for (const ent of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+                  if (!ent.isDirectory()) continue
+                  const targetDir = path.join(sessionsRoot, ent.name, prevSessionId)
+                  if (fs.existsSync(targetDir)) {
+                    fs.rmSync(targetDir, { recursive: true, force: true })
+                    removed += 1
+                  }
+                }
+                if (removed > 0) {
+                  say(`已清理旧维护会话目录（${removed} 处）：`, prevSessionId)
+                }
+              }
+            } catch (e) {
+              warn('清理旧维护会话目录失败（不影响新任务投递）：', prevSessionId, String(e?.message || e))
+            }
+          }
         }
       } catch (e) {
         targetErr = String(e?.message || e)
       }
 
+      const renderMaintPrompt = async (n) => {
+        // 优先从后端通用接口拉取同一套 Git 正本渲染结果（保证所有宿主口径完全一致）
+        try {
+          const pr = await fetch(`${mb}/tasks/${encodeURIComponent(n.task_id)}/prompt`, {
+            headers: { 'x-mem3-agent': cfg.agentId },
+            signal: AbortSignal.timeout(4000),
+          })
+          if (pr.ok) {
+            const pj = await pr.json()
+            if (pj?.ok && typeof pj.prompt === 'string' && pj.prompt.trim()) {
+              return pj.prompt.trim()
+            }
+          }
+        } catch { /* 旧后端或超时时无缝回退本地 Git 正本 */ }
+        const isDream = String(n.kind || '') === 'dream'
+        const fileName = isDream ? 'maint-dream.md' : 'maint-digest.md'
+        let tpl = ''
+        try {
+          tpl = fs.readFileSync(new URL(`../../../prompts/${fileName}`, import.meta.url), 'utf8').trim()
+        } catch {
+          tpl = isDream
+            ? '【维护任务 · 静态层做梦回看（dream）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 逐条判定（revive/keep/rewrite/merge/archive）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply → POST /tasks/{{taskId}}/complete 自行收官。'
+            : '【维护任务 · 竞争档提炼整理（digest）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 自主判断归属（进特定 Agent 永久层 / 共享永久层 / 静态层热区 / 归档）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply → POST /tasks/{{taskId}}/complete 自行收官。'
+        }
+        const filled = tpl
+          .replaceAll('{{taskId}}', String(n.task_id || ''))
+          .replaceAll('{{total}}', String(n.total ?? 0))
+          .replaceAll('{{memoryBase}}', String(mb || ''))
+          .replaceAll('{{agentId}}', String(cfg.agentId || ''))
+        return addressTemplate(filled)
+      }
+
       let delivered = 0
       let deliveryError = targetErr
       for (const n of pending) {
-        // ⚠️ 2026-11-19 改（P1 / P5）：这条原来让**两种任务都**「按《消化作业单》处理」，
-        //    而那份作业单通篇讲竞争档／`/buffer`，开篇第一句就是"不许碰静态层"——
-        //    做梦这一桶**全是静态层**。照着读的人会愣一次（实撞：2026-11-19 那轮读到那句以为拿错料）。
-        //    ⇒ 按 kind 分两句，各自指向自己的作业单；并且把**身份头**写进来
-        //      （不给 x-mem3-agent 会回 400 no-identity，报错文案是"情绪要有主人"，
-        //       跟"领取"毫无关系，极难联想 —— 这是 P1）。
-        const isDream = String(n.kind || '') === 'dream'
-        const howto = isDream
-          ? '领到之后按《做梦作业单》处理（这一桶全是静态层，"不许碰静态层"那条不适用），'
-          : '领到之后按《消化作业单》处理，'
-        const line = `【维护任务 ${n.kind}】${n.task_id}（${n.total || 0} 条候选）。`
-          + `请先 POST /tasks/${n.task_id}/claim 领取（请求头带 x-mem3-agent: ${cfg.agentId}，不给会回 400 no-identity）。`
-          + `${howto}交回 POST /tasks/${n.task_id}/submit。`
-          + (isDream ? '落地走 POST /tasks/<id>/apply，别调 complete 假装应用过了。' : '')
+        const line = await renderMaintPrompt(n)
         let ok = false
         let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
         let code = targetErr ? 'no-session' : null
@@ -1929,6 +2150,17 @@ export function apply(ctx, rawConfig) {
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
+    if (req.method === 'GET' && url.pathname === '/console/status') {
+      return jsonRes(res, 200, { ok: true, state: snapshot() })
+    }
+    if (req.method === 'GET' && url.pathname === '/console/workspaces') {
+      try {
+        const workspaces = collectDshWorkspaces()
+        return jsonRes(res, 200, { ok: true, agentId: cfg.agentId, updatedAt: Date.now(), workspaces })
+      } catch (e) {
+        return jsonRes(res, 500, { ok: false, error: String(e?.message || e), workspaces: [] })
+      }
+    }
     if (req.method !== 'POST') return jsonRes(res, 405, { ok: false, error: '只收 POST' })
     let body = {}
     try { body = await readBody(req) } catch (e) { return jsonRes(res, 400, { ok: false, error: String(e.message || e) }) }
@@ -1979,6 +2211,14 @@ export function apply(ctx, rawConfig) {
       }
       case '/console/status': {
         return jsonRes(res, 200, { ok: true, state: snapshot() })
+      }
+      case '/console/workspaces': {
+        try {
+          const workspaces = collectDshWorkspaces()
+          return jsonRes(res, 200, { ok: true, agentId: cfg.agentId, updatedAt: Date.now(), workspaces })
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, error: String(e?.message || e), workspaces: [] })
+        }
       }
       /**
        * 换会话 —— **由统一 MCP 调进来**（2026-11-22 用户定：统一走 MCP，不走插件装工具）。
@@ -2318,6 +2558,18 @@ export function apply(ctx, rawConfig) {
       //    ⚠️ 不等它（放在最后、不 await），免得网络慢把启动流程拖住；
       //    section 的 text() 先给空串，这份一到就自动生效。
       fetchInjectText(null).catch(() => {})
+      const pushWorkspacesSnapshot = async () => {
+        try {
+          const workspaces = collectDshWorkspaces()
+          await call(`/agents/${encodeURIComponent(cfg.agentId)}/workspaces`, {
+            method: 'POST',
+            body: { workspaces, updatedAt: Date.now() },
+            timeoutMs: 4000,
+          })
+        } catch { /* 上报失败绝不影响主流程 */ }
+      }
+      // 顺手把本机 DSH 工作区与会话快照发给后端缓存
+      pushWorkspacesSnapshot().catch(() => {})
       // ⭐ 顺手清一次维护通知：开机时后端可能已经攒着几件等着投的
       //    （关机期间建的任务、或上次投递失败的）。失败只记日志。
       pullMaintenanceNotices().catch(() => {})
@@ -2327,6 +2579,7 @@ export function apply(ctx, rawConfig) {
       if (pollMs > 0 && !st.maintTimer) {
         st.maintTimer = setInterval(() => {
           pullMaintenanceNotices().catch(() => {})
+          pushWorkspacesSnapshot().catch(() => {})
         }, Math.max(15000, pollMs))
         if (typeof st.maintTimer.unref === 'function') st.maintTimer.unref()
       }
