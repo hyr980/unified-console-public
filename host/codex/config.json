@@ -1,0 +1,14 @@
+{
+  "agentId": "codex",
+  "nick": "Codex",
+  "model": "",
+  "consoleHost": "127.0.0.1",
+  "consolePort": 19395,
+  "officePort": 8787,
+  "memoryPort": 19391,
+  "callbackHost": "127.0.0.1",
+  "callbackPort": 19393,
+  "verifyWaitMs": 6000,
+  "queueTimeoutMs": 20000,
+  "knownSessions": []
+}

@@ -1,0 +1,7 @@
+{
+  "name": "@console/antigravity-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unified Console 4.0 host adapter plugin for Antigravity"
+}

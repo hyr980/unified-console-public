@@ -1,0 +1,24 @@
+{
+  "name": "unified-console",
+  "version": "4.0.0",
+  "private": true,
+  "description": "本地多 Agent 协作控制台：办公室、记忆库与 B 站后端统一在一个 MCP 服务后面。",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "dev": "node tools/dev.mjs",
+    "dev:status": "node tools/dev.mjs --status",
+    "dev:stop": "node tools/dev.mjs --stop",
+    "test": "node tools/run-all.mjs",
+    "start": "node supervisor/index.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "agent",
+    "memory",
+    "office"
+  ],
+  "license": "MIT"
+}

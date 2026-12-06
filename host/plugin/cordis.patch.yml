@@ -1,0 +1,5 @@
+# @dsh/console-host —— bundle 层补丁
+# 由 plugin_manager install_bundle 应用；不触碰 profile 层 cordis.patch.yml 的其它条目。
+- insert:
+    - id: console-host
+      name: '@dsh/console-host'

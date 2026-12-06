@@ -1,0 +1,48 @@
+name: Bug 报告
+description: 报告一个问题
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 实际表现，附上关键日志或报错
+    validations:
+      required: true
+
+  - type: textarea
+    id: expect
+    attributes:
+      label: 期望是什么
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 从启动到出问题的完整步骤
+      placeholder: |
+        1. node tools/dev.mjs
+        2. 调 console_status
+        3. ...
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: node --version 与仓库 commit
+    validations:
+      required: true
+
+  - type: dropdown
+    id: host
+    attributes:
+      label: 涉及的宿主
+      multiple: true
+      options:
+        - DSH
+        - Codex
+        - Antigravity
+        - 桌面端
+        - 不涉及宿主

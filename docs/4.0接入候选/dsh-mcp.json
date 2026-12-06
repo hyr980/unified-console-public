@@ -1,0 +1,11 @@
+{
+  "command": "<NODE_EXE>",
+  "args": ["<REPO_ROOT>/control/mcp.mjs"],
+  "env": {
+    "CONSOLE_AGENT_ID": "fish",
+    "CONSOLE_PORT": "19396",
+    "OFFICE_PORT": "19399",
+    "MEM3_PORT": "19398",
+    "CONSOLE_DATA_ROOT": "<REPO_ROOT>/.dev/hostproof/data"
+  }
+}

@@ -1,0 +1,331 @@
+<Page
+  x:Class="UnifiedConsole.Desktop.Views.Pages.OverviewPage"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+  xmlns:local="clr-namespace:UnifiedConsole.Desktop.Views.Pages"
+  xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+  Title="概览"
+  d:DataContext="{d:DesignInstance local:OverviewPage, IsDesignTimeCreatable=False}"
+  Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+  ScrollViewer.CanContentScroll="False"
+  mc:Ignorable="d"
+>
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="16,12,16,24">
+      <!-- Top Header & Global Controls -->
+      <Border
+        Padding="18"
+        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+        BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+        BorderThickness="1"
+        CornerRadius="10"
+      >
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+
+          <StackPanel>
+            <StackPanel Orientation="Horizontal">
+              <TextBlock FontSize="20" FontWeight="SemiBold" Text="控制台概览" />
+              <Border
+                Margin="12,0,0,0"
+                Padding="8,3"
+                VerticalAlignment="Center"
+                Background="#263B82F6"
+                CornerRadius="6"
+              >
+                <TextBlock FontSize="11.5" Foreground="#93C5FD" Text="{Binding ViewModel.EnvironmentBanner}" />
+              </Border>
+            </StackPanel>
+            <TextBlock
+              Margin="0,6,0,0"
+              FontSize="12.5"
+              Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+              Text="关闭窗口仅退出桌面界面，后台托管与两路后端保持独立运行；仅点「停止全部」才下线服务。"
+            />
+            <TextBlock
+              Margin="0,4,0,0"
+              FontSize="11.5"
+              Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+              Text="{Binding ViewModel.DataRootText, StringFormat='数据目录：{0}'}"
+            />
+          </StackPanel>
+
+          <StackPanel Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
+            <ui:Button
+              Margin="0,0,8,0"
+              Appearance="Primary"
+              Command="{Binding ViewModel.EnsureServicesCommand}"
+              Content="启动 / 确保运行"
+              Icon="{ui:SymbolIcon Play24}"
+              IsEnabled="{Binding ViewModel.IsBusy, Converter={StaticResource InverseBool}}"
+            />
+            <ui:Button
+              Margin="0,0,8,0"
+              Command="{Binding ViewModel.StopAllServicesCommand}"
+              Content="停止全部"
+              Icon="{ui:SymbolIcon Stop24}"
+            />
+            <ui:Button
+              Command="{Binding ViewModel.RefreshCommand}"
+              Content="刷新"
+              Icon="{ui:SymbolIcon ArrowClockwise24}"
+            />
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <TextBlock
+        Margin="4,10,0,0"
+        FontSize="12.5"
+        Foreground="#F0B232"
+        Text="{Binding ViewModel.ActionMessage}"
+        Visibility="{Binding ViewModel.ActionMessage, Converter={StaticResource StringNotEmptyToVis}}"
+      />
+
+      <!-- Three Service Cards -->
+      <Grid Margin="0,14,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="12" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="12" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Control Supervisor Card -->
+        <Border
+          Grid.Column="0"
+          Padding="16"
+          Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+          BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+          BorderThickness="1"
+          CornerRadius="10"
+        >
+          <StackPanel>
+            <StackPanel Orientation="Horizontal">
+              <Ellipse
+                Width="10"
+                Height="10"
+                Margin="0,0,8,0"
+                Fill="{Binding ViewModel.IsControlOnline, Converter={StaticResource OnlineToBrush}}"
+              />
+              <TextBlock FontSize="15" FontWeight="SemiBold" Text="控制面托管 (Supervisor)" />
+            </StackPanel>
+            <TextBlock
+              Margin="0,8,0,0"
+              FontSize="18"
+              FontWeight="Bold"
+              Text="{Binding ViewModel.ControlPhaseText}"
+            />
+            <TextBlock
+              Margin="0,4,0,0"
+              FontSize="12"
+              Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+              Text="{Binding ViewModel.ControlDetailText}"
+              TextWrapping="Wrap"
+            />
+          </StackPanel>
+        </Border>
+
+        <!-- Office Backend Card -->
+        <Border
+          Grid.Column="2"
+          Padding="16"
+          Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+          BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+          BorderThickness="1"
+          CornerRadius="10"
+        >
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <Ellipse
+                  Width="10"
+                  Height="10"
+                  Margin="0,0,8,0"
+                  Fill="{Binding ViewModel.OfficePhase, Converter={StaticResource PhaseToBrush}}"
+                />
+                <TextBlock FontSize="15" FontWeight="SemiBold" Text="办公室后端 (Office)" />
+              </StackPanel>
+              <TextBlock
+                Margin="0,8,0,0"
+                FontSize="18"
+                FontWeight="Bold"
+                Text="{Binding ViewModel.OfficePhase}"
+              />
+              <TextBlock
+                Margin="0,4,0,0"
+                FontSize="12"
+                Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                Text="{Binding ViewModel.OfficeStatusDetail}"
+                TextWrapping="Wrap"
+              />
+              <TextBlock
+                Margin="0,6,0,0"
+                FontSize="11.5"
+                Foreground="#F23F43"
+                Text="{Binding ViewModel.OfficeError}"
+                TextWrapping="Wrap"
+                Visibility="{Binding ViewModel.OfficeError, Converter={StaticResource StringNotEmptyToVis}}"
+              />
+            </StackPanel>
+            <ui:Button
+              Grid.Row="1"
+              Margin="0,12,0,0"
+              HorizontalAlignment="Left"
+              Command="{Binding ViewModel.RetryServiceCommand}"
+              CommandParameter="office"
+              Content="单路重试办公室"
+              Icon="{ui:SymbolIcon ArrowClockwise20}"
+            />
+          </Grid>
+        </Border>
+
+        <!-- Memory Backend Card -->
+        <Border
+          Grid.Column="4"
+          Padding="16"
+          Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+          BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+          BorderThickness="1"
+          CornerRadius="10"
+        >
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="*" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <StackPanel>
+              <StackPanel Orientation="Horizontal">
+                <Ellipse
+                  Width="10"
+                  Height="10"
+                  Margin="0,0,8,0"
+                  Fill="{Binding ViewModel.MemoryPhase, Converter={StaticResource PhaseToBrush}}"
+                />
+                <TextBlock FontSize="15" FontWeight="SemiBold" Text="记忆库后端 (Memory)" />
+              </StackPanel>
+              <TextBlock
+                Margin="0,8,0,0"
+                FontSize="18"
+                FontWeight="Bold"
+                Text="{Binding ViewModel.MemoryPhase}"
+              />
+              <TextBlock
+                Margin="0,4,0,0"
+                FontSize="12"
+                Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                Text="{Binding ViewModel.MemoryStatusDetail}"
+                TextWrapping="Wrap"
+              />
+              <TextBlock
+                Margin="0,6,0,0"
+                FontSize="11.5"
+                Foreground="#F23F43"
+                Text="{Binding ViewModel.MemoryError}"
+                TextWrapping="Wrap"
+                Visibility="{Binding ViewModel.MemoryError, Converter={StaticResource StringNotEmptyToVis}}"
+              />
+            </StackPanel>
+            <ui:Button
+              Grid.Row="1"
+              Margin="0,12,0,0"
+              HorizontalAlignment="Left"
+              Command="{Binding ViewModel.RetryServiceCommand}"
+              CommandParameter="memory"
+              Content="单路重试记忆库"
+              Icon="{ui:SymbolIcon ArrowClockwise20}"
+            />
+          </Grid>
+        </Border>
+      </Grid>
+
+      <!-- Registered Agents Roster -->
+      <Border
+        Margin="0,16,0,0"
+        Padding="18"
+        Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+        BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+        BorderThickness="1"
+        CornerRadius="10"
+      >
+        <StackPanel>
+          <Grid Margin="0,0,0,12">
+            <TextBlock FontSize="16" FontWeight="SemiBold" Text="已注册 Agent 与会话绑定概览" />
+            <ui:Button
+              HorizontalAlignment="Right"
+              Command="{Binding ViewModel.OpenOfficeBindingCommand}"
+              Content="去办公室管理绑定"
+              Icon="{ui:SymbolIcon Open20}"
+            />
+          </Grid>
+
+          <ItemsControl ItemsSource="{Binding ViewModel.Agents}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <Border
+                  Margin="0,0,0,8"
+                  Padding="12"
+                  Background="{DynamicResource DcChannelPaneBrush}"
+                  BorderBrush="{DynamicResource DcBorderBrush}"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                >
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="220" />
+                      <ColumnDefinition Width="*" />
+                      <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel>
+                      <TextBlock FontSize="14" FontWeight="SemiBold" Text="{Binding DisplayName}" />
+                      <TextBlock FontSize="11.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding Id, StringFormat='ID: {0}'}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                      <TextBlock FontSize="12" Text="{Binding OfficeBindingSummary}" />
+                      <TextBlock FontSize="11.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding HostsSummary, StringFormat='宿主端点: {0}'}" />
+                      <TextBlock FontSize="11" Foreground="#949BA4" Text="{Binding McpStatusText, StringFormat='MCP 状态: {0}'}" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" VerticalAlignment="Center" Orientation="Horizontal">
+                      <ui:Button
+                        Margin="0,0,6,0"
+                        Command="{Binding DataContext.ViewModel.OpenOfficeBindingCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                        CommandParameter="{Binding Id}"
+                        Content="改绑会话"
+                      />
+                      <ui:Button
+                        Command="{Binding DataContext.ViewModel.OpenAgentPermanentLayerCommand, RelativeSource={RelativeSource AncestorType=Page}}"
+                        CommandParameter="{Binding Id}"
+                        Content="永久层"
+                      />
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+
+          <TextBlock
+            Margin="0,6,0,0"
+            FontSize="12"
+            Foreground="{DynamicResource DcMutedTextBrush}"
+            Text="暂无已登记的 Agent（点击上方「启动 / 确保运行」或让宿主插件上报一次会话后刷新）。"
+            Visibility="{Binding ViewModel.Agents.Count, Converter={StaticResource ZeroToVis}}"
+          />
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</Page>

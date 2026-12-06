@@ -1,0 +1,11 @@
+[mcp_servers.unified_console_v4]
+command = '<NODE_EXE>'
+args = ['<REPO_ROOT>/control/mcp.mjs']
+enabled = true
+
+[mcp_servers.unified_console_v4.env]
+CONSOLE_AGENT_ID = "codex"
+CONSOLE_PORT = "19396"
+OFFICE_PORT = "19399"
+MEM3_PORT = "19398"
+CONSOLE_DATA_ROOT = '<REPO_ROOT>/.dev/hostproof/data'

@@ -1,0 +1,360 @@
+<Page
+  x:Class="UnifiedConsole.Desktop.Views.Pages.MemoryPage"
+  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+  xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+  xmlns:local="clr-namespace:UnifiedConsole.Desktop.Views.Pages"
+  xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+  Title="记忆库"
+  d:DataContext="{d:DesignInstance local:MemoryPage, IsDesignTimeCreatable=False}"
+  Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+  ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+  ScrollViewer.VerticalScrollBarVisibility="Disabled"
+  mc:Ignorable="d"
+>
+  <Grid Height="{Binding ActualHeight, RelativeSource={RelativeSource AncestorType=Page}}" Margin="0">
+    <Grid Margin="12,8,12,12">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+    </Grid.RowDefinitions>
+
+    <!-- Top Agent Context & Sub-tab Header -->
+    <Border
+      Padding="14,10"
+      Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+      BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}"
+      BorderThickness="1"
+      CornerRadius="10"
+    >
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+          <TextBlock VerticalAlignment="Center" FontSize="17" FontWeight="SemiBold" Text="记忆库" />
+          <TextBlock Margin="16,0,6,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="当前视角:" />
+          <ComboBox Width="150" ItemsSource="{Binding ViewModel.AgentOptions}" SelectedItem="{Binding ViewModel.SelectedAgentContext}" />
+        </StackPanel>
+
+        <StackPanel HorizontalAlignment="Right" DockPanel.Dock="Right" Orientation="Horizontal">
+          <ui:Button Margin="0,0,6,0" Appearance="{Binding ViewModel.IsSearchTab, Converter={StaticResource BoolToAppearance}}" Command="{Binding ViewModel.SwitchTabCommand}" CommandParameter="search" Content="共享检索与目录" />
+          <ui:Button Margin="0,0,6,0" Appearance="{Binding ViewModel.IsPermanentTab, Converter={StaticResource BoolToAppearance}}" Command="{Binding ViewModel.SwitchTabCommand}" CommandParameter="permanent" Content="永久层 (实时读取)" />
+          <ui:Button Appearance="{Binding ViewModel.IsJobsTab, Converter={StaticResource BoolToAppearance}}" Command="{Binding ViewModel.SwitchTabCommand}" CommandParameter="jobs" Content="整理与做梦" />
+        </StackPanel>
+      </DockPanel>
+    </Border>
+
+    <!-- Tab 1: Shared Search, Categories, Detail & Catalog Preview (Real API) -->
+    <Grid Grid.Row="1" Margin="0,10,0,0" Visibility="{Binding ViewModel.IsSearchTab, Converter={StaticResource BoolToVis}}">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+
+      <Border Padding="10" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8">
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="Auto" />
+          </Grid.ColumnDefinitions>
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Margin="0,0,6,0" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource DcMutedTextBrush}" Text="域:" />
+            <ComboBox Width="115" Margin="0,0,8,0" ItemsSource="{Binding ViewModel.DomainOptions}" SelectedItem="{Binding ViewModel.SelectedDomain}" />
+          </StackPanel>
+          <ui:TextBox
+            Grid.Column="1"
+            Margin="0,0,8,0"
+            KeyDown="SearchBox_OnKeyDown"
+            PlaceholderText="输入关键词按语义/全文检索（Enter 查询），或从左侧选类目浏览..."
+            Text="{Binding ViewModel.SearchQuery, UpdateSourceTrigger=PropertyChanged}"
+          />
+          <StackPanel Grid.Column="2" Orientation="Horizontal">
+            <ui:Button Margin="0,0,6,0" Appearance="Primary" Command="{Binding ViewModel.SearchCommand}" Content="检索 (/recall)" Icon="{ui:SymbolIcon Search20}" />
+            <ui:Button Margin="0,0,6,0" Command="{Binding ViewModel.LoadCategoriesCommand}" Content="刷新类目" />
+            <ui:Button Command="{Binding ViewModel.PreviewCatalogCommand}" Content="总索引预览" />
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <Grid Grid.Row="1" Margin="0,10,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="200" />
+          <ColumnDefinition Width="320" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <!-- Categories -->
+        <Border Grid.Column="0" Background="{DynamicResource DcChannelPaneBrush}" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="1" CornerRadius="8,0,0,8">
+          <DockPanel>
+            <TextBlock Margin="12,10,12,6" DockPanel.Dock="Top" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource DcMutedTextBrush}" Text="类目列表 (/list)" />
+            <ListBox
+              Background="Transparent"
+              BorderThickness="0"
+              ItemContainerStyle="{StaticResource DcListItemStyle}"
+              ItemsSource="{Binding ViewModel.Categories}"
+              SelectedItem="{Binding ViewModel.SelectedCategory}"
+            >
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <DockPanel Margin="4,4">
+                    <TextBlock DockPanel.Dock="Right" FontSize="11" Foreground="#949BA4" Text="{Binding Count}" />
+                    <TextBlock FontSize="12.5" Text="{Binding Category}" TextTrimming="CharacterEllipsis" />
+                  </DockPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </DockPanel>
+        </Border>
+
+        <!-- Search / Category Hits -->
+        <Border Grid.Column="1" Background="#26282D" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="0,1,1,1">
+          <DockPanel>
+            <TextBlock Margin="12,10,12,6" DockPanel.Dock="Top" FontSize="11.5" Foreground="{DynamicResource DcMutedTextBrush}" Text="{Binding ViewModel.SearchStatus}" TextTrimming="CharacterEllipsis" />
+            <ListBox
+              Background="Transparent"
+              BorderThickness="0"
+              ItemContainerStyle="{StaticResource DcListItemStyle}"
+              ItemsSource="{Binding ViewModel.SearchResults}"
+              SelectedItem="{Binding ViewModel.SelectedHit}"
+            >
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel Margin="4,6">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" FontSize="10.5" Foreground="#7AA2F7" Text="{Binding ScoreText}" />
+                      <TextBlock FontSize="13" FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                    <TextBlock Margin="0,3,0,0" FontSize="11.5" Foreground="#B5BAC1" MaxHeight="36" Text="{Binding Head}" TextTrimming="CharacterEllipsis" TextWrapping="Wrap" />
+                    <StackPanel Margin="0,3,0,0" Orientation="Horizontal">
+                      <TextBlock FontSize="11" Foreground="#949BA4" Text="{Binding AuthorDisplay, StringFormat='署名: {0}'}" />
+                      <TextBlock Margin="8,0,0,0" FontSize="11" Foreground="#7A818B" Text="{Binding Category}" />
+                    </StackPanel>
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </DockPanel>
+        </Border>
+
+        <!-- Entry Detail (/get?id=) -->
+        <Border Grid.Column="2" Padding="14" Background="{DynamicResource DcChatCanvasBrush}" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="0,1,1,1" CornerRadius="0,8,8,0">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <StackPanel Margin="0,0,0,10">
+              <TextBlock FontSize="16" FontWeight="Bold" Text="{Binding ViewModel.SelectedDetail.Title, FallbackValue='点击左侧条目查看详情'}" TextWrapping="Wrap" />
+              <WrapPanel Margin="0,6,0,0" Visibility="{Binding ViewModel.SelectedDetail, Converter={StaticResource NotNullToVis}}">
+                <Border Margin="0,0,6,4" Padding="7,2" Background="#335865F2" CornerRadius="4">
+                  <TextBlock FontSize="11.5" Foreground="#AEB7FF" Text="{Binding ViewModel.SelectedDetail.AuthorDisplay, StringFormat='署名: {0}'}" />
+                </Border>
+                <Border Margin="0,0,6,4" Padding="7,2" Background="#333BA55C" CornerRadius="4">
+                  <TextBlock FontSize="11.5" Foreground="#86EFAC" Text="{Binding ViewModel.SelectedDetail.Source, StringFormat='来源: {0}'}" />
+                </Border>
+                <Border Margin="0,0,6,4" Padding="7,2" Background="#2E323A" CornerRadius="4">
+                  <TextBlock FontSize="11.5" Foreground="#B5BAC1" Text="{Binding ViewModel.SelectedDetail.Category, StringFormat='类目: {0}'}" />
+                </Border>
+                <Border Margin="0,0,6,4" Padding="7,2" Background="#2E323A" CornerRadius="4">
+                  <TextBlock FontSize="11.5" Foreground="#B5BAC1" Text="{Binding ViewModel.SelectedDetail.Version, StringFormat='v{0}'}" />
+                </Border>
+                <Border Margin="0,0,6,4" Padding="7,2" Background="#2E323A" CornerRadius="4">
+                  <TextBlock FontSize="11.5" Foreground="#B5BAC1" Text="{Binding ViewModel.SelectedDetail.Db, StringFormat='库: {0}'}" />
+                </Border>
+              </WrapPanel>
+            </StackPanel>
+
+            <RichTextBox
+              x:Name="MemoryDetailReader"
+              Grid.Row="1"
+              Padding="10"
+              Background="#232428"
+              BorderBrush="{DynamicResource DcBorderBrush}"
+              BorderThickness="1"
+              IsReadOnly="True"
+              VerticalScrollBarVisibility="Auto"
+            />
+          </Grid>
+        </Border>
+      </Grid>
+
+      <!-- Catalog Preview Modal Overlay -->
+      <Border
+        Grid.Row="0"
+        Grid.RowSpan="2"
+        Padding="20"
+        Background="#CC101216"
+        CornerRadius="10"
+        Visibility="{Binding ViewModel.IsCatalogOpen, Converter={StaticResource BoolToVis}}"
+      >
+        <Border Padding="16" Background="#23252A" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="1" CornerRadius="10">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,10">
+              <TextBlock VerticalAlignment="Center" FontSize="16" FontWeight="Bold" Text="总索引只读预览 (POST /catalog write=false)" />
+              <ui:Button HorizontalAlignment="Right" DockPanel.Dock="Right" Command="{Binding ViewModel.CloseCatalogCommand}" Content="关闭" />
+            </DockPanel>
+            <RichTextBox
+              x:Name="CatalogPreviewReader"
+              Grid.Row="1"
+              Padding="10"
+              Background="#1B1D21"
+              BorderThickness="0"
+              IsReadOnly="True"
+              VerticalScrollBarVisibility="Auto"
+            />
+          </Grid>
+        </Border>
+      </Border>
+    </Grid>
+
+    <Grid Grid.Row="1" Margin="0,10,0,0" Visibility="{Binding ViewModel.IsPermanentTab, Converter={StaticResource BoolToVis}}">
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+
+      <Border Padding="14" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1" CornerRadius="8">
+        <StackPanel>
+          <DockPanel>
+            <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+              <TextBlock VerticalAlignment="Center" FontSize="15" FontWeight="SemiBold" Text="{Binding ViewModel.SelectedAgentContext, StringFormat='Agent 永久层：{0}'}" />
+              <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" FontSize="12" Foreground="#949BA4" Text="{Binding ViewModel.PermanentStatsSummary}" />
+            </StackPanel>
+            <StackPanel HorizontalAlignment="Right" DockPanel.Dock="Right" Orientation="Horizontal">
+              <TextBlock Margin="0,0,12,0" VerticalAlignment="Center" FontSize="12.5" Foreground="#93C5FD" Text="{Binding ViewModel.PermanentBudgetText}" />
+              <ui:Button
+                Margin="0,0,6,0"
+                Command="{Binding ViewModel.LoadPermanentLayerForSelectedAgentCommand}"
+                Content="刷新"
+              />
+              <ui:Button
+                Appearance="Primary"
+                Command="{Binding ViewModel.InitializeAgentAccountCommand}"
+                Content="初始化永久层 (/account/open)"
+                IsEnabled="{Binding ViewModel.CanOpenPermanentAccount}"
+              />
+            </StackPanel>
+          </DockPanel>
+          <ProgressBar Height="8" Margin="0,8,0,6" Maximum="100" Value="{Binding ViewModel.PermanentBudgetRatio}" />
+          <TextBlock FontSize="12" Foreground="#F0B232" Text="{Binding ViewModel.PermanentNotice}" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <Grid Grid.Row="1" Margin="0,10,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="340" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Border Background="{DynamicResource DcChannelPaneBrush}" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="1" CornerRadius="8">
+          <DockPanel>
+            <TextBlock Margin="12,10,12,6" DockPanel.Dock="Top" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource DcMutedTextBrush}" Text="永久层条目 (/bucket/agent/list)" />
+            <ListBox
+              Background="Transparent"
+              BorderThickness="0"
+              ItemContainerStyle="{StaticResource DcListItemStyle}"
+              ItemsSource="{Binding ViewModel.PermanentMemos}"
+              SelectedItem="{Binding ViewModel.SelectedPermanentMemo}"
+            >
+              <ListBox.ItemTemplate>
+                <DataTemplate>
+                  <StackPanel Margin="4,6">
+                    <DockPanel>
+                      <TextBlock DockPanel.Dock="Right" FontSize="10.5" Foreground="#949BA4" Text="{Binding Status}" />
+                      <TextBlock FontSize="12.5" FontWeight="SemiBold" Foreground="#93C5FD" Text="{Binding Topic}" />
+                    </DockPanel>
+                    <TextBlock Margin="0,3,0,0" FontSize="12.5" Foreground="#E6E8EC" Text="{Binding Content}" TextWrapping="Wrap" />
+                    <TextBlock Margin="0,2,0,0" FontSize="11" Foreground="#7A818B" Text="{Binding Detail}" TextTrimming="CharacterEllipsis" Visibility="{Binding Detail, Converter={StaticResource StringNotEmptyToVis}}" />
+                  </StackPanel>
+                </DataTemplate>
+              </ListBox.ItemTemplate>
+            </ListBox>
+          </DockPanel>
+        </Border>
+
+        <Border Grid.Column="1" Margin="10,0,0,0" Padding="14" Background="{DynamicResource DcChatCanvasBrush}" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="1" CornerRadius="8">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+            <StackPanel Margin="0,0,0,10">
+              <TextBlock FontSize="14.5" FontWeight="SemiBold" Text="所选条目的历史版本" />
+              <TextBlock Margin="0,4,0,6" Text="{Binding ViewModel.HistoryStatus}" TextWrapping="Wrap" />
+              <DockPanel>
+                <ui:Button DockPanel.Dock="Right" Margin="8,0,0,0" Content="恢复所选版本"
+                           Command="{Binding ViewModel.RestoreMemoVersionCommand}" />
+                <ComboBox ItemsSource="{Binding ViewModel.MemoHistory}" SelectedItem="{Binding ViewModel.SelectedMemoVersion}"
+                          DisplayMemberPath="Version" />
+              </DockPanel>
+              <TextBox Margin="0,6,0,10" MaxHeight="105" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"
+                       IsReadOnly="True" Text="{Binding ViewModel.SelectedMemoVersion.Content, Mode=OneWay}" />
+              <TextBlock FontSize="14.5" FontWeight="SemiBold" Text="当前注入预览" />
+            </StackPanel>
+            <TextBox
+              Grid.Row="1"
+              Padding="10"
+              Background="#1E1F22"
+              BorderBrush="{DynamicResource DcBorderBrush}"
+              FontFamily="Cascadia Code, Consolas, monospace"
+              FontSize="12.5"
+              Foreground="#DBDEE1"
+              IsReadOnly="True"
+              Text="{Binding ViewModel.PermanentInjectText, Mode=OneWay, FallbackValue='当前永久层注入文本为空。'}"
+              TextWrapping="Wrap"
+              VerticalScrollBarVisibility="Auto"
+            />
+          </Grid>
+        </Border>
+      </Grid>
+    </Grid>
+
+    <Grid Grid.Row="1" Margin="0,10,0,0" Visibility="{Binding ViewModel.IsJobsTab, Converter={StaticResource BoolToVis}}">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="360" />
+        <ColumnDefinition Width="*" />
+      </Grid.ColumnDefinitions>
+
+      <ListBox
+        Background="{DynamicResource DcChannelPaneBrush}"
+        BorderBrush="{DynamicResource DcBorderBrush}"
+        BorderThickness="1"
+        ItemsSource="{Binding ViewModel.BackgroundJobs}"
+        SelectedItem="{Binding ViewModel.SelectedJob}"
+      >
+        <ListBox.ItemTemplate>
+          <DataTemplate>
+            <StackPanel Margin="6,8">
+              <DockPanel>
+                <TextBlock FontSize="13" FontWeight="SemiBold" Text="{Binding JobId}" />
+                <TextBlock HorizontalAlignment="Right" DockPanel.Dock="Right" FontSize="11.5" Foreground="#93C5FD" Text="{Binding Status}" />
+              </DockPanel>
+              <TextBlock Margin="0,3,0,0" FontSize="12" Foreground="#DBDEE1" Text="{Binding Summary}" TextWrapping="Wrap" />
+              <TextBlock Margin="0,2,0,0" FontSize="11" Foreground="#949BA4" Text="{Binding CreatedAt}" />
+            </StackPanel>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+
+      <Border Grid.Column="1" Margin="10,0,0,0" Padding="16" Background="{DynamicResource DcChatCanvasBrush}" BorderBrush="{DynamicResource DcBorderBrush}" BorderThickness="1" CornerRadius="8">
+        <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+          <ui:Button Command="{Binding ViewModel.RefreshJobsCommand}" Content="刷新任务" />
+          <TextBlock Margin="0,6,0,10" Text="{Binding ViewModel.JobsStatus}" TextWrapping="Wrap" />
+          <TextBlock FontSize="16" FontWeight="Bold" Text="{Binding ViewModel.SelectedJob.JobId}" />
+          <TextBlock Margin="0,6,0,0" FontSize="12.5" Foreground="#93C5FD" Text="{Binding ViewModel.SelectedJob.ClaimedBy, StringFormat='领取工作区：{0}'}" />
+          <Border Margin="0,12,0,0" Padding="12" Background="#1E1F22" CornerRadius="6">
+            <TextBlock FontSize="13" Text="{Binding ViewModel.SelectedJob.OutputDetail}" TextWrapping="Wrap" />
+          </Border>
+        </StackPanel>
+        </ScrollViewer>
+      </Border>
+    </Grid>
+    </Grid>
+  </Grid>
+</Page>

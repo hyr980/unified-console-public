@@ -1,0 +1,8 @@
+# 合并到现有 console-host 项。这个配置只用于独立联调。
+- id: console-host
+  config:
+    agentId: fish
+    consoleUrl: 'http://127.0.0.1:19396'
+    injectSection: false
+    emotionReport: false
+    maintenanceWorkspace: ''

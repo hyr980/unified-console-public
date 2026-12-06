@@ -1,0 +1,31 @@
+{
+  "name": "@dsh/console-host",
+  "version": "0.1.0",
+  "private": true,
+  "description": "统一控制台宿主接入插件：打开 Agent 就拉起整套服务、上报会话、接收定向唤醒。零依赖。",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "lib",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "profiles": [
+        "desktop"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "dependencies": {}
+}
