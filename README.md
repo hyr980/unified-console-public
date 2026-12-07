@@ -18,7 +18,7 @@
 
 ## 快速开始
 
-当前 `main` 是 **Rust 后端 + Tauri 2 / React 桌面端**，提供 Windows 源码，暂无安装包。
+Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。当前提供源码，暂无安装包。
 
 | 你想做什么 | 直接去这里 |
 | --- | --- |
