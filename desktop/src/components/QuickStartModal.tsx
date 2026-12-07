@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, CircleAlert, Copy, FolderOpen, RefreshCw, Sparkles, X } from 'lucide-react';
+import { CheckCircle2, CircleAlert, Copy, FolderOpen, RefreshCw, X } from 'lucide-react';
 import { getQuickStartStatus, openModelsDir, type QuickStartStatus } from '../api/client';
+import { UcLogoMark } from './UcSplashAndDots';
 
 interface QuickStartModalProps {
   open: boolean;
-  initialDismissed: boolean;
-  onDismissChange: (dismissed: boolean) => void;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
@@ -33,16 +32,9 @@ function StatusPill({ ok, okText, warnText }: { ok: boolean; okText: string; war
   );
 }
 
-export function QuickStartModal({
-  open,
-  initialDismissed,
-  onDismissChange,
-  onClose,
-  onNotify,
-}: QuickStartModalProps) {
+export function QuickStartModal({ open, onClose, onNotify }: QuickStartModalProps) {
   const [status, setStatus] = useState<QuickStartStatus | null>(null);
   const [checking, setChecking] = useState(false);
-  const [dontAutoShow, setDontAutoShow] = useState(initialDismissed);
 
   async function refresh() {
     setChecking(true);
@@ -55,11 +47,8 @@ export function QuickStartModal({
   }
 
   useEffect(() => {
-    if (open) {
-      setDontAutoShow(initialDismissed);
-      refresh();
-    }
-  }, [open, initialDismissed]);
+    if (open) refresh();
+  }, [open]);
 
   const mcpJson = useMemo(() => {
     const cmd = status?.mcpBinPath || 'D:\\UnifiedConsole\\console-mcp.exe';
@@ -107,8 +96,8 @@ export function QuickStartModal({
         position: 'fixed',
         inset: 0,
         zIndex: 80,
-        background: 'rgba(6, 10, 18, 0.52)',
-        backdropFilter: 'blur(6px)',
+        background: 'rgba(8, 12, 22, 0.28)',
+        backdropFilter: 'blur(10px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -125,29 +114,43 @@ export function QuickStartModal({
           maxHeight: '86vh',
           display: 'flex',
           flexDirection: 'column',
-          borderRadius: 16,
+          borderRadius: 18,
           boxShadow: 'var(--modal-shadow)',
           overflow: 'hidden',
         }}
       >
-        {/* Header */}
+        {/* Header：与启动页 UC 徽标融合 */}
         <div
           style={{
-            padding: '16px 20px 12px',
+            padding: '18px 22px 14px',
             display: 'flex',
             alignItems: 'flex-start',
             justifyContent: 'space-between',
-            gap: 12,
+            gap: 14,
             borderBottom: '1px solid var(--border-subtle)',
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 15, fontWeight: 600 }}>
-              <Sparkles size={16} style={{ color: 'var(--accent)' }} />
-              快速开始 · 自备外部资源引导
+          <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+            <div
+              style={{
+                width: 52,
+                height: 38,
+                borderRadius: 10,
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border-subtle)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <UcLogoMark width={34} height={20} />
             </div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              发行包仅含纯自研程序，不含第三方模型权重、个人凭据或外部 CLI。请按需将自备文件放入以下指定路径：
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+              <div style={{ fontSize: 15, fontWeight: 600 }}>欢迎使用统一控制台 · 快速开始</div>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                发行包仅含纯自研程序，不含第三方模型、个人凭据或外部 CLI；按需将自备文件放到对应目录即可：
+              </div>
             </div>
           </div>
           <button
@@ -163,7 +166,7 @@ export function QuickStartModal({
         {/* Body */}
         <div
           style={{
-            padding: '14px 20px',
+            padding: '14px 22px',
             overflowY: 'auto',
             display: 'flex',
             flexDirection: 'column',
@@ -189,8 +192,8 @@ export function QuickStartModal({
               <StatusPill ok={allModelsOk} okText="已就绪" warnText="未放齐（当前仅词面检索）" />
             </div>
 
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
-              不放也能正常启动与读写记忆；放入后自动启用语义向量检索。请将文件放到{' '}
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+              不放也能正常启动与读写记忆；放入后自动启用语义向量检索。请放到{' '}
               <span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>
                 {status?.isPortable ? '便携模型目录' : '系统模型目录'}
               </span>
@@ -262,7 +265,7 @@ export function QuickStartModal({
               <StatusPill ok={Boolean(status?.mcpBinExists)} okText="console-mcp 已就位" warnText="未找到 console-mcp" />
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              支持任意 stdio MCP 宿主（Cursor / Claude Code / Codex / Antigravity 等）。将下方配置写入宿主 MCP 设置，并把 <code style={{ fontFamily: 'var(--font-mono)' }}>CONSOLE_AGENT_ID</code> 改为你的成员代号即可（启动宿主时会自动拉起控制面）：
+              支持任意 stdio MCP 宿主（Cursor / Claude Code / Codex / Antigravity 等）。将下方配置写入宿主 MCP 设置，并把 <code style={{ fontFamily: 'var(--font-mono)' }}>CONSOLE_AGENT_ID</code> 改为你的成员代号即可：
             </div>
             <div style={{ position: 'relative' }}>
               <pre
@@ -326,7 +329,7 @@ export function QuickStartModal({
         {/* Footer */}
         <div
           style={{
-            padding: '12px 20px',
+            padding: '12px 22px',
             borderTop: '1px solid var(--border-subtle)',
             display: 'flex',
             alignItems: 'center',
@@ -334,18 +337,9 @@ export function QuickStartModal({
             gap: 12,
           }}
         >
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)', cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={dontAutoShow}
-              onChange={(e) => {
-                const next = e.target.checked;
-                setDontAutoShow(next);
-                onDismissChange(next);
-              }}
-            />
-            下次启动不再自动弹出（可在「设置」随时打开）
-          </label>
+          <span style={{ fontSize: 11.5, color: 'var(--text-tertiary)' }}>
+            仅首次打开自动显示 · 后续可在「设置 → 快速开始引导」查看
+          </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <button
               className="btn-secondary"
@@ -353,7 +347,7 @@ export function QuickStartModal({
               disabled={checking}
               style={{ padding: '6px 12px', fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}
             >
-              <RefreshCw size={13} className={checking ? 'spin' : undefined} />
+              <RefreshCw size={13} />
               {checking ? '检测中...' : '重新检测'}
             </button>
             <button className="btn-primary" onClick={onClose} style={{ padding: '6px 16px', fontSize: 12 }}>

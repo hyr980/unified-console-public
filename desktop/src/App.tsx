@@ -18,7 +18,6 @@ import {
   fetchPermanentMemos,
   fetchPoolItems,
   getInstanceConfig,
-  getQuickStartStatus,
   INITIAL_ALERTS,
   INITIAL_GRAPH_EDGES,
   INITIAL_GRAPH_NODES,
@@ -92,13 +91,6 @@ export function App() {
   const [workspaceEntered, setWorkspaceEntered] = useState(false);
   const [logoLanded, setLogoLanded] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
-  const [quickStartDismissed, setQuickStartDismissed] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('uc.quickstart.dismissed.v1') === '1';
-    } catch {
-      return false;
-    }
-  });
   const quickStartCheckedRef = useRef(false);
 
   // App Domain State
@@ -616,14 +608,16 @@ export function App() {
   );
 
   useEffect(() => {
-    if (!workspaceEntered || quickStartDismissed || quickStartCheckedRef.current) return;
+    if (!logoLanded || quickStartCheckedRef.current) return;
     quickStartCheckedRef.current = true;
-    getQuickStartStatus().then((st) => {
-      if (st && (!st.modelReady || !st.onnxRuntimePath)) {
+    try {
+      if (window.localStorage.getItem('uc.quickstart.seen.v1') !== '1') {
         setQuickStartOpen(true);
       }
-    });
-  }, [workspaceEntered, quickStartDismissed]);
+    } catch {
+      // ignore storage errors
+    }
+  }, [logoLanded]);
 
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
@@ -732,16 +726,14 @@ export function App() {
 
       <QuickStartModal
         open={quickStartOpen}
-        initialDismissed={quickStartDismissed}
-        onDismissChange={(dismissed) => {
-          setQuickStartDismissed(dismissed);
+        onClose={() => {
+          setQuickStartOpen(false);
           try {
-            window.localStorage.setItem('uc.quickstart.dismissed.v1', dismissed ? '1' : '0');
+            window.localStorage.setItem('uc.quickstart.seen.v1', '1');
           } catch {
             // ignore storage errors
           }
         }}
-        onClose={() => setQuickStartOpen(false)}
         onNotify={notify}
       />
 
