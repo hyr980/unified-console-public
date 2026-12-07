@@ -1004,9 +1004,9 @@ export function MemoryPage({
           onClick={() => setPermOpen(true)}
           style={{
             position: 'fixed',
-            top: 48,
-            right: 16,
-            padding: '9px 13px',
+            top: 10,
+            right: 146,
+            padding: '7px 12px',
             borderRadius: 999,
             display: 'inline-flex',
             alignItems: 'center',
@@ -1023,10 +1023,10 @@ export function MemoryPage({
           className="glass-island enter-right"
           style={{
             position: 'fixed',
-            top: 48,
+            top: 16,
             right: 16,
             width: 288,
-            maxHeight: 'calc(100vh - 64px)',
+            maxHeight: 'calc(100vh - 32px)',
             overflowY: 'auto',
             padding: 14,
             display: 'flex',
@@ -1036,9 +1036,11 @@ export function MemoryPage({
             zIndex: 30,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>永久层</span>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', minHeight: 26, padding: '0 2px', paddingRight: 118 }}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>永久层</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
               <button
                 className="composer-chip"
                 onClick={() => setPermSharedMode((v) => !v)}

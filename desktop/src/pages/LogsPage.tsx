@@ -110,10 +110,10 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
     <div
       style={{
         position: 'fixed',
-        top: 48,
-        bottom: 18,
+        top: 16,
+        bottom: 16,
         left: leftOffset,
-        right: 18,
+        right: 16,
         zIndex: 10,
         display: 'flex',
         justifyContent: 'center',
@@ -143,7 +143,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
       >
         <div
           style={{
-            padding: '12px 16px',
+            padding: '12px 144px 12px 16px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',

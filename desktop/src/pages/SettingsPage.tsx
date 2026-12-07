@@ -73,12 +73,12 @@ export function SettingsPage({
     <div
       style={{
         position: 'fixed',
-        top: 48,
-        bottom: 18,
+        top: 16,
+        bottom: 16,
         left: leftOffset,
-        right: 18,
+        right: 16,
         overflowY: 'auto',
-        padding: '4px 6px 84px',
+        padding: '0 6px 84px',
         zIndex: 10,
         display: 'flex',
         justifyContent: 'center',
