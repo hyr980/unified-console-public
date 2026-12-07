@@ -27,6 +27,7 @@ import { join } from 'node:path'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './lib/codex-config.mjs'
+import { queueDbPath } from './lib/codex-queue.mjs'
 import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -46,11 +47,17 @@ const cfg = loadConfig()
  */
 async function reportIdentity() {
   if (!cfg.agentId) return
+  const wakeQueueDb = queueDbPath(cfg)
   try {
     const r = await fetch(`${cfg.consoleUrl}/agents`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ id: cfg.agentId, nick: cfg.nick, model: cfg.model }),
+      body: JSON.stringify({
+        id: cfg.agentId,
+        nick: cfg.nick,
+        model: cfg.model,
+        ...(wakeQueueDb && existsSync(wakeQueueDb) ? { wakeQueueDb } : {}),
+      }),
       signal: AbortSignal.timeout(3000),
     })
     // 不打印 stdout：那是 MCP 的 JSON-RPC 通道，任何一行都会被宿主当成协议消息

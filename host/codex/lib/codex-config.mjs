@@ -21,7 +21,7 @@ export const REPO_ROOT = resolve(HOST_ROOT, '..', '..')
  * 数据根默认值：`<仓库>/data`。
  * ⚠️ 不写死盘符 —— 发行版会被 clone 到任意路径，用相对仓库位置推导才可移植。
  */
-const DEFAULT_DATA_ROOT = join(REPO_ROOT, 'data')
+const DEFAULT_DATA_ROOT = join(REPO_ROOT, 'local', 'data')
 /**
  * Codex CLI 可执行文件的默认探测位置（按优先级）。
  * 用户自定义安装时用 `CODEX_EXE` 环境变量或 config.json 的 `codexExe` 覆盖。
