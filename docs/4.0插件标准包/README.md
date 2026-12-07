@@ -8,6 +8,6 @@
 | 给另一种宿主写适配器 | [新宿主接入指南](新宿主接入指南.md) |
 | 查请求字段和回执口径 | [接入契约](接入契约.md) |
 | 在独立实例验证 | [验收清单](验收清单.md) |
-| 接 Dot 一类远程成员 | [宿主插件与远程成员](../host-and-remote.md) |
+| 接 Dot 一类远程成员 | [Dot 接入与 Gmail 唤醒](../dot-remote-wake.md) |
 
 主动调用使用 `console-mcp`（stdio），用 `tools/list` 与 `console_catalog` 发现能力。HTTP 接口只用于受信的本机接入。不要把控制面、回调或内部凭据暴露到公网。
