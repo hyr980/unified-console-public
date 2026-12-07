@@ -872,8 +872,8 @@ export function OfficePage({
                     position: 'relative',
                     width: 'fit-content',
                     maxWidth: '100%',
-                    padding: '12px 16px',
-                    borderRadius: 18,
+                    padding: '9px 14px',
+                    borderRadius: 16,
                     background: m.isBoss ? 'var(--bg-bubble-mine)' : 'var(--bg-bubble)',
                     border: highlighted
                       ? '1px solid var(--accent-blue)'
@@ -1015,10 +1015,13 @@ export function OfficePage({
                   <div
                     className="bubble-hover-meta"
                     style={{
+                      position: 'absolute',
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      ...(m.isBoss ? { right: 'calc(100% + 8px)' } : { left: 'calc(100% + 8px)' }),
                       display: 'flex',
-                      justifyContent: 'flex-end',
+                      alignItems: 'center',
                       gap: 4,
-                      marginTop: 6,
                     }}
                   >
                     <button
