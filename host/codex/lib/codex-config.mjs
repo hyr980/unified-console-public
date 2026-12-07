@@ -18,7 +18,7 @@ export const HOST_ROOT = resolve(LIB_DIR, '..')
 export const REPO_ROOT = resolve(HOST_ROOT, '..', '..')
 
 /**
- * 数据根默认值：`<仓库>/data`。
+ * 数据根默认值：`<仓库>/local/data`。
  * ⚠️ 不写死盘符 —— 发行版会被 clone 到任意路径，用相对仓库位置推导才可移植。
  */
 const DEFAULT_DATA_ROOT = join(REPO_ROOT, 'local', 'data')

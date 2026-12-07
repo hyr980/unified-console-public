@@ -319,7 +319,6 @@ impl ControlStore {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| prev.as_ref().map(|p| p.host_name.clone()).unwrap_or_default()),
             wake_queue_db: wake_queue_db
-                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| prev.as_ref().map(|p| p.wake_queue_db.clone()).unwrap_or_default()),
             hosts: prev.as_ref().map(|p| p.hosts.clone()).unwrap_or_default(),
@@ -544,6 +543,22 @@ impl ControlStore {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn wake_queue_registration_distinguishes_omission_from_clear() {
+        let tmp = TempDir::new().unwrap();
+        let store = ControlStore::new(tmp.path());
+        let register = |queue| {
+            store
+                .upsert_agent("codex", None, None, None, None, None, None, queue)
+                .unwrap()
+        };
+
+        assert_eq!(register(Some("queue_1.sqlite")).wake_queue_db, "queue_1.sqlite");
+        assert_eq!(register(None).wake_queue_db, "queue_1.sqlite");
+        assert!(register(Some("")).wake_queue_db.is_empty());
+        assert!(store.get_agent("codex").unwrap().wake_queue_db.is_empty());
+    }
 
     #[test]
     fn binding_keeps_omitted_fields_and_enforces_optimistic_lock() {

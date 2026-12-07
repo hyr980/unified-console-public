@@ -22,7 +22,7 @@
  *    每次宿主拉起 MCP 都刷一次 —— 模型换了、改名了，下次开机自然就对了。
  */
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -47,8 +47,9 @@ const cfg = loadConfig()
  */
 async function reportIdentity() {
   if (!cfg.agentId) return
-  const wakeQueueDb = queueDbPath(cfg)
   try {
+    const queue = queueDbPath(cfg)
+    const wakeQueueDb = queue && statSync(queue, { throwIfNoEntry: false })?.isFile() ? queue : ''
     const r = await fetch(`${cfg.consoleUrl}/agents`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -56,21 +57,23 @@ async function reportIdentity() {
         id: cfg.agentId,
         nick: cfg.nick,
         model: cfg.model,
-        ...(wakeQueueDb && existsSync(wakeQueueDb) ? { wakeQueueDb } : {}),
+        wakeQueueDb,
       }),
       signal: AbortSignal.timeout(3000),
     })
-    // 不打印 stdout：那是 MCP 的 JSON-RPC 通道，任何一行都会被宿主当成协议消息
-    if (!r.ok) process.stderr.write(`[codex-mcp-entry] 报到被拒 HTTP ${r.status}\n`)
+    if (r.ok) {
+      await reportWorkspaces()
+      return
+    }
+    process.stderr.write(`[codex-mcp-entry] 报到被拒 HTTP ${r.status}\n`)
+    if (r.status < 500 && r.status !== 429) return
   } catch (e) {
-    process.stderr.write(`[codex-mcp-entry] 报到没成（控制面可能还没起）：${String(e?.message || e)}\n`)
+    process.stderr.write(`[codex-mcp-entry] 报到没成：${String(e?.message || e)}\n`)
   }
+  setTimeout(reportIdentity, 5000).unref()
 }
 
-// 不等它：MCP 起来是一等事，报到与工作区快照是顺带的（失败也不影响这次会话）
-reportIdentity()
-;(async () => {
-  if (!cfg.agentId) return
+async function reportWorkspaces() {
   try {
     const workspaces = collectCodexWorkspaces(cfg.codexHome)
     await fetch(`${cfg.consoleUrl}/agents/${encodeURIComponent(cfg.agentId)}/workspaces`, {
@@ -80,7 +83,7 @@ reportIdentity()
       signal: AbortSignal.timeout(3500),
     })
   } catch { /* 上报失败不影响 MCP */ }
-})()
+}
 
 const childEnv = {
   ...process.env,
@@ -95,7 +98,12 @@ const childEnv = {
 
 const mcpExe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
 const mcpRel = join(REPO_ROOT, 'rust', 'target', 'release', mcpExe)
-const mcpBin = existsSync(mcpRel) ? mcpRel : join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
+const mcpDebug = join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
+const mcpBin = [mcpRel, mcpDebug].find(path => existsSync(path))
+if (!mcpBin) {
+  process.stderr.write('[codex-mcp-entry] 找不到 console-mcp，请在仓库根目录运行 cargo build --locked --release --manifest-path rust/Cargo.toml -p console-mcp。\n')
+  process.exit(1)
+}
 
 const child = spawn(mcpBin, [], {
   cwd: REPO_ROOT,
@@ -118,6 +126,17 @@ function shutdown(code = 0) {
 
 process.stdin.on('end', () => shutdown(0))
 process.stdin.on('close', () => shutdown(0))
+child.on('error', (error) => {
+  process.stderr.write(`[codex-mcp-entry] 无法启动 ${mcpBin}：${error.message}\n`)
+  shutdown(1)
+})
+child.stdin.on('error', (error) => {
+  if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') {
+    process.stderr.write(`[codex-mcp-entry] 写入 MCP 失败：${error.message}\n`)
+    shutdown(1)
+  }
+})
+child.on('spawn', () => { void reportIdentity() })
 child.on('exit', (code) => shutdown(code ?? 0))
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => shutdown(0))
