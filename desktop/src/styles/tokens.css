@@ -49,4 +49,108 @@
   /* Font Stacks */
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "PingFang SC", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+
+  /* Semantic Surface & Contrast Helpers (dark values match original inline defaults exactly) */
+  --surface-subtle: rgba(255, 255, 255, 0.035);
+  --surface-chip: rgba(255, 255, 255, 0.06);
+  --surface-chip-active: rgba(255, 255, 255, 0.14);
+  --surface-input: rgba(255, 255, 255, 0.05);
+  --surface-avatar: rgba(255, 255, 255, 0.09);
+  --surface-avatar-boss: rgba(255, 255, 255, 0.16);
+  --surface-track: rgba(255, 255, 255, 0.08);
+  --border-chip-active: rgba(255, 255, 255, 0.28);
+  --border-bubble: var(--border-glass);
+  --border-bubble-mine: rgba(255, 255, 255, 0.13);
+  --shadow-bubble: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --backdrop-scrim: rgba(6, 7, 10, 0.72);
+  --backdrop-scrim-soft: rgba(6, 7, 10, 0.42);
+  --modal-shadow: 0 24px 64px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --titlebar-bg: rgba(20, 23, 30, 0.56);
+  --titlebar-border: rgba(255, 255, 255, 0.07);
+  --btn-solid-bg: #ffffff;
+  --btn-solid-fg: #0a0a0b;
+  --btn-disabled-bg: rgba(255, 255, 255, 0.14);
+  --btn-disabled-fg: rgba(255, 255, 255, 0.4);
+  --text-danger-strong: #fee2e2;
+  --text-danger-soft: #fca5a5;
+  --text-danger-body: #fde8e8;
+  --text-danger-meta: rgba(255, 214, 214, 0.75);
+  --thumb-bg: rgba(255, 255, 255, 0.24);
+  --thumb-bg-drag: rgba(255, 255, 255, 0.44);
+  --locked-bg: rgba(91, 157, 249, 0.06);
+  --locked-border: rgba(91, 157, 249, 0.22);
+  --locked-badge-bg: rgba(91, 157, 249, 0.12);
+}
+
+:root[data-theme="light"] {
+  /* Crisp Daylight Neutral Canvas */
+  --bg-canvas: #f2f4f8;
+
+  /* Optical Frosted Light Glass Surfaces */
+  --bg-elevated: linear-gradient(180deg, rgba(255, 255, 255, 0.90) 0%, rgba(250, 251, 254, 0.78) 100%), rgba(255, 255, 255, 0.78);
+  --bg-elevated-strong: linear-gradient(180deg, rgba(255, 255, 255, 0.98) 0%, rgba(246, 248, 252, 0.94) 100%), rgba(255, 255, 255, 0.95);
+  --bg-terminal: rgba(244, 246, 250, 0.94);
+  --bg-bubble: rgba(255, 255, 255, 0.94);
+  --bg-bubble-mine: rgba(224, 236, 254, 0.95);
+  --bg-hover: rgba(15, 23, 42, 0.055);
+  --bg-active: rgba(15, 23, 42, 0.095);
+
+  /* Crisp Daylight Glass Borders */
+  --border-glass: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.20);
+  --specular-top: rgba(255, 255, 255, 0.92);
+  --hairline: rgba(15, 23, 42, 0.085);
+
+  /* High-Contrast Daylight Typography (WCAG AA/AAA) */
+  --text-primary: #111827;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  /* Calibrated Daylight Semantic Accents */
+  --accent-white: #111827;
+  --accent-blue: #2563eb;
+  --accent-blue-soft: rgba(37, 99, 235, 0.12);
+  --accent-green: #059669;
+  --accent-green-glow: rgba(5, 150, 105, 0.36);
+  --accent-amber: #b45309;
+  --accent-amber-soft: rgba(217, 119, 6, 0.13);
+  --accent-red: #dc2626;
+  --accent-red-bg: rgba(220, 38, 38, 0.075);
+  --accent-red-border: rgba(220, 38, 38, 0.34);
+
+  --shadow-island:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    0 12px 32px rgba(15, 23, 42, 0.08),
+    0 2px 6px rgba(15, 23, 42, 0.04);
+
+  /* Semantic Surface & Contrast Helpers (Light) */
+  --surface-subtle: rgba(15, 23, 42, 0.038);
+  --surface-chip: rgba(15, 23, 42, 0.06);
+  --surface-chip-active: rgba(15, 23, 42, 0.11);
+  --surface-input: rgba(255, 255, 255, 0.88);
+  --surface-avatar: rgba(15, 23, 42, 0.08);
+  --surface-avatar-boss: rgba(37, 99, 235, 0.14);
+  --surface-track: rgba(15, 23, 42, 0.11);
+  --border-chip-active: rgba(15, 23, 42, 0.24);
+  --border-bubble: rgba(15, 23, 42, 0.11);
+  --border-bubble-mine: rgba(37, 99, 235, 0.24);
+  --shadow-bubble: 0 2px 10px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --backdrop-scrim: rgba(15, 23, 42, 0.36);
+  --backdrop-scrim-soft: rgba(15, 23, 42, 0.24);
+  --modal-shadow: 0 24px 60px rgba(15, 23, 42, 0.18), 0 4px 14px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --titlebar-bg: rgba(255, 255, 255, 0.82);
+  --titlebar-border: rgba(15, 23, 42, 0.11);
+  --btn-solid-bg: #111827;
+  --btn-solid-fg: #ffffff;
+  --btn-disabled-bg: rgba(15, 23, 42, 0.09);
+  --btn-disabled-fg: rgba(15, 23, 42, 0.36);
+  --text-danger-strong: #991b1b;
+  --text-danger-soft: #b91c1c;
+  --text-danger-body: #7f1d1d;
+  --text-danger-meta: rgba(153, 27, 27, 0.78);
+  --thumb-bg: rgba(15, 23, 42, 0.22);
+  --thumb-bg-drag: rgba(15, 23, 42, 0.42);
+  --locked-bg: rgba(37, 99, 235, 0.06);
+  --locked-border: rgba(37, 99, 235, 0.24);
+  --locked-badge-bg: rgba(37, 99, 235, 0.12);
 }

@@ -9,6 +9,8 @@ import { addressTemplate } from '../../shared/address.mjs'
 import { loadConfig } from './lib/codex-config.mjs'
 import { handoverRound, noteHandover } from './lib/bili-auto.mjs'
 
+const wrapupPolicy = { every: 6, cooldownMin: 30, minTools: 5 }
+
 const memoryCheck = addressTemplate('（必须自觉执行，不要询问{user}）先判断本轮有没有可复用的结论、踩坑或待办。有就用 unified_console_v4 的 memory_call 转发 pool_write，' +
   'args 填当前工作区绝对路径 workspace、事件类别 kind（rule|pitfall|fact|todo|work|said）和简短正文 body。' +
   '跳过重复内容、敏感信息和临时过程。确实没有值得记的内容才直接收尾。')
@@ -90,7 +92,7 @@ function reminder(input) {
       const result = settleRound(round, {
         workedSinceRemind: gate?.worked,
         lastRemindAt: gate?.last_remind,
-      })
+      }, wrapupPolicy)
       db.prepare('INSERT OR REPLACE INTO gates VALUES (?, ?, ?, ?)')
         .run(session, turn, result.nextGate.workedSinceRemind, result.nextGate.lastRemindAt)
       db.prepare('DELETE FROM tools WHERE session = ? OR seen < ?')

@@ -206,7 +206,7 @@ export interface DotWakeSettings {
 
 export interface AppSettings {
   address: string;
-  theme: 'dark' | 'system';
+  theme: 'dark' | 'light' | 'system';
   minimizeToTray: boolean;
   closingReminder: boolean;
   debugMode: boolean;

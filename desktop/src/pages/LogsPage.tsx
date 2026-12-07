@@ -379,7 +379,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
               }}
             >
               {termLines.map((line, i) => (
-                <div key={i} style={{ color: line.startsWith('❯') ? '#FFFFFF' : '#94A3B8' }}>
+                <div key={i} style={{ color: line.startsWith('❯') ? 'var(--text-primary)' : 'var(--text-secondary)' }}>
                   {line}
                 </div>
               ))}
@@ -413,7 +413,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                   }
                 }}
                 placeholder="输入命令…"
-                style={{ flex: 1, background: 'transparent', border: 'none', color: '#FFFFFF' }}
+                style={{ flex: 1, background: 'transparent', border: 'none', color: 'var(--text-primary)' }}
               />
             </div>
           </>

@@ -16,14 +16,14 @@ export function UcLogoMark({ width = 42, height = 24 }: { width?: number; height
     <svg width={width} height={height} viewBox="0 0 142 84" fill="none" xmlns="http://www.w3.org/2000/svg">
       <path
         d="M6 6 L6 58 A20 20 0 0 0 26 78 L40 78 A20 20 0 0 0 60 58 L60 6"
-        stroke="#FFFFFF"
+        stroke="var(--accent-white)"
         strokeWidth="8.5"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
         d="M136 6 L102 6 A20 20 0 0 0 82 26 L82 58 A20 20 0 0 0 102 78 L136 78"
-        stroke="#FFFFFF"
+        stroke="var(--accent-white)"
         strokeWidth="8.5"
         strokeLinecap="round"
         strokeLinejoin="round"
@@ -207,6 +207,12 @@ export function UcSplashAndDots({
       ];
       const angleDrift = now * 0.00028;
 
+      const isLight = document.documentElement.dataset.theme === 'light';
+      const baseR = isLight ? 15 : 255;
+      const baseG = isLight ? 23 : 255;
+      const baseB = isLight ? 42 : 255;
+      const baseAlpha = isLight ? 0.11 : 0.14;
+
       for (let r = 0; r < rows; r++) {
         const y = offsetY + r * GRID_SPACING;
         for (let c = 0; c < cols; c++) {
@@ -216,11 +222,11 @@ export function UcSplashAndDots({
           if (!rippleDone && distFromCenter > currentR) continue;
 
           let radius = 1.15;
-          let alpha = 0.14;
+          let alpha = baseAlpha;
           let pointerMix = 0;
-          let rgbR = 255;
-          let rgbG = 255;
-          let rgbB = 255;
+          let rgbR = baseR;
+          let rgbG = baseG;
+          let rgbB = baseB;
 
           if (!rippleDone) {
             const behindWave = currentR - distFromCenter;
@@ -228,7 +234,7 @@ export function UcSplashAndDots({
               const u = behindWave / RIPPLE_BAND;
               const swell = Math.pow(Math.sin(u * Math.PI), 1.35);
               radius = 1.15 + swell * 2.55;
-              alpha = 0.14 + swell * 0.56;
+              alpha = baseAlpha + swell * (isLight ? 0.34 : 0.56);
             }
           }
 
@@ -258,9 +264,12 @@ export function UcSplashAndDots({
               const gg = c0[1] + (c1[1] - c0[1]) * frac;
               const gb = c0[2] + (c1[2] - c0[2]) * frac;
 
-              rgbR = Math.round(230 + (gr - 230) * pointerMix);
-              rgbG = Math.round(234 + (gg - 234) * pointerMix);
-              rgbB = Math.round(242 + (gb - 242) * pointerMix);
+              const mixBaseR = isLight ? 30 : 230;
+              const mixBaseG = isLight ? 41 : 234;
+              const mixBaseB = isLight ? 59 : 242;
+              rgbR = Math.round(mixBaseR + (gr - mixBaseR) * pointerMix);
+              rgbG = Math.round(mixBaseG + (gg - mixBaseG) * pointerMix);
+              rgbB = Math.round(mixBaseB + (gb - mixBaseB) * pointerMix);
             }
           }
 
@@ -275,7 +284,9 @@ export function UcSplashAndDots({
         const ringAlpha = (1 - rippleT) * 0.2;
         ctx!.beginPath();
         ctx!.arc(geom.cx, geom.cy, Math.max(1, currentR - 18), 0, Math.PI * 2);
-        ctx!.strokeStyle = `rgba(255, 255, 255, ${ringAlpha.toFixed(3)})`;
+        ctx!.strokeStyle = isLight
+          ? `rgba(15, 23, 42, ${(ringAlpha * 0.85).toFixed(3)})`
+          : `rgba(255, 255, 255, ${ringAlpha.toFixed(3)})`;
         ctx!.lineWidth = 1.5;
         ctx!.stroke();
       }
@@ -389,21 +400,21 @@ export function UcSplashAndDots({
             ref={pathURef}
             d=""
             fill="none"
-            stroke="#FFFFFF"
+            stroke="var(--accent-white)"
             strokeWidth={4}
             strokeLinecap="round"
             strokeLinejoin="round"
-            style={{ filter: 'drop-shadow(0 0 8px rgba(255,255,255,0.45))' }}
+            style={{ filter: 'drop-shadow(0 0 8px rgba(15,23,42,0.18))' }}
           />
           <path
             ref={pathCRef}
             d=""
             fill="none"
-            stroke="#FFFFFF"
+            stroke="var(--accent-white)"
             strokeWidth={4}
             strokeLinecap="round"
             strokeLinejoin="round"
-            style={{ filter: 'drop-shadow(0 0 8px rgba(255,255,255,0.45))' }}
+            style={{ filter: 'drop-shadow(0 0 8px rgba(15,23,42,0.18))' }}
           />
         </g>
       </svg>

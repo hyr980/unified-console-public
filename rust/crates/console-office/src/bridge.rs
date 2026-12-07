@@ -441,6 +441,7 @@ impl OfficeBridge {
                 continue;
             }
             let mem_session = self.state.lock().unwrap().sessions.get(target_id).cloned();
+            let internal_token = self.expected_internal_token();
             let outcome = deliver_to_target(
                 &self.client,
                 &self.dl,
@@ -450,6 +451,7 @@ impl OfficeBridge {
                 &event_id,
                 mem_session.as_deref(),
                 self.push_timeout_ms,
+                &internal_token,
             )
             .await;
             match outcome {

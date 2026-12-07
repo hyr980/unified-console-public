@@ -799,8 +799,8 @@ export function OfficePage({
                   marginTop: 18,
                   padding: 0,
                   overflow: 'hidden',
-                  background: m.isBoss ? 'rgba(255, 255, 255, 0.16)' : 'rgba(255, 255, 255, 0.08)',
-                  border: m.isBoss ? '1px solid rgba(255, 255, 255, 0.24)' : '1px solid var(--border-glass)',
+                  background: m.isBoss ? 'var(--surface-avatar-boss)' : 'var(--surface-avatar)',
+                  border: m.isBoss ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                   backdropFilter: 'blur(12px)',
                   display: 'grid',
                   placeItems: 'center',
@@ -860,12 +860,12 @@ export function OfficePage({
                     border: highlighted
                       ? '1px solid var(--accent-blue)'
                       : m.isBoss
-                        ? '1px solid rgba(255,255,255,0.13)'
-                        : '1px solid var(--border-glass)',
+                        ? '1px solid var(--border-bubble-mine)'
+                        : '1px solid var(--border-bubble)',
                     backdropFilter: 'blur(20px)',
                     boxShadow: highlighted
                       ? '0 0 24px rgba(159, 202, 255, 0.25)'
-                      : 'inset 0 1px 0 rgba(255,255,255,0.09)',
+                      : 'var(--shadow-bubble)',
                     whiteSpace: 'pre-wrap',
                     lineHeight: 1.65,
                     transition: 'border-color 0.25s ease, box-shadow 0.25s ease',
@@ -1067,8 +1067,8 @@ export function OfficePage({
                   width: thumbDragging ? 7 : 6,
                   height: scrollMetrics.thumbHeight,
                   borderRadius: 999,
-                  background: thumbDragging ? 'rgba(255,255,255,0.44)' : 'rgba(255,255,255,0.24)',
-                  border: '1px solid rgba(255,255,255,0.1)',
+                  background: thumbDragging ? 'var(--thumb-bg-drag)' : 'var(--thumb-bg)',
+                  border: '1px solid var(--border-glass)',
                   cursor: thumbDragging ? 'grabbing' : 'grab',
                   opacity: thumbHover || thumbDragging ? 1 : 0,
                   transition: thumbDragging ? 'none' : 'opacity 0.22s ease, background 0.15s ease, width 0.15s ease',
@@ -1235,9 +1235,9 @@ export function OfficePage({
                           padding: '3px 9px',
                           borderRadius: 999,
                           fontSize: 11.5,
-                          background: picked ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.035)',
-                          border: picked ? '1px solid rgba(255,255,255,0.28)' : '1px solid var(--hairline)',
-                          color: picked ? '#FFFFFF' : 'var(--text-secondary)',
+                          background: picked ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                          border: picked ? '1px solid var(--border-chip-active)' : '1px solid var(--hairline)',
+                          color: picked ? 'var(--text-primary)' : 'var(--text-secondary)',
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: 5,
@@ -1317,8 +1317,8 @@ export function OfficePage({
                 gap: 5,
                 padding: '5px 11px',
                 borderRadius: 999,
-                background: recipientMenuOpen ? 'rgba(255,255,255,0.13)' : 'rgba(255,255,255,0.065)',
-                border: recipientMenuOpen ? '1px solid rgba(255,255,255,0.24)' : '1px solid var(--border-glass)',
+                background: recipientMenuOpen ? 'var(--surface-chip-active)' : 'var(--surface-chip)',
+                border: recipientMenuOpen ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                 fontSize: 12,
                 color: 'var(--text-primary)',
               }}
@@ -1339,8 +1339,8 @@ export function OfficePage({
               style={{
                 padding: '5px 11px',
                 borderRadius: 999,
-                background: taskMode ? 'var(--accent-blue-soft)' : 'rgba(255,255,255,0.04)',
-                border: taskMode ? '1px solid rgba(159,202,255,0.38)' : '1px solid var(--border-glass)',
+                background: taskMode ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
+                border: taskMode ? '1px solid var(--accent-blue)' : '1px solid var(--border-glass)',
                 boxShadow: taskMode ? '0 0 14px rgba(159,202,255,0.18)' : 'none',
                 fontSize: 12,
                 color: taskMode ? 'var(--accent-blue)' : 'var(--text-secondary)',
@@ -1359,8 +1359,8 @@ export function OfficePage({
                 gap: 5,
                 padding: '5px 10px',
                 borderRadius: 999,
-                background: pendingImages.length > 0 ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.04)',
-                border: pendingImages.length > 0 ? '1px solid rgba(255,255,255,0.22)' : '1px solid var(--border-glass)',
+                background: pendingImages.length > 0 ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                border: pendingImages.length > 0 ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                 fontSize: 12,
                 color: pendingImages.length > 0 ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
@@ -1381,11 +1381,11 @@ export function OfficePage({
               background:
                 draft.trim() || taskTitle.trim() || pendingImages.length > 0
                   ? taskMode
-                    ? '#9FCAFF'
-                    : '#FFFFFF'
-                  : 'rgba(255,255,255,0.14)',
+                    ? 'var(--accent-blue)'
+                    : 'var(--btn-solid-bg)'
+                  : 'var(--btn-disabled-bg)',
               color:
-                draft.trim() || taskTitle.trim() || pendingImages.length > 0 ? '#0A0A0B' : 'rgba(255,255,255,0.4)',
+                draft.trim() || taskTitle.trim() || pendingImages.length > 0 ? 'var(--btn-solid-fg)' : 'var(--btn-disabled-fg)',
               display: 'grid',
               placeItems: 'center',
               boxShadow:
@@ -2093,7 +2093,7 @@ export function OfficePage({
             position: 'fixed',
             inset: 0,
             zIndex: 90,
-            background: 'rgba(6, 7, 10, 0.72)',
+            background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(10px)',
             display: 'grid',
             placeItems: 'center',
@@ -2153,7 +2153,7 @@ export function OfficePage({
             position: 'fixed',
             inset: 0,
             zIndex: 90,
-            background: 'rgba(6, 7, 10, 0.72)',
+            background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(10px)',
             display: 'grid',
             placeItems: 'center',
@@ -2244,7 +2244,7 @@ export function OfficePage({
             inset: 0,
             zIndex: 92,
             pointerEvents: 'auto',
-            background: 'rgba(6,7,10,0.42)',
+            background: 'var(--backdrop-scrim-soft)',
             backdropFilter: 'blur(10px)',
             WebkitBackdropFilter: 'blur(10px)',
             display: 'flex',
@@ -2254,7 +2254,7 @@ export function OfficePage({
           }}
         >
           <div
-            className="glass-elevated modal-in"
+            className="glass-island-strong modal-pop"
             onClick={(e) => e.stopPropagation()}
             style={{
               width: 'min(540px, 88vw)',
@@ -2264,8 +2264,8 @@ export function OfficePage({
               display: 'flex',
               flexDirection: 'column',
               gap: 12,
-              border: '1px solid rgba(255,255,255,0.1)',
-              boxShadow: '0 24px 64px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.08)',
+              border: '1px solid var(--border-glass)',
+              boxShadow: 'var(--modal-shadow)',
             }}
           >
             {/* Header */}
@@ -2277,8 +2277,8 @@ export function OfficePage({
                     height: 28,
                     borderRadius: '50%',
                     overflow: 'hidden',
-                    background: 'rgba(255,255,255,0.09)',
-                    border: '1px solid rgba(255,255,255,0.12)',
+                    background: 'var(--surface-avatar)',
+                    border: '1px solid var(--border-glass)',
                     display: 'grid',
                     placeItems: 'center',
                     fontSize: 12,

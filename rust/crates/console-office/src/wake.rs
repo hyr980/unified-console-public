@@ -379,6 +379,20 @@ pub enum DeliverTargetOutcome {
 }
 
 /// Delivery & confirmation layer for a single target (`deliverToTarget` in bridge.js).
+///
+/// ⚠️⚠️ 2026-12-07 修（阻断：定向唤醒全废）：`internal_token` 必须带到插件那一步。
+///
+///    收端 `host/antigravity/lib/core.mjs:1441` 是**全局闸门** —— 除 `GET /console/status`
+///    外的每个请求都先过 `verifyInternalRequest`，`/dsh-office/wake` 也不例外。没凭条
+///    直接 401 `internal-token-required`「缺少 x-console-internal 发送方凭条」。
+///
+///    旧 Node 版在 `backend/office/bridge.js` 的 `pushToPlugin` 里是带了的：
+///        `...(outboundInternalToken ? { 'x-console-internal': outboundInternalToken } : {})`
+///    其中 `outboundInternalToken = process.env.OFFICE_INTERNAL_TOKEN`。Rust 迁移时漏了这行，
+///    于是**消息入账成功、回执 `delivered` 永远为空**，而办公室自己看不出错。
+///
+///    为什么自带测试没抓到：那套 `spawn_fake_plugin` 对什么请求都回 `{ok:true}`，
+///    不校验凭条 ⇒「推送成功」永远成立，与真链路无关。判据必须让假插件**照真实规则拒**。
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_to_target(
     client: &reqwest::Client,
@@ -389,6 +403,7 @@ pub async fn deliver_to_target(
     event_id: &str,
     mem_session: Option<&str>,
     push_timeout_ms: u64,
+    internal_token: &str,
 ) -> DeliverTargetOutcome {
     if target_id == DOT_ID {
         let _ = dot_wake.enqueue(msg);
@@ -470,6 +485,7 @@ pub async fn deliver_to_target(
 
     match client
         .post(&url)
+        .header("x-console-internal", internal_token)
         .timeout(Duration::from_millis(push_timeout_ms))
         .json(&payload)
         .send()

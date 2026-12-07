@@ -11,6 +11,7 @@ interface SettingsPageProps {
   focusSection?: 'dotWake' | null;
   onClearFocus?: () => void;
   onSaveSettings: (next: AppSettings) => void;
+  onThemeChange?: (nextTheme: AppSettings['theme']) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -22,6 +23,7 @@ export function SettingsPage({
   focusSection,
   onClearFocus,
   onSaveSettings,
+  onThemeChange,
   onNotify,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -128,13 +130,28 @@ export function SettingsPage({
           <div className="segmented">
             <button
               className={`segmented-btn ${draft.theme === 'dark' ? 'active' : ''}`}
-              onClick={() => setDraft({ ...draft, theme: 'dark' })}
+              onClick={() => {
+                setDraft({ ...draft, theme: 'dark' });
+                onThemeChange?.('dark');
+              }}
             >
               深色
             </button>
             <button
+              className={`segmented-btn ${draft.theme === 'light' ? 'active' : ''}`}
+              onClick={() => {
+                setDraft({ ...draft, theme: 'light' });
+                onThemeChange?.('light');
+              }}
+            >
+              浅色
+            </button>
+            <button
               className={`segmented-btn ${draft.theme === 'system' ? 'active' : ''}`}
-              onClick={() => setDraft({ ...draft, theme: 'system' })}
+              onClick={() => {
+                setDraft({ ...draft, theme: 'system' });
+                onThemeChange?.('system');
+              }}
             >
               跟随系统
             </button>

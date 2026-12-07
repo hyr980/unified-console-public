@@ -1,4 +1,4 @@
-import { Minus, Square, X } from 'lucide-react';
+import { Minus, Moon, Square, Sun, X } from 'lucide-react';
 
 function invokeWindow(cmd: string) {
   const tauri = (
@@ -9,7 +9,12 @@ function invokeWindow(cmd: string) {
   tauri?.core?.invoke(cmd).catch(() => {});
 }
 
-export function WindowTitlebar() {
+interface WindowTitlebarProps {
+  resolvedTheme?: 'dark' | 'light';
+  onToggleTheme?: () => void;
+}
+
+export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: WindowTitlebarProps) {
   return (
     <>
       {/* Invisible Top Drag Strip — hold empty top edge to drag, double-click to maximize */}
@@ -22,7 +27,7 @@ export function WindowTitlebar() {
           position: 'fixed',
           top: 0,
           left: 0,
-          right: 116,
+          right: 152,
           height: 22,
           zIndex: 80,
           WebkitAppRegion: 'drag',
@@ -41,11 +46,24 @@ export function WindowTitlebar() {
           gap: 2,
           padding: '2px 4px',
           borderRadius: 999,
-          background: 'rgba(20, 23, 30, 0.56)',
+          background: 'var(--titlebar-bg)',
           backdropFilter: 'blur(16px)',
-          border: '1px solid rgba(255, 255, 255, 0.07)',
+          border: '1px solid var(--titlebar-border)',
         }}
       >
+        {onToggleTheme && (
+          <>
+            <button
+              className="icon-btn"
+              style={{ width: 24, height: 24, borderRadius: 999 }}
+              title={resolvedTheme === 'light' ? '切换深色主题' : '切换浅色主题'}
+              onClick={onToggleTheme}
+            >
+              {resolvedTheme === 'light' ? <Moon size={12} /> : <Sun size={12} />}
+            </button>
+            <div style={{ width: 1, height: 12, background: 'var(--hairline)', margin: '0 2px' }} />
+          </>
+        )}
         <button
           className="icon-btn"
           style={{ width: 24, height: 24, borderRadius: 999 }}

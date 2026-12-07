@@ -261,29 +261,29 @@ export function MemoryPage({
               left: subView === 'graph' ? '0%' : subView === 'pool' ? '33.333%' : '66.666%',
               width: '33.333%',
               borderRadius: 999,
-              background: 'rgba(255, 255, 255, 0.13)',
-              boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.18)',
+              background: 'var(--surface-chip-active)',
+              boxShadow: 'inset 0 1px 0 var(--specular-top)',
               transition: 'left 0.26s var(--spring)',
               pointerEvents: 'none',
             }}
           />
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'graph' ? '#FFFFFF' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('graph')}
           >
             向量图谱
           </button>
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'pool' ? '#FFFFFF' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('pool')}
           >
             竞争档
           </button>
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'handover' ? '#FFFFFF' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('handover')}
           >
             交接
@@ -509,9 +509,9 @@ export function MemoryPage({
                         padding: '4px 10px',
                         borderRadius: 999,
                         fontSize: 12,
-                        background: active ? 'rgba(255,255,255,0.15)' : 'rgba(255,255,255,0.035)',
-                        border: active ? '1px solid rgba(255,255,255,0.3)' : '1px solid var(--border-glass)',
-                        color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                        background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                        border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
                     >
                       {POOL_KIND_LABELS[k]}
@@ -554,9 +554,9 @@ export function MemoryPage({
                     padding: '4px 9px',
                     borderRadius: 999,
                     fontSize: 11.5,
-                    background: lowHeatPool.length > 0 ? 'rgba(248, 113, 113, 0.12)' : 'rgba(255,255,255,0.04)',
-                    border: lowHeatPool.length > 0 ? '1px solid rgba(248, 113, 113, 0.3)' : '1px solid var(--border-glass)',
-                    color: lowHeatPool.length > 0 ? '#FCA5A5' : 'var(--text-muted)',
+                    background: lowHeatPool.length > 0 ? 'var(--accent-red-bg)' : 'var(--surface-subtle)',
+                    border: lowHeatPool.length > 0 ? '1px solid var(--accent-red-border)' : '1px solid var(--border-glass)',
+                    color: lowHeatPool.length > 0 ? 'var(--text-danger-soft)' : 'var(--text-muted)',
                   }}
                 >
                   &lt;{sinkPct}% · {lowHeatPool.length} 条
@@ -674,20 +674,20 @@ export function MemoryPage({
                           backdropFilter: 'var(--blur-glass)',
                           border: '1px solid var(--accent-red-border)',
                           borderLeft: '2.5px solid var(--accent-red)',
-                          boxShadow: 'inset 0 1px 0 rgba(248,113,113,0.16), 0 16px 40px rgba(0,0,0,0.42)',
+                          boxShadow: 'var(--shadow-bubble)',
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'rgba(255,214,214,0.75)' }}>
-                            <span style={{ color: '#FEE2E2', fontWeight: 500 }}>{item.authorName}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--text-danger-meta)' }}>
+                            <span style={{ color: 'var(--text-danger-strong)', fontWeight: 500 }}>{item.authorName}</span>
                             <span>·</span>
                             <span>{item.time}</span>
                             <span
                               style={{
                                 padding: '1px 7px',
                                 borderRadius: 999,
-                                background: 'rgba(248,113,113,0.14)',
-                                color: '#FCA5A5',
+                                background: 'var(--accent-red-bg)',
+                                color: 'var(--text-danger-soft)',
                                 fontSize: 11,
                               }}
                             >
@@ -708,7 +708,7 @@ export function MemoryPage({
                           style={{
                             fontSize: 13.5,
                             lineHeight: 1.65,
-                            color: '#FDE8E8',
+                            color: 'var(--text-danger-body)',
                             display: expanded ? 'block' : '-webkit-box',
                             WebkitLineClamp: expanded ? undefined : 3,
                             WebkitBoxOrient: 'vertical',
@@ -794,9 +794,9 @@ export function MemoryPage({
                         gap: 8,
                         padding: '6px 11px 6px 7px',
                         borderRadius: 14,
-                        background: active ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.035)',
-                        border: active ? '1px solid rgba(255,255,255,0.28)' : '1px solid var(--border-glass)',
-                        color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                        background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                        border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
                     >
                       <span
@@ -805,12 +805,12 @@ export function MemoryPage({
                           height: 22,
                           borderRadius: '50%',
                           overflow: 'hidden',
-                          background: 'rgba(255,255,255,0.1)',
-                          border: '1px solid rgba(255,255,255,0.14)',
+                          background: 'var(--surface-avatar)',
+                          border: '1px solid var(--border-glass)',
                           display: 'grid',
                           placeItems: 'center',
                           fontSize: 11,
-                          color: '#FFFFFF',
+                          color: 'var(--text-primary)',
                         }}
                       >
                         {card.avatarUrl ? (
@@ -840,9 +840,9 @@ export function MemoryPage({
                       padding: '3px 10px',
                       borderRadius: 999,
                       fontSize: 11.5,
-                      background: handoverWs === 'all' ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.03)',
-                      border: handoverWs === 'all' ? '1px solid rgba(255,255,255,0.26)' : '1px solid var(--border-glass)',
-                      color: handoverWs === 'all' ? '#FFFFFF' : 'var(--text-secondary)',
+                      background: handoverWs === 'all' ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                      border: handoverWs === 'all' ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                      color: handoverWs === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
                   >
                     全部工作区
@@ -858,9 +858,9 @@ export function MemoryPage({
                           padding: '3px 10px',
                           borderRadius: 999,
                           fontSize: 11.5,
-                          background: active ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.03)',
-                          border: active ? '1px solid rgba(255,255,255,0.26)' : '1px solid var(--border-glass)',
-                          color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                          background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                          border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                          color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                         }}
                       >
                         {ws} ({count})
@@ -933,12 +933,12 @@ export function MemoryPage({
                               borderRadius: '50%',
                               overflow: 'hidden',
                               flexShrink: 0,
-                              background: 'rgba(255,255,255,0.1)',
-                              border: '1px solid rgba(255,255,255,0.14)',
+                              background: 'var(--surface-avatar)',
+                              border: '1px solid var(--border-glass)',
                               display: 'grid',
                               placeItems: 'center',
                               fontSize: 10.5,
-                              color: '#FFFFFF',
+                              color: 'var(--text-primary)',
                             }}
                           >
                             {memberMatch?.avatarUrl ? (
@@ -1046,8 +1046,8 @@ export function MemoryPage({
                   padding: '3px 10px',
                   borderRadius: 999,
                   fontSize: 11.5,
-                  background: permSharedMode ? '#FFFFFF' : 'rgba(255,255,255,0.07)',
-                  color: permSharedMode ? '#0A0A0B' : 'var(--text-primary)',
+                  background: permSharedMode ? 'var(--btn-solid-bg)' : 'var(--surface-chip)',
+                  color: permSharedMode ? 'var(--btn-solid-fg)' : 'var(--text-primary)',
                   fontWeight: permSharedMode ? 600 : 400,
                   border: '1px solid var(--border-glass)',
                 }}
@@ -1119,8 +1119,8 @@ export function MemoryPage({
                       style={{
                         padding: '9px 10px',
                         borderRadius: 12,
-                        background: isLocked ? 'rgba(91,157,249,0.06)' : 'rgba(255,255,255,0.035)',
-                        border: isLocked ? '1px solid rgba(91,157,249,0.22)' : '1px solid var(--hairline)',
+                        background: isLocked ? 'var(--locked-bg)' : 'var(--surface-subtle)',
+                        border: isLocked ? '1px solid var(--locked-border)' : '1px solid var(--hairline)',
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
@@ -1228,7 +1228,7 @@ export function MemoryPage({
           style={{
             position: 'fixed',
             inset: 0,
-            background: 'rgba(6, 8, 12, 0.56)',
+            background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(6px)',
             zIndex: 70,
             display: 'grid',

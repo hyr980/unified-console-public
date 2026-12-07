@@ -28,20 +28,73 @@ async fn spawn_office(tmp: &TempDir) -> (String, String, OfficeBridge) {
     (format!("http://127.0.0.1:{port}"), token, bridge)
 }
 
-async fn spawn_fake_plugin(succeed: Arc<Mutex<bool>>) -> (String, Arc<Mutex<Vec<Value>>>) {
+/// 假插件：**照真实插件规则校验凭条**。
+///
+/// ⚠️⚠️ 2026-12-07 补这段的原因（阻断：定向唤醒全废）。
+///
+///    真收端 `host/antigravity/lib/core.mjs:1441` 是全局闸门 —— 除 `GET /console/status`
+///    外每个请求都先过 `verifyInternalRequest`：没带 `x-console-internal` 直接
+///    401 `internal-token-required`「缺少 x-console-internal 发送方凭条」，
+///    凭条对不上 403 `invalid-internal-token`。`/dsh-office/wake` 逃不掉。
+///
+///    而这个假插件原来是「什么都收，一律回 `{ok:true}`」⇒「推送成功」永远成立。
+///    所以办公室漏带凭条时，所有测试仍然全绿，真链路上却一条都唤不醒。
+///    这和 `/office/wake` 路径写错那次是**同一类判据失效**：假端点比真端点宽松。
+#[derive(Clone)]
+struct FakePlugin {
+    hits: Arc<Mutex<Vec<Value>>>,
+    token: String,
+    up: Arc<std::sync::atomic::AtomicBool>,
+}
+
+async fn spawn_fake_plugin(token: String) -> (String, Arc<Mutex<Vec<Value>>>, Arc<std::sync::atomic::AtomicBool>) {
     let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-    let hits_c = hits.clone();
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let st = FakePlugin {
+        hits: hits.clone(),
+        token,
+        up: up.clone(),
+    };
     let app = Router::new()
         .route(
-            // ⚠️ 2026-12-06 改：这里模拟**真实插件**，路径必须用真实插件认的 `/dsh-office/wake`。
-        //    原来是 `/office/wake` —— 与产品代码里那个错的常量一起错，
-        //    于是"推送成功"永远成立，而真链路上一次都唤不醒。
-        "/dsh-office/wake",
+            // 路径必须是真实插件认的那个：`/dsh-office/wake`（见 core.mjs:1470-1471、
+            // host/plugin/lib/index.js:2182）。写成 `/office/wake` 与产品代码一起错，
+            // 测试就永远绿。
+            "/dsh-office/wake",
             post(
-                |State((h, ok)): State<(Arc<Mutex<Vec<Value>>>, Arc<Mutex<bool>>)>,
+                |State(st): State<FakePlugin>,
+                 headers: axum::http::HeaderMap,
                  Json(body): Json<Value>| async move {
-                    h.lock().unwrap().push(body);
-                    if *ok.lock().unwrap() {
+                    // ① 验凭条 —— 与 core.mjs:1441 同一判据
+                    let got = headers
+                        .get("x-console-internal")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if got.is_empty() {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({
+                                "ok": false,
+                                "code": "internal-token-required",
+                                "error": "缺少 x-console-internal 发送方凭条"
+                            })),
+                        );
+                    }
+                    if got != st.token {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({
+                                "ok": false,
+                                "code": "invalid-internal-token",
+                                "error": "发送方凭条校验失败"
+                            })),
+                        );
+                    }
+                    // ② 凭条通过才记账
+                    st.hits.lock().unwrap().push(body);
+                    if st.up.load(std::sync::atomic::Ordering::SeqCst) {
                         (StatusCode::OK, Json(json!({ "ok": true, "sessionId": "sess-1" })))
                     } else {
                         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "down" })))
@@ -49,13 +102,13 @@ async fn spawn_fake_plugin(succeed: Arc<Mutex<bool>>) -> (String, Arc<Mutex<Vec<
                 },
             ),
         )
-        .with_state((hits_c, succeed));
+        .with_state(st);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (format!("127.0.0.1:{}", addr.port()), hits)
+    (format!("127.0.0.1:{}", addr.port()), hits, up)
 }
 
 #[tokio::test]
@@ -100,8 +153,9 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
     store.upsert_agent("fish", Some("大肥鱼"), None, None, None, None, None, None).unwrap();
     store.upsert_agent("dot", Some("Dot"), None, None, None, None, None, None).unwrap();
 
-    let succeed = Arc::new(Mutex::new(false));
-    let (plugin_host, hits) = spawn_fake_plugin(succeed.clone()).await;
+    // 假插件用的凭条 = 办公室手里的那个（`mint_internal_token` 同一份），
+    // 这样只要办公室按规矩带凭条就能过，没带就必然 401。
+    let (plugin_host, hits, plugin_up) = spawn_fake_plugin(token.clone()).await;
 
     let bad_qdb = tmp.path().join("broken_queue.sqlite");
     Connection::open(&bad_qdb).unwrap(); // missing queued_items table -> falls back to HTTP
@@ -149,7 +203,7 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
     assert_eq!(r1["data"]["silent"].as_array().unwrap().len(), 1);
     assert_eq!(hits.lock().unwrap().len(), 1);
 
-    *succeed.lock().unwrap() = true;
+    plugin_up.store(true, std::sync::atomic::Ordering::SeqCst);
     let r2: Value = client
         .post(format!("{base}/api/message"))
         .header("x-console-internal", &token)
@@ -268,4 +322,149 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
         }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(filtered["data"]["count"], 1);
+}
+
+/// 回归测试：**定向唤醒必须把发送方凭条带到插件那一步**。
+///
+/// 2026-12-07 真实故障：#1239 / #1240 都入账了，回执 `delivered` 空，
+/// `silent` 里写着「缺少 x-console-internal 发送方凭条」。
+/// 根因是 `deliver_to_target` 的 HTTP 推送没带这个头，而收端
+/// `host/antigravity/lib/core.mjs:1441` 对除 `GET /console/status` 外的每个请求
+/// 都先验凭条 ⇒ 真链路上一条都唤不醒。
+///
+/// 这个测试的三条判据对应现场要求：
+///   ① 正常发送：能入账 + 只唤醒指定成员（别的不叫）
+///   ② 唤醒失败：如实进 `silent`，绝不能报 `delivered`
+///   ③ 补投原消息：不重复入账（seq 不变、账本行数不变）
+#[tokio::test]
+async fn direct_wake_carries_sender_token_and_never_reports_false_success() {
+    let tmp = TempDir::new().unwrap();
+    let office_dir = tmp.path().join("office");
+    std::fs::create_dir_all(&office_dir).unwrap();
+
+    let (base, token, _bridge) = spawn_office(&tmp).await;
+    let client = reqwest::Client::new();
+
+    let store = ControlStore::new(tmp.path());
+    store.upsert_agent("fish", Some("大肥鱼"), None, None, None, None, None, None).unwrap();
+    store.upsert_agent("antigravity", Some("猫猫"), None, None, None, None, None, None).unwrap();
+    store.upsert_agent("codex", Some("Codex"), None, None, None, None, None, None).unwrap();
+
+    // 假插件：凭条对了才记账，插件「关着」时回 500。
+    let (plugin_host, hits, plugin_up) = spawn_fake_plugin(token.clone()).await;
+    // 诊断：确认 bridge 生效的凭条与假插件期望的一致（只比长度与相等，不打印内容）
+    {
+        let on_disk = console_shared::env::read_internal_token(tmp.path());
+        assert_eq!(
+            on_disk.len(),
+            token.len(),
+            "磁盘上的凭条长度与 spawn_office 返回的不一致"
+        );
+        assert_eq!(on_disk, token, "磁盘凭条与返回的 token 必须一致");
+    }
+    store
+        .upsert_agent("antigravity", Some("猫猫"), None, Some(&plugin_host), None, None, None, None)
+        .unwrap();
+    store
+        .register_session("antigravity", "sess-cat-1", None, Some(&plugin_host))
+        .unwrap();
+    store
+        .set_binding(
+            "antigravity",
+            "office",
+            "sess-cat-1",
+            FieldPatch::Set(plugin_host.clone()),
+            FieldPatch::Set(String::new()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    // codex 故意不注册 host —— 不该被叫，也不该污染结果
+
+    let env = json!({
+        "id": "m-token-1",
+        "source": "fish",
+        "specversion": "1.0",
+        "type": "chat.message",
+        "to": ["antigravity"],
+        "data": { "text": "只叫猫猫" }
+    });
+
+    // ① 插件关着 ⇒ 必须如实进 silent，delivered 必须空（不许假报成功）
+    let r_down: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "fish", "envelope": env }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        r_down["data"]["delivered"].as_array().unwrap().len(),
+        0,
+        "插件没叫醒，delivered 必须为空；实际：{}",
+        r_down["data"]["delivered"]
+    );
+    assert_eq!(
+        r_down["data"]["silent"].as_array().unwrap().len(),
+        1,
+        "插件没叫醒，必须如实进 silent"
+    );
+    // 凭条对了 ⇒ 插件收到了这次推送（hits 记账在校验通过之后、状态判断之前）。
+    // 这一步证明「凭条确实带过去了」，与插件自己 up/down 无关。
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        1,
+        "凭条没带过去的话，插件会在验凭条那步就打回，根本记不到账"
+    );
+
+    // ② 插件起来 ⇒ 应当真叫醒，且只有 antigravity
+    plugin_up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r_up: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "fish", "envelope": env }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(
+        r_up["data"]["delivered"].as_array().unwrap().len(),
+        1,
+        "凭条对了就该叫醒；实际 delivered={} silent={}",
+        r_up["data"]["delivered"],
+        r_up["data"]["silent"]
+    );
+    assert_eq!(r_up["data"]["delivered"][0]["targetId"], "antigravity");
+    assert_eq!(r_up["data"]["delivered"][0]["wake"], true);
+    // 只有 antigravity 一个人被叫 —— codex 没 host，绝不能混进 delivered
+    assert!(
+        !r_up["data"]["delivered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["targetId"] == "codex"),
+        "只该叫指定的成员，codex 不该被叫"
+    );
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        2,
+        "第①次(插件down) + 第②次(插件up) 各推一次"
+    );
+
+    // ③ 补投原消息 ⇒ 不重复入账：账本 seq 不变、行数不变
+    let board = office_dir.join("board.jsonl");
+    let lines_before = std::fs::read_to_string(&board).unwrap().lines().count();
+    let seq_before = std::fs::read_to_string(office_dir.join("seq.txt")).unwrap().trim().to_string();
+
+    let r_dup: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "fish", "envelope": env }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(r_dup["duplicate"], true, "同一封重发必须标 duplicate");
+
+    let lines_after = std::fs::read_to_string(&board).unwrap().lines().count();
+    let seq_after = std::fs::read_to_string(office_dir.join("seq.txt")).unwrap().trim().to_string();
+    assert_eq!(lines_after, lines_before, "补投不许再多写一行账本");
+    assert_eq!(seq_after, seq_before, "补投不许推进 seq");
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        2,
+        "补投不许再推一次插件（已经叫醒过的按目标防重）"
+    );
 }

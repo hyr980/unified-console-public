@@ -78,6 +78,7 @@ import { MediaPage } from './pages/MediaPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
 
 export function App() {
   const [activePage, setActivePage] = useState<NavPage>('office');
@@ -120,7 +121,13 @@ export function App() {
   });
   const [media, setMedia] = useState<MediaState>(INITIAL_MEDIA);
   const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
-  const [settings, setSettings] = useState<AppSettings>(INITIAL_SETTINGS);
+  const [settings, setSettings] = useState<AppSettings>(() => ({
+    ...INITIAL_SETTINGS,
+    theme: loadSavedTheme(),
+  }));
+  const [resolvedTheme, setResolvedTheme] = useState<'dark' | 'light'>(() =>
+    applyThemeToDom(loadSavedTheme()),
+  );
   const [settingsFocus, setSettingsFocus] = useState<'dotWake' | null>(null);
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -147,6 +154,21 @@ export function App() {
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
+  }, []);
+
+  useEffect(() => {
+    setResolvedTheme(saveAndApplyTheme(settings.theme));
+    if (settings.theme !== 'system') return;
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!mq) return;
+    const onChange = () => setResolvedTheme(applyThemeToDom('system'));
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [settings.theme]);
+
+  const handleThemeChange = useCallback((nextTheme: ThemePreference) => {
+    setSettings((prev) => ({ ...prev, theme: nextTheme }));
+    setResolvedTheme(saveAndApplyTheme(nextTheme));
   }, []);
 
   useEffect(() => {
@@ -585,7 +607,10 @@ export function App() {
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
       <div className="ambient-backlight" />
-      <WindowTitlebar />
+      <WindowTitlebar
+        resolvedTheme={resolvedTheme}
+        onToggleTheme={() => handleThemeChange(resolvedTheme === 'light' ? 'dark' : 'light')}
+      />
       <UcSplashAndDots
         bootProgress={bootProgress}
         replayKey={replayKey}
@@ -678,6 +703,7 @@ export function App() {
           focusSection={settingsFocus}
           onClearFocus={() => setSettingsFocus(null)}
           onSaveSettings={handleSaveSettings}
+          onThemeChange={handleThemeChange}
           onNotify={notify}
         />
       )}

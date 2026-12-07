@@ -27,6 +27,14 @@ const CLUSTER_PALETTE = [
   { core: 'rgba(176, 198, 224, 0.84)', halo: 'rgba(176, 198, 224, 0.14)' },
 ];
 
+// High-contrast daylight slate & deep-cobalt palette for light theme
+const LIGHT_CLUSTER_PALETTE = [
+  { core: 'rgba(15, 23, 42, 0.86)', halo: 'rgba(15, 23, 42, 0.14)' },
+  { core: 'rgba(37, 99, 235, 0.86)', halo: 'rgba(37, 99, 235, 0.18)' },
+  { core: 'rgba(51, 65, 85, 0.84)', halo: 'rgba(51, 65, 85, 0.14)' },
+  { core: 'rgba(15, 118, 110, 0.84)', halo: 'rgba(15, 118, 110, 0.16)' },
+];
+
 function truncateLabel(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars - 1)}…`;
@@ -333,6 +341,8 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       }
 
       const timeSec = now * 0.001;
+      const isLight = document.documentElement.dataset.theme === 'light';
+      const activePalette = isLight ? LIGHT_CLUSTER_PALETTE : CLUSTER_PALETTE;
 
       // 1. Draw subtle hairline edges (gentle dim interpolation, never flashes)
       for (const e of edges) {
@@ -342,11 +352,12 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
 
         const isActive = focusId !== null && (e.src === focusId || e.dst === focusId);
         const searchDim = q !== '' && !matchedIds.has(e.src) && !matchedIds.has(e.dst);
+        const baseEdgeAlpha = isLight ? 0.17 : 0.11;
         const alpha = isActive
-          ? 0.12 + dimProgress * 0.44
+          ? (isLight ? 0.24 : 0.12) + dimProgress * (isLight ? 0.52 : 0.44)
           : searchDim
-            ? 0.03
-            : 0.11 - dimProgress * 0.055;
+            ? (isLight ? 0.05 : 0.03)
+            : baseEdgeAlpha - dimProgress * (isLight ? 0.09 : 0.055);
 
         ctx!.save();
         ctx!.beginPath();
@@ -356,9 +367,13 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         ctx!.moveTo(a.x, a.y);
         ctx!.lineTo(b.x, b.y);
         ctx!.strokeStyle = isActive
-          ? `rgba(159, 202, 255, ${alpha.toFixed(3)})`
-          : `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
-        ctx!.lineWidth = (isActive ? 1.35 : 0.8) / cam.zoom;
+          ? isLight
+            ? `rgba(37, 99, 235, ${alpha.toFixed(3)})`
+            : `rgba(159, 202, 255, ${alpha.toFixed(3)})`
+          : isLight
+            ? `rgba(15, 23, 42, ${alpha.toFixed(3)})`
+            : `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
+        ctx!.lineWidth = (isActive ? 1.35 : 0.85) / cam.zoom;
         ctx!.stroke();
         ctx!.restore();
 
@@ -368,19 +383,21 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           const py = a.y + (b.y - a.y) * pulseT;
           ctx!.beginPath();
           ctx!.arc(px, py, 1.8 / cam.zoom, 0, Math.PI * 2);
-          ctx!.fillStyle = `rgba(255, 255, 255, ${(0.75 * dimProgress).toFixed(2)})`;
+          ctx!.fillStyle = isLight
+            ? `rgba(37, 99, 235, ${(0.88 * dimProgress).toFixed(2)})`
+            : `rgba(255, 255, 255, ${(0.75 * dimProgress).toFixed(2)})`;
           ctx!.fill();
         }
       }
 
-      // 2. Draw crisp, refined star nodes (monochrome silver / soft ice-blue)
+      // 2. Draw crisp, refined star nodes (monochrome silver in dark / slate-cobalt in light)
       for (const s of simNodes) {
         const isHovered = focusId === s.data.id;
         const isNeighbor = neighborIds.has(s.data.id);
         const isMatch = matchedIds.has(s.data.id);
         const searchDim = q !== '' && !isMatch;
 
-        const palette = CLUSTER_PALETTE[s.data.cluster % CLUSTER_PALETTE.length];
+        const palette = activePalette[s.data.cluster % activePalette.length];
         const r = s.baseRadius + (isHovered ? 1.8 * dimProgress : isMatch ? 1.4 : 0);
         const nodeAlpha = searchDim
           ? 0.2
@@ -391,7 +408,14 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         if ((s.isHub || isHovered || isMatch) && !searchDim) {
           const haloR = r * (isHovered ? 3.4 : 2.3);
           const grad = ctx!.createRadialGradient(s.x, s.y, r * 0.3, s.x, s.y, haloR);
-          grad.addColorStop(0, isHovered ? 'rgba(159, 202, 255, 0.36)' : palette.halo);
+          grad.addColorStop(
+            0,
+            isHovered
+              ? isLight
+                ? 'rgba(37, 99, 235, 0.30)'
+                : 'rgba(159, 202, 255, 0.36)'
+              : palette.halo,
+          );
           grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
           ctx!.save();
           ctx!.globalAlpha = nodeAlpha;
@@ -406,7 +430,15 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         ctx!.globalAlpha = nodeAlpha;
         ctx!.beginPath();
         ctx!.arc(s.x, s.y, r, 0, Math.PI * 2);
-        ctx!.fillStyle = isHovered ? '#FFFFFF' : isMatch ? '#9FCAFF' : palette.core;
+        ctx!.fillStyle = isHovered
+          ? isLight
+            ? '#0F172A'
+            : '#FFFFFF'
+          : isMatch
+            ? isLight
+              ? '#2563EB'
+              : '#9FCAFF'
+            : palette.core;
         ctx!.fill();
         ctx!.restore();
       }
@@ -459,22 +491,22 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
 
         if (isHovered) {
           ctx!.save();
-          ctx!.fillStyle = 'rgba(14, 14, 17, 0.88)';
-          ctx!.strokeStyle = 'rgba(255, 255, 255, 0.18)';
+          ctx!.fillStyle = isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(14, 14, 17, 0.88)';
+          ctx!.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.18)';
           ctx!.lineWidth = 1;
           ctx!.beginPath();
           ctx!.roundRect(x1, y1, boxW, boxH, 8);
           ctx!.fill();
           ctx!.stroke();
-          ctx!.fillStyle = '#FFFFFF';
+          ctx!.fillStyle = isLight ? '#0F172A' : '#FFFFFF';
           ctx!.textAlign = 'center';
           ctx!.textBaseline = 'middle';
           ctx!.fillText(item.text, sx, ly);
           ctx!.restore();
         } else {
           ctx!.save();
-          ctx!.globalAlpha = item.priority === 2 ? 0.78 - dimProgress * 0.25 : 0.62 - dimProgress * 0.25;
-          ctx!.fillStyle = '#E6E9F2';
+          ctx!.globalAlpha = item.priority === 2 ? (isLight ? 0.88 : 0.78) - dimProgress * 0.25 : (isLight ? 0.76 : 0.62) - dimProgress * 0.25;
+          ctx!.fillStyle = isLight ? '#1E293B' : '#E6E9F2';
           ctx!.textAlign = 'center';
           ctx!.textBaseline = 'middle';
           ctx!.fillText(item.text, sx, ly);
