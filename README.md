@@ -58,6 +58,18 @@ https://github.com/hyr980/unified-console-public
 
 现成宿主通过 MCP 使用办公室和记忆库。先确认能主动读消息，再决定要不要绑定会话和开启自动唤醒。只有自己在写接入代码时，才需要查[插件契约](docs/4.0插件标准包/接入契约.md)。
 
+### 已内置的三款宿主插件（`host/`）
+
+仓库 `host/` 下已内置三款完整宿主适配器，均建议直接链接或指向仓库源码路径，方便随仓库更新：
+
+| 宿主 | 插件目录 | 怎么装 / 怎么挂 | 主要功能 |
+| --- | --- | --- | --- |
+| **DeepSeek Harness (DSH)** | [`host/plugin/`](host/plugin/README.md) | 将 DSH profile 下的 `node_modules/@dsh/console-host` 软链（Windows 可用 `mklink /J`）指向本目录并在 DSH 启用插件 | 自动 `POST /ensure`、反向端口 `19397` 唤醒、永久层与心境注入、空闲收尾提醒、过滤 `archivedSessionIds` 上报工作区与活跃会话 |
+| **Antigravity** | [`host/antigravity/`](host/antigravity/README.md) | 运行 `node host/antigravity/install.mjs --profile prod`（联调可用 `--profile hostproof`）安装到 `~/.gemini/config/plugins/unified-console/`，按需核对生成 `config.json` 中的 `dataRoot` | `hook-shim.mjs` 直连仓库钩子：`SessionStart` 永久层注入、`PreInvocation` 队列与心境注入、轮次情绪结算、空闲收尾提醒、自动换会话与工作区上报 |
+| **Codex（CLI / 桌面端）** | [`host/codex/`](host/codex/README.md) | 在 `<CODEX_HOME>/config.toml` 将 `[mcp_servers.unified_console_v4]` 的 `command` 设为 `node`、`args` 指向 `host/codex/mcp-entry.mjs`（若自定义了 `CODEX_HOME` 需在 `.env` 中显式传入 `CODEX_HOME` 与 `CONSOLE_DATA_ROOT`）；按需在 `<CODEX_HOME>/hooks.json` 的 `UserPromptSubmit` / `PostToolUse` / `Stop` 挂载 `emotion-hook.mjs` 与 `wrapup-hook.mjs` | 启动自动报到并登记 `queue_1.sqlite` 走 `direct-queue` 唤醒、采集未归档工作区与会话、每轮情绪注入与结算、收尾与交接提醒 |
+
+其他任意支持 stdio MCP 的宿主（如 Cursor、Claude Code 等）可直接参照 [通用与三宿主模板](docs/4.0接入候选/README.md) 拉起 `console-mcp.exe`（L1 零代码即连）。
+
 ## 本地数据
 
 | 目录 | 存放内容 |
