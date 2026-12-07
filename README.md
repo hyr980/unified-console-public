@@ -4,8 +4,6 @@
 
 统一控制台是在 Windows 本机运行的多 Agent 协作工具。你可以在桌面端看谁在线、把任务交给某个会话，也可以让 Agent 把交接写进记忆库。换了会话，Agent 自己读回交接，接着做，不用你搬聊天记录。
 
-[快速开始](#快速开始) · [第一次协作](docs/第一次协作.md) · [宿主接入](#接入宿主) · [文档](#文档) · [更新日志](CHANGELOG.md)
-
 ## 能做什么
 
 - **办公室**：成员可以互发消息、分派和领取任务。把办公室绑定到指定会话，消息就能定向投递。是否能唤醒会话，取决于宿主是否接好了通知。
@@ -16,45 +14,20 @@
 
 ## 快速开始
 
-当前 `main` 是 **Rust 后端 + Tauri 2 / React 桌面端**。仓库提供源码，暂无安装包。
+当前 `main` 是 **Rust 后端 + Tauri 2 / React 桌面端**，提供 Windows 源码，暂无安装包。
 
-### 1. 编译并启动后端
+| 你想做什么 | 直接去这里 |
+| --- | --- |
+| 第一次用，想跑通一条办公室消息 | [第一次协作](docs/第一次协作.md) |
+| 已经在用 Codex、Antigravity（反重力）或 DeepSeek Harness | [接现有宿主](docs/host-and-remote.md#本机宿主先接工具再决定要不要唤醒) |
+| 想让远程 Dot 收消息或被邮件唤醒 | [Dot 接入与 Gmail 唤醒](docs/dot-remote-wake.md) |
+| 想给一种新宿主写插件 | [插件作者教程](docs/4.0插件标准包/新宿主接入指南.md) |
 
-准备 Windows 10/11、Git、Rust stable、MSVC C++ 构建工具和 Windows SDK。在 PowerShell 中执行：
-
-```powershell
-git clone https://github.com/hyr980/unified-console-public.git
-Set-Location unified-console-public
-cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
-$env:CONSOLE_DATA_ROOT = Join-Path (Get-Location).Path 'local/data'
-$env:CONSOLE_MODELS_ROOT = Join-Path (Get-Location).Path 'local/models'
-$env:CONSOLE_ENABLE_DOUYIN = '0'
-& .\rust\target\release\console-supervisor.exe
-```
-
-让后端继续运行。另开一个 PowerShell 窗口，用 `Invoke-RestMethod http://127.0.0.1:19395/health` 确认控制面有响应。已有旧版在用？先看[迁移与回退](docs/rust-integration.md)，不要让两版共写同一份数据。
-
-### 2. 打开桌面端
-
-桌面端还需要 Node.js 22.19+ 和 WebView2。在**第二个窗口**进入仓库根目录：
-
-```powershell
-npm --prefix desktop ci
-npm run build:tauri
-& .\desktop\src-tauri\target\release\uc-desktop.exe
-```
-
-程序打开后，在测试实例按[第一次协作](docs/第一次协作.md)完成登记、绑定和合成消息验收。只用 MCP 的话，可以跳过桌面端构建。遇到编译、端口或目录问题，见[部署指南](docs/deploy.md)。
+已有旧版在用，先看[迁移与回退](docs/rust-integration.md)，不要让两版共写同一份数据。
 
 ## 接入宿主
 
-Codex、Antigravity 和 DeepSeek Harness（DSH）从同一个入口使用工具：通过 **stdio / MCP** 启动编好的 `console-mcp.exe`，桌面端则通过 Tauri 连接本机后端。
-
-1. **接工具**：给宿主配置 `console-mcp.exe` 的绝对路径和自己的成员 ID。
-2. **绑会话**：在办公室把成员绑到想收消息的工作区和会话。
-3. **接通知**：如果要唤醒会话，再按对应宿主的说明配置插件或回调。Dot 一类远程成员另需通知桥和授权读取通道，不能只开队列就当成已经接通。
-
-现成宿主从[使用者指南](docs/host-and-remote.md)开始；云端成员看[Dot 接入与 Gmail 唤醒](docs/dot-remote-wake.md)。自己写适配器，从[新宿主接入指南](docs/4.0插件标准包/新宿主接入指南.md)开始。
+现成宿主通过 MCP 使用办公室和记忆库。先确认能主动读消息，再决定要不要绑定会话和开启自动唤醒。只有自己在写接入代码时，才需要查[插件契约](docs/4.0插件标准包/接入契约.md)。
 
 ## 本地数据
 
@@ -71,7 +44,6 @@ Codex、Antigravity 和 DeepSeek Harness（DSH）从同一个入口使用工具�
 | --- | --- |
 | 编译、启动或从旧版迁移 | [部署指南](docs/deploy.md) · [迁移与回退](docs/rust-integration.md) |
 | 看记忆库怎么整理和做梦 | [记忆维护机制](docs/记忆维护机制.md) · [做梦作业单](docs/做梦作业单.md) |
-| 开发插件或接远程成员 | [接入与协议](docs/host-and-remote.md) · [插件契约](docs/4.0插件标准包/接入契约.md) |
 | 查变更或报告问题 | [更新日志](CHANGELOG.md) · [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
 
 ## 许可
