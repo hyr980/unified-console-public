@@ -6,7 +6,7 @@
 
 ```powershell
 git clone https://github.com/hyr980/unified-console-public.git
-Set-Location unified-console
+Set-Location unified-console-public
 cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 cargo test --locked --workspace --manifest-path rust/Cargo.toml
 ```

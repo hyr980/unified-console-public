@@ -1,11 +1,15 @@
 {
-  "command": "<NODE_EXE>",
-  "args": ["<REPO_ROOT>/control/mcp.mjs"],
+  "command": "<REPO_ROOT>/rust/target/release/console-mcp.exe",
+  "args": [],
   "env": {
-    "CONSOLE_AGENT_ID": "fish",
-    "CONSOLE_PORT": "19396",
-    "OFFICE_PORT": "19399",
-    "MEM3_PORT": "19398",
-    "CONSOLE_DATA_ROOT": "<REPO_ROOT>/.dev/hostproof/data"
+    "CONSOLE_PORT": "29395",
+    "OFFICE_PORT": "27887",
+    "MEM3_PORT": "29391",
+    "BILI_PORT": "29394",
+    "DOUYIN_PORT": "29396",
+    "CONSOLE_DATA_ROOT": "<TEST_ROOT>/data",
+    "CONSOLE_MODELS_ROOT": "<TEST_ROOT>/models",
+    "CONSOLE_ENABLE_DOUYIN": "0",
+    "CONSOLE_AGENT_ID": "fish"
   }
 }

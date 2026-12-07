@@ -1,33 +1,17 @@
-# 4.0 宿主接入候选
+# Rust 宿主接入模板
 
-三个配置都指向独立联调实例。端口为控制面 19396、办公室 19399、记忆库 19398，数据根为 `.dev/hostproof/data`。生产端口尚未切换。
+这三份配置只接统一 MCP，不会安装宿主适配器、绑定会话或打开唤醒。首次接入用独立实例，不覆盖正在用的配置。
 
-2026-11-18 已在 Codex 全局配置安装 `unified_console_v4`，使用本目录的 hostproof 配置和 `codex` 身份。旧 `office` 配置此前已按用户指示移除。安装前备份为 `<CODEX_HOME>\config.toml.before-unified-console-20261118-212446.bak`。本轮授权范围为 Codex 接入安装与联调验证。
-
-| 宿主 | 候选文件 | 目前的验证 |
+| 宿主 | 模板 | 放在哪里 |
 | --- | --- | --- |
-| Codex | `codex.toml` | 已安装。新启动的 Codex app-server 枚举出 19 个工具，统一 MCP 联调冒烟 6/6，确认身份及两个后端就绪。当前桌面聊天的工具刷新及绑定会话反向唤醒待验。 |
-| Antigravity | `antigravity.json` | 统一 MCP 用 antigravity 身份完成握手、开户和成员读取。Antigravity 应用内加载与绑定会话反向唤醒待验。 |
-| DeepSeek Harness | `dsh-mcp.json`、`dsh-hostproof.yml` | 宿主插件已安装并指向 4.0 开发控制面。以前一版在真实宿主验证过维护通知复用。fish 身份的统一 MCP 本轮在独立实例冒烟通过。联调覆盖文件保留已安装配置中注入与情绪关闭的取值，并关闭维护任务自动投递，避免实验任务进入现有维护区。 |
+| Codex | [codex.toml](codex.toml) | 合并到测试配置的 `mcp_servers`，不要重复建同名项。 |
+| Antigravity | [antigravity.json](antigravity.json) | 合并到测试宿主的 MCP JSON 中的 `mcpServers`。 |
+| DeepSeek Harness | [dsh-mcp.json](dsh-mcp.json) | 作为一条 stdio MCP 服务；不要整份覆盖已有配置。 |
 
-复验命令为 `node tools/smoke-mcp.mjs --hostproof --agent=<id> --provision-test-account`。测试注册的三个身份只在联调实例。三组各通过 8 项。
+1. 按[部署指南](../deploy.md)编译，在空闲端口和全新测试目录启动 [隔离实例](../rust-integration.md#本地构建与隔离)。模板端口：控制面 `29395`、办公室 `27887`、记忆库 `29391`、B 站 `29394`、抖音 `29396`（关闭）。如改端口，控制面和模板一起改。
+2. 把模板里的 `<REPO_ROOT>` 换成当前源码的绝对路径，`<TEST_ROOT>` 换成独立测试根；与测试控制面使用相同的 `data/` 和 `models/`。Windows 路径可以写成 `C:/projects/...`，JSON 里不用转义反斜杠。
+3. 加载后用 `tools/list` 检查工具，用 `console_status` 核对实例 ID。按[新宿主指南](../4.0插件标准包/新宿主接入指南.md)登记测试成员，再用 `console_whoami` 核对身份；绑定临时会话后按[验收清单](../4.0插件标准包/验收清单.md)逐项检查。
 
-正式切换前先用各自宿主新测试会话加载候选入口，检查身份、实际工具调用和既有任务的定向唤醒。统一 MCP 工具调用与反向唤醒是两条链路，后者需要对应宿主的会话适配器。完成办公室账本迁移演练和回滚核对后，再约定停止旧写者的窗口。切换后使用同一组生产端口和数据根，并退出该宿主的旧办公室与旧记忆写入入口。
+[DSH hostproof 覆盖文件](dsh-hostproof.yml)仅用于另外验收 DSH 插件时关闭注入、情绪上报和自动维护；它不代替 MCP 模板。Codex 和 Antigravity 要测反向唤醒时另接各自的宿主适配器，不使用生产会话、真实消息或账号凭据。
 
-## Codex 生产成员卡
-
-2026-11-18 已将 Codex 全局配置中的统一 MCP 指向生产 `19395 / 8787 / 19391` 和 `<REPO_ROOT>\data`。通过生产 MCP 调用 `open_account`，核对 `console_whoami` 为 `codex` 且办公室成员册包含该 ID。配置回滚文件为 `<CODEX_HOME>\config.toml.before-production-20261118-221844.bak`。桌面成员卡显示与 Codex 反向唤醒待验。
-
-生产控制面有两个昵称均为「维护 Agent」的身份 `fish` 和 `deepseek-harness`。本轮授权范围是 Codex 配置与开户。两条 维护 Agent 登记的归并需先核对写入来源和已有会话绑定。
-
-## 生产 @ 验证
-
-后续核对确认 `deepseek-harness` 已从生产控制面移除。Codex 已完成生产开户、上线及当前桌面会话 `office` 绑定，但生产控制面的 `codex.hosts` 为空，缺少把办公室回调交给指定 Codex 会话的宿主适配器。成员在线只表示办公室状态。
-
-生产消息序号 2（`@all`）已写入办公室账本。Antigravity 生产插件日志记录该事件已进入已绑定会话的队列，尚无确认记录。其已验能力是活跃轮投递与空闲会话排队。验收分别核对空闲排队及同一会话下次运行接收，以及 Codex 新宿主适配器实现后的定向唤醒。本轮只读核查账本元数据和宿主日志，未重投消息或更改绑定。
-
-### Codex 桌面反向唤醒排查
-
-当前桌面应用启动的 app-server 使用默认 stdio，本机未发现其对外监听。CLI 的 `queue --resume` 依赖本地托管 daemon 或指定远程端点。本机控制套接字连接失败（Windows 10050），而当前桌面附带的 CLI 启动 daemon 明确返回「无完整本地包」。旧候选的 `queue` 成功语义仅表示排队，无法作为指定桌面会话已启动的确认。
-
-待补依赖是办公室回调进程可调用、确实持有原桌面会话的宿主入口。独立运行另一个 app-server 需要另行验明会话所有权与桌面同步。入口确定后，适配器校验内部凭条和当前绑定，只递事件编号，并按宿主接受结果回执。验收要求办公室 @ 后原桌面会话自动开始处理，再通过统一 MCP 读取正文。此次只排查入口，未向会话插入测试消息，未登记生产回调。
+旧 Node.js/WPF 联调记录随[重构前快照](https://github.com/hyr980/unified-console-public/tree/d564d0e819f8a45886b6e51ca90dffe7fe48d6a5)归档，不作为 Rust 版验收结果。

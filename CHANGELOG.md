@@ -6,6 +6,8 @@
 
 ### 许可、构建与文档
 
+- 更新插件标准包与 Codex、Antigravity、DSH 隔离模板，按 Rust 实现区分工具接入、会话绑定、反向唤醒和首轮注入的验收。
+
 - 项目自有代码开源协议由 MIT 切换为 GNU GPLv3（`GPL-3.0-only`），同步更新 `LICENSE`、`package.json`、`rust/Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`NOTICE.md` 与 `docs/distribution.md`。
 - 清理 `desktop/package.json` 与 `desktop/package-lock.json` 中残留的开发机绝对路径依赖，并补齐 `tauri:build` 构建脚本。
 - README 恢复为项目介绍、功能、架构、安装、模型与接入的顺序；版本变化集中在本文件。

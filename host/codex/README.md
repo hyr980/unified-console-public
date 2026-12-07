@@ -6,7 +6,7 @@
 
 Codex 桌面端（`ChatGPT.exe`）里的 `codex app-server` 走的是 **stdio**，不监听任何端口
 （`netstat` 里找不到它，`--listen` 默认就是 `stdio://`）。而办公室推送走的是
-`http://<门牌号>/dsh-office/wake`（`backend/office/bridge.js` 的 `PLUGIN_WAKE_PATH`）。
+`http://<门牌号>/dsh-office/wake`（[Rust 办公投递实现](../../rust/crates/console-office/src/wake.rs)的 `PLUGIN_WAKE_PATH`）。
 
 ⇒ 没有这一层，办公室只会把 codex 记进 `silent`，`agents.json` 里它的 `hosts` 永远是空的
 （这正是 2026-11-18 之前的实际状态）。
