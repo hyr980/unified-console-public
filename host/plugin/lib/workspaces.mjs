@@ -113,6 +113,19 @@ export function collectDshWorkspaces() {
       }
     }
   } catch { /* ignore */ }
+  // DSH 当前版本把已归档会话 ID 列表写在 ~/.dsh/storages/workspace.json 的 global.archivedSessionIds
+  try {
+    const wsStorage = path.join(dshRoot, 'storages', 'workspace.json')
+    if (fs.existsSync(wsStorage)) {
+      const parsed = JSON.parse(fs.readFileSync(wsStorage, 'utf8'))
+      const list = parsed?.global?.archivedSessionIds
+      if (Array.isArray(list)) {
+        for (const id of list) {
+          if (typeof id === 'string' && id.trim()) archivedIds.add(id.trim())
+        }
+      }
+    }
+  } catch { /* ignore */ }
 
   const byWs = new Map()
   for (const wsEnt of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {

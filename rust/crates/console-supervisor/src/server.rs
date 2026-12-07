@@ -1058,15 +1058,22 @@ async fn agent_workspaces_get(
         }
     }
 
-    // 3. Fallback to latest plugin-reported cache
+    // 3. Fallback to latest non-empty plugin-reported cache
     if let Some(cached) = st.workspaces_cache.lock().unwrap().get(&aid).cloned() {
-        return Json(json!({
-            "ok": true,
-            "agentId": aid,
-            "source": "plugin-cache",
-            "updatedAt": cached.get("updatedAt").cloned().unwrap_or(json!(0)),
-            "workspaces": cached.get("workspaces").cloned().unwrap_or(json!([])),
-        }));
+        let non_empty = cached
+            .get("workspaces")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if non_empty {
+            return Json(json!({
+                "ok": true,
+                "agentId": aid,
+                "source": "plugin-cache",
+                "updatedAt": cached.get("updatedAt").cloned().unwrap_or(json!(0)),
+                "workspaces": cached.get("workspaces").cloned().unwrap_or(json!([])),
+            }));
+        }
     }
 
     // 4. Final fallback: group registered sessions by workspace
@@ -1280,10 +1287,33 @@ async fn bindings_set(State(st): State<SupervisorState>, Json(body): Json<Value>
     }
 }
 
-async fn bindings_clear(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
-    let agent_id = body.get("agentId").and_then(|v| v.as_str()).unwrap_or("");
-    let purpose = body.get("purpose").and_then(|v| v.as_str()).unwrap_or("");
-    let exp_ver = body.get("expectedVersion").and_then(|v| v.as_i64());
+async fn bindings_clear(
+    State(st): State<SupervisorState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let agent_id = q
+        .get("agentId")
+        .map(String::as_str)
+        .or_else(|| b.get("agentId").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let purpose = q
+        .get("purpose")
+        .map(String::as_str)
+        .or_else(|| b.get("purpose").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if agent_id.trim().is_empty() || purpose.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "agentId 与 purpose 必填" })),
+        )
+            .into_response();
+    }
+    let exp_ver = q
+        .get("expectedVersion")
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| b.get("expectedVersion").and_then(|v| v.as_i64()));
     match st.store.clear_binding(agent_id, purpose, exp_ver) {
         Ok(Ok(cleared)) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
         Ok(Err(current)) => (

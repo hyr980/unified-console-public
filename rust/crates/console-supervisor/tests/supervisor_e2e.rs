@@ -27,7 +27,7 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. Douyin is stopped by default
     let st: Value = client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
@@ -69,11 +69,35 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
     assert_eq!(fish["maintenanceBinding"]["sessionId"], "sess-mnt");
     assert!(ov["hints"].as_array().unwrap().len() >= 1, "/overview must include hints array");
 
+    // 4b. Empty plugin workspaces cache must fall back to sessions-fallback
+    store.register_session("codex", "sess-codex-1", Some("D:\\ws\\codex"), None).unwrap();
+    client
+        .post(format!("{base}/agents/codex/workspaces"))
+        .json(&json!({ "workspaces": [] }))
+        .send()
+        .await
+        .unwrap();
+    let codex_ws: Value = client.get(format!("{base}/agents/codex/workspaces")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(codex_ws["source"], "sessions-fallback");
+    assert_eq!(codex_ws["workspaces"].as_array().unwrap().len(), 1);
+
+    // 4c. DELETE /bindings via query parameters (frontend clearOfficeBinding style) must succeed
+    let clear_q: Value = client
+        .delete(format!("{base}/bindings?agentId=fish&purpose=office"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(clear_q["ok"], true);
+    assert_eq!(clear_q["cleared"], true);
+
     // 5. DELETE /agents/fish without force rejected (409), with force=1 succeeds (200)
     let del_no_force = client.delete(format!("{base}/agents/fish")).send().await.unwrap();
     assert_eq!(del_no_force.status(), 409);
     let del_force: Value = client.delete(format!("{base}/agents/fish?force=1")).send().await.unwrap().json().await.unwrap();
     assert_eq!(del_force["ok"], true);
     assert_eq!(del_force["sessions"], 2);
-    assert_eq!(del_force["bindings"], 2);
+    assert_eq!(del_force["bindings"], 1);
 }
