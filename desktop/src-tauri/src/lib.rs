@@ -946,9 +946,15 @@ fn win_toggle_maximize(window: tauri::Window) -> Result<(), String> {
     }
 }
 
+/// 关闭按钮：主窗口隐藏到托盘（保留托盘图标）；其他子窗口正常关闭。
+/// 真正退出整个应用请走托盘菜单的 `win_quit`。
 #[tauri::command]
 fn win_close(window: tauri::Window) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
+    if window.label() == "main" {
+        window.hide().map_err(|e| e.to_string())
+    } else {
+        window.close().map_err(|e| e.to_string())
+    }
 }
 
 /// 托盘自绘菜单用：把主窗口叫回前台（还原 → 显示 → 聚焦）。
@@ -1242,6 +1248,14 @@ pub fn run() {
             config: Mutex::new(cfg),
             client,
             workspace_root,
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
