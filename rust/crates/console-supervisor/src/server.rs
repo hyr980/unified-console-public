@@ -470,6 +470,19 @@ impl SupervisorState {
         };
 
         let mut cmd = Command::new(&bin);
+
+        // ⚠️⚠️ 2026-12-07 加（老大实撞：桌面上冒出三个黑窗口，关掉就把 office/bili 停了）：
+        //    supervisor 是用 `console-subsystem` 编的，但它 `spawn` 出来的子进程默认会
+        //    **各分配一个控制台窗口**。Windows 上表现为前台弹出一个个黑色 cmd 框，
+        //    而用户很自然会去关掉它们 —— 一关，对应的服务就没了。
+        //    旧 Node 版是 `detached: true` + 不占终端，所以从来没有这个问题。
+        //    ⇒ 子进程一律用 `CREATE_NO_WINDOW`（0x0800_0000）启动，完全不建窗口。
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
         cmd.env("CONSOLE_DATA_ROOT", &self.layout.data_root)
             .env("CONSOLE_MODELS_ROOT", &self.layout.models_root)
             .env("CONSOLE_PORT", self.ports.control.to_string())
