@@ -98,7 +98,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
     <div
       style={{
         position: 'fixed',
-        top: 16,
+        top: 48,
         bottom: 16,
         left: leftOffset,
         right: 16,

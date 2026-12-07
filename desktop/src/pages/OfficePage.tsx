@@ -658,7 +658,7 @@ export function OfficePage({
       <div
         style={{
           position: 'fixed',
-          top: 16,
+          top: 48,
           bottom: 0,
           left: 0,
           right: 0,
@@ -1487,9 +1487,9 @@ export function OfficePage({
           onClick={() => setInspectorOpen(true)}
           style={{
             position: 'fixed',
-            top: 23,
-            right: 158,
-            padding: '7px 12px',
+            top: 48,
+            right: 16,
+            padding: '9px 13px',
             borderRadius: 999,
             display: 'inline-flex',
             alignItems: 'center',
@@ -1507,10 +1507,10 @@ export function OfficePage({
           className={entered ? 'glass-island edge-right enter-right' : 'glass-island edge-right'}
           style={{
             position: 'fixed',
-            top: 16,
+            top: 48,
             right: 16,
             width: 288,
-            maxHeight: 'calc(100vh - 32px)',
+            maxHeight: 'calc(100vh - 64px)',
             overflowY: 'auto',
             padding: 14,
             display: 'flex',
@@ -1520,29 +1520,17 @@ export function OfficePage({
             zIndex: 30,
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', minHeight: 26, padding: '0 2px', paddingRight: 118 }}>
-              <span style={{ fontWeight: 600, fontSize: 13 }}>
-                {inspectorMode === 'members'
-                  ? '成员'
-                  : inspectorMode === 'search'
-                    ? '查找记录'
-                    : inspectorMode === 'tasks'
-                      ? '任务'
-                      : '告警'}
-              </span>
-            </div>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(5, minmax(0, 1fr))',
-                gap: 4,
-                padding: 3,
-                borderRadius: 10,
-                background: 'var(--surface-chip)',
-                border: '1px solid var(--border-glass)',
-              }}
-            >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>
+              {inspectorMode === 'members'
+                ? '成员'
+                : inspectorMode === 'search'
+                  ? '查找记录'
+                  : inspectorMode === 'tasks'
+                    ? '任务'
+                    : '告警'}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
               <button
                 className={`icon-btn ${inspectorMode === 'members' ? 'active' : ''}`}
                 title="成员"

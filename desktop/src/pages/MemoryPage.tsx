@@ -240,7 +240,7 @@ export function MemoryPage({
         className="glass-island enter-top-center"
         style={{
           position: 'fixed',
-          top: 16,
+          top: 48,
           left: '50%',
           transform: 'translateX(-50%)',
           padding: 4,
@@ -306,7 +306,7 @@ export function MemoryPage({
           className="glass-island-strong enter-top-center"
           style={{
             position: 'fixed',
-            top: 64,
+            top: 96,
             left: '50%',
             width: 340,
             padding: 14,
@@ -464,8 +464,8 @@ export function MemoryPage({
         <main
           style={{
             position: 'fixed',
-            top: 72,
-            bottom: 20,
+            top: 104,
+            bottom: 16,
             left: navCollapsed ? 96 : 244,
             right: permOpen ? 320 : 24,
             display: 'flex',
@@ -732,8 +732,8 @@ export function MemoryPage({
         <main
           style={{
             position: 'fixed',
-            top: 72,
-            bottom: 20,
+            top: 104,
+            bottom: 16,
             left: navCollapsed ? 96 : 244,
             right: permOpen ? 320 : 24,
             display: 'flex',
@@ -1004,9 +1004,9 @@ export function MemoryPage({
           onClick={() => setPermOpen(true)}
           style={{
             position: 'fixed',
-            top: 23,
-            right: 158,
-            padding: '7px 12px',
+            top: 48,
+            right: 16,
+            padding: '9px 13px',
             borderRadius: 999,
             display: 'inline-flex',
             alignItems: 'center',
@@ -1023,10 +1023,10 @@ export function MemoryPage({
           className="glass-island enter-right"
           style={{
             position: 'fixed',
-            top: 16,
+            top: 48,
             right: 16,
             width: 288,
-            maxHeight: 'calc(100vh - 32px)',
+            maxHeight: 'calc(100vh - 64px)',
             overflowY: 'auto',
             padding: 14,
             display: 'flex',
@@ -1036,11 +1036,9 @@ export function MemoryPage({
             zIndex: 30,
           }}
         >
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', minHeight: 26, padding: '0 2px', paddingRight: 118 }}>
-              <span style={{ fontWeight: 600, fontSize: 13 }}>永久层</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>永久层</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <button
                 className="composer-chip"
                 onClick={() => setPermSharedMode((v) => !v)}

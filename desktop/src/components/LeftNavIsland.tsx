@@ -76,7 +76,7 @@ export function LeftNavIsland({
       className="glass-island edge-left"
       style={{
         position: 'fixed',
-        top: 16,
+        top: 48,
         bottom: 16,
         left: 16,
         width: collapsed ? 64 : 212,
