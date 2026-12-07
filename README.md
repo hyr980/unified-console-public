@@ -6,7 +6,7 @@
 
 [更新日志](CHANGELOG.md)
 
-**项目起点：** [办公室（the-office）](https://github.com/hyr980/the-office) 是统一控制台最早的原型，最初用来让多个 Agent 在同一个地方报到、领任务和交付。现在安装统一控制台不需要另外装这个原型。
+**项目起点：** [办公室（the-office）](https://github.com/hyr980/the-office) 是统一控制台最早的原型，最初用来让多个 Agent 在同一个地方报到、领任务和交付。原型已停止维护，仅作历史参考；安装统一控制台不需要另外安装它。
 
 ## 能做什么
 
