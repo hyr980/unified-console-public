@@ -19,7 +19,10 @@
 在单独检出的当前 4.0 源码工作区、确认不继承生产环境变量或凭据后，在仓库根目录执行：
 
 ```powershell
+# 若系统开了 HTTP_PROXY/HTTPS_PROXY，跑本地回环集成测试前先排除本机地址
+$env:NO_PROXY = '127.0.0.1,localhost'
 cargo build --locked --workspace --manifest-path rust/Cargo.toml
+# 如需在记忆库启用本地 ONNX 向量编码，追加 --features console-memory/onnx
 cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 ```
 
@@ -33,7 +36,7 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 | B 站 | `BILI_PORT` | 19394 | 29394 |
 | 抖音（可选） | `DOUYIN_PORT` | 19396 | 29396 |
 
-在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面可自动托管同目录的服务程序。联调时保持 `CONSOLE_ENABLE_DOUYIN=0`，不要沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
+在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面以 `CREATE_NO_WINDOW` 自动托管同目录的服务程序（不弹出命令行窗口）；只要从未收到过任何 `host`/`desktop` 租约，手工裸起的控制面会保持运行，一旦有过租约并在全数释放或过期后持续 45 秒无新租约则自动停服。联调时保持 `CONSOLE_ENABLE_DOUYIN=0`，不要沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
 
 ## Tauri 桌面端联调
 

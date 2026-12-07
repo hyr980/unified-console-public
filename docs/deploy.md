@@ -26,7 +26,7 @@ $env:CONSOLE_ENABLE_DOUYIN = '0'
 & ./rust/target/release/console-supervisor.exe
 ```
 
-在第二个窗口访问 `http://127.0.0.1:19395/health` 与 `/status`（自定端口时替换为测试值）。只看到服务名称不算通过：核对监听进程确为本次 Rust 程序、实例 ID 和数据根一致，再在测试数据上检查办公室和记忆库。不要把控制面或内部令牌暴露到公网。模型可选，见[模型指南](models.md)。
+在第二个窗口访问 `http://127.0.0.1:19395/health` 与 `/status`（自定端口时替换为测试值；若本机开了系统代理，先设 `$env:NO_PROXY = '127.0.0.1,localhost'`，后端内部请求已自带 `.no_proxy()`）。控制面以 `CREATE_NO_WINDOW` 拉起子进程（不弹黑窗口）。只看到服务名称不算通过：核对监听进程确为本次 Rust 程序、实例 ID 和数据根一致，再在测试数据上检查办公室和记忆库。不要把控制面或内部令牌暴露到公网。模型可选，见[模型指南](models.md)。
 
 ## 3. 桌面端与插件
 
@@ -37,7 +37,10 @@ npm --prefix desktop ci
 npm run build:tauri
 ```
 
-产物会自动同步为仓库根目录的 `UC.exe`。关掉 Vite 再验证桌面程序，确认连到刚才那套实例；`UC.exe` 持续向控制面续租 `kind=desktop`（托盘退出时释放），L1 宿主 `console-mcp.exe` 也会自动拉起 `console-supervisor.exe` 并续租 `kind=host`，当所有租约释放且满 45 秒无新租约时控制面会自动停服。宿主应按[通用插件标准包](4.0插件标准包/README.md)或[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。
+产物会自动同步为仓库根目录的 `UC.exe`。关掉 Vite 再验证桌面程序，确认连到刚才那套实例：
+- 首次启动 `UC.exe` 会自动展开四步「快速开始」引导（协助定位模型目录、情绪词表格式与复制宿主 MCP 提示词，之后可在「设置 → 常规与外观 → 快速开始引导」重开）。
+- `UC.exe` 持续向控制面续租 `kind=desktop`（每 15s 续一次，TTL 60s），托盘「退出 UC」会立即释放租约，无活跃宿主时满 45 秒后控制面自动停服；直接点击窗口右上角 `×` 会关闭退出 `UC.exe`，无宿主时等待 60 秒 TTL 过期加 45 秒宽限后自动停服。只要仍有任意宿主 `console-mcp.exe` 在线，后端就会继续运行。
+- L1 宿主 `console-mcp.exe` 也会自动拉起 `console-supervisor.exe` 并续租 `kind=host`；宿主应按[通用插件标准包](4.0插件标准包/README.md)或[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。
 
 ## 4. 验证第一次协作
 
