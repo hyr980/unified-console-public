@@ -92,7 +92,7 @@ export function SettingsPage({
           <div style={{ fontSize: 14, fontWeight: 600 }}>常规与外观</div>
           {onOpenQuickStart && (
             <button
-              className="btn-secondary"
+              className="ghost-btn"
               onClick={onOpenQuickStart}
               style={{ padding: '5px 12px', fontSize: 12 }}
             >

@@ -1,10 +1,16 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 interface UcSplashAndDotsProps {
   /** 0..1 backend startup progress; reaching 1 triggers UC folding & entrance */
   bootProgress: number;
   /** Incrementing key to replay splash animation cleanly */
   replayKey: number;
+  /** When true, UC retracts outward after centering to pull open onboarding */
+  onboardingMode?: boolean;
+  /** Card element ref driven frame-by-frame by retracting UC beam tails */
+  onboardingRevealRef?: RefObject<HTMLDivElement | null>;
+  /** Called right before pulling open so wizard DOM mounts in clipped 0-width state */
+  onOnboardingReveal?: () => void;
   /** Called when cards should begin springing in from nearest window edges */
   onWorkspaceEnter: () => void;
   /** Called when animated UC lands in top-left nav slot */
@@ -35,6 +41,9 @@ export function UcLogoMark({ width = 42, height = 24 }: { width?: number; height
 export function UcSplashAndDots({
   bootProgress,
   replayKey,
+  onboardingMode = false,
+  onboardingRevealRef,
+  onOnboardingReveal,
   onWorkspaceEnter,
   onLogoLanded,
 }: UcSplashAndDotsProps) {
@@ -43,10 +52,16 @@ export function UcSplashAndDots({
   const pathCRef = useRef<SVGPathElement | null>(null);
   const groupRef = useRef<SVGGElement | null>(null);
   const progressRef = useRef(bootProgress);
+  const onboardingRef = useRef(onboardingMode);
+  const revealElRef = useRef(onboardingRevealRef);
+  const onRevealRef = useRef(onOnboardingReveal);
   const onEnterRef = useRef(onWorkspaceEnter);
   const onLandedRef = useRef(onLogoLanded);
 
   progressRef.current = bootProgress;
+  onboardingRef.current = onboardingMode;
+  revealElRef.current = onboardingRevealRef;
+  onRevealRef.current = onOnboardingReveal;
   onEnterRef.current = onWorkspaceEnter;
   onLandedRef.current = onLogoLanded;
 
@@ -72,6 +87,8 @@ export function UcSplashAndDots({
 
     const FOLD_DURATION = 520;
     const POP_DURATION = 310;
+    const UNWIND_DURATION = 340;
+    const PULL_DURATION = 580;
     const FLY_DELAY = 160;
     const FLY_DURATION = 480;
     const CARDS_OFFSET = 160;
@@ -81,6 +98,9 @@ export function UcSplashAndDots({
     let geom = {
       cx: W / 2,
       cy: H / 2,
+      topY: H / 2 - LETTER_H / 2,
+      uL: W / 2 - TOTAL_W / 2,
+      cR: W / 2 + TOTAL_W / 2,
       uLead: 0,
       uTotal: 1,
       cLead: 0,
@@ -138,6 +158,9 @@ export function UcSplashAndDots({
       geom = {
         cx,
         cy,
+        topY,
+        uL,
+        cR,
         uLead: uL,
         uTotal: pathU!.getTotalLength(),
         cLead: W - cR,
@@ -162,12 +185,13 @@ export function UcSplashAndDots({
 
     computeGeometry();
 
-    let phase: 'loading' | 'folding' | 'pop' | 'fly' | 'done' = 'loading';
+    let phase: 'loading' | 'folding' | 'pop' | 'unwind' | 'pull' | 'onboarding_wait' | 'fly' | 'done' = 'loading';
     let phaseStart = performance.now();
     let smoothProgress = 0;
     let rippleActive = false;
     let rippleStartTime = 0;
     let rippleDone = false;
+    let onboardingRevealed = false;
     let cardsTriggered = false;
     let cornerSwapped = false;
     let lastFrame = performance.now();
@@ -332,6 +356,91 @@ export function UcSplashAndDots({
         ucGroup!.style.transformOrigin = `${geom.cx}px ${geom.cy}px`;
         ucGroup!.style.transform = `scale(${bounce.toFixed(4)})`;
         if (elapsed >= POP_DURATION + FLY_DELAY) {
+          if (onboardingRef.current) {
+            phase = 'unwind';
+            phaseStart = now;
+            ucGroup!.style.transform = 'none';
+            if (!onboardingRevealed) {
+              onboardingRevealed = true;
+              onRevealRef.current?.();
+            }
+          } else {
+            phase = 'fly';
+            phaseStart = now;
+          }
+        }
+      } else if (phase === 'unwind') {
+        // Phase 1: U/C 笔画反抽成左右两段水平光束，并纵向对准即将拉开的卡片垂直中线
+        const t = clamp01((now - phaseStart) / UNWIND_DURATION);
+        const u = easeInOutCubic(t);
+        const e = 1 - u;
+        setPathWindow(pathU!, e * geom.uLead, geom.uLead + e * (geom.uTotal - geom.uLead), geom.uTotal);
+        setPathWindow(pathC!, e * geom.cLead, geom.cLead + e * (geom.cTotal - geom.cLead), geom.cTotal);
+
+        const cardEl = revealElRef.current?.current;
+        const rect = cardEl?.getBoundingClientRect();
+        const targetBeamY = rect && rect.height > 0 ? rect.top + rect.height / 2 : geom.cy + 12;
+        const shiftY = (targetBeamY - geom.topY) * u;
+        ucGroup!.style.transform = `translateY(${shiftY.toFixed(2)}px)`;
+
+        if (cardEl) {
+          cardEl.style.clipPath = 'inset(0px 50% 0px 50% round 22px)';
+          cardEl.style.opacity = '0';
+        }
+
+        if (t >= 1) {
+          ucGroup!.style.transform = 'none';
+          phase = 'pull';
+          phaseStart = now;
+        }
+      } else if (phase === 'pull') {
+        // Phase 2: 两条线拉向左右外侧并收短，卡片可见宽度贴合两条线内端尾尖同步展开（0 重叠）
+        const t = clamp01((now - phaseStart) / PULL_DURATION);
+        const p = easeOutQuint(t);
+        const cardEl = revealElRef.current?.current;
+        const rect = cardEl?.getBoundingClientRect();
+        const cardW = rect && rect.width > 0 ? rect.width : Math.min(760, W - 40);
+        const beamY = rect && rect.height > 0 ? rect.top + rect.height / 2 : geom.cy + 12;
+        const targetHalfW = cardW / 2;
+        const startHalf = Math.min(geom.cx - geom.uL, targetHalfW * 0.25);
+        const halfOpen = startHalf + (targetHalfW - startHalf) * p;
+
+        const tailLen = Math.max(0, (1 - Math.pow(t, 1.35)) * Math.min(geom.uL, 240));
+        const leftInner = geom.cx - halfOpen;
+        const leftOuter = Math.max(0, leftInner - tailLen);
+        const rightInner = geom.cx + halfOpen;
+        const rightOuter = Math.min(W, rightInner + tailLen);
+
+        pathU!.setAttribute('d', `M ${leftOuter.toFixed(1)} ${beamY.toFixed(1)} L ${leftInner.toFixed(1)} ${beamY.toFixed(1)}`);
+        pathC!.setAttribute('d', `M ${rightInner.toFixed(1)} ${beamY.toFixed(1)} L ${rightOuter.toFixed(1)} ${beamY.toFixed(1)}`);
+        pathU!.style.strokeDasharray = 'none';
+        pathU!.style.strokeDashoffset = '0';
+        pathC!.style.strokeDasharray = 'none';
+        pathC!.style.strokeDashoffset = '0';
+
+        if (cardEl) {
+          const insetSide = Math.max(0, targetHalfW - halfOpen);
+          cardEl.style.clipPath = `inset(0px ${insetSide.toFixed(1)}px 0px ${insetSide.toFixed(1)}px round 22px)`;
+          cardEl.style.opacity = `${Math.min(1, t / 0.26).toFixed(3)}`;
+        }
+
+        if (t >= 1) {
+          if (cardEl) {
+            cardEl.style.clipPath = 'none';
+            cardEl.style.opacity = '1';
+          }
+          ucGroup!.style.opacity = '0';
+          phase = 'onboarding_wait';
+        }
+      } else if (phase === 'onboarding_wait') {
+        if (!onboardingRef.current) {
+          // 向导完成/跳过：重建 UC 居中路径并飞入左上角进入软件
+          computeGeometry();
+          setPathWindow(pathU!, geom.uLead, geom.uTotal, geom.uTotal);
+          setPathWindow(pathC!, geom.cLead, geom.cTotal, geom.cTotal);
+          ucGroup!.style.opacity = '1';
+          ucGroup!.style.transformOrigin = `${geom.cx}px ${geom.cy}px`;
+          ucGroup!.style.transform = 'scale(1)';
           phase = 'fly';
           phaseStart = now;
         }

@@ -1539,6 +1539,10 @@ async fn handle_remember(
     match res {
         Ok(_) => {
             let id = db_guard.last_insert_rowid();
+            if domain == "memory" {
+                let models_root = models_root_of(&st);
+                let _ = crate::backfill::try_embed_static_item(&db_guard, id, &st.paths.data_root, &models_root);
+            }
             let mut resp = json!({
                 "ok": true,
                 "mode": "created",
@@ -1650,6 +1654,10 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
             Json(json!({ "ok": false, "code": "version-conflict", "error": "并发更新冲突，未写入" })),
         )
             .into_response();
+    }
+    if in_main {
+        let models_root = models_root_of(&st);
+        let _ = crate::backfill::try_embed_static_item(&db, id, &st.paths.data_root, &models_root);
     }
     Json(json!({
         "ok": true,
@@ -2112,7 +2120,16 @@ async fn handle_tasks_apply(
     let allow_archive = b.get("allowArchive").and_then(|v| v.as_bool()).unwrap_or(false);
     let db = st.main_db.lock().unwrap();
     let token = b.get("token").or_else(|| b.get("claimToken")).and_then(Value::as_str);
-    Json(tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token))
+    let out = tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token);
+    if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        if let Some(arr) = out.get("writtenIds").and_then(|v| v.as_array()) {
+            let models_root = models_root_of(&st);
+            for wid in arr.iter().filter_map(|x| x.as_i64()) {
+                let _ = crate::backfill::try_embed_static_item(&db, wid, &st.paths.data_root, &models_root);
+            }
+        }
+    }
+    Json(out)
 }
 
 async fn handle_tasks_complete(
@@ -2494,6 +2511,8 @@ async fn handle_consolidate(State(st): State<MemoryState>, Json(body): Json<Valu
 
     match crate::consolidate::apply(&db, &rows, &body, now) {
         Ok((nid, marked)) => {
+            let models_root = models_root_of(&st);
+            let _ = crate::backfill::try_embed_static_item(&db, nid, &st.paths.data_root, &models_root);
             let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("supersede");
             let title = body
                 .get("title")
@@ -2690,6 +2709,10 @@ async fn handle_buffer_digested(
     }
     match crate::buffer::apply_digest(&db, &ids, keep, &body, now) {
         Ok((new_id, done)) => {
+            if let Some(nid) = new_id {
+                let models_root = models_root_of(&st);
+                let _ = crate::backfill::try_embed_static_item(&db, nid, &st.paths.data_root, &models_root);
+            }
             // 消化完要让检索缓存失效（BM25/向量缓存），否则刚归档的条目还能被搜到
             let note = if keep == "garbage" {
                 format!("已把 {} 条当垃圾归档（没删，audit 留痕）", done.len())

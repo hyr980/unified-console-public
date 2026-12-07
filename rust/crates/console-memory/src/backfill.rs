@@ -145,6 +145,66 @@ pub fn put_vector(db: &Connection, item_id: i64, vec: &[f32], text_hash: Option<
     Ok(())
 }
 
+pub(crate) fn build_item_index_text(title: &str, body: &str, summary: &str, aliases_raw: &str) -> String {
+    let text = if !body.is_empty() {
+        body
+    } else if !summary.is_empty() {
+        summary
+    } else {
+        title
+    };
+    let al: Vec<String> = serde_json::from_str::<Vec<Value>>(aliases_raw)
+        .map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    index_text(title, text, &al)
+}
+
+/// 静态层写入/改写后顺手补一条向量（缺模型或未开 onnx 特性时静默跳过，绝不阻断写库）。
+///
+/// 严守四层边界：只有 `status='active'`、`domain='memory'`、
+/// `inject_kind<>'always'`（排除永久层）且 `origin<>'pool'`（排除竞争档）才会写入 `vectors`。
+pub fn try_embed_static_item(
+    db: &Connection,
+    item_id: i64,
+    data_root: &std::path::Path,
+    models_root: &std::path::Path,
+) -> bool {
+    let row = db.query_row(
+        "SELECT COALESCE(title,''), COALESCE(body,''), COALESCE(summary,''), COALESCE(aliases,''),
+                COALESCE(status,'active'), COALESCE(domain,'memory'),
+                COALESCE(inject_kind,'none'), COALESCE(origin,'')
+         FROM items WHERE id = ?",
+        [item_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        },
+    );
+    let Ok((title, body, summary, aliases_raw, status, domain, inject_kind, origin)) = row else {
+        return false;
+    };
+    if status != "active" || domain != "memory" || inject_kind == "always" || origin == "pool" {
+        return false;
+    }
+    let text = build_item_index_text(&title, &body, &summary, &aliases_raw);
+    if text.trim().is_empty() {
+        return false;
+    }
+    let Ok(vec) = crate::encoder::encode(data_root, models_root, &text) else {
+        return false;
+    };
+    let hash = hash_index_text(&text);
+    put_vector(db, item_id, &vec, Some(&hash)).is_ok()
+}
+
 // ───────────────────────── 参数与回填 ─────────────────────────
 
 /// `/embed/backfill` 的入参（从 body 来；GET 时全默认）
@@ -269,19 +329,7 @@ pub fn backfill_vectors(
     // 与入库完全同口径：`indexText(title, 正文 || 摘要 || 标题, 别名)`
     let texts: Vec<String> = todo
         .iter()
-        .map(|(_, title, body, summary, aliases)| {
-            let text = if !body.is_empty() {
-                body.as_str()
-            } else if !summary.is_empty() {
-                summary.as_str()
-            } else {
-                title.as_str()
-            };
-            let al: Vec<String> = serde_json::from_str::<Vec<Value>>(aliases)
-                .map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            index_text(title, text, &al)
-        })
+        .map(|(_, title, body, summary, aliases)| build_item_index_text(title, body, summary, aliases))
         .collect();
 
     let chars: usize = texts.iter().map(|t| t.chars().count()).sum();
@@ -643,5 +691,34 @@ mod tests {
         assert_eq!(code, 200);
         assert_eq!(body["ok"], true);
         assert_eq!(body["msg"], "缓存已清，下次检索重建", "文案改了前端就认不出来");
+    }
+
+    #[test]
+    fn try_embed_跳过竞争档与永久层并支持静态层即时补向量() {
+        let db = memdb();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,origin) VALUES (1,'池子','正文','[]','memory','pool')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,inject_kind) VALUES (2,'永久','正文','[]','memory','always')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain) VALUES (3,'交接','正文','[]','handover')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,status) VALUES (4,'归档','正文','[]','memory','archived')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain) VALUES (5,'静态记忆','实时写入顺手补向量','[]','memory')", []).unwrap();
+
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+        let models_root = repo_root.join("local").join("models");
+
+        assert!(!try_embed_static_item(&db, 1, repo_root, &models_root), "竞争档绝不进向量");
+        assert!(!try_embed_static_item(&db, 2, repo_root, &models_root), "永久层绝不进向量");
+        assert!(!try_embed_static_item(&db, 3, repo_root, &models_root), "交接绝不进向量");
+        assert!(!try_embed_static_item(&db, 4, repo_root, &models_root), "归档绝不进向量");
+
+        if cfg!(feature = "onnx") && models_root.join("bge-small-zh-v1.5/onnx/model_quantized.onnx").exists() && models_root.join("onnxruntime.dll").exists() {
+            assert!(try_embed_static_item(&db, 5, repo_root, &models_root), "静态层应实时落库向量");
+            let dim: i64 = db.query_row("SELECT dim FROM vectors WHERE item_id=5", [], |r| r.get(0)).unwrap();
+            assert_eq!(dim, 512);
+        } else {
+            // 未开 onnx 或无模型时，安全静默跳过且不报错
+            assert!(!try_embed_static_item(&db, 5, repo_root, &models_root));
+        }
+        let pool_cnt: i64 = db.query_row("SELECT COUNT(*) FROM vectors WHERE item_id IN (1,2,3,4)", [], |r| r.get(0)).unwrap();
+        assert_eq!(pool_cnt, 0);
     }
 }

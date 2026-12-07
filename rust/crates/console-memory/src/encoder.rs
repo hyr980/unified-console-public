@@ -130,6 +130,34 @@ pub fn find_onnxruntime(repo_root: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 优先从显式环境变量、`models_root` 与当前可执行文件同级目录找 `onnxruntime.dll`，再回退仓库查找。
+pub fn find_onnxruntime_in(repo_root: &Path, models_root: &Path) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(p.trim());
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let dll_name = if cfg!(windows) {
+        "onnxruntime.dll"
+    } else {
+        "libonnxruntime.so"
+    };
+    let in_models = models_root.join(dll_name);
+    if in_models.is_file() {
+        return Some(in_models);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(dll_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    find_onnxruntime(repo_root)
+}
+
 /// 模型目录（`<模型根>/bge-small-zh-v1.5`）
 pub fn model_dir(models_root: &Path) -> PathBuf {
     models_root.join(MODEL_DIR_NAME)
@@ -169,7 +197,7 @@ pub fn ensure_ready(repo_root: &Path, models_root: &Path) -> Result<(), String> 
         }
     };
 
-    let dylib = match find_onnxruntime(repo_root) {
+    let dylib = match find_onnxruntime_in(repo_root, models_root) {
         Some(p) => p,
         None => {
             let e = format!(
@@ -371,7 +399,7 @@ impl Encoder {
 /// 当前是否真的能编码（给 `/health` 与降级提示用）
 pub fn status(repo_root: &Path, models_root: &Path) -> serde_json::Value {
     let files = model_files(models_root);
-    let dylib = find_onnxruntime(repo_root);
+    let dylib = find_onnxruntime_in(repo_root, models_root);
     serde_json::json!({
         "modelFiles": match &files { Ok(_) => "ok".to_string(), Err(e) => e.clone() },
         "onnxRuntime": match &dylib { Some(p) => p.display().to_string(), None => "没找到".to_string() },

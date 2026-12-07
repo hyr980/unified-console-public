@@ -169,13 +169,19 @@ export async function setInstanceConfig(config: InstanceConfig): Promise<Instanc
 export interface QuickStartStatus {
   modelsDir: string;
   dataDir: string;
+  controlPort: number;
   isPortable: boolean;
   onnxModelExists: boolean;
   tokenizerExists: boolean;
   modelReady: boolean;
   onnxRuntimePath: string | null;
+  emotionTableReady: boolean;
   mcpBinPath: string;
   mcpBinExists: boolean;
+  controlLive: boolean;
+  connectedHosts: number;
+  registeredAgents: string[];
+  hostConnected: boolean;
   douyinCliFound: boolean;
 }
 

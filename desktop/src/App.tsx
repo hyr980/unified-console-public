@@ -91,7 +91,15 @@ export function App() {
   const [workspaceEntered, setWorkspaceEntered] = useState(false);
   const [logoLanded, setLogoLanded] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
-  const quickStartCheckedRef = useRef(false);
+  const [onboardingMode, setOnboardingMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('uc.quickstart.seen.v8') !== '1';
+    } catch {
+      return false;
+    }
+  });
+  const [wizardFromSplash, setWizardFromSplash] = useState(false);
+  const wizardRevealRef = useRef<HTMLDivElement | null>(null);
 
   // App Domain State
   const [services, setServices] = useState<ServiceStatusItem[]>([
@@ -607,18 +615,6 @@ export function App() {
     [hydrateFromBackend],
   );
 
-  useEffect(() => {
-    if (!logoLanded || quickStartCheckedRef.current) return;
-    quickStartCheckedRef.current = true;
-    try {
-      if (window.localStorage.getItem('uc.quickstart.seen.v1') !== '1') {
-        setQuickStartOpen(true);
-      }
-    } catch {
-      // ignore storage errors
-    }
-  }, [logoLanded]);
-
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
       <div className="ambient-backlight" />
@@ -629,6 +625,12 @@ export function App() {
       <UcSplashAndDots
         bootProgress={bootProgress}
         replayKey={replayKey}
+        onboardingMode={onboardingMode}
+        onboardingRevealRef={wizardRevealRef}
+        onOnboardingReveal={() => {
+          setWizardFromSplash(true);
+          setQuickStartOpen(true);
+        }}
         onWorkspaceEnter={() => setWorkspaceEntered(true)}
         onLogoLanded={() => setLogoLanded(true)}
       />
@@ -719,19 +721,28 @@ export function App() {
           onClearFocus={() => setSettingsFocus(null)}
           onSaveSettings={handleSaveSettings}
           onThemeChange={handleThemeChange}
-          onOpenQuickStart={() => setQuickStartOpen(true)}
+          onOpenQuickStart={() => {
+            setWizardFromSplash(false);
+            setQuickStartOpen(true);
+          }}
           onNotify={notify}
         />
       )}
 
       <QuickStartModal
         open={quickStartOpen}
+        fromSplash={wizardFromSplash}
+        revealRef={wizardFromSplash ? wizardRevealRef : undefined}
         onClose={() => {
           setQuickStartOpen(false);
+          setWizardFromSplash(false);
           try {
-            window.localStorage.setItem('uc.quickstart.seen.v1', '1');
+            window.localStorage.setItem('uc.quickstart.seen.v8', '1');
           } catch {
             // ignore storage errors
+          }
+          if (onboardingMode) {
+            setOnboardingMode(false);
           }
         }}
         onNotify={notify}

@@ -296,6 +296,16 @@ async fn backend_request(
                             {
                                 if let Ok(mut g) = state.config.lock() {
                                     g.data_root = live_root.to_string();
+                                    let models_explicit = std::env::var("CONSOLE_MODELS_ROOT")
+                                        .or_else(|_| std::env::var("MEM3_MODELS_ROOT"))
+                                        .ok()
+                                        .map(|s| !s.trim().is_empty())
+                                        .unwrap_or(false);
+                                    if !models_explicit {
+                                        if let Some(parent) = Path::new(live_root).parent() {
+                                            g.models_root = parent.join("models").to_string_lossy().to_string();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -622,13 +632,19 @@ async fn run_shell_command(
 struct QuickStartStatus {
     models_dir: String,
     data_dir: String,
+    control_port: u16,
     is_portable: bool,
     onnx_model_exists: bool,
     tokenizer_exists: bool,
     model_ready: bool,
     onnx_runtime_path: Option<String>,
+    emotion_table_ready: bool,
     mcp_bin_path: String,
     mcp_bin_exists: bool,
+    control_live: bool,
+    connected_hosts: u64,
+    registered_agents: Vec<String>,
+    host_connected: bool,
     douyin_cli_found: bool,
 }
 
@@ -703,6 +719,38 @@ fn find_onnxruntime_for_ui(workspace_root: &Path, models_dir: &Path) -> Option<S
     None
 }
 
+fn check_emotion_table_ready(models_dir: &Path) -> bool {
+    let path = models_dir.join("emotion-word-vad.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    if bytes.len() > 64 * 1024 {
+        return false;
+    }
+    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
+        return false;
+    };
+    let Some(table) = val.get("table").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if table.is_empty() {
+        return false;
+    }
+    table.iter().all(|w| {
+        let en = w.get("en").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let zh = w.get("zh").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let cat = w.get("category").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
+        let vad_ok = ["v", "a", "d"].iter().all(|k| {
+            w.get(*k)
+                .and_then(|x| x.as_f64())
+                .map(|x| (-1.0..=1.0).contains(&x))
+                .unwrap_or(false)
+        });
+        en && zh && cat && vad_ok
+    })
+}
+
 fn check_douyin_cli_found() -> bool {
     if let Ok(bin) = std::env::var("DOUYIN_CLI_BIN") {
         let trimmed = bin.trim();
@@ -730,29 +778,107 @@ fn check_douyin_cli_found() -> bool {
 }
 
 #[tauri::command]
-fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result<QuickStartStatus, String> {
-    let cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result<QuickStartStatus, String> {
+    let mut cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+    let base_url = format!("http://127.0.0.1:{}", cfg.control_port);
+
+    let mut control_live = false;
+    let mut connected_hosts: u64 = 0;
+    if let Ok(resp) = state
+        .client
+        .get(format!("{base_url}/status"))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            control_live = true;
+            if let Ok(v) = resp.json::<Value>().await {
+                connected_hosts = v
+                    .get("leases")
+                    .and_then(|l| l.get("hosts"))
+                    .and_then(|h| h.as_u64())
+                    .unwrap_or(0);
+                if let Some(live_root) = v.get("dataRoot").and_then(|r| r.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    cfg.data_root = live_root.to_string();
+                    let models_explicit = std::env::var("CONSOLE_MODELS_ROOT")
+                        .or_else(|_| std::env::var("MEM3_MODELS_ROOT"))
+                        .ok()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !models_explicit {
+                        if let Some(parent) = Path::new(live_root).parent() {
+                            cfg.models_root = parent.join("models").to_string_lossy().to_string();
+                        }
+                    }
+                    if let Ok(mut g) = state.config.lock() {
+                        g.data_root = cfg.data_root.clone();
+                        g.models_root = cfg.models_root.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut registered_agents: Vec<String> = Vec::new();
+    if control_live {
+        if let Ok(resp) = state
+            .client
+            .get(format!("{base_url}/overview"))
+            .timeout(Duration::from_millis(1200))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if let Some(arr) = v.get("agents").and_then(|a| a.as_array()) {
+                        for item in arr {
+                            if let Some(id) = item.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                                registered_agents.push(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let models_dir = PathBuf::from(&cfg.models_root);
     let model_dir = models_dir.join("bge-small-zh-v1.5");
     let onnx_model_exists = model_dir.join("onnx").join("model_quantized.onnx").is_file();
     let tokenizer_exists = model_dir.join("tokenizer.json").is_file();
-    let onnx_runtime_path = find_onnxruntime_for_ui(&state.workspace_root, &models_dir);
+    let mut onnx_runtime_path = find_onnxruntime_for_ui(&state.workspace_root, &models_dir);
+    if onnx_runtime_path.is_none() {
+        let dll_name = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" };
+        let nested = model_dir.join(dll_name);
+        if nested.is_file() {
+            onnx_runtime_path = Some(nested.to_string_lossy().to_string());
+        }
+    }
     let (mcp_bin_path, mcp_bin_exists) = resolve_mcp_bin_for_ui(&state.workspace_root);
+    let emotion_table_ready = check_emotion_table_ready(&models_dir);
     let is_portable = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(".uc-portable").exists() || d.join("local").join("data").exists()))
         .unwrap_or(false);
+    let host_connected = connected_hosts > 0 || !registered_agents.is_empty();
 
     Ok(QuickStartStatus {
         models_dir: cfg.models_root,
         data_dir: cfg.data_root,
+        control_port: cfg.control_port,
         is_portable,
         onnx_model_exists,
         tokenizer_exists,
         model_ready: onnx_model_exists && tokenizer_exists,
         onnx_runtime_path,
+        emotion_table_ready,
         mcp_bin_path,
         mcp_bin_exists,
+        control_live,
+        connected_hosts,
+        registered_agents,
+        host_connected,
         douyin_cli_found: check_douyin_cli_found(),
     })
 }
