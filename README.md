@@ -25,6 +25,28 @@
 
 已有旧版在用，先看[迁移与回退](docs/rust-integration.md)，不要让两版共写同一份数据。
 
+## 给 Agent：复制下面整段
+
+把这段发给你想接入统一控制台的 Agent。默认只跑测试，不改正在使用的办公室。
+
+```text
+请帮我接入统一控制台（UC）：https://github.com/hyr980/unified-console-public
+
+默认目标：在 Windows 上用隔离实例跑通一条办公室消息。先确认你所在的宿主（Codex、Antigravity 或 DeepSeek Harness）、仓库位置，以及是否能操作运行 UC 的 Windows。若你是远程 Agent，不能直接访问本机，不要把 127.0.0.1 当成我的电脑。
+
+1. 从当前源码读取 docs/第一次协作.md，照其中的命令构建并启动测试后端。使用全新的数据和模型目录、空闲端口；通过 /status 确认 allReady、实例 ID 和 dataRoot。不要复用或覆盖正在使用的实例。
+
+2. 从 docs/4.0接入候选/ 选择当前宿主的配置：codex.toml、antigravity.json 或 dsh-mcp.json。只把 stdio MCP 条目加进测试配置，不覆盖现有配置。用 console-mcp.exe 的绝对路径，填入同一测试实例的端口和目录，给两个测试配置分别设 CONSOLE_AGENT_ID=demo-a 和 demo-b。若无法修改宿主配置，给出应填的条目，并说明没有验证宿主加载。
+
+3. 两边先用 console_status 确认连接的是同一个测试实例，再用 open_account 登记、用 console_whoami 核对身份。扩展工具可用 console_catalog 查参数；支持直接调用的 MCP 客户端可按工具名发 tools/call。
+
+4. 用 demo-a 调 office_send，参数：{"to":["demo-b"],"type":"chat.message","data":{"text":"测试消息，不用回复"}}。记下返回的 data.seq。用 demo-b 调 office_call，参数：{"tool":"read_messages","args":{"member":"demo-b","limit":10}}。核对同一序号、发件人、收件人和正文。读到就算首测通过，不代表已绑定会话或能自动唤醒。
+
+5. 告诉我测到了哪一步、读回的序号，以及还没验证什么。仅用合成消息；不读取正式账本、不传凭据、不启用外部通知。结束时只按教程停止自己启动并核对过的测试实例。
+
+如果我明确要接远程 Dot，改看 docs/dot-remote-wake.md，分开验证入队、邮件送达、触发和授权回读。如果我明确要写新宿主适配器，改看 docs/4.0插件标准包/新宿主接入指南.md，先实现最小 MCP 接入，再处理会话绑定和唤醒。
+```
+
 ## 接入宿主
 
 现成宿主通过 MCP 使用办公室和记忆库。先确认能主动读消息，再决定要不要绑定会话和开启自动唤醒。只有自己在写接入代码时，才需要查[插件契约](docs/4.0插件标准包/接入契约.md)。
