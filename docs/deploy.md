@@ -38,3 +38,7 @@ cargo build --locked --release --features custom-protocol --manifest-path deskto
 ```
 
 产物为 `desktop/src-tauri/target/release/uc-desktop.exe`；当前 Tauri 配置关闭了安装包构建。关掉 Vite 再验证桌面程序，确认连到刚才那套实例。宿主应按[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。
+
+## 4. 验证第一次协作
+
+按[第一次协作](第一次协作.md)在测试实例登记两个成员并主动取一条合成消息。要测反向唤醒，再单独装对应宿主适配器。

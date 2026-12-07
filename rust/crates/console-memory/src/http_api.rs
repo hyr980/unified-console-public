@@ -2111,7 +2111,8 @@ async fn handle_tasks_apply(
     let reviewer = b.get("reviewer").and_then(|v| v.as_str()).or(hdr_id.as_deref());
     let allow_archive = b.get("allowArchive").and_then(|v| v.as_bool()).unwrap_or(false);
     let db = st.main_db.lock().unwrap();
-    Json(tasks::apply_task(&db, &id, reviewer, allow_archive))
+    let token = b.get("token").or_else(|| b.get("claimToken")).and_then(Value::as_str);
+    Json(tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token))
 }
 
 async fn handle_tasks_complete(

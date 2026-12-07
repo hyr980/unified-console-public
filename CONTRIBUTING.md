@@ -1,46 +1,22 @@
 # 参与开发
 
-## 环境
+当前 `main` 使用 Rust 后端和 Tauri 2 / React 桌面端。第一次来从 [README](README.md) 开始，环境准备和构建选项见 [Windows 部署](docs/deploy.md)。
 
-- Node.js >= 22.19
-- .NET 10 SDK（改桌面端时）
-- Windows 10 及以上
+## 验证改动
 
-```bash
-npm install --prefix backend/memory/service
+在独立检出目录，从仓库根用 PowerShell 执行。确保本地测试请求不被代理：
+
+```powershell
+$env:NO_PROXY = 'localhost,127.0.0.1,::1'
+cargo test --locked --workspace --manifest-path rust/Cargo.toml
+npm --prefix desktop ci
+npm --prefix desktop run build
 ```
 
-## 开发流程
+只改后端可用 `-p console-memory` 或对应 crate；只改桌面 Web 部分可只跑两条 npm 命令。要验证原生桌面端，再跑 `npm run build:tauri`。锁文件使用 npm 官方包源，不需要为本项目更改系统或全局 npm 配置。
 
-开发实例和正式实例端口、数据目录都分开，互不影响：
+联调使用 [独立端口和测试数据](docs/rust-integration.md#本地构建与隔离)。不要指向已有记忆库、办公室账本、登录态或会话。功能未实测就写明，不把成功编译当作宿主接入已通过。
 
-```bash
-node tools/dev.mjs            # 起开发实例
-node tools/dev.mjs --status   # 查状态
-node tools/dev.mjs --stop     # 停
-```
+## 提交
 
-提交前跑一遍验收：
-
-```bash
-node tools/run-all.mjs
-```
-
-如果只改了某一块，可以单独跑对应的用例，比如 `node tools/smoke-ownroot.mjs`。用例都用真服务或假端点验证，不用 mock 掉被测逻辑。
-
-## 代码约定
-
-- 后端与 `control/` 零第三方依赖，只用 Node 内置模块；只有 `backend/memory/service` 用到 npm 包。
-- 路径一律从环境变量或 `shared/env.mjs` 推导，不在代码里写死盘符和绝对路径。
-- 每件事只有一个正本。配置项定义在模块的 `DEFAULTS` 里，别处只引用不复制。
-- 注释写清"为什么这样做"和踩过的坑，别只写"做了什么"。
-
-## 提 PR
-
-1. 从 `main` 拉分支
-2. 改动 + 验收用例
-3. 说明改了什么、为什么、怎么验的
-
-## 许可
-
-提交即表示同意以 MIT 许可发布。
+从 `main` 切分支，说明动机、行为变化和验证命令。改接口时同时更新示例和测试。勿提交本地数据、模型、真实地址和构建产物。当前项目自有代码的许可见 [LICENSE](LICENSE)，是 GPL-3.0-only；第三方条款另见 [NOTICE](NOTICE.md)。

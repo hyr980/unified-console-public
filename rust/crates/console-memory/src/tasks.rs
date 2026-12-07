@@ -146,13 +146,37 @@ pub fn create_task(db: &Connection, kind: &str, candidates: &Value, dedupe_key: 
         }
     }
 
+    if !matches!(k, "digest" | "dream") {
+        return apply_error("invalid-kind", "只支持 digest 或 dream");
+    }
+    let Some(raw) = candidates.as_array().or_else(|| candidates.get("ids").and_then(Value::as_array)) else {
+        return apply_error("invalid-candidates", "候选应为数组");
+    };
+    if raw.is_empty() {
+        return apply_error("invalid-candidates", "请提供已有条目作为候选");
+    }
+    let mut snapshot = Vec::new();
+    let mut selected = BTreeSet::new();
+    for c in raw {
+        let Some(cid) = candidate_id(c) else { return apply_error("invalid-candidates", "候选缺数字 id"); };
+        if !selected.insert(cid) { return apply_error("invalid-candidates", "候选重复"); }
+        let ver = match db.query_row("SELECT version FROM items WHERE id=? AND status='active' AND domain='memory'",params![cid],|r|r.get::<_,i64>(0)) {
+            Ok(ver)=>ver, Err(rusqlite::Error::QueryReturnedNoRows)=>return apply_error("invalid-candidates",format!("候选 #{cid} 不存在或不再活跃")),
+            Err(e)=>return apply_error("store-error",e),
+        };
+        if c.get("version").and_then(Value::as_i64).is_some_and(|v|v!=ver) {
+            return apply_error("stale",format!("候选 #{cid} 已变化"));
+        }
+        snapshot.push(json!({"id":cid,"version":ver}));
+    }
+    let candidates = Value::Array(snapshot);
     let now = Utc::now().timestamp_millis();
     let id = format!(
         "{k}-{}-{:06x}",
         Utc::now().format("%Y%m%d%H%M%S"),
         rand::thread_rng().gen::<u32>() & 0xffffff
     );
-    let cand_str = serde_json::to_string(candidates).unwrap_or_else(|_| "[]".to_string());
+    let cand_str = serde_json::to_string(&candidates).unwrap_or_else(|_| "[]".to_string());
     let total = candidates
         .as_array()
         .map(|a| a.len() as i64)
@@ -347,117 +371,196 @@ pub fn submit_task(db: &Connection, task_id: &str, token: &str, result: &Value) 
     json!({ "ok": true, "id": task_id, "state": "pending_apply" })
 }
 
-/// Apply a submitted dream task matching `lib/protocol/dream.mjs`:
-///   - `keep` / `revive`: updates ONLY `verified_at` (never version/body/tier/heat!)
-///   - `revive`: inserts/updates `revive_window(item_id, until, task_id, verdict, reason, reviewer, created_at, refreshed_at)`
-///   - `rewrite` / `merge` (and `archive` when `!allow_archive`): records in `dream_pending(item_id, verdict, task_id, version_at, ...)`
-///   - `archive` when `allow_archive == true`: sets `status='archived', verified_at=now`
-///   - Transitions task to `'done'` (matching Node.js `STATES`) and sets `finished_at`.
-pub fn apply_task(db: &Connection, task_id: &str, reviewer: Option<&str>, allow_archive: bool) -> Value {
-    let Ok((kind, state, result_raw)) = db.query_row::<(String, String, Option<String>), _, _>(
-        "SELECT kind, state, result FROM maint_tasks WHERE id = ?",
-        params![task_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    ) else {
-        return json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{task_id}") });
-    };
-    if state != "pending_apply" {
-        return json!({ "ok": false, "code": "bad-state", "error": format!("任务状态为 {state}，不是 pending_apply") });
-    }
-    let now = Utc::now().timestamp_millis();
-    let mut applied = 0usize;
-    let mut verified = 0usize;
-    let mut revived = 0usize;
-    let mut deferred = 0usize;
+fn apply_error(code: &str, error: impl std::fmt::Display) -> Value {
+    json!({"ok":false,"code":code,"error":error.to_string()})
+}
 
-    if kind == "dream" {
-        if let Some(res_val) = result_raw.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-            if let Some(items) = res_val
-                .get("items")
-                .or_else(|| res_val.get("judgments"))
-                .and_then(|v| v.as_array())
-            {
-                for it in items {
-                    let Some(item_id) = it.get("id").and_then(|v| v.as_i64()) else {
-                        continue;
-                    };
-                    let verdict = it.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-                    let reason = it.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-                    let row: Option<(String, i64)> = db
-                        .query_row(
-                            "SELECT status, version FROM items WHERE id = ?",
-                            params![item_id],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
-                        )
-                        .ok();
-                    let Some((item_status, item_ver)) = row else {
-                        continue;
-                    };
-                    if item_status == "archived" {
-                        deferred += 1;
-                        continue;
+fn candidate_id(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.get("id").and_then(Value::as_i64))
+}
+
+type PlanError = (&'static str, String);
+
+fn apply_to_db(
+    db: &Connection, id: &str, kind: &str, candidates: &Value, result: &Value,
+    owner: &str, reviewer: Option<&str>, allow_archive: bool, now: i64,
+) -> Result<Value, PlanError> {
+    let sql_error = |e: rusqlite::Error| ("store-error", e.to_string());
+    let invalid = |s: &str| ("invalid-result", s.to_string());
+    let mut allowed = std::collections::BTreeMap::new();
+    for c in candidates.as_array().or_else(|| candidates.get("ids").and_then(Value::as_array))
+        .ok_or_else(|| invalid("任务没有候选列表"))?
+    {
+        if let Some(id) = candidate_id(c) {
+            allowed.insert(id, c.get("version").and_then(Value::as_i64));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut applied = 0;
+    let mut revived = 0;
+    let mut deferred = 0;
+    let mut written = Vec::new();
+
+    // Require a specific task candidate and compare versions before any effective decision.
+    // The transaction rolls back the whole batch if one candidate is stale.
+    let load = |item: &Value, seen: &mut BTreeSet<i64>| {
+        let iid = candidate_id(item).ok_or_else(|| invalid("缺数字 id"))?;
+        let candidate_ver = allowed.get(&iid).ok_or_else(|| invalid("不是本任务的候选"))?;
+        if !seen.insert(iid) {
+            return Err(invalid("候选重复"));
+        }
+        let version = item.get("version").and_then(Value::as_i64).or(*candidate_ver)
+            .ok_or_else(|| invalid("请带上刚读到的候选 version"))?;
+        let row = db.query_row(
+            "SELECT status,version,COALESCE(scope,'user-global'),COALESCE(workspace_key,''),COALESCE(agent_key,''),COALESCE(origin,'') FROM items WHERE id=? AND domain='memory'",
+            params![iid],
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)),
+        ).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) {
+            ("stale",format!("候选 #{iid} 已不存在"))
+        } else { sql_error(e) })?;
+        if row.1 != version || row.0 != "active" {
+            return Err(("stale",format!("候选 #{iid} 已变化，请重读后再判断")));
+        }
+        Ok((iid,row.1,row.2,row.3,row.4,row.5))
+    };
+
+    match kind {
+        "dream" => {
+            validate_dream_result(result).map_err(|e| ("invalid-result",e))?;
+            let items = result.get("items").or_else(|| result.get("judgments")).and_then(Value::as_array).unwrap();
+            if items.is_empty() { return Err(invalid("至少需要一条判定")); }
+            for it in items {
+                let (iid,version,_,_,_,_) = load(it,&mut seen)?;
+                let verdict = it["verdict"].as_str().unwrap_or_default();
+                let reason = it["reason"].as_str().unwrap_or_default();
+                if matches!(verdict,"rewrite"|"merge") || (verdict == "archive" && !allow_archive) {
+                    db.execute(
+                        "INSERT INTO dream_pending (item_id,verdict,task_id,version_at,reason,reviewer,created_at,refreshed_at)
+                         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET verdict=excluded.verdict,task_id=excluded.task_id,version_at=excluded.version_at,reason=excluded.reason,reviewer=excluded.reviewer,refreshed_at=excluded.refreshed_at",
+                        params![iid,verdict,id,version,reason,reviewer,now,now],
+                    ).map_err(sql_error)?;
+                    deferred += 1;
+                    continue;
+                }
+                if verdict == "archive" {
+                    db.execute("UPDATE items SET status='archived',verified_at=? WHERE id=?",params![now,iid]).map_err(sql_error)?;
+                } else {
+                    db.execute("UPDATE items SET verified_at=? WHERE id=?",params![now,iid]).map_err(sql_error)?;
+                }
+                if verdict == "revive" {
+                    db.execute(
+                        "INSERT INTO revive_window (item_id,until,task_id,verdict,reason,reviewer,created_at,refreshed_at)
+                         VALUES (?,?,?,'revive',?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET until=excluded.until,task_id=excluded.task_id,reason=excluded.reason,reviewer=excluded.reviewer,refreshed_at=excluded.refreshed_at",
+                        params![iid,now+REVIVE_WINDOW_MS,id,reason,reviewer,now,now],
+                    ).map_err(sql_error)?;
+                    revived += 1;
+                }
+                applied += 1;
+            }
+        }
+        "digest" => {
+            let groups = result.get("groups").and_then(Value::as_array)
+                .filter(|a| !a.is_empty()).ok_or_else(|| invalid("消化结果需要非空 groups"))?;
+            for (n,g) in groups.iter().enumerate() {
+                let keep = g["keep"].as_str().unwrap_or_default();
+                if !matches!(keep,"rule"|"event"|"garbage") { return Err(invalid("keep 必须是 rule、event 或 garbage")); }
+                let sources = g["items"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| invalid("每组需要非空 items"))?;
+                let mut rows = Vec::new();
+                for item in sources {
+                    let row = load(item,&mut seen)?;
+                    if row.5 != "pool" { return Err(invalid("消化只能使用竞争档原料")); }
+                    rows.push(row);
+                }
+                let (_,_,scope,workspace,agent,_) = &rows[0];
+                if rows.iter().any(|r| &r.2 != scope || &r.3 != workspace || &r.4 != agent) {
+                    return Err(invalid("每组原料的工作区和可见范围必须相同"));
+                }
+                if !agent.is_empty() && agent != owner {
+                    return Err(invalid("不能处理其他成员的私有原料"));
+                }
+                if keep != "garbage" {
+                    let title = g["title"].as_str().unwrap_or_default().trim();
+                    let body = g["body"].as_str().unwrap_or_default().trim();
+                    let category = g["category"].as_str().unwrap_or_default().trim();
+                    if title.is_empty() || title.chars().count()>120 || body.is_empty() || category.is_empty() ||
+                        !db.query_row("SELECT EXISTS(SELECT 1 FROM categories WHERE name=?)",params![category],|r|r.get::<_,bool>(0)).map_err(sql_error)? {
+                        return Err(invalid("落库组需提供 1–120 字标题、正文和已存在的类目"));
                     }
-                    if verdict == "rewrite" || verdict == "merge" || (verdict == "archive" && !allow_archive) {
-                        let _ = db.execute(
-                            "INSERT INTO dream_pending (item_id, verdict, task_id, version_at, reason, reviewer, created_at, refreshed_at)
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                             ON CONFLICT(item_id) DO UPDATE SET
-                               verdict=excluded.verdict, task_id=excluded.task_id, version_at=excluded.version_at,
-                               reason=excluded.reason, reviewer=excluded.reviewer, refreshed_at=excluded.refreshed_at",
-                            params![item_id, verdict, task_id, item_ver, reason, reviewer, now, now],
-                        );
-                        deferred += 1;
-                        continue;
+                    let fallback = if keep == "rule" && scope != "user-global" && agent.is_empty() { owner } else { agent };
+                    let target = g["agentKey"].as_str().unwrap_or(fallback).trim();
+                    if (!target.is_empty() && target != owner) || (!agent.is_empty() && target != agent)
+                        || (keep == "rule" && scope != "user-global" && target.is_empty()) {
+                        return Err(invalid("不能扩大原料可见范围或写入别人的永久层"));
                     }
-                    if verdict == "archive" {
-                        let _ = db.execute(
-                            "UPDATE items SET status = 'archived', verified_at = ? WHERE id = ?",
-                            params![now, item_id],
-                        );
-                    } else {
-                        let _ = db.execute(
-                            "UPDATE items SET verified_at = ? WHERE id = ?",
-                            params![now, item_id],
-                        );
-                    }
-                    verified += 1;
-                    applied += 1;
-                    if verdict == "revive" {
-                        let until = now + REVIVE_WINDOW_MS;
-                        let _ = db.execute(
-                            "INSERT INTO revive_window (item_id, until, task_id, verdict, reason, reviewer, created_at, refreshed_at)
-                             VALUES (?, ?, ?, 'revive', ?, ?, ?, ?)
-                             ON CONFLICT(item_id) DO UPDATE SET
-                               until=excluded.until, task_id=COALESCE(excluded.task_id, revive_window.task_id),
-                               verdict=excluded.verdict,
-                               reason=CASE WHEN excluded.reason <> '' THEN excluded.reason ELSE revive_window.reason END,
-                               reviewer=COALESCE(excluded.reviewer, revive_window.reviewer),
-                               refreshed_at=excluded.refreshed_at",
-                            params![item_id, until, task_id, reason, reviewer, now, now],
-                        );
-                        revived += 1;
-                    }
+                    let target_scope = if target.is_empty() {scope.as_str()} else {"agent-private"};
+                    let tier = if keep=="rule" {"dynamic"} else {"hot"};
+                    let inject = if keep=="rule" {"always"} else {"none"};
+                    let rel=format!("digest://{id}/{n}");
+                    let head:String=body.chars().take(60).collect();
+                    db.execute(
+                        "INSERT INTO items(rel,title,category,body,summary_head,indexed_at,mtime,status,source,track,scope,workspace_key,agent_key,domain,tier,inject_kind,origin,author_id) VALUES (?,?,?,?,?,?,?,'active','digest','agent',?,?,?,'memory',?,?,'digest',?)",
+                        params![rel,title,category,body,head,now,chrono::Local::now().format("%Y-%m-%d").to_string(),target_scope,workspace,target,tier,inject,if keep=="rule" && target.is_empty() {""} else {owner}],
+                    ).map_err(sql_error)?;
+                    written.push(db.last_insert_rowid());
+                }
+                let mark=if keep=="garbage" {"archived"} else {"superseded"};
+                for (iid,_,_,_,_,_) in rows {
+                    db.execute("UPDATE items SET status=? WHERE id=?",params![mark,iid]).map_err(sql_error)?;
+                    applied+=1;
                 }
             }
         }
+        _ => return Err(invalid("当前仅支持 dream 和 digest")),
     }
-
-    let _ = db.execute(
-        "UPDATE maint_tasks SET state='done', finished_at=?, updated_at=? WHERE id=?",
-        params![now, now, task_id],
-    );
-    json!({
-        "ok": true,
-        "id": task_id,
-        "state": "done",
-        "applied": applied,
-        "verified": verified,
-        "revived": revived,
-        "deferred": deferred,
-    })
+    Ok(json!({"ok":true,"id":id,"state":"done","applied":applied,"verified":if kind=="dream" {applied} else {0},"revived":revived,"deferred":deferred,"writtenIds":written}))
 }
 
+/// Apply exactly once and atomically, including the terminal state.
+pub fn apply_task(db: &Connection, task_id: &str, reviewer: Option<&str>, allow_archive: bool, correction: Option<&Value>, token: Option<&str>) -> Value {
+    let tx = match db.unchecked_transaction() {
+        Ok(tx)=>tx, Err(e)=>return apply_error("store-error",e),
+    };
+    let row = tx.query_row(
+        "SELECT kind,state,candidates,result,lease_owner,lease_token FROM maint_tasks WHERE id=?",
+        params![task_id],
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?)),
+    );
+    let (kind,state,cands,saved,owner,lease) = match row {
+        Ok(row)=>row,
+        Err(rusqlite::Error::QueryReturnedNoRows)=>return apply_error("not-found","任务不存在"),
+        Err(e)=>return apply_error("store-error",e),
+    };
+    if state!="pending_apply" {return apply_error("bad-state",format!("任务当前状态为 {state}，不能应用"));}
+    if correction.is_some() && (token.is_none() || lease.as_deref()!=token) {
+        return apply_error("stale-claim","覆盖结果需要本任务的提交凭据");
+    }
+    let cands=cands.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
+    let saved=saved.as_deref().and_then(|s|serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
+    let result=correction.unwrap_or(&saved);
+    let now=Utc::now().timestamp_millis();
+    let response=match apply_to_db(&tx,task_id,&kind,&cands,result,owner.as_deref().unwrap_or(""),reviewer,allow_archive,now) {
+        Ok(x)=>x, Err((code,msg))=>return apply_error(code,msg),
+    };
+    if let Err(e)=tx.execute("UPDATE maint_tasks SET state='done',result=?,finished_at=?,updated_at=? WHERE id=?",params![result.to_string(),now,now,task_id]) {
+        return apply_error("store-error",e);
+    }
+    match tx.commit() {Ok(())=>response, Err(e)=>apply_error("store-error",e)}
+}
+
+
+
 pub fn complete_task(db: &Connection, task_id: &str, notify_agents: &[String], kind: &str) -> Value {
+    if let Some(task) = get_task(db, task_id) {
+        if matches!(task["kind"].as_str(), Some("dream" | "digest")) {
+            if task["state"] != "done" {
+                return apply_error("bad-state", "此任务必须先实际应用结果");
+            }
+            if !notify_agents.is_empty() {
+                return apply_error("unsupported-notify", "维护任务应用完成不自动发送通知");
+            }
+            return json!({"ok":true,"id":task_id,"state":"done","alreadyApplied":true});
+        }
+    }
     let now = Utc::now().timestamp_millis();
     let changed = db
         .execute(
@@ -550,7 +653,7 @@ pub fn cancel_task(db: &Connection, task_id: &str, reason: &str) -> Value {
 }
 
 /// Expire stale leases (preserving `lease_token` for `lease-expired` distinction),
-/// auto-complete stale `pending_apply` (>6h) to `done`, and reopen `maint_notify`
+/// fail abandoned `pending_apply` (>6h) without claiming it was applied, and reopen `maint_notify`
 /// only when `delivered_at < t.updated_at` (prevents infinite reopen loop!).
 pub fn expire_leases(db: &Connection) -> Value {
     let now = Utc::now().timestamp_millis();
@@ -568,9 +671,9 @@ pub fn expire_leases(db: &Connection) -> Value {
             params![now, now, MAX_ATTEMPTS],
         )
         .unwrap_or(0);
-    let auto_done = db
+    let apply_expired = db
         .execute(
-            "UPDATE maint_tasks SET state='done', finished_at=?, updated_at=?
+            "UPDATE maint_tasks SET state='failed', error='apply timed out', finished_at=?, updated_at=?
              WHERE state='pending_apply' AND updated_at < ?",
             params![now, now, now - PENDING_APPLY_AUTO_DONE_MS],
         )
@@ -592,7 +695,8 @@ pub fn expire_leases(db: &Connection) -> Value {
         "ok": true,
         "expired": expired,
         "failed": failed,
-        "autoDone": auto_done,
+        "autoDone": 0,
+        "applyExpired": apply_expired,
         "reopened": reopened,
     })
 }
@@ -772,4 +876,68 @@ pub fn check_nightly_gate(db: &Connection, last_nightly_ms: i64) -> Value {
         "gapDays": gap_days,
         "maxGapDays": NIGHTLY_MAX_GAP_DAYS,
     })
+}
+
+
+#[test]
+fn maintenance_applies_once_and_rejects_stale_batches() {
+    let db=rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::db::SCHEMA).unwrap();
+    db.execute_batch("INSERT INTO categories(seq,name,created_at) VALUES(1,'Demo',0);
+        INSERT INTO items(id,rel,title,category,indexed_at,origin) VALUES
+        (1,'test://one','first','Demo',0,'pool'),
+        (2,'test://two','second','Demo',0,'pool'),
+        (3,'test://three','other','Demo',0,'pool');").unwrap();
+
+    let t=create_task(&db,"digest",&json!([1,2]),None);
+    let id=t["id"].as_str().unwrap();
+    let lease=claim_task(&db,id,"demo",None);
+    let token=lease["token"].as_str().unwrap();
+    let result=json!({"groups":[
+        {"keep":"event","items":[{"id":1,"version":1}],"title":"Summary","body":"Synthesized note","category":"Demo"},
+        {"keep":"garbage","items":[{"id":2,"version":1}]}
+    ]});
+    assert_eq!(submit_task(&db,id,token,&result)["ok"],true);
+    assert_eq!(complete_task(&db,id,&[],"maintenance")["ok"],false);
+    db.execute("UPDATE items SET version=2 WHERE id=2",[]).unwrap();
+    assert_eq!(apply_task(&db,id,Some("demo"),false,None,None)["code"],"stale");
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM items WHERE origin='digest'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(db.query_row("SELECT status FROM items WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"active");
+    let mut corrected=result.clone();
+    corrected["groups"][1]["items"][0]["version"]=json!(2);
+    assert_eq!(apply_task(&db,id,None,false,Some(&corrected),None)["code"],"stale-claim");
+    let mut foreign=corrected.clone();
+    foreign["groups"][1]["items"][0]=json!({"id":3,"version":1});
+    assert_eq!(apply_task(&db,id,None,false,Some(&foreign),Some(token))["code"],"invalid-result");
+    let applied=apply_task(&db,id,Some("demo"),false,Some(&corrected),Some(token));
+    assert_eq!(applied["ok"],true);
+    assert_eq!(applied["applied"],2);
+    let dest=applied["writtenIds"][0].as_i64().unwrap();
+    assert_eq!(db.query_row("SELECT body FROM items WHERE id=?",params![dest],|r|r.get::<_,String>(0)).unwrap(),"Synthesized note");
+    assert_eq!(db.query_row("SELECT status FROM items WHERE id=1",[],|r|r.get::<_,String>(0)).unwrap(),"superseded");
+    assert_eq!(db.query_row("SELECT status FROM items WHERE id=2",[],|r|r.get::<_,String>(0)).unwrap(),"archived");
+    assert_eq!(complete_task(&db,id,&[],"maintenance")["alreadyApplied"],true);
+    assert_eq!(apply_task(&db,id,None,false,None,None)["code"],"bad-state");
+
+    let t=create_task(&db,"dream",&json!([dest]),None);
+    let id=t["id"].as_str().unwrap();
+    let lease=claim_task(&db,id,"demo",None);
+    let token=lease["token"].as_str().unwrap();
+    let initial=json!({"items":[{"id":dest,"verdict":"revive","version":1}]});
+    assert_eq!(submit_task(&db,id,token,&initial)["ok"],true);
+    db.execute("UPDATE items SET version=2 WHERE id=?",params![dest]).unwrap();
+    assert_eq!(apply_task(&db,id,None,false,None,None)["code"],"stale");
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM revive_window",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+    let corrected=json!({"items":[{"id":dest,"verdict":"revive","version":2}]});
+    assert_eq!(apply_task(&db,id,None,false,Some(&corrected),Some(token))["revived"],1);
+    assert_eq!(complete_task(&db,id,&[],"maintenance")["ok"],true);
+}
+
+#[test]
+fn abandoned_submission_is_failed_not_applied() {
+    let db=rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::db::SCHEMA).unwrap();
+    db.execute("INSERT INTO maint_tasks(id,kind,state,attempts,created_at,updated_at) VALUES('test','digest','pending_apply',1,0,0)",[]).unwrap();
+    assert_eq!(expire_leases(&db)["applyExpired"],1);
+    assert_eq!(get_task(&db,"test").unwrap()["state"],"failed");
 }

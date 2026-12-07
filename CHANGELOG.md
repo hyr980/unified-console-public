@@ -6,6 +6,9 @@
 
 ### 许可、构建与文档
 
+- 补齐社区文件、开发指引、首次协作与迁移清单；旧版资料明确标成历史。桌面锁文件改用 npm 官方包源，保留已锁版本和校验值。
+- 修复消化与做梦的维护落库：应用成功才算完成，候选版本冲突整批回滚；消化写出新条目并留存原料。新会话的默认开场不自动回复外部平台消息。
+
 - 更新插件标准包与 Codex、Antigravity、DSH 隔离模板，按 Rust 实现区分工具接入、会话绑定、反向唤醒和首轮注入的验收。
 
 - 项目自有代码开源协议由 MIT 切换为 GNU GPLv3（`GPL-3.0-only`），同步更新 `LICENSE`、`package.json`、`rust/Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`NOTICE.md` 与 `docs/distribution.md`。

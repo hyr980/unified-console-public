@@ -45,6 +45,17 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml
 
 ## 正式切换与回退
 
+下面是采用旧版默认目录 `data/` 时的对照。如果之前设置过数据根或宿主专属环境变量，先以旧实例的实际路径为准。表里的目标是在停写后制作的**新副本**，不是让两套服务访问同一目录。
+
+| 旧数据 | Rust 默认目标 | 验证 |
+| --- | --- | --- |
+| `data/office/board.jsonl` 与 `seq.txt` | `local/data/office/` 下同名文件 | 保留账本最大序号与计数器，两者不重置。 |
+| `data/memory/mem.db`、`handover.db`、`user.db`（存在才迁移） | `local/data/memory/` 下同名文件 | 主记忆与交接分别读回，检查作者和可见范围；数据库及未合并日志要保持一致。 |
+| `data/control/agents.json`、`sessions.json`、`bindings.json` | `local/data/control/` 下同名文件 | 用测试宿主复核工作区与绑定，凭条由新控制面管理，不复用旧实例运行锁。 |
+| 旧 `data/` 下实际附件及子目录 | `local/data/` 下保留相对位置 | 抽查一条带附件的记录并打开副本。 |
+| 用户有权本地使用的旧可选模型 | `local/models/` | 单独核对可选模型与运行库，不导出、发布或搬运账号凭据。 |
+
+
 如果旧实例还用项目根的 `data/`，而新版准备使用 `local/data/`，不要只改启动参数就重启：
 
 1. 先在 `local/data/` 内的独立测试目录验证办公室写入和记忆库写入；`/health` 成功不代表可写。如果旧数据目录报拒绝访问，检查部署进程的权限与数据根配置，不要为了恢复服务大范围放开 Windows 权限。

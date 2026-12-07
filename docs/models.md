@@ -12,3 +12,16 @@
 当前 Rust 可选读取本机模型目录中的 `emotion-word-vad.json`。项目不提供该文件，不把其内容编译进程序，也不随包分发；缺文件或格式无效时只使用原有任务信号。旧提交与旧构建仍需按其实际内容核查。
 
 下载时记录上游版本或提交号；在 PowerShell 用 `Get-FileHash <文件> -Algorithm SHA256`，对照同一版本、同一文件的上游 SHA-256（Hugging Face 大文件可查 LFS 指针）。没有可信的上游摘要，不要把自己算出的值称作上游校验。配置、分词器与 ONNX 权重来自同一版本；启动后确认所需的模型能力实际启用。
+
+## Windows 上启用并验证语义检索
+
+默认构建只保证关键词检索。要运行向量编码，额外编译带 `onnx` 特性的记忆库后端：
+
+```powershell
+cargo build --locked --release --workspace --features console-memory/onnx --manifest-path rust/Cargo.toml
+$env:ORT_DYLIB_PATH = 'C:/your-local-models/onnxruntime.dll'
+```
+
+DLL 从 [ONNX Runtime 官方发行页](https://github.com/microsoft/onnxruntime/releases)取得，架构与当前程序一致，须匹配项目锁定的运行时 API（当前 `api-23`）。也可将 DLL 放在项目的 `local/models/onnxruntime.dll`；使用独立模型目录时，显式设置 DLL 的绝对路径更稳妥。DLL 与模型都不随仓库分发。首次加载失败会在当前进程缓存失败，改好配置后重新启动自己的测试实例。
+
+用隔离库和一条合成记忆检查：先在隔离库补向量（`POST /embed/backfill`），再用非事实式的不同表述查 `/recall`。看响应里的 `vector.used` 与回执计数；若为 false，读 `vector.reason` 诊断加载失败或该查询按策略跳过。只看到关键词命中不算语义检索验收。

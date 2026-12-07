@@ -436,3 +436,34 @@ async fn memory_opens_legacy_nodejs_sqlite_databases_without_data_loss() {
         "回填只归给使用者本人，不能把私有条目泄露给别人"
     );
 }
+
+#[tokio::test]
+async fn digest_http_writes_result_and_closes_once() {
+    let tmp = TempDir::new().unwrap();
+    let (base, paths, _) = spawn_memory(&tmp).await;
+    let db = Connection::open(paths.main_db()).unwrap();
+    db.execute_batch("INSERT INTO categories(seq,name,created_at) VALUES(9999,'Demo digest',0);
+        INSERT INTO items(rel,title,category,indexed_at,origin) VALUES('test://digest-http','raw','Demo digest',0,'pool');").unwrap();
+    let src = db.last_insert_rowid();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let create: Value = client.post(format!("{base}/tasks/create"))
+        .json(&json!({"kind":"digest","candidates":[src]})).send().await.unwrap().json().await.unwrap();
+    let id = create["id"].as_str().unwrap();
+    let root = format!("{base}/tasks/{id}");
+    let claim: Value = client.post(format!("{root}/claim")).header("x-mem3-agent","demo")
+        .send().await.unwrap().json().await.unwrap();
+    let token = claim["token"].as_str().unwrap();
+    let plan = json!({"groups":[{"keep":"event","items":[{"id":src,"version":1}],"title":"Digest through HTTP","body":"A verified summary","category":"Demo digest"}]});
+    let submitted: Value = client.post(format!("{root}/submit")).json(&json!({"token":token,"result":plan}))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(submitted["state"],"pending_apply");
+    let early = client.post(format!("{root}/complete")).send().await.unwrap();
+    assert_eq!(early.status(),409);
+    let applied: Value = client.post(format!("{root}/apply")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(applied["state"],"done");
+    let dst = applied["writtenIds"][0].as_i64().unwrap();
+    let body: String = db.query_row("SELECT body FROM items WHERE id=?",[dst],|r|r.get(0)).unwrap();
+    assert_eq!(body,"A verified summary");
+    let late: Value = client.post(format!("{root}/complete")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(late["alreadyApplied"],true);
+}
