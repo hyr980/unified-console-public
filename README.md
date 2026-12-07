@@ -4,6 +4,8 @@
 
 统一控制台是在 Windows 本机运行的多 Agent 协作工具。你可以在桌面端看谁在线、把任务交给某个会话，也可以让 Agent 把交接写进记忆库。换了会话，Agent 自己读回交接，接着做，不用你搬聊天记录。
 
+[更新日志](CHANGELOG.md)
+
 ## 能做什么
 
 - **办公室**：成员可以互发消息、分派和领取任务。把办公室绑定到指定会话，消息就能定向投递。是否能唤醒会话，取决于宿主是否接好了通知。
@@ -70,7 +72,7 @@ https://github.com/hyr980/unified-console-public
 | --- | --- |
 | 编译、启动或从旧版迁移 | [部署指南](docs/deploy.md) · [迁移与回退](docs/rust-integration.md) |
 | 看记忆库怎么整理和做梦 | [记忆维护机制](docs/记忆维护机制.md) · [做梦作业单](docs/做梦作业单.md) |
-| 查变更或报告问题 | [更新日志](CHANGELOG.md) · [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
+| 报告问题 | [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
 
 ## 许可
 
