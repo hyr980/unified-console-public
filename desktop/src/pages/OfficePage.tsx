@@ -770,6 +770,9 @@ export function OfficePage({
           const displayName = m.isBoss ? bossName : (memberMatch?.name ?? m.sourceName);
           const avatarUrl = m.isBoss ? bossAvatarUrl : memberMatch?.avatarUrl;
           const avatarChar = m.isBoss ? (displayName.slice(0, 1) || '老') : (memberMatch?.short ?? displayName.slice(0, 1));
+          const targetLabels = (m.to ?? [])
+            .filter((t) => t && t !== 'all')
+            .map((id) => (id === 'boss' ? bossName : (members.find((mem) => mem.id === id)?.name ?? id)));
           return (
             <div
               key={m.id}
@@ -843,6 +846,21 @@ export function OfficePage({
                   }}
                 >
                   <span>{displayName}</span>
+                  {targetLabels.length > 0 && (
+                    <span
+                      style={{
+                        fontSize: 11,
+                        padding: '1px 7px',
+                        borderRadius: 999,
+                        background: 'var(--surface-chip)',
+                        border: '1px solid var(--border-glass)',
+                        color: 'var(--accent-blue)',
+                        fontWeight: 500,
+                      }}
+                    >
+                      {targetLabels.map((name) => `@${name}`).join(' ')}
+                    </span>
+                  )}
                   <span className="mono bubble-hover-meta" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     {m.time} · #{m.seq}
                   </span>
