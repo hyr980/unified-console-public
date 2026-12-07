@@ -109,9 +109,9 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert!(dops["hint"].is_string());
     assert!(dops["ops"].as_array().unwrap().iter().any(|o| o["op"] == "search_video" && o["args"].as_str().unwrap().contains("keyword")));
 
-    // 5. Identity mismatch on open_account writes ZERO bytes
-    let mcp_imposter = McpServer::new("fish".into(), "fish".into(), "codex.exe".into(), layout.clone(), ports);
-    let bad_open = mcp_imposter.dispatch_tool("open_account", &json!({ "nick": "假冒" })).await.unwrap();
+    // 5. Invalid agentId on open_account writes ZERO bytes
+    let mcp_invalid = McpServer::new("bad id".into(), "bad id".into(), "codex.exe".into(), layout.clone(), ports);
+    let bad_open = mcp_invalid.dispatch_tool("open_account", &json!({ "nick": "非法" })).await.unwrap();
     assert_eq!(bad_open["ok"], false);
     assert!(!mem_paths.agent_db("fish").exists());
 

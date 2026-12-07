@@ -22,6 +22,12 @@ body,
   -webkit-user-select: none;
 }
 
+html[data-view="tray-menu"],
+html[data-view="tray-menu"] body,
+html[data-view="tray-menu"] #root {
+  background: transparent !important;
+}
+
 /* Only chat bubble text and inputs allow text selection, using UC custom frosted selection tint */
 input,
 textarea,

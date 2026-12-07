@@ -69,7 +69,10 @@ impl McpServer {
             host_name,
             layout,
             ports,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             cached_name: Arc::new(Mutex::new(String::new())),
             token_cache: Arc::new(Mutex::new((String::new(), String::new()))),
         }

@@ -75,7 +75,26 @@ fn find_workspace_root() -> PathBuf {
             cur = dir.parent();
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn default_user_data_base(workspace_root: &Path) -> PathBuf {
+    let is_checkout = workspace_root.join("rust").join("Cargo.toml").exists()
+        || (workspace_root.join("desktop").exists() && workspace_root.join("CHANGELOG.md").exists());
+    if is_checkout || workspace_root.join("local").join("data").exists() || workspace_root.join(".uc-portable").exists() {
+        return workspace_root.join("local");
+    }
+    #[cfg(windows)]
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("UnifiedConsole");
+        }
+    }
+    workspace_root.join("local")
 }
 
 fn env_port(name: &str, default: u16) -> u16 {
@@ -87,14 +106,15 @@ fn env_port(name: &str, default: u16) -> u16 {
 }
 
 fn default_instance_config(workspace_root: &Path) -> InstanceConfig {
+    let default_base = default_user_data_base(workspace_root);
     let data_root = std::env::var("CONSOLE_DATA_ROOT")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| workspace_root.join("local").join("data").to_string_lossy().to_string());
+        .unwrap_or_else(|| default_base.join("data").to_string_lossy().to_string());
     let models_root = std::env::var("CONSOLE_MODELS_ROOT")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| workspace_root.join("local").join("models").to_string_lossy().to_string());
+        .unwrap_or_else(|| default_base.join("models").to_string_lossy().to_string());
 
     InstanceConfig {
         control_port: env_port("CONSOLE_PORT", 19395),
@@ -597,6 +617,163 @@ async fn run_shell_command(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickStartStatus {
+    models_dir: String,
+    data_dir: String,
+    is_portable: bool,
+    onnx_model_exists: bool,
+    tokenizer_exists: bool,
+    model_ready: bool,
+    onnx_runtime_path: Option<String>,
+    mcp_bin_path: String,
+    mcp_bin_exists: bool,
+    douyin_cli_found: bool,
+}
+
+fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
+    let exe_name = if cfg!(windows) { "console-mcp.exe" } else { "console-mcp" };
+    for var in ["UC_BIN_DIR", "CONSOLE_BIN_DIR"] {
+        if let Ok(dir) = std::env::var(var) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed).join(exe_name);
+                if p.is_file() {
+                    return (p.to_string_lossy().to_string(), true);
+                }
+            }
+        }
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let p = dir.join(exe_name);
+            if p.is_file() {
+                return (p.to_string_lossy().to_string(), true);
+            }
+        }
+    }
+    for profile in ["release", "debug"] {
+        let p = workspace_root.join("rust").join("target").join(profile).join(exe_name);
+        if p.is_file() {
+            return (p.to_string_lossy().to_string(), true);
+        }
+    }
+    let fallback = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(exe_name)))
+        .unwrap_or_else(|| workspace_root.join(exe_name));
+    let exists = fallback.is_file();
+    (fallback.to_string_lossy().to_string(), exists)
+}
+
+fn find_onnxruntime_for_ui(workspace_root: &Path, models_dir: &Path) -> Option<String> {
+    if let Ok(p) = std::env::var("ORT_DYLIB_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let dll_name = if cfg!(windows) { "onnxruntime.dll" } else { "libonnxruntime.so" };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let p = dir.join(dll_name);
+            if p.is_file() {
+                return Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    let in_models = models_dir.join(dll_name);
+    if in_models.is_file() {
+        return Some(in_models.to_string_lossy().to_string());
+    }
+    let node_dll = workspace_root
+        .join("backend")
+        .join("memory")
+        .join("node_modules")
+        .join("onnxruntime-node")
+        .join("bin")
+        .join("napi-v6")
+        .join("win32")
+        .join("x64")
+        .join(dll_name);
+    if node_dll.is_file() {
+        return Some(node_dll.to_string_lossy().to_string());
+    }
+    None
+}
+
+fn check_douyin_cli_found() -> bool {
+    if let Ok(bin) = std::env::var("DOUYIN_CLI_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return Command::new("where")
+            .arg("douyin-open-cli")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("which")
+            .arg("douyin-open-cli")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+}
+
+#[tauri::command]
+fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result<QuickStartStatus, String> {
+    let cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+    let models_dir = PathBuf::from(&cfg.models_root);
+    let model_dir = models_dir.join("bge-small-zh-v1.5");
+    let onnx_model_exists = model_dir.join("onnx").join("model_quantized.onnx").is_file();
+    let tokenizer_exists = model_dir.join("tokenizer.json").is_file();
+    let onnx_runtime_path = find_onnxruntime_for_ui(&state.workspace_root, &models_dir);
+    let (mcp_bin_path, mcp_bin_exists) = resolve_mcp_bin_for_ui(&state.workspace_root);
+    let is_portable = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(".uc-portable").exists() || d.join("local").join("data").exists()))
+        .unwrap_or(false);
+
+    Ok(QuickStartStatus {
+        models_dir: cfg.models_root,
+        data_dir: cfg.data_root,
+        is_portable,
+        onnx_model_exists,
+        tokenizer_exists,
+        model_ready: onnx_model_exists && tokenizer_exists,
+        onnx_runtime_path,
+        mcp_bin_path,
+        mcp_bin_exists,
+        douyin_cli_found: check_douyin_cli_found(),
+    })
+}
+
+#[tauri::command]
+fn open_models_dir(state: tauri::State<'_, BackendState>) -> Result<String, String> {
+    let cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+    let models_dir = PathBuf::from(&cfg.models_root);
+    std::fs::create_dir_all(&models_dir).map_err(|e| format!("创建模型目录失败: {e}"))?;
+    let target = models_dir.to_string_lossy().to_string();
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开模型目录失败: {e}"))?;
+    }
+    Ok(target)
+}
+
 #[tauri::command]
 fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Result<(), String> {
     let resolved = {
@@ -648,7 +825,282 @@ fn win_close(window: tauri::Window) -> Result<(), String> {
     window.close().map_err(|e| e.to_string())
 }
 
+/// 托盘自绘菜单用：把主窗口叫回前台（还原 → 显示 → 聚焦）。
+/// 与托盘左键点击走同一套逻辑，保证两条入口表现一致。
+/// ⚠️ 必须通过 `AppHandle::get_webview_window("main")` 取主窗口，
+///    不能收 `tauri::Window` 参数（否则从 tray-menu 调进来操作的是菜单窗口自己）。
+#[tauri::command]
+fn win_show(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+            win.unminimize().map_err(|e| e.to_string())?;
+        }
+        win.show().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+    }
+    let _ = &app;
+    Ok(())
+}
+
+/// 最小化主窗口（从主窗口标题栏或托盘菜单调用都统一作用于 `main`）。
+#[tauri::command]
+fn win_minimize_main(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize().map_err(|e| e.to_string())?;
+    }
+    let _ = &app;
+    Ok(())
+}
+
+/// 托盘自绘菜单用：退出整个应用（不是关窗口）。
+/// 退出前释放前端托管租约；若此时也无宿主在线，控制面会在宽限期后自动停服。
+#[tauri::command]
+async fn win_quit(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    let port = state.config.lock().map(|g| g.control_port).unwrap_or(19395);
+    let lease_id = format!("desktop:{}", std::process::id());
+    let url = format!("http://127.0.0.1:{port}/lease/release");
+    let _ = state
+        .client
+        .post(&url)
+        .timeout(Duration::from_millis(800))
+        .json(&serde_json::json!({ "id": lease_id }))
+        .send()
+        .await;
+    app.exit(0);
+    Ok(())
+}
+
+/// 收起托盘菜单窗口（菜单里点完一项、按 Esc、或窗口失焦时调用）。
+#[tauri::command]
+fn win_hide_tray_menu(app: tauri::AppHandle) {
+    #[cfg(desktop)]
+    if let Some(win) = app.get_webview_window("tray-menu") {
+        let _ = win.hide();
+    }
+    let _ = &app;
+}
+
+// 托盘菜单改成独立的置顶小窗口后，不再需要 `app.emit` 把位置发给主窗口。
 use tauri::Manager;
+
+/// 托盘图标：任务栏右下角的常驻入口。
+///
+/// 老大要求「前端没有托盘图标，加一下」「右键菜单要跟前端风格统一」
+/// 「托盘图标也得根据浅色还是深色主题去变」。
+///
+/// ⚠️ 为什么右键菜单要开**独立窗口**（而不是画在主窗口里）：
+///    第一版是把菜单画在主窗口 DOM 里。实测两个问题：
+///      ① 右键时会先 `show_main_window`，于是托盘右键把整个主界面拽出来了；
+///      ② Windows 的托盘弹出层（点 ^ 展开的那个）是**系统置顶窗口**，
+///         主窗口里的菜单必然被它盖住，只剩一条边露在外面。
+///    ⇒ 菜单改成独立的无边框置顶窗口：不碰主窗口、`always_on_top` 压过托盘弹层。
+#[cfg(desktop)]
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    TrayIconBuilder::with_id("uc-tray")
+        .icon(tray_icon_for("dark"))
+        .tooltip("UC — 统一控制台")
+        .on_tray_icon_event(|tray, event| {
+            let app = tray.app_handle();
+            match event {
+                // 左键抬起 ⇒ 把主窗口叫出来
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => show_main_window(app),
+
+                // 右键抬起 ⇒ 在光标处弹一个独立的小窗口画菜单。
+                // **只认 Up**（不能写 Down | Up，否则按一次右键 Down 弹出、Up 立刻又收起）。
+                // **不碰主窗口**：主界面保持原样，不抢焦点、不弹出来。
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Up,
+                    position,
+                    ..
+                } => toggle_tray_menu(app, position.x, position.y),
+                _ => {}
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+/// 托盘菜单窗口的逻辑尺寸（CSS 像素）。Rust 侧和前端共用这个尺寸，
+/// 免得窗口大小和内容对不上露出背景。
+#[cfg(desktop)]
+const TRAY_MENU_W: f64 = 168.0;
+#[cfg(desktop)]
+const TRAY_MENU_H: f64 = 132.0;
+
+#[cfg(desktop)]
+static LAST_TRAY_MENU_SHOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(desktop)]
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 显示 / 隐藏托盘菜单窗口。
+///
+/// `x`/`y` 是托盘事件给的**物理像素**；窗口定位要用逻辑像素，这里自己除缩放比。
+#[cfg(desktop)]
+fn toggle_tray_menu(app: &tauri::AppHandle, x: f64, y: f64) {
+    use std::sync::atomic::Ordering;
+    use tauri::{LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+    // 已经有窗口：再按一次右键就收起来（跟系统托盘菜单的行为一致）
+    if let Some(win) = app.get_webview_window("tray-menu") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+            return;
+        }
+    }
+
+    // 优先取光标所在显示器（多屏/不同 DPI 下坐标才准），找不到再退回主显示器
+    let target_monitor = app
+        .available_monitors()
+        .ok()
+        .and_then(|list| {
+            list.into_iter().find(|m| {
+                let pos = m.position();
+                let size = m.size();
+                x >= pos.x as f64
+                    && x < (pos.x + size.width as i32) as f64
+                    && y >= pos.y as f64
+                    && y < (pos.y + size.height as i32) as f64
+            })
+        })
+        .or_else(|| app.primary_monitor().ok().flatten());
+
+    let scale = target_monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+
+    let lx = x / scale;
+    let ly = y / scale;
+
+    let win = match app.get_webview_window("tray-menu") {
+        Some(w) => w,
+        None => {
+            match WebviewWindowBuilder::new(app, "tray-menu", WebviewUrl::App("index.html?view=tray-menu".into()))
+                .title("UC 托盘菜单")
+                .inner_size(TRAY_MENU_W, TRAY_MENU_H)
+                .decorations(false)
+                .transparent(true)
+                .resizable(false)
+                .maximizable(false)
+                .minimizable(false)
+                .closable(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .focused(true)
+                .visible(false)
+                .shadow(false)
+                .build()
+            {
+                Ok(w) => {
+                    let w_for_event = w.clone();
+                    w.on_window_event(move |event| {
+                        if let WindowEvent::Focused(false) = event {
+                            // 避开刚 show() 后 60ms set_focus 落稳前的瞬时失焦抖动
+                            let elapsed = now_millis().saturating_sub(LAST_TRAY_MENU_SHOW_MS.load(Ordering::Relaxed));
+                            if elapsed > 220 {
+                                let _ = w_for_event.hide();
+                            }
+                        }
+                    });
+                    w
+                }
+                Err(e) => {
+                    eprintln!("[uc-desktop] 托盘菜单窗口创建失败：{e}");
+                    return;
+                }
+            }
+        }
+    };
+
+    // 贴着光标往上往左展开，做出"从托盘长出来"的感觉；再夹到目标显示器内。
+    let (mx, my, mw, mh) = target_monitor
+        .as_ref()
+        .map(|m| {
+            let s = m.scale_factor();
+            let pos = m.position();
+            let size = m.size();
+            (pos.x as f64 / s, pos.y as f64 / s, size.width as f64 / s, size.height as f64 / s)
+        })
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+
+    let left = (lx - TRAY_MENU_W).clamp(mx + 8.0, (mx + mw - TRAY_MENU_W - 8.0).max(mx + 8.0));
+    let top = (ly - TRAY_MENU_H).clamp(my + 8.0, (my + mh - TRAY_MENU_H - 8.0).max(my + 8.0));
+
+    let _ = win.set_position(LogicalPosition::new(left, top));
+    LAST_TRAY_MENU_SHOW_MS.store(now_millis(), Ordering::Relaxed);
+
+    // ⚠️ 顺序很重要（老大实撞「菜单一闪而过」）：
+    //    之前是 `show()` 紧接 `set_focus()`，但窗口刚 show 时焦点还没落稳，
+    //    `set_focus()` 反而打断了这次聚焦；前端若监听 blur 就会立刻把菜单收起来。
+    //    现在：先 show → 稍等一拍（让窗口真正就绪）→ 再 set_focus。
+    //    这里不引 tokio（Tauri 侧没直接依赖它），用一个短命线程睡一下即可。
+    let _ = win.show();
+    let win_for_focus = win.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let _ = win_for_focus.set_focus();
+    });
+}
+
+/// 按主题取托盘图：深色主题用亮图标，浅色主题用暗图标。
+///
+/// 两份 .ico 都编进二进制，避免运行时还要去磁盘找资源文件（打包后路径不一定在）。
+/// `Image::from_bytes` 解出来的 `Image` 借用入参字节，而 `include_bytes!` 本来就是
+/// `&'static [u8]`，所以这里能安全地返回 `Image<'static>`。
+#[cfg(desktop)]
+fn tray_icon_for(theme: &str) -> tauri::image::Image<'static> {
+    use tauri::image::Image;
+
+    const DARK_ICO: &[u8] = include_bytes!("../icons/icon.ico");
+    const LIGHT_ICO: &[u8] = include_bytes!("../icons/icon-light.ico");
+
+    let bytes = if theme == "light" { LIGHT_ICO } else { DARK_ICO };
+    Image::from_bytes(bytes).expect("bundled tray icon must decode")
+}
+
+/// 切换托盘图标主题。前端在 `applyThemeToDom` 之后调用。
+///
+/// 用 `set_icon` 热替换，不需要重建托盘、也不会丢 tooltip。
+#[tauri::command]
+fn win_set_tray_theme(app: tauri::AppHandle, theme: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let icon = tray_icon_for(&theme);
+        if let Some(tray) = app.tray_by_id("uc-tray") {
+            tray.set_icon(Some(icon)).map_err(|e| e.to_string())?;
+        }
+    }
+    let _ = theme;
+    Ok(())
+}
+
+/// 把主窗口叫到前台：还原 → 显示 → 聚焦。任一环节失败都不抛出（托盘不该因此崩）。
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -672,6 +1124,34 @@ pub fn run() {
                 let _ = win.show();
                 let _ = win.set_focus();
             }
+            // 托盘挂了不该拦住主窗口 —— 记一笔错误但继续跑。
+            #[cfg(desktop)]
+            if let Err(e) = setup_tray(app.handle()) {
+                eprintln!("[uc-desktop] 托盘图标创建失败：{e}");
+            }
+            // 前端托管租约心跳：只要 UC.exe 活着（含最小化到托盘），控制面就不会因宿主全退而停服。
+            let lease_app = app.handle().clone();
+            std::thread::spawn(move || {
+                let lease_id = format!("desktop:{}", std::process::id());
+                loop {
+                    let st = lease_app.state::<BackendState>();
+                    let port = st.config.lock().map(|g| g.control_port).unwrap_or(19395);
+                    let url = format!("http://127.0.0.1:{port}/lease/acquire");
+                    let _ = tauri::async_runtime::block_on(
+                        st.client
+                            .post(&url)
+                            .timeout(Duration::from_millis(1200))
+                            .json(&serde_json::json!({
+                                "id": lease_id,
+                                "kind": "desktop",
+                                "pid": std::process::id(),
+                                "ttlMs": 60_000,
+                            }))
+                            .send(),
+                    );
+                    std::thread::sleep(Duration::from_secs(15));
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -691,10 +1171,17 @@ pub fn run() {
             read_image_data_url,
             run_shell_command,
             open_external_path,
+            get_quick_start_status,
+            open_models_dir,
             win_start_drag,
             win_minimize,
             win_toggle_maximize,
-            win_close
+            win_close,
+            win_show,
+            win_minimize_main,
+            win_quit,
+            win_set_tray_theme,
+            win_hide_tray_menu
         ])
         .run(tauri::generate_context!())
         .expect("error while running UC desktop application");

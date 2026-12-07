@@ -30,7 +30,8 @@ use std::time::Duration;
 //
 //    为什么自带测试没抓到：那 20 项测试用的是假插件端点，什么路径都收，
 //    于是"POST 成功"这条断言永远为真 —— 判据不成立。
-pub const PLUGIN_WAKE_PATH: &str = "/dsh-office/wake";
+pub const PLUGIN_WAKE_PATH: &str = "/console/wake";
+pub const LEGACY_PLUGIN_WAKE_PATH: &str = "/dsh-office/wake";
 pub const DEFAULT_PUSH_TIMEOUT_MS: u64 = 8000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -467,10 +468,10 @@ pub async fn deliver_to_target(
         };
     }
 
-    let url = if host.starts_with("http://") || host.starts_with("https://") {
-        format!("{}{}", host.trim_end_matches('/'), PLUGIN_WAKE_PATH)
+    let base_host = if host.starts_with("http://") || host.starts_with("https://") {
+        host.trim_end_matches('/').to_string()
     } else {
-        format!("http://{host}{PLUGIN_WAKE_PATH}")
+        format!("http://{host}")
     };
 
     let payload = json!({
@@ -483,15 +484,37 @@ pub async fn deliver_to_target(
         "text": build_wake_text(msg, event_id),
     });
 
-    match client
-        .post(&url)
-        .header("x-console-internal", internal_token)
-        .timeout(Duration::from_millis(push_timeout_ms))
-        .json(&payload)
-        .send()
-        .await
-    {
-        Ok(resp) => {
+    // 优先标准路径 `/console/wake`，若旧版插件返回 404/405 再兼容回退 `/dsh-office/wake`
+    let mut last_resp = None;
+    let mut last_err = None;
+    for path in [PLUGIN_WAKE_PATH, LEGACY_PLUGIN_WAKE_PATH] {
+        let url = format!("{base_host}{path}");
+        match client
+            .post(&url)
+            .header("x-console-internal", internal_token)
+            .timeout(Duration::from_millis(push_timeout_ms))
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) && path == PLUGIN_WAKE_PATH => {
+                last_resp = Some(resp);
+                continue;
+            }
+            Ok(resp) => {
+                last_resp = Some(resp);
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    match (last_resp, last_err) {
+        (Some(resp), None) => {
             let status = resp.status();
             let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if status.is_success() && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
@@ -521,10 +544,22 @@ pub async fn deliver_to_target(
                 }
             }
         }
-        Err(e) => DeliverTargetOutcome::Silent {
+        (None, Some(e)) => DeliverTargetOutcome::Silent {
             silent: json!({
                 "targetId": target_id,
                 "reason": format!("推给插件没成：{e}（消息在账本里，等它自己来读）")
+            }),
+        },
+        (Some(_), Some(e)) => DeliverTargetOutcome::Silent {
+            silent: json!({
+                "targetId": target_id,
+                "reason": format!("推给插件没成：{e}（消息在账本里，等它自己来读）")
+            }),
+        },
+        (None, None) => DeliverTargetOutcome::Silent {
+            silent: json!({
+                "targetId": target_id,
+                "reason": "推给插件没成（消息在账本里，等它自己来读）"
             }),
         },
     }

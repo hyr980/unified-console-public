@@ -7,6 +7,7 @@
 ```powershell
 git clone https://github.com/hyr980/unified-console-public.git
 Set-Location unified-console-public
+# 默认构建（关键词检索）；若需启用语义向量检索，追加 --features console-memory/onnx
 cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 ```
@@ -33,11 +34,10 @@ $env:CONSOLE_ENABLE_DOUYIN = '0'
 
 ```powershell
 npm --prefix desktop ci
-npm --prefix desktop run build
-cargo build --locked --release --features custom-protocol --manifest-path desktop/src-tauri/Cargo.toml
+npm run build:tauri
 ```
 
-产物为 `desktop/src-tauri/target/release/uc-desktop.exe`；当前 Tauri 配置关闭了安装包构建。关掉 Vite 再验证桌面程序，确认连到刚才那套实例。宿主应按[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。
+产物会自动同步为仓库根目录的 `UC.exe`。关掉 Vite 再验证桌面程序，确认连到刚才那套实例；`UC.exe` 持续向控制面续租 `kind=desktop`（托盘退出时释放），L1 宿主 `console-mcp.exe` 也会自动拉起 `console-supervisor.exe` 并续租 `kind=host`，当所有租约释放且满 45 秒无新租约时控制面会自动停服。宿主应按[通用插件标准包](4.0插件标准包/README.md)或[接入指南](host-and-remote.md)配置 MCP 和可选插件，不要从别人电脑拷贝凭据或会话数据库。
 
 ## 4. 验证第一次协作
 

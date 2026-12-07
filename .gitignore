@@ -92,3 +92,6 @@ docs/README-repair-handoff-*.md
 /desktop/src-tauri/target/
 /desktop/src-tauri/gen/
 *.tsbuildinfo
+
+# 编译产物：根目录的桌面端 exe（由 scripts/copy-desktop-exe.mjs 从 target 复制过来）
+/UC.exe

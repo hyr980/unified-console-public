@@ -1,13 +1,17 @@
-# 统一控制台 4.0 插件标准包
+# UC 4.0 通用插件标准包
 
-适用于当前 Rust 版。先把工具接通，再按需要接会话、通知和记忆。能调用 MCP 不代表宿主能反向唤醒；能收到办公通知也不代表宿主实现了首轮注入或轮次钩子。
+适用于当前 Rust 发行版与源码版，**不绑定特定宿主、不依赖 Node.js**。任何支持 stdio MCP 的宿主（Cursor、Claude Code、Cline、OpenCode、Codex、Antigravity、DSH 或自研 Agent）都可以按三档能力渐进接入：
+
+- **L1（零代码 · 纯 MCP）**：直接把宿主 MCP 指向 `console-mcp.exe` 并设 `CONSOLE_AGENT_ID`。自动拉起控制面、自动参与生命周期保活/自停，立即可用三层记忆与办公室。
+- **L2（轻量脚本 · 会话登记）**：宿主有会话钩子或本地 API 时，补 `POST /sessions` 与工作区上报，即可在 `UC.exe` 桌面端列表里选会话绑定。
+- **L3（完整适配器 · 唤醒与记忆钩子）**：宿主支持本机回调或 Hook 时，再接 `POST /console/wake`、首轮 `GET /inject`、轮次情绪与空闲收尾。
 
 | 你要做什么 | 从这里开始 |
 | --- | --- |
-| 在 Codex、Antigravity 或 DSH 里接入工具 | [三份 Rust 配置模板](../4.0接入候选/README.md) |
-| 给另一种宿主写适配器 | [新宿主接入指南](新宿主接入指南.md) |
-| 查请求字段和回执口径 | [接入契约](接入契约.md) |
+| 零代码接入（通用 MCP / Codex / Antigravity / DSH） | [通用与三宿主 MCP 模板](../4.0接入候选/README.md) |
+| 给任意新宿主写适配器（L1 → L2 → L3） | [新宿主接入指南](新宿主接入指南.md) |
+| 查接口字段、租约生命周期与回执口径 | [接入契约](接入契约.md) |
 | 在独立实例验证 | [验收清单](验收清单.md) |
 | 接 Dot 一类远程成员 | [Dot 接入与 Gmail 唤醒](../dot-remote-wake.md) |
 
-主动调用使用 `console-mcp`（stdio），用 `tools/list` 与 `console_catalog` 发现能力。HTTP 接口只用于受信的本机接入。不要把控制面、回调或内部凭据暴露到公网。
+主动调用使用 `console-mcp.exe`（stdio），用 `tools/list` 与 `console_catalog` 发现能力。HTTP 接口只用于受信的本机接入，不要把控制面、回调或内部凭据暴露到公网。

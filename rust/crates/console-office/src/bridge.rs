@@ -222,7 +222,10 @@ impl OfficeBridge {
         Self {
             dl,
             dot_wake,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
             internal_token_env,
             ui_token_env,
             push_timeout_ms: if push_timeout_ms == 0 {

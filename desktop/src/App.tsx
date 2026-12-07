@@ -18,6 +18,7 @@ import {
   fetchPermanentMemos,
   fetchPoolItems,
   getInstanceConfig,
+  getQuickStartStatus,
   INITIAL_ALERTS,
   INITIAL_GRAPH_EDGES,
   INITIAL_GRAPH_NODES,
@@ -71,6 +72,7 @@ import type {
 } from './api/types';
 import { CustomContextMenu } from './components/ContextMenu';
 import { LeftNavIsland } from './components/LeftNavIsland';
+import { QuickStartModal } from './components/QuickStartModal';
 import { UcSplashAndDots } from './components/UcSplashAndDots';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { LogsPage } from './pages/LogsPage';
@@ -89,6 +91,15 @@ export function App() {
   const [replayKey, setReplayKey] = useState(0);
   const [workspaceEntered, setWorkspaceEntered] = useState(false);
   const [logoLanded, setLogoLanded] = useState(false);
+  const [quickStartOpen, setQuickStartOpen] = useState(false);
+  const [quickStartDismissed, setQuickStartDismissed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('uc.quickstart.dismissed.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const quickStartCheckedRef = useRef(false);
 
   // App Domain State
   const [services, setServices] = useState<ServiceStatusItem[]>([
@@ -604,6 +615,16 @@ export function App() {
     [hydrateFromBackend],
   );
 
+  useEffect(() => {
+    if (!workspaceEntered || quickStartDismissed || quickStartCheckedRef.current) return;
+    quickStartCheckedRef.current = true;
+    getQuickStartStatus().then((st) => {
+      if (st && (!st.modelReady || !st.onnxRuntimePath)) {
+        setQuickStartOpen(true);
+      }
+    });
+  }, [workspaceEntered, quickStartDismissed]);
+
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
       <div className="ambient-backlight" />
@@ -704,9 +725,25 @@ export function App() {
           onClearFocus={() => setSettingsFocus(null)}
           onSaveSettings={handleSaveSettings}
           onThemeChange={handleThemeChange}
+          onOpenQuickStart={() => setQuickStartOpen(true)}
           onNotify={notify}
         />
       )}
+
+      <QuickStartModal
+        open={quickStartOpen}
+        initialDismissed={quickStartDismissed}
+        onDismissChange={(dismissed) => {
+          setQuickStartDismissed(dismissed);
+          try {
+            window.localStorage.setItem('uc.quickstart.dismissed.v1', dismissed ? '1' : '0');
+          } catch {
+            // ignore storage errors
+          }
+        }}
+        onClose={() => setQuickStartOpen(false)}
+        onNotify={notify}
+      />
 
       {toast && <div className="uc-toast">{toast}</div>}
       <CustomContextMenu onNotify={notify} />

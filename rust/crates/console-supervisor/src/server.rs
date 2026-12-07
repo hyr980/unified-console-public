@@ -5,8 +5,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use console_shared::env::{mint_internal_token, service_id, LocalLayout, Ports, HOST};
-use console_shared::identity::{assert_id_matches_host, is_valid_agent_id, IdentityCheck};
+use console_shared::env::{mint_internal_token, resolve_binary, service_id, LocalLayout, Ports, HOST};
+use console_shared::identity::{is_valid_agent_id, normalize_agent_id};
 use console_shared::logs::LogHub;
 use console_shared::probe::{identify, ProbeState};
 use console_shared::store::{write_json_atomic, ControlStore, FieldPatch};
@@ -34,8 +34,11 @@ use std::path::PathBuf;
 fn kill_by_pid(pid: u64) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -58,6 +61,45 @@ pub const REQUIRED_SERVICES: &[&str] = &["office", "memory"];
 pub const ALL_SERVICES: &[&str] = &["office", "memory", "bili", "douyin"];
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const RECONCILE_MISS_LIMIT: u32 = 3;
+pub const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
+pub const DEFAULT_IDLE_GRACE_MS: i64 = 45_000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseEntry {
+    pub id: String,
+    pub kind: String,
+    pub pid: Option<u64>,
+    pub host_name: Option<String>,
+    pub expires_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct LeaseTracker {
+    pub entries: HashMap<String, LeaseEntry>,
+    pub ever_had_lease: bool,
+    pub empty_since_ms: Option<i64>,
+}
+
+fn idle_shutdown_enabled() -> bool {
+    !matches!(
+        std::env::var("CONSOLE_IDLE_SHUTDOWN")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn idle_grace_ms() -> i64 {
+    std::env::var("CONSOLE_IDLE_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 5_000)
+        .unwrap_or(DEFAULT_IDLE_GRACE_MS)
+}
 
 #[derive(Debug)]
 pub struct ServiceRuntime {
@@ -117,6 +159,7 @@ pub struct SupervisorState {
     pub services: Arc<Mutex<BTreeMap<String, ServiceRuntime>>>,
     pub children: Arc<AsyncMutex<HashMap<String, Child>>>,
     pub workspaces_cache: Arc<Mutex<BTreeMap<String, Value>>>,
+    pub leases: Arc<Mutex<LeaseTracker>>,
     pub bin_dir: Option<PathBuf>,
 }
 
@@ -170,8 +213,60 @@ impl SupervisorState {
             services: Arc::new(Mutex::new(services)),
             children: Arc::new(AsyncMutex::new(HashMap::new())),
             workspaces_cache: Arc::new(Mutex::new(initial_ws)),
+            leases: Arc::new(Mutex::new(LeaseTracker::default())),
             bin_dir,
         }
+    }
+
+    pub fn acquire_lease(
+        &self,
+        id: &str,
+        kind: &str,
+        pid: Option<u64>,
+        host_name: Option<String>,
+        ttl_ms: Option<i64>,
+    ) -> LeaseEntry {
+        let now = Utc::now().timestamp_millis();
+        let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS).clamp(10_000, 300_000);
+        let norm_kind = if kind == "desktop" { "desktop" } else { "host" };
+        let entry = LeaseEntry {
+            id: id.to_string(),
+            kind: norm_kind.to_string(),
+            pid,
+            host_name: host_name.filter(|s| !s.trim().is_empty()),
+            expires_at_ms: now + ttl,
+            updated_at_ms: now,
+        };
+        let mut g = self.leases.lock().unwrap();
+        g.entries.insert(id.to_string(), entry.clone());
+        g.ever_had_lease = true;
+        g.empty_since_ms = None;
+        entry
+    }
+
+    pub fn release_lease(&self, id: &str) -> bool {
+        let now = Utc::now().timestamp_millis();
+        let mut g = self.leases.lock().unwrap();
+        let existed = g.entries.remove(id).is_some();
+        if g.ever_had_lease && g.entries.is_empty() && g.empty_since_ms.is_none() {
+            g.empty_since_ms = Some(now);
+        }
+        existed
+    }
+
+    pub fn prune_expired_leases(&self) -> (usize, usize, Option<i64>) {
+        let now = Utc::now().timestamp_millis();
+        let mut g = self.leases.lock().unwrap();
+        g.entries.retain(|_, v| v.expires_at_ms > now);
+        if g.ever_had_lease && g.entries.is_empty() && g.empty_since_ms.is_none() {
+            g.empty_since_ms = Some(now);
+        } else if !g.entries.is_empty() {
+            g.empty_since_ms = None;
+        }
+        let desktop_count = g.entries.values().filter(|v| v.kind == "desktop").count();
+        let host_count = g.entries.len().saturating_sub(desktop_count);
+        let idle_ms = g.empty_since_ms.map(|since| now.saturating_sub(since));
+        (host_count, desktop_count, idle_ms)
     }
 
     fn resolve_service_bin(&self, name: &str) -> Option<PathBuf> {
@@ -187,15 +282,7 @@ impl SupervisorState {
                 return Some(p);
             }
         }
-        if let Ok(cur) = std::env::current_exe() {
-            if let Some(dir) = cur.parent() {
-                let p = dir.join(&exe_name);
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-        None
+        resolve_binary(&format!("console-{name}"))
     }
 
     /**
@@ -295,6 +382,21 @@ impl SupervisorState {
                         .get_mut(name)
                         .map(|s| s.total_restarts += 1);
                 }
+
+                // 清理过期租约；若所有宿主与前端都已退出超过宽限期，自动停服
+                let (host_count, desktop_count, idle_ms) = state.prune_expired_leases();
+                if idle_shutdown_enabled() && host_count == 0 && desktop_count == 0 {
+                    if let Some(elapsed) = idle_ms {
+                        if elapsed >= idle_grace_ms() {
+                            state.logs.info(
+                                "supervisor",
+                                format!("无活跃宿主与前端租约已达 {}ms，自动停服退出", elapsed),
+                            );
+                            state.stop_all("无活跃宿主与前端租约，自动停服").await;
+                            std::process::exit(0);
+                        }
+                    }
+                }
             }
         });
     }
@@ -350,6 +452,7 @@ impl SupervisorState {
                 == Some("ready")
         });
 
+        let (host_count, desktop_count, idle_ms) = self.prune_expired_leases();
         json!({
             "instanceId": self.instance_id,
             "startedAt": self.started_at_iso,
@@ -358,6 +461,13 @@ impl SupervisorState {
             "services": out,
             "required": REQUIRED_SERVICES,
             "allReady": all_ready,
+            "leases": {
+                "hosts": host_count,
+                "desktops": desktop_count,
+                "total": host_count + desktop_count,
+                "managedByDesktop": desktop_count > 0,
+                "idleMs": idle_ms,
+            },
         })
     }
 
@@ -589,6 +699,10 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/agents/:id/workspaces", get(agent_workspaces_get).post(agent_workspaces_post))
         .route("/sessions", get(sessions_list).post(sessions_register))
         .route("/bindings", get(bindings_list).post(bindings_set).delete(bindings_clear))
+        .route("/leases", get(leases_list))
+        .route("/lease/acquire", post(lease_acquire))
+        .route("/lease/heartbeat", post(lease_acquire))
+        .route("/lease/release", post(lease_release))
         .with_state(state)
 }
 
@@ -1005,17 +1119,10 @@ async fn agent_workspaces_get(
 }
 
 async fn agents_upsert(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
-    let mut id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        match assert_id_matches_host(if id.is_empty() { None } else { Some(&id) }, hn) {
-            IdentityCheck::Ok(derived) => id = derived,
-            IdentityCheck::Err(reason) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "code": "identity-mismatch", "error": reason })),
-                )
-                    .into_response();
-            }
+    let mut id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if id.is_empty() {
+        if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            id = normalize_agent_id(hn);
         }
     }
     if id.is_empty() {
@@ -1078,17 +1185,10 @@ async fn sessions_list(State(st): State<SupervisorState>, Query(q): Query<HashMa
 }
 
 async fn sessions_register(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
-    let mut agent_id = body.get("agentId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-        match assert_id_matches_host(if agent_id.is_empty() { None } else { Some(&agent_id) }, hn) {
-            IdentityCheck::Ok(derived) => agent_id = derived,
-            IdentityCheck::Err(reason) => {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "ok": false, "code": "identity-mismatch", "error": reason })),
-                )
-                    .into_response();
-            }
+    let mut agent_id = body.get("agentId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if agent_id.is_empty() {
+        if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+            agent_id = normalize_agent_id(hn);
         }
     }
     let session_id = body.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
@@ -1193,4 +1293,69 @@ async fn bindings_clear(State(st): State<SupervisorState>, Json(body): Json<Valu
             .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
+}
+
+async fn leases_list(State(st): State<SupervisorState>) -> Json<Value> {
+    let (host_count, desktop_count, idle_ms) = st.prune_expired_leases();
+    let list: Vec<LeaseEntry> = {
+        let g = st.leases.lock().unwrap();
+        g.entries.values().cloned().collect()
+    };
+    Json(json!({
+        "ok": true,
+        "count": list.len(),
+        "hosts": host_count,
+        "desktops": desktop_count,
+        "managedByDesktop": desktop_count > 0,
+        "idleMs": idle_ms,
+        "idleShutdownEnabled": idle_shutdown_enabled(),
+        "idleGraceMs": idle_grace_ms(),
+        "leases": list,
+    }))
+}
+
+async fn lease_acquire(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "lease id 必填" })),
+        )
+            .into_response();
+    }
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("host");
+    let pid = body.get("pid").and_then(|v| v.as_u64());
+    let host_name = body.get("hostName").and_then(|v| v.as_str()).map(String::from);
+    let ttl_ms = body.get("ttlMs").and_then(|v| v.as_i64());
+    let entry = st.acquire_lease(id, kind, pid, host_name, ttl_ms);
+    let (host_count, desktop_count, _) = st.prune_expired_leases();
+    Json(json!({
+        "ok": true,
+        "lease": entry,
+        "hosts": host_count,
+        "desktops": desktop_count,
+        "managedByDesktop": desktop_count > 0,
+    }))
+    .into_response()
+}
+
+async fn lease_release(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
+    let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "lease id 必填" })),
+        )
+            .into_response();
+    }
+    let released = st.release_lease(id);
+    let (host_count, desktop_count, idle_ms) = st.prune_expired_leases();
+    Json(json!({
+        "ok": true,
+        "released": released,
+        "hosts": host_count,
+        "desktops": desktop_count,
+        "idleMs": idle_ms,
+    }))
+    .into_response()
 }

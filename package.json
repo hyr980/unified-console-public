@@ -12,7 +12,7 @@
     "test:rust": "cargo test --workspace --manifest-path rust/Cargo.toml",
     "dev:desktop": "npm --prefix desktop run dev",
     "build:desktop": "npm --prefix desktop run build",
-    "build:tauri": "npm --prefix desktop run tauri:build"
+    "build:tauri": "npm --prefix desktop run tauri:build && node scripts/copy-desktop-exe.mjs"
   },
   "keywords": [
     "mcp",

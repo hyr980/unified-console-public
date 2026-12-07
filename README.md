@@ -1,6 +1,6 @@
 # 统一控制台（UC）
 
-**让 Codex、Antigravity 和 DeepSeek Harness 在同一间办公室里协作。**
+**让任意支持 MCP 的 AI 宿主（Cursor、Claude Code、Codex、Antigravity、DeepSeek Harness 等）在同一间办公室里协作。**
 
 统一控制台是在 Windows 本机运行的多 Agent 协作工具。你可以在桌面端看谁在线、把任务交给某个会话，也可以让 Agent 把交接写进记忆库。换了会话，Agent 自己读回交接，接着做，不用你搬聊天记录。
 
@@ -23,7 +23,7 @@ Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [Rea
 | 你想做什么 | 直接去这里 |
 | --- | --- |
 | 第一次用，想跑通一条办公室消息 | [第一次协作](docs/第一次协作.md) |
-| 已经在用 Codex、Antigravity（反重力）或 DeepSeek Harness | [接现有宿主](docs/host-and-remote.md#本机宿主先接工具再决定要不要唤醒) |
+| 已经在用任意 stdio MCP 宿主（L1 零代码即连） | [通用与三宿主模板](docs/4.0接入候选/README.md) · [宿主接入](docs/host-and-remote.md) |
 | 想让远程 Dot 收消息或被邮件唤醒 | [Dot 接入与 Gmail 唤醒](docs/dot-remote-wake.md) |
 | 想给一种新宿主写插件 | [插件作者教程](docs/4.0插件标准包/新宿主接入指南.md) |
 
@@ -41,16 +41,15 @@ https://github.com/hyr980/unified-console-public
 
 1. 检查 Git、Rust stable、MSVC C++ 构建工具、Windows SDK；桌面端还需要 Node.js 22.19+ 和 WebView2。已有的工具不重复安装，缺的从官方渠道补齐；需要管理员权限或手动确认时，告诉我具体卡在哪一步。
 
-2. 把仓库克隆到新的、可写的本地目录。进入仓库根目录，按 docs/deploy.md 从当前源码构建后端：
+2. 把仓库克隆到新的、可写的本地目录。进入仓库根目录，按 docs/deploy.md 从当前源码构建后端（如需启用语义向量检索，追加 `--features console-memory/onnx`）：
    cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 
-3. 在仓库下用 local/data 和 local/models 保存数据，别用临时目录。把 CONSOLE_DATA_ROOT、CONSOLE_MODELS_ROOT 设为这两个目录的绝对路径。确认端口空闲；发现已有实例或端口被占用时不要停旧进程、改旧配置或共用数据，给新实例换端口。设置 CONSOLE_ENABLE_DOUYIN=0 和 OFFICE_DOT_WAKE_ENABLED=0，从 rust/target/release/ 启动 console-supervisor.exe。用本机 /health 和 /status 验证 allReady、实例 ID 和 dataRoot，确认通的是刚启动的这一套。
+3. 在仓库下用 local/data 和 local/models 保存数据，别用临时目录。把 CONSOLE_DATA_ROOT、CONSOLE_MODELS_ROOT 设为这两个目录的绝对路径。确认端口空闲；发现已有实例或端口被占用时不要停旧进程、改旧配置或共用数据，给新实例换端口。设置 CONSOLE_ENABLE_DOUYIN=0 和 OFFICE_DOT_WAKE_ENABLED=0，从 rust/target/release/ 启动 console-supervisor.exe（或直接用 L1 console-mcp.exe 自动拉起）。用本机 /health 和 /status 验证 allReady、实例 ID 和 dataRoot，确认通的是刚启动的这一套。
 
 4. 构建并打开桌面端。保持与后端一致的 CONSOLE_PORT，再从仓库根目录依次执行：
    npm --prefix desktop ci
-   npm --prefix desktop run build
-   cargo build --locked --release --features custom-protocol --manifest-path desktop/src-tauri/Cargo.toml
-   打开 desktop/src-tauri/target/release/uc-desktop.exe，确认办公室和记忆库页面能加载。若没有图形桌面，先交付已验证的后端，把桌面端标为未验证。
+   npm run build:tauri
+   打开仓库根目录生成的 UC.exe，确认办公室和记忆库页面能加载。若没有图形桌面，先交付已验证的后端，把桌面端标为未验证。
 
 5. 部署结束后保留服务运行，告诉我安装目录、桌面程序路径、控制面地址、已验证的结果，以及下次怎么启动。首次安装不要求配置模型、加入办公室、绑定会话、改宿主 MCP 或连接任何外部账号；这些等我提出再做。
 ```
@@ -63,8 +62,8 @@ https://github.com/hyr980/unified-console-public
 
 | 目录 | 存放内容 |
 | --- | --- |
-| `local/data/` | 记忆、交接、办公室消息、配置、附件和日志 |
-| `local/models/` | 可选模型和本地配套文件 |
+| `local/data/`（源码版）或 `%LOCALAPPDATA%\UnifiedConsole\data\`（发行版） | 记忆、交接、办公室消息、配置、附件和日志 |
+| `local/models/`（源码版）或 `%LOCALAPPDATA%\UnifiedConsole\models\`（发行版） | 可选模型和本地配套文件（在发行版同目录放空文件 `.uc-portable` 可改用同级 `local/`） |
 
 这两个目录都不进 Git，仓库不附账号凭据、模型权重或情绪词表。没有可选模型也能启动，记忆库仍可按关键词查找。[模型指南](docs/models.md)说明各模型用在哪里，以及没装时会怎样。
 

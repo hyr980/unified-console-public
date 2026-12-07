@@ -60,31 +60,131 @@ fn env_u16(key: &str, default: u16) -> u16 {
         .unwrap_or(default)
 }
 
-/// Discover the repository root independent of process current working directory.
-/// Follows docs/rust-local-layout.md: locate `local/` under project root, never fall back to legacy `data/`.
-pub fn find_repo_root() -> PathBuf {
+/// Discover the repository checkout root if running inside a source checkout.
+pub fn try_find_repo_root() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("CONSOLE_REPO_ROOT") {
         let p = PathBuf::from(explicit.trim());
-        if !p.as_os_str().is_empty() {
-            return p;
+        if !p.as_os_str().is_empty() && p.exists() {
+            return Some(p);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(root) = walk_up_for_root(&exe) {
-            return root;
+            return Some(root);
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
         if let Some(root) = walk_up_for_root(&cwd) {
-            return root;
+            return Some(root);
         }
+    }
+    None
+}
+
+/// Discover the repository root independent of process current working directory.
+/// Follows docs/rust-local-layout.md: locate `local/` under project root, never fall back to legacy `data/`.
+pub fn find_repo_root() -> PathBuf {
+    if let Some(root) = try_find_repo_root() {
+        return root;
     }
     // Compile-time fallback for cargo test / dev runs inside rust/crates/*
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if let Some(root) = walk_up_for_root(&manifest) {
         return root;
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+/// Standard per-user app data directory when running as an installed release outside a repo checkout.
+pub fn default_app_data_root() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let trimmed = local.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("UnifiedConsole");
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("AppData")
+                    .join("Local")
+                    .join("UnifiedConsole");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("unified-console");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".local")
+                    .join("share")
+                    .join("unified-console");
+            }
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("local")
+}
+
+/// Resolve a sibling UC binary (`console-supervisor`, `console-office`, etc.) across:
+///   1. `UC_BIN_DIR` / `CONSOLE_BIN_DIR`
+///   2. Same directory as current executable (release bundle / installed layout)
+///   3. Source checkout `rust/target/release` -> `rust/target/debug`
+pub fn resolve_binary(bin_base_name: &str) -> Option<PathBuf> {
+    let exe_name = if cfg!(windows) && !bin_base_name.ends_with(".exe") {
+        format!("{bin_base_name}.exe")
+    } else {
+        bin_base_name.to_string()
+    };
+
+    for var in ["UC_BIN_DIR", "CONSOLE_BIN_DIR"] {
+        if let Ok(dir) = std::env::var(var) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed).join(&exe_name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let p = dir.join(&exe_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    if let Some(repo) = try_find_repo_root() {
+        for profile in ["release", "debug"] {
+            let p = repo.join("rust").join("target").join(profile).join(&exe_name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
 }
 
 fn walk_up_for_root(start: &Path) -> Option<PathBuf> {
@@ -119,21 +219,40 @@ pub struct LocalLayout {
 
 impl LocalLayout {
     pub fn from_env() -> Self {
-        let repo_root = find_repo_root();
-        let local_root = repo_root.join("local");
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let portable_root = exe_dir
+            .as_ref()
+            .filter(|d| d.join("local").join("data").exists() || d.join(".uc-portable").exists())
+            .map(|d| d.join("local"));
+
+        let checkout_root = try_find_repo_root();
+        let default_base = if let Some(ref repo) = checkout_root {
+            repo.join("local")
+        } else if let Some(portable) = portable_root {
+            portable
+        } else {
+            default_app_data_root()
+        };
+
+        let repo_root = checkout_root
+            .or(exe_dir)
+            .unwrap_or_else(find_repo_root);
+
         let data_root = std::env::var("CONSOLE_DATA_ROOT")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| local_root.join("data"));
+            .unwrap_or_else(|| default_base.join("data"));
         let models_root = std::env::var("CONSOLE_MODELS_ROOT")
             .or_else(|_| std::env::var("MEM3_MODELS_ROOT"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| local_root.join("models"));
+            .unwrap_or_else(|| default_base.join("models"));
         Self {
             repo_root,
             data_root,

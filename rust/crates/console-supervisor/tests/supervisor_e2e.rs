@@ -40,12 +40,14 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
         .send().await.unwrap();
     assert_eq!(bad_id.status(), 400);
 
-    // 3. Hostname mismatch rejected (403)
-    let mismatch = client
+    // 3. Any valid agentId + hostName accepted (200)
+    let custom = client
         .post(format!("{base}/agents"))
-        .json(&json!({ "id": "fish", "hostName": "codex.exe" }))
+        .json(&json!({ "id": "custom_host", "hostName": "codex.exe" }))
         .send().await.unwrap();
-    assert_eq!(mismatch.status(), 403);
+    assert_eq!(custom.status(), 200);
+    let custom_body: Value = custom.json().await.unwrap();
+    assert_eq!(custom_body["agent"]["hostName"], "codex.exe");
 
     // 4. Register fish with BOTH office and maintenance bindings -> /overview picks office + returns hints array
     let reg = client

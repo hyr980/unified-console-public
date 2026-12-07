@@ -166,6 +166,39 @@ export async function setInstanceConfig(config: InstanceConfig): Promise<Instanc
   }
 }
 
+export interface QuickStartStatus {
+  modelsDir: string;
+  dataDir: string;
+  isPortable: boolean;
+  onnxModelExists: boolean;
+  tokenizerExists: boolean;
+  modelReady: boolean;
+  onnxRuntimePath: string | null;
+  mcpBinPath: string;
+  mcpBinExists: boolean;
+  douyinCliFound: boolean;
+}
+
+export async function getQuickStartStatus(): Promise<QuickStartStatus | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<QuickStartStatus>('get_quick_start_status');
+  } catch {
+    return null;
+  }
+}
+
+export async function openModelsDir(): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke<string>('open_models_dir');
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveWorkspacePaths(): Promise<WorkspacePaths | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;

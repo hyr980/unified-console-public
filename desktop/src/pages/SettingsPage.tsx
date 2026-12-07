@@ -12,6 +12,7 @@ interface SettingsPageProps {
   onClearFocus?: () => void;
   onSaveSettings: (next: AppSettings) => void;
   onThemeChange?: (nextTheme: AppSettings['theme']) => void;
+  onOpenQuickStart?: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -24,6 +25,7 @@ export function SettingsPage({
   onClearFocus,
   onSaveSettings,
   onThemeChange,
+  onOpenQuickStart,
   onNotify,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
@@ -86,7 +88,18 @@ export function SettingsPage({
       <div style={{ width: 'min(760px, 100%)', display: 'flex', flexDirection: 'column', gap: 16 }}>
       {/* Card 1: General & Appearance */}
       <section className="glass-island enter-top" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <div style={{ fontSize: 14, fontWeight: 600 }}>常规与外观</div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <div style={{ fontSize: 14, fontWeight: 600 }}>常规与外观</div>
+          {onOpenQuickStart && (
+            <button
+              className="btn-secondary"
+              onClick={onOpenQuickStart}
+              style={{ padding: '5px 12px', fontSize: 12 }}
+            >
+              快速开始引导
+            </button>
+          )}
+        </div>
         <div className="hairline" />
 
         <div
