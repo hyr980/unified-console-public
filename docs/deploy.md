@@ -8,7 +8,7 @@
 git clone https://github.com/hyr980/unified-console-public.git
 Set-Location unified-console-public
 cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
-cargo test --locked --workspace --manifest-path rust/Cargo.toml
+cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 ```
 
 > 若仓库位于含中文路径下、编译时遇到构建脚本 `0xc0000142` 错误，可临时将 `$env:CARGO_TARGET_DIR` 指向纯 ASCII 目录（如 `$env:TEMP\uc-rust-target`），编译后再将 `console-*.exe` 拷回 `rust/target/release/`。

@@ -20,7 +20,7 @@
 
 ```powershell
 cargo build --locked --workspace --manifest-path rust/Cargo.toml
-cargo test --locked --workspace --manifest-path rust/Cargo.toml
+cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 ```
 
 构建不会替换已安装的后端。要启动联调实例，先准备全新的测试数据和模型目录，或使用不带凭据的净化副本；不要指向正在运行的旧版目录。默认项目布局见 [本地数据与模型](rust-local-layout.md)。测试环境使用 `CONSOLE_DATA_ROOT` / `CONSOLE_MODELS_ROOT` 指向独立目录；如果绕过控制面单独启动某个服务，也要核对其专属数据目录变量没有指向线上。

@@ -8,10 +8,12 @@
 
 ```powershell
 $env:NO_PROXY = 'localhost,127.0.0.1,::1'
-cargo test --locked --workspace --manifest-path rust/Cargo.toml
+cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 npm --prefix desktop ci
 npm --prefix desktop run build
 ```
+
+上面只跑不依赖历史测试机资产的 Rust 单元测试。若要跑 HTTP 集成测试，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p console-memory --test memory_e2e` 与 `cargo test --locked --manifest-path rust/Cargo.toml -p console-office --test office_e2e`，这两套自行建临时数据和监听端口。不要在日用机不加筛选地运行所有历史向量测试；部分依赖旧路径、实际模型或旧库。
 
 只改后端可用 `-p console-memory` 或对应 crate；只改桌面 Web 部分可只跑两条 npm 命令。要验证原生桌面端，再跑 `npm run build:tauri`。锁文件使用 npm 官方包源，不需要为本项目更改系统或全局 npm 配置。
 
