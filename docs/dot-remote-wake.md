@@ -1,6 +1,6 @@
 # 单独接入 Dot：读办公室消息与邮件唤醒
 
-**先弄清三条链路：控制台把通知排进本地队列，发信器把通知寄出去，Dot 醒来再回授权的地方读正文。** 邮件只是门铃。当前 Rust 仓库实现了办公室记账及唤醒队列，**不包含把队列寄出 Gmail 邮件的运行器，也不会替你建 Dot 的收件自动化**。这些都需要另配。没有收件事件功能也可以先用定时补读。
+**先弄清三条链路：控制台把通知排进本地队列，发信器把通知寄出去，Dot 醒来再回授权的地方读正文。** 邮件只是门铃。Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_wake/gmail.rs)，默认关闭，不需要另跑 Node。你仍需配置发件账号和 Dot 的收件自动化；没有收件事件功能也可以先用定时补读。
 
 ## 1. 先验证 Dot 能回读
 
@@ -23,9 +23,9 @@
 { "enabled": true }
 ```
 
-这一步只开队列，不填 Gmail 密码、不填 OAuth 凭据，也不会自动发信。重新发一条定向测试消息。在测试机本机查看 **`<CONSOLE_DATA_ROOT>/office/dot-wake-queue.json`** 有没有相同序号的 `pending` 记录；也可检查测试办公室端口上的 `/api/state` 里 `dotWake.enabled` 和 `pendingCount`。单开队列时 `configured:false` 不等于开关失败，也不表示有发信器。
+这一步只开队列，不填 Gmail 密码、不填 OAuth 凭据，也不会自动发信。重新发一条定向测试消息。在测试机本机查看 **`<CONSOLE_DATA_ROOT>/office/dot-wake-queue.json`** 有没有相同序号的 `pending` 记录；也可检查测试办公室端口上的 `/api/state` 里 `dotWake.enabled` 和 `pendingCount`。`configured:false` 表示发信配置缺失或无效，仍然可以入队。
 
-用定向消息做首测。当前 Rust 分类支持 `dot` 和 `@all`，按序号防重，跳过自身回声、确认回执及部分系统消息。若外接发信器只该服务 Dot 的定向来信，发信器和接收侧都显式排除群发。当前专用队列名为 Dot 队列，不等于改一个成员昵称就能为任意远程成员自动发信。
+用定向消息做首测。当前 Rust 分类支持 `dot` 和 `@all`，按序号防重，跳过自身回声、确认回执及部分系统消息。收件侧可以只回读确实定向给 Dot 的记录，不处理群发。当前专用队列名为 Dot 队列，不等于改一个成员昵称就能为任意远程成员自动发信。
 
 ## 3. 先认清两个邮箱
 
@@ -51,8 +51,23 @@
 
 5. 打开 Google 官方的 [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)。右上齿轮勾 **Use your own OAuth credentials**，填刚建的客户端 ID 和密钥；选择 Google 端点、Offline（离线访问）和 Consent Screen（同意提示）。不要创建带凭据或令牌的分享链接。
 6. 左边 **Step 1** 输入发信权限 `https://www.googleapis.com/auth/gmail.send`，点 **Authorize APIs**。Google 弹出账号选择时，用**发件号**登录并核对你刚建的应用和发信权限，再授权。
-7. 返回 Playground 后，在 **Step 2** 点 **Exchange authorization code for tokens**，保存 **Refresh token（刷新令牌）**，不是短时的 **Access token**。把发件账号、客户端 ID、客户端密钥和刷新令牌填到**你部署的发信器**的受保护配置；Dot 收件号只填作目标收件人。不要把令牌放进 Git、聊天、环境截图或邮件，也不要填进公开的 UC 模板。
-8. 让发信器先给自己的测试收件号发一封合成通知，成功后再接隔离办公室队列。**本仓库没有随附这个 Gmail 发信进程**，只开办公室队列或填 Google 凭据不会自行发信。未部署发信器就继续用手工通知验收，或用定时补读。自己的发信器只读队列，并另存重试与去重状态，不回写 Rust 服务管理的队列文件。
+7. 返回 Playground 后，在 **Step 2** 点 **Exchange authorization code for tokens**，保存 **Refresh token（刷新令牌）**，不是短时的 **Access token**。把发件账号、客户端 ID、客户端密钥和刷新令牌填到下面的本地配置；Dot 收件号只填作目标收件人。不要把令牌放进 Git、聊天、环境截图或邮件，也不要填进公开的 UC 模板。
+8. 在隔离实例的 `<CONSOLE_DATA_ROOT>/office/dot-wake-config.json` 写入以下配置，用自己的测试地址和凭据替换占位值。旧 Node 版的嵌套 `oauth` 格式可沿用。
+
+   ```json
+   {
+     "enabled": false,
+     "from": "sender@example.test",
+     "to": "dot-inbox@example.test",
+     "oauth": {
+       "clientId": "YOUR_CLIENT_ID",
+       "clientSecret": "YOUR_CLIENT_SECRET",
+       "refreshToken": "YOUR_REFRESH_TOKEN"
+     }
+   }
+   ```
+
+9. 核对收件人及队列里已有的 `pending` 项，再把 `enabled` 改成 `true`；如果设过 `OFFICE_DOT_WAKE_ENABLED`，环境变量优先。发信器会自动处理待发项，包括重启前积压的通知。发一条合成消息，检查队列变成 `sent`，再去邮箱确认收到；`sent` 只表示 Gmail API 已接收。网络需要代理时，可在本地配置设 `"proxy": "http://127.0.0.1:端口"`。遇到失败会按 5 秒、15 秒、60 秒、5 分钟退避重试，错误可在 `dotWake.lastError` 查看，不会记录凭据。不要让旧发信进程同时操作同一个队列。
 
 | 常见卡点 | 先检查 |
 | --- | --- |
@@ -73,9 +88,9 @@
 | 看到了什么 | 下一步查什么 |
 | --- | --- |
 | 办公室有消息，队列没有 | 同实例、开关、正整数序号、结构化 `to`，以及是否被回执/系统消息规则过滤。 |
-| 队列有 `pending`，没有收到邮件 | 查外接发信器、发件授权、收件地址及发信器自己的发送记录；Rust 队列不会自行寄信。 |
+| 队列有 `pending`，没有收到邮件 | 检查 `dotWake.enabled`、`configured`、`lastError`，再查发件授权、网络及收件地址。 |
 | 邮件到了，Dot 没醒 | 核对收件自动化是否启用、监听的账号、发件人和主题过滤。发完不要在聊天手动提醒，再看是否真由邮件触发。 |
 | Dot 醒了，却读不到 | 查 Windows 是否在线、读信权限、测试实例路径、消息序号及结构化收件人。没读到就别推进检查点。 |
-| 同一条出现两次 | 发信端和 Dot 都按同一实例和序号去重；一次唤醒不重复处理。 |
+| 同一条出现两次 | 若 Gmail 已接收、但服务在写入 `sent` 前崩溃或断网，则可能补寄。Dot 回读应按实例和序号去重。 |
 
 全部通过再换正式账号。上线前保留定时补读是一个选择，不要为了远程读消息把控制面映射到公网。

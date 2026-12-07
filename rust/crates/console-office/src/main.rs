@@ -96,12 +96,12 @@ async fn main() {
         });
     }
 
-    let app = build_router(bridge, ports.office);
-
     let addr: SocketAddr = format!("{HOST}:{}", ports.office).parse().unwrap();
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("office bind failed");
+    let _dot_wake_worker = bridge.dot_wake.start_worker();
+    let app = build_router(bridge, ports.office);
     println!(
         "office-bridge listening on http://{addr} data={} dirs={}",
         office_dir.display(),

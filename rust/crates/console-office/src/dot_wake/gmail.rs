@@ -1,0 +1,342 @@
+//! Gmail transport for the office's opt-in, sequence-only Dot wake queue.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::{redirect::Policy, Client, Proxy};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const SEND_URL: &str = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send";
+
+#[derive(PartialEq, Eq)]
+pub(super) struct GmailConfig {
+    client_id: String,
+    client_secret: String,
+    refresh_token: String,
+    from: String,
+    to: String,
+    proxy: String,
+}
+
+impl GmailConfig {
+    pub(super) fn parse(file: &Value, env: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let read = |env_key: &str, key: &str, oauth: bool| {
+            let normalized = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
+            env(env_key)
+                .as_deref()
+                .and_then(normalized)
+                .or_else(|| {
+                    oauth
+                        .then(|| file["oauth"][key].as_str())
+                        .flatten()
+                        .and_then(normalized)
+                })
+                .or_else(|| file[key].as_str().and_then(normalized))
+                .unwrap_or_default()
+        };
+        let cfg = Self {
+            client_id: read("DOT_WAKE_GMAIL_CLIENT_ID", "clientId", true),
+            client_secret: read("DOT_WAKE_GMAIL_CLIENT_SECRET", "clientSecret", true),
+            refresh_token: read("DOT_WAKE_GMAIL_REFRESH_TOKEN", "refreshToken", true),
+            from: read("DOT_WAKE_GMAIL_FROM", "from", false),
+            to: read("DOT_WAKE_GMAIL_TO", "to", false),
+            proxy: read("DOT_WAKE_GMAIL_PROXY", "proxy", false),
+        };
+        let mailbox = |s: &str| {
+            let Some((local, domain)) = s.split_once('@') else {
+                return false;
+            };
+            !local.is_empty()
+                && !domain.is_empty()
+                && local
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_\x60{|}~".contains(&b))
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        };
+        (!cfg.client_id.is_empty()
+            && !cfg.client_secret.is_empty()
+            && !cfg.refresh_token.is_empty()
+            && mailbox(&cfg.to)
+            && (cfg.from.is_empty() || mailbox(&cfg.from)))
+        .then_some(cfg)
+    }
+}
+
+pub(super) struct GmailSender {
+    cfg: GmailConfig,
+    client: Client,
+    token: Option<(String, Instant)>,
+    token_url: String,
+    send_url: String,
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: String,
+    expires_in: Option<u64>,
+}
+
+impl GmailSender {
+    pub(super) fn matches(&self, cfg: &GmailConfig) -> bool {
+        &self.cfg == cfg
+    }
+
+    pub(super) fn new(cfg: GmailConfig) -> Result<Self, String> {
+        Self::with_endpoints(cfg, TOKEN_URL, SEND_URL)
+    }
+
+    fn with_endpoints(cfg: GmailConfig, token_url: &str, send_url: &str) -> Result<Self, String> {
+        let mut builder = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(Policy::none());
+        if !cfg.proxy.is_empty() {
+            builder = builder.proxy(Proxy::all(&cfg.proxy).map_err(|_| "gmail-invalid-proxy")?);
+        }
+        Ok(Self {
+            cfg,
+            client: builder.build().map_err(|_| "gmail-client")?,
+            token: None,
+            token_url: token_url.into(),
+            send_url: send_url.into(),
+        })
+    }
+
+    async fn access_token(&mut self) -> Result<&str, String> {
+        if !matches!(&self.token, Some((_, expires)) if Instant::now() < *expires) {
+            let response = self
+                .client
+                .post(&self.token_url)
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", self.cfg.client_id.as_str()),
+                    ("client_secret", self.cfg.client_secret.as_str()),
+                    ("refresh_token", self.cfg.refresh_token.as_str()),
+                ])
+                .send()
+                .await
+                .map_err(|_| "oauth-network")?;
+            if !response.status().is_success() {
+                return Err(format!("oauth-http-{}", response.status().as_u16()));
+            }
+            let reply: TokenResponse = response
+                .json()
+                .await
+                .map_err(|_| "oauth-invalid-response")?;
+            if reply.access_token.is_empty() {
+                return Err("oauth-invalid-response".into());
+            }
+            let lifetime = reply.expires_in.unwrap_or(0).min(86400).saturating_sub(60);
+            self.token = Some((
+                reply.access_token,
+                Instant::now() + Duration::from_secs(lifetime),
+            ));
+        }
+        Ok(&self.token.as_ref().unwrap().0)
+    }
+
+    pub(super) async fn send(&mut self, seq: u64) -> Result<(), String> {
+        let from = if self.cfg.from.is_empty() {
+            String::new()
+        } else {
+            format!("From: {}\r\n", self.cfg.from)
+        };
+        let raw = URL_SAFE_NO_PAD.encode(format!(
+            "{from}To: {}\r\nSubject: [Dot Office Wake] #{seq}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDot office wake signal #{seq}. Read details from unified console office.\r\n",
+            self.cfg.to
+        ));
+        let token = self.access_token().await?.to_owned();
+        let response = self
+            .client
+            .post(&self.send_url)
+            .bearer_auth(token)
+            .json(&json!({ "raw": raw }))
+            .send()
+            .await
+            .map_err(|_| "gmail-network")?;
+        let status = response.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.token = None;
+        }
+        if !status.is_success() {
+            return Err(format!("gmail-http-{}", status.as_u16()));
+        }
+        // Gmail's successful response indicates acceptance, not inbox delivery.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        extract::Form,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+
+    fn cfg() -> Value {
+        json!({"to":"dot@example.test","from":"sender@example.test",
+            "oauth":{"clientId":"fake-client","clientSecret":"fake-secret","refreshToken":"fake-refresh"}})
+    }
+
+    #[test]
+    fn accepts_legacy_nested_flat_and_environment_and_rejects_copied_headers() {
+        let mut raw = cfg();
+        assert!(GmailConfig::parse(&raw, |_| None).is_some());
+        raw["oauth"] = Value::Null;
+        raw["clientId"] = json!("flat-client");
+        raw["clientSecret"] = json!("flat-secret");
+        raw["refreshToken"] = json!("flat-refresh");
+        let parsed = GmailConfig::parse(&raw, |k| {
+            (k == "DOT_WAKE_GMAIL_CLIENT_ID").then(|| "env-client".into())
+        })
+        .unwrap();
+        assert_eq!(parsed.client_id, "env-client");
+        raw["to"] = json!("dot@example.test\r\nBcc: other@example.test");
+        assert!(GmailConfig::parse(&raw, |_| None).is_none());
+    }
+
+    #[tokio::test]
+    async fn loopback_refresh_and_send_body_and_401_invalidation() {
+        let tokens = Arc::new(AtomicUsize::new(0));
+        let sends = Arc::new(AtomicUsize::new(0));
+        let t = tokens.clone();
+        let s = sends.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(move |Form(f): Form<HashMap<String, String>>| async move {
+                    assert_eq!(f["client_id"], "fake-client");
+                    assert_eq!(f["client_secret"], "fake-secret");
+                    assert_eq!(f["refresh_token"], "fake-refresh");
+                    assert_eq!(f["grant_type"], "refresh_token");
+                    let n = t.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"access_token":format!("fake-{n}"),"expires_in":3600}))
+                }),
+            )
+            .route(
+                "/send",
+                post(move |h: HeaderMap, Json(body): Json<Value>| async move {
+                    let n = s.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        h["authorization"],
+                        if n <= 1 {
+                            "Bearer fake-0"
+                        } else {
+                            "Bearer fake-1"
+                        }
+                    );
+                    let decoded = String::from_utf8(
+                        URL_SAFE_NO_PAD
+                            .decode(body["raw"].as_str().unwrap())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert!(decoded.contains(
+                        "\r\nTo: dot@example.test\r\nSubject: [Dot Office Wake] #42\r\n"
+                    ));
+                    assert!(decoded.ends_with("Read details from unified console office.\r\n"));
+                    if n == 1 {
+                        StatusCode::UNAUTHORIZED
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut sender = GmailSender::with_endpoints(
+            GmailConfig::parse(&cfg(), |_| None).unwrap(),
+            &format!("{base}/token"),
+            &format!("{base}/send"),
+        )
+        .unwrap();
+        sender.client = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(sender.send(42).await, Ok(()));
+        assert_eq!(sender.send(42).await, Err("gmail-http-401".into()));
+        assert_eq!(sender.send(42).await, Ok(()));
+        assert_eq!(tokens.load(Ordering::SeqCst), 2);
+        assert_eq!(sends.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_resumes_disk_queue_without_sending_history_or_message_body() {
+        use super::super::DotWakeQueue;
+        use console_shared::store::write_json_atomic;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut config = cfg();
+        config["enabled"] = json!(true);
+        write_json_atomic(&dir.join("dot-wake-config.json"), &config).unwrap();
+        write_json_atomic(
+            &dir.join("dot-wake-queue.json"),
+            &json!({"version": 1, "items": [
+                {"seq": 3, "kind": "direct", "status": "sent"},
+                {"seq": 7, "kind": "direct", "status": "pending", "source": "private-body-marker"}
+            ]}),
+        )
+        .unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let s = sends.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token":"fake","expires_in":3600})) }),
+            )
+            .route(
+                "/send",
+                post(move |Json(body): Json<Value>| async move {
+                    let decoded = String::from_utf8(
+                        URL_SAFE_NO_PAD
+                            .decode(body["raw"].as_str().unwrap())
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert!(decoded.contains("Subject: [Dot Office Wake] #7\r\n"));
+                    assert!(!decoded.contains("private-body-marker"));
+                    s.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let queue = DotWakeQueue::new(dir.to_owned());
+        let worker = queue.start_worker_with(move |cfg| {
+            let mut sender = GmailSender::with_endpoints(
+                cfg,
+                &format!("{base}/token"),
+                &format!("{base}/send"),
+            )?;
+            sender.client = Client::builder().no_proxy().build().unwrap();
+            Ok(sender)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if DotWakeQueue::new(dir.to_owned()).get_status()["sentCount"] == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("worker persisted pending -> sent");
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        worker.abort();
+        server.abort();
+    }
+}

@@ -4,8 +4,11 @@
 //!   - Excludes confirm-only (`task.ack`, `task.status` done), echo (`source == "dot"`),
 //!     and bili / memory / maintenance messages.
 //!   - Subject format: `[Dot Office Wake] #<seq>` (no raw message text).
-//!   - Note: This module performs persistent queueing only; external Gmail OAuth dispatch is NOT triggered automatically.
+//!   - One background worker dispatches opted-in mail without waiting on Gmail in the message path.
 
+mod gmail;
+
+use self::gmail::{GmailConfig, GmailSender};
 use crate::wake::is_confirm_only;
 use chrono::Utc;
 use console_shared::store::{read_json_value, write_json_atomic};
@@ -13,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const DOT_ID: &str = "dot";
 pub const MAX_SENT_HISTORY: usize = 500;
@@ -24,9 +28,21 @@ pub enum DotWakeClass {
 }
 
 fn is_excluded_source_or_type(msg: &Value) -> bool {
-    let src = msg.get("source").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-    let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-    let id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+    let src = msg
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mtype = msg
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let id = msg
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let kind = msg
         .get("data")
         .and_then(|d| d.get("kind"))
@@ -53,26 +69,40 @@ fn is_excluded_source_or_type(msg: &Value) -> bool {
 pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
     let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
     if seq == 0 {
-        return DotWakeClass::Skip { reason: "missing-seq" };
+        return DotWakeClass::Skip {
+            reason: "missing-seq",
+        };
     }
     if is_confirm_only(msg) {
-        return DotWakeClass::Skip { reason: "confirm-only" };
+        return DotWakeClass::Skip {
+            reason: "confirm-only",
+        };
     }
     if msg.get("source").and_then(|v| v.as_str()) == Some(DOT_ID) {
         return DotWakeClass::Skip { reason: "echo" };
     }
     if is_excluded_source_or_type(msg) {
-        return DotWakeClass::Skip { reason: "excluded-source-or-type" };
+        return DotWakeClass::Skip {
+            reason: "excluded-source-or-type",
+        };
     }
     let Some(to) = msg.get("to").and_then(|v| v.as_array()) else {
-        return DotWakeClass::Skip { reason: "not-addressed-to-dot" };
+        return DotWakeClass::Skip {
+            reason: "not-addressed-to-dot",
+        };
     };
     let has_direct = to.iter().any(|x| x.as_str() == Some(DOT_ID));
     let has_all = to.iter().any(|x| x.as_str() == Some("@all"));
     if !has_direct && !has_all {
-        return DotWakeClass::Skip { reason: "not-addressed-to-dot" };
+        return DotWakeClass::Skip {
+            reason: "not-addressed-to-dot",
+        };
     }
-    let kind = if has_all && !has_direct { "all" } else { "direct" };
+    let kind = if has_all && !has_direct {
+        "all"
+    } else {
+        "direct"
+    };
     DotWakeClass::Wake { kind }
 }
 
@@ -94,6 +124,10 @@ pub struct DotWakeItem {
     pub last_error: String,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sent_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gmail_message_id: String,
 }
 
 #[derive(Clone)]
@@ -102,6 +136,7 @@ pub struct DotWakeQueue {
     pub queue_path: PathBuf,
     items: Arc<Mutex<Vec<DotWakeItem>>>,
     last_error: Arc<Mutex<String>>,
+    queue_readable: bool,
 }
 
 impl DotWakeQueue {
@@ -114,52 +149,70 @@ impl DotWakeQueue {
         let queue_path = office_dir.join("dot-wake-queue.json");
         let loaded = read_json_value(&queue_path)
             .and_then(|v| v.get("items").cloned())
-            .and_then(|arr| serde_json::from_value::<Vec<DotWakeItem>>(arr).ok())
-            .unwrap_or_default();
+            .and_then(|arr| serde_json::from_value::<Vec<DotWakeItem>>(arr).ok());
+        let queue_readable = loaded.is_some() || matches!(queue_path.try_exists(), Ok(false));
         Self {
             config_path,
             queue_path,
-            items: Arc::new(Mutex::new(loaded)),
-            last_error: Arc::new(Mutex::new(String::new())),
+            items: Arc::new(Mutex::new(loaded.unwrap_or_default())),
+            last_error: Arc::new(Mutex::new(if queue_readable {
+                String::new()
+            } else {
+                "queue-read-failed".into()
+            })),
+            queue_readable,
         }
     }
 
-    fn load_enabled_and_configured(&self) -> (bool, bool) {
+    fn load_config(&self) -> (bool, Option<GmailConfig>) {
         let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
         let enabled = if let Ok(ev) = std::env::var("OFFICE_DOT_WAKE_ENABLED") {
-            matches!(ev.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+            matches!(
+                ev.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
         } else {
-            cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false)
-        };
-        let has = |k: &str| {
-            cfg.get(k)
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+            cfg.get("enabled")
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false)
         };
-        let configured = has("clientId") && has("clientSecret") && has("refreshToken") && has("to");
-        (enabled, configured)
+        (
+            enabled,
+            GmailConfig::parse(&cfg, |key| std::env::var(key).ok()),
+        )
     }
 
-    fn save_locked(&self, list: &mut Vec<DotWakeItem>) {
-        let mut pending: Vec<DotWakeItem> = list.iter().filter(|i| i.status != "sent").cloned().collect();
-        let mut sent: Vec<DotWakeItem> = list.iter().filter(|i| i.status == "sent").cloned().collect();
+    fn save_locked(&self, list: &mut Vec<DotWakeItem>) -> std::io::Result<()> {
+        let mut pending: Vec<DotWakeItem> = list
+            .iter()
+            .filter(|i| i.status != "sent")
+            .cloned()
+            .collect();
+        let mut sent: Vec<DotWakeItem> = list
+            .iter()
+            .filter(|i| i.status == "sent")
+            .cloned()
+            .collect();
         if sent.len() > MAX_SENT_HISTORY {
             let drop = sent.len() - MAX_SENT_HISTORY;
             sent.drain(0..drop);
         }
         sent.append(&mut pending);
         sent.sort_by_key(|i| i.seq);
+        write_json_atomic(&self.queue_path, &json!({ "version": 1, "items": &sent }))?;
         *list = sent;
-        let _ = write_json_atomic(&self.queue_path, &json!({ "version": 1, "items": &*list }));
+        Ok(())
     }
 
     /// Synchronously enqueue a ledgered message for Dot wake (idempotent by `seq`).
-    /// Never blocks message delivery and never sends real emails in this crate.
+    /// Does not make network calls on the office message path.
     pub fn enqueue(&self, msg: &Value) -> Value {
-        let (enabled, _) = self.load_enabled_and_configured();
+        let (enabled, _) = self.load_config();
         if !enabled {
             return json!({ "queued": false, "reason": "disabled" });
+        }
+        if !self.queue_readable {
+            return json!({ "queued": false, "reason": "queue-read-failed" });
         }
         let kind = match classify_dot_wake(msg) {
             DotWakeClass::Wake { kind } => kind,
@@ -178,28 +231,143 @@ impl DotWakeQueue {
         }
         let entry = DotWakeItem {
             seq,
-            msg_id: msg.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            source: msg.get("source").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            msg_id: msg
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            source: msg
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
             kind: kind.to_string(),
             status: "pending".to_string(),
             attempts: 0,
             next_retry_at: 0,
             last_error: String::new(),
             created_at: Utc::now().to_rfc3339(),
+            sent_at: String::new(),
+            gmail_message_id: String::new(),
         };
         g.push(entry);
-        self.save_locked(&mut g);
+        if self.save_locked(&mut g).is_err() {
+            g.pop();
+            *self.last_error.lock().unwrap() = "queue-write-failed".into();
+            return json!({ "queued": false, "reason": "queue-write-failed" });
+        }
         json!({ "queued": true, "seq": seq, "kind": kind })
     }
 
+    fn next_due(&self, now: i64) -> Option<u64> {
+        self.items
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|item| item.seq > 0 && item.status == "pending" && item.next_retry_at <= now)
+            .map(|item| item.seq)
+    }
+
+    fn record_attempt(&self, seq: u64, now: i64, result: Result<(), String>) -> bool {
+        let mut items = self.items.lock().unwrap();
+        if let Some(item) = items
+            .iter_mut()
+            .find(|i| i.seq == seq && i.status == "pending")
+        {
+            let mut last_error = self.last_error.lock().unwrap();
+            match result {
+                Ok(()) => {
+                    item.status = "sent".into();
+                    item.sent_at = Utc::now().to_rfc3339();
+                    item.next_retry_at = 0;
+                    item.last_error.clear();
+                    last_error.clear();
+                }
+                Err(code) => {
+                    let delays = [5_000, 15_000, 60_000, 300_000];
+                    let delay = delays[(item.attempts as usize).min(delays.len() - 1)];
+                    item.attempts = item.attempts.saturating_add(1);
+                    item.next_retry_at = now.saturating_add(delay);
+                    item.last_error.clone_from(&code);
+                    *last_error = code;
+                }
+            }
+        }
+        if self.save_locked(&mut items).is_err() {
+            *self.last_error.lock().unwrap() = "queue-write-failed".into();
+            return false;
+        }
+        true
+    }
+
+    /// Start exactly once for the bound office server, not for each message/router.
+    pub fn start_worker(&self) -> tokio::task::JoinHandle<()> {
+        self.start_worker_with(GmailSender::new)
+    }
+
+    fn start_worker_with(
+        &self,
+        make_sender: impl Fn(GmailConfig) -> Result<GmailSender, String> + Send + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        let queue = self.clone();
+        tokio::spawn(async move {
+            if !queue.queue_readable {
+                return;
+            }
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut sender: Option<GmailSender> = None;
+            let mut persist_pending = false;
+            loop {
+                ticker.tick().await;
+                if persist_pending {
+                    // Keep the outcome in memory and retry the disk write, not the mail.
+                    if queue.save_locked(&mut queue.items.lock().unwrap()).is_err() {
+                        continue;
+                    }
+                    persist_pending = false;
+                    let mut error = queue.last_error.lock().unwrap();
+                    if error.as_str() == "queue-write-failed" {
+                        error.clear();
+                    }
+                }
+                let (enabled, cfg) = queue.load_config();
+                if !enabled {
+                    sender = None;
+                    continue;
+                }
+                let Some(seq) = queue.next_due(Utc::now().timestamp_millis()) else {
+                    continue;
+                };
+                let Some(cfg) = cfg else {
+                    sender = None;
+                    *queue.last_error.lock().unwrap() = "gmail-missing-or-invalid-config".into();
+                    continue;
+                };
+                let result = if sender.as_ref().is_some_and(|s| s.matches(&cfg)) {
+                    sender.as_mut().unwrap().send(seq).await
+                } else {
+                    match make_sender(cfg) {
+                        Ok(next) => sender.insert(next).send(seq).await,
+                        Err(code) => {
+                            sender = None;
+                            Err(code)
+                        }
+                    }
+                };
+                persist_pending = !queue.record_attempt(seq, Utc::now().timestamp_millis(), result);
+            }
+        })
+    }
+
     pub fn get_status(&self) -> Value {
-        let (enabled, configured) = self.load_enabled_and_configured();
+        let (enabled, cfg) = self.load_config();
         let g = self.items.lock().unwrap();
         let pending_count = g.iter().filter(|i| i.status == "pending").count();
         let sent_count = g.iter().filter(|i| i.status == "sent").count();
         json!({
             "enabled": enabled,
-            "configured": configured,
+            "configured": cfg.is_some(),
             "pendingCount": pending_count,
             "sentCount": sent_count,
             "lastError": self.last_error.lock().unwrap().clone(),
@@ -213,6 +381,31 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn retry_and_sent_state_survive_reopening_queue() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_json_atomic(
+            &dir.join("dot-wake-queue.json"),
+            &json!({"version": 1, "items": [
+                {"seq": 4, "kind": "direct", "status": "sent", "gmailMessageId": "legacy"},
+                {"seq": 5, "kind": "all", "status": "pending"}
+            ]}),
+        )
+        .unwrap();
+        let q = DotWakeQueue::new(dir.clone());
+        assert_eq!(q.next_due(100), Some(5));
+        assert!(q.record_attempt(5, 100, Err("gmail-http-429".into())));
+        let q = DotWakeQueue::new(dir.clone());
+        assert_eq!(q.next_due(5099), None);
+        assert_eq!(q.next_due(5100), Some(5));
+        assert!(q.record_attempt(5, 5100, Ok(())));
+        let q = DotWakeQueue::new(dir);
+        assert_eq!(q.get_status()["sentCount"], 2);
+        assert_eq!(q.next_due(i64::MAX), None);
+        assert_eq!(q.items.lock().unwrap()[0].gmail_message_id, "legacy");
+    }
+
+    #[test]
     fn dot_wake_classifies_and_enqueues_idempotently_when_enabled() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -223,7 +416,11 @@ mod tests {
         assert_eq!(q.enqueue(&msg)["reason"], "disabled");
 
         // Enable in config
-        write_json_atomic(&dir.join("dot-wake-config.json"), &json!({ "enabled": true })).unwrap();
+        write_json_atomic(
+            &dir.join("dot-wake-config.json"),
+            &json!({ "enabled": true }),
+        )
+        .unwrap();
         let r1 = q.enqueue(&msg);
         assert_eq!(r1["queued"], true);
         assert_eq!(r1["kind"], "direct");
