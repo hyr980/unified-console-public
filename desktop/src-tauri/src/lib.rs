@@ -1243,7 +1243,15 @@ pub fn run() {
         .build()
         .expect("failed to build reqwest client");
 
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }));
+    }
+
+    builder
         .manage(BackendState {
             config: Mutex::new(cfg),
             client,
