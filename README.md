@@ -25,26 +25,30 @@
 
 已有旧版在用，先看[迁移与回退](docs/rust-integration.md)，不要让两版共写同一份数据。
 
-## 给 Agent：复制下面整段
+## 给 Agent：从零部署统一控制台
 
-把这段发给你想接入统一控制台的 Agent。默认只跑测试，不改正在使用的办公室。
+第一次安装？把下面整段复制给能操作你这台 Windows 电脑的 Agent。
 
 ```text
-请帮我接入统一控制台（UC）：https://github.com/hyr980/unified-console-public
+请在我的 Windows 电脑上从零部署并启动统一控制台（UC）：
+https://github.com/hyr980/unified-console-public
 
-默认目标：在 Windows 上用隔离实例跑通一条办公室消息。先确认你所在的宿主（Codex、Antigravity 或 DeepSeek Harness）、仓库位置，以及是否能操作运行 UC 的 Windows。若你是远程 Agent，不能直接访问本机，不要把 127.0.0.1 当成我的电脑。
+我刚看到 README，没有现成的 UC 实例。请直接执行部署，不要只回一份命令清单。先确认你能操作目标 Windows；如果你只在云端运行，别装到云端，也别把云端的 127.0.0.1 当成我的电脑。
 
-1. 从当前源码读取 docs/第一次协作.md，照其中的命令构建并启动测试后端。使用全新的数据和模型目录、空闲端口；通过 /status 确认 allReady、实例 ID 和 dataRoot。不要复用或覆盖正在使用的实例。
+1. 检查 Git、Rust stable、MSVC C++ 构建工具、Windows SDK；桌面端还需要 Node.js 22.19+ 和 WebView2。已有的工具不重复安装，缺的从官方渠道补齐；需要管理员权限或手动确认时，告诉我具体卡在哪一步。
 
-2. 从 docs/4.0接入候选/ 选择当前宿主的配置：codex.toml、antigravity.json 或 dsh-mcp.json。只把 stdio MCP 条目加进测试配置，不覆盖现有配置。用 console-mcp.exe 的绝对路径，填入同一测试实例的端口和目录，给两个测试配置分别设 CONSOLE_AGENT_ID=demo-a 和 demo-b。若无法修改宿主配置，给出应填的条目，并说明没有验证宿主加载。
+2. 把仓库克隆到新的、可写的本地目录。进入仓库根目录，按 docs/deploy.md 从当前源码构建后端：
+   cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 
-3. 两边先用 console_status 确认连接的是同一个测试实例，再用 open_account 登记、用 console_whoami 核对身份。扩展工具可用 console_catalog 查参数；支持直接调用的 MCP 客户端可按工具名发 tools/call。
+3. 在仓库下用 local/data 和 local/models 保存数据，别用临时目录。把 CONSOLE_DATA_ROOT、CONSOLE_MODELS_ROOT 设为这两个目录的绝对路径。确认端口空闲；发现已有实例或端口被占用时不要停旧进程、改旧配置或共用数据，给新实例换端口。设置 CONSOLE_ENABLE_DOUYIN=0 和 OFFICE_DOT_WAKE_ENABLED=0，从 rust/target/release/ 启动 console-supervisor.exe。用本机 /health 和 /status 验证 allReady、实例 ID 和 dataRoot，确认通的是刚启动的这一套。
 
-4. 用 demo-a 调 office_send，参数：{"to":["demo-b"],"type":"chat.message","data":{"text":"测试消息，不用回复"}}。记下返回的 data.seq。用 demo-b 调 office_call，参数：{"tool":"read_messages","args":{"member":"demo-b","limit":10}}。核对同一序号、发件人、收件人和正文。读到就算首测通过，不代表已绑定会话或能自动唤醒。
+4. 构建并打开桌面端。保持与后端一致的 CONSOLE_PORT，再从仓库根目录依次执行：
+   npm --prefix desktop ci
+   npm --prefix desktop run build
+   cargo build --locked --release --features custom-protocol --manifest-path desktop/src-tauri/Cargo.toml
+   打开 desktop/src-tauri/target/release/uc-desktop.exe，确认办公室和记忆库页面能加载。若没有图形桌面，先交付已验证的后端，把桌面端标为未验证。
 
-5. 告诉我测到了哪一步、读回的序号，以及还没验证什么。仅用合成消息；不读取正式账本、不传凭据、不启用外部通知。结束时只按教程停止自己启动并核对过的测试实例。
-
-如果我明确要接远程 Dot，改看 docs/dot-remote-wake.md，分开验证入队、邮件送达、触发和授权回读。如果我明确要写新宿主适配器，改看 docs/4.0插件标准包/新宿主接入指南.md，先实现最小 MCP 接入，再处理会话绑定和唤醒。
+5. 部署结束后保留服务运行，告诉我安装目录、桌面程序路径、控制面地址、已验证的结果，以及下次怎么启动。首次安装不要求配置模型、加入办公室、绑定会话、改宿主 MCP 或连接任何外部账号；这些等我提出再做。
 ```
 
 ## 接入宿主
