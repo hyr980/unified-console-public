@@ -1004,8 +1004,8 @@ export function MemoryPage({
           onClick={() => setPermOpen(true)}
           style={{
             position: 'fixed',
-            top: 10,
-            right: 146,
+            top: 23,
+            right: 158,
             padding: '7px 12px',
             borderRadius: 999,
             display: 'inline-flex',

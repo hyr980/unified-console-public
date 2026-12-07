@@ -27,7 +27,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
           position: 'fixed',
           top: 0,
           left: 0,
-          right: 152,
+          right: 160,
           height: 22,
           zIndex: 80,
           WebkitAppRegion: 'drag',
@@ -38,8 +38,8 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
       <div
         style={{
           position: 'fixed',
-          top: 10,
-          right: 14,
+          top: 25,
+          right: 26,
           zIndex: 85,
           display: 'inline-flex',
           alignItems: 'center',

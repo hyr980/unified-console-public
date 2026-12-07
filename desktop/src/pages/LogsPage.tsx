@@ -143,7 +143,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
       >
         <div
           style={{
-            padding: '12px 144px 12px 16px',
+            padding: '12px 154px 12px 16px',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
