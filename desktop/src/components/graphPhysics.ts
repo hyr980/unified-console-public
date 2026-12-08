@@ -53,6 +53,33 @@ const DEFAULTS = {
   ticks: 16,
 };
 
+// Exact damped-spring step: position and velocity are in world units and
+// seconds. Advancing by real time keeps the same response at 60 or 144 Hz.
+interface SpringMotion {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+function advanceSpring(
+  motion: SpringMotion, x: number, y: number, dt: number, frequency: number, damping: number,
+): void {
+  const decay = frequency * damping;
+  const oscillation = frequency * Math.sqrt(1 - damping * damping);
+  const envelope = Math.exp(-decay * dt);
+  const cos = Math.cos(oscillation * dt);
+  const sin = Math.sin(oscillation * dt) / oscillation;
+  const dx = motion.x - x, dy = motion.y - y;
+  const position = cos + decay * sin;
+  const velocity = cos - decay * sin;
+  const force = -frequency * frequency * sin;
+  motion.x = x + envelope * (dx * position + motion.vx * sin);
+  motion.y = y + envelope * (dy * position + motion.vy * sin);
+  motion.vx = envelope * (motion.vx * velocity + dx * force);
+  motion.vy = envelope * (motion.vy * velocity + dy * force);
+}
+
 export class GraphPhysics {
   /** 节点 id 顺序（供渲染层把扁平数组映射回节点）。 */
   readonly ids: number[];
@@ -87,13 +114,17 @@ export class GraphPhysics {
   /** 拖拽中被"拿住"的节点下标：不受力，位置完全由指针决定。 */
   private pinnedIdx = -1;
   private pinHome: { x: number; y: number } | null = null;
-  private readonly followers = new Map<number, { x: number; y: number; gain: number }>();
+  private pointerMotion: SpringMotion & { time: number } = { x: 0, y: 0, vx: 0, vy: 0, time: 0 };
+  private followerTime = 0;
+  private readonly followers = new Map<number, {
+    x: number; y: number; gain: number; motion: SpringMotion;
+  }>();
   private readonly rebounds = new Map<number, {
-    x: number; y: number; dx: number; dy: number; startedAt: number; duration: number;
+    x: number; y: number; motion: SpringMotion; frequency: number; damping: number; last: number;
   }>();
 
   get hasMotion(): boolean {
-    return !this.settled || this.rebounds.size > 0;
+    return !this.settled || this.followers.size > 0 || this.rebounds.size > 0;
   }
 
   // ---- 空间网格复用缓冲区（每帧重建，但不重新分配）----
@@ -158,7 +189,7 @@ export class GraphPhysics {
   }
 
   /** 拖拽开始：钉住某个节点。会轻微回热，让邻居让路。 */
-  pinById(id: number): void {
+  pinById(id: number, now = performance.now()): void {
     const i = this.idToIndex.get(id) ?? -1;
     if (i < 0) return;
     const previous = this.rebounds.get(i);
@@ -166,6 +197,8 @@ export class GraphPhysics {
     this.pinHome = previous ? { x: previous.x, y: previous.y } : { x: this.px[i], y: this.py[i] };
     this.rebounds.delete(i);
     this.followers.clear();
+    this.pointerMotion = { x: this.px[i], y: this.py[i], vx: 0, vy: 0, time: now };
+    this.followerTime = now;
 
     // A drag acts locally: one-hop semantic links plus spatial neighbors, not
     // thousands of unrelated dots. Preserve each participant's starting position.
@@ -187,67 +220,96 @@ export class GraphPhysics {
     }
     for (const [j, gain] of Array.from(gains).sort((a, b) => b[1] - a[1]).slice(0, 32)) {
       const returning = this.rebounds.get(j);
-      this.followers.set(j, { x: returning?.x ?? this.px[j], y: returning?.y ?? this.py[j], gain });
+      this.followers.set(j, {
+        x: returning?.x ?? this.px[j], y: returning?.y ?? this.py[j], gain,
+        motion: returning?.motion ?? { x: this.px[j], y: this.py[j], vx: 0, vy: 0 },
+      });
       this.rebounds.delete(j);
     }
-    this.reheat(0.45);
   }
 
-  /** 手动挪动被钉住的点（拖拽时调用）。 */
-  movePinned(x: number, y: number): void {
-    if (this.pinnedIdx < 0) return;
-    this.px[this.pinnedIdx] = x;
-    this.py[this.pinnedIdx] = y;
-    this.vx[this.pinnedIdx] = 0;
-    this.vy[this.pinnedIdx] = 0;
+  /** The grabbed node stays under the pointer; track recent movement for release. */
+  movePinned(x: number, y: number, now = performance.now()): void {
+    const i = this.pinnedIdx;
+    if (i < 0) return;
+    this.px[i] = x;
+    this.py[i] = y;
+    const p = this.pointerMotion;
+    const dt = (now - p.time) / 1000;
+    if (dt < 0.004) return; // accumulate nearby input samples
+    const gain = 1 - Math.exp(-dt / 0.022);
+    const dx = x - p.x, dy = y - p.y;
+    // A dropped event or a pointer jump must not fling the layout away.
+    const scale = Math.min(1 / dt, 1400 / Math.max(1, Math.hypot(dx, dy)));
+    p.vx += (dx * scale - p.vx) * gain;
+    p.vy += (dy * scale - p.vy) * gain;
+    p.x = x;
+    p.y = y;
+    p.time = now;
   }
 
-  /** 松手后回到抓取前的布局位置，不把拖拽终点写成新锚点。 */
-  releasePinned(now = performance.now()): void {
+  /** Release preserves the original anchor without throwing a paused/cancelled grab. */
+  releasePinned(now = performance.now(), carryMomentum = true): void {
     const i = this.pinnedIdx;
     const home = this.pinHome;
     if (i < 0 || !home) return;
+    const p = this.pointerMotion;
+    const carry = carryMomentum ? 0.85 * Math.exp(-Math.max(0, now - p.time) / 32) : 0;
     this.pinnedIdx = -1;
     this.pinHome = null;
-    this.queueRebound(i, home, now, 540);
+    this.queueRebound(i, home, {
+      x: this.px[i], y: this.py[i], vx: p.vx * carry, vy: p.vy * carry,
+    }, now, 25, 0.69);
     for (const [j, neighbor] of this.followers) {
-      this.queueRebound(j, neighbor, now, 640 + (1 - neighbor.gain) * 100);
+      this.queueRebound(j, neighbor, neighbor.motion, now, 18 + 4 * neighbor.gain, 0.74);
     }
     this.followers.clear();
   }
 
-  private queueRebound(i: number, home: { x: number; y: number }, now: number, duration: number): void {
-    const dx = this.px[i] - home.x, dy = this.py[i] - home.y;
-    if (dx === 0 && dy === 0) return;
-    this.rebounds.set(i, { x: home.x, y: home.y, dx, dy, startedAt: now, duration });
+  private queueRebound(
+    i: number, home: { x: number; y: number }, motion: SpringMotion,
+    now: number, frequency: number, damping: number,
+  ): void {
+    if (motion.x === home.x && motion.y === home.y && motion.vx === 0 && motion.vy === 0) return;
+    this.rebounds.set(i, { x: home.x, y: home.y, motion, last: now, frequency, damping });
   }
 
-  private stepFollowers(): void {
-    if (!this.pinHome || this.pinnedIdx < 0) return;
+  private stepFollowers(now: number): boolean {
+    if (!this.pinHome || this.pinnedIdx < 0 || !this.followers.size || now <= this.followerTime) return false;
+    const dt = (now - this.followerTime) / 1000;
+    this.followerTime = now;
     const dx = this.px[this.pinnedIdx] - this.pinHome.x;
     const dy = this.py[this.pinnedIdx] - this.pinHome.y;
     const magnitude = Math.hypot(dx, dy);
+    let moved = false;
     for (const [i, neighbor] of this.followers) {
       const scale = Math.min(neighbor.gain, 52 / Math.max(1, magnitude));
-      this.px[i] += (neighbor.x + dx * scale - this.px[i]) * 0.27;
-      this.py[i] += (neighbor.y + dy * scale - this.py[i]) * 0.27;
-      this.vx[i] = 0;
-      this.vy[i] = 0;
+      const { motion } = neighbor;
+      advanceSpring(motion, neighbor.x + dx * scale, neighbor.y + dy * scale, dt, 26, 0.96);
+      moved ||= this.px[i] !== motion.x || this.py[i] !== motion.y;
+      this.px[i] = motion.x;
+      this.py[i] = motion.y;
     }
+    return moved;
   }
 
   private stepRebounds(now: number): boolean {
     if (!this.rebounds.size) return false;
+    let moved = false;
     for (const [i, spring] of this.rebounds) {
-      const t = Math.min(1, Math.max(0, (now - spring.startedAt) / spring.duration));
-      const remain = t === 1 ? 0 : Math.exp(-6.5 * t) * (Math.cos(11 * t) + (6.5 / 11) * Math.sin(11 * t));
-      this.px[i] = spring.x + spring.dx * remain;
-      this.py[i] = spring.y + spring.dy * remain;
+      if (now <= spring.last) continue;
+      const { motion, x, y } = spring;
+      advanceSpring(motion, x, y, (now - spring.last) / 1000, spring.frequency, spring.damping);
+      spring.last = now;
+      const stopped = Math.hypot(motion.x - x, motion.y - y) < 0.12 && Math.hypot(motion.vx, motion.vy) < 2;
+      this.px[i] = stopped ? x : motion.x;
+      this.py[i] = stopped ? y : motion.y;
       this.vx[i] = 0;
       this.vy[i] = 0;
-      if (t === 1) this.rebounds.delete(i);
+      if (stopped) this.rebounds.delete(i);
+      moved = true;
     }
-    return true;
+    return moved;
   }
 
   /** 重新加热，让画面重新"活"一小段（拖拽、重置视角时用）。 */
@@ -264,7 +326,8 @@ export class GraphPhysics {
   step(now = performance.now()): boolean {
     if (this.settled || this.alpha <= 0) {
       this.settled = true;
-      return this.stepRebounds(now);
+      const following = this.stepFollowers(now);
+      return this.stepRebounds(now) || following;
     }
 
     const a = this.alpha;
@@ -273,7 +336,7 @@ export class GraphPhysics {
     this.applyRepulsion(repulsion);
     this.applySprings(a);
     this.integrate(a);
-    this.stepFollowers();
+    this.stepFollowers(now);
     this.stepRebounds(now);
 
     this.frame++;

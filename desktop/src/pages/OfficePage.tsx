@@ -46,6 +46,7 @@ import type {
   OfficeMessage,
   OfficeTask,
 } from '../api/types';
+import { SidebarMemberList } from '../components/SidebarMemberList';
 
 function formatSessionTime(ts?: number): string {
   if (!ts || !Number.isFinite(ts)) return '';
@@ -1595,50 +1596,11 @@ export function OfficePage({
 
           {inspectorMode === 'members' && (
             <>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                {members.map((m) => {
-                  const selected = selectedMemberId === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      className={`nav-item-btn ${selected ? 'active' : ''}`}
-                      onClick={() => setSelectedMemberId(selected ? null : m.id)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '8px 10px',
-                        borderRadius: 12,
-                      }}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                        <span
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: '50%',
-                            overflow: 'hidden',
-                            background: 'rgba(255,255,255,0.09)',
-                            border: '1px solid rgba(255,255,255,0.12)',
-                            display: 'grid',
-                            placeItems: 'center',
-                            fontSize: 11,
-                            color: 'var(--text-primary)',
-                          }}
-                        >
-                          {m.avatarUrl ? (
-                            <img src={m.avatarUrl} alt={m.name} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
-                          ) : (
-                            m.short
-                          )}
-                        </span>
-                        <span style={{ fontSize: 13 }}>{m.name}</span>
-                      </span>
-                      <span className={`status-dot ${m.online ? 'online' : ''}`} />
-                    </button>
-                  );
-                })}
-              </div>
+              <SidebarMemberList
+                members={members}
+                selectedId={selectedMemberId}
+                onSelect={setSelectedMemberId}
+              />
 
               <div className="accordion-grid" data-open={Boolean(selectedMember)}>
                 <div className="accordion-inner">

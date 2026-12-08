@@ -373,15 +373,14 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           setZoomPct(Math.round(cam.zoom * 100));
           fitted = false;
           layoutSaved = false;
-          physics.pinById(down.node.data.id);
+          physics.pinById(down.node.data.id, e.timeStamp);
           updateHover(down.node);
         }
       }
       if (nodeDrag) {
         if (nodeDrag.id !== e.pointerId) return;
         const p = screenToWorld(e.offsetX, e.offsetY);
-        physics.movePinned(p.x + nodeDrag.offsetX, p.y + nodeDrag.offsetY);
-        physics.reheat(0.55);
+        physics.movePinned(p.x + nodeDrag.offsetX, p.y + nodeDrag.offsetY, e.timeStamp);
         markDirty();
         return;
       }
@@ -391,8 +390,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     const onPointerUp = (e: PointerEvent) => {
       if (nodeDrag?.id === e.pointerId) {
         if (e.type === 'pointerup' && e.button !== 0) return;
-        physics.releasePinned();
-        physics.reheat(0.45);
+        physics.releasePinned(e.timeStamp, e.type === 'pointerup');
         nodeDrag = null;
         const inside = e.type === 'pointerup' && e.offsetX >= 0 && e.offsetX < W && e.offsetY >= 0 && e.offsetY < H;
         updateHover(inside ? pickNode(e.offsetX, e.offsetY) : null);

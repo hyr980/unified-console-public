@@ -31,6 +31,7 @@ import type {
   PoolKind,
   PoolMemoryItem,
 } from '../api/types';
+import { SidebarMemberList } from '../components/SidebarMemberList';
 import { VectorGraphCanvas } from '../components/VectorGraphCanvas';
 
 function formatHours(h: number): string {
@@ -1094,46 +1095,11 @@ export function MemoryPage({
 
           <div className="accordion-grid" data-open={!permSharedMode}>
             <div className="accordion-inner">
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                {members.map((m) => {
-                  const selected = selectedMemberId === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      className="composer-chip"
-                      onClick={() => setSelectedMemberId(selected ? null : m.id)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '7px 10px',
-                        borderRadius: 12,
-                        background: selected ? 'var(--bg-active)' : 'transparent',
-                        color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                        <span
-                          style={{
-                            width: 22,
-                            height: 22,
-                            borderRadius: '50%',
-                            background: 'rgba(255,255,255,0.09)',
-                            display: 'grid',
-                            placeItems: 'center',
-                            fontSize: 11,
-                            color: 'var(--text-primary)',
-                          }}
-                        >
-                          {m.short}
-                        </span>
-                        <span style={{ fontSize: 13 }}>{m.name}</span>
-                      </span>
-                      <span className={`status-dot ${m.online ? 'online' : ''}`} />
-                    </button>
-                  );
-                })}
-              </div>
+              <SidebarMemberList
+                members={members}
+                selectedId={selectedMemberId}
+                onSelect={setSelectedMemberId}
+              />
             </div>
           </div>
 
