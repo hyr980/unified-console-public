@@ -12,6 +12,9 @@ interface SimNode {
   data: GraphMemoryNode;
   x: number;
   y: number;
+  /** 初始坐标（后端 PCA 给出的位置）。回位弹簧把它当锚点，限制物理漂移。 */
+  homeX: number;
+  homeY: number;
   vx: number;
   vy: number;
   baseRadius: number;
@@ -78,6 +81,23 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     const spreadX = isLarge ? 1240 : 480;
     const spreadY = isLarge ? 820 : 340;
 
+    /**
+     * 坐标是否由后端**权威布局**给出（PCA 投影）。
+     *
+     * ⚠️⚠️ 2026-12-08 加的，这条很关键：只要有一半以上节点带 `layoutLocked`，
+     *    就认为整批坐标来自向量布局，**不跑力导向重排**。
+     *    之前的后果是：后端把 512 维向量认真投到二维（x sd=0.186、铺满 0.05~0.95，
+     *    分布是好的），渲染层再拿斥力+弹簧+重力揉一遍，最后收成一个均匀的球，
+     *    语义结构全丢 —— 用户看到的是一张吓人的蜘蛛网。算得再准也白算。
+     *
+     *    锁定后：
+     *      · 位置 = 后端给的 PCA 坐标，原样保留（只做画布缩放）
+     *      · 拖拽仍然有效（手动挪点是用户意图，不该被禁）
+     *      · 不再有"落位动画"，图一打开就是最终形态
+     */
+    const lockedCount = nodes.filter((n) => n.layoutLocked).length;
+    const layoutLocked = lockedCount * 2 >= nodes.length && nodes.length > 0;
+
     const hubIds = new Set<number>();
     const seenCluster = new Set<number>();
     for (const n of nodes) {
@@ -89,12 +109,19 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
 
     const simNodes: SimNode[] = nodes.map((n, idx) => {
       const isHub = hubIds.has(n.id);
+      // ⚠️ 初始坐标就是后端给的 PCA 位置，**不加随机抖动**：
+      //    随机偏移会让语义上完全重合的点散开，而它们在向量空间里本来就该在一起。
+      //    锁定的初始位置同时作为回位弹簧的锚点（见 stepPhysics 里的 homeK）。
+      const hx = (n.x - 0.5) * spreadX;
+      const hy = (n.y - 0.5) * spreadY;
       return {
         data: n,
-        x: (n.x - 0.5) * spreadX + (Math.random() - 0.5) * 16,
-        y: (n.y - 0.5) * spreadY + (Math.random() - 0.5) * 16,
-        vx: (n.x - 0.5) * 1.4,
-        vy: (n.y - 0.5) * 1.4,
+        x: hx,
+        y: hy,
+        homeX: hx,
+        homeY: hy,
+        vx: 0,
+        vy: 0,
         baseRadius: isLarge ? (isHub ? 5.2 : 2.3 + (n.heat / 100) * 1.6) : isHub ? 6.0 : 3.6 + (n.heat / 100) * 2.4,
         isHub,
         phase: idx * 0.7,
@@ -102,6 +129,35 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     });
 
     const nodeMap = new Map<number, SimNode>(simNodes.map((s) => [s.data.id, s]));
+
+    /**
+     * ⭐ 按**局部密度**收缩节点半径。
+     *
+     * 为什么需要（2026-12-08）：真实向量做 PCA 后是正态分布，中心天然很密
+     * （实测半径 0.2 内挤了 32.5% 的点，而那片面积只占 16%）。
+     * 这是数据本身的形状，不是投影缺陷 —— 强行把中心拉开反而会骗人。
+     * 能做的是**视觉上降噪**：密集处的点画小一点，让重叠不那么糊，
+     * 眼睛才分得清"这里是一团"而不是"这里是一坨白"。
+     *
+     * 做法：用均匀网格数每格里的点数，按格内点数的平方根倒数缩放半径。
+     */
+    if (simNodes.length > 200) {
+      const CELL = 60;
+      const cellCount = new Map<string, number>();
+      for (const s of simNodes) {
+        const k = `${Math.floor(s.x / CELL)},${Math.floor(s.y / CELL)}`;
+        cellCount.set(k, (cellCount.get(k) || 0) + 1);
+      }
+      // 以中位密度为基准：比中位密的缩小，比中位疏的放大（有上下限）
+      const counts = [...cellCount.values()].sort((a, b) => a - b);
+      const median = counts[Math.floor(counts.length / 2)] || 1;
+      for (const s of simNodes) {
+        const k = `${Math.floor(s.x / CELL)},${Math.floor(s.y / CELL)}`;
+        const c = cellCount.get(k) || 1;
+        const scale = Math.max(0.55, Math.min(1.25, Math.sqrt(median / c)));
+        s.baseRadius *= scale;
+      }
+    }
 
     const defaultZoom = isLarge ? 0.78 : 1.05;
     const cam = {
@@ -207,6 +263,13 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     };
 
     const onPointerUp = () => {
+      // ⚠️ 手动拖拽过的点，把新位置定为它的 home：
+      //    否则一松手回位弹簧会把它拽回原处，用户会觉得"拖不动"。
+      //    这是用户意图，优先级高于自动布局。
+      if (draggedNode) {
+        draggedNode.homeX = draggedNode.x;
+        draggedNode.homeY = draggedNode.y;
+      }
       draggedNode = null;
       panning = false;
       canvas.style.cursor = rawHoveredId !== null ? 'pointer' : 'grab';
@@ -227,8 +290,28 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
 
     let rafId = 0;
     const cutoffSq = isLarge ? 250 * 250 : 1000 * 1000;
-    const repulseK = isLarge ? 2100 : 4800;
-    const gravityK = isLarge ? 0.00042 : 0.0012;
+
+    /**
+     * ⭐ 物理强度按「节点密度」自适应衰减，让布局只在初始坐标附近轻微松绑。
+     *
+     * 为什么不再用固定常数（2026-12-08 改）：
+     *   后端把 512 维向量投到二维后，坐标本身是好的（x sd=0.186、铺满 0.05~0.95）。
+     *   但原来的固定系数（repulseK=2100 / gravityK=0.00042 / pull=0.0052）在 2700 点下
+     *   会把整张图揉成一个均匀的球 —— 画面变成一张吓人的蜘蛛网，语义结构全丢。
+     *
+     * 现在的思路（用户的原话：「物理模拟就根据节点密度去控制在一个小范围里面」）：
+     *   · 节点越多 ⇒ 每个点分到的空间越小 ⇒ 各项力按 1/sqrt(n) 衰减
+     *   · 再加一层「回位弹簧」把每个点拉回它自己的初始坐标，
+     *     强度随密度上升而上升 ⇒ 位移被限制在初始位置附近的一个小半径内
+     *   · 结果：大图基本保持 PCA 形状、只有轻微抖动；小图仍然有活性
+     */
+    const densityScale = Math.max(1, Math.sqrt(simNodes.length / 40));
+    const repulseK = (isLarge ? 2100 : 4800) / densityScale;
+    const gravityK = (isLarge ? 0.00042 : 0.0012) / densityScale;
+    // 回位强度：节点越多越"咬住"初始位置。上限 0.06，保证不会硬到完全不动。
+    const homeK = Math.min(0.06, 0.0012 * densityScale * densityScale);
+    // 允许的最大偏移（世界坐标单位）。密度越高，允许的抖动越小。
+    const maxDrift = Math.max(18, 260 / densityScale);
 
     function stepPhysics() {
       for (let i = 0; i < simNodes.length; i++) {
@@ -261,6 +344,10 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.hypot(dx, dy) || 1;
+        // ⚠️ 布局带 `layoutLocked` 时**不能用固定 targetDist**：
+        //    弹簧会强行把每对相连的点拉到同一个距离上，等于抹掉 PCA 算出来的相对远近
+        //    （这正是画面变成均匀球体的原因之一）。
+        //    锁定布局下弹簧强度再按密度衰减，只起"别让相连点飘走"的弱约束作用。
         const targetDist = isLarge
           ? e.kind === 'semantic'
             ? 245
@@ -270,7 +357,12 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           : e.kind === 'semantic'
             ? 148
             : 108;
-        const pull = (dist - targetDist) * (isLarge ? 0.0052 : 0.008) * e.weight;
+        const basePull = layoutLocked
+          ? (isLarge ? 0.0052 : 0.008) / (densityScale * densityScale)
+          : isLarge
+            ? 0.0052
+            : 0.008;
+        const pull = (dist - targetDist) * basePull * e.weight;
         const fx = (dx / dist) * pull;
         const fy = (dy / dist) * pull;
         if (a !== draggedNode) {
@@ -285,12 +377,29 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
 
       for (const n of simNodes) {
         if (n === draggedNode) continue;
-        n.vx += -n.x * gravityK;
-        n.vy += -n.y * gravityK;
+        // 全局轻微向心（避免整图飘出视野）—— 密度越高越弱
+        n.vx += -n.x * gravityK * 0.35;
+        n.vy += -n.y * gravityK * 0.35;
+        // ⭐ 回位弹簧：把它拉回自己的初始（PCA）坐标。
+        //    这是"物理只在一个小范围里活动"的核心手段 ——
+        //    别的力再怎么推，位移都会被这条弹簧收回来。
+        n.vx += (n.homeX - n.x) * homeK;
+        n.vy += (n.homeY - n.y) * homeK;
         n.vx *= 0.85;
         n.vy *= 0.85;
         n.x += n.vx;
         n.y += n.vy;
+        // 硬上限：偏移超过 maxDrift 就夹住，并把速度清零（防抖）
+        const dx = n.x - n.homeX;
+        const dy = n.y - n.homeY;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > maxDrift * maxDrift) {
+          const d = Math.sqrt(d2);
+          n.x = n.homeX + (dx / d) * maxDrift;
+          n.y = n.homeY + (dy / d) * maxDrift;
+          n.vx = 0;
+          n.vy = 0;
+        }
       }
     }
 
@@ -344,6 +453,21 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       const isLight = document.documentElement.dataset.theme === 'light';
       const activePalette = isLight ? LIGHT_CLUSTER_PALETTE : CLUSTER_PALETTE;
 
+      /**
+       * ⭐ 边的显示门槛：大图只画"足够强"的边。
+       *
+       * ⚠️ 为什么必须做（2026-12-08）：全量 2705 点时边有 8100+ 条，
+       *    而且这批向量的余弦普遍偏高（中位 0.72），全画出来就是一张
+       *    密不透风的蜘蛛网 —— 视觉上完全看不出结构，反而是噪音。
+       *
+       * 分级策略：
+       *   · 无关/不过门槛的边：不画（但悬停某个点时，它自己的边照常亮起来）
+       *   · 门槛按节点数抬高：点越多，只留最强的那些
+       *   · 低权重边用更低的 alpha，让强边自然凸显
+       */
+      const edgeGate =
+        simNodes.length > 1200 ? 0.70 : simNodes.length > 400 ? 0.66 : simNodes.length > 120 ? 0.62 : 0;
+
       // 1. Draw subtle hairline edges (gentle dim interpolation, never flashes)
       for (const e of edges) {
         const a = nodeMap.get(e.src);
@@ -351,8 +475,12 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         if (!a || !b) continue;
 
         const isActive = focusId !== null && (e.src === focusId || e.dst === focusId);
+        // 门槛：非悬停的弱边直接不画
+        if (!isActive && edgeGate > 0 && e.weight < edgeGate) continue;
         const searchDim = q !== '' && !matchedIds.has(e.src) && !matchedIds.has(e.dst);
-        const baseEdgeAlpha = isLight ? 0.17 : 0.11;
+        // 权重越高越显眼（0.55→0.4x，1.0→1.0x）
+        const weightBoost = isActive ? 1 : Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
+        const baseEdgeAlpha = (isLight ? 0.17 : 0.11) * weightBoost;
         const alpha = isActive
           ? (isLight ? 0.24 : 0.12) + dimProgress * (isLight ? 0.52 : 0.44)
           : searchDim

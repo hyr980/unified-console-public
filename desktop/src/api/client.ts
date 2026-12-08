@@ -1581,6 +1581,8 @@ async function fetchVectorGraphLayout(
       attachments: [],
       // 遗忘区的条目也画出来，但要让渲染层能区分颜色
       status: typeof n.status === 'string' ? n.status : 'active',
+      // 坐标来自后端 PCA，是权威布局 —— 渲染层必须锁住，不能再跑力导向
+      layoutLocked: true,
     };
   });
 
