@@ -74,7 +74,7 @@ export function UcSplashAndDots({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
     const GRID_SPACING = 22;
     const RIPPLE_DURATION = 960;
     const RIPPLE_BAND = 115;
@@ -111,7 +111,7 @@ export function UcSplashAndDots({
       maxRadius: 1000,
     };
 
-    const mouse = { x: -9999, y: -9999, sx: -9999, sy: -9999, strength: 0, active: false };
+    const mouse = { x: -9999, y: -9999, sx: -9999, sy: -9999, strength: 0, active: false, lastMove: -Infinity };
     const onPointerMove = (e: PointerEvent) => {
       mouse.x = e.clientX;
       mouse.y = e.clientY;
@@ -120,6 +120,13 @@ export function UcSplashAndDots({
         mouse.sy = e.clientY;
       }
       mouse.active = true;
+      mouse.lastMove = performance.now();
+      // ⭐ 静止停帧后，鼠标移动要能把渲染循环重新唤醒（聚光效果靠它）。
+      //    这里不能加"网格是否可见"之类的守卫 —— 背景网格是常驻的，
+      //    加了守卫会导致鼠标靠近却毫无反应。
+      if (!rafId && phase === 'done') {
+        rafId = requestAnimationFrame(tick);
+      }
     };
     const onPointerLeave = () => {
       mouse.active = false;
@@ -129,6 +136,7 @@ export function UcSplashAndDots({
     window.addEventListener('blur', onPointerLeave);
 
     function computeGeometry() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
       W = window.innerWidth;
       H = window.innerHeight;
       canvas!.width = Math.floor(W * dpr);
@@ -207,12 +215,17 @@ export function UcSplashAndDots({
       if (cornerSwapped) {
         ucGroup.style.opacity = '0';
       }
+      if (!rafId) rafId = requestAnimationFrame(tick);
     };
     window.addEventListener('resize', onResize);
+    const themeObserver = new MutationObserver(() => {
+      if (!rafId) rafId = requestAnimationFrame(tick);
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
     function renderDots(now: number) {
       ctx!.clearRect(0, 0, W, H);
-      if (!rippleActive && !rippleDone) return;
+      if (!rippleDone && !rippleActive) return;
 
       const rippleT = rippleDone ? 1 : clamp01((now - rippleStartTime) / RIPPLE_DURATION);
       const currentR = easeOutCubic(rippleT) * geom.maxRadius;
@@ -324,7 +337,8 @@ export function UcSplashAndDots({
       const follow = 1 - Math.exp(-0.018 * dt);
       mouse.sx += (mouse.x - mouse.sx) * follow;
       mouse.sy += (mouse.y - mouse.sy) * follow;
-      const targetStr = mouse.active ? 1 : 0;
+      const pointerRecent = mouse.active && now - mouse.lastMove < 160;
+      const targetStr = pointerRecent ? 1 : 0;
       mouse.strength += (targetStr - mouse.strength) * (1 - Math.exp(-0.014 * dt));
 
       if (phase === 'loading') {
@@ -467,6 +481,33 @@ export function UcSplashAndDots({
       }
 
       renderDots(now);
+
+      /**
+       * ⭐ 静止停帧（2026-12-08）。
+       *
+       * 背景网格是**常驻**的：涟漪散尽后它仍然显示静态点阵，鼠标靠近才有聚光。
+       * 旧实现无条件 `requestAnimationFrame(tick)` 递归，于是永远 60fps ——
+       * 每帧 clearRect 整屏 + 重画 3700 多个点，即使画面上一个像素都不会变。
+       *
+       * 现在只在**真的有东西会变**时才继续：
+       *   · 涟漪还在扩散
+       *   · 指针强度还没衰减到不可见
+       *   · UC 折叠动画还没收尾（phase 不是 done）
+       * 全静止时画完这一帧就停；`onPointerMove` 会把循环重新唤醒，
+       * 屏幕上保留的就是那帧静态网格。
+       */
+      const rippleRunning = rippleActive && !rippleDone;
+      const pointerAlive = pointerRecent || mouse.strength > 0.004 || Math.abs(mouse.x - mouse.sx) > 0.5 || Math.abs(mouse.y - mouse.sy) > 0.5;
+      const animating = phase !== 'done';
+
+      if (!rippleRunning && !pointerAlive && !animating) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        return;
+      }
+
       rafId = requestAnimationFrame(tick);
     }
 
@@ -477,6 +518,7 @@ export function UcSplashAndDots({
       window.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('blur', onPointerLeave);
       window.removeEventListener('resize', onResize);
+      themeObserver.disconnect();
     };
   }, [replayKey]);
 

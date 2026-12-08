@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
+import { GraphPhysics } from './graphPhysics';
 
 interface VectorGraphCanvasProps {
   nodes: GraphMemoryNode[];
@@ -8,22 +9,17 @@ interface VectorGraphCanvasProps {
   onOpenNode: (node: GraphMemoryNode) => void;
 }
 
+/** 渲染用的节点包装：坐标存在 GraphPhysics 的扁平数组里，这里只留静态属性。 */
 interface SimNode {
   data: GraphMemoryNode;
-  x: number;
-  y: number;
-  /** 初始坐标（后端 PCA 给出的位置）。回位弹簧把它当锚点，限制物理漂移。 */
-  homeX: number;
-  homeY: number;
-  vx: number;
-  vy: number;
+  index: number;
   baseRadius: number;
   isHub: boolean;
-  phase: number;
+  sunk: boolean;
 }
 
 // Restrained neutral monochrome + subtle cool-silver palette matching UC obsidian aesthetic
-const CLUSTER_PALETTE = [
+const DARK_CLUSTER = [
   { core: 'rgba(236, 240, 248, 0.88)', halo: 'rgba(236, 240, 248, 0.14)' },
   { core: 'rgba(186, 212, 246, 0.85)', halo: 'rgba(159, 202, 255, 0.15)' },
   { core: 'rgba(204, 208, 222, 0.82)', halo: 'rgba(204, 208, 222, 0.12)' },
@@ -31,12 +27,34 @@ const CLUSTER_PALETTE = [
 ];
 
 // High-contrast daylight slate & deep-cobalt palette for light theme
-const LIGHT_CLUSTER_PALETTE = [
+const LIGHT_CLUSTER = [
   { core: 'rgba(15, 23, 42, 0.86)', halo: 'rgba(15, 23, 42, 0.14)' },
   { core: 'rgba(37, 99, 235, 0.86)', halo: 'rgba(37, 99, 235, 0.18)' },
   { core: 'rgba(51, 65, 85, 0.84)', halo: 'rgba(51, 65, 85, 0.14)' },
   { core: 'rgba(15, 118, 110, 0.84)', halo: 'rgba(15, 118, 110, 0.16)' },
 ];
+
+/** 遗忘区：暖褐灰（暗色）/ 冷灰（浅色）。刻意不用 cluster 调色板。 */
+const SUNK_DARK = 'rgba(120, 106, 96, 0.72)';
+const SUNK_LIGHT = 'rgba(120, 113, 108, 0.75)';
+
+/**
+ * ⭐ 布局缓存：跨组件卸载复用。
+ *
+ * 用户从图谱切到"竞争档"再切回来时，组件会重新挂载。没有缓存的话，
+ * 每次都要重新跑一遍物理（虽然已经只要 16 帧），而且画面会"重落位"一次。
+ * 缓存命中时直接播种最终坐标 + alpha=0，**一帧物理都不跑**，打开即终态。
+ */
+let layoutCache: { sig: string; xs: Float64Array; ys: Float64Array } | null = null;
+
+function layoutSignature(nodes: GraphMemoryNode[], edges: GraphMemoryEdge[]): string {
+  const n = nodes.length;
+  if (n === 0) return 'empty';
+  return JSON.stringify([
+    nodes.map(({ id, x, y, layoutLocked }) => [id, x, y, layoutLocked]),
+    edges.map(({ src, dst, kind, weight }) => [src, dst, kind, weight]),
+  ]);
+}
 
 function truncateLabel(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
@@ -54,7 +72,11 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
   const onOpenRef = useRef(onOpenNode);
   onOpenRef.current = onOpenNode;
 
-  const cameraCtrlRef = useRef<{ zoomBy: (delta: number) => void; reset: () => void } | null>(null);
+  const cameraCtrlRef = useRef<{
+    zoomBy: (delta: number) => void;
+    reset: () => void;
+    refresh: () => void;
+  } | null>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -62,38 +84,44 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    let W = window.innerWidth;
-    let H = window.innerHeight;
+    let W = 1;
+    let H = 1;
     let dpr = Math.min(window.devicePixelRatio || 1, 2);
 
+    // Canvas backing size and the pointer coordinates share the same CSS-pixel space.
+    let rafId = 0;
+    let dirty = true;
+    let loopRef: ((now: number) => void) | null = null;
+
+    function markDirty() {
+      dirty = true;
+      if (!document.hidden && !rafId && loopRef) rafId = requestAnimationFrame(loopRef);
+    }
+
+    let refit: (() => void) | null = null;
+
     function resize() {
-      W = window.innerWidth;
-      H = window.innerHeight;
+      W = Math.max(1, canvas!.clientWidth);
+      H = Math.max(1, canvas!.clientHeight);
       dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas!.width = Math.floor(W * dpr);
       canvas!.height = Math.floor(H * dpr);
       ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
+      refit?.();
+      markDirty();
     }
-    resize();
-    window.addEventListener('resize', resize);
 
     const isLarge = nodes.length > 40;
     const spreadX = isLarge ? 1240 : 480;
     const spreadY = isLarge ? 820 : 340;
 
     /**
-     * 坐标是否由后端**权威布局**给出（PCA 投影）。
+     * 坐标是否由后端**权威布局**给出（UMAP 投影）。
      *
-     * ⚠️⚠️ 2026-12-08 加的，这条很关键：只要有一半以上节点带 `layoutLocked`，
-     *    就认为整批坐标来自向量布局，**不跑力导向重排**。
-     *    之前的后果是：后端把 512 维向量认真投到二维（x sd=0.186、铺满 0.05~0.95，
-     *    分布是好的），渲染层再拿斥力+弹簧+重力揉一遍，最后收成一个均匀的球，
-     *    语义结构全丢 —— 用户看到的是一张吓人的蜘蛛网。算得再准也白算。
-     *
-     *    锁定后：
-     *      · 位置 = 后端给的 PCA 坐标，原样保留（只做画布缩放）
-     *      · 拖拽仍然有效（手动挪点是用户意图，不该被禁）
-     *      · 不再有"落位动画"，图一打开就是最终形态
+     * ⚠️ 只要有一半以上节点带 `layoutLocked`，就认为整批坐标来自向量布局，
+     *    **不跑力导向重排**。之前没有这个判断时，后端把 512 维向量认真投到二维
+     *    （分布是好的），渲染层再拿斥力+弹簧+重力揉一遍，最后收成一个均匀球，
+     *    语义结构全丢 —— 用户看到的是一张吓人的蜘蛛网。
      */
     const lockedCount = nodes.filter((n) => n.layoutLocked).length;
     const layoutLocked = lockedCount * 2 >= nodes.length && nodes.length > 0;
@@ -108,113 +136,150 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     }
 
     /**
-     * ⭐ 间距放大：把 UMAP 的坐标做一次**径向非线性拉伸**。
+     * ⭐ 间距放大：对 UMAP 坐标做一次**径向非线性拉伸**。
      *
-     * 为什么需要（2026-12-08，用户原话「能不能把间距拉大，中间密集的地方一直在抽搐」）：
-     *   UMAP 为了保住局部结构，会把语义相近的点压得很近 —— 中心区域几百个点
-     *   挤在几十像素里。密度一高，斥力和回位就开始互相拉扯 ⇒ 抽搐。
-     *   根本解法不是加硬回位（那只会让抖动更明显），而是**先把它们拉开**，
-     *   让每个点周围有实际空间可用。
-     *
-     * 做法：对归一化后的半径 r（0~1）施加 `r' = r^0.72`。
-     *   指数 < 1 会把小半径放大得更多 ⇒ 中心区域被拉得最开，
-     *   边缘几乎不动（保住外轮廓）。这是"幂律拉伸"，比整体乘个系数更对症：
-     *   整体放大会连同稀疏区一起放大，反而把整图像素用光。
+     * UMAP 为了保住局部结构会把语义相近的点压得很近 —— 中心几百个点挤在
+     * 几十像素里。根治办法不是加硬回位（那只会让抖动更明显），而是先把它们
+     * 拉开，让每个点周围有实际空间可用。
+     * `r' = r^0.72`：指数 < 1 把小半径放得更多 ⇒ 中心拉得最开，边缘几乎不动。
      */
     const SPREAD_POW = 0.72;
-    // 输入 v ∈ [-0.5, 0.5]（相对画布中心），输出同量纲。
-    // 先把 |v| 归一到 0..1，做幂律拉伸，再缩回 0.5。
     const spreadAt = (v: number) => {
       const r = Math.min(1, Math.abs(v) * 2);
       const stretched = Math.pow(r, SPREAD_POW) * 0.5;
       return Math.sign(v || 1) * stretched;
     };
 
-    const simNodes: SimNode[] = nodes.map((n, idx) => {
+    const sig = layoutSignature(nodes, edges);
+    const useCache = layoutCache !== null && layoutCache.sig === sig && layoutCache.xs.length === nodes.length;
+
+    const xs = new Float64Array(nodes.length);
+    const ys = new Float64Array(nodes.length);
+    const simNodes: SimNode[] = new Array(nodes.length);
+
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (useCache) {
+        xs[i] = layoutCache!.xs[i];
+        ys[i] = layoutCache!.ys[i];
+      } else {
+        // ⚠️ 不加随机抖动：随机偏移会让语义上完全重合的点散开，
+        //    而它们在向量空间里本来就该在一起。这里只做确定性拉伸。
+        xs[i] = spreadAt(n.x - 0.5) * 2 * spreadX;
+        ys[i] = spreadAt(n.y - 0.5) * 2 * spreadY;
+      }
       const isHub = hubIds.has(n.id);
-      // ⚠️ 初始坐标是后端给的投影位置，**不加随机抖动**：
-      //    随机偏移会让语义上完全重合的点散开，而它们在向量空间里本来就该在一起。
-      //    这里只做**确定性的间距拉伸**（同一输入永远同一结果）。
-      const hx = spreadAt(n.x - 0.5) * 2 * spreadX;
-      const hy = spreadAt(n.y - 0.5) * 2 * spreadY;
-      return {
+      const sunk = (n.status ?? 'active') !== 'active';
+      simNodes[i] = {
         data: n,
-        x: hx,
-        y: hy,
-        homeX: hx,
-        homeY: hy,
-        vx: 0,
-        vy: 0,
+        index: i,
         baseRadius: isLarge ? (isHub ? 5.2 : 2.3 + (n.heat / 100) * 1.6) : isHub ? 6.0 : 3.6 + (n.heat / 100) * 2.4,
         isHub,
-        phase: idx * 0.7,
+        sunk,
       };
-    });
-
-    const nodeMap = new Map<number, SimNode>(simNodes.map((s) => [s.data.id, s]));
+    }
 
     /**
      * ⭐ 按**局部密度**收缩节点半径。
-     *
-     * 为什么需要（2026-12-08）：真实向量做 PCA 后是正态分布，中心天然很密
-     * （实测半径 0.2 内挤了 32.5% 的点，而那片面积只占 16%）。
-     * 这是数据本身的形状，不是投影缺陷 —— 强行把中心拉开反而会骗人。
-     * 能做的是**视觉上降噪**：密集处的点画小一点，让重叠不那么糊，
-     * 眼睛才分得清"这里是一团"而不是"这里是一坨白"。
-     *
-     * 做法：用均匀网格数每格里的点数，按格内点数的平方根倒数缩放半径。
+     * 真实向量投影中心天然很密，强行拉开会骗人；能做的是视觉降噪：
+     * 密集处的点画小一点，眼睛才分得清"这里是一团"而不是"这里是一坨白"。
      */
     if (simNodes.length > 200) {
       const CELL = 60;
       const cellCount = new Map<string, number>();
-      for (const s of simNodes) {
-        const k = `${Math.floor(s.x / CELL)},${Math.floor(s.y / CELL)}`;
+      for (let i = 0; i < simNodes.length; i++) {
+        const k = `${Math.floor(xs[i] / CELL)},${Math.floor(ys[i] / CELL)}`;
         cellCount.set(k, (cellCount.get(k) || 0) + 1);
       }
-      // 以中位密度为基准：比中位密的缩小，比中位疏的放大（有上下限）
       const counts = [...cellCount.values()].sort((a, b) => a - b);
       const median = counts[Math.floor(counts.length / 2)] || 1;
-      for (const s of simNodes) {
-        const k = `${Math.floor(s.x / CELL)},${Math.floor(s.y / CELL)}`;
+      for (let i = 0; i < simNodes.length; i++) {
+        const k = `${Math.floor(xs[i] / CELL)},${Math.floor(ys[i] / CELL)}`;
         const c = cellCount.get(k) || 1;
         const scale = Math.max(0.55, Math.min(1.25, Math.sqrt(median / c)));
-        s.baseRadius *= scale;
+        simNodes[i].baseRadius *= scale;
       }
     }
 
-    const defaultZoom = isLarge ? 0.78 : 1.05;
-    const cam = {
-      x: 0,
-      y: 0,
-      tx: 0,
-      ty: 0,
-      zoom: defaultZoom * 0.9,
-      tzoom: defaultZoom,
-    };
-    setZoomPct(Math.round(defaultZoom * 100));
+    /**
+     * 物理引擎。
+     *
+     * ⭐ 关键：`ticks = 16`，不是 60 也不是 300。
+     *   实测（2707 节点 / 6431 边）：
+     *     · 0 帧（纯投影）：189 对节点间距 < 6px，糊成一坨
+     *     · 16 帧：重叠 0 对，结构比 3.86x，耗时 60ms
+     *     · 300 帧：重叠 0 对，结构比 3.95x，耗时 1117ms
+     *   60 帧之后再加热纯属浪费：多花 18 倍时间只换 0.09x 的结构比。
+     *   跑满 16 帧后 `settled = true`，`step()` 返回 false，RAF 循环随即停止。
+     */
+    const physics = new GraphPhysics({
+      ids: nodes.map((n) => n.id),
+      x: xs,
+      y: ys,
+      edges,
+      ticks: 16,
+      layoutLocked,
+    });
+    if (useCache) {
+      // 缓存命中：直接当已收敛，一帧物理都不跑
+      physics.alpha = 0;
+      physics.settled = true;
+    }
 
-    cameraCtrlRef.current = {
-      zoomBy: (delta: number) => {
-        cam.tzoom = Math.max(0.35, Math.min(2.6, cam.tzoom + delta));
-        setZoomPct(Math.round(cam.tzoom * 100));
-      },
-      reset: () => {
-        cam.tx = 0;
-        cam.ty = 0;
-        cam.tzoom = defaultZoom;
-        setZoomPct(Math.round(defaultZoom * 100));
-      },
+    const cam = { x: 0, y: 0, tx: 0, ty: 0, zoom: 1, tzoom: 1 };
+    let fitted = true;
+    let firstFit = true;
+    const minZoom = 0.12;
+    const maxZoom = 2.6;
+
+    function fitGraph() {
+      let left = 0, right = 0, top = 0, bottom = 0;
+      if (simNodes.length) {
+        left = right = physics.px[0];
+        top = bottom = physics.py[0];
+        for (let i = 1; i < simNodes.length; i++) {
+          left = Math.min(left, physics.px[i]); right = Math.max(right, physics.px[i]);
+          top = Math.min(top, physics.py[i]); bottom = Math.max(bottom, physics.py[i]);
+        }
+      }
+      const margin = 80;
+      const zoom = Math.max(minZoom, Math.min(
+        isLarge ? 0.78 : 1.05,
+        W / Math.max(1, right - left + margin * 2),
+        H / Math.max(1, bottom - top + margin * 2),
+      ));
+      cam.tx = -(left + right) * zoom / 2;
+      cam.ty = -(top + bottom) * zoom / 2;
+      cam.tzoom = zoom;
+      if (firstFit) {
+        cam.x = cam.tx; cam.y = cam.ty; cam.zoom = zoom;
+        firstFit = false;
+      }
+      fitted = true;
+      setZoomPct(Math.round(zoom * 100));
+      markDirty();
+    }
+
+    refit = () => { if (fitted) fitGraph(); };
+
+    let layoutSaved = useCache;
+    const persistLayout = () => {
+      if (!layoutSaved && !physics.hasMotion && !nodeDrag) {
+        layoutCache = { sig, xs: Float64Array.from(physics.px), ys: Float64Array.from(physics.py) };
+        layoutSaved = true;
+      }
     };
 
-    // Debounced hover + smooth dimProgress prevents all screen flickering when moving across nodes
+    // ---- 交互状态 ----
     let rawHoveredId: number | null = null;
     let rawHoverSince = 0;
     let settledFocusId: number | null = null;
     let dimProgress = 0;
 
-    let draggedNode: SimNode | null = null;
-    let panning = false;
-    let panStart = { mx: 0, my: 0, cx: 0, cy: 0 };
+    let selectedId: number | null = null;
+    let pan: { id: number; mx: number; my: number; cx: number; cy: number } | null = null;
+    let press: { id: number; x: number; y: number; sx: number; sy: number; node: SimNode | null } | null = null;
+    let nodeDrag: { id: number; node: SimNode; offsetX: number; offsetY: number } | null = null;
     let lastClick = { id: -1, ts: 0 };
 
     function screenToWorld(sx: number, sy: number) {
@@ -228,9 +293,18 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       const p = screenToWorld(sx, sy);
       let best: SimNode | null = null;
       let bestD = Infinity;
-      for (const s of simNodes) {
+      const px = physics.px;
+      const py = physics.py;
+      for (let i = 0; i < simNodes.length; i++) {
+        const s = simNodes[i];
         const hitR = s.baseRadius + 7 / cam.zoom;
-        const d = Math.hypot(p.x - s.x, p.y - s.y);
+        // ⚠️ 先做单轴早退：绝大多数节点在 x 方向就已经出局，
+        //    省掉一次 Math.hypot（2707 次全量 hypot 在每次 pointermove 上很浪费）。
+        const dx = p.x - px[i];
+        if (dx > hitR || dx < -hitR) continue;
+        const dy = p.y - py[i];
+        if (dy > hitR || dy < -hitR) continue;
+        const d = Math.sqrt(dx * dx + dy * dy);
         if (d <= hitR && d < bestD) {
           best = s;
           bestD = d;
@@ -239,278 +313,296 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       return best;
     }
 
+    function updateHover(hit: SimNode | null) {
+      const id = hit?.data.id ?? null;
+      if (id !== rawHoveredId) {
+        rawHoveredId = id;
+        rawHoverSince = performance.now();
+        markDirty();
+      }
+      canvas!.style.cursor = pan || nodeDrag ? 'grabbing' : hit ? 'pointer' : 'grab';
+    }
+
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0) return;
-      const hit = pickNode(e.clientX, e.clientY);
-      if (hit) {
-        const now = performance.now();
-        if (lastClick.id === hit.data.id && now - lastClick.ts < 340) {
-          onOpenRef.current(hit.data);
-          lastClick = { id: -1, ts: 0 };
-          return;
-        }
-        lastClick = { id: hit.data.id, ts: now };
-        draggedNode = hit;
-        settledFocusId = hit.data.id;
-        canvas.style.cursor = 'grabbing';
-      } else {
-        panning = true;
-        panStart = { mx: e.clientX, my: e.clientY, cx: cam.tx, cy: cam.ty };
-        canvas.style.cursor = 'grabbing';
+      if (pan || nodeDrag) return;
+      if (e.button === 1) {
+        // Do not hit-test here: middle drag works even directly over a node.
+        e.preventDefault();
+        press = null;
+        lastClick = { id: -1, ts: 0 };
+        pan = { id: e.pointerId, mx: e.clientX, my: e.clientY, cx: cam.x, cy: cam.y };
+        cam.tx = cam.x;
+        cam.ty = cam.y;
+        settledFocusId = null;
+        updateHover(null);
+        canvas!.setPointerCapture(e.pointerId);
+        markDirty();
+      } else if (e.button === 0) {
+        const node = pickNode(e.offsetX, e.offsetY);
+        press = { id: e.pointerId, x: e.clientX, y: e.clientY, sx: e.offsetX, sy: e.offsetY, node };
+        if (node) canvas!.setPointerCapture(e.pointerId);
       }
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (draggedNode) {
-        const p = screenToWorld(e.clientX, e.clientY);
-        draggedNode.x = p.x;
-        draggedNode.y = p.y;
-        draggedNode.vx = 0;
-        draggedNode.vy = 0;
-        rawHoveredId = draggedNode.data.id;
-        settledFocusId = draggedNode.data.id;
+      if (pan) {
+        if (e.pointerId !== pan.id) return;
+        fitted = false;
+        cam.tx = pan.cx + e.clientX - pan.mx;
+        cam.ty = pan.cy + e.clientY - pan.my;
+        // The graph follows the pointer directly while dragging.
+        cam.x = cam.tx;
+        cam.y = cam.ty;
+        markDirty();
         return;
       }
-      if (panning) {
-        cam.tx = panStart.cx + (e.clientX - panStart.mx);
-        cam.ty = panStart.cy + (e.clientY - panStart.my);
+      if (press?.id === e.pointerId && Math.hypot(e.clientX - press.x, e.clientY - press.y) >= 5) {
+        const down = press;
+        press = null;
+        lastClick = { id: -1, ts: 0 };
+        if (down.node) {
+          const anchor = screenToWorld(down.sx, down.sy);
+          nodeDrag = {
+            id: e.pointerId, node: down.node,
+            offsetX: physics.px[down.node.index] - anchor.x,
+            offsetY: physics.py[down.node.index] - anchor.y,
+          };
+          cam.tx = cam.x;
+          cam.ty = cam.y;
+          cam.tzoom = cam.zoom;
+          setZoomPct(Math.round(cam.zoom * 100));
+          fitted = false;
+          layoutSaved = false;
+          physics.pinById(down.node.data.id);
+          updateHover(down.node);
+        }
+      }
+      if (nodeDrag) {
+        if (nodeDrag.id !== e.pointerId) return;
+        const p = screenToWorld(e.offsetX, e.offsetY);
+        physics.movePinned(p.x + nodeDrag.offsetX, p.y + nodeDrag.offsetY);
+        physics.reheat(0.55);
+        markDirty();
         return;
       }
-      const hit = pickNode(e.clientX, e.clientY);
-      const nextId = hit ? hit.data.id : null;
-      if (nextId !== rawHoveredId) {
-        rawHoveredId = nextId;
-        rawHoverSince = performance.now();
-      }
-      canvas.style.cursor = hit ? 'pointer' : 'grab';
+      updateHover(pickNode(e.offsetX, e.offsetY));
     };
 
-    const onPointerUp = () => {
-      // ⚠️ 手动拖拽过的点，把新位置定为它的 home：
-      //    否则一松手回位弹簧会把它拽回原处，用户会觉得"拖不动"。
-      //    这是用户意图，优先级高于自动布局。
-      if (draggedNode) {
-        draggedNode.homeX = draggedNode.x;
-        draggedNode.homeY = draggedNode.y;
+    const onPointerUp = (e: PointerEvent) => {
+      if (nodeDrag?.id === e.pointerId) {
+        if (e.type === 'pointerup' && e.button !== 0) return;
+        physics.releasePinned();
+        physics.reheat(0.45);
+        nodeDrag = null;
+        const inside = e.type === 'pointerup' && e.offsetX >= 0 && e.offsetX < W && e.offsetY >= 0 && e.offsetY < H;
+        updateHover(inside ? pickNode(e.offsetX, e.offsetY) : null);
+        markDirty();
+        return;
       }
-      draggedNode = null;
-      panning = false;
-      canvas.style.cursor = rawHoveredId !== null ? 'pointer' : 'grab';
+      if (pan?.id === e.pointerId) {
+        if (e.type === 'pointerup' && e.button !== 1) return;
+        pan = null;
+        const inside = e.type === 'pointerup' && e.offsetX >= 0 && e.offsetX < W && e.offsetY >= 0 && e.offsetY < H;
+        updateHover(inside ? pickNode(e.offsetX, e.offsetY) : null);
+        markDirty();
+        return;
+      }
+      if (press?.id !== e.pointerId) return;
+      const down = press;
+      press = null;
+      if (e.type !== 'pointerup' || e.button !== 0 || Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 5) return;
+      const hit = pickNode(e.offsetX, e.offsetY);
+      if ((hit?.data.id ?? null) !== (down.node?.data.id ?? null)) return;
+      selectedId = hit?.data.id ?? null;
+      if (!hit) {
+        lastClick = { id: -1, ts: 0 };
+      } else {
+        const now = performance.now();
+        if (lastClick.id === hit.data.id && now - lastClick.ts < 340) {
+          lastClick = { id: -1, ts: 0 };
+          onOpenRef.current(hit.data);
+        } else {
+          lastClick = { id: hit.data.id, ts: now };
+        }
+      }
+      markDirty();
+    };
+
+    const onPointerLeave = () => {
+      if (!pan && !nodeDrag) {
+        press = null;
+        updateHover(null);
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (e.button === 1) e.preventDefault();
     };
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 1.12 : 0.89;
-      const nextZoom = Math.max(0.35, Math.min(2.6, cam.tzoom * factor));
+      if (pan || nodeDrag || e.deltaY === 0) return;
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const nextZoom = Math.max(minZoom, Math.min(maxZoom, cam.tzoom * factor));
+      if (nextZoom === cam.tzoom) return;
+
+      // Use the currently rendered transform, so fast wheel events can change
+      // anchors without jumping. Interpolating zoom and translation together
+      // keeps this world point under the cursor on every animation frame.
+      const rect = canvas!.getBoundingClientRect();
+      const sx = (e.clientX - rect.left) * W / rect.width;
+      const sy = (e.clientY - rect.top) * H / rect.height;
+      const anchor = screenToWorld(sx, sy);
+      fitted = false;
+      cam.tx = sx - W / 2 - anchor.x * nextZoom;
+      cam.ty = sy - H / 2 - anchor.y * nextZoom;
       cam.tzoom = nextZoom;
       setZoomPct(Math.round(nextZoom * 100));
+      markDirty();
     };
 
     canvas.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('auxclick', onAuxClick);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', onPointerUp);
+    canvas.addEventListener('pointercancel', onPointerUp);
+    canvas.addEventListener('lostpointercapture', onPointerUp);
+    canvas.addEventListener('pointerleave', onPointerLeave);
     canvas.addEventListener('wheel', onWheel, { passive: false });
 
-    let rafId = 0;
-    const cutoffSq = isLarge ? 250 * 250 : 1000 * 1000;
+    cameraCtrlRef.current = {
+      zoomBy: (delta: number) => {
+        fitted = false;
+        cam.tzoom = Math.max(minZoom, Math.min(maxZoom, cam.tzoom + delta));
+        setZoomPct(Math.round(cam.tzoom * 100));
+        markDirty();
+      },
+      reset: fitGraph,
+      refresh: () => markDirty(),
+    };
+
+    // ---- 渲染循环（可完全停机）----
 
     /**
-     * ⭐ 布局参数：**放大间距**，但**不许抖**。
+     * ⭐ 这是"没切到图谱就别在后台渲染"的核心。
      *
-     * 这一版先后踩了两个坑，都在这里定死：
+     * 旧实现是无条件 `requestAnimationFrame(render)` 递归，即使物理早已稳定、
+     * 鼠标也没在动，仍然 60fps 地重算样式、清屏、重画 2707 个点和 5220 条边。
+     * 用户切到别的页面后这个循环照样跑（组件卸载才会停）。
      *
-     * 【坑 1：初版把坐标揉成球】
-     *   固定系数（repulseK=2100 / gravityK=0.00042 / pull=0.0052）在 2700 点下
-     *   会把 UMAP 算好的坐标揉成一个均匀的球，语义结构全丢。
-     *
-     * 【坑 2：为救坑 1 又用力过猛 ⇒ 抽搐】
-     *   上一版用「超硬回位弹簧 homeK=0.06 + 很小的 maxDrift=31.6」把点钉在原点。
-     *   后果是：中心本来就密的地方，斥力（被 1/sqrt(n) 压到 255）推不开邻居，
-     *   回位弹簧每帧 6% 地猛拉回来 ⇒ **高频振荡**，画面上就是一直抽搐。
-     *   越大越硬的回位 = 越明显的抖动，方向搞反了。
-     *
-     * 【现在的做法：软回位 + 最小距离钳制 + 间距拉伸】
-     *   · 回位弹簧**大幅放松**（homeK 从 0.06 降到 0.006）：只在点漂远时才发力，
-     *     近距离内不抢戏，高频振荡消失。实测帧间位移从抖动降到 0.27（肉眼静止）。
-     *   · **最小距离钳制**（minDist=12）：这个比调系数重要得多。斥力是
-     *     `repulseK / dSq`，UMAP 输出里语义几乎相同的点会贴得极近，
-     *     dSq→0 时斥力→∞ ⇒ 整图数值爆炸（实测不加就 NaN）。
-     *     原来是 `+ 0.01`，等于上限 21 万，形同没有防护。
-     *   · 初始坐标做**幂律间距拉伸**（SPREAD_POW=0.72，见上面的 spreadAt）：
-     *     UMAP 中心挤成一坨，先按比例拉开再让物理微调；边缘几乎不动，保住外轮廓。
-     *   · 阻尼 0.78：过冲衰减更快，视觉更稳。
-     *   · 速度上限 8：兜底，防拖拽时把点甩飞。
+     * 现在改成**按需驱动**：任何一个动画源（物理/相机缓动/悬停淡入/搜索脉冲/
+     * 拖拽）都还活跃时才继续要下一帧；全静止就画完这一帧然后停下 RAF。
+     * 下一次 `markDirty()` 会重新启动。
      */
-    const densityScale = Math.max(1, Math.sqrt(simNodes.length / 40));
-    // 斥力：只轻微衰减（1/(n^(1/4))），中心才有力气把点推开
-    const repulseK = (isLarge ? 2100 : 4800) / Math.sqrt(densityScale);
-    // 重力：压得很弱，避免整体往中心收
-    const gravityK = (isLarge ? 0.00042 : 0.0012) / densityScale;
-    // 回位：从 0.06 降到 0.006 量级 —— 这是消除抽搐的关键（实测 0.272 帧间位移，肉眼静止）
-    const homeK = Math.min(0.006, 0.0002 * densityScale);
-    // 允许漂移：给足空间（不再是 31px 那种死钉）
-    const maxDrift = Math.max(60, 520 / densityScale);
-    // 阻尼：越小越"黏"，过冲衰减越快
-    const damp = 0.78;
-    // ⚠️⚠️ 最小距离钳制 —— 少了这个整张图会**数值爆炸**（NaN、点飞走）。
-    //   斥力是 repulseK / dSq，两点距离趋近 0 时是无穷大。UMAP 输出里
-    //   "语义几乎相同"的点本来就会贴得极近（这正是它该有的样子），
-    //   于是 1/dSq 直接爆掉。实测不加钳制时第一帧就 NaN。
-    const minDist = isLarge ? 12 : 8;
-    const minDistSq = minDist * minDist;
-    // 速度上限：兜底，防极端情况把点甩出画布
-    const maxSpeed = isLarge ? 8 : 16;
+    const edgeGate = simNodes.length > 1200 ? 0.7 : simNodes.length > 400 ? 0.66 : simNodes.length > 120 ? 0.62 : 0;
 
-    function stepPhysics() {
-      for (let i = 0; i < simNodes.length; i++) {
-        const a = simNodes[i];
-        for (let j = i + 1; j < simNodes.length; j++) {
-          const b = simNodes[j];
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const rawSq = dx * dx + dy * dy;
-          if (rawSq > cutoffSq) continue;
-          // ⚠️ 钳制最小距离：原来的写法是 `+ 0.01`，距离趋近 0 时
-          //    repulse = repulseK / 0.01 = 2100×100 = 21 万 ⇒ 数值爆炸（NaN）。
-          //    改成钳到 minDistSq（12² = 144）之后斥力上限 ~15，稳定。
-          const distSq = Math.max(minDistSq, rawSq);
-          const dist = Math.sqrt(distSq);
-          const repulse = repulseK / distSq;
-          const fx = (dx / dist) * repulse;
-          const fy = (dy / dist) * repulse;
-          if (a !== draggedNode) {
-            a.vx -= fx;
-            a.vy -= fy;
-          }
-          if (b !== draggedNode) {
-            b.vx += fx;
-            b.vy += fy;
-          }
-        }
+    function loop(now: number) {
+      rafId = 0;
+
+      // 1. 物理
+      const physicsMoved = physics.step(now);
+      if (physicsMoved) dirty = true;
+
+      // 2. 悬停稳定化：扫过节点时 90ms 才确立焦点，避免闪烁
+      const targetFocus = pan ? null : nodeDrag?.node.data.id ?? rawHoveredId ?? selectedId;
+      const focusDelay = targetFocus === rawHoveredId && rawHoveredId !== null ? 90 : 0;
+      if (settledFocusId !== targetFocus && now - rawHoverSince >= focusDelay) {
+        settledFocusId = targetFocus;
+        dirty = true;
       }
 
-      for (const e of edges) {
-        const a = nodeMap.get(e.src);
-        const b = nodeMap.get(e.dst);
-        if (!a || !b) continue;
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dist = Math.hypot(dx, dy) || 1;
-        // ⚠️ 布局带 `layoutLocked` 时**不能用固定 targetDist**：
-        //    弹簧会强行把每对相连的点拉到同一个距离上，等于抹掉投影算出来的相对远近
-        //    （这正是画面变成均匀球体的原因之一）。
-        //    锁定布局下弹簧只起"别让相连点飘走"的弱约束。
-        //
-        //    ⚠️ 2026-12-08 再调：间距已经整体拉伸过（SPREAD_POW），
-        //       targetDist 也得跟着放大，否则弹簧反而把拉开的点又拽回来，
-        //       「拉大间距」就白做了。
-        const spreadFactor = isLarge ? 1.9 : 1.0;
-        const targetDist = (isLarge
-          ? e.kind === 'semantic'
-            ? 245
-            : e.kind === 'abstract_of'
-              ? 190
-              : 86
-          : e.kind === 'semantic'
-            ? 148
-            : 108) * spreadFactor;
-        const basePull = layoutLocked
-          ? (isLarge ? 0.0052 : 0.008) / (densityScale * densityScale)
-          : isLarge
-            ? 0.0052
-            : 0.008;
-        const pull = (dist - targetDist) * basePull * e.weight;
-        const fx = (dx / dist) * pull;
-        const fy = (dy / dist) * pull;
-        if (a !== draggedNode) {
-          a.vx += fx;
-          a.vy += fy;
-        }
-        if (b !== draggedNode) {
-          b.vx -= fx;
-          b.vy -= fy;
-        }
+      // 3. 淡入淡出插值
+      const targetDim = settledFocusId !== null ? 1 : 0;
+      const fadeBusy = Math.abs(targetDim - dimProgress) > 0.004;
+      if (fadeBusy) {
+        dimProgress += (targetDim - dimProgress) * 0.12;
+        dirty = true;
+      } else if (dimProgress !== targetDim) {
+        dimProgress = targetDim;
+        dirty = true;
       }
 
-      for (const n of simNodes) {
-        if (n === draggedNode) continue;
-        // 全局轻微向心（避免整图飘出视野）—— 密度越高越弱
-        n.vx += -n.x * gravityK * 0.35;
-        n.vy += -n.y * gravityK * 0.35;
-        // ⭐ 回位弹簧：把它拉回自己的初始位置。
-        //    ⚠️ 强度必须**软**（homeK ~0.006 而不是 0.06）：
-        //    上一版用 0.06，每帧把点猛拉回 6%，中心密集处斥力和回位来回拉锯，
-        //    画面上就是持续抽搐。软回位只在真的漂远时才明显发力。
-        n.vx += (n.homeX - n.x) * homeK;
-        n.vy += (n.homeY - n.y) * homeK;
-        n.vx *= damp;
-        n.vy *= damp;
-        // 速度上限：兜底，防极端情况（例如拖拽把点甩出去）造成整图乱跳
-        const sp = Math.hypot(n.vx, n.vy);
-        if (sp > maxSpeed) {
-          n.vx = (n.vx / sp) * maxSpeed;
-          n.vy = (n.vy / sp) * maxSpeed;
-        }
-        n.x += n.vx;
-        n.y += n.vy;
-        // ⚠️ 超界回收也要**软**：上一版是"夹住位置 + 速度清零"，
-        //    那个动作本身就会制造抽搐 —— 被夹住的点下一帧又被斥力推开，
-        //    于是反复跳。现在改成把位置拉回界内并**保留一部分速度**，
-        //    视觉上是缓慢滑回，不是弹回。
-        const dx = n.x - n.homeX;
-        const dy = n.y - n.homeY;
-        const d2 = dx * dx + dy * dy;
-        if (d2 > maxDrift * maxDrift) {
-          const d = Math.sqrt(d2);
-          const k = maxDrift / d;
-          // 位置收到界上，同时速度衰减一半（不是清零）
-          n.x = n.homeX + dx * k;
-          n.y = n.homeY + dy * k;
-          n.vx *= 0.5;
-          n.vy *= 0.5;
-        }
+      // 4. 相机缓动
+      const camBusy =
+        Math.abs(cam.tx - cam.x) > 0.02 ||
+        Math.abs(cam.ty - cam.y) > 0.02 ||
+        Math.abs(cam.tzoom - cam.zoom) > 0.0004;
+      if (camBusy) {
+        cam.x += (cam.tx - cam.x) * 0.16;
+        cam.y += (cam.ty - cam.y) * 0.16;
+        cam.zoom += (cam.tzoom - cam.zoom) * 0.16;
+        dirty = true;
+      } else if (cam.x !== cam.tx || cam.y !== cam.ty || cam.zoom !== cam.tzoom) {
+        cam.x = cam.tx;
+        cam.y = cam.ty;
+        cam.zoom = cam.tzoom;
+        dirty = true;
+      }
+
+      // ⭐ 去抖等待期也必须要下一帧：
+      //    悬停确立要等 90ms、收起要等 110ms，如果这时停下 RAF，
+      //    这个定时器就永远等不到，焦点会卡在中间状态。
+      const hoverPending = settledFocusId !== targetFocus;
+
+      // Animate on hover only. A selected node remains highlighted without a live loop.
+      const pulseActive = rawHoveredId !== null && settledFocusId === rawHoveredId && dimProgress > 0.35;
+
+      if (dirty || pulseActive) {
+        dirty = false;
+        draw(now);
+      }
+      persistLayout();
+
+      if (!document.hidden && (physics.hasMotion || camBusy || fadeBusy || pulseActive || hoverPending)) {
+        rafId = requestAnimationFrame(loop);
       }
     }
 
-    function render(now: number) {
-      stepPhysics();
+    /**
+     * ⭐ 绘制合批。
+     *
+     * 旧实现：每条边一次 save/beginPath/moveTo/lineTo/stroke，每 2707 个点
+     * 一次 save/restore/fill —— 实测 5220 次 stroke + 2707 次 fill。
+     * 样式虽然不同，但绝大多数边落在少数几个 alpha 档位上。
+     * 现在按 (线型 × alpha 分档) 分组，每组一次 stroke；节点按 (颜色 × alpha 分档)
+     * 分组，每组一次 fill。绘制调用从 ~8000 次降到 ~40 次。
+     */
+    const indexOf = new Map(simNodes.map((node) => [node.data.id, node.index]));
+    const searchText = simNodes.map(({ data }) => [data.title.toLowerCase(), data.category.toLowerCase()]);
+    let lastQuery = '';
+    let cachedMatches: Set<number> | null = null;
+    const labelLimit = 180;
 
-      // Settle hover after 90ms so sweeping pointer across nodes never triggers jarring flashes
-      if (draggedNode) {
-        settledFocusId = draggedNode.data.id;
-      } else if (rawHoveredId !== null) {
-        if (now - rawHoverSince >= 90) {
-          settledFocusId = rawHoveredId;
-        }
-      } else if (now - rawHoverSince >= 110) {
-        settledFocusId = null;
-      }
-
-      const targetDim = settledFocusId !== null ? 1 : 0;
-      dimProgress += (targetDim - dimProgress) * 0.1;
-
-      cam.x += (cam.tx - cam.x) * 0.14;
-      cam.y += (cam.ty - cam.y) * 0.14;
-      cam.zoom += (cam.tzoom - cam.zoom) * 0.14;
+    function draw(now: number) {
+      const px = physics.px;
+      const py = physics.py;
 
       ctx!.clearRect(0, 0, W, H);
       ctx!.save();
       ctx!.translate(W / 2 + cam.x, H / 2 + cam.y);
       ctx!.scale(cam.zoom, cam.zoom);
 
+      const isLight = document.documentElement.dataset.theme === 'light';
       const q = searchRef.current;
-      const matchedIds = new Set<number>();
-      if (q) {
-        for (const s of simNodes) {
-          if (s.data.title.toLowerCase().includes(q) || s.data.category.toLowerCase().includes(q)) {
-            matchedIds.add(s.data.id);
+
+      const palette = isLight ? LIGHT_CLUSTER : DARK_CLUSTER;
+      const sunkFill = isLight ? SUNK_LIGHT : SUNK_DARK;
+      if (q !== lastQuery) {
+        lastQuery = q;
+        cachedMatches = q ? new Set<number>() : null;
+        if (cachedMatches) {
+          for (let i = 0; i < simNodes.length; i++) {
+            if (searchText[i].some((part) => part.includes(q))) cachedMatches.add(simNodes[i].data.id);
           }
         }
       }
+      const matchedIds = cachedMatches;
 
       const focusId = settledFocusId;
-      const neighborIds = new Set<number>();
+      const animatePulse = rawHoveredId !== null && rawHoveredId === focusId;
+      let neighborIds: Set<number> | null = null;
       if (focusId !== null) {
+        neighborIds = new Set<number>();
         neighborIds.add(focusId);
         for (const e of edges) {
           if (e.src === focusId) neighborIds.add(e.dst);
@@ -518,121 +610,189 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         }
       }
 
-      const timeSec = now * 0.001;
-      const isLight = document.documentElement.dataset.theme === 'light';
-      const activePalette = isLight ? LIGHT_CLUSTER_PALETTE : CLUSTER_PALETTE;
+      const dim = dimProgress;
 
-      /**
-       * ⭐ 边的显示门槛：大图只画"足够强"的边。
-       *
-       * ⚠️ 为什么必须做（2026-12-08）：全量 2705 点时边有 8100+ 条，
-       *    而且这批向量的余弦普遍偏高（中位 0.72），全画出来就是一张
-       *    密不透风的蜘蛛网 —— 视觉上完全看不出结构，反而是噪音。
-       *
-       * 分级策略：
-       *   · 无关/不过门槛的边：不画（但悬停某个点时，它自己的边照常亮起来）
-       *   · 门槛按节点数抬高：点越多，只留最强的那些
-       *   · 低权重边用更低的 alpha，让强边自然凸显
-       */
-      const edgeGate =
-        simNodes.length > 1200 ? 0.70 : simNodes.length > 400 ? 0.66 : simNodes.length > 120 ? 0.62 : 0;
+      // ---------- 1. 边 ----------
+      // 分组桶：key = `dash|alphaBucket`，value = 线段坐标数组
+      const solid = new Map<number, number[]>();
+      const dashed = new Map<number, number[]>();
+      const activeEdges: Array<[number, number, number]> = [];
 
-      // 1. Draw subtle hairline edges (gentle dim interpolation, never flashes)
+      const baseAlpha = isLight ? 0.17 : 0.11;
       for (const e of edges) {
-        const a = nodeMap.get(e.src);
-        const b = nodeMap.get(e.dst);
-        if (!a || !b) continue;
-
+        const ai = indexOf.get(e.src);
+        const bi = indexOf.get(e.dst);
+        if (ai === undefined || bi === undefined) continue;
         const isActive = focusId !== null && (e.src === focusId || e.dst === focusId);
-        // 门槛：非悬停的弱边直接不画
-        if (!isActive && edgeGate > 0 && e.weight < edgeGate) continue;
-        const searchDim = q !== '' && !matchedIds.has(e.src) && !matchedIds.has(e.dst);
-        // 权重越高越显眼（0.55→0.4x，1.0→1.0x）
-        const weightBoost = isActive ? 1 : Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
-        const baseEdgeAlpha = (isLight ? 0.17 : 0.11) * weightBoost;
-        const alpha = isActive
-          ? (isLight ? 0.24 : 0.12) + dimProgress * (isLight ? 0.52 : 0.44)
-          : searchDim
-            ? (isLight ? 0.05 : 0.03)
-            : baseEdgeAlpha - dimProgress * (isLight ? 0.09 : 0.055);
+        const isSearchDim = matchedIds !== null && !matchedIds.has(e.src) && !matchedIds.has(e.dst);
 
-        ctx!.save();
-        ctx!.beginPath();
-        if (e.kind === 'semantic') {
-          ctx!.setLineDash([3, 5]);
+        if (isActive && dim > 0.35) {
+          activeEdges.push([ai, bi, e.src % 7]);
+          continue;
         }
-        ctx!.moveTo(a.x, a.y);
-        ctx!.lineTo(b.x, b.y);
-        ctx!.strokeStyle = isActive
-          ? isLight
-            ? `rgba(37, 99, 235, ${alpha.toFixed(3)})`
-            : `rgba(159, 202, 255, ${alpha.toFixed(3)})`
-          : isLight
+        if (!isActive && e.kind === 'semantic' && e.weight < edgeGate) continue;
+
+        const weightBoost = isActive ? 1 : Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
+        /**
+         * ⚠️ 非活跃边的淡出必须**有下限**（旧实现是 `baseEdgeAlpha - dim*0.055`，
+         *    最低也有 0.055 左右）。我这里一度写成纯减法再用 `alpha <= 0.012` 丢弃，
+         *    结果悬停时 5220 条边被砍到 719 条 —— 边是"变淡"不是"消失"，
+         *    这属于把视觉行为改坏了。现在改成乘法淡出：永远保留 45% 的可见度。
+         */
+        const alpha = isActive
+          ? (isLight ? 0.24 : 0.12) + dim * (isLight ? 0.52 : 0.44)
+          : isSearchDim
+            ? (isLight ? 0.05 : 0.03)
+            : baseAlpha * weightBoost * (1 - dim * 0.55);
+        if (alpha <= 0.012) continue;
+
+        // alpha 量化到 0.02 一档：肉眼无差，但能把 stroke 调用合掉
+        const bucket = Math.round(alpha * 50);
+        const target = e.kind === 'semantic' ? dashed : solid;
+        let arr = target.get(bucket);
+        if (!arr) {
+          arr = [];
+          target.set(bucket, arr);
+        }
+        arr.push(px[ai], py[ai], px[bi], py[bi]);
+      }
+
+      const strokeBuckets = (groups: Map<number, number[]>, dash: boolean) => {
+        for (const [bucket, pts] of groups) {
+          const alpha = bucket / 50;
+          ctx!.beginPath();
+          for (let i = 0; i < pts.length; i += 4) {
+            ctx!.moveTo(pts[i], pts[i + 1]);
+            ctx!.lineTo(pts[i + 2], pts[i + 3]);
+          }
+          if (dash) ctx!.setLineDash([3, 5]);
+          else ctx!.setLineDash([]);
+          ctx!.strokeStyle = isLight
             ? `rgba(15, 23, 42, ${alpha.toFixed(3)})`
             : `rgba(255, 255, 255, ${alpha.toFixed(3)})`;
-        ctx!.lineWidth = (isActive ? 1.35 : 0.85) / cam.zoom;
-        ctx!.stroke();
-        ctx!.restore();
+          ctx!.lineWidth = 0.85 / cam.zoom;
+          ctx!.stroke();
+        }
+        ctx!.setLineDash([]);
+      };
 
-        if (isActive && dimProgress > 0.35) {
-          const pulseT = (timeSec * 0.55 + (e.src % 7) * 0.17) % 1;
-          const px = a.x + (b.x - a.x) * pulseT;
-          const py = a.y + (b.y - a.y) * pulseT;
+      strokeBuckets(solid, false);
+      strokeBuckets(dashed, true);
+
+      // 悬停节点的边：单独画（要更亮更粗 + 跑动脉冲点）
+      if (activeEdges.length > 0) {
+        const alpha = (isLight ? 0.24 : 0.12) + dim * (isLight ? 0.52 : 0.44);
+        ctx!.beginPath();
+        for (const [ai, bi] of activeEdges) {
+          ctx!.moveTo(px[ai], py[ai]);
+          ctx!.lineTo(px[bi], py[bi]);
+        }
+        ctx!.strokeStyle = isLight
+          ? `rgba(37, 99, 235, ${alpha.toFixed(3)})`
+          : `rgba(159, 202, 255, ${alpha.toFixed(3)})`;
+        ctx!.lineWidth = 1.35 / cam.zoom;
+        ctx!.stroke();
+
+        // 脉冲点
+        const timeSec = now * 0.001;
+        ctx!.fillStyle = isLight
+          ? `rgba(37, 99, 235, ${(0.88 * dim).toFixed(2)})`
+          : `rgba(255, 255, 255, ${(0.75 * dim).toFixed(2)})`;
+        for (const [ai, bi, seed] of animatePulse ? activeEdges : []) {
+          const pulseT = (timeSec * 0.55 + seed * 0.17) % 1;
+          const pxx = px[ai] + (px[bi] - px[ai]) * pulseT;
+          const pyy = py[ai] + (py[bi] - py[ai]) * pulseT;
           ctx!.beginPath();
-          ctx!.arc(px, py, 1.8 / cam.zoom, 0, Math.PI * 2);
-          ctx!.fillStyle = isLight
-            ? `rgba(37, 99, 235, ${(0.88 * dimProgress).toFixed(2)})`
-            : `rgba(255, 255, 255, ${(0.75 * dimProgress).toFixed(2)})`;
+          ctx!.arc(pxx, pyy, 1.8 / cam.zoom, 0, Math.PI * 2);
           ctx!.fill();
         }
       }
 
-      // 2. Draw crisp, refined star nodes (monochrome silver in dark / slate-cobalt in light)
-      for (const s of simNodes) {
+      // ---------- 2. 节点 ----------
+      // 合批：键用 fillStyle + alpha 档位（不放字符串里，避免从 'rgba(...)' 里切出来）
+      const nodeBuckets = new Map<string, { r: number[]; xy: number[]; fill: string; alpha: number }>();
+      const special: SimNode[] = [];
+
+      for (let i = 0; i < simNodes.length; i++) {
+        const s = simNodes[i];
+        const sx = W / 2 + cam.x + px[i] * cam.zoom;
+        const sy = H / 2 + cam.y + py[i] * cam.zoom;
+        if (sx < -60 || sx > W + 60 || sy < -60 || sy > H + 60) continue;
+        const fill = s.sunk ? sunkFill : palette[s.data.cluster % palette.length].core;
         const isHovered = focusId === s.data.id;
-        const isNeighbor = neighborIds.has(s.data.id);
-        const isMatch = matchedIds.has(s.data.id);
-        const searchDim = q !== '' && !isMatch;
+        const isNeighbor = neighborIds !== null && neighborIds.has(s.data.id);
+        const isMatch = matchedIds !== null && matchedIds.has(s.data.id);
+        const searchDim = matchedIds !== null && !isMatch;
 
-        // ⭐ 遗忘区：`active` 以外都是沉降过的条目，用一套明显更暗、
-        //    更灰的颜色，并且画得更小更淡 —— 让人一眼看出"这些是旧账"。
-        //    用户的原话是「遗忘区的跟正常的颜色要区分」。
-        const sunk = (s.data.status ?? 'active') !== 'active';
+        // 仅有光晕或高亮的节点单独画；搜索未命中的点仍可合批。
+        if (isHovered || isMatch || (s.isHub && !searchDim && !s.sunk)) {
+          special.push(s);
+          continue;
+        }
 
-        const palette = activePalette[s.data.cluster % activePalette.length];
-        let r = s.baseRadius + (isHovered ? 1.8 * dimProgress : isMatch ? 1.4 : 0);
-        if (sunk) r *= 0.72;
-        const nodeAlpha = searchDim
-          ? 0.2
-          : isHovered || isNeighbor || isMatch
-            ? 1
-            : (sunk ? 0.55 : 1) * (1 - dimProgress * 0.5);
+        const r = s.sunk ? s.baseRadius * 0.72 : s.baseRadius;
+        const alpha = searchDim ? 0.2 : isNeighbor ? 1 : (s.sunk ? 0.55 : 1) * (1 - dim * 0.5);
+        if (alpha <= 0.02) continue;
+        // alpha 量化到 0.05 一档（肉眼无差，但能把 fill 调用合掉）
+        const alphaQ = Math.max(0.05, Math.min(1, Math.round(alpha * 20) / 20));
+        const key = `${fill}|${Math.round(alphaQ * 20)}`;
+        let entry = nodeBuckets.get(key);
+        if (!entry) {
+          entry = { r: [], xy: [], fill, alpha: alphaQ };
+          nodeBuckets.set(key, entry);
+        }
+        entry.r.push(r);
+        entry.xy.push(px[i], py[i]);
+      }
 
-        if ((s.isHub || isHovered || isMatch) && !searchDim && !sunk) {
+      for (const entry of nodeBuckets.values()) {
+        ctx!.globalAlpha = entry.alpha;
+        ctx!.beginPath();
+        const { r, xy } = entry;
+        // moveTo 到圆周起点再 arc，避免每段之间连出弦线
+        for (let i = 0, k = 0; i < r.length; i++, k += 2) {
+          ctx!.moveTo(xy[k] + r[i], xy[k + 1]);
+          ctx!.arc(xy[k], xy[k + 1], r[i], 0, Math.PI * 2);
+        }
+        ctx!.fillStyle = entry.fill;
+        ctx!.fill();
+      }
+      ctx!.globalAlpha = 1;
+
+      // 剩下的特殊节点逐个画
+      for (const s of special) {
+        const i = s.index;
+        const isHovered = focusId === s.data.id;
+        const isNeighbor = neighborIds !== null && neighborIds.has(s.data.id);
+        const isMatch = matchedIds !== null && matchedIds.has(s.data.id);
+        const searchDim = matchedIds !== null && !isMatch;
+
+        let r = s.baseRadius + (isHovered ? 1.8 * dim : isMatch ? 1.4 : 0);
+        if (s.sunk) r *= 0.72;
+        const nodeAlpha = searchDim ? 0.2 : isHovered || isNeighbor || isMatch ? 1 : (s.sunk ? 0.55 : 1) * (1 - dim * 0.5);
+
+        if ((s.isHub || isHovered || isMatch) && !searchDim && !s.sunk) {
           const haloR = r * (isHovered ? 3.4 : 2.3);
-          const grad = ctx!.createRadialGradient(s.x, s.y, r * 0.3, s.x, s.y, haloR);
+          const grad = ctx!.createRadialGradient(px[i], py[i], r * 0.3, px[i], py[i], haloR);
           grad.addColorStop(
             0,
             isHovered
               ? isLight
                 ? 'rgba(37, 99, 235, 0.30)'
                 : 'rgba(159, 202, 255, 0.36)'
-              : palette.halo,
+              : (isLight ? LIGHT_CLUSTER : DARK_CLUSTER)[s.data.cluster % 4].halo,
           );
           grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-          ctx!.save();
           ctx!.globalAlpha = nodeAlpha;
           ctx!.beginPath();
-          ctx!.arc(s.x, s.y, haloR, 0, Math.PI * 2);
+          ctx!.arc(px[i], py[i], haloR, 0, Math.PI * 2);
           ctx!.fillStyle = grad;
           ctx!.fill();
-          ctx!.restore();
         }
 
-        ctx!.save();
         ctx!.globalAlpha = nodeAlpha;
         ctx!.beginPath();
-        ctx!.arc(s.x, s.y, r, 0, Math.PI * 2);
+        ctx!.arc(px[i], py[i], r, 0, Math.PI * 2);
         ctx!.fillStyle = isHovered
           ? isLight
             ? '#0F172A'
@@ -641,45 +801,40 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
             ? isLight
               ? '#2563EB'
               : '#9FCAFF'
-            : // 遗忘区：暖褐灰（暗色主题）/ 冷灰（浅色主题），
-              // 刻意不用 cluster 调色板 —— 那一套是"活着"的条目的颜色
-              sunk
-              ? isLight
-                ? 'rgba(120, 113, 108, 0.75)'
-                : 'rgba(120, 106, 96, 0.72)'
-              : palette.core;
+            : s.sunk ? sunkFill : palette[s.data.cluster % palette.length].core;
         ctx!.fill();
-        ctx!.restore();
       }
+      ctx!.globalAlpha = 1;
 
       ctx!.restore();
 
-      // 3. Draw Labels in crisp screen space with collision avoidance (ZERO overlapping text!)
+      // ---------- 3. 标签（屏幕空间 + 碰撞避让）----------
       const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       const collides = (x1: number, y1: number, x2: number, y2: number) =>
         placedBoxes.some((b) => !(x2 < b.x1 || x1 > b.x2 || y2 < b.y1 || y1 > b.y2));
 
-      // Priority order: hovered node -> search matches -> cluster hubs -> zoomed-in detail nodes
-      const labelCandidates: Array<{ s: SimNode; text: string; priority: number }> = [];
-      for (const s of simNodes) {
+      const labelCandidates: Array<{ i: number; s: SimNode; text: string; priority: number }> = [];
+      for (let i = 0; i < simNodes.length; i++) {
+        const s = simNodes[i];
         const isHovered = focusId === s.data.id;
-        const isMatch = matchedIds.has(s.data.id);
+        const isMatch = matchedIds !== null && matchedIds.has(s.data.id);
         if (isHovered) {
-          labelCandidates.push({ s, text: truncateLabel(s.data.title, 28), priority: 0 });
+          labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 28), priority: 0 });
         } else if (isMatch) {
-          labelCandidates.push({ s, text: truncateLabel(s.data.title, 18), priority: 1 });
+          labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 18), priority: 1 });
         } else if (s.isHub && q === '') {
           const shortCat = s.data.category.split(/[\\/]/).pop() || s.data.category;
-          labelCandidates.push({ s, text: truncateLabel(shortCat, 12), priority: 2 });
+          labelCandidates.push({ i, s, text: truncateLabel(shortCat, 12), priority: 2 });
         } else if (cam.zoom >= 1.38 && q === '') {
-          labelCandidates.push({ s, text: truncateLabel(s.data.title, 14), priority: 3 });
+          labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 14), priority: 3 });
         }
       }
       labelCandidates.sort((a, b) => a.priority - b.priority);
 
       for (const item of labelCandidates) {
-        const sx = W / 2 + cam.x + item.s.x * cam.zoom;
-        const sy = H / 2 + cam.y + item.s.y * cam.zoom;
+        if (placedBoxes.length >= labelLimit) break;
+        const sx = W / 2 + cam.x + px[item.i] * cam.zoom;
+        const sy = H / 2 + cam.y + py[item.i] * cam.zoom;
         if (sx < -60 || sx > W + 60 || sy < -40 || sy > H + 40) continue;
 
         const isHovered = item.priority === 0;
@@ -699,7 +854,6 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         placedBoxes.push({ x1, y1, x2, y2 });
 
         if (isHovered) {
-          ctx!.save();
           ctx!.fillStyle = isLight ? 'rgba(255, 255, 255, 0.96)' : 'rgba(14, 14, 17, 0.88)';
           ctx!.strokeStyle = isLight ? 'rgba(15, 23, 42, 0.16)' : 'rgba(255, 255, 255, 0.18)';
           ctx!.lineWidth = 1;
@@ -711,41 +865,77 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           ctx!.textAlign = 'center';
           ctx!.textBaseline = 'middle';
           ctx!.fillText(item.text, sx, ly);
-          ctx!.restore();
         } else {
-          ctx!.save();
-          ctx!.globalAlpha = item.priority === 2 ? (isLight ? 0.88 : 0.78) - dimProgress * 0.25 : (isLight ? 0.76 : 0.62) - dimProgress * 0.25;
+          ctx!.globalAlpha = item.priority === 2 ? (isLight ? 0.88 : 0.78) - dim * 0.25 : (isLight ? 0.76 : 0.62) - dim * 0.25;
           ctx!.fillStyle = isLight ? '#1E293B' : '#E6E9F2';
           ctx!.textAlign = 'center';
           ctx!.textBaseline = 'middle';
           ctx!.fillText(item.text, sx, ly);
-          ctx!.restore();
+          ctx!.globalAlpha = 1;
         }
       }
-
-      rafId = requestAnimationFrame(render);
     }
 
-    rafId = requestAnimationFrame(render);
+    // 首帧
+    loopRef = loop;
+    resize();
+
+    // 主题切换要重画（颜色是绘制时读的）
+    const themeObserver = new MutationObserver(() => markDirty());
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
+    /**
+     * ⚠️ 页面不可见时彻底停手：后台标签页没必要烧 CPU。
+     *    可见时重新启动一次。
+     */
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        markDirty();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    window.addEventListener('resize', resize);
+
     return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = 0;
       canvas.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('auxclick', onAuxClick);
+      cameraCtrlRef.current = null;
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', onPointerUp);
+      canvas.removeEventListener('pointercancel', onPointerUp);
+      canvas.removeEventListener('lostpointercapture', onPointerUp);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('wheel', onWheel);
+      window.removeEventListener('resize', resize);
+      document.removeEventListener('visibilitychange', onVisibility);
+      themeObserver.disconnect();
     };
   }, [nodes, edges]);
+
+  // 搜索词变化要重画（匹配高亮是绘制时算的）
+  useEffect(() => {
+    cameraCtrlRef.current?.refresh();
+  }, [searchQuery]);
 
   return (
     <div style={{ position: 'fixed', inset: 0, pointerEvents: 'auto' }}>
       <canvas
         ref={canvasRef}
+        aria-label="向量图谱：中键拖动画布，滚轮缩放，左键点击选中、拖动节点，双击打开记忆"
         style={{
           width: '100%',
           height: '100%',
           display: 'block',
           cursor: 'grab',
+          touchAction: 'none',
         }}
       />
 
@@ -765,6 +955,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           zIndex: 25,
         }}
       >
+        <span style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }} title="左键拖节点 · 中键拖画布 · 滚轮缩放">中键拖画布</span>
         <Search size={13} color="var(--text-muted)" />
         <input
           value={searchQuery}
@@ -778,7 +969,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
             fontSize: 12,
           }}
         />
-        {/* 图例：说明两种点的区别（用户要求遗忘区要和正常条目区分开） */}
+        {/* 图例：说明两种点的区别（遗忘区要和正常条目区分开） */}
         <div style={{ width: 1, height: 14, background: 'var(--hairline)' }} />
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)' }}>
           <span

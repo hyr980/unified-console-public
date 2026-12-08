@@ -617,6 +617,12 @@ export function App() {
         resolvedTheme={resolvedTheme}
         onToggleTheme={() => handleThemeChange(resolvedTheme === 'light' ? 'dark' : 'light')}
       />
+      {/*
+        ⭐ UC 折叠动画 + 常驻粒子网格背景。
+        ⚠️ 不能卸载：`done` 之后这层 canvas 显示的是整个工作区**背景**网格
+           （鼠标靠近会有聚光效果），卸掉就没背景了。
+           性能问题在组件内部解决（静止时退出 RAF，指针靠近才重画）。
+      */}
       <UcSplashAndDots
         bootProgress={bootProgress}
         replayKey={replayKey}
