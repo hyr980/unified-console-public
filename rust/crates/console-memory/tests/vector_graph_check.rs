@@ -328,6 +328,100 @@ async fn vector_graph_is_deterministic() {
 }
 
 #[tokio::test]
+async fn vector_graph_includes_sunk_by_default() {
+    // ⚠️ 用户明确要求「连那些已经沉降进遗忘区的也要显示出来」。
+    //    这条盯的就是它：archived / retired / superseded 默认必须出现，
+    //    并且带 includeSunk=0 时确实能被排除掉（正反两面都验）。
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+
+    let seed = |id: i64, title: &str, status: &str| {
+        let blob: Vec<u8> = [1.0f32, 0.0, 0.0, 0.0].iter().flat_map(|x| x.to_le_bytes()).collect();
+        db.execute(
+            "INSERT INTO items(id, rel, title, body, summary, summary_head, category, status, version, origin, domain, indexed_at, mtime, read_count)
+             VALUES (?1, ?2, ?3, 'b', 'b', '', '类目A', ?4, 1, '', 'memory', 1, '2026-12-08', 0)",
+            params![id, format!("mem://类目A/{title}"), title, status],
+        )
+        .expect("插 items 失败");
+        db.execute(
+            "INSERT INTO vectors(item_id, dim, vec) VALUES (?1, 4, ?2)",
+            params![id, blob],
+        )
+        .expect("插 vectors 失败");
+    };
+    seed(1, "在册", "active");
+    seed(2, "已归档", "archived");
+    seed(3, "已退役", "retired");
+    seed(4, "被替代", "superseded");
+    drop(db);
+
+    // 默认：全部 4 条都要在
+    let (code, body) = get(&base, "/vector-graph?neighbors=0").await;
+    assert_eq!(code, 200, "应 200，实际 {code}");
+    let nodes = body["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 4, "默认应包含遗忘区，实际拿到 {nodes:?}");
+    let statuses: Vec<String> = nodes
+        .iter()
+        .map(|n| n["status"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(statuses.contains(&"archived".to_string()), "缺 archived: {statuses:?}");
+    assert!(statuses.contains(&"retired".to_string()), "缺 retired: {statuses:?}");
+    assert!(statuses.contains(&"superseded".to_string()), "缺 superseded: {statuses:?}");
+    assert_eq!(body["projection"]["includeSunk"], true);
+
+    // includeSunk=0：只剩在册的那条
+    let (code2, body2) = get(&base, "/vector-graph?includeSunk=0&neighbors=0").await;
+    assert_eq!(code2, 200);
+    let nodes2 = body2["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes2.len(), 1, "includeSunk=0 只应剩 active，实际 {nodes2:?}");
+    assert_eq!(nodes2[0]["status"], "active");
+}
+
+#[tokio::test]
+async fn vector_graph_is_not_truncated_by_default() {
+    // ⚠️ 用户要求全量显示。原来默认截断到 240 条，库里 2600+ 条时
+    //    感觉就是"静态层怎么这么少"。这条钉住"不传 limit 就全给"。
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+    let total = 260i64;
+    for i in 1..=total {
+        // 每个点方向不同，避免完全重合
+        let a = (i as f32 * 0.37).sin();
+        let b = (i as f32 * 0.71).cos();
+        let mut v = vec![a, b, 0.5, 0.25];
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+        let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        db.execute(
+            "INSERT INTO items(id, rel, title, body, summary, summary_head, category, status, version, origin, domain, indexed_at, mtime, read_count)
+             VALUES (?1, ?2, ?3, 'b', 'b', '', '类目A', 'active', 1, '', 'memory', 1, '2026-12-08', 0)",
+            params![i, format!("mem://类目A/条目{i}"), format!("条目{i}")],
+        )
+        .expect("插 items 失败");
+        db.execute(
+            "INSERT INTO vectors(item_id, dim, vec) VALUES (?1, 4, ?2)",
+            params![i, blob],
+        )
+        .expect("插 vectors 失败");
+    }
+    drop(db);
+
+    let (code, body) = get(&base, "/vector-graph?neighbors=1").await;
+    assert_eq!(code, 200, "应 200，实际 {code}");
+    let nodes = body["nodes"].as_array().expect("nodes");
+    assert_eq!(
+        nodes.len() as i64, total,
+        "不传 limit 应返回全部 {total} 条（原来会被默认截断）"
+    );
+
+    // 显式给 limit 时仍然尊重它
+    let (_, body2) = get(&base, "/vector-graph?limit=50&neighbors=0").await;
+    assert_eq!(body2["nodes"].as_array().map(|a| a.len()), Some(50));
+}
+
+#[tokio::test]
 async fn vector_graph_empty_and_degenerate() {
     let (_tmp, base, mem_dir) = spawn_memory().await;
 

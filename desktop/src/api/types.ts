@@ -108,6 +108,13 @@ export interface GraphMemoryNode {
   cluster: number;
   markdown: string;
   attachments: MemoryAttachment[];
+  /**
+   * 条目状态。`active` 之外（`archived`/`retired`/`superseded`）表示已经沉降进遗忘区。
+   *
+   * ⚠️ 图谱默认把遗忘区也画出来（用户要求"连沉降的也要显示"），
+   *    所以要靠这个字段在渲染时区分颜色，否则看起来和正常条目一样。
+   */
+  status?: string;
 }
 
 export interface GraphMemoryEdge {

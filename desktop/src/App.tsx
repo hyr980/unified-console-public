@@ -235,7 +235,11 @@ export function App() {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
       const [permRes, graphRes, poolRes, handoverRes, metricsRes, mediaRes, instCfg, addr, dotCfg, profs] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
-        fetchMemoryGraph(160),
+        // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
+        //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
+        //    用户看到的就是"静态层怎么这么少"。现在传一个足够大的值让后端全给，
+        //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
+        fetchMemoryGraph(20000),
         fetchPoolItems(300),
         fetchHandoverItems(),
         fetchMemoryRuntimeMetrics(),

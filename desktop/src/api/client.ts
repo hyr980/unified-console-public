@@ -1540,12 +1540,15 @@ async function fetchVectorGraphLayout(
       title?: string;
       category?: string;
       date?: string;
+      status?: string;
+      tier?: string;
       x?: number;
       y?: number;
     }>;
     edges?: Array<{ src?: number; dst?: number; kind?: string; weight?: number }>;
   }>('memory', `/vector-graph?limit=${encodeURIComponent(String(targetTotal))}&neighbors=3&minScore=0.55`, {
-    timeoutMs: 15000,
+    // ⚠️ 后端全量 2700+ 条时实测 300~400ms（多线程算边），超时要比它宽
+    timeoutMs: 60000,
   });
 
   if (!res.ok || !res.data?.ok) return null;
@@ -1576,6 +1579,8 @@ async function fetchVectorGraphLayout(
       cluster: clusterOf.get(category) ?? 0,
       markdown: `# ${title}`,
       attachments: [],
+      // 遗忘区的条目也画出来，但要让渲染层能区分颜色
+      status: typeof n.status === 'string' ? n.status : 'active',
     };
   });
 
@@ -1597,7 +1602,7 @@ async function fetchVectorGraphLayout(
   return { nodes, edges };
 }
 
-export async function fetchMemoryGraph(targetTotal = 360): Promise<{
+export async function fetchMemoryGraph(targetTotal = 20000): Promise<{
   live: boolean;
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];

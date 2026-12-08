@@ -397,15 +397,21 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         const isMatch = matchedIds.has(s.data.id);
         const searchDim = q !== '' && !isMatch;
 
+        // ⭐ 遗忘区：`active` 以外都是沉降过的条目，用一套明显更暗、
+        //    更灰的颜色，并且画得更小更淡 —— 让人一眼看出"这些是旧账"。
+        //    用户的原话是「遗忘区的跟正常的颜色要区分」。
+        const sunk = (s.data.status ?? 'active') !== 'active';
+
         const palette = activePalette[s.data.cluster % activePalette.length];
-        const r = s.baseRadius + (isHovered ? 1.8 * dimProgress : isMatch ? 1.4 : 0);
+        let r = s.baseRadius + (isHovered ? 1.8 * dimProgress : isMatch ? 1.4 : 0);
+        if (sunk) r *= 0.72;
         const nodeAlpha = searchDim
           ? 0.2
           : isHovered || isNeighbor || isMatch
             ? 1
-            : 1 - dimProgress * 0.5;
+            : (sunk ? 0.55 : 1) * (1 - dimProgress * 0.5);
 
-        if ((s.isHub || isHovered || isMatch) && !searchDim) {
+        if ((s.isHub || isHovered || isMatch) && !searchDim && !sunk) {
           const haloR = r * (isHovered ? 3.4 : 2.3);
           const grad = ctx!.createRadialGradient(s.x, s.y, r * 0.3, s.x, s.y, haloR);
           grad.addColorStop(
@@ -438,7 +444,13 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
             ? isLight
               ? '#2563EB'
               : '#9FCAFF'
-            : palette.core;
+            : // 遗忘区：暖褐灰（暗色主题）/ 冷灰（浅色主题），
+              // 刻意不用 cluster 调色板 —— 那一套是"活着"的条目的颜色
+              sunk
+              ? isLight
+                ? 'rgba(120, 113, 108, 0.75)'
+                : 'rgba(120, 106, 96, 0.72)'
+              : palette.core;
         ctx!.fill();
         ctx!.restore();
       }
@@ -569,6 +581,34 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
             fontSize: 12,
           }}
         />
+        {/* 图例：说明两种点的区别（用户要求遗忘区要和正常条目区分开） */}
+        <div style={{ width: 1, height: 14, background: 'var(--hairline)' }} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)' }}>
+          <span
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 999,
+              background: 'var(--text-primary)',
+              opacity: 0.75,
+              display: 'inline-block',
+            }}
+          />
+          <span>在册</span>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)' }}>
+          <span
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 999,
+              background: 'rgba(120, 106, 96, 0.85)',
+              display: 'inline-block',
+            }}
+          />
+          <span>遗忘区</span>
+        </div>
+        <div style={{ width: 1, height: 14, background: 'var(--hairline)' }} />
         {searchQuery && (
           <button className="icon-btn" style={{ width: 20, height: 20 }} onClick={() => setSearchQuery('')}>
             <X size={11} />
