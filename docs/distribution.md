@@ -14,3 +14,12 @@
 当前默认 v3 情绪引擎不读取 `emotion-word-vad.json`；仅当显式切回 `CONSOLE_EMOTION_ENGINE=legacy` 时才可选读取本机模型目录中的该文件。项目不提供该文件，不把其内容编译进程序，也不随包分发；缺文件或格式无效时只使用原有任务信号。旧提交与旧构建仍需按其实际内容核查。
 
 **发布前检查：**分别列出 Git 源码快照与最终 ZIP、EXE 或安装器的文件；用锁文件和实际构建配置列出第三方依赖版本，检查图标和运行时的来源；把应保留的版权、许可证及上游 NOTICE 按条款附带。在干净机器解包检查缺省运行。检查表未完成前，不发布二进制，也不写「全部可分发」。
+
+**怎么核对 Rust 依赖的许可：**别靠在 `Cargo.lock` 里搜 `license` 字段——锁文件根本不记录许可。用 `cargo metadata` 读注册表元数据（这是本机实际会拉到的版本）。下面这条只用 Node，不额外依赖 `jq`（本机并没装）：
+
+```bash
+cargo metadata --format-version 1 --manifest-path rust/Cargo.toml --features console-memory/onnx \
+  | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const j=JSON.parse(s);const m=new Map();for(const p of j.packages){if(p.name.startsWith('console-'))continue;m.set(p.name+' '+p.version,p.license||'NO-LICENSE')}for(const [k,v] of [...m].sort())console.log(v+'\t'+k)})"
+```
+
+重点看两类：`NO-LICENSE`（元数据缺失，必须回源仓库确认）和选项里出现 `GPL` / `AGPL`（若同时给了宽松选项，选宽松那条即不受传染；若只有 GPL，需单独决策）。`0.11.0` 的 `manifolds-rs` 及其传递依赖（`ann-search-rs`、`faer`、`ndarray`、`gemm`、`nano-gemm`、`pulp`、`equator`）全部是 MIT 或 MIT OR Apache-2.0。

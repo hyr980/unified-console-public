@@ -13,6 +13,8 @@
 | [Axum](https://github.com/tokio-rs/axum) / [Tokio](https://tokio.rs/) | 0.7.9 / 1.54.1 | 本机后端 HTTP 接口及异步运行 | 均为 MIT |
 | [Reqwest](https://github.com/seanmonstar/reqwest) / [rusqlite](https://github.com/rusqlite/rusqlite) | 0.12.28 / 0.32.1 | 后端 HTTP 客户端和 SQLite 数据访问 | MIT OR Apache-2.0 / MIT；SQLite 本身单独核对 |
 | [ort](https://github.com/pykeio/ort) / [Tokenizers](https://github.com/huggingface/tokenizers) | 2.0.0-rc.15 / 0.20.4 | 可选 ONNX 向量编码的 Rust 绑定及分词 | MIT OR Apache-2.0 / Apache-2.0 |
+| [manifolds-rs](https://github.com/bixverse/manifolds-rs) / [ann-search-rs](https://github.com/bixverse/ann-search-rs) | 0.11.0 / 0.14.0 | 桌面端「向量图谱」的 UMAP 投影与近邻图构建 | 均为 MIT |
+| [faer](https://codeberg.org/sarah-quinones/faer) / [ndarray](https://github.com/rust-ndarray/ndarray) | 0.24.4 / 0.17.2 | 上述投影用到的线性代数与数组运算（连同上游 `gemm`、`nano-gemm`、`pulp`、`equator`，均为 MIT） | MIT / MIT OR Apache-2.0 |
 
 核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/distribution.md)。
 
