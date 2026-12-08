@@ -14,6 +14,7 @@
 - **办公室会话绑定与归档过滤修复**：修复 DSH 宿主插件（`host/plugin/lib/workspaces.mjs`）未读取 `~/.dsh/storages/workspace.json` 的 `global.archivedSessionIds` 导致已归档会话仍出现在绑定列表的问题；修复 `console-supervisor` `DELETE /bindings` 仅接受 JSON 请求体导致前端 Query 解绑报 `415` 的问题；修复 `/agents/:id/workspaces` 命中空缓存时阻断回退到 `sessions-fallback` 的问题。
 - **记忆库 ONNX 向量增强**：`console-memory` 扩展从 `models_root` 与程序同级目录查找 `onnxruntime.dll`，并补齐静态层全写入/改写入口（`/remember`、`/write`、`/save`、`/edit`、`/buffer/digested`、`/consolidate`、`/tasks/:id/apply`）的即时补向量逻辑（严格跳过 `origin='pool'` 竞争档、`inject_kind='always'` 永久层、交接与非活跃条目）。
 - **接入规范更新**：重写 [4.0 插件标准包](docs/4.0插件标准包/README.md) 与 [通用接入模板](docs/4.0接入候选/README.md) 为 L1（零代码纯 MCP）/ L2（会话与工作区）/ L3（唤醒与记忆钩子）三档通用接入说明。
+- **记忆署名**：新写入的静态记忆、竞争档与交接优先使用成员卡的当前昵称；未配置时回退到宿主名。DSH 不再统一使用固定的默认昵称。打开竞争档、交接页或返回窗口时会重新读取当前署名，不再沿用启动时的列表。
 - **心境注入去重**：DSH、Codex 和 Antigravity 不再因「几分钟前」变化重新注入心境；Codex 和 Antigravity 也会跳过重复心境，有变化或恢复平静时只更新一次。桌面仍显示时间。
 - **情绪系统 v3**：情绪引擎重写为结构化事实状态机，拆成输入、判定、状态、输出四层；按 `(session_id, check_key)` 维护跨轮阻塞，同一稳定键反复失败才累计挫败，修通才如释重负，不再按工具调用次数推断「疲惫」。状态按成员隔离在 `<memory_dir>/emotion/<agentId>.db` 的 `emo3_*` 表，默认不读情绪词表、保持单行自然中文输出、平静时不注入。同一回合轮次边界改挂宿主真结束事件，修掉此前情绪数据整体错一格的问题。引擎由 `CONSOLE_EMOTION_ENGINE` 单开关控制（`v3` 默认／`legacy` 秒级回退／`off` 总闸），旧 `emo2_*` 表不改不删。迁移与回退步骤见 [情绪 v3 迁移说明](docs/emotion-v3-migration.md)。
 - **桌面端向量图谱**：使用静态层真实向量，优先 UMAP 投影，PCA 兜底，按余弦相似度连边。默认包含有向量的遗忘区节点，以单独配色显示；向量接口不可用时回退到类目布局。修复首屏画布尺寸、缩放与命中位置不一致的问题，打开或重置时自动适配画面，静止后停止重绘。

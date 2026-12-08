@@ -15,6 +15,8 @@ import {
 } from 'lucide-react';
 import {
   fetchMemoryItemDetail,
+  fetchHandoverItems,
+  fetchPoolItems,
   openExternalPath,
   saveMemoryLifecycleConfig,
   triggerMemoryMaintTask,
@@ -52,8 +54,6 @@ interface MemoryPageProps {
   permanentMemos: PermanentMemo[];
   graphNodes: GraphMemoryNode[];
   graphEdges: GraphMemoryEdge[];
-  poolItems: PoolMemoryItem[];
-  handoverItems: HandoverItem[];
   runtimeMetrics: MemoryRuntimeMetrics;
   onUpdateRuntimeMetrics: (next: MemoryRuntimeMetrics) => void;
   onNotify: (msg: string) => void;
@@ -77,13 +77,45 @@ export function MemoryPage({
   permanentMemos,
   graphNodes,
   graphEdges,
-  poolItems,
-  handoverItems,
   runtimeMetrics,
   onUpdateRuntimeMetrics,
   onNotify,
 }: MemoryPageProps) {
   const [subView, setSubView] = useState<'graph' | 'pool' | 'handover'>('graph');
+  const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
+  const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
+
+  // Refresh only the visible list, not the graph projection. Do not replace
+  // previous results on a temporary outage or after leaving the tab.
+  useEffect(() => {
+    if (subView === 'graph') return;
+    let cancelled = false;
+    let inFlight = false;
+    const refresh = async () => {
+      if (cancelled || inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        if (subView === 'pool') {
+          const result = await fetchPoolItems(300);
+          if (!cancelled && result.live) setPoolItems(result.items);
+        } else {
+          const result = await fetchHandoverItems();
+          if (!cancelled && result.live) setHandoverItems(result.items);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    const refreshOnReturn = () => { void refresh(); };
+    refreshOnReturn();
+    window.addEventListener('focus', refreshOnReturn);
+    document.addEventListener('visibilitychange', refreshOnReturn);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refreshOnReturn);
+      document.removeEventListener('visibilitychange', refreshOnReturn);
+    };
+  }, [subView]);
   const [metricsExpanded, setMetricsExpanded] = useState(true);
   const [sinkDraft, setSinkDraft] = useState(runtimeMetrics.sinkPct);
   const [needDraft, setNeedDraft] = useState(runtimeMetrics.refineNoteCount);

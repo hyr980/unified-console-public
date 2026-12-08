@@ -88,6 +88,31 @@ fn resolve_author(headers: &HeaderMap) -> (Option<String>, Option<String>) {
     (raw_id, name)
 }
 
+/// Resolve the display name at write time, independent of a long-lived MCP
+/// client's cached header. The member card never changes the author ID.
+fn resolve_write_author(
+    data_root: &std::path::Path,
+    headers: &HeaderMap,
+) -> (Option<String>, Option<String>) {
+    let (id, header_name) = resolve_author(headers);
+    let Some(id) = id else {
+        return (None, None);
+    };
+    let profile_name = std::fs::read(data_root.join("desktop").join("member-profiles.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+        .and_then(|profiles| {
+            profiles.get(&id)?.get("nick")?.as_str().map(str::trim)
+                .filter(|s| !s.is_empty()).map(str::to_owned)
+        });
+    let name = profile_name.or_else(|| {
+        console_shared::store::ControlStore::new(data_root).get_agent(&id)
+            .map(|agent| agent.host_name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+    }).or(header_name).unwrap_or_else(|| id.clone());
+    (Some(id), Some(name))
+}
+
 /// Exact Node.js authorization rule for `/bucket/*` and `/agent/budget`:
 ///   - If `?agentId=` or `?agent=` is specified: MUST provide valid `x-console-internal` (else 403 `internal-token-required`),
 ///     and normalized id must be valid (else 400 `invalid-agent-id`).
@@ -1425,7 +1450,7 @@ async fn handle_remember(
         .map(|s| s.trim().chars().take(80).collect::<String>())
         .unwrap_or(first_line);
 
-    let (hdr_id, hdr_name) = resolve_author(&headers);
+    let (hdr_id, hdr_name) = resolve_write_author(&st.paths.data_root, &headers);
     let by = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
     let now = Utc::now().timestamp_millis();
     let today = Utc::now().format("%Y-%m-%d").to_string();
@@ -1706,7 +1731,7 @@ async fn handle_pool_post(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let (hdr_id, hdr_name) = resolve_author(&headers);
+    let (hdr_id, hdr_name) = resolve_write_author(&st.paths.data_root, &headers);
     let ws = body
         .get("workspace")
         .or_else(|| body.get("workspace_key"))
@@ -3678,3 +3703,31 @@ fn not_found_fallthrough(path: &str) -> Response {
 }
 
 
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+
+    #[test]
+    fn current_member_nickname_overrides_a_stale_client_name_without_changing_id() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles_dir = root.path().join("desktop");
+        std::fs::create_dir(&profiles_dir).unwrap();
+        let profile_file = profiles_dir.join("member-profiles.json");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-mem3-agent", "demo-host".parse().unwrap());
+        headers.insert("x-mem3-agent-name-b64", "T2xkIE5hbWU=".parse().unwrap());
+
+        let store = console_shared::store::ControlStore::new(root.path());
+        std::fs::create_dir_all(store.agents_file().parent().unwrap()).unwrap();
+        store.upsert_agent("demo-host", None, None, None, Some("Demo Host"), None, None, None).unwrap();
+        assert_eq!(resolve_write_author(root.path(), &headers), (Some("demo-host".into()), Some("Demo Host".into())));
+
+        for nick in ["First Nick", "Updated Nick"] {
+            std::fs::write(&profile_file, json!({"demo-host": {"nick": nick}}).to_string()).unwrap();
+            assert_eq!(resolve_write_author(root.path(), &headers), (Some("demo-host".into()), Some(nick.into())));
+        }
+        headers.remove("x-mem3-agent");
+        assert_eq!(resolve_write_author(root.path(), &headers), (None, None));
+    }
+}

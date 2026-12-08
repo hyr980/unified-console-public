@@ -6,7 +6,6 @@ import {
   closeOfficeTask,
   ensureAllServices,
   fetchControlLogs,
-  fetchHandoverItems,
   fetchMediaState,
   fetchMemoryGraph,
   fetchMemoryRuntimeMetrics,
@@ -16,7 +15,6 @@ import {
   fetchOfficeMessages,
   fetchOfficeTasks,
   fetchPermanentMemos,
-  fetchPoolItems,
   getInstanceConfig,
   INITIAL_LOGS,
   INITIAL_MEDIA,
@@ -44,7 +42,6 @@ import type {
   AppSettings,
   GraphMemoryEdge,
   GraphMemoryNode,
-  HandoverItem,
   LogEntry,
   MediaState,
   MemberProfileMap,
@@ -56,7 +53,6 @@ import type {
   OfficeMessage,
   OfficeTask,
   PermanentMemo,
-  PoolMemoryItem,
   ServiceId,
   ServiceStatusItem,
 } from './api/types';
@@ -111,8 +107,6 @@ export function App() {
   const [permanentMemos, setPermanentMemos] = useState<PermanentMemo[]>([]);
   const [graphNodes, setGraphNodes] = useState<GraphMemoryNode[]>([]);
   const [graphEdges, setGraphEdges] = useState<GraphMemoryEdge[]>([]);
-  const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
-  const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
   const [memoryMetrics, setMemoryMetrics] = useState<MemoryRuntimeMetrics>({
     totalHours: 0,
     sessionMs: 0,
@@ -233,15 +227,13 @@ export function App() {
 
     if (full) {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
-      const [permRes, graphRes, poolRes, handoverRes, metricsRes, mediaRes, instCfg, addr, dotCfg, profs] = await Promise.all([
+      const [permRes, graphRes, metricsRes, mediaRes, instCfg, addr, dotCfg, profs] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
         // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
         //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
         //    用户看到的就是"静态层怎么这么少"。现在传一个足够大的值让后端全给，
         //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
         fetchMemoryGraph(20000),
-        fetchPoolItems(300),
-        fetchHandoverItems(),
         fetchMemoryRuntimeMetrics(),
         fetchMediaState(),
         getInstanceConfig(),
@@ -259,8 +251,6 @@ export function App() {
         setGraphNodes(graphRes.nodes);
         setGraphEdges(graphRes.edges);
       }
-      if (poolRes.live) setPoolItems(poolRes.items);
-      if (handoverRes.live) setHandoverItems(handoverRes.items);
       if (metricsRes.live) setMemoryMetrics(metricsRes.metrics);
       if (mediaRes.live) {
         setMedia((prev) => ({
@@ -690,8 +680,6 @@ export function App() {
           permanentMemos={permanentMemos}
           graphNodes={graphNodes}
           graphEdges={graphEdges}
-          poolItems={poolItems}
-          handoverItems={handoverItems}
           runtimeMetrics={memoryMetrics}
           onUpdateRuntimeMetrics={setMemoryMetrics}
           onNotify={notify}

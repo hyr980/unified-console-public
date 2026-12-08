@@ -18,12 +18,14 @@
 
 | 宿主 | 默认 `agentId` | 适配器目录 | 会话发现 & 唤醒方式 |
 | --- | --- | --- | --- |
-| **DeepSeek Harness (DSH)** | `fish`（注意不是 `deepseek`） | [`host/plugin/`](../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
+| **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
 | **Antigravity** | `antigravity` | [`host/antigravity/`](../host/antigravity/README.md) | 走本地 `wakeQueueDb`（`queue_1.sqlite` `direct-queue`）唤醒；`GET /overview` 中 `hosts` 为 `{}` 属正常 |
 | **Codex** | `codex` | [`host/codex/`](../host/codex/README.md) | 向控制面登记 `wakeQueueDb` 后走 `direct-queue` 唤醒；`hosts` 为 `{}` 属正常。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
 
-3. 在宿主里打开一个测试会话并完成绑定（在办公室成员卡点「绑定」选具体工作区与会话）。若会话列表为空：DSH 先核对 `host/plugin` 是否已加载且 `agentId` 为 `fish`；Antigravity/Codex 先核对 `host/` 插件安装与会话目录环境变量。
+3. 在宿主里打开一个测试会话并完成绑定（在办公室成员卡点「绑定」选具体工作区与会话）。若会话列表为空：DSH 先核对 `host/plugin` 是否已加载，以及它登记的成员 ID 和成员卡是否一致；Antigravity/Codex 先核对 `host/` 插件安装与会话目录环境变量。
 4. 先测主动读消息，再按各自宿主 README 在隔离实例用一条定向消息验收：排队、目标会话启动、读到正文是三个结果。
+
+成员 ID 用来绑定会话，不随改昵称而变化。新写入的记忆、竞争档和交接，优先按同一成员 ID 读取办公室成员卡的昵称；没设置时使用宿主名（拿不到宿主名时使用接入层提供的名字，再兜底成员 ID）。修改昵称只影响此后写入的记录。
 
 现有三家适配器依赖各自宿主版本。Codex 的工具入口不会自己变成唤醒守护进程；反重力安装脚本有自己的预设，要先核对端口和数据根；DSH 用宿主自己的插件加载方式。不要把旧联调记录里的命令直接复制到日常配置。可按[第一次协作](第一次协作.md)先跑最低门槛的一条消息。
 

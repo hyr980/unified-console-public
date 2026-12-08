@@ -59,7 +59,7 @@ const DEFAULTS = {
    * 推导规则见 `shared/identity.mjs`：`the coding assistant.exe` ⇒ `the-coding-assistant`
    */
   agentId: '',
-  nick: '维护 Agent',
+  nick: '',
   model: 'deepseek-v4.1-flash',
   /** 控制面地址。开发实例改成 http://127.0.0.1:29395 */
   consoleUrl: 'http://127.0.0.1:19395',
@@ -308,6 +308,7 @@ export function apply(ctx, rawConfig) {
   }
   /** 这一轮有没有"宿主凭据"（能向控制面证明自己在哪个宿主里） */
   cfg.hasHostProof = !!cfg.hostName
+  cfg.nick = String(cfg.nick ?? '').trim() || cfg.hostName || cfg.agentId
 
   const say = (...a) => { if (cfg.verbose) console.log('[console-host]', ...a) }
   const warn = (...a) => console.warn('[console-host]', ...a)
