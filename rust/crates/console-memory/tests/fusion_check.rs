@@ -19,7 +19,41 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-const MODELS: &str = "D:/统一控制台/backend/memory/models";
+/// 模型根。
+///
+/// ⚠️ 2026-12-08 改：原来写死 `D:/统一控制台/backend/memory/models`。
+///    旧库当天删除后这批测试全红 —— 红得对（文件确实不在了），
+///    但原因是路径过期，不是融合逻辑坏了。改成跟随环境变量，
+///    没设时用当前仓库布局（`<仓库>/local/models`）。
+fn models_root() -> String {
+    if let Ok(v) = std::env::var("CONSOLE_MODELS_ROOT") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    // 测试二进制在 `<仓库>/rust/target/release/…`，往上四级是仓库根
+    let mut p = std::env::current_exe().unwrap_or_default();
+    for _ in 0..4 {
+        p.pop();
+    }
+    format!("{}/local/models", p.to_string_lossy().replace('\\', "/"))
+}
+
+/// 仓库根（找 onnxruntime.dll 用）
+fn repo_root() -> String {
+    if let Ok(v) = std::env::var("CONSOLE_REPO_ROOT") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    let mut p = std::env::current_exe().unwrap_or_default();
+    for _ in 0..4 {
+        p.pop();
+    }
+    p.to_string_lossy().replace('\\', "/")
+}
 
 /// 全局锁：这批测试要用环境变量，必须串行
 fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -31,7 +65,7 @@ fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
 
 /// 模型是否真的在（不在就直接 panic，不跳过）
 fn require_models() {
-    let p = PathBuf::from(MODELS).join("bge-small-zh-v1.5/onnx/model_quantized.onnx");
+    let p = PathBuf::from(models_root()).join("bge-small-zh-v1.5/onnx/model_quantized.onnx");
     assert!(
         p.exists(),
         "找不到模型文件 {}。这条测试**不能跳过** —— 跳过会让\"向量融合坏了\"看不出来。\
@@ -127,7 +161,7 @@ fn urlencoding(s: &str) -> String {
 async fn 编码器必须可用否则本文件无意义() {
     let _g = serial_lock();
     require_models();
-    std::env::set_var("CONSOLE_MODELS_ROOT", MODELS);
+    std::env::set_var("CONSOLE_MODELS_ROOT", models_root());
 
     let (_tmp, base) = spawn_with(|db| {
         seed(db, 1, "随便一条", "正文", &[1.0, 0.0, 0.0]);
@@ -149,7 +183,7 @@ async fn 编码器必须可用否则本文件无意义() {
 async fn 向量分数真的参与了融合() {
     let _g = serial_lock();
     require_models();
-    std::env::set_var("CONSOLE_MODELS_ROOT", MODELS);
+    std::env::set_var("CONSOLE_MODELS_ROOT", models_root());
 
     // ⚠️⚠️ 造数据必须用**真实编码出来的 512 维向量**。
     //
@@ -160,8 +194,8 @@ async fn 向量分数真的参与了融合() {
     //    ⇒ 用真编码器算出向量再塞进库，这样维度与语义都对得上。
     let enc = |t: &str| -> Vec<f32> {
         console_memory::encoder::encode(
-            std::path::Path::new("D:/统一控制台-rust"),
-            std::path::Path::new(MODELS),
+            std::path::Path::new(&repo_root()),
+            std::path::Path::new(&models_root()),
             t,
         )
         .expect("编码失败")

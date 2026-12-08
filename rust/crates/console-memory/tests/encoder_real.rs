@@ -30,15 +30,44 @@
 use console_memory::encoder;
 use std::path::Path;
 
-/// 生产环境的两条路径（模型与 ONNX 动态库都在这里）
-const REPO: &str = "D:/统一控制台-rust";
-const MODELS: &str = "D:/统一控制台/backend/memory/models";
+/// 生产环境的两条路径（模型与 ONNX 动态库都在这里）。
+///
+/// ⚠️ 2026-12-08 改：原来写死 `D:/统一控制台-rust` 与
+///    `D:/统一控制台/backend/memory/models`。旧库当天被删除后，
+///    「动态库必须找得到」这条防假通过闸门立刻红了 —— 它红得对（确实找不到），
+///    但原因不是能力缺失，是路径过期。改成跟随环境变量，
+///    没设时用当前仓库布局（模型都在 `<仓库>/local/models`）。
+fn repo_root() -> String {
+    std::env::var("CONSOLE_REPO_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            // 测试二进制在 `<仓库>/rust/target/release/…`，往上四级就是仓库根
+            let mut p = std::env::current_exe().unwrap_or_default();
+            for _ in 0..4 {
+                p.pop();
+            }
+            p.to_string_lossy().replace('\\', "/")
+        })
+}
+
+fn models_root() -> String {
+    std::env::var("CONSOLE_MODELS_ROOT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("{}/local/models", repo_root()))
+}
 
 fn ready() -> bool {
-    let ok_model = Path::new(MODELS).join("bge-small-zh-v1.5/onnx/model_quantized.onnx").exists();
-    let dylib = encoder::find_onnxruntime(Path::new(REPO));
+    let models = models_root();
+    let repo = repo_root();
+    let ok_model = Path::new(&models)
+        .join("bge-small-zh-v1.5/onnx/model_quantized.onnx")
+        .exists();
+    // 动态库既可能在模型根，也可能在别处（两者查找口径不同，都要认）
+    let dylib = encoder::find_onnxruntime_in(Path::new(&repo), Path::new(&models));
     if !ok_model {
-        eprintln!("⚠️ 跳过：找不到模型文件（{MODELS}）");
+        eprintln!("⚠️ 跳过：找不到模型文件（{models}）");
         return false;
     }
     if dylib.is_none() {
@@ -59,7 +88,7 @@ fn ready() -> bool {
 ///    谁在别的机器上跑，缺文件会立刻红，而不是安静地假装通过。
 #[test]
 fn 动态库必须找得到() {
-    let p = encoder::find_onnxruntime(Path::new(REPO));
+    let p = encoder::find_onnxruntime_in(Path::new(&repo_root()), Path::new(&models_root()));
     assert!(
         p.is_some(),
         "找不到 onnxruntime.dll。这不是'跳过'，是能力缺失：\
@@ -73,8 +102,10 @@ fn 编码器能载入并产出向量() {
     if !ready() {
         return;
     }
-    let repo = Path::new(REPO);
-    let models = Path::new(MODELS);
+    let repo_s = repo_root();
+    let models_s = models_root();
+    let repo = Path::new(&repo_s);
+    let models = Path::new(&models_s);
 
     let v = match encoder::encode(repo, models, "桌面控制坐标失真") {
         Ok(v) => v,
@@ -105,8 +136,10 @@ fn 语义相近的余弦要明显更高() {
     if !ready() {
         return;
     }
-    let repo = Path::new(REPO);
-    let models = Path::new(MODELS);
+    let repo_s = repo_root();
+    let models_s = models_root();
+    let repo = Path::new(&repo_s);
+    let models = Path::new(&models_s);
 
     let a = encoder::encode(repo, models, "沙箱里 pwsh 报 EPERM 权限不足").expect("编码 a 失败");
     let near = encoder::encode(repo, models, "沙箱权限被拒，命令跑不起来").expect("编码 near 失败");
@@ -125,7 +158,7 @@ fn 语义相近的余弦要明显更高() {
 
 #[test]
 fn 状态能说清能不能用() {
-    let s = encoder::status(Path::new(REPO), Path::new(MODELS));
+    let s = encoder::status(Path::new(&repo_root()), Path::new(&models_root()));
     println!("encoder status = {s}");
     assert!(s.get("compiledWithOnnx").is_some());
     // 这份构建应当带 onnx（本测试文件只在 --features onnx 下有意义）

@@ -265,6 +265,8 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/logs", get(handle_logs))
         .route("/audit", get(handle_audit))
         .route("/vectors", get(handle_vectors))
+        // `/vector-graph`：桌面端向量图谱的真实语义布局（PCA 坐标 + 余弦近邻边）
+        .route("/vector-graph", get(handle_vector_graph))
         .route("/retrievers", get(handle_retrievers))
         .route("/selfrecall", get(handle_selfrecall))
         // ─────────────────── 热度 / 遗忘曲线 / 多维检索 / 向量回填（正本见各模块）───────────────────
@@ -3165,6 +3167,15 @@ async fn handle_audit(
 async fn handle_vectors(State(st): State<MemoryState>) -> Response {
     let main = st.main_db.lock().unwrap();
     readonly::handle_vectors(&main)
+}
+
+/// `/vector-graph` —— 桌面端向量图谱的数据源（真实向量投影 + 余弦近邻边）
+async fn handle_vector_graph(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let main = st.main_db.lock().unwrap();
+    readonly::handle_vector_graph(&main, &q)
 }
 
 /// `/retrievers` —— 不是探测本机能力，是"注册表里注册了什么"（恒定两条）

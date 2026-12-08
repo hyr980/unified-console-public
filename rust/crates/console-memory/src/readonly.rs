@@ -37,7 +37,7 @@ use chrono::Local;
 use console_shared::address::address_template;
 use rusqlite::{Connection, Row};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // ─────────────────────────── 公共小工具 ───────────────────────────
@@ -1653,6 +1653,415 @@ pub fn handle_vectors(main: &Connection) -> Response {
         Err(_) => return sql_type_mismatch(),
     }
     Json(json!({ "ok": true, "coverage": coverage })).into_response()
+}
+
+// ─────────────────────────── /vector-graph ───────────────────────────
+
+/// `/vector-graph` —— 给桌面端「向量图谱」用的真实语义布局。
+///
+/// 为什么要有它：原来的图谱拿 `/list` 的类目清单，用 golden-angle 螺旋算坐标，
+/// 边是按类目顺序/字符串前缀连的，**一条向量都没用上**（名字叫「向量图谱」而已）。
+/// 这个接口把库里真实的 512 维向量取出来，做一次 PCA 投影到二维当坐标，
+/// 再按余弦相似度连边 —— 图上距离和连线才真的表示语义远近。
+///
+/// ⚠️ 三条约束：
+///   ① **PCA 而不是 t-SNE/UMAP**：后两者要额外依赖且迭代不可控，
+///      而这里的目标只是"相对位置能看出聚类"，前两个主成分足够。
+///   ② **投影必须确定性**：同样的库跑两次要给同一个布局，否则每次刷新图都在跳。
+///      幂迭代的初始向量固定为全 1 再正交化，不用随机数。
+///   ③ **不能拖垮前端**：节点数封顶 `limit`，边只连每个节点的近邻，
+///      避免 O(n²) 的边把画布压死（n=300 时全连接是 4.5 万条）。
+///
+/// 参数：`limit`（节点上限，默认 240，最高 800）、`neighbors`（每点近邻数，默认 3，最高 8）、
+/// `minScore`（连边的最低余弦，默认 0.55）。
+pub fn handle_vector_graph(main: &Connection, q: &HashMap<String, String>) -> Response {
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(240)
+        .clamp(1, 800);
+    let neighbors = q
+        .get("neighbors")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(0, 8);
+    let min_score = q
+        .get("minScore")
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.55)
+        .clamp(0.0, 1.0);
+
+    // 取带向量的活跃条目（复用 vector::load_vectors 的同一套过滤口径：
+    // 竞争档 origin='pool' 与 archived 都不进，保证和检索看到的是同一批数据）。
+    let rows = match crate::vector::load_vectors(main) {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    if rows.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "nodes": [],
+            "edges": [],
+            "projection": { "method": "pca", "dim": 2, "dimIn": 0 },
+            "took": { "items": 0 },
+        }))
+        .into_response();
+    }
+
+    // 取前 limit 条。按 id 排序保证同样的库存得到同样的节点集合（确定性）。
+    let mut picked: Vec<&crate::vector::VecRow> = rows.iter().collect();
+    picked.sort_by_key(|r| r.id);
+    picked.truncate(limit);
+
+    // 维度取众数，避免混入不同模型算的向量把投影拉歪
+    let mut dim_count: HashMap<usize, usize> = HashMap::new();
+    for r in &picked {
+        *dim_count.entry(r.vec.len()).or_insert(0) += 1;
+    }
+    let dim = dim_count
+        .into_iter()
+        .max_by_key(|(d, c)| (*c, *d))
+        .map(|(d, _)| d)
+        .unwrap_or(0);
+    picked.retain(|r| r.vec.len() == dim && dim > 0);
+
+    if picked.is_empty() || dim < 2 {
+        return Json(json!({
+            "ok": true,
+            "nodes": [],
+            "edges": [],
+            "projection": { "method": "pca", "dim": 2, "dimIn": dim },
+            "took": { "items": 0 },
+        }))
+        .into_response();
+    }
+
+    let n = picked.len();
+
+    // 中心化：PCA 前必须先减均值，否则第一主成分会被"整体偏移"占掉
+    let mut mean = vec![0.0f64; dim];
+    for r in &picked {
+        for i in 0..dim {
+            mean[i] += r.vec[i] as f64;
+        }
+    }
+    for m in mean.iter_mut() {
+        *m /= n as f64;
+    }
+
+    let centered: Vec<Vec<f64>> = picked
+        .iter()
+        .map(|r| (0..dim).map(|i| r.vec[i] as f64 - mean[i]).collect())
+        .collect();
+
+    // 幂迭代求前两个主成分方向。
+    //
+    // ⚠️⚠️ 两个反直觉的坑，都是被测试抓出来的（别凭直觉改回去）：
+    //
+    //   ① **第二个主成分必须先 deflate**：只把结果正交化是不够的。
+    //      若矩阵里第一主成分压倒性大，幂迭代每一步都会重新把方向拽回第一主成分，
+    //      最后的"正交化"只作用在那条已经被污染的向量上 ⇒ 第二主成分是错的。
+    //      正确做法是先减掉 v1*v1ᵀ 的分量再迭代。
+    //
+    //   ② **初始向量不能带结构**：我第一版用 `(i+idx)%3==0 ? 1 : 小值` 造初值，
+    //      结果初值在"两个簇的分量"上恰好都有权重，幂迭代收敛到两簇的混合方向，
+    //      把两个原本正交的簇投到了奇怪的位置（测试里同簇距离反而比跨簇还大）。
+    //      初值要保持"无特殊方向"，同时又要确定性 —— 用与维度相关的小步长序列即可。
+    //
+    // 求出的主成分按特征值降序排列，坐标轴才对得上"最大方差方向"。
+    let mut comps: Vec<Vec<f64>> = Vec::new();
+    let mut eigvals: Vec<f64> = Vec::new();
+    let mut degenerate = false;
+    for comp_idx in 0..2 {
+        // 确定性初值：不偏向任何一维（第 i 维给 1 + i 的小扰动，归一化后近似均匀）
+        let mut v: Vec<f64> = (0..dim).map(|i| 1.0 + (i as f64) * 1e-3).collect();
+        normalize(&mut v);
+        if comp_idx > 0 && !comps.is_empty() {
+            make_orthogonal(&mut v, &comps);
+            normalize(&mut v);
+        }
+
+        for _ in 0..80 {
+            // deflate：求第二个主成分时，先把已有主成分方向的分量从数据里减掉
+            let mut proj = vec![0.0f64; n];
+            for (row_idx, row) in centered.iter().enumerate() {
+                let mut s = 0.0;
+                for i in 0..dim {
+                    s += row[i] * v[i];
+                }
+                proj[row_idx] = s;
+            }
+            let mut w = vec![0.0f64; dim];
+            for (row_idx, row) in centered.iter().enumerate() {
+                let p = proj[row_idx];
+                for i in 0..dim {
+                    w[i] += row[i] * p;
+                }
+            }
+            // 每步都投影掉已有主成分，而不是最后才做一次。
+            // ⭐ 这一行是整段 PCA 里最关键的一行：实测把它删掉，
+            //    `vector_graph_handles_dominant_cluster` 立刻报
+            //    「两轴几乎完全共线（r²=1.000000）」—— 即第二主成分塌回第一主成分。
+            make_orthogonal(&mut w, &comps);
+            // 先判零向量再归一化：零向量正交化后可能整条变 0，
+            // 而 `normalize` 对零向量是"保持原样"，会让 comp2 静默变成全零
+            // （图上所有点 y 相同，不报错，极难发现）。
+            let wnorm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !(wnorm > 1e-12) {
+                degenerate = true;
+                break;
+            }
+            for x in w.iter_mut() {
+                *x /= wnorm;
+            }
+            let mut delta = 0.0;
+            for i in 0..dim {
+                delta += (w[i] - v[i]).abs();
+            }
+            v = w;
+            if delta < 1e-10 {
+                break;
+            }
+        }
+
+        // 记录特征值（Rayleigh 商），用于按重要性排序
+        let mut lam = 0.0f64;
+        for row in &centered {
+            let mut s = 0.0;
+            for i in 0..dim {
+                s += row[i] * v[i];
+            }
+            lam += s * s;
+        }
+        comps.push(v);
+        eigvals.push(lam);
+    }
+
+    // 按特征值降序排列：保证第一坐标轴是方差最大的方向（第一个主成分）
+    let mut order: Vec<usize> = (0..comps.len()).collect();
+    order.sort_by(|&a, &b| {
+        eigvals[b]
+            .partial_cmp(&eigvals[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let comps: Vec<Vec<f64>> = order.into_iter().map(|i| comps[i].clone()).collect();
+
+    // 投影到二维。
+    //
+    // ⚠️ comp2 可能是零向量或不存在（见上面 `degenerate` 那段：数据里第二方向
+    //    的方差小到正交化后就没了）。直接用会让所有点的 y 变成同一个值 ——
+    //    图上看就是一条横线，而且**不报错**。
+    //    这时改用「数据里方差第二大的**标准基**方向」当兜底：
+    //    它至少能把"在和主方向不同的维度上有差别的点"摊开。
+    let mut comp2 = comps.get(1).cloned().unwrap_or_else(|| vec![0.0; dim]);
+    let comp2_norm = comp2.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !(comp2_norm > 1e-12) {
+        degenerate = true;
+        // 在 comp1 之外找方差最大的标准基方向
+        let mut best_dim = 0usize;
+        let mut best_var = -1.0f64;
+        for d in 0..dim {
+            // 跳过与 comp1 重合的轴，否则兜底方向还是同一条线
+            if comps[0][d].abs() > 0.9 {
+                continue;
+            }
+            let mut var = 0.0;
+            for row in &centered {
+                var += row[d] * row[d];
+            }
+            if var > best_var {
+                best_var = var;
+                best_dim = d;
+            }
+        }
+        comp2 = vec![0.0; dim];
+        comp2[best_dim] = 1.0;
+    } else {
+        for x in comp2.iter_mut() {
+            *x /= comp2_norm;
+        }
+    }
+
+    let mut points: Vec<(f64, f64)> = Vec::with_capacity(n);
+    for row in &centered {
+        let mut a = 0.0;
+        let mut b = 0.0;
+        for i in 0..dim {
+            a += row[i] * comps[0][i];
+            b += row[i] * comp2[i];
+        }
+        points.push((a, b));
+    }
+
+    // 归一化到 [0,1]。渲染层的 x/y 就是按这个区间设计的。
+    let (mut minx, mut maxx) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (a, b) in &points {
+        minx = minx.min(*a);
+        maxx = maxx.max(*a);
+        miny = miny.min(*b);
+        maxy = maxy.max(*b);
+    }
+    let spanx = (maxx - minx).max(1e-12);
+    let spany = (maxy - miny).max(1e-12);
+
+    // 取标题与类目（渲染层要显示，也用于前端保留原有的按类目着色）
+    let meta = match load_graph_meta(main, &picked) {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    let nodes: Vec<Value> = picked
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            let (a, b) = points[idx];
+            // 留 0.05 边距，跟原来前端的 clamp 区间一致，免得出界被裁掉
+            let x = 0.05 + 0.90 * ((a - minx) / spanx);
+            let y = 0.05 + 0.90 * ((b - miny) / spany);
+            let m = meta.get(&r.id);
+            json!({
+                "id": r.id,
+                "title": m.map(|x| x.0.clone()).unwrap_or_else(|| r.title.clone()),
+                "category": m.map(|x| x.1.clone()).unwrap_or_default(),
+                "date": m.map(|x| x.2.clone()).unwrap_or_default(),
+                "x": x,
+                "y": y,
+                "dim": r.vec.len(),
+            })
+        })
+        .collect();
+
+    // 余弦近邻边：每个点只连最相似的 neighbors 个，且要求双向不重复、分数过线
+    let mut edges: Vec<Value> = Vec::new();
+    let mut seen_edge: HashSet<(i64, i64)> = HashSet::new();
+    if neighbors > 0 {
+        for i in 0..n {
+            let mut scored: Vec<(f32, usize)> = Vec::with_capacity(n.saturating_sub(1));
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let s = crate::vector::cosine(&picked[i].vec, &picked[j].vec);
+                if s >= min_score {
+                    scored.push((s, j));
+                }
+            }
+            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (s, j) in scored.into_iter().take(neighbors) {
+                let (a_id, b_id) = (picked[i].id, picked[j].id);
+                let key = if a_id < b_id { (a_id, b_id) } else { (b_id, a_id) };
+                if !seen_edge.insert(key) {
+                    continue;
+                }
+                edges.push(json!({
+                    "src": a_id,
+                    "dst": b_id,
+                    "kind": "semantic",
+                    "weight": (s as f64 * 1000.0).round() / 1000.0,
+                }));
+            }
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "nodes": nodes,
+        "edges": edges,
+        "projection": {
+            "method": "pca",
+            "dim": 2,
+            "dimIn": dim,
+            "minScore": min_score,
+            "neighbors": neighbors,
+            // 第二主成分方差太小、改用标准基兜底时为 true。
+            // 暴露出来是为了排障：这种情况下图的 y 轴只表示"另一维上的差别"，
+            // 不再是严格意义的第二主成分。
+            "degenerate": degenerate,
+        },
+        "took": { "items": n, "withVector": rows.len() },
+    }))
+    .into_response()
+}
+
+/// 归一化一个向量，零向量保持原样（避免后续算出 NaN 把整个投影污染成 null）。
+fn normalize(v: &mut [f64]) {
+    let mut norm = 0.0;
+    for x in v.iter() {
+        norm += x * x;
+    }
+    norm = norm.sqrt();
+    if norm > 0.0 {
+        for x in v.iter_mut() {
+            *x /= norm;
+        }
+    }
+}
+
+/// 把 `v` 中平行于 `basis` 各向量的分量减掉（Gram-Schmidt）。
+///
+/// ⚠️ 幂迭代求第二主成分时，这一步必须**每一步都做**，不能只在最后做一次：
+///    否则矩阵里第一主成分的压倒性权重会把方向每轮都拽回去，最后那次正交化
+///    只是在一条已经被带偏的向量上做修补。第一版就是这么写的，测试直接露馅。
+fn make_orthogonal(v: &mut [f64], basis: &[Vec<f64>]) {
+    for b in basis {
+        let mut dot = 0.0;
+        for i in 0..v.len() {
+            dot += v[i] * b[i];
+        }
+        for i in 0..v.len() {
+            v[i] -= dot * b[i];
+        }
+    }
+}
+
+/// 取节点要展示的标题/类目/日期。
+///
+/// ⚠️ 单独查一次而不是在 `load_vectors` 里带上：那个函数的取舍口径是给**检索**用的，
+///    改它的 SELECT 会同时改变检索行为。这里是展示需求，另开一条路更安全。
+fn load_graph_meta(
+    main: &Connection,
+    picked: &[&crate::vector::VecRow],
+) -> Result<HashMap<i64, (String, String, String)>, String> {
+    if picked.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = picked.iter().map(|r| r.id.to_string()).collect();
+    let sql = format!(
+        "SELECT id, COALESCE(title,''), COALESCE(category,''), COALESCE(mtime,'')
+         FROM items WHERE id IN ({})",
+        ids.join(",")
+    );
+    let mut stmt = main.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    for r in rows.flatten() {
+        let (id, title, cat, mtime) = r;
+        out.insert(id, (title, cat, mtime));
+    }
+    Ok(out)
 }
 
 // ─────────────────────────── /retrievers ───────────────────────────

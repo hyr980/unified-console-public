@@ -1519,11 +1519,95 @@ export async function fetchHandoverItems(): Promise<{ live: boolean; items: Hand
   return { live: true, items };
 }
 
+/**
+ * 向量图谱的真实语义布局（`GET /vector-graph`）。
+ *
+ * ⚠️ 2026-12-08 加：原来这个函数是拿 `/list` 的类目清单，用 golden-angle 螺旋算坐标、
+ *    按类目顺序和字符串前缀连边 —— 一条向量都没用上，名字叫「向量图谱」而已。
+ *    现在改成走 `/vector-graph`：后端取出真实的 512 维向量做 PCA 投影当坐标，
+ *    按余弦相似度连边，图上的距离和连线才真的表示语义远近。
+ *
+ * 返回 null 表示这条新路不可用（后端没编 `onnx` 特性、库还没建向量、
+ * 或者是旧版后端没这个路由），调用方据此回退到旧的类目布局。
+ */
+async function fetchVectorGraphLayout(
+  targetTotal: number,
+): Promise<{ nodes: GraphMemoryNode[]; edges: GraphMemoryEdge[] } | null> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    nodes?: Array<{
+      id?: number;
+      title?: string;
+      category?: string;
+      date?: string;
+      x?: number;
+      y?: number;
+    }>;
+    edges?: Array<{ src?: number; dst?: number; kind?: string; weight?: number }>;
+  }>('memory', `/vector-graph?limit=${encodeURIComponent(String(targetTotal))}&neighbors=3&minScore=0.55`, {
+    timeoutMs: 15000,
+  });
+
+  if (!res.ok || !res.data?.ok) return null;
+
+  const rawNodes = res.data.nodes ?? [];
+  if (rawNodes.length === 0) return null;
+
+  // 类目到 cluster 序号的映射：渲染层用 cluster 选配色，同类目同色
+  const clusterOf = new Map<string, number>();
+  const nodes: GraphMemoryNode[] = rawNodes.map((n) => {
+    const id = Number(n.id ?? 0);
+    const category = String(n.category ?? '');
+    if (!clusterOf.has(category)) clusterOf.set(category, clusterOf.size);
+    const x = Number(n.x);
+    const y = Number(n.y);
+    const title = String(n.title ?? `记忆 #${id}`);
+    return {
+      id,
+      title: title.slice(0, 48),
+      category,
+      date: String(n.date ?? ''),
+      // 后端不返回 heat，统一给中等值：渲染层用它微调节点半径，
+      // 给常数不会让任何节点异常大或异常小
+      heat: 50,
+      tier: 'hot',
+      x: Number.isFinite(x) ? x : 0.5,
+      y: Number.isFinite(y) ? y : 0.5,
+      cluster: clusterOf.get(category) ?? 0,
+      markdown: `# ${title}`,
+      attachments: [],
+    };
+  });
+
+  const validIds = new Set(nodes.map((n) => n.id));
+  const kinds: GraphMemoryEdge['kind'][] = ['semantic', 'same_incident', 'same_cluster', 'abstract_of'];
+  const edges: GraphMemoryEdge[] = [];
+  for (const e of res.data.edges ?? []) {
+    const src = Number(e.src);
+    const dst = Number(e.dst);
+    // 边只保留两端都在节点集里的：后端 limit 截断后可能有悬空边，
+    // 渲染层的 nodeMap.get 会拿不到并直接跳过，这里先剔掉更省事
+    if (!validIds.has(src) || !validIds.has(dst) || src === dst) continue;
+    const rawKind = String(e.kind ?? 'semantic');
+    const kind = (kinds as string[]).includes(rawKind) ? (rawKind as GraphMemoryEdge['kind']) : 'semantic';
+    const w = Number(e.weight);
+    edges.push({ src, dst, kind, weight: Number.isFinite(w) ? Math.max(0, Math.min(1, w)) : 0.5 });
+  }
+
+  return { nodes, edges };
+}
+
 export async function fetchMemoryGraph(targetTotal = 360): Promise<{
   live: boolean;
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];
 }> {
+  // 优先走真实的向量语义布局；不可用再退回原来的类目螺旋布局
+  const viaVector = await fetchVectorGraphLayout(targetTotal).catch(() => null);
+  if (viaVector && viaVector.nodes.length > 0) {
+    return { live: true, nodes: viaVector.nodes, edges: viaVector.edges };
+  }
+
   const catRes = await requestBackend<{
     ok?: boolean;
     categories?: Array<{ category?: string; name?: string; count?: number; n?: number }>;

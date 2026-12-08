@@ -15,6 +15,7 @@
 - **记忆库 ONNX 向量增强**：`console-memory` 扩展从 `models_root` 与程序同级目录查找 `onnxruntime.dll`，并补齐静态层全写入/改写入口（`/remember`、`/write`、`/save`、`/edit`、`/buffer/digested`、`/consolidate`、`/tasks/:id/apply`）的即时补向量逻辑（严格跳过 `origin='pool'` 竞争档、`inject_kind='always'` 永久层、交接与非活跃条目）。
 - **接入规范更新**：重写 [4.0 插件标准包](docs/4.0插件标准包/README.md) 与 [通用接入模板](docs/4.0接入候选/README.md) 为 L1（零代码纯 MCP）/ L2（会话与工作区）/ L3（唤醒与记忆钩子）三档通用接入说明。
 - **情绪系统 v3**：情绪引擎重写为结构化事实状态机，拆成输入、判定、状态、输出四层；按 `(session_id, check_key)` 维护跨轮阻塞，同一稳定键反复失败才累计挫败，修通才如释重负，不再按工具调用次数推断「疲惫」。状态按成员隔离在 `<memory_dir>/emotion/<agentId>.db` 的 `emo3_*` 表，默认不读情绪词表、保持单行自然中文输出、平静时不注入。同一回合轮次边界改挂宿主真结束事件，修掉此前情绪数据整体错一格的问题。引擎由 `CONSOLE_EMOTION_ENGINE` 单开关控制（`v3` 默认／`legacy` 秒级回退／`off` 总闸），旧 `emo2_*` 表不改不删。迁移与回退步骤见 [情绪 v3 迁移说明](docs/emotion-v3-migration.md)。
+- **桌面端向量图谱改用真实向量**：新增 `GET /vector-graph`，从库里取出静态层条目真实的 512 维向量，做 PCA 投影到二维作为节点坐标，按余弦相似度连边。此前桌面端「向量图谱」是用类目清单加固定螺旋算位置、按类目顺序和字符串前缀连边，一条向量都没用上，名字与实际不符；现在节点距离与连线才真的表示语义远近。默认返回 200 个节点、每点连 3 条近邻、余弦阈值 0.55，参数可用 `limit`／`neighbors`／`minScore` 调整。响应里的 `projection.degenerate` 标明第二主成分是否退化，便于排障。渲染层未改动，取数不可用时自动回退旧的类目布局。该接口需要后端带 `onnx` 特性编译才有真向量可读，参见[模型指南](docs/models.md)。
 
 ### 许可、构建与文档
 
