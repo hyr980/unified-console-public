@@ -55,35 +55,49 @@ test('regrabbing a bouncing node preserves its original return point', () => {
 });
 
 
-test('both a linked node and a close unlinked node lag and rebound after release', () => {
+test('a long drag pushes unlinked nodes at its current position and leaves the old area to settle', () => {
   const graph = new GraphPhysics({
-    ids: [1, 2, 3, 4],
-    x: new Float64Array([0, 100, 25, 1600]),
-    y: new Float64Array([0, 0, 45, 1600]),
+    ids: [1, 2, 3, 4, 5, 6],
+    x: new Float64Array([0, -80, 50, 850, 1550, 3500]),
+    y: new Float64Array([0, 0, 45, 0, 0, 3500]),
     edges: [{ src: 1, dst: 2, weight: 1, kind: 'semantic' }],
   });
   for (let i = 0; graph.hasMotion; i++) graph.step(i * 16);
-  const home = [...graph.px];
+  const homeX = [...graph.px], homeY = [...graph.py];
+  const distance = (i) => Math.hypot(graph.px[i] - homeX[i], graph.py[i] - homeY[i]);
+  const tick = (a, b) => { for (let time = a; time <= b; time += 16) graph.step(time); };
   graph.pinById(1, 490);
-  graph.movePinned(home[0] + 160, graph.py[0], 500);
-  for (let time = 500; time <= 612; time += 16) graph.step(time);
-  const pulled = [...graph.px];
-  assert.ok(pulled[1] - home[1] > 20);
-  assert.ok(pulled[2] - home[2] > 10);
-  assert.ok(Math.abs(pulled[3] - home[3]) < 2);
-
-  graph.releasePinned(700);
-  graph.step(800);
-  assert.ok(graph.px[1] < pulled[1] && graph.px[1] > home[1]);
-  assert.ok(graph.px[2] < pulled[2] && graph.px[2] > home[2]);
-  graph.step(930);
-  assert.ok(graph.px[1] < home[1] && graph.px[2] < home[2]);
-  assert.ok(Math.abs(graph.px[0] - home[0]) < 8);
-  assert.equal(graph.px[3], home[3], 'unrelated distant nodes do not move during the drag or release');
-  graph.step(1450);
-  assert.equal(graph.px[1], home[1]);
-  assert.equal(graph.px[2], home[2]);
+  graph.movePinned(homeX[2] - 20, homeY[2], 500);
+  tick(516, 676);
+  assert.ok(distance(2) > 10, 'a non-linked node is pushed near the grab point');
+  assert.equal(distance(3), 0);
+  graph.movePinned(homeX[3] - 20, homeY[3], 700);
+  tick(716, 908);
+  assert.ok(graph.px[3] > homeX[3] + 20, 'a distant node gives way on the side away from the dragged node');
+  assert.ok(distance(1) > 20, 'the original semantic link still pulls gently');
+  assert.equal(distance(4), 0);
+  graph.movePinned(homeX[4] - 20, homeY[4], 930);
+  tick(946, 1460);
+  assert.ok(distance(4) > 20, 'the affected area follows a second long move');
+  assert.ok(distance(3) < 0.5 && distance(2) < 0.5, 'previous areas relax while dragging continues');
+  assert.equal(distance(5), 0);
+  graph.releasePinned(1470);
+  tick(1486, 2670);
+  for (let i = 0; i < 6; i++) assert.equal(distance(i), 0);
   assert.equal(graph.hasMotion, false);
+});
+
+test('an exact overlap with a newly encountered node stays finite', () => {
+  const graph = new GraphPhysics({
+    ids: [1, 2], edges: [], x: new Float64Array([0, 700]), y: new Float64Array([0, 0]),
+  });
+  for (let i = 0; graph.hasMotion; i++) graph.step(i * 16);
+  const x = graph.px[1], y = graph.py[1];
+  graph.pinById(1, 500);
+  graph.movePinned(x, y, 520);
+  for (let t = 536; t <= 760; t += 16) graph.step(t);
+  assert.ok(Number.isFinite(graph.px[1]) && Number.isFinite(graph.py[1]));
+  assert.ok(Math.abs(graph.py[1] - y) > 10);
 });
 
 test('fast release carries pointer momentum, while a paused or cancelled release does not', () => {
@@ -104,7 +118,7 @@ test('fast release carries pointer momentum, while a paused or cancelled release
   assert.ok(Math.abs(graphs[1] - graphs[2]) < 0.1);
 });
 
-test('fixed gesture produces equivalent motion at 30 and 144 Hz', () => {
+test('fixed gesture keeps the primary spring frame-rate independent and nearby motion comparable', () => {
   function animate(frameMs) {
     const graph = makeGraph();
     const x = graph.px[0], y = graph.py[0];
@@ -120,5 +134,33 @@ test('fixed gesture produces equivalent motion at 30 and 144 Hz', () => {
   }
   const low = animate(1000 / 30);
   const high = animate(1000 / 144);
-  low.forEach((value, i) => assert.ok(Math.abs(value - high[i]) < 1e-8));
+  for (const i of [0, 1, 2, 3, 4, 6]) assert.ok(Math.abs(low[i] - high[i]) < 1e-8);
+  for (const i of [5, 7]) assert.ok(Math.abs(low[i] - high[i]) < 8, [low, high]);
+});
+
+test('a returning node sweeps neighbors between frames and does not disturb off-path nodes', () => {
+  const graph = new GraphPhysics({
+    ids: [1, 2, 3, 4], edges: [],
+    x: new Float64Array([0, 450, 750, 450]),
+    y: new Float64Array([0, 32, 25, 320]),
+  });
+  for (let i = 0; graph.hasMotion; i++) graph.step(i * 16);
+  const homeX = [...graph.px], homeY = [...graph.py];
+  graph.pinById(1, 500);
+  graph.movePinned(homeX[0] + 1200, homeY[0], 520);
+  graph.step(650);
+  graph.releasePinned(800, false);
+  assert.equal(graph.py[1], homeY[1]);
+  // 100 ms without a rendered frame: the returning node now passed both
+  // probes, and neither probe is close enough to its endpoint alone.
+  graph.step(900);
+  assert.ok(graph.px[0] < homeX[1] - 145);
+  graph.step(916);
+  assert.ok(graph.py[1] > homeY[1] + 3 && graph.py[2] > homeY[2] + 3);
+  assert.equal(graph.px[3], homeX[3]);
+  assert.equal(graph.py[3], homeY[3]);
+  for (let t = 932; t < 2300; t += 16) graph.step(t);
+  assert.deepEqual([...graph.px], homeX);
+  assert.deepEqual([...graph.py], homeY);
+  assert.equal(graph.hasMotion, false);
 });

@@ -78,6 +78,9 @@ export function UcSplashAndDots({
     const GRID_SPACING = 22;
     const RIPPLE_DURATION = 960;
     const RIPPLE_BAND = 115;
+    const POINTER_RADIUS = 220;
+    const SPOT_PAD = POINTER_RADIUS + 6;
+    const STILL_INTERVAL = 1000 / 30;
 
     const LETTER_W = 54;
     const LETTER_H = 72;
@@ -111,7 +114,7 @@ export function UcSplashAndDots({
       maxRadius: 1000,
     };
 
-    const mouse = { x: -9999, y: -9999, sx: -9999, sy: -9999, strength: 0, active: false, lastMove: -Infinity };
+    const mouse = { x: -9999, y: -9999, sx: -9999, sy: -9999, strength: 0, active: false };
     const onPointerMove = (e: PointerEvent) => {
       mouse.x = e.clientX;
       mouse.y = e.clientY;
@@ -120,7 +123,6 @@ export function UcSplashAndDots({
         mouse.sy = e.clientY;
       }
       mouse.active = true;
-      mouse.lastMove = performance.now();
       // ⭐ 静止停帧后，鼠标移动要能把渲染循环重新唤醒（聚光效果靠它）。
       //    这里不能加"网格是否可见"之类的守卫 —— 背景网格是常驻的，
       //    加了守卫会导致鼠标靠近却毫无反应。
@@ -204,6 +206,9 @@ export function UcSplashAndDots({
     let cornerSwapped = false;
     let lastFrame = performance.now();
     let rafId = 0;
+    let fullDraw = true;
+    let lastDraw = -Infinity;
+    let previousSpot: { x: number; y: number } | null = null;
 
     ucGroup.style.opacity = '1';
     ucGroup.style.transform = 'none';
@@ -212,6 +217,7 @@ export function UcSplashAndDots({
 
     const onResize = () => {
       computeGeometry();
+      fullDraw = true;
       if (cornerSwapped) {
         ucGroup.style.opacity = '0';
       }
@@ -219,12 +225,35 @@ export function UcSplashAndDots({
     };
     window.addEventListener('resize', onResize);
     const themeObserver = new MutationObserver(() => {
+      fullDraw = true;
       if (!rafId) rafId = requestAnimationFrame(tick);
     });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
     function renderDots(now: number) {
-      ctx!.clearRect(0, 0, W, H);
+      const paintAll = fullDraw || !rippleDone;
+      fullDraw = false;
+      lastDraw = now;
+      const spot = mouse.strength > 0.005 ? { x: mouse.sx, y: mouse.sy } : null;
+      let left = 0, top = 0, right = W, bottom = H;
+      // Once the opening ripple ends, only the halo can change. Repaint the
+      // union of its old/new bounds so the old colors are cleared as it moves.
+      if (!paintAll && !spot && !previousSpot) return;
+      if (!paintAll) {
+        const a = spot ?? previousSpot!;
+        const b = previousSpot ?? a;
+        left = Math.max(0, Math.floor(Math.min(a.x, b.x) - SPOT_PAD));
+        top = Math.max(0, Math.floor(Math.min(a.y, b.y) - SPOT_PAD));
+        right = Math.min(W, Math.ceil(Math.max(a.x, b.x) + SPOT_PAD));
+        bottom = Math.min(H, Math.ceil(Math.max(a.y, b.y) + SPOT_PAD));
+        if (right <= left || bottom <= top) return;
+        ctx!.save();
+        ctx!.beginPath();
+        ctx!.rect(left, top, right - left, bottom - top);
+        ctx!.clip();
+      }
+      ctx!.clearRect(left, top, right - left, bottom - top);
+      previousSpot = spot;
       if (!rippleDone && !rippleActive) return;
 
       const rippleT = rippleDone ? 1 : clamp01((now - rippleStartTime) / RIPPLE_DURATION);
@@ -250,11 +279,16 @@ export function UcSplashAndDots({
       const baseB = isLight ? 42 : 255;
       const baseAlpha = isLight ? 0.11 : 0.14;
 
-      for (let r = 0; r < rows; r++) {
+      const firstRow = Math.max(0, Math.floor((top - offsetY - 4) / GRID_SPACING));
+      const lastRow = Math.min(rows, Math.ceil((bottom - offsetY + 4) / GRID_SPACING));
+      const firstCol = Math.max(0, Math.floor((left - offsetX - 4) / GRID_SPACING));
+      const lastCol = Math.min(cols, Math.ceil((right - offsetX + 4) / GRID_SPACING));
+
+      for (let r = firstRow; r < lastRow; r++) {
         const y = offsetY + r * GRID_SPACING;
-        for (let c = 0; c < cols; c++) {
+        for (let c = firstCol; c < lastCol; c++) {
           const x = offsetX + c * GRID_SPACING;
-          const distFromCenter = Math.hypot(x - geom.cx, y - geom.cy);
+          const distFromCenter = rippleDone ? 0 : Math.hypot(x - geom.cx, y - geom.cy);
 
           if (!rippleDone && distFromCenter > currentR) continue;
 
@@ -280,9 +314,8 @@ export function UcSplashAndDots({
             const dx = x - mouse.sx;
             const dy = y - mouse.sy;
             const md = Math.hypot(dx, dy);
-            const influenceR = 220;
-            if (md < influenceR) {
-              const norm = 1 - md / influenceR;
+            if (md < POINTER_RADIUS) {
+              const norm = 1 - md / POINTER_RADIUS;
               const curve = norm * norm * (3 - 2 * norm) * mouse.strength; // smoothstep
               radius = Math.max(radius, 1.1 + curve * 2.25);
               alpha = Math.min(0.52, alpha + curve * 0.36);
@@ -327,6 +360,7 @@ export function UcSplashAndDots({
         ctx!.lineWidth = 1.5;
         ctx!.stroke();
       }
+      if (!paintAll) ctx!.restore();
     }
 
     function tick(now: number) {
@@ -337,8 +371,7 @@ export function UcSplashAndDots({
       const follow = 1 - Math.exp(-0.018 * dt);
       mouse.sx += (mouse.x - mouse.sx) * follow;
       mouse.sy += (mouse.y - mouse.sy) * follow;
-      const pointerRecent = mouse.active && now - mouse.lastMove < 160;
-      const targetStr = pointerRecent ? 1 : 0;
+      const targetStr = mouse.active ? 1 : 0;
       mouse.strength += (targetStr - mouse.strength) * (1 - Math.exp(-0.014 * dt));
 
       if (phase === 'loading') {
@@ -480,25 +513,17 @@ export function UcSplashAndDots({
         }
       }
 
-      renderDots(now);
-
-      /**
-       * ⭐ 静止停帧（2026-12-08）。
-       *
-       * 背景网格是**常驻**的：涟漪散尽后它仍然显示静态点阵，鼠标靠近才有聚光。
-       * 旧实现无条件 `requestAnimationFrame(tick)` 递归，于是永远 60fps ——
-       * 每帧 clearRect 整屏 + 重画 3700 多个点，即使画面上一个像素都不会变。
-       *
-       * 现在只在**真的有东西会变**时才继续：
-       *   · 涟漪还在扩散
-       *   · 指针强度还没衰减到不可见
-       *   · UC 折叠动画还没收尾（phase 不是 done）
-       * 全静止时画完这一帧就停；`onPointerMove` 会把循环重新唤醒，
-       * 屏幕上保留的就是那帧静态网格。
-       */
       const rippleRunning = rippleActive && !rippleDone;
-      const pointerAlive = pointerRecent || mouse.strength > 0.004 || Math.abs(mouse.x - mouse.sx) > 0.5 || Math.abs(mouse.y - mouse.sy) > 0.5;
       const animating = phase !== 'done';
+      const following = Math.abs(mouse.x - mouse.sx) > 0.5 || Math.abs(mouse.y - mouse.sy) > 0.5;
+      const pointerAlive = mouse.active || mouse.strength > 0.004;
+      // A stationary cursor keeps the slowly rotating local glow; it is
+      // not idle until the cursor actually leaves and its halo fades away.
+      if (fullDraw || rippleRunning || animating || following ||
+          (!mouse.active && previousSpot && mouse.strength <= 0.005) ||
+          now - lastDraw >= STILL_INTERVAL - 1) {
+        renderDots(now);
+      }
 
       if (!rippleRunning && !pointerAlive && !animating) {
         if (rafId) {

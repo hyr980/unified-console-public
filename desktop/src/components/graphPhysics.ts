@@ -113,9 +113,12 @@ export class GraphPhysics {
 
   /** 拖拽中被"拿住"的节点下标：不受力，位置完全由指针决定。 */
   private pinnedIdx = -1;
+  private returningIdx = -1;
   private pinHome: { x: number; y: number } | null = null;
   private pointerMotion: SpringMotion & { time: number } = { x: 0, y: 0, vx: 0, vy: 0, time: 0 };
   private followerTime = 0;
+  private spatialDirty = false;
+  private readonly spatialOffsets = new Map<number, { x: number; y: number }>();
   private readonly followers = new Map<number, {
     x: number; y: number; gain: number; motion: SpringMotion;
   }>();
@@ -124,7 +127,7 @@ export class GraphPhysics {
   }>();
 
   get hasMotion(): boolean {
-    return !this.settled || this.followers.size > 0 || this.rebounds.size > 0;
+    return !this.settled || this.spatialDirty || this.followers.size > 0 || this.rebounds.size > 0;
   }
 
   // ---- 空间网格复用缓冲区（每帧重建，但不重新分配）----
@@ -188,20 +191,23 @@ export class GraphPhysics {
     this.gridSize = cutoff;
   }
 
-  /** 拖拽开始：钉住某个节点。会轻微回热，让邻居让路。 */
+  /** 拖拽开始：锁定当前位置与直连节点，空间邻居随鼠标更新。 */
   pinById(id: number, now = performance.now()): void {
     const i = this.idToIndex.get(id) ?? -1;
     if (i < 0) return;
     const previous = this.rebounds.get(i);
+    this.returningIdx = -1;
     this.pinnedIdx = i;
     this.pinHome = previous ? { x: previous.x, y: previous.y } : { x: this.px[i], y: this.py[i] };
     this.rebounds.delete(i);
     this.followers.clear();
+    this.spatialOffsets.clear();
+    this.spatialDirty = false;
     this.pointerMotion = { x: this.px[i], y: this.py[i], vx: 0, vy: 0, time: now };
     this.followerTime = now;
 
-    // A drag acts locally: one-hop semantic links plus spatial neighbors, not
-    // thousands of unrelated dots. Preserve each participant's starting position.
+    // Only semantic links are chosen at grab time. Nearby nodes are chosen
+    // around the current drag point, independently of those links.
     const gains = new Map<number, number>();
     for (const edge of this.edges) {
       const other = edge.src === id ? edge.dst : edge.dst === id ? edge.src : undefined;
@@ -210,21 +216,55 @@ export class GraphPhysics {
       if (j === undefined) continue;
       gains.set(j, Math.max(gains.get(j) ?? 0, 0.18 + 0.18 * edge.weight));
     }
-    const radius = 180;
-    for (let j = 0; j < this.n; j++) {
-      if (j === i) continue;
-      const dx = this.px[j] - this.px[i], dy = this.py[j] - this.py[i];
-      const d2 = dx * dx + dy * dy;
-      if (d2 >= radius * radius) continue;
-      gains.set(j, Math.max(gains.get(j) ?? 0, 0.28 * (1 - Math.sqrt(d2) / radius)));
-    }
     for (const [j, gain] of Array.from(gains).sort((a, b) => b[1] - a[1]).slice(0, 32)) {
-      const returning = this.rebounds.get(j);
-      this.followers.set(j, {
-        x: returning?.x ?? this.px[j], y: returning?.y ?? this.py[j], gain,
-        motion: returning?.motion ?? { x: this.px[j], y: this.py[j], vx: 0, vy: 0 },
-      });
-      this.rebounds.delete(j);
+      this.captureFollower(j, gain);
+    }
+  }
+
+  private captureFollower(i: number, gain: number): void {
+    if (this.followers.has(i)) return;
+    const returning = this.rebounds.get(i);
+    const x = this.px[i], y = this.py[i];
+    this.followers.set(i, {
+      x: returning?.x ?? x, y: returning?.y ?? y, gain,
+      motion: returning?.motion ?? { x, y, vx: 0, vy: 0 },
+    });
+    this.rebounds.delete(i);
+  }
+
+  private refreshSpatialFollowers(now: number, x: number, y: number): void {
+    this.spatialDirty = false;
+    this.spatialOffsets.clear();
+    const radius = 180;
+    const nearest: { i: number; dx: number; dy: number; d2: number }[] = [];
+    // Scan once on a moved frame; sort only in-radius candidates and animate
+    // at most 32 spatial neighbors, independently of the linked nodes.
+    for (let i = 0; i < this.n; i++) {
+      if (i === this.pinnedIdx) continue;
+      // Use the node's resting position to prevent it from repeatedly losing
+      // and regaining contact merely because this same force moved it.
+      const anchor = this.followers.get(i) ?? this.rebounds.get(i);
+      const dx = (anchor?.x ?? this.px[i]) - x;
+      const dy = (anchor?.y ?? this.py[i]) - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < radius * radius) nearest.push({ i, dx, dy, d2 });
+    }
+    nearest.sort((a, b) => a.d2 - b.d2);
+    for (let n = 0; n < Math.min(32, nearest.length); n++) {
+      const { i, dx, dy, d2 } = nearest[n];
+      const d = Math.sqrt(d2);
+      const push = 54 * (1 - d / radius) ** 2;
+      // The direction is undefined on an exact overlap. Use a stable side so
+      // a stationary pointer cannot make overlapping points alternate sides.
+      this.spatialOffsets.set(i, d > 0.01
+        ? { x: push * dx / d, y: push * dy / d }
+        : { x: 0, y: i % 2 === 0 ? push : -push });
+      this.captureFollower(i, 0);
+    }
+    for (const [i, follower] of this.followers) {
+      if (follower.gain || this.spatialOffsets.has(i)) continue;
+      this.queueRebound(i, follower, follower.motion, now, 20, 0.74);
+      this.followers.delete(i);
     }
   }
 
@@ -232,6 +272,7 @@ export class GraphPhysics {
   movePinned(x: number, y: number, now = performance.now()): void {
     const i = this.pinnedIdx;
     if (i < 0) return;
+    this.spatialDirty ||= this.px[i] !== x || this.py[i] !== y;
     this.px[i] = x;
     this.py[i] = y;
     const p = this.pointerMotion;
@@ -260,10 +301,13 @@ export class GraphPhysics {
     this.queueRebound(i, home, {
       x: this.px[i], y: this.py[i], vx: p.vx * carry, vy: p.vy * carry,
     }, now, 25, 0.69);
+    this.returningIdx = this.rebounds.has(i) ? i : -1;
     for (const [j, neighbor] of this.followers) {
       this.queueRebound(j, neighbor, neighbor.motion, now, 18 + 4 * neighbor.gain, 0.74);
     }
     this.followers.clear();
+    this.spatialOffsets.clear();
+    this.spatialDirty = false;
   }
 
   private queueRebound(
@@ -275,17 +319,21 @@ export class GraphPhysics {
   }
 
   private stepFollowers(now: number): boolean {
-    if (!this.pinHome || this.pinnedIdx < 0 || !this.followers.size || now <= this.followerTime) return false;
+    if (!this.pinHome || this.pinnedIdx < 0 || now <= this.followerTime) return false;
     const dt = (now - this.followerTime) / 1000;
     this.followerTime = now;
-    const dx = this.px[this.pinnedIdx] - this.pinHome.x;
-    const dy = this.py[this.pinnedIdx] - this.pinHome.y;
+    const x = this.px[this.pinnedIdx], y = this.py[this.pinnedIdx];
+    if (this.spatialDirty) this.refreshSpatialFollowers(now, x, y);
+    const dx = x - this.pinHome.x;
+    const dy = y - this.pinHome.y;
     const magnitude = Math.hypot(dx, dy);
     let moved = false;
     for (const [i, neighbor] of this.followers) {
       const scale = Math.min(neighbor.gain, 52 / Math.max(1, magnitude));
       const { motion } = neighbor;
-      advanceSpring(motion, neighbor.x + dx * scale, neighbor.y + dy * scale, dt, 26, 0.96);
+      const local = this.spatialOffsets.get(i);
+      advanceSpring(motion, neighbor.x + dx * scale + (local?.x ?? 0),
+        neighbor.y + dy * scale + (local?.y ?? 0), dt, 26, 0.96);
       moved ||= this.px[i] !== motion.x || this.py[i] !== motion.y;
       this.px[i] = motion.x;
       this.py[i] = motion.y;
@@ -293,8 +341,50 @@ export class GraphPhysics {
     return moved;
   }
 
+  private pushAlongReturn(i: number, x0: number, y0: number, now: number): void {
+    const x1 = this.px[i], y1 = this.py[i];
+    const dx = x1 - x0, dy = y1 - y0;
+    const spanSq = dx * dx + dy * dy;
+    if (spanSq < 0.25) return;
+    const span = Math.sqrt(spanSq);
+    const radius = 145;
+    const xMin = Math.min(x0, x1) - radius, xMax = Math.max(x0, x1) + radius;
+    const yMin = Math.min(y0, y1) - radius, yMax = Math.max(y0, y1) + radius;
+    const contacts: { j: number; ux: number; uy: number; d2: number }[] = [];
+    // Sweep between rendered positions rather than testing only the endpoint.
+    // A fast spring can pass a whole group between two animation frames.
+    for (let j = 0; j < this.n; j++) {
+      if (j === i) continue;
+      const x = this.px[j], y = this.py[j];
+      if (x < xMin || x > xMax || y < yMin || y > yMax) continue;
+      const t = Math.max(0, Math.min(1, ((x - x0) * dx + (y - y0) * dy) / spanSq));
+      const ux = x - (x0 + t * dx), uy = y - (y0 + t * dy);
+      const d2 = ux * ux + uy * uy;
+      if (d2 < radius * radius) contacts.push({ j, ux, uy, d2 });
+    }
+    contacts.sort((a, b) => a.d2 - b.d2);
+    for (const { j, ux, uy, d2 } of contacts.slice(0, 32)) {
+      const distance = Math.sqrt(d2);
+      const speed = Math.min(450, span * 11) * (1 - distance / radius) ** 2;
+      const awayX = distance > 0.01 ? ux / distance : -dy / span;
+      const awayY = distance > 0.01 ? uy / distance : dx / span;
+      const existing = this.rebounds.get(j);
+      const x = this.px[j], y = this.py[j];
+      const motion = existing?.motion ?? { x, y, vx: 0, vy: 0 };
+      motion.vx += awayX * speed;
+      motion.vy += awayY * speed;
+      const scale = Math.min(1, 680 / Math.max(1, Math.hypot(motion.vx, motion.vy)));
+      motion.vx *= scale;
+      motion.vy *= scale;
+      if (!existing) this.queueRebound(j, { x, y }, motion, now, 20, 0.74);
+    }
+  }
+
   private stepRebounds(now: number): boolean {
     if (!this.rebounds.size) return false;
+    const source = this.returningIdx;
+    const x0 = source < 0 ? 0 : this.px[source];
+    const y0 = source < 0 ? 0 : this.py[source];
     let moved = false;
     for (const [i, spring] of this.rebounds) {
       if (now <= spring.last) continue;
@@ -308,6 +398,10 @@ export class GraphPhysics {
       this.vy[i] = 0;
       if (stopped) this.rebounds.delete(i);
       moved = true;
+    }
+    if (source >= 0) {
+      this.pushAlongReturn(source, x0, y0, now);
+      if (!this.rebounds.has(source)) this.returningIdx = -1;
     }
     return moved;
   }
