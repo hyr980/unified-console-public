@@ -790,7 +790,7 @@ export async function fetchOfficeMessages(
         id: String(m.id ?? `msg-${m.seq ?? idx}`),
         source,
         sourceName: formatAgentName(source),
-        to: Array.isArray(m.to) ? m.to.map(String) : ['all'],
+        to: Array.isArray(m.to) ? m.to.map(String) : ['@all'],
         type,
         text: cleanedText,
         images: images.length > 0 ? images : undefined,
@@ -1091,7 +1091,7 @@ export async function sendOfficeMessage(
   taskMeta?: { title?: string; timeoutMinutes?: number },
   images?: OfficeImageAttachment[],
 ): Promise<{ ok: boolean; error?: string }> {
-  const normalizedTo = to.length > 0 ? to : ['all'];
+  const normalizedTo = (to.length > 0 ? to : ['@all']).map((t) => (t === 'all' ? '@all' : t));
   const id = `uc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const rawTrimmed = text.trim();
 

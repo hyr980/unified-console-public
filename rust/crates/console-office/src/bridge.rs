@@ -922,9 +922,16 @@ impl OfficeBridge {
                 json!({ "ok": true, "data": { "taskId": self.dl.next_task_id() } })
             }
             "send_message" => {
-                let Some(env) = args.get("envelope").cloned() else {
+                let Some(mut env) = args.get("envelope").cloned() else {
                     return Ok(json!({ "ok": false, "error": "缺 envelope", "notify": "缺少消息信封" }));
                 };
+                if let Some(arr) = env.get_mut("to").and_then(|v| v.as_array_mut()) {
+                    for item in arr.iter_mut() {
+                        if item.as_str() == Some("all") {
+                            *item = Value::String(crate::envelope::ALL.to_string());
+                        }
+                    }
+                }
                 // Strict identity match (matching Node.js bridge.js:1656-1657):
                 // Do NOT silently overwrite `envelope.source`; reject mismatches!
                 let env_src = env.get("source").and_then(|v| v.as_str()).unwrap_or("");

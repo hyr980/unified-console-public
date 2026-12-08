@@ -771,7 +771,7 @@ export function OfficePage({
           const avatarUrl = m.isBoss ? bossAvatarUrl : memberMatch?.avatarUrl;
           const avatarChar = m.isBoss ? (displayName.slice(0, 1) || '老') : (memberMatch?.short ?? displayName.slice(0, 1));
           const targetLabels = (m.to ?? [])
-            .filter((t) => t && t !== 'all')
+            .filter((t) => t && t !== 'all' && t !== '@all')
             .map((id) => (id === 'boss' ? bossName : (members.find((mem) => mem.id === id)?.name ?? id)));
           return (
             <div
