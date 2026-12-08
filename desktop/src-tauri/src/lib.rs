@@ -638,7 +638,6 @@ struct QuickStartStatus {
     tokenizer_exists: bool,
     model_ready: bool,
     onnx_runtime_path: Option<String>,
-    emotion_table_ready: bool,
     mcp_bin_path: String,
     mcp_bin_exists: bool,
     control_live: bool,
@@ -717,38 +716,6 @@ fn find_onnxruntime_for_ui(workspace_root: &Path, models_dir: &Path) -> Option<S
         return Some(node_dll.to_string_lossy().to_string());
     }
     None
-}
-
-fn check_emotion_table_ready(models_dir: &Path) -> bool {
-    let path = models_dir.join("emotion-word-vad.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return false;
-    };
-    if bytes.len() > 64 * 1024 {
-        return false;
-    }
-    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
-        return false;
-    };
-    let Some(table) = val.get("table").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    if table.is_empty() {
-        return false;
-    }
-    table.iter().all(|w| {
-        let en = w.get("en").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        let zh = w.get("zh").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        let cat = w.get("category").and_then(|x| x.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false);
-        let vad_ok = ["v", "a", "d"].iter().all(|k| {
-            w.get(*k)
-                .and_then(|x| x.as_f64())
-                .map(|x| (-1.0..=1.0).contains(&x))
-                .unwrap_or(false)
-        });
-        en && zh && cat && vad_ok
-    })
 }
 
 fn check_douyin_cli_found() -> bool {
@@ -856,7 +823,6 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         }
     }
     let (mcp_bin_path, mcp_bin_exists) = resolve_mcp_bin_for_ui(&state.workspace_root);
-    let emotion_table_ready = check_emotion_table_ready(&models_dir);
     let is_portable = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(".uc-portable").exists() || d.join("local").join("data").exists()))
@@ -872,7 +838,6 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         tokenizer_exists,
         model_ready: onnx_model_exists && tokenizer_exists,
         onnx_runtime_path,
-        emotion_table_ready,
         mcp_bin_path,
         mcp_bin_exists,
         control_live,

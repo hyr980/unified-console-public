@@ -175,7 +175,6 @@ export interface QuickStartStatus {
   tokenizerExists: boolean;
   modelReady: boolean;
   onnxRuntimePath: string | null;
-  emotionTableReady: boolean;
   mcpBinPath: string;
   mcpBinExists: boolean;
   controlLive: boolean;
@@ -936,12 +935,20 @@ export async function fetchMemberEmotion(agentId: string): Promise<OfficeMember[
     note?: string;
     va?: { valence?: number; arousal?: number };
     dominance?: number;
-    mood?: { v?: number; a?: number; label?: string } | null;
-    episodes?: { items?: Array<{ zh?: string; causeZh?: string; intensity?: number }> };
+    mood?: { v?: number; a?: number; label?: string; intensity?: number; ageMinutes?: number } | null;
+    episodes?: number | { items?: Array<{ zh?: string; causeZh?: string; intensity?: number; ageMinutes?: number }> };
+    episodeView?: {
+      empty?: boolean;
+      activeCount?: number;
+      mood?: { label?: string; intensity?: number; ageMinutes?: number };
+      items?: Array<{ zh?: string; causeZh?: string; intensity?: number; ageMinutes?: number }>;
+    };
     state?: {
       valence?: number;
       arousal?: number;
       dominance?: number;
+      intensity?: number;
+      ageMinutes?: number;
       label?: string;
       mood?: string;
       v?: number;
@@ -951,11 +958,65 @@ export async function fetchMemberEmotion(agentId: string): Promise<OfficeMember[
     valence?: number;
     arousal?: number;
     label?: string;
-  }>('memory', `/emotion2/state?agent=${encodeURIComponent(agentId)}`, {
+  }>('memory', `/emotion2/state?agent=${encodeURIComponent(agentId)}&view=items&maxItems=2`, {
     withInternalToken: true,
     timeoutMs: 2500,
   });
   if (!res.ok || !res.data) return null;
+
+  const st = res.data.state ?? res.data;
+  const v =
+    typeof res.data.va?.valence === 'number'
+      ? res.data.va.valence
+      : typeof st.valence === 'number'
+        ? st.valence
+        : typeof (st as { v?: number }).v === 'number'
+          ? (st as { v: number }).v
+          : 0;
+  const a =
+    typeof res.data.va?.arousal === 'number'
+      ? res.data.va.arousal
+      : typeof st.arousal === 'number'
+        ? st.arousal
+        : typeof (st as { a?: number }).a === 'number'
+          ? (st as { a: number }).a
+          : 0;
+  const d =
+    typeof res.data.dominance === 'number'
+      ? res.data.dominance
+      : typeof st.dominance === 'number'
+        ? st.dominance
+        : typeof (st as { d?: number }).d === 'number'
+          ? (st as { d: number }).d
+          : 0;
+
+  if (res.data.episodeView) {
+    const view = res.data.episodeView;
+    const top = view.items?.[0];
+    if (view.empty || !top) {
+      return {
+        valence: 0,
+        arousal: 0,
+        dominance: 0,
+        intensity: 0,
+        label: '平静',
+        empty: true,
+      };
+    }
+    const extra = view.items?.[1]?.zh;
+    return {
+      valence: v,
+      arousal: a,
+      dominance: d,
+      intensity: typeof top.intensity === 'number' ? top.intensity : undefined,
+      ageMinutes: typeof top.ageMinutes === 'number' ? top.ageMinutes : undefined,
+      label: top.zh || view.mood?.label || '平静',
+      moodLabel: extra && extra !== top.zh ? `另有${extra}` : undefined,
+      cause: top.causeZh || undefined,
+      empty: false,
+    };
+  }
+
   if (res.data.empty) {
     return {
       valence: 0,
@@ -965,39 +1026,17 @@ export async function fetchMemberEmotion(agentId: string): Promise<OfficeMember[
       empty: true,
     };
   }
-  const st = res.data.state ?? res.data;
-  const v =
-    typeof res.data.va?.valence === 'number'
-      ? res.data.va.valence
-      : typeof st.valence === 'number'
-        ? st.valence
-        : typeof (st as { v?: number }).v === 'number'
-          ? (st as { v: number }).v
-          : null;
-  const a =
-    typeof res.data.va?.arousal === 'number'
-      ? res.data.va.arousal
-      : typeof st.arousal === 'number'
-        ? st.arousal
-        : typeof (st as { a?: number }).a === 'number'
-          ? (st as { a: number }).a
-          : null;
-  const d =
-    typeof res.data.dominance === 'number'
-      ? res.data.dominance
-      : typeof st.dominance === 'number'
-        ? st.dominance
-        : typeof (st as { d?: number }).d === 'number'
-          ? (st as { d: number }).d
-          : null;
-  if (v === null && a === null && d === null) return null;
-  const topEp = res.data.episodes?.items?.[0];
+  const legacyItems =
+    typeof res.data.episodes === 'object' && res.data.episodes !== null
+      ? res.data.episodes.items
+      : undefined;
+  const topEp = legacyItems?.[0];
   const moodLabel = res.data.mood?.label || undefined;
   const primaryLabel = topEp?.zh || moodLabel || String(st.label ?? '平稳');
   return {
-    valence: v ?? 0,
-    arousal: a ?? 0,
-    dominance: d ?? 0,
+    valence: v,
+    arousal: a,
+    dominance: d,
     label: primaryLabel,
     moodLabel: topEp?.zh && moodLabel && moodLabel !== topEp.zh ? moodLabel : undefined,
     cause: topEp?.causeZh || undefined,

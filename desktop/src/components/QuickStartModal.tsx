@@ -22,7 +22,7 @@ interface QuickStartModalProps {
   onNotify: (msg: string) => void;
 }
 
-type StepId = 0 | 1 | 2 | 3;
+type StepId = 0 | 1 | 2;
 
 export function QuickStartModal({
   open,
@@ -53,10 +53,8 @@ export function QuickStartModal({
           step === 0
             ? Boolean(res?.modelReady && res?.onnxRuntimePath)
             : step === 1
-              ? Boolean(res?.emotionTableReady)
-              : step === 2
-                ? Boolean(res?.mcpBinExists && res?.hostConnected)
-                : Boolean(res?.douyinCliFound);
+              ? Boolean(res?.mcpBinExists && res?.hostConnected)
+              : Boolean(res?.douyinCliFound);
         if (nowDone) {
           setUnlockKey((k) => k + 1);
           onNotify('检测通过');
@@ -96,12 +94,11 @@ export function QuickStartModal({
   const controlPort = status?.controlPort ?? 19395;
 
   const step1Done = Boolean(status?.modelReady && status?.onnxRuntimePath);
-  const step2Done = Boolean(status?.emotionTableReady);
-  const step3Done = Boolean(status?.mcpBinExists && status?.hostConnected);
-  const step4Done = Boolean(status?.douyinCliFound);
+  const step2Done = Boolean(status?.mcpBinExists && status?.hostConnected);
+  const step3Done = Boolean(status?.douyinCliFound);
 
   const currentDone =
-    step === 0 ? step1Done : step === 1 ? step2Done : step === 2 ? step3Done : step4Done;
+    step === 0 ? step1Done : step === 1 ? step2Done : step3Done;
 
   useEffect(() => {
     if (currentDone && !prevDoneRef.current) {
@@ -130,20 +127,6 @@ export function QuickStartModal({
     ].join('\n');
 
     const p2 = [
-      '请帮我为统一控制台（Unified Console）生成并放置「情绪词表」，用来按对话词汇识别情绪变化：',
-      '',
-      '【是什么 & 去哪里拿】',
-      '• 数据源为 NRC-VAD Lexicon v2.1 情感词典（提供英文词的 valence / arousal / dominance 原始分值，范围 [-1, 1]）。',
-      '• 官方说明页：https://saifmohammad.com/WebPages/nrc-vad.html',
-      '• 原始压缩包：https://saifmohammad.com/WebDocs/Lexicons/NRC-VAD-Lexicon-v2.1.zip',
-      '• 解压后读取 Unigrams 词表，在符合原授权条款（仅限本机自用，不要提交仓库或对外再分发）的前提下，提取 GoEmotions 28 个常用情绪词（如 love、joy、admiration、anger、sadness、neutral 等）及其原始 v/a/d 分值，补充中文词 zh 与粗分类 category（如 PA / NA / NEU）。',
-      '',
-      '【生成后放在哪】（目标路径已按当前电脑自动识别）',
-      `• ${modelsDir}\\emotion-word-vad.json`,
-      '• 格式要求：UTF-8 编码且 ≤ 64 KB，JSON 结构为 {"table": [{"en":"...","zh":"...","v":0,"a":0,"d":0,"category":"..."}, ...]}（所有字段非空，v/a/d 在 [-1, 1] 之间）。',
-    ].join('\n');
-
-    const p3 = [
       '请帮我把当前 AI 宿主接入统一控制台（Unified Console）的 MCP 服务，让 AI 能直接调用记忆库与办公室工具：',
       '',
       '【是什么 & 程序在哪】',
@@ -157,7 +140,7 @@ export function QuickStartModal({
       `• 保存配置并重载 MCP 后，调用一次 console_status 确认已连上控制面（http://127.0.0.1:${controlPort}）。`,
     ].join('\n');
 
-    const p4 = [
+    const p3 = [
       '请帮我为统一控制台安装「抖音开放平台命令行工具（douyin-open-cli）」（可选，开启抖音插件时使用）：',
       '',
       '【是什么 & 去哪里拿】',
@@ -169,7 +152,7 @@ export function QuickStartModal({
       '• 完成后在终端执行 douyin-open-cli --version 确认能正常输出版本号。',
     ].join('\n');
 
-    return [p1, p2, p3, p4] as const;
+    return [p1, p2, p3] as const;
   }, [modelsDir, mcpBinPath, controlPort]);
 
   const manualMcpJson = useMemo(
@@ -238,13 +221,12 @@ export function QuickStartModal({
 
   const stepsMeta = [
     { index: 0 as StepId, short: '1 · 向量模型', title: '向量模型与推理引擎', done: step1Done },
-    { index: 1 as StepId, short: '2 · 情绪词表', title: '情绪词表', done: step2Done },
-    { index: 2 as StepId, short: '3 · 宿主接入', title: '宿主 MCP 接入', done: step3Done },
-    { index: 3 as StepId, short: '4 · 抖音 CLI', title: '抖音 CLI（可选）', done: step4Done },
+    { index: 1 as StepId, short: '2 · 宿主接入', title: '宿主 MCP 接入', done: step2Done },
+    { index: 2 as StepId, short: '3 · 抖音 CLI', title: '抖音 CLI（可选）', done: step3Done },
   ];
 
   const activeMeta = stepsMeta[step];
-  const progressPct = ((step + 1) / 4) * 100;
+  const progressPct = ((step + 1) / 3) * 100;
 
   return (
     <div
@@ -470,32 +452,6 @@ export function QuickStartModal({
 
               {step === 1 && (
                 <>
-                  <div className="mono" style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
-                    <span
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 6,
-                        color: step2Done ? 'var(--accent-green)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      <span className={`status-dot ${step2Done ? 'online' : ''}`} />
-                      emotion-word-vad.json
-                    </span>
-                  </div>
-                  <button
-                    className="ghost-btn"
-                    onClick={handleOpenModels}
-                    style={{ padding: '4px 10px', fontSize: 11.5 }}
-                  >
-                    <FolderOpen size={12} />
-                    打开模型目录
-                  </button>
-                </>
-              )}
-
-              {step === 2 && (
-                <>
                   <div className="mono" style={{ display: 'flex', flexWrap: 'wrap', gap: 16 }}>
                     <span
                       style={{
@@ -533,24 +489,24 @@ export function QuickStartModal({
                 </>
               )}
 
-              {step === 3 && (
+              {step === 2 && (
                 <div className="mono" style={{ display: 'flex', alignItems: 'center', width: '100%', padding: '3px 0' }}>
                   <span
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
                       gap: 6,
-                      color: step4Done ? 'var(--accent-green)' : 'var(--text-secondary)',
+                      color: step3Done ? 'var(--accent-green)' : 'var(--text-secondary)',
                     }}
                   >
-                    <span className={`status-dot ${step4Done ? 'online' : ''}`} />
+                    <span className={`status-dot ${step3Done ? 'online' : ''}`} />
                     douyin-open-cli
                   </span>
                 </div>
               )}
             </div>
 
-            {step === 2 && showManualJson && (
+            {step === 1 && showManualJson && (
               <div
                 style={{
                   position: 'relative',
@@ -687,7 +643,7 @@ export function QuickStartModal({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {step < 3 ? (
+            {step < 2 ? (
               <>
                 <button
                   className="ghost-btn"

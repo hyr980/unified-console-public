@@ -1784,62 +1784,144 @@ export function OfficePage({
                         </button>
                       )}
                     </div>
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(3, 1fr)',
-                        gap: 7,
-                        fontSize: 11,
-                      }}
-                    >
-                      {[
-                        { k: 'V', v: selectedMember.mood.valence },
-                        { k: 'A', v: selectedMember.mood.arousal },
-                        { k: 'D', v: selectedMember.mood.dominance },
-                      ].map((item) => {
-                        const isEmpty = Boolean(selectedMember.mood.empty);
-                        const signed = isEmpty
-                          ? '--'
-                          : item.v >= 0
-                            ? `+${item.v.toFixed(2)}`
-                            : item.v.toFixed(2);
-                        const pct = isEmpty ? 0 : Math.max(0, Math.min(100, Math.round(((item.v + 1) / 2) * 100)));
-                        return (
-                          <div
-                            key={item.k}
-                            style={{
-                              padding: '7px 8px',
-                              borderRadius: 10,
-                              background: 'rgba(255,255,255,0.035)',
-                              border: '1px solid var(--hairline)',
-                            }}
-                          >
-                            <div style={{ color: isEmpty ? 'var(--text-muted)' : 'var(--text-primary)' }}>
-                              {item.k} {signed}
-                            </div>
-                            <div
-                              style={{
-                                marginTop: 5,
-                                height: 2,
-                                borderRadius: 2,
-                                background: 'rgba(255,255,255,0.08)',
-                                overflow: 'hidden',
-                              }}
-                            >
+                    {typeof selectedMember.mood.intensity === 'number' ? (
+                      <div
+                        className="mono"
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '1.2fr 1fr',
+                          gap: 7,
+                          fontSize: 11,
+                        }}
+                      >
+                        {(() => {
+                          const isEmpty = Boolean(selectedMember.mood.empty);
+                          const amp = selectedMember.mood.intensity ?? 0;
+                          const pct = isEmpty ? 0 : Math.max(0, Math.min(100, Math.round(amp * 100)));
+                          const mins = selectedMember.mood.ageMinutes;
+                          const ageText = isEmpty || typeof mins !== 'number' || !Number.isFinite(mins)
+                            ? '--'
+                            : mins < 2
+                              ? '刚刚'
+                              : mins < 60
+                                ? `${Math.round(mins)}分钟前`
+                                : mins < 1440
+                                  ? `${Math.round(mins / 60)}小时前`
+                                  : `${Math.round(mins / 1440)}天前`;
+                          return (
+                            <>
                               <div
                                 style={{
-                                  width: `${pct}%`,
-                                  height: '100%',
-                                  background: 'var(--accent-blue)',
-                                  transition: 'width 0.3s var(--spring)',
+                                  padding: '7px 8px',
+                                  borderRadius: 10,
+                                  background: 'rgba(255,255,255,0.035)',
+                                  border: '1px solid var(--hairline)',
                                 }}
-                              />
+                              >
+                                <div style={{ color: isEmpty ? 'var(--text-muted)' : 'var(--text-primary)' }}>
+                                  {isEmpty ? '平静' : selectedMember.mood.label}
+                                </div>
+                                <div
+                                  style={{
+                                    marginTop: 5,
+                                    height: 2,
+                                    borderRadius: 2,
+                                    background: 'rgba(255,255,255,0.08)',
+                                    overflow: 'hidden',
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      width: `${pct}%`,
+                                      height: '100%',
+                                      background: 'var(--accent-blue)',
+                                      transition: 'width 0.3s var(--spring)',
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                              <div
+                                style={{
+                                  padding: '7px 8px',
+                                  borderRadius: 10,
+                                  background: 'rgba(255,255,255,0.035)',
+                                  border: '1px solid var(--hairline)',
+                                }}
+                              >
+                                <div style={{ color: isEmpty ? 'var(--text-muted)' : 'var(--text-primary)' }}>
+                                  {isEmpty ? '余温 --' : `${ageText} · ${pct}%`}
+                                </div>
+                                <div
+                                  style={{
+                                    marginTop: 5,
+                                    height: 2,
+                                    borderRadius: 2,
+                                    background: 'rgba(255,255,255,0.08)',
+                                  }}
+                                />
+                              </div>
+                            </>
+                          );
+                        })()}
+                      </div>
+                    ) : (
+                      <div
+                        className="mono"
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(3, 1fr)',
+                          gap: 7,
+                          fontSize: 11,
+                        }}
+                      >
+                        {[
+                          { k: 'V', v: selectedMember.mood.valence },
+                          { k: 'A', v: selectedMember.mood.arousal },
+                          { k: 'D', v: selectedMember.mood.dominance },
+                        ].map((item) => {
+                          const isEmpty = Boolean(selectedMember.mood.empty);
+                          const signed = isEmpty
+                            ? '--'
+                            : item.v >= 0
+                              ? `+${item.v.toFixed(2)}`
+                              : item.v.toFixed(2);
+                          const pct = isEmpty ? 0 : Math.max(0, Math.min(100, Math.round(((item.v + 1) / 2) * 100)));
+                          return (
+                            <div
+                              key={item.k}
+                              style={{
+                                padding: '7px 8px',
+                                borderRadius: 10,
+                                background: 'rgba(255,255,255,0.035)',
+                                border: '1px solid var(--hairline)',
+                              }}
+                            >
+                              <div style={{ color: isEmpty ? 'var(--text-muted)' : 'var(--text-primary)' }}>
+                                {item.k} {signed}
+                              </div>
+                              <div
+                                style={{
+                                  marginTop: 5,
+                                  height: 2,
+                                  borderRadius: 2,
+                                  background: 'rgba(255,255,255,0.08)',
+                                  overflow: 'hidden',
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    width: `${pct}%`,
+                                    height: '100%',
+                                    background: 'var(--accent-blue)',
+                                    transition: 'width 0.3s var(--spring)',
+                                  }}
+                                />
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
+                    )}
 
                     <div
                       className="mono"

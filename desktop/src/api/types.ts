@@ -14,6 +14,8 @@ export interface AgentMood {
   valence: number;
   arousal: number;
   dominance: number;
+  intensity?: number;
+  ageMinutes?: number;
   label: string;
   moodLabel?: string;
   cause?: string;

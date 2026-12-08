@@ -27,7 +27,7 @@
 ## 可选模型与数据
 
 - **语义检索**：启用 `onnx` 构建选项并备齐本机分词器、BGE 模型文件和 ONNX Runtime 动态库后才可使用向量编码。未启用或加载失败时使用关键词检索，从结果里区分是否实际使用了向量。底座与转换产物见 [可选模型指南](docs/models.md)。
-- **情绪词表**：当前情绪记录可选读取本机模型目录里的 `emotion-word-vad.json`。缺失、格式无效或未匹配时，只根据任务是否中止、工具是否失败及工作量等任务信号打分，不额外推断用户文本情绪。项目不提供 [NRC-VAD](https://saifmohammad.com/WebPages/nrc-vad.html) 原始数据或其派生词表，也不把内容编译进程序。
+- **情绪词表（仅旧版 `legacy` 回退）**：当前默认 v3 情绪引擎使用结构化事实状态机，不读取 `emotion-word-vad.json`。仅在显式设置 `CONSOLE_EMOTION_ENGINE=legacy` 回退旧引擎时，才可选读取本机模型目录里的 `emotion-word-vad.json`。项目不提供 [NRC-VAD](https://saifmohammad.com/WebPages/nrc-vad.html) 原始数据或其派生词表，也不把内容编译进程序。
 - **历史情绪模型**：[Horizon-Labs 的多语情绪模型](https://huggingface.co/Horizon-Labs/multilingual-emotions-small) 和来源链不完整的 `goemotions-v1` 是旧版记录，不列为当前 Rust 版的安装项，不随项目分发。
 
 本项目不随源码或安装包提供模型权重、分词器或情绪词表。允许安装或本机读取不等于允许再分发；项目自己的许可不替代任何上游条款。
