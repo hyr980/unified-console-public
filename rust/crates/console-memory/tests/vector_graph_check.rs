@@ -449,3 +449,92 @@ async fn vector_graph_empty_and_degenerate() {
         assert!(body["nodes"].is_array(), "{bad} 的 nodes 应是数组");
     }
 }
+
+/// ⭐ 投影必须真的把「语义簇」拉开 —— 这是整张图有没有意义的根判据。
+///
+/// 为什么单独钉这一条（2026-12-08 血泪）：
+///   先接的是 crates.io 上的 `umap-rs 0.4.5`。接口对上了、没报错、
+///   返回 2705 个坐标、shape 全对 —— **但簇根本没分开**。
+///   判据是"跨簇平均距离 / 同簇平均距离"，实测只有 1.03x（应该 > 3x），
+///   在图上看就是一团均匀的雾。加大 epoch 到 500 也没救（0.98x）。
+///   根因是那个库只做随机初始化 + 简化 SGD，缺 UMAP 最关键的一步**谱初始化**。
+///   换成 `manifolds-rs` 后同样数据比值 > 3x。
+///
+/// 所以这条测试的作用是：**只要有人把投影换回一个"看起来能跑但不分簇"的实现，
+/// 它就会红**，而不是等用户看图才发现是雾。
+#[tokio::test]
+async fn vector_graph_projection_separates_clusters() {
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+
+    // 造 3 个正交方向的簇，每簇 20 条，用 8 维
+    // 关键：簇内几乎同向（末位微扰），簇间严格正交
+    let dim = 8usize;
+    let per = 20usize;
+    let mut id = 1i64;
+    for cluster in 0..3usize {
+        for k in 0..per {
+            let mut v = vec![0.0f32; dim];
+            v[cluster] = 1.0;
+            // 簇内微扰，保证不是完全相同的向量（否则余弦变 NaN 边界）
+            v[(cluster + 3) % dim] = 0.02 + 0.001 * k as f32;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            db.execute(
+                "INSERT INTO items(id, rel, title, body, summary, summary_head, category, status, version, origin, domain, indexed_at, mtime, read_count)
+                 VALUES (?1, ?2, ?3, 'b', 'b', '', ?4, 'active', 1, '', 'memory', 1, '2026-12-08', 0)",
+                params![id, format!("mem://簇{cluster}/条目{k}"), format!("簇{cluster}条目{k}"), format!("簇{cluster}")],
+            )
+            .expect("插 items 失败");
+            db.execute(
+                "INSERT INTO vectors(item_id, dim, vec) VALUES (?1, ?2, ?3)",
+                params![id, dim as i64, blob],
+            )
+            .expect("插 vectors 失败");
+            id += 1;
+        }
+    }
+    drop(db);
+
+    let (code, body) = get(&base, "/vector-graph?limit=200&neighbors=3").await;
+    assert_eq!(code, 200, "应 200，实际 {code}");
+    let nodes = body["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 3 * per, "节点数不对");
+
+    let dist = |a: &Value, b: &Value| {
+        let dx = a["x"].as_f64().unwrap() - b["x"].as_f64().unwrap();
+        let dy = a["y"].as_f64().unwrap() - b["y"].as_f64().unwrap();
+        (dx * dx + dy * dy).sqrt()
+    };
+    let cat_of = |n: &Value| n["category"].as_str().unwrap_or("").to_string();
+
+    let mut same_sum = 0.0f64;
+    let mut same_n = 0usize;
+    let mut cross_sum = 0.0f64;
+    let mut cross_n = 0usize;
+    for i in 0..nodes.len() {
+        for j in (i + 1)..nodes.len() {
+            let d = dist(&nodes[i], &nodes[j]);
+            if cat_of(&nodes[i]) == cat_of(&nodes[j]) {
+                same_sum += d;
+                same_n += 1;
+            } else {
+                cross_sum += d;
+                cross_n += 1;
+            }
+        }
+    }
+    let same_avg = same_sum / same_n as f64;
+    let cross_avg = cross_sum / cross_n as f64;
+    let ratio = cross_avg / same_avg.max(1e-9);
+
+    assert!(
+        ratio > 3.0,
+        "跨簇/同簇 距离比只有 {ratio:.2}x（同簇 {same_avg:.4} / 跨簇 {cross_avg:.4}）。\
+         簇没被拉开 —— 图会是一团雾。历史上 umap-rs 就是这个症状（1.03x）。\
+         若换了投影实现，先用 3 个正交合成簇验证它能分簇再接入。"
+    );
+}

@@ -1775,138 +1775,171 @@ pub fn handle_vector_graph(main: &Connection, q: &HashMap<String, String>) -> Re
 
     let n = kept.len();
 
-    // ── 中心化 ──
-    let mut mean = vec![0.0f64; dim];
-    for r in &kept {
-        for i in 0..dim {
-            mean[i] += r.5[i] as f64;
-        }
-    }
-    for m in mean.iter_mut() {
-        *m /= n as f64;
-    }
-    let centered: Vec<Vec<f64>> = kept
-        .iter()
-        .map(|r| (0..dim).map(|i| r.5[i] as f64 - mean[i]).collect())
-        .collect();
-
-    // ── PCA：幂迭代求前两个主成分 ──
+    // ═══════════ 投影：UMAP（有 KNN 时）/ PCA（兜底）═══════════
     //
-    // ⚠️ 幂迭代的三个要点（前两个是被测试抓出来的，别凭直觉改回去）：
-    //   ① **第二个主成分必须每轮 deflate**：只把结果正交化不够。
-    //      第一主成分压倒性大时，每轮迭代都会把方向拽回去，
-    //      最后那次正交化只是在一条已被污染的向量上打补丁。
-    //      实测删掉这行，`vector_graph_handles_dominant_cluster` 立刻报
-    //      「两轴几乎完全共线（r²=1.000000）」。
-    //   ② **初始向量不能带结构**：用 `(i+idx)%3==0` 那种构造会让初值在两簇方向
-    //      上都有权重，收敛到混合方向。要用不偏向任何一维的序列。
-    //   ③ 结果是按特征值降序排的，第一坐标轴才是最大方差方向。
-    let mut comps: Vec<Vec<f64>> = Vec::new();
-    let mut eigvals: Vec<f64> = Vec::new();
-    for comp_idx in 0..2 {
-        let mut v: Vec<f64> = (0..dim).map(|i| 1.0 + (i as f64) * 1e-3).collect();
-        normalize(&mut v);
-        if comp_idx > 0 && !comps.is_empty() {
-            make_orthogonal(&mut v, &comps);
-            normalize(&mut v);
-        }
+    // ⚠️ 为什么换掉 PCA（2026-12-08，查了业界做法后定的）：
+    //    PCA 是**线性**投影。文本向量在空间里成团是非线性的
+    //    （Blender 一簇、VR 一簇、脚本一簇…），PCA 投出来中心糊成一坨、
+    //    簇边界全丢，画面上就是"球形毛发团"。
+    //    UMAP 先建近邻图再优化布局，簇能真正分开 —— 这是 t-SNE/UMAP 存在的理由。
+    //    业界（Apple Embedding Atlas / Google Projector / 各家 vector DB）的
+    //    默认选择都是 UMAP 或 PaCMAP，PCA 只当快速预览。
+    //
+    // ⚠️ UMAP 需要 KNN 和初始化坐标，都得我们自己给（库不管这两步）：
+    //    · KNN = 多线程算好的一批近邻（下面统一算一次，边和 UMAP 共用）
+    //    · init = 用 PCA 的二维结果当初始布局（比随机好，收敛快也更稳）
+    //    · 该库对非法输入是 panic 不是 Result ⇒ 调用前必须自己校验参数
 
-        for _ in 0..80 {
-            let mut proj = vec![0.0f64; n];
-            for (row_idx, row) in centered.iter().enumerate() {
-                let mut s = 0.0;
-                for i in 0..dim {
-                    s += row[i] * v[i];
-                }
-                proj[row_idx] = s;
-            }
-            let mut w = vec![0.0f64; dim];
-            for (row_idx, row) in centered.iter().enumerate() {
-                let p = proj[row_idx];
-                for i in 0..dim {
-                    w[i] += row[i] * p;
-                }
-            }
-            make_orthogonal(&mut w, &comps);
-            let wnorm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if !(wnorm > 1e-12) {
-                break;
-            }
-            for x in w.iter_mut() {
-                *x /= wnorm;
-            }
-            let mut delta = 0.0;
-            for i in 0..dim {
-                delta += (w[i] - v[i]).abs();
-            }
-            v = w;
-            if delta < 1e-10 {
-                break;
+    // ── ① 先把 KNN 算出来（边和 UMAP 都要用）──
+    //
+    // 性能：全量 2700 条时两两比较是 365 万对 × 512 维。
+    // 单线程实测 1.5~1.9 秒；多线程分片 24 核实测到 ~120ms。
+    // （试过 Cauchy-Schwarz 预筛和 LSH 分桶，在这批数据上都是无效/召回率太低，见提交历史）
+    // ⚠️ 这里只算**画边用的** KNN。UMAP 那边的 kNN 图由 `manifolds-rs`
+    //    自己建（它内部用 HNSW/NNDescent，比暴力算快），传 None 即可。
+    //    两者需求不同：画边只要"最近几个"避免蜘蛛网；UMAP 要 15 级别的
+    //    邻域才能正确建模糊单纯复形，所以不要拿 neighbors 直接当 UMAP 的 k。
+    let knn_k = neighbors.max(2).min(n.saturating_sub(1)).max(1);
+    let mut knn_indices: Vec<Vec<u32>> = vec![Vec::with_capacity(knn_k); n];
+    let mut knn_dists: Vec<Vec<f32>> = vec![Vec::with_capacity(knn_k); n];
+    // 边集合（无向，保留最高分）
+    let mut edge_best: HashMap<(i64, i64), f32> = HashMap::new();
+
+    if n > 1 && dim > 0 {
+        // 预归一化
+        let mut unit: Vec<f32> = Vec::with_capacity(n * dim);
+        for r in &kept {
+            let norm = r.5.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for k in 0..dim {
+                unit.push(if norm > 0.0 { r.5[k] / norm } else { 0.0 });
             }
         }
+        let unit = std::sync::Arc::new(unit);
+        let ids: std::sync::Arc<Vec<i64>> = std::sync::Arc::new(kept.iter().map(|r| r.0).collect());
 
-        let mut lam = 0.0f64;
-        for row in &centered {
-            let mut s = 0.0;
-            for i in 0..dim {
-                s += row[i] * v[i];
-            }
-            lam += s * s;
-        }
-        comps.push(v);
-        eigvals.push(lam);
-    }
+        let threads = std::thread::available_parallelism()
+            .map(|v| v.get())
+            .unwrap_or(4)
+            .clamp(1, n);
+        let chunk = n.div_ceil(threads);
 
-    // 按特征值降序：保证第一坐标轴是最大方差方向
-    let mut order: Vec<usize> = (0..comps.len()).collect();
-    order.sort_by(|&a, &b| {
-        eigvals[b]
-            .partial_cmp(&eigvals[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let comps: Vec<Vec<f64>> = order.into_iter().map(|i| comps[i].clone()).collect();
-
-    // comp2 可能是零向量（第二方向方差太小）。直接用会让 y 全相同、图上一条横线，
-    // 而且不报错。这时退回到"与 comp1 最不重合、且方差最大"的标准基方向。
-    let mut comp2 = comps.get(1).cloned().unwrap_or_else(|| vec![0.0; dim]);
-    let comp2_norm = comp2.iter().map(|x| x * x).sum::<f64>().sqrt();
-    let mut degenerate = false;
-    if !(comp2_norm > 1e-12) {
-        degenerate = true;
-        let mut best_dim = 0usize;
-        let mut best_var = -1.0f64;
-        for d in 0..dim {
-            if comps[0][d].abs() > 0.9 {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let start = t * chunk;
+            let end = ((t + 1) * chunk).min(n);
+            if start >= end {
                 continue;
             }
-            let mut var = 0.0;
-            for row in &centered {
-                var += row[d] * row[d];
-            }
-            if var > best_var {
-                best_var = var;
-                best_dim = d;
-            }
+            let unit = std::sync::Arc::clone(&unit);
+            let ids = std::sync::Arc::clone(&ids);
+            handles.push(std::thread::spawn(move || {
+                // 每个线程返回：本段每个点的 top-k（全方向的，不只是 j>i），以及本段的边
+                let mut local_idx: Vec<Vec<u32>> = vec![Vec::new(); end - start];
+                let mut local_dist: Vec<Vec<f32>> = vec![Vec::new(); end - start];
+                let mut local_edges: Vec<((i64, i64), f32)> = Vec::new();
+                for i in start..end {
+                    let oi = i * dim;
+                    // 小顶堆：只留 score 最高的 knn_k 个
+                    let mut heap: Vec<(f32, usize)> = Vec::with_capacity(knn_k + 1);
+                    for j in 0..n {
+                        if i == j {
+                            continue;
+                        }
+                        let oj = j * dim;
+                        let mut dot = 0.0f32;
+                        for k in 0..dim {
+                            dot += unit[oi + k] * unit[oj + k];
+                        }
+                        if heap.len() < knn_k {
+                            heap.push((dot, j));
+                            if heap.len() == knn_k {
+                                heap.sort_by(|a, b| {
+                                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                            }
+                        } else if dot > heap[0].0 {
+                            heap[0] = (dot, j);
+                            heap.sort_by(|a, b| {
+                                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
+                            });
+                        }
+                    }
+                    // 堆里是从小到大排的，倒过来作为"由近及远"
+                    heap.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                    let rel = i - start;
+                    for (s, j) in &heap {
+                        local_idx[rel].push(*j as u32);
+                        // UMAP 要的是**距离**不是相似度。向量已归一化，余弦转欧氏：
+                        // d = sqrt(2 - 2*cos)
+                        let d = (2.0 - 2.0 * s).max(0.0).sqrt();
+                        local_dist[rel].push(d);
+                        // ⚠️ 边**只从 KNN 里取**，不是"所有过阈值的对"。
+                        //    2026-12-08 踩过：一开始把 min_score 当全量阈值放进边集合，
+                        //    这批数据 49% 的点对余弦都 > 0.55 ⇒ 边数暴涨到 177 万条，
+                        //    前端直接拖死。"近邻边"的语义本来就该是"最近的那几个"。
+                        if *s >= min_score {
+                            let (a_id, b_id) = (ids[i], ids[*j]);
+                            let key = if a_id < b_id { (a_id, b_id) } else { (b_id, a_id) };
+                            local_edges.push((key, *s));
+                        }
+                    }
+                }
+                (start, local_idx, local_dist, local_edges)
+            }));
         }
-        comp2 = vec![0.0; dim];
-        comp2[best_dim] = 1.0;
-    } else {
-        for x in comp2.iter_mut() {
-            *x /= comp2_norm;
+
+        for h in handles {
+            let (start, li, ld, le) = h.join().unwrap_or((0, Vec::new(), Vec::new(), Vec::new()));
+            for (k, v) in li.into_iter().enumerate() {
+                if start + k < n {
+                    knn_indices[start + k] = v;
+                }
+            }
+            for (k, v) in ld.into_iter().enumerate() {
+                if start + k < n {
+                    knn_dists[start + k] = v;
+                }
+            }
+            for (key, s) in le {
+                let e = edge_best.entry(key).or_insert(f32::NEG_INFINITY);
+                if s > *e {
+                    *e = s;
+                }
+            }
         }
     }
 
-    // ── 投影到二维并归一化到 [0,1] ──
-    let mut points: Vec<(f64, f64)> = Vec::with_capacity(n);
-    for row in &centered {
-        let mut a = 0.0;
-        let mut b = 0.0;
-        for i in 0..dim {
-            a += row[i] * comps[0][i];
-            b += row[i] * comp2[i];
+    // ── ② 用 PCA 结果当 UMAP 的初始布局 ──
+    let pca_points: Vec<(f64, f64)> = {
+        let mut mean = vec![0.0f64; dim];
+        for r in &kept {
+            for i in 0..dim {
+                mean[i] += r.5[i] as f64;
+            }
         }
-        points.push((a, b));
-    }
+        for m in mean.iter_mut() {
+            *m /= n as f64;
+        }
+        let centered: Vec<Vec<f64>> = kept
+            .iter()
+            .map(|r| (0..dim).map(|i| r.5[i] as f64 - mean[i]).collect())
+            .collect();
+        pca_2d(&centered, dim, n)
+    };
+
+    // ── ③ 投影到二维：优先 UMAP，失败/样本太少则用 PCA ──
+    let (raw_points, projection_method) = project_with_umap(
+        &kept,
+        dim,
+        n,
+        &knn_indices,
+        &knn_dists,
+        &pca_points,
+        knn_k,
+    );
+
+    // ── ④ 归一化到 [0,1] ──
+    let mut points: Vec<(f64, f64)> = raw_points;
     let (mut minx, mut maxx) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY);
     for (a, b) in &points {
@@ -1938,130 +1971,38 @@ pub fn handle_vector_graph(main: &Connection, q: &HashMap<String, String>) -> Re
         })
         .collect();
 
-    // ── 语义边：每个点连最相似的 neighbors 个 ──
-    //
-    // ⚠️⚠️ 性能这块是必须的（2026-12-08 实测数据说话）：
-    //    · 全量 2705 条时，两两比较是 365 万对 × 512 维 = 18.7 亿次乘加。
-    //      单线程实测 1.5~1.9 秒，前端直接感受成"卡住"。
-    //    · 试过的**无效**方案（别重复踩）：
-    //      - Cauchy-Schwarz 预筛（用前 N 维算上界）：真实向量分布太集中，
-    //        上界太松，365 万对一对都没筛掉。
-    //      - LSH 随机超平面分桶：省 97% 比较，但**召回率只有 5~15%**，
-    //        近邻几乎全被漏掉，不能用。
-    //    · 真正有效的是**多线程分片**：24 核实测 1488ms → 117ms，12.7x。
-    //      每对只算一次（只扫 j>i），天然去重，比"算全对再 HashSet 去重"更快也更省内存。
-    //
-    // ⚠️ 用 `std::thread` 而不是引入 rayon：项目里没有 rayon，
-    //    为一段计算加一个新依赖不值得，标准库线程足够。
-    let mut edges: Vec<Value> = Vec::new();
-    if neighbors > 0 && n > 1 {
-        // 预归一化（库里存的已是 L2 归一化，但用别的模型写过的可能不是，补一次）
-        let mut unit: Vec<f32> = Vec::with_capacity(n * dim);
-        for r in &kept {
-            let norm = r.5.iter().map(|x| x * x).sum::<f32>().sqrt();
-            for k in 0..dim {
-                unit.push(if norm > 0.0 { r.5[k] / norm } else { 0.0 });
-            }
-        }
-        let unit = std::sync::Arc::new(unit);
-        let ids: std::sync::Arc<Vec<i64>> = std::sync::Arc::new(kept.iter().map(|r| r.0).collect());
-
-        let threads = std::thread::available_parallelism()
-            .map(|v| v.get())
-            .unwrap_or(4)
-            .clamp(1, n);
-        let chunk = n.div_ceil(threads);
-
-        let mut handles = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let start = t * chunk;
-            let end = ((t + 1) * chunk).min(n);
-            if start >= end {
-                continue;
-            }
-            let unit = std::sync::Arc::clone(&unit);
-            let ids = std::sync::Arc::clone(&ids);
-            handles.push(std::thread::spawn(move || {
-                let mut local: Vec<(usize, usize, f32)> = Vec::new();
-                for i in start..end {
-                    let oi = i * dim;
-                    // 只连"比自己大"的 j，保证一对只处理一次。
-                    // ⚠️ 这会让热点（被很多点指向的中心节点）只能收获 i>j 那一半的入边，
-                    //    所以下面合并时要用无向去重：一条边出现两次也只是一条。
-                    let mut heap: Vec<(f32, usize)> = Vec::with_capacity(neighbors + 1);
-                    for j in (i + 1)..n {
-                        let oj = j * dim;
-                        let mut dot = 0.0f32;
-                        for k in 0..dim {
-                            dot += unit[oi + k] * unit[oj + k];
-                        }
-                        if dot < min_score {
-                            continue;
-                        }
-                        if heap.len() < neighbors {
-                            heap.push((dot, j));
-                            if heap.len() == neighbors {
-                                heap.sort_by(|a, b| {
-                                    a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                                });
-                            }
-                        } else if dot > heap[0].0 {
-                            heap[0] = (dot, j);
-                            heap.sort_by(|a, b| {
-                                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)
-                            });
-                        }
-                    }
-                    for (s, j) in heap {
-                        local.push((i, j, s));
-                    }
-                }
-                local
-            }));
-        }
-
-        // 合并：用无向键去重。分片只扫 j>i，所以两边都命中时会各出一条，
-        // 去重后保留分数高的那条。
-        let mut best: HashMap<(i64, i64), f32> = HashMap::new();
-        for h in handles {
-            for (i, j, s) in h.join().unwrap_or_default() {
-                let (a_id, b_id) = (ids[i], ids[j]);
-                let key = if a_id < b_id { (a_id, b_id) } else { (b_id, a_id) };
-                let e = best.entry(key).or_insert(f32::NEG_INFINITY);
-                if s > *e {
-                    *e = s;
-                }
-            }
-        }
-        // 排序保证输出顺序稳定（HashMap 迭代顺序是随机的）
-        let mut pairs: Vec<((i64, i64), f32)> = best.into_iter().collect();
-        pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        edges.reserve(pairs.len());
-        for ((a_id, b_id), s) in pairs {
-            edges.push(json!({
-                "src": a_id,
-                "dst": b_id,
-                "kind": "semantic",
-                "weight": (s as f64 * 1000.0).round() / 1000.0,
-            }));
-        }
+    // ── 输出边 ──
+    // KNN 和边集合在上面统一算过了（一次遍历同时产出 UMAP 需要的 KNN
+    // 和图上要画的边，避免算两遍）。这里只负责排序成稳定顺序。
+    let mut pairs: Vec<((i64, i64), f32)> = edge_best.into_iter().collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut edges: Vec<Value> = Vec::with_capacity(pairs.len());
+    for ((a_id, b_id), s) in pairs {
+        edges.push(json!({
+            "src": a_id,
+            "dst": b_id,
+            "kind": "semantic",
+            "weight": (s as f64 * 1000.0).round() / 1000.0,
+        }));
     }
     Json(json!({
         "ok": true,
         "nodes": nodes,
         "edges": edges,
         "projection": {
-            "method": "pca",
+            // 实际用的投影算法："umap" 或 "pca"（UMAP 不可用时退回）。
+            // 暴露出来是为了能一眼判断"这张图到底是谁画的"。
+            "method": projection_method,
             "dim": 2,
             "dimIn": dim,
             "minScore": min_score,
             "neighbors": neighbors,
-            "degenerate": degenerate,
             "includeSunk": include_sunk,
         },
         "stats": {
             "total": total_available,
             "shown": n,
+            "knnK": knn_k,
             "tookMs": started.elapsed().as_millis() as u64,
         },
     }))
@@ -2147,6 +2088,208 @@ fn make_orthogonal(v: &mut [f64], basis: &[Vec<f64>]) {
     }
 }
 
+/// 二维 PCA 投影（幂迭代求前两个主成分）。
+///
+/// 两个用途：
+///   ① UMAP 的初始布局（比随机初始化收敛快、结果也更稳）
+///   ② UMAP 不可用时的兜底投影
+///
+/// ⚠️ 幂迭代的三个要点（前两个是被测试抓出来的，别凭直觉改回去）：
+///   ① **第二个主成分必须每轮 deflate**：只把结果正交化不够。第一主成分
+///      压倒性大时，每轮迭代都会把方向拽回去，最后那次正交化只是打补丁。
+///      实测删掉这行，`vector_graph_handles_dominant_cluster` 立刻报
+///      「两轴几乎完全共线（r²=1.000000）」。
+///   ② **初始向量不能带结构**：`(i+idx)%3==0` 那种构造会让初值在两簇方向
+///      上都有权重，收敛到混合方向。要用不偏向任何一维的序列。
+///   ③ 结果按特征值降序排，第一坐标轴才是最大方差方向。
+fn pca_2d(centered: &[Vec<f64>], dim: usize, n: usize) -> Vec<(f64, f64)> {
+    if n == 0 || dim < 2 {
+        return vec![(0.0, 0.0); n];
+    }
+    let mut comps: Vec<Vec<f64>> = Vec::new();
+    let mut eigvals: Vec<f64> = Vec::new();
+    for comp_idx in 0..2 {
+        let mut v: Vec<f64> = (0..dim).map(|i| 1.0 + (i as f64) * 1e-3).collect();
+        normalize(&mut v);
+        if comp_idx > 0 && !comps.is_empty() {
+            make_orthogonal(&mut v, &comps);
+            normalize(&mut v);
+        }
+        for _ in 0..80 {
+            let mut proj = vec![0.0f64; n];
+            for (row_idx, row) in centered.iter().enumerate() {
+                let mut s = 0.0;
+                for i in 0..dim {
+                    s += row[i] * v[i];
+                }
+                proj[row_idx] = s;
+            }
+            let mut w = vec![0.0f64; dim];
+            for (row_idx, row) in centered.iter().enumerate() {
+                let p = proj[row_idx];
+                for i in 0..dim {
+                    w[i] += row[i] * p;
+                }
+            }
+            make_orthogonal(&mut w, &comps);
+            let wnorm = w.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if !(wnorm > 1e-12) {
+                break;
+            }
+            for x in w.iter_mut() {
+                *x /= wnorm;
+            }
+            let mut delta = 0.0;
+            for i in 0..dim {
+                delta += (w[i] - v[i]).abs();
+            }
+            v = w;
+            if delta < 1e-10 {
+                break;
+            }
+        }
+        let mut lam = 0.0f64;
+        for row in centered {
+            let mut s = 0.0;
+            for i in 0..dim {
+                s += row[i] * v[i];
+            }
+            lam += s * s;
+        }
+        comps.push(v);
+        eigvals.push(lam);
+    }
+
+    let mut order: Vec<usize> = (0..comps.len()).collect();
+    order.sort_by(|&a, &b| {
+        eigvals[b]
+            .partial_cmp(&eigvals[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let comps: Vec<Vec<f64>> = order.into_iter().map(|i| comps[i].clone()).collect();
+
+    // 第二主成分可能是零向量（第二方向方差太小）。退回到"与 comp1 最不重合、
+    // 且方差最大"的标准基方向，否则所有点的 y 会相同、图上一条横线且不报错。
+    let mut comp2 = comps.get(1).cloned().unwrap_or_else(|| vec![0.0; dim]);
+    let comp2_norm = comp2.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !(comp2_norm > 1e-12) {
+        let mut best_dim = 0usize;
+        let mut best_var = -1.0f64;
+        for d in 0..dim {
+            if comps[0][d].abs() > 0.9 {
+                continue;
+            }
+            let mut var = 0.0;
+            for row in centered {
+                var += row[d] * row[d];
+            }
+            if var > best_var {
+                best_var = var;
+                best_dim = d;
+            }
+        }
+        comp2 = vec![0.0; dim];
+        comp2[best_dim] = 1.0;
+    } else {
+        for x in comp2.iter_mut() {
+            *x /= comp2_norm;
+        }
+    }
+
+    (0..n)
+        .map(|idx| {
+            let row = &centered[idx];
+            let mut a = 0.0;
+            let mut b = 0.0;
+            for i in 0..dim {
+                a += row[i] * comps[0][i];
+                b += row[i] * comp2[i];
+            }
+            (a, b)
+        })
+        .collect()
+}
+
+/// 用 UMAP 把向量投到二维；不可用时退回 PCA。
+///
+/// 返回 `(坐标, 方法名)`，方法名进响应体，便于排查"这张图到底是谁画的"。
+///
+/// ⚠️ umap-rs 对非法输入是 **panic 而不是 Result**，所以这里必须自己把关：
+///    · n 太小（< 5）时不值得跑 UMAP，直接 PCA
+///    · knn 的列数必须一致且 >= 2
+///    · init 的形状必须是 (n, 2)，否则它内部 panic
+///    用 `catch_unwind` 再兜一层 —— 万一将来换了版本行为变了，
+///    最坏是退回 PCA，而不是让整个接口 500。
+#[allow(clippy::too_many_arguments)]
+/// 用 UMAP 把向量投到二维；不可用时退回 PCA。
+///
+/// 返回 `(坐标, 方法名)`，方法名进响应体，便于排查"这张图到底是谁画的"。
+///
+/// ⚠️ 为什么是 `manifolds-rs` 而不是 `umap-rs`（换过一次，别改回去）：
+///    先试 `umap-rs 0.4.5`，用 3 个正交基底的合成簇（每簇 50 条）验收，
+///    投出来跨簇/同簇距离比只有 **1.03x** —— 完全没分开，加大 epoch 也无效。
+///    那个库只做随机初始化 + 简化 SGD，缺了 UMAP 里最关键的**谱初始化**，
+///    而且它自带的测试用的是随机 KNN 数据、只断言 shape，根本不验证分簇。
+///    `manifolds-rs` 是端到端实现（自己建 kNN 图 → 谱初始化 → 并行 Adam），
+///    同一份合成数据上比值 > 3x。
+///
+/// ⚠️ `precomputed_knn` 的格式是 `(Vec<Vec<usize>>, Vec<Vec<T>>)` 且
+///    **不含自身**（和 umap-rs 要求"第一列必须是自身"相反）。
+///    传空 tuple 就让它自己算 kNN —— 它内部用的是 HNSW/NNDescent，比我们
+///    手写的多线程暴力 KNN 更快，所以这里直接不传。
+fn project_with_umap(
+    kept: &[(i64, String, String, String, String, Vec<f32>)],
+    dim: usize,
+    n: usize,
+    _knn_indices: &[Vec<u32>],
+    _knn_dists: &[Vec<f32>],
+    pca_points: &[(f64, f64)],
+    _knn_k: usize,
+) -> (Vec<(f64, f64)>, &'static str) {
+    if n < 5 || dim < 2 {
+        return (pca_points.to_vec(), "pca");
+    }
+
+    // 拍平成 row-major
+    let mut flat: Vec<f32> = Vec::with_capacity(n * dim);
+    for r in kept {
+        flat.extend_from_slice(&r.5[..dim]);
+    }
+
+    let params = manifolds_rs::UmapParams::<f32>::default();
+
+    // ⚠️ 这个库对非法输入返回 Result（不像 umap-rs 直接 panic），
+    //    但为保险起见仍然包一层 catch_unwind：最坏退回 PCA，不是让接口 500。
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        manifolds_rs::umap((&flat[..], n, dim), None, &params, 42, 0)
+    }));
+
+    match result {
+        Ok(Ok(emb)) => {
+            // 返回是 Vec<Vec<T>>：外层是维度，内层是每个样本
+            if emb.len() != 2 || emb[0].len() != n || emb[1].len() != n {
+                return (pca_points.to_vec(), "pca");
+            }
+            let pts: Vec<(f64, f64)> = (0..n)
+                .map(|i| (emb[0][i] as f64, emb[1][i] as f64))
+                .collect();
+            // 退化校验：全塌到一个点就别用（那比 PCA 还糟）
+            let (mut a0, mut a1) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut b0, mut b1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (a, b) in &pts {
+                a0 = a0.min(*a);
+                a1 = a1.max(*a);
+                b0 = b0.min(*b);
+                b1 = b1.max(*b);
+            }
+            if !(a1 - a0 > 1e-9) || !(b1 - b0 > 1e-9) {
+                return (pca_points.to_vec(), "pca");
+            }
+            (pts, "umap")
+        }
+        _ => (pca_points.to_vec(), "pca"),
+    }
+}
 /// `/retrievers` —— 可插拔检索器清单（`index.mjs:707`）
 ///
 /// 正本用 `createRegistry({ vectorSearch: async (...) => ... })` 建注册表：

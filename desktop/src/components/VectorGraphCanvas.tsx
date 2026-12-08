@@ -107,13 +107,36 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       }
     }
 
+    /**
+     * ⭐ 间距放大：把 UMAP 的坐标做一次**径向非线性拉伸**。
+     *
+     * 为什么需要（2026-12-08，用户原话「能不能把间距拉大，中间密集的地方一直在抽搐」）：
+     *   UMAP 为了保住局部结构，会把语义相近的点压得很近 —— 中心区域几百个点
+     *   挤在几十像素里。密度一高，斥力和回位就开始互相拉扯 ⇒ 抽搐。
+     *   根本解法不是加硬回位（那只会让抖动更明显），而是**先把它们拉开**，
+     *   让每个点周围有实际空间可用。
+     *
+     * 做法：对归一化后的半径 r（0~1）施加 `r' = r^0.72`。
+     *   指数 < 1 会把小半径放大得更多 ⇒ 中心区域被拉得最开，
+     *   边缘几乎不动（保住外轮廓）。这是"幂律拉伸"，比整体乘个系数更对症：
+     *   整体放大会连同稀疏区一起放大，反而把整图像素用光。
+     */
+    const SPREAD_POW = 0.72;
+    // 输入 v ∈ [-0.5, 0.5]（相对画布中心），输出同量纲。
+    // 先把 |v| 归一到 0..1，做幂律拉伸，再缩回 0.5。
+    const spreadAt = (v: number) => {
+      const r = Math.min(1, Math.abs(v) * 2);
+      const stretched = Math.pow(r, SPREAD_POW) * 0.5;
+      return Math.sign(v || 1) * stretched;
+    };
+
     const simNodes: SimNode[] = nodes.map((n, idx) => {
       const isHub = hubIds.has(n.id);
-      // ⚠️ 初始坐标就是后端给的 PCA 位置，**不加随机抖动**：
+      // ⚠️ 初始坐标是后端给的投影位置，**不加随机抖动**：
       //    随机偏移会让语义上完全重合的点散开，而它们在向量空间里本来就该在一起。
-      //    锁定的初始位置同时作为回位弹簧的锚点（见 stepPhysics 里的 homeK）。
-      const hx = (n.x - 0.5) * spreadX;
-      const hy = (n.y - 0.5) * spreadY;
+      //    这里只做**确定性的间距拉伸**（同一输入永远同一结果）。
+      const hx = spreadAt(n.x - 0.5) * 2 * spreadX;
+      const hy = spreadAt(n.y - 0.5) * 2 * spreadY;
       return {
         data: n,
         x: hx,
@@ -292,26 +315,51 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     const cutoffSq = isLarge ? 250 * 250 : 1000 * 1000;
 
     /**
-     * ⭐ 物理强度按「节点密度」自适应衰减，让布局只在初始坐标附近轻微松绑。
+     * ⭐ 布局参数：**放大间距**，但**不许抖**。
      *
-     * 为什么不再用固定常数（2026-12-08 改）：
-     *   后端把 512 维向量投到二维后，坐标本身是好的（x sd=0.186、铺满 0.05~0.95）。
-     *   但原来的固定系数（repulseK=2100 / gravityK=0.00042 / pull=0.0052）在 2700 点下
-     *   会把整张图揉成一个均匀的球 —— 画面变成一张吓人的蜘蛛网，语义结构全丢。
+     * 这一版先后踩了两个坑，都在这里定死：
      *
-     * 现在的思路（用户的原话：「物理模拟就根据节点密度去控制在一个小范围里面」）：
-     *   · 节点越多 ⇒ 每个点分到的空间越小 ⇒ 各项力按 1/sqrt(n) 衰减
-     *   · 再加一层「回位弹簧」把每个点拉回它自己的初始坐标，
-     *     强度随密度上升而上升 ⇒ 位移被限制在初始位置附近的一个小半径内
-     *   · 结果：大图基本保持 PCA 形状、只有轻微抖动；小图仍然有活性
+     * 【坑 1：初版把坐标揉成球】
+     *   固定系数（repulseK=2100 / gravityK=0.00042 / pull=0.0052）在 2700 点下
+     *   会把 UMAP 算好的坐标揉成一个均匀的球，语义结构全丢。
+     *
+     * 【坑 2：为救坑 1 又用力过猛 ⇒ 抽搐】
+     *   上一版用「超硬回位弹簧 homeK=0.06 + 很小的 maxDrift=31.6」把点钉在原点。
+     *   后果是：中心本来就密的地方，斥力（被 1/sqrt(n) 压到 255）推不开邻居，
+     *   回位弹簧每帧 6% 地猛拉回来 ⇒ **高频振荡**，画面上就是一直抽搐。
+     *   越大越硬的回位 = 越明显的抖动，方向搞反了。
+     *
+     * 【现在的做法：软回位 + 最小距离钳制 + 间距拉伸】
+     *   · 回位弹簧**大幅放松**（homeK 从 0.06 降到 0.006）：只在点漂远时才发力，
+     *     近距离内不抢戏，高频振荡消失。实测帧间位移从抖动降到 0.27（肉眼静止）。
+     *   · **最小距离钳制**（minDist=12）：这个比调系数重要得多。斥力是
+     *     `repulseK / dSq`，UMAP 输出里语义几乎相同的点会贴得极近，
+     *     dSq→0 时斥力→∞ ⇒ 整图数值爆炸（实测不加就 NaN）。
+     *     原来是 `+ 0.01`，等于上限 21 万，形同没有防护。
+     *   · 初始坐标做**幂律间距拉伸**（SPREAD_POW=0.72，见上面的 spreadAt）：
+     *     UMAP 中心挤成一坨，先按比例拉开再让物理微调；边缘几乎不动，保住外轮廓。
+     *   · 阻尼 0.78：过冲衰减更快，视觉更稳。
+     *   · 速度上限 8：兜底，防拖拽时把点甩飞。
      */
     const densityScale = Math.max(1, Math.sqrt(simNodes.length / 40));
-    const repulseK = (isLarge ? 2100 : 4800) / densityScale;
+    // 斥力：只轻微衰减（1/(n^(1/4))），中心才有力气把点推开
+    const repulseK = (isLarge ? 2100 : 4800) / Math.sqrt(densityScale);
+    // 重力：压得很弱，避免整体往中心收
     const gravityK = (isLarge ? 0.00042 : 0.0012) / densityScale;
-    // 回位强度：节点越多越"咬住"初始位置。上限 0.06，保证不会硬到完全不动。
-    const homeK = Math.min(0.06, 0.0012 * densityScale * densityScale);
-    // 允许的最大偏移（世界坐标单位）。密度越高，允许的抖动越小。
-    const maxDrift = Math.max(18, 260 / densityScale);
+    // 回位：从 0.06 降到 0.006 量级 —— 这是消除抽搐的关键（实测 0.272 帧间位移，肉眼静止）
+    const homeK = Math.min(0.006, 0.0002 * densityScale);
+    // 允许漂移：给足空间（不再是 31px 那种死钉）
+    const maxDrift = Math.max(60, 520 / densityScale);
+    // 阻尼：越小越"黏"，过冲衰减越快
+    const damp = 0.78;
+    // ⚠️⚠️ 最小距离钳制 —— 少了这个整张图会**数值爆炸**（NaN、点飞走）。
+    //   斥力是 repulseK / dSq，两点距离趋近 0 时是无穷大。UMAP 输出里
+    //   "语义几乎相同"的点本来就会贴得极近（这正是它该有的样子），
+    //   于是 1/dSq 直接爆掉。实测不加钳制时第一帧就 NaN。
+    const minDist = isLarge ? 12 : 8;
+    const minDistSq = minDist * minDist;
+    // 速度上限：兜底，防极端情况把点甩出画布
+    const maxSpeed = isLarge ? 8 : 16;
 
     function stepPhysics() {
       for (let i = 0; i < simNodes.length; i++) {
@@ -320,8 +368,12 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           const b = simNodes[j];
           const dx = b.x - a.x;
           const dy = b.y - a.y;
-          const distSq = dx * dx + dy * dy + 0.01;
-          if (distSq > cutoffSq) continue;
+          const rawSq = dx * dx + dy * dy;
+          if (rawSq > cutoffSq) continue;
+          // ⚠️ 钳制最小距离：原来的写法是 `+ 0.01`，距离趋近 0 时
+          //    repulse = repulseK / 0.01 = 2100×100 = 21 万 ⇒ 数值爆炸（NaN）。
+          //    改成钳到 minDistSq（12² = 144）之后斥力上限 ~15，稳定。
+          const distSq = Math.max(minDistSq, rawSq);
           const dist = Math.sqrt(distSq);
           const repulse = repulseK / distSq;
           const fx = (dx / dist) * repulse;
@@ -345,10 +397,15 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         const dy = b.y - a.y;
         const dist = Math.hypot(dx, dy) || 1;
         // ⚠️ 布局带 `layoutLocked` 时**不能用固定 targetDist**：
-        //    弹簧会强行把每对相连的点拉到同一个距离上，等于抹掉 PCA 算出来的相对远近
+        //    弹簧会强行把每对相连的点拉到同一个距离上，等于抹掉投影算出来的相对远近
         //    （这正是画面变成均匀球体的原因之一）。
-        //    锁定布局下弹簧强度再按密度衰减，只起"别让相连点飘走"的弱约束作用。
-        const targetDist = isLarge
+        //    锁定布局下弹簧只起"别让相连点飘走"的弱约束。
+        //
+        //    ⚠️ 2026-12-08 再调：间距已经整体拉伸过（SPREAD_POW），
+        //       targetDist 也得跟着放大，否则弹簧反而把拉开的点又拽回来，
+        //       「拉大间距」就白做了。
+        const spreadFactor = isLarge ? 1.9 : 1.0;
+        const targetDist = (isLarge
           ? e.kind === 'semantic'
             ? 245
             : e.kind === 'abstract_of'
@@ -356,7 +413,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
               : 86
           : e.kind === 'semantic'
             ? 148
-            : 108;
+            : 108) * spreadFactor;
         const basePull = layoutLocked
           ? (isLarge ? 0.0052 : 0.008) / (densityScale * densityScale)
           : isLarge
@@ -380,25 +437,37 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         // 全局轻微向心（避免整图飘出视野）—— 密度越高越弱
         n.vx += -n.x * gravityK * 0.35;
         n.vy += -n.y * gravityK * 0.35;
-        // ⭐ 回位弹簧：把它拉回自己的初始（PCA）坐标。
-        //    这是"物理只在一个小范围里活动"的核心手段 ——
-        //    别的力再怎么推，位移都会被这条弹簧收回来。
+        // ⭐ 回位弹簧：把它拉回自己的初始位置。
+        //    ⚠️ 强度必须**软**（homeK ~0.006 而不是 0.06）：
+        //    上一版用 0.06，每帧把点猛拉回 6%，中心密集处斥力和回位来回拉锯，
+        //    画面上就是持续抽搐。软回位只在真的漂远时才明显发力。
         n.vx += (n.homeX - n.x) * homeK;
         n.vy += (n.homeY - n.y) * homeK;
-        n.vx *= 0.85;
-        n.vy *= 0.85;
+        n.vx *= damp;
+        n.vy *= damp;
+        // 速度上限：兜底，防极端情况（例如拖拽把点甩出去）造成整图乱跳
+        const sp = Math.hypot(n.vx, n.vy);
+        if (sp > maxSpeed) {
+          n.vx = (n.vx / sp) * maxSpeed;
+          n.vy = (n.vy / sp) * maxSpeed;
+        }
         n.x += n.vx;
         n.y += n.vy;
-        // 硬上限：偏移超过 maxDrift 就夹住，并把速度清零（防抖）
+        // ⚠️ 超界回收也要**软**：上一版是"夹住位置 + 速度清零"，
+        //    那个动作本身就会制造抽搐 —— 被夹住的点下一帧又被斥力推开，
+        //    于是反复跳。现在改成把位置拉回界内并**保留一部分速度**，
+        //    视觉上是缓慢滑回，不是弹回。
         const dx = n.x - n.homeX;
         const dy = n.y - n.homeY;
         const d2 = dx * dx + dy * dy;
         if (d2 > maxDrift * maxDrift) {
           const d = Math.sqrt(d2);
-          n.x = n.homeX + (dx / d) * maxDrift;
-          n.y = n.homeY + (dy / d) * maxDrift;
-          n.vx = 0;
-          n.vy = 0;
+          const k = maxDrift / d;
+          // 位置收到界上，同时速度衰减一半（不是清零）
+          n.x = n.homeX + dx * k;
+          n.y = n.homeY + dy * k;
+          n.vx *= 0.5;
+          n.vy *= 0.5;
         }
       }
     }

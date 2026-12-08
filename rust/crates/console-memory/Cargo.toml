@@ -14,6 +14,10 @@ base64.workspace = true
 chrono.workspace = true
 console-shared = { path = "../console-shared" }
 hex.workspace = true
+# ⚠️ ndarray 是 umap-rs 的输入格式（`fit` 收 ArrayView2）。
+#    版本必须与 umap-rs 依赖的 0.17.x 一致，否则类型对不上。
+#    ort 也带进来一份 0.17.2，三者共用同一个版本，不会重复编译。
+ndarray = "0.17"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
 rand.workspace = true
 rusqlite.workspace = true
@@ -22,6 +26,28 @@ serde_json.workspace = true
 sha1.workspace = true
 tokenizers = { version = "0.20", optional = true }
 tokio.workspace = true
+# 向量图谱的投影算法：UMAP（保住非线性簇）。
+#
+# ⚠️ 为什么不用 PCA（2026-12-08 换掉）：PCA 是**线性**投影，文本向量成团是
+#    非线性的（Blender 一簇、VR 一簇、脚本一簇…），PCA 投出来中心糊成一坨、
+#    簇边界全丢，画面上就是"球形毛发团"。业界（Apple Embedding Atlas、
+#    Google Projector、各家 vector DB）默认都用 UMAP 或 PaCMAP，PCA 只当预览。
+#
+# ⚠️⚠️ 为什么是 manifolds-rs 而不是 umap-rs（换过一版，务必看这条）：
+#    先试了 crates.io 上的 `umap-rs 0.4.5`，用**3 个差异极大的合成簇**做验收
+#    （每簇 50 条 512 维，簇间基底正交），投出来跨簇/同簇距离比只有 **1.03x**
+#    —— 完全没分开。加大 epoch 到 500 也是 0.98x。
+#    原因：那个库只做**随机初始化 + 简化 SGD**，而且要求调用方自己传 KNN，
+#    自己连"能不能分簇"都不测（它自带的 test 用的是随机 KNN 数据，
+#    只断言 shape 正确）。缺的正是 UMAP 里最关键的**谱初始化**。
+#    → `manifolds-rs` 是端到端实现：自己建图、**默认谱初始化**、
+#      并行 Adam 优化，UMAP/PaCMAP/tSNE 都在里面。
+#      它的 README/文档明确写了管线四步（kNN → fuzzy graph → sym 化 →
+#      谱初始化 → Adam 优化），这才是完整实现。
+#
+# ⚠️ 它的 `precomputed_knn` 格式是 `(Vec<Vec<usize>>, Vec<Vec<T>>)` 且
+#    **不含自身**（和 umap-rs 那套"第一列必须是自身"相反，别搞混）。
+manifolds-rs = { version = "0.11", features = ["ndarray"] }
 
 [dev-dependencies]
 reqwest.workspace = true
