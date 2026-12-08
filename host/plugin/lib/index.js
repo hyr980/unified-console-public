@@ -29,6 +29,7 @@ import {
 } from './bili-auto-handover.mjs'
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
+import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 // 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
 import { collectDshWorkspaces } from './workspaces.mjs'
 
@@ -675,8 +676,8 @@ export function apply(ctx, rawConfig) {
         }
         if (signal?.aborted) return presentation
         if (!injectFrozen.has(sid)) {
-          freezeInjection(sid, '')
-          warn('首轮记忆注入未就绪，本会话以空快照继续：', sid)
+          freezeInjection(sid, OPENING_FALLBACK, 'fallback-manual')
+          warn('首轮记忆注入未就绪，本会话用固定手册入口继续：', sid)
         }
       }
       return {

@@ -4,6 +4,7 @@ import http from 'node:http'
 import { join } from 'node:path'
 import { renderMoodText } from '../../../shared/emotion.mjs'
 import { addressTemplate } from '../../../shared/address.mjs'
+import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 import {
   DEFAULT_IDLE_WRAPUP_EXCLUDES,
   idleWrapupPromptText,
@@ -316,7 +317,7 @@ const SWITCH_DONE_TTL_MS = 600000       // 幂等记录保留 10 分钟
  * First-turn constant memory snapshot injection:
  * - Returns already-frozen snapshot on disk (never recomputed mid-session or on resume).
  * - Singleflight per sessionId within process.
- * - Finite wait (cfg.injectWaitMs); timeout freezes empty snapshot so conversation never blocks.
+ * - Finite wait (cfg.injectWaitMs); timeout freezes the shared manual pointer so conversation never blocks.
  */
 export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch } = {}) {
   if (!sessionId) return { ok: false, code: 'no-session-id', text: '', version: '', chars: 0 }
@@ -343,8 +344,12 @@ export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch
         headers: { 'x-mem3-agent': cfg.agentId },
         signal: AbortSignal.timeout(Math.max(100, Number(cfg.injectWaitMs) || 1500)),
       })
+      if (!r.ok) throw new Error(`inject HTTP ${r.status}`)
       const j = await r.json()
-      const text = j && j.ok && typeof j.text === 'string' ? j.text : ''
+      if (j?.ok !== true || typeof j.text !== 'string' || !j.text.trim()) {
+        throw new Error('inject returned no opening')
+      }
+      const text = j.text
       record = {
         agentId: cfg.agentId,
         sessionId,
@@ -359,12 +364,12 @@ export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch
       record = {
         agentId: cfg.agentId,
         sessionId,
-        version: 'fallback-empty',
-        chars: 0,
+        version: 'fallback-manual',
+        chars: OPENING_FALLBACK.length,
         timedOut: /abort|timeout/i.test(msg),
         error: msg,
         frozenAt: new Date().toISOString(),
-        text: '',
+        text: OPENING_FALLBACK,
       }
     }
 

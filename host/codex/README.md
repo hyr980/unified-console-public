@@ -4,6 +4,32 @@
 
 先按 [Windows 部署指南](../../docs/deploy.md) 编译 Rust 后端并启动控制面。只需要主动调用 MCP 工具时，使用 [Codex MCP 配置示例](../../docs/4.0接入候选/codex.toml)，把端口和数据根改成目标实例的实际配置。默认数据根是仓库里的 `local/data`。
 
+## 普通新会话的开场
+
+保留现有的情绪和收尾钩子。在启用了同一套统一 MCP 的 Codex 配置里，把下面的 `SessionStart` 项合并进 `hooks.json` 的 `hooks` 对象（已有同名项就追加，不要覆盖），并把脚本路径换成实际绝对路径：
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|clear|fork)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"D:/你的项目/host/codex/opening-hook.mjs\"",
+            "timeout": 5,
+            "additionalContextLimit": 32000
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+新会话从记忆服务取当前成员的开场；超时就给固定手册入口。恢复旧会话、压缩、普通发消息都不重新取开场；「看交接（自动）」只补接续指令，不塞交接原文。若 Codex 提示需要信任新增钩子，请先审核脚本，再在 Codex 里批准。
+
 ## 让办公室定向唤醒 Codex 桌面聊天
 
 1. 在 Codex 桌面端打开目标聊天，让桌面端初始化自己的队列库。启用唤醒需要办公室与 Codex 在同一台机器，且办公室进程能访问该库。

@@ -84,6 +84,7 @@ https://github.com/hyr980/unified-console-public
 | 想做什么 | 从这里开始 |
 | --- | --- |
 | 编译、启动或从旧版迁移 | [部署指南](docs/deploy.md) · [迁移与回退](docs/rust-integration.md) |
+| 已接入的 Agent 怎么查记忆、用办公室 | [Agent 开工手册](docs/Agent开工手册.md) |
 | 看记忆库怎么整理和做梦 | [记忆维护机制](docs/记忆维护机制.md) · [做梦作业单](docs/做梦作业单.md) |
 | 报告问题 | [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
 

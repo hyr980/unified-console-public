@@ -1294,6 +1294,7 @@ async fn handle_tree(
 
 async fn handle_list(
     State(st): State<MemoryState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let domain = q.get("domain").map(String::as_str).unwrap_or("memory");
@@ -1305,6 +1306,23 @@ async fn handle_list(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(200)
         .min(500);
+
+    // Opt-in only: leave the existing unfiltered list contract unchanged.
+    let mine = matches!(q.get("mine").map(String::as_str), Some("1" | "true"));
+    if mine || q.contains_key("workspace") {
+        let workspace = q.get("workspace").map(|s| s.trim()).filter(|s| !s.is_empty());
+        let Some(workspace) = workspace.filter(|_| domain == "handover" && mine && !categories_only && category.is_none() && kw.is_none()) else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "请同时传 domain=handover、mine=true 和完整 workspace，不带类目或关键词" }))).into_response();
+        };
+        let Some(author) = resolve_author(&headers).0 else {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "找自己的交接需要有效的 Agent 身份" }))).into_response();
+        };
+        let handover = st.handover_db.lock().unwrap();
+        return match crate::listing::list_own_handover(&handover, &author, workspace, limit) {
+            Ok(items) => Json(json!({ "ok": true, "domain": domain, "mine": true, "workspace": workspace, "items": items })).into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "读取交接列表失败" }))).into_response(),
+        };
+    }
 
     // ⚠️ 2026-12-06 改：交给 `listing::handle`（正本的三选一 + 分域合并都在那儿）。
     //    原来这里是"没有条件就列全部" + 固定返回形状，与正本差三处，见 listing.rs 文件头。

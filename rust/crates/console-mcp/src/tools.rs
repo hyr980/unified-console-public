@@ -79,7 +79,7 @@ pub const CATALOG_CONSOLE_BRIEFS: &[CatalogBrief] = &[
 ];
 
 pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
-    CatalogBrief { name: "memory_list", what: "列记忆库类目或条目清单", args: "categories? category? domain? limit?" },
+    CatalogBrief { name: "memory_list", what: "列记忆库类目或条目清单", args: "categories? category? domain? limit? mine? workspace?（查本人交接：domain=handover + mine=true + 完整 workspace，不带 category）" },
     CatalogBrief { name: "memory_edit", what: "改一条已有记忆（追加／片段替换／改标题摘要类目），支持 expectedVersion 乐观锁", args: "id append? replace? body? newTitle? summary? category? status? expectedVersion? note?" },
     CatalogBrief { name: "memory_budget", what: "查看或调整我自己的会话注入字数预算（500–200000，默认 8000）", args: "newChars? reset?" },
     CatalogBrief { name: "pool_write", what: "往竞争档（短期记忆池）记一条：工作区＋事件类别＋正文", args: "workspace kind body dryRun?" },

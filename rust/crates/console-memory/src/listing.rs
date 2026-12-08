@@ -79,6 +79,42 @@ pub fn list_by_category(db: &Connection, category: &str, limit: usize) -> Vec<Va
     .unwrap_or_default()
 }
 
+/// 按署名和完整工作区找交接，先筛选再取 limit。旧记录若没有工作区，不自动猜所属路径。
+pub fn list_own_handover(db: &Connection, author: &str, workspace: &str, limit: usize) -> rusqlite::Result<Vec<Value>> {
+    fn workspace_key(raw: &str) -> String {
+        let joined = raw.trim().replace('\\', "/");
+        let path = if joined == "/" { "/" } else { joined.trim_end_matches('/') };
+        if path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    }
+    let expected = workspace_key(workspace);
+    let mut stmt = db.prepare(
+        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name, COALESCE(workspace_key,'')
+         FROM items WHERE status='active' AND author_id = ?1
+         ORDER BY mtime DESC, indexed_at DESC, id DESC",
+    )?;
+    let mut rows = stmt.query([author])?;
+    let mut items = Vec::new();
+    while items.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        let raw: String = row.get(8)?;
+        if raw.trim().is_empty() || workspace_key(&raw) != expected {
+            continue;
+        }
+        let mut item = item_json(
+            row.get(0)?, &row.get::<_, String>(1)?, &row.get::<_, String>(2)?,
+            &row.get::<_, String>(3)?, &row.get::<_, String>(4)?, row.get(5)?,
+            row.get(6)?, row.get(7)?,
+        );
+        item["workspaceKey"] = json!(raw);
+        items.push(item);
+    }
+    Ok(items)
+}
+
 /// 按标题找（`findByTitle`）
 pub fn find_by_title(db: &Connection, q: &str, limit: usize) -> Vec<Value> {
     let like = format!("%{q}%");

@@ -45,7 +45,7 @@ function formatQueuedWakeMessage(items) {
   for (const it of items) {
     lines.push(`- eventId=${it.eventId || it.id} kind=${it.kind} msgId=${it.msgId ?? '-'} seq=${it.seq ?? '-'} sessionId=${it.sessionId} bindingVersion=v${it.bindingVersion ?? '-'} receivedAt=${it.receivedAt}`)
   }
-  lines.push('请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）或 `office_members` 读取办公室正式正文与任务账本。')
+  lines.push('请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）读取办公室消息正文。需要处理任务时，先用 `office_tools` 查找对应任务工具。')
   return lines.join('\n')
 }
 

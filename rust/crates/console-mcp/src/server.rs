@@ -584,6 +584,12 @@ impl McpServer {
                 if let Some(l) = args.get("limit").and_then(|v| v.as_u64()) {
                     params.push(format!("limit={l}"));
                 }
+                if let Some(mine) = args.get("mine").and_then(Value::as_bool) {
+                    params.push(format!("mine={mine}"));
+                }
+                if let Some(ws) = args.get("workspace").and_then(Value::as_str) {
+                    params.push(format!("workspace={}", urlencoding::encode(ws)));
+                }
                 let path = format!("/list?{}", params.join("&"));
                 self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
             }

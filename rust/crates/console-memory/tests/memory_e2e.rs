@@ -467,3 +467,37 @@ async fn digest_http_writes_result_and_closes_once() {
     let late: Value = client.post(format!("{root}/complete")).send().await.unwrap().json().await.unwrap();
     assert_eq!(late["alreadyApplied"],true);
 }
+
+// A new session can use both services without loading the full handbook.
+#[tokio::test]
+async fn fixed_opening_guides_all_hosts_through_memory_and_office() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _, _) = spawn_memory(&tmp).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut common = None;
+    for agent in ["fish", "antigravity", "codex"] {
+        let result: Value = client
+            .get(format!("{base}/inject"))
+            .header("x-mem3-agent", agent)
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let prompt = &result["builtinPrompts"][0];
+        assert_eq!(prompt["source"], "prompts/opening.md");
+        assert_eq!(prompt["locked"], true);
+        let content = prompt["content"].as_str().unwrap();
+        assert!(result["text"].as_str().unwrap().contains(content));
+        for term in ["pool_search", "memory_search", "memory_get", "pool_write", "handover",
+            "console_bind_session", "read_messages", "send_message", "docs/Agent开工手册.md"] {
+            assert!(content.contains(term), "{agent}: missing {term}");
+        }
+        if let Some(expected) = &common {
+            assert_eq!(content, expected);
+        } else {
+            common = Some(content.to_string());
+        }
+        let unchanged: Value = client.get(format!("{base}/inject"))
+            .header("x-mem3-agent", agent)
+            .query(&[("since", result["version"].as_str().unwrap())])
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(unchanged["needInject"], false);
+    }
+}

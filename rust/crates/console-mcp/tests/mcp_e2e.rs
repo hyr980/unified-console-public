@@ -147,6 +147,23 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(hw["authorId"], "fish");
     assert_eq!(hw["table"], "items@handover.db(handover)");
 
+    // Scoped handover listing must filter by signed author and full path before applying limit.
+    let other = McpServer::new("codex".into(), "codex".into(), String::new(), layout.clone(), ports);
+    for (writer, ws) in [(&other, "/ws/u"), (&mcp_fish, "/other/u"), (&mcp_fish, "")] {
+        let written = writer.dispatch_tool("memory_write", &json!({
+            "domain": "handover", "workspace": ws, "text": "This newer handover is not from the current author and workspace."
+        })).await.unwrap();
+        assert_eq!(written["ok"], true);
+    }
+    let own = mcp_fish.dispatch_tool("memory_call", &json!({
+        "tool": "memory_list",
+        "args": {"domain": "handover", "mine": true, "workspace": "/ws/u/", "limit": 1}
+    })).await.unwrap();
+    assert_eq!(own["items"].as_array().unwrap().len(), 1);
+    assert_eq!(own["items"][0]["id"], hw["id"]);
+    assert_eq!(own["items"][0]["authorId"], "fish");
+    assert_eq!(own["items"][0]["workspaceKey"], "/ws/u");
+
     let pw = mcp_fish
         .dispatch_tool("memory_call", &json!({
             "tool": "pool_write",
