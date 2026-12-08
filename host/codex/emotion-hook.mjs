@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../shared/emotion.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection, MOOD_CLEARED } from '../../shared/emotion.mjs'
 import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
 import { promptReminder } from './lib/bili-auto.mjs'
 
@@ -20,6 +20,10 @@ function openEmotionStateDb(stateDir) {
       session TEXT PRIMARY KEY,
       prompt TEXT,
       updated_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS mood_injections (
+      session TEXT PRIMARY KEY,
+      text TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS tools (
       session TEXT,
@@ -54,12 +58,31 @@ async function fetchMoodText(memoryUrl, agentId, timeoutMs = 1200) {
       headers: { 'x-mem3-agent': agentId },
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!r.ok) return ''
+    if (!r.ok) return null
     const data = await r.json()
-    if (!data || data.ok !== true) return ''
-    return renderMoodText(data)
+    if (!data || data.ok !== true) return null
+    return renderMoodInjection(data)
   } catch {
-    return ''
+    return null
+  }
+}
+
+function claimMoodInjection(stateDir, session, mood) {
+  if (mood === null) return ''
+  const db = openEmotionStateDb(stateDir)
+  try {
+    if (!mood) {
+      const res = db.prepare("UPDATE mood_injections SET text = '' WHERE session = ? AND text <> ''").run(session)
+      return res.changes ? MOOD_CLEARED : ''
+    }
+    const res = db.prepare(`
+      INSERT INTO mood_injections (session, text) VALUES (?, ?)
+      ON CONFLICT (session) DO UPDATE SET text = excluded.text
+      WHERE mood_injections.text <> excluded.text
+    `).run(session, mood)
+    return res.changes ? mood : ''
+  } finally {
+    db.close()
   }
 }
 
@@ -99,7 +122,9 @@ async function handleHook(input) {
         db.close()
       }
     }
-    const moodText = await fetchMoodText(memoryUrl, cfg.agentId)
+    const mood = await fetchMoodText(memoryUrl, cfg.agentId)
+    let moodText = ''
+    try { moodText = claimMoodInjection(stateDir, session, mood) } catch { /* Mood must not block a wake. */ }
     let reminder = ''
     try { reminder = promptReminder(cfg, input) } catch { /* Usage unavailable; continue the wake. */ }
     const opening = prompt === '看交接（自动）'

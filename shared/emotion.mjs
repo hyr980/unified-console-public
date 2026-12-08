@@ -137,6 +137,19 @@ export function renderMoodText(st) {
   return renderItems(legacyItems)
 }
 
+// The dashboard can show a ticking age; the model gets a stable line.
+// Strip only the renderer's final age slot, never a time mentioned in the cause.
+export function stableMoodText(text) {
+  if (typeof text !== 'string' || !text.startsWith('当前心境余温：')) return text || ''
+  return text.replace(/([（，])(?:刚刚|\d+(?:分钟|小时|天)前)）(?=($|；另有))/u, (_, delimiter) => delimiter === '（' ? '' : '）')
+}
+
+export function renderMoodInjection(st) {
+  return stableMoodText(renderMoodText(st))
+}
+
+export const MOOD_CLEARED = '当前心境余温已消退。'
+
 function renderItems(items) {
   if (!Array.isArray(items) || !items.length) return ''
   const first = items[0]

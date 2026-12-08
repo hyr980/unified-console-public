@@ -7,6 +7,7 @@
 
 import assert from 'node:assert/strict'
 import { createMoodStore } from './index.js'
+import { renderMoodInjection } from '../../../shared/emotion.mjs'
 
 let passed = 0
 const fails = []
@@ -25,6 +26,22 @@ function check(name, fn) {
 console.log('情绪缓存（createMoodStore）')
 
 const TEN_MIN = 600000
+
+check('DSH projection sees the same mood after the age label changes', () => {
+  const render = (ageMinutes, causeZh = 'build fixed') => renderMoodInjection({
+    ok: true,
+    episodeView: { items: [{ emotion: 'relieved', intensity: 0.52, ageMinutes, causeZh }] },
+  })
+  const s = createMoodStore()
+  s.set(render(2), 120_000)
+  const first = s.text
+  s.set(render(70), 4_200_000)
+  assert.equal(s.text, first)
+  s.set(render(70, 'different check fixed'), 4_200_000)
+  assert.notEqual(s.text, first)
+  s.set(renderMoodInjection({ ok: true, episodeView: { empty: true } }), 4_200_000)
+  assert.equal(s.text, '')
+})
 
 check('空缓存不算新鲜', () => {
   const s = createMoodStore()

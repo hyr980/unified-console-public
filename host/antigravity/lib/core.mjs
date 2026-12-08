@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import http from 'node:http'
 import { join } from 'node:path'
-import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText, renderMoodInjection, stableMoodText, MOOD_CLEARED } from '../../../shared/emotion.mjs'
 import { addressTemplate } from '../../../shared/address.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 import {
@@ -572,48 +572,38 @@ export async function evaluateWrapupReminder(cfg, { sessionId, acc = null, works
 export { renderMoodText }
 
 export async function fetchMoodText(cfg) {
-  if (!cfg.injectMood) return ''
+  if (!cfg.injectMood) return null
   try {
     const r = await httpJson(`${cfg.memoryUrl}/emotion2/state?view=items&maxItems=2`, {
       method: 'GET',
       headers: { 'x-mem3-agent': cfg.agentId },
       timeoutMs: Number(cfg.moodWaitMs) || 1200,
     })
-    if (!r.ok || !r.data || r.data.ok !== true) return ''
-    return renderMoodText(r.data)
+    if (!r.ok || !r.data || r.data.ok !== true) return null
+    return renderMoodInjection(r.data)
   } catch {
-    return ''
+    return null
   }
 }
 
 export async function fetchMoodTextForTurn(cfg, sessionId) {
   if (!cfg.injectMood || !sessionId) return ''
-  const state = await updateTurnSession(cfg, sessionId, (row) => ({
+  const before = await updateTurnSession(cfg, sessionId, (row) => ({
     already: Boolean(row.moodInjectedThisTurn),
-    lastText: String(row.lastInjectedMoodText || ''),
+    turn: row.roundBaseStep,
   }))
-  if (state.already) return ''
+  if (before.already) return ''
   const text = await fetchMoodText(cfg)
-  if (!text) {
-    if (state.lastText) {
-      await updateTurnSession(cfg, sessionId, (row) => {
-        row.moodInjectedThisTurn = true
-        row.lastInjectedMoodText = ''
-      })
-    }
-    return ''
-  }
-  if (cfg.moodInjectOnChangeOnly && state.lastText && state.lastText === text) {
-    await updateTurnSession(cfg, sessionId, (row) => {
-      row.moodInjectedThisTurn = true
-    })
-    return ''
-  }
-  await updateTurnSession(cfg, sessionId, (row) => {
+  if (text === null) return ''
+  // Recheck under the lock so simultaneous invocations cannot inject twice.
+  return updateTurnSession(cfg, sessionId, (row) => {
+    if (row.moodInjectedThisTurn || row.roundBaseStep !== before.turn) return ''
+    const last = stableMoodText(row.lastInjectedMoodText)
     row.moodInjectedThisTurn = true
     row.lastInjectedMoodText = text
+    if (!text) return last ? MOOD_CLEARED : ''
+    return cfg.moodInjectOnChangeOnly && last === text ? '' : text
   })
-  return text
 }
 
 export async function flushEmotionRound(cfg, { sessionId, executionKey, workspace = '' } = {}) {

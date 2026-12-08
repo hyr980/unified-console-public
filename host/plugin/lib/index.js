@@ -30,7 +30,7 @@ import {
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
-import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection, renderMoodText } from '../../../shared/emotion.mjs'
 // 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
 import { collectDshWorkspaces } from './workspaces.mjs'
 
@@ -767,7 +767,7 @@ export function apply(ctx, rawConfig) {
       if (!r.ok) return ''
       const j = await r.json()
       if (!j || j.ok !== true) return ''
-      return renderMoodText(j)
+      return renderMoodInjection(j)
     } catch {
       return ''
     }
