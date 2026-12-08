@@ -2,7 +2,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs'
 import http from 'node:http'
 import { join } from 'node:path'
-import { renderMoodText } from '../../../shared/emotion.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
 import { addressTemplate } from '../../../shared/address.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 import {
@@ -429,7 +429,7 @@ export function isSessionActiveTurn(cfg, sessionId) {
   return Date.now() - Number(row.activeUpdatedAt || 0) <= cfg.activeTurnTtlMs
 }
 
-export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolName = '', toolInput = null }) {
+export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolName = '', toolInput = null, workspace = '', cwd = '' }) {
   if (!sessionId) return { ok: false }
   const inputObj = toolInput && typeof toolInput === 'object' ? toolInput : {}
   const innerName = String(inputObj.ToolName || inputObj.toolName || '')
@@ -445,7 +445,7 @@ export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolN
 
   return updateTurnSession(cfg, sessionId, (row) => {
     if (!row.acc || !row.acc.startedAt) {
-      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), wroteMemory: false, wroteHandover: false }
+      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), wroteMemory: false, wroteHandover: false, toolEvents: [] }
     }
     const rawStep = Number(stepIdx) || 0
     if (rawStep > 0) {
@@ -456,6 +456,10 @@ export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolN
     row.acc.steps = Math.max(row.acc.steps || 0, deltaStep)
     row.acc.toolCalls += 1
     if (isError) row.acc.toolFails += 1
+    if (!Array.isArray(row.acc.toolEvents)) row.acc.toolEvents = []
+    if (row.acc.toolEvents.length < 32) {
+      row.acc.toolEvents.push(buildToolCheckEvent({ toolName, toolInput, isError, workspace: workspace || row.workspace || '', cwd: cwd || workspace || row.workspace || '' }))
+    }
     if (isMemory) row.acc.wroteMemory = true
     if (isHandover) row.acc.wroteHandover = true
     row.activeTurn = true
@@ -570,7 +574,7 @@ export { renderMoodText }
 export async function fetchMoodText(cfg) {
   if (!cfg.injectMood) return ''
   try {
-    const r = await httpJson(`${cfg.memoryUrl}/emotion2/state?maxItems=3`, {
+    const r = await httpJson(`${cfg.memoryUrl}/emotion2/state?view=items&maxItems=2`, {
       method: 'GET',
       headers: { 'x-mem3-agent': cfg.agentId },
       timeoutMs: Number(cfg.moodWaitMs) || 1200,
@@ -590,7 +594,15 @@ export async function fetchMoodTextForTurn(cfg, sessionId) {
   }))
   if (state.already) return ''
   const text = await fetchMoodText(cfg)
-  if (!text) return ''
+  if (!text) {
+    if (state.lastText) {
+      await updateTurnSession(cfg, sessionId, (row) => {
+        row.moodInjectedThisTurn = true
+        row.lastInjectedMoodText = ''
+      })
+    }
+    return ''
+  }
   if (cfg.moodInjectOnChangeOnly && state.lastText && state.lastText === text) {
     await updateTurnSession(cfg, sessionId, (row) => {
       row.moodInjectedThisTurn = true
@@ -604,7 +616,7 @@ export async function fetchMoodTextForTurn(cfg, sessionId) {
   return text
 }
 
-export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
+export async function flushEmotionRound(cfg, { sessionId, executionKey, workspace = '' } = {}) {
   if (!sessionId) return { ok: true, skipped: 'no-session' }
   const taken = await updateTurnSession(cfg, sessionId, (row) => {
     row.activeTurn = false
@@ -618,7 +630,7 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
     if (Array.isArray(row.flushedTurns) && row.flushedTurns.includes(dedupeKey)) {
       return { duplicate: true, acc: null, userText: '' }
     }
-    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, wroteMemory: false, wroteHandover: false }
+    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, wroteMemory: false, wroteHandover: false, toolEvents: [] }
     if (Number(row.lastSeenStepIdx) > 0) {
       row.roundBaseStep = Number(row.lastSeenStepIdx)
     }
@@ -626,7 +638,7 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
     if (!Array.isArray(row.flushedTurns)) row.flushedTurns = []
     row.flushedTurns.push(dedupeKey)
     if (row.flushedTurns.length > 50) row.flushedTurns.shift()
-    return { duplicate: false, acc, userText, dedupeKey }
+    return { duplicate: false, acc, userText, dedupeKey, workspace: workspace || String(row.workspace || '') }
   })
 
   if (taken.disabled) return { ok: true, skipped: 'disabled-or-no-session' }
@@ -634,15 +646,18 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey } = {}) {
   if (taken.duplicate) return { ok: true, duplicate: true, acc: null }
   if (!taken.acc) return { ok: true, skipped: 'no-tool-calls', acc: null }
 
+  const nowMs = Date.now()
   const roundBody = {
     roundId: taken.dedupeKey,
     sessionId,
+    workspaceKey: hashWorkspaceKey(taken.workspace || workspace),
     steps: taken.acc.steps,
     toolCalls: taken.acc.toolCalls,
     toolFails: taken.acc.toolFails,
-    wallAt: Date.now(),
+    wallAt: nowMs,
+    durationMs: taken.acc.startedAt ? Math.max(0, nowMs - taken.acc.startedAt) : undefined,
+    toolEvents: Array.isArray(taken.acc.toolEvents) ? taken.acc.toolEvents : [],
   }
-  if (taken.userText) roundBody.userText = taken.userText
 
   try {
     const r = await httpJson(`${cfg.memoryUrl}/emotion2/round`, {

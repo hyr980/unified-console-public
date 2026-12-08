@@ -190,6 +190,16 @@ pub fn record_round(paths: &MemoryPaths, agent_id: &str, body: &Value) -> Value 
 }
 
 pub(crate) fn record_round_with_models(paths: &MemoryPaths, agent_id: &str, body: &Value, models_root: &std::path::Path) -> Value {
+    crate::emotion_engine::dispatch_round(
+        crate::emotion_engine::active_engine_mode(),
+        paths,
+        agent_id,
+        body,
+        models_root,
+    )
+}
+
+pub(crate) fn legacy_record_round_with_models(paths: &MemoryPaths, agent_id: &str, body: &Value, models_root: &std::path::Path) -> Value {
     let aid = canonical_agent(Some(agent_id));
     let conn = match open_emotion_db_rw(paths, &aid) {
         Ok(c) => c,
@@ -315,6 +325,17 @@ pub(crate) fn record_round_with_models(paths: &MemoryPaths, agent_id: &str, body
 }
 
 pub fn record_event(paths: &MemoryPaths, agent_id: &str, body: &Value) -> Value {
+    match crate::emotion_engine::dispatch_event(
+        crate::emotion_engine::active_engine_mode(),
+        paths,
+        agent_id,
+        body,
+    ) {
+        Ok(v) | Err((_, v)) => v,
+    }
+}
+
+pub(crate) fn legacy_record_event(paths: &MemoryPaths, agent_id: &str, body: &Value) -> Value {
     let aid = canonical_agent(Some(agent_id));
     let conn = match open_emotion_db_rw(paths, &aid) {
         Ok(c) => c,
@@ -397,6 +418,16 @@ pub fn record_event(paths: &MemoryPaths, agent_id: &str, body: &Value) -> Value 
 /// Strictly READ-ONLY: if `<emotion_dir>/<agentId>.db` does not exist, returns default state
 /// WITHOUT creating any file on disk! Reads existing Node.js `emo2_rounds`/`emo2_mood`/`emo2_relation`/`emo2_episodes`.
 pub fn read_state(paths: &MemoryPaths, agent_id: &str) -> Value {
+    crate::emotion_engine::dispatch_state(
+        crate::emotion_engine::active_engine_mode(),
+        paths,
+        agent_id,
+        2,
+        false,
+    )
+}
+
+pub(crate) fn legacy_read_state(paths: &MemoryPaths, agent_id: &str) -> Value {
     let aid = canonical_agent(Some(agent_id));
     let file = paths.emotion_db(&aid);
     if !file.exists() {

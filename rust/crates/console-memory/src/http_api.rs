@@ -2922,28 +2922,84 @@ async fn handle_revive_clear(State(st): State<MemoryState>, Json(body): Json<Val
     Json(json!({ "ok": true }))
 }
 
+fn has_internal_token(st: &MemoryState, headers: &HeaderMap) -> bool {
+    let want = if !st.internal_token_env.is_empty() {
+        st.internal_token_env.clone()
+    } else {
+        console_shared::env::read_internal_token(&st.paths.data_root)
+    };
+    let got = headers
+        .get("x-console-internal")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    !want.is_empty() && got == want
+}
+
 async fn handle_emo2_round(
     State(st): State<MemoryState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let (hdr_id, _) = resolve_author(&headers);
-    let aid = hdr_id
-        .or_else(|| body.get("agentId").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
-    Json(emotion::record_round_with_models(&st.paths, &aid, &body, &models_root_of(&st)))
+    let body_agent = body
+        .get("agentId")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let aid = match crate::statsmod::require_emotion_identity(
+        hdr_id.as_deref(),
+        body_agent.as_deref(),
+        has_internal_token(&st, &headers),
+    ) {
+        Ok(a) => a,
+        Err((code, payload)) => {
+            return (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(payload))
+                .into_response()
+        }
+    };
+    Json(crate::emotion_engine::dispatch_round(
+        crate::emotion_engine::active_engine_mode(),
+        &st.paths,
+        &aid,
+        &body,
+        &models_root_of(&st),
+    ))
+    .into_response()
 }
 
 async fn handle_emo2_event(
     State(st): State<MemoryState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Response {
     let (hdr_id, _) = resolve_author(&headers);
-    let aid = hdr_id
-        .or_else(|| body.get("agentId").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
-    Json(emotion::record_event(&st.paths, &aid, &body))
+    let body_agent = body
+        .get("agentId")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let aid = match crate::statsmod::require_emotion_identity(
+        hdr_id.as_deref(),
+        body_agent.as_deref(),
+        has_internal_token(&st, &headers),
+    ) {
+        Ok(a) => a,
+        Err((code, payload)) => {
+            return (StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), Json(payload))
+                .into_response()
+        }
+    };
+    match crate::emotion_engine::dispatch_event(
+        crate::emotion_engine::active_engine_mode(),
+        &st.paths,
+        &aid,
+        &body,
+    ) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, payload)) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            Json(payload),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_emo2_state(
@@ -2952,31 +3008,11 @@ async fn handle_emo2_state(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let (hdr_id, _) = resolve_author(&headers);
-    // ⚠️ 2026-12-06 修（结构比对发现，真差异）：
-    //    正本要求**情绪要有主人** —— 要么带 `x-mem3-agent`（自己的），
-    //    要么用 `?agent=` 加内部凭条（看/管别人的）；两者都没有就 **400 no-identity**。
-    //
-    //    我原来没有这道，谁都不报也照跑，回退到默认 agent 并给一堆零值
-    //    ⇒ 看起来像"情绪状态很平静"，其实**根本没读到任何人的情绪**。
-    //    这种"安静的成功"比报错更糟：调用方会以为查到了。
     let q_agent = q.get("agent").or_else(|| q.get("agentId")).cloned();
-    // 内部凭条：`?agent=` 那条路要求它
-    let internal_ok = {
-        let want = if !st.internal_token_env.is_empty() {
-            st.internal_token_env.clone()
-        } else {
-            console_shared::env::read_internal_token(&st.paths.data_root)
-        };
-        let got = headers
-            .get("x-console-internal")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        !want.is_empty() && got == want
-    };
     let aid = match crate::statsmod::require_emotion_identity(
         hdr_id.as_deref(),
         q_agent.as_deref(),
-        internal_ok,
+        has_internal_token(&st, &headers),
     ) {
         Ok(a) => a,
         Err((code, payload)) => {
@@ -2984,7 +3020,23 @@ async fn handle_emo2_state(
                 .into_response()
         }
     };
-    Json(emotion::read_state(&st.paths, &aid)).into_response()
+    let include_view = q
+        .get("view")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "items" | "v3" | "full"))
+        .unwrap_or(false);
+    let max_items = q
+        .get("maxItems")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 3);
+    Json(crate::emotion_engine::dispatch_state(
+        crate::emotion_engine::active_engine_mode(),
+        &st.paths,
+        &aid,
+        max_items,
+        include_view,
+    ))
+    .into_response()
 }
 
 /// `POST /emotion/appraise` —— GAMYGDALA v1 评估（**已废弃**，见 `emotion_v1.rs` 文件头）
@@ -3044,7 +3096,7 @@ async fn handle_emo2_agents(State(st): State<MemoryState>) -> Json<Value> {
 }
 
 async fn handle_emo2_model() -> Json<Value> {
-    Json(json!({ "ok": true, "mode": "arithmetic-fallback", "loaded": false }))
+    Json(crate::emotion_engine::model_info(crate::emotion_engine::active_engine_mode()))
 }
 
 async fn handle_checkup(State(st): State<MemoryState>) -> Json<Value> {

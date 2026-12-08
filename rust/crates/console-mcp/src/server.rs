@@ -709,43 +709,64 @@ impl McpServer {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
                 }
-                let who = args.get("who").and_then(|v| v.as_str()).unwrap_or("");
-                if !matches!(who, "self" | "other" | "circumstance") {
-                    return Ok(json!({ "ok": false, "code": "bad-who", "error": "who 只能是 self / other / circumstance" }));
-                }
-                let Some(good) = args.get("good").and_then(|v| v.as_bool()) else {
-                    return Ok(json!({ "ok": false, "code": "bad-good", "error": "good 必须是 true / false" }));
-                };
-                let mut s = args.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.3);
-                if !s.is_finite() || s <= 0.0 { s = 0.3; }
+                let mut s = args.get("strength").or_else(|| args.get("intensity")).and_then(|v| v.as_f64()).unwrap_or(0.55);
+                if !s.is_finite() || s <= 0.0 { s = 0.55; }
                 if s > 1.0 { s = 1.0; }
-                let en = if good {
-                    if who == "self" { "pride" } else { "gratitude" }
-                } else if who == "self" {
-                    "remorse"
-                } else if who == "other" {
-                    "anger"
-                } else {
-                    "annoyance"
+                let scope = match args.get("scope").and_then(|v| v.as_str()) {
+                    Some("relation") => "relation",
+                    Some("self") => "self",
+                    _ => "task",
                 };
-                let valence = if good { s } else { -s };
-                let arousal = if good { s * 0.5 } else { (s * 0.8).min(1.0) };
-                let scope = if args.get("scope").and_then(|v| v.as_str()) == Some("relation") { "relation" } else { "task" };
-                let reason = args.get("reason").and_then(|v| v.as_str());
-                self.http_call(
-                    &self.memory_base(),
-                    "/emotion2/event",
-                    "POST",
-                    Some(json!({
+                let reason = args
+                    .get("causeZh")
+                    .or_else(|| args.get("reason"))
+                    .and_then(|v| v.as_str());
+                let explicit_emotion = args.get("emotion").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
+                let payload = if let Some(em) = explicit_emotion {
+                    json!({
+                        "emotion": em,
+                        "intensity": s,
+                        "scope": scope,
+                        "causeZh": reason,
+                        "source": "explicit_feel",
+                        "checkKey": args.get("checkKey").or_else(|| args.get("taskKey")),
+                    })
+                } else {
+                    let who = args.get("who").and_then(|v| v.as_str()).unwrap_or("");
+                    if !matches!(who, "self" | "other" | "circumstance") {
+                        return Ok(json!({ "ok": false, "code": "bad-who", "error": "需传 emotion（10种情绪之一）或 who(self/other/circumstance) + good" }));
+                    }
+                    let Some(good) = args.get("good").and_then(|v| v.as_bool()) else {
+                        return Ok(json!({ "ok": false, "code": "bad-good", "error": "good 必须是 true / false" }));
+                    };
+                    let en = if good {
+                        if who == "self" { "pride" } else { "gratitude" }
+                    } else if who == "self" {
+                        "remorse"
+                    } else if who == "other" {
+                        "anger"
+                    } else {
+                        "annoyance"
+                    };
+                    let valence = if good { s } else { -s };
+                    let arousal = if good { s * 0.5 } else { (s * 0.8).min(1.0) };
+                    json!({
                         "en": en,
                         "importance": s,
                         "valence": valence,
                         "arousal": arousal,
                         "owner": "self",
                         "scope": scope,
-                        "cause": reason.map(|r| r.chars().take(60).collect::<String>()),
-                        "sourceText": reason,
-                    })),
+                        "causeZh": reason.map(|r| r.chars().take(80).collect::<String>()),
+                        "cause": reason.map(|r| r.chars().take(80).collect::<String>()),
+                        "source": "explicit_feel",
+                    })
+                };
+                self.http_call(
+                    &self.memory_base(),
+                    "/emotion2/event",
+                    "POST",
+                    Some(payload),
                     &self.mem_headers(),
                     20000,
                 )

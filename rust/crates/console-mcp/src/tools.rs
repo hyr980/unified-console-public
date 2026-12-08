@@ -84,7 +84,7 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "memory_budget", what: "查看或调整我自己的会话注入字数预算（500–200000，默认 8000）", args: "newChars? reset?" },
     CatalogBrief { name: "pool_write", what: "往竞争档（短期记忆池）记一条：工作区＋事件类别＋正文", args: "workspace kind body dryRun?" },
     CatalogBrief { name: "pool_search", what: "检索竞争档（短期记忆池）", args: "workspace? kind? q? limit?" },
-    CatalogBrief { name: "feel", what: "上报当前情绪事件（写入本 agent 独立情绪库）", args: "who goal? good strength? scope? reason?" },
+    CatalogBrief { name: "feel", what: "上报当前情绪事件（写入本 agent 独立情绪库）", args: "emotion? reason(causeZh) strength? scope? checkKey? | (legacy: who good reason)" },
     CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）", args: "workspace? fromSessionId?" },
 ];
 

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { renderMoodText } from '../../shared/emotion.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../shared/emotion.mjs'
 import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
 import { promptReminder } from './lib/bili-auto.mjs'
 
@@ -27,6 +27,10 @@ function openEmotionStateDb(stateDir) {
       call TEXT,
       is_error INTEGER DEFAULT 0,
       seen INTEGER,
+      tool_name TEXT DEFAULT '',
+      check_key TEXT,
+      check_label TEXT,
+      error_code TEXT,
       PRIMARY KEY (session, turn, call)
     );
     CREATE TABLE IF NOT EXISTS flushed_turns (
@@ -36,12 +40,16 @@ function openEmotionStateDb(stateDir) {
       PRIMARY KEY (session, turn)
     );
   `)
+  // Idempotent migration for existing Codex local emotion.db files
+  for (const col of ['tool_name TEXT DEFAULT ""', 'check_key TEXT', 'check_label TEXT', 'error_code TEXT']) {
+    try { db.exec(`ALTER TABLE tools ADD COLUMN ${col}`) } catch { /* already exists */ }
+  }
   return db
 }
 
 async function fetchMoodText(memoryUrl, agentId, timeoutMs = 1200) {
   try {
-    const r = await fetch(`${memoryUrl}/emotion2/state?maxItems=3`, {
+    const r = await fetch(`${memoryUrl}/emotion2/state?view=items&maxItems=2`, {
       method: 'GET',
       headers: { 'x-mem3-agent': agentId },
       signal: AbortSignal.timeout(timeoutMs),
@@ -111,8 +119,17 @@ async function handleHook(input) {
     const db = openEmotionStateDb(stateDir)
     try {
       const isErr = input.tool_response?.isError ? 1 : 0
-      db.prepare('INSERT OR IGNORE INTO tools VALUES (?, ?, ?, ?, ?)')
-        .run(session, turn, String(input.tool_use_id), isErr, Date.now())
+      const hookCwd = String(input.cwd || '')
+      const ev = buildToolCheckEvent({
+        toolName: String(input.tool_name || input.toolName || ''),
+        toolInput: input.tool_input || input.toolInput || null,
+        isError: Boolean(isErr),
+        errorCode: input.tool_response?.errorCode || input.tool_response?.code || null,
+        cwd: hookCwd,
+        workspace: hookCwd,
+      })
+      db.prepare('INSERT OR IGNORE INTO tools (session, turn, call, is_error, seen, tool_name, check_key, check_label, error_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(session, turn, String(input.tool_use_id), isErr, Date.now(), ev.tool, ev.checkKey, ev.checkLabel, ev.errorCode)
     } finally {
       db.close()
     }
@@ -122,7 +139,7 @@ async function handleHook(input) {
   if (event === 'Stop' && input?.stop_hook_active === false && turn) {
     const db = openEmotionStateDb(stateDir)
     let round = null
-    let userText = ''
+    let toolEvents = []
     try {
       db.exec('BEGIN IMMEDIATE')
       const already = db.prepare('SELECT 1 FROM flushed_turns WHERE session = ? AND turn = ?').get(session, turn)
@@ -132,8 +149,17 @@ async function handleHook(input) {
                  coalesce(sum(is_error), 0) AS toolFails
           FROM tools WHERE session = ? AND turn = ?
         `).get(session, turn)
-        const promptRow = db.prepare('SELECT prompt FROM session_prompts WHERE session = ?').get(session)
-        userText = promptRow?.prompt ? String(promptRow.prompt).trim() : ''
+        const rows = db.prepare(`
+          SELECT tool_name, check_key, check_label, is_error, error_code
+          FROM tools WHERE session = ? AND turn = ? ORDER BY seen ASC LIMIT 32
+        `).all(session, turn)
+        toolEvents = rows.map((r) => ({
+          tool: String(r.tool_name || ''),
+          checkKey: r.check_key || null,
+          checkLabel: r.check_label || null,
+          ok: !Number(r.is_error),
+          errorCode: r.error_code || null,
+        }))
         db.prepare('INSERT INTO flushed_turns VALUES (?, ?, ?)').run(session, turn, Date.now())
         db.prepare('DELETE FROM tools WHERE (session = ? AND turn = ?) OR seen < ?')
           .run(session, turn, Date.now() - 7 * 86400000)
@@ -152,12 +178,13 @@ async function handleHook(input) {
       const payload = {
         roundId: turn,
         sessionId: session,
+        workspaceKey: hashWorkspaceKey(String(input.cwd || '')),
         steps: Number(round.toolCalls),
         toolCalls: Number(round.toolCalls),
         toolFails: Number(round.toolFails) || 0,
         wallAt: Date.now(),
+        toolEvents,
       }
-      if (userText) payload.userText = userText
       await postEmotionRound(memoryUrl, cfg.agentId, payload)
     }
     return {}

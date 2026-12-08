@@ -266,6 +266,8 @@ async function main() {
       isError: Boolean(payload.error),
       toolName,
       toolInput,
+      workspace,
+      cwd: String(payload.cwd || workspace || ''),
     })
     // ⭐ 写交接的两种含义（2026-11-22 补接线，与 DSH 同一套判据）：
     //    ① 这条会话**被武装过** ⇒ 这是 B 站私信触发的自动交接，写交接是流程的一部分
@@ -327,7 +329,7 @@ async function main() {
       continuationActive,
     }).catch(() => {})
 
-    const emotionRes = await flushEmotionRound(cfg, { sessionId })
+    const emotionRes = await flushEmotionRound(cfg, { sessionId, workspace })
     if (!continuationActive && reason === 'NO_TOOL_CALL') {
       const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'Stop', ...hookMeta })
       if (wakes.length) {

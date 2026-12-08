@@ -30,6 +30,7 @@ import {
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
+import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
 // 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
 import { collectDshWorkspaces } from './workspaces.mjs'
 
@@ -220,39 +221,7 @@ function sessionIdOf(exec) {
  *    而测试环境的情绪库是空的 ⇒ 渲染分支永远走不到（2026-11-19 踩到过这个假绿：
  *    把副词换成裸分数，测试照样全绿，因为压根没进 items 那段）。
  */
-export function renderMoodText(st) {
-  if (!st || st.empty) return ''
-  const items = (st.episodes && st.episodes.items) || []
-  const moodLabel = st.mood && st.mood.label ? String(st.mood.label) : ''
-  const moodTag = moodLabel ? `心境：${moodLabel}` : ''
-
-  if (!items.length) {
-    // 队列空了：只报底色，不拿上一轮硬撑。连心境都没有就什么都不注入。
-    return moodTag
-  }
-  // 强度用副词表达，不用数字（数字我会当成读数，不会当成心情）
-  const adverbOf = (amp) => (amp >= 0.7 ? '特别' : amp >= 0.45 ? '很' : amp >= 0.2 ? '挺' : '有一点')
-  const parts = items.map((x, i) => {
-    const amp = Number(x.intensity) || 0
-    const label = String(x.zh || x.en || '')
-    const ageH = Number(x.ageH) || 0
-    // 原因优先用中文 `causeZh`，没有才退回 `sourceText`。
-    // ⚠️ 2026-11-19 改：`cause_zh`（如「这一轮磨了很久，最后办成了」）一直存在库里，
-    //    但 `queueToItems` 原来只吐 `sourceText`（英文结算句 `Round ?: 235 steps...`）
-    //    ⇒ 注入括号里全是被截断的英文日志。前端 Agent 在公共的 `episodes.mjs` 里补了 `causeZh`，
-    //    这边跟着优先取它；她对 `sourceText` 的不变承诺也在，所以退路照样成立。
-    const cause = x.causeZh
-      ? String(x.causeZh).slice(0, 40)
-      : (x.sourceText ? String(x.sourceText).slice(0, 40) : '')
-    const why = cause
-      ? `（${cause}）`
-      : ageH >= 1 ? `（已 ${Math.round(ageH)}h）` : ''
-    // 原因只给最响的那一条，其余报名字就够，否则一行太长
-    return `${adverbOf(amp)}${label}${i === 0 ? why : ''}`
-  })
-  const head = `我的情绪：${parts.join('、')}`
-  return moodTag ? `${head} ｜ ${moodTag}` : head
-}
+export { renderMoodText }
 
 export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
@@ -721,7 +690,7 @@ export function apply(ctx, rawConfig) {
     try {
       const mb = await memoryBase()
       if (!mb) return ''
-      const r = await fetch(`${mb}/emotion2/state?maxItems=3`, {
+      const r = await fetch(`${mb}/emotion2/state?view=items&maxItems=2`, {
         headers: { 'x-mem3-agent': cfg.agentId },
         signal: AbortSignal.timeout(4000),
       })
@@ -752,12 +721,7 @@ export function apply(ctx, rawConfig) {
     // ⚠️ 每轮工具结束顺手刷一次（不 await，不挡工具）——
     //    情绪是"这一轮发生的事"，等它到下一轮才更新就滞后了。
     //    但 `text()` 本身**只读缓存**、绝不发请求：宿主组装提示词时是同步调用，等不了网络。
-    const offResult = ctx.on('tools/result', () => {
-      fetchMoodText().then((t) => {
-        moodCache.text = t
-        moodCache.at = Date.now()
-      }).catch(() => {})
-    })
+    const offResult = () => {}
 
     const offCtx = sp.context({
       name: 'console-mood',
@@ -861,20 +825,24 @@ export function apply(ctx, rawConfig) {
     try {
       const mb = await memoryBase()
       if (!mb) return 'failed'
+      let ws = acc.workspace || ''
+      if (!ws) {
+        try { ws = (await resolveWorkspace(sessionId)).cwd || '' } catch { /* 拿不到就空 */ }
+      }
       const r = await fetch(`${mb}/emotion2/round`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
         body: JSON.stringify({
           sessionId,
-          steps: acc.steps,
+          workspaceKey: hashWorkspaceKey(ws),
+          roundId: opts.turn != null ? `turn-${opts.turn}` : `idle-${acc.startedAt}`,
+          steps: Math.max(1, acc.steps || acc.toolCalls),
           toolCalls: acc.toolCalls,
           toolFails: acc.toolFails,
           wallAt: Date.now(),
-          // ⭐ 告诉后端这条是"轮结束时报的"还是"去抖兜底报的"。
-          //    后端据此决定：兜底那条如果复核发现日志里这一轮还没闭合，就别硬记
-          //    （硬记就是 2221 条空行的来源）。
+          durationMs: acc.startedAt ? Math.max(0, Date.now() - acc.startedAt) : undefined,
+          toolEvents: Array.isArray(acc.toolEvents) ? acc.toolEvents : [],
           source: opts.source || 'idle-debounce',
-          // ⭐ turn-end 时带上宿主给的确切轮号（见调用处注释）
           ...(opts.turn != null ? { turn: opts.turn } : {}),
         }),
         signal: AbortSignal.timeout(8000),
@@ -884,6 +852,7 @@ export function apply(ctx, rawConfig) {
       //    skipped 那条 HTTP 200、ok:true，但它明确说"没记"。
       if (j && j.ok === true && !j.skipped) {
         emoAccs.delete(sessionId)          // 记上了，这份累计可以扔
+        fetchMoodText().then((t) => { moodCache.text = t; moodCache.at = Date.now() }).catch(() => {})
         return 'recorded'
       }
       // 没记上（报早了 / 日志没落盘）⇒ **累计留着**，等 turn-end 用同一份再报
@@ -917,11 +886,26 @@ export function apply(ctx, rawConfig) {
             const t = emoTimers.get(oldest)
             if (t) { clearTimeout(t); emoTimers.delete(oldest) }
           }
-          emoAccs.set(sid, { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now() })
+          emoAccs.set(sid, { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), toolEvents: [] })
         }
         const acc = emoAccs.get(sid)
+        acc.steps++
         acc.toolCalls++
-        if (result && result.isError === true) acc.toolFails++
+        const isErr = Boolean(result && result.isError === true)
+        if (isErr) acc.toolFails++
+        if (!Array.isArray(acc.toolEvents)) acc.toolEvents = []
+        const ws = acc.workspace || sessionCwd(sid) || ''
+        if (ws && !acc.workspace) acc.workspace = ws
+        if (acc.toolEvents.length < 32) {
+          acc.toolEvents.push(buildToolCheckEvent({
+            toolName: exec && exec.name ? String(exec.name) : '',
+            toolInput: exec && exec.arguments ? exec.arguments : null,
+            isError: isErr,
+            errorCode: code || null,
+            cwd: ws,
+            workspace: ws,
+          }))
+        }
 
         // ② 兜底：静默 `emotionIdleMs` 就报一次。
         //    ⚠️ 它**不该**是主路边（去抖猜出来的边界，实测会让整条数据偏一格，见文件头那段），

@@ -10,6 +10,7 @@ pub mod consolidate;
 pub mod db;
 pub mod domain;
 pub mod emotion;
+pub mod emotion_engine;
 // GAMYGDALA v1（正本 lib/emotion.mjs，**正本自己标了已废弃**，见文件头）
 pub mod emotion_v1;
 pub mod encoder;
