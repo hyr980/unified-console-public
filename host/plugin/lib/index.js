@@ -103,6 +103,15 @@ const DEFAULTS = {
   /** 情绪段的 order：排在注入段（-100）和提醒段（303）之后。3.0 用的也是 context 不是 section */
   moodOrder: 305,
   /**
+   * 情绪缓存的最长有效期（毫秒）。超过就不再把旧心境当"当前"注入。
+   *
+   * ⚠️ 为什么要有上限：缓存是同步读、后台刷的（提示词组装时等不了网络）。
+   *    没有上限的话，闲置一夜后第一轮会先注入昨晚的心情，再被这一轮的刷新覆盖 ——
+   *    那一次是错的（#4507 余项）。默认 10 分钟：一轮对话内足够新，
+   *    跨会话/隔夜一律判过期、宁可不显示。
+   */
+  moodMaxAgeMs: 600000,
+  /**
    * ⭐ 情绪轮次上报。
    * ⚠️ 关掉它只是不报，不影响对话；后端算错也只是情绪不动。
    */
@@ -222,6 +231,49 @@ function sessionIdOf(exec) {
  *    把副词换成裸分数，测试照样全绿，因为压根没进 items 那段）。
  */
 export { renderMoodText }
+
+/**
+ * 情绪缓存。**同步读、后台刷**：提示词组装时是同步调用，等不了网络。
+ *
+ * ⚠️ 2026-12-08 修（#4507 余项）：原来是 `{ text, at }` 裸对象，`at` 只写不读
+ *    ⇒ 缓存**永不过期**。后果是长时间闲置后（后端停了、断网、隔夜清零之后）
+ *    第一轮仍把上一回的旧心境当"当前"注入一次，才被这一轮的刷新覆盖 ——
+ *    多注入的那一次是错的。把「何时算过期」放进这个可测的小对象，
+ *    免得又变成只有起真宿主才能验的东西（同 `renderMoodText` 提出来单测的理由）。
+ *
+ * @param {{maxAgeMs?: number}} [opts] 省略时由调用方每次传入 maxAge（见 `fresh`）
+ */
+export function createMoodStore(opts = {}) {
+  const maxAgeOf = (v) => {
+    const n = Number(v)
+    return n > 0 ? n : 0
+  }
+  const fixedMaxAge = opts.maxAgeMs != null ? maxAgeOf(opts.maxAgeMs) : null
+  return {
+    text: '',
+    at: 0,
+    /** text 为空串或 0 表示「现在没有可信的心境」。 */
+    set(text, now) {
+      if (typeof text === 'string' && text) {
+        this.text = text
+        this.at = Number(now) || 0
+      } else {
+        this.text = ''
+        this.at = 0
+      }
+    },
+    /** 过期就不许再拿旧文本当"当前"。maxAge<=0 表示不设上限（兼容旧配置）。 */
+    fresh(now, maxAgeMs) {
+      if (!this.text || !this.at) return false
+      const maxAge = fixedMaxAge != null ? fixedMaxAge : maxAgeOf(maxAgeMs)
+      if (!maxAge) return true
+      const t = Number(now)
+      // now 缺失/非法时按过期处理：算不出年龄就别声称新鲜（否则负差值会永不过期）
+      if (!Number.isFinite(t) || t <= 0) return false
+      return t - this.at <= maxAge
+    },
+  }
+}
 
 export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
@@ -683,7 +735,25 @@ export function apply(ctx, rawConfig) {
    *
    * ⚠️ 拿不到就返回空串，绝不抛：情绪是锦上添花，不能因为它挂了就挡住对话。
    */
-  const moodCache = { text: '', at: 0, key: '' }
+  const moodStore = createMoodStore()
+
+  /**
+   * 写入/失效情绪缓存。**所有写入口都走这里**，别各处直接赋值。
+   *
+   * ⚠️ 2026-12-08 加（修 #4507 余项）：`at` 以前只写不读，缓存**永不过期**。
+   *    后果是长时间闲置后（后端停了、断网、隔夜）第一轮仍把上一回的旧心境
+   *    当"当前"注入一次，然后才被这一轮的刷新覆盖 —— 多注入的那一次是错的。
+   *    现在读取时按 `moodMaxAgeMs` 判过期；拉取失败也要显式清空，
+   *    不能因为"这轮没拉到"就把上一次的文本继续当成现在的心情。
+   */
+  function setMoodCache(text) {
+    moodStore.set(text, Date.now())
+  }
+
+  /** 缓存是否还在有效期内。0 表示从未拉到过。 */
+  function moodCacheFresh() {
+    return moodStore.fresh(Date.now(), cfg.moodMaxAgeMs)
+  }
 
   /** 拉一次情绪状态，拼成一行字。**同步返回缓存**，网络在后台刷新（同 inject 段那条思路）。 */
   async function fetchMoodText() {
@@ -704,6 +774,19 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * 后台刷新一次情绪缓存。
+   *
+   * ⚠️ 拉失败时**必须清掉旧文本**（传空串进 setMoodCache）。
+   *    `fetchMoodText` 拿不到就返回 ''，如果调用方写成 `if (t) set(t)`，
+   *    后端一挂就永远显示最后那次成功的心情 —— 那比不显示更误导。
+   */
+  function refreshMoodCache() {
+    fetchMoodText()
+      .then((t) => { setMoodCache(t) })
+      .catch(() => { setMoodCache('') })
+  }
+
+  /**
    * 注册情绪注入段（`console-mood`）。
    *
    * ⚠️ order 用 305（在注入段 -100、提醒段 303 之后）：
@@ -716,7 +799,7 @@ export function apply(ctx, rawConfig) {
     if (!sp || typeof sp.context !== 'function') return null
 
     // 预热：开机先拉一次，别让第一轮是空的
-    fetchMoodText().then((t) => { if (t) { moodCache.text = t; moodCache.at = Date.now() } }).catch(() => {})
+    refreshMoodCache()
 
     // ⚠️ 每轮工具结束顺手刷一次（不 await，不挡工具）——
     //    情绪是"这一轮发生的事"，等它到下一轮才更新就滞后了。
@@ -728,7 +811,12 @@ export function apply(ctx, rawConfig) {
       order: Number(cfg.moodOrder) || 305,
       text: () => {
         if (cfg.injectMood === false) return ''
-        return moodCache.text || ''
+        // 过期就不给旧心境（见 setMoodCache 注释：闲置后首轮不许注入上一回的）
+        if (!moodCacheFresh()) {
+          refreshMoodCache()
+          return ''
+        }
+        return moodStore.text || ''
       },
       interpolate: false,
     })
@@ -852,7 +940,7 @@ export function apply(ctx, rawConfig) {
       //    skipped 那条 HTTP 200、ok:true，但它明确说"没记"。
       if (j && j.ok === true && !j.skipped) {
         emoAccs.delete(sessionId)          // 记上了，这份累计可以扔
-        fetchMoodText().then((t) => { moodCache.text = t; moodCache.at = Date.now() }).catch(() => {})
+        refreshMoodCache()
         return 'recorded'
       }
       // 没记上（报早了 / 日志没落盘）⇒ **累计留着**，等 turn-end 用同一份再报

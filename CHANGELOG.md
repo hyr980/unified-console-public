@@ -8,12 +8,13 @@
 
 ### 通用宿主接入、桌面引导与记忆向量增强
 
-- **桌面端引导与托盘打磨**：新增首次启动双线拉开四步「快速开始」引导（`UC` 居中后两线反抽对齐卡片中心并沿外侧拉开，提供向量模型、`emotion-word-vad.json`、宿主 MCP 与可选抖音 CLI 的检测、Agent 提示词复制与刷新检测；仅首次自动展开，之后可在设置页重开）。修复托盘双主题图标与自绘透明托盘菜单（补齐 `tray-menu` 权限、右键仅响应 `Up`、`win_show`/`win_minimize_main` 明确操作主窗口、失焦防抖隐藏），新增 `npm run build:tauri` 自动同步根目录 `UC.exe`。
+- **桌面端引导与托盘打磨**：新增首次启动双线拉开三步「快速开始」引导（`UC` 居中后两线反抽对齐卡片中心并沿外侧拉开，提供向量模型、宿主 MCP 与可选抖音 CLI 的检测、Agent 提示词复制与刷新检测；仅首次自动展开，之后可在设置页重开。情绪 v3 默认使用结构化事实状态机，不再要求准备 `emotion-word-vad.json`，原词表检测条目已随 v3 移除）。修复托盘双主题图标与自绘透明托盘菜单（补齐 `tray-menu` 权限、右键仅响应 `Up`、`win_show`/`win_minimize_main` 明确操作主窗口、失焦防抖隐藏），新增 `npm run build:tauri` 自动同步根目录 `UC.exe`。
 - **通用宿主 L1–L3 接入与生命周期租约**：`console-shared` 与桌面端支持 `UC_BIN_DIR`/`CONSOLE_BIN_DIR` → 同级目录 → 源码仓库自动发现，数据与模型支持 `.uc-portable` 便携目录及 Windows `%LOCALAPPDATA%\UnifiedConsole`。`console-mcp.exe` 新增零 Node 依赖 detached 拉起 `console-supervisor.exe` 并每 15 秒续租 `kind=host`（退出释放）；`console-supervisor` 新增 `/leases`、`/lease/acquire`、`/lease/heartbeat`、`/lease/release` 及无活跃租约满 45 秒宽限自动停服；`UC.exe` 持续续租 `kind=desktop`（托盘退出释放）。放开任意合法 `agentId` + `hostName` 登记；`console-office` 唤醒优先 `/console/wake` 并兼容回退 `/dsh-office/wake`。
 - **稳定与性能修复**：`console-supervisor` 子进程启用 `CREATE_NO_WINDOW` 启动，消除 Windows 命令行黑框；`console-mcp`、`console-office` 与 `console-supervisor` 本地 HTTP 客户端显式启用 `.no_proxy()`，避免系统代理拦截 `127.0.0.1` 导致 `502`。
 - **办公室会话绑定与归档过滤修复**：修复 DSH 宿主插件（`host/plugin/lib/workspaces.mjs`）未读取 `~/.dsh/storages/workspace.json` 的 `global.archivedSessionIds` 导致已归档会话仍出现在绑定列表的问题；修复 `console-supervisor` `DELETE /bindings` 仅接受 JSON 请求体导致前端 Query 解绑报 `415` 的问题；修复 `/agents/:id/workspaces` 命中空缓存时阻断回退到 `sessions-fallback` 的问题。
 - **记忆库 ONNX 向量增强**：`console-memory` 扩展从 `models_root` 与程序同级目录查找 `onnxruntime.dll`，并补齐静态层全写入/改写入口（`/remember`、`/write`、`/save`、`/edit`、`/buffer/digested`、`/consolidate`、`/tasks/:id/apply`）的即时补向量逻辑（严格跳过 `origin='pool'` 竞争档、`inject_kind='always'` 永久层、交接与非活跃条目）。
 - **接入规范更新**：重写 [4.0 插件标准包](docs/4.0插件标准包/README.md) 与 [通用接入模板](docs/4.0接入候选/README.md) 为 L1（零代码纯 MCP）/ L2（会话与工作区）/ L3（唤醒与记忆钩子）三档通用接入说明。
+- **情绪系统 v3**：情绪引擎重写为结构化事实状态机，拆成输入、判定、状态、输出四层；按 `(session_id, check_key)` 维护跨轮阻塞，同一稳定键反复失败才累计挫败，修通才如释重负，不再按工具调用次数推断「疲惫」。状态按成员隔离在 `<memory_dir>/emotion/<agentId>.db` 的 `emo3_*` 表，默认不读情绪词表、保持单行自然中文输出、平静时不注入。同一回合轮次边界改挂宿主真结束事件，修掉此前情绪数据整体错一格的问题。引擎由 `CONSOLE_EMOTION_ENGINE` 单开关控制（`v3` 默认／`legacy` 秒级回退／`off` 总闸），旧 `emo2_*` 表不改不删。迁移与回退步骤见 [情绪 v3 迁移说明](docs/emotion-v3-migration.md)。
 
 ### 许可、构建与文档
 
