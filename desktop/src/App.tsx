@@ -18,18 +18,9 @@ import {
   fetchPermanentMemos,
   fetchPoolItems,
   getInstanceConfig,
-  INITIAL_ALERTS,
-  INITIAL_GRAPH_EDGES,
-  INITIAL_GRAPH_NODES,
-  INITIAL_HANDOVER_ITEMS,
   INITIAL_LOGS,
   INITIAL_MEDIA,
-  INITIAL_MEMBERS,
-  INITIAL_MESSAGES,
-  INITIAL_PERMANENT_MEMOS,
-  INITIAL_POOL_ITEMS,
   INITIAL_SETTINGS,
-  INITIAL_TASKS,
   kickOfficeMember,
   probeBackendServices,
   readDotWakeConfig,
@@ -112,16 +103,16 @@ export function App() {
   const [backendLive, setBackendLive] = useState(false);
   const [liveInstanceInfo, setLiveInstanceInfo] = useState<{ instanceId?: string; dataRoot?: string }>({});
   const [memberProfiles, setMemberProfiles] = useState<MemberProfileMap>({});
-  const [members, setMembers] = useState<OfficeMember[]>(INITIAL_MEMBERS);
-  const [messages, setMessages] = useState<OfficeMessage[]>(INITIAL_MESSAGES);
-  const [hasMoreMessages, setHasMoreMessages] = useState(true);
-  const [tasks, setTasks] = useState<OfficeTask[]>(INITIAL_TASKS);
-  const [alerts, setAlerts] = useState<OfficeAlert[]>(INITIAL_ALERTS);
-  const [permanentMemos, setPermanentMemos] = useState<PermanentMemo[]>(INITIAL_PERMANENT_MEMOS);
-  const [graphNodes, setGraphNodes] = useState<GraphMemoryNode[]>(INITIAL_GRAPH_NODES);
-  const [graphEdges, setGraphEdges] = useState<GraphMemoryEdge[]>(INITIAL_GRAPH_EDGES);
-  const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>(INITIAL_POOL_ITEMS);
-  const [handoverItems, setHandoverItems] = useState<HandoverItem[]>(INITIAL_HANDOVER_ITEMS);
+  const [members, setMembers] = useState<OfficeMember[]>([]);
+  const [messages, setMessages] = useState<OfficeMessage[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [tasks, setTasks] = useState<OfficeTask[]>([]);
+  const [alerts, setAlerts] = useState<OfficeAlert[]>([]);
+  const [permanentMemos, setPermanentMemos] = useState<PermanentMemo[]>([]);
+  const [graphNodes, setGraphNodes] = useState<GraphMemoryNode[]>([]);
+  const [graphEdges, setGraphEdges] = useState<GraphMemoryEdge[]>([]);
+  const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
+  const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
   const [memoryMetrics, setMemoryMetrics] = useState<MemoryRuntimeMetrics>({
     totalHours: 0,
     sessionMs: 0,

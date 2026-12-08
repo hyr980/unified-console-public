@@ -421,12 +421,8 @@ export async function readImageDataUrl(path: string): Promise<string | null> {
 // ── Name & formatting helpers ────────────────────────────────────────────────
 
 const AGENT_DISPLAY_MAP: Record<string, { name: string; short: string }> = {
-  fish: { name: '大肥鱼', short: '鱼' },
-  antigravity: { name: '猫猫', short: '猫' },
-  codex: { name: 'Codex', short: 'G' },
-  dot: { name: 'Dot', short: 'D' },
-  boss: { name: '老大', short: '老' },
-  user: { name: '老大', short: '老' },
+  boss: { name: '派发者', short: '我' },
+  user: { name: '派发者', short: '我' },
 };
 
 export function formatAgentName(id: string): string {
@@ -912,20 +908,19 @@ export async function fetchOfficeMembers(): Promise<{ live: boolean; members: Of
   };
 
   const result: OfficeMember[] = dynamicIds.map((id, idx) => {
-    const base = INITIAL_MEMBERS.find((m) => m.id === id);
     const liveInfo = rawMap.get(id);
     const emo = moods[idx];
-    const resolvedName = liveInfo?.name || ovNames.get(id) || base?.name || id;
+    const resolvedName = liveInfo?.name || ovNames.get(id) || id;
     const sessionId = bindings.get(id) ?? '';
     return {
       id,
       name: resolvedName,
-      short: resolvedName.slice(0, 1).toUpperCase() || base?.short || id.slice(0, 1).toUpperCase(),
+      short: resolvedName.slice(0, 1).toUpperCase() || id.slice(0, 1).toUpperCase(),
       online: liveInfo ? liveInfo.online : Boolean(sessionId),
       busy: liveInfo?.busy ?? false,
       workspace: liveInfo?.workspace || (sessionId ? `已绑定 ${sessionId.slice(0, 8)}` : '未绑定'),
       sessionId,
-      mood: emo ?? base?.mood ?? emptyMood,
+      mood: emo ?? emptyMood,
     };
   });
 
@@ -1409,29 +1404,11 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
 function inferHandoverAuthor(
   rawAuthorId?: string | null,
   rawAuthorName?: string | null,
-  title?: string,
-  summary?: string,
+  _title?: string,
+  _summary?: string,
 ): { id: string; name: string } {
   const aid = (rawAuthorId ?? '').trim().toLowerCase();
-  if (aid === 'fish' || aid === 'deepseek') return { id: 'fish', name: rawAuthorName?.trim() || '大肥鱼' };
-  if (aid === 'antigravity' || aid === 'gemini') return { id: 'antigravity', name: rawAuthorName?.trim() || '猫猫' };
-  if (aid === 'codex' || aid === 'gpt') return { id: 'codex', name: rawAuthorName?.trim() || 'Codex' };
-  if (aid === 'dot') return { id: 'dot', name: rawAuthorName?.trim() || 'Dot' };
   if (aid) return { id: aid, name: rawAuthorName?.trim() || aid };
-
-  const blob = `${rawAuthorName ?? ''} ${title ?? ''} ${summary ?? ''}`.toLowerCase();
-  if (blob.includes('大肥鱼') || (blob.includes('dsh') && blob.includes('fish')) || blob.includes('维护 agent')) {
-    return { id: 'fish', name: '大肥鱼' };
-  }
-  if (blob.includes('猫猫') || blob.includes('antigravity') || blob.includes('gemini')) {
-    return { id: 'antigravity', name: '猫猫' };
-  }
-  if (blob.includes('codex') || blob.includes('gpt')) {
-    return { id: 'codex', name: 'Codex' };
-  }
-  if (blob.includes('dot') || blob.includes('云端中继')) {
-    return { id: 'dot', name: 'Dot' };
-  }
   return { id: 'other', name: rawAuthorName?.trim() || '未署名' };
 }
 
