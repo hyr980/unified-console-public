@@ -27,6 +27,8 @@ pub const VISIBLE_CORE_ORDER: &[&str] = &[
     "bili_ops",
     "douyin_call",
     "douyin_ops",
+    "git_call",
+    "git_ops",
     "console_catalog",
 ];
 
@@ -296,6 +298,22 @@ pub const BILI_OPS: &[OpSpec] = &[
     OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改 B 站功能开关（只给要改的那几个，值只能是 true/false）", args: "enabled? recommend? search? watch? im? login?", needs_login: false, per_agent: false, self_sender: false },
 ];
 
+/// Git 板块的 op 表（2026-12-09，**第一版只读**）。
+///
+/// ⚠️ 跟 bili/douyin 的区别：Git 的 op 参数走 **query string**（GET），不是 JSON body
+/// —— 后端接口是 `GET /api/graph?repo=…&limit=…` 这种形状。
+/// 所以 `git_call` 的 args 会被拼进 query，不是塞进 body。
+///
+/// 第一版**没有任何写 op**：不提交、不推送、不切分支。
+/// 见 `docs/Git板块设计说明.md` 第 1 节与第 4 节。
+pub const GIT_OPS: &[OpSpec] = &[
+    OpSpec { op: "version", path: "/api/version", method: "GET", what: "git 版本与可执行文件位置（判断能力位）", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "repos", path: "/api/repos", method: "GET", what: "已登记的本地仓库列表（含 origin 与归一化 URL）", args: "", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "graph", path: "/api/graph", method: "GET", what: "读提交图：commits（sha/parents/author/date/subject）+ branches 轨道", args: "repo limit?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "status", path: "/api/status", method: "GET", what: "工作区状态：当前分支、upstream、ahead/behind、暂存/未暂存/未跟踪", args: "repo", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "show", path: "/api/show", method: "GET", what: "某次提交的改动内容（超 maxBytes 会截断并如实标 truncated）", args: "repo sha maxBytes?", needs_login: false, per_agent: false, self_sender: false },
+];
+
 pub const DOUYIN_OPS: &[OpSpec] = &[
     OpSpec { op: "auth_status", path: "/api/auth/status", method: "POST", what: "查抖音登录状态、有效期与缺失权限", args: "", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "auth_login_begin", path: "/api/auth/login/begin", method: "POST", what: "发起扫码登录（返回二维码 PNG 路径与有效期，不阻塞）", args: "force?", needs_login: false, per_agent: false, self_sender: false },
@@ -339,6 +357,10 @@ pub fn find_bili_op(op: &str) -> Option<&'static OpSpec> {
 
 pub fn find_douyin_op(op: &str) -> Option<&'static OpSpec> {
     DOUYIN_OPS.iter().find(|x| x.op == op)
+}
+
+pub fn find_git_op(op: &str) -> Option<&'static OpSpec> {
+    GIT_OPS.iter().find(|x| x.op == op)
 }
 
 /// Deterministic `tools/list` definitions matching `control/mcp.mjs` verbatim to preserve prompt-cache prefixes.
@@ -514,12 +536,29 @@ pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
         json!({
-            "name": "console_catalog",
-            "description": "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin。",
+            "name": "git_call",
+            "description": "调 Git 板块操作（version / repos / graph / status / show，清单见 git_ops；**第一版只读**，没有任何写操作）。参数走 query，repo 必须是已登记的仓库路径。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "group": { "type": "string", "enum": ["console", "memory", "office", "bili", "douyin"], "description": "域：console / memory / office / bili / douyin" }
+                    "op": { "type": "string", "description": "操作名，如 repos / graph / status / show" },
+                    "args": { "type": "object", "description": "该操作的参数（见 git_ops 返回的 args）" }
+                },
+                "required": ["op"]
+            }
+        }),
+        json!({
+            "name": "git_ops",
+            "description": "列 Git 板块可用 op 及参数（先查再调 git_call）。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "console_catalog",
+            "description": "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin / git。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "group": { "type": "string", "enum": ["console", "memory", "office", "bili", "douyin", "git"], "description": "域：console / memory / office / bili / douyin / git" }
                 },
                 "required": []
             }
@@ -545,6 +584,7 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
                 { "group": "office", "what": "办公室其余入口：成员卡、发消息、发图", "count": CATALOG_OFFICE_NAMES.len() },
                 { "group": "bili", "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）", "count": 0 },
                 { "group": "douyin", "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）", "count": 0 },
+                { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数；清单用 git_ops 查（第一版只读）", "count": 0 },
             ],
             "hint": "看某个域的具体工具：console_catalog({group:\"office\"})",
         }));
@@ -593,9 +633,18 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
             "howToCall": "这个域没有独立工具：调 douyin_ops 看清单，再按清单用 douyin_call 的 op 参数走。",
             "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
         })),
+        "git" => Ok(json!({
+            "ok": true,
+            "group": "git",
+            "what": "Git 板块全部操作走 git_call 的 op 参数；清单用 git_ops 查（**第一版只读**，没有写操作）",
+            "tools": [],
+            "seeAlso": ["git_ops"],
+            "howToCall": "这个域没有独立工具：调 git_ops 看清单，再按清单用 git_call 的 op 参数走。repo 必须是已登记的仓库路径（未登记会返回 not-registered）。",
+            "note": "Git 板块默认不启动（CONSOLE_ENABLE_GIT=1 才启）；没启时调会连不上。",
+        })),
         _ => Err((
             "bad-args".to_string(),
-            format!("没有这个目录：{g}（有：console / memory / office / bili / douyin）"),
+            format!("没有这个目录：{g}（有：console / memory / office / bili / douyin / git）"),
         )),
     }
 }

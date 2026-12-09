@@ -471,6 +471,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "console-git"
+version = "4.0.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "console-shared",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "console-mcp"
 version = "4.0.0"
 dependencies = [

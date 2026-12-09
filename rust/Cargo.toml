@@ -8,6 +8,7 @@ members = [
     "crates/console-douyin",
     "crates/console-supervisor",
     "crates/console-mcp",
+    "crates/console-git",
 ]
 
 [workspace.package]

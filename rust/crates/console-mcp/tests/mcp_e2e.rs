@@ -33,6 +33,7 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
         memory: l_mem.local_addr().unwrap().port(),
         bili: l_bili.local_addr().unwrap().port(),
         douyin: l_dy.local_addr().unwrap().port(),
+        git: 0, // Git 板块不参与这条 e2e（默认不启）
     };
 
     let sup_state = SupervisorState::new(layout.clone(), ports, None);
@@ -61,15 +62,19 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
 
     let mcp_fish = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
 
-    // 1. 瘦目录：前 16 个名字与顺序不变（保持稳定），末尾多一个 tool_schema。
+    // 1. 瘦目录：前 N 个名字与顺序不变（保持稳定），末尾多一个 tool_schema。
     //    ⚠️ 2026-12-09 改判据：原先断言「必须恰好那 16 个」是 Node 时代的 prompt-cache 契约；
     //    现在 UC 自己出瘦目录（不依赖宿主插件），tool_schema 是瘦目录的配套查询工具。
+    //    N = VISIBLE_CORE_ORDER.len()（随板块增加而变：加了 git_call / git_ops 后是 18）。
     let list1 = mcp_fish.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
     let tools1 = list1["result"]["tools"].as_array().unwrap();
     let names1: Vec<&str> = tools1.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(&names1[..VISIBLE_CORE_ORDER.len()], VISIBLE_CORE_ORDER, "前 16 个的顺序变了");
-    assert_eq!(names1[VISIBLE_CORE_ORDER.len()], TOOL_SCHEMA_NAME, "tool_schema 应该在第 17 个");
+    assert_eq!(&names1[..VISIBLE_CORE_ORDER.len()], VISIBLE_CORE_ORDER, "常驻工具的顺序变了");
+    assert_eq!(names1[VISIBLE_CORE_ORDER.len()], TOOL_SCHEMA_NAME, "tool_schema 应该在最后一个");
     assert_eq!(names1.len(), VISIBLE_CORE_ORDER.len() + 1, "tools/list 只应多出 tool_schema 一个");
+    // Git 板块的两个入口在（第一版只读）
+    assert!(names1.contains(&"git_call"), "缺 git_call");
+    assert!(names1.contains(&"git_ops"), "缺 git_ops");
 
     // 1b. **协议合规**：每一项都必须有合法 inputSchema（缺了宿主整批不注册，2026-12-09 回归）。
     //     驻留工具的参数带 description；非驻留的 schema 合法但参数只有 name/type。

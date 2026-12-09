@@ -58,7 +58,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const REQUIRED_SERVICES: &[&str] = &["office", "memory"];
-pub const ALL_SERVICES: &[&str] = &["office", "memory", "bili", "douyin"];
+pub const ALL_SERVICES: &[&str] = &["office", "memory", "bili", "douyin", "git"];
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const RECONCILE_MISS_LIMIT: u32 = 3;
 pub const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
@@ -145,6 +145,22 @@ pub fn douyin_enabled() -> bool {
     )
 }
 
+/// Git 板块是否启用。
+///
+/// ⚠️ 跟抖音一样**默认不启**（2026-12-09）：Git 板块是可选功能，第一版还在只读阶段，
+/// 不该让「没装 git 的机器」因为它起不来而让控制面一直报 failed。
+/// 要用就设 `CONSOLE_ENABLE_GIT=1`。
+pub fn git_enabled() -> bool {
+    matches!(
+        std::env::var("CONSOLE_ENABLE_GIT")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 #[derive(Clone)]
 pub struct SupervisorState {
     pub instance_id: String,
@@ -176,6 +192,11 @@ impl SupervisorState {
         }
         if !douyin_enabled() {
             if let Some(s) = services.get_mut("douyin") {
+                s.phase = "stopped".to_string();
+            }
+        }
+        if !git_enabled() {
+            if let Some(s) = services.get_mut("git") {
                 s.phase = "stopped".to_string();
             }
         }
@@ -600,6 +621,7 @@ impl SupervisorState {
             .env("MEM3_PORT", self.ports.memory.to_string())
             .env("BILI_PORT", self.ports.bili.to_string())
             .env("DOUYIN_PORT", self.ports.douyin.to_string())
+            .env("GIT_PORT", self.ports.git.to_string())
             .env("CONSOLE_INTERNAL_TOKEN", &self.internal_token)
             .env("OFFICE_INTERNAL_TOKEN", &self.internal_token)
             // ⚠️⚠️ 2026-12-06 加（复审发现，阻断 C3）：
@@ -613,7 +635,8 @@ impl SupervisorState {
             .env("OFFICE_DATA_DIR", self.layout.data_root.join("office"))
             .env("MEM3_DATA_DIR", self.layout.data_root.join("memory"))
             .env("BILI_DATA_DIR", self.layout.data_root.join("bili"))
-            .env("DOUYIN_DATA_DIR", self.layout.data_root.join("douyin"));
+            .env("DOUYIN_DATA_DIR", self.layout.data_root.join("douyin"))
+            .env("GIT_DATA_DIR", self.layout.data_root.join("git"));
 
         match cmd.spawn() {
             Ok(child) => {
@@ -672,6 +695,11 @@ impl SupervisorState {
             self.start_service("douyin", false).await;
         } else {
             self.services.lock().unwrap().get_mut("douyin").unwrap().phase = "stopped".to_string();
+        }
+        if git_enabled() {
+            self.start_service("git", false).await;
+        } else {
+            self.services.lock().unwrap().get_mut("git").unwrap().phase = "stopped".to_string();
         }
         self.snapshot(true).await
     }

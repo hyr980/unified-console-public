@@ -12,6 +12,8 @@ pub struct Ports {
     pub memory: u16,
     pub bili: u16,
     pub douyin: u16,
+    /// Git 板块（2026-12-09 新增）。默认 19398，跟 bili 19394 / douyin 19396 同一段。
+    pub git: u16,
 }
 
 impl Ports {
@@ -22,6 +24,7 @@ impl Ports {
             memory: env_u16("MEM3_PORT", 19391),
             bili: env_u16("BILI_PORT", 19394),
             douyin: env_u16("DOUYIN_PORT", 19396),
+            git: env_u16("GIT_PORT", 19398),
         }
     }
 
@@ -32,6 +35,7 @@ impl Ports {
             "memory" => Some(self.memory),
             "bili" => Some(self.bili),
             "douyin" => Some(self.douyin),
+            "git" => Some(self.git),
             _ => None,
         }
     }
@@ -48,6 +52,7 @@ pub fn service_id(service: &str) -> Option<&'static str> {
         "memory" => Some("memory3"),
         "bili" => Some("bili"),
         "douyin" => Some("douyin"),
+        "git" => Some("git"),
         "control" => Some("console-supervisor"),
         _ => None,
     }

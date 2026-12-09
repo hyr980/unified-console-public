@@ -19,6 +19,7 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
         memory: 2,
         bili: 3,
         douyin: 4,
+        git: 5,
     };
     let state = SupervisorState::new(layout, ports, None);
     let store = state.store.clone();

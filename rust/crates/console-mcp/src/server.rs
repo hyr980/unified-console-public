@@ -1,7 +1,8 @@
 use crate::tools::{
-    catalog_response, find_bili_op, find_douyin_op, full_tool_def, is_known_tool, sniff_image_ext,
-    tools_list_response, BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, PROTOCOL_VERSION,
-    RESIDENT_TOOLS, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME, VISIBLE_CORE_ORDER,
+    catalog_response, find_bili_op, find_douyin_op, find_git_op, full_tool_def, is_known_tool,
+    sniff_image_ext, tools_list_response, BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, GIT_OPS,
+    PROTOCOL_VERSION, RESIDENT_TOOLS, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
+    VISIBLE_CORE_ORDER,
 };
 use base64::Engine;
 use chrono::{Datelike, Local, Offset};
@@ -92,6 +93,9 @@ impl McpServer {
     }
     fn douyin_base(&self) -> String {
         format!("http://{HOST}:{}", self.ports.douyin)
+    }
+    fn git_base(&self) -> String {
+        format!("http://{HOST}:{}", self.ports.git)
     }
 
     async fn http_call(
@@ -994,6 +998,59 @@ impl McpServer {
                     "count": ops.len(),
                     "ops": ops,
                     "hint": "调法：douyin_call({op:\"auth_status\"}) 或 douyin_call({op:\"search_video\", args:{keyword:\"VR\"}})。",
+                    "backend": backend,
+                }))
+            }
+            "git_call" => {
+                let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(def) = find_git_op(op) else {
+                    return Err(ToolErr::hard("bad-args", format!("没有这个操作：{op}")));
+                };
+                // ⚠️ Git 的 op 参数走 query string（GET），不是 JSON body —— 后端接口是
+                // `GET /api/graph?repo=…&limit=…` 这种形状（跟 bili/douyin 不同）。
+                let mut qs: Vec<String> = Vec::new();
+                if let Some(m) = args.get("args").and_then(|v| v.as_object()) {
+                    for (k, v) in m {
+                        let val = match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        qs.push(format!("{}={}", k, urlencoding::encode(&val)));
+                    }
+                }
+                let path = if qs.is_empty() {
+                    def.path.to_string()
+                } else {
+                    format!("{}?{}", def.path, qs.join("&"))
+                };
+                self.http_call(&self.git_base(), &path, def.method, None, &[], 30000).await
+            }
+            "git_ops" => {
+                let ops: Vec<Value> = GIT_OPS
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "op": d.op,
+                            "what": d.what,
+                            "args": d.args,
+                            "method": d.method,
+                        })
+                    })
+                    .collect();
+                let backend = match self.http_call(&self.git_base(), "/health", "GET", None, &[], 3000).await {
+                    Ok(_) => json!({ "ok": true }),
+                    Err(e) => json!({
+                        "ok": false,
+                        "error": e.message,
+                        "hint": "Git 板块默认不启动；要启用设 CONSOLE_ENABLE_GIT=1 后重启控制面。",
+                    }),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "count": ops.len(),
+                    "ops": ops,
+                    "hint": "调法：git_call({op:\"repos\"}) 或 git_call({op:\"graph\", args:{repo:\"D:/path\", limit:200}})。repo 必须是已登记的仓库。",
+                    "note": "第一版**只读**：没有提交/推送/切分支等写操作。",
                     "backend": backend,
                 }))
             }
