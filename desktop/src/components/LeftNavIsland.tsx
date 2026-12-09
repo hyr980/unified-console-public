@@ -140,7 +140,7 @@ export function LeftNavIsland({
                   justifyContent: collapsed ? 'center' : 'flex-start',
                   gap: 10,
                   padding: collapsed ? '10px 0' : '10px 12px',
-                  borderRadius: 13,
+                  borderRadius: 'var(--radius-control)',
                   whiteSpace: 'nowrap',
                 }}
               >
@@ -174,7 +174,7 @@ export function LeftNavIsland({
             justifyContent: collapsed ? 'center' : 'flex-start',
             gap: 10,
             padding: collapsed ? '10px 0' : '10px 12px',
-            borderRadius: 13,
+            borderRadius: 'var(--radius-control)',
           }}
         >
           <Settings size={16} strokeWidth={1.8} />

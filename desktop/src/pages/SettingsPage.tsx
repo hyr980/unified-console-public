@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, FolderOpen, Mail } from 'lucide-react';
+import { ChevronDown, ChevronUp, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
 import type { AppSettings } from '../api/types';
@@ -57,6 +57,14 @@ export function SettingsPage({
   const [animationsOn, setAnimationsOn] = useState(() => loadAnimationsEnabled());
   const [oauthOpen, setOauthOpen] = useState(false);
   const [highlightDotWake, setHighlightDotWake] = useState(false);
+  /**
+   * ⚠️ 2026-12-09：数据根目录改动要二次确认。
+   * 这个值一改，记忆库/办公室/控制面的数据目录整个换掉，端口指向另一套库，
+   * 而且保存后界面会整轮重新 hydrate —— 误改一个字符就是「数据不见了」的观感。
+   * 只在 dataRoot 真的变了时弹；其他字段照常直接保存。
+   */
+  const [confirmDataRoot, setConfirmDataRoot] = useState<AppSettings | null>(null);
+  const dataRootCancelRef = useRef<HTMLButtonElement | null>(null);
   const [resolvedDirs, setResolvedDirs] = useState<{ dataDir: string; modelsDir: string; logsDir: string }>({
     dataDir: 'local/data',
     modelsDir: 'local/models',
@@ -165,6 +173,51 @@ export function SettingsPage({
     const ok = await openExternalPath(path);
     onNotify(ok ? `已打开${label}` : `预览模式：将打开 ${path}`);
   }
+
+  /**
+   * 真正落盘。返回 true = 成功（已提示）；false = 失败（草稿留在界面上）。
+   * 抽出来是因为数据根目录变更要先过确认弹窗，两条入口共用这一段。
+   */
+  async function commitSave(next: AppSettings): Promise<boolean> {
+    if (saving) return false;
+    setSaving(true);
+    try {
+      const failed = await onSaveSettings(next);
+      if (failed && failed.length > 0) {
+        // 失败：草稿原样留在界面上，用户改完能再存
+        onNotify(`保存失败（未落盘）：${failed.join('、')}`);
+        return false;
+      }
+      onNotify('设置已保存');
+      return true;
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  /** 保存按钮入口：数据根目录变了先确认，其余直接存。 */
+  function handleSaveClick() {
+    if (saving || hasPortError) return;
+    if (draft.dataRoot.trim() !== settings.dataRoot.trim()) {
+      setConfirmDataRoot(draft);
+      return;
+    }
+    void commitSave(draft);
+  }
+
+  // 确认弹窗：Esc 取消，打开时焦点落在「取消」上（默认值是危险操作）
+  useEffect(() => {
+    if (!confirmDataRoot) return;
+    dataRootCancelRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setConfirmDataRoot(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [confirmDataRoot]);
 
   const leftOffset = navCollapsed ? 96 : 244;
 
@@ -612,24 +665,80 @@ export function SettingsPage({
             // ⚠️ 2026-12-09：端口有错时禁用保存，否则校验形同虚设
             disabled={saving || hasPortError}
             aria-busy={saving}
-            onClick={async () => {
-              if (saving || hasPortError) return;
-              setSaving(true);
-              try {
-                const failed = await onSaveSettings(draft);
-                if (failed && failed.length > 0) {
-                  // 失败：草稿原样留在界面上，用户改完能再存
-                  onNotify(`保存失败（未落盘）：${failed.join('、')}`);
-                  return;
-                }
-                onNotify('设置已保存');
-              } finally {
-                setSaving(false);
-              }
-            }}
+            onClick={handleSaveClick}
           >
             {saving ? '保存中…' : '保存设置'}
           </button>
+        </div>
+      )}
+
+      {/* ⚠️ 2026-12-09：数据根目录变更确认（范式照 MediaPage 的高危开关确认框） */}
+      {confirmDataRoot && (
+        <div
+          onClick={() => setConfirmDataRoot(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'var(--backdrop-scrim)',
+            backdropFilter: 'blur(4px)',
+            zIndex: 'var(--z-modal)',
+            display: 'grid',
+            placeItems: 'center',
+            pointerEvents: 'auto',
+          }}
+        >
+          <div
+            className="glass-island-strong"
+            role="dialog"
+            aria-modal="true"
+            aria-label="确认更改数据根目录"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: 380, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent-amber)', fontWeight: 600 }}>
+              <ShieldAlert size={14} strokeWidth={1.8} />
+              <span>确认更改数据根目录</span>
+            </div>
+            <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              保存后记忆库、办公室和控制面的数据目录会整个切到新位置，界面会重新加载全部数据。
+              原目录里的数据不会被删除，但当前界面看到的内容会换成新目录的。
+            </div>
+            <div
+              className="mono"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--hairline)',
+                fontSize: 11.5,
+                color: 'var(--text-secondary)',
+                wordBreak: 'break-all',
+              }}
+            >
+              <span>原：{settings.dataRoot || '（空）'}</span>
+              <span style={{ color: 'var(--text-primary)' }}>新：{confirmDataRoot.dataRoot || '（空）'}</span>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <button ref={dataRootCancelRef} className="ghost-btn" onClick={() => setConfirmDataRoot(null)}>
+                取消
+              </button>
+              <button
+                className="primary-btn"
+                disabled={saving}
+                aria-busy={saving}
+                onClick={async () => {
+                  const next = confirmDataRoot;
+                  setConfirmDataRoot(null);
+                  await commitSave(next);
+                }}
+              >
+                {saving ? '保存中…' : '确认更改'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
       </div>

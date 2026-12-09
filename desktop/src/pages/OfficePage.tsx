@@ -1209,7 +1209,7 @@ export function OfficePage({
                     width: 'fit-content',
                     maxWidth: '100%',
                     padding: '9px 14px',
-                    borderRadius: 16,
+                    borderRadius: 'var(--radius-card)',
                     background: m.isBoss ? 'var(--bg-bubble-mine)' : 'var(--bg-bubble)',
                     border: highlighted
                       ? '1px solid var(--accent-blue)'
@@ -1330,7 +1330,7 @@ export function OfficePage({
                                     alignItems: 'center',
                                     gap: 8,
                                     padding: '6px 10px',
-                                    borderRadius: 11,
+                                    borderRadius: 'var(--radius-control)',
                                     background: 'var(--surface-subtle)',
                                     border: '1px solid var(--border-glass)',
                                     color: 'var(--text-secondary)',
@@ -1497,7 +1497,7 @@ export function OfficePage({
                   position: 'relative',
                   width: 58,
                   height: 58,
-                  borderRadius: 11,
+                  borderRadius: 'var(--radius-control)',
                   overflow: 'hidden',
                   border: '1px solid var(--border-glass)',
                   background: 'var(--surface-input)',
@@ -1817,7 +1817,7 @@ export function OfficePage({
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       padding: '7px 9px',
-                      borderRadius: 11,
+                      borderRadius: 'var(--radius-control)',
                       background: checked ? 'var(--bg-active)' : 'transparent',
                       fontSize: 12.5,
                       color: checked ? 'var(--text-primary)' : 'var(--text-secondary)',
@@ -2364,7 +2364,7 @@ export function OfficePage({
                 style={{
                   width: '100%',
                   padding: '8px 11px',
-                  borderRadius: 11,
+                  borderRadius: 'var(--radius-control)',
                   background: 'var(--surface-input)',
                   border: '1px solid var(--border-glass)',
                   fontSize: 12.5,
@@ -2378,7 +2378,7 @@ export function OfficePage({
                     style={{
                       textAlign: 'left',
                       padding: '8px 10px',
-                      borderRadius: 11,
+                      borderRadius: 'var(--radius-control)',
                       background: 'var(--surface-subtle)',
                       border: '1px solid var(--hairline)',
                     }}
@@ -2922,7 +2922,7 @@ export function OfficePage({
                                   justifyContent: 'space-between',
                                   gap: 10,
                                   padding: '7px 10px',
-                                  borderRadius: 11,
+                                  borderRadius: 'var(--radius-control)',
                                   background: isBound ? 'rgba(52,211,153,0.08)' : undefined,
                                   color: 'var(--text-primary)',
                                   textAlign: 'left',

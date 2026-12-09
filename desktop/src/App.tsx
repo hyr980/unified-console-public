@@ -23,6 +23,7 @@ import {
   probeBackendServices,
   readDotWakeConfig,
   readMemberProfiles,
+  readWindowPrefs,
   reassignOfficeTask,
   restartService,
   saveClosingReminder,
@@ -37,6 +38,7 @@ import {
   wakeOfficeMember,
   writeDotWakeConfig,
   writeMemberProfiles,
+  writeWindowPrefs,
 } from './api/client';
 import type {
   AppSettings,
@@ -264,7 +266,7 @@ export function App() {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
       // ⚠️ 2026-12-09：readMemberProfiles 已挪到上面跟 members 一起拉（避免头像闪一下），
       // 这里不再重复读，profs 直接复用。
-      const [permRes, graphRes, mediaRes, instCfg, addr, dotCfg] = await Promise.all([
+      const [permRes, graphRes, mediaRes, instCfg, addr, dotCfg, winPrefs] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
         // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
         //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
@@ -275,6 +277,7 @@ export function App() {
         getInstanceConfig(),
         fetchOfficeAddress(),
         readDotWakeConfig(),
+        readWindowPrefs(),
       ]);
 
       if (permRes.live && permRes.memos.length > 0) setPermanentMemos(permRes.memos);
@@ -305,6 +308,8 @@ export function App() {
           : {}),
         ...(addr ? { address: addr } : {}),
         ...(dotCfg ? { dotWake: dotCfg } : {}),
+        // ⚠️ 2026-12-09：窗口偏好从 Rust 侧读回来，否则设置页开关重启就回默认。
+        ...(winPrefs ? { minimizeToTray: winPrefs.minimizeToTray } : {}),
       }));
     }
 
@@ -634,16 +639,20 @@ export function App() {
         modelsRoot: next.dataRoot.replace(/data$/i, 'models'),
       });
       if (!inst) failed.push('实例配置（端口/数据目录）');
-      const [addr, dbg, reminder, dotWake] = await Promise.all([
+      const [addr, dbg, reminder, dotWake, winPrefs] = await Promise.all([
         saveOfficeAddress(next.address),
         setOfficeDebug(next.debugMode),
         saveClosingReminder(next.closingReminder),
         writeDotWakeConfig(next.dotWake),
+        // ⚠️ 2026-12-09：关窗口行为由 Rust 侧读 desktop/window-prefs.json 决定，
+        // 这里不写盘的话开关还是形同虚设。写失败同样进失败清单，不能假装成功。
+        writeWindowPrefs(next.minimizeToTray),
       ]);
       if (!addr?.ok) failed.push('办公室称呼');
       if (!dbg?.ok) failed.push('调试模式');
       if (!reminder?.ok) failed.push('关闭提醒');
       if (!dotWake) failed.push('Dot 唤醒时段');
+      if (!winPrefs) failed.push('关闭最小化到托盘');
       if (failed.length > 0) return failed;
       setSettings(next);
       lastLogSeqRef.current = 0;

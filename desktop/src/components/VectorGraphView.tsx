@@ -340,7 +340,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
             className="glass-island"
             style={{
               padding: '14px 20px',
-              borderRadius: 16,
+              borderRadius: 'var(--radius-card)',
               fontSize: 12.5,
               color: 'var(--text-secondary)',
               pointerEvents: 'auto',
@@ -413,7 +413,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
                 className="glass-island"
                 style={{
                   padding: '14px 20px',
-                  borderRadius: 16,
+                  borderRadius: 'var(--radius-card)',
                   fontSize: 12.5,
                   color: 'var(--text-secondary)',
                 }}

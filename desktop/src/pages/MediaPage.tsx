@@ -291,7 +291,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               alignItems: 'center',
               gap: 12,
               padding: '10px 12px',
-              borderRadius: 14,
+              borderRadius: 'var(--radius-control)',
               background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
@@ -397,7 +397,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               alignItems: 'center',
               justifyContent: 'space-between',
               padding: '10px 12px',
-              borderRadius: 14,
+              borderRadius: 'var(--radius-control)',
               background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
@@ -508,7 +508,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               style={{
                 width: 184,
                 height: 184,
-                borderRadius: 16,
+                borderRadius: 'var(--radius-card)',
                 background: '#FFFFFF',
                 color: '#0B0D11',
                 display: 'grid',

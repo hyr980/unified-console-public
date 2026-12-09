@@ -523,27 +523,77 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
        * 由 `updateEdgeVisuals` 决定"非活跃时 alpha=0"。
        */
       const edgeGate = n > 1200 ? 0.7 : n > 400 ? 0.66 : n > 120 ? 0.62 : 0;
-      const keptEdgeSrc = new Int32Array(edges.length);
-      const keptEdgeDst = new Int32Array(edges.length);
-      const keptEdgeSeed = new Int32Array(edges.length);
-      const keptEdgeBoost = new Float32Array(edges.length);
+      /**
+       * ⚠️ 2026-12-09 抽稀：3D 透视下全量边会糊成一片（2707 节点时边 128→5298 段），
+       * 2D 是平面正交不会互相遮挡，所以 2D 的门槛在 3D 里不够。
+       *
+       * 做法：按节点数给「非活跃可见边」设上限 `edgeBudget`，超出上限的边
+       * 打上 gated 标记 —— 只有连着焦点时（活跃边）才显示，平时 alpha=0。
+       * 复用已有的 `keptEdgeGated` 通道，不新增渲染路径，也不改 2D 判据。
+       *
+       * 排序用 (weight 降序, src, dst) 而不是「按数组顺序取前 N」：
+       * 实测按 id 顺序取会严重偏科（#4521），先保证高权重边留下来。
+       * 活跃边不受预算限制 —— 焦点一选中，它连的边全部可见。
+       */
+      const edgeBudget = n > 1200 ? 2600 : n > 400 ? 1800 : n > 120 ? 1200 : 6000;
+      const edgeOrder: number[] = [];
+      for (let i = 0; i < edges.length; i++) {
+        const ai = idToIndex.get(edges[i].src);
+        const bi = idToIndex.get(edges[i].dst);
+        if (ai === undefined || bi === undefined || ai === bi) continue;
+        edgeOrder.push(i);
+      }
+      edgeOrder.sort((p, q) => {
+        const wp = edges[p].weight;
+        const wq = edges[q].weight;
+        if (wp !== wq) return wq - wp;
+        if (edges[p].src !== edges[q].src) return edges[p].src - edges[q].src;
+        return edges[p].dst - edges[q].dst;
+      });
+      /** 边在最终缓冲里的序号；-1 = 超出预算被抽掉（连焦点时才补画）。 */
+      const edgeSlot = new Int32Array(edges.length).fill(-1);
+      /** 被抽掉的边（超出预算）按权重顺序排着，焦点变化时现算现补。 */
+      const overflowEdges: number[] = [];
+      for (let rank = 0; rank < edgeOrder.length; rank++) {
+        if (rank < edgeBudget) edgeSlot[edgeOrder[rank]] = rank;
+        else overflowEdges.push(edgeOrder[rank]);
+      }
+
+      /**
+       * 溢出边动态区：被预算抽掉的边里，连着焦点的那些现算现补到这里，
+       * 保证「选中一个节点，它连的边一条不少」。容量封顶 256 条
+       * （hub 节点连几百条边时全画出来反而糊成一片，跟抽稀的目的相悖）。
+       */
+      const OVERFLOW_CAP = 256;
+      const totalEdgeSlots = edgeBudget + OVERFLOW_CAP;
+
+      const keptEdgeSrc = new Int32Array(totalEdgeSlots);
+      const keptEdgeDst = new Int32Array(totalEdgeSlots);
+      const keptEdgeSeed = new Int32Array(totalEdgeSlots);
+      const keptEdgeBoost = new Float32Array(totalEdgeSlots);
       /** 1 = 权重低于门槛的 semantic 边：只有成为活跃边时才允许显示。 */
-      const keptEdgeGated = new Uint8Array(edges.length);
+      const keptEdgeGated = new Uint8Array(totalEdgeSlots);
+      /** 静态部分实际用到的槽位数（预算内边数，≤ edgeBudget）。 */
       let keptEdgeCount = 0;
-      for (const e of edges) {
+      for (let i = 0; i < edges.length; i++) {
+        const slot = edgeSlot[i];
+        if (slot < 0) continue;
+        const e = edges[i];
         const ai = idToIndex.get(e.src);
         const bi = idToIndex.get(e.dst);
         if (ai === undefined || bi === undefined || ai === bi) continue;
-        keptEdgeSrc[keptEdgeCount] = ai;
-        keptEdgeDst[keptEdgeCount] = bi;
-        keptEdgeSeed[keptEdgeCount] = e.src % 7;
+        keptEdgeSrc[slot] = ai;
+        keptEdgeDst[slot] = bi;
+        keptEdgeSeed[slot] = e.src % 7;
         // 2D: Math.max(0.35, Math.min(1, (weight - edgeGate) * 3 + 0.35))
-        keptEdgeBoost[keptEdgeCount] = Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
-        keptEdgeGated[keptEdgeCount] = e.kind === 'semantic' && e.weight < edgeGate ? 1 : 0;
-        keptEdgeCount += 1;
+        keptEdgeBoost[slot] = Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
+        keptEdgeGated[slot] = e.kind === 'semantic' && e.weight < edgeGate ? 1 : 0;
+        keptEdgeCount = Math.max(keptEdgeCount, slot + 1);
       }
+      /** 本次实际绘制的边数 = 静态部分 + 动态区里当前填了几条。 */
+      let drawnEdgeCount = keptEdgeCount;
 
-      const edgeVerts = keptEdgeCount * 2;
+      const edgeVerts = totalEdgeSlots * 2;
       const edgePositions = new Float32Array(edgeVerts * 3);
       const edgeColors = new Float32Array(edgeVerts * 3);
       const edgeAlphas = new Float32Array(edgeVerts);
@@ -823,6 +873,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         if (keptEdgeCount === 0) {
           edgeLines.visible = false;
           activeEdgeList.length = 0;
+          drawnEdgeCount = 0;
+          edgeGeo.setDrawRange(0, 0);
           return;
         }
 
@@ -836,9 +888,34 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         const focusIdx = currentFocusIdx();
 
         activeEdgeList.length = 0;
+
+        /**
+         * 先填溢出动态区：被预算抽掉但连着焦点的边（按权重顺序取，封顶 OVERFLOW_CAP）。
+         * 焦点为空时动态区清空，绘制范围退回静态部分 —— 平时不多画一条。
+         */
+        let overflowFilled = 0;
+        if (focusIdx !== null) {
+          for (let o = 0; o < overflowEdges.length && overflowFilled < OVERFLOW_CAP; o++) {
+            const e = edges[overflowEdges[o]];
+            const ai = idToIndex.get(e.src);
+            const bi = idToIndex.get(e.dst);
+            if (ai === undefined || bi === undefined) continue;
+            if (ai !== focusIdx && bi !== focusIdx) continue;
+            const slot = keptEdgeCount + overflowFilled;
+            keptEdgeSrc[slot] = ai;
+            keptEdgeDst[slot] = bi;
+            keptEdgeSeed[slot] = e.src % 7;
+            // 动态区的边只会在「连着焦点」时存在，所以恒为活跃档
+            keptEdgeBoost[slot] = 1;
+            keptEdgeGated[slot] = 0;
+            overflowFilled += 1;
+          }
+        }
+        drawnEdgeCount = keptEdgeCount + overflowFilled;
+
         let k = 0;
 
-        for (let e = 0; e < keptEdgeCount; e++) {
+        for (let e = 0; e < drawnEdgeCount; e++) {
           const ai = keptEdgeSrc[e];
           const bi = keptEdgeDst[e];
           const ao = ai * 3;
@@ -899,15 +976,17 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         edgePosAttr.needsUpdate = true;
         edgeColorAttr.needsUpdate = true;
         applyEdgeAlpha(dim);
-        edgeGeo.setDrawRange(0, edgeVerts);
+        // ⚠️ 只画到 drawnEdgeCount：静态部分 + 动态区当前填了几条。
+        //    写死 edgeVerts 会把动态区里没填的旧槽位（上一任焦点的边）也画出来。
+        edgeGeo.setDrawRange(0, drawnEdgeCount * 2);
       }
 
       /** 只刷新边的端点位置（拖拽/回弹期间每帧调用，不碰颜色与 alpha 档位）。 */
       function updateEdgePositions() {
-        if (keptEdgeCount === 0) return;
+        if (drawnEdgeCount === 0) return;
         const pos = physics.positions;
         let k = 0;
-        for (let e = 0; e < keptEdgeCount; e++) {
+        for (let e = 0; e < drawnEdgeCount; e++) {
           const ao = keptEdgeSrc[e] * 3;
           const bo = keptEdgeDst[e] * 3;
           edgePositions[k] = pos[ao];
@@ -923,7 +1002,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
       /** 按当前淡入进度重算边 alpha（只写 aAlpha，位置/颜色不动）。 */
       function applyEdgeAlpha(dim: number) {
-        for (let v = 0; v < edgeVerts; v++) {
+        for (let v = 0; v < drawnEdgeCount * 2; v++) {
           const a = edgeAlphaBase[v] + edgeAlphaSlope[v] * dim;
           edgeAlphas[v] = a < 0 ? 0 : a;
         }

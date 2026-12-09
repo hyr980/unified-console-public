@@ -405,6 +405,85 @@ fn write_member_profiles(
     std::fs::write(&path, serialized).map_err(|e| e.to_string())
 }
 
+/// 窗口偏好（目前只有「关闭窗口最小化到托盘」）。
+///
+/// 2026-12-09：设置页那个开关原先只存在前端 state 里，重启就回默认值，
+/// 而 Rust 侧 `CloseRequested` 和 `win_close` 无条件 hide() ⇒ 开关形同虚设。
+/// 现在落盘到 `desktop/window-prefs.json`，Rust 关窗口时读它决定 hide 还是真关。
+/// 读不到 / 解析失败一律按 true（最小化到托盘）处理 —— 托盘图标一直在，
+/// 退化成默认行为不会把用户丢在「点了没反应」上。
+#[cfg(desktop)]
+fn window_prefs_path(state: &tauri::State<'_, BackendState>) -> Result<PathBuf, String> {
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    Ok(PathBuf::from(&cfg.data_root)
+        .join("desktop")
+        .join("window-prefs.json"))
+}
+
+#[cfg(desktop)]
+fn minimize_to_tray_enabled(state: &tauri::State<'_, BackendState>) -> bool {
+    let Ok(path) = window_prefs_path(state) else {
+        return true;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("minimizeToTray").and_then(|b| b.as_bool()))
+        .unwrap_or(true)
+}
+
+#[tauri::command]
+fn read_window_prefs(state: tauri::State<'_, BackendState>) -> Result<Value, String> {
+    #[cfg(desktop)]
+    {
+        let path = window_prefs_path(&state)?;
+        if !path.exists() {
+            return Ok(serde_json::json!({ "minimizeToTray": true }));
+        }
+        let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let parsed = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?;
+        let enabled = parsed
+            .get("minimizeToTray")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
+        return Ok(serde_json::json!({ "minimizeToTray": enabled }));
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = state;
+        Ok(serde_json::json!({ "minimizeToTray": true }))
+    }
+}
+
+#[tauri::command]
+fn write_window_prefs(
+    state: tauri::State<'_, BackendState>,
+    payload: Value,
+) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        let dir = window_prefs_path(&state)?
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| "window-prefs 路径没有父目录".to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let enabled = payload
+            .get("minimizeToTray")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
+        let body = serde_json::to_string_pretty(&serde_json::json!({ "minimizeToTray": enabled }))
+            .map_err(|e| e.to_string())?;
+        return std::fs::write(dir.join("window-prefs.json"), body).map_err(|e| e.to_string());
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (state, payload);
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn save_member_avatar(
     state: tauri::State<'_, BackendState>,
@@ -911,12 +990,18 @@ fn win_toggle_maximize(window: tauri::Window) -> Result<(), String> {
     }
 }
 
-/// 关闭按钮：主窗口隐藏到托盘（保留托盘图标）；其他子窗口正常关闭。
+/// 关闭按钮：主窗口按「关闭窗口最小化到托盘」偏好决定隐藏还是真关；其他子窗口正常关闭。
 /// 真正退出整个应用请走托盘菜单的 `win_quit`。
 #[tauri::command]
-fn win_close(window: tauri::Window) -> Result<(), String> {
+fn win_close(window: tauri::Window, state: tauri::State<'_, BackendState>) -> Result<(), String> {
     if window.label() == "main" {
-        window.hide().map_err(|e| e.to_string())
+        #[cfg(desktop)]
+        {
+            if minimize_to_tray_enabled(&state) {
+                return window.hide().map_err(|e| e.to_string());
+            }
+        }
+        window.close().map_err(|e| e.to_string())
     } else {
         window.close().map_err(|e| e.to_string())
     }
@@ -1225,8 +1310,19 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    // ⚠️ 2026-12-09：原先无条件 prevent_close + hide，
+                    //    设置页「关闭窗口最小化到托盘」关掉后点关闭依然只是隐藏。
+                    //    现在按偏好走：开 ⇒ 拦下来隐藏；关 ⇒ 不拦，窗口真关（托盘图标还在，
+                    //    进程因租约线程仍在跑，点托盘图标能叫回来）。
+                    let state = window.state::<BackendState>();
+                    #[cfg(desktop)]
+                    let keep = minimize_to_tray_enabled(&state);
+                    #[cfg(not(desktop))]
+                    let keep = true;
+                    if keep {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
             }
         })
@@ -1274,6 +1370,8 @@ pub fn run() {
             backend_request,
             read_dot_wake_config,
             write_dot_wake_config,
+            read_window_prefs,
+            write_window_prefs,
             read_member_profiles,
             write_member_profiles,
             save_member_avatar,

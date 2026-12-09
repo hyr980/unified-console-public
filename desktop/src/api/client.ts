@@ -260,6 +260,33 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
   }
 }
 
+// ── 窗口偏好（关闭最小化到托盘）───────────────────────────────────────────
+// 2026-12-09：原先设置页这个开关只存在前端 state，重启即回默认值，
+// 而 Rust 侧关窗口无条件 hide ⇒ 开关形同虚设。现在落盘到 desktop/window-prefs.json，
+// Rust 关窗口时读它决定隐藏还是真关。
+
+export async function readWindowPrefs(): Promise<{ minimizeToTray: boolean } | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    const raw = await invoke<{ minimizeToTray?: boolean }>('read_window_prefs');
+    return { minimizeToTray: raw?.minimizeToTray !== false };
+  } catch {
+    return null;
+  }
+}
+
+export async function writeWindowPrefs(minimizeToTray: boolean): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke('write_window_prefs', { payload: { minimizeToTray } });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function openExternalPath(path: string): Promise<boolean> {
   const invoke = getTauriInvoke();
   if (!invoke) return false;

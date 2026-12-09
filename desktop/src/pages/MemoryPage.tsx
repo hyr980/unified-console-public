@@ -1206,7 +1206,7 @@ export function MemoryPage({
                         alignItems: 'center',
                         gap: 8,
                         padding: '6px 11px 6px 7px',
-                        borderRadius: 14,
+                        borderRadius: 'var(--radius-control)',
                         background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                         border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
                         color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
