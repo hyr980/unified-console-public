@@ -194,13 +194,31 @@ export interface MemoryRuntimeMetrics {
 }
 
 export interface MediaState {
+  /**
+   * ⚠️ 2026-12-09 修：字段名对齐后端真实配置键。
+   * 原先是 `dmWatch` / `subtitleRead` / `publicWrite` 三个自造名，写的时候发
+   * `{switches:{dmWatch,subtitle,write}}` —— 后端 settings.rs 只认六个顶层布尔键
+   * （enabled/recommend/search/watch/im/login），`switches` 是未知键 ⇒ 直接 ok:false。
+   * 也就是说这三个开关**从来没存成功过**；读的时候靠 client.ts 里一串兜底才凑出值。
+   * `publicWrite`（对外回复与评论）后端根本没有这个能力（console-bili 全库零命中），
+   * 是个给不存在的能力做的 UI —— 已删掉，真要加得先定权限模型，不该是个随手开关。
+   */
   bili: {
     loggedIn: boolean;
     nick: string;
     uid: string;
-    dmWatch: boolean;
-    subtitleRead: boolean;
-    publicWrite: boolean;
+    /** B 站总开关：关掉后除 status 外全部不可用 */
+    enabled: boolean;
+    /** 刷首页推荐（耗风控额度最多） */
+    recommend: boolean;
+    /** 搜索视频 */
+    search: boolean;
+    /** 看视频：详情/字幕/评论/弹幕/抽帧（只读） */
+    watch: boolean;
+    /** 读私信（只读；不会替你把消息标成已读） */
+    im: boolean;
+    /** 扫码登录：重新登录同一个 B 站号 */
+    login: boolean;
   };
   douyin: {
     isolatedEnabled: boolean;

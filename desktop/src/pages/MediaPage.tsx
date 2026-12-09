@@ -17,6 +17,9 @@ interface MediaPageProps {
   onNotify: (msg: string) => void;
 }
 
+/** B 站可切换的开关：就是后端 settings.rs 认的那六个顶层键。 */
+type BiliSwitchKey = 'enabled' | 'recommend' | 'search' | 'watch' | 'im' | 'login';
+
 // 命中区扩展：局部注入，不动 global.css。28×28 的 icon-btn → 40×40，视觉尺寸不变。
 const HIT_AREA_CSS = `
 .hit-40 { position: relative; }
@@ -148,20 +151,19 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
     return run;
   }
 
-  async function toggleBili(field: 'dmWatch' | 'subtitleRead' | 'publicWrite') {
+  /**
+   * ⚠️ 2026-12-09 修：写后端认的六个顶层键，不再发 `{switches:{...}}`。
+   * 后端 settings.rs::save_config 只认 enabled/recommend/search/watch/im/login，
+   * 未知键直接 `ok:false`「没有这些开关」—— 原先这三个开关从来没存成功过。
+   */
+  async function toggleBili(field: BiliSwitchKey) {
     return enqueue(async () => {
       // 进队列后再读最新值，避免用排队的旧快照
       const cur = mediaRef.current;
       const prevBili = cur.bili;
       const nextBili = { ...cur.bili, [field]: !cur.bili[field] };
       onUpdateMedia({ ...cur, bili: nextBili });
-      const res = await saveBiliConfig({
-        switches: {
-          dmWatch: nextBili.dmWatch,
-          subtitle: nextBili.subtitleRead,
-          write: nextBili.publicWrite,
-        },
-      });
+      const res = await saveBiliConfig({ [field]: nextBili[field] });
       if (!res.ok) {
         // 失败回滚到这次改动前的值，不让界面骗人
         const now = mediaRef.current;
@@ -320,19 +322,27 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           <div className="hairline" />
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
-            {[
-              { key: 'dmWatch' as const, label: '私信看守', val: media.bili.dmWatch },
-              { key: 'subtitleRead' as const, label: '字幕与视频读取', val: media.bili.subtitleRead },
-              { key: 'publicWrite' as const, label: '对外回复与评论', val: media.bili.publicWrite },
-            ].map((row) => (
-              <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 13.5 }}>{row.label}</span>
+            {(
+              [
+                { key: 'enabled', label: 'B 站总开关', hint: '关掉后除状态查询外全部不可用' },
+                { key: 'im', label: '读私信', hint: '只读；不会替你把消息标成已读' },
+                { key: 'watch', label: '看视频', hint: '详情/字幕/评论/弹幕/抽帧（只读）' },
+                { key: 'search', label: '搜索视频', hint: '按关键词搜' },
+                { key: 'recommend', label: '刷首页推荐', hint: '耗 B 站风控额度最多的一个' },
+                { key: 'login', label: '扫码登录', hint: '重新登录同一个 B 站号' },
+              ] as const
+            ).map((row) => (
+              <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                  <span style={{ fontSize: 13.5 }}>{row.label}</span>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{row.hint}</span>
+                </span>
                 <button
                   className="toggle-switch"
                   role="switch"
-                  aria-checked={row.val}
+                  aria-checked={media.bili[row.key]}
                   aria-label={row.label}
-                  data-checked={row.val}
+                  data-checked={media.bili[row.key]}
                   onClick={() => toggleBili(row.key)}
                 />
               </div>

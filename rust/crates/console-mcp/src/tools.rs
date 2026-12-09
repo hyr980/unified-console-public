@@ -60,6 +60,127 @@ pub fn is_known_tool(name: &str) -> bool {
         || CATALOG_MEMORY_NAMES.contains(&name)
         || CATALOG_CONSOLE_NAMES.contains(&name)
         || CATALOG_OFFICE_NAMES.contains(&name)
+        || name == TOOL_SCHEMA_NAME
+}
+
+/// ⚠️ 2026-12-09 新增：瘦目录机制。
+///
+/// 背景：`tools/list` 原先把 16 个工具的**完整 schema** 全发给宿主，每轮都占上下文。
+/// 之前靠 DSH 的 `@local/dsh-lazy-tools` 插件在宿主侧折叠（pinnedTools 白名单），
+/// 但那是**某一个宿主的插件** —— 换宿主（Antigravity / Codex）就没有折叠，
+/// 三家拿到的体积差得很开，「哪些工具常驻」也变成了宿主配置，UC 自己管不了。
+///
+/// 现在 UC 自己出两档：
+///   · `tools/list` 默认只回**目录级**（name + 一句话 + required 参数名），完整 schema 不给；
+///   · `tool_schema({name})` 按需查单个工具的完整 schema；
+///   · 标了 `RESIDENT_TOOLS` 的工具在 `tools/list` 里就带完整 schema（常用 / 检索工具的工具）。
+///
+/// ⚠️ `VISIBLE_CORE_ORDER` 那条「顺序和 schema 永不改动」的旧约束是 Node 时代的包袱
+/// （当时靠 prompt-cache 前缀省钱）。现在宿主侧有懒加载层、且 UC 自己出瘦目录，
+/// 加常驻工具不会再「破缓存头」—— 顺序仍然保持稳定，但不再是不可变契约。
+pub const TOOL_SCHEMA_NAME: &str = "tool_schema";
+
+/// `tools/list` 里直接带完整 schema 的工具（不折叠）。
+///
+/// 判据（老大 2026-12-09 定）：**常用的**、以及**拿来检索工具的工具**不折叠。
+/// 其余（bili/douyin 那套低频 op 入口等）只给一句话，参数细节走 `tool_schema`。
+///
+/// 保持完整 schema 的代价是每轮多占一点上下文；收益是省掉一次往返。
+/// 这几个都是每轮真会调的，所以划算。
+pub const RESIDENT_TOOLS: &[&str] = &[
+    // 开场必调的一对
+    "console_status",
+    "console_whoami",
+    // 记忆库主路径
+    "memory_search",
+    "memory_get",
+    "memory_write",
+    "memory_call",
+    // 办公室主路径
+    "office_call",
+    // 检索工具的工具：查目录 / 查 schema / 查 op 清单 / 读时间
+    "console_catalog",
+    "tool_schema",
+    "office_tools",
+    "bili_ops",
+    "douyin_ops",
+    "now",
+];
+
+/// `tools/list` 里给非驻留工具的一句话摘要。
+///
+/// 只取到第一个**句号**为止；分号不算句末 —— 原先把分号也当结束符，
+/// `bili_call` 的摘要会停在「…清单见 bili_ops；」这种半句上，读起来像被截断。
+/// 宁可多留半句，也不要给一句说一半的话。
+fn brief_of(desc: &str) -> String {
+    let end = desc
+        .find('。')
+        .map(|i| i + '。'.len_utf8())
+        .unwrap_or(desc.len());
+    desc[..end].trim().to_string()
+}
+
+/// 把一个工具定义压成目录级：保留 name、一句话、required 参数名。
+/// `required` 必须留 —— 否则模型不知道哪些参数必填，连「先查 schema」都判断不出来。
+fn slim_tool(def: &Value) -> Value {
+    let name = def.get("name").cloned().unwrap_or(Value::Null);
+    let desc = def.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    let schema = def.get("inputSchema");
+    let required: Vec<Value> = schema
+        .and_then(|s| s.get("required"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let param_names: Vec<Value> = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(|v| v.as_object())
+        .map(|m| m.keys().map(|k| Value::String(k.clone())).collect())
+        .unwrap_or_default();
+    json!({
+        "name": name,
+        "brief": brief_of(desc),
+        "required": required,
+        "params": param_names,
+        "schemaOnDemand": format!("{TOOL_SCHEMA_NAME}({{name:\"{}\"}})", name.as_str().unwrap_or("")),
+    })
+}
+
+/// 按名字取某个工具的完整定义（含 inputSchema）。
+pub fn full_tool_def(agent_id: &str, data_root: &Path, name: &str) -> Option<Value> {
+    visible_tools(agent_id, data_root)
+        .into_iter()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// `tools/list` 的实际返回：驻留工具给完整定义，其余给目录级。
+pub fn tools_list_response(agent_id: &str, data_root: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for def in visible_tools(agent_id, data_root) {
+        let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if RESIDENT_TOOLS.contains(&name) {
+            out.push(def);
+        } else {
+            out.push(slim_tool(&def));
+        }
+    }
+    // 瘦目录自带的那个查询工具本身也列出来，否则模型不知道有它
+    if !out
+        .iter()
+        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(TOOL_SCHEMA_NAME))
+    {
+        out.push(json!({
+            "name": TOOL_SCHEMA_NAME,
+            "description": "查某个工具的完整参数 schema（tools/list 默认只给一句话摘要）。按 name 查；不传 name 则列出全部工具名。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "工具名，如 bili_call / douyin_call / console_bind_session" }
+                },
+                "required": []
+            }
+        }));
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -457,4 +578,117 @@ pub fn sniff_image_ext(buf: &[u8]) -> Option<&'static str> {
         return Some(".webp");
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> std::path::PathBuf {
+        std::path::PathBuf::from(".")
+    }
+
+    /// 驻留表里的名字必须都是真实存在的工具，否则 tools/list 会「以为常驻其实没有」。
+    /// （反过来不要求：可以有不驻留的真实工具。）
+    #[test]
+    fn resident_tools_all_exist() {
+        for name in RESIDENT_TOOLS {
+            if *name == TOOL_SCHEMA_NAME {
+                continue; // 它不在 visible_tools 里，是 tools_list_response 补的
+            }
+            assert!(
+                full_tool_def("fish", &root(), name).is_some(),
+                "RESIDENT_TOOLS 里的 {name} 在 visible_tools 里不存在"
+            );
+        }
+    }
+
+    /// 瘦目录不能丢必填参数名 —— 丢了模型就不知道该先查 schema。
+    /// 只查非驻留工具（驻留的带完整 inputSchema，`required` 在 schema 里，不在顶层）。
+    #[test]
+    fn slim_tools_keep_required_params() {
+        let slim = tools_list_response("fish", &root());
+        let full = visible_tools("fish", &root());
+        let mut checked = 0;
+        for def in &full {
+            let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if RESIDENT_TOOLS.contains(&name) {
+                continue;
+            }
+            let Some(s) = slim
+                .iter()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+            else {
+                panic!("瘦目录漏了工具 {name}");
+            };
+            let want: Vec<&str> = def
+                .get("inputSchema")
+                .and_then(|s| s.get("required"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            let got: Vec<&str> = s
+                .get("required")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            assert_eq!(want, got, "{name} 的必填参数在瘦目录里对不上");
+            checked += 1;
+        }
+        // 判据：确实有非驻留工具被检查到，否则这条测试等于没跑
+        assert!(checked > 0, "没有任何非驻留工具被检查，这条测试形同虚设");
+    }
+
+    /// 驻留工具必须带完整 inputSchema；非驻留的必须不带（否则瘦目录白做）。
+    #[test]
+    fn resident_full_others_slim() {
+        let list = tools_list_response("fish", &root());
+        for t in &list {
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let has_schema = t.get("inputSchema").is_some();
+            if RESIDENT_TOOLS.contains(&name) {
+                assert!(has_schema, "驻留工具 {name} 应该带完整 inputSchema");
+            } else {
+                assert!(!has_schema, "非驻留工具 {name} 不该带 inputSchema");
+                assert!(t.get("brief").and_then(|v| v.as_str()).is_some(), "{name} 缺 brief");
+            }
+        }
+    }
+
+    /// 瘦目录必须自带 tool_schema，且它自己在驻留表里（不然模型不知道有这东西）。
+    #[test]
+    fn tools_list_contains_schema_lookup() {
+        let list = tools_list_response("fish", &root());
+        let found = list
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(TOOL_SCHEMA_NAME));
+        assert!(found.is_some(), "tools/list 里没有 tool_schema");
+        assert!(RESIDENT_TOOLS.contains(&TOOL_SCHEMA_NAME));
+    }
+
+    /// 体积判据：瘦目录必须明显小于完整目录（否则这套机制没有意义）。
+    #[test]
+    fn slim_is_smaller_than_full() {
+        let slim = serde_json::to_string(&tools_list_response("fish", &root())).unwrap();
+        let full = serde_json::to_string(&visible_tools("fish", &root())).unwrap();
+        assert!(
+            slim.len() < full.len(),
+            "瘦目录 {} 字节不比完整目录 {} 字节小",
+            slim.len(),
+            full.len()
+        );
+    }
+
+    /// 非驻留工具的完整 schema 必须查得到。
+    #[test]
+    fn full_def_available_for_slim_tools() {
+        for name in ["bili_call", "douyin_call", "console_register_session", "console_bind_session"] {
+            let def = full_tool_def("fish", &root(), name);
+            assert!(def.is_some(), "tool_schema 查不到 {name}");
+            assert!(
+                def.unwrap().get("inputSchema").is_some(),
+                "{name} 的完整定义缺 inputSchema"
+            );
+        }
+    }
 }

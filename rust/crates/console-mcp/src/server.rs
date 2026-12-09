@@ -1,7 +1,7 @@
 use crate::tools::{
-    catalog_response, find_bili_op, find_douyin_op, is_known_tool, sniff_image_ext, visible_tools,
-    BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION,
-    VISIBLE_CORE_ORDER,
+    catalog_response, find_bili_op, find_douyin_op, full_tool_def, is_known_tool, sniff_image_ext,
+    tools_list_response, BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, PROTOCOL_VERSION,
+    RESIDENT_TOOLS, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME, VISIBLE_CORE_ORDER,
 };
 use base64::Engine;
 use chrono::{Datelike, Local, Offset};
@@ -295,7 +295,9 @@ impl McpServer {
             })),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({
-                "tools": visible_tools(&self.agent_id, &self.layout.data_root)
+                // ⚠️ 2026-12-09：改回瘦目录。驻留工具给完整 schema，其余只给一句话 + 参数名，
+                // 完整 schema 走 tool_schema({name})。这样不依赖任何宿主的懒加载插件。
+                "tools": tools_list_response(&self.agent_id, &self.layout.data_root)
             })),
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -999,6 +1001,37 @@ impl McpServer {
                 let group = args.get("group").and_then(|v| v.as_str());
                 catalog_response(group, &self.layout.data_root)
                     .map_err(|(code, msg)| ToolErr::hard(&code, msg))
+            }
+            TOOL_SCHEMA_NAME => {
+                // ⚠️ 2026-12-09：瘦目录的配套查询。tools/list 只给摘要，完整 schema 在这里按需取。
+                let want = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if want.is_empty() {
+                    // 不传名字：列出全部工具名 + 是否驻留，方便模型知道有什么
+                    let names: Vec<Value> = tools_list_response(&self.agent_id, &self.layout.data_root)
+                        .iter()
+                        .map(|t| {
+                            let n = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            json!({
+                                "name": n,
+                                "resident": RESIDENT_TOOLS.contains(&n),
+                            })
+                        })
+                        .collect();
+                    return Ok(json!({
+                        "ok": true,
+                        "tools": names,
+                        "note": "resident=true 的工具在 tools/list 里就带完整 schema；其余的用 tool_schema({name}) 查。",
+                    }));
+                }
+                let Some(def) = full_tool_def(&self.agent_id, &self.layout.data_root, want) else {
+                    return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{want}")));
+                };
+                Ok(json!({
+                    "ok": true,
+                    "name": want,
+                    "resident": RESIDENT_TOOLS.contains(&want),
+                    "tool": def,
+                }))
             }
             "console_switch_session" => {
                 if self.agent_id.is_empty() {

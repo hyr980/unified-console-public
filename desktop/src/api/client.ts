@@ -2066,12 +2066,8 @@ export async function fetchMediaState(): Promise<{ live: boolean; media: Partial
     }>('bili', '/api/status', { timeoutMs: 2500 }),
     requestBackend<{
       ok?: boolean;
-      config?: {
-        switches?: Record<string, boolean>;
-        dmWatch?: boolean;
-        subtitleRead?: boolean;
-        publicWrite?: boolean;
-      };
+      config?: Record<string, boolean>;
+      switches?: Record<string, { label?: string; what?: string }>;
     }>('bili', '/api/config', { timeoutMs: 2500 }),
     requestBackend<{
       ok?: boolean;
@@ -2089,16 +2085,24 @@ export async function fetchMediaState(): Promise<{ live: boolean; media: Partial
 
   const out: Partial<MediaState> = {};
   if (biliStat.ok || biliCfg.ok) {
-    const stCfg = (biliStat.data as { config?: Record<string, boolean> } | null)?.config ?? {};
-    const sw = biliCfg.data?.config?.switches ?? stCfg;
+    // ⚠️ 2026-12-09 修：直接读后端六个顶层键，不再猜字段名。
+    // `/api/config` 的 `config` 才是开关值（enabled/recommend/search/watch/im/login）；
+    // 同一响应里的 `switches` 是 switches_meta() 的**说明文字**（label/what），不是布尔值。
+    // 原先把 `switches` 当开关读、靠 sw.im ?? sw.dmWatch ?? config.dmWatch 一串兜底凑值，
+    // 写的时候又发 {switches:{dmWatch,subtitle,write}} ⇒ 后端认不出，一直存不进去。
+    const cfg = biliCfg.data?.config ?? (biliStat.data as { config?: Record<string, boolean> } | null)?.config ?? {};
     const loggedIn = Boolean(biliStat.data?.credential?.loggedIn ?? biliStat.data?.loggedIn);
     out.bili = {
       loggedIn,
       nick: biliStat.data?.credential?.nick ?? (loggedIn ? 'B站已登录' : ''),
       uid: biliStat.data?.credential?.uid ?? '',
-      dmWatch: Boolean(biliStat.data?.watch?.watching ?? sw.im ?? sw.dmWatch ?? biliCfg.data?.config?.dmWatch ?? false),
-      subtitleRead: Boolean(sw.watch ?? sw.subtitle ?? sw.read ?? biliCfg.data?.config?.subtitleRead ?? true),
-      publicWrite: Boolean(sw.write ?? sw.publicWrite ?? biliCfg.data?.config?.publicWrite ?? false),
+      // 后端默认全开（settings.rs Default），所以缺键按 true 兜底
+      enabled: cfg.enabled !== false,
+      recommend: cfg.recommend !== false,
+      search: cfg.search !== false,
+      watch: cfg.watch !== false,
+      im: cfg.im !== false,
+      login: cfg.login !== false,
     };
   }
   if (dyStat.ok || dyCfg.ok) {
@@ -2365,9 +2369,13 @@ export const INITIAL_MEDIA: MediaState = {
     loggedIn: false,
     nick: '',
     uid: '',
-    dmWatch: false,
-    subtitleRead: true,
-    publicWrite: false,
+    // ⚠️ 2026-12-09：对齐后端六个顶层键（settings.rs Default 全开）
+    enabled: true,
+    recommend: true,
+    search: true,
+    watch: true,
+    im: true,
+    login: true,
   },
   douyin: {
     isolatedEnabled: false,
