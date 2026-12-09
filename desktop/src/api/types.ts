@@ -1,6 +1,6 @@
-export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings';
+export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings' | 'git';
 
-export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin';
+export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git';
 
 export interface ServiceStatusItem {
   id: ServiceId;
@@ -252,13 +252,98 @@ export interface DotWakeSettings {
   refreshToken: string;
 }
 
+// ── Git 板块（2026-12-09，第一版只读）──────────────────────────────────────
+
+export interface GitRepo {
+  path: string;
+  name: string;
+  isRepo: boolean;
+  /** origin 的原始 URL（没有就是 null） */
+  origin: string | null;
+  /** 归一化后的 URL —— 判断「本地库」和「远端库」是不是同一个用这个 */
+  originNormalized: string | null;
+}
+
+export interface GitCommit {
+  sha: string;
+  short: string;
+  parents: string[];
+  author: string;
+  authorEmail: string;
+  date: string;
+  subject: string;
+}
+
+export interface GitBranch {
+  ref: string;
+  name: string;
+  head: string;
+  remote: boolean;
+}
+
+export interface GitGraph {
+  repo: string;
+  commits: GitCommit[];
+  branches: GitBranch[];
+  origin: string | null;
+  originNormalized: string | null;
+}
+
+export interface GitStatusEntry {
+  path: string;
+  oldPath: string | null;
+  status?: string;
+}
+
+export interface GitStatus {
+  branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  staged: GitStatusEntry[];
+  unstaged: GitStatusEntry[];
+  untracked: GitStatusEntry[];
+  dirty: boolean;
+}
+
+export interface GitShow {
+  sha: string;
+  short: string;
+  author: string;
+  authorEmail: string;
+  date: string;
+  subject: string;
+  body: string;
+  patch: string;
+  /** ⚠️ 超 maxBytes 会截断；true 表示这不是完整内容 */
+  truncated: boolean;
+  totalBytes: number;
+}
+
+export interface GitScanResult {
+  repos: Array<{ path: string; name: string }>;
+  count: number;
+  /** ⚠️ 扫到上限时为 true —— 不是「扫完了」 */
+  truncated: boolean;
+  root: string;
+}
+
+/**
+ * 设置页可改的端口。
+ *
+ * ⚠️ 2026-12-09：故意**不含 git**。Git 板块第一版默认不启（`CONSOLE_ENABLE_GIT=1` 才启），
+ * 端口由环境变量 `GIT_PORT` 定，不该出现在设置页让用户手改 ——
+ * 所以这里不用 `Record<ServiceId, number>`（那会把 git 一起拉进来）。
+ */
+export type ConfigurablePort = 'control' | 'office' | 'memory' | 'bili' | 'douyin';
+
 export interface AppSettings {
   address: string;
   theme: 'dark' | 'light' | 'system';
   minimizeToTray: boolean;
   closingReminder: boolean;
   debugMode: boolean;
-  ports: Record<ServiceId, number>;
+  ports: Record<ConfigurablePort, number>;
   mcpAliveMin: number;
   dataRoot: string;
   dotWake: DotWakeSettings;

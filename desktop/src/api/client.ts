@@ -2,6 +2,11 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
+  GitGraph,
+  GitRepo,
+  GitScanResult,
+  GitShow,
+  GitStatus,
   GraphMemoryEdge,
   GraphMemoryNode,
   HandoverItem,
@@ -2166,6 +2171,97 @@ export async function saveDouyinConfig(
     withInternalToken: true,
   });
   return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
+}
+
+// ── Git 板块（2026-12-09，第一版只读）──────────────────────────────────────
+//
+// ⚠️ Git 板块默认不启动（CONSOLE_ENABLE_GIT=1 才启），所以每个调用都要处理
+// 「连不上」—— 那是正常状态，不是故障。前端据此提示怎么启用，不弹错误。
+
+export async function fetchGitRepos(): Promise<{ live: boolean; repos: GitRepo[] }> {
+  const res = await requestBackend<{ ok?: boolean; repos?: GitRepo[] }>('git', '/api/repos', { timeoutMs: 6000 });
+  if (!res.ok || res.data?.ok === false) return { live: false, repos: [] };
+  return { live: true, repos: res.data?.repos ?? [] };
+}
+
+export async function addGitRepo(path: string): Promise<{ ok: boolean; path?: string; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; path?: string; error?: string }>('git', '/api/repos/add', {
+    method: 'POST',
+    body: { path },
+    timeoutMs: 10000,
+  });
+  return {
+    ok: res.ok && res.data?.ok !== false,
+    path: res.data?.path,
+    error: res.data?.error ?? res.error ?? undefined,
+  };
+}
+
+export async function scanGitRepos(
+  root: string,
+  maxRepos = 500,
+): Promise<{ ok: boolean; result?: GitScanResult; error?: string }> {
+  const res = await requestBackend<GitScanResult & { ok?: boolean; error?: string }>('git', '/api/repos/scan', {
+    method: 'POST',
+    body: { root, maxRepos },
+    // 扫目录可能慢，给足时间
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? '扫描失败' };
+  }
+  return { ok: true, result: res.data ?? undefined };
+}
+
+export async function fetchGitGraph(
+  repo: string,
+  limit = 200,
+): Promise<{ ok: boolean; graph?: GitGraph; error?: string }> {
+  const res = await requestBackend<GitGraph & { ok?: boolean; error?: string }>(
+    'git',
+    `/api/graph?repo=${encodeURIComponent(repo)}&limit=${limit}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? '读提交图失败' };
+  }
+  return { ok: true, graph: res.data ?? undefined };
+}
+
+export async function fetchGitStatus(repo: string): Promise<{ ok: boolean; status?: GitStatus; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; status?: GitStatus; error?: string }>(
+    'git',
+    `/api/status?repo=${encodeURIComponent(repo)}`,
+    { timeoutMs: 15000 },
+  );
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? '读状态失败' };
+  }
+  return { ok: true, status: res.data?.status };
+}
+
+export async function fetchGitShow(
+  repo: string,
+  sha: string,
+  maxBytes = 512 * 1024,
+): Promise<{ ok: boolean; show?: GitShow; error?: string }> {
+  const res = await requestBackend<GitShow & { ok?: boolean; error?: string }>(
+    'git',
+    `/api/show?repo=${encodeURIComponent(repo)}&sha=${encodeURIComponent(sha)}&maxBytes=${maxBytes}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? '读改动失败' };
+  }
+  return { ok: true, show: res.data ?? undefined };
+}
+
+export async function fetchGitVersion(): Promise<{ live: boolean; version?: string; bin?: string }> {
+  const res = await requestBackend<{ ok?: boolean; version?: string; bin?: string }>('git', '/api/version', {
+    timeoutMs: 5000,
+  });
+  if (!res.ok || res.data?.ok === false) return { live: false };
+  return { live: true, version: res.data?.version, bin: res.data?.bin };
 }
 
 export async function startDouyinQrAuth(): Promise<{ ok: boolean; qrDataUrl?: string; error?: string }> {

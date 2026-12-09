@@ -21,8 +21,17 @@ pub struct InstanceConfig {
     pub memory_port: u16,
     pub bili_port: u16,
     pub douyin_port: u16,
+    /// Git 板块端口（2026-12-09 新增，默认 19398）。
+    /// ⚠️ 用 `#[serde(default)]`：老版本写下的 instance 配置里没有这个字段，
+    /// 反序列化时不能因为缺字段就整个失败。
+    #[serde(default = "default_git_port")]
+    pub git_port: u16,
     pub data_root: String,
     pub models_root: String,
+}
+
+fn default_git_port() -> u16 {
+    19398
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -122,6 +131,7 @@ fn default_instance_config(workspace_root: &Path) -> InstanceConfig {
         memory_port: env_port("MEM3_PORT", 19391),
         bili_port: env_port("BILI_PORT", 19394),
         douyin_port: env_port("DOUYIN_PORT", 19396),
+        git_port: env_port("GIT_PORT", 19398),
         data_root,
         models_root,
     }
@@ -156,6 +166,7 @@ fn resolve_service_port(cfg: &InstanceConfig, service: &str) -> Result<u16, Stri
         "memory" => Ok(cfg.memory_port),
         "bili" => Ok(cfg.bili_port),
         "douyin" => Ok(cfg.douyin_port),
+        "git" => Ok(cfg.git_port),
         _ => Err(format!("未知服务：{service}")),
     }
 }

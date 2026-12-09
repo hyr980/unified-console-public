@@ -64,6 +64,7 @@ import { QuickStartModal } from './components/QuickStartModal';
 import { UcSplashAndDots } from './components/UcSplashAndDots';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { LogsPage } from './pages/LogsPage';
+import { GitPage } from './pages/GitPage';
 import { MediaPage } from './pages/MediaPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
@@ -751,6 +752,8 @@ export function App() {
       {activePage === 'media' && (
         <MediaPage navCollapsed={navCollapsed} media={media} onUpdateMedia={setMedia} onNotify={notify} />
       )}
+
+      {activePage === 'git' && <GitPage navCollapsed={navCollapsed} onNotify={notify} />}
 
       {activePage === 'logs' && (
         <LogsPage

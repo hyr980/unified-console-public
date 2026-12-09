@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BrainCircuit,
+  FolderGit2,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -30,6 +31,7 @@ interface LeftNavIslandProps {
 const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof MessageSquare }> = [
   { id: 'office', label: '办公室', icon: MessageSquare },
   { id: 'memory', label: '记忆库', icon: BrainCircuit },
+  { id: 'git', label: 'Git', icon: FolderGit2 },
   { id: 'media', label: '媒体账号', icon: Radio },
   { id: 'logs', label: '日志与终端', icon: Terminal },
 ];
