@@ -1,0 +1,145 @@
+flowchart TB
+    %% ==================== 1. 桌面端进程边界 ====================
+    subgraph P_DESKTOP["进程: UC.exe (Tauri 2 + WebView2)"]
+        direction TB
+        FE_REACT["React 19 前端<br/>OfficePage / MemoryPage(2D+3D) / MediaPage / LogsPage / SettingsPage<br/>4s 轮询 + localStorage"]
+        TAURI_RS["Tauri Rust 壳 (desktop/src-tauri/src/lib.rs)<br/>28 个 #[tauri::command] / backend_request 代理<br/>15s desktop 租约线程 / 托盘独立窗口"]
+        FE_REACT <-->|"Tauri IPC (invoke)"| TAURI_RS
+    end
+
+    %% ==================== 2. 本机宿主与插件进程边界 ====================
+    subgraph P_HOSTS["本机 Agent 宿主进程群"]
+        direction LR
+
+        subgraph P_CODEX["宿主: Codex Desktop + host/codex"]
+            CODEX_APP["Codex 宿主进程<br/>(消费 queue_1.sqlite)"]
+            CODEX_HOOKS["Codex 钩子<br/>opening-hook / emotion-hook<br/>wrapup-hook / switch-after-stop"]
+            CODEX_ENTRY["host/codex/mcp-entry.mjs<br/>(上报 wakeQueueDb & workspaces)"]
+            CODEX_DAEMON["wake-daemon.mjs (旧接法/可选)<br/>HTTP 127.0.0.1:19393"]
+            CODEX_QDB[("Codex queue_1.sqlite<br/>queued_items 表")]
+            CODEX_APP -.->|"触发钩子 (stdin/stdout)"| CODEX_HOOKS
+            CODEX_APP -.->|"消费队列"| CODEX_QDB
+        end
+
+        subgraph P_AG["宿主: Antigravity 2.0 + host/antigravity"]
+            AG_APP["Antigravity 宿主 + language_server.exe"]
+            AG_HOOKS["host/antigravity/hooks/hook.mjs<br/>SessionStart/Pre/PostTool/PostInv/Stop"]
+            AG_ENTRY["host/antigravity/mcp-entry.mjs<br/>回调 HTTP 127.0.0.1:19392"]
+            AG_STATE[("~/.gemini/.../state<br/>wake-queue / turns / snapshot")]
+            AG_APP -.->|"触发钩子"| AG_HOOKS
+            AG_ENTRY -->|"agentapi send-message (nudge)"| AG_APP
+            AG_ENTRY <-->|"文件锁读写"| AG_STATE
+            AG_HOOKS <-->|"文件锁读写"| AG_STATE
+        end
+
+        subgraph P_DSH["宿主: DeepSeek Harness + host/plugin"]
+            DSH_APP["DSH 宿主 (Cordis 运行时)"]
+            DSH_PLUG["@dsh/console-host (lib/index.js)<br/>内嵌回调 HTTP 127.0.0.1:19397<br/>开场/情绪/收尾/自动交接"]
+            DSH_APP <-->|"进程内 Cordis 事件/上下文"| DSH_PLUG
+        end
+    end
+
+    %% ==================== 3. MCP 进程边界 ====================
+    subgraph P_MCP["进程: console-mcp (按宿主实例拉起)"]
+        MCP_SRV["console-mcp<br/>JSON-RPC 2.0 over stdio<br/>16 可见工具 + catalog 扩展<br/>自动拉起 supervisor + 15s host 租约"]
+    end
+
+    CODEX_ENTRY <-->|"stdio 透传"| MCP_SRV
+    AG_ENTRY <-->|"stdio 透传"| MCP_SRV
+    DSH_APP <-->|"MCP stdio"| MCP_SRV
+
+    %% ==================== 4. Rust 后端微服务进程群 ====================
+    subgraph P_BACKEND["Rust 后端进程群 (均绑定 127.0.0.1)"]
+        direction TB
+
+        subgraph P_SUP["进程: console-supervisor (:19395)"]
+            SUP["控制面 Axum HTTP<br/>/status /ensure /retry /stop<br/>/agents /sessions /bindings /leases<br/>/logs & /logs/stream (SSE)<br/>15s Watchdog + 45s 无租约自动停服"]
+        end
+
+        subgraph P_OFFICE["进程: console-office (:8787)"]
+            OFFICE["办公室桥接 Axum HTTP<br/>/api/call /api/message /api/state /api/alive (SSE)<br/>15s 任务超时巡检 + 按目标并发防重占位"]
+            DOT_W["DotWakeQueue 后台 Worker<br/>(dot_wake/gmail.rs, 1s 轮询)"]
+            OFFICE -->|"同步入队 (to 含 dot/@all)"| DOT_W
+        end
+
+        subgraph P_MEM["进程: console-memory (:19391)"]
+            MEM["记忆库 Axum HTTP<br/>/inject /recall /find /pool /bucket/*<br/>/emotion2/* /tasks/* /vector-graph /nightly<br/>里程心跳 uptime::run_heartbeat"]
+            ONNX["可选 ONNX 编码器 (ort)<br/>bge-small-zh-v1.5 (512维)<br/>缺失时降级词面检索"]
+            MEM -->|"进程内推理"| ONNX
+        end
+
+        subgraph P_MEDIA["媒体后端进程群"]
+            BILI["进程: console-bili (:19394)<br/>WBI/扫码/视频/弹幕/私信监听"]
+            DOUYIN["进程: console-douyin (:19396, 默认关闭)<br/>包装外部 douyin-open-cli"]
+        end
+
+        SUP -->|"spawn (CREATE_NO_WINDOW) + 15s /health 探活"| OFFICE
+        SUP -->|"spawn + 15s /health 探活"| MEM
+        SUP -->|"spawn + 15s /health 探活"| BILI
+        SUP -.->|"CONSOLE_ENABLE_DOUYIN=1 时 spawn"| DOUYIN
+        BILI -->|"HTTP POST /api/call (sys-im-* 私信唤醒)"| OFFICE
+    end
+
+    %% ==================== 5. 外部服务与远程成员 ====================
+    subgraph P_EXT["外部服务与远程成员"]
+        direction TB
+        GMAIL_API["Google OAuth2 + Gmail API<br/>(HTTPS send, 仅含 seq 门铃)"]
+        DOT_REMOTE["远程成员: Dot (云端)<br/>收件触发/定时补读"]
+        BILI_UP["B 站 Web / IM API (HTTPS native-tls)"]
+        DY_CLI["douyin-open-cli 外部子进程"]
+        GMAIL_API -.->|"门铃邮件 [Dot Office Wake] #seq"| DOT_REMOTE
+    end
+
+    %% ==================== 6. 本地存储边界 ====================
+    subgraph P_STORE["本地持久化存储 (<CONSOLE_DATA_ROOT> 与 <CONSOLE_MODELS_ROOT>)"]
+        direction LR
+        ST_CTRL[("control/<br/>internal.token / agents.json<br/>sessions.json / bindings.json<br/>supervisor.jsonl")]
+        ST_DESK[("desktop/<br/>window-prefs.json<br/>member-profiles.json<br/>avatars/ & office-uploads/")]
+        ST_OFF[("office/<br/>board.jsonl / board.seq<br/>tasks.json / members.json<br/>bridge-state.json / address.json<br/>dot-wake-config.json / dot-wake-queue.json")]
+        ST_MEM[("memory/<br/>mem.db / handover.db / user.db<br/>agents/<id>.db / emotion/<id>.db<br/>lifecycle-config.json / attachments/")]
+        ST_MEDIA[("bili/ & douyin/<br/>config.json / cookies / per-agent JSON")]
+        ST_MOD[("models/<br/>bge-small-zh-v1.5/*.onnx + tokenizer<br/>onnxruntime.dll")]
+    end
+
+    %% ==================== 跨进程调用连线 ====================
+    TAURI_RS -->|"HTTP + x-console-internal / 15s /lease/acquire"| SUP
+    TAURI_RS -->|"HTTP + x-console-internal"| OFFICE
+    TAURI_RS -->|"HTTP + x-console-internal"| MEM
+    TAURI_RS -->|"HTTP + x-console-internal"| BILI
+    TAURI_RS -->|"HTTP + x-console-internal"| DOUYIN
+    TAURI_RS <-->|"本地文件读写"| ST_DESK
+    TAURI_RS -->|"只读 token"| ST_CTRL
+    TAURI_RS <-->|"读写 dot-wake-config.json"| ST_OFF
+
+    MCP_SRV -->|"spawn(按需) + HTTP + 15s /lease/acquire"| SUP
+    MCP_SRV -->|"HTTP + x-console-internal"| OFFICE
+    MCP_SRV -->|"HTTP + x-console-internal + x-mem3-agent"| MEM
+    MCP_SRV -->|"HTTP"| BILI
+    MCP_SRV -->|"HTTP"| DOUYIN
+
+    CODEX_HOOKS -->|"HTTP /inject /emotion2/* /list"| MEM
+    CODEX_ENTRY -->|"HTTP /agents /agents/codex/workspaces"| SUP
+    AG_HOOKS -->|"HTTP /inject /emotion2/* /sessions"| MEM
+    AG_HOOKS -->|"HTTP /ensure /agents /sessions"| SUP
+    DSH_PLUG -->|"HTTP /ensure /agents /sessions /bindings"| SUP
+    DSH_PLUG -->|"HTTP /inject /emotion2/*"| MEM
+
+    OFFICE -->|"1. SQLite 直写 queued_items (首选)"| CODEX_QDB
+    OFFICE -.->|"2. 回退 HTTP POST /console/wake"| CODEX_DAEMON
+    OFFICE -->|"HTTP POST /console/wake (+token)"| AG_ENTRY
+    OFFICE -->|"HTTP POST /console/wake (+token)"| DSH_PLUG
+    DOT_W -->|"HTTPS OAuth2 + Gmail API"| GMAIL_API
+    DOT_REMOTE -.->|"独立授权通道回读 (仓外)"| ST_OFF
+
+    BILI <-->|"HTTPS"| BILI_UP
+    DOUYIN <-->|"spawn CLI"| DY_CLI
+
+    SUP <-->|"StoreLock + 原子 JSON 读写"| ST_CTRL
+    OFFICE <-->|"FileLock 读写"| ST_OFF
+    OFFICE -->|"只读 bindings/agents/token"| ST_CTRL
+    MEM <-->|"SQLite WAL 读写"| ST_MEM
+    MEM -->|"只读 address/token/profiles"| ST_CTRL
+    MEM -->|"只读 member-profiles.json"| ST_DESK
+    ONNX -->|"只读模型权重"| ST_MOD
+    BILI <-->|"JSON 读写"| ST_MEDIA
+    DOUYIN <-->|"JSON 读写"| ST_MEDIA

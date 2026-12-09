@@ -1,0 +1,39 @@
+sequenceDiagram
+    autonumber
+    participant Host as 宿主 / console-mcp
+    participant UC as UC.exe (Tauri)
+    participant Sup as console-supervisor (:19395)
+    participant Svc as office / memory / bili (/ douyin)
+    participant Disk as control/internal.token
+
+    alt 宿主先启动
+        Host->>Sup: GET /health (探活)
+        alt 控制面未运行
+            Host->>Sup: spawn console-supervisor (CREATE_NO_WINDOW)
+            Sup->>Disk: mint_internal_token() (O_EXCL 原子创建或复用)
+            Sup->>Svc: 并行 spawn office / memory / bili (注入固定 *_DATA_DIR 与 token)
+            Sup->>Svc: 轮询 GET /health 校验 service 与 dataRoot (≤15s)
+        end
+        loop 每 15s
+            Host->>Sup: POST /lease/acquire (kind="host", ttlMs=60000)
+        end
+    end
+
+    alt 桌面端启动
+        UC->>Sup: GET /status (通过 backend_request, 同步 live dataRoot)
+        loop 每 15s (独立后台线程)
+            UC->>Sup: POST /lease/acquire (kind="desktop", ttlMs=60000)
+        end
+    end
+
+    loop 每 15s (Watchdog, 8s 后启动)
+        Sup->>Svc: identify() 探活 (校验 HTTP 2xx, ok!=false, service, dataRoot)
+        alt 连续 3 次 miss 且非手动 stopped
+            Sup->>Svc: start_service(name, false) 自愈重拉
+        end
+        Sup->>Sup: prune_expired_leases()
+        alt host_count==0 && desktop_count==0 持续 ≥45s (且未禁用)
+            Sup->>Svc: stop_all() 终止全部子进程
+            Sup->>Sup: process::exit(0)
+        end
+    end

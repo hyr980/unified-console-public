@@ -1,0 +1,32 @@
+sequenceDiagram
+    autonumber
+    participant Bili as console-bili (:19394)
+    participant Office as console-office (:8787)
+    participant HostPlug as 宿主插件 (Codex / AG / DSH)
+    participant Agent as 当前会话 Agent
+    participant Mem as console-memory (:19391)
+    participant NewSess as 新会话 Agent
+
+    Bili->>Office: send_message (id="sys-im-*", 通知新私信)
+    Office->>HostPlug: 定向唤醒当前绑定会话
+    HostPlug->>HostPlug: 识别 sys-im-* 并读取上下文用量 (阈值默认 70%)
+    alt 达到阈值且 biliAutoHandover=true
+        HostPlug->>Agent: 注入自动交接提醒 (带/不带连续交接标签)
+    end
+    Agent->>Mem: memory_write(domain="handover", workspace, title, text)
+    Note right of Mem: 写入 handover.db (ID >= 1,000,000)<br/>记录 author_id 与完整 workspace_key
+    HostPlug->>HostPlug: 监听工具回执, 标记 handoverWritten=true
+
+    alt Codex 路径 (Stop 钩子触发)
+        HostPlug->>NewSess: switch-after-stop.mjs 调 App Server 创建同工作区新线程
+        HostPlug->>NewSess: 投递「看交接（自动）」并确认开场落盘
+    else Antigravity / DSH 路径 (MCP 工具触发)
+        Agent->>HostPlug: console_switch_session -> POST /console/switch-session
+        HostPlug->>NewSess: 创建新会话 (AG: language_server / DSH: ctx.sessions.create)
+        HostPlug->>NewSess: 投递固定开场「看交接（自动）」(不提前改绑办公室!)
+    end
+
+    NewSess->>Mem: memory_call(memory_list, domain="handover", mine=true, workspace)
+    Mem-->>NewSess: 按 author_id + 完整 workspace_key 精确返回最新交接
+    NewSess->>Mem: memory_get(domain="handover", id)
+    NewSess->>Office: console_bind_session(purpose="office") 接管办公室绑定

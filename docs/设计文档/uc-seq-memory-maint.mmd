@@ -1,0 +1,37 @@
+sequenceDiagram
+    autonumber
+    participant Host as 宿主插件 / MCP
+    participant Mem as console-memory (:19391)
+    participant DB as mem.db / user.db / agents/&lt;id&gt;.db / emotion/&lt;id&gt;.db
+    participant ONNX as ONNX bge-small-zh-v1.5
+    participant Maint as 维护 Agent (自主闭环)
+
+    rect rgb(235, 245, 255)
+        Note over Host,DB: 1. 新会话开场注入 (首轮冻结)
+        Host->>Mem: GET /inject?budget=8000 (x-mem3-agent)
+        Mem->>DB: 读永久层(按 visible_to_agent 隔离) + 共享竞争档 + agent/user 桶
+        Mem->>Mem: 拼入内置只读 prompts/opening.md (不占预算)
+        Mem-->>Host: <memory-session> 文本 + 12位 SHA-1 version 指纹
+    end
+
+    rect rgb(240, 255, 244)
+        Note over Host,ONNX: 2. 按需检索与召回
+        Host->>Mem: GET /recall?q=...&domain=memory&topK=5
+        Mem->>DB: 词面匹配 (revive_window 条目 ×1.2 加权)
+        alt 非事实式查询且 ONNX 就绪
+            Mem->>ONNX: encode(q) -> 512 维向量
+            Mem->>DB: 读 vectors 表 (排除 pool) 余弦排序 + RRF 融合
+        else 事实式查询或模型缺失
+            Note right of Mem: 跳过向量路, 仅用词面结果
+        end
+        Mem-->>Host: 命中列表 (按需再调 /get 读正文并记录曝光加热)
+    end
+
+    rect rgb(255, 248, 235)
+        Note over Mem,Maint: 3. 生命周期沉降与维护/做梦任务
+        Mem->>DB: lifecycle::scan/apply (按有效活动小时衰减: dynamic->buffer / hot<->cold)
+        Maint->>Mem: POST /tasks/:id/claim (领取 30 分钟租约 token)
+        Maint->>Mem: GET /get?id=...&noheat=1 (不加热读候选正文)
+        Maint->>Mem: POST /tasks/:id/submit (digest 分组提炼 或 dream 五词判定)
+        Maint->>Mem: POST /tasks/:id/apply (校验版本防 stale, 落库/开 7 天 revive_window)
+    end

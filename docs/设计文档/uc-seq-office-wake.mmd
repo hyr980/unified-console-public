@@ -1,0 +1,35 @@
+sequenceDiagram
+    autonumber
+    participant Sender as 发件方 (UC 前端 / Agent MCP / Bili IM)
+    participant Office as console-office (:8787)
+    participant Ledger as office/board.jsonl & bridge-state.json
+    participant Ctrl as control/bindings.json & agents.json
+    participant CodexDB as Codex queue_1.sqlite
+    participant Plugin as 宿主回调 (AG :19392 / DSH :19397)
+    participant DotW as DotWakeQueue Worker + Gmail API
+
+    Sender->>Office: POST /api/call { tool:"send_message", envelope } (+x-console-internal)
+    Office->>Office: validate_envelope() 校验 6 必填项与 source
+    Office->>Ledger: FileLock 下分配 seq 并追加 board.jsonl
+    Office->>Office: plan_wake() 过滤确认类/回声/已叫醒目标
+    Office->>Ledger: 同步占位写入 delivered_recent 并落盘 bridge-state.json
+
+    par 目标为 Codex (已登记 wakeQueueDb + session_id)
+        Office->>Ctrl: 读 bindings.json & agents.json
+        Office->>CodexDB: SQLite INSERT INTO queued_items (仅 seq/eventId)
+        alt 直写失败
+            Office->>Plugin: 回退 HTTP POST /console/wake (404/405 再退 /dsh-office/wake)
+        end
+    and 目标为 Antigravity / DSH
+        Office->>Ctrl: pick_host() 比对 binding/成员卡/控制面时间戳
+        Office->>Plugin: HTTP POST /console/wake (+x-console-internal, 8s 超时)
+        Plugin-->>Office: { ok: true, sessionId }
+    and 目标为 Dot (to 含 "dot" 或 "@all")
+        Office->>DotW: dot_wake.enqueue(msg) 同步落盘 dot-wake-queue.json
+        Note right of DotW: 1s Worker 异步换 OAuth Token<br/>发 [Dot Office Wake] #seq<br/>失败退避 5s/15s/60s/300s
+    end
+
+    alt 某目标唤醒失败
+        Office->>Ledger: 从 delivered_recent 回滚该目标占位 (允许重发补投)
+    end
+    Office-->>Sender: 返回 { seq, delivered, silent, skipped }
