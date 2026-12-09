@@ -49,6 +49,27 @@ textarea {
   outline: none;
 }
 
+/* 键盘聚焦可见态。
+   上面 `outline: none` 是为了去掉鼠标点击时的默认描边，但没补替代品 ⇒
+   所有按钮/输入框聚焦时完全没视觉反馈，键盘用户看不出焦点在哪。
+   :focus-visible 只在键盘导航（Tab）或输入框聚焦时命中，鼠标点击不触发，
+   所以不会把鼠标点击的默认描边还回来。 */
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+[role="switch"]:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+/* 输入类控件聚焦时用边框提亮 + 柔和外圈，比通用描边更贴这套毛玻璃质感 */
+input:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 3px var(--accent-blue-soft);
+}
+
 button {
   cursor: pointer;
   background: transparent;
@@ -228,7 +249,10 @@ button {
   }
 }
 
-.uc-spin {
+/* `.uc-spin` 与 `.spin-icon` 是同一套旋转加载的两个名字（历史上只定义了前者），
+   两个都保留，避免改动各页面的 className。 */
+.uc-spin,
+.spin-icon {
   animation: ucSpin 0.8s linear infinite;
 }
 
@@ -248,7 +272,10 @@ button {
   animation: ucUnlockPop 0.36s var(--spring) both;
 }
 
-.modal-pop {
+/* `.modal-spring` 与 `.modal-pop` 是同一套弹窗入场动画的两个名字
+   （OfficePage 两个都在用，历史上只定义了后者）。 */
+.modal-pop,
+.modal-spring {
   animation: ucModalPop 0.34s var(--spring) both;
 }
 
@@ -297,6 +324,29 @@ button {
 .pool-card.low-heat:hover {
   border-color: rgba(248, 113, 113, 0.62);
   box-shadow: 0 18px 44px rgba(248, 113, 113, 0.14);
+}
+
+/* `.bubble-card`（聊天气泡）与 `.glass-card-hover`（交接卡片）历史上只挂了 class、
+   没有对应 CSS。两者尺寸/背景/边框都由各自内联 style 决定，这里只补 hover 手感，
+   与 `.pool-card` 保持同一种「轻微上浮 + 描边提亮」，不覆盖任何内联属性。 */
+.bubble-card {
+  transition:
+    transform 0.2s var(--spring),
+    border-color 0.25s ease,
+    box-shadow 0.25s ease;
+}
+.bubble-card:hover {
+  transform: translateY(-1px);
+}
+.glass-card-hover {
+  transition:
+    transform 0.2s var(--spring),
+    border-color 0.2s ease,
+    box-shadow 0.22s ease;
+}
+.glass-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: var(--border-strong);
 }
 
 /* Clean Crisp Frosted Glass Surface (zero muddy noise overlay) */
@@ -348,6 +398,9 @@ button {
 
 .mono {
   font-family: var(--font-mono);
+  /* 等宽数字：运行仪表盘、热度百分比、情绪数值这类会刷新的数字
+     不再因为比例字宽而左右抖动。 */
+  font-variant-numeric: tabular-nums;
 }
 
 /* Status Dots */
@@ -695,17 +748,6 @@ button:disabled {
 }
 
 /* Load More Pill Spring Reveal & Hover Arrow Float */
-@keyframes ucSpin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-.uc-spin {
-  animation: ucSpin 0.8s linear infinite;
-}
 .load-more-pill {
   transition:
     opacity 0.24s ease,
@@ -907,6 +949,38 @@ button:disabled {
 }
 .enter-pop {
   animation: ucEnterPop 0.48s var(--ease-smooth) both;
+}
+
+/* 面板内「切换内容」的入场 —— 用在条件渲染（&&）切换的区块上，
+   避免点一下内容硬切。刻意比页面入场（.enter-* 0.48~0.56s）更短更轻：
+   这类是用户主动点击后的即时反馈，不能有拖沓感。
+   只动 opacity + 4px 位移，不碰布局属性，避免撑动容器高度。 */
+@keyframes ucEnterSwap {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.enter-swap {
+  animation: ucEnterSwap 0.2s var(--ease-smooth) both;
+}
+
+/* 数据到达时的淡入 —— 给「先渲染空壳、异步填内容」的地方用，
+   避免内容从无到有硬跳。只淡入不位移，列表/卡片位置保持稳定。 */
+@keyframes ucFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.fade-in {
+  animation: ucFadeIn 0.24s ease both;
 }
 
 /* ==========================================================================

@@ -538,3 +538,244 @@ async fn vector_graph_projection_separates_clusters() {
          若换了投影实现，先用 3 个正交合成簇验证它能分簇再接入。"
     );
 }
+
+#[tokio::test]
+async fn vector_graph_3d_independent_deterministic_and_no_raw_vectors() {
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+
+    // 4 个正交簇（每簇 8 条，8 维），确保 3D 投影有丰富的三维几何结构
+    let dim = 8usize;
+    let mut id = 1i64;
+    for cluster in 0..4usize {
+        for k in 0..8usize {
+            let mut v = vec![0.0f32; dim];
+            v[cluster] = 1.0;
+            v[(cluster + 4) % dim] = 0.03 + 0.002 * k as f32;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            seed_with_vector(&db, id, &format!("簇{cluster}条目{k}"), &format!("簇{cluster}"), &v);
+            id += 1;
+        }
+    }
+    drop(db);
+
+    let (code2, body2) = get(&base, "/vector-graph?dim=2&limit=200&neighbors=3&minScore=0.55").await;
+    assert_eq!(code2, 200);
+    assert_eq!(body2["projection"]["dim"], 2);
+
+    let (code3a, body3a) = get(&base, "/vector-graph?dim=3&limit=200&neighbors=3&minScore=0.55").await;
+    assert_eq!(code3a, 200);
+    assert_eq!(body3a["ok"], true);
+    assert_eq!(body3a["projection"]["dim"], 3);
+
+    // 同一库再次请求（通过新的 MemoryState 无缓存对比，确认算法本身确定性）
+    let (_tmp2, base2, mem_dir2) = spawn_memory().await;
+    let db2 = Connection::open(mem_dir2.join("mem.db")).expect("打开 mem.db 失败");
+    let mut id2 = 1i64;
+    for cluster in 0..4usize {
+        for k in 0..8usize {
+            let mut v = vec![0.0f32; dim];
+            v[cluster] = 1.0;
+            v[(cluster + 4) % dim] = 0.03 + 0.002 * k as f32;
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            seed_with_vector(&db2, id2, &format!("簇{cluster}条目{k}"), &format!("簇{cluster}"), &v);
+            id2 += 1;
+        }
+    }
+    drop(db2);
+    let (code3b, body3b) = get(&base2, "/vector-graph?dim=3&limit=200&neighbors=3&minScore=0.55").await;
+    assert_eq!(code3b, 200);
+
+    let nodes2 = body2["nodes"].as_array().expect("2d nodes");
+    let nodes3a = body3a["nodes"].as_array().expect("3d nodes a");
+    let nodes3b = body3b["nodes"].as_array().expect("3d nodes b");
+    assert_eq!(nodes2.len(), 32);
+    assert_eq!(nodes3a.len(), 32);
+    assert_eq!(nodes3b.len(), 32);
+
+    // 2D 与 3D 共享同一套节点 ID 和完全一致的余弦近邻边
+    let ids2: Vec<i64> = nodes2.iter().map(|n| n["id"].as_i64().unwrap()).collect();
+    let ids3: Vec<i64> = nodes3a.iter().map(|n| n["id"].as_i64().unwrap()).collect();
+    assert_eq!(ids2, ids3, "2D 与 3D 节点集必须完全一致");
+    assert_eq!(body2["edges"], body3a["edges"], "2D 与 3D 余弦连边与过滤规则必须一致");
+
+    // 校验 3D 字段合法、确定性、且不泄露原始向量
+    for (a, b) in nodes3a.iter().zip(nodes3b.iter()) {
+        assert_eq!(a["id"], b["id"]);
+        let x = a["x"].as_f64().expect("3d x");
+        let y = a["y"].as_f64().expect("3d y");
+        let z = a["z"].as_f64().expect("3d z");
+        assert!((0.0..=1.0).contains(&x), "3d x out of range: {x}");
+        assert!((0.0..=1.0).contains(&y), "3d y out of range: {y}");
+        assert!((0.0..=1.0).contains(&z), "3d z out of range: {z}");
+        assert_eq!(x, b["x"].as_f64().unwrap(), "3D x 必须确定性");
+        assert_eq!(y, b["y"].as_f64().unwrap(), "3D y 必须确定性");
+        assert_eq!(z, b["z"].as_f64().unwrap(), "3D z 必须确定性");
+        // 不得返回原始向量
+        assert!(a.get("vec").is_none(), "禁止返回原始向量 vec");
+        assert!(a.get("vector").is_none(), "禁止返回原始向量 vector");
+        assert!(a.get("embedding").is_none(), "禁止返回原始向量 embedding");
+    }
+
+    // 3D x/y 是从原始向量独立重算的，不是简单抄 2D x/y 再拼随机 z
+    let max_xy_diff = nodes2
+        .iter()
+        .zip(nodes3a.iter())
+        .map(|(a, b)| {
+            let dx = (a["x"].as_f64().unwrap() - b["x"].as_f64().unwrap()).abs();
+            let dy = (a["y"].as_f64().unwrap() - b["y"].as_f64().unwrap()).abs();
+            dx.max(dy)
+        })
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_xy_diff > 1e-4,
+        "3D 坐标不应直接复用 2D x/y，应独立从原始向量做 3D 投影（max_xy_diff={max_xy_diff}）"
+    );
+
+    // 3D 跨簇/同簇欧氏距离比 > 3.0x
+    let dist3 = |a: &Value, b: &Value| {
+        let dx = a["x"].as_f64().unwrap() - b["x"].as_f64().unwrap();
+        let dy = a["y"].as_f64().unwrap() - b["y"].as_f64().unwrap();
+        let dz = a["z"].as_f64().unwrap() - b["z"].as_f64().unwrap();
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
+    let (mut same_sum, mut same_n, mut cross_sum, mut cross_n) = (0.0, 0usize, 0.0, 0usize);
+    for i in 0..nodes3a.len() {
+        for j in (i + 1)..nodes3a.len() {
+            let d = dist3(&nodes3a[i], &nodes3a[j]);
+            if nodes3a[i]["category"] == nodes3a[j]["category"] {
+                same_sum += d;
+                same_n += 1;
+            } else {
+                cross_sum += d;
+                cross_n += 1;
+            }
+        }
+    }
+    let ratio = (cross_sum / cross_n as f64) / (same_sum / same_n as f64).max(1e-9);
+    assert!(ratio > 3.0, "3D 跨簇/同簇距离比应 > 3.0x，实际 {ratio:.2}x");
+}
+
+#[tokio::test]
+async fn vector_graph_cache_isolated_by_dimension_and_invalidates_on_write() {
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+    for i in 1..=8i64 {
+        let a = (i as f32 * 0.5).sin();
+        let b = (i as f32 * 0.9).cos();
+        let c = (i as f32 * 1.3).sin();
+        seed_with_vector(&db, i, &format!("条目{i}"), "类目A", &v4([a, b, c, 0.5]));
+    }
+    drop(db);
+
+    // 第 1 次 2D：未命中缓存
+    let (c1, b1) = get(&base, "/vector-graph?dim=2&neighbors=2").await;
+    assert_eq!(c1, 200);
+    assert_eq!(b1["projection"]["dim"], 2);
+    assert_eq!(b1["stats"]["cached"], false);
+    assert!(b1["nodes"][0].get("z").is_none(), "2D 不应含 z");
+
+    // 第 1 次 3D：必须未命中 2D 缓存（按维度隔离）
+    let (c2, b2) = get(&base, "/vector-graph?dim=3&neighbors=2").await;
+    assert_eq!(c2, 200);
+    assert_eq!(b2["projection"]["dim"], 3);
+    assert_eq!(b2["stats"]["cached"], false);
+    assert!(b2["nodes"][0].get("z").and_then(|v| v.as_f64()).is_some(), "3D 必须含 z");
+
+    // 第 2 次 2D：命中 2D 缓存，且没有被 3D 污染
+    let (c3, b3) = get(&base, "/vector-graph?dim=2&neighbors=2").await;
+    assert_eq!(c3, 200);
+    assert_eq!(b3["projection"]["dim"], 2);
+    assert_eq!(b3["stats"]["cached"], true);
+    assert!(b3["nodes"][0].get("z").is_none(), "命中 2D 缓存时不得泄露 3D 的 z");
+
+    // 第 2 次 3D：命中 3D 缓存
+    let (c4, b4) = get(&base, "/vector-graph?dim=3&neighbors=2").await;
+    assert_eq!(c4, 200);
+    assert_eq!(b4["projection"]["dim"], 3);
+    assert_eq!(b4["stats"]["cached"], true);
+    assert_eq!(b4["nodes"], b2["nodes"]);
+
+    // 写入新条目后，缓存自动失效
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+    seed_with_vector(&db, 9, "新增条目", "类目B", &v4([0.2, 0.8, -0.4, 0.3]));
+    drop(db);
+
+    let (c5, b5) = get(&base, "/vector-graph?dim=3&neighbors=2").await;
+    assert_eq!(c5, 200);
+    assert_eq!(b5["stats"]["cached"], false, "库更新后 3D 缓存应失效");
+    assert_eq!(b5["nodes"].as_array().map(|a| a.len()), Some(9));
+}
+
+#[tokio::test]
+async fn vector_graph_3d_synthetic_2720_nodes() {
+    let (_tmp, base, mem_dir) = spawn_memory().await;
+    let db = Connection::open(mem_dir.join("mem.db")).expect("打开 mem.db 失败");
+
+    // 合成 2720 个节点（8 个正交语义簇 × 每簇 340 条，16 维向量）
+    let dim = 16usize;
+    let clusters = 8usize;
+    let per_cluster = 340usize;
+    let total = clusters * per_cluster;
+    db.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let mut id = 1i64;
+    for c in 0..clusters {
+        let cat = format!("合成簇{c}");
+        for k in 0..per_cluster {
+            let mut v = vec![0.0f32; dim];
+            v[c] = 1.0;
+            v[8 + c] = 0.08 * ((k as f32) * 0.13).sin();
+            v[8 + ((c + 1) % 8)] = 0.06 * ((k as f32) * 0.29).cos();
+            let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in v.iter_mut() {
+                *x /= norm;
+            }
+            let status = if k % 17 == 0 { "archived" } else { "active" };
+            let blob: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            db.execute(
+                "INSERT INTO items(id, rel, title, body, summary, summary_head, category, status, version, origin, domain, indexed_at, mtime, read_count)
+                 VALUES (?1, ?2, ?3, 'b', 'b', '', ?4, ?5, 1, '', 'memory', 1, '2026-12-08', 0)",
+                params![id, format!("mem://{cat}/条目{id}"), format!("节点{id}"), cat, status],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO vectors(item_id, dim, vec) VALUES (?1, ?2, ?3)",
+                params![id, dim as i64, blob],
+            )
+            .unwrap();
+            id += 1;
+        }
+    }
+    db.execute_batch("COMMIT;").unwrap();
+    drop(db);
+
+    let (code, body) = get(&base, "/vector-graph?dim=3&limit=20000&neighbors=3&minScore=0.55").await;
+    assert_eq!(code, 200, "2720 节点 3D 接口应返回 200");
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["projection"]["dim"], 3);
+    let nodes = body["nodes"].as_array().expect("nodes");
+    let edges = body["edges"].as_array().expect("edges");
+    assert_eq!(nodes.len(), total, "应返回全部 2720 个节点");
+    assert!(edges.len() >= total, "应生成合理的近邻边数量，实际 {}", edges.len());
+
+    let mut min_z = f64::INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    for n in nodes {
+        let x = n["x"].as_f64().expect("x");
+        let y = n["y"].as_f64().expect("y");
+        let z = n["z"].as_f64().expect("z");
+        assert!(x.is_finite() && (0.0..=1.0).contains(&x));
+        assert!(y.is_finite() && (0.0..=1.0).contains(&y));
+        assert!(z.is_finite() && (0.0..=1.0).contains(&z));
+        assert!(n.get("vec").is_none());
+        min_z = min_z.min(z);
+        max_z = max_z.max(z);
+    }
+    assert!(max_z - min_z > 0.5, "3D z 轴应充分展开，实际跨度 {}", max_z - min_z);
+}

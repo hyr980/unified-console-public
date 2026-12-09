@@ -9,12 +9,14 @@
 | [Tauri](https://v2.tauri.app/) / [tauri-build](https://github.com/tauri-apps/tauri) | 2.13.0 / 2.8.0 | Windows 桌面外壳、原生桥接及构建 | Apache-2.0 OR MIT |
 | [React / React DOM](https://react.dev/) | 19.3.1 | 桌面界面及渲染 | MIT |
 | [Lucide](https://lucide.dev/)（`lucide-react`） | 0.511.0 | 桌面图标 | npm 包声明 ISC；图标来源见[上游许可](https://lucide.dev/license) |
+| [Three.js](https://threejs.org/)（`three` / `@types/three`） | 0.187.0 / 0.187.0 | 桌面端「向量图谱」3D WebGL 视图的按需渲染与交互 | [MIT](third-party-licenses/three-0.187.0.txt) |
 | [Vite](https://vite.dev/) / [TypeScript](https://www.typescriptlang.org/) | 6.4.6 / 5.8.3 | 界面构建、类型检查 | MIT / Apache-2.0 |
 | [Axum](https://github.com/tokio-rs/axum) / [Tokio](https://tokio.rs/) | 0.7.9 / 1.54.1 | 本机后端 HTTP 接口及异步运行 | 均为 MIT |
 | [Reqwest](https://github.com/seanmonstar/reqwest) / [rusqlite](https://github.com/rusqlite/rusqlite) | 0.12.28 / 0.32.1 | 后端 HTTP 客户端和 SQLite 数据访问 | MIT OR Apache-2.0 / MIT；SQLite 本身单独核对 |
 | [ort](https://github.com/pykeio/ort) / [Tokenizers](https://github.com/huggingface/tokenizers) | 2.0.0-rc.15 / 0.20.4 | 可选 ONNX 向量编码的 Rust 绑定及分词 | MIT OR Apache-2.0 / Apache-2.0 |
 | [manifolds-rs](https://github.com/bixverse/manifolds-rs) / [ann-search-rs](https://github.com/bixverse/ann-search-rs) | 0.11.0 / 0.14.0 | 桌面端「向量图谱」的 UMAP 投影与近邻图构建 | 均为 MIT |
 | [faer](https://codeberg.org/sarah-quinones/faer) / [ndarray](https://github.com/rust-ndarray/ndarray) | 0.24.4 / 0.17.2 | 上述投影用到的线性代数与数组运算（连同上游 `gemm`、`nano-gemm`、`pulp`、`equator`，均为 MIT） | MIT / MIT OR Apache-2.0 |
+| [qrcode](https://github.com/kennytm/qrcode-rust)，kennytm | 0.15.0 | B 站扫码登录时把上游返回的二维码内容编成 SVG 图（后端 `/api/login/qr` 的 `qrDataUrl`）。只开 `svg` 特性，未启用会带入 `image` 库的默认特性。 | [MIT](third-party-licenses/qrcode-0.15.0.txt)（上游为 MIT OR Apache-2.0，按 MIT 用） |
 
 核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/distribution.md)。
 

@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1137,11 +1138,35 @@ async fn api_login_qr(State(st): State<BiliState>) -> Response {
                 )
                     .into_response();
             }
+            // 上游给的 `url` 是二维码的**内容**，不是图片地址。
+            // 这里直接编成 SVG 并以 data URL 返回，前端 `<img src=...>` 就能显示，
+            // 跟抖音那条路的 `qrDataUrl` 形状一致（之前前端拿不到图，只能显示占位图标）。
+            let qr_svg = match qrcode::QrCode::new(qr_url.as_bytes()) {
+                Ok(code) => {
+                    let svg = code
+                        .render::<qrcode::render::svg::Color>()
+                        .min_dimensions(220, 220)
+                        .dark_color(qrcode::render::svg::Color("#000000"))
+                        .light_color(qrcode::render::svg::Color("#ffffff"))
+                        .build();
+                    Some(format!(
+                        "data:image/svg+xml;base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(svg.as_bytes())
+                    ))
+                }
+                Err(e) => {
+                    // 编不出来不算致命：仍返回 url，前端可退化成文字提示。
+                    eprintln!("[bili] 二维码编码失败：{e}");
+                    None
+                }
+            };
             Json(json!({
                 "ok": true,
                 "qrcodeKey": qrcode_key,
-                // 这个 url 就是二维码的内容，交给调用方渲染成图
+                // 原始内容，保留给需要自己渲染的调用方
                 "url": qr_url,
+                // 渲染好的图片，前端直接用这个
+                "qrDataUrl": qr_svg,
                 "hint": "用 B 站 App 扫码；确认时选「记住我/长期」，否则明天得重扫。二维码约 3 分钟有效。轮询间隔别低于 2 秒。",
             }))
             .into_response()

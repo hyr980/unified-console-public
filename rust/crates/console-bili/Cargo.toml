@@ -10,9 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 console-shared = { path = "../console-shared" }
 flate2 = "1.1.11"
+qrcode.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true

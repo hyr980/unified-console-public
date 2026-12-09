@@ -20,6 +20,20 @@ const SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
   { id: 'douyin', label: '抖音' },
 ];
 
+// 命中区扩展：局部注入，不动 global.css。视觉尺寸不变，只扩可点范围。
+// - 28×28 的 icon-btn → 40×40（inset -6px）
+// - 22×22 的日志行复制按钮 → 40×32：行高至少 22+8(行内边距)+3(行间距)=33px，
+//   上下相邻两个按钮之间只剩 ≥11px，竖向各扩 5px 正好不重叠；扩到 40px 需要各 9px，
+//   下一行的按钮会抢走上行按钮下方 7px 的点击（复制错行），所以竖向只到 32px。
+// - 终端标题栏改成真 <button> 后，全局 button:active 的 scale(0.95) 会让整条栏缩一下，这里关掉。
+const HIT_AREA_CSS = `
+.hit-40 { position: relative; }
+.hit-40::after { content: ''; position: absolute; inset: -6px; }
+.hit-40.hit-40-log::after { inset: -5px -9px; }
+.term-bar-toggle:active:not(:disabled) { transform: none; }
+.term-bar-toggle:hover:not(:disabled) { filter: none; }
+`;
+
 export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotify }: LogsPageProps) {
   const [filter, setFilter] = useState<'all' | ServiceId>('all');
   const [query, setQuery] = useState('');
@@ -120,6 +134,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
         transition: 'left 0.26s var(--spring)',
       }}
     >
+      <style>{HIT_AREA_CSS}</style>
       <div
         style={{
           width: 'min(1040px, 100%)',
@@ -155,7 +170,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             {SERVICE_FILTERS.map((s) => (
               <button
                 key={s.id}
-                className={`segmented-btn composer-chip ${filter === s.id ? 'active' : ''}`}
+                className={`segmented-btn ${filter === s.id ? 'active' : ''}`}
                 onClick={() => setFilter(s.id)}
               >
                 {s.label}
@@ -171,11 +186,11 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                 gap: 6,
                 padding: '5px 10px',
                 borderRadius: 999,
-                background: 'rgba(255,255,255,0.04)',
+                background: 'var(--surface-subtle)',
                 border: '1px solid var(--border-glass)',
               }}
             >
-              <Search size={12} color="var(--text-muted)" />
+              <Search size={14} strokeWidth={1.8} color="var(--text-muted)" />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -193,8 +208,8 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
               <span>实时</span>
             </button>
 
-            <button className="icon-btn" title="清屏" onClick={onClearLogs}>
-              <Trash2 size={14} />
+            <button className="icon-btn hit-40" title="清屏" onClick={onClearLogs}>
+              <Trash2 size={14} strokeWidth={1.8} />
             </button>
           </div>
         </div>
@@ -227,13 +242,12 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             return (
               <div
                 key={l.seq}
-                className="enter-pop"
                 onClick={() => l.meta && setExpandedSeq(expanded ? null : l.seq)}
                 style={{
                   padding: '4px 8px',
-                  borderRadius: 8,
+                  borderRadius: 10,
                   cursor: l.meta ? 'pointer' : 'default',
-                  background: expanded ? 'rgba(255,255,255,0.05)' : 'transparent',
+                  background: expanded ? 'var(--surface-input)' : 'transparent',
                   transition: 'background 0.16s ease',
                 }}
               >
@@ -242,7 +256,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                   <span style={{ color: 'var(--text-secondary)', width: 78, flexShrink: 0 }}>[{l.service}]</span>
                   <span className="bubble-selectable" style={{ color, flex: 1, wordBreak: 'break-word' }}>{l.message}</span>
                   <button
-                    className="icon-btn"
+                    className="icon-btn hit-40 hit-40-log"
                     style={{ width: 22, height: 22, opacity: 0.6 }}
                     title="复制日志"
                     onClick={(e) => {
@@ -251,7 +265,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                       onNotify('已复制日志行');
                     }}
                   >
-                    <Copy size={11} />
+                    <Copy size={14} strokeWidth={1.8} />
                   </button>
                 </div>
                 {l.meta && (
@@ -262,8 +276,8 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                         style={{
                           margin: '6px 0 4px 164px',
                           padding: '8px 10px',
-                          borderRadius: 8,
-                          background: 'rgba(0,0,0,0.34)',
+                          borderRadius: 10,
+                          background: 'var(--surface-subtle)',
                           color: 'var(--accent-blue)',
                           fontSize: 11.5,
                           overflowX: 'auto',
@@ -281,7 +295,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
 
         {!live && (
           <button
-            className="glass-island-strong enter-bottom-center composer-chip"
+            className="glass-island-strong enter-bottom-center"
             onClick={scrollToLatest}
             style={{
               position: 'absolute',
@@ -297,7 +311,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             }}
           >
             <span>回到底部</span>
-            <ArrowDown size={13} />
+            <ArrowDown size={14} strokeWidth={1.8} />
           </button>
         )}
       </section>
@@ -321,46 +335,74 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
         }}
       >
         <div
-          onClick={() => setTermCollapsed((v) => !v)}
           style={{
             height: 48,
             padding: '0 16px',
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            cursor: 'pointer',
+            position: 'relative',
             flexShrink: 0,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>终端</span>
-            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              {workspaceRoot}
+          <button
+            type="button"
+            className="term-bar-toggle"
+            aria-expanded={!termCollapsed}
+            onClick={() => setTermCollapsed((v) => !v)}
+            style={{
+              width: '100%',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              background: 'transparent',
+              border: 'none',
+              textAlign: 'left',
+              cursor: 'pointer',
+              color: 'inherit',
+              font: 'inherit',
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              <span style={{ fontWeight: 600, fontSize: 13 }}>终端</span>
+              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                {workspaceRoot}
+              </span>
             </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-            {!termCollapsed && (
-              <button
-                className="icon-btn"
-                title="清空终端"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setTermLines([]);
-                }}
-              >
-                <Trash2 size={13} />
-              </button>
-            )}
-            <button className="icon-btn" title={termCollapsed ? '展开终端' : '折叠终端'}>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                flexShrink: 0,
+                marginRight: !termCollapsed ? 32 : 0,
+                transition: 'margin-right 0.28s var(--spring)',
+              }}
+            >
               <ChevronDown
-                size={15}
+                size={14}
+                strokeWidth={1.8}
+                aria-hidden="true"
                 style={{
                   transform: termCollapsed ? 'rotate(180deg)' : 'rotate(0deg)',
                   transition: 'transform 0.28s var(--spring)',
                 }}
               />
+            </span>
+          </button>
+          {!termCollapsed && (
+            <button
+              className="icon-btn hit-40"
+              title="清空终端"
+              onClick={() => setTermLines([])}
+              style={{ position: 'absolute', right: 16, top: 10, zIndex: 1 }}
+            >
+              <Trash2 size={14} strokeWidth={1.8} />
             </button>
-          </div>
+          )}
         </div>
 
         {!termCollapsed && (
@@ -375,7 +417,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                 padding: '10px 16px',
                 fontSize: 12.5,
                 lineHeight: 1.6,
-                color: '#CBD5E1',
+                color: 'var(--text-secondary)',
               }}
             >
               {termLines.map((line, i) => (

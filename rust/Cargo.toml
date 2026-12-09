@@ -46,6 +46,11 @@ reqwest = { version = "0.12", default-features = false, features = [
     "zstd",
 ] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# ⚠️ 只开 svg 特性、关掉默认特性：默认特性里的 `image` 会拖进整个 image 库
+#    （几十个传递依赖）。B 站登录二维码只需要 SVG 字符串，前端用
+#    `<img src="data:image/svg+xml...">` 直接显示，不需要 PNG。
+#    许可 MIT OR Apache-2.0，按 MIT 用；见 NOTICE.md。
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"

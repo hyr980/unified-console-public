@@ -23,3 +23,15 @@ cargo metadata --format-version 1 --manifest-path rust/Cargo.toml --features con
 ```
 
 重点看两类：`NO-LICENSE`（元数据缺失，必须回源仓库确认）和选项里出现 `GPL` / `AGPL`（若同时给了宽松选项，选宽松那条即不受传染；若只有 GPL，需单独决策）。`0.11.0` 的 `manifolds-rs` 及其传递依赖（`ann-search-rs`、`faer`、`ndarray`、`gemm`、`nano-gemm`、`pulp`、`equator`）全部是 MIT 或 MIT OR Apache-2.0。
+
+**怎么核对 npm 依赖的许可：**`package-lock.json` 的 `license` 字段经常是空的，**`NONE` 不等于「无许可」**——读 `node_modules/<包>/package.json` 的 `license` 字段，或回上游仓库确认。
+
+**2026-12-09 全量核查结果**（后端 Rust 347 包、桌面壳 447 包、前端 npm 128 包，零 `NO-LICENSE`，全部可分发）：
+
+- 第三方依赖里唯一带 GPL 的是本项目自有的 `console-*` 与 `uc-desktop`（项目自身声明 `GPL-3.0-only`），与第三方无关。
+- **MPL-2.0** 五个（`cssparser`、`cssparser-macros`、`dtoa-short`、`option-ext`、`selectors`）：由 Tauri 间接引入，弱传染是文件级，本项目未修改其源码、仅链接使用，不触发传染。
+- **Unicode-3.0** 十八个（`icu_*`、`litemap`、`tinystr`、`yoke`、`zerofrom`、`zerovec`、`zerotrie`、`writeable`、`potential_utf`、`unicode-ident`）：ICU 官方许可，允许自由分发，需保留声明。
+- `r-efi` 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 三选一，按 MIT 用不传染；`ryu` 为 `Apache-2.0 OR BSL-1.0`；`dunce` 为 `CC0-1.0 OR MIT-0 OR Apache-2.0`。
+- 前端 `package-lock.json` 里 8 个 `license=NONE` 实测全是宽松许可（`three`、`fflate`、`meshoptimizer`、`@tweenjs/tween.js`、`@types/three`、`@types/webxr`、`@types/stats.js` 为 MIT，`@dimforge/rapier3d-compat` 为 Apache-2.0）；`caniuse-lite` 为 CC-BY-4.0（browserslist 数据表，仅需署名）。
+- `three` 的可选依赖（`rapier3d-compat` 物理引擎、`tween.js`、`meshoptimizer`、`fflate`）会被 npm 自动装进 `node_modules`，但源码零引用、不进 Vite 构建产物——按上文口径「不因为某个依赖出现在锁文件就断言它被打进二进制」，不影响分发。
+

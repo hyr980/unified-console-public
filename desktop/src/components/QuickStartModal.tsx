@@ -389,7 +389,8 @@ export function QuickStartModal({
                   boxShadow: currentDone ? '0 0 18px rgba(69, 223, 164, 0.14)' : undefined,
                   color: currentDone ? 'var(--accent-green)' : 'var(--text-secondary)',
                   whiteSpace: 'nowrap',
-                  transition: 'all 0.24s ease',
+                  transition:
+                    'background 0.24s ease, border-color 0.24s ease, box-shadow 0.24s ease, color 0.24s ease, font-weight 0.24s ease',
                 }}
               >
                 <span className={`status-dot ${currentDone ? 'online dot-pulse' : ''}`} />

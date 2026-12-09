@@ -110,7 +110,7 @@ export function SettingsPage({
             gap: 12,
             padding: '7px 11px',
             borderRadius: 10,
-            background: 'rgba(255,255,255,0.03)',
+            background: 'var(--surface-subtle)',
             border: '1px solid var(--hairline)',
             fontSize: 11,
             color: 'var(--text-secondary)',
@@ -131,7 +131,7 @@ export function SettingsPage({
               width: 180,
               padding: '6px 11px',
               borderRadius: 10,
-              background: 'rgba(255,255,255,0.05)',
+              background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               textAlign: 'right',
             }}
@@ -210,13 +210,13 @@ export function SettingsPage({
           gap: 14,
           animationDelay: '0.03s',
           borderColor: highlightDotWake ? 'var(--accent-blue)' : undefined,
-          boxShadow: highlightDotWake ? '0 0 28px rgba(159, 202, 255, 0.24)' : undefined,
+          boxShadow: highlightDotWake ? '0 0 28px color-mix(in srgb, var(--accent-blue) 24%, transparent)' : undefined,
           transition: 'border-color 0.25s ease, box-shadow 0.25s ease',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-            <Mail size={15} color="var(--text-secondary)" />
+            <Mail size={14} strokeWidth={1.8} color="var(--text-secondary)" />
             <span style={{ fontSize: 14, fontWeight: 600 }}>Dot 邮件唤醒</span>
             <span className={`status-dot ${draft.dotWake.enabled ? 'online' : ''}`} />
           </div>
@@ -245,7 +245,7 @@ export function SettingsPage({
               width: 260,
               padding: '6px 11px',
               borderRadius: 10,
-              background: 'rgba(255,255,255,0.05)',
+              background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               fontSize: 12.5,
               textAlign: 'right',
@@ -264,7 +264,7 @@ export function SettingsPage({
               width: 260,
               padding: '6px 11px',
               borderRadius: 10,
-              background: 'rgba(255,255,255,0.05)',
+              background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               fontSize: 12.5,
               textAlign: 'right',
@@ -274,6 +274,7 @@ export function SettingsPage({
 
         <button
           onClick={() => setOauthOpen((v) => !v)}
+          aria-expanded={oauthOpen}
           style={{
             display: 'inline-flex',
             alignItems: 'center',
@@ -281,15 +282,19 @@ export function SettingsPage({
             alignSelf: 'flex-start',
             fontSize: 12,
             color: 'var(--text-secondary)',
-            padding: '2px 0',
+            // 命中区：原来 padding '2px 0' 只有约 21px 高，键盘/指针都太小。
+            padding: '8px 4px',
           }}
         >
           <span>OAuth 凭据</span>
-          {oauthOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+          {oauthOpen ? <ChevronUp size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
         </button>
 
-        {oauthOpen && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 2 }}>
+        {/* 折叠区用现成的 accordion-grid：原来 {oauthOpen && ...} 是硬切，
+            换成 data-open 驱动后展开/收起有 0.28s 弹簧过渡。 */}
+        <div className="accordion-grid" data-open={oauthOpen}>
+          <div className="accordion-inner">
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 2 }}>
             {(
               [
                 { key: 'clientId', label: 'Client ID', secret: false },
@@ -311,7 +316,7 @@ export function SettingsPage({
                     width: 260,
                     padding: '6px 11px',
                     borderRadius: 10,
-                    background: 'rgba(255,255,255,0.045)',
+                    background: 'var(--surface-subtle)',
                     border: '1px solid var(--hairline)',
                     fontSize: 12,
                     textAlign: 'right',
@@ -319,8 +324,9 @@ export function SettingsPage({
                 />
               </div>
             ))}
+            </div>
           </div>
-        )}
+        </div>
       </section>
 
       {/* Card 3: Service Ports & Paths */}
@@ -346,7 +352,7 @@ export function SettingsPage({
                 justifyContent: 'space-between',
                 padding: '8px 12px',
                 borderRadius: 12,
-                background: 'rgba(255,255,255,0.035)',
+                background: 'var(--surface-subtle)',
                 border: '1px solid var(--hairline)',
               }}
             >
@@ -373,7 +379,7 @@ export function SettingsPage({
               justifyContent: 'space-between',
               padding: '8px 12px',
               borderRadius: 12,
-              background: 'rgba(255,255,255,0.035)',
+              background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
           >
@@ -403,13 +409,13 @@ export function SettingsPage({
                 width: 220,
                 padding: '6px 10px',
                 borderRadius: 10,
-                background: 'rgba(255,255,255,0.05)',
+                background: 'var(--surface-input)',
                 border: '1px solid var(--border-glass)',
                 fontSize: 12.5,
               }}
             />
             <button className="icon-btn" title="打开目录" onClick={() => openDir('数据根目录', draft.dataRoot)}>
-              <FolderOpen size={15} />
+              <FolderOpen size={14} strokeWidth={1.8} />
             </button>
           </div>
         </div>

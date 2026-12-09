@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Lock, QrCode, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import {
   runDouyinDoctor,
@@ -16,6 +16,12 @@ interface MediaPageProps {
   onNotify: (msg: string) => void;
 }
 
+// 命中区扩展：局部注入，不动 global.css。28×28 的 icon-btn → 40×40，视觉尺寸不变。
+const HIT_AREA_CSS = `
+.hit-40 { position: relative; }
+.hit-40::after { content: ''; position: absolute; inset: -6px; }
+`;
+
 export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: MediaPageProps) {
   const [qrModal, setQrModal] = useState<'bili' | 'douyin' | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
@@ -23,13 +29,67 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
   const [confirmGuard, setConfirmGuard] = useState<'write' | 'avatar' | null>(null);
   const [cliStatus, setCliStatus] = useState<string | null>(null);
 
+  // 弹窗焦点管理：记录触发元素，关闭后把焦点还回去；初始焦点落在关闭/取消按钮上。
+  const qrTriggerRef = useRef<HTMLElement | null>(null);
+  const guardTriggerRef = useRef<HTMLElement | null>(null);
+  const qrCloseRef = useRef<HTMLButtonElement | null>(null);
+  const guardCancelRef = useRef<HTMLButtonElement | null>(null);
+
+  function restoreFocus(el: HTMLElement | null) {
+    if (!el) return;
+    // 弹窗卸载发生在这次更新之后（keydown 是原生监听，更新可能异步提交），所以等下一帧再还焦点。
+    window.requestAnimationFrame(() => {
+      if (el.isConnected) el.focus();
+    });
+  }
+
+  function closeQrModal() {
+    setQrModal(null);
+    restoreFocus(qrTriggerRef.current);
+    qrTriggerRef.current = null;
+  }
+
+  function closeConfirmGuard() {
+    setConfirmGuard(null);
+    restoreFocus(guardTriggerRef.current);
+    guardTriggerRef.current = null;
+  }
+
+  // Esc 关闭（写法同 MemoryPage.tsx 的 activeReaderNode 监听）
+  useEffect(() => {
+    if (!qrModal && !confirmGuard) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (confirmGuard) closeConfirmGuard();
+      else closeQrModal();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [qrModal, confirmGuard]);
+
+  // 初始焦点
+  useEffect(() => {
+    if (qrModal) qrCloseRef.current?.focus();
+  }, [qrModal]);
+
+  useEffect(() => {
+    if (confirmGuard) guardCancelRef.current?.focus();
+  }, [confirmGuard]);
+
   async function openQrModal(kind: 'bili' | 'douyin') {
+    // 弹窗里「刷新二维码」会再次调用本函数，不能把触发元素覆盖成弹窗内的按钮。
+    if (!qrModal) qrTriggerRef.current = document.activeElement as HTMLElement | null;
     setQrModal(kind);
     setQrImageUrl(null);
     setQrHint('正在请求二维码…');
     if (kind === 'bili') {
       const res = await startBiliQrLogin();
-      setQrHint(res.ok ? '请用 B 站 App 扫码确认' : res.error || 'B 站服务离线，无法获取二维码');
+      if (res.ok && res.qrDataUrl) {
+        setQrImageUrl(res.qrDataUrl);
+        setQrHint('请用 B 站 App 扫码确认');
+      } else {
+        setQrHint(res.error || 'B 站服务离线，无法获取二维码');
+      }
     } else {
       const res = await startDouyinQrAuth();
       if (res.ok && res.qrDataUrl) {
@@ -58,6 +118,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
     if (!media.douyin.isolatedEnabled) return;
     const current = media.douyin.switches[field];
     if (!current && (field === 'write' || field === 'avatar')) {
+      guardTriggerRef.current = document.activeElement as HTMLElement | null;
       setConfirmGuard(field);
       return;
     }
@@ -89,7 +150,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         ? `已带内部凭条开启「${confirmGuard === 'write' ? '对外写入' : 'AI 分身'}」`
         : `开启失败：${res.error || '服务离线'}`,
     );
-    setConfirmGuard(null);
+    closeConfirmGuard();
   }
 
   const leftOffset = navCollapsed ? 96 : 244;
@@ -110,6 +171,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         transition: 'left 0.26s var(--spring)',
       }}
     >
+      <style>{HIT_AREA_CSS}</style>
       <div
         style={{
           width: 'min(840px, 100%)',
@@ -150,7 +212,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               gap: 12,
               padding: '10px 12px',
               borderRadius: 14,
-              background: 'rgba(255,255,255,0.035)',
+              background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
           >
@@ -159,7 +221,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 width: 34,
                 height: 34,
                 borderRadius: '50%',
-                background: 'rgba(255,255,255,0.1)',
+                background: 'var(--surface-avatar)',
                 display: 'grid',
                 placeItems: 'center',
                 fontWeight: 600,
@@ -187,6 +249,9 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 <span style={{ fontSize: 13.5 }}>{row.label}</span>
                 <button
                   className="toggle-switch"
+                  role="switch"
+                  aria-checked={row.val}
+                  aria-label={row.label}
                   data-checked={row.val}
                   onClick={() => toggleBili(row.key)}
                 />
@@ -196,11 +261,11 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
 
           <div style={{ marginTop: 'auto', paddingTop: 6, display: 'flex', gap: 8 }}>
             <button className="ghost-btn" onClick={() => onNotify('B 站登录态正常')}>
-              <RefreshCw size={13} />
+              <RefreshCw size={14} strokeWidth={1.8} />
               刷新状态
             </button>
             <button className="ghost-btn" onClick={() => void openQrModal('bili')}>
-              <QrCode size={13} />
+              <QrCode size={14} strokeWidth={1.8} />
               扫码重登
             </button>
           </div>
@@ -220,6 +285,9 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>隔离启用</span>
               <button
                 className="toggle-switch"
+                role="switch"
+                aria-checked={media.douyin.isolatedEnabled}
+                aria-label="隔离启用"
                 data-checked={media.douyin.isolatedEnabled}
                 onClick={() => {
                   const next = !media.douyin.isolatedEnabled;
@@ -237,7 +305,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               justifyContent: 'space-between',
               padding: '10px 12px',
               borderRadius: 14,
-              background: 'rgba(255,255,255,0.035)',
+              background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
           >
@@ -245,7 +313,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               {media.douyin.authorized ? `已授权 · ${media.douyin.nick}` : '未授权 · DPAPI 加密隔离'}
             </span>
             <button className="ghost-btn" onClick={() => void openQrModal('douyin')}>
-              <QrCode size={13} />
+              <QrCode size={14} strokeWidth={1.8} />
               扫码授权
             </button>
           </div>
@@ -273,10 +341,13 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13.5 }}>
                   <span>{row.label}</span>
-                  {row.guarded && <Lock size={12} color="var(--accent-amber)" />}
+                  {row.guarded && <Lock size={14} strokeWidth={1.8} color="var(--accent-amber)" />}
                 </span>
                 <button
                   className="toggle-switch"
+                  role="switch"
+                  aria-checked={media.douyin.switches[row.key]}
+                  aria-label={row.label}
                   data-checked={media.douyin.switches[row.key]}
                   onClick={() => toggleDouyinSwitch(row.key)}
                 />
@@ -298,7 +369,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             </button>
             {cliStatus && (
               <span className="mono" style={{ fontSize: 11, color: 'var(--accent-green)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <CheckCircle2 size={12} />
+                <CheckCircle2 size={14} strokeWidth={1.8} />
                 {cliStatus}
               </span>
             )}
@@ -309,11 +380,11 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       {/* Centered Compact Frosted QR Modal */}
       {qrModal && (
         <div
-          onClick={() => setQrModal(null)}
+          onClick={closeQrModal}
           style={{
             position: 'fixed',
             inset: 0,
-            background: 'rgba(6, 8, 12, 0.56)',
+            background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(6px)',
             zIndex: 70,
             display: 'grid',
@@ -323,13 +394,21 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         >
           <div
             className="glass-island-strong"
+            role="dialog"
+            aria-modal="true"
+            aria-label={qrModal === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}
             onClick={(e) => e.stopPropagation()}
             style={{ width: 320, padding: 22, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14 }}
           >
             <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ fontWeight: 600 }}>{qrModal === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}</span>
-              <button className="icon-btn" onClick={() => setQrModal(null)}>
-                <X size={15} />
+              <button
+                ref={qrCloseRef}
+                className="icon-btn hit-40"
+                aria-label="关闭扫码弹窗"
+                onClick={closeQrModal}
+              >
+                <X size={14} strokeWidth={1.8} />
               </button>
             </div>
             <div
@@ -362,11 +441,11 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       {/* Guarded High-Risk Switch Confirmation Modal */}
       {confirmGuard && (
         <div
-          onClick={() => setConfirmGuard(null)}
+          onClick={closeConfirmGuard}
           style={{
             position: 'fixed',
             inset: 0,
-            background: 'rgba(6, 8, 12, 0.52)',
+            background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(4px)',
             zIndex: 70,
             display: 'grid',
@@ -376,18 +455,21 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         >
           <div
             className="glass-island-strong"
+            role="dialog"
+            aria-modal="true"
+            aria-label="需内部凭条确认"
             onClick={(e) => e.stopPropagation()}
             style={{ width: 340, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent-amber)', fontWeight: 600 }}>
-              <ShieldAlert size={16} />
+              <ShieldAlert size={14} strokeWidth={1.8} />
               <span>需内部凭条确认</span>
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
               开启抖音「{confirmGuard === 'write' ? '对外写入' : 'AI 分身'}」将携带 `x-console-internal` 凭条生效，是否确认？
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button className="ghost-btn" onClick={() => setConfirmGuard(null)}>
+              <button ref={guardCancelRef} className="ghost-btn" onClick={closeConfirmGuard}>
                 取消
               </button>
               <button className="primary-btn" onClick={confirmGuardedSwitch}>

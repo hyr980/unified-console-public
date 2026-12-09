@@ -35,6 +35,7 @@ pub struct MemoryState {
     pub started_at: i64,
     pub last_nightly_ms: Arc<Mutex<i64>>,
     pub internal_token_env: String,
+    pub vector_graph_cache: Arc<Mutex<readonly::VectorGraphCache>>,
 }
 
 impl MemoryState {
@@ -50,6 +51,7 @@ impl MemoryState {
             started_at: Utc::now().timestamp_millis(),
             last_nightly_ms: Arc::new(Mutex::new(0)),
             internal_token_env,
+            vector_graph_cache: Arc::new(Mutex::new(readonly::VectorGraphCache::default())),
         })
     }
 
@@ -3200,7 +3202,7 @@ async fn handle_vector_graph(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let main = st.main_db.lock().unwrap();
-    readonly::handle_vector_graph(&main, &q)
+    readonly::handle_vector_graph_cached(&main, &q, Some(&st.vector_graph_cache))
 }
 
 /// `/retrievers` —— 不是探测本机能力，是"注册表里注册了什么"（恒定两条）

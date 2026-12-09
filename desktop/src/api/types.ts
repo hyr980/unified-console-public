@@ -105,6 +105,8 @@ export interface GraphMemoryNode {
   tier: 'hot' | 'cold';
   x: number;
   y: number;
+  /** 3D 向量投影的 z 坐标（仅 dim=3 接口返回，绝不凭空随机生成）。 */
+  z?: number;
   cluster: number;
   markdown: string;
   attachments: MemoryAttachment[];
@@ -132,6 +134,8 @@ export interface GraphMemoryEdge {
   kind: 'semantic' | 'same_incident' | 'same_cluster' | 'abstract_of';
   weight: number;
 }
+
+export type VectorGraphMode = '2d' | '3d';
 
 export interface PermanentMemo {
   id: number;

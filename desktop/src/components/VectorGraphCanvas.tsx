@@ -1,12 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
 import { GraphPhysics } from './graphPhysics';
+
+export interface Camera2DState {
+  x: number;
+  y: number;
+  zoom: number;
+  fitted: boolean;
+}
+
+export interface VectorGraph2DHandle {
+  zoomBy: (delta: number) => void;
+  reset: () => void;
+  focusNodeById: (id: number) => void;
+}
 
 interface VectorGraphCanvasProps {
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];
   onOpenNode: (node: GraphMemoryNode) => void;
+  searchQuery?: string;
+  onSearchQueryChange?: (q: string) => void;
+  selectedNodeId?: number | null;
+  onSelectNode?: (id: number | null) => void;
+  initialCamera?: Camera2DState | null;
+  onCameraChange?: (camera: Camera2DState) => void;
+  onZoomPctChange?: (pct: number) => void;
+  hideControls?: boolean;
 }
 
 /** 渲染用的节点包装：坐标存在 GraphPhysics 的扁平数组里，这里只留静态属性。 */
@@ -61,9 +82,29 @@ function truncateLabel(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
-export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanvasProps) {
+export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanvasProps>(function VectorGraphCanvas(
+  {
+    nodes,
+    edges,
+    onOpenNode,
+    searchQuery: controlledSearch,
+    onSearchQueryChange,
+    selectedNodeId: controlledSelectedId,
+    onSelectNode,
+    initialCamera,
+    onCameraChange,
+    onZoomPctChange,
+    hideControls = false,
+  },
+  ref,
+) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [internalSearch, setInternalSearch] = useState('');
+  const searchQuery = controlledSearch !== undefined ? controlledSearch : internalSearch;
+  const setSearchQuery = (q: string) => {
+    if (onSearchQueryChange) onSearchQueryChange(q);
+    else setInternalSearch(q);
+  };
   const [zoomPct, setZoomPct] = useState(82);
 
   const searchRef = useRef(searchQuery);
@@ -72,11 +113,38 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
   const onOpenRef = useRef(onOpenNode);
   onOpenRef.current = onOpenNode;
 
+  const onSelectRef = useRef(onSelectNode);
+  onSelectRef.current = onSelectNode;
+
+  const onCameraChangeRef = useRef(onCameraChange);
+  onCameraChangeRef.current = onCameraChange;
+
+  const onZoomPctChangeRef = useRef(onZoomPctChange);
+  onZoomPctChangeRef.current = onZoomPctChange;
+
+  const initialCameraRef = useRef(initialCamera);
+  initialCameraRef.current = initialCamera;
+
+  const controlledSelectedRef = useRef<number | null | undefined>(controlledSelectedId);
+  controlledSelectedRef.current = controlledSelectedId;
+
   const cameraCtrlRef = useRef<{
     zoomBy: (delta: number) => void;
     reset: () => void;
     refresh: () => void;
+    focusNodeById: (id: number) => void;
+    syncSelected: (id: number | null) => void;
   } | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      zoomBy: (delta: number) => cameraCtrlRef.current?.zoomBy(delta),
+      reset: () => cameraCtrlRef.current?.reset(),
+      focusNodeById: (id: number) => cameraCtrlRef.current?.focusNodeById(id),
+    }),
+    [],
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -226,11 +294,24 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       physics.settled = true;
     }
 
-    const cam = { x: 0, y: 0, tx: 0, ty: 0, zoom: 1, tzoom: 1 };
-    let fitted = true;
-    let firstFit = true;
+    const savedCam = initialCameraRef.current;
+    const cam = savedCam
+      ? { x: savedCam.x, y: savedCam.y, tx: savedCam.x, ty: savedCam.y, zoom: savedCam.zoom, tzoom: savedCam.zoom }
+      : { x: 0, y: 0, tx: 0, ty: 0, zoom: 1, tzoom: 1 };
+    let fitted = savedCam ? savedCam.fitted : true;
+    let firstFit = !savedCam;
     const minZoom = 0.12;
     const maxZoom = 2.6;
+
+    const emitZoom = (z: number) => {
+      const pct = Math.round(z * 100);
+      setZoomPct(pct);
+      onZoomPctChangeRef.current?.(pct);
+    };
+    const emitCamera = () => {
+      onCameraChangeRef.current?.({ x: cam.tx, y: cam.ty, zoom: cam.tzoom, fitted });
+    };
+    if (savedCam) emitZoom(savedCam.zoom);
 
     function fitGraph() {
       let left = 0, right = 0, top = 0, bottom = 0;
@@ -256,7 +337,8 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         firstFit = false;
       }
       fitted = true;
-      setZoomPct(Math.round(zoom * 100));
+      emitZoom(zoom);
+      emitCamera();
       markDirty();
     }
 
@@ -276,7 +358,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     let settledFocusId: number | null = null;
     let dimProgress = 0;
 
-    let selectedId: number | null = null;
+    let selectedId: number | null = controlledSelectedRef.current ?? null;
     let pan: { id: number; mx: number; my: number; cx: number; cy: number } | null = null;
     let press: { id: number; x: number; y: number; sx: number; sy: number; node: SimNode | null } | null = null;
     let nodeDrag: { id: number; node: SimNode; offsetX: number; offsetY: number } | null = null;
@@ -353,6 +435,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
         // The graph follows the pointer directly while dragging.
         cam.x = cam.tx;
         cam.y = cam.ty;
+        emitCamera();
         markDirty();
         return;
       }
@@ -370,8 +453,9 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           cam.tx = cam.x;
           cam.ty = cam.y;
           cam.tzoom = cam.zoom;
-          setZoomPct(Math.round(cam.zoom * 100));
+          emitZoom(cam.zoom);
           fitted = false;
+          emitCamera();
           layoutSaved = false;
           physics.pinById(down.node.data.id, e.timeStamp);
           updateHover(down.node);
@@ -412,6 +496,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       const hit = pickNode(e.offsetX, e.offsetY);
       if ((hit?.data.id ?? null) !== (down.node?.data.id ?? null)) return;
       selectedId = hit?.data.id ?? null;
+      onSelectRef.current?.(selectedId);
       if (!hit) {
         lastClick = { id: -1, ts: 0 };
       } else {
@@ -455,7 +540,8 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       cam.tx = sx - W / 2 - anchor.x * nextZoom;
       cam.ty = sy - H / 2 - anchor.y * nextZoom;
       cam.tzoom = nextZoom;
-      setZoomPct(Math.round(nextZoom * 100));
+      emitZoom(nextZoom);
+      emitCamera();
       markDirty();
     };
 
@@ -472,11 +558,33 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       zoomBy: (delta: number) => {
         fitted = false;
         cam.tzoom = Math.max(minZoom, Math.min(maxZoom, cam.tzoom + delta));
-        setZoomPct(Math.round(cam.tzoom * 100));
+        emitZoom(cam.tzoom);
+        emitCamera();
         markDirty();
       },
       reset: fitGraph,
       refresh: () => markDirty(),
+      focusNodeById: (id: number) => {
+        const idx = simNodes.findIndex((s) => s.data.id === id);
+        if (idx < 0) return;
+        selectedId = id;
+        settledFocusId = id;
+        fitted = false;
+        const targetZoom = Math.max(cam.tzoom, isLarge ? 1.1 : 1.35);
+        cam.tzoom = Math.min(maxZoom, targetZoom);
+        cam.tx = -physics.px[idx] * cam.tzoom;
+        cam.ty = -physics.py[idx] * cam.tzoom;
+        emitZoom(cam.tzoom);
+        emitCamera();
+        markDirty();
+      },
+      syncSelected: (id: number | null) => {
+        if (selectedId !== id) {
+          selectedId = id;
+          settledFocusId = id;
+          markDirty();
+        }
+      },
     };
 
     // ---- 渲染循环（可完全停机）----
@@ -923,10 +1031,19 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
     cameraCtrlRef.current?.refresh();
   }, [searchQuery]);
 
+  // 外部选中节点 ID 同步（2D/3D 切换保持选中状态）
+  useEffect(() => {
+    if (controlledSelectedId !== undefined) {
+      cameraCtrlRef.current?.syncSelected(controlledSelectedId);
+    }
+  }, [controlledSelectedId]);
+
   return (
     <div style={{ position: 'fixed', inset: 0, pointerEvents: 'auto' }}>
       <canvas
         ref={canvasRef}
+        data-testid="vector-graph-2d-canvas"
+        data-node-count={nodes.length}
         aria-label="向量图谱：中键拖动画布，滚轮缩放，左键点击选中、拖动节点，双击打开记忆"
         style={{
           width: '100%',
@@ -938,13 +1055,15 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
       />
 
       {/* Bottom-Left Compact Search & Zoom Controls */}
+      {!hideControls && (
       <div
-        className="glass-island enter-bottom"
+        className="glass-island enter-bottom-center"
         style={{
           position: 'fixed',
           bottom: 20,
+          // ⚠️ 同 VectorGraphView：enter-bottom 的 keyframe 终值不含 translateX，
+          //    `both` 保持终值会把内联 translateX(-50%) 覆盖成 0 ⇒ 岛左边缘停在 50%、整体偏右。
           left: '50%',
-          transform: 'translateX(-50%)',
           padding: '6px 10px',
           borderRadius: 999,
           display: 'flex',
@@ -1029,6 +1148,7 @@ export function VectorGraphCanvas({ nodes, edges, onOpenNode }: VectorGraphCanva
           <RotateCcw size={12} />
         </button>
       </div>
+      )}
     </div>
   );
-}
+});

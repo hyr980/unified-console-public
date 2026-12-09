@@ -32,11 +32,10 @@ import type {
   PoolMemoryItem,
 } from '../api/types';
 import { SidebarMemberList } from '../components/SidebarMemberList';
-import { VectorGraphCanvas } from '../components/VectorGraphCanvas';
+import { VectorGraphView } from '../components/VectorGraphView';
 
 function formatHours(h: number): string {
   if (!Number.isFinite(h) || h <= 0) return '0h';
-  if (h >= 100) return `${h.toFixed(1)}h`;
   return `${h.toFixed(1)}h`;
 }
 
@@ -253,7 +252,8 @@ export function MemoryPage({
     }
   }
 
-  const sinkPct = runtimeMetrics.sinkPct || 30;
+  // 用 ?? 而非 ||：后端真返回 0（沉降阈值关掉）时不能被静默当成默认 30。
+  const sinkPct = runtimeMetrics.sinkPct ?? 30;
   const highHeatPool = useMemo(() => filteredPool.filter((i) => i.heat >= sinkPct), [filteredPool, sinkPct]);
   const lowHeatPool = useMemo(() => filteredPool.filter((i) => i.heat < sinkPct), [filteredPool, sinkPct]);
 
@@ -471,7 +471,7 @@ export function MemoryPage({
 
       {/* Sub-View 1: 60fps Physics Force-Directed Obsidian Starfield Graph */}
       {subView === 'graph' && (
-        <VectorGraphCanvas
+        <VectorGraphView
           nodes={graphNodes}
           edges={graphEdges}
           onOpenNode={async (node) => {
@@ -495,6 +495,7 @@ export function MemoryPage({
       {/* Sub-View 2: Competition Pool — 760px Single-Column Stream with Multi-Select Tags & <30% Red Alert */}
       {subView === 'pool' && (
         <main
+          className="enter-swap"
           style={{
             position: 'fixed',
             top: 104,
@@ -763,6 +764,7 @@ export function MemoryPage({
       {/* Sub-View 3: Handover Archive — Filter by Agent Member Cards + Workspace, Sorted by Time Desc */}
       {subView === 'handover' && (
         <main
+          className="enter-swap"
           style={{
             position: 'fixed',
             top: 104,
@@ -1166,7 +1168,7 @@ export function MemoryPage({
                         {memo.content}
                       </div>
                       {isLocked && (
-                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-tertiary)' }}>
+                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-muted)' }}>
                           <span className="mono">{memo.source || 'prompts/opening.md'}</span>
                           <button
                             className="ghost-btn"
@@ -1295,13 +1297,14 @@ export function MemoryPage({
         </div>
       )}
 
-      {/* Bottom-Left Compact Runtime & Digestion Telemetry Dashboard Island */}
+      {/* 左上角运行与沉降仪表盘浮岛（原先在左下，会跟底部控制岛挤在同一带） */}
       <div
-        className="glass-island enter-left"
+        className="glass-island enter-top"
         style={{
           position: 'fixed',
           left: navCollapsed ? 96 : 244,
-          bottom: 20,
+          // 与顶部切换岛同一水平线：切换岛在 top 48 上下，这里让两者顶部对齐
+          top: 52,
           width: metricsExpanded ? 268 : 'auto',
           padding: metricsExpanded ? '11px 13px' : '7px 12px',
           borderRadius: metricsExpanded ? 18 : 999,
@@ -1368,7 +1371,7 @@ export function MemoryPage({
                     style={{
                       padding: '6px 7px',
                       borderRadius: 10,
-                      background: 'rgba(255,255,255,0.035)',
+                      background: 'var(--surface-subtle)',
                       border: '1px solid var(--hairline)',
                       display: 'flex',
                       flexDirection: 'column',

@@ -242,8 +242,8 @@ function BubbleImageItem({
         padding: 0,
         borderRadius: 12,
         overflow: 'hidden',
-        border: '1px solid rgba(255,255,255,0.14)',
-        background: 'rgba(255,255,255,0.04)',
+        border: '1px solid var(--border-glass)',
+        background: 'var(--surface-subtle)',
         cursor: 'zoom-in',
         maxWidth: 260,
         maxHeight: 200,
@@ -649,9 +649,12 @@ export function OfficePage({
     }
   }
 
-  // Always dead-center in the viewport regardless of left/right island collapse state
-  // 320px symmetric clearance on both sides clears the 288px right island + margins even at 1180px minWidth
-  const fixedCenterWidth = 'clamp(480px, calc(100vw - 640px), 740px)';
+  // Always dead-center in the viewport regardless of left/right island collapse state.
+  // 532px = 左导航岛展开占位 228（left 16 + 宽 212）+ 右侧浮岛占位 304（right 16 + 宽 288）。
+  // 用两栏都展开时的实际占位来算，可用宽度 ≥ 760 就固定 760（定稿值），
+  // 窗口再窄才收缩避免与两侧重叠 —— 最小窗口 1180 时中间剩 648。
+  // 只依赖 100vw、不读两栏收放状态，所以「收放时气泡宽度不变」。
+  const fixedCenterWidth = 'clamp(480px, calc(100vw - 532px), 760px)';
 
   return (
     <div style={{ position: 'fixed', inset: 0, zIndex: 10, pointerEvents: 'none' }}>
@@ -938,8 +941,8 @@ export function OfficePage({
                                   gap: 10,
                                   padding: '8px 11px',
                                   borderRadius: 12,
-                                  background: 'rgba(255,255,255,0.055)',
-                                  border: '1px solid rgba(255,255,255,0.12)',
+                                  background: 'var(--surface-chip)',
+                                  border: '1px solid var(--border-glass)',
                                   color: 'var(--text-primary)',
                                   textAlign: 'left',
                                   minWidth: 200,
@@ -996,7 +999,7 @@ export function OfficePage({
                                     gap: 8,
                                     padding: '6px 10px',
                                     borderRadius: 11,
-                                    background: 'rgba(255,255,255,0.04)',
+                                    background: 'var(--surface-subtle)',
                                     border: '1px solid var(--border-glass)',
                                     color: 'var(--text-secondary)',
                                     fontSize: 12,
@@ -1146,8 +1149,8 @@ export function OfficePage({
                   height: 58,
                   borderRadius: 11,
                   overflow: 'hidden',
-                  border: '1px solid rgba(255,255,255,0.16)',
-                  background: 'rgba(255,255,255,0.05)',
+                  border: '1px solid var(--border-glass)',
+                  background: 'var(--surface-input)',
                 }}
               >
                 {img.dataUrl ? (
@@ -1168,7 +1171,7 @@ export function OfficePage({
                     height: 18,
                     borderRadius: '50%',
                     background: 'rgba(10,10,11,0.78)',
-                    border: '1px solid rgba(255,255,255,0.2)',
+                    border: '1px solid var(--border-strong)',
                     color: '#fff',
                     display: 'grid',
                     placeItems: 'center',
@@ -1188,7 +1191,7 @@ export function OfficePage({
               justifyContent: 'space-between',
               padding: '5px 10px',
               borderRadius: 10,
-              background: 'rgba(255,255,255,0.05)',
+              background: 'var(--surface-input)',
               fontSize: 12,
               color: 'var(--text-secondary)',
             }}
@@ -1470,7 +1473,7 @@ export function OfficePage({
                           width: 20,
                           height: 20,
                           borderRadius: '50%',
-                          background: 'rgba(255,255,255,0.09)',
+                          background: 'var(--surface-avatar)',
                           display: 'grid',
                           placeItems: 'center',
                           fontSize: 10.5,
@@ -1595,7 +1598,9 @@ export function OfficePage({
           </div>
 
           {inspectorMode === 'members' && (
-            <>
+            // display:contents 让这层不参与布局（等价于原来的片段），
+            // 同时又能挂 enter-swap 避免切模式时内容硬切。
+            <div className="enter-swap" style={{ display: 'contents' }}>
               <SidebarMemberList
                 members={members}
                 selectedId={selectedMemberId}
@@ -1615,7 +1620,7 @@ export function OfficePage({
                         gap: 10,
                         padding: '6px 8px',
                         borderRadius: 12,
-                        background: 'rgba(255,255,255,0.035)',
+                        background: 'var(--surface-subtle)',
                         border: '1px solid var(--hairline)',
                       }}
                     >
@@ -1632,8 +1637,8 @@ export function OfficePage({
                           overflow: 'hidden',
                           padding: 0,
                           flexShrink: 0,
-                          background: 'rgba(255,255,255,0.1)',
-                          border: '1px solid rgba(255,255,255,0.2)',
+                          background: 'var(--surface-avatar)',
+                          border: '1px solid var(--border-strong)',
                           display: 'grid',
                           placeItems: 'center',
                           fontSize: 13,
@@ -1685,7 +1690,7 @@ export function OfficePage({
                                 width: '100%',
                                 padding: '3px 7px',
                                 borderRadius: 7,
-                                background: 'rgba(255,255,255,0.08)',
+                                background: 'var(--surface-avatar)',
                                 border: '1px solid rgba(159,202,255,0.4)',
                                 color: 'var(--text-primary)',
                                 fontSize: 12.5,
@@ -1776,7 +1781,7 @@ export function OfficePage({
                                 style={{
                                   padding: '7px 8px',
                                   borderRadius: 10,
-                                  background: 'rgba(255,255,255,0.035)',
+                                  background: 'var(--surface-subtle)',
                                   border: '1px solid var(--hairline)',
                                 }}
                               >
@@ -1788,7 +1793,7 @@ export function OfficePage({
                                     marginTop: 5,
                                     height: 2,
                                     borderRadius: 2,
-                                    background: 'rgba(255,255,255,0.08)',
+                                    background: 'var(--surface-track)',
                                     overflow: 'hidden',
                                   }}
                                 >
@@ -1806,7 +1811,7 @@ export function OfficePage({
                                 style={{
                                   padding: '7px 8px',
                                   borderRadius: 10,
-                                  background: 'rgba(255,255,255,0.035)',
+                                  background: 'var(--surface-subtle)',
                                   border: '1px solid var(--hairline)',
                                 }}
                               >
@@ -1818,7 +1823,7 @@ export function OfficePage({
                                     marginTop: 5,
                                     height: 2,
                                     borderRadius: 2,
-                                    background: 'rgba(255,255,255,0.08)',
+                                    background: 'var(--surface-track)',
                                   }}
                                 />
                               </div>
@@ -1854,7 +1859,7 @@ export function OfficePage({
                               style={{
                                 padding: '7px 8px',
                                 borderRadius: 10,
-                                background: 'rgba(255,255,255,0.035)',
+                                background: 'var(--surface-subtle)',
                                 border: '1px solid var(--hairline)',
                               }}
                             >
@@ -1866,7 +1871,7 @@ export function OfficePage({
                                   marginTop: 5,
                                   height: 2,
                                   borderRadius: 2,
-                                  background: 'rgba(255,255,255,0.08)',
+                                  background: 'var(--surface-track)',
                                   overflow: 'hidden',
                                 }}
                               >
@@ -1928,7 +1933,7 @@ export function OfficePage({
                           justifyContent: 'space-between',
                           padding: '6px 9px',
                           borderRadius: 10,
-                          background: 'rgba(255,255,255,0.035)',
+                          background: 'var(--surface-subtle)',
                           border: '1px solid var(--hairline)',
                           fontSize: 12,
                         }}
@@ -1991,11 +1996,11 @@ export function OfficePage({
                   ))(drawerMember)}
                 </div>
               </div>
-            </>
+            </div>
           )}
 
           {inspectorMode === 'search' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <input
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -2004,7 +2009,7 @@ export function OfficePage({
                   width: '100%',
                   padding: '8px 11px',
                   borderRadius: 11,
-                  background: 'rgba(255,255,255,0.05)',
+                  background: 'var(--surface-input)',
                   border: '1px solid var(--border-glass)',
                   fontSize: 12.5,
                 }}
@@ -2018,7 +2023,7 @@ export function OfficePage({
                       textAlign: 'left',
                       padding: '8px 10px',
                       borderRadius: 11,
-                      background: 'rgba(255,255,255,0.035)',
+                      background: 'var(--surface-subtle)',
                       border: '1px solid var(--hairline)',
                     }}
                   >
@@ -2044,14 +2049,14 @@ export function OfficePage({
           )}
 
           {inspectorMode === 'tasks' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {tasks.map((t) => (
                 <div
                   key={t.id}
                   style={{
                     padding: '9px 10px',
                     borderRadius: 12,
-                    background: 'rgba(255,255,255,0.035)',
+                    background: 'var(--surface-subtle)',
                     border: '1px solid var(--hairline)',
                     display: 'flex',
                     flexDirection: 'column',
@@ -2092,7 +2097,7 @@ export function OfficePage({
           )}
 
           {inspectorMode === 'alerts' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {alerts.length === 0 ? (
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '10px 4px', textAlign: 'center' }}>
                   当前无待处理告警
@@ -2372,7 +2377,7 @@ export function OfficePage({
                           fontWeight: 500,
                           padding: '1px 7px',
                           borderRadius: 999,
-                          background: 'rgba(255,255,255,0.06)',
+                          background: 'var(--surface-chip)',
                           color: 'var(--text-secondary)',
                         }}
                       >
@@ -2429,7 +2434,7 @@ export function OfficePage({
                   padding: '7px 14px 7px 34px',
                   borderRadius: 999,
                   border: '1px solid var(--hairline)',
-                  background: 'rgba(255,255,255,0.035)',
+                  background: 'var(--surface-subtle)',
                   color: 'var(--text-primary)',
                   fontSize: 12.5,
                   outline: 'none',
@@ -2504,7 +2509,7 @@ export function OfficePage({
                             fontSize: 10,
                             padding: '1px 6px',
                             borderRadius: 999,
-                            background: 'rgba(255,255,255,0.06)',
+                            background: 'var(--surface-chip)',
                             color: 'var(--text-secondary)',
                           }}
                         >

@@ -1532,7 +1532,9 @@ export async function fetchHandoverItems(): Promise<{ live: boolean; items: Hand
  */
 async function fetchVectorGraphLayout(
   targetTotal: number,
-): Promise<{ nodes: GraphMemoryNode[]; edges: GraphMemoryEdge[] } | null> {
+  dim: 2 | 3 = 2,
+): Promise<{ nodes: GraphMemoryNode[]; edges: GraphMemoryEdge[]; empty: boolean; dim: number } | null> {
+  const dimParam = dim === 3 ? '&dim=3' : '';
   const res = await requestBackend<{
     ok?: boolean;
     nodes?: Array<{
@@ -1544,9 +1546,11 @@ async function fetchVectorGraphLayout(
       tier?: string;
       x?: number;
       y?: number;
+      z?: number;
     }>;
     edges?: Array<{ src?: number; dst?: number; kind?: string; weight?: number }>;
-  }>('memory', `/vector-graph?limit=${encodeURIComponent(String(targetTotal))}&neighbors=3&minScore=0.55`, {
+    projection?: { dim?: number; method?: string };
+  }>('memory', `/vector-graph?limit=${encodeURIComponent(String(targetTotal))}&neighbors=3&minScore=0.55${dimParam}`, {
     // ⚠️ 后端全量 2700+ 条时实测 300~400ms（多线程算边），超时要比它宽
     timeoutMs: 60000,
   });
@@ -1554,7 +1558,16 @@ async function fetchVectorGraphLayout(
   if (!res.ok || !res.data?.ok) return null;
 
   const rawNodes = res.data.nodes ?? [];
-  if (rawNodes.length === 0) return null;
+  const returnedDim = Number(res.data.projection?.dim ?? (dim === 3 ? 2 : 2));
+  if (rawNodes.length === 0) {
+    return { nodes: [], edges: [], empty: true, dim: returnedDim };
+  }
+  if (dim === 3) {
+    // 3D 必须来自后端真实 3D 投影（含有限 z 坐标），绝不给 2D 坐标补随机 z
+    const hasReal3D =
+      returnedDim === 3 && rawNodes.every((n) => typeof n.z === 'number' && Number.isFinite(n.z));
+    if (!hasReal3D) return null;
+  }
 
   // 类目到 cluster 序号的映射：渲染层用 cluster 选配色，同类目同色
   const clusterOf = new Map<string, number>();
@@ -1564,6 +1577,7 @@ async function fetchVectorGraphLayout(
     if (!clusterOf.has(category)) clusterOf.set(category, clusterOf.size);
     const x = Number(n.x);
     const y = Number(n.y);
+    const z = typeof n.z === 'number' ? Number(n.z) : undefined;
     const title = String(n.title ?? `记忆 #${id}`);
     return {
       id,
@@ -1576,12 +1590,13 @@ async function fetchVectorGraphLayout(
       tier: 'hot',
       x: Number.isFinite(x) ? x : 0.5,
       y: Number.isFinite(y) ? y : 0.5,
+      ...(dim === 3 && z !== undefined && Number.isFinite(z) ? { z } : {}),
       cluster: clusterOf.get(category) ?? 0,
       markdown: `# ${title}`,
       attachments: [],
       // 遗忘区的条目也画出来，但要让渲染层能区分颜色
       status: typeof n.status === 'string' ? n.status : 'active',
-      // 坐标来自后端 PCA，是权威布局 —— 渲染层必须锁住，不能再跑力导向
+      // 坐标来自后端投影，是权威布局 —— 渲染层必须锁住，不能再跑力导向
       layoutLocked: true,
     };
   });
@@ -1601,7 +1616,29 @@ async function fetchVectorGraphLayout(
     edges.push({ src, dst, kind, weight: Number.isFinite(w) ? Math.max(0, Math.min(1, w)) : 0.5 });
   }
 
-  return { nodes, edges };
+  return { nodes, edges, empty: false, dim: returnedDim };
+}
+
+/**
+ * 获取 3D 向量图谱（`GET /vector-graph?dim=3`）。
+ * 按维度与 2D 独立请求；绝不给 2D 坐标伪造随机 z。
+ */
+export async function fetchMemoryGraph3D(targetTotal = 20000): Promise<{
+  live: boolean;
+  nodes: GraphMemoryNode[];
+  edges: GraphMemoryEdge[];
+  reason?: string;
+}> {
+  const viaVector = await fetchVectorGraphLayout(targetTotal, 3).catch(() => null);
+  if (!viaVector) {
+    return {
+      live: false,
+      nodes: [],
+      edges: [],
+      reason: '后端暂不支持 3D 向量投影或记忆库离线',
+    };
+  }
+  return { live: true, nodes: viaVector.nodes, edges: viaVector.edges };
 }
 
 export async function fetchMemoryGraph(targetTotal = 20000): Promise<{
@@ -1966,17 +2003,22 @@ export async function saveBiliConfig(patch: Record<string, unknown>): Promise<{ 
 export async function startBiliQrLogin(): Promise<{
   ok: boolean;
   url?: string;
+  qrDataUrl?: string;
   qrcodeKey?: string;
   error?: string;
 }> {
-  const res = await requestBackend<{ ok?: boolean; url?: string; qrcode_key?: string; qrcodeKey?: string; error?: string }>(
-    'bili',
-    '/api/login/qr',
-    { method: 'POST', body: {} },
-  );
+  const res = await requestBackend<{
+    ok?: boolean;
+    url?: string;
+    qrDataUrl?: string;
+    qrcode_key?: string;
+    qrcodeKey?: string;
+    error?: string;
+  }>('bili', '/api/login/qr', { method: 'POST', body: {} });
   return {
     ok: res.ok && res.data?.ok !== false,
     url: res.data?.url,
+    qrDataUrl: res.data?.qrDataUrl,
     qrcodeKey: res.data?.qrcodeKey ?? res.data?.qrcode_key,
     error: res.data?.error ?? res.error ?? undefined,
   };
