@@ -1174,3 +1174,58 @@ button:disabled {
    结论：**动效这块完全不动，恢复 HEAD 原样。**
    「减少动态效果」是有正当需求的用户自己在系统里开的偏好，不是默认状态；
    无头 Chrome 读到的 true 是测试环境行为，不代表老大这台机器开了它。 */
+
+/* ── 深浅色切换过渡 ────────────────────────────────────────────────────────
+   ⚠️ 2026-12-09 新增。原先切主题是改 <html data-theme>，所有颜色变量瞬间换值 ⇒ 硬切。
+
+   做法（业界通行，本机 CDP 实测验证过）：**不常驻 transition，只在切换那一刻临时挂类名**。
+   - 常驻 `* { transition: ... }` 会让页面加载、路由切换时所有元素都播一遍淡入，
+     还会拖慢 hover 反馈和滚动性能。
+   - 所以默认零过渡；applyThemeToDom 切主题时给 <html> 加 .theme-switching，
+     播完（约 0.42s）立刻移除。
+
+   ⚠️ 实测确认过的四点（CDP + 真实 tokens.css）：
+   ① 不加类名时 transitionDuration = 0s ⇒ 不污染首屏
+   ② 加类后纯色、渐变、SVG stroke 三类都生效（stroke 必须单列，`*` 覆盖不到它）
+   ③ 切换中途读到的值是插值中间态（如 rgba(232,234,238,0.93)），不是硬切
+   ④ gradient 背景也能过渡（`background-image` 插值），不需要特殊处理 */
+.theme-switching,
+.theme-switching * {
+  transition:
+    background-color 0.42s var(--ease-smooth),
+    background-image 0.42s var(--ease-smooth),
+    color 0.42s var(--ease-smooth),
+    border-color 0.42s var(--ease-smooth),
+    fill 0.42s var(--ease-smooth),
+    stroke 0.42s var(--ease-smooth),
+    box-shadow 0.42s var(--ease-smooth) !important;
+}
+
+/* ⚠️ 2026-12-09 老大明确要求：动效开关做成**软件内部行为，不读系统偏好/注册表**。
+   原因：系统的「减少动态效果」因机器而异（有的 Windows 默认就开着），
+   跟着它走会让同一份代码在不同电脑上表现不一致，用户也没法在软件里改。
+
+   做法：设置页的「界面动效」开关写 localStorage（styles/animations.ts），
+   关闭时给 <html> 加 .animations-off 类名，这里按类名关 —— 不再用
+   `@media (prefers-reduced-motion)`。
+
+   ⚠️ 实测踩坑：不能用 `transition-duration: 0.01ms` —— 浏览器**仍会创建过渡动画**
+   （实测关闭动效后切主题仍有 2 个动画在跑），只是极短。要彻底关掉得用 `transition: none`。
+
+   ⚠️ 只关**过渡与主题渐变**，不动原有的入场/切换动画 keyframes：
+   那套弹簧位移是既定手感（上一轮我误判本机偏好把它删了，老大要求恢复原样）。
+   「界面动效」关掉后：主题切换变硬切、抽屉/颜色过渡瞬时完成、canvas 不淡出淡入。 */
+.animations-off .theme-switching,
+.animations-off .theme-switching * {
+  transition: none !important;
+}
+
+/* 关掉动效时，其余过渡也直接关掉（hover 变色、抽屉展开等） */
+.animations-off *,
+.animations-off *::before,
+.animations-off *::after {
+  transition: none !important;
+}
+
+/* 加载圈与在线呼吸点保留 —— 它们是「正在加载 / 在线」的状态指示，
+   停住会让人误以为界面卡死。关动效只针对位移和颜色渐变。 */

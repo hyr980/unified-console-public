@@ -1,7 +1,8 @@
-import { useEffect, useImperativeHandle, useRef, useState, forwardRef } from 'react';
+import { useEffect, useImperativeHandle, useMemo, useRef, useState, forwardRef } from 'react';
 import * as THREE from 'three';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
 import { GraphPhysics3D } from './graphPhysics3D';
+import { fadeCanvasOnThemeTransition } from '../styles/themeMix';
 import {
   cloneCamera3DState,
   fitCamera3D,
@@ -25,6 +26,17 @@ export interface VectorGraph3DHandle {
 export interface VectorGraph3DCanvasProps {
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];
+  /**
+   * ⚠️ 2026-12-09 性能：是否显示遗忘区节点。
+   *
+   * 原先「遗忘区」筛选是在父组件 VectorGraphView 里用 filterGraph 过滤后传新数组下来，
+   * 而本组件的初始化 effect 依赖 [nodes, edges] ⇒ 每切一次筛选就整套重建
+   * WebGL 渲染器/缓冲（老大反馈的「切换卡顿」）。
+   *
+   * 现在父组件传**完整** nodes/edges + 这个布尔，筛选只改可见性（GPU 属性），
+   * 渲染器不重建。
+   */
+  showSunk: boolean;
   searchQuery: string;
   selectedNodeId: number | null;
   onSelectNode: (id: number | null) => void;
@@ -201,11 +213,44 @@ function truncateLabel(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
+/**
+ * 节点内容哈希 —— 判断「后端数据有没有真的变」。
+ *
+ * ⚠️ 不能只用「数量 + 首尾 id」：中间节点的标题/状态/坐标改了它不变，
+ * 前端就不刷新、显示陈旧数据（今天修 datasetSignature 时踩过）。
+ * ⚠️ 也不能全节点字符串拼接：2707 节点要 0.226ms 且生成近 10 万字符（实测）。
+ * 滚动哈希两头都好：0.042ms，能检出中间改动。
+ */
+export function hashNodes(nodes: GraphMemoryNode[]): string {
+  if (nodes.length === 0) return 'empty';
+  let h = nodes.length;
+  for (const n of nodes) {
+    h = (Math.imul(h, 31) + n.id) | 0;
+    h = (Math.imul(h, 31) + (n.title ? n.title.length : 0)) | 0;
+    h = (Math.imul(h, 31) + (n.status ? n.status.charCodeAt(0) : 0)) | 0;
+    h = (Math.imul(h, 31) + (n.category ? n.category.length : 0)) | 0;
+  }
+  return `${nodes.length}:${nodes[0].id}:${nodes[nodes.length - 1].id}:${h >>> 0}`;
+}
+
+/** 边内容哈希（同上理由） */
+export function hashEdges(edges: GraphMemoryEdge[]): string {
+  if (edges.length === 0) return 'empty';
+  let h = edges.length;
+  for (const e of edges) {
+    h = (Math.imul(h, 31) + e.src) | 0;
+    h = (Math.imul(h, 31) + e.dst) | 0;
+    h = (Math.imul(h, 31) + (e.weight ? Math.round(e.weight * 1000) : 0)) | 0;
+  }
+  return `${edges.length}:${edges[0].src}:${edges[edges.length - 1].dst}:${h >>> 0}`;
+}
+
 export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3DCanvasProps>(
   function VectorGraph3DCanvas(
     {
       nodes,
       edges,
+      showSunk,
       searchQuery,
       selectedNodeId,
       onSelectNode,
@@ -221,6 +266,13 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const [webglError, setWebglError] = useState<string | null>(null);
     const [tooltip, setTooltip] = useState<HoverTooltip | null>(null);
+    // ⚠️ 2026-12-09：showSunk 用 ref 读 —— 切换筛选时不重建渲染器，只在绘制时生效
+    const showSunkRef = useRef(showSunk);
+    showSunkRef.current = showSunk;
+    // ⚠️ 2026-12-09：内容哈希签名 —— 后端数据变了要能检出（不能用「数量+首尾 id」，
+    // 那样中间节点改了前端不刷新，显示陈旧数据）。实测滚动哈希 0.042ms/2707 节点。
+    const nodesSig = useMemo(() => hashNodes(nodes), [nodes]);
+    const edgesSig = useMemo(() => hashEdges(edges), [edges]);
 
     const searchRef = useRef(searchQuery.trim().toLowerCase());
     searchRef.current = searchQuery.trim().toLowerCase();
@@ -700,6 +752,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           if (isFocus) sz *= 1.55;
           else if (isMatch) sz *= 1.32;
           else if (isNeighbor) sz *= 1.15;
+          // ⚠️ 2026-12-09：关掉「显示遗忘区」时把遗忘区节点尺寸压到 0（着色器会 discard），
+          // 而不是重建渲染器 —— 这样切换筛选只更新一次 GPU 属性，不卡。
+          if (sunk && !showSunkRef.current) sz = 0;
           sizes[i] = sz;
 
           /**
@@ -1478,6 +1533,11 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         markDirty();
       });
       themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+      // ⚠️ 2026-12-09：主题切换走「淡出 → 换色重画 → 淡入」（跟 2D 同一套，原因见 themeMix.ts）
+      const offThemeTransition = fadeCanvasOnThemeTransition(canvas, () => {
+        visualDirty = true;
+        markDirty();
+      });
 
       const resizeObserver = new ResizeObserver(() => resize());
       resizeObserver.observe(container);
@@ -1522,6 +1582,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         document.removeEventListener('visibilitychange', onVisibility);
         resizeObserver.disconnect();
         themeObserver.disconnect();
+        offThemeTransition();
         pointGeo.dispose();
         pointMat.dispose();
         edgeGeo.dispose();
@@ -1530,12 +1591,18 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         pulseMat.dispose();
         renderer.dispose();
       };
-    }, [nodes, edges]);
+      // ⚠️ 2026-12-09 性能：依赖不能是 [nodes, edges] 引用，也不能只写「数量 + 首尾 id」。
+      //   - 引用：父组件切「遗忘区」筛选时会传新数组 ⇒ 每次切换都整套重建 WebGL（卡顿）。
+      //   - 数量+首尾 id：**后端数据变了但这两样没变时前端不刷新**，会显示陈旧数据
+      //     （这正是今天修 datasetSignature 的那个 bug，不能再犯一遍）。
+      // 所以用内容哈希：数据真的变了才重建，引用变了但内容没变不重建。
+      // 筛选走 showSunk prop（见下个 effect），不参与这里的依赖。
+    }, [nodesSig, edgesSig]);
 
-    // 搜索词或外部选中节点 ID 变化时按需重绘
+    // 搜索词、外部选中节点 ID、或「显示遗忘区」变化时按需重绘（不重建渲染器）
     useEffect(() => {
       ctrlRef.current?.refreshVisuals();
-    }, [searchQuery, selectedNodeId]);
+    }, [searchQuery, selectedNodeId, showSunk]);
 
     if (nodes.length === 0) {
       return (

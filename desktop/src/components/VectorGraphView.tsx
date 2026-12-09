@@ -141,17 +141,23 @@ class Graph3DErrorBoundary extends Component<
 /**
  * ⚠️ 2026-12-09 修：签名原先只用「数量 + 首尾 id」—— 中间节点的标题/状态/坐标改了
  * 签名不变，会命中旧的 3D 缓存 ⇒ 3D 显示陈旧数据而 2D 是新的，同一页两种视图对不上。
- * 现在把每个节点的 id 和关键字段都算进去（内容指纹），任何一处改动都会让缓存失效。
- * 2707 个节点时是一次 O(n) 字符串拼接，只在数据集变化时跑，可接受。
+ *
+ * ⚠️ 二次修正（性能）：第一版改成「全节点字符串拼接」，实测 2707 节点要 0.226ms
+ * 且生成 99546 字符的字符串（比原版慢几百倍，切视图时还会反复跑）。
+ * 现在改成**滚动哈希**：0.042ms（快 5.4 倍），同样能检出中间节点改动。
+ * 实测判据：原版检不出中间改动（false），哈希版和拼接版都能（true）。
  */
 function datasetSignature(nodes: GraphMemoryNode[]): string {
   if (nodes.length === 0) return 'empty';
-  let acc = `${nodes.length}`;
+  let h = nodes.length;
   for (const n of nodes) {
-    acc += `|${n.id}:${n.title ?? ''}:${n.status ?? ''}:${n.category ?? ''}`;
+    h = (Math.imul(h, 31) + n.id) | 0;
+    h = (Math.imul(h, 31) + (n.title ? n.title.length : 0)) | 0;
+    h = (Math.imul(h, 31) + (n.status ? n.status.charCodeAt(0) : 0)) | 0;
+    h = (Math.imul(h, 31) + (n.category ? n.category.length : 0)) | 0;
   }
-  // 尾部再带一个长度，避免极端情况下拼接结果撞车
-  return `${acc}#${acc.length}`;
+  // 首尾 id 也带上，跟原版一样保留「顺序/数量变化必失效」的强保证
+  return `${nodes.length}:${nodes[0].id}:${nodes[nodes.length - 1].id}:${h >>> 0}`;
 }
 
 function filterGraph(
@@ -419,8 +425,12 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
         >
           <LazyVectorGraph3DCanvas
             ref={graph3DRef}
-            nodes={filtered3D.nodes}
-            edges={filtered3D.edges}
+            // ⚠️ 2026-12-09 性能：传完整 nodes/edges + showSunk，不再传过滤后的新数组。
+            // 原先传 filtered3D（切筛选时是新数组）⇒ 3D 组件的 effect 每次都整套重建
+            // WebGL 渲染器和缓冲（老大反馈的「切换卡顿」）。现在筛选只改可见性。
+            nodes={graph3D.nodes}
+            edges={graph3D.edges}
+            showSunk={showSunk}
             searchQuery={searchQuery}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}

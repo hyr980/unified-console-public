@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, FolderOpen, Mail } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
+import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
 import type { AppSettings } from '../api/types';
 
 const PORT_FIELDS = [
@@ -52,6 +53,8 @@ export function SettingsPage({
   const [portTexts, setPortTexts] = useState<Record<PortId, string>>(() => toPortTexts(settings.ports));
   // ⚠️ 2026-12-09：保存中状态（防连点并发保存 + 按钮给反馈）
   const [saving, setSaving] = useState(false);
+  // 界面动效开关：软件内部行为，存 localStorage，点了立即生效（不进 draft / 不走保存流程）
+  const [animationsOn, setAnimationsOn] = useState(() => loadAnimationsEnabled());
   const [oauthOpen, setOauthOpen] = useState(false);
   const [highlightDotWake, setHighlightDotWake] = useState(false);
   const [resolvedDirs, setResolvedDirs] = useState<{ dataDir: string; modelsDir: string; logsDir: string }>({
@@ -305,6 +308,29 @@ export function SettingsPage({
             aria-labelledby="uc-sw-debug"
             data-checked={draft.debugMode}
             onClick={() => setDraft({ ...draft, debugMode: !draft.debugMode })}
+          />
+        </div>
+
+        {/* ⚠️ 2026-12-09 老大要求：动效做成软件内部开关，不读系统偏好/注册表。
+            点了立即生效（存 localStorage + 挂 .animations-off 类名），不走下面的保存流程 ——
+            这种表现类偏好不该跟端口、邮箱那些需要写后端配置的东西绑在一起。 */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span id="uc-sw-anim">界面动效</span>
+          <button
+            type="button"
+            className="toggle-switch"
+            role="switch"
+            aria-checked={animationsOn}
+            aria-labelledby="uc-sw-anim"
+            data-checked={animationsOn}
+            onClick={() => {
+              const next = !animationsOn;
+              setAnimationsOn(next);
+              saveAnimationsEnabled(next);
+              // 立即生效：挂/摘 <html> 上的类名，CSS 与 canvas 两边都看它
+              document.documentElement.classList.toggle('animations-off', !next);
+              onNotify(next ? '已开启界面动效' : '已关闭界面动效（主题切换与过渡变为瞬时）');
+            }}
           />
         </div>
       </section>

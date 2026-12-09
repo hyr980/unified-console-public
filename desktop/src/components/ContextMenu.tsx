@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
+import { copyText } from '../utils/clipboard';
 
 interface ContextMenuState {
   x: number;
@@ -121,9 +122,9 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
     if (menu.selectedText) {
       // ⚠️ 2026-12-09 修：原先没判剪贴板可用性也没 catch，navigator.clipboard 不存在时
       // `?.` 返回 undefined 仍然弹「已复制」—— 骗人。
+      // 现在走统一入口 copyText：现代 API 失败会降级到 execCommand，两级都失败才报错。
       try {
-        if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
-        await navigator.clipboard.writeText(menu.selectedText);
+        await copyText(menu.selectedText);
         onNotify('已复制');
       } catch (err) {
         onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
@@ -137,8 +138,7 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
     const el = menu.targetEl;
     const { start, end } = readSelection(el);
     try {
-      if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
-      await navigator.clipboard.writeText(menu.selectedText);
+      await copyText(menu.selectedText);
     } catch (err) {
       onNotify(`剪切失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
       setMenu(null);

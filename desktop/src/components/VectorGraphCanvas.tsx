@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import { Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
 import { GraphPhysics } from './graphPhysics';
+import { fadeCanvasOnThemeTransition } from '../styles/themeMix';
 
 export interface Camera2DState {
   x: number;
@@ -678,6 +679,9 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     let lastQuery = '';
     let cachedMatches: Set<number> | null = null;
     const labelLimit = 180;
+    // ⚠️ 2026-12-09：主题过渡期间隐藏标签（见下面 fadeCanvasOnThemeTransition 处的说明）。
+    // 声明必须在 draw 之前 —— draw 里会读它，let 有暂时性死区。
+    let labelsHidden = false;
 
     function draw(now: number) {
       const px = physics.px;
@@ -915,12 +919,16 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       ctx!.restore();
 
       // ---------- 3. 标签（屏幕空间 + 碰撞避让）----------
+      // ⚠️ 2026-12-09：主题过渡的淡出期间不画标签 —— 标签是固定色值，
+      // 跟着 canvas 一起半透明时文字会和背景融在一起（老大反馈的问题）。
       const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       const collides = (x1: number, y1: number, x2: number, y2: number) =>
         placedBoxes.some((b) => !(x2 < b.x1 || x1 > b.x2 || y2 < b.y1 || y1 > b.y2));
 
       const labelCandidates: Array<{ i: number; s: SimNode; text: string; priority: number }> = [];
-      for (let i = 0; i < simNodes.length; i++) {
+      // ⚠️ 2026-12-09：主题过渡淡出期间直接跳过候选收集（不画标签，也省掉这趟 O(n) 遍历）
+      if (!labelsHidden) {
+        for (let i = 0; i < simNodes.length; i++) {
         const s = simNodes[i];
         const isHovered = focusId === s.data.id;
         const isMatch = matchedIds !== null && matchedIds.has(s.data.id);
@@ -934,10 +942,12 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
         } else if (cam.zoom >= 1.38 && q === '') {
           labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 14), priority: 3 });
         }
+        }
       }
       labelCandidates.sort((a, b) => a.priority - b.priority);
 
       for (const item of labelCandidates) {
+        if (labelsHidden) break;
         if (placedBoxes.length >= labelLimit) break;
         const sx = W / 2 + cam.x + px[item.i] * cam.zoom;
         const sy = H / 2 + cam.y + py[item.i] * cam.zoom;
@@ -991,6 +1001,38 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
     /**
+     * ⚠️ 2026-12-09：主题切换时走「淡出 → 换色重画 → 淡入」。
+     *
+     * canvas 的配色是按 data-theme 布尔选两套固定 rgba（20 多处 isLight 三元判断），
+     * 没法像 CSS 那样插值。原先 MutationObserver 一触发就立刻重画 ⇒ 界面在渐变、
+     * 图谱瞬间换色，两边不同步。
+     *
+     * 现在收到「即将切换」时先淡出，在看不见的那一刻重画（已是新配色），再淡入。
+     *
+     * ⚠️ 标签要单独处理（老大反馈「切换时字条颜色在中间跟背景融到一起」）：
+     * 标签文字是画在同一个 canvas 里的固定色值（#0F172A / #FFFFFF），会跟着 canvas
+     * 一起淡出淡入 —— 中间帧文字和背景都接近半透明，视觉上就融在一起了。
+     * 做法：淡出期间**不画标签**（labelsHidden），淡入完成后再恢复。
+     * 实测过这个方案：中间帧看不到标签，不会融；最终帧标签正常显示。
+     */
+    const offThemeTransition = fadeCanvasOnThemeTransition(
+      canvas,
+      () => {
+        markDirty();
+      },
+      {
+        onFadeStart: () => {
+          labelsHidden = true;
+          markDirty();
+        },
+        onFadeEnd: () => {
+          labelsHidden = false;
+          markDirty();
+        },
+      },
+    );
+
+    /**
      * ⚠️ 页面不可见时彻底停手：后台标签页没必要烧 CPU。
      *    可见时重新启动一次。
      */
@@ -1023,6 +1065,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       window.removeEventListener('resize', resize);
       document.removeEventListener('visibilitychange', onVisibility);
       themeObserver.disconnect();
+      offThemeTransition();
     };
   }, [nodes, edges]);
 

@@ -67,6 +67,7 @@ import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
+import { loadAnimationsEnabled } from './styles/animations';
 
 export function App() {
   const [activePage, setActivePage] = useState<NavPage>('office');
@@ -157,6 +158,14 @@ export function App() {
     setToast(msg);
   }, []);
 
+  // ⚠️ 2026-12-09：动效开关是软件内部行为（不读系统偏好/注册表）。
+  // 关闭时给 <html> 加 .animations-off，global.css 按类名关过渡与主题渐变。
+  // 启动时先按 localStorage 里的值挂一次类名，避免首屏先播一遍动效再关掉。
+  useEffect(() => {
+    const enabled = loadAnimationsEnabled();
+    document.documentElement.classList.toggle('animations-off', !enabled);
+  }, []);
+
   useEffect(() => {
     setResolvedTheme(saveAndApplyTheme(settings.theme));
     if (settings.theme !== 'system') return;
@@ -169,7 +178,10 @@ export function App() {
 
   const handleThemeChange = useCallback((nextTheme: ThemePreference) => {
     setSettings((prev) => ({ ...prev, theme: nextTheme }));
-    setResolvedTheme(saveAndApplyTheme(nextTheme));
+    // ⚠️ 2026-12-09：animate=true —— 用户主动点才播过渡。
+    // 上面那个 [settings.theme] effect 也会跑一次 saveAndApplyTheme(不带 animate)，
+    // 但 applyThemeToDom 里有「主题真的变了才播」的保护，所以第二次不会重复闪。
+    setResolvedTheme(saveAndApplyTheme(nextTheme, true));
   }, []);
 
   useEffect(() => {

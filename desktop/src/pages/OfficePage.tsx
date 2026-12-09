@@ -48,6 +48,7 @@ import type {
   OfficeTask,
 } from '../api/types';
 import { SidebarMemberList } from '../components/SidebarMemberList';
+import { copyText } from '../utils/clipboard';
 
 function formatSessionTime(ts?: number): string {
   if (!ts || !Number.isFinite(ts)) return '';
@@ -1384,9 +1385,9 @@ export function OfficePage({
                         // ⚠️ 2026-12-09 修：await + catch。
                         // 原先 `navigator.clipboard?.writeText()` 的 Promise 既没 await 也没 catch，
                         // Tauri webview 下 reject 时仍然无条件弹「已复制消息」—— 骗用户。
+                        // 现在走统一入口 copyText（现代 API 失败会降级到 execCommand）。
                         try {
-                          if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
-                          await navigator.clipboard.writeText(m.text);
+                          await copyText(m.text);
                           onNotify('已复制消息');
                         } catch (err) {
                           onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
@@ -2625,8 +2626,7 @@ export function OfficePage({
                   onClick={async () => {
                     // ⚠️ 2026-12-09 修：await + catch（同气泡复制那个坑）
                     try {
-                      if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
-                      await navigator.clipboard.writeText(mdReader.content);
+                      await copyText(mdReader.content);
                       onNotify('已复制 Markdown 全文');
                     } catch (err) {
                       onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);

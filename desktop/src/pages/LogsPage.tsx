@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ChevronDown, Copy, Search, Trash2 } from 'lucide-react';
 import { resolveWorkspacePaths, runShellCommand } from '../api/client';
+import { copyText } from '../utils/clipboard';
 import type { LogEntry, ServiceId } from '../api/types';
 
 interface LogsPageProps {
@@ -295,8 +296,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                       e.stopPropagation();
                       // ⚠️ 2026-12-09 修：await + catch（原先没 await 没 catch，失败也提示已复制）
                       try {
-                        if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
-                        await navigator.clipboard.writeText(`${l.ts} [${l.service}] ${l.message}`);
+                        await copyText(`${l.ts} [${l.service}] ${l.message}`);
                         onNotify('已复制日志行');
                       } catch (err) {
                         onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);

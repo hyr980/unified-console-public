@@ -1,4 +1,5 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { fadeCanvasOnThemeTransition } from '../styles/themeMix';
 
 interface UcSplashAndDotsProps {
   /** 0..1 backend startup progress; reaching 1 triggers UC folding & entrance */
@@ -229,6 +230,11 @@ export function UcSplashAndDots({
       if (!rafId) rafId = requestAnimationFrame(tick);
     });
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    // ⚠️ 2026-12-09：主题切换走「淡出 → 换色重画 → 淡入」（原因见 themeMix.ts）
+    const offThemeTransition = fadeCanvasOnThemeTransition(canvas, () => {
+      fullDraw = true;
+      if (!rafId) rafId = requestAnimationFrame(tick);
+    });
 
     function renderDots(now: number) {
       const paintAll = fullDraw || !rippleDone;
@@ -544,6 +550,7 @@ export function UcSplashAndDots({
       window.removeEventListener('blur', onPointerLeave);
       window.removeEventListener('resize', onResize);
       themeObserver.disconnect();
+      offThemeTransition();
     };
   }, [replayKey]);
 
