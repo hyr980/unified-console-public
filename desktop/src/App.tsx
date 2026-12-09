@@ -102,6 +102,10 @@ export function App() {
   ]);
   const [backendLive, setBackendLive] = useState(false);
   const [liveInstanceInfo, setLiveInstanceInfo] = useState<{ instanceId?: string; dataRoot?: string }>({});
+  // ⚠️ 2026-12-09：Git 端口不进设置页（Git 板块默认启、端口由环境变量定），
+  // 但保存设置时必须原样带回 setInstanceConfig，否则写回去的 config 缺字段、
+  // 后端 resolve_service_port("git") 拿不到端口，Git 页就空了。
+  const [liveGitPort, setLiveGitPort] = useState<number | null>(null);
   const [memberProfiles, setMemberProfiles] = useState<MemberProfileMap>({});
   const [members, setMembers] = useState<OfficeMember[]>([]);
   const [messages, setMessages] = useState<OfficeMessage[]>([]);
@@ -282,6 +286,8 @@ export function App() {
       ]);
 
       if (permRes.live && permRes.memos.length > 0) setPermanentMemos(permRes.memos);
+      // ⚠️ 2026-12-09：记下 git 端口，保存设置时要原样带回（设置页不显示它）。
+      if (instCfg?.gitPort) setLiveGitPort(instCfg.gitPort);
       if (graphRes.live && graphRes.nodes.length > 0) {
         setGraphNodes(graphRes.nodes);
         setGraphEdges(graphRes.edges);
@@ -636,6 +642,10 @@ export function App() {
         memoryPort: next.ports.memory,
         biliPort: next.ports.bili,
         douyinPort: next.ports.douyin,
+        // ⚠️ 2026-12-09：gitPort 必须原样带回。设置页不显示它（Git 板块默认启、端口由环境变量定），
+        // 但这里若漏掉，set_instance_config 写回去的 config 就缺字段 ——
+        // 后端 resolve_service_port("git") 拿不到端口，Git 页会空。
+        gitPort: liveGitPort ?? 19398,
         dataRoot: next.dataRoot,
         modelsRoot: next.dataRoot.replace(/data$/i, 'models'),
       });

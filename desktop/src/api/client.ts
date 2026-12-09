@@ -45,6 +45,14 @@ export interface InstanceConfig {
   memoryPort: number;
   biliPort: number;
   douyinPort: number;
+  /**
+   * Git 板块端口（2026-12-09 新增）。
+   *
+   * ⚠️ 必须带上：后端 `resolve_service_port("git")` 读这个字段，
+   * 前端 `backend_request('git', …)` 靠它拼 URL。缺了就是 0 或反序列化失败，
+   * Git 页拿不到数据（表现为「里面是空的」）。
+   */
+  gitPort: number;
   dataRoot: string;
   modelsRoot: string;
 }
