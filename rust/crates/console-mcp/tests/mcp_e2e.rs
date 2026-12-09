@@ -71,15 +71,31 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(names1[VISIBLE_CORE_ORDER.len()], TOOL_SCHEMA_NAME, "tool_schema 应该在第 17 个");
     assert_eq!(names1.len(), VISIBLE_CORE_ORDER.len() + 1, "tools/list 只应多出 tool_schema 一个");
 
-    // 1b. 驻留工具带完整 inputSchema；非驻留的只给摘要 + 必填参数名，不给 schema。
+    // 1b. **协议合规**：每一项都必须有合法 inputSchema（缺了宿主整批不注册，2026-12-09 回归）。
+    //     驻留工具的参数带 description；非驻留的 schema 合法但参数只有 name/type。
     for t in tools1 {
         let name = t["name"].as_str().unwrap();
+        assert_eq!(
+            t["inputSchema"]["type"], "object",
+            "{name} 的 inputSchema.type 必须是 object（缺了宿主整批不注册）"
+        );
+        assert!(t["inputSchema"]["properties"].is_object(), "{name} 缺 properties");
+        assert!(t["inputSchema"]["required"].is_array(), "{name} 缺 required");
+        assert!(t["description"].is_string(), "{name} 缺 description");
+        let props = t["inputSchema"]["properties"].as_object().unwrap();
         if RESIDENT_TOOLS.contains(&name) {
-            assert!(t["inputSchema"].is_object(), "驻留工具 {name} 应带完整 inputSchema");
+            assert!(
+                props.is_empty() || props.values().any(|p| p["description"].is_string()),
+                "驻留工具 {name} 应带完整参数说明"
+            );
         } else {
-            assert!(t["inputSchema"].is_null(), "非驻留工具 {name} 不该带 inputSchema");
-            assert!(t["brief"].is_string(), "{name} 缺 brief");
-            assert!(t["required"].is_array(), "{name} 缺 required");
+            for (k, p) in props {
+                assert!(
+                    p["description"].is_null(),
+                    "非驻留工具 {name} 的参数 {k} 不该带 description"
+                );
+            }
+            assert_eq!(t["slim"], true, "{name} 应标记 slim");
         }
     }
 

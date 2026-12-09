@@ -120,8 +120,16 @@ fn brief_of(desc: &str) -> String {
     desc[..end].trim().to_string()
 }
 
-/// 把一个工具定义压成目录级：保留 name、一句话、required 参数名。
-/// `required` 必须留 —— 否则模型不知道哪些参数必填，连「先查 schema」都判断不出来。
+/// 把一个工具定义压成目录级：保留 name、一句话、参数名与必填项。
+///
+/// ⚠️ 2026-12-09 修（Dot 查出的回归）：`inputSchema` **必须给**，不能省。
+/// MCP 协议要求 `tools/list` 每一项都有合法 `inputSchema`，DSH 会先校验整份工具表，
+/// 一条不合格就**整批不注册** —— 我第一版让 4 个非驻留工具不带 schema，
+/// 结果 UC 全部工具在宿主里消失了（`mcp__unified-console-v4__*` 一个都没有）。
+/// 「手喂 JSON 有回复」只证明 stdio 通，不证明工具表合规。
+///
+/// 所以瘦的只是**内容**不是**结构**：schema 仍然合法（`type: object`），
+/// 但每个参数只留名字和类型，不带 description 长文；完整说明走 `tool_schema({name})`。
 fn slim_tool(def: &Value) -> Value {
     let name = def.get("name").cloned().unwrap_or(Value::Null);
     let desc = def.get("description").and_then(|v| v.as_str()).unwrap_or("");
@@ -131,17 +139,48 @@ fn slim_tool(def: &Value) -> Value {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let param_names: Vec<Value> = schema
-        .and_then(|s| s.get("properties"))
-        .and_then(|v| v.as_object())
-        .map(|m| m.keys().map(|k| Value::String(k.clone())).collect())
-        .unwrap_or_default();
+
+    // 每个参数只留 name + type（外加 enum 这类取值约束），不带 description。
+    // 这样模型能照着调，但看不到长篇说明 —— 说明在 tool_schema 里。
+    let mut props = serde_json::Map::new();
+    if let Some(src) = schema.and_then(|s| s.get("properties")).and_then(|v| v.as_object()) {
+        for (k, v) in src {
+            let mut slim = serde_json::Map::new();
+            for key in ["type", "enum", "items"] {
+                if let Some(val) = v.get(key) {
+                    slim.insert(key.to_string(), val.clone());
+                }
+            }
+            if slim.is_empty() {
+                slim.insert("type".to_string(), json!("string"));
+            }
+            props.insert(k.clone(), Value::Object(slim));
+        }
+    }
+
+    // 先把参数名列出来（props 下面还要用，不能在 json! 里被 move）
+    let param_names: Vec<Value> = props.keys().map(|k| Value::String(k.clone())).collect();
+    let brief = brief_of(desc);
+
+    // ⚠️ 字段别重复：description / brief / schemaOnDemand 三处都在写同一句摘要和同一个工具名，
+    // 瘦目录因此比完整目录还大（实测 7011 > 6436）。协议只要求 name + description + inputSchema，
+    // 摘要已经在 description 里，`params` 也跟 properties 的键重复 —— 只留必要字段。
     json!({
         "name": name,
-        "brief": brief_of(desc),
-        "required": required,
+        "description": format!(
+            "{}（完整参数说明：{}({{name:\"{}\"}})）",
+            brief,
+            TOOL_SCHEMA_NAME,
+            name.as_str().unwrap_or("")
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": Value::Object(props),
+            "required": required,
+        },
+        // 供程序化判断「这个工具的详情在别处」，模型读 description 就够了
+        "slim": true,
         "params": param_names,
-        "schemaOnDemand": format!("{TOOL_SCHEMA_NAME}({{name:\"{}\"}})", name.as_str().unwrap_or("")),
     })
 }
 
@@ -628,7 +667,8 @@ mod tests {
                 .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
                 .unwrap_or_default();
             let got: Vec<&str> = s
-                .get("required")
+                .get("inputSchema")
+                .and_then(|sc| sc.get("required"))
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
                 .unwrap_or_default();
@@ -639,18 +679,67 @@ mod tests {
         assert!(checked > 0, "没有任何非驻留工具被检查，这条测试形同虚设");
     }
 
-    /// 驻留工具必须带完整 inputSchema；非驻留的必须不带（否则瘦目录白做）。
+    /// **协议合规（2026-12-09 回归的护栏）**：每一项都必须有合法的 `inputSchema`。
+    ///
+    /// 缺了这一条，DSH 校验整份工具表时一条不合格就**整批不注册**，
+    /// UC 全部工具在宿主里消失，而手喂 JSON 仍然有回复（stdio 是通的）—— 极难定位。
+    #[test]
+    fn every_tool_has_valid_input_schema() {
+        let list = tools_list_response("fish", &root());
+        assert!(!list.is_empty(), "tools/list 不能为空");
+        for t in &list {
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("<无 name>");
+            let schema = t
+                .get("inputSchema")
+                .unwrap_or_else(|| panic!("{name} 缺 inputSchema —— MCP 协议必填，缺了宿主整批不注册"));
+            assert_eq!(
+                schema.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "{name} 的 inputSchema.type 必须是 object"
+            );
+            assert!(
+                schema.get("properties").map(|v| v.is_object()).unwrap_or(false),
+                "{name} 的 inputSchema.properties 必须是对象"
+            );
+            assert!(
+                schema.get("required").map(|v| v.is_array()).unwrap_or(false),
+                "{name} 的 inputSchema.required 必须是数组"
+            );
+            // description 也不能缺，宿主要拿它当工具说明
+            assert!(
+                t.get("description").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
+                "{name} 缺 description"
+            );
+        }
+    }
+
+    /// 驻留工具带完整 schema（参数带 description）；非驻留的 schema 合法但参数没有 description。
     #[test]
     fn resident_full_others_slim() {
         let list = tools_list_response("fish", &root());
         for t in &list {
             let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let has_schema = t.get("inputSchema").is_some();
+            let props = t
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
             if RESIDENT_TOOLS.contains(&name) {
-                assert!(has_schema, "驻留工具 {name} 应该带完整 inputSchema");
+                // 驻留：至少有一个参数带 description（完整定义）
+                let has_desc = props
+                    .values()
+                    .any(|p| p.get("description").and_then(|v| v.as_str()).is_some());
+                assert!(has_desc || props.is_empty(), "驻留工具 {name} 应带完整参数说明");
             } else {
-                assert!(!has_schema, "非驻留工具 {name} 不该带 inputSchema");
-                assert!(t.get("brief").and_then(|v| v.as_str()).is_some(), "{name} 缺 brief");
+                // 非驻留：schema 合法，但参数不该带 description（那才是省下来的部分）
+                for (k, p) in &props {
+                    assert!(
+                        p.get("description").is_none(),
+                        "非驻留工具 {name} 的参数 {k} 不该带 description（详情走 tool_schema）"
+                    );
+                }
+                assert_eq!(t.get("slim").and_then(|v| v.as_bool()), Some(true), "{name} 应标记 slim");
             }
         }
     }
