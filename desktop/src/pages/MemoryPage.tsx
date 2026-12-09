@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ChevronDown,
+  ChevronUp,
   Clock,
   ExternalLink,
   History,
@@ -18,6 +20,7 @@ import {
   fetchHandoverItems,
   fetchPoolItems,
   openExternalPath,
+  requestBackend,
   saveMemoryLifecycleConfig,
   triggerMemoryMaintTask,
 } from '../api/client';
@@ -70,6 +73,98 @@ const POOL_KIND_LABELS: Record<PoolKind, string> = {
 
 const POOL_KINDS: PoolKind[] = ['pitfall', 'work', 'fact', 'todo', 'rule', 'said'];
 
+// 维护任务：字段照 `rust/crates/console-memory/src/tasks.rs` 的 `get_task`（GET /tasks 的
+// `tasks[]` 就是这个形状）。state 的取值见 tasks.rs：claimable / in_progress / pending_apply /
+// done / failed / cancelled。
+interface MaintTask {
+  id: string;
+  kind: string;
+  state: string;
+  total: number;
+  createdAt: number;
+  finishedAt?: number | null;
+  error?: string | null;
+}
+
+const MAINT_KIND_LABELS: Record<string, string> = { digest: '竞争档消化', dream: '静态层做梦' };
+
+// 历史版本：形状照 `rust/crates/console-memory/src/buckets.rs:475` 的 `list_versions`
+// （current 取 memos 表，history 取 memos_history 表）。
+interface MemoVersion {
+  version: number;
+  topic: string;
+  content: string;
+  status: string;
+  archivedAt?: number;
+  reason?: string | null;
+}
+
+const MAINT_STATE_LABELS: Record<string, string> = {
+  claimable: '待领取',
+  in_progress: '进行中',
+  pending_apply: '待落库',
+  done: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+function formatMaintTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function fetchMaintTasks(): Promise<{ ok: boolean; tasks: MaintTask[]; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; tasks?: MaintTask[]; error?: string }>('memory', '/tasks', {
+    timeoutMs: 4000,
+  });
+  if (!res.ok) return { ok: false, tasks: [], error: res.data?.error ?? res.error ?? `HTTP ${res.status}` };
+  const tasks = Array.isArray(res.data?.tasks) ? res.data!.tasks : [];
+  return { ok: true, tasks };
+}
+
+async function restoreMemoVersion(
+  which: 'user' | 'agent',
+  memoId: number,
+  version: number,
+  owner: string,
+): Promise<{ ok: boolean; version?: number; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; version?: number; error?: string }>(
+    'memory',
+    `/bucket/${which}/restore?agent=${encodeURIComponent(owner)}`,
+    { method: 'POST', body: { id: memoId, version }, withInternalToken: true, timeoutMs: 5000 },
+  );
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? `HTTP ${res.status}` };
+  }
+  return { ok: true, version: res.data?.version };
+}
+
+async function fetchMemoVersions(
+  which: 'user' | 'agent',
+  memoId: number,
+  owner: string,
+): Promise<{ ok: boolean; currentVersion?: number; history: MemoVersion[]; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    current?: { version?: number };
+    history?: MemoVersion[];
+    error?: string;
+  }>('memory', `/bucket/${which}/versions?agent=${encodeURIComponent(owner)}&id=${memoId}`, {
+    withInternalToken: true,
+    timeoutMs: 4000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, history: [], error: res.data?.error ?? res.error ?? `HTTP ${res.status}` };
+  }
+  return {
+    ok: true,
+    currentVersion: typeof res.data?.current?.version === 'number' ? res.data.current.version : undefined,
+    history: Array.isArray(res.data?.history) ? res.data!.history : [],
+  };
+}
+
 export function MemoryPage({
   navCollapsed,
   initialPermanentMember,
@@ -84,6 +179,10 @@ export function MemoryPage({
   const [subView, setSubView] = useState<'graph' | 'pool' | 'handover'>('graph');
   const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
   const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
+  // ⚠️ 2026-12-09：后端真实总数（/list?categories=1 的 n）。items 只拉了每类目 50 条，
+  //    成员卡要显示真实总数而不是「已拉取条数」（实测 dsh-vrchatwork 146 条只返 50）。
+  const [handoverTotals, setHandoverTotals] = useState<Record<string, number>>({});
+  const [handoverTotal, setHandoverTotal] = useState(0);
 
   // Refresh only the visible list, not the graph projection. Do not replace
   // previous results on a temporary outage or after leaving the tab.
@@ -96,11 +195,18 @@ export function MemoryPage({
       inFlight = true;
       try {
         if (subView === 'pool') {
-          const result = await fetchPoolItems(300);
+          // ⚠️ 2026-12-09：后端 pool.rs:156 是 clamp(1,200)，实测传 300 只返 200 条。
+          //    原先这里传 300 属于「要了拿不到」，改成跟后端上限一致的 200。
+          //    想真拿到 300 条得放开后端上限（那条留给老大定，没擅自改）。
+          const result = await fetchPoolItems(200);
           if (!cancelled && result.live) setPoolItems(result.items);
         } else {
           const result = await fetchHandoverItems();
-          if (!cancelled && result.live) setHandoverItems(result.items);
+          if (!cancelled && result.live) {
+            setHandoverItems(result.items);
+            setHandoverTotals(result.totals);
+            setHandoverTotal(result.total);
+          }
         }
       } finally {
         inFlight = false;
@@ -116,13 +222,61 @@ export function MemoryPage({
       document.removeEventListener('visibilitychange', refreshOnReturn);
     };
   }, [subView]);
-  const [metricsExpanded, setMetricsExpanded] = useState(true);
+  // 默认收起：展开态 268px 浮岛会盖住图谱左上角一片节点（老大 2026-12-09 指出）。
+  // 形态对齐右侧永久层：收起是胶囊按钮，展开是浮岛/侧栏。
+  //
+  // ⚠️ 折叠偏好持久化（W3C APG disclosure 的做法）：用户收起一次就该一直收着，
+  //    否则每次开页面它又弹出来挡住图谱，等于「收起」这个动作白做了。
+  //    key 带布局版本号 —— 以后改浮岛形态时，旧偏好自动作废不会错配。
+  const METRICS_PREF_KEY = 'uc.memory.metricsExpanded.v1';
+  const [metricsExpanded, setMetricsExpanded] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(METRICS_PREF_KEY) === '1';
+    } catch {
+      // 沙箱/隐私模式下 localStorage 可能不可用，退回默认收起，不阻断渲染
+      return false;
+    }
+  });
+  const toggleMetrics = () => {
+    setMetricsExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(METRICS_PREF_KEY, next ? '1' : '0');
+      } catch {
+        // 存不了就只在本次会话内生效，不报错打断用户
+      }
+      return next;
+    });
+  };
   const [sinkDraft, setSinkDraft] = useState(runtimeMetrics.sinkPct);
-  const [needDraft, setNeedDraft] = useState(runtimeMetrics.refineNoteCount);
+  // ⚠️ 2026-12-09：条数输入存**文本**草稿而不是数字。
+  // 数字 state 没法表达「用户刚清空」这个中间态，只能在 onChange 里强行补值，
+  // 结果就是删一个字符就弹回 100。改成保存时才解析 + 校验。
+  const [needText, setNeedText] = useState(String(runtimeMetrics.refineNoteCount));
+  const [savingCfg, setSavingCfg] = useState(false);
+  const needParsed = Number(needText);
+  const needInvalid =
+    needText.trim() === '' || !Number.isInteger(needParsed) || needParsed < 10 || needParsed > 500;
 
+  // ⚠️ 2026-12-09 修：草稿只跟随后端值「真的变了」的那一刻，不跟随后端对象的身份。
+  // 原先依赖 [runtimeMetrics.sinkPct, refineNoteCount]：父组件每 4s 轮询都
+  // setMemoryMetrics(新对象)，一旦后端返回值跟草稿不一致（比如拖到一半还没保存、
+  // 或保存失败），effect 就会把用户正拖着的滑块静默弹回旧值。
+  // 现在记下上次同步过的后端值，只有它变了才覆盖草稿 —— 用户拖动期间后端不变 ⇒ 不冲。
+  const syncedMetricsRef = useRef({
+    sinkPct: runtimeMetrics.sinkPct,
+    refineNoteCount: runtimeMetrics.refineNoteCount,
+  });
   useEffect(() => {
-    setSinkDraft(runtimeMetrics.sinkPct);
-    setNeedDraft(runtimeMetrics.refineNoteCount);
+    const prev = syncedMetricsRef.current;
+    if (prev.sinkPct !== runtimeMetrics.sinkPct) {
+      syncedMetricsRef.current.sinkPct = runtimeMetrics.sinkPct;
+      setSinkDraft(runtimeMetrics.sinkPct);
+    }
+    if (prev.refineNoteCount !== runtimeMetrics.refineNoteCount) {
+      syncedMetricsRef.current.refineNoteCount = runtimeMetrics.refineNoteCount;
+      setNeedText(String(runtimeMetrics.refineNoteCount));
+    }
   }, [runtimeMetrics.sinkPct, runtimeMetrics.refineNoteCount]);
 
   // Right Permanent-Layer Island
@@ -131,9 +285,128 @@ export function MemoryPage({
   const [selectedMemberId, setSelectedMemberId] = useState<OfficeMember['id'] | null>(
     initialPermanentMember ?? members[0]?.id ?? null,
   );
-  const [historyMemoId, setHistoryMemoId] = useState<number | null>(null);
+  // ⚠️ 2026-12-09：存 uid（owner:id）不用裸 id，避免跨桶撞号
+  const [historyMemoId, setHistoryMemoId] = useState<string | null>(null);
   const [maintOpen, setMaintOpen] = useState(false);
   const [activeReaderNode, setActiveReaderNode] = useState<GraphMemoryNode | null>(null);
+
+  // 维护任务列表：真实数据来自 GET /tasks，不再有硬编码演示记录。
+  const [maintTasks, setMaintTasks] = useState<MaintTask[]>([]);
+  const [maintLoading, setMaintLoading] = useState(false);
+  const [maintError, setMaintError] = useState<string | null>(null);
+
+  // 永久层历史版本：真实数据来自 GET /bucket/:which/versions。
+  const [histVersions, setHistVersions] = useState<MemoVersion[] | null>(null);
+  const [histCurrentVersion, setHistCurrentVersion] = useState<number | null>(null);
+  const [histLoading, setHistLoading] = useState(false);
+  const [histError, setHistError] = useState<string | null>(null);
+  const [pendingRestore, setPendingRestore] = useState<{ memo: PermanentMemo; version: MemoVersion } | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  // 恢复成功后后端库里已换成正文本，但父组件的 permanentMemos 不会立刻重拉，
+  // 这里用本地覆盖显示刚写进去的那份内容，避免面板继续展示旧正文。
+  // ⚠️ 2026-12-09：键用 uid（owner:id）不用裸 id —— user 桶和 agent 桶的 id 各自从 1 起，
+  //    裸 id 撞号时会把 A 桶的正文显示到 B 桶条目上。调后端仍用 memo.id（真 id）。
+  //    version 允许 null：后端 restore 响应没带版本号时如实标「未知」，不猜一个数出来。
+  const [memoOverrides, setMemoOverrides] = useState<Record<string, { content: string; version: number | null }>>({});
+
+  // 打开维护面板时拉一次真实的维护任务列表（GET /tasks）。
+  useEffect(() => {
+    if (!maintOpen) {
+      return;
+    }
+    let cancelled = false;
+    setMaintLoading(true);
+    setMaintError(null);
+    void (async () => {
+      const r = await fetchMaintTasks();
+      if (cancelled) return;
+      setMaintLoading(false);
+      if (r.ok) {
+        setMaintTasks(r.tasks);
+        setMaintError(null);
+      } else {
+        // 失败不清空上一次拿到的真实列表，但要如实标出这是旧数据。
+        setMaintError(r.error ?? '维护任务读取失败');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [maintOpen]);
+
+  async function reloadMaintTasks() {
+    setMaintLoading(true);
+    setMaintError(null);
+    const r = await fetchMaintTasks();
+    setMaintLoading(false);
+    if (r.ok) setMaintTasks(r.tasks);
+    else setMaintError(r.error ?? '维护任务读取失败');
+  }
+
+  // 展开某个永久条目的历史版本时，拉真实版本表（GET /bucket/:which/versions）。
+  useEffect(() => {
+    if (historyMemoId === null) {
+      setHistVersions(null);
+      setHistError(null);
+      setHistLoading(false);
+      setHistCurrentVersion(null);
+      return;
+    }
+    const memo = permanentMemos.find((m) => m.uid === historyMemoId);
+    if (!memo) {
+      setHistVersions(null);
+      return;
+    }
+    const which: 'user' | 'agent' = memo.owner === 'shared' ? 'user' : 'agent';
+    const ownerAgent = which === 'user' ? (members[0]?.id ?? 'unclaimed') : memo.owner;
+    let cancelled = false;
+    setHistLoading(true);
+    setHistError(null);
+    setHistVersions(null);
+    void (async () => {
+      const r = await fetchMemoVersions(which, memo.id, ownerAgent);
+      if (cancelled) return;
+      setHistLoading(false);
+      if (r.ok) {
+        setHistVersions(r.history);
+        setHistCurrentVersion(r.currentVersion ?? null);
+      } else {
+        setHistError(r.error ?? '历史版本读取失败');
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [historyMemoId, permanentMemos, members]);
+
+  async function handleConfirmRestore() {
+    if (!pendingRestore || restoring) return;
+    const { memo, version } = pendingRestore;
+    const which: 'user' | 'agent' = memo.owner === 'shared' ? 'user' : 'agent';
+    const ownerAgent = which === 'user' ? (members[0]?.id ?? 'unclaimed') : memo.owner;
+    setRestoring(true);
+    const r = await restoreMemoVersion(which, memo.id, version.version, ownerAgent);
+    setRestoring(false);
+    if (!r.ok) {
+      // ⚠️ 2026-12-09 修：失败后必须关掉确认弹窗。
+      // 原先只弹通知、弹窗留着 ⇒ 用户以为没点中会接着点「确认恢复」，
+      // 而后端 restore 是破坏性的（每次都先 archive_history 归档当前正文再写回），
+      // 反复失败会堆出一串无用的归档版本。要重试得重新从历史列表里选一遍。
+      setPendingRestore(null);
+      onNotify(`恢复失败：${r.error || '记忆库离线'}（未改动当前正文，可重新选择版本再试）`);
+      return;
+    }
+    // ⚠️ 2026-12-09 修：成功后用后端返回的版本号，不再拿 version.version+1 猜。
+    // 后端写回的是「归档当前正文之后」生成的新版本，r.version 缺失时猜出来的数会跟
+    // 界面上「当前 v?」对不上，反而让用户以为版本错乱。
+    setMemoOverrides((prev) => ({
+      ...prev,
+      [memo.uid]: { content: version.content, version: r.version ?? null },
+    }));
+    onNotify(`已将「${memo.topic}」恢复到 v${version.version}（当前 v${r.version ?? '未知'}）`);
+    setPendingRestore(null);
+    setHistoryMemoId(null);
+  }
 
   // Pool filter & sort state
   const [selectedKinds, setSelectedKinds] = useState<PoolKind[]>([]);
@@ -155,14 +428,26 @@ export function MemoryPage({
     }
   }, [initialPermanentMember]);
 
+  // ⚠️ 2026-12-09 修：Esc 按层级只关最上层。
+  // 原先只有 activeReaderNode 挂监听、且不分层级 —— 恢复确认弹窗叠在阅读弹窗上时
+  // 按 Esc 关的是阅读弹窗（先注册的那个），确认弹窗留在屏幕上；
+  // 单独开确认弹窗时更是完全没反应（它压根没挂 Esc）。
+  // 层级：恢复确认（破坏性，要按 Esc 等同取消）> 阅读弹窗。
+  const anyModalOpen = Boolean(pendingRestore || activeReaderNode);
   useEffect(() => {
-    if (!activeReaderNode) return;
+    if (!anyModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setActiveReaderNode(null);
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (pendingRestore) {
+        if (!restoring) setPendingRestore(null);
+      } else if (activeReaderNode) {
+        setActiveReaderNode(null);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [activeReaderNode]);
+  }, [anyModalOpen, pendingRestore, activeReaderNode, restoring]);
 
   const visiblePermanentMemos = useMemo(() => {
     if (permSharedMode) return permanentMemos.filter((m) => m.owner === 'shared');
@@ -188,12 +473,13 @@ export function MemoryPage({
   }, [poolItems, selectedKinds, sortBy, poolSearch]);
 
   const handoverAgentCounts = useMemo(() => {
-    const map: Record<string, number> = { all: handoverItems.length };
+    // all 用后端真实总数；按作者的计数后端没提供，只能从已拉取的那批算（每类目 50 条）
+    const map: Record<string, number> = { all: handoverTotal || handoverItems.length };
     for (const h of handoverItems) {
       map[h.authorId] = (map[h.authorId] ?? 0) + 1;
     }
     return map;
-  }, [handoverItems]);
+  }, [handoverItems, handoverTotal]);
 
   const handoverWorkspaces = useMemo(() => {
     const counts = new Map<string, number>();
@@ -201,8 +487,13 @@ export function MemoryPage({
       if (handoverAgent !== 'all' && h.authorId !== handoverAgent) continue;
       counts.set(h.workspace, (counts.get(h.workspace) ?? 0) + 1);
     }
-    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [handoverItems, handoverAgent]);
+    // ⚠️ 2026-12-09：成员卡数字改用后端真实 n（handoverTotals），
+    //    原来用已拉取条数 ⇒ dsh-vrchatwork 后端 146 条只显示 50。
+    //    只在「全部作者」时用真实总数；选了某个作者后后端没给按作者的总数，仍用已拉取数。
+    return Array.from(counts.entries())
+      .map(([ws, loaded]) => [ws, handoverAgent === 'all' ? (handoverTotals[ws] ?? loaded) : loaded] as [string, number])
+      .sort((a, b) => b[1] - a[1]);
+  }, [handoverItems, handoverAgent, handoverTotals]);
 
   const filteredHandovers = useMemo(() => {
     const q = handoverSearch.trim().toLowerCase();
@@ -267,7 +558,7 @@ export function MemoryPage({
   }
 
   return (
-    <div style={{ position: 'fixed', inset: 0, zIndex: 10, pointerEvents: 'none' }}>
+    <div style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-page)', pointerEvents: 'none' }}>
       {/* Top-Center Floating Sub-View Switcher with Smooth Sliding Pill */}
       <div
         className="glass-island enter-top-center"
@@ -277,11 +568,11 @@ export function MemoryPage({
           left: '50%',
           transform: 'translateX(-50%)',
           padding: 4,
-          borderRadius: 999,
+          borderRadius: 'var(--radius-pill)',
           display: 'inline-flex',
           alignItems: 'center',
           gap: 3,
-          zIndex: 35,
+          zIndex: 'var(--z-view-switch)',
           pointerEvents: 'auto',
         }}
       >
@@ -293,7 +584,7 @@ export function MemoryPage({
               bottom: 0,
               left: subView === 'graph' ? '0%' : subView === 'pool' ? '33.333%' : '66.666%',
               width: '33.333%',
-              borderRadius: 999,
+              borderRadius: 'var(--radius-pill)',
               background: 'var(--surface-chip-active)',
               boxShadow: 'inset 0 1px 0 var(--specular-top)',
               transition: 'left 0.26s var(--spring)',
@@ -302,21 +593,21 @@ export function MemoryPage({
           />
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('graph')}
           >
             向量图谱
           </button>
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('pool')}
           >
             竞争档
           </button>
           <button
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 1, color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('handover')}
           >
             交接
@@ -324,18 +615,23 @@ export function MemoryPage({
         </div>
 
         <button
+          type="button"
           className={`icon-btn composer-chip ${maintOpen ? 'active' : ''}`}
           style={{ width: 28, height: 28, borderRadius: 999 }}
+          aria-label="消化与做梦维护任务"
+          aria-expanded={maintOpen}
+          aria-controls="uc-maint-panel"
           title="消化与做梦维护任务"
           onClick={() => setMaintOpen((v) => !v)}
         >
-          <Sparkles size={13} />
+          <Sparkles size={13} aria-hidden />
         </button>
       </div>
 
       {/* Compact Maintenance (Digestion & Dreaming) Popover */}
       {maintOpen && (
         <div
+          id="uc-maint-panel"
           className="glass-island-strong enter-top-center"
           style={{
             position: 'fixed',
@@ -343,7 +639,7 @@ export function MemoryPage({
             left: '50%',
             width: 340,
             padding: 14,
-            zIndex: 45,
+            zIndex: 'var(--z-panel)',
             pointerEvents: 'auto',
             display: 'flex',
             flexDirection: 'column',
@@ -363,6 +659,8 @@ export function MemoryPage({
               onClick={async () => {
                 const r = await triggerMemoryMaintTask('digest');
                 onNotify(r.ok ? '已创建竞争档消化任务' : `创建失败：${r.error || '记忆库离线'}`);
+                // 不论成败都重拉一次：失败时也要让面板显示的是后端真实状态。
+                await reloadMaintTasks();
               }}
             >
               触发消化
@@ -373,6 +671,7 @@ export function MemoryPage({
               onClick={async () => {
                 const r = await triggerMemoryMaintTask('dream');
                 onNotify(r.ok ? '已创建静态层做梦任务' : `创建失败：${r.error || '记忆库离线'}`);
+                await reloadMaintTasks();
               }}
             >
               触发做梦
@@ -392,25 +691,33 @@ export function MemoryPage({
               max={80}
               step={1}
               value={sinkDraft}
+              aria-label="沉降红线阈值"
+              aria-valuetext={`${sinkDraft}%`}
               onChange={(e) => setSinkDraft(Number(e.target.value))}
               style={{ width: '100%', accentColor: '#f87171', cursor: 'pointer' }}
             />
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12, gap: 10 }}>
               <span style={{ color: 'var(--text-secondary)' }}>触发提炼整理条数</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {/* ⚠️ 2026-12-09 修：改成存文本草稿，保存时才解析校验。
+                    原先 onChange 里 `Number(v) || 100` 会在清空输入框的瞬间把它顶回 100，
+                    用户根本没法删掉重打（删一个字符就弹回 100）。 */}
                 <input
                   type="number"
                   min={10}
                   max={500}
-                  value={needDraft}
-                  onChange={(e) => setNeedDraft(Math.max(10, Math.min(500, Number(e.target.value) || 100)))}
+                  value={needText}
+                  aria-label="触发提炼整理条数"
+                  aria-invalid={needInvalid}
+                  aria-describedby="uc-need-hint"
+                  onChange={(e) => setNeedText(e.target.value)}
                   className="mono"
                   style={{
                     width: 66,
                     padding: '4px 8px',
                     borderRadius: 8,
                     background: 'rgba(255,255,255,0.06)',
-                    border: '1px solid var(--border-glass)',
+                    border: `1px solid ${needInvalid ? 'var(--accent-red)' : 'var(--border-glass)'}`,
                     color: 'var(--text-primary)',
                     fontSize: 12,
                     textAlign: 'right',
@@ -419,11 +726,24 @@ export function MemoryPage({
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>条</span>
               </div>
             </div>
+            {needInvalid && (
+              <span id="uc-need-hint" style={{ fontSize: 10.5, color: 'var(--accent-red)' }}>
+                请输入 10–500 之间的整数
+              </span>
+            )}
             <button
               className="primary-btn"
               style={{ marginTop: 2, padding: '6px 12px', fontSize: 12, width: '100%' }}
+              disabled={needInvalid || savingCfg}
               onClick={async () => {
-                const res = await saveMemoryLifecycleConfig(sinkDraft, needDraft);
+                if (needInvalid || savingCfg) return;
+                setSavingCfg(true);
+                const res = await saveMemoryLifecycleConfig(sinkDraft, needParsed);
+                setSavingCfg(false);
+                // ⚠️ 2026-12-09 修：保存成功后把后端实际落的值写回草稿，
+                // 否则后端 clamp 后的值跟界面显示的会不一致（存的是 8、后端夹成 10）。
+                setSinkDraft(res.sinkPct);
+                setNeedText(String(res.refineNoteCount));
                 onUpdateRuntimeMetrics({
                   ...runtimeMetrics,
                   sinkPct: res.sinkPct,
@@ -432,23 +752,46 @@ export function MemoryPage({
                 onNotify(
                   res.persistedToBackend
                     ? `已保存：沉降红线 ${res.sinkPct}% · 触发整理 ${res.refineNoteCount} 条`
-                    : `已本地生效：红线 ${res.sinkPct}% · 触发 ${res.refineNoteCount} 条（切 Rust 后端后持久同步）`,
+                    : `⚠️ 仅本地生效：红线 ${res.sinkPct}% · 触发 ${res.refineNoteCount} 条（后端未持久化，重启后会丢）`,
                 );
               }}
             >
-              保存沉降与整理配置
+              {savingCfg ? '保存中…' : '保存沉降与整理配置'}
             </button>
           </div>
           <div className="hairline" />
-          {[
-            { kind: '做梦回看', state: '待领取 · 2 条静态层候选', time: '今天 14:20' },
-            { kind: '竞争档消化', state: '已完成 · 合并 6 条', time: '昨天 22:10' },
-          ].map((j, i) => (
+          {/* 真实维护任务：数据源 GET /tasks（后端 tasks::list_tasks）。加载/空/错误三态都要说清楚。 */}
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5 }}>
+            <span style={{ color: 'var(--text-secondary)' }}>维护任务</span>
+            <button
+              className="ghost-btn"
+              style={{ padding: '1px 8px', fontSize: 10.5 }}
+              onClick={() => void reloadMaintTasks()}
+              disabled={maintLoading}
+            >
+              {maintLoading ? '刷新中…' : '刷新'}
+            </button>
+          </div>
+          {maintLoading && maintTasks.length === 0 && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px' }}>正在读取维护任务…</div>
+          )}
+          {!maintLoading && maintError && (
+            <div style={{ fontSize: 11.5, color: 'var(--accent-red)', padding: '6px 2px', lineHeight: 1.5 }}>
+              维护任务读取失败：{maintError}
+              {maintTasks.length > 0 && <div style={{ color: 'var(--text-muted)' }}>下面是上次成功读到的记录。</div>}
+            </div>
+          )}
+          {!maintError && !maintLoading && maintTasks.length === 0 && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px', lineHeight: 1.5 }}>
+              暂无维护任务。点上面的「触发消化」或「触发做梦」后，这里会显示后端真实排队的任务。
+            </div>
+          )}
+          {maintTasks.map((t) => (
             <div
-              key={i}
+              key={t.id}
               style={{
                 padding: '8px 10px',
-                borderRadius: 12,
+                borderRadius: 'var(--radius-control)',
                 background: 'rgba(255,255,255,0.035)',
                 border: '1px solid var(--hairline)',
                 display: 'flex',
@@ -457,13 +800,21 @@ export function MemoryPage({
               }}
             >
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                <span>{j.kind}</span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <span>{MAINT_KIND_LABELS[t.kind] ?? t.kind}</span>
+                <span
+                  className="mono"
+                  style={{ fontSize: 11, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                >
                   <Clock size={10} />
-                  {j.time}
+                  {formatMaintTime(t.createdAt)}
                 </span>
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{j.state}</div>
+              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                {MAINT_STATE_LABELS[t.state] ?? t.state}
+                {t.total > 0 ? ` · ${t.total} 条候选` : ''}
+                {t.error ? ` · ${t.error}` : ''}
+              </div>
+              <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t.id}</div>
             </div>
           ))}
         </div>
@@ -523,7 +874,7 @@ export function MemoryPage({
               className="glass-island enter-top"
               style={{
                 padding: '10px 14px',
-                borderRadius: 18,
+                borderRadius: 'var(--radius-card)',
                 display: 'flex',
                 flexWrap: 'wrap',
                 alignItems: 'center',
@@ -541,7 +892,7 @@ export function MemoryPage({
                       onClick={() => toggleKind(k)}
                       style={{
                         padding: '4px 10px',
-                        borderRadius: 999,
+                        borderRadius: 'var(--radius-pill)',
                         fontSize: 12,
                         background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                         border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
@@ -561,7 +912,7 @@ export function MemoryPage({
                     alignItems: 'center',
                     gap: 6,
                     padding: '4px 10px',
-                    borderRadius: 999,
+                    borderRadius: 'var(--radius-pill)',
                     background: 'rgba(255,255,255,0.04)',
                     border: '1px solid var(--border-glass)',
                   }}
@@ -586,7 +937,7 @@ export function MemoryPage({
                   title={`点击定位到热度 < ${sinkPct}% 红线警示区`}
                   style={{
                     padding: '4px 9px',
-                    borderRadius: 999,
+                    borderRadius: 'var(--radius-pill)',
                     fontSize: 11.5,
                     background: lowHeatPool.length > 0 ? 'var(--accent-red-bg)' : 'var(--surface-subtle)',
                     border: lowHeatPool.length > 0 ? '1px solid var(--accent-red-border)' : '1px solid var(--border-glass)',
@@ -632,10 +983,24 @@ export function MemoryPage({
                   <article
                     key={item.id}
                     className="glass-island pool-card"
-                    onClick={() => setExpandedPoolId(expanded ? null : item.id)}
+                    // ⚠️ 2026-12-09 修：原先是裸 article onClick —— 键盘完全无法展开/收起长文本。
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={expanded}
+                    onClick={() => {
+                      // 拖选文字时不触发展开（APG disclosure-card 的做法）
+                      if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                      setExpandedPoolId(expanded ? null : item.id);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setExpandedPoolId(expanded ? null : item.id);
+                      }
+                    }}
                     style={{
                       padding: '13px 16px',
-                      borderRadius: 18,
+                      borderRadius: 'var(--radius-card)',
                       cursor: 'pointer',
                     }}
                   >
@@ -647,7 +1012,7 @@ export function MemoryPage({
                         <span
                           style={{
                             padding: '1px 7px',
-                            borderRadius: 999,
+                            borderRadius: 'var(--radius-pill)',
                             background: 'rgba(255,255,255,0.06)',
                             fontSize: 11,
                           }}
@@ -699,10 +1064,23 @@ export function MemoryPage({
                       <article
                         key={item.id}
                         className="pool-card low-heat"
-                        onClick={() => setExpandedPoolId(expanded ? null : item.id)}
+                        // ⚠️ 2026-12-09 修：补键盘可达（同上）
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={expanded}
+                        onClick={() => {
+                          if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                          setExpandedPoolId(expanded ? null : item.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setExpandedPoolId(expanded ? null : item.id);
+                          }
+                        }}
                         style={{
                           padding: '13px 16px',
-                          borderRadius: 18,
+                          borderRadius: 'var(--radius-card)',
                           cursor: 'pointer',
                           background: 'var(--accent-red-bg)',
                           backdropFilter: 'var(--blur-glass)',
@@ -719,7 +1097,7 @@ export function MemoryPage({
                             <span
                               style={{
                                 padding: '1px 7px',
-                                borderRadius: 999,
+                                borderRadius: 'var(--radius-pill)',
                                 background: 'var(--accent-red-bg)',
                                 color: 'var(--text-danger-soft)',
                                 fontSize: 11,
@@ -792,7 +1170,7 @@ export function MemoryPage({
               className="glass-island enter-top"
               style={{
                 padding: '12px 14px',
-                borderRadius: 18,
+                borderRadius: 'var(--radius-card)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 10,
@@ -873,7 +1251,7 @@ export function MemoryPage({
                     onClick={() => setHandoverWs('all')}
                     style={{
                       padding: '3px 10px',
-                      borderRadius: 999,
+                      borderRadius: 'var(--radius-pill)',
                       fontSize: 11.5,
                       background: handoverWs === 'all' ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                       border: handoverWs === 'all' ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
@@ -891,7 +1269,7 @@ export function MemoryPage({
                         onClick={() => setHandoverWs(active ? 'all' : ws)}
                         style={{
                           padding: '3px 10px',
-                          borderRadius: 999,
+                          borderRadius: 'var(--radius-pill)',
                           fontSize: 11.5,
                           background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                           border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
@@ -910,7 +1288,7 @@ export function MemoryPage({
                     alignItems: 'center',
                     gap: 6,
                     padding: '4px 10px',
-                    borderRadius: 999,
+                    borderRadius: 'var(--radius-pill)',
                     background: 'rgba(255,255,255,0.04)',
                     border: '1px solid var(--border-glass)',
                   }}
@@ -949,10 +1327,23 @@ export function MemoryPage({
                     <article
                       key={h.id}
                       className="glass-island glass-card-hover"
-                      onClick={() => void openHandoverReader(h)}
+                      // ⚠️ 2026-12-09 修：原先是裸 article onClick —— 交接条目全靠鼠标点开，
+                      // 键盘用户一条都读不了。补 role/tabIndex/Enter+Space。
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                        void openHandoverReader(h);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void openHandoverReader(h);
+                        }
+                      }}
                       style={{
                         padding: '14px 18px',
-                        borderRadius: 18,
+                        borderRadius: 'var(--radius-card)',
                         cursor: 'pointer',
                         display: 'flex',
                         flexDirection: 'column',
@@ -988,7 +1379,7 @@ export function MemoryPage({
                           <span
                             style={{
                               padding: '1px 8px',
-                              borderRadius: 999,
+                              borderRadius: 'var(--radius-pill)',
                               background: 'rgba(159,202,255,0.1)',
                               border: '1px solid rgba(159,202,255,0.2)',
                               color: 'var(--accent-blue)',
@@ -1042,12 +1433,12 @@ export function MemoryPage({
             top: 48,
             right: 16,
             padding: '9px 13px',
-            borderRadius: 999,
+            borderRadius: 'var(--radius-pill)',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 8,
             pointerEvents: 'auto',
-            zIndex: 30,
+            zIndex: 'var(--z-island)',
           }}
         >
           <PanelRightOpen size={15} />
@@ -1068,7 +1459,7 @@ export function MemoryPage({
             flexDirection: 'column',
             gap: 12,
             pointerEvents: 'auto',
-            zIndex: 30,
+            zIndex: 'var(--z-island)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1079,7 +1470,7 @@ export function MemoryPage({
                 onClick={() => setPermSharedMode((v) => !v)}
                 style={{
                   padding: '3px 10px',
-                  borderRadius: 999,
+                  borderRadius: 'var(--radius-pill)',
                   fontSize: 11.5,
                   background: permSharedMode ? 'var(--btn-solid-bg)' : 'var(--surface-chip)',
                   color: permSharedMode ? 'var(--btn-solid-fg)' : 'var(--text-primary)',
@@ -1110,15 +1501,15 @@ export function MemoryPage({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {!permSharedMode && <div className="hairline" style={{ marginBottom: 2 }} />}
                 {visiblePermanentMemos.map((memo) => {
-                  const histOpen = historyMemoId === memo.id;
+                  const histOpen = historyMemoId === memo.uid;
                   const isLocked = Boolean(memo.locked);
                   return (
                     <div
-                      key={memo.id}
+                      key={memo.uid}
                       className="enter-pop"
                       style={{
                         padding: '9px 10px',
-                        borderRadius: 12,
+                        borderRadius: 'var(--radius-control)',
                         background: isLocked ? 'var(--locked-bg)' : 'var(--surface-subtle)',
                         border: isLocked ? '1px solid var(--locked-border)' : '1px solid var(--hairline)',
                       }}
@@ -1135,7 +1526,7 @@ export function MemoryPage({
                             style={{
                               fontSize: 10,
                               padding: '1px 6px',
-                              borderRadius: 999,
+                              borderRadius: 'var(--radius-pill)',
                               background: 'rgba(91,157,249,0.12)',
                               color: 'var(--accent-blue)',
                               whiteSpace: 'nowrap',
@@ -1148,7 +1539,7 @@ export function MemoryPage({
                             className={`icon-btn ${histOpen ? 'active' : ''}`}
                             style={{ width: 20, height: 20 }}
                             title="查看历史版本并恢复"
-                            onClick={() => setHistoryMemoId((cur) => (cur === memo.id ? null : memo.id))}
+                            onClick={() => setHistoryMemoId((cur) => (cur === memo.uid ? null : memo.uid))}
                           >
                             <History size={11} />
                           </button>
@@ -1165,7 +1556,7 @@ export function MemoryPage({
                           overflow: isLocked && !histOpen ? 'hidden' : undefined,
                         }}
                       >
-                        {memo.content}
+                        {memoOverrides[memo.uid]?.content ?? memo.content}
                       </div>
                       {isLocked && (
                         <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-muted)' }}>
@@ -1173,7 +1564,7 @@ export function MemoryPage({
                           <button
                             className="ghost-btn"
                             style={{ padding: '1px 7px', fontSize: 10.5 }}
-                            onClick={() => setHistoryMemoId((cur) => (cur === memo.id ? null : memo.id))}
+                            onClick={() => setHistoryMemoId((cur) => (cur === memo.uid ? null : memo.uid))}
                           >
                             {histOpen ? '收起' : '展开全文'}
                           </button>
@@ -1192,21 +1583,47 @@ export function MemoryPage({
                                 gap: 5,
                               }}
                             >
-                              {['v2 · 上次修订', 'v1 · 初始版本'].map((ver) => (
-                                <div key={ver} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}>
-                                  <span className="mono">{ver}</span>
-                                  <button
-                                    className="ghost-btn"
-                                    style={{ padding: '2px 8px', fontSize: 11 }}
-                                    onClick={() => {
-                                      onNotify(`已将「${memo.topic}」恢复到 ${ver}`);
-                                      setHistoryMemoId(null);
+                              {histLoading && (
+                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>正在读取历史版本…</div>
+                              )}
+                              {!histLoading && histError && (
+                                <div style={{ fontSize: 10.5, color: 'var(--accent-red)', lineHeight: 1.5 }}>
+                                  历史版本读取失败：{histError}
+                                </div>
+                              )}
+                              {!histLoading && !histError && histVersions && histVersions.length === 0 && (
+                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
+                                  暂无历史版本（当前 v{histCurrentVersion ?? 1}）。改过一次之后才会出现旧归档。
+                                </div>
+                              )}
+                              {!histLoading &&
+                                !histError &&
+                                histVersions?.map((ver) => (
+                                  <div
+                                    key={ver.version}
+                                    style={{
+                                      display: 'flex',
+                                      alignItems: 'center',
+                                      justifyContent: 'space-between',
+                                      fontSize: 11,
+                                      color: 'var(--text-secondary)',
+                                      gap: 8,
                                     }}
                                   >
-                                    恢复
-                                  </button>
-                                </div>
-                              ))}
+                                    <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                      v{ver.version}
+                                      {ver.reason ? ` · ${ver.reason}` : ''}
+                                      {ver.archivedAt ? ` · ${formatMaintTime(ver.archivedAt)}` : ''}
+                                    </span>
+                                    <button
+                                      className="ghost-btn"
+                                      style={{ padding: '2px 8px', fontSize: 11, flexShrink: 0 }}
+                                      onClick={() => setPendingRestore({ memo, version: ver })}
+                                    >
+                                      恢复
+                                    </button>
+                                  </div>
+                                ))}
                             </div>
                           </div>
                         </div>
@@ -1224,13 +1641,19 @@ export function MemoryPage({
       {activeReaderNode && (
         <div
           className="backdrop-in"
-          onClick={() => setActiveReaderNode(null)}
+          // ⚠️ 2026-12-09 修：补对话框语义 + 遮罩点击只判遮罩本身
+          role="dialog"
+          aria-modal="true"
+          aria-label="记忆正文阅读"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setActiveReaderNode(null);
+          }}
           style={{
             position: 'fixed',
             inset: 0,
             background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(6px)',
-            zIndex: 70,
+            zIndex: 'var(--z-modal)',
             display: 'grid',
             placeItems: 'center',
             pointerEvents: 'auto',
@@ -1252,7 +1675,12 @@ export function MemoryPage({
               <div>
                 <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>{activeReaderNode.title}</h2>
                 <div className="mono" style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                  #{activeReaderNode.id} · {activeReaderNode.category} · {activeReaderNode.date} · 热度 {activeReaderNode.heat}%
+                  {/* ⚠️ 2026-12-09 修：图谱节点后端不返回 date / heat（实测节点键只有
+                      id/title/category/status/tier/x/y），原先这里显示的「热度 50%」是
+                      client.ts 里硬编码的常数 —— 属于显示假数据，直接不显示。
+                      date 同理为空，只有确实有值才渲染。 */}
+                  #{activeReaderNode.id} · {activeReaderNode.category}
+                  {activeReaderNode.date ? ` · ${activeReaderNode.date}` : ''}
                 </div>
               </div>
               <button className="icon-btn" onClick={() => setActiveReaderNode(null)}>
@@ -1268,7 +1696,7 @@ export function MemoryPage({
                     key={att.name}
                     className="ghost-btn composer-chip"
                     onClick={() => handleOpenAttachment(att.path, att.name)}
-                    style={{ borderRadius: 999, padding: '5px 12px', fontSize: 12 }}
+                    style={{ borderRadius: 'var(--radius-pill)', padding: '5px 12px', fontSize: 12 }}
                   >
                     <Paperclip size={12} />
                     <span className="mono">{att.name}</span>
@@ -1308,7 +1736,7 @@ export function MemoryPage({
           width: metricsExpanded ? 268 : 'auto',
           padding: metricsExpanded ? '11px 13px' : '7px 12px',
           borderRadius: metricsExpanded ? 18 : 999,
-          zIndex: 24,
+          zIndex: 'var(--z-page-overlay)',
           pointerEvents: 'auto',
           display: 'flex',
           flexDirection: 'column',
@@ -1317,40 +1745,70 @@ export function MemoryPage({
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+          {/* ⚠️ 2026-12-09 按 W3C ARIA APG disclosure 模式补齐：
+              aria-expanded 同步状态（CSS 也能靠 [aria-expanded] 选）、aria-controls 指向被控区域；
+              chevron 方向跟 aria-expanded 一致（收起朝下=点了会展开，展开朝上=点了会收起），
+              且套圆圈 —— 裸三角容易被读成装饰而不是可点控件。
+              命中区垫到 28px 高：原来 13px 图标 + 12px 字号的可点范围太小。 */}
           <button
-            onClick={() => setMetricsExpanded((v) => !v)}
+            type="button"
+            aria-expanded={metricsExpanded}
+            aria-controls="uc-metrics-panel"
+            onClick={toggleMetrics}
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
+              minHeight: 28,
+              padding: '2px 4px',
               fontSize: 12,
               fontWeight: 600,
               color: 'var(--text-primary)',
               background: 'transparent',
+              cursor: 'pointer',
             }}
             title={metricsExpanded ? '收起运行仪表盘' : '展开运行仪表盘'}
           >
-            <Activity size={13} color="var(--accent-green)" />
+            <Activity size={13} color="var(--accent-green)" aria-hidden />
             <span>运行里程</span>
             {!metricsExpanded && (
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', fontWeight: 400 }}>
                 {formatHours(runtimeMetrics.totalHours)}
               </span>
             )}
+            <span
+              aria-hidden
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 16,
+                height: 16,
+                borderRadius: 999,
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--hairline)',
+                color: 'var(--text-secondary)',
+                flexShrink: 0,
+              }}
+            >
+              {metricsExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            </span>
           </button>
           {metricsExpanded && (
             <button
+              type="button"
               className="icon-btn"
-              style={{ width: 22, height: 22 }}
+              style={{ width: 28, height: 28 }}
+              aria-label="调整沉降红线与提炼整理阈值"
               title="调整沉降红线与提炼整理阈值"
               onClick={() => setMaintOpen((v) => !v)}
             >
-              <SlidersHorizontal size={12} />
+              <SlidersHorizontal size={12} aria-hidden />
             </button>
           )}
         </div>
 
-        <div className="accordion-grid" data-open={metricsExpanded}>
+        <div id="uc-metrics-panel" className="accordion-grid" data-open={metricsExpanded}>
           <div className="accordion-inner">
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
               <div
@@ -1370,7 +1828,7 @@ export function MemoryPage({
                     key={m.label}
                     style={{
                       padding: '6px 7px',
-                      borderRadius: 10,
+                      borderRadius: 'var(--radius-sm)',
                       background: 'var(--surface-subtle)',
                       border: '1px solid var(--hairline)',
                       display: 'flex',
@@ -1417,6 +1875,79 @@ export function MemoryPage({
           </div>
         </div>
       </div>
+
+      {/* 恢复历史版本的确认弹窗（破坏性操作，必须二次确认；确认后才真的调 POST /bucket/:which/restore） */}
+      {pendingRestore && (
+        <div
+          className="backdrop-in"
+          // ⚠️ 2026-12-09 修：补对话框语义 + 遮罩点击只判遮罩本身（原先点弹窗内容也会关）
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uc-restore-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !restoring) setPendingRestore(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'var(--backdrop-scrim)',
+            backdropFilter: 'blur(6px)',
+            zIndex: 'var(--z-modal)',
+            display: 'grid',
+            placeItems: 'center',
+            pointerEvents: 'auto',
+            padding: 24,
+          }}
+        >
+          <div
+            className="glass-island-strong modal-pop"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: 'min(430px, 92vw)', padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
+          >
+            <div id="uc-restore-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>确认恢复历史版本</div>
+            <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
+              将把「{pendingRestore.memo.topic}」的正文换回 v{pendingRestore.version.version}
+              ，当前内容会先归档成一个新的历史版本（版本号 +1）。来源桶：{pendingRestore.memo.owner === 'shared' ? 'user' : 'agent'}。
+            </div>
+            <div
+              className="mono"
+              style={{
+                fontSize: 11,
+                lineHeight: 1.5,
+                color: 'var(--text-muted)',
+                maxHeight: 96,
+                overflow: 'auto',
+                padding: 8,
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-subtle)',
+                border: '1px solid var(--hairline)',
+                whiteSpace: 'pre-wrap',
+              }}
+            >
+              {pendingRestore.version.content.slice(0, 400)}
+              {pendingRestore.version.content.length > 400 ? '…' : ''}
+            </div>
+            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+              <button
+                className="ghost-btn"
+                style={{ padding: '5px 12px', fontSize: 12 }}
+                disabled={restoring}
+                onClick={() => setPendingRestore(null)}
+              >
+                取消
+              </button>
+              <button
+                className="primary-btn"
+                style={{ padding: '5px 12px', fontSize: 12 }}
+                disabled={restoring}
+                onClick={() => void handleConfirmRestore()}
+              >
+                {restoring ? '恢复中…' : '确认恢复'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

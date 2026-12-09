@@ -20,6 +20,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 /// 一条列表项（正本的 `listByCategory` / `findByTitle` 返回的形状）
+///
+/// ⚠️ 2026-12-09 加 `summary`：items 表**本来就有** `summary` / `summary_head` 两列且有值
+///    （实测交接样本 summary = 标题文本），但原先 SQL 没查、item_json 没返回
+///    ⇒ 前端读 `it.summary` 恒为 undefined ⇒ 交接页每条的摘要块永远不显示。
 fn item_json(
     id: i64,
     title: &str,
@@ -29,6 +33,7 @@ fn item_json(
     version: i64,
     author_id: Option<String>,
     author_name: Option<String>,
+    summary: &str,
 ) -> Value {
     json!({
         "id": id,
@@ -39,6 +44,7 @@ fn item_json(
         "version": version,
         "authorId": author_id,
         "authorName": author_name,
+        "summary": summary,
     })
 }
 
@@ -57,7 +63,8 @@ pub fn list_categories(db: &Connection) -> Vec<(String, i64)> {
 /// 某类目下的条目（`listByCategory`）
 pub fn list_by_category(db: &Connection, category: &str, limit: usize) -> Vec<Value> {
     let Ok(mut stmt) = db.prepare(
-        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name
+        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name,
+                COALESCE(summary, summary_head, '')
          FROM items WHERE status='active' AND category = ?1
          ORDER BY mtime DESC, indexed_at DESC, id DESC LIMIT ?2",
     ) else {
@@ -73,6 +80,7 @@ pub fn list_by_category(db: &Connection, category: &str, limit: usize) -> Vec<Va
             r.get(5)?,
             r.get(6)?,
             r.get(7)?,
+            &r.get::<_, String>(8).unwrap_or_default(),
         ))
     })
     .map(|it| it.flatten().collect())
@@ -92,7 +100,8 @@ pub fn list_own_handover(db: &Connection, author: &str, workspace: &str, limit: 
     }
     let expected = workspace_key(workspace);
     let mut stmt = db.prepare(
-        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name, COALESCE(workspace_key,'')
+        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name, COALESCE(workspace_key,''),
+                COALESCE(summary, summary_head, '')
          FROM items WHERE status='active' AND author_id = ?1
          ORDER BY mtime DESC, indexed_at DESC, id DESC",
     )?;
@@ -108,6 +117,7 @@ pub fn list_own_handover(db: &Connection, author: &str, workspace: &str, limit: 
             row.get(0)?, &row.get::<_, String>(1)?, &row.get::<_, String>(2)?,
             &row.get::<_, String>(3)?, &row.get::<_, String>(4)?, row.get(5)?,
             row.get(6)?, row.get(7)?,
+            &row.get::<_, String>(9).unwrap_or_default(),
         );
         item["workspaceKey"] = json!(raw);
         items.push(item);
@@ -119,7 +129,8 @@ pub fn list_own_handover(db: &Connection, author: &str, workspace: &str, limit: 
 pub fn find_by_title(db: &Connection, q: &str, limit: usize) -> Vec<Value> {
     let like = format!("%{q}%");
     let Ok(mut stmt) = db.prepare(
-        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name
+        "SELECT id, title, category, COALESCE(mtime,''), status, version, author_id, author_name,
+                COALESCE(summary, summary_head, '')
          FROM items WHERE status='active' AND title LIKE ?1
          ORDER BY mtime DESC, indexed_at DESC, id DESC LIMIT ?2",
     ) else {
@@ -135,6 +146,7 @@ pub fn find_by_title(db: &Connection, q: &str, limit: usize) -> Vec<Value> {
             r.get(5)?,
             r.get(6)?,
             r.get(7)?,
+            &r.get::<_, String>(8).unwrap_or_default(),
         ))
     })
     .map(|it| it.flatten().collect())
@@ -236,7 +248,8 @@ mod tests {
             "CREATE TABLE items (
                 id INTEGER PRIMARY KEY, title TEXT, category TEXT DEFAULT '通用',
                 mtime TEXT, status TEXT DEFAULT 'active', version INTEGER DEFAULT 1,
-                author_id TEXT, author_name TEXT, indexed_at INTEGER DEFAULT 1
+                author_id TEXT, author_name TEXT, indexed_at INTEGER DEFAULT 1,
+                summary TEXT, summary_head TEXT
             );",
         )
         .unwrap();

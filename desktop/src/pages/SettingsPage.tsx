@@ -3,6 +3,24 @@ import { ChevronDown, ChevronUp, FolderOpen, Mail } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import type { AppSettings } from '../api/types';
 
+const PORT_FIELDS = [
+  { id: 'control', label: '控制面' },
+  { id: 'office', label: '办公室' },
+  { id: 'memory', label: '记忆库' },
+  { id: 'bili', label: 'B 站' },
+  { id: 'douyin', label: '抖音' },
+] as const;
+
+type PortId = (typeof PORT_FIELDS)[number]['id'];
+
+// 端口输入框在「空 / 非法输入」时必须保持为空而不是掉成 0，所以界面上显示的是
+// 一份独立的文本草稿；draft.ports 始终是数字，dirty 的序列化比较语义不变。
+function toPortTexts(ports: AppSettings['ports']): Record<PortId, string> {
+  const next = {} as Record<PortId, string>;
+  for (const field of PORT_FIELDS) next[field.id] = String(ports[field.id]);
+  return next;
+}
+
 interface SettingsPageProps {
   navCollapsed: boolean;
   settings: AppSettings;
@@ -10,7 +28,7 @@ interface SettingsPageProps {
   liveDataRoot?: string;
   focusSection?: 'dotWake' | null;
   onClearFocus?: () => void;
-  onSaveSettings: (next: AppSettings) => void;
+  onSaveSettings: (next: AppSettings) => void | Promise<string[]>;
   onThemeChange?: (nextTheme: AppSettings['theme']) => void;
   onOpenQuickStart?: () => void;
   onNotify: (msg: string) => void;
@@ -29,6 +47,11 @@ export function SettingsPage({
   onNotify,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
+  // 端口输入框的显示文本，和 draft.ports（数字）分开存：清空时文本为空，
+  // 但 draft 不动，所以既不会显示 0，也不会把 dirty 弄脏。
+  const [portTexts, setPortTexts] = useState<Record<PortId, string>>(() => toPortTexts(settings.ports));
+  // ⚠️ 2026-12-09：保存中状态（防连点并发保存 + 按钮给反馈）
+  const [saving, setSaving] = useState(false);
   const [oauthOpen, setOauthOpen] = useState(false);
   const [highlightDotWake, setHighlightDotWake] = useState(false);
   const [resolvedDirs, setResolvedDirs] = useState<{ dataDir: string; modelsDir: string; logsDir: string }>({
@@ -44,9 +67,32 @@ export function SettingsPage({
     });
   }, [settings.dataRoot]);
 
+  // ⚠️ 2026-12-09 修：草稿不能被任意 settings 变化整份冲掉。
+  // 原先依赖 [settings]：只要父组件 setSettings 产生新对象就 setDraft(settings)，
+  // 而切主题（App.tsx handleThemeChange）恰好会 setSettings ⇒ 用户改了端口/邮箱
+  // 还没保存，切一下主题就被静默还原，dirty 也跟着灭掉，数据直接丢了。
+  // 现在只在「这些会被本地编辑的字段真的变了」时才同步草稿，主题这类不在草稿里
+  // 编辑的字段变化不会影响用户正在输入的内容。
+  const editableSig = useMemo(
+    () =>
+      JSON.stringify({
+        ports: settings.ports,
+        address: settings.address,
+        debugMode: settings.debugMode,
+        closingReminder: settings.closingReminder,
+        dataRoot: settings.dataRoot,
+        mcpAliveMin: settings.mcpAliveMin,
+        dotWake: settings.dotWake,
+      }),
+    [settings],
+  );
+  const lastEditableSigRef = useRef(editableSig);
   useEffect(() => {
+    if (lastEditableSigRef.current === editableSig) return;
+    lastEditableSigRef.current = editableSig;
     setDraft(settings);
-  }, [settings]);
+    setPortTexts(toPortTexts(settings.ports));
+  }, [editableSig, settings]);
 
   useEffect(() => {
     if (focusSection === 'dotWake') {
@@ -61,6 +107,56 @@ export function SettingsPage({
   }, [focusSection, onClearFocus]);
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(settings), [draft, settings]);
+
+  // ⚠️ 2026-12-09 修：端口校验从「只认纯数字」升级为范围 + 重复检查。
+  // 原先 `/^\d+$/` 过了就算合法：0、99999、两个端口填同一个值都能存进去，
+  // 而端口冲突会让服务起不来，用户还以为是别的问题。
+  // 现在：非数字 / 越界 / 与其他端口重复 都标红并给就地提示，保存按钮禁用。
+  const portErrors = useMemo(() => {
+    const errs: Partial<Record<PortId, string>> = {};
+    const seen = new Map<number, PortId>();
+    for (const f of PORT_FIELDS) {
+      const raw = portTexts[f.id];
+      if (raw.trim() === '') {
+        errs[f.id] = '不能为空';
+        continue;
+      }
+      if (!/^\d+$/.test(raw)) {
+        errs[f.id] = '只能填数字';
+        continue;
+      }
+      const n = Number(raw);
+      if (n < 1 || n > 65535) {
+        errs[f.id] = '需在 1–65535 之间';
+        continue;
+      }
+      const dup = seen.get(n);
+      if (dup) {
+        errs[f.id] = `与「${PORT_FIELDS.find((x) => x.id === dup)?.label}」重复`;
+        continue;
+      }
+      seen.set(n, f.id);
+    }
+    return errs;
+  }, [portTexts]);
+  const hasPortError = Object.keys(portErrors).length > 0;
+
+  // 只更新显示文本；只有合法数字才写回 draft.ports（保持数字类型），
+  // 所以清空输入框不会把 dirty 弄脏，也不会把框里的内容变成 0。
+  function handlePortTextChange(id: PortId, raw: string) {
+    setPortTexts((prev) => ({ ...prev, [id]: raw }));
+    if (!/^\d+$/.test(raw)) return;
+    const parsed = Number(raw);
+    if (parsed < 1 || parsed > 65535) return;
+    setDraft((prev) =>
+      prev.ports[id] === parsed ? prev : { ...prev, ports: { ...prev.ports, [id]: parsed } },
+    );
+  }
+
+  function resetDraft() {
+    setDraft(settings);
+    setPortTexts(toPortTexts(settings.ports));
+  }
 
   async function openDir(label: string, path: string) {
     const ok = await openExternalPath(path);
@@ -79,7 +175,7 @@ export function SettingsPage({
         right: 16,
         overflowY: 'auto',
         padding: '0 6px 84px',
-        zIndex: 10,
+        zIndex: 'var(--z-page)',
         display: 'flex',
         justifyContent: 'center',
         transition: 'left 0.26s var(--spring)',
@@ -109,7 +205,7 @@ export function SettingsPage({
             justifyContent: 'space-between',
             gap: 12,
             padding: '7px 11px',
-            borderRadius: 10,
+            borderRadius: 'var(--radius-sm)',
             background: 'var(--surface-subtle)',
             border: '1px solid var(--hairline)',
             fontSize: 11,
@@ -130,7 +226,7 @@ export function SettingsPage({
             style={{
               width: 180,
               padding: '6px 11px',
-              borderRadius: 10,
+              borderRadius: 'var(--radius-sm)',
               background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               textAlign: 'right',
@@ -172,27 +268,41 @@ export function SettingsPage({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span>关闭窗口最小化到托盘</span>
+          <span id="uc-sw-tray">关闭窗口最小化到托盘</span>
+          {/* ⚠️ 2026-12-09 修：补 role=switch + aria-checked + 可访问名称。
+              原先只有 data-checked 和 class —— 读屏读不出开关状态和它是干什么的。 */}
           <button
+            type="button"
             className="toggle-switch"
+            role="switch"
+            aria-checked={draft.minimizeToTray}
+            aria-labelledby="uc-sw-tray"
             data-checked={draft.minimizeToTray}
             onClick={() => setDraft({ ...draft, minimizeToTray: !draft.minimizeToTray })}
           />
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span>会话收尾记忆提醒</span>
+          <span id="uc-sw-reminder">会话收尾记忆提醒</span>
           <button
+            type="button"
             className="toggle-switch"
+            role="switch"
+            aria-checked={draft.closingReminder}
+            aria-labelledby="uc-sw-reminder"
             data-checked={draft.closingReminder}
             onClick={() => setDraft({ ...draft, closingReminder: !draft.closingReminder })}
           />
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span>调试模式</span>
+          <span id="uc-sw-debug">调试模式</span>
           <button
+            type="button"
             className="toggle-switch"
+            role="switch"
+            aria-checked={draft.debugMode}
+            aria-labelledby="uc-sw-debug"
             data-checked={draft.debugMode}
             onClick={() => setDraft({ ...draft, debugMode: !draft.debugMode })}
           />
@@ -244,7 +354,7 @@ export function SettingsPage({
             style={{
               width: 260,
               padding: '6px 11px',
-              borderRadius: 10,
+              borderRadius: 'var(--radius-sm)',
               background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               fontSize: 12.5,
@@ -263,7 +373,7 @@ export function SettingsPage({
             style={{
               width: 260,
               padding: '6px 11px',
-              borderRadius: 10,
+              borderRadius: 'var(--radius-sm)',
               background: 'var(--surface-input)',
               border: '1px solid var(--border-glass)',
               fontSize: 12.5,
@@ -315,7 +425,7 @@ export function SettingsPage({
                   style={{
                     width: 260,
                     padding: '6px 11px',
-                    borderRadius: 10,
+                    borderRadius: 'var(--radius-sm)',
                     background: 'var(--surface-subtle)',
                     border: '1px solid var(--hairline)',
                     fontSize: 12,
@@ -335,42 +445,45 @@ export function SettingsPage({
         <div className="hairline" />
 
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12 }}>
-          {(
-            [
-              { id: 'control', label: '控制面' },
-              { id: 'office', label: '办公室' },
-              { id: 'memory', label: '记忆库' },
-              { id: 'bili', label: 'B 站' },
-              { id: 'douyin', label: '抖音' },
-            ] as const
-          ).map((item) => (
-            <label
-              key={item.id}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '8px 12px',
-                borderRadius: 12,
-                background: 'var(--surface-subtle)',
-                border: '1px solid var(--hairline)',
-              }}
-            >
-              <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>{item.label}</span>
-              <input
-                type="number"
-                className="mono"
-                value={draft.ports[item.id]}
-                onChange={(e) =>
-                  setDraft({
-                    ...draft,
-                    ports: { ...draft.ports, [item.id]: Number(e.target.value) || 0 },
-                  })
-                }
-                style={{ width: 76, background: 'transparent', border: 'none', textAlign: 'right', fontSize: 13 }}
-              />
-            </label>
-          ))}
+          {PORT_FIELDS.map((item) => {
+            const err = portErrors[item.id];
+            return (
+              <label
+                key={item.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '8px 12px',
+                  borderRadius: 'var(--radius-control)',
+                  background: 'var(--surface-subtle)',
+                  // ⚠️ 2026-12-09：有错就标红边框，并给就地提示
+                  border: `1px solid ${err ? 'var(--accent-red)' : 'var(--hairline)'}`,
+                }}
+              >
+                <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>
+                  {item.label}
+                  {err && (
+                    <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--accent-red)' }}>
+                      {err}
+                    </span>
+                  )}
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="mono"
+                  value={portTexts[item.id]}
+                  aria-label={`${item.label}端口`}
+                  aria-invalid={Boolean(err)}
+                  aria-describedby={err ? `uc-port-err-${item.id}` : undefined}
+                  onChange={(e) => handlePortTextChange(item.id, e.target.value)}
+                  style={{ width: 76, background: 'transparent', border: 'none', textAlign: 'right', fontSize: 13 }}
+                />
+                {err && <span id={`uc-port-err-${item.id}`} style={{ display: 'none' }}>{err}</span>}
+              </label>
+            );
+          })}
 
           <label
             style={{
@@ -378,7 +491,7 @@ export function SettingsPage({
               alignItems: 'center',
               justifyContent: 'space-between',
               padding: '8px 12px',
-              borderRadius: 12,
+              borderRadius: 'var(--radius-control)',
               background: 'var(--surface-subtle)',
               border: '1px solid var(--hairline)',
             }}
@@ -408,7 +521,7 @@ export function SettingsPage({
               style={{
                 width: 220,
                 padding: '6px 10px',
-                borderRadius: 10,
+                borderRadius: 'var(--radius-sm)',
                 background: 'var(--surface-input)',
                 border: '1px solid var(--border-glass)',
                 fontSize: 12.5,
@@ -447,25 +560,49 @@ export function SettingsPage({
             left: '50%',
             transform: 'translateX(-50%)',
             padding: '8px 12px 8px 18px',
-            borderRadius: 999,
+            borderRadius: 'var(--radius-pill)',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 12,
-            zIndex: 45,
+            zIndex: 'var(--z-panel)',
           }}
         >
           <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>有未保存更改</span>
-          <button className="ghost-btn" style={{ borderRadius: 999 }} onClick={() => setDraft(settings)}>
+          <button
+            type="button"
+            className="ghost-btn"
+            style={{ borderRadius: 'var(--radius-pill)' }}
+            disabled={saving}
+            onClick={resetDraft}
+          >
             还原
           </button>
+          {/* ⚠️ 2026-12-09 修：按真实结果提示 + 保存中禁用。
+              原先 `onSaveSettings(draft); onNotify('设置已保存')` —— 不等结果、
+              写盘失败也提示「已保存」，而且没 pending 态、连点会并发多次保存。 */}
           <button
+            type="button"
             className="primary-btn"
-            onClick={() => {
-              onSaveSettings(draft);
-              onNotify('设置已保存');
+            // ⚠️ 2026-12-09：端口有错时禁用保存，否则校验形同虚设
+            disabled={saving || hasPortError}
+            aria-busy={saving}
+            onClick={async () => {
+              if (saving || hasPortError) return;
+              setSaving(true);
+              try {
+                const failed = await onSaveSettings(draft);
+                if (failed && failed.length > 0) {
+                  // 失败：草稿原样留在界面上，用户改完能再存
+                  onNotify(`保存失败（未落盘）：${failed.join('、')}`);
+                  return;
+                }
+                onNotify('设置已保存');
+              } finally {
+                setSaving(false);
+              }
             }}
           >
-            保存设置
+            {saving ? '保存中…' : '保存设置'}
           </button>
         </div>
       )}

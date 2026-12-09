@@ -94,7 +94,13 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
     }
   }
 
+  // ⚠️ 2026-12-09 修：终端命令串行执行。
+  // 原先连按 Enter 会并发跑多条命令，输出交错在一起分不清哪行属于哪条。
+  const runningRef = useRef(false);
+  const [running, setRunning] = useState(false);
+
   async function runCommand() {
+    if (runningRef.current) return;
     const cmd = termInput.trim();
     if (!cmd) return;
     setTermHistory((prev) => [cmd, ...prev]);
@@ -104,18 +110,25 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
       setTermLines([]);
       return;
     }
-    const now = new Date().toTimeString().slice(0, 8);
-    setTermLines((prev) => [...prev, `❯ ${cmd}`]);
-    onAppendLog({ ts: now, service: 'control', level: 'INFO', message: `shell exec: ${cmd}` });
-    const res = await runShellCommand(cmd, workspaceRoot === 'workspace' ? undefined : workspaceRoot);
-    const outLines = [
-      ...res.stdout.split(/\r?\n/).filter((l) => l.length > 0),
-      ...res.stderr.split(/\r?\n/).filter((l) => l.length > 0).map((l) => `[stderr] ${l}`),
-    ];
-    setTermLines((prev) => [
-      ...prev,
-      ...(outLines.length > 0 ? outLines : [res.ok ? `(exit 0)` : `(exit ${res.code})`]),
-    ]);
+    runningRef.current = true;
+    setRunning(true);
+    try {
+      const now = new Date().toTimeString().slice(0, 8);
+      setTermLines((prev) => [...prev, `❯ ${cmd}`]);
+      onAppendLog({ ts: now, service: 'control', level: 'INFO', message: `shell exec: ${cmd}` });
+      const res = await runShellCommand(cmd, workspaceRoot === 'workspace' ? undefined : workspaceRoot);
+      const outLines = [
+        ...res.stdout.split(/\r?\n/).filter((l) => l.length > 0),
+        ...res.stderr.split(/\r?\n/).filter((l) => l.length > 0).map((l) => `[stderr] ${l}`),
+      ];
+      setTermLines((prev) => [
+        ...prev,
+        ...(outLines.length > 0 ? outLines : [res.ok ? `(exit 0)` : `(exit ${res.code})`]),
+      ]);
+    } finally {
+      runningRef.current = false;
+      setRunning(false);
+    }
   }
 
   const leftOffset = navCollapsed ? 96 : 244;
@@ -128,7 +141,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
         bottom: 16,
         left: leftOffset,
         right: 16,
-        zIndex: 10,
+        zIndex: 'var(--z-page)',
         display: 'flex',
         justifyContent: 'center',
         transition: 'left 0.26s var(--spring)',
@@ -185,7 +198,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                 alignItems: 'center',
                 gap: 6,
                 padding: '5px 10px',
-                borderRadius: 999,
+                borderRadius: 'var(--radius-pill)',
                 background: 'var(--surface-subtle)',
                 border: '1px solid var(--border-glass)',
               }}
@@ -202,7 +215,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             <button
               className="ghost-btn composer-chip"
               onClick={() => (live ? setLive(false) : scrollToLatest())}
-              style={{ borderRadius: 999, padding: '5px 11px' }}
+              style={{ borderRadius: 'var(--radius-pill)', padding: '5px 11px' }}
             >
               <span className={`status-dot ${live ? 'online dot-pulse' : ''}`} />
               <span>实时</span>
@@ -242,10 +255,27 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             return (
               <div
                 key={l.seq}
-                onClick={() => l.meta && setExpandedSeq(expanded ? null : l.seq)}
+                // ⚠️ 2026-12-09 修：原先是裸 div onClick —— 键盘完全无法展开/收起 meta，
+                // 且拖选文字时也会误触展开。补 role/tabIndex/Enter+Space，并抑制拖选。
+                role={l.meta ? 'button' : undefined}
+                tabIndex={l.meta ? 0 : undefined}
+                aria-expanded={l.meta ? expanded : undefined}
+                onClick={() => {
+                  if (!l.meta) return;
+                  // 拖选文字时不触发展开
+                  if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                  setExpandedSeq(expanded ? null : l.seq);
+                }}
+                onKeyDown={(e) => {
+                  if (!l.meta) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setExpandedSeq(expanded ? null : l.seq);
+                  }
+                }}
                 style={{
                   padding: '4px 8px',
-                  borderRadius: 10,
+                  borderRadius: 'var(--radius-sm)',
                   cursor: l.meta ? 'pointer' : 'default',
                   background: expanded ? 'var(--surface-input)' : 'transparent',
                   transition: 'background 0.16s ease',
@@ -256,16 +286,24 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                   <span style={{ color: 'var(--text-secondary)', width: 78, flexShrink: 0 }}>[{l.service}]</span>
                   <span className="bubble-selectable" style={{ color, flex: 1, wordBreak: 'break-word' }}>{l.message}</span>
                   <button
+                    type="button"
                     className="icon-btn hit-40 hit-40-log"
-                    style={{ width: 22, height: 22, opacity: 0.6 }}
+                    style={{ width: 28, height: 28, opacity: 0.6 }}
+                    aria-label="复制这条日志"
                     title="复制日志"
-                    onClick={(e) => {
+                    onClick={async (e) => {
                       e.stopPropagation();
-                      navigator.clipboard?.writeText(`${l.ts} [${l.service}] ${l.message}`);
-                      onNotify('已复制日志行');
+                      // ⚠️ 2026-12-09 修：await + catch（原先没 await 没 catch，失败也提示已复制）
+                      try {
+                        if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
+                        await navigator.clipboard.writeText(`${l.ts} [${l.service}] ${l.message}`);
+                        onNotify('已复制日志行');
+                      } catch (err) {
+                        onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
+                      }
                     }}
                   >
-                    <Copy size={14} strokeWidth={1.8} />
+                    <Copy size={14} strokeWidth={1.8} aria-hidden />
                   </button>
                 </div>
                 {l.meta && (
@@ -276,7 +314,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                         style={{
                           margin: '6px 0 4px 164px',
                           padding: '8px 10px',
-                          borderRadius: 10,
+                          borderRadius: 'var(--radius-sm)',
                           background: 'var(--surface-subtle)',
                           color: 'var(--accent-blue)',
                           fontSize: 11.5,
@@ -302,7 +340,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
               bottom: 14,
               left: '50%',
               padding: '6px 14px',
-              borderRadius: 999,
+              borderRadius: 'var(--radius-pill)',
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
@@ -398,7 +436,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
               className="icon-btn hit-40"
               title="清空终端"
               onClick={() => setTermLines([])}
-              style={{ position: 'absolute', right: 16, top: 10, zIndex: 1 }}
+              style={{ position: 'absolute', right: 16, top: 10, zIndex: 'var(--z-content)' }}
             >
               <Trash2 size={14} strokeWidth={1.8} />
             </button>
@@ -440,9 +478,11 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
               <span style={{ color: 'var(--accent-blue)' }}>❯</span>
               <input
                 value={termInput}
+                aria-label="终端命令输入"
+                aria-busy={running}
                 onChange={(e) => setTermInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') runCommand();
+                  if (e.key === 'Enter') void runCommand();
                   if (e.key === 'ArrowUp' && termHistory.length > 0) {
                     const next = Math.min(termHistory.length - 1, historyIdx + 1);
                     setHistoryIdx(next);
@@ -454,9 +494,12 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                     setTermInput(next < 0 ? '' : termHistory[next]);
                   }
                 }}
-                placeholder="输入命令…"
+                placeholder={running ? '上一条命令还在跑…' : '输入命令…'}
                 style={{ flex: 1, background: 'transparent', border: 'none', color: 'var(--text-primary)' }}
               />
+              {running && (
+                <span style={{ fontSize: 11, color: 'var(--accent-amber)', flexShrink: 0 }}>运行中…</span>
+              )}
             </div>
           </>
         )}

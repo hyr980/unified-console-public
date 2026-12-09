@@ -86,7 +86,7 @@ button {
 }
 ::-webkit-scrollbar-thumb {
   background: transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
 }
 *:hover::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.18);
@@ -104,15 +104,23 @@ button {
   display: none;
 }
 
-/* Chat bubble hover reveal for timestamp & quick actions */
+/* Chat bubble hover reveal for timestamp & quick actions
+   ⚠️ 2026-12-09 修：原先只 opacity:0 —— 隐藏的引用/复制按钮仍可被 Tab 聚焦，
+   键盘用户会聚焦到一个看不见的按钮上（focus 丢失在空气里），触屏/无鼠标环境完全用不了。
+   改用 visibility:hidden 真正移出可访问树与焦点顺序；
+   并补 :focus-within —— 键盘聚焦到这块时同样显示，键盘用户能看到自己在操作什么。 */
 .bubble-row .bubble-hover-meta {
   opacity: 0;
+  visibility: hidden;
   transform: translateY(2px);
-  transition: opacity 0.18s ease, transform 0.18s ease;
+  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s linear 0.18s;
 }
-.bubble-row:hover .bubble-hover-meta {
+.bubble-row:hover .bubble-hover-meta,
+.bubble-row:focus-within .bubble-hover-meta {
   opacity: 1;
+  visibility: visible;
   transform: translateY(0);
+  transition: opacity 0.18s ease, transform 0.18s ease, visibility 0s;
 }
 
 /* Composer Popover & Task Drawer Spring Motions */
@@ -376,7 +384,7 @@ button {
 .ambient-backlight {
   position: fixed;
   inset: 0;
-  z-index: 0;
+  z-index: var(--z-base);
   pointer-events: none;
   opacity: 0;
   transition: opacity 0.9s ease;
@@ -458,7 +466,7 @@ button:disabled {
   justify-content: center;
   gap: 6px;
   padding: 6px 12px;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-glass);
   background: rgba(255, 255, 255, 0.035);
   color: var(--text-primary);
@@ -497,7 +505,7 @@ button:disabled {
   justify-content: center;
   gap: 6px;
   padding: 7px 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: #ffffff;
   color: #0b0d11;
   font-weight: 600;
@@ -544,13 +552,13 @@ button:disabled {
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, 0.045);
   border: 1px solid var(--border-glass);
 }
 .segmented-btn {
   padding: 5px 13px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   font-size: 12.5px;
   color: var(--text-secondary);
 }
@@ -573,7 +581,7 @@ button:disabled {
   position: relative;
   width: 40px;
   height: 23px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: rgba(255, 255, 255, 0.12);
   border: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
@@ -602,7 +610,7 @@ button:disabled {
   left: 2px;
   width: 17px;
   height: 17px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: #e2e6ef;
   transition:
     transform 0.26s cubic-bezier(0.34, 1.56, 0.64, 1),
@@ -633,7 +641,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px;
-  border-radius: 12px;
+  border-radius: var(--radius-control);
 }
 .sidebar-member-name {
   display: flex;
@@ -778,9 +786,9 @@ button:disabled {
   top: 18px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 90;
+  z-index: var(--z-toast);
   padding: 7px 16px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: rgba(24, 28, 36, 0.88);
   border: 1px solid var(--border-strong);
   backdrop-filter: blur(20px);
@@ -1149,3 +1157,20 @@ button:disabled {
 :root[data-theme="light"] .status-dot {
   background: #94a3b8;
 }
+
+/* ⚠️ 2026-12-09 踩坑记录（动效这块我改了两次都错，最后全部恢复原样）
+
+   过程：
+   ① 第一版加 reduced-motion 块把 .enter-* / .accordion-grid 全设成 `animation: none`
+      ⇒ 老大反馈「切页面动效都没了」。
+   ② 我用无头 Chrome 测到 matchMedia('(prefers-reduced-motion: reduce)') 是 true，
+      就**误判**成「本机系统偏好要求关动效」，于是保留了抑制、把位移缩放换成纯淡入
+      ⇒ 老大反馈「切页面那些卡片的动效跟之前不一样」。
+   ③ 查 git HEAD 才确认：原始设计就是一整套弹簧位移 + 缩放
+      （enter-top 48px+scale0.97 / enter-bottom 56px / enter-left 64px / enter-right 64px /
+       enter-pop 16px / accordion 弹簧 0.28s / 卡片 hover transform 0.2s spring），
+      这是老大既定的手感，我不该擅自替换。
+
+   结论：**动效这块完全不动，恢复 HEAD 原样。**
+   「减少动态效果」是有正当需求的用户自己在系统里开的偏好，不是默认状态；
+   无头 Chrome 读到的 true 是测试环境行为，不代表老大这台机器开了它。 */

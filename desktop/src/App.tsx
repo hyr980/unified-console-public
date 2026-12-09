@@ -129,6 +129,11 @@ export function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const lastLogSeqRef = useRef(0);
+  // ⚠️ 2026-12-09 修：本地追加日志的 seq 改用独立单调计数器。
+  // 原先是 `(prev[prev.length-1]?.seq ?? 100) + 1` —— 清屏后 prev 为空就从 101 重新起算，
+  // 而后端日志的 seq 也可能落在 101 附近 ⇒ React key 重复、行展开/去重错乱。
+  // 计数器只在整轮 hydrate 重置一次（见 handleSaveSettings），清屏不影响它继续涨。
+  const localLogSeqRef = useRef(1_000_000);
   const profilesRef = useRef<MemberProfileMap>({});
 
   useEffect(() => {
@@ -179,15 +184,25 @@ export function App() {
     setServices(probe.services);
     setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });
 
-    const [msgRes, memRes, taskRes, alertRes, logRes] = await Promise.all([
+    // ⚠️ 2026-12-09 修：成员头像/昵称必须跟成员列表一起到，不能晚一步。
+    // 原先 profiles 在下面的 if(full) 里才读，而 members 在这里就 setMembers 了
+    // —— profilesRef.current 那时还是空 ⇒ 界面先渲染默认头像，
+    // 等 profiles 读完再硬切成自定义头像（老大反馈的「闪一下」）。
+    // 现在把 readMemberProfiles 并进这批 Promise，members 落地时头像已就位。
+    const [msgRes, memRes, taskRes, alertRes, logRes, profs] = await Promise.all([
       fetchOfficeMessages(40),
       fetchOfficeMembers(),
       fetchOfficeTasks(),
       fetchOfficeAlerts(),
       fetchControlLogs(full ? 0 : lastLogSeqRef.current, 200),
+      readMemberProfiles(),
     ]);
 
     setBackendLive(probe.live || msgRes.live);
+
+    // 先落 profiles，再落 members —— 顺序反了就是「先默认头像后硬切」
+    profilesRef.current = profs;
+    setMemberProfiles(profs);
 
     if (msgRes.live) {
       setMessages((prev) => {
@@ -225,33 +240,36 @@ export function App() {
       lastLogSeqRef.current = logRes.lastSeq;
     }
 
+    // ⚠️ 2026-12-09 修：运行里程原先只在 full=true 时拉（App.tsx 原来的
+    //    fetchMemoryRuntimeMetrics 放在 if (full) 里），而 4 秒轮询走 full=false
+    //    ⇒ 「总运行 / 本次开启 / 缓冲进度」永远停在启动那一刻的快照，不自己更新。
+    //    这几个接口很轻（/uptime /health /lifecycle /buffer /lifecycle/config），
+    //    每次 hydrate 都拉，轮询时也能跟着涨。
+    const metricsRes = await fetchMemoryRuntimeMetrics();
+    if (metricsRes.live) setMemoryMetrics(metricsRes.metrics);
+
     if (full) {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
-      const [permRes, graphRes, metricsRes, mediaRes, instCfg, addr, dotCfg, profs] = await Promise.all([
+      // ⚠️ 2026-12-09：readMemberProfiles 已挪到上面跟 members 一起拉（避免头像闪一下），
+      // 这里不再重复读，profs 直接复用。
+      const [permRes, graphRes, mediaRes, instCfg, addr, dotCfg] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
         // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
         //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
         //    用户看到的就是"静态层怎么这么少"。现在传一个足够大的值让后端全给，
         //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
         fetchMemoryGraph(20000),
-        fetchMemoryRuntimeMetrics(),
         fetchMediaState(),
         getInstanceConfig(),
         fetchOfficeAddress(),
         readDotWakeConfig(),
-        readMemberProfiles(),
       ]);
-
-      profilesRef.current = profs;
-      setMemberProfiles(profs);
-      setMembers((prev) => applyProfilesToMembers(prev, profs));
 
       if (permRes.live && permRes.memos.length > 0) setPermanentMemos(permRes.memos);
       if (graphRes.live && graphRes.nodes.length > 0) {
         setGraphNodes(graphRes.nodes);
         setGraphEdges(graphRes.edges);
       }
-      if (metricsRes.live) setMemoryMetrics(metricsRes.metrics);
       if (mediaRes.live) {
         setMedia((prev) => ({
           bili: mediaRes.media.bili ?? prev.bili,
@@ -359,7 +377,14 @@ export function App() {
   }, [notify, hydrateFromBackend]);
 
   const handleSendMessage = useCallback(
-    async (text: string, to: string[], task?: TaskAssignPayload, images?: OfficeImageAttachment[]) => {
+    // ⚠️ 2026-12-09：返回 'sent' | 'local' | 'failed'，让 OfficePage 能决定要不要回填草稿。
+    // 原先返回 void ⇒ 前端先清空草稿/图片再发，发送失败时用户打的那段字和图直接丢了。
+    async (
+      text: string,
+      to: string[],
+      task?: TaskAssignPayload,
+      images?: OfficeImageAttachment[],
+    ): Promise<'sent' | 'local' | 'failed'> => {
       const now = new Date().toTimeString().slice(0, 5);
       const body = task ? task.note || task.title : text;
       const res = await sendOfficeMessage(
@@ -376,7 +401,7 @@ export function App() {
           notify(`已派发任务给 ${assigneeName}`);
         }
         void hydrateFromBackend(false);
-        return;
+        return 'sent';
       }
 
       if (!backendLive) {
@@ -397,8 +422,10 @@ export function App() {
           },
         ]);
         notify(`办公室离线，消息仅本地暂存（${res.error || '未连接'}）`);
+        return 'local';
       } else {
         notify(`发送失败：${res.error || '未知错误'}`);
+        return 'failed';
       }
     },
     [backendLive, hydrateFromBackend, members, messages, notify, settings.address],
@@ -533,7 +560,11 @@ export function App() {
   );
 
   const handleTaskAction = useCallback(
-    async (taskId: string, action: 'reassign' | 'over') => {
+    // ⚠️ 2026-12-09 修：改派必须由调用方指定目标成员（targetMemberId）。
+    // 原先这里是 `pool[(curIdx + 1) % pool.length]` —— 点一下「改派」就把任务
+    // 盲转给成员列表里的下一个人，用户没有任何选择余地，误点即误转。
+    // 现在 OfficePage 弹成员选择器，选定谁就传谁；不传则明确报错而不是猜一个。
+    async (taskId: string, action: 'reassign' | 'over', targetMemberId?: string) => {
       if (action === 'over') {
         const res = await closeOfficeTask(taskId);
         if (res.ok) {
@@ -543,24 +574,21 @@ export function App() {
           notify(`收口失败：${res.error || '离线'}`);
         }
       } else {
-        const current = tasks.find((t) => t.id === taskId);
-        const pool = members.length > 0 ? members : [];
-        const curIdx = pool.findIndex((m) => m.name === current?.assignee || m.id === current?.assignee);
-        const nextMember = pool.length > 0 ? pool[(curIdx + 1) % pool.length] : null;
-        if (!nextMember) {
-          notify('当前没有可改派的成员');
+        const target = members.find((m) => m.id === targetMemberId);
+        if (!target) {
+          notify('改派已取消：没有指定目标成员');
           return;
         }
-        const res = await reassignOfficeTask(taskId, nextMember.id);
+        const res = await reassignOfficeTask(taskId, target.id);
         if (res.ok) {
-          notify(`已将任务 ${taskId} 改派给 ${nextMember.name}`);
+          notify(`已将任务 ${taskId} 改派给 ${target.name}`);
           void hydrateFromBackend(false);
         } else {
           notify(`改派失败：${res.error || '离线'}`);
         }
       }
     },
-    [hydrateFromBackend, notify, tasks],
+    [hydrateFromBackend, members, notify],
   );
 
   const handleAckAlert = useCallback(
@@ -577,9 +605,14 @@ export function App() {
   );
 
   const handleSaveSettings = useCallback(
-    async (next: AppSettings) => {
-      setSettings(next);
-      await setInstanceConfig({
+    // ⚠️ 2026-12-09 修：逐项收集真实结果，失败如实报告。
+    // 原先先 setSettings(next) 乐观落状态，然后 setInstanceConfig / saveOfficeAddress /
+    // setOfficeDebug / saveClosingReminder / writeDotWakeConfig 的返回值全被忽略，
+    // 而 SettingsPage 那边无条件提示「设置已保存」—— 写盘失败用户也以为成功了。
+    // 现在返回失败清单：全成功才落状态，有失败就不改 settings（让草稿保留在界面上）。
+    async (next: AppSettings): Promise<string[]> => {
+      const failed: string[] = [];
+      const inst = await setInstanceConfig({
         controlPort: next.ports.control,
         officePort: next.ports.office,
         memoryPort: next.ports.memory,
@@ -588,14 +621,22 @@ export function App() {
         dataRoot: next.dataRoot,
         modelsRoot: next.dataRoot.replace(/data$/i, 'models'),
       });
-      await Promise.all([
+      if (!inst) failed.push('实例配置（端口/数据目录）');
+      const [addr, dbg, reminder, dotWake] = await Promise.all([
         saveOfficeAddress(next.address),
         setOfficeDebug(next.debugMode),
         saveClosingReminder(next.closingReminder),
         writeDotWakeConfig(next.dotWake),
       ]);
+      if (!addr?.ok) failed.push('办公室称呼');
+      if (!dbg?.ok) failed.push('调试模式');
+      if (!reminder?.ok) failed.push('关闭提醒');
+      if (!dotWake) failed.push('Dot 唤醒时段');
+      if (failed.length > 0) return failed;
+      setSettings(next);
       lastLogSeqRef.current = 0;
       await hydrateFromBackend(true);
+      return [];
     },
     [hydrateFromBackend],
   );
@@ -695,7 +736,9 @@ export function App() {
           navCollapsed={navCollapsed}
           logs={logs}
           onClearLogs={() => setLogs([])}
-          onAppendLog={(entry) => setLogs((prev) => [...prev, { ...entry, seq: (prev[prev.length - 1]?.seq ?? 100) + 1 }])}
+          onAppendLog={(entry) =>
+            setLogs((prev) => [...prev, { ...entry, seq: ++localLogSeqRef.current }])
+          }
           onNotify={notify}
         />
       )}

@@ -1269,6 +1269,8 @@ export async function fetchPermanentMemos(agentIds?: string[]): Promise<{ live: 
       memos.push({
         id: -(idx + 1),
         owner: 'shared',
+        // 内置条目用负 id，uid 加 builtin: 前缀保证跟真实桶的条目永不撞
+        uid: `builtin:${idx + 1}`,
         topic: String(bp.title ?? '开场与协作规矩'),
         content: String(bp.content),
         updatedAt: '内置只读',
@@ -1280,9 +1282,12 @@ export async function fetchPermanentMemos(agentIds?: string[]): Promise<{ live: 
   }
   if (userRes.ok && Array.isArray(userRes.data?.items)) {
     for (const it of userRes.data.items) {
+      const id = Number(it.id ?? memos.length + 1);
       memos.push({
-        id: Number(it.id ?? memos.length + 1),
+        id,
         owner: 'shared',
+        // 跨桶唯一键：user 桶和 agent 桶的 id 各自从 1 起，裸 id 会撞号
+        uid: `shared:${id}`,
         topic: String(it.topic ?? '共有条目'),
         content: String(it.content ?? ''),
         updatedAt: formatCompactTime(it.updatedAt ?? it.updated_at) || '最近',
@@ -1293,9 +1298,11 @@ export async function fetchPermanentMemos(agentIds?: string[]): Promise<{ live: 
     const r = agentResList[idx];
     if (r.ok && Array.isArray(r.data?.items)) {
       for (const it of r.data.items) {
+        const id = Number(it.id ?? (idx + 1) * 1000 + memos.length + 1);
         memos.push({
-          id: Number(it.id ?? (idx + 1) * 1000 + memos.length + 1),
+          id,
           owner: agentId,
+          uid: `${agentId}:${id}`,
           topic: String(it.topic ?? '永久条目'),
           content: String(it.content ?? ''),
           updatedAt: formatCompactTime(it.updatedAt ?? it.updated_at) || '最近',
@@ -1307,7 +1314,9 @@ export async function fetchPermanentMemos(agentIds?: string[]): Promise<{ live: 
   return { live: true, memos };
 }
 
-export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; items: PoolMemoryItem[] }> {
+// ⚠️ 2026-12-09：limit 参数已不再使用 —— 请求不带 limit，后端全给。
+//    保留形参是为了不改动调用方签名（MemoryPage 仍传 200，实际被忽略）。
+export async function fetchPoolItems(_limit = 100): Promise<{ live: boolean; items: PoolMemoryItem[] }> {
   const [res, bufSummary] = await Promise.all([
     requestBackend<{
       ok?: boolean;
@@ -1323,13 +1332,21 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
         kind?: string;
         tier?: string;
         heat?: number;
+        // ⚠️ 2026-12-09 补：/pool 实际返回的是这三个（实测），原先类型里没声明
+        //    ⇒ 读取处只能读 heat/date/created_at/updated_at，全是 undefined。
+        heatPct?: number;
+        eventAt?: number;
+        mtime?: string;
         hits?: number;
         created_at?: string | number;
         updated_at?: string | number;
         body?: string;
         text?: string;
       }>;
-    }>('memory', `/pool?limit=${limit}`, { timeoutMs: 5000 }),
+    // ⚠️ 2026-12-09：不传 limit，让后端全给（库里实测竞争档 447 条）。
+    //    原先传 200 而后端 clamp(1,200) ⇒ 只看得到 200 条，247 条拿不到。
+    //    后端已放开上限（pool.rs 的 lim = limit.max(1)，http_api 不传 limit 时给 usize::MAX）。
+    }>('memory', `/pool`, { timeoutMs: 8000 }),
     requestBackend<{
       ok?: boolean;
       total?: number;
@@ -1354,17 +1371,30 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
       const rawKind = String(it.event_kind ?? it.kind ?? 'fact') as PoolKind;
       const kind: PoolKind = validKinds.includes(rawKind) ? rawKind : 'fact';
       const rawWs = String(it.workspace ?? '通用').trim();
-      const wsShort = rawWs.split(/[\\/]/).filter(Boolean).pop() || rawWs || '通用';
+      // ⚠️ 2026-12-09 修：原先只留路径末段（split 后 pop），实测 pool 里同时有
+      //    `统一控制台` / `d:/统一控制台` / `d:/统一控制台-rust` —— 前两个末段相同
+      //    ⇒ 被合并成同一项，不同工作区的记录混在一起。改为保留完整路径，
+      //    只有「通用」这类无路径的值原样保留。
+      const wsShort = rawWs || '通用';
       const authorId = String(it.authorId ?? it.author_id ?? '');
       const authorName = String(it.authorName ?? it.author_name ?? (authorId ? formatAgentName(authorId) : wsShort));
-      const rawHeat = typeof it.heat === 'number' ? it.heat : 50;
+      // ⚠️ 2026-12-09 修：/pool 返回的键是 `heatPct`（实测 63.0），不是 `heat`。
+      //    原先只读 it.heat ⇒ 永远 undefined ⇒ 恒走兜底 50 ⇒ 热度全显示 50%、
+      //    红线分组 heat>=sinkPct 恒真、「按热度」排序等于没排。
+      //    it.heat 保留给 /buffer 那半（它确实叫 heat），两条路都要认。
+      const rawHeat = typeof it.heatPct === 'number' ? it.heatPct : typeof it.heat === 'number' ? it.heat : 50;
       const heat =
         rawHeat <= 1 && rawHeat > 0
           ? Math.round(rawHeat * 100)
           : Math.round(Math.min(100, Math.max(0, rawHeat)) * 10) / 10;
-      const rawDate = it.date || formatCompactTime(it.updated_at ?? it.created_at) || '最近';
+      // ⚠️ 2026-12-09 修：/pool 只给 `mtime`（日期串）和 `eventAt`（毫秒时间戳），
+      //    没有 date / updated_at / created_at（实测键集：authorId authorName body
+      //    eventAt heatPct id kind mtime workspace）。原先三个都读不到 ⇒ time 恒为
+      //    「最近」、ts 用 Date.now()-idx*60000 伪造 ⇒ 「按时间」排序也是假的。
+      const eventAt = typeof it.eventAt === 'number' && it.eventAt > 0 ? it.eventAt : null;
+      const rawDate = it.date || formatCompactTime(it.updated_at ?? it.created_at) || (eventAt ? formatCompactTime(eventAt) : '') || String(it.mtime ?? '') || '最近';
       const parsedTs = Date.parse(String(it.updated_at ?? it.created_at ?? it.date ?? ''));
-      const ts = !Number.isNaN(parsedTs) ? parsedTs : Date.now() - idx * 60000;
+      const ts = !Number.isNaN(parsedTs) ? parsedTs : eventAt ?? (Number.isNaN(Date.parse(String(it.mtime ?? ''))) ? Date.now() - idx * 60000 : Date.parse(String(it.mtime)));
       items.push({
         id,
         authorId: authorId || wsShort,
@@ -1381,8 +1411,9 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
     });
   }
 
-  // Pull real low-heat (<30% sinkPct) buffered items from /buffer groups so redline warning section shows live data
-  const groups = Array.isArray(bufSummary.data?.groups) ? bufSummary.data!.groups.slice(0, 16) : [];
+  // ⚠️ 2026-12-09 放开：原先 slice(0,16) 只取前 16 组（实测有 19 组）、每组 limit=20
+  //    ⇒ 缓冲档也看不全。现在全组全量：后端 /buffer 已放开 500 上限，不传 limit 给全量。
+  const groups = Array.isArray(bufSummary.data?.groups) ? bufSummary.data!.groups : [];
   if (groups.length > 0) {
     const bufLists = await Promise.all(
       groups.map((g) => {
@@ -1399,7 +1430,7 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
             event_at?: number;
             heat?: number;
           }>;
-        }>('memory', `/buffer?workspace=${ws}&kind=${kd}&limit=20`, { timeoutMs: 4000 });
+        }>('memory', `/buffer?workspace=${ws}&kind=${kd}`, { timeoutMs: 8000 });
       }),
     );
 
@@ -1412,7 +1443,8 @@ export async function fetchPoolItems(limit = 100): Promise<{ live: boolean; item
         const rawKind = String(it.kind ?? 'fact') as PoolKind;
         const kind: PoolKind = validKinds.includes(rawKind) ? rawKind : 'fact';
         const rawWs = String(it.workspace ?? '通用').trim();
-        const wsShort = rawWs.split(/[\\/]/).filter(Boolean).pop() || rawWs || '通用';
+        // 同上：保留完整路径，避免同名末段合并
+        const wsShort = rawWs || '通用';
         const rawHeat = typeof it.heat === 'number' ? it.heat : 15;
         const heat = Math.round(Math.min(29.9, Math.max(1, rawHeat)) * 10) / 10;
         const ts = typeof it.event_at === 'number' && it.event_at > 0 ? it.event_at : Date.now();
@@ -1451,20 +1483,41 @@ function inferHandoverAuthor(
   return { id: 'other', name: rawAuthorName?.trim() || '未署名' };
 }
 
-export async function fetchHandoverItems(): Promise<{ live: boolean; items: HandoverItem[] }> {
+// ⚠️ 2026-12-09 修：每类目只拉 limit=50 条，但后端 /list?categories=1 的 `n` 才是真实总数
+//    （实测 dsh-vrchatwork n=146、DSH-data n=79、统一控制台 n=58，都只返 50 条）。
+//    原先前端拿 items.length 当总数 ⇒ 成员卡显示 50 而实际有 146。
+//    totals 返回后端真实 n，items 仍是已拉取的那批（列表只画得动 50 条）。
+export async function fetchHandoverItems(): Promise<{
+  live: boolean;
+  items: HandoverItem[];
+  totals: Record<string, number>;
+  total: number;
+}> {
   const catRes = await requestBackend<{
     categories?: Array<{ category?: string; name?: string; n?: number }>;
   }>('memory', '/list?domain=handover&categories=1', { timeoutMs: 4000 });
 
   if (!catRes.ok || !Array.isArray(catRes.data?.categories)) {
-    return { live: false, items: [] };
+    return { live: false, items: [], totals: {}, total: 0 };
+  }
+
+  // 后端真实条数（key 用去掉「交接\」前缀的 workspace 名，跟 items 里的 workspace 对齐）
+  const totals: Record<string, number> = {};
+  let total = 0;
+  for (const c of catRes.data.categories) {
+    const cat = String(c.category ?? c.name ?? '');
+    if (!cat) continue;
+    const ws = cat.replace(/^交接[\\/]/, '').trim() || cat;
+    const n = typeof c.n === 'number' ? c.n : 0;
+    totals[ws] = n;
+    total += n;
   }
 
   const cats = catRes.data.categories
     .map((c) => String(c.category ?? c.name ?? ''))
     .filter(Boolean);
 
-  if (cats.length === 0) return { live: true, items: [] };
+  if (cats.length === 0) return { live: true, items: [], totals, total };
 
   const lists = await Promise.all(
     cats.map((cat) =>
@@ -1478,8 +1531,8 @@ export async function fetchHandoverItems(): Promise<{ live: boolean; items: Hand
           authorId?: string | null;
           authorName?: string | null;
         }>;
-      }>('memory', `/list?domain=handover&category=${encodeURIComponent(cat)}&limit=50`, {
-        timeoutMs: 4500,
+      }>('memory', `/list?domain=handover&category=${encodeURIComponent(cat)}`, {
+        timeoutMs: 8000,
       }),
     ),
   );
@@ -1516,7 +1569,7 @@ export async function fetchHandoverItems(): Promise<{ live: boolean; items: Hand
 
   // Sort strictly newest first (date desc, then id desc for same-day precision)
   items.sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.id - a.id));
-  return { live: true, items };
+  return { live: true, items, totals, total };
 }
 
 /**
@@ -1805,15 +1858,24 @@ export async function fetchMemoryItemDetail(id: number): Promise<{
     }>('memory', `/get?id=${id}`, { timeoutMs: 3000 }),
     requestBackend<{
       ok?: boolean;
+      // ⚠️ 2026-12-09 修：后端返回的键是 `items`（实测 {count,itemId,items,ok}），
+      //    不是 `attachments`。原先读 attachments ⇒ 恒 undefined ⇒ 附件条永远不显示。
+      items?: Array<{ name?: string; filename?: string; path?: string; size?: number | string }>;
       attachments?: Array<{ name?: string; filename?: string; path?: string; size?: number | string }>;
-    }>('memory', `/attach/list?itemId=${id}`, { timeoutMs: 2500 }),
+    }>('memory', `/attach/list?item=${id}`, { timeoutMs: 2500 }),
   ]);
 
   if (!itemRes.ok && !attachRes.ok) return null;
   const item = itemRes.data?.item ?? itemRes.data;
   const markdown = item?.body ?? item?.text;
-  const attachments = Array.isArray(attachRes.data?.attachments)
-    ? attachRes.data!.attachments.map((a) => ({
+  // 后端给 items；attachments 留着兜旧形状，两边都认
+  const rawAttach = Array.isArray(attachRes.data?.items)
+    ? attachRes.data!.items
+    : Array.isArray(attachRes.data?.attachments)
+      ? attachRes.data!.attachments
+      : null;
+  const attachments = rawAttach
+    ? rawAttach.map((a) => ({
         name: String(a.name ?? a.filename ?? '附件'),
         path: String(a.path ?? ''),
         size: typeof a.size === 'number' ? `${Math.max(1, Math.round(a.size / 1024))} KB` : String(a.size ?? ''),
@@ -1823,10 +1885,50 @@ export async function fetchMemoryItemDetail(id: number): Promise<{
   return { markdown, attachments };
 }
 
+// ⚠️ 2026-12-09 修：原先硬传 `candidates: []`，而后端 tasks.rs:155-157 见空数组直接回
+//    `invalid-candidates`（「请提供已有条目作为候选」）⇒ 「触发消化」「触发做梦」两个按钮
+//    **必定失败**，等于坏的。
+//    现在自己从后端取真实候选：
+//    · digest 只能吃竞争档（tasks.rs:471 `row.5 != "pool"` 就报「消化只能使用竞争档原料」）
+//    · dream 判静态层条目存废，候选要带 version（apply 时会比对，变了报 stale）
+//    候选取不到就**不创建**，如实报错 —— 不传空数组去撞后端门禁。
 export async function triggerMemoryMaintTask(kind: 'digest' | 'dream'): Promise<{ ok: boolean; error?: string }> {
+  let candidates: Array<{ id: number; version?: number }> = [];
+
+  if (kind === 'digest') {
+    // 竞争档全量（/pool 现在不传 limit 给全量）
+    const poolRes = await requestBackend<{ ok?: boolean; items?: Array<{ id?: number }> }>('memory', '/pool', {
+      timeoutMs: 8000,
+    });
+    if (poolRes.ok && Array.isArray(poolRes.data?.items)) {
+      candidates = poolRes.data!.items
+        .map((it) => Number(it.id))
+        .filter((id) => Number.isFinite(id) && id > 0)
+        .map((id) => ({ id }));
+    }
+  } else {
+    // 静态层（domain=memory）—— dream 判的是这些条目的存废
+    const listRes = await requestBackend<{
+      ok?: boolean;
+      items?: Array<{ id?: number; version?: number }>;
+    }>('memory', '/list?domain=memory', { timeoutMs: 8000 });
+    if (listRes.ok && Array.isArray(listRes.data?.items)) {
+      candidates = listRes.data!.items
+        .map((it) => ({ id: Number(it.id), version: typeof it.version === 'number' ? it.version : undefined }))
+        .filter((c) => Number.isFinite(c.id) && c.id > 0);
+    }
+  }
+
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      error: kind === 'digest' ? '竞争档没有可消化的条目' : '静态层没有可做梦的条目',
+    };
+  }
+
   const res = await requestBackend<{ ok?: boolean; error?: string }>('memory', '/tasks/create', {
     method: 'POST',
-    body: { kind, candidates: [] },
+    body: { kind, candidates },
     withInternalToken: true,
   });
   return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
@@ -2145,8 +2247,8 @@ export const INITIAL_TASKS: OfficeTask[] = [
 export const INITIAL_ALERTS: OfficeAlert[] = [];
 
 export const INITIAL_PERMANENT_MEMOS: PermanentMemo[] = [
-  { id: 1, owner: 'shared', topic: '协作风格', content: '结论先行，先实测验证再下判断，避免过程报账。', updatedAt: '2026-12-05' },
-  { id: 2, owner: 'shared', topic: '安全边界', content: '验收只用隔离副本与测试端口，绝不拿运行态生产数据做破坏性实验。', updatedAt: '2026-12-06' },
+  { id: 1, owner: 'shared', uid: 'shared:1', topic: '协作风格', content: '结论先行，先实测验证再下判断，避免过程报账。', updatedAt: '2026-12-05' },
+  { id: 2, owner: 'shared', uid: 'shared:2', topic: '安全边界', content: '验收只用隔离副本与测试端口，绝不拿运行态生产数据做破坏性实验。', updatedAt: '2026-12-06' },
 ];
 
 export const INITIAL_GRAPH_NODES: GraphMemoryNode[] = [

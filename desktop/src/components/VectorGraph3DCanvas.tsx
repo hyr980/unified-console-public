@@ -121,6 +121,58 @@ const FRAGMENT_SHADER = `
   }
 `;
 
+/** 边：逐顶点颜色 + 逐顶点 alpha（2D 版按 alpha 分档 stroke，3D 用一个属性表达同一档位）。 */
+const EDGE_VERTEX_SHADER = `
+  attribute vec3 aColor;
+  attribute float aAlpha;
+
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    vColor = aColor;
+    vAlpha = aAlpha;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const EDGE_FRAGMENT_SHADER = `
+  varying vec3 vColor;
+  varying float vAlpha;
+
+  void main() {
+    if (vAlpha < 0.012) discard;
+    // 与点云同一套预乘 alpha 约定，透明底上不会出现灰边。
+    gl_FragColor = vec4(vColor * vAlpha, vAlpha);
+  }
+`;
+
+/** 脉冲点：屏幕空间恒定尺寸（对应 2D 的 1.8/cam.zoom 半径，不随相机远近缩放）。 */
+const PULSE_VERTEX_SHADER = `
+  uniform float uPixelRatio;
+  uniform float uSize;
+
+  void main() {
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = uSize * uPixelRatio;
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+const PULSE_FRAGMENT_SHADER = `
+  uniform vec3 uColor;
+  uniform float uAlpha;
+
+  void main() {
+    vec2 c = gl_PointCoord - vec2(0.5);
+    float r = length(c);
+    if (r > 0.5) discard;
+    float a = (1.0 - smoothstep(0.28, 0.5, r)) * uAlpha;
+    if (a < 0.01) discard;
+    gl_FragColor = vec4(uColor * a, a);
+  }
+`;
+
 interface HoverTooltip {
   id: number;
   title: string;
@@ -373,6 +425,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       const sizes = new Float32Array(n);
       const alphas = new Float32Array(n);
       const glows = new Float32Array(n);
+      /** 不透明度的两列分解：最终 alpha = alphaBase * (1 - dimProgress * alphaFade)。 */
+      const alphaBase = new Float32Array(n);
+      const alphaFade = new Float32Array(n);
 
       const colorAttr = new THREE.BufferAttribute(colors, 3);
       const sizeAttr = new THREE.BufferAttribute(sizes, 1);
@@ -403,24 +458,111 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       pointsObj.frustumCulled = false;
       scene.add(pointsObj);
 
-      // 近邻连线（默认隐藏，仅在悬浮或选中时填充并点亮）
-      const maxEdgeVerts = 256;
-      const edgePositions = new Float32Array(maxEdgeVerts * 3);
+      /**
+       * 全量边集（与 2D 同判据）。
+       *
+       * 旧实现只画「焦点节点的近邻边」，上限 256 顶点（128 段），平时整层隐藏 ⇒
+       * 3D 平时是纯点云，信息密度和 2D 断崖式不同。2D 的判据是：
+       *   · `semantic` 边按权重门槛 `edgeGate` 过滤（门槛随节点数分档）
+       *   · 其余三类（same_incident / same_cluster / abstract_of）全部保留
+       *   · ⚠️ 但**活跃边（连着焦点的边）绕过门槛**：2D 里 `isActive` 先 continue，
+       *     权重再低的 semantic 边只要挨着焦点也会画出来。
+       * 所以这里不能在建缓冲时直接把低权重边丢掉，得留下并打标记，
+       * 由 `updateEdgeVisuals` 决定"非活跃时 alpha=0"。
+       */
+      const edgeGate = n > 1200 ? 0.7 : n > 400 ? 0.66 : n > 120 ? 0.62 : 0;
+      const keptEdgeSrc = new Int32Array(edges.length);
+      const keptEdgeDst = new Int32Array(edges.length);
+      const keptEdgeSeed = new Int32Array(edges.length);
+      const keptEdgeBoost = new Float32Array(edges.length);
+      /** 1 = 权重低于门槛的 semantic 边：只有成为活跃边时才允许显示。 */
+      const keptEdgeGated = new Uint8Array(edges.length);
+      let keptEdgeCount = 0;
+      for (const e of edges) {
+        const ai = idToIndex.get(e.src);
+        const bi = idToIndex.get(e.dst);
+        if (ai === undefined || bi === undefined || ai === bi) continue;
+        keptEdgeSrc[keptEdgeCount] = ai;
+        keptEdgeDst[keptEdgeCount] = bi;
+        keptEdgeSeed[keptEdgeCount] = e.src % 7;
+        // 2D: Math.max(0.35, Math.min(1, (weight - edgeGate) * 3 + 0.35))
+        keptEdgeBoost[keptEdgeCount] = Math.max(0.35, Math.min(1, (e.weight - edgeGate) * 3 + 0.35));
+        keptEdgeGated[keptEdgeCount] = e.kind === 'semantic' && e.weight < edgeGate ? 1 : 0;
+        keptEdgeCount += 1;
+      }
+
+      const edgeVerts = keptEdgeCount * 2;
+      const edgePositions = new Float32Array(edgeVerts * 3);
+      const edgeColors = new Float32Array(edgeVerts * 3);
+      const edgeAlphas = new Float32Array(edgeVerts);
+      /** 边 alpha 的两列分解：最终值 = edgeAlphaBase + edgeAlphaSlope * dimProgress。 */
+      const edgeAlphaBase = new Float32Array(edgeVerts);
+      const edgeAlphaSlope = new Float32Array(edgeVerts);
       const edgeGeo = new THREE.BufferGeometry();
       const edgePosAttr = new THREE.BufferAttribute(edgePositions, 3);
       edgePosAttr.setUsage(THREE.DynamicDrawUsage);
+      const edgeColorAttr = new THREE.BufferAttribute(edgeColors, 3);
+      edgeColorAttr.setUsage(THREE.DynamicDrawUsage);
+      const edgeAlphaAttr = new THREE.BufferAttribute(edgeAlphas, 1);
+      edgeAlphaAttr.setUsage(THREE.DynamicDrawUsage);
       edgeGeo.setAttribute('position', edgePosAttr);
-      edgeGeo.setDrawRange(0, 0);
-      const edgeMat = new THREE.LineBasicMaterial({
-        color: 0x9fcaff,
+      edgeGeo.setAttribute('aColor', edgeColorAttr);
+      edgeGeo.setAttribute('aAlpha', edgeAlphaAttr);
+      const edgeMat = new THREE.ShaderMaterial({
+        vertexShader: EDGE_VERTEX_SHADER,
+        fragmentShader: EDGE_FRAGMENT_SHADER,
         transparent: true,
-        opacity: 0.72,
         depthWrite: false,
+        depthTest: true,
       });
       const edgeLines = new THREE.LineSegments(edgeGeo, edgeMat);
       edgeLines.frustumCulled = false;
-      edgeLines.visible = false;
+      edgeLines.visible = keptEdgeCount > 0;
+      // 显式渲染顺序：三者都 transparent，three.js 会按深度重排，
+      // 不指定的话脉冲点可能被边盖住。
+      edgeLines.renderOrder = 1;
       scene.add(edgeLines);
+
+      /** 焦点近邻边索引（脉冲点沿这些边跑），每次焦点变化重算。 */
+      let activeEdgeList: number[] = [];
+
+      /**
+       * 脉冲点（对齐 2D 的"沿边跑动"）。
+       *
+       * 2D 参数（VectorGraphCanvas.tsx:803-813）：周期 t = (秒*0.55 + seed*0.17) % 1，
+       * 半径 1.8/cam.zoom（屏幕空间恒定），暗色白/浅色蓝，alpha = 0.75|0.88 × dim。
+       * 这里用一条 Points 缓冲表达同样效果：容量封顶，避免 hub 节点上几百条边
+       * 各跑一个点时把每帧的顶点写入放大。
+       */
+      const PULSE_CAP = 192;
+      const pulsePositions = new Float32Array(PULSE_CAP * 3);
+      const pulseGeo = new THREE.BufferGeometry();
+      const pulsePosAttr = new THREE.BufferAttribute(pulsePositions, 3);
+      pulsePosAttr.setUsage(THREE.DynamicDrawUsage);
+      pulseGeo.setAttribute('position', pulsePosAttr);
+      pulseGeo.setDrawRange(0, 0);
+      const pulseMat = new THREE.ShaderMaterial({
+        vertexShader: PULSE_VERTEX_SHADER,
+        fragmentShader: PULSE_FRAGMENT_SHADER,
+        uniforms: {
+          uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+          uSize: { value: 3.6 },
+          uColor: { value: new THREE.Color(1, 1, 1) },
+          uAlpha: { value: 0 },
+        },
+        transparent: true,
+        depthWrite: false,
+        // 与点云/边材质保持一致。注意：三者都是 depthWrite:false，深度缓冲始终
+        // 没有被写入，所以 depthTest 实际不产生遮挡效果，最终由绘制顺序决定叠放。
+        // 因此脉冲点必须在边之后 add（见下方 scene.add 顺序），否则会被边盖住。
+        depthTest: true,
+      });
+      const pulsePoints = new THREE.Points(pulseGeo, pulseMat);
+      pulsePoints.frustumCulled = false;
+      pulsePoints.visible = false;
+      // 排在点云(0)和边(1)之后，脉冲点永远压在最上层，和 2D 的绘制次序一致。
+      pulsePoints.renderOrder = 2;
+      scene.add(pulsePoints);
 
       // 5. 相机状态与尺寸管理
       let W = Math.max(1, container.clientWidth);
@@ -443,6 +585,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       let renderedFrames = 0;
       let singleClickTimer: number | null = null;
       let lastClick = { id: -1, ts: 0 };
+      /** 焦点淡入进度 0..1（2D 同名状态），脉冲点靠它决定出现时机。 */
+      let dimProgress = 0;
 
       // 互斥交互状态机
       let interactMode: 'idle' | 'orbit' | 'pan' | 'nodeDrag' = 'idle';
@@ -486,16 +630,28 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         visualDirty = true;
       }
 
+      function isLightTheme(): boolean {
+        return document.documentElement.dataset.theme === 'light';
+      }
+
+      /**
+       * 当前焦点节点索引。拖拽中 > 悬浮 > 选中，三级优先级。
+       * 边、脉冲点、节点高亮共用这一处判据，避免三处各算一套导致不一致。
+       */
+      function currentFocusIdx(): number | null {
+        if (interactMode === 'nodeDrag' && nodeDrag) return nodeDrag.idx;
+        if (hoveredIdx !== null) return hoveredIdx;
+        return selectedIdRef.current !== null ? (idToIndex.get(selectedIdRef.current) ?? null) : null;
+      }
+
       function rebuildVisualAttributes() {
         visualDirty = false;
         computeSearchMatches();
 
-        const isLight = document.documentElement.dataset.theme === 'light';
+        const isLight = isLightTheme();
         // 透明清屏：让 UcSplashAndDots 的点阵背景（含鼠标四色流光）透出来。
         // 节点本身用 depthWrite:false 的叠加混合，透明底上不会有黑边。
         renderer.setClearColor(isLight ? 0xf2f4f8 : 0x0a0a0b, 0);
-        edgeMat.color.setHex(isLight ? 0x2563eb : 0x9fcaff);
-        edgeMat.opacity = isLight ? 0.68 : 0.72;
 
         const palette = isLight ? LIGHT_CLUSTER_RGB : DARK_CLUSTER_RGB;
         const sunkRgb = isLight ? SUNK_LIGHT_RGB : SUNK_DARK_RGB;
@@ -503,12 +659,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         const matchRgb = isLight ? MATCH_LIGHT_RGB : MATCH_DARK_RGB;
 
         const selectedIdx = selectedIdRef.current !== null ? (idToIndex.get(selectedIdRef.current) ?? null) : null;
-        const focusIdx =
-          interactMode === 'nodeDrag' && nodeDrag
-            ? nodeDrag.idx
-            : hoveredIdx !== null
-              ? hoveredIdx
-              : selectedIdx;
+        const focusIdx = currentFocusIdx();
 
         let neighborSet: Set<number> | null = null;
         if (focusIdx !== null) {
@@ -519,7 +670,6 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           }
         }
 
-        const hasFocus = focusIdx !== null;
         const hasSearch = matchedSet !== null;
 
         for (let i = 0; i < n; i++) {
@@ -552,62 +702,218 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           else if (isNeighbor) sz *= 1.15;
           sizes[i] = sz;
 
-          let alpha: number;
-          if (isFocus || isMatch) {
-            alpha = 1.0;
+          /**
+           * 不透明度对齐 2D（VectorGraphCanvas.tsx:840 / 878）。
+           * 旧 3D 档位：无焦点 0.9、有焦点时非近邻压到 0.3 ⇒ 比 2D 狠得多。
+           * 2D 的公式是 `base * (1 - dim*0.5)`，`dim` 是 0..1 的焦点淡入进度，
+           * 所以无焦点 = base，焦点确立 = base*0.5，只掉一半。
+           *
+           * 这里存"基准值 + 衰减系数"两列，淡入动画每帧只重算一次乘法，
+           * 不用重建颜色/尺寸等静态属性。
+           */
+          let base: number;
+          let fade: number;
+          if (isMatch && !isFocus) {
+            base = 1.0;
+            fade = 0;
           } else if (searchDim) {
-            alpha = 0.16;
-          } else if (hasFocus) {
-            alpha = isNeighbor ? 0.96 : sunk ? 0.22 : 0.3;
+            // 2D: 0.2（搜索未命中，不参与焦点淡出）
+            base = 0.2;
+            fade = 0;
+          } else if (isFocus || isNeighbor) {
+            base = 1.0;
+            fade = 0;
           } else {
-            alpha = sunk ? 0.56 : 0.9;
+            base = sunk ? 0.55 : 1.0;
+            // 2D: base * (1 - dim * 0.5) ⇒ 焦点确立时衰减 50%
+            fade = 0.5;
           }
-          alphas[i] = alpha;
+          alphaBase[i] = base;
+          alphaFade[i] = fade;
 
           glows[i] = isFocus ? 1.0 : isMatch ? 0.85 : hub && !searchDim && !sunk ? 0.55 : 0.0;
         }
 
         colorAttr.needsUpdate = true;
         sizeAttr.needsUpdate = true;
-        alphaAttr.needsUpdate = true;
         glowAttr.needsUpdate = true;
+        applyNodeAlpha(dimProgress);
 
-        updateFocusEdges(focusIdx);
+        updateEdgeVisuals(dimProgress, isLight);
       }
 
-      function updateFocusEdges(focusIdx: number | null) {
-        if (focusIdx === null) {
-          edgeLines.visible = false;
-          edgeGeo.setDrawRange(0, 0);
-          return;
+      /**
+       * 按当前 dimProgress 重算节点 alpha（只写 aAlpha，不碰颜色/尺寸/位置）。
+       * 与 2D 的每帧 `globalAlpha = base * (1 - dim*0.5)` 等价。
+       */
+      function applyNodeAlpha(dim: number) {
+        for (let i = 0; i < n; i++) {
+          alphas[i] = alphaBase[i] * (1 - dim * alphaFade[i]);
         }
-        const nbs = adjacency.get(focusIdx);
-        if (!nbs || nbs.length === 0) {
+        alphaAttr.needsUpdate = true;
+      }
+
+      /**
+       * 重算全量边的位置 + 逐顶点 alpha（2D 的档位公式照搬）。
+       *
+       * 2D（VectorGraphCanvas.tsx:727-752）：
+       *   baseAlpha = light ? 0.17 : 0.11
+       *   活跃边   = (light ? 0.24 : 0.12) + dim * (light ? 0.52 : 0.44)
+       *   搜索暗化 = light ? 0.05 : 0.03
+       *   普通边   = baseAlpha * weightBoost * (1 - dim * 0.55)
+       * 2D 里活跃边是"从普通边里抽出来单独描一遍"，3D 没有分层的必要，
+       * 直接在这个属性里取活跃档的 alpha 即可。
+       */
+      function updateEdgeVisuals(dim: number, isLight: boolean) {
+        if (keptEdgeCount === 0) {
           edgeLines.visible = false;
-          edgeGeo.setDrawRange(0, 0);
+          activeEdgeList.length = 0;
           return;
         }
 
         const pos = physics.positions;
-        const fo = focusIdx * 3;
-        const fx = pos[fo];
-        const fy = pos[fo + 1];
-        const fz = pos[fo + 2];
+        const baseAlpha = isLight ? 0.17 : 0.11;
+        const searchAlpha = isLight ? 0.05 : 0.03;
+        const activeAlphaBase = isLight ? 0.24 : 0.12;
+        const activeAlphaSlope = isLight ? 0.52 : 0.44;
+        const rgbActive = isLight ? [37 / 255, 99 / 255, 235 / 255] : [159 / 255, 202 / 255, 1.0];
+        const rgbBase = isLight ? [15 / 255, 23 / 255, 42 / 255] : [1.0, 1.0, 1.0];
+        const focusIdx = currentFocusIdx();
 
-        const maxSegs = Math.min(nbs.length, Math.floor(maxEdgeVerts / 2));
+        activeEdgeList.length = 0;
         let k = 0;
-        for (let s = 0; s < maxSegs; s++) {
-          const bo = nbs[s] * 3;
-          edgePositions[k++] = fx;
-          edgePositions[k++] = fy;
-          edgePositions[k++] = fz;
-          edgePositions[k++] = pos[bo];
-          edgePositions[k++] = pos[bo + 1];
-          edgePositions[k++] = pos[bo + 2];
+
+        for (let e = 0; e < keptEdgeCount; e++) {
+          const ai = keptEdgeSrc[e];
+          const bi = keptEdgeDst[e];
+          const ao = ai * 3;
+          const bo = bi * 3;
+
+          edgePositions[k] = pos[ao];
+          edgePositions[k + 1] = pos[ao + 1];
+          edgePositions[k + 2] = pos[ao + 2];
+          edgePositions[k + 3] = pos[bo];
+          edgePositions[k + 4] = pos[bo + 1];
+          edgePositions[k + 5] = pos[bo + 2];
+
+          const isActive = focusIdx !== null && (ai === focusIdx || bi === focusIdx);
+          if (isActive) activeEdgeList.push(e);
+
+          const isSearchDim =
+            matchedSet !== null && !matchedSet.has(ai) && !matchedSet.has(bi);
+
+          /**
+           * 同样拆成 base + slope 两列，淡入期间逐帧插值（最终值 = base + slope*dim）：
+           *   活跃边 = (light?0.24:0.12) + dim*(light?0.52:0.44)
+           *   普通边 = baseAlpha * boost * (1 - dim*0.55)
+           */
+          let base: number;
+          let slope: number;
+          if (isActive) {
+            // 活跃边绕过权重门槛：连焦点的边再弱也点亮并跑脉冲
+            base = activeAlphaBase;
+            slope = activeAlphaSlope;
+          } else if (isSearchDim) {
+            base = searchAlpha;
+            slope = 0;
+          } else if (keptEdgeGated[e] === 1) {
+            // 低于门槛且不活跃 ⇒ 不显示（2D 等价行为）
+            base = 0;
+            slope = 0;
+          } else {
+            base = baseAlpha * keptEdgeBoost[e];
+            slope = -base * 0.55;
+          }
+
+          const rgb = isActive ? rgbActive : rgbBase;
+          const co = k;
+          edgeColors[co] = rgb[0];
+          edgeColors[co + 1] = rgb[1];
+          edgeColors[co + 2] = rgb[2];
+          edgeColors[co + 3] = rgb[0];
+          edgeColors[co + 4] = rgb[1];
+          edgeColors[co + 5] = rgb[2];
+
+          edgeAlphaBase[k / 3] = base;
+          edgeAlphaBase[k / 3 + 1] = base;
+          edgeAlphaSlope[k / 3] = slope;
+          edgeAlphaSlope[k / 3 + 1] = slope;
+          k += 6;
+        }
+
+        edgePosAttr.needsUpdate = true;
+        edgeColorAttr.needsUpdate = true;
+        applyEdgeAlpha(dim);
+        edgeGeo.setDrawRange(0, edgeVerts);
+      }
+
+      /** 只刷新边的端点位置（拖拽/回弹期间每帧调用，不碰颜色与 alpha 档位）。 */
+      function updateEdgePositions() {
+        if (keptEdgeCount === 0) return;
+        const pos = physics.positions;
+        let k = 0;
+        for (let e = 0; e < keptEdgeCount; e++) {
+          const ao = keptEdgeSrc[e] * 3;
+          const bo = keptEdgeDst[e] * 3;
+          edgePositions[k] = pos[ao];
+          edgePositions[k + 1] = pos[ao + 1];
+          edgePositions[k + 2] = pos[ao + 2];
+          edgePositions[k + 3] = pos[bo];
+          edgePositions[k + 4] = pos[bo + 1];
+          edgePositions[k + 5] = pos[bo + 2];
+          k += 6;
         }
         edgePosAttr.needsUpdate = true;
-        edgeGeo.setDrawRange(0, maxSegs * 2);
-        edgeLines.visible = true;
+      }
+
+      /** 按当前淡入进度重算边 alpha（只写 aAlpha，位置/颜色不动）。 */
+      function applyEdgeAlpha(dim: number) {
+        for (let v = 0; v < edgeVerts; v++) {
+          const a = edgeAlphaBase[v] + edgeAlphaSlope[v] * dim;
+          edgeAlphas[v] = a < 0 ? 0 : a;
+        }
+        edgeAlphaAttr.needsUpdate = true;
+      }
+
+      /**
+       * 脉冲点推进：沿焦点近邻边跑动。
+       *
+       * 只在「焦点 + 已确立」时跑（2D: animatePulse = rawHoveredId === focusId），
+       * 数量封顶 PULSE_CAP；没有焦点时直接隐藏，不进入每帧循环。
+       */
+      function updatePulses(nowMs: number, isLight: boolean, dimProgress: number) {
+        if (activeEdgeList.length === 0 || dimProgress <= 0.35) {
+          pulsePoints.visible = false;
+          pulseGeo.setDrawRange(0, 0);
+          return;
+        }
+        const count = Math.min(activeEdgeList.length, PULSE_CAP);
+        const pos = physics.positions;
+        const timeSec = nowMs * 0.001;
+        for (let p = 0; p < count; p++) {
+          const e = activeEdgeList[p];
+          const ai = keptEdgeSrc[e];
+          const bi = keptEdgeDst[e];
+          // 2D: pulseT = (秒 * 0.55 + seed * 0.17) % 1
+          const pulseT = (timeSec * 0.55 + keptEdgeSeed[e] * 0.17) % 1;
+          const ao = ai * 3;
+          const bo = bi * 3;
+          const o = p * 3;
+          pulsePositions[o] = pos[ao] + (pos[bo] - pos[ao]) * pulseT;
+          pulsePositions[o + 1] = pos[ao + 1] + (pos[bo + 1] - pos[ao + 1]) * pulseT;
+          pulsePositions[o + 2] = pos[ao + 2] + (pos[bo + 2] - pos[ao + 2]) * pulseT;
+        }
+        pulsePosAttr.needsUpdate = true;
+        pulseGeo.setDrawRange(0, count);
+        const color = pulseMat.uniforms.uColor.value as THREE.Color;
+        color.setRGB(
+          isLight ? 37 / 255 : 1,
+          isLight ? 99 / 255 : 1,
+          isLight ? 235 / 255 : 1,
+        );
+        // 2D: alpha = (light ? 0.88 : 0.75) * dim
+        pulseMat.uniforms.uAlpha.value = (isLight ? 0.88 : 0.75) * dimProgress;
+        pulsePoints.visible = true;
       }
 
       // 屏幕空间精确拾取：按渲染像素半径命中，深度更近者优先
@@ -660,25 +966,47 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         return bestIdx;
       }
 
+      // ⚠️ 2026-12-09 修：tooltip 不再每帧 setState。
+      // 原先每帧 setTooltip(新对象) ⇒ 脉冲动画让 dirty 持续为真，60fps 触发 React 重渲染；
+      // 相机一动 tooltip 就在相邻节点间跳。
+      // 现在用 ref 记住上次的内容，只有 id 变了或位置移动超过阈值才更新 state。
+      let lastTooltipKey = '';
+      let lastTooltipPos = { sx: 0, sy: 0 };
+
       function updateHoverTooltip(idx: number | null) {
         if (idx === null || interactMode === 'orbit' || interactMode === 'pan') {
-          setTooltip((prev) => (prev ? null : prev));
+          if (lastTooltipKey !== '') {
+            lastTooltipKey = '';
+            setTooltip(null);
+          }
           return;
         }
         const pos = physics.getPosition(idx);
         const proj = projectPoint3D(camState, pos, W, H);
         if (!proj.visible) {
-          setTooltip((prev) => (prev ? null : prev));
+          if (lastTooltipKey !== '') {
+            lastTooltipKey = '';
+            setTooltip(null);
+          }
           return;
         }
         const node = nodes[idx];
+        const sunk = isSunkArr[idx] === 1;
+        const key = `${node.id}:${sunk ? 1 : 0}`;
+        const sx = Math.max(90, Math.min(W - 90, proj.sx));
+        const sy = Math.max(54, Math.min(H - 64, proj.sy));
+        // 同一节点且位置没怎么动 ⇒ 什么都不做，不触发重渲染
+        const moved = Math.abs(sx - lastTooltipPos.sx) + Math.abs(sy - lastTooltipPos.sy);
+        if (key === lastTooltipKey && moved < 2) return;
+        lastTooltipKey = key;
+        lastTooltipPos = { sx, sy };
         setTooltip({
           id: node.id,
           title: truncateLabel(node.title, 32),
           category: node.category,
-          sunk: isSunkArr[idx] === 1,
-          sx: Math.max(90, Math.min(W - 90, proj.sx)),
-          sy: Math.max(54, Math.min(H - 64, proj.sy)),
+          sunk,
+          sx,
+          sy,
         });
       }
 
@@ -752,18 +1080,56 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           }
         }
 
+        /**
+         * 焦点淡入（2D 用 dimProgress 0.12 每帧缓动，见 VectorGraphCanvas.tsx:620-629）。
+         * 先算 dimProgress，再重建/重算属性，否则重建用的永远是一帧之前的进度。
+         */
+        const focusIdxNow = currentFocusIdx();
+        const targetDim = focusIdxNow !== null ? 1 : 0;
+        const fadeBusy = Math.abs(targetDim - dimProgress) > 0.004;
+        /** 这一步刚好把 dimProgress 吸附到终值：需要额外一帧把终值写进属性。 */
+        let settledDim = false;
+        if (fadeBusy) {
+          dimProgress += (targetDim - dimProgress) * 0.12;
+          dirty = true;
+        } else if (dimProgress !== targetDim) {
+          dimProgress = targetDim;
+          settledDim = true;
+          dirty = true;
+        }
+
         if (visualDirty) {
+          // 焦点拓扑变了（hover/选中/拖拽切换）：位置+颜色+两列 alpha 系数一次重建
           rebuildVisualAttributes();
           dirty = true;
         } else if (positionsMoved) {
-          const selectedIdx = selectedIdRef.current !== null ? (idToIndex.get(selectedIdRef.current) ?? null) : null;
-          const focusIdx =
-            interactMode === 'nodeDrag' && nodeDrag
-              ? nodeDrag.idx
-              : hoveredIdx !== null
-                ? hoveredIdx
-                : selectedIdx;
-          updateFocusEdges(focusIdx);
+          // 局部物理让节点动了：边端点跟着走，只刷新位置（颜色/档位不变）
+          updateEdgePositions();
+          if (fadeBusy) {
+            applyNodeAlpha(dimProgress);
+            applyEdgeAlpha(dimProgress);
+          }
+          dirty = true;
+        } else if (fadeBusy || settledDim) {
+          // 纯淡入插值（或收敛的最后一帧）：只写 alpha，不碰位置与颜色
+          applyNodeAlpha(dimProgress);
+          applyEdgeAlpha(dimProgress);
+          dirty = true;
+        }
+
+        /**
+         * 脉冲点只在**悬浮**焦点上跑（与 2D 的 animatePulse 判据一致：
+         * rawHoveredId === focusId，仅选中不跑），并且沿 activeEdgeList 的边。
+         */
+        const pulseActive =
+          hoveredIdx !== null && focusIdxNow === hoveredIdx && dimProgress > 0.35;
+        if (pulseActive) {
+          updatePulses(now, isLightTheme(), dimProgress);
+          dirty = true;
+        } else if (pulsePoints.visible) {
+          // 必须标脏：否则这一帧不重绘，上一帧的脉冲点会残留在画面上。
+          pulsePoints.visible = false;
+          dirty = true;
         }
 
         if (dirty) {
@@ -778,7 +1144,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         }
 
         // 按需调度：没有任何动画或局部物理运动时彻底停帧
-        if (!document.hidden && (physics.hasMotion || flyBusy || dirty)) {
+        if (!document.hidden && (physics.hasMotion || flyBusy || dirty || pulseActive || fadeBusy)) {
           rafId = requestAnimationFrame(renderLoop);
         }
       }
@@ -1016,18 +1382,17 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         markDirty();
 
         if (lastClick.id === node.id && now - lastClick.ts < 320) {
-          // 双击：取消待弹出的详情定时器，飞到节点并以它为旋转中心
+          // 双击：飞到节点并以它为旋转中心，同时打开详情（与 2D 行为一致）
           cancelSingleClickTimer();
           lastClick = { id: -1, ts: 0 };
           flyToNodeIndex(hit);
+          onOpenRef.current(node);
         } else {
-          // 单击：立即锁定节点，经 240ms 防双击误触窗口后打开现有详情
+          // ⚠️ 2026-12-09 修：单击只选中，不再 240ms 后自动打开详情。
+          // 原先单击 240ms 就弹详情，而 2D 是双击才打开 —— 两模式行为不一致，
+          // 而且 3D 里用户没法「只选中不打开」（想看近邻连线也会被弹窗打断）。
           lastClick = { id: node.id, ts: now };
           cancelSingleClickTimer();
-          singleClickTimer = window.setTimeout(() => {
-            singleClickTimer = null;
-            onOpenRef.current(node);
-          }, 240);
         }
       };
 
@@ -1161,6 +1526,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         pointMat.dispose();
         edgeGeo.dispose();
         edgeMat.dispose();
+        pulseGeo.dispose();
+        pulseMat.dispose();
         renderer.dispose();
       };
     }, [nodes, edges]);
@@ -1269,7 +1636,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
               top: tooltip.sy - 18,
               transform: 'translate(-50%, -100%)',
               pointerEvents: 'none',
-              zIndex: 28,
+              zIndex: 'var(--z-page-overlay)',
               padding: '5px 10px',
               borderRadius: 10,
               background: 'var(--bg-elevated-strong)',

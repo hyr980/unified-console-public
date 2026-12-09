@@ -15,6 +15,9 @@ use serde_json::{json, Value};
 pub const EPOCH_START_MS: i64 = 1_790_380_800_000;
 /// 心跳间隔：60 秒
 pub const BEAT_MS: i64 = 60 * 1000;
+/// 单次心跳增量上限（2026-12-09）：正常间隔 60s，留 5 个间隔吸收调度抖动。
+/// 超过这个值的空档视为「服务停了」，不计入里程。
+pub const MAX_BEAT_DELTA_MS: i64 = BEAT_MS * 5;
 
 /// 读 `service` 表那一行。
 ///
@@ -57,7 +60,12 @@ pub fn beat(db: &Connection, now: i64) -> Value {
         return json!({ "added": 0, "total": 0 });
     };
     let last = last_beat.unwrap_or(now);
-    let delta = (now - last).max(0);
+    let raw_delta = (now - last).max(0);
+    // 2026-12-09 补上限：超过 MAX_BEAT_DELTA_MS 的部分视为停机，不计入里程
+    // （原先不封顶 ⇒ 停机 N 天后重启，第一次心跳把 N 天空档一次性算进里程，
+    //   跟本文件头「里程＝后端真在跑的时间；关了就停」直接矛盾。
+    //   实测 12-09 重启时 last_beat 还停在 12-06，会凭空多出 2.5 天。）
+    let delta = raw_delta.min(MAX_BEAT_DELTA_MS);
     let _ = db.execute(
         "UPDATE service SET uptime_total_ms = COALESCE(uptime_total_ms,0) + ?1, last_beat_at = ?2 WHERE id = 1",
         params![delta, now],
@@ -163,6 +171,43 @@ mod tests {
         let r = beat(&db, t0 + 5_000);
         assert_eq!(r["added"].as_i64(), Some(0), "回拨时增量应当是 0：{r}");
         assert_eq!(uptime(&db), before, "里程被减掉了：{} -> {}", before, uptime(&db));
+    }
+
+    #[test]
+    fn 停机后重启不把空档算进里程() {
+        // ⚠️ 2026-12-09 实测的 bug：last_beat 停在 12-06，12-09 重启后第一次心跳
+        //    会把 2.5 天空档一次性加进里程 —— 跟「里程＝后端真在跑的时间」矛盾。
+        let db = memdb();
+        let t0 = 1_800_000_000_000i64;
+        ensure(&db, t0);
+        beat(&db, t0 + 10_000);
+        let before = uptime(&db);
+
+        // 停机 2.5 天后重启
+        let gap = 2 * 24 * 3_600_000i64 + 12 * 3_600_000i64;
+        let r = beat(&db, t0 + 10_000 + gap);
+
+        assert_eq!(
+            r["added"].as_i64(),
+            Some(MAX_BEAT_DELTA_MS),
+            "停机空档必须被封顶：{r}"
+        );
+        assert_eq!(
+            uptime(&db),
+            before + MAX_BEAT_DELTA_MS,
+            "里程凭空多了停机时间"
+        );
+    }
+
+    #[test]
+    fn 正常心跳间隔不受封顶影响() {
+        // 反向判据：正常 60s 心跳必须全额累加，否则封顶就误伤了正常运行
+        let db = memdb();
+        let t0 = 1_800_000_000_000i64;
+        ensure(&db, t0);
+        let r = beat(&db, t0 + BEAT_MS);
+        assert_eq!(r["added"].as_i64(), Some(BEAT_MS), "正常间隔被误封顶：{r}");
+        assert_eq!(uptime(&db), BEAT_MS);
     }
 
     #[test]

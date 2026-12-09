@@ -1330,11 +1330,14 @@ async fn handle_list(
     let categories_only = matches!(q.get("categories").map(String::as_str), Some("1" | "true"));
     let category = q.get("category").map(String::as_str).filter(|s| !s.is_empty());
     let kw = q.get("q").map(String::as_str).filter(|s| !s.is_empty());
+    // ⚠️ 2026-12-09 放开上限：原先默认 200 且 .min(500) 封顶。老大要求「后端有多少
+    //    前端就显示多少」—— 交接类目实测 dsh-vrchatwork 有 146 条，前端每类目只拉 50。
+    //    不传 limit 就给全量；传了按传的来（只保留至少 1 条）。
     let limit = q
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(200)
-        .min(500);
+        .unwrap_or(usize::MAX)
+        .max(1);
 
     // Opt-in only: leave the existing unfiltered list contract unchanged.
     let mine = matches!(q.get("mine").map(String::as_str), Some("1" | "true"));
@@ -1718,13 +1721,23 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
 
 async fn handle_pool_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let db = st.main_db.lock().unwrap();
-    let lim = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(5);
+    // ⚠️ 2026-12-09：不传 limit 就给全量。原先 unwrap_or(5) —— 不传时只返 5 条，
+    //    比传 200 还少。老大要求「后端有多少前端就显示多少」，默认不该截断。
+    //    传了 limit 就按传的来（pool_search 里只剩 max(1) 下限，不再有 200 上限）。
+    let lim = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    // ⚠️ 2026-12-09：pool_search 改用实时热度（不再用静态 heat_pct + 硬写 >=30），
+    //    half_life_hours 必须从配置读，否则衰减算出来跟 /buffer 对不上。
+    let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
     Json(pool::pool_search(
         &db,
         q.get("workspace").map(String::as_str),
         q.get("kind").map(String::as_str),
         q.get("q").map(String::as_str),
         lim,
+        cfg.half_life_hours,
     ))
 }
 
@@ -1884,7 +1897,12 @@ async fn handle_bucket_action(
         },
         "find" => {
             let needle = q.get("q").map(String::as_str).unwrap_or("");
-            let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+            // ⚠️ 2026-12-09：原先默认 20，不传 limit 时永久层搜索只返 20 条。
+            //    改成不传就给全量（find_memos 里已放开 200 上限）。
+            let limit = q
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(usize::MAX);
             match buckets::find_memos(&st.paths, &which, &agent_id, needle, limit) {
                 Ok(items) => Json(json!({
                     "ok": true,
@@ -2714,13 +2732,14 @@ async fn handle_buffer(
         .map(|s| s.as_str())
         .unwrap_or("");
     let kind = q.get("kind").map(|s| s.as_str()).unwrap_or("");
-    // limit 缺省 500，夹在 1..=500（与旧 Node 同口径）
+    // ⚠️ 2026-12-09 放开上限：原先 clamp(1,500)。老大要求「后端有多少前端就显示多少」，
+    //    不传 limit 就给全量；传了按传的来，只保留「至少 1 条」的下限。
     let limit = q
         .get("limit")
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(500)
-        .clamp(1, 500);
+        .unwrap_or(usize::MAX)
+        .max(1);
     let all = q.get("all").map(|s| s == "1").unwrap_or(false);
     let now = Utc::now().timestamp_millis();
     let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);

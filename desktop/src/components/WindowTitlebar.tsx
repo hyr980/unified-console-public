@@ -29,7 +29,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
           left: 0,
           right: 156,
           height: 22,
-          zIndex: 80,
+          zIndex: 'var(--z-chrome)',
           WebkitAppRegion: 'drag',
         } as React.CSSProperties}
       />
@@ -40,12 +40,12 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
           position: 'fixed',
           top: 10,
           right: 16,
-          zIndex: 85,
+          zIndex: 'var(--z-chrome-controls)',
           display: 'inline-flex',
           alignItems: 'center',
           gap: 2,
           padding: '2px 4px',
-          borderRadius: 999,
+          borderRadius: 'var(--radius-pill)',
           background: 'var(--titlebar-bg)',
           backdropFilter: 'blur(16px)',
           border: '1px solid var(--titlebar-border)',
@@ -55,7 +55,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
           <>
             <button
               className="icon-btn"
-              style={{ width: 24, height: 24, borderRadius: 999 }}
+              style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
               title={resolvedTheme === 'light' ? '切换深色主题' : '切换浅色主题'}
               onClick={onToggleTheme}
             >
@@ -66,7 +66,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
         )}
         <button
           className="icon-btn"
-          style={{ width: 24, height: 24, borderRadius: 999 }}
+          style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="最小化"
           onClick={() => invokeWindow('win_minimize')}
         >
@@ -74,7 +74,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
         </button>
         <button
           className="icon-btn"
-          style={{ width: 24, height: 24, borderRadius: 999 }}
+          style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="最大化 / 还原"
           onClick={() => invokeWindow('win_toggle_maximize')}
         >
@@ -82,7 +82,7 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
         </button>
         <button
           className="icon-btn"
-          style={{ width: 24, height: 24, borderRadius: 999 }}
+          style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="关闭"
           onMouseEnter={(e) => {
             e.currentTarget.style.background = 'rgba(248, 113, 113, 0.22)';

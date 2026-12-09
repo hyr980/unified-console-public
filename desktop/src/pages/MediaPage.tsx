@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Lock, QrCode, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import {
+  fetchMediaState,
   runDouyinDoctor,
   saveBiliConfig,
   saveDouyinConfig,
@@ -28,6 +29,32 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
   const [qrHint, setQrHint] = useState<string>('等待扫码 · 有效期 120s');
   const [confirmGuard, setConfirmGuard] = useState<'write' | 'avatar' | null>(null);
   const [cliStatus, setCliStatus] = useState<string | null>(null);
+  // ⚠️ 2026-12-09：真刷新媒体态（「刷新状态」按钮原先不请求后端）
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function refreshMediaState() {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      const res = await fetchMediaState();
+      if (!res.live) {
+        onNotify('刷新失败：B 站与抖音后端都没连上');
+        return;
+      }
+      const cur = mediaRef.current;
+      onUpdateMedia({
+        bili: res.media.bili ? { ...cur.bili, ...res.media.bili } : cur.bili,
+        douyin: res.media.douyin ? { ...cur.douyin, ...res.media.douyin } : cur.douyin,
+      });
+      onNotify(
+        `已刷新：B 站${res.media.bili?.loggedIn ? '已登录' : '未登录'} · 抖音${
+          res.media.douyin?.isolatedEnabled ? '运行中' : '已隔离'
+        }`,
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  }
 
   // 弹窗焦点管理：记录触发元素，关闭后把焦点还回去；初始焦点落在关闭/取消按钮上。
   const qrTriggerRef = useRef<HTMLElement | null>(null);
@@ -101,17 +128,49 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
     }
   }
 
+  // ⚠️ 2026-12-09 修：开关保存改成「串行 + 失败回滚」。
+  // ① 原先两个 toggle 都基于同一份 `media` 快照算 nextBili/nextSwitches，
+  //    而 saveBiliConfig/saveDouyinConfig 是**整包提交** ⇒ 快速连点两个开关时，
+  //    第二次提交里没有第一次的改动，第一次那个开关被后端覆盖回旧值。
+  //    现在用 mediaRef 读最新值，并把提交排进串行队列。
+  // ② 原先失败只弹「未落盘」，UI 停在乐观值不回滚 ⇒ 界面显示开了、后端其实是关的，
+  //    而媒体态只在全量 hydrate 时刷新，这个不一致会一直留着。
+  const mediaRef = useRef(media);
+  mediaRef.current = media;
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  function enqueue<T>(job: () => Promise<T>): Promise<T> {
+    const run = queueRef.current.then(job, job);
+    queueRef.current = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   async function toggleBili(field: 'dmWatch' | 'subtitleRead' | 'publicWrite') {
-    const nextBili = { ...media.bili, [field]: !media.bili[field] };
-    onUpdateMedia({ ...media, bili: nextBili });
-    const res = await saveBiliConfig({
-      switches: {
-        dmWatch: nextBili.dmWatch,
-        subtitle: nextBili.subtitleRead,
-        write: nextBili.publicWrite,
-      },
+    return enqueue(async () => {
+      // 进队列后再读最新值，避免用排队的旧快照
+      const cur = mediaRef.current;
+      const prevBili = cur.bili;
+      const nextBili = { ...cur.bili, [field]: !cur.bili[field] };
+      onUpdateMedia({ ...cur, bili: nextBili });
+      const res = await saveBiliConfig({
+        switches: {
+          dmWatch: nextBili.dmWatch,
+          subtitle: nextBili.subtitleRead,
+          write: nextBili.publicWrite,
+        },
+      });
+      if (!res.ok) {
+        // 失败回滚到这次改动前的值，不让界面骗人
+        const now = mediaRef.current;
+        onUpdateMedia({ ...now, bili: prevBili });
+        onNotify(`B 站开关未落盘，已恢复原值：${res.error || '服务离线'}`);
+        return;
+      }
+      onNotify('已保存 B 站开关');
     });
-    onNotify(res.ok ? '已保存 B 站开关' : `B 站开关未落盘：${res.error || '服务离线'}`);
   }
 
   async function toggleDouyinSwitch(field: keyof MediaState['douyin']['switches']) {
@@ -122,35 +181,52 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       setConfirmGuard(field);
       return;
     }
-    const nextSwitches = { ...media.douyin.switches, [field]: !current };
-    onUpdateMedia({
-      ...media,
-      douyin: {
-        ...media.douyin,
-        switches: nextSwitches,
-      },
+    return enqueue(async () => {
+      const cur = mediaRef.current;
+      const prevSwitches = cur.douyin.switches;
+      const nextSwitches = { ...cur.douyin.switches, [field]: !cur.douyin.switches[field] };
+      onUpdateMedia({
+        ...cur,
+        douyin: {
+          ...cur.douyin,
+          switches: nextSwitches,
+        },
+      });
+      const res = await saveDouyinConfig(nextSwitches);
+      if (!res.ok) {
+        const now = mediaRef.current;
+        onUpdateMedia({ ...now, douyin: { ...now.douyin, switches: prevSwitches } });
+        onNotify(`抖音开关未落盘，已恢复原值：${res.error || '服务离线'}`);
+        return;
+      }
+      onNotify('已更新抖音功能开关');
     });
-    const res = await saveDouyinConfig(nextSwitches);
-    onNotify(res.ok ? '已更新抖音功能开关' : `抖音开关未落盘：${res.error || '服务离线'}`);
   }
 
   async function confirmGuardedSwitch() {
     if (!confirmGuard) return;
-    const nextSwitches = { ...media.douyin.switches, [confirmGuard]: true };
-    onUpdateMedia({
-      ...media,
-      douyin: {
-        ...media.douyin,
-        switches: nextSwitches,
-      },
-    });
-    const res = await saveDouyinConfig(nextSwitches);
-    onNotify(
-      res.ok
-        ? `已带内部凭条开启「${confirmGuard === 'write' ? '对外写入' : 'AI 分身'}」`
-        : `开启失败：${res.error || '服务离线'}`,
-    );
+    const field = confirmGuard;
     closeConfirmGuard();
+    return enqueue(async () => {
+      const cur = mediaRef.current;
+      const prevSwitches = cur.douyin.switches;
+      const nextSwitches = { ...cur.douyin.switches, [field]: true };
+      onUpdateMedia({
+        ...cur,
+        douyin: {
+          ...cur.douyin,
+          switches: nextSwitches,
+        },
+      });
+      const res = await saveDouyinConfig(nextSwitches);
+      if (!res.ok) {
+        const now = mediaRef.current;
+        onUpdateMedia({ ...now, douyin: { ...now.douyin, switches: prevSwitches } });
+        onNotify(`开启失败，已恢复原值：${res.error || '服务离线'}`);
+        return;
+      }
+      onNotify(`已带内部凭条开启「${field === 'write' ? '对外写入' : 'AI 分身'}」`);
+    });
   }
 
   const leftOffset = navCollapsed ? 96 : 244;
@@ -163,7 +239,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         bottom: 16,
         left: leftOffset,
         right: 16,
-        zIndex: 10,
+        zIndex: 'var(--z-page)',
         display: 'grid',
         placeItems: 'center',
         padding: 16,
@@ -191,18 +267,22 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 {media.bili.loggedIn ? '已登录' : '未登录'}
               </span>
             </div>
-            <button
-              className="ghost-btn danger"
-              onClick={() => {
-                onUpdateMedia({
-                  ...media,
-                  bili: { ...media.bili, loggedIn: !media.bili.loggedIn },
-                });
-                onNotify(media.bili.loggedIn ? '已退出 B 站账号' : '已恢复登录态');
-              }}
-            >
-              {media.bili.loggedIn ? '退出' : '登录'}
-            </button>
+            {/* ⚠️ 2026-12-09 修：这个按钮原先只翻转本地 state、**不调任何后端**，
+                却提示「已退出 B 站账号」—— 纯假装。实测 console-bili 的路由表里
+                只有 /api/login/qr 和 /api/login/poll，**没有登出接口**，登录态只能
+                靠扫码重新获取。所以登录态一律以后端为准：登录走扫码弹窗，
+                「退出」不提供假按钮，改为说明。 */}
+            {media.bili.loggedIn ? (
+              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>如需换号请扫码重登</span>
+            ) : (
+              <button
+                type="button"
+                className="ghost-btn"
+                onClick={() => void openQrModal('bili')}
+              >
+                扫码登录
+              </button>
+            )}
           </div>
 
           <div
@@ -260,9 +340,17 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           </div>
 
           <div style={{ marginTop: 'auto', paddingTop: 6, display: 'flex', gap: 8 }}>
-            <button className="ghost-btn" onClick={() => onNotify('B 站登录态正常')}>
-              <RefreshCw size={14} strokeWidth={1.8} />
-              刷新状态
+            {/* ⚠️ 2026-12-09 修：「刷新状态」原先不请求后端，直接提示「B 站登录态正常」
+                —— 无论后端在不在、登录态对不对都这句。现在真去拉一次状态。 */}
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={refreshing}
+              aria-busy={refreshing}
+              onClick={() => void refreshMediaState()}
+            >
+              <RefreshCw size={14} strokeWidth={1.8} className={refreshing ? 'uc-spin' : undefined} aria-hidden />
+              {refreshing ? '刷新中…' : '刷新状态'}
             </button>
             <button className="ghost-btn" onClick={() => void openQrModal('bili')}>
               <QrCode size={14} strokeWidth={1.8} />
@@ -290,9 +378,14 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 aria-label="隔离启用"
                 data-checked={media.douyin.isolatedEnabled}
                 onClick={() => {
-                  const next = !media.douyin.isolatedEnabled;
-                  onUpdateMedia({ ...media, douyin: { ...media.douyin, isolatedEnabled: next } });
-                  onNotify(next ? '已启用抖音隔离服务' : '已恢复抖音隔离停用');
+                  // ⚠️ 2026-12-09 修：原先只改本地 state、**没有后端调用**，
+                  // 却提示「已启用抖音隔离服务」—— 纯假装，用户以为服务起来了。
+                  // 后端没有启停接口，所以这里不翻转状态，只说明真实情况。
+                  onNotify(
+                    media.douyin.isolatedEnabled
+                      ? '抖音隔离服务当前运行中（后端未提供启停接口，无法从界面停用）'
+                      : '抖音隔离服务当前已停用（需在数据目录的配置文件里启用）',
+                  );
                 }}
               />
             </div>
@@ -386,7 +479,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             inset: 0,
             background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(6px)',
-            zIndex: 70,
+            zIndex: 'var(--z-modal)',
             display: 'grid',
             placeItems: 'center',
             pointerEvents: 'auto',
@@ -447,7 +540,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             inset: 0,
             background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(4px)',
-            zIndex: 70,
+            zIndex: 'var(--z-modal)',
             display: 'grid',
             placeItems: 'center',
             pointerEvents: 'auto',

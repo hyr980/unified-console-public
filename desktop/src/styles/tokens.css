@@ -39,6 +39,34 @@
   --radius-card: 18px;
   --radius-control: 12px;
   --radius-pill: 999px;
+  /* 2026-12-09 补：现有 10px 字面值 17 处（tsx 内联 + global.css），给它一档名字。
+     数值与原值完全相等，替换不改变任何观感。 */
+  --radius-sm: 10px;
+
+  /* Layering ladder（唯一正本，别处只引用）。
+     2026-12-09 建立：此前 38 处 z-index 全是裸数值，90 档被 toast 和
+     lightbox/mdReader scrim 共用，靠 DOM 顺序侥幸没翻车（实测见竞争档 #4578）。
+     关系：toast > modal > 页面内浮岛 > 页面根。
+     ⚠️ 页面根容器（各 Page 的 position:fixed + zIndex:10）自带 z-index 会自成
+     层叠上下文，弹窗若渲染在页面内，z 值只在页面内部可比；toast 在 App 根层。 */
+  --z-base: 0;
+  --z-content: 1;
+  --z-page: 10;
+  --z-page-sticky: 15;
+  --z-page-float: 20;
+  --z-page-overlay: 25;
+  --z-island: 30;
+  --z-view-switch: 35;
+  --z-dropdown: 40;
+  --z-panel: 45;
+  --z-popover: 50;
+  --z-splash: 60;
+  --z-chrome: 80;
+  --z-chrome-controls: 85;
+  --z-modal: 100;
+  --z-modal-nested: 102;
+  --z-toast: 110;
+  --z-menu: 120;
   --blur-glass: blur(18px) saturate(160%);
   --shadow-island:
     inset 0 1px 0 rgba(255, 255, 255, 0.2),

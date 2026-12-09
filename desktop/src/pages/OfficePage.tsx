@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import {
+  ArrowDown,
   ArrowUp,
   Bell,
   BrainCircuit,
@@ -240,7 +241,7 @@ function BubbleImageItem({
       title={`点击查看大图 · ${img.name}`}
       style={{
         padding: 0,
-        borderRadius: 12,
+        borderRadius: 'var(--radius-control)',
         overflow: 'hidden',
         border: '1px solid var(--border-glass)',
         background: 'var(--surface-subtle)',
@@ -285,7 +286,7 @@ interface OfficePageProps {
     to: string[],
     task?: TaskAssignPayload,
     images?: OfficeImageAttachment[],
-  ) => void;
+  ) => void | Promise<'sent' | 'local' | 'failed'>;
   onLoadMore: () => void | Promise<void>;
   hasMoreMessages: boolean;
   onAckAlert: (subId: string) => void;
@@ -293,7 +294,7 @@ interface OfficePageProps {
   onBindSession: (memberId: OfficeMember['id'], sessionId: string, workspace?: string) => Promise<boolean>;
   onUpdateMemberAvatar: (memberId: OfficeMember['id'] | 'boss', dataUrl: string | null) => void;
   onUpdateMemberNick: (memberId: OfficeMember['id'] | 'boss', nick: string) => void;
-  onTaskAction: (taskId: string, action: 'reassign' | 'over') => void;
+  onTaskAction: (taskId: string, action: 'reassign' | 'over', targetMemberId?: string) => void;
   onJumpMemberPermanent: (memberId: OfficeMember['id']) => void;
   onOpenDotWakeSettings: () => void;
   onNotify: (msg: string) => void;
@@ -333,26 +334,61 @@ export function OfficePage({
   const [bindSearch, setBindSearch] = useState('');
   const [bindExpanded, setBindExpanded] = useState<Record<string, boolean>>({});
   const [bindingSessionId, setBindingSessionId] = useState<string | null>(null);
+  // ⚠️ 2026-12-09：绑定弹窗的请求序号（见 loadMemberWorkspaces 的竞态说明）
+  const bindReqIdRef = useRef(0);
+
+  // ⚠️ 2026-12-09 修：关闭绑定弹窗要清理状态 + 作废在途请求。
+  // 原先直接 setBindPickerMember(null)：bindError/bindSearch/bindWorkspaces/bindingSessionId
+  // 全部残留 ⇒ 下次打开别的成员会先闪一下上一个人的旧数据；
+  // 而在途请求返回后仍会 setState 到已关闭的弹窗上。
+  const closeBindPicker = () => {
+    bindReqIdRef.current++;
+    setBindPickerMember(null);
+    setBindWorkspaces([]);
+    setBindSource('');
+    setBindError('');
+    setBindSearch('');
+    setBindExpanded({});
+    setBindingSessionId(null);
+    setBindLoading(false);
+  };
 
   const loadMemberWorkspaces = async (member: OfficeMember) => {
+    // ⚠️ 2026-12-09 修：加请求序号 + try/finally。
+    // ① 原先无 try/catch：fetchAgentWorkspaces 抛错时 setBindLoading(false) 永不执行
+    //    ⇒ 弹窗永久转圈，用户只能关掉重开。
+    // ② 原先无请求序号：在 A 成员还没返回时切到 B，A 的陈旧响应会覆盖 B 的列表
+    //    ⇒ 界面上是 B 的成员名、下面列的却是 A 的工作区，绑错会话。
+    const reqId = ++bindReqIdRef.current;
     setBindLoading(true);
     setBindError('');
-    const res = await fetchAgentWorkspaces(member.id);
-    setBindLoading(false);
-    if (!res.ok) {
-      setBindError(res.error || '无法读取宿主工作区列表');
+    try {
+      const res = await fetchAgentWorkspaces(member.id);
+      // 过期响应直接丢弃：只有最后一次请求的结果才落地
+      if (reqId !== bindReqIdRef.current) return;
+      if (!res.ok) {
+        setBindError(res.error || '无法读取宿主工作区列表');
+        setBindWorkspaces([]);
+        setBindSource('');
+        return;
+      }
+      setBindWorkspaces(res.workspaces);
+      setBindSource(res.source || '');
+      const initExpanded: Record<string, boolean> = {};
+      res.workspaces.forEach((ws, idx) => {
+        const hasBound = Boolean(member.sessionId && ws.sessions.some((s) => s.sessionId === member.sessionId));
+        if (idx === 0 || hasBound) initExpanded[ws.path] = true;
+      });
+      setBindExpanded(initExpanded);
+    } catch (e) {
+      if (reqId !== bindReqIdRef.current) return;
+      setBindError(e instanceof Error ? `读取工作区失败：${e.message}` : '读取工作区失败');
       setBindWorkspaces([]);
       setBindSource('');
-      return;
+    } finally {
+      // 只给最新那次请求复位 loading，否则过期请求会把新请求的转圈提前关掉
+      if (reqId === bindReqIdRef.current) setBindLoading(false);
     }
-    setBindWorkspaces(res.workspaces);
-    setBindSource(res.source || '');
-    const initExpanded: Record<string, boolean> = {};
-    res.workspaces.forEach((ws, idx) => {
-      const hasBound = Boolean(member.sessionId && ws.sessions.some((s) => s.sessionId === member.sessionId));
-      if (idx === 0 || hasBound) initExpanded[ws.path] = true;
-    });
-    setBindExpanded(initExpanded);
   };
 
   const openBindPicker = (member: OfficeMember) => {
@@ -393,11 +429,18 @@ export function OfficePage({
   const [lightboxImage, setLightboxImage] = useState<{ src: string; path: string; name: string } | null>(null);
   const [mdReader, setMdReader] = useState<{ title: string; subtitle: string; content: string; filePath?: string } | null>(null);
   const [editingNick, setEditingNick] = useState(false);
+  // ⚠️ 2026-12-09 新增：改派/收口的确认态。
+  // 这两个都是不可撤销的（改派会把任务转走、收口会结束任务），原先单击即执行。
+  const [reassignTask, setReassignTask] = useState<OfficeTask | null>(null);
+  const [overTask, setOverTask] = useState<OfficeTask | null>(null);
+  const [taskActing, setTaskActing] = useState(false);
   const [nickDraft, setNickDraft] = useState('');
   const [avatarHover, setAvatarHover] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const avatarTargetRef = useRef<OfficeMember['id'] | 'boss'>(members[0]?.id ?? 'boss');
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  // ⚠️ 2026-12-09：输入框 ref，引用回复后把焦点送回来（原先引用后焦点留在按钮上）
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const recipientWrapRef = useRef<HTMLDivElement | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -429,12 +472,26 @@ export function OfficePage({
     const thumbTop = scrollable ? (scrollTop / maxScroll) * trackTravel : 0;
     setScrollMetrics({ thumbTop, thumbHeight, scrollable });
     setNearTop(scrollTop < 36 && scrollable);
+    // ⚠️ 2026-12-09：滚动到底就把未读清零（用户已经看到了）
+    const atBottom = scrollHeight - scrollTop - clientHeight < 40;
+    atBottomRef.current = atBottom;
+    if (atBottom) setUnreadCount(0);
   }
 
   useEffect(() => {
     syncScrollMetrics();
     window.addEventListener('resize', syncScrollMetrics);
-    return () => window.removeEventListener('resize', syncScrollMetrics);
+    // ⚠️ 2026-12-09 修：内容高度变化不只有 messages.length。
+    // 图片加载完成、任务抽屉展开/收起都会改 scrollHeight，原先只依赖 length
+    // ⇒ 自定义滚动条滑块比例停在旧值，thumb 会比实际短或长。
+    const el = chatScrollRef.current;
+    const ro =
+      el && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncScrollMetrics()) : null;
+    if (el && ro) ro.observe(el);
+    return () => {
+      window.removeEventListener('resize', syncScrollMetrics);
+      ro?.disconnect();
+    };
   }, [messages.length, filterMemberId]);
 
   useEffect(() => {
@@ -460,8 +517,77 @@ export function OfficePage({
     };
   }, [thumbDragging]);
 
+  // ⚠️ 2026-12-09 修：自动滚底只在「用户本来就在底部」时跟随。
+  // 原先无条件 scrollIntoView ⇒ 上翻读历史时任何一条新消息（或自己点「任务」切换模式）
+  // 都会把视图拽回底部，没有未读提示也没有跳回入口，等于不让人读历史。
+  // 判据：距底 < 40px 才算「在底部」。
+  //
+  // ⚠️ 二次修正（2026-12-09）：自己刚发的消息必须落底，不能算未读。
+  // 否则用户上翻看历史时发一条消息，界面还停在上面、连自己发的那条都看不到。
+  // 做法：记录本地下一次追加的条数，自己发的消息不计入未读且强制滚底。
+  const atBottomRef = useRef(true);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const lastMsgCountRef = useRef(messages.length);
+  const pendingOwnSendsRef = useRef(0);
+
+  // ⚠️ 2026-12-09 修：组件挂载（切走页面再切回来）时要主动落底。
+  // 老大反馈：切别的页面再切回办公室，聊天流跑到最上面，每次都要自己划。
+  // 根因：切页时 OfficePage 卸载再挂载，滚动容器是全新的、初始 scrollTop=0；
+  // 而下面的自动滚底 effect 只在 messages.length 变化时跑 —— 条数没变就不滚，
+  // 于是停在顶部。挂载时 messages 已经有内容，所以这里要显式落一次底。
+  const didInitialScrollRef = useRef(false);
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (didInitialScrollRef.current) return;
+    // ⚠️ 只有真的有消息才落底并标记完成；消息还没到（首次 hydrate 还在跑）
+    // 就先不标记，等数据到位后的下一轮 effect 再落。
+    if (messages.length === 0) return;
+    didInitialScrollRef.current = true;
+    // 等一帧让消息节点都提交到 DOM 再滚，否则 scrollHeight 还是 0
+    window.requestAnimationFrame(() => {
+      const cur = chatScrollRef.current;
+      if (!cur) return;
+      cur.scrollTop = cur.scrollHeight;
+      atBottomRef.current = true;
+      syncScrollMetrics();
+    });
+  }, [messages.length]);
+
+  // 未读胶囊离底距离：实测输入框上沿（见胶囊处说明）
+  const composerWrapRef = useRef<HTMLDivElement | null>(null);
+  const [unreadBottom, setUnreadBottom] = useState(136);
+  useEffect(() => {
+    if (unreadCount <= 0) return;
+    const measure = () => {
+      const el = composerWrapRef.current;
+      if (!el) return;
+      const top = el.getBoundingClientRect().top;
+      // 胶囊贴在输入框上沿上方 10px；夹在合理范围内防异常值
+      const bottom = window.innerHeight - top + 10;
+      setUnreadBottom(Math.max(60, Math.min(window.innerHeight - 120, bottom)));
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, [unreadCount, pendingImages.length, taskMode, draft]);
+
+  useEffect(() => {
+    const grew = messages.length - lastMsgCountRef.current;
+    lastMsgCountRef.current = messages.length;
+    if (grew <= 0) {
+      // 条数没变（只是切了任务模式等）：不滚不动，避免误扰
+      return;
+    }
+    // 消耗掉「自己刚发的」配额：这些不算未读，强制落底
+    const own = Math.min(grew, pendingOwnSendsRef.current);
+    if (own > 0) pendingOwnSendsRef.current -= own;
+    if (own > 0 || atBottomRef.current) {
+      atBottomRef.current = true;
+      listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      setUnreadCount(0);
+      return;
+    }
+    // 用户在读历史且是别人发的新消息：只累计计数，不动滚动位置
+    setUnreadCount((n) => n + (grew - own));
   }, [messages.length, taskMode]);
 
   useEffect(() => {
@@ -481,6 +607,56 @@ export function OfficePage({
       window.removeEventListener('keydown', onKey);
     };
   }, [recipientMenuOpen]);
+
+  // ⚠️ 2026-12-09 新增：统一的 Esc 处理，按层级只关最上面那个浮层。
+  // 原先三个弹窗各管各的：绑定弹窗的 Esc 挂在不可聚焦的 div onKeyDown 上
+  // （keydown 冒不到它，**Esc 根本关不掉**），另两个靠 window 监听但互相不认层级，
+  // 两个弹窗同时开时按 Esc 关的是先注册的那个，屏幕上还留着一个。
+  // 层级从高到低：改派/收口确认 > 绑定弹窗 > mdReader > lightbox > 收件人菜单。
+  const anyModalOpen = Boolean(
+    reassignTask || overTask || bindPickerMember || mdReader || lightboxImage,
+  );
+  useEffect(() => {
+    if (!anyModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (reassignTask) setReassignTask(null);
+      else if (overTask) setOverTask(null);
+      else if (bindPickerMember) closeBindPicker();
+      else if (mdReader) setMdReader(null);
+      else if (lightboxImage) setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [anyModalOpen, reassignTask, overTask, bindPickerMember, mdReader, lightboxImage]);
+
+  // ⚠️ 2026-12-09 修：弹窗焦点管理。
+  // 原先打开弹窗后焦点仍留在背后的触发按钮上，Tab 会从背后继续走（能绕到背后的
+  // 永久层面板去点别的「恢复」）；关闭后焦点落到 body，键盘用户每次要重新 Tab 整页。
+  // 现在：打开时记住触发元素 → 焦点移进弹窗第一个可聚焦元素；关闭后归还给触发元素。
+  const modalTriggerRef = useRef<HTMLElement | null>(null);
+  const modalLayerRef = useRef<HTMLDivElement | null>(null);
+  const hadModalRef = useRef(false);
+  useEffect(() => {
+    if (anyModalOpen && !hadModalRef.current) {
+      // 刚打开：记下当前焦点（触发元素）
+      modalTriggerRef.current = document.activeElement as HTMLElement | null;
+      const el = modalLayerRef.current;
+      const first = el?.querySelector<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
+      first?.focus();
+    } else if (!anyModalOpen && hadModalRef.current) {
+      // 刚全部关闭：把焦点还给触发元素（等一帧，等 DOM 提交）
+      const trigger = modalTriggerRef.current;
+      window.requestAnimationFrame(() => {
+        if (trigger && trigger.isConnected) trigger.focus();
+      });
+      modalTriggerRef.current = null;
+    }
+    hadModalRef.current = anyModalOpen;
+  }, [anyModalOpen]);
 
   const selectedMember = useMemo(
     () => members.find((m) => m.id === selectedMemberId) ?? null,
@@ -610,34 +786,67 @@ export function OfficePage({
     }
   }
 
-  function handleSend() {
+  // ⚠️ 2026-12-09 修：发送改成异步 + 防连点 + 失败回填。
+  // 原先同步清空 draft/pendingImages/quoteMsg 再调 onSendMessage（返回 void），
+  // 发送失败时用户打的那段字和挂的图直接消失，找不回来；
+  // 且没有 in-flight 标记，快速双击 Enter 会把同一条消息发两遍。
+  const sendingRef = useRef(false);
+  const [sending, setSending] = useState(false);
+
+  async function handleSend() {
+    if (sendingRef.current) return;
     const text = draft.trim();
     const cleanTitle = taskTitle.trim();
     if (!text && !cleanTitle && pendingImages.length === 0) return;
     const finalText = quoteMsg ? `> ${quoteMsg.sourceName}: ${quoteMsg.text.slice(0, 48)}\n${text}` : text;
     const imgs = pendingImages.length > 0 ? [...pendingImages] : undefined;
-    if (taskMode) {
-      const resolvedTitle = cleanTitle || text.split('\n')[0].slice(0, 32) || '图片任务';
-      onSendMessage(
-        finalText || resolvedTitle,
-        [activeTaskAssigneeId],
-        {
-          title: resolvedTitle,
-          assigneeId: activeTaskAssigneeId,
-          timeoutMinutes: taskTimeout,
-          note: finalText,
-        },
-        imgs,
-      );
+    // 先留一份快照，失败时原样回填
+    const snapshot = { draft, taskTitle, quoteMsg, pendingImages, taskMode };
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      let result: 'sent' | 'local' | 'failed' | void;
+      if (taskMode) {
+        const resolvedTitle = cleanTitle || text.split('\n')[0].slice(0, 32) || '图片任务';
+        result = await onSendMessage(
+          finalText || resolvedTitle,
+          [activeTaskAssigneeId],
+          {
+            title: resolvedTitle,
+            assigneeId: activeTaskAssigneeId,
+            timeoutMinutes: taskTimeout,
+            note: finalText,
+          },
+          imgs,
+        );
+      } else {
+        result = await onSendMessage(finalText, recipients, undefined, imgs);
+      }
+      if (result === 'failed') {
+        // 失败：把内容还回去，让用户能改一改再发，不丢字
+        setDraft(snapshot.draft);
+        setTaskTitle(snapshot.taskTitle);
+        setQuoteMsg(snapshot.quoteMsg);
+        setPendingImages(snapshot.pendingImages);
+        setTaskMode(snapshot.taskMode);
+        return;
+      }
+      // 成功或「离线暂存」都算发出去了，清空输入
+      // ⚠️ 2026-12-09：登记「自己发了一条」，这样消息追加回来时强制落底，
+      // 不会被算成未读而停在上面看不到自己发的内容。
+      // 封顶 3：万一发送成功但消息一直没追加回来（后端丢消息），配额不会无限累积，
+      // 否则之后别人发的消息会被误当成「自己发的」而全部强拉到底。
+      pendingOwnSendsRef.current = Math.min(3, pendingOwnSendsRef.current + 1);
+      setDraft('');
       setTaskTitle('');
       setTaskMode(false);
-    } else {
-      onSendMessage(finalText, recipients, undefined, imgs);
+      setPendingImages([]);
+      setQuoteMsg(null);
+      setRecipientMenuOpen(false);
+    } finally {
+      sendingRef.current = false;
+      setSending(false);
     }
-    setDraft('');
-    setPendingImages([]);
-    setQuoteMsg(null);
-    setRecipientMenuOpen(false);
   }
 
   function jumpToMessage(seq: number) {
@@ -657,7 +866,10 @@ export function OfficePage({
   const fixedCenterWidth = 'clamp(480px, calc(100vw - 532px), 760px)';
 
   return (
-    <div style={{ position: 'fixed', inset: 0, zIndex: 10, pointerEvents: 'none' }}>
+    <div
+      ref={modalLayerRef}
+      style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-page)', pointerEvents: 'none' }}
+    >
       {/* Fixed Dead-Center Conversation Stage — flows smoothly behind composer with soft mask fade (never hard-clipped) */}
       <div
         style={{
@@ -675,7 +887,15 @@ export function OfficePage({
           <main
             ref={chatScrollRef}
             onScroll={syncScrollMetrics}
-            className={entered ? 'chat-scroll-hidden edge-fade enter-pop' : 'chat-scroll-hidden edge-fade'}
+            // ⚠️ 2026-12-09 修：入场动画要等消息真的到了才播。
+            // 原先只看 entered —— 那是启动动画的进度信号，翻 true 时 hydrate 可能还没跑完，
+            // 消息列表还是空的：动画播完才把内容整块塞进来，看起来就是「硬切」。
+            // 现在要求 entered 且已有消息才加 enter-pop；消息晚到时会平滑淡入而不是砸进来。
+            className={
+              entered && messages.length > 0
+                ? 'chat-scroll-hidden edge-fade enter-pop'
+                : 'chat-scroll-hidden edge-fade'
+            }
             style={{
               width: '100%',
               height: '100%',
@@ -687,6 +907,8 @@ export function OfficePage({
               flexDirection: 'column',
               gap: 16,
               transition: 'padding-bottom 0.3s var(--spring)',
+              // 消息还没到时先别占位（opacity 0），到了再跟 enter-pop 一起淡入
+              opacity: entered && messages.length === 0 ? 0 : undefined,
               WebkitMaskImage: taskMode
                 ? 'linear-gradient(to bottom, transparent 0px, black 26px, black calc(100% - 238px), transparent calc(100% - 178px))'
                 : 'linear-gradient(to bottom, transparent 0px, black 26px, black calc(100% - 140px), transparent calc(100% - 86px))',
@@ -701,7 +923,7 @@ export function OfficePage({
             style={{
               position: 'sticky',
               top: 4,
-              zIndex: 15,
+              zIndex: 'var(--z-page-sticky)',
               display: 'flex',
               justifyContent: 'center',
               pointerEvents: 'none',
@@ -716,6 +938,13 @@ export function OfficePage({
               onClick={async () => {
                 if (loadingMore) return;
                 const prevFirstSeq = messages[0]?.seq ?? null;
+                // ⚠️ 2026-12-09 修：prepend 旧消息后要补偿 scrollTop。
+                // 原先把旧消息插到顶部却不改 scrollTop ⇒ 视口跳到新内容顶部，
+                // 正在读的那条被顶出屏幕，「显示更多」形同跳页。
+                // 做法：记下加载前的 scrollHeight，加载后把差值加回 scrollTop，
+                // 这样用户眼里的那条消息原地不动。
+                const el = chatScrollRef.current;
+                const prevScrollHeight = el?.scrollHeight ?? 0;
                 setLoadingMore(true);
                 try {
                   await onLoadMore();
@@ -726,9 +955,33 @@ export function OfficePage({
                       setNewlyLoadedCutoffSeq(null);
                     }, 900);
                   }
+                  // ⚠️ 2026-12-09 二次修正：补偿要分两次做，不能只在 rAF 量一次。
+                  // 旧消息带 0.38s 入场动画（bubble-older-in，从 translateY(-16px) scale(0.96)
+                  // 落到位，还有最多 12×28ms 的 stagger）—— rAF 那帧元素还在位移途中，
+                  // 量出的 scrollHeight 偏小，补偿量算错，「显示更多」后位置还是会漂。
+                  // 现在：① rAF 先按当前量到的值补一次（立刻生效，避免闪一下）
+                  //      ② 420ms 后（动画全落位）再量一次，只补**新增的**差值。
+                  // ⚠️ 用 compensated 记账：两次都按「总差值」补会翻倍，
+                  //    所以第二次只补 (总差值 - 已补量)。
+                  let compensated = 0;
+                  const applyCompensation = () => {
+                    const cur = chatScrollRef.current;
+                    if (!cur) return;
+                    const total = cur.scrollHeight - prevScrollHeight;
+                    const need = total - compensated;
+                    if (need > 0) {
+                      cur.scrollTop += need;
+                      compensated = total;
+                      syncScrollMetrics();
+                    }
+                  };
+                  window.requestAnimationFrame(applyCompensation);
+                  window.setTimeout(applyCompensation, 420);
                 } finally {
                   setLoadingMore(false);
-                  setNearTop(false);
+                  // ⚠️ 2026-12-09 修：只有成功才收起「显示更多」胶囊。
+                  // 原先写在 finally ⇒ 加载失败也会把按钮收起来，用户看不到自己点的按钮还在。
+                  setNearTop(true);
                 }
               }}
               style={{
@@ -736,7 +989,7 @@ export function OfficePage({
                 opacity: nearTop || loadingMore ? 1 : 0,
                 transform: nearTop || loadingMore ? 'translateY(0) scale(1)' : 'translateY(-12px) scale(0.88)',
                 padding: '6px 15px',
-                borderRadius: 999,
+                borderRadius: 'var(--radius-pill)',
                 fontSize: 12,
                 color: 'var(--text-primary)',
                 display: 'inline-flex',
@@ -759,10 +1012,60 @@ export function OfficePage({
             <button
               className="glass-island"
               onClick={() => setFilterMemberId(null)}
-              style={{ padding: '4px 12px', borderRadius: 999, fontSize: 12, color: 'var(--accent-blue)', display: 'inline-flex', alignItems: 'center', gap: 6 }}
+              style={{ padding: '4px 12px', borderRadius: 'var(--radius-pill)', fontSize: 12, color: 'var(--accent-blue)', display: 'inline-flex', alignItems: 'center', gap: 6 }}
             >
               <span>仅看 {members.find((m) => m.id === filterMemberId)?.name}</span>
               <X size={12} />
+            </button>
+          </div>
+        )}
+        {/* ⚠️ 2026-12-09 新增：未读胶囊。用户上翻读历史时新消息不再强拉回底部，
+            改为在这里累计计数，点一下才跳到底。aria-live 让读屏也能感知有新消息。
+
+            ⚠️ 二次修正：不能用 position:sticky —— 它在滚动容器里仍占文档流高度，
+            胶囊一出现就把下面的消息整体往下推，消失时又弹回去，内容会跟着抖。
+            改成 fixed 浮在输入框上方，不占高度、不影响排版。
+
+            ⚠️ 三次修正：不能写死 bottom 数值。输入框本身 bottom:22，且高度会变
+            （textarea 最高 112 + 待发图片区），写死会让胶囊有时压在输入框上、有时离得老远。
+            改为每次渲染后实测输入框的真实上沿，胶囊贴在它上面 10px。 */}
+        {unreadCount > 0 && (
+          <div
+            style={{
+              position: 'fixed',
+              bottom: unreadBottom,
+              left: 0,
+              right: 0,
+              zIndex: 'var(--z-page-float)',
+              display: 'flex',
+              justifyContent: 'center',
+              pointerEvents: 'none',
+            }}
+          >
+            <button
+              type="button"
+              className="glass-island-strong"
+              aria-live="polite"
+              onClick={() => {
+                atBottomRef.current = true;
+                setUnreadCount(0);
+                listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+              }}
+              style={{
+                pointerEvents: 'auto',
+                padding: '6px 15px',
+                borderRadius: 'var(--radius-pill)',
+                fontSize: 12,
+                color: 'var(--text-primary)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                minHeight: 30,
+                cursor: 'pointer',
+              }}
+            >
+              <ArrowDown size={12} />
+              <span>{unreadCount} 条新消息</span>
             </button>
           </div>
         )}
@@ -806,6 +1109,8 @@ export function OfficePage({
                   marginTop: 18,
                   padding: 0,
                   overflow: 'hidden',
+                  // ⚠️ 2026-12-09：头像淡入需要绝对定位的底层字符头像，容器得是定位上下文
+                  position: 'relative',
                   background: m.isBoss ? 'var(--surface-avatar-boss)' : 'var(--surface-avatar)',
                   border: m.isBoss ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                   backdropFilter: 'blur(12px)',
@@ -819,15 +1124,41 @@ export function OfficePage({
                 }}
                 title={`${displayName}（点击更换头像）`}
               >
+                {/* ⚠️ 2026-12-09 修：自定义头像淡入，不要硬切。
+                    原先 avatarUrl 一有值就直接渲染 <img> —— 图片解码需要时间，
+                    那一帧先显示默认字符头像，解码完再硬切成图片（老大反馈的「闪一下」）。
+                    现在默认字符头像始终打底，图片加载完成后淡入盖上去。 */}
                 {avatarUrl ? (
                   <img
                     src={avatarUrl}
                     alt={displayName}
-                    style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    onLoad={(e) => {
+                      e.currentTarget.style.opacity = '1';
+                    }}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      display: 'block',
+                      opacity: 0,
+                      transition: 'opacity 0.24s ease',
+                    }}
                   />
-                ) : (
-                  avatarChar
-                )}
+                ) : null}
+                {/* 默认字符头像始终渲染在底层；图片淡入后盖住它。
+                    有 avatarUrl 时不需要它可见（图片会盖住），但要留着占位防布局跳动。 */}
+                <span
+                  aria-hidden={Boolean(avatarUrl)}
+                  style={{
+                    position: avatarUrl ? 'absolute' : 'static',
+                    inset: 0,
+                    display: avatarUrl ? 'grid' : 'block',
+                    placeItems: 'center',
+                    opacity: avatarUrl ? 0 : 1,
+                  }}
+                >
+                  {avatarChar}
+                </span>
               </button>
 
               <div
@@ -855,7 +1186,7 @@ export function OfficePage({
                       style={{
                         fontSize: 11,
                         padding: '1px 7px',
-                        borderRadius: 999,
+                        borderRadius: 'var(--radius-pill)',
                         background: 'var(--surface-chip)',
                         border: '1px solid var(--border-glass)',
                         color: 'var(--accent-blue)',
@@ -940,7 +1271,7 @@ export function OfficePage({
                                   justifyContent: 'space-between',
                                   gap: 10,
                                   padding: '8px 11px',
-                                  borderRadius: 12,
+                                  borderRadius: 'var(--radius-control)',
                                   background: 'var(--surface-chip)',
                                   border: '1px solid var(--border-glass)',
                                   color: 'var(--text-primary)',
@@ -1029,23 +1360,40 @@ export function OfficePage({
                     }}
                   >
                     <button
+                      type="button"
                       className="icon-btn"
-                      style={{ width: 22, height: 22 }}
+                      style={{ width: 28, height: 28 }}
+                      aria-label="引用回复这条消息"
                       title="引用回复"
-                      onClick={() => setQuoteMsg(m)}
-                    >
-                      <CornerUpLeft size={12} />
-                    </button>
-                    <button
-                      className="icon-btn"
-                      style={{ width: 22, height: 22 }}
-                      title="复制"
                       onClick={() => {
-                        navigator.clipboard?.writeText(m.text);
-                        onNotify('已复制消息');
+                        setQuoteMsg(m);
+                        // ⚠️ 2026-12-09：引用后把焦点送回输入框，
+                        // 原先点了没反馈且焦点留在按钮上，用户得自己再点一次输入框才能打字。
+                        window.requestAnimationFrame(() => composerRef.current?.focus());
                       }}
                     >
-                      <Copy size={12} />
+                      <CornerUpLeft size={12} aria-hidden />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 28, height: 28 }}
+                      aria-label="复制这条消息"
+                      title="复制"
+                      onClick={async () => {
+                        // ⚠️ 2026-12-09 修：await + catch。
+                        // 原先 `navigator.clipboard?.writeText()` 的 Promise 既没 await 也没 catch，
+                        // Tauri webview 下 reject 时仍然无条件弹「已复制消息」—— 骗用户。
+                        try {
+                          if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
+                          await navigator.clipboard.writeText(m.text);
+                          onNotify('已复制消息');
+                        } catch (err) {
+                          onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
+                        }
+                      }}
+                    >
+                      <Copy size={12} aria-hidden />
                     </button>
                   </div>
                 </div>
@@ -1067,7 +1415,7 @@ export function OfficePage({
                 bottom: taskMode ? 228 : 132,
                 right: 0,
                 width: 18,
-                zIndex: 20,
+                zIndex: 'var(--z-page-float)',
                 display: 'flex',
                 justifyContent: 'center',
                 transition: 'bottom 0.3s var(--spring)',
@@ -1091,7 +1439,7 @@ export function OfficePage({
                   top: scrollMetrics.thumbTop,
                   width: thumbDragging ? 7 : 6,
                   height: scrollMetrics.thumbHeight,
-                  borderRadius: 999,
+                  borderRadius: 'var(--radius-pill)',
                   background: thumbDragging ? 'var(--thumb-bg-drag)' : 'var(--thumb-bg)',
                   border: '1px solid var(--border-glass)',
                   cursor: thumbDragging ? 'grabbing' : 'grab',
@@ -1106,6 +1454,7 @@ export function OfficePage({
 
       {/* Bottom Floating Unified Composer Island — locked dead-center matching the chat stream */}
       <div
+        ref={composerWrapRef}
         style={{
           position: 'fixed',
           bottom: 22,
@@ -1114,7 +1463,7 @@ export function OfficePage({
           display: 'flex',
           justifyContent: 'center',
           pointerEvents: 'none',
-          zIndex: 25,
+          zIndex: 'var(--z-page-overlay)',
         }}
       >
         <div
@@ -1190,7 +1539,7 @@ export function OfficePage({
               alignItems: 'center',
               justifyContent: 'space-between',
               padding: '5px 10px',
-              borderRadius: 10,
+              borderRadius: 'var(--radius-sm)',
               background: 'var(--surface-input)',
               fontSize: 12,
               color: 'var(--text-secondary)',
@@ -1225,7 +1574,7 @@ export function OfficePage({
                     color: 'var(--accent-blue)',
                     background: 'var(--accent-blue-soft)',
                     padding: '2px 8px',
-                    borderRadius: 999,
+                    borderRadius: 'var(--radius-pill)',
                     flexShrink: 0,
                   }}
                 >
@@ -1258,7 +1607,7 @@ export function OfficePage({
                         onClick={() => setRecipients([m.id])}
                         style={{
                           padding: '3px 9px',
-                          borderRadius: 999,
+                          borderRadius: 'var(--radius-pill)',
                           fontSize: 11.5,
                           background: picked ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                           border: picked ? '1px solid var(--border-chip-active)' : '1px solid var(--hairline)',
@@ -1286,7 +1635,7 @@ export function OfficePage({
                         onClick={() => setTaskTimeout(mins)}
                         style={{
                           padding: '2px 7px',
-                          borderRadius: 999,
+                          borderRadius: 'var(--radius-pill)',
                           fontSize: 11,
                           background: active ? 'var(--accent-blue-soft)' : 'transparent',
                           border: active ? '1px solid rgba(159,202,255,0.34)' : '1px solid transparent',
@@ -1304,8 +1653,10 @@ export function OfficePage({
         </div>
 
         <textarea
+          ref={composerRef}
           rows={1}
           value={draft}
+          aria-label={taskMode ? '任务说明' : '消息内容'}
           onPaste={handleComposerPaste}
           onChange={(e) => {
             const val = e.target.value;
@@ -1315,7 +1666,7 @@ export function OfficePage({
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
-              handleSend();
+              void handleSend();
             }
           }}
           placeholder={taskMode ? '输入任务说明或验收要求…' : '发消息…（键入 @ 点名 · Ctrl+V 粘贴图片）'}
@@ -1341,7 +1692,7 @@ export function OfficePage({
                 alignItems: 'center',
                 gap: 5,
                 padding: '5px 11px',
-                borderRadius: 999,
+                borderRadius: 'var(--radius-pill)',
                 background: recipientMenuOpen ? 'var(--surface-chip-active)' : 'var(--surface-chip)',
                 border: recipientMenuOpen ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                 fontSize: 12,
@@ -1363,7 +1714,7 @@ export function OfficePage({
               onClick={toggleTaskMode}
               style={{
                 padding: '5px 11px',
-                borderRadius: 999,
+                borderRadius: 'var(--radius-pill)',
                 background: taskMode ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
                 border: taskMode ? '1px solid var(--accent-blue)' : '1px solid var(--border-glass)',
                 boxShadow: taskMode ? '0 0 14px rgba(159,202,255,0.18)' : 'none',
@@ -1383,7 +1734,7 @@ export function OfficePage({
                 alignItems: 'center',
                 gap: 5,
                 padding: '5px 10px',
-                borderRadius: 999,
+                borderRadius: 'var(--radius-pill)',
                 background: pendingImages.length > 0 ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
                 border: pendingImages.length > 0 ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
                 fontSize: 12,
@@ -1396,9 +1747,12 @@ export function OfficePage({
           </div>
 
           <button
+            type="button"
             className="composer-chip"
-            onClick={handleSend}
-            disabled={!draft.trim() && !taskTitle.trim() && pendingImages.length === 0}
+            onClick={() => void handleSend()}
+            disabled={sending || (!draft.trim() && !taskTitle.trim() && pendingImages.length === 0)}
+            aria-label={taskMode ? '派发任务' : '发送消息'}
+            aria-busy={sending}
             style={{
               width: 32,
               height: 32,
@@ -1413,14 +1767,15 @@ export function OfficePage({
                 draft.trim() || taskTitle.trim() || pendingImages.length > 0 ? 'var(--btn-solid-fg)' : 'var(--btn-disabled-fg)',
               display: 'grid',
               placeItems: 'center',
+              cursor: sending ? 'progress' : undefined,
               boxShadow:
                 taskMode && (draft.trim() || taskTitle.trim() || pendingImages.length > 0)
                   ? '0 0 18px rgba(159,202,255,0.4)'
                   : 'none',
             }}
-            title={taskMode ? '派发任务 (Enter)' : '发送 (Enter)'}
+            title={sending ? '发送中…' : taskMode ? '派发任务 (Enter)' : '发送 (Enter)'}
           >
-            <ArrowUp size={16} strokeWidth={2.4} />
+            {sending ? <Loader2 size={16} strokeWidth={2.4} className="uc-spin" /> : <ArrowUp size={16} strokeWidth={2.4} />}
           </button>
 
           {/* Upward Spring-Animated Recipient Selector Popover */}
@@ -1436,7 +1791,7 @@ export function OfficePage({
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 2,
-                zIndex: 40,
+                zIndex: 'var(--z-dropdown)',
               }}
             >
               {[
@@ -1515,12 +1870,12 @@ export function OfficePage({
             top: 48,
             right: 16,
             padding: '9px 13px',
-            borderRadius: 999,
+            borderRadius: 'var(--radius-pill)',
             display: 'inline-flex',
             alignItems: 'center',
             gap: 8,
             pointerEvents: 'auto',
-            zIndex: 30,
+            zIndex: 'var(--z-island)',
           }}
         >
           <PanelRightOpen size={15} />
@@ -1542,7 +1897,7 @@ export function OfficePage({
             flexDirection: 'column',
             gap: 12,
             pointerEvents: 'auto',
-            zIndex: 30,
+            zIndex: 'var(--z-island)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 2px' }}>
@@ -1619,7 +1974,7 @@ export function OfficePage({
                         alignItems: 'center',
                         gap: 10,
                         padding: '6px 8px',
-                        borderRadius: 12,
+                        borderRadius: 'var(--radius-control)',
                         background: 'var(--surface-subtle)',
                         border: '1px solid var(--hairline)',
                       }}
@@ -1780,7 +2135,7 @@ export function OfficePage({
                               <div
                                 style={{
                                   padding: '7px 8px',
-                                  borderRadius: 10,
+                                  borderRadius: 'var(--radius-sm)',
                                   background: 'var(--surface-subtle)',
                                   border: '1px solid var(--hairline)',
                                 }}
@@ -1810,7 +2165,7 @@ export function OfficePage({
                               <div
                                 style={{
                                   padding: '7px 8px',
-                                  borderRadius: 10,
+                                  borderRadius: 'var(--radius-sm)',
                                   background: 'var(--surface-subtle)',
                                   border: '1px solid var(--hairline)',
                                 }}
@@ -1858,7 +2213,7 @@ export function OfficePage({
                               key={item.k}
                               style={{
                                 padding: '7px 8px',
-                                borderRadius: 10,
+                                borderRadius: 'var(--radius-sm)',
                                 background: 'var(--surface-subtle)',
                                 border: '1px solid var(--hairline)',
                               }}
@@ -1932,7 +2287,7 @@ export function OfficePage({
                           alignItems: 'center',
                           justifyContent: 'space-between',
                           padding: '6px 9px',
-                          borderRadius: 10,
+                          borderRadius: 'var(--radius-sm)',
                           background: 'var(--surface-subtle)',
                           border: '1px solid var(--hairline)',
                           fontSize: 12,
@@ -2055,7 +2410,7 @@ export function OfficePage({
                   key={t.id}
                   style={{
                     padding: '9px 10px',
-                    borderRadius: 12,
+                    borderRadius: 'var(--radius-control)',
                     background: 'var(--surface-subtle)',
                     border: '1px solid var(--hairline)',
                     display: 'flex',
@@ -2075,17 +2430,24 @@ export function OfficePage({
                   </div>
                   {t.status !== 'done' && (
                     <div style={{ display: 'flex', gap: 6, paddingTop: 2 }}>
+                      {/* ⚠️ 2026-12-09 修：改派/收口都不再单击即执行。
+                          改派原先在后端盲转给「成员列表里的下一个人」，误点即误转；
+                          收口是结束任务，也不可撤销。现在都先弹确认。 */}
                       <button
+                        type="button"
                         className="ghost-btn"
-                        style={{ flex: 1, padding: '4px 0', fontSize: 11.5 }}
-                        onClick={() => onTaskAction(t.id, 'reassign')}
+                        style={{ flex: 1, padding: '4px 0', fontSize: 11.5, minHeight: 28 }}
+                        aria-haspopup="dialog"
+                        onClick={() => setReassignTask(t)}
                       >
                         改派
                       </button>
                       <button
+                        type="button"
                         className="ghost-btn"
-                        style={{ flex: 1, padding: '4px 0', fontSize: 11.5 }}
-                        onClick={() => onTaskAction(t.id, 'over')}
+                        style={{ flex: 1, padding: '4px 0', fontSize: 11.5, minHeight: 28 }}
+                        aria-haspopup="dialog"
+                        onClick={() => setOverTask(t)}
                       >
                         收口
                       </button>
@@ -2108,7 +2470,7 @@ export function OfficePage({
                     key={a.subId}
                     style={{
                       padding: 10,
-                      borderRadius: 12,
+                      borderRadius: 'var(--radius-control)',
                       background: 'var(--accent-red-bg)',
                       border: '1px solid var(--accent-red-border)',
                       display: 'flex',
@@ -2162,7 +2524,7 @@ export function OfficePage({
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 90,
+            zIndex: 'var(--z-modal)',
             background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(10px)',
             display: 'grid',
@@ -2207,7 +2569,7 @@ export function OfficePage({
               style={{
                 maxWidth: '82vw',
                 maxHeight: '74vh',
-                borderRadius: 12,
+                borderRadius: 'var(--radius-control)',
                 objectFit: 'contain',
               }}
             />
@@ -2222,7 +2584,7 @@ export function OfficePage({
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 90,
+            zIndex: 'var(--z-modal)',
             background: 'var(--backdrop-scrim)',
             backdropFilter: 'blur(10px)',
             display: 'grid',
@@ -2257,14 +2619,21 @@ export function OfficePage({
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                 <button
+                  type="button"
                   className="ghost-btn"
-                  style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={() => {
-                    navigator.clipboard?.writeText(mdReader.content);
-                    onNotify('已复制 Markdown 全文');
+                  style={{ fontSize: 11.5, padding: '4px 9px', minHeight: 28 }}
+                  onClick={async () => {
+                    // ⚠️ 2026-12-09 修：await + catch（同气泡复制那个坑）
+                    try {
+                      if (!navigator.clipboard) throw new Error('当前环境不支持剪贴板');
+                      await navigator.clipboard.writeText(mdReader.content);
+                      onNotify('已复制 Markdown 全文');
+                    } catch (err) {
+                      onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
+                    }
                   }}
                 >
-                  <Copy size={12} />
+                  <Copy size={12} aria-hidden />
                   复制全文
                 </button>
                 {mdReader.filePath && (
@@ -2305,14 +2674,18 @@ export function OfficePage({
       {bindPickerMember && (
         <div
           className="backdrop-in"
-          onClick={() => setBindPickerMember(null)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setBindPickerMember(null);
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uc-bind-title"
+          onClick={(e) => {
+            // ⚠️ 2026-12-09 修：只有点遮罩本身才关（点弹窗内容不能关）。
+            // 原先整层 onClick 直接关 ⇒ 在弹窗里点搜索框、点列表都会把弹窗关掉。
+            if (e.target === e.currentTarget) closeBindPicker();
           }}
           style={{
             position: 'fixed',
             inset: 0,
-            zIndex: 92,
+            zIndex: 'var(--z-modal-nested)',
             pointerEvents: 'auto',
             background: 'var(--backdrop-scrim-soft)',
             backdropFilter: 'blur(10px)',
@@ -2329,7 +2702,7 @@ export function OfficePage({
             style={{
               width: 'min(540px, 88vw)',
               maxHeight: '76vh',
-              borderRadius: 22,
+              borderRadius: 'var(--radius-island)',
               padding: '16px 18px 18px',
               display: 'flex',
               flexDirection: 'column',
@@ -2376,7 +2749,7 @@ export function OfficePage({
                           fontSize: 10,
                           fontWeight: 500,
                           padding: '1px 7px',
-                          borderRadius: 999,
+                          borderRadius: 'var(--radius-pill)',
                           background: 'var(--surface-chip)',
                           color: 'var(--text-secondary)',
                         }}
@@ -2404,8 +2777,14 @@ export function OfficePage({
                 >
                   <RefreshCw size={13} className={bindLoading ? 'spin-icon' : undefined} />
                 </button>
-                <button className="icon-btn" title="关闭 (Esc)" onClick={() => setBindPickerMember(null)}>
-                  <X size={14} />
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭绑定弹窗"
+                  title="关闭 (Esc)"
+                  onClick={closeBindPicker}
+                >
+                  <X size={14} aria-hidden />
                 </button>
               </div>
             </div>
@@ -2432,7 +2811,7 @@ export function OfficePage({
                 style={{
                   width: '100%',
                   padding: '7px 14px 7px 34px',
-                  borderRadius: 999,
+                  borderRadius: 'var(--radius-pill)',
                   border: '1px solid var(--hairline)',
                   background: 'var(--surface-subtle)',
                   color: 'var(--text-primary)',
@@ -2481,7 +2860,7 @@ export function OfficePage({
                         justifyContent: 'space-between',
                         gap: 8,
                         padding: '7px 10px',
-                        borderRadius: 12,
+                        borderRadius: 'var(--radius-control)',
                         color: 'var(--text-primary)',
                         textAlign: 'left',
                       }}
@@ -2508,7 +2887,7 @@ export function OfficePage({
                           style={{
                             fontSize: 10,
                             padding: '1px 6px',
-                            borderRadius: 999,
+                            borderRadius: 'var(--radius-pill)',
                             background: 'var(--surface-chip)',
                             color: 'var(--text-secondary)',
                           }}
@@ -2534,7 +2913,7 @@ export function OfficePage({
                                   setBindingSessionId(s.sessionId);
                                   const ok = await onBindSession(bindPickerMember.id, s.sessionId, ws.path);
                                   setBindingSessionId(null);
-                                  if (ok) setBindPickerMember(null);
+                                  if (ok) closeBindPicker();
                                 }}
                                 style={{
                                   width: '100%',
@@ -2574,6 +2953,138 @@ export function OfficePage({
                   </div>
                 );
               })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ⚠️ 2026-12-09 新增：改派成员选择器。
+          原先点「改派」直接盲转给成员列表里的下一个人，没有任何选择余地。 */}
+      {reassignTask && (
+        <div
+          className="modal-scrim"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uc-reassign-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !taskActing) setReassignTask(null);
+          }}
+          style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-modal)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <div
+            className="glass-island-strong"
+            style={{ width: 320, maxWidth: '86vw', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <div id="uc-reassign-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+              改派任务给谁？
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              {reassignTask.title}
+              <br />
+              <span style={{ color: 'var(--text-muted)' }}>当前负责人：{reassignTask.assignee}</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
+              {members.length === 0 ? (
+                <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '8px 4px', textAlign: 'center' }}>
+                  当前没有可改派的成员
+                </div>
+              ) : (
+                members.map((m) => {
+                  const isCurrent = m.name === reassignTask.assignee || m.id === reassignTask.assignee;
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className="ghost-btn"
+                      disabled={taskActing || isCurrent}
+                      onClick={() => {
+                        if (taskActing) return;
+                        setTaskActing(true);
+                        onTaskAction(reassignTask.id, 'reassign', m.id);
+                        setTaskActing(false);
+                        setReassignTask(null);
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '7px 10px',
+                        fontSize: 12.5,
+                        minHeight: 32,
+                        textAlign: 'left',
+                      }}
+                    >
+                      <span>{m.name}</span>
+                      {isCurrent && (
+                        <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>当前负责人</span>
+                      )}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={taskActing}
+              onClick={() => setReassignTask(null)}
+              style={{ padding: '6px 12px', fontSize: 12, minHeight: 30 }}
+            >
+              取消
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ⚠️ 2026-12-09 新增：收口二次确认。收口会结束任务，不可撤销。 */}
+      {overTask && (
+        <div
+          className="modal-scrim"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="uc-over-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !taskActing) setOverTask(null);
+          }}
+          style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-modal)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+        >
+          <div
+            className="glass-island-strong"
+            style={{ width: 320, maxWidth: '86vw', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <div id="uc-over-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+              确认收口这个任务？
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+              {overTask.title}
+              <br />
+              <span style={{ color: 'var(--text-muted)' }}>负责人：{overTask.assignee} · 收口后不可撤销</span>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={taskActing}
+                onClick={() => setOverTask(null)}
+                style={{ flex: 1, padding: '6px 12px', fontSize: 12, minHeight: 32 }}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={taskActing}
+                onClick={() => {
+                  if (taskActing) return;
+                  setTaskActing(true);
+                  onTaskAction(overTask.id, 'over');
+                  setTaskActing(false);
+                  setOverTask(null);
+                }}
+                style={{ flex: 1, padding: '6px 12px', fontSize: 12, minHeight: 32 }}
+              >
+                {taskActing ? '处理中…' : '确认收口'}
+              </button>
             </div>
           </div>
         </div>

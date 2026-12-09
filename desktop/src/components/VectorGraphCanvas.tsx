@@ -1069,7 +1069,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
           display: 'flex',
           alignItems: 'center',
           gap: 8,
-          zIndex: 25,
+          zIndex: 'var(--z-page-overlay)',
         }}
       >
         <span style={{ fontSize: 11, color: "var(--text-muted)", whiteSpace: "nowrap" }} title="左键拖节点 · 中键拖画布 · 滚轮缩放">中键拖画布</span>

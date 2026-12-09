@@ -337,6 +337,69 @@ pub fn realtime_sunk(
     out
 }
 
+/// 竞争档全量条目 + **实时热度**（不按阈值过滤）。
+///
+/// ⚠️ 2026-12-09 新增：给 `/pool` 用。原先 `/pool` 的 SQL 硬写
+///    `COALESCE(h.heat_pct,60.0) >= 30.0` —— 既**写死阈值**（老大在设置里调
+///    沉降红线对 /pool 无效），又用静态 `heat_pct`（本文件头 SunkRow 注释说了：
+///    直接写 `heat_pct < sinkPct` 恒回 0 条，实测全库 heat_pct 最小 40 而实时值
+///    <30 的有几百条）⇒ 前端「红线警示区」一条都列不出来。
+///    这里跟 `realtime_sunk` 用**同一套** `decayed_pct` + `effective_hours_between`，
+///    只是不做 `heat >= sink_pct` 的过滤，返回全量，阈值切分交给前端。
+///
+/// 返回 `(id, workspace, kind, event_at, body, mtime, author_id, author_name, 实时热度)`。
+pub fn pool_rows_realtime(
+    db: &Connection,
+    now: i64,
+    half_life_hours: f64,
+) -> Vec<(i64, String, String, Option<i64>, String, String, Option<String>, Option<String>, f64)> {
+    let marks = active_hour_marks(db);
+    let mut stmt = match db.prepare(
+        "SELECT i.id, COALESCE(i.workspace_key,''), COALESCE(i.event_kind,''),
+                COALESCE(i.event_at, i.indexed_at), COALESCE(i.body,''), COALESCE(i.mtime,''),
+                i.author_id, i.author_name, h.heat_pct AS pct, h.last_review AS lr
+           FROM items i LEFT JOIN heat h ON h.item_id = i.id
+          WHERE i.status = 'active' AND i.event_kind IS NOT NULL
+          ORDER BY COALESCE(i.event_at, i.indexed_at) DESC, i.id DESC",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<i64>>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<f64>>(8)?,
+            r.get::<_, Option<i64>>(9)?,
+        ))
+    });
+    let Ok(rows) = rows else { return Vec::new() };
+    let mut out = Vec::new();
+    for r in rows.flatten() {
+        let (id, ws, kind, event_at, body, mtime, aid, aname, pct, lr) = r;
+        let hours = effective_hours_between(&marks, lr.unwrap_or(0), now);
+        let heat = decayed_pct(pct, hours, half_life_hours);
+        out.push((
+            id,
+            ws,
+            kind,
+            event_at,
+            body,
+            mtime,
+            aid,
+            aname,
+            (heat * 10.0).round() / 10.0,
+        ));
+    }
+    out
+}
+
 /// 补 heat 行；给还没有热度的条目设初值。
 /// 返回 `(inserted, seeded)`。
 pub fn init_seen(db: &Connection, now: i64, cfg: &LifecycleCfg) -> (usize, usize) {

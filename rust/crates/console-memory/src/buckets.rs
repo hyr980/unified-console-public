@@ -622,7 +622,11 @@ pub fn find_memos(
 ) -> Result<Vec<Value>, String> {
     let needle = q.trim().to_lowercase();
     let all = list_memos(paths, which, agent_id, false)?;
-    let lim = limit.clamp(1, 200);
+    // ⚠️ 2026-12-09 放开：原先 clamp(1,200)，永久层搜索最多只给 200 条。
+    //    老大要求「后端有多少前端就显示多少」—— 不截断，只保留至少 1 条的下限。
+    //    注意 list_memos 本身已全量返回（/bucket/:which/list 不走 limit），
+    //    所以这里放开后搜索结果也不会比列表少。
+    let lim = limit.max(1);
     if needle.is_empty() {
         return Ok(all.into_iter().take(lim).collect());
     }

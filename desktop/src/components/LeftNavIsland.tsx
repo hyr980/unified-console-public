@@ -49,6 +49,8 @@ export function LeftNavIsland({
   onStopAllServices,
 }: LeftNavIslandProps) {
   const [statusOpen, setStatusOpen] = useState(false);
+  // ⚠️ 2026-12-09：「全部停止」的二次确认态（见按钮处说明）
+  const [confirmStopAll, setConfirmStopAll] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -81,7 +83,7 @@ export function LeftNavIsland({
         left: 16,
         width: collapsed ? 64 : 212,
         padding: collapsed ? '16px 10px' : '16px 12px',
-        zIndex: 30,
+        zIndex: 'var(--z-island)',
         display: 'flex',
         flexDirection: 'column',
         justifyContent: 'space-between',
@@ -189,7 +191,7 @@ export function LeftNavIsland({
             justifyContent: 'center',
             gap: collapsed ? 5 : 10,
             padding: collapsed ? '9px 6px' : '9px 12px',
-            borderRadius: 999,
+            borderRadius: 'var(--radius-pill)',
           }}
         >
           {fourServices.map((svc) => (
@@ -212,7 +214,7 @@ export function LeftNavIsland({
               bottom: 'calc(100% + 12px)',
               width: 244,
               padding: 12,
-              zIndex: 50,
+              zIndex: 'var(--z-popover)',
               display: 'flex',
               flexDirection: 'column',
               gap: 6,
@@ -245,7 +247,7 @@ export function LeftNavIsland({
                   alignItems: 'center',
                   justifyContent: 'space-between',
                   padding: '6px 6px',
-                  borderRadius: 10,
+                  borderRadius: 'var(--radius-sm)',
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -270,11 +272,34 @@ export function LeftNavIsland({
             ))}
             <div className="hairline" />
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, paddingTop: 2 }}>
-              <button className="ghost-btn" style={{ padding: '5px 0', fontSize: 12 }} onClick={onEnsureAllServices}>
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ padding: '5px 0', fontSize: 12, minHeight: 30 }}
+                onClick={onEnsureAllServices}
+              >
                 全部拉起
               </button>
-              <button className="ghost-btn danger" style={{ padding: '5px 0', fontSize: 12 }} onClick={onStopAllServices}>
-                全部停止
+              {/* ⚠️ 2026-12-09 修：「全部停止」加二次确认。
+                  原先单击就停掉全部托管服务（办公室/记忆库/B站/抖音），没有确认也没有撤销，
+                  误点一下整个控制台的后端全没了。现在要点两次。 */}
+              <button
+                type="button"
+                className="ghost-btn danger"
+                style={{ padding: '5px 0', fontSize: 12, minHeight: 30 }}
+                aria-label={confirmStopAll ? '再点一次确认停止全部服务' : '全部停止'}
+                onClick={() => {
+                  if (!confirmStopAll) {
+                    setConfirmStopAll(true);
+                    // 3 秒内没点第二次就自动取消，避免「确认态」一直挂着
+                    window.setTimeout(() => setConfirmStopAll(false), 3000);
+                    return;
+                  }
+                  setConfirmStopAll(false);
+                  onStopAllServices();
+                }}
+              >
+                {confirmStopAll ? '再点一次确认' : '全部停止'}
               </button>
             </div>
           </div>

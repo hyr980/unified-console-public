@@ -146,6 +146,14 @@ export interface PermanentMemo {
   locked?: boolean;
   source?: string;
   countsAgainstBudget?: boolean;
+  /**
+   * ⚠️ 2026-12-09 新增：跨桶唯一键 = `${owner}:${id}`。
+   * user 桶和 agent 桶的 id 各自从 1 起（实测 user 1~21、agent 239~255，当前没撞，
+   * 但这是运气不是设计）—— 两个桶的条目放在同一个数组里时，用裸 id 当 React key /
+   * memoOverrides 键 / historyMemoId 会撞号，可能把 A 桶的内容显示到 B 桶条目上。
+   * 凡是「按条目唯一」的地方都用 uid，不要用 id。
+   */
+  uid: string;
 }
 
 export type PoolKind = 'pitfall' | 'work' | 'fact' | 'todo' | 'rule' | 'said';

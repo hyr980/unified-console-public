@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Crosshair, Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
 import { fetchMemoryGraph3D } from '../api/client';
 import type { GraphMemoryEdge, GraphMemoryNode, VectorGraphMode } from '../api/types';
@@ -11,7 +11,21 @@ import type { VectorGraph3DHandle } from './VectorGraph3DCanvas';
 import type { Camera3DState } from './graphCamera3D';
 
 // Three.js / WebGL 按需加载：默认 2D 模式下不下载、不解析 3D 依赖包
-const LazyVectorGraph3DCanvas = lazy(() => import('./VectorGraph3DCanvas'));
+//
+// ⚠️ 2026-12-09 修：给 lazy import 加「可重试」能力。
+// 原先 `lazy(() => import('./VectorGraph3DCanvas'))` 一旦 chunk 加载失败，
+// React.lazy 会把 rejected payload 缓存住 —— 本会话内再切 3D 仍然抛同一个错，
+// 界面只给「切回 2D」，用户只能整页刷新。
+// 现在失败后调用 retry3DImport()：重新 import 一次（Vite 产物带 hash，重新拉即可），
+// 并换一个新的 lazy 组件实例，让 React 丢掉缓存的 rejected payload。
+let lazy3DAttempt = 0;
+let LazyVectorGraph3DCanvas = lazy(() => import('./VectorGraph3DCanvas'));
+
+/** 重新拉一次 3D chunk：返回新的 lazy 组件（旧的缓存着失败态，不能复用）。 */
+export function retry3DImport(): void {
+  lazy3DAttempt += 1;
+  LazyVectorGraph3DCanvas = lazy(() => import('./VectorGraph3DCanvas'));
+}
 
 interface VectorGraphViewProps {
   nodes: GraphMemoryNode[];
@@ -31,11 +45,113 @@ let rememberedCamera2D: Camera2DState | null = null;
 let rememberedCamera3D: Camera3DState | null = null;
 let rememberedMode: VectorGraphMode = '2d';
 
+/**
+ * 3D 链路的渲染兜底。
+ *
+ * ⚠️ 事实说明：2D 版并没有 ErrorBoundary（全库 `desktop/src` 搜不到
+ * componentDidCatch / getDerivedStateFromError），所以这里不是"抄 2D 的同款"，
+ * 而是补一个 3D 专属的兜底。3D 有两个 2D 没有的失败面：
+ *   1. `lazy(() => import('./VectorGraph3DCanvas'))` 的 chunk 加载失败（网络/包损坏）
+ *   2. three.js 在 render 里抛错（着色器编译失败、缓冲越界等）
+ * 这两种都会冒泡到 MemoryPage 把整个记忆页打白。WebGL 降级只覆盖
+ * context 创建失败那一类，管不到这里。
+ */
+class Graph3DErrorBoundary extends Component<
+  { onFallback: () => void; onRetry?: () => void; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    // 只在控制台留证据，不上报、不弹 toast：图谱是只读视图，降级到 2D 即可。
+    console.error('[VectorGraph3D] 渲染失败，已降级到 2D：', error);
+  }
+
+  render() {
+    const err = this.state.error;
+    if (!err) return this.props.children;
+    return (
+      <div
+        style={{
+          position: 'fixed',
+          inset: 0,
+          display: 'grid',
+          placeItems: 'center',
+          pointerEvents: 'none',
+        }}
+      >
+        <div
+          className="glass-island-strong"
+          style={{
+            padding: '18px 22px',
+            borderRadius: 18,
+            textAlign: 'center',
+            pointerEvents: 'auto',
+            maxWidth: 380,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            alignItems: 'center',
+          }}
+        >
+          <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
+            3D 渲染出错
+          </div>
+          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            {err.message || '3D 渲染过程中发生未知错误。'}
+          </div>
+          <button
+            type="button"
+            className="primary-btn"
+            style={{ padding: '7px 16px', fontSize: 12.5 }}
+            onClick={() => {
+              this.setState({ error: null });
+              this.props.onFallback();
+            }}
+          >
+            切回 2D 视图
+          </button>
+          {/* ⚠️ 2026-12-09 新增：重试。
+              原先只有「切回 2D」—— chunk 加载失败时 React.lazy 会缓存 rejected payload，
+              本会话内再切 3D 仍抛同一个错，用户只能整页刷新。
+              这里先换一个新的 lazy 实例（丢掉缓存的失败态）再清错误态。 */}
+          {this.props.onRetry && (
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ padding: '7px 16px', fontSize: 12.5 }}
+              onClick={() => {
+                this.props.onRetry?.();
+                this.setState({ error: null });
+              }}
+            >
+              重试加载 3D
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+}
+
+/**
+ * ⚠️ 2026-12-09 修：签名原先只用「数量 + 首尾 id」—— 中间节点的标题/状态/坐标改了
+ * 签名不变，会命中旧的 3D 缓存 ⇒ 3D 显示陈旧数据而 2D 是新的，同一页两种视图对不上。
+ * 现在把每个节点的 id 和关键字段都算进去（内容指纹），任何一处改动都会让缓存失效。
+ * 2707 个节点时是一次 O(n) 字符串拼接，只在数据集变化时跑，可接受。
+ */
 function datasetSignature(nodes: GraphMemoryNode[]): string {
   if (nodes.length === 0) return 'empty';
-  const first = nodes[0].id;
-  const last = nodes[nodes.length - 1].id;
-  return `${nodes.length}:${first}:${last}`;
+  let acc = `${nodes.length}`;
+  for (const n of nodes) {
+    acc += `|${n.id}:${n.title ?? ''}:${n.status ?? ''}:${n.category ?? ''}`;
+  }
+  // 尾部再带一个长度，避免极端情况下拼接结果撞车
+  return `${acc}#${acc.length}`;
 }
 
 function filterGraph(
@@ -57,6 +173,13 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
   const [showSunk, setShowSunk] = useState(true);
   const [zoomPct, setZoomPct] = useState(82);
   const [matchCursor, setMatchCursor] = useState(0);
+  // ⚠️ 2026-12-09：重试计数放 state（模块级变量改了不会触发重渲染）。
+  // ErrorBoundary 的 key 依赖它，点「重试」才会真的重新挂载新的 lazy 实例。
+  const [lazyAttempt, setLazyAttempt] = useState(0);
+  const retry3D = () => {
+    retry3DImport();
+    setLazyAttempt((n) => n + 1);
+  };
 
   const [graph3D, setGraph3D] = useState<{
     nodes: GraphMemoryNode[];
@@ -260,7 +383,16 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           </div>
         </div>
       ) : (
-        <Suspense
+        // ErrorBoundary 必须在 Suspense 外层：懒加载 chunk 失败（import 抛错）
+        // 和 three.js render 抛错都在这里被接住，否则会打白整个记忆页。
+        // ⚠️ 2026-12-09：key 带上 lazyAttempt —— 点「重试」时 retry3DImport() 换了一个新的
+        // lazy 实例，必须让 React 重新挂载，否则它会复用缓存着 rejected payload 的旧实例。
+        <Graph3DErrorBoundary
+          key={`g3d-${sourceSig}-${lazyAttempt}`}
+          onFallback={() => setMode('2d')}
+          onRetry={retry3D}
+        >
+          <Suspense
           fallback={
             <div
               style={{
@@ -301,6 +433,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
             onFallbackTo2D={() => setMode('2d')}
           />
         </Suspense>
+        </Graph3DErrorBoundary>
       )}
 
       {/* 底部统一悬浮控制岛：显式 2D/3D 切换、共用搜索与定位、共用筛选图例、缩放与重置 */}
@@ -319,7 +452,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           display: 'flex',
           alignItems: 'center',
           gap: 8,
-          zIndex: 25,
+          zIndex: 'var(--z-page-overlay)',
           maxWidth: 'calc(100vw - 32px)',
         }}
       >

@@ -556,7 +556,7 @@ export function UcSplashAndDots({
           inset: 0,
           width: '100%',
           height: '100%',
-          zIndex: 0,
+          zIndex: 'var(--z-base)',
           pointerEvents: 'none',
         }}
       />
@@ -567,7 +567,7 @@ export function UcSplashAndDots({
           inset: 0,
           width: '100%',
           height: '100%',
-          zIndex: 60,
+          zIndex: 'var(--z-splash)',
           pointerEvents: 'none',
         }}
       >

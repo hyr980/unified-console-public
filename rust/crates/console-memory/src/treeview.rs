@@ -253,7 +253,9 @@ pub fn ls(ctx: &TreeCtx, path: &str, limit: usize, offset: usize) -> (u16, Value
             json!({ "ok": false, "error": format!("没有这个目录：{}", if p.is_empty() { "/" } else { &p }) }),
         );
     };
-    let limit = limit.clamp(1, 200);
+    // ⚠️ 2026-12-09 放开：原先 clamp(1,200)。老大要求「后端有多少前端就显示多少」，
+    //    不截断，只保留至少 1 条的下限（offset 分页照旧可用）。
+    let limit = limit.max(1);
     let parent = parent_of(&p);
 
     // ── 目录：列子目录 ──
