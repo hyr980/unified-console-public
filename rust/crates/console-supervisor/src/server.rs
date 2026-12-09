@@ -147,18 +147,20 @@ pub fn douyin_enabled() -> bool {
 
 /// Git 板块是否启用。
 ///
-/// ⚠️ 跟抖音一样**默认不启**（2026-12-09）：Git 板块是可选功能，第一版还在只读阶段，
-/// 不该让「没装 git 的机器」因为它起不来而让控制面一直报 failed。
-/// 要用就设 `CONSOLE_ENABLE_GIT=1`。
+/// ⚠️ 2026-12-09 改成**默认启用**（原本跟抖音一样默认不启）。
+///
+/// 改的理由：默认不启的话，Git 页永远显示「后端没启动」，用户得先知道要去设
+/// `CONSOLE_ENABLE_GIT=1` 再重启控制面 —— 第一版功能等于要用户先配环境才能看见。
+///
+/// 那「没装 git 的机器会不会因此报 failed」呢？不会造成实质影响：
+///   · Git 板块**不在** `REQUIRED_SERVICES` 里，`allReady` 不看它；
+///   · 起不来只是那一项 `phase=failed` 并写明原因，记忆库/办公室照常工作；
+///   · 要关掉设 `CONSOLE_ENABLE_GIT=0`。
 pub fn git_enabled() -> bool {
-    matches!(
-        std::env::var("CONSOLE_ENABLE_GIT")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    let raw = std::env::var("CONSOLE_ENABLE_GIT").unwrap_or_default();
+    let v = raw.trim().to_ascii_lowercase();
+    // 显式关掉才不启；没设或设成开启值都启
+    !matches!(v.as_str(), "0" | "false" | "no" | "off")
 }
 
 #[derive(Clone)]

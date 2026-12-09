@@ -73,7 +73,11 @@ export function LeftNavIsland({
     };
   }, [statusOpen]);
 
-  const fourServices = services.filter((s) => s.id !== 'control');
+  // ⚠️ 2026-12-09：改名（原先叫 fourServices）+ 排除 git。
+  // 控制面自己不算托管服务；git 板块默认启但起不来只标 failed，
+  // 塞进这个胶囊会让「四个圆点」变成五个，跟下面的重启/停止按钮语义也对不上。
+  // Git 的状态在 Git 页顶部显示，不进这个胶囊。
+  const managedServices = services.filter((s) => s.id !== 'control' && s.id !== 'git');
 
   return (
     <aside
@@ -196,7 +200,7 @@ export function LeftNavIsland({
             borderRadius: 'var(--radius-pill)',
           }}
         >
-          {fourServices.map((svc) => (
+          {managedServices.map((svc) => (
             <span
               key={svc.id}
               className={`status-dot ${
