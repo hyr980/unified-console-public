@@ -19,7 +19,7 @@
 | 宿主 | 默认 `agentId` | 适配器目录 | 会话发现 & 唤醒方式 |
 | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
-| **Antigravity** | `antigravity` | [`host/antigravity/`](../host/antigravity/README.md) | 走本地 `wakeQueueDb`（`queue_1.sqlite` `direct-queue`）唤醒；`GET /overview` 中 `hosts` 为 `{}` 属正常 |
+| **Antigravity** | `antigravity` | [`host/antigravity/`](../host/antigravity/README.md) | 通过 `mcp-entry.mjs` 本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）配合 `nudge.mjs`（`agentapi send-message`）唤醒，不走 `wakeQueueDb` |
 | **Codex** | `codex` | [`host/codex/`](../host/codex/README.md) | 向控制面登记 `wakeQueueDb` 后走 `direct-queue` 唤醒；`hosts` 为 `{}` 属正常。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
 
 3. 在宿主里打开一个测试会话并完成绑定（在办公室成员卡点「绑定」选具体工作区与会话）。若会话列表为空：DSH 先核对 `host/plugin` 是否已加载，以及它登记的成员 ID 和成员卡是否一致；Antigravity/Codex 先核对 `host/` 插件安装与会话目录环境变量。

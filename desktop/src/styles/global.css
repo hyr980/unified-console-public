@@ -64,10 +64,16 @@ textarea:focus-visible,
 }
 /* 输入类控件聚焦时用边框提亮 + 柔和外圈，比通用描边更贴这套毛玻璃质感 */
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+select:focus-visible {
   outline: none;
   border-color: var(--accent-blue);
   box-shadow: 0 0 0 3px var(--accent-blue-soft);
+}
+input:hover:not(:disabled):not(:focus-visible),
+textarea:hover:not(:disabled):not(:focus-visible),
+select:hover:not(:disabled):not(:focus-visible) {
+  border-color: var(--border-strong);
 }
 
 button {
@@ -138,6 +144,62 @@ button {
 .popover-up {
   transform-origin: bottom left;
   animation: ucPopoverUp 0.24s var(--spring) both;
+}
+
+@keyframes ucMenuPop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.uc-menu-pop {
+  transform-origin: top left;
+  animation: ucMenuPop 0.16s var(--ease-smooth) both;
+}
+
+.uc-menu-item {
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.14s var(--ease-smooth);
+}
+.uc-menu-item:hover:not(:disabled),
+.uc-menu-item:focus-visible:not(:disabled) {
+  background: var(--bg-hover);
+  filter: none;
+}
+.uc-menu-item:active:not(:disabled) {
+  background: var(--bg-active);
+  transform: scale(0.975);
+  transition-duration: 0.06s;
+}
+
+@keyframes ucDockedSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.docked-slide-in {
+  animation: ucDockedSlideIn 0.22s var(--ease-smooth) both;
+}
+
+.win-close-btn:hover:not(:disabled),
+.win-close-btn:focus-visible:not(:disabled) {
+  background: rgba(248, 113, 113, 0.2);
+  color: var(--accent-red);
+  filter: none;
+}
+.win-close-btn:active:not(:disabled) {
+  background: rgba(248, 113, 113, 0.3);
+  color: var(--accent-red);
 }
 
 .task-drawer-grid {
@@ -808,15 +870,42 @@ button:disabled {
   left: 50%;
   transform: translateX(-50%);
   z-index: var(--z-toast);
-  padding: 7px 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(480px, calc(100vw - 32px));
+  padding: 7px 15px;
   border-radius: var(--radius-pill);
   background: rgba(24, 28, 36, 0.88);
   border: 1px solid var(--border-strong);
   backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
   color: var(--text-primary);
   font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
-  animation: toastIn 0.22s var(--spring);
+  animation: toastIn 0.22s var(--spring) both;
+}
+
+.uc-toast-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent-blue);
+}
+.uc-toast[data-tone="ok"] .uc-toast-dot {
+  background: var(--accent-green);
+  box-shadow: 0 0 8px var(--accent-green-glow);
+}
+.uc-toast[data-tone="warn"] .uc-toast-dot {
+  background: var(--accent-amber);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.45);
+}
+.uc-toast[data-tone="err"] .uc-toast-dot {
+  background: var(--accent-red);
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.5);
 }
 
 @keyframes toastIn {
@@ -1265,6 +1354,7 @@ button:disabled {
   display: grid;
   place-items: center;
   background: var(--backdrop-scrim);
+  backdrop-filter: blur(4px);
 }
 
 .git-target-dialog {
@@ -1284,10 +1374,13 @@ button:disabled {
   white-space: nowrap;
   color: var(--text-primary);
   background: var(--surface-input);
+  backdrop-filter: blur(12px);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
   padding: 4px 8px;
   font-size: 12px;
+  transition: color 140ms ease, border-color 140ms ease;
 }
 
 .git-drop-hint[data-blocked="true"] {
@@ -1318,7 +1411,7 @@ button:disabled {
   opacity: 0.48;
   pointer-events: none;
   vector-effect: non-scaling-stroke;
-  transition: stroke 140ms ease, opacity 140ms ease;
+  transition: stroke 140ms ease, opacity 140ms ease, stroke-width 140ms ease;
 }
 
 .git-commit-edge[data-merge="true"] {
@@ -1341,13 +1434,23 @@ button:disabled {
 
 .git-commit-core {
   opacity: 0.78;
-  transition: opacity 140ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+  transition: opacity 140ms ease, transform 160ms var(--spring);
 }
 
 .git-commit-core[data-current="true"],
 .git-commit-core[data-source="true"],
 .git-commit-node:hover .git-commit-core {
   opacity: 1;
+}
+
+.git-commit-node:hover .git-commit-core {
+  transform: scale(1.16);
+}
+
+.git-commit-node:active .git-commit-core {
+  transform: scale(0.94);
 }
 
 .git-commit-ring {
@@ -1357,12 +1460,16 @@ button:disabled {
   opacity: 0;
   pointer-events: none;
   vector-effect: non-scaling-stroke;
-  transition: opacity 140ms ease, stroke 140ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+  transform: scale(0.86);
+  transition: opacity 140ms ease, stroke 140ms ease, transform 180ms var(--spring);
 }
 
 .git-commit-ring[data-visible="true"],
 .git-commit-node:focus-visible .git-commit-ring {
   opacity: 0.88;
+  transform: scale(1);
 }
 
 .git-commit-ring[data-drop="true"] {
@@ -1389,6 +1496,7 @@ button:disabled {
   z-index: var(--z-popover);
   display: flex;
   gap: 4px;
+  transition: right 0.24s var(--ease-smooth);
 }
 
 .git-viewport-tools[data-docked="true"] {
@@ -1433,6 +1541,7 @@ button:disabled {
 .git-version-tag rect {
   fill: var(--bg-canvas);
   stroke: var(--hairline);
+  transition: stroke 140ms ease, fill 140ms ease;
 }
 
 .git-version-tag .git-version-tag-marker {

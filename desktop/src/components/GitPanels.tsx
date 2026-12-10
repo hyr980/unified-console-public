@@ -132,6 +132,7 @@ export function GitModal({
 
   return (
     <div
+      className={docked ? undefined : 'backdrop-in'}
       data-git-docked={docked || undefined}
       onClick={!docked && dismissable ? onClose : undefined}
       style={{
@@ -147,7 +148,7 @@ export function GitModal({
       }}
     >
       <div
-        className="glass-island-strong"
+        className={`glass-island-strong ${docked ? 'docked-slide-in' : 'modal-pop'}`}
         ref={dialogRef}
         role="dialog"
         aria-modal={!docked}
@@ -604,6 +605,7 @@ export function UncommittedDrawer({
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState<{ path: string; patch: string; truncated: boolean } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const diffSeqRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -644,13 +646,18 @@ export function UncommittedDrawer({
 
   const openFileDiff = async (path: string) => {
     if (openFile === path) {
+      diffSeqRef.current += 1;
       setOpenFile(null);
       setFileDiff(null);
+      setDiffLoading(false);
       return;
     }
+    const seq = ++diffSeqRef.current;
     setOpenFile(path);
+    setFileDiff(null);
     setDiffLoading(true);
     const res = await fetchGitDiff(repo, path);
+    if (seq !== diffSeqRef.current) return;
     setDiffLoading(false);
     if (!res.ok || !res.diff) {
       setFileDiff({ path, patch: `读不到这个文件的改动：${res.error ?? '未知错误'}`, truncated: false });
@@ -1246,10 +1253,19 @@ export function MergeConfirmModal({
     onClose();
   };
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !working) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [working, onClose]);
+
   return (
     // 居中弹窗（老大 2026-12-09：「弹窗问我是否合并然后取消键跟确定键」）。
     // 壳跟前端已有的居中弹窗一致：backdrop-scrim + blur + glass-island-strong + ghost/primary 按钮。
     <div
+      className="backdrop-in"
       onClick={working ? undefined : onClose}
       style={{
         position: 'fixed',
@@ -1263,7 +1279,7 @@ export function MergeConfirmModal({
       }}
     >
       <div
-        className="glass-island-strong"
+        className="glass-island-strong modal-pop"
         role="dialog"
         aria-modal="true"
         aria-label="确认合并"
@@ -1311,7 +1327,7 @@ export function MergeConfirmModal({
           <button type="button" className="ghost-btn" disabled={working} onClick={onClose}>
             取消
           </button>
-          <button type="button" className="ghost-btn" disabled={!actor || working} onClick={() => void copy()}>
+          <button type="button" className="ghost-btn" disabled={!actor || working} aria-busy={working} onClick={() => void copy()}>
             复制这次改动
           </button>
           <button
@@ -1368,11 +1384,11 @@ export function BranchCreateModal({
   useEffect(() => {
     inputRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape' && !working) onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [working, onClose]);
 
   const canConfirm = name.trim().length > 0 && !!actor && !working;
 
@@ -1393,7 +1409,8 @@ export function BranchCreateModal({
 
   return (
     <div
-      onClick={onClose}
+      className="backdrop-in"
+      onClick={working ? undefined : onClose}
       style={{
         position: 'fixed',
         inset: 0,
@@ -1406,7 +1423,7 @@ export function BranchCreateModal({
       }}
     >
       <div
-        className="glass-island-strong"
+        className="glass-island-strong modal-pop"
         role="dialog"
         aria-modal="true"
         aria-label="确定新建分支"
@@ -1546,10 +1563,13 @@ export function SyncDrawer({
     uncommitted: boolean;
   } | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const previewSeqRef = useRef(0);
 
   // ⚠️ #4777①：切仓库/切分支/换远端之后，旧预览就不再是「用户看过的那一份」——
   // 直接丢掉，避免拿上一份基线去确认下一份推送。
   useEffect(() => {
+    previewSeqRef.current += 1;
+    setPreviewing(false);
     setPushPreview(null);
     setConfirmPush(false);
   }, [repo, branch, remoteName]);
@@ -1673,13 +1693,16 @@ export function SyncDrawer({
         <button
           type="button"
           className="primary-btn"
-          disabled={!actor || working !== null || !canPush}
+          disabled={!actor || working !== null || previewing || !canPush}
+          aria-busy={previewing || working === 'push'}
           title={pushEnabled ? '' : (pushDisabledReason ?? '未登录或断网，不能推送')}
           onClick={() => {
-            if (!actor) return;
+            if (!actor || previewing) return;
+            const seq = ++previewSeqRef.current;
             setPreviewing(true);
             void (async () => {
               const r = await previewGitPush(repo, actor.id, actor.name, remoteName, branch);
+              if (seq !== previewSeqRef.current) return;
               setPreviewing(false);
               if (!r.ok || !r.result) {
                 onNotify(`预览推送失败：${r.error ?? '未知错误'}`);

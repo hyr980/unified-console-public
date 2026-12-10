@@ -440,6 +440,12 @@ fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
             cfg.push(format!("https.proxy={}", proxy()));
         }
         let mut cmd = Command::new("git");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
         cmd.args(&cfg);
         cmd.args(args);
         cmd.current_dir(cwd);
@@ -466,8 +472,14 @@ fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
 
 /// `token()` —— `gh auth token`，票只在内存里活一次
 fn gh_token() -> String {
-    Command::new("gh")
-        .args(["auth", "token"])
+    let mut cmd = Command::new("gh");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(["auth", "token"])
         .output()
         .ok()
         .filter(|o| o.status.success())

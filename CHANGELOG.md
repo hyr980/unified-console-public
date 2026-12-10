@@ -58,6 +58,13 @@
 ### 日志页与右键菜单修复
 
 - **清屏后日志错乱**：清屏后新日志的编号从头重算，可能与后端日志撞号，导致行展开和去重错乱；现在编号独立递增。
+
+### 桌面端全页打磨、安全加固与 Git 板块前后端对齐（待本地编译验收）
+
+- **桌面端交互、动效与无障碍打磨**：覆盖 20 余个前端组件与页面，补齐弹窗与下拉菜单弹簧/淡入过渡（`.backdrop-in` / `.modal-pop` / `.uc-menu-pop` / `.enter-swap`）、`TrayMenuSurface` 与 `ContextMenu` 的键盘方向键及 `Home`/`End` 导航、各页搜索框一键清除与 `Esc` 层级关闭、浅色主题剩余硬编码透明白改语义 token、Git 画布拖拽光标与节点微交互、异步竞态序号保护（`loadSeqRef` / `detailSeqRef` / `diffSeqRef` / `previewSeqRef` / `searchSeqRef`），以及 `PageErrorBoundary`「重试渲染」恢复按钮。
+- **Tauri 壳层与 Windows 子进程加固**：`open_models_dir` / `open_external_path` / `open_external_url` 从 `cmd /C start ""` 改为直接调用 `explorer.exe`，并拦截 URL 中的空白与控制字符，消除 `&` 截断与命令注入风险；主窗口关闭且未开启「最小化到托盘」时联动关闭隐藏的 `tray-menu` 窗口，防止退出后残留僵尸进程；`console-git`（`git` / `gh`）与 `console-memory`（`cloudsync`）在 Windows 下统一追加 `CREATE_NO_WINDOW`，消除子进程闪黑框。
+- **Git 后端参数与路径边界加固**：`console-git` 的 `clone_repo` 与 `fetch` 拦截 `-` 开头参数及控制字符并补齐 `--` 参数分隔符；`POST /api/repos/clone` 增加 `path_within` 校验，禁止克隆目标落入 `data_root` 或 `git_dir` 内部。
+- **Git 板块前后端契约对齐**：`console-supervisor` 的 `GET /overview` 补齐 `git` 服务并发探活与 `backends.git`；前端 `fetchControlLogs` 新增 `'git'` 服务归类（不再误归入 `control`），日志页支持按 `git` 过滤；`vite.config.ts` 补齐 `/proxy/git` 开发代理；`client.ts` 的 `GitErrorCode` 补齐 `not-found` / `not-a-repo` / `forbidden-path` / `git-unavailable`。
 - **日志行可用键盘展开**：带详情的日志行原先只能用鼠标点开，且拖选文字时会误触展开；现在可用键盘操作，拖选不再误触。
 - **终端命令不再并发**：原先连按回车会同时执行多条命令、输出交错在一起；现在按顺序执行并显示「运行中」。
 - **数字输入框右键菜单失效**：在数字类型的输入框上点右键，原先会抛异常导致菜单完全出不来；现在正常可用。

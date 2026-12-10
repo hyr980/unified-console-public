@@ -433,7 +433,7 @@ export function MemoryPage({
   // 按 Esc 关的是阅读弹窗（先注册的那个），确认弹窗留在屏幕上；
   // 单独开确认弹窗时更是完全没反应（它压根没挂 Esc）。
   // 层级：恢复确认（破坏性，要按 Esc 等同取消）> 阅读弹窗。
-  const anyModalOpen = Boolean(pendingRestore || activeReaderNode);
+  const anyModalOpen = Boolean(pendingRestore || activeReaderNode || maintOpen);
   useEffect(() => {
     if (!anyModalOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -443,11 +443,13 @@ export function MemoryPage({
         if (!restoring) setPendingRestore(null);
       } else if (activeReaderNode) {
         setActiveReaderNode(null);
+      } else if (maintOpen) {
+        setMaintOpen(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [anyModalOpen, pendingRestore, activeReaderNode, restoring]);
+  }, [anyModalOpen, pendingRestore, activeReaderNode, maintOpen, restoring]);
 
   const visiblePermanentMemos = useMemo(() => {
     if (permSharedMode) return permanentMemos.filter((m) => m.owner === 'shared');
@@ -576,7 +578,7 @@ export function MemoryPage({
           pointerEvents: 'auto',
         }}
       >
-        <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+        <div role="tablist" aria-label="记忆库视图" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
           <div
             style={{
               position: 'absolute',
@@ -592,6 +594,9 @@ export function MemoryPage({
             }}
           />
           <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'graph'}
             className="segmented-btn composer-chip"
             style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('graph')}
@@ -599,6 +604,9 @@ export function MemoryPage({
             向量图谱
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'pool'}
             className="segmented-btn composer-chip"
             style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('pool')}
@@ -606,6 +614,9 @@ export function MemoryPage({
             竞争档
           </button>
           <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'handover'}
             className="segmented-btn composer-chip"
             style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('handover')}
@@ -648,7 +659,7 @@ export function MemoryPage({
         >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 600 }}>
             <span>记忆维护任务（消化 / 做梦）</span>
-            <button className="icon-btn" style={{ width: 22, height: 22 }} onClick={() => setMaintOpen(false)}>
+            <button type="button" className="icon-btn" aria-label="关闭维护面板" style={{ width: 22, height: 22 }} onClick={() => setMaintOpen(false)}>
               <X size={13} />
             </button>
           </div>
@@ -716,7 +727,7 @@ export function MemoryPage({
                     width: 66,
                     padding: '4px 8px',
                     borderRadius: 8,
-                    background: 'rgba(255,255,255,0.06)',
+                    background: 'var(--surface-input)',
                     border: `1px solid ${needInvalid ? 'var(--accent-red)' : 'var(--border-glass)'}`,
                     color: 'var(--text-primary)',
                     fontSize: 12,
@@ -792,7 +803,7 @@ export function MemoryPage({
               style={{
                 padding: '8px 10px',
                 borderRadius: 'var(--radius-control)',
-                background: 'rgba(255,255,255,0.035)',
+                background: 'var(--surface-subtle)',
                 border: '1px solid var(--hairline)',
                 display: 'flex',
                 flexDirection: 'column',
@@ -913,7 +924,7 @@ export function MemoryPage({
                     gap: 6,
                     padding: '4px 10px',
                     borderRadius: 'var(--radius-pill)',
-                    background: 'rgba(255,255,255,0.04)',
+                    background: 'var(--surface-input)',
                     border: '1px solid var(--border-glass)',
                   }}
                 >
@@ -924,6 +935,17 @@ export function MemoryPage({
                     placeholder="筛选…"
                     style={{ width: 92, background: 'transparent', border: 'none', fontSize: 12 }}
                   />
+                  {poolSearch && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label="清空筛选"
+                      onClick={() => setPoolSearch('')}
+                      style={{ width: 18, height: 18, padding: 0 }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
                 </div>
 
                 <button
@@ -977,6 +999,36 @@ export function MemoryPage({
                 animationDelay: '0.05s',
               }}
             >
+              {filteredPool.length === 0 && (
+                <div
+                  className="glass-island fade-in"
+                  style={{
+                    padding: 28,
+                    textAlign: 'center',
+                    color: 'var(--text-muted)',
+                    fontSize: 13,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    alignItems: 'center',
+                    gap: 10,
+                  }}
+                >
+                  <span>当前筛选条件下暂无竞争档记忆</span>
+                  {(selectedKinds.length > 0 || poolSearch.trim()) && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      style={{ fontSize: 12, padding: '4px 12px' }}
+                      onClick={() => {
+                        setSelectedKinds([]);
+                        setPoolSearch('');
+                      }}
+                    >
+                      重置筛选
+                    </button>
+                  )}
+                </div>
+              )}
               {(sortBy === 'heat' ? highHeatPool : filteredPool).map((item) => {
                 const expanded = expandedPoolId === item.id;
                 return (
@@ -1013,7 +1065,7 @@ export function MemoryPage({
                           style={{
                             padding: '1px 7px',
                             borderRadius: 'var(--radius-pill)',
-                            background: 'rgba(255,255,255,0.06)',
+                            background: 'var(--surface-chip)',
                             fontSize: 11,
                           }}
                         >
@@ -1021,7 +1073,7 @@ export function MemoryPage({
                         </span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <div style={{ width: 44, height: 3, borderRadius: 2, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                        <div style={{ width: 44, height: 3, borderRadius: 2, background: 'var(--surface-track)', overflow: 'hidden' }}>
                           <div style={{ width: `${item.heat}%`, height: '100%', background: 'var(--accent-blue)', transition: 'width 0.35s var(--spring)' }} />
                         </div>
                         <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -1289,7 +1341,7 @@ export function MemoryPage({
                     gap: 6,
                     padding: '4px 10px',
                     borderRadius: 'var(--radius-pill)',
-                    background: 'rgba(255,255,255,0.04)',
+                    background: 'var(--surface-input)',
                     border: '1px solid var(--border-glass)',
                   }}
                 >
@@ -1300,6 +1352,17 @@ export function MemoryPage({
                     placeholder="搜索交接…"
                     style={{ width: 108, background: 'transparent', border: 'none', fontSize: 12 }}
                   />
+                  {handoverSearch && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label="清空搜索"
+                      onClick={() => setHandoverSearch('')}
+                      style={{ width: 18, height: 18, padding: 0 }}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
                 </div>
               </div>
             </div>
@@ -1683,7 +1746,7 @@ export function MemoryPage({
                   {activeReaderNode.date ? ` · ${activeReaderNode.date}` : ''}
                 </div>
               </div>
-              <button className="icon-btn" onClick={() => setActiveReaderNode(null)}>
+              <button type="button" className="icon-btn" aria-label="关闭阅读弹窗" onClick={() => setActiveReaderNode(null)}>
                 <X size={16} />
               </button>
             </div>
@@ -1857,7 +1920,7 @@ export function MemoryPage({
                     {runtimeMetrics.bufferTotal}/{runtimeMetrics.refineNoteCount}
                   </span>
                 </div>
-                <div style={{ height: 3, borderRadius: 3, background: 'rgba(255,255,255,0.08)', overflow: 'hidden' }}>
+                <div style={{ height: 3, borderRadius: 3, background: 'var(--surface-track)', overflow: 'hidden' }}>
                   <div
                     style={{
                       width: `${Math.min(100, Math.round((runtimeMetrics.bufferTotal / Math.max(1, runtimeMetrics.refineNoteCount)) * 100))}%`,

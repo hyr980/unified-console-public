@@ -54,9 +54,11 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
         {onToggleTheme && (
           <>
             <button
+              type="button"
               className="icon-btn"
               style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
               title={resolvedTheme === 'light' ? '切换深色主题' : '切换浅色主题'}
+              aria-label={resolvedTheme === 'light' ? '切换深色主题' : '切换浅色主题'}
               onClick={onToggleTheme}
             >
               {resolvedTheme === 'light' ? <Moon size={12} /> : <Sun size={12} />}
@@ -65,33 +67,31 @@ export function WindowTitlebar({ resolvedTheme = 'dark', onToggleTheme }: Window
           </>
         )}
         <button
+          type="button"
           className="icon-btn"
           style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="最小化"
+          aria-label="最小化"
           onClick={() => invokeWindow('win_minimize')}
         >
           <Minus size={12} />
         </button>
         <button
+          type="button"
           className="icon-btn"
           style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="最大化 / 还原"
+          aria-label="最大化或还原"
           onClick={() => invokeWindow('win_toggle_maximize')}
         >
           <Square size={10} />
         </button>
         <button
-          className="icon-btn"
+          type="button"
+          className="icon-btn win-close-btn"
           style={{ width: 24, height: 24, borderRadius: 'var(--radius-pill)' }}
           title="关闭"
-          onMouseEnter={(e) => {
-            e.currentTarget.style.background = 'rgba(248, 113, 113, 0.22)';
-            e.currentTarget.style.color = '#F87171';
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.style.background = 'transparent';
-            e.currentTarget.style.color = 'var(--text-secondary)';
-          }}
+          aria-label="关闭窗口"
           onClick={() => invokeWindow('win_close')}
         >
           <X size={12} />

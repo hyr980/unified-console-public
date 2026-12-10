@@ -916,7 +916,9 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
     }
 
     let bin = resolve_gh_bin();
-    let mut child = Command::new(&bin)
+    let mut cmd = Command::new(&bin);
+    crate::git::hide_window(&mut cmd);
+    let mut child = cmd
         .args([
             "auth",
             "login",

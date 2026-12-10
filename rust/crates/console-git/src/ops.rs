@@ -1666,6 +1666,9 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
     if u.is_empty() {
         return Err("要 url（远端地址）".to_string());
     }
+    if u.starts_with('-') || u.chars().any(|c| c.is_control()) {
+        return Err(format!("远端地址不合法：{u}"));
+    }
     if dest.as_os_str().is_empty() {
         return Err("要 dest（克隆到哪个目录）".to_string());
     }
@@ -1685,7 +1688,7 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
 
     run_with_timeout(
         parent,
-        &[a("clone"), u.to_string(), dest.to_string_lossy().to_string()],
+        &[a("clone"), a("--"), u.to_string(), dest.to_string_lossy().to_string()],
         NET_TIMEOUT_SECS,
     )?;
 
@@ -1703,18 +1706,22 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
 ///
 /// ⚠️ 不传 `--prune`：删远端已删的引用是另一种语义，得单独确认。
 pub fn fetch(repo: &Path, remote: &str) -> Result<Value, String> {
-    if remote.trim().is_empty() {
+    let remote = remote.trim();
+    if remote.is_empty() {
         return Err("remote 不能为空".to_string());
+    }
+    if remote.starts_with('-') || remote.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("远端名不合法：{remote}"));
     }
     let before = remote_head_sha(repo, remote, None)?;
     run_with_timeout(
         repo,
-        &[a("fetch"), a("--no-tags"), remote.trim().to_string()],
+        &[a("fetch"), a("--no-tags"), a("--"), remote.to_string()],
         NET_TIMEOUT_SECS,
     )?;
     let after = remote_head_sha(repo, remote, None)?;
     Ok(json!({
-        "remote": remote.trim(),
+        "remote": remote,
         "before": before,
         "after": after,
         "updated": before != after,

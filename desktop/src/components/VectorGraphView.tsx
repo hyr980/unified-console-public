@@ -337,7 +337,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           }}
         >
           <div
-            className="glass-island"
+            className="glass-island fade-in"
             style={{
               padding: '14px 20px',
               borderRadius: 'var(--radius-card)',
@@ -360,7 +360,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             style={{
               padding: '18px 22px',
               borderRadius: 18,
@@ -410,7 +410,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
               }}
             >
               <div
-                className="glass-island"
+                className="glass-island fade-in"
                 style={{
                   padding: '14px 20px',
                   borderRadius: 'var(--radius-card)',

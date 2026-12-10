@@ -734,7 +734,7 @@ export async function fetchControlLogs(
   }
 
   const normalizeSvc = (s?: string): ServiceId => {
-    if (s === 'office' || s === 'memory' || s === 'bili' || s === 'douyin' || s === 'control') return s;
+    if (s === 'office' || s === 'memory' || s === 'bili' || s === 'douyin' || s === 'git' || s === 'control') return s;
     return 'control';
   };
   const normalizeLevel = (l?: string): LogEntry['level'] => {
@@ -2458,6 +2458,10 @@ export async function fetchGitVersion(): Promise<{ live: boolean; version?: stri
 /** 统一错误码 —— 前端按这个分支，别按 error 文案匹配 */
 export type GitErrorCode =
   | 'bad-args'
+  | 'not-found'
+  | 'not-a-repo'
+  | 'forbidden-path'
+  | 'git-unavailable'
   | 'not-registered'
   | 'no-identity'
   | 'dirty-worktree'
@@ -2502,6 +2506,10 @@ function gitError(res: { ok: boolean; data?: unknown; error?: string | null }): 
   const raw = typeof data.code === 'string' ? data.code : '';
   const known: GitErrorCode[] = [
     'bad-args',
+    'not-found',
+    'not-a-repo',
+    'forbidden-path',
+    'git-unavailable',
     'not-registered',
     'no-identity',
     'dirty-worktree',

@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { LogOut, Minus, PanelTopOpen } from 'lucide-react';
 import { applyThemeToDom, loadSavedTheme } from '../styles/theme';
 
@@ -28,13 +28,31 @@ function hideMenuWindow() {
 }
 
 export function TrayMenuSurface() {
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
   // ⚠️ 不能用 `blur` 来自动收起菜单。
   //    实测：窗口 `show()` 后焦点还没落稳（或被托盘弹层抢走）就会立刻触发 blur，
   //    表现是"菜单一闪而过" —— 这正是老大看到的现象。
   //    ⇒ 改为：只认 Esc；点菜单外面由 Rust 侧在窗口失焦时**延迟**判断（见 lib.rs）。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') void hideMenuWindow();
+      if (e.key === 'Escape') {
+        void hideMenuWindow();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        const items = Array.from(
+          menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? [],
+        );
+        if (items.length === 0) return;
+        e.preventDefault();
+        const cur = items.indexOf(document.activeElement as HTMLButtonElement);
+        let next = 0;
+        if (e.key === 'ArrowDown') next = cur < 0 ? 0 : (cur + 1) % items.length;
+        else if (e.key === 'ArrowUp') next = cur < 0 ? items.length - 1 : (cur - 1 + items.length) % items.length;
+        else if (e.key === 'End') next = items.length - 1;
+        items[next]?.focus();
+      }
     };
     const onStorage = () => applyThemeToDom(loadSavedTheme());
     window.addEventListener('keydown', onKey);
@@ -55,21 +73,16 @@ export function TrayMenuSurface() {
     fontSize: 12.5,
     color: 'var(--text-primary)',
     cursor: 'pointer',
-    background: 'transparent',
     border: 'none',
     textAlign: 'left',
   };
 
-  const hoverOn = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.currentTarget.style.background = 'var(--bg-hover)';
-  };
-  const hoverOff = (e: React.MouseEvent<HTMLButtonElement>) => {
-    e.currentTarget.style.background = 'transparent';
-  };
-
   return (
     <div
-      className="glass-island-strong"
+      ref={menuRef}
+      role="menu"
+      aria-label="UC 托盘菜单"
+      className="glass-island-strong uc-menu-pop"
       style={{
         // 窗口本身是透明的，菜单铺满整个窗口，圆角由这里控制。
         position: 'fixed',
@@ -83,9 +96,10 @@ export function TrayMenuSurface() {
       }}
     >
       <button
+        type="button"
+        role="menuitem"
+        className="uc-menu-item"
         style={itemStyle}
-        onMouseEnter={hoverOn}
-        onMouseLeave={hoverOff}
         onClick={async () => {
           await invokeTauri('win_show');
           await hideMenuWindow();
@@ -96,9 +110,10 @@ export function TrayMenuSurface() {
       </button>
 
       <button
+        type="button"
+        role="menuitem"
+        className="uc-menu-item"
         style={itemStyle}
-        onMouseEnter={hoverOn}
-        onMouseLeave={hoverOff}
         onClick={async () => {
           await invokeTauri('win_minimize_main');
           await hideMenuWindow();
@@ -111,9 +126,10 @@ export function TrayMenuSurface() {
       <div className="hairline" style={{ margin: '2px 0' }} />
 
       <button
+        type="button"
+        role="menuitem"
+        className="uc-menu-item"
         style={itemStyle}
-        onMouseEnter={hoverOn}
-        onMouseLeave={hoverOff}
         onClick={async () => {
           await invokeTauri('win_quit');
         }}

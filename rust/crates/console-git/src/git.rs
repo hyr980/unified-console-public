@@ -10,6 +10,20 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Windows 上屏蔽 git/gh 子进程弹出的命令行黑框。
+pub(crate) fn hide_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// 解析要用的 git 可执行文件。
 ///
 /// 优先级：
@@ -92,6 +106,7 @@ pub(crate) fn bundled_bin(exe: &Path, exe_name: &str) -> Option<PathBuf> {
 pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     let bin = resolve_git_bin();
     let mut cmd = Command::new(&bin);
+    hide_window(&mut cmd);
     cmd.arg("-c").arg("credential.helper=");
     // ⚠️ 中文/空格文件名默认会被 git 转义成 `"\344\270\255.rs"`（受 core.quotepath 控制），
     // 前端拿到这种路径既显示不对也点不开。这里统一关掉转义，输出原始 UTF-8。
@@ -155,8 +170,9 @@ pub fn resolve_gh_bin() -> String {
 /// ⚠️ `ops.rs` 的带超时调用也要用它，所以是 `pub(crate)`：
 /// 两条调用路径各自塞票就等于两个可能漏票的地方。
 pub(crate) fn gh_token() -> String {
-    Command::new(resolve_gh_bin())
-        .args(["auth", "token"])
+    let mut cmd = Command::new(resolve_gh_bin());
+    hide_window(&mut cmd);
+    cmd.args(["auth", "token"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -201,6 +217,7 @@ pub(crate) fn run_capture(
     use std::sync::mpsc;
     use std::time::Instant;
 
+    hide_window(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

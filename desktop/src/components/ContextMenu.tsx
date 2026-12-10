@@ -47,16 +47,30 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   // ⚠️ 2026-12-09 修：菜单打开后把焦点移进第一个可用项，
-  // 并支持 Esc 关闭。原先焦点留在原处，键盘用户没法直接操作菜单。
+  // 并支持 Esc 关闭与方向键循环导航。
   useEffect(() => {
     if (!menu) return;
     const el = menuRef.current;
-    const first = el?.querySelector<HTMLButtonElement>('button:not(:disabled)');
+    const getItems = () =>
+      Array.from(el?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)') ?? []);
+    const first = getItems()[0];
     first?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         setMenu(null);
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        const items = getItems();
+        if (items.length === 0) return;
+        e.preventDefault();
+        const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+        let nextIdx = 0;
+        if (e.key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % items.length;
+        else if (e.key === 'ArrowUp') nextIdx = curIdx <= 0 ? items.length - 1 : curIdx - 1;
+        else if (e.key === 'End') nextIdx = items.length - 1;
+        items[nextIdx]?.focus();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -186,7 +200,7 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
 
   return (
     <div
-      className="glass-island-strong"
+      className="glass-island-strong uc-menu-pop"
       // ⚠️ 2026-12-09 修：补菜单语义 + 打开时焦点进菜单。
       // 原先整个菜单没有 role，读屏不知道这是菜单；打开后焦点也留在原处，
       // 键盘用户得先 Tab 走一遍才能操作。
@@ -209,12 +223,13 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
     >
       {menu.mode === 'editable' ? (
         <>
-          <button role="menuitem"
+          <button
+            type="button"
+            role="menuitem"
+            className="uc-menu-item"
             style={itemStyle(!menu.selectedText)}
             disabled={!menu.selectedText}
             onClick={handleCut}
-            onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <Scissors size={13} />
@@ -223,12 +238,13 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
             <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>Ctrl+X</span>
           </button>
 
-          <button role="menuitem"
+          <button
+            type="button"
+            role="menuitem"
+            className="uc-menu-item"
             style={itemStyle(!menu.selectedText)}
             disabled={!menu.selectedText}
             onClick={handleCopy}
-            onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <Copy size={13} />
@@ -237,11 +253,12 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
             <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>Ctrl+C</span>
           </button>
 
-          <button role="menuitem"
+          <button
+            type="button"
+            role="menuitem"
+            className="uc-menu-item"
             style={itemStyle(false)}
             onClick={handlePaste}
-            onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <ClipboardPaste size={13} />
@@ -252,11 +269,12 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
 
           <div className="hairline" style={{ margin: '2px 0' }} />
 
-          <button role="menuitem"
+          <button
+            type="button"
+            role="menuitem"
+            className="uc-menu-item"
             style={itemStyle(false)}
             onClick={handleSelectAll}
-            onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <TextSelect size={13} />
@@ -266,11 +284,12 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
           </button>
         </>
       ) : (
-        <button role="menuitem"
+        <button
+          type="button"
+          role="menuitem"
+          className="uc-menu-item"
           style={itemStyle(false)}
           onClick={handleCopy}
-          onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
-          onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
         >
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <Copy size={13} />

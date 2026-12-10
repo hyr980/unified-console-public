@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
 import type { AppSettings } from '../api/types';
@@ -56,6 +56,7 @@ export function SettingsPage({
   // 界面动效开关：软件内部行为，存 localStorage，点了立即生效（不进 draft / 不走保存流程）
   const [animationsOn, setAnimationsOn] = useState(() => loadAnimationsEnabled());
   const [oauthOpen, setOauthOpen] = useState(false);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [highlightDotWake, setHighlightDotWake] = useState(false);
   /**
    * ⚠️ 2026-12-09：数据根目录改动要二次确认。
@@ -406,11 +407,15 @@ export function SettingsPage({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
             <Mail size={14} strokeWidth={1.8} color="var(--text-secondary)" />
-            <span style={{ fontSize: 14, fontWeight: 600 }}>Dot 邮件唤醒</span>
+            <span id="uc-sw-dotwake" style={{ fontSize: 14, fontWeight: 600 }}>Dot 邮件唤醒</span>
             <span className={`status-dot ${draft.dotWake.enabled ? 'online' : ''}`} />
           </div>
           <button
+            type="button"
             className="toggle-switch"
+            role="switch"
+            aria-checked={draft.dotWake.enabled}
+            aria-labelledby="uc-sw-dotwake"
             data-checked={draft.dotWake.enabled}
             onClick={() =>
               setDraft({
@@ -490,29 +495,55 @@ export function SettingsPage({
                 { key: 'clientSecret', label: 'Client Secret', secret: true },
                 { key: 'refreshToken', label: 'Refresh Token', secret: true },
               ] as const
-            ).map((f) => (
-              <div key={f.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{f.label}</span>
-                <input
-                  type={f.secret ? 'password' : 'text'}
-                  className="mono"
-                  value={draft.dotWake[f.key]}
-                  onChange={(e) =>
-                    setDraft({ ...draft, dotWake: { ...draft.dotWake, [f.key]: e.target.value } })
-                  }
-                  placeholder={f.secret ? '••••••••' : 'OAuth Client ID'}
-                  style={{
-                    width: 260,
-                    padding: '6px 11px',
-                    borderRadius: 'var(--radius-sm)',
-                    background: 'var(--surface-subtle)',
-                    border: '1px solid var(--hairline)',
-                    fontSize: 12,
-                    textAlign: 'right',
-                  }}
-                />
-              </div>
-            ))}
+            ).map((f) => {
+              const revealed = Boolean(revealedSecrets[f.key]);
+              return (
+                <div key={f.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                  <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{f.label}</span>
+                  <div style={{ position: 'relative', width: 260, display: 'flex', alignItems: 'center' }}>
+                    <input
+                      type={f.secret && !revealed ? 'password' : 'text'}
+                      className="mono"
+                      value={draft.dotWake[f.key]}
+                      onChange={(e) =>
+                        setDraft({ ...draft, dotWake: { ...draft.dotWake, [f.key]: e.target.value } })
+                      }
+                      placeholder={f.secret ? '••••••••' : 'OAuth Client ID'}
+                      style={{
+                        width: '100%',
+                        padding: f.secret ? '6px 32px 6px 11px' : '6px 11px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--surface-subtle)',
+                        border: '1px solid var(--hairline)',
+                        fontSize: 12,
+                        textAlign: 'right',
+                      }}
+                    />
+                    {f.secret && (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        aria-label={revealed ? `隐藏 ${f.label}` : `显示 ${f.label}`}
+                        title={revealed ? `隐藏 ${f.label}` : `显示 ${f.label}`}
+                        onClick={() =>
+                          setRevealedSecrets((prev) => ({ ...prev, [f.key]: !prev[f.key] }))
+                        }
+                        style={{
+                          position: 'absolute',
+                          right: 3,
+                          width: 24,
+                          height: 24,
+                          padding: 0,
+                          color: 'var(--text-muted)',
+                        }}
+                      >
+                        {revealed ? <EyeOff size={13} strokeWidth={1.8} /> : <Eye size={13} strokeWidth={1.8} />}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
             </div>
           </div>
         </div>
@@ -632,7 +663,7 @@ export function SettingsPage({
       {/* Floating Save Bar (appears only when settings are modified) */}
       {dirty && (
         <div
-          className="glass-island-strong"
+          className="glass-island-strong enter-bottom-center"
           style={{
             position: 'fixed',
             bottom: 24,
@@ -675,6 +706,7 @@ export function SettingsPage({
       {/* ⚠️ 2026-12-09：数据根目录变更确认（范式照 MediaPage 的高危开关确认框） */}
       {confirmDataRoot && (
         <div
+          className="backdrop-in"
           onClick={() => setConfirmDataRoot(null)}
           style={{
             position: 'fixed',
@@ -688,7 +720,7 @@ export function SettingsPage({
           }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             role="dialog"
             aria-modal="true"
             aria-label="确认更改数据根目录"

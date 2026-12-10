@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { GitFork, Star, X } from 'lucide-react';
 import {
   fetchGitHubIssues,
@@ -56,12 +56,16 @@ export function GitHubRepoView({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [releaseOpen, setReleaseOpen] = useState(false);
+  const loadSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErr(null);
     try {
       const r = await fetchGitHubRepo(owner, name);
+      if (seq !== loadSeqRef.current) return;
       if (!r.ok || !r.repo) {
         setErr(r.error ?? '读仓库详情失败');
         return;
@@ -72,17 +76,28 @@ export function GitHubRepoView({
         fetchGitHubPrs(owner, name, 'open', 30),
         fetchGitHubIssues(owner, name, 'open', 30),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setGraph(g.ok && g.graph ? g.graph : null);
       setPrs(p.ok && p.prs ? p.prs : []);
       setIssues(i.ok && i.issues ? i.issues : []);
       if (!g.ok) setErr(g.error ?? '读远端提交图失败');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [owner, name]);
 
   useEffect(() => {
+    detailSeqRef.current += 1;
+    setDetail(null);
+    setPrDetail(null);
+    setIssueDetail(null);
+    setDetailError(null);
+    setConfirming(null);
+    setReleaseOpen(false);
     void load();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [load]);
 
   const block = useMemo(() => {
@@ -139,6 +154,7 @@ export function GitHubRepoView({
   /** 打开 PR / Issue 详情（后端详情接口已接）。 */
   const openDetail = useCallback(
     async (kind: 'pr' | 'issue', number: number) => {
+      const seq = ++detailSeqRef.current;
       setDetail({ kind, number });
       setDetailLoading(true);
       setDetailError(null);
@@ -148,6 +164,7 @@ export function GitHubRepoView({
       //    直接合成一个联合类型再读 r.pr 会报「属性不存在」。
       if (kind === 'pr') {
         const r = await fetchGitHubPr(owner, name, number);
+        if (seq !== detailSeqRef.current) return;
         setDetailLoading(false);
         if (!r.ok) {
           setDetailError(r.error ?? '读 PR 详情失败');
@@ -156,6 +173,7 @@ export function GitHubRepoView({
         setPrDetail(r.pr ?? null);
       } else {
         const r = await fetchGitHubIssue(owner, name, number);
+        if (seq !== detailSeqRef.current) return;
         setDetailLoading(false);
         if (!r.ok) {
           setDetailError(r.error ?? '读 Issue 详情失败');
@@ -202,7 +220,7 @@ export function GitHubRepoView({
 
   return (
     <div
-      className="glass-island-strong"
+      className="glass-island-strong modal-pop"
       style={{
         position: 'absolute',
         inset: 0,
@@ -381,7 +399,7 @@ export function GitHubRepoView({
             </button>
           </div>
 
-          <div style={{ flex: 1, overflowY: 'auto', padding: '0 12px 12px' }}>
+          <div key={tab} className="enter-swap" style={{ flex: 1, overflowY: 'auto', padding: '0 12px 12px' }}>
             {tab === 'info' && repo && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
                 <div style={{ color: 'var(--text-primary)', lineHeight: 1.6 }}>{repo.description || '（没有简介）'}</div>

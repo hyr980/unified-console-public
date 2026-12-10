@@ -70,8 +70,14 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
     }
   }
 
+  const accountChanged = preview !== null && preview.login !== login;
+
   async function publish() {
-    if (!preview || publishing || preview.login !== login) return;
+    if (!preview || publishing) return;
+    if (preview.login !== login) {
+      setError('GitHub 账号已切换，请返回编辑后重新预览');
+      return;
+    }
     setPublishing(true);
     setError('');
     try {
@@ -93,26 +99,31 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
           查看 GitHub Release
         </button>
       ) : preview ? (
-        <>
+        <div className="enter-swap">
           <div className="git-release-preview">
             <strong>{preview.title}</strong>
             <span className="mono">{preview.tag}</span>
             <p>{preview.notes || '无更新说明'}</p>
             {preview.assets.length > 0 && <ul>{preview.assets.map((path) => <li key={path}>{filename(path)}</li>)}</ul>}
           </div>
+          {accountChanged && (
+            <p className="git-tag-error" role="alert">
+              GitHub 账号已由 @{preview.login} 切换为 @{login}，请返回编辑后重新预览。
+            </p>
+          )}
           {error && <p className="git-tag-error" role="alert">{error}</p>}
           {error && <button type="button" className="ghost-btn" onClick={() => void openExternalUrl(`https://github.com/${repo}/releases`)}>
             查看 GitHub 发布列表
           </button>}
           <div className="git-tag-actions">
             <button type="button" className="ghost-btn" disabled={publishing} onClick={() => { setPreview(null); setError(''); }}>返回编辑</button>
-            <button type="button" className="primary-btn" disabled={publishing} onClick={() => void publish()}>
+            <button type="button" className="primary-btn" disabled={publishing || accountChanged} onClick={() => void publish()}>
               {publishing ? '发布中…' : '确认发布'}
             </button>
           </div>
-        </>
+        </div>
       ) : (
-        <form className="git-release-fields" onSubmit={(event) => {
+        <form className="git-release-fields enter-swap" onSubmit={(event) => {
           event.preventDefault();
           if (!tag || loading || picking || !tags.includes(tag)) return;
           setError('');

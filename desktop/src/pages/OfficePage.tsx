@@ -720,18 +720,6 @@ export function OfficePage({
     setEditingNick(false);
   }, [selectedMemberId]);
 
-  useEffect(() => {
-    if (!lightboxImage && !mdReader) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setLightboxImage(null);
-        setMdReader(null);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxImage, mdReader]);
-
   function openAvatarPicker(target: OfficeMember['id'] | 'boss') {
     avatarTargetRef.current = target;
     avatarInputRef.current?.click();
@@ -1045,7 +1033,7 @@ export function OfficePage({
           >
             <button
               type="button"
-              className="glass-island-strong"
+              className="glass-island-strong enter-pop"
               aria-live="polite"
               onClick={() => {
                 atBottomRef.current = true;
@@ -1535,6 +1523,7 @@ export function OfficePage({
         )}
         {quoteMsg && (
           <div
+            className="enter-swap"
             style={{
               display: 'flex',
               alignItems: 'center',
@@ -1549,7 +1538,7 @@ export function OfficePage({
             <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               回复 {quoteMsg.sourceName}：{quoteMsg.text}
             </span>
-            <button className="icon-btn" style={{ width: 20, height: 20 }} onClick={() => setQuoteMsg(null)}>
+            <button type="button" className="icon-btn" aria-label="取消引用" style={{ width: 20, height: 20 }} onClick={() => setQuoteMsg(null)}>
               <X size={12} />
             </button>
           </div>
@@ -2357,56 +2346,82 @@ export function OfficePage({
 
           {inspectorMode === 'search' && (
             <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              <input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="搜索消息关键词…"
-                style={{
-                  width: '100%',
-                  padding: '8px 11px',
-                  borderRadius: 'var(--radius-control)',
-                  background: 'var(--surface-input)',
-                  border: '1px solid var(--border-glass)',
-                  fontSize: 12.5,
-                }}
-              />
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {searchHits.map((hit) => (
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索消息关键词…"
+                  style={{
+                    width: '100%',
+                    padding: searchQuery ? '8px 30px 8px 11px' : '8px 11px',
+                    borderRadius: 'var(--radius-control)',
+                    background: 'var(--surface-input)',
+                    border: '1px solid var(--border-glass)',
+                    fontSize: 12.5,
+                  }}
+                />
+                {searchQuery && (
                   <button
-                    key={hit.id}
-                    onClick={() => jumpToMessage(hit.seq)}
-                    style={{
-                      textAlign: 'left',
-                      padding: '8px 10px',
-                      borderRadius: 'var(--radius-control)',
-                      background: 'var(--surface-subtle)',
-                      border: '1px solid var(--hairline)',
-                    }}
+                    type="button"
+                    className="icon-btn"
+                    aria-label="清空搜索"
+                    onClick={() => setSearchQuery('')}
+                    style={{ position: 'absolute', right: 4, width: 22, height: 22, padding: 0 }}
                   >
-                    <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 3 }}>
-                      {hit.sourceName} · #{hit.seq}
-                    </div>
-                    <div
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {searchHits.length === 0 ? (
+                  <div className="fade-in" style={{ fontSize: 12, color: 'var(--text-muted)', padding: '14px 4px', textAlign: 'center' }}>
+                    没有匹配的消息
+                  </div>
+                ) : (
+                  searchHits.map((hit) => (
+                    <button
+                      type="button"
+                      key={hit.id}
+                      className="composer-chip"
+                      onClick={() => jumpToMessage(hit.seq)}
                       style={{
-                        fontSize: 12,
-                        color: 'var(--text-primary)',
-                        display: '-webkit-box',
-                        WebkitLineClamp: 2,
-                        WebkitBoxOrient: 'vertical',
-                        overflow: 'hidden',
+                        textAlign: 'left',
+                        padding: '8px 10px',
+                        borderRadius: 'var(--radius-control)',
+                        background: 'var(--surface-subtle)',
+                        border: '1px solid var(--hairline)',
                       }}
                     >
-                      {hit.text}
-                    </div>
-                  </button>
-                ))}
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 3 }}>
+                        {hit.sourceName} · #{hit.seq}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: 'var(--text-primary)',
+                          display: '-webkit-box',
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: 'vertical',
+                          overflow: 'hidden',
+                        }}
+                      >
+                        {hit.text}
+                      </div>
+                    </button>
+                  ))
+                )}
               </div>
             </div>
           )}
 
           {inspectorMode === 'tasks' && (
             <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {tasks.map((t) => (
+              {tasks.length === 0 ? (
+                <div className="fade-in" style={{ fontSize: 12, color: 'var(--text-muted)', padding: '14px 4px', textAlign: 'center' }}>
+                  当前暂无任务
+                </div>
+              ) : (
+                tasks.map((t) => (
                 <div
                   key={t.id}
                   style={{
@@ -2455,7 +2470,8 @@ export function OfficePage({
                     </div>
                   )}
                 </div>
-              ))}
+                ))
+              )}
             </div>
           )}
 
@@ -2521,6 +2537,10 @@ export function OfficePage({
       {/* Frosted Glass Lightbox Preview Modal */}
       {lightboxImage && (
         <div
+          className="backdrop-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label="图片预览"
           onClick={() => setLightboxImage(null)}
           style={{
             position: 'fixed',
@@ -2552,6 +2572,7 @@ export function OfficePage({
               </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <button
+                  type="button"
                   className="ghost-btn"
                   style={{ fontSize: 11.5, padding: '4px 9px' }}
                   onClick={() => void openExternalPath(lightboxImage.path)}
@@ -2559,7 +2580,7 @@ export function OfficePage({
                   <ExternalLink size={12} />
                   外部打开
                 </button>
-                <button className="icon-btn" onClick={() => setLightboxImage(null)}>
+                <button type="button" className="icon-btn" aria-label="关闭预览" onClick={() => setLightboxImage(null)}>
                   <X size={15} />
                 </button>
               </div>
@@ -2581,6 +2602,10 @@ export function OfficePage({
       {/* Markdown Attachment Reader Modal */}
       {mdReader && (
         <div
+          className="backdrop-in"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Markdown 正文阅读"
           onClick={() => setMdReader(null)}
           style={{
             position: 'fixed',
@@ -2646,7 +2671,7 @@ export function OfficePage({
                     打开文件
                   </button>
                 )}
-                <button className="icon-btn" onClick={() => setMdReader(null)}>
+                <button type="button" className="icon-btn" aria-label="关闭阅读窗口" onClick={() => setMdReader(null)}>
                   <X size={15} />
                 </button>
               </div>
@@ -2742,7 +2767,7 @@ export function OfficePage({
                 </span>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <span>绑定 {bindPickerMember.name} 的会话</span>
+                    <span id="uc-bind-title">绑定 {bindPickerMember.name} 的会话</span>
                     {bindSource && (
                       <span
                         style={{
@@ -2810,15 +2835,33 @@ export function OfficePage({
                 placeholder="搜索工作区或会话标题..."
                 style={{
                   width: '100%',
-                  padding: '7px 14px 7px 34px',
+                  padding: bindSearch ? '7px 32px 7px 34px' : '7px 14px 7px 34px',
                   borderRadius: 'var(--radius-pill)',
                   border: '1px solid var(--hairline)',
                   background: 'var(--surface-subtle)',
                   color: 'var(--text-primary)',
                   fontSize: 12.5,
-                  outline: 'none',
                 }}
               />
+              {bindSearch && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="清空搜索"
+                  onClick={() => setBindSearch('')}
+                  style={{
+                    position: 'absolute',
+                    right: 6,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: 22,
+                    height: 22,
+                    padding: 0,
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
             </div>
 
             {/* Clean Workspace & Session List */}
@@ -2962,7 +3005,7 @@ export function OfficePage({
           原先点「改派」直接盲转给成员列表里的下一个人，没有任何选择余地。 */}
       {reassignTask && (
         <div
-          className="modal-scrim"
+          className="modal-scrim backdrop-in"
           role="dialog"
           aria-modal="true"
           aria-labelledby="uc-reassign-title"
@@ -2972,7 +3015,7 @@ export function OfficePage({
           style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-modal)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             style={{ width: 320, maxWidth: '86vw', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <div id="uc-reassign-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
@@ -3039,7 +3082,7 @@ export function OfficePage({
       {/* ⚠️ 2026-12-09 新增：收口二次确认。收口会结束任务，不可撤销。 */}
       {overTask && (
         <div
-          className="modal-scrim"
+          className="modal-scrim backdrop-in"
           role="dialog"
           aria-modal="true"
           aria-labelledby="uc-over-title"
@@ -3049,7 +3092,7 @@ export function OfficePage({
           style={{ position: 'fixed', inset: 0, zIndex: 'var(--z-modal)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             style={{ width: 320, maxWidth: '86vw', padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <div id="uc-over-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>

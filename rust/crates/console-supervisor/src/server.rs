@@ -944,12 +944,13 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
         })
         .collect();
 
-    // Probe all 4 backends concurrently matching Node.js `Promise.all`
-    let (office, memory, bili, douyin) = tokio::join!(
+    // Probe all 5 backends concurrently
+    let (office, memory, bili, douyin, git) = tokio::join!(
         probe_backend_health(&st.client, st.ports.office),
         probe_backend_health(&st.client, st.ports.memory),
         probe_backend_health(&st.client, st.ports.bili),
         probe_backend_health(&st.client, st.ports.douyin),
+        probe_backend_health(&st.client, st.ports.git),
     );
 
     let mut hints: Vec<&'static str> = Vec::new();
@@ -968,6 +969,9 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
     if douyin.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         hints.push("抖音后端不可达（可选能力，不影响另两路）");
     }
+    if git_enabled() && git.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        hints.push("Git 后端不可达（可选能力，不影响主链路）");
+    }
 
     Json(json!({
         "ok": true,
@@ -981,6 +985,7 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
             "memory": memory,
             "bili": bili,
             "douyin": douyin,
+            "git": git,
         },
         "hints": hints,
     }))

@@ -66,10 +66,18 @@ export function LeftNavIsland({
   const [statusOpen, setStatusOpen] = useState(false);
   // ⚠️ 2026-12-09：「全部停止」的二次确认态（见按钮处说明）
   const [confirmStopAll, setConfirmStopAll] = useState(false);
+  const stopConfirmTimerRef = useRef<number | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!statusOpen) return;
+    if (!statusOpen) {
+      setConfirmStopAll(false);
+      if (stopConfirmTimerRef.current !== null) {
+        window.clearTimeout(stopConfirmTimerRef.current);
+        stopConfirmTimerRef.current = null;
+      }
+      return;
+    }
     const onDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setStatusOpen(false);
@@ -85,6 +93,14 @@ export function LeftNavIsland({
       window.removeEventListener('keydown', onKey);
     };
   }, [statusOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (stopConfirmTimerRef.current !== null) {
+        window.clearTimeout(stopConfirmTimerRef.current);
+      }
+    };
+  }, []);
 
   return (
     <aside
@@ -299,9 +315,19 @@ export function LeftNavIsland({
                 onClick={() => {
                   if (!confirmStopAll) {
                     setConfirmStopAll(true);
+                    if (stopConfirmTimerRef.current !== null) {
+                      window.clearTimeout(stopConfirmTimerRef.current);
+                    }
                     // 3 秒内没点第二次就自动取消，避免「确认态」一直挂着
-                    window.setTimeout(() => setConfirmStopAll(false), 3000);
+                    stopConfirmTimerRef.current = window.setTimeout(() => {
+                      setConfirmStopAll(false);
+                      stopConfirmTimerRef.current = null;
+                    }, 3000);
                     return;
+                  }
+                  if (stopConfirmTimerRef.current !== null) {
+                    window.clearTimeout(stopConfirmTimerRef.current);
+                    stopConfirmTimerRef.current = null;
                   }
                   setConfirmStopAll(false);
                   onStopAllServices();

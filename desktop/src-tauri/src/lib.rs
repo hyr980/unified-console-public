@@ -954,8 +954,8 @@ fn open_models_dir(state: tauri::State<'_, BackendState>) -> Result<String, Stri
     let target = models_dir.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &target])
+        Command::new("explorer.exe")
+            .arg(&target)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("打开模型目录失败: {e}"))?;
@@ -976,8 +976,8 @@ fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Re
     let target = resolved.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &target])
+        Command::new("explorer.exe")
+            .arg(&target)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("failed to open path: {e}"))?;
@@ -1002,10 +1002,13 @@ fn open_external_url(url: String) -> Result<(), String> {
     if !(low.starts_with("http://") || low.starts_with("https://")) {
         return Err("只放行 http/https 链接".into());
     }
+    if u.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("链接包含非法空白或控制字符".into());
+    }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", u])
+        Command::new("explorer.exe")
+            .arg(u)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("failed to open url: {e}"))?;
@@ -1373,6 +1376,11 @@ pub fn run() {
                     if keep {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        #[cfg(desktop)]
+                        if let Some(tray_win) = window.app_handle().get_webview_window("tray-menu") {
+                            let _ = tray_win.close();
+                        }
                     }
                 }
             }

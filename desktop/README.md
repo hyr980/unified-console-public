@@ -1,6 +1,6 @@
 # UC 桌面端
 
-UC 使用 Tauri 2、React 19、TypeScript 和 Vite，代替旧 WPF 界面。五个主要页面是办公室、记忆库、媒体账号、日志和设置。桌面程序通过原生 `backend_request` 连接本机后端；Vite 仅在开发时提供页面，不负责正式桌面程序的后端请求。
+UC 使用 Tauri 2、React 19、TypeScript 和 Vite，代替旧 WPF 界面。六个主要页面是办公室、记忆库、Git、媒体账号、日志和设置。桌面程序通过原生 `backend_request` 连接本机后端；Vite 仅在开发时提供页面，不负责正式桌面程序的后端请求。
 
 ## 源码构建
 

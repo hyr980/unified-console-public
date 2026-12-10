@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { fetchGitHubRepos, searchGitHubRepos } from '../api/client';
 import type { GitHubRepo, GitHubSearchRepo, GitHubStatus } from '../api/types';
@@ -27,8 +27,21 @@ export function GitHubSearchPanel({
   const [mine, setMine] = useState<GitHubRepo[]>([]);
   const [searching, setSearching] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
 
   const remoteAvailable = status?.loggedIn === true && status?.online === true;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
 
   const loadMine = useCallback(async () => {
     if (!remoteAvailable) {
@@ -51,10 +64,12 @@ export function GitHubSearchPanel({
   const runSearch = useCallback(async () => {
     const q = query.trim();
     if (!q) return;
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setErr(null);
     try {
       const r = await searchGitHubRepos(q, 20);
+      if (seq !== searchSeqRef.current) return;
       if (!r.ok || !r.results) {
         setErr(r.error ?? '搜索失败');
         setResults([]);
@@ -62,7 +77,7 @@ export function GitHubSearchPanel({
       }
       setResults(r.results);
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) setSearching(false);
     }
   }, [query]);
 
@@ -70,7 +85,7 @@ export function GitHubSearchPanel({
 
   return (
     <div
-      className="glass-island-strong"
+      className="glass-island-strong uc-menu-pop"
       style={{
         position: 'absolute',
         top: 56,
@@ -95,23 +110,40 @@ export function GitHubSearchPanel({
         }}
       >
         <Search size={14} />
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="搜 GitHub 仓库（例：cli/cli、rust tauri）"
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void runSearch();
-          }}
-          style={{
-            flex: 1,
-            minWidth: 0,
-            padding: '6px 10px',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--surface-input)',
-            border: '1px solid var(--border-glass)',
-            fontSize: 12.5,
-          }}
-        />
+        <div style={{ position: 'relative', flex: 1, minWidth: 0, display: 'flex', alignItems: 'center' }}>
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜 GitHub 仓库（例：cli/cli、rust tauri）"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void runSearch();
+            }}
+            style={{
+              width: '100%',
+              padding: query ? '6px 28px 6px 10px' : '6px 10px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--surface-input)',
+              border: '1px solid var(--border-glass)',
+              fontSize: 12.5,
+            }}
+          />
+          {query && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="清空搜索"
+              onClick={() => {
+                setQuery('');
+                setResults([]);
+                setErr(null);
+              }}
+              style={{ position: 'absolute', right: 3, width: 22, height: 22, padding: 0 }}
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
         <button type="button" className="primary-btn" disabled={searching} onClick={() => void runSearch()}>
           {searching ? '搜索中…' : '搜索'}
         </button>

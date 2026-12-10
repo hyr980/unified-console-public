@@ -447,6 +447,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       {/* Centered Compact Frosted QR Modal */}
       {qrModal && (
         <div
+          className="backdrop-in"
           onClick={closeQrModal}
           style={{
             position: 'fixed',
@@ -460,7 +461,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             role="dialog"
             aria-modal="true"
             aria-label={qrModal === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}
@@ -508,6 +509,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       {/* Guarded High-Risk Switch Confirmation Modal */}
       {confirmGuard && (
         <div
+          className="backdrop-in"
           onClick={closeConfirmGuard}
           style={{
             position: 'fixed',
@@ -521,7 +523,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             role="dialog"
             aria-modal="true"
             aria-label="确认开启权限"

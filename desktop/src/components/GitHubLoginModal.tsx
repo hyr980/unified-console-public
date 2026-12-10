@@ -98,6 +98,18 @@ export function GitHubLoginModal({
     onClose();
   }, [session, onClose]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, close]);
+
   if (!open) return null;
 
   const ghMissing = status !== null && !status.ghInstalled;
@@ -105,6 +117,7 @@ export function GitHubLoginModal({
 
   return (
     <div
+      className="backdrop-in"
       style={{
         position: 'fixed',
         inset: 0,
@@ -112,13 +125,18 @@ export function GitHubLoginModal({
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        background: 'rgba(0,0,0,0.45)',
+        background: 'var(--backdrop-scrim)',
+        backdropFilter: 'blur(4px)',
       }}
       onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) close();
+      }}
     >
       <div
-        className="glass-island-strong"
+        className="glass-island-strong modal-pop"
         role="dialog"
+        aria-modal="true"
         aria-label="登录 GitHub"
         style={{ width: 420, padding: 18, borderRadius: 'var(--radius-card)', display: 'flex', flexDirection: 'column', gap: 12 }}
       >

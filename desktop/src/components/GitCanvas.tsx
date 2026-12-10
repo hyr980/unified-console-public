@@ -227,6 +227,7 @@ export function GitCanvas({
   // 右键节点弹的切分支菜单（任务二）。null = 没开。
   const branchMenuOrigin = useRef<SVGElement | null>(null);
   const [branchMenu, setBranchMenu] = useState<{ repo: string; sha: string; x: number; y: number } | null>(null);
+  const [panning, setPanning] = useState(false);
   const panRef = useRef<{ sx: number; sy: number; vx: number; vy: number } | null>(null);
   const dragRef = useRef<DragState | null>(null);
   const suppressNodeClick = useRef(false);
@@ -462,6 +463,7 @@ export function GitCanvas({
       // 中键默认是浏览器自动滚动，不拦住会跳
       e.preventDefault();
       panRef.current = { sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
+      setPanning(true);
       return;
     }
     if (e.button !== 0) return;
@@ -560,9 +562,11 @@ export function GitCanvas({
       if (event.button !== 0 && event.button !== 1) return;
       if (event.button === 1) {
         panRef.current = null;
+        setPanning(false);
         return;
       }
       panRef.current = null;
+      setPanning(false);
       // ── 整仓平移松手：保留新位置（定案第 1 节「松手保留新位置」）──
       const rd = repoDragRef.current;
       if (rd) {
@@ -603,6 +607,7 @@ export function GitCanvas({
       if (longPressRef.current !== null) window.clearTimeout(longPressRef.current);
       longPressRef.current = null;
       panRef.current = null;
+      setPanning(false);
       dragRef.current = null;
       setGhost(null);
       cbRef.current.onDragEnd(null);
@@ -723,7 +728,7 @@ export function GitCanvas({
         overflow: 'hidden',
         // ⚠️ 透明底：让全局点阵透出来，不能填色
         background: 'transparent',
-        cursor: panRef.current ? 'grabbing' : 'grab',
+        cursor: panning ? 'grabbing' : 'grab',
       }}
     >
       <div
@@ -904,7 +909,7 @@ export function GitCanvas({
       )}
 
       {blocks.length > 0 && (
-        <div className="git-viewport-tools" data-docked={hasDockedDetail}
+        <div className="git-viewport-tools fade-in" data-docked={hasDockedDetail}
           onMouseDown={(event) => event.stopPropagation()}>
           <button type="button" className="ghost-btn" title="缩小" aria-label="缩小画布"
             disabled={view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
@@ -1053,16 +1058,12 @@ function BlankMenu({
     textAlign: 'left',
   });
 
-  const hover = (e: React.MouseEvent<HTMLButtonElement>, on: boolean) => {
-    if (!e.currentTarget.disabled) e.currentTarget.style.background = on ? 'var(--bg-hover)' : 'transparent';
-  };
-
   if (locateOnly) {
     return (
-      <div ref={menuRef} onKeyDown={navigateGitMenu} className="glass-island-strong git-locate-menu"
+      <div ref={menuRef} onKeyDown={navigateGitMenu} className="glass-island-strong git-locate-menu uc-menu-pop"
         role="menu" aria-label="选择要定位的仓库" onPointerDown={(event) => event.stopPropagation()}>
         {repos.map((repo) => (
-          <button key={repo.path} type="button" role="menuitem" className="ghost-btn"
+          <button key={repo.path} type="button" role="menuitem" className="uc-menu-item"
             title={repo.path} onClick={() => onLocate(repo.path)}>{repo.name}</button>
         ))}
       </div>
@@ -1073,7 +1074,7 @@ function BlankMenu({
     <div
       ref={menuRef}
       onKeyDown={navigateGitMenu}
-      className="glass-island-strong"
+      className="glass-island-strong uc-menu-pop"
       role="menu"
       aria-label="画布操作"
       onPointerDown={(e) => e.stopPropagation()}
@@ -1104,6 +1105,7 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
+          className="uc-menu-item"
           style={itemStyle()}
           onClick={() => {
             setSub(null);
@@ -1122,8 +1124,6 @@ function BlankMenu({
               }
             })();
           }}
-          onMouseEnter={(e) => hover(e, true)}
-          onMouseLeave={(e) => hover(e, false)}
         >
           <span>新建 Git 仓库</span>
         </button>
@@ -1171,6 +1171,7 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
+          className="uc-menu-item"
           style={itemStyle()}
           onClick={() => {
             setSub(null);
@@ -1186,8 +1187,6 @@ function BlankMenu({
               }
             })();
           }}
-          onMouseEnter={(e) => hover(e, true)}
-          onMouseLeave={(e) => hover(e, false)}
         >
           <span>添加已有仓库</span>
         </button>
@@ -1229,13 +1228,12 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
+          className="uc-menu-item"
           style={itemStyle()}
           onClick={() => {
             setSub(null);
             setScanning(true);
           }}
-          onMouseEnter={(e) => hover(e, true)}
-          onMouseLeave={(e) => hover(e, false)}
         >
           <span>扫描本地仓库</span>
         </button>
@@ -1280,11 +1278,10 @@ function BlankMenu({
           <button
             type="button"
             role="menuitem"
+            className="uc-menu-item"
             style={itemStyle(repos.length === 0)}
             disabled={repos.length === 0}
             onClick={() => setSub((cur) => (cur === kind ? null : kind))}
-            onMouseEnter={(e) => hover(e, true)}
-            onMouseLeave={(e) => hover(e, false)}
           >
             <span>{kind === 'locate' ? '定位当前提交' : '聚焦仓库'}</span>
             <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{sub === kind ? '▴' : '▾'}</span>
@@ -1295,10 +1292,9 @@ function BlankMenu({
                 key={r.path}
                 type="button"
                 role="menuitem"
+                className="uc-menu-item"
                 style={{ ...itemStyle(), paddingLeft: 22, fontSize: 12 }}
                 onClick={() => (kind === 'locate' ? onLocate(r.path) : onFocus(r.path))}
-                onMouseEnter={(e) => hover(e, true)}
-                onMouseLeave={(e) => hover(e, false)}
               >
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.path}>
                   {r.name}
@@ -1511,7 +1507,7 @@ function RepoBlock({
           */}
           {showInfo && (
             <div
-              className="mono"
+              className="mono enter-swap"
               style={{
                 position: 'absolute',
                 top: 26,
@@ -1950,7 +1946,7 @@ function BranchMenu({
     <div
       ref={menuRef}
       onKeyDown={navigateGitMenu}
-      className="glass-island-strong"
+      className="glass-island-strong uc-menu-pop"
       role="menu"
       aria-label="切分支"
       // ⚠️ 点菜单内部不能触发外层的「点外面就关」
@@ -1982,7 +1978,7 @@ function BranchMenu({
         切分支 · {sha.slice(0, 7)}
       </div>
 
-      {!locked && <button type="button" role="menuitem" style={itemStyle()}
+      {!locked && <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()}
         onClick={onLock}>选择此仓库</button>}
 
       {locals.length === 0 && (
@@ -1999,11 +1995,10 @@ function BranchMenu({
             key={b.ref}
             type="button"
             role="menuitem"
+            className="uc-menu-item"
             disabled={!locked || isCurrent}
             style={itemStyle(!locked || isCurrent)}
             onClick={() => onPick(b.name)}
-            onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span
               className="mono"
@@ -2037,6 +2032,7 @@ function BranchMenu({
           <button
             type="button"
             role="menuitem"
+            className="uc-menu-item"
             disabled={!canPushThis || !nodeBranch}
             title={
               !nodeBranch
@@ -2047,8 +2043,6 @@ function BranchMenu({
             }
             style={itemStyle(!canPushThis)}
             onClick={() => nodeBranchName && onPush(nodeBranchName)}
-            onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
-            onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
             <span>{nodeBranchName ? `推送 ${nodeBranchName} 到远端` : tips.length ? '推送到远端…' : '推送到远端'}</span>
           </button>
@@ -2056,7 +2050,7 @@ function BranchMenu({
       })()}
 
       {tips.length > 1 && locked && pushEnabled && tips.map((branch) => (
-        <button key={branch.ref} type="button" role="menuitem" style={itemStyle()}
+        <button key={branch.ref} type="button" role="menuitem" className="uc-menu-item" style={itemStyle()}
           onClick={() => onPush(branch.name)}>推送 {branch.name}</button>
       ))}
 
@@ -2067,17 +2061,16 @@ function BranchMenu({
       <button
         type="button"
         role="menuitem"
+        className="uc-menu-item"
         disabled={!locked}
         style={itemStyle(!locked)}
         onClick={() => onMergeTo(sha)}
-        onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
-        onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
       >
         <span>合并到指定提交…</span>
       </button>
 
       {locked && onCreateTag && (
-        <button type="button" role="menuitem" className="ghost-btn" style={itemStyle()} onClick={onCreateTag}>
+        <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onCreateTag}>
           添加版本标签…
         </button>
       )}
@@ -2085,10 +2078,9 @@ function BranchMenu({
       <button
         type="button"
         role="menuitem"
+        className="uc-menu-item"
         style={itemStyle(false)}
         onClick={onClose}
-        onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--bg-hover)')}
-        onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
       >
         <span>取消</span>
       </button>
@@ -2144,7 +2136,7 @@ export function AttributionTooltip({
 
   return (
     <div
-      className="glass-island-strong"
+      className="glass-island-strong fade-in"
       style={{
         position: 'fixed',
         left: Math.max(8, Math.min((x ?? 0) + 14, window.innerWidth - 292)),

@@ -882,6 +882,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       {/* 添加与扫描 —— 同样不用玻璃卡 */}
       {live && repoAction && (
         <div
+          className="uc-menu-pop"
           style={{
             position: 'absolute',
             top: 56,
@@ -1158,7 +1159,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           />
         </div>
         {live && blocks.length === 0 && !loading && !repoAction && (
-          <div className="git-empty-state">
+          <div className="git-empty-state fade-in">
             <span>暂无仓库</span>
             <button type="button" className="ghost-btn" onClick={() => setRepoAction('add')}>添加仓库</button>
           </div>
@@ -1171,7 +1172,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       */}
       {lockedRepo && (
         <div
-          className="glass-island-strong"
+          className="glass-island-strong enter-bottom"
           style={{
             position: 'absolute',
             left: 16,
@@ -1290,8 +1291,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
       {/* 合并确认：居中弹窗，取消 / 确定（老大 2026-12-09 定案） */}
       {dropTarget && (
-        <div className="git-target-backdrop" onClick={() => setDropTarget(null)}>
-          <div className="glass-island-strong git-target-dialog" role="dialog" aria-modal="true"
+        <div className="git-target-backdrop backdrop-in" onClick={() => setDropTarget(null)}>
+          <div className="glass-island-strong git-target-dialog modal-pop" role="dialog" aria-modal="true"
             aria-label="选择目标分支" onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => { if (event.key === 'Escape') setDropTarget(null); }}>
             <strong>选择目标分支</strong>

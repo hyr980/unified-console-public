@@ -136,7 +136,8 @@ export function App() {
   );
   const [settingsFocus, setSettingsFocus] = useState<'dotWake' | null>(null);
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'err' } | null>(null);
+  const toastSeqRef = useRef(0);
 
   const lastLogSeqRef = useRef(0);
   // ⚠️ 2026-12-09 修：本地追加日志的 seq 改用独立单调计数器。
@@ -164,7 +165,15 @@ export function App() {
   }, []);
 
   const notify = useCallback((msg: string) => {
-    setToast(msg);
+    const tone: 'info' | 'ok' | 'warn' | 'err' =
+      /失败|错误|不可用|无效|异常|无法/.test(msg)
+        ? 'err'
+        : /离线|取消|未落盘|受限|较长|警告|冲突|合并中/.test(msg)
+          ? 'warn'
+          : /已保存|已复制|已剪切|已重启|已拉起|已停止|已派发|已开启|已关闭|已更新|已确认|已恢复|已刷新|已 Star|已 Fork|已解除|已将|已为|已加载|已收口/.test(msg)
+            ? 'ok'
+            : 'info';
+    setToast({ id: ++toastSeqRef.current, text: msg, tone });
   }, []);
 
   // ⚠️ 2026-12-09：动效开关是软件内部行为（不读系统偏好/注册表）。
@@ -195,9 +204,9 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 2600);
+    const t = window.setTimeout(() => setToast(null), 2800);
     return () => window.clearTimeout(t);
-  }, [toast]);
+  }, [toast?.id]);
 
   const hydrateFromBackend = useCallback(async (full = false) => {
     // Probe control /status FIRST so Tauri shell auto-syncs live dataRoot & internal.token before protected calls
@@ -820,7 +829,20 @@ export function App() {
         onNotify={notify}
       />
 
-      {toast && <div className="uc-toast">{toast}</div>}
+      {toast && (
+        <div
+          key={toast.id}
+          className="uc-toast"
+          data-tone={toast.tone}
+          role="status"
+          aria-live="polite"
+          onClick={() => setToast(null)}
+          title="点击关闭"
+        >
+          <span className="uc-toast-dot" aria-hidden="true" />
+          <span>{toast.text}</span>
+        </div>
+      )}
       <CustomContextMenu onNotify={notify} />
     </div>
   );

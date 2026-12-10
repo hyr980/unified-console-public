@@ -52,8 +52,18 @@ export class PageErrorBoundary extends Component<Props, State> {
           zIndex: 'var(--z-modal)',
         }}
       >
-        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--accent-red)', marginBottom: 10 }}>
-          {this.props.label} 渲染出错
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
+          <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--accent-red)' }}>
+            {this.props.label} 渲染出错
+          </div>
+          <button
+            type="button"
+            className="ghost-btn"
+            style={{ fontSize: 12, padding: '4px 12px' }}
+            onClick={() => this.setState({ error: null, stack: '' })}
+          >
+            重试渲染
+          </button>
         </div>
         <div className="mono" style={{ marginBottom: 12, color: 'var(--text-primary)' }}>
           {error.message}

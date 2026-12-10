@@ -313,6 +313,14 @@ async fn api_repos_clone(State(st): State<GitState>, Json(body): Json<Value>) ->
     if !dest.is_absolute() {
         return err("bad-args", "dest 要是绝对路径");
     }
+    for guard in [&st.data_root, &st.git_dir] {
+        if crate::validate::path_within(&dest, guard) {
+            return err(
+                "forbidden-path",
+                format!("不能克隆到 UC 自己的数据目录里：{}", guard.display()),
+            );
+        }
+    }
     match ops::clone_repo(&url, &dest) {
         Ok(v) => {
             // 克隆完直接登记，省得用户再手填一遍路径（跟 /api/repos/add 一个口径）

@@ -34,6 +34,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/proxy\/douyin/, ''),
       },
+      '/proxy/git': {
+        target: 'http://127.0.0.1:19398',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/proxy\/git/, ''),
+      },
     },
   },
 });

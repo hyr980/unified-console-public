@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ChevronDown, Copy, Search, Trash2 } from 'lucide-react';
+import { ArrowDown, ChevronDown, Copy, Search, Trash2, X } from 'lucide-react';
 import { resolveWorkspacePaths, runShellCommand } from '../api/client';
 import { copyText } from '../utils/clipboard';
 import type { LogEntry, ServiceId } from '../api/types';
@@ -17,6 +17,7 @@ const SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
   { id: 'control', label: '控制面' },
   { id: 'office', label: '办公室' },
   { id: 'memory', label: '记忆库' },
+  { id: 'git', label: 'Git' },
   { id: 'bili', label: 'B站' },
   { id: 'douyin', label: '抖音' },
 ];
@@ -206,8 +207,21 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="过滤日志…"
-                style={{ width: 120, background: 'transparent', border: 'none', fontSize: 12 }}
+                aria-label="过滤日志"
+                style={{ width: 120, background: 'transparent', border: 'none', fontSize: 12, boxShadow: 'none' }}
               />
+              {query && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="清空过滤词"
+                  title="清空"
+                  onClick={() => setQuery('')}
+                  style={{ width: 18, height: 18, borderRadius: 'var(--radius-pill)' }}
+                >
+                  <X size={11} strokeWidth={2} />
+                </button>
+              )}
             </div>
 
             <button
@@ -242,6 +256,21 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
             gap: 3,
           }}
         >
+          {visibleLogs.length === 0 && (
+            <div
+              className="fade-in"
+              style={{
+                flex: 1,
+                display: 'grid',
+                placeItems: 'center',
+                color: 'var(--text-muted)',
+                fontSize: 12.5,
+                padding: '28px 12px',
+              }}
+            >
+              {logs.length === 0 ? '暂无日志记录' : '当前筛选条件下没有匹配的日志'}
+            </div>
+          )}
           {visibleLogs.map((l) => {
             const expanded = expandedSeq === l.seq;
             const color =
