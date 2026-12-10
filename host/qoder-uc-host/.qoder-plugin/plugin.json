@@ -1,0 +1,8 @@
+{
+  "name": "qoder-uc-host",
+  "displayName": "UC Host Adapter",
+  "version": "0.1.0",
+  "description": "把 Qoder 接到 Unified Console：登记成员与会话、接收办公室唤醒（排队）、带出 UC 工具入口。",
+  "author": { "name": "unified-console" },
+  "keywords": ["qoder-plugin", "unified-console", "mcp"]
+}

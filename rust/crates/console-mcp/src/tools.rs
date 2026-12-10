@@ -298,7 +298,7 @@ pub const BILI_OPS: &[OpSpec] = &[
     OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改 B 站功能开关（只给要改的那几个，值只能是 true/false）", args: "enabled? recommend? search? watch? im? login?", needs_login: false, per_agent: false, self_sender: false },
 ];
 
-/// Git 板块的 op 表（2026-12-09，**第一版只读**）。
+/// Git 板块的 op 表（2026-12-09 起，读 + 写；2026-12-10 补了新路由：repos_init / merge_state / merge_into_commit / cherry_pick / diff_between / branch_upstream）。
 ///
 /// ⚠️ 跟 bili/douyin 的区别：Git 的 op 参数走 **query string**（GET），不是 JSON body
 /// —— 后端接口是 `GET /api/graph?repo=…&limit=…` 这种形状。
@@ -311,7 +311,29 @@ pub const GIT_OPS: &[OpSpec] = &[
     OpSpec { op: "repos", path: "/api/repos", method: "GET", what: "已登记的本地仓库列表（含 origin 与归一化 URL）", args: "", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "graph", path: "/api/graph", method: "GET", what: "读提交图：commits（sha/parents/author/date/subject）+ branches 轨道", args: "repo limit?", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "status", path: "/api/status", method: "GET", what: "工作区状态：当前分支、upstream、ahead/behind、暂存/未暂存/未跟踪", args: "repo", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "show", path: "/api/show", method: "GET", what: "某次提交的改动内容（超 maxBytes 会截断并如实标 truncated）", args: "repo sha maxBytes?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "show", path: "/api/show", method: "GET", what: "某次提交的改动内容（超 maxBytes 会截断并如实标 truncated；合并提交可用 parent 选看哪一边）", args: "repo sha maxBytes? parent?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "repos_clone", path: "/api/repos/clone", method: "POST", what: "克隆远端仓库到本机并直接登记（dest 必须不存在或为空）", args: "url dest", needs_login: false, per_agent: false, self_sender: false },
+    // ── 写操作（2026-12-09：老大定案「以后都走 UC」，Agent 的提交/推送默认走这里）──
+    // 身份由 MCP 自己注入（agentId/agentName），调用方传的一律覆盖 —— 署名不能由调用方伪造。
+    OpSpec { op: "commit", path: "/api/commit", method: "POST", what: "提交勾选的路径（写操作；身份由 MCP 注入）", args: "repo paths message", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "branch_create", path: "/api/branch/create", method: "POST", what: "从某笔提交建分支，可选建完就切过去（写操作）", args: "repo fromSha name checkout?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "branch_checkout", path: "/api/branch/checkout", method: "POST", what: "切分支；未提交改动挡住时返 dirty-worktree，不替用户丢改动（写操作）", args: "repo name", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "merge_preview", path: "/api/merge/preview", method: "POST", what: "合并预览（只读，不执行合并）", args: "repo source target", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "merge", path: "/api/merge", method: "POST", what: "把 source 合进 target（target 是接收方；当前必须在 target 分支上；冲突时返 merge-conflict 且不自动回滚）", args: "repo source target", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "merge_resolve", path: "/api/merge/resolve", method: "POST", what: "逐文件解冲突：choice 必须是 ours / theirs / manual（不默认全选一边）", args: "repo file choice content?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "merge_finish", path: "/api/merge/finish", method: "POST", what: "冲突全解完后完成合并（这时才产生合并提交）", args: "repo", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "merge_abort", path: "/api/merge/abort", method: "POST", what: "取消合并，回到合并前", args: "repo", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "fetch", path: "/api/fetch", method: "POST", what: "只更新远端引用，不碰工作区", args: "repo remote?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "pull", path: "/api/pull", method: "POST", what: "拉取远端改动到本地；分叉时返 diverged，不偷偷改历史", args: "repo remote?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "push", path: "/api/push", method: "POST", what: "推送（两段式，预览是**必做**的：先 dryRun:true 拿 head/branch/remote/targetBranch，真推必须显式传 confirm:true **并把预览值用 expectHead/expectBranch/expectRemote/expectTarget 原样回传**；缺基线返回 need-preview，对不上返回 stale-preview，两者都排在要 gh 凭据之前；被拒只说明原因，不自动强推）", args: "repo remote? branch? confirm dryRun? expectHead expectBranch expectRemote expectTarget", needs_login: false, per_agent: true, self_sender: false },
+    // ── 2026-12-10 补：本轮新增的后端能力也要让 Agent 能用（定案「Agent 默认走 UC Git MCP」）──
+    OpSpec { op: "repos_init", path: "/api/repos/init", method: "POST", what: "在空目录新建仓库并登记（最小 git init；不做首提、不接远端）", args: "path", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "merge_state", path: "/api/merge/state", method: "GET", what: "合并态：merging / kind（merge 或 cherry-pick）/ conflicted / target / source", args: "repo", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "merge_into_commit", path: "/api/merge/into-commit", method: "POST", what: "合到某个提交：目标是分支末端就普通合并（mode=branch），是历史提交才另建本地分支（newBranch），源已包含则 alreadyMerged 什么都不做；多条本地分支同指该提交时必须传 targetBranch，否则返回 ambiguous-target", args: "repo targetSha source targetBranch?", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "cherry_pick", path: "/api/cherry-pick", method: "POST", what: "复制单个提交到 targetSha 上（真 cherry-pick，不合并整条分支）；改动已在目标里则 alreadyApplied，不建空分支", args: "repo targetSha commitSha", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "diff_between", path: "/api/diff-between", method: "GET", what: "两个提交之间的差异（文件列表 + patch，超 maxBytes 截断）", args: "repo from to maxBytes?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "branch_upstream", path: "/api/branch/upstream", method: "GET", what: "某条分支的上游（origin/main 这种；没上游返回 null）", args: "repo branch", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "branch_status", path: "/api/branch/status", method: "GET", what: "某条分支自己的同步状态：upstream / upstreamBranch（异名上游时的远端分支名）/ ahead / behind / commitCount / current", args: "repo branch", needs_login: false, per_agent: false, self_sender: false },
 ];
 
 pub const DOUYIN_OPS: &[OpSpec] = &[
@@ -537,7 +559,7 @@ pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
         }),
         json!({
             "name": "git_call",
-            "description": "调 Git 板块操作（version / repos / graph / status / show，清单见 git_ops；**第一版只读**，没有任何写操作）。参数走 query，repo 必须是已登记的仓库路径。",
+            "description": "调 Git 板块操作（只读：version / repos / graph / status / show；写：commit / branch_create / branch_checkout / merge* / fetch / pull / push，清单见 git_ops）。写操作身份由 MCP 注入。repo 必须是已登记的仓库路径。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -584,7 +606,7 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
                 { "group": "office", "what": "办公室其余入口：成员卡、发消息、发图", "count": CATALOG_OFFICE_NAMES.len() },
                 { "group": "bili", "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）", "count": 0 },
                 { "group": "douyin", "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）", "count": 0 },
-                { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数；清单用 git_ops 查（第一版只读）", "count": 0 },
+                { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数（读 + 写）；清单用 git_ops 查", "count": 0 },
             ],
             "hint": "看某个域的具体工具：console_catalog({group:\"office\"})",
         }));
@@ -636,7 +658,7 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
         "git" => Ok(json!({
             "ok": true,
             "group": "git",
-            "what": "Git 板块全部操作走 git_call 的 op 参数；清单用 git_ops 查（**第一版只读**，没有写操作）",
+            "what": "Git 板块全部操作走 git_call 的 op 参数；清单用 git_ops 查（读 + 写都有）",
             "tools": [],
             "seeAlso": ["git_ops"],
             "howToCall": "这个域没有独立工具：调 git_ops 看清单，再按清单用 git_call 的 op 参数走。repo 必须是已登记的仓库路径（未登记会返回 not-registered）。",
@@ -671,6 +693,48 @@ pub fn sniff_image_ext(buf: &[u8]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Git 板块的声明必须跟后端契约一致（#4777①③ / dot #1360）。
+    ///
+    /// 判据：push 明确写出「预览必做」和四个 expect* 字段；merge_into_commit 带 targetBranch。
+    /// 少任何一条，Agent 照说明调用就会被后端以 need-preview / ambiguous-target 拒。
+    #[test]
+    fn git_ops_declares_preview_binding_and_target_branch() {
+        let push = GIT_OPS.iter().find(|o| o.op == "push").expect("要有 push");
+        assert!(
+            push.what.contains("need-preview"),
+            "说明里要提缺基线的错误码：{}",
+            push.what
+        );
+        assert!(
+            push.what.contains("stale-preview"),
+            "说明里要提过期错误码：{}",
+            push.what
+        );
+        for field in ["expectHead", "expectBranch", "expectRemote", "expectTarget"] {
+            assert!(push.args.contains(field), "args 少了 {field}：{}", push.args);
+        }
+        assert!(
+            push.what.contains("必做"),
+            "要写清预览不是可选项：{}",
+            push.what
+        );
+
+        let merge = GIT_OPS
+            .iter()
+            .find(|o| o.op == "merge_into_commit")
+            .expect("要有 merge_into_commit");
+        assert!(
+            merge.args.contains("targetBranch"),
+            "args 少了 targetBranch：{}",
+            merge.args
+        );
+        assert!(
+            merge.what.contains("ambiguous-target"),
+            "说明里要提多分支歧义的错误码：{}",
+            merge.what
+        );
+    }
 
     fn root() -> std::path::PathBuf {
         std::path::PathBuf::from(".")

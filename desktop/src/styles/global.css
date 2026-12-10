@@ -546,6 +546,21 @@ button:disabled {
   color: var(--text-primary);
 }
 
+/* 命中区扩展（唯一正本，2026-12-10 归并）。
+   ⚠️ 此前 MediaPage / LogsPage / GitPanels 各写一份同样的 `.hit-40`：
+   MediaPage 与 LogsPage 用局部 `<style>` 注入，GitPanels 抄了 className 却没注入样式
+   ⇒ 那里的关闭按钮命中区根本没扩大（空转）。现在定义收进这里，三处页面都直接生效。
+   28×28 的 icon-btn → 40×40，视觉尺寸不变，只扩可点范围。
+   LogsPage 另有两条它独有的（`.hit-40-log` 变体、`.term-bar-toggle`），仍留在它自己那里。 */
+.hit-40 {
+  position: relative;
+}
+.hit-40::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
 /* Segmented Pill */
 .segmented {
   display: inline-flex;

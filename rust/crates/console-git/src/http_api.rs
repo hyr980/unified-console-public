@@ -1,4 +1,4 @@
-//! Git 板块的 HTTP 接口（第一版**只读**）。
+//! Git 板块的 HTTP 接口。
 //!
 //! | 路由 | 用途 |
 //! | --- | --- |
@@ -6,12 +6,29 @@
 //! | `GET /api/version` | git 版本与能力（占位符支持按版本分支） |
 //! | `GET /api/repos` | 已登记的仓库列表 |
 //! | `POST /api/repos/add` | 手动添加一个本地仓库 |
+//! | `POST /api/repos/init` | 在用户选定的空目录新建仓库（不做首提、不接远端） |
 //! | `POST /api/repos/scan` | 扫描发现仓库（**显式操作**，默认范围有限） |
-//! | `GET /api/graph` | 读提交图（`?repo=<path>&limit=N`） |
+//! | `GET /api/graph` | 读提交图（`?repo=<path>&limit=N`），带 state / diverged |
 //! | `GET /api/status` | 工作区状态 |
 //! | `GET /api/show` | 某次提交的改动内容 |
+//! | `GET /api/diff` | 某文件的**工作区**改动（未提交虚化节点双击用） |
+//! | `GET /api/attribution` | 该仓库的本地归因记录（谁提交的、谁推送的） |
+//! | `POST /api/commit` | 只提交勾选的路径 |
+//! | `POST /api/branch/create` | 从任意已有提交建分支 |
+//! | `POST /api/branch/checkout` | 切分支（脏工作区不硬切） |
+//! | `POST /api/merge/preview` | 合并预览（只读） |
+//! | `POST /api/merge` | 合并（保留快进默认，不硬造 merge commit） |
+//! | `POST /api/merge/resolve` | 逐文件解冲突 |
+//! | `POST /api/merge/finish` | 冲突全解完后完成合并（生成合并提交） |
+//! | `POST /api/merge/abort` | 取消合并回到合并前 |
+//! | `POST /api/fetch` | 只更新远端引用 |
+//! | `POST /api/pull` | 拉回远程改动（分叉不偷偷改历史） |
+//! | `POST /api/push` | 推送（不自动强推） |
+//!
+//! ⚠️ 所有写接口都先过 `resolve_registered`：只有登记过的仓库能操作，
+//! 否则任一 `POST /api/commit {repo:"C:\\Windows"}` 都能改本机任意目录。
 
-use crate::{git, repos};
+use crate::{attribution, gh, git, ops, repos};
 use axum::{
     extract::{Query, State},
     response::{IntoResponse, Response},
@@ -29,6 +46,10 @@ pub struct GitState {
     pub git_dir: PathBuf,
     /// 已登记的仓库路径（去重后）。
     pub registry: Arc<Mutex<Vec<String>>>,
+    /// GitHub 登录会话（全局只放一个，重复点登录不会起两个 gh 进程）。
+    pub login_slot: gh::LoginSlot,
+    /// 正在跑的 `gh auth login` 进程（取消时要 kill）。
+    pub login_child: gh::LoginChild,
 }
 
 impl GitState {
@@ -45,6 +66,8 @@ impl GitState {
             data_root,
             git_dir,
             registry: Arc::new(Mutex::new(list)),
+            login_slot: Arc::new(Mutex::new(None)),
+            login_child: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -91,10 +114,49 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/version", get(api_version))
         .route("/api/repos", get(api_repos))
         .route("/api/repos/add", post(api_repos_add))
+        .route("/api/repos/init", post(api_repos_init))
+        .route("/api/repos/clone", post(api_repos_clone))
         .route("/api/repos/scan", post(api_repos_scan))
+        .route("/canvas", get(api_canvas))
         .route("/api/graph", get(api_graph))
         .route("/api/status", get(api_status))
         .route("/api/show", get(api_show))
+        .route("/api/diff", get(api_diff))
+        .route("/api/file", get(api_file))
+        .route("/api/attribution", get(api_attribution))
+        .route("/api/commit", post(api_commit))
+        .route("/api/branch/create", post(api_branch_create))
+        .route("/api/branch/checkout", post(api_branch_checkout))
+        .route("/api/merge/preview", post(api_merge_preview))
+        .route("/api/merge", post(api_merge))
+        .route("/api/merge/resolve", post(api_merge_resolve))
+        .route("/api/merge/finish", post(api_merge_finish))
+        .route("/api/merge/state", get(api_merge_state))
+        .route("/api/merge/into-commit", post(api_merge_into_commit))
+        .route("/api/branch/upstream", get(api_branch_upstream))
+        .route("/api/branch/status", get(api_branch_status))
+        .route("/api/diff-between", get(api_diff_between))
+        .route("/api/cherry-pick", post(api_cherry_pick))
+        .route("/api/merge/abort", post(api_merge_abort))
+        .route("/api/fetch", post(api_fetch))
+        .route("/api/pull", post(api_pull))
+        .route("/api/push", post(api_push))
+        // ---- GitHub 侧（全部经 gh CLI）----
+        .route("/api/github/status", get(api_github_status))
+        .route("/api/github/login/start", post(api_github_login_start))
+        .route("/api/github/login/status", get(api_github_login_status))
+        .route("/api/github/login/cancel", post(api_github_login_cancel))
+        .route("/api/github/links", get(api_github_links))
+        .route("/api/github/repos", get(api_github_repos))
+        .route("/api/github/search", get(api_github_search))
+        .route("/api/github/repo", get(api_github_repo))
+        .route("/api/github/repo/graph", get(api_github_repo_graph))
+        .route("/api/github/repo/prs", get(api_github_prs))
+        .route("/api/github/repo/pr", get(api_github_pr))
+        .route("/api/github/repo/issues", get(api_github_issues))
+        .route("/api/github/repo/issue", get(api_github_issue))
+        .route("/api/github/repo/star", post(api_github_star))
+        .route("/api/github/repo/fork", post(api_github_fork))
         .with_state(state)
 }
 
@@ -167,6 +229,108 @@ async fn api_repos_add(State(st): State<GitState>, Json(body): Json<Value>) -> R
     ok(json!({ "path": key, "added": true }))
 }
 
+/// `POST /api/repos/init {path}` —— 在**用户选定的空目录**里新建仓库并登记。
+///
+/// dot #4712 口径（2026-12-10）：
+///   · 只在已存在且为空的目录里执行，不替用户建目录、不覆盖文件；
+///   · 目录非空 / 已有仓库 → 提示走「添加已有仓库」；
+///   · 落在任何 git 仓库里的路径（含宿主检出）→ 拒；
+///   · 不许建在 UC 自己的数据目录里（data_root / git_dir）；
+///   · **不做首提、不接远端**。
+///
+/// 登记跟 clone 一个口径：建完直接进登记表，省得用户再手填一遍。
+async fn api_repos_init(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let raw = body_str(&body, "path");
+    if raw.trim().is_empty() {
+        return err("bad-args", "要 path（新建到哪个目录）");
+    }
+    let dest = PathBuf::from(raw.trim());
+    if !dest.is_absolute() {
+        return err("bad-args", "path 要是绝对路径");
+    }
+    // UC 自己的数据目录里不许建用户仓库
+    for guard in [&st.data_root, &st.git_dir] {
+        if crate::validate::path_within(&dest, guard) {
+            return err(
+                "forbidden-path",
+                format!("不能建在 UC 自己的数据目录里：{}", guard.display()),
+            );
+        }
+    }
+
+    match ops::init_repo(&dest) {
+        Ok(v) => {
+            let key = dest.to_string_lossy().to_string();
+            {
+                let mut list = st.registry.lock().unwrap();
+                if !list.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+                    list.push(key.clone());
+                    list.sort();
+                }
+            }
+            st.save();
+            ok(v)
+        }
+        Err(e) => err("git-failed", e),
+    }
+}
+
+/// `GET /canvas` —— 把画布原型页面（`<data>/git/canvas.html`）原样发出去。
+///
+/// ⚠️ 2026-12-09：页面要实时读这个服务的接口，浏览器**同源**才读得到
+/// （本地服务没开 CORS，也不该给任意网页开）。所以页面由服务自己发，不另开跨域。
+async fn api_canvas(State(st): State<GitState>) -> Response {
+    let p = st.git_dir.join("canvas.html");
+    match std::fs::read_to_string(&p) {
+        Ok(html) => (
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response(),
+        Err(_) => (
+            axum::http::StatusCode::NOT_FOUND,
+            "canvas.html 不在 <data>/git/ 下",
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/repos/clone {url, dest}` —— 克隆远端仓库到本机，克隆完直接登记。
+///
+/// ⚠️ 2026-12-09 补：原来只有 `/api/repos/add`，它要求目录已经存在且已经是 git 仓库，
+/// 所以想把远端仓库弄进 UC 只能自己先在命令行 clone 再手填路径。
+async fn api_repos_clone(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let url = body_str(&body, "url").to_string();
+    let dest_raw = body_str(&body, "dest").to_string();
+    if url.trim().is_empty() || dest_raw.trim().is_empty() {
+        return err("bad-args", "要 url（远端地址）和 dest（克隆到哪个目录）");
+    }
+    let dest = PathBuf::from(dest_raw.trim());
+    if !dest.is_absolute() {
+        return err("bad-args", "dest 要是绝对路径");
+    }
+    match ops::clone_repo(&url, &dest) {
+        Ok(v) => {
+            // 克隆完直接登记，省得用户再手填一遍路径（跟 /api/repos/add 一个口径）
+            let key = match git::repo_root(&dest) {
+                Ok(t) => t.to_string_lossy().to_string(),
+                Err(_) => dest.to_string_lossy().to_string(),
+            };
+            {
+                let mut list = st.registry.lock().unwrap();
+                if !list.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+                    list.push(key.clone());
+                    list.sort();
+                }
+            }
+            st.save();
+            ok(v)
+        }
+        Err(e) => err("git-failed", e),
+    }
+}
+
+/// `POST /api/repos/scan {root, maxRepos?}`
 async fn api_repos_scan(State(_st): State<GitState>, Json(body): Json<Value>) -> Response {
     // ⚠️ 默认限定范围；全盘扫描必须显式传 root（设计说明第 5 节）
     let root = body
@@ -211,13 +375,21 @@ async fn api_graph(
         .unwrap_or(200);
     match git::log_graph(&path, limit) {
         Ok(v) => {
+            let mut commits = v["commits"].as_array().cloned().unwrap_or_default();
+            let mut branches = v["branches"].as_array().cloned().unwrap_or_default();
+            // ⚠️ 远端状态：没查过远端（refs/remotes 为空）时一律 local，
+            // 不标「仅本地」—— 那会暗示「远端没有」，而实际只是我们不知道。
+            let has_remote = ops::augment_commit_states(&path, &mut commits);
+            ops::augment_branches(&path, &mut branches);
             let r = repos::remotes(&path);
             ok(json!({
                 "repo": path.to_string_lossy(),
-                "commits": v["commits"],
-                "branches": v["branches"],
+                "commits": commits,
+                "branches": branches,
                 "origin": r["origin"],
                 "originNormalized": r["originNormalized"],
+                // 前端据此决定要不要显示「仅本地」图例
+                "hasRemoteRefs": has_remote,
             }))
         }
         Err(e) => err("git-failed", e),
@@ -261,7 +433,9 @@ async fn api_show(
         .get("maxBytes")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(512 * 1024);
-    match git::show(&path, sha, max_bytes) {
+    // 合并提交看哪一边（1 = 目标分支那边，2 = 带进来的那边）；不给就由后端按合并提交默认
+    let parent = q.get("parent").and_then(|v| v.parse::<usize>().ok());
+    match git::show(&path, sha, max_bytes, parent) {
         Ok(v) => ok(v),
         Err(e) => err("git-failed", e),
     }
@@ -272,4 +446,925 @@ pub fn layout_from_env() -> (LocalLayout, PathBuf) {
     let layout = LocalLayout::from_env();
     let git_dir = layout.data_root.join("git");
     (layout, git_dir)
+}
+
+// ================================================================ 写接口的公共部分
+
+/// 写接口的公共前置：从 body 取 repo → 过登记表。
+///
+/// 分开写是因为**每个写接口都必须过这一关**；散在十个 handler 里迟早漏一个，
+/// 漏一个就是「任意路径可写」。
+fn resolve_body_repo(st: &GitState, body: &Value) -> Result<PathBuf, Response> {
+    let Some(repo) = body.get("repo").and_then(|v| v.as_str()) else {
+        return Err(err("bad-args", "要 repo（已登记的仓库路径）"));
+    };
+    resolve_registered(st, repo.trim())
+        .ok_or_else(|| err("not-registered", format!("这个仓库没登记过：{repo}")))
+}
+
+fn body_str<'a>(body: &'a Value, key: &str) -> &'a str {
+    body.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+/// 写操作的身份：谁在 UC 里干的这件事。
+///
+/// ⚠️ 老大 2026-12-09 定案：**UC 里提交必须带署名，没成员卡就提交不了**
+/// —— 跟记忆库那条 `x-mem3-agent` 身份头一个口径（不带直接 `no-identity`）。
+/// 署名只存 UC 本地，Git 本身的 author 和 GitHub 上显示的仍是用户自己的账号。
+///
+/// 「操作者未知」**只留给走 UC 外面跑的 git** —— 那些操作我们无从知道是谁，
+/// 不拿 GitHub 署名硬猜。UC 内部发起的写操作不允许落到这一档。
+pub struct Actor {
+    pub id: String,
+    pub name: String,
+}
+
+/// 从请求体取身份；缺 `agentId` 或 `agentName` 就拒。
+///
+/// ⚠️ 两个都要：光有 id 没有名字快照，成员卡删了/改名后历史记录会变空；
+/// 光有名字没有 id 就没法跟成员卡对上。空串也算缺（前端传 `""` 同样拒）。
+pub fn require_actor(body: &Value) -> Result<Actor, Response> {
+    let id = body_str(body, "agentId").trim().to_string();
+    let name = body_str(body, "agentName").trim().to_string();
+    if id.is_empty() || name.is_empty() {
+        return Err(err(
+            "no-identity",
+            "UC 里提交/推送要带成员身份（agentId + agentName）—— 没成员卡就提交不了。\
+             署名只记在 UC 本地，不会改 Git 和 GitHub 上的署名。",
+        ));
+    }
+    Ok(Actor { id, name })
+}
+
+/// 归因文件路径（跟 `repos.json` 同目录）。
+/// 归因目录（每库一份 JSON 放在它下面的 `attribution/` 里，见 #4695）。
+fn attr_dir(st: &GitState) -> PathBuf {
+    st.git_dir.clone()
+}
+
+/// 把 ops 层的错误翻成错误码。
+///
+/// `ops` 用 `\x1f` 前缀标记需要特殊错误码的失败（`dirty-worktree`），
+/// 其余一律 `git-failed` —— 认不出来就老实说 git 失败了，不硬套分类。
+fn map_op_err(e: String) -> Response {
+    if let Some((code, msg)) = e.split_once('\u{1f}') {
+        return err(code, msg.to_string());
+    }
+    let low = e.to_lowercase();
+    if low.contains("不合法") || low.contains("不是合法的提交号") || low.contains("不能为空")
+        || low.contains("至少要勾一个") || low.contains("路径") || low.contains("要 paths")
+    {
+        return err("bad-args", e);
+    }
+    err("git-failed", e)
+}
+
+// ================================================================ 只读增强
+
+/// `GET /api/diff?repo=&path=` —— 某文件的工作区改动。
+///
+/// 给画布上「未提交虚化节点」双击打开用：那里没有提交号可 `show`，
+/// 只有一份还没进版本库的改动。
+async fn api_diff(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(path) = q.get("path") else {
+        return err("bad-args", "要 path（仓库内的相对路径）");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let max_bytes = q
+        .get("maxBytes")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(512 * 1024);
+    match ops::worktree_diff(&root, path, max_bytes) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `GET /api/file?repo=&path=&maxBytes=` —— 读工作区文件全文（**只读**）。
+///
+/// 给冲突「自己改」用：按原文件范围替换、保留未冲突行，必须拿到完整底稿。
+/// ⚠️ 跟 `/api/diff` 一样要过登记表闸门 —— 否则就是任意文件读取。
+async fn api_file(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(path) = q.get("path") else {
+        return err("bad-args", "要 path（仓库内的相对路径）");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let max_bytes = q
+        .get("maxBytes")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2 * 1024 * 1024);
+    match ops::read_working_file(&root, path, max_bytes) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `GET /api/attribution?repo=` —— 该仓库的归因记录。
+///
+/// 返回两种视图：
+///   · `records`：原始记录（谁提交/谁推送/何时/哪些 SHA），前端画时间线用
+///   · `bySha`：按提交号索引，画布上每个节点直接查
+async fn api_attribution(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let key = repo.trim();
+    let (records, skipped) = attribution::read_for_repo_merged(&st.git_dir, key);
+    let limit = q
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(5000);
+    let by_sha = attribution::by_sha(&records, limit);
+    ok(json!({
+        "repo": root.to_string_lossy(),
+        "records": records,
+        "bySha": by_sha,
+        // 坏行数如实报：丢了记录就要让人看见，不能静默
+        "skippedLines": skipped,
+        "unknownOperator": attribution::UNKNOWN_OPERATOR,
+    }))
+}
+
+// ================================================================ 提交
+
+/// `POST /api/commit {repo, paths:[...], message, agentId, agentName}`
+///
+/// ⚠️ 只提交 `paths` 里勾选的文件，**不默认全选**；每个 path 都要在仓库内。
+async fn api_commit(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    // ⚠️ 身份校验放最前面：没成员卡就提交不了（老大 2026-12-09 定案）
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let message = body_str(&body, "message").to_string();
+    let Some(paths_val) = body.get("paths").and_then(|v| v.as_array()) else {
+        return err("bad-args", "要 paths（数组，至少勾一个文件）—— 不默认全选");
+    };
+    let paths: Vec<String> = paths_val
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.to_string())
+        .collect();
+    if paths.is_empty() {
+        return err("bad-args", "paths 是空的 —— 不默认全选，至少要勾一个文件");
+    }
+    match ops::commit_paths(
+        &root,
+        &paths,
+        &message,
+        &actor.id,
+        &actor.name,
+        &attr_dir(&st),
+    ) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+// ================================================================ 分支
+
+/// `POST /api/branch/create {repo, fromSha, name, checkout, agentId, agentName}`
+async fn api_branch_create(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let from_sha = body_str(&body, "fromSha").to_string();
+    let name = body_str(&body, "name").to_string();
+    if from_sha.is_empty() {
+        return err("bad-args", "要 fromSha（从哪个提交建分支）");
+    }
+    if name.trim().is_empty() {
+        return err("bad-args", "要 name（新分支名）");
+    }
+    let checkout = body.get("checkout").and_then(|v| v.as_bool()).unwrap_or(false);
+    match ops::branch_create(
+        &root,
+        &from_sha,
+        &name,
+        checkout,
+        &actor.id,
+        &actor.name,
+        &attr_dir(&st),
+    ) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/branch/checkout {repo, name, agentId, agentName}`
+///
+/// ⚠️ 有未提交改动挡住切换时返回 `code:"dirty-worktree"`，**不替用户丢改动**。
+async fn api_branch_checkout(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let name = body_str(&body, "name").to_string();
+    if name.trim().is_empty() {
+        return err("bad-args", "要 name（分支名）");
+    }
+    match ops::branch_checkout(&root, &name, &actor.id, &actor.name, &attr_dir(&st)) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+// ================================================================ 合并
+
+/// `POST /api/merge/preview {repo, source, target}` —— 只读，不执行合并。
+async fn api_merge_preview(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let source = body_str(&body, "source").to_string();
+    let target = body_str(&body, "target").to_string();
+    if source.trim().is_empty() || target.trim().is_empty() {
+        return err("bad-args", "要 source 和 target（分支名）");
+    }
+    match ops::merge_preview(&root, &source, &target) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/merge {repo, source, target, agentId, agentName}`
+///
+/// `target` 是接收方（会被更新），`source` 不动。保留 Git 默认行为：
+/// 能快进就只挪 target 标签，**不硬造 merge commit**。
+async fn api_merge(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let source = body_str(&body, "source").to_string();
+    let target = body_str(&body, "target").to_string();
+    if source.trim().is_empty() || target.trim().is_empty() {
+        return err("bad-args", "要 source 和 target（分支名）");
+    }
+    match ops::merge(&root, &source, &target, &actor.id, &actor.name, &attr_dir(&st)) {
+        Ok(ops::MergeOutcome::Done(v)) => ok(v),
+        Ok(ops::MergeOutcome::Conflict(v)) => {
+            // ⚠️ 冲突时**没有回滚**：工作区留着冲突标记，等 resolve / abort
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".to_string(), json!(false));
+                o.insert("code".to_string(), json!("merge-conflict"));
+                o.insert("error".to_string(), json!("合并有冲突，逐个文件解，或调 /api/merge/abort 放弃"));
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/merge/resolve {repo, file, choice:"ours"|"theirs"|"manual", content?}`
+///
+/// ⚠️ **不默认整份文件全选** ours 或 theirs —— `choice` 必须显式给。
+async fn api_merge_resolve(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let file = body_str(&body, "file").to_string();
+    if file.trim().is_empty() {
+        return err("bad-args", "要 file（冲突文件，仓库内相对路径）");
+    }
+    let choice = body_str(&body, "choice").to_string();
+    if choice.trim().is_empty() {
+        return err("bad-args", "要 choice：ours / theirs / manual —— 不默认全选一边");
+    }
+    let content = body.get("content").and_then(|v| v.as_str());
+    match ops::merge_resolve(&root, &file, choice.trim(), content) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/cherry-pick {repo, targetSha, commitSha, agentId, agentName}`
+///
+/// 只复制**选中的那一个提交**（真 `git cherry-pick`，不是合并整条分支，定案 #4752）。
+/// 以 targetSha 为起点另建本地分支再 pick，原分支不动；冲突回 merge-conflict 并停在 cherry-pick 中。
+async fn api_cherry_pick(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let target = body_str(&body, "targetSha").trim().to_string();
+    let commit = body_str(&body, "commitSha").trim().to_string();
+    if target.is_empty() || commit.is_empty() {
+        return err("bad-args", "要 targetSha（复制到哪个提交上）和 commitSha（复制哪一个）");
+    }
+    match ops::cherry_pick_into_commit(&root, &target, &commit, &actor.id, &actor.name, &attr_dir(&st)) {
+        Ok(ops::MergeOutcome::Done(v)) => ok(v),
+        Ok(ops::MergeOutcome::Conflict(v)) => {
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".to_string(), json!(false));
+                o.insert("code".to_string(), json!("merge-conflict"));
+                o.insert("error".to_string(), json!("复制改动有冲突，逐个文件解，或取消"));
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_op_err(e),
+    }
+}
+/// `GET /api/diff-between?repo=&from=&to=` —— 两个提交之间的差异（只读）。
+async fn api_diff_between(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let from = q_str(&q, "from");
+    let to = q_str(&q, "to");
+    if from.is_empty() || to.is_empty() {
+        return err("bad-args", "要 from 和 to（提交号或分支名）");
+    }
+    let max_bytes = q
+        .get("maxBytes")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(512 * 1024);
+    match ops::diff_between(&root, from, to, max_bytes) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+/// `GET /api/branch/status?repo=&branch=` —— **某条分支自己**的同步状态（只读）。
+///
+/// ⚠️ 定案 #4767①：同步面板不能拿页面当前分支的 status 冒充所选分支的 ——
+/// 那会让「其实可推的分支被误禁用」，也会按错误基线算笔数。
+async fn api_branch_status(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let branch = q_str(&q, "branch");
+    match ops::branch_status(&root, &branch) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `GET /api/branch/upstream?repo=&branch=` —— 某条分支的上游（没有就是 null）。
+async fn api_branch_upstream(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    let branch = q_str(&q, "branch");
+    ok(json!({
+        "branch": branch,
+        "upstream": ops::branch_upstream(&root, branch),
+    }))
+}
+/// `POST /api/merge/into-commit {repo, targetSha, source, agentId, agentName}`
+///
+/// 历史中间点合并（定案 #4750）：以 targetSha 为起点**另建一条新的本地分支**再合并。
+/// 原分支与其后续提交不动；冲突时返回 merge-conflict 并留 MERGING，
+/// 取消合并（/api/merge/abort）会删掉这条临时分支、切回原分支。
+async fn api_merge_into_commit(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let target = body_str(&body, "targetSha").trim().to_string();
+    let source = body_str(&body, "source").trim().to_string();
+    if target.is_empty() || source.is_empty() {
+        return err("bad-args", "要 targetSha（当作起点的历史提交）和 source（要合进来的分支）");
+    }
+    // 多条分支同指这个提交时必须指定一条（#4777③），空着就让 ops 报 ambiguous-target
+    let target_branch = {
+        let b = body_str(&body, "targetBranch").trim().to_string();
+        if b.is_empty() { None } else { Some(b) }
+    };
+    match ops::merge_into_commit(
+        &root,
+        &target,
+        &source,
+        &actor.id,
+        &actor.name,
+        &attr_dir(&st),
+        target_branch.as_deref(),
+    ) {
+        Ok(ops::MergeOutcome::Done(v)) => ok(v),
+        Ok(ops::MergeOutcome::Conflict(v)) => {
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".to_string(), json!(false));
+                o.insert("code".to_string(), json!("merge-conflict"));
+                o.insert("error".to_string(), json!("合并有冲突，逐个文件解，或取消合并"));
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `GET /api/merge/state?repo=` —— 还在合并中吗、哪些文件没解、源和目标分别是哪条分支。
+///
+/// 给前端「关掉弹窗后重进页面能恢复合并态」用：关窗不等于放弃合并，
+/// 但也不能让用户以为一切正常（仓库其实还停在 MERGING）。
+async fn api_merge_state(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    ok(json!({ "repo": root.to_string_lossy(), "state": ops::merge_state(&root) }))
+}
+
+/// `POST /api/merge/abort {repo}` —— 取消合并，工作区回到合并前。
+async fn api_merge_abort(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    // 用带「临时分支感知」的版本：中间点合并的临时分支要在这里删掉并切回原分支
+    match ops::merge_abort_full(&root, &attr_dir(&st)) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/merge/finish {repo, agentId, agentName}` —— 冲突全解完后真正完成合并。
+///
+/// ⚠️ 2026-12-09 补：没有这一步，仓库会一直停在 MERGING —— 逐文件 resolve 只是暂存。
+async fn api_merge_finish(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match ops::merge_finish(&root, &actor.id, &actor.name, &attr_dir(&st)) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+// ================================================================ 远端
+
+/// `POST /api/fetch {repo, remote?}` —— 只更新远端引用，不碰工作区。
+async fn api_fetch(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let remote = {
+        let r = body_str(&body, "remote");
+        if r.trim().is_empty() {
+            "origin".to_string()
+        } else {
+            r.trim().to_string()
+        }
+    };
+    match ops::fetch(&root, &remote) {
+        Ok(v) => ok(v),
+        Err(e) => err("git-failed", e),
+    }
+}
+
+/// `POST /api/pull {repo, remote?, agentId, agentName}`
+///
+/// ⚠️ 分叉时返回 `code:"diverged"` + 两侧信息，**不偷偷改历史**（不 merge、不 rebase、不 reset）。
+async fn api_pull(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let remote = {
+        let r = body_str(&body, "remote");
+        if r.trim().is_empty() {
+            "origin".to_string()
+        } else {
+            r.trim().to_string()
+        }
+    };
+    match ops::pull(&root, &remote, &actor.id, &actor.name, &attr_dir(&st)) {
+        Ok(ops::PullOutcome::Done(v)) => ok(v),
+        Ok(ops::PullOutcome::NoUpstream(v)) => ok(v),
+        Ok(ops::PullOutcome::Diverged(v)) => {
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".to_string(), json!(false));
+                o.insert("code".to_string(), json!("diverged"));
+                o.insert(
+                    "error".to_string(),
+                    json!("本地和远端分叉了，不替你改历史：先决定合并还是变基"),
+                );
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/push {repo, remote?, branch?, agentId, agentName, confirm:true}`
+///
+/// ⚠️ 三条硬规矩（#4720）：
+///   1. **写操作要二次确认** —— 缺 `confirm:true` 直接拒；
+///   2. **未登录不许推** —— 远端凭据走 gh，没登录就没有票；
+///   3. **只推已提交的内容** —— `git push` 推的是提交，工作区未提交的改动不会被带走；
+///      响应里如实带 `uncommitted`，让前端说清「未提交的没推上去」。
+///
+/// 被拒（远端有新提交）就说明原因，**不自动强推**。
+async fn api_push(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    // ⚠️ 闸门顺序不能乱（routes_check 实测钉死的）：未登记仓库 → 缺身份 → 预览(dryRun) → 二次确认 → 登录。
+    // 登记表是访问控制，必须排最前：谁能碰哪个路径还没定之前，别的检查都不该先跑。
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    // 预览：只算「要推什么」，**不发任何写请求**（定案 #4759 的两段式第一步）
+    if body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false) {
+        // ⚠️ 远端不填就交给 ops 按「这条分支自己的上游」推（#4767①），别在这里写死 origin
+        let remote = body_str(&body, "remote").trim().to_string();
+        let branch = body.get("branch").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+        return match ops::push_preview(&root, &remote, branch) {
+            Ok(v) => ok(v),
+            Err(e) => map_op_err(e),
+        };
+    }
+    // 二次确认：预览之外的真推必须带 confirm:true（定案 #4759）
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    // ⚠️ #4777①：先把「预览基线」验完，**再**去看 gh 登录态 ——
+    //    没有基线（或基线过期）的请求不该走到鉴权和写远端那一步。
+    //    远端与分支先解出来（空值交给 ops 按上游/当前分支推）。
+    let remote = body_str(&body, "remote").trim().to_string();
+    let branch = body.get("branch").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let expect = ops::PushExpectation {
+        head: body_str(&body, "expectHead").trim().to_string(),
+        branch: body_str(&body, "expectBranch").trim().to_string(),
+        remote: body_str(&body, "expectRemote").trim().to_string(),
+        target_branch: body_str(&body, "expectTarget").trim().to_string(),
+    };
+    if let Err(msg) = ops::check_push_expectation(&root, &remote, branch, &expect) {
+        return map_op_err(msg);
+    }
+    // 未登录就没有凭据：先拦下来，别让 git 卡在认证上。
+    match gh::auth_status() {
+        Ok(v) if v.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false) => {}
+        Ok(_) => {
+            return err(
+                "gh-not-logged-in",
+                "还没登录 GitHub，推送要凭据。先登录再推。",
+            )
+        }
+        Err(e) => return gh_err(e),
+    }
+    // 工作区有没有未提交改动：只是如实告知，不阻塞（推的是已提交内容）。
+    let uncommitted = ops::is_dirty(&root).unwrap_or(false);
+    match ops::push(&root, &remote, branch, &actor.id, &actor.name, &attr_dir(&st), &expect) {
+        Ok(ops::PushOutcome::Done(v)) => {
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("uncommitted".to_string(), json!(uncommitted));
+            }
+            ok(out)
+        }
+        Ok(ops::PushOutcome::Rejected(v)) => {
+            let mut out = v;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("ok".to_string(), json!(false));
+                o.insert("code".to_string(), json!("push-rejected"));
+                o.insert("error".to_string(), json!("远端拒绝了推送（有新提交）。不自动强推。"));
+                o.insert("uncommitted".to_string(), json!(uncommitted));
+            }
+            Json(out).into_response()
+        }
+        Err(e) => map_op_err(e),
+    }
+}
+
+// ================================================================ GitHub
+
+/// gh 的失败翻成错误码：前端按 `code` 分支（未登录去引导、断网隐藏远端层、无权限不显示）。
+fn gh_err(e: gh::GhError) -> Response {
+    err(e.code(), e.message())
+}
+
+/// 写操作的二次确认闸门：缺 `confirm:true` 就拒。
+///
+/// ⚠️ 前端必须弹确认框；后端也拦一道，免得前端漏掉就直接写出去。
+fn require_confirm(body: &Value) -> Result<(), Response> {
+    if body.get("confirm").and_then(|v| v.as_bool()).unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(err(
+            "need-confirm",
+            "这是写操作，要先二次确认（confirm:true）。",
+        ))
+    }
+}
+
+/// TCP 探针：只判「网络通不通」，不碰 TLS。
+///
+/// ⚠️ 不用 `gh api` 探联网：未登录时 `gh api` 会直接报「没登录」，
+///    分不清「断网」和「没登录」—— 而 #4690 要求这两者表现不同。
+fn tcp_probe(host: &str, port: u16, timeout: std::time::Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false; // DNS 都解不出来 = 断网
+    };
+    for a in addrs.take(4) {
+        if std::net::TcpStream::connect_timeout(&a, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn q_str<'a>(q: &'a std::collections::HashMap<String, String>, k: &str) -> &'a str {
+    q.get(k).map(|s| s.as_str()).unwrap_or("")
+}
+
+fn q_u32(q: &std::collections::HashMap<String, String>, k: &str, default: u32) -> u32 {
+    q.get(k).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(default)
+}
+
+fn q_u64(q: &std::collections::HashMap<String, String>, k: &str) -> u64 {
+    q.get(k).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// `GET /api/github/status` —— gh 装没装、联网没、登录没。
+///
+/// 远端层要不要显示 = `loggedIn && online`（#4690）。
+/// 断网**不退出账号**：`loggedIn` 读的是本机 gh 配置，断网照样读得到。
+async fn api_github_status(State(_st): State<GitState>) -> Response {
+    let version = match gh::run(&["--version".to_string()]) {
+        Ok(v) => v.lines().next().unwrap_or("").to_string(),
+        Err(e) => {
+            return ok(json!({
+                "ghInstalled": false,
+                "ghVersion": "",
+                "online": false,
+                "loggedIn": false,
+                "login": "",
+                "scopes": "",
+                "gitProtocol": "",
+                "reason": e.message(),
+            }));
+        }
+    };
+    let online = tcp_probe("api.github.com", 443, std::time::Duration::from_secs(3));
+    let auth = gh::auth_status().unwrap_or_else(|_| json!({ "loggedIn": false, "login": "", "scopes": "", "gitProtocol": "" }));
+    ok(json!({
+        "ghInstalled": true,
+        "ghVersion": version,
+        "online": online,
+        "loggedIn": auth.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false),
+        "login": auth.get("login").and_then(|v| v.as_str()).unwrap_or(""),
+        "scopes": auth.get("scopes").and_then(|v| v.as_str()).unwrap_or(""),
+        "gitProtocol": auth.get("gitProtocol").and_then(|v| v.as_str()).unwrap_or(""),
+        // ⚠️ 令牌一律不外带：前端和署名都不需要凭据。
+    }))
+}
+
+/// `POST /api/github/login/start` —— 发起 GitHub 登录（设备码流程）。
+///
+/// 返回一次性码和授权 URL；前端显示码、打开浏览器，然后轮询 `/api/github/login/status`。
+///
+/// ⚠️ 已知副作用：gh 会把一次性码复制到用户剪贴板（`--clipboard=false` 实测会让登录直接失败）。
+async fn api_github_login_start(State(st): State<GitState>) -> Response {
+    match gh::login_start(&st.login_slot, &st.login_child) {
+        Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/login/status` —— 登录会话现状。
+async fn api_github_login_status(State(st): State<GitState>) -> Response {
+    ok(gh::login_status(&st.login_slot))
+}
+
+/// `POST /api/github/login/cancel` —— 取消登录（杀掉 gh 进程）。
+async fn api_github_login_cancel(State(st): State<GitState>) -> Response {
+    ok(gh::login_cancel(&st.login_slot, &st.login_child))
+}
+
+/// `GET /api/github/links` —— 本地仓库 ↔ 远端仓库的关联。
+///
+/// 按 remote URL 归一化认成同一库（不按路径）。只读 `git remote -v`，不联网。
+async fn api_github_links(State(st): State<GitState>) -> Response {
+    let list = st.registry.lock().unwrap().clone();
+    let mut out: Vec<Value> = Vec::new();
+    for p in list {
+        let root = PathBuf::from(&p);
+        if !root.exists() {
+            continue;
+        }
+        out.push(json!({
+            "repo": p,
+            "remotes": gh::repo_remotes(&root),
+        }));
+    }
+    ok(json!({ "links": out }))
+}
+
+/// `GET /api/github/repos?limit=` —— 本人账号下能看到的仓库。
+async fn api_github_repos(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::repo_list(q_u32(&q, "limit", 50)) {
+        Ok(v) => ok(json!({ "repos": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/search?q=&limit=` —— GitHub 风格仓库搜索。
+async fn api_github_search(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::search_repos(q_str(&q, "q"), q_u32(&q, "limit", 20)) {
+        Ok(v) => ok(json!({ "results": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo?owner=&name=` —— 仓库详情（外部仓库也用它）。
+async fn api_github_repo(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::repo_view(q_str(&q, "owner"), q_str(&q, "name")) {
+        Ok(v) => ok(json!({ "repo": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/graph?owner=&name=&limit=` —— 远端提交图（不克隆）。
+async fn api_github_repo_graph(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::repo_graph(q_str(&q, "owner"), q_str(&q, "name"), q_u32(&q, "limit", 60)) {
+        Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/prs?owner=&name=&state=&limit=` —— PR 列表。
+///
+/// 同仓分支还是 Fork 看 `isCrossRepository` + `headRepository.nameWithOwner`；
+/// 源和目标是 `headRefName` / `baseRefName`。
+async fn api_github_prs(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::pr_list(
+        q_str(&q, "owner"),
+        q_str(&q, "name"),
+        q_str(&q, "state"),
+        q_u32(&q, "limit", 30),
+    ) {
+        Ok(v) => ok(json!({ "prs": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/pr?owner=&name=&number=` —— 单个 PR。
+async fn api_github_pr(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::pr_view(q_str(&q, "owner"), q_str(&q, "name"), q_u64(&q, "number")) {
+        Ok(v) => ok(json!({ "pr": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/issues?owner=&name=&state=&limit=` —— Issue 列表。
+async fn api_github_issues(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::issue_list(
+        q_str(&q, "owner"),
+        q_str(&q, "name"),
+        q_str(&q, "state"),
+        q_u32(&q, "limit", 30),
+    ) {
+        Ok(v) => ok(json!({ "issues": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/issue?owner=&name=&number=` —— 单个 Issue。
+async fn api_github_issue(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    match gh::issue_view(q_str(&q, "owner"), q_str(&q, "name"), q_u64(&q, "number")) {
+        Ok(v) => ok(json!({ "issue": v })),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `POST /api/github/repo/star {owner, name, on, confirm:true}` —— Star / 取消 Star。
+async fn api_github_star(State(_st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let owner = body_str(&body, "owner").trim().to_string();
+    let name = body_str(&body, "name").trim().to_string();
+    let on = body.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
+    match gh::set_star(&owner, &name, on) {
+        Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `POST /api/github/repo/fork {owner, name, confirm:true}` —— Fork 到本人账号。
+///
+/// 不自动克隆、不加 remote；Fork 完前端回到本人画布刷新。
+async fn api_github_fork(State(_st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let owner = body_str(&body, "owner").trim().to_string();
+    let name = body_str(&body, "name").trim().to_string();
+    match gh::fork(&owner, &name) {
+        Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
 }

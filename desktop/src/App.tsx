@@ -65,6 +65,7 @@ import { UcSplashAndDots } from './components/UcSplashAndDots';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { LogsPage } from './pages/LogsPage';
 import { GitPage } from './pages/GitPage';
+import { PageErrorBoundary } from './components/PageErrorBoundary';
 import { MediaPage } from './pages/MediaPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
@@ -763,7 +764,11 @@ export function App() {
         <MediaPage navCollapsed={navCollapsed} media={media} onUpdateMedia={setMedia} onNotify={notify} />
       )}
 
-      {activePage === 'git' && <GitPage navCollapsed={navCollapsed} onNotify={notify} />}
+      {activePage === 'git' && (
+        <PageErrorBoundary label="Git 画布">
+          <GitPage navCollapsed={navCollapsed} onNotify={notify} bossName={settings.address || '老大'} members={members} />
+        </PageErrorBoundary>
+      )}
 
       {activePage === 'logs' && (
         <LogsPage

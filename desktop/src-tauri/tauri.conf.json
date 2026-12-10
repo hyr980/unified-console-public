@@ -30,6 +30,10 @@
     }
   },
   "bundle": {
-    "active": false
+    "active": false,
+    "resources": {
+      "bin/git/": "bin/git/",
+      "bin/gh.exe": "bin/gh.exe"
+    }
   }
 }

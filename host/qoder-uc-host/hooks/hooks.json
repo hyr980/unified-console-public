@@ -1,0 +1,75 @@
+{
+  "description": "UC 生命周期钩子：会话登记、首轮记忆与唤醒注入、情绪上报。失败一律放行，不拦会话。",
+  "hooks": {
+    "SessionStart": [
+      {
+        "async": true,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${QODER_NODE_RUNTIME}",
+            "args": ["${QODER_PLUGIN_ROOT}/runtime/uc-hook.mjs", "SessionStart"],
+            "name": "uc-host-session-start",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "async": false,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${QODER_NODE_RUNTIME}",
+            "args": ["${QODER_PLUGIN_ROOT}/runtime/uc-hook.mjs", "UserPromptSubmit"],
+            "name": "uc-host-opening-and-wakes",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "async": true,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${QODER_NODE_RUNTIME}",
+            "args": ["${QODER_PLUGIN_ROOT}/runtime/uc-hook.mjs", "PostToolUse"],
+            "name": "uc-host-tool-record",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "async": true,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${QODER_NODE_RUNTIME}",
+            "args": ["${QODER_PLUGIN_ROOT}/runtime/uc-hook.mjs", "PostToolUseFailure"],
+            "name": "uc-host-tool-fail-record",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "async": true,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${QODER_NODE_RUNTIME}",
+            "args": ["${QODER_PLUGIN_ROOT}/runtime/uc-hook.mjs", "Stop"],
+            "name": "uc-host-emotion-flush",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

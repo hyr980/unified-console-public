@@ -1,95 +1,611 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { FolderGit2, FolderSearch, GitBranch, RefreshCw, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FolderGit2, FolderOpen, FolderSearch, Github, RefreshCw, Upload } from 'lucide-react';
 import {
   addGitRepo,
+  checkoutGitBranch,
+  cloneGitRepo,
+  createGitRepo,
+  fetchGitAttribution,
+  fetchGitBranchStatus,
   fetchGitGraph,
+  fetchGitMergeState,
+  fetchGitHubLinks,
+  fetchGitHubRepoGraph,
+  fetchGitHubRepos,
+  fetchGitHubStatus,
   fetchGitRepos,
-  fetchGitShow,
   fetchGitStatus,
   fetchGitVersion,
+  pickFolder,
   scanGitRepos,
 } from '../api/client';
-import type { GitCommit, GitGraph, GitRepo, GitScanResult, GitShow, GitStatus } from '../api/types';
-import { GitGraphCanvas } from '../components/GitGraphCanvas';
+import type {
+  GitAttributionBySha,
+  GitBranchStatus,
+  GitHubRemoteGraph,
+  GitHubStatus,
+  GitRepo,
+  GitScanResult,
+} from '../api/types';
+import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../components/GitCanvas';
+import { GitHubLoginModal } from '../components/GitHubLoginModal';
+import { GitHubRepoView } from '../components/GitHubRepoView';
+import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
+import { layoutCanvas, type CanvasBranch, type CanvasCommit } from '../components/gitCanvasLayout';
+import { decideDrop } from '../components/gitDropDecision';
+import { remoteLayerKey } from '../components/gitRemoteKey';
+import {
+  BranchCreateModal,
+  CommitDetailDrawer,
+  ConflictDrawer,
+  MergeConfirmModal,
+  MergeIntoCommitModal,
+  MergeToModal,
+  CompareCommitsModal,
+  SyncDrawer,
+  UncommittedDrawer,
+  gitErrorText,
+} from '../components/GitPanels';
 
 interface GitPageProps {
   navCollapsed: boolean;
   onNotify: (msg: string) => void;
+  /**
+   * 「我」的称呼（办公室里的自定义称呼，老大 2026-12-09 定案）。
+   *
+   * ⚠️ 人在 GUI 里点的操作一律署**自己**的身份（boss），名字用这个称呼 ——
+   * Agent 的提交/推送走 MCP，那边才注入 Agent 身份。
+   */
+  bossName: string;
+  /**
+   * 办公室成员卡：署名显示用。
+   *
+   * 定案 #4696 / #4698：画布按稳定身份显示成员卡里的**当前**称呼，
+   * 改名后新旧记录一起更新；卡不在（成员删了）就退回记录里的名字快照。
+   */
+  members?: { id: string; name: string }[];
+}
+
+/** 某个仓库路径认到的操作身份 */
+interface RepoActor {
+  id: string;
+  name: string;
+}
+
+/** 单个仓库的加载结果 */
+interface RepoData {
+  repo: GitRepo;
+  graph: { commits: CanvasCommit[]; branches: CanvasBranch[]; hasRemoteRefs: boolean } | null;
+  status: {
+    branch: string;
+    dirty: boolean;
+    dirtyCount: number;
+    ahead: number;
+    behind: number;
+    /** 上游分支；null = 还没推过（新分支首次推送靠它判断） */
+    upstream: string | null;
+    /** 本地提交总数（无上游时用来判断「有没有东西可首次推」） */
+    commitCount: number;
+  } | null;
+  attribution: Record<string, GitAttributionBySha>;
+  error: string | null;
 }
 
 /**
- * Git 板块（2026-12-09，第一版只读）。
+ * Git 板块（2026-12-09 重做）。
  *
- * 两级层级（设计说明第 3.3 节）：
- *   1. **仓库块层级（默认）**：每仓库一块，只画最近 N 个提交 + 分支轨道
- *   2. **单仓库展开**：点进某块才画完整提交图
+ * ## 跟第一版的差别
+ * 第一版是「仓库块列表 → 点开某仓库弹窗显示单仓库 DAG」，跟定案要的
+ * 「一张无限画布摆所有仓库」是两种交互模型，所以整个重做了。
  *
- * ⚠️ 第一版没有任何写操作：不提交、不推送、不切分支。
- * ⚠️ Git 板块默认不启动（CONSOLE_ENABLE_GIT=1 才启），连不上是正常状态不是故障。
+ * ## 署名怎么来（老大 2026-12-09 定案）
+ * UC 里提交/推送**必须带身份**，没身份就写不了 —— 跟记忆库条目一个口径。
+ * 身份分两种来源：
+ *   · **人在 GUI 里点** → 一律署「我」自己（`boss`），名字用办公室里的自定义称呼。
+ *   · **Agent 走 MCP 调** → 由 console-mcp 注入它自己的成员身份（调用方传的一律覆盖）。
+ * 「操作者未知」只留给走 UC 外面跑的 git —— 那些操作我们无从知道是谁。
+ * 署名只存 UC 本地，Git 的 author 和 GitHub 上显示的仍是用户自己的账号。
+ *
+ * ## 画布透明底
+ * 页面背景是 `transparent`，让全局那层带鼠标动效的点阵（UcSplashAndDots）透出来。
  */
-export function GitPage({ navCollapsed, onNotify }: GitPageProps) {
+export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPageProps) {
   const [live, setLive] = useState<boolean | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [repos, setRepos] = useState<GitRepo[]>([]);
+  const [repoData, setRepoData] = useState<Map<string, RepoData>>(new Map());
   const [loading, setLoading] = useState(false);
 
-  // 单仓库展开
-  const [openRepo, setOpenRepo] = useState<string | null>(null);
-  const [graph, setGraph] = useState<GitGraph | null>(null);
-  const [status, setStatus] = useState<GitStatus | null>(null);
-  const [graphLoading, setGraphLoading] = useState(false);
-
-  // 双击看 diff
-  const [show, setShow] = useState<GitShow | null>(null);
-  const [showLoading, setShowLoading] = useState(false);
-
-  // 添加 / 扫描
+  // 添加 / 扫描 / 克隆
   const [addPath, setAddPath] = useState('');
+  const [picking, setPicking] = useState(false);
   const [scanRoot, setScanRoot] = useState('');
   const [scanResult, setScanResult] = useState<GitScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [cloneUrl, setCloneUrl] = useState('');
+  const [cloneDest, setCloneDest] = useState('');
+  const [cloning, setCloning] = useState(false);
+
+  // 交互态
+  const [selected, setSelected] = useState<{ repo: string; sha: string } | null>(null);
+  const [drag, setDrag] = useState<DragState | null>(null);
+  const [detail, setDetail] = useState<{ repo: string; sha: string } | null>(null);
+  const [uncommitted, setUncommitted] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ repo: string; source: string; target: string; files: string[] } | null>(null);
+  const [mergeConfirm, setMergeConfirm] = useState<{ repo: string; source: string; target: string } | null>(null);
+  /** 右键「合并到指定提交」：输入的提交/分支 + 源分支（#4751） */
+  const [mergeTo, setMergeTo] = useState<{ repo: string; source: string } | null>(null);
+  /** Shift 双选：两个节点（#4751） */
+  const [compare, setCompare] = useState<{ repo: string; aSha: string; bSha: string } | null>(null);
+  /** 落到历史中间节点的合并（会新建本地分支，定案 #4750） */
+  const [mergeIntoCommit, setMergeIntoCommit] = useState<{
+    repo: string;
+    source: string;
+    targetSha: string;
+    targetShort: string;
+    /** 被拖的那个节点（复制改动要的是具体提交） */
+    fromSha: string;
+  } | null>(null);
+  const [branchCreate, setBranchCreate] = useState<{ repo: string; fromSha: string } | null>(null);
+  const [sync, setSync] = useState<string | null>(null);
+  /** 节点右键时选的那条分支（不传就用当前分支）；推送必须按它来 */
+  const [syncBranch, setSyncBranch] = useState<string | null>(null);
+  /**
+   * 每个仓库的远端名（origin / 别的名字 / 一个都没有）。
+   *
+   * ⚠️ 2026-12-10 R3 复审：原来推送写死 origin —— 仓库用别的远端名就推错地方，
+   * 没有远端时还让用户点了确认才失败。远端名来自 git remote，跟登不登录无关。
+   */
+  const [remotesByRepo, setRemotesByRepo] = useState<Map<string, string[]>>(new Map());
+  /** 所选分支自己的上游（origin/main 这种）—— 推送远端名按它取，不看当前分支 */
+  const [syncUpstream, setSyncUpstream] = useState<string | null>(null);
+  /**
+   * **所选分支自己**的完整同步状态（#4767①）。
+   *
+   * ⚠️ 不能拿 `repoData.get(sync).status` 顶替：那是页面当前分支的，
+   * 右键推别的分支时会误禁用、按错误基线算笔数。拿不到就置 null（不确定就停）。
+   */
+  const [syncStatus, setSyncStatus] = useState<GitBranchStatus | null>(null);
+  const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
+  /** 锁定的仓库（定案第 1 节「选择此仓库」）。null = 没锁。 */
+  const [lockedRepo, setLockedRepo] = useState<string | null>(null);
+  /**
+   * 右键新建/添加时记下的「从哪儿向右展开」（世界 x），按仓库路径存。
+   *
+   * 定案第 1 节：「新建或添加时通过原生文件夹选择器选择位置，从右键位置向右展开」。
+   * 布局里取 max(默认位置, anchorX)，所以不会压到已有块。
+   */
+  const [anchors, setAnchors] = useState<Record<string, number>>({});
+  /**
+   * 当前打开的冲突面板（用 ref 让 loadAll 读到最新值，又不必把它塞进依赖）。
+   *
+   * 关掉冲突弹窗不等于放弃合并（仓库仍停在 MERGING）：每次加载都要把还在合并的仓库捞回来，
+   * 但已经在看的那个就别重复设，免得打断用户正在改的内容。
+   */
+  const conflictRef = useRef<{ repo: string; source: string; target: string; files: string[] } | null>(null);
+  // 让 loadAll 读到「当前正开着哪个面板」（ref 不进依赖，避免 loadAll 反复重建）
+  conflictRef.current = conflict;
+
+  // ── GitHub 侧（2026-12-10）───────────────────────────────────────────────
+  const [ghStatus, setGhStatus] = useState<GitHubStatus | null>(null);
+  const [loginOpen, setLoginOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  /** 正在看的外部仓库（独立画布）。null = 没开。 */
+  const [externalRepo, setExternalRepo] = useState<{ owner: string; name: string } | null>(null);
+  /**
+   * 纯远端仓库的提交图（登录且联网时才有）。key = `github://owner/name`。
+   *
+   * #4690：断网或未登录就**隐藏**远端层和纯远端仓库（不删仓库、不退出账号）。
+   */
+  const [remoteGraphs, setRemoteGraphs] = useState<Map<string, GitHubRemoteGraph>>(new Map());
 
   const leftOffset = navCollapsed ? 96 : 244;
 
-  const loadRepos = useCallback(async () => {
+  // ── 身份认定：人在 GUI 里操作 = 「我」自己 ───────────────────────────────
+  //
+  // 老大 2026-12-09 定案：GUI 里点的操作一律署**自己**的身份（boss），
+  // 名字用办公室里的自定义称呼（`settings.address`，没设过就是「老大」）。
+  //
+  // ⚠️ 原来那套「遍历成员卡看谁绑了这个仓库路径」撤了 ——
+  // 那是给 Agent 用的口径，Agent 走 MCP 时由 console-mcp 注入自己的身份；
+  // 人自己在界面上点，署的当然是人。
+  const actorOf = useCallback((_repo: string): RepoActor | undefined => {
+    const name = bossName.trim();
+    return name ? { id: 'boss', name } : undefined;
+  }, [bossName]);
+
+  /**
+   * 署名名字解析：gentId 查得到成员卡就用**当前**称呼（改名后新旧记录一起更新），
+   * 查不到退回记录里的名字快照（成员卡删了也不让旧记录变空）。定案 #4696 / #4698。
+   */
+  const resolveActorName = useCallback(
+    (agentId: string | null | undefined, snapshot: string): string => {
+      const id = (agentId ?? '').trim();
+      // 本人（boss）的稳定身份不在成员卡里：当前称呼就是设置里那个，
+      // 改了称呼之后历史记录也要跟着显示新的（定案 #4696）。
+      if (id === 'boss') return bossName.trim() || snapshot;
+      if (id) {
+        const card = (members ?? []).find((m) => m.id === id);
+        const name = card?.name?.trim();
+        if (name) return name;
+      }
+      return snapshot;
+    },
+    [members, bossName],
+  );
+
+  // ── 加载 ────────────────────────────────────────────────────────────────
+
+  const loadOne = useCallback(async (repo: GitRepo): Promise<RepoData> => {
+    const [g, s, a] = await Promise.all([
+      fetchGitGraph(repo.path, 200),
+      fetchGitStatus(repo.path),
+      fetchGitAttribution(repo.path),
+    ]);
+    return {
+      repo,
+      graph: g.ok && g.graph
+        ? {
+            commits: g.graph.commits.map((c) => ({
+              sha: c.sha,
+              short: c.short,
+              parents: c.parents,
+              author: c.author,
+              authorEmail: c.authorEmail,
+              date: c.date,
+              subject: c.subject,
+              state: c.state,
+            })),
+            branches: g.graph.branches,
+            // ⚠️ 后端没给 hasRemoteRefs 就按「没查过远端」处理，不能标「仅本地」
+            hasRemoteRefs: g.graph.hasRemoteRefs ?? false,
+          }
+        : null,
+      status: s.ok && s.status
+        ? {
+            branch: s.status.branch,
+            dirty: s.status.dirty,
+            dirtyCount: s.status.staged.length + s.status.unstaged.length + s.status.untracked.length,
+            ahead: s.status.ahead,
+            behind: s.status.behind,
+            // ⚠️ 无上游（新分支还没推过）时 ahead/behind 恒为 0 —— 不能只靠 ahead 判断能不能推
+            upstream: s.status.upstream ?? null,
+            commitCount: g.ok && g.graph ? g.graph.commits.length : 0,
+          }
+        : null,
+      attribution: a.ok && a.attribution ? a.attribution.bySha : {},
+      error: g.ok ? null : (g.error ?? '读提交图失败'),
+    };
+  }, []);
+
+  /**
+   * 刷新 GitHub 可用态（登录 / 联网 / gh 装没装）。
+   *
+   * ⚠️ 2026-12-10 R2 复审：原来只在挂载时查一次 —— 掉线再联网、或登录之后，
+   * 远端层和推送禁用状态不会自己恢复。现在：挂载、定时（60s）、窗口重新聚焦都刷。
+   *
+   * ⚠️ #4768②：并发请求会互相覆盖（定时 + 聚焦 + 操作后各来一次，慢的先发后到
+   * 就会把新状态盖回旧的）。这里用序号只认**最新一次**的结果，过期的直接丢。
+   */
+  const ghSeqRef = useRef(0);
+  const loadGh = useCallback(async () => {
+    const seq = ++ghSeqRef.current;
+    const r = await fetchGitHubStatus();
+    if (seq !== ghSeqRef.current) return; // 已经有人发起了更新的一次，我不覆盖
+    setGhStatus(r.ok && r.status ? r.status : null);
+  }, []);
+
+  useEffect(() => {
+    void loadGh();
+    const id = window.setInterval(() => void loadGh(), 60000);
+    const onFocus = () => void loadGh();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [loadGh]);
+
+
+  // 打开同步面板时查「所选分支」自己的状态与上游（#4751 / #4767①：不能看页面当前分支）
+  useEffect(() => {
+    if (!sync) {
+      setSyncUpstream(null);
+      setSyncStatus(null);
+      setSyncStatusError(null);
+      return;
+    }
+    const b = syncBranch ?? repoData.get(sync)?.status?.branch ?? '';
+    if (!b) {
+      setSyncUpstream(null);
+      setSyncStatus(null);
+      setSyncStatusError('认不出这条分支，先别推');
+      return;
+    }
+    let cancelled = false;
+    setSyncStatus(null);
+    setSyncStatusError(null);
+    void (async () => {
+      const r = await fetchGitBranchStatus(sync, b);
+      if (cancelled) return;
+      if (!r.ok || !r.status) {
+        // ⚠️ 读不到就**不推**：宁可笑话说「先等状态」，也不拿别的分支的数字去凑
+        setSyncStatus(null);
+        setSyncStatusError(r.error ?? '读不到这条分支的状态');
+        setSyncUpstream(null);
+        return;
+      }
+      setSyncStatus(r.status);
+      setSyncUpstream(r.status.upstream ?? null);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sync, syncBranch, repoData]);
+  /** 读每个已登记仓库的远端名（只读 git remote，不联网）。 */
+  const loadRemotes = useCallback(async () => {
+    const r = await fetchGitHubLinks();
+    if (!r.ok || !r.links) return;
+    const m = new Map<string, string[]>();
+    for (const l of r.links) {
+      m.set(
+        l.repo,
+        l.remotes.map((x) => x.name).filter((n) => n.length > 0),
+      );
+    }
+    setRemotesByRepo(m);
+  }, []);
+
+  const loadAll = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetchGitRepos();
+      // 顺手刷新 GitHub 可用态：掉线/恢复、登录/退出都在这里跟上
+      void loadGh();
+        // 远端名（推送要用）也一起刷
+        void loadRemotes();
       setLive(res.live);
       setRepos(res.repos);
-      if (res.live) {
-        const v = await fetchGitVersion();
-        setVersion(v.version ?? null);
+      if (!res.live) {
+        setRepoData(new Map());
+        return;
+      }
+      const v = await fetchGitVersion();
+      setVersion(v.version ?? null);
+
+      const results = await Promise.all(res.repos.map((r) => loadOne(r)));
+      setRepoData(new Map(results.map((r) => [r.repo.path, r])));
+
+      // 恢复合并态：**每次都查**（刷新、掉线恢复、重进页面都要能找到），
+      // 但不打扰已经打开的那个面板。关窗 ≠ 放弃合并，剩余 0 个文件也要能继续完成或取消。
+      const states = await Promise.all(res.repos.map((r) => fetchGitMergeState(r.path)));
+      for (let i = 0; i < states.length; i += 1) {
+        const st = states[i];
+        const s = st.ok ? st.state : undefined;
+        if (!s?.merging) continue;
+        const path = res.repos[i].path;
+        // 已经在看这个仓库的冲突面板就别重复设（会打断用户当前的编辑）
+        if (conflictRef.current?.repo === path) break;
+        setConflict({
+          repo: path,
+          source: s.source || '（未知）',
+          target: s.target || '（未知）',
+          files: s.conflicted,
+        });
+        onNotify(
+          s.conflicted.length > 0
+            ? `这个仓库还在合并中（还剩 ${s.conflicted.length} 个文件），已把冲突面板打开`
+            : '这个仓库还在合并中（文件都解完了，只差完成或取消），已把面板打开',
+        );
+        break;
       }
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [loadOne, loadGh]);
 
   useEffect(() => {
-    void loadRepos();
-  }, [loadRepos]);
+    void loadAll();
+  }, [loadAll]);
 
-  const loadGraph = useCallback(async (repo: string) => {
-    setGraphLoading(true);
+
+  // 首次使用 Git 板块须先登录 GitHub（#4698）：没登录就引导一次。
+  // 「暂不登录」只是关掉引导 —— 本地 Git 照常、远端层隐藏（#4690）。
+  useEffect(() => {
+    if (!ghStatus || !ghStatus.ghInstalled || ghStatus.loggedIn) return;
     try {
-      const [g, s] = await Promise.all([fetchGitGraph(repo, 200), fetchGitStatus(repo)]);
-      setGraph(g.ok ? (g.graph ?? null) : null);
-      setStatus(s.ok ? (s.status ?? null) : null);
-      if (!g.ok) onNotify(`读提交图失败：${g.error || '未知错误'}`);
-    } finally {
-      setGraphLoading(false);
+      if (window.localStorage.getItem('uc-git-gh-login-prompted') === '1') return;
+      window.localStorage.setItem('uc-git-gh-login-prompted', '1');
+    } catch {
+      // localStorage 不可用就每次都引导，不静默跳过
     }
-  }, [onNotify]);
+    setLoginOpen(true);
+  }, [ghStatus]);
 
-  const openRepoGraph = useCallback(
-    (repo: string) => {
-      setOpenRepo(repo);
-      setShow(null);
-      void loadGraph(repo);
-    },
-    [loadGraph],
-  );
+  /** 推送能不能用：未登录或断网就禁用（#4720「离线/未登录禁用」）。 */
+  const pushEnabled =
+    ghStatus?.ghInstalled === true && ghStatus.loggedIn === true && ghStatus.online === true;
+  const pushDisabledReason = !ghStatus
+    ? '正在确认 GitHub 状态…'
+    : !ghStatus.ghInstalled
+      ? '这台机器没找到 gh，推送不可用'
+      : !ghStatus.loggedIn
+        ? '还没登录 GitHub，不能推送'
+        : !ghStatus.online
+          ? '连不上 GitHub，不能推送'
+          : undefined;
+
+  /**
+   * 远端层的**身份键**：账号 + 联网态（断网/未登录就是 'off'）。
+   *
+   * ⚠️ #4768②：原来刷新只依赖「可用/不可用」这个布尔值 —— 从账号 A 切到 B，
+   * 布尔值一直是 true，effect 不重跑，画布上还挂着 A 的远端仓库。现在按身份键变。
+   */
+  const remoteKey = remoteLayerKey(ghStatus);
+  const remoteKeyRef = useRef(remoteKey);
+  remoteKeyRef.current = remoteKey;
+
+  /**
+   * 刷新远端层：按 remote URL 把本地仓库和远端仓库对上，
+   * 再把**没有本地副本**的本人远端仓库拉提交图摆上画布。
+   *
+   * 断网或未登录就整层隐藏（#4690：不删仓库、不退出账号）。
+   *
+   * ⚠️ #4768②：每个 await 之后都核对身份键 —— 换号/掉线期间返回的旧响应
+   * 一律丢弃，不能把上一个账号的数据（或空结果）盖到当前画布上。
+   */
+  const loadRemote = useCallback(async () => {
+    const key = remoteKey;
+    if (key === 'off') {
+      setRemoteGraphs(new Map());
+      return;
+    }
+    // 换号瞬间先清空，避免新号的画布上短暂挂着旧号的仓库
+    setRemoteGraphs(new Map());
+    const stale = () => remoteKeyRef.current !== key;
+    const [linksRes, reposRes] = await Promise.all([fetchGitHubLinks(), fetchGitHubRepos(50)]);
+    if (stale()) return;
+    const links = linksRes.ok && linksRes.links ? linksRes.links : [];
+    const mine = reposRes.ok && reposRes.repos ? reposRes.repos : [];
+    const linked = new Set<string>();
+    for (const l of links) {
+      for (const r of l.remotes) {
+        if (r.isGitHub && r.owner && r.repo) {
+          linked.add(`${r.owner.toLowerCase()}/${r.repo.toLowerCase()}`);
+        }
+      }
+    }
+    const pure = mine.filter((r) => !linked.has(r.nameWithOwner.toLowerCase()));
+    const graphs = new Map<string, GitHubRemoteGraph>();
+    // 一次最多拉 12 个，别把 GitHub 限流打爆
+    await Promise.all(
+      pure.slice(0, 12).map(async (r) => {
+        const g = await fetchGitHubRepoGraph(r.owner.login, r.name, 40);
+        if (g.ok && g.graph) graphs.set(remotePath(r.owner.login, r.name), g.graph);
+      }),
+    );
+    if (stale()) return;
+    setRemoteGraphs(graphs);
+  }, [remoteKey]);
+
+  useEffect(() => {
+    void loadRemote();
+  }, [loadRemote]);
+
+  /**
+   * 已添加的仓库实时更新（老大 2026-12-08 定案：「已添加进来的就实时更新」）。
+   *
+   * ⚠️ 静默刷新：不置 `loading`，否则刷新按钮一直转圈。也不跟手动的 loadAll 抢 ——
+   * 上一轮还没跑完就跳过这一轮。
+   */
+  const pollingRef = useRef(false);
+  const refreshSilently = useCallback(async () => {
+    if (pollingRef.current) return;
+    pollingRef.current = true;
+    try {
+      const res = await fetchGitRepos();
+      setLive(res.live);
+      // ⚠️ 2026-12-09 修：原先这里只刷 repoData，没刷 repos ——
+      // 画布是按 repos 列表去 repoData 里取数据的，仓库登记/卸掉之后列表还是挂载时那份，
+      // 取不到就一块都不画（表现：卸了真库、登记了测试库，画布空着）。
+      setRepos((prev) => {
+        const same =
+          prev.length === res.repos.length &&
+          prev.every((p, i) => p.path === res.repos[i].path && p.name === res.repos[i].name);
+        return same ? prev : res.repos;
+      });
+      if (!res.live) {
+        setRepoData(new Map());
+        return;
+      }
+      const results = await Promise.all(res.repos.map((r) => loadOne(r)));
+      setRepoData(new Map(results.map((r) => [r.repo.path, r])));
+    } finally {
+      pollingRef.current = false;
+    }
+  }, [loadOne]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => void refreshSilently(), 20000);
+    return () => window.clearInterval(id);
+  }, [refreshSilently]);
+
+  // ── 画布布局 ────────────────────────────────────────────────────────────
+
+  const { blocks } = useMemo(() => {
+    const inputs: Array<{
+      path: string;
+      name: string;
+      branch: string;
+      originNormalized?: string | null;
+      commits: CanvasCommit[];
+      branches: CanvasBranch[];
+      dirty: boolean;
+      dirtyCount: number;
+      hasRemoteRefs: boolean;
+      anchorX?: number;
+    }> = [];
+    for (const r of repos) {
+      const d = repoData.get(r.path);
+      if (!d || !d.graph) continue;
+      inputs.push({
+        path: r.path,
+        name: r.name,
+        branch: d.status?.branch ?? '',
+        originNormalized: r.originNormalized,
+        commits: d.graph.commits,
+        branches: d.graph.branches,
+        dirty: d.status?.dirty ?? false,
+        dirtyCount: d.status?.dirtyCount ?? 0,
+        hasRemoteRefs: d.graph.hasRemoteRefs,
+        // 右键新建/添加时记下的世界 x ——「从右键位置向右展开」（定案第 1 节）
+        anchorX: anchors[r.path],
+        // ⚠️ conflictTips 已删（dot #4653 / #4709）：它只用来在画布上画冲突方框，
+        //    方框整块废除了，冲突改走 ConflictDrawer 弹窗。
+      });
+    }
+    // 纯远端仓库（没有本地副本的本人远端仓库）：摆上画布，只画远端提交图。
+    // ⚠️ 断网 / 未登录时 remoteGraphs 是空的 ⇒ 整层隐藏（#4690）。
+    for (const [path, g] of remoteGraphs) {
+      const parsed = parseRemotePath(path);
+      if (!parsed) continue;
+      inputs.push({
+        path,
+        name: `${parsed.owner}/${parsed.name}`,
+        branch: g.branches[0]?.name ?? '',
+        originNormalized: null,
+        commits: g.commits.map((c) => ({
+          sha: c.sha,
+          short: c.short,
+          parents: c.parents,
+          author: c.author,
+          authorEmail: c.authorEmail,
+          date: c.date,
+          subject: c.subject,
+        })),
+        branches: g.branches.map((b) => ({
+          ref: `refs/heads/${b.name}`,
+          name: b.name,
+          head: b.head,
+          remote: false,
+        })),
+        dirty: false,
+        dirtyCount: 0,
+        // 远端视图本身就是远端，不存在「没查过远端」
+        hasRemoteRefs: true,
+      });
+    }
+    return layoutCanvas(inputs);
+  }, [repos, repoData, anchors, remoteGraphs]);
+
+  /** 归因合并表（悬浮署名用） */
+  const attributionBySha = useMemo(() => {
+    const merged: Record<string, GitAttributionBySha> = {};
+    for (const d of repoData.values()) Object.assign(merged, d.attribution);
+    return merged;
+  }, [repoData]);
+
+  // ── 添加 / 扫描 ─────────────────────────────────────────────────────────
 
   async function handleAdd() {
     const p = addPath.trim();
@@ -101,7 +617,25 @@ export function GitPage({ navCollapsed, onNotify }: GitPageProps) {
     }
     onNotify(`已添加仓库：${res.path}`);
     setAddPath('');
-    await loadRepos();
+    await loadAll();
+  }
+
+  /**
+   * 弹系统原生文件夹选择器，把选中的路径填进「手动添加」输入框（dot #4701）。
+   *
+   * ⚠️ 只填不提交：选完还得自己点「添加」。手填入口原样保留 —— 选择器调不起来时
+   *    （插件没注册、权限没放行、网页版）提示一声，输入框照样能打字。
+   */
+  async function handlePickFolder() {
+    setPicking(true);
+    try {
+      const picked = await pickFolder('选择要添加的 Git 仓库目录');
+      if (picked) setAddPath(picked);
+    } catch (e) {
+      onNotify(`调不起系统文件夹选择器：${e instanceof Error ? e.message : String(e)}（可以直接手填路径）`);
+    } finally {
+      setPicking(false);
+    }
   }
 
   async function handleScan() {
@@ -118,37 +652,114 @@ export function GitPage({ navCollapsed, onNotify }: GitPageProps) {
         return;
       }
       setScanResult(res.result);
-      onNotify(
-        `扫到 ${res.result.count} 个仓库${res.result.truncated ? '（达到上限，没扫完）' : ''}`,
-      );
+      onNotify(`扫到 ${res.result.count} 个仓库${res.result.truncated ? '（达到上限，没扫完）' : ''}`);
     } finally {
       setScanning(false);
     }
   }
 
-  async function handleOpenShow(sha: string) {
-    if (!openRepo) return;
-    setShowLoading(true);
+  async function handleClone() {
+    const url = cloneUrl.trim();
+    const dest = cloneDest.trim();
+    if (!url || !dest) {
+      onNotify('要填远端地址和克隆到哪个目录');
+      return;
+    }
+    setCloning(true);
     try {
-      const res = await fetchGitShow(openRepo, sha);
-      if (!res.ok || !res.show) {
-        onNotify(`读改动失败：${res.error || '未知错误'}`);
+      const res = await cloneGitRepo(url, dest);
+      if (!res.ok) {
+        onNotify(`克隆失败：${res.error || '未知错误'}`);
         return;
       }
-      setShow(res.show);
+      onNotify(`已克隆并登记：${res.path}${res.branch ? `（${res.branch}）` : ''}`);
+      setCloneUrl('');
+      setCloneDest('');
+      await loadAll();
     } finally {
-      setShowLoading(false);
+      setCloning(false);
     }
   }
 
-  // 扫描结果里已登记的路径要标出来，别让用户重复添加
-  const registeredSet = useMemo(
-    () => new Set(repos.map((r) => r.path.toLowerCase())),
-    [repos],
+  const registeredSet = useMemo(() => new Set(repos.map((r) => r.path.toLowerCase())), [repos]);
+
+  // ── 冲突处理（dot #4653 / #4709：冲突直接弹窗）──────────────────────────
+  //
+  // ⚠️ 2026-12-10 改：原来走「画布上画方框 + 节点抖动 + 点框里节点整份文件全选一边」，
+  //    那条路违反定案「不默认整份文件全选一边」。现在合并一出冲突就直接弹
+  //    ConflictDrawer —— 逐处选 A / 选 B / 自己改，全解完再「完成合并」。
+  //    画布不再画框、不再抖、不再锁节点；取消合并在弹窗里点。
+  //    「旧方框抖动废除」这条 #4653 也一并落实了。
+
+  // ── 拖拽结束：分支还是合并 ──────────────────────────────────────────────
+
+  /**
+   * 拖拽落点判定走纯函数 decideDrop（可证伪断言在 gitDropDecision.check.ts）。
+   *
+   * ⚠️ 要点：
+   *   · **跨仓库一律拒** —— 两个同源仓库（克隆/fork）有相同 SHA，不拦就会在自己库里
+   *     合并掉用户以为落到别的库的那一下（2026-12-10 复审点名的「跨库误拖」）；
+   *   · 落到谁身上谁接收：A 拖到 B ⇒ source=A、target=B；
+   *   · 后端 merge 要「当前就在 target 分支上」且 target 是分支名，所以落点必须是本地分支末端。
+   */
+  const handleDragEnd = useCallback(() => {
+    if (!drag) return;
+    const d = decideDrop({
+      dragKind: drag.kind === 'merge' ? 'merge' : 'branch',
+      fromRepo: drag.fromRepo,
+      fromSha: drag.fromSha,
+      targetRepo: drag.targetRepo ?? null,
+      targetSha: drag.targetSha ?? null,
+      branchesOf: (repo) => repoData.get(repo)?.graph?.branches ?? [],
+      commitsOf: (repo) => repoData.get(repo)?.graph?.commits ?? [],
+    });
+    if (d.kind === 'reject') {
+      onNotify(d.reason);
+    } else if (d.kind === 'branch') {
+      // 老大 2026-12-09 定案：松手弹**居中弹窗**「确定新建分支」（不是右侧抽屉）
+      setBranchCreate({ repo: d.repo, fromSha: d.fromSha });
+    } else if (d.kind === 'merge') {
+      setMergeConfirm({ repo: d.repo, source: d.source, target: d.target });
+    } else if (d.kind === 'merge-into-commit') {
+      // 落到历史中间节点：会**另建一条本地分支**再合并，原分支一动不动（定案 #4750）
+      setMergeIntoCommit({
+        repo: d.repo,
+        source: d.source,
+        targetSha: d.targetSha,
+        targetShort: d.targetShort,
+        // 复制改动要的是具体提交：就是被拖的这个节点
+        fromSha: drag.fromSha,
+      });
+    }
+    setDrag(null);
+  }, [drag, repoData, onNotify]);
+
+  /** 节点显示用：所属的本地分支名，没有就短 SHA */
+  const labelOfSha = useCallback(
+    (repo: string, sha: string): string => {
+      const branches = repoData.get(repo)?.graph?.branches ?? [];
+      const b = branches.find((x) => !x.remote && x.head === sha);
+      return b?.name ?? sha.slice(0, 7);
+    },
+    [repoData],
+  );
+  /**
+   * 某个提交上有哪些**本地分支末端**（多条时让用户选，见 #4777③）。
+   * 只认本地分支；远端跟踪分支不算「末端」。
+   */
+  const tipsAt = useCallback(
+    (repo: string, sha: string): string[] =>
+      (repoData.get(repo)?.graph?.branches ?? [])
+        .filter((b) => !b.remote && b.head === sha)
+        .map((b) => b.name),
+    [repoData],
   );
 
-  // 未提交改动的虚化节点（交接第 4 条：工作区有未提交改动时画一个虚化节点，悬停标「未提交」）
-  const dirtyCount = status ? status.staged.length + status.unstaged.length + status.untracked.length : 0;
+  // 拖拽结束要读最新的 drag，所以用 ref 存一份
+  const dragEndRef = useRef(handleDragEnd);
+  dragEndRef.current = handleDragEnd;
+
+  const anyDrawer = detail || uncommitted || sync;
 
   return (
     <div
@@ -158,356 +769,610 @@ export function GitPage({ navCollapsed, onNotify }: GitPageProps) {
         bottom: 16,
         left: leftOffset,
         right: 16,
-        overflowY: 'auto',
-        padding: '0 6px 84px',
+        overflow: 'hidden',
+        // ⚠️ 透明：让全局点阵透出来
+        background: 'transparent',
         zIndex: 'var(--z-page)',
         transition: 'left 0.26s var(--spring)',
       }}
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-        {/* 顶部状态条 */}
-        <section className="glass-island enter-top" style={{ padding: '14px 18px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            <FolderGit2 size={18} strokeWidth={1.8} />
-            <span style={{ fontSize: 14, fontWeight: 600 }}>Git 仓库</span>
-            {live === false && (
-              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                后端没启动 · 设 CONSOLE_ENABLE_GIT=1 后重启控制面
-              </span>
-            )}
-            {live && version && (
-              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                git {version}
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            className="ghost-btn"
-            disabled={loading}
-            aria-busy={loading}
-            onClick={() => void loadRepos()}
-          >
+      {/* 顶部状态条 —— ⚠️ 不用玻璃卡：玻璃卡会盖住全局点阵 */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          padding: '10px 16px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          zIndex: 'var(--z-page-sticky)',
+          background: 'transparent',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <FolderGit2 size={18} strokeWidth={1.8} />
+          <span style={{ fontSize: 14, fontWeight: 600 }}>Git 画布</span>
+          {live === false && (
+            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              后端没启动 · 设 CONSOLE_ENABLE_GIT=1 后重启控制面
+            </span>
+          )}
+          {live && version && (
+            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              git {version}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {/* GitHub 侧入口（2026-12-10）：搜索 / 本人远端仓库；远端层只在登录且联网时可用 */}
+          <button type="button" className="ghost-btn" onClick={() => setSearchOpen((v) => !v)}>
+            <Github size={14} strokeWidth={1.8} aria-hidden />
+            GitHub
+          </button>
+          <button type="button" className="ghost-btn" onClick={() => setLoginOpen(true)}>
+            {ghStatus?.loggedIn ? `@${ghStatus.login}` : '登录 GitHub'}
+          </button>
+          <button type="button" className="ghost-btn" disabled={loading} aria-busy={loading} onClick={() => void loadAll()}>
             <RefreshCw size={14} strokeWidth={1.8} className={loading ? 'uc-spin' : undefined} aria-hidden />
             {loading ? '刷新中…' : '刷新'}
           </button>
-        </section>
-
-        {/* 添加与扫描 */}
-        {live && (
-          <section className="glass-island enter-bottom" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 12, animationDelay: '0.04s' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input
-                className="mono"
-                value={addPath}
-                onChange={(e) => setAddPath(e.target.value)}
-                placeholder="手动添加：仓库目录的绝对路径"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleAdd();
-                }}
-                style={{
-                  flex: 1,
-                  padding: '6px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--surface-input)',
-                  border: '1px solid var(--border-glass)',
-                  fontSize: 12.5,
-                }}
-              />
-              <button type="button" className="primary-btn" onClick={() => void handleAdd()}>
-                添加
-              </button>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <input
-                className="mono"
-                value={scanRoot}
-                onChange={(e) => setScanRoot(e.target.value)}
-                placeholder="扫描起点（必填，不填不扫 —— 全盘扫描是显式操作）"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleScan();
-                }}
-                style={{
-                  flex: 1,
-                  padding: '6px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--surface-input)',
-                  border: '1px solid var(--border-glass)',
-                  fontSize: 12.5,
-                }}
-              />
-              <button
-                type="button"
-                className="ghost-btn"
-                disabled={scanning}
-                aria-busy={scanning}
-                onClick={() => void handleScan()}
-              >
-                <FolderSearch size={14} strokeWidth={1.8} aria-hidden />
-                {scanning ? '扫描中…' : '扫描'}
-              </button>
-            </div>
-            {scanResult && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                  扫到 {scanResult.count} 个仓库
-                  {scanResult.truncated && '（达到上限，没扫完）'}
-                </div>
-                {scanResult.repos.length === 0 ? (
-                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>这个目录下没找到 git 仓库</div>
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 220, overflowY: 'auto' }}>
-                    {scanResult.repos.map((r) => {
-                      const already = registeredSet.has(r.path.toLowerCase());
-                      return (
-                        <div
-                          key={r.path}
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            padding: '6px 10px',
-                            borderRadius: 'var(--radius-sm)',
-                            background: 'var(--surface-subtle)',
-                            border: '1px solid var(--hairline)',
-                            fontSize: 12,
-                          }}
-                        >
-                          <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }} title={r.path}>
-                            {r.path}
-                          </span>
-                          {already ? (
-                            <span style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>已登记</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="ghost-btn"
-                              style={{ flexShrink: 0 }}
-                              onClick={async () => {
-                                const res = await addGitRepo(r.path);
-                                if (res.ok) {
-                                  onNotify(`已添加：${res.path}`);
-                                  await loadRepos();
-                                } else {
-                                  onNotify(`添加失败：${res.error || '未知错误'}`);
-                                }
-                              }}
-                            >
-                              添加
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* 仓库块层级 */}
-        {live && repos.length === 0 && !loading && (
-          <section className="glass-island" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-            还没登记任何仓库 —— 上面手动添加，或填个目录扫描
-          </section>
-        )}
-
-        {live &&
-          repos.map((repo) => (
-            <section
-              key={repo.path}
-              className="glass-island glass-card-hover"
-              role="button"
-              tabIndex={0}
-              aria-label={`打开 ${repo.name} 的提交图`}
-              onClick={() => {
-                // 拖选文字时不触发打开（跟其他卡片一致的 APG disclosure 做法）
-                if ((window.getSelection()?.toString() ?? '').length > 0) return;
-                openRepoGraph(repo.path);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  openRepoGraph(repo.path);
-                }
-              }}
-              style={{ padding: '14px 18px', cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 8 }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                  <GitBranch size={14} strokeWidth={1.8} style={{ flexShrink: 0 }} />
-                  <span style={{ fontSize: 13.5, fontWeight: 600 }}>{repo.name}</span>
-                  {!repo.isRepo && (
-                    <span style={{ fontSize: 11, color: 'var(--accent-amber)' }}>不是 git 仓库</span>
-                  )}
-                </span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
-                  点开看提交图
-                </span>
-              </div>
-              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={repo.path}>
-                {repo.path}
-              </div>
-              {repo.originNormalized && (
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={repo.origin ?? ''}>
-                  origin：{repo.originNormalized}
-                </div>
-              )}
-            </section>
-          ))}
+        </div>
       </div>
 
-      {/* 单仓库展开：提交图画布 */}
-      {openRepo && (
+      {/* 添加与扫描 —— 同样不用玻璃卡 */}
+      {live && (
         <div
-          onClick={() => setOpenRepo(null)}
           style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'var(--backdrop-scrim)',
-            backdropFilter: 'blur(6px)',
-            zIndex: 'var(--z-modal)',
-            display: 'grid',
-            placeItems: 'center',
-            pointerEvents: 'auto',
+            position: 'absolute',
+            top: 56,
+            left: 0,
+            width: 420,
+            maxWidth: '92%',
+            padding: '10px 14px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            zIndex: 'var(--z-page-sticky)',
+            background: 'transparent',
           }}
         >
-          <div
-            className="glass-island-strong"
-            role="dialog"
-            aria-modal="true"
-            aria-label="提交图"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(1180px, 92vw)',
-              height: 'min(760px, 86vh)',
-              padding: 18,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 14, fontWeight: 600 }}>{openRepo.split(/[\\/]/).pop()}</span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {openRepo}
-                </span>
-              </span>
-              <button
-                type="button"
-                className="icon-btn hit-40"
-                aria-label="关闭提交图"
-                onClick={() => setOpenRepo(null)}
-              >
-                <X size={14} strokeWidth={1.8} />
-              </button>
-            </div>
-
-            {status && (
-              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-                <span>分支 {status.branch || '（未知）'}</span>
-                {status.upstream && <span>上游 {status.upstream}</span>}
-                {(status.ahead > 0 || status.behind > 0) && (
-                  <span>
-                    领先 {status.ahead} · 落后 {status.behind}
-                  </span>
-                )}
-                {dirtyCount > 0 && <span style={{ color: 'var(--accent-amber)' }}>未提交改动 {dirtyCount} 项</span>}
-              </div>
-            )}
-
-            <div style={{ flex: 1, minHeight: 0, position: 'relative' }}>
-              {graphLoading ? (
-                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
-                  正在读提交图…
-                </div>
-              ) : graph ? (
-                <GitGraphCanvas
-                  commits={graph.commits}
-                  branches={graph.branches}
-                  dirty={dirtyCount > 0}
-                  onOpenCommit={(sha) => void handleOpenShow(sha)}
-                />
-              ) : (
-                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 12.5 }}>
-                  读不到提交图
-                </div>
-              )}
-            </div>
-
-            {showLoading && (
-              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>正在读改动…</div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 双击看 diff */}
-      {show && (
-        <div
-          onClick={() => setShow(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'var(--backdrop-scrim)',
-            backdropFilter: 'blur(4px)',
-            zIndex: 'var(--z-modal-nested)',
-            display: 'grid',
-            placeItems: 'center',
-            pointerEvents: 'auto',
-          }}
-        >
-          <div
-            className="glass-island-strong"
-            role="dialog"
-            aria-modal="true"
-            aria-label="提交改动"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 'min(980px, 90vw)', maxHeight: '84vh', padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 13.5, fontWeight: 600 }}>{show.subject}</span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {show.short} · {show.author} · {show.date}
-                </span>
-              </span>
-              <button type="button" className="icon-btn hit-40" aria-label="关闭改动" onClick={() => setShow(null)}>
-                <X size={14} strokeWidth={1.8} />
-              </button>
-            </div>
-            {show.truncated && (
-              <div className="mono" style={{ fontSize: 11, color: 'var(--accent-amber)' }}>
-                ⚠️ 改动有 {show.totalBytes} 字节，这里只显示前 {show.patch.length} 字节（已截断）
-              </div>
-            )}
-            <pre
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
               className="mono"
+              value={addPath}
+              onChange={(e) => setAddPath(e.target.value)}
+              placeholder="手动添加：仓库目录的绝对路径"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleAdd();
+              }}
               style={{
                 flex: 1,
-                minHeight: 0,
-                overflow: 'auto',
-                margin: 0,
-                padding: 12,
+                minWidth: 0,
+                padding: '6px 10px',
                 borderRadius: 'var(--radius-sm)',
                 background: 'var(--surface-input)',
-                border: '1px solid var(--hairline)',
-                fontSize: 11.5,
-                lineHeight: 1.55,
-                whiteSpace: 'pre',
+                border: '1px solid var(--border-glass)',
+                fontSize: 12.5,
               }}
+            />
+            {/* 原生文件夹选择器（dot #4701）：只把选中的路径填进上面的输入框，不直接添加。
+                手填入口原样保留 —— 选择器调不起来时照样能打字。 */}
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ flexShrink: 0 }}
+              disabled={picking}
+              aria-busy={picking}
+              onClick={() => void handlePickFolder()}
             >
-              {show.patch || '（这次提交没有文本改动）'}
-            </pre>
+              <FolderOpen size={14} strokeWidth={1.8} aria-hidden />
+              {picking ? '选择中…' : '选择文件夹'}
+            </button>
+            <button type="button" className="primary-btn" style={{ flexShrink: 0 }} onClick={() => void handleAdd()}>
+              添加
+            </button>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
+              className="mono"
+              value={scanRoot}
+              onChange={(e) => setScanRoot(e.target.value)}
+              placeholder="扫描起点（必填，不填不扫）"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleScan();
+              }}
+              style={{
+                flex: 1,
+                padding: '6px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-input)',
+                border: '1px solid var(--border-glass)',
+                fontSize: 12.5,
+              }}
+            />
+            <button type="button" className="ghost-btn" disabled={scanning} aria-busy={scanning} onClick={() => void handleScan()}>
+              <FolderSearch size={14} strokeWidth={1.8} aria-hidden />
+              {scanning ? '扫描中…' : '扫描'}
+            </button>
+          </div>
+          {/* 克隆（2026-12-09 补）：远端地址 + 克隆到哪个目录，克隆完自动登记 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input
+              className="mono"
+              value={cloneUrl}
+              onChange={(e) => setCloneUrl(e.target.value)}
+              placeholder="克隆：远端地址（https / ssh / 本地路径）"
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: '6px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-input)',
+                border: '1px solid var(--border-glass)',
+                fontSize: 12.5,
+              }}
+            />
+            <input
+              className="mono"
+              value={cloneDest}
+              onChange={(e) => setCloneDest(e.target.value)}
+              placeholder="克隆到（绝对路径，目录得不存在或为空）"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void handleClone();
+              }}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                padding: '6px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-input)',
+                border: '1px solid var(--border-glass)',
+                fontSize: 12.5,
+              }}
+            />
+            <button type="button" className="ghost-btn" disabled={cloning} aria-busy={cloning} onClick={() => void handleClone()}>
+              {cloning ? '克隆中…' : '克隆'}
+            </button>
+          </div>
+          {scanResult && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                扫到 {scanResult.count} 个{scanResult.truncated && '（达到上限，没扫完）'}
+              </div>
+              {scanResult.repos.map((r) => (
+                <div
+                  key={r.path}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '4px 8px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--surface-subtle)',
+                    fontSize: 11.5,
+                  }}
+                >
+                  <span className="mono" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.path}>
+                    {r.path}
+                  </span>
+                  {registeredSet.has(r.path.toLowerCase()) ? (
+                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>已登记</span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      style={{ fontSize: 11, padding: '2px 8px' }}
+                      onClick={async () => {
+                        const res = await addGitRepo(r.path);
+                        if (res.ok) {
+                          onNotify(`已添加：${res.path}`);
+                          await loadAll();
+                        } else {
+                          onNotify(`添加失败：${res.error || '未知错误'}`);
+                        }
+                      }}
+                    >
+                      添加
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 画布 */}
+      <div style={{ position: 'absolute', inset: 0, paddingTop: 56 }}>
+        {live && repos.length === 0 && !loading && (
+          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+            还没登记任何仓库 —— 左上角手动添加，或填个目录扫描
+          </div>
+        )}
+        {live && blocks.length > 0 && (
+          <GitCanvas
+            blocks={blocks}
+            attributionBySha={attributionBySha}
+            selectedSha={selected?.sha ?? null}
+            onSelect={(repo, sha) => setSelected({ repo, sha })}
+            onOpenCommit={(repo, sha) => setDetail({ repo, sha })}
+            onOpenUncommitted={(repo) => setUncommitted(repo)}
+            onDragStart={setDrag}
+            onDragMove={setDrag}
+            onDragEnd={() => dragEndRef.current()}
+            onCheckoutBranch={(repo, name) => {
+              void (async () => {
+                const res = await tryCheckout(repo, name, actorOf(repo));
+                onNotify(res.message);
+                if (res.ok) await loadAll();
+              })();
+            }}
+            // 空白处右键「添加已有仓库」：路径由画布菜单给，登记还是走后端（定案第 1 节）
+            onAddRepo={(path, anchorX) => {
+              void (async () => {
+                const res = await addGitRepo(path);
+                if (res.ok) {
+                  const key = res.path ?? path;
+                  // 「从右键位置向右展开」：记下世界 x，下次排版从那儿开始
+                  setAnchors((prev) => ({ ...prev, [key]: anchorX }));
+                  onNotify(`已添加仓库：${key}`);
+                  await loadAll();
+                } else {
+                  onNotify(`添加失败：${res.error || '未知错误'}`);
+                }
+              })();
+            }}
+            onCreateRepo={(path, anchorX) => {
+              void (async () => {
+                const res = await createGitRepo(path);
+                if (res.ok) {
+                  const key = res.path ?? path;
+                  setAnchors((prev) => ({ ...prev, [key]: anchorX }));
+                  onNotify(`已新建仓库：${key}${res.branch ? `（${res.branch}）` : ''}`);
+                  await loadAll();
+                } else {
+                  onNotify(`新建失败：${res.error || '未知错误'}`);
+                }
+              })();
+            }}
+            onScanRoot={(root) => {
+              void (async () => {
+                const res = await scanGitRepos(root, 500);
+                if (!res.ok || !res.result) {
+                  onNotify(`扫描失败：${res.error || '未知错误'}`);
+                  return;
+                }
+                setScanResult(res.result);
+                onNotify(`扫到 ${res.result.count} 个仓库${res.result.truncated ? '（达到上限，没扫完）' : ''}`);
+              })();
+            }}
+            lockedRepo={lockedRepo}
+            onLockRepo={setLockedRepo}
+            // 推送在节点右键（#4720）：画布只报「点了推」，确认与执行都在同步面板里
+            // ⚠️ 必须把用户右键选的那条分支带出去：原来只带 repo，
+            //    同步面板就退回「当前分支」，推的和选的对不上（R3 复审第 1 项）
+            onPushBranch={(repo, branch) => {
+              setSyncBranch(branch);
+              setSync(repo);
+            }}
+            pushEnabled={pushEnabled}
+            pushDisabledReason={pushDisabledReason}
+            // 纯远端块的节点：打开外部仓库独立画布
+            onOpenRemote={(owner, name) => setExternalRepo({ owner, name })}
+            // 署名名字：成员卡当前称呼优先，退回名字快照
+            resolveActorName={resolveActorName}
+            // Shift+点第二个节点 → 对比/合并（#4751）；第一个节点用当前选中的那个
+            onShiftSelect={(repo, sha) => {
+              const first = selected;
+              if (!first) {
+                onNotify('先点一下起点节点，再按住 Shift 点第二个节点');
+                return;
+              }
+              if (first.repo !== repo) {
+                onNotify('两个节点必须在同一个仓库里');
+                return;
+              }
+              if (first.sha === sha) {
+                onNotify('两个节点是同一个提交');
+                return;
+              }
+              setCompare({ repo, aSha: first.sha, bSha: sha });
+            }}
+            // 右键「合并到…」：走同一条真链路（落到分支末端/历史提交由后端落定）
+            onMergeTo={(repo, branch) => setMergeTo({ repo, source: branch })}
+            onNotify={onNotify}
+          />
+        )}
+      </div>
+
+      {/*
+        锁定仓库后的侧栏常驻条（定案第 1 节「侧栏常驻当前仓库和『退出选择』」）。
+        锁定后只对这个仓库开放具体 Git 操作，其他仓库变灰且不可操作。
+      */}
+      {lockedRepo && (
+        <div
+          className="glass-island-strong"
+          style={{
+            position: 'absolute',
+            left: 16,
+            bottom: 16,
+            padding: '8px 12px',
+            borderRadius: 'var(--radius-control)',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            fontSize: 12.5,
+            zIndex: 'var(--z-page-float)',
+          }}
+        >
+          <span style={{ color: 'var(--text-muted)' }}>当前仓库</span>
+          <span className="mono" style={{ color: 'var(--text-primary)' }}>
+            {repos.find((r) => r.path === lockedRepo)?.name ?? lockedRepo}
+          </span>
+          <button type="button" className="ghost-btn" style={{ fontSize: 11.5, padding: '3px 10px' }} onClick={() => setLockedRepo(null)}>
+            退出选择
+          </button>
+        </div>
+      )}
+
+      {/* 悬浮时显示每个仓库的同步入口（⚠️ 冲突没处理掉之前不给同步：那是操作仓库） */}
+      {live && selected && !conflict && (
+        <button
+          type="button"
+          className="ghost-btn"
+          onClick={() => setSync(selected.repo)}
+          style={{ position: 'absolute', right: 16, top: 8, zIndex: 'var(--z-page-float)' }}
+        >
+          <Upload size={14} strokeWidth={1.8} aria-hidden />
+          同步
+        </button>
+      )}
+
+      {/* ⚠️ 底部操作提示删了（老大 2026-12-09：「怎么会有那么多废话解释」）。
+          交互方式不常驻显示。 */}
+
+      {/* 抽屉层 */}
+      {anyDrawer && (
+        <div style={{ position: 'absolute', inset: 0, zIndex: 'var(--z-panel)', pointerEvents: 'none' }}>
+          <div style={{ position: 'absolute', inset: 0, pointerEvents: 'auto' }}>
+            {detail && (
+              <CommitDetailDrawer
+                repo={detail.repo}
+                sha={detail.sha}
+                attribution={attributionBySha[detail.sha]}
+                resolveActorName={resolveActorName}
+                onClose={() => setDetail(null)}
+              />
+            )}
+            {uncommitted && (
+              <UncommittedDrawer
+                repo={uncommitted}
+                actor={actorOf(uncommitted)}
+                onClose={() => setUncommitted(null)}
+                onCommitted={() => void loadAll()}
+                onNotify={onNotify}
+              />
+            )}
+            {sync && (() => {
+              const d = repoData.get(sync);
+              // ⚠️ 2026-12-10 收口复审（#4749）：不能只取第一个远端 ——
+              // 当前分支的上游可能是别的远端（upstream 形如 `upstream/main`），按上游前缀匹配；
+              // 没上游才退回第一个远端。
+              // ⚠️ 用**所选分支**自己的上游（#4751 / #4767①），不看页面当前分支的 status
+              const upRemote = syncUpstream?.split('/')[0] ?? '';
+              const upstreamRemote =
+                upRemote && (remotesByRepo.get(sync) ?? []).includes(upRemote) ? upRemote : undefined;
+              const branchName = syncBranch ?? d?.status?.branch ?? '';
+              return (
+                <SyncDrawer
+                  repo={sync}
+                  branch={branchName}
+                  // ⚠️ 状态只认「这条分支自己的」；读不到就传 null，面板会停下不让推
+                  status={syncStatus && syncStatus.branch === branchName ? syncStatus : null}
+                  statusError={syncStatusError}
+                  actor={actorOf(sync)}
+                  pushEnabled={pushEnabled}
+                  pushDisabledReason={pushDisabledReason}
+                  remote={upstreamRemote ?? remotesByRepo.get(sync)?.[0]}
+                  noRemote={remotesByRepo.has(sync) && (remotesByRepo.get(sync)?.length ?? 0) === 0}
+                  onClose={() => {
+                    setSync(null);
+                    setSyncBranch(null);
+                  }}
+                  onDone={() => void loadAll()}
+                  onNotify={onNotify}
+                />
+              );
+            })()}
           </div>
         </div>
       )}
+
+      {/* 拖出分支松手后的居中弹窗（老大 2026-12-09 定案）。放最外层：盖在抽屉层之上 */}
+      {branchCreate && (
+        <BranchCreateModal
+          repo={branchCreate.repo}
+          fromSha={branchCreate.fromSha}
+          actor={actorOf(branchCreate.repo)}
+          onClose={() => setBranchCreate(null)}
+          onCreated={() => void loadAll()}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 合并确认：居中弹窗，取消 / 确定（老大 2026-12-09 定案） */}
+      {mergeConfirm && (
+        <MergeConfirmModal
+          repo={mergeConfirm.repo}
+          source={mergeConfirm.source}
+          target={mergeConfirm.target}
+          actor={actorOf(mergeConfirm.repo)}
+          onClose={() => setMergeConfirm(null)}
+          onMerged={() => void loadAll()}
+          onConflict={(files: string[]) => {
+            setConflict({
+              repo: mergeConfirm.repo,
+              source: mergeConfirm.source,
+              target: mergeConfirm.target,
+              files,
+            });
+            // 冲突直接弹窗（dot #4653 / #4709）：合并确认关掉，ConflictDrawer 顶上。
+            setMergeConfirm(null);
+            void loadAll();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 右键「合并到指定提交」：把源分支合到用户输入的提交上（#4751） */}
+      {mergeTo && (
+        <MergeToModal
+          repo={mergeTo.repo}
+          source={mergeTo.source}
+          tipsAt={(sha) => tipsAt(mergeTo.repo, sha)}
+          actor={actorOf(mergeTo.repo)}
+          onClose={() => setMergeTo(null)}
+          onMerged={() => void loadAll()}
+          onConflict={(files, targetShort) => {
+            setMergeTo(null);
+            setConflict({ repo: mergeTo.repo, source: mergeTo.source, target: targetShort, files });
+            void loadAll();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Shift 双选：对比 / 合并（#4751） */}
+      {compare && (
+        <CompareCommitsModal
+          repo={compare.repo}
+          aSha={compare.aSha}
+          bSha={compare.bSha}
+          tipsAt={(sha) => tipsAt(compare.repo, sha)}
+          aLabel={labelOfSha(compare.repo, compare.aSha)}
+          bLabel={labelOfSha(compare.repo, compare.bSha)}
+          actor={actorOf(compare.repo)}
+          onClose={() => setCompare(null)}
+          onMerged={() => void loadAll()}
+          onConflict={(files) => {
+            setCompare(null);
+            setConflict({
+              repo: compare.repo,
+              source: labelOfSha(compare.repo, compare.aSha),
+              target: labelOfSha(compare.repo, compare.bSha),
+              files,
+            });
+            void loadAll();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+      {/* 落到历史中间节点：会**另建一条本地分支**再合并，原分支一动不动（定案 #4750） */}
+      {mergeIntoCommit && (
+        <MergeIntoCommitModal
+          repo={mergeIntoCommit.repo}
+          source={mergeIntoCommit.source}
+          targetSha={mergeIntoCommit.targetSha}
+          targetShort={mergeIntoCommit.targetShort}
+          fromSha={mergeIntoCommit.fromSha}
+          actor={actorOf(mergeIntoCommit.repo)}
+          onClose={() => setMergeIntoCommit(null)}
+          onMerged={() => void loadAll()}
+          onConflict={(files) => {
+            setMergeIntoCommit(null);
+            setConflict({
+              repo: mergeIntoCommit.repo,
+              source: mergeIntoCommit.source,
+              target: mergeIntoCommit.targetShort,
+              files,
+            });
+            void loadAll();
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+
+      {/*
+        合并冲突：直接弹窗（dot #4653「有冲突直接弹窗」/ #4709）。
+        ⚠️ 画布上的方框、抖动、只读锁整块废除了 —— 这里是唯一入口。
+        逐处选 A / 选 B / 自己改；全解完点「完成合并」才长汇合节点；
+        点「取消合并」仓库回到合并前，节点回原位、不留合并节点（定案第 3 节）。
+      */}
+      {conflict && (
+        <ConflictDrawer
+          repo={conflict.repo}
+          source={conflict.source}
+          target={conflict.target}
+          conflicted={conflict.files}
+          actor={actorOf(conflict.repo)}
+          onClose={() => setConflict(null)}
+          onResolved={() => void loadAll()}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 切分支（任务二）：入口在画布右键节点菜单里，真正切的动作走 tryCheckout */}
+
+      {/* GitHub 搜索 / 本人远端仓库（远端层只在登录且联网时可用，#4690） */}
+      <GitHubSearchPanel
+        open={searchOpen}
+        status={ghStatus}
+        onClose={() => setSearchOpen(false)}
+        onOpen={(owner, name) => {
+          setSearchOpen(false);
+          setExternalRepo({ owner, name });
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* 外部仓库：独立画布 + 侧栏（信息 / Star / Issues / PR / Fork） */}
+      {externalRepo && (
+        <GitHubRepoView
+          owner={externalRepo.owner}
+          name={externalRepo.name}
+          status={ghStatus}
+          onClose={() => setExternalRepo(null)}
+          onForked={() => {
+            // Fork 完回到本人画布（#4720 / dot #4759）：不自动克隆到硬盘，
+            // 只刷新远端层让 fork 出现在画布上；要落到本地用现有的手动克隆入口。
+            void loadRemote();
+            setExternalRepo(null);
+            void loadGh();
+            setSearchOpen(true);
+          }}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* 首次登录引导（#4698）；「暂不登录」只是关掉，本地照常 */}
+      <GitHubLoginModal
+        open={loginOpen}
+        status={ghStatus}
+        onClose={() => setLoginOpen(false)}
+        onLoggedIn={(login) => {
+          setLoginOpen(false);
+          onNotify(`已登录 GitHub：${login || '（账号已就绪）'}`);
+          void loadGh();
+        }}
+      />
     </div>
   );
 }
 
-/** 提交节点悬停提示用（导出给画布复用）。 */
-export type { GitCommit };
+/** 切分支：dirty-worktree 要提示先提交或暂存，不替用户丢改动。 */
+export async function tryCheckout(
+  repo: string,
+  name: string,
+  actor: RepoActor | undefined,
+): Promise<{ ok: boolean; message: string }> {
+  if (!actor) {
+    return { ok: false, message: '没有成员卡认领这个仓库，不能切分支' };
+  }
+  const res = await checkoutGitBranch(repo, name, actor.id, actor.name);
+  if (res.ok) return { ok: true, message: `已切到 ${name}` };
+  return { ok: false, message: gitErrorText(res.code, res.error) };
+}

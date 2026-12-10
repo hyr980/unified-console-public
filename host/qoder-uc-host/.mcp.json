@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "unified-console": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": ["${QODER_PLUGIN_ROOT}/runtime/console-mcp-launcher.mjs"],
+      "timeout": 120000
+    },
+    "uc-host": {
+      "command": "${QODER_NODE_RUNTIME}",
+      "args": ["${QODER_PLUGIN_ROOT}/runtime/host-daemon.mjs"],
+      "timeout": 120000
+    }
+  }
+}

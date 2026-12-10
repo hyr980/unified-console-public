@@ -1,0 +1,2607 @@
+//! Git 写操作（提交 / 分支 / 合并 / 拉取 / 推送）与远端视图。
+//!
+//! 口径（2026-12-08/09 老大定案）：
+//!   · **保留 Git 默认行为**，不为画图效果硬造提交：快进合并只挪标签，不造 merge commit；
+//!   · **不自动 push、不自动强推**：push 只在被显式调用时跑，被拒就报原因；
+//!   · **不替用户丢改动**：有未提交改动挡住切换/合并时返回 `dirty-worktree`，不 stash、不 checkout -f。
+//!
+//! 所有函数都假设 `repo` 已经过 `resolve_registered` 校验（HTTP 层做），
+//! 这里只管「参数合法 + git 怎么调 + 输出怎么解」。
+
+use crate::validate::{check_branch_name, is_sha, safe_relpath};
+use crate::{attribution, gh, git};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::Path;
+
+/// 一条 git 命令的超时（秒）。
+///
+/// ⚠️ 写操作和联网操作都可能卡住等人点（2026-11-04 实撞的 GCM 弹窗）。
+/// `git()` 已经带 `-c credential.helper=` 和 `GIT_TERMINAL_PROMPT=0`，
+/// 但网络慢/远端不响应时仍会挂很久，所以这边额外加一层硬超时。
+pub const WRITE_TIMEOUT_SECS: u64 = 120;
+pub const NET_TIMEOUT_SECS: u64 = 180;
+
+/// 跑 git，超时就杀掉进程。
+///
+/// ⚠️ 并发排空 stdout / stderr 的实现在 `git::run_capture` 里 —— 这里只是把
+/// 环境（凭据、引号、提示）配好再交给它。**不要再自己写「先等进程退出再读管道」**：
+/// 输出超 64KB 时会互相卡死，把「输出大」误报成超时（2026-12-10 复审抓到的真问题）。
+fn run_with_timeout(cwd: &Path, args: &[String], timeout_secs: u64) -> Result<String, String> {
+    use std::time::Duration;
+
+    let bin = git::resolve_git_bin();
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.arg("-c").arg("credential.helper=");
+    // 跟 git::git 保持一致：不转义中文/空格文件名
+    cmd.arg("-c").arg("core.quotepath=false");
+    cmd.args(args);
+    cmd.current_dir(cwd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    // ⚠️ 票跟 `git::git()` 走同一条路（`gh auth token` → 子进程环境），
+    // 不在这里另起一套 —— 两套就是两个可能漏票的地方（设计说明第 2.2 节）。
+    cmd.env("MEM3_TOKEN", git::gh_token());
+    cmd.env("GIT_ASKPASS", std::env::var("CONSOLE_GIT_ASKPASS").unwrap_or_default());
+
+    match git::run_capture(&mut cmd, Duration::from_secs(timeout_secs)) {
+        Ok((code, out, err)) => {
+            if code == Some(0) {
+                Ok(out.trim_end().to_string())
+            } else {
+                let e = err.trim();
+                Err(if e.is_empty() {
+                    format!("git {:?} 退出码 {:?}", args.first(), code)
+                } else {
+                    e.to_string()
+                })
+            }
+        }
+        Err(git::RunFail::Spawn(e)) => Err(format!("跑 {bin} 失败：{e}")),
+        Err(git::RunFail::Timeout) => Err(format!("git 超时（{timeout_secs}s）：{:?}", args.first())),
+        Err(git::RunFail::Wait(e)) => Err(format!("等 {bin} 结束失败：{e}")),
+    }
+}
+
+fn a(s: &str) -> String {
+    s.to_string()
+}
+
+/// 当前分支名（真空 detached HEAD 返回空串）。
+///
+/// ⚠️ 2026-12-10 实测：**空仓（unborn HEAD，刚 `git init` 还没首笔提交）**时
+/// `rev-parse --abbrev-ref HEAD` 直接退出码 128（`ambiguous argument 'HEAD'`），
+/// 于是「新建仓库」会被误判成认不出分支。这种情况要退到
+/// `symbolic-ref --short HEAD`（空仓照样返回 `main`）—— 那不是 detached。
+/// 只有两种都拿不到时才是真 detached（返回空串，由调用方决定报错）。
+pub fn current_branch(repo: &Path) -> Result<String, String> {
+    if let Ok(raw) = git::git(repo, &[a("rev-parse"), a("--abbrev-ref"), a("HEAD")]) {
+        let t = raw.trim().to_string();
+        if !t.is_empty() && t != "HEAD" {
+            return Ok(t);
+        }
+    }
+    match git::git(repo, &[a("symbolic-ref"), a("--short"), a("HEAD")]) {
+        Ok(raw) => Ok(raw.trim().to_string()),
+        // 真 detached：两层都拿不到，如实返回空串，不编一个名字出来
+        Err(_) => Ok(String::new()),
+    }
+}
+
+/// `git rev-parse --verify <rev>^{commit}` —— 把「引用/短 SHA/分支名」解析成完整 SHA。
+///
+/// ⚠️ 结尾的 `^{commit}` 是必要的：不加的话 `rev-parse main` 对 tag 会返回 tag 对象 SHA，
+/// 后面的 `git commit` / `branch` 就指着个非提交对象。
+pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, String> {
+    let out = git::git(
+        repo,
+        &[
+            a("rev-parse"),
+            a("--verify"),
+            a("--quiet"),
+            format!("{rev}^{{commit}}"),
+        ],
+    )?;
+    let sha = out.trim().to_string();
+    if !is_sha(&sha) {
+        return Err(format!("认不出这个引用指向的提交：{rev}"));
+    }
+    Ok(sha)
+}
+
+/// `git status --porcelain` 里有没有未提交改动。
+pub fn is_dirty(repo: &Path) -> Result<bool, String> {
+    let raw = git::git(
+        repo,
+        &[
+            a("status"),
+            a("--porcelain=v1"),
+            a("-uall"),
+            a("--untracked-files=all"),
+        ],
+    )?;
+    Ok(!raw.trim().is_empty())
+}
+
+// ---------------------------------------------------------------- 新建仓库
+
+/// 从 `dir` 往上找，落在哪个 git 仓库里（任意一层有 `.git` 就是）。
+///
+/// 只认 `.git` 存在，不调 git —— 新建前要判「这个目录是不是已经在某个仓库里」，
+/// 调 git 反而会因为目录里还没仓库而报一堆无关的错。
+fn enclosing_repo(dir: &Path) -> Option<std::path::PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.join(".git").exists() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// 在**用户选定的空目录**里建一个新仓库（`git init`）。
+///
+/// dot #4712 口径，一条都不能松：
+///   · 只在**已存在且为空**的目录里执行 —— 不替用户建目录、不覆盖任何文件；
+///   · 目录非空就拒（已有仓库请走「添加已有仓库」，`/api/repos/add`）；
+///   · 落在任何 git 仓库里的路径一律拒（含宿主自己的检出），不给仓库里塞嵌套库；
+///   · 盘符根 / 没有父目录的路径拒；
+///   · **不做首提、不接远端** —— 只 `git init`，不改全局配置、不写任何提交。
+pub fn init_repo(dest: &Path) -> Result<Value, String> {
+    if dest.as_os_str().is_empty() {
+        return Err("要 path（新建到哪个目录）".to_string());
+    }
+    if !dest.is_absolute() {
+        return Err("path 要是绝对路径".to_string());
+    }
+    if !dest.exists() {
+        return Err(format!(
+            "目录不存在，请先选一个空目录（不替你建目录）：{}",
+            dest.display()
+        ));
+    }
+    if !dest.is_dir() {
+        return Err(format!("这不是目录：{}", dest.display()));
+    }
+    // 不覆盖：必须是空目录。已有仓库的目录里一定有 .git，也会被这条拦住。
+    {
+        let mut it = std::fs::read_dir(dest).map_err(|e| format!("读目录失败：{e}"))?;
+        if it.next().is_some() {
+            return Err(format!(
+                "目录不是空的，不往里建：{}（已有仓库请用「添加已有仓库」）",
+                dest.display()
+            ));
+        }
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "不能建在盘符根目录".to_string())?;
+    if !parent.exists() {
+        return Err(format!("父目录不存在：{}", parent.display()));
+    }
+    if let Some(top) = enclosing_repo(dest) {
+        return Err(format!(
+            "这个目录已经在 Git 仓库里（{}），不在仓库内新建 —— 用「添加已有仓库」",
+            top.display()
+        ));
+    }
+
+    run_with_timeout(dest, &[a("init")], WRITE_TIMEOUT_SECS)?;
+
+    // 空仓库没有提交，`rev-parse --abbrev-ref HEAD` 会报错；用 symbolic-ref 读 unborn 分支名。
+    let branch = git::git(
+        dest,
+        &[a("symbolic-ref"), a("--short"), a("HEAD")],
+    )
+    .unwrap_or_default();
+
+    Ok(json!({
+        "path": dest.to_string_lossy(),
+        "branch": branch,
+        "initialized": true,
+    }))
+}
+
+// ---------------------------------------------------------------- 提交
+
+/// 只提交勾选的路径。
+///
+/// ⚠️ 三条硬约束：
+///   1. **不默认全选**：`paths` 为空直接报错，绝不退化成 `git commit -a`。
+///   2. 每个路径都要过 `safe_relpath`（防 `../` 逃逸把仓外文件塞进提交）。
+///   3. 用 `git commit -- <paths>` 而不是 `git add`：只提交这些路径的**已跟踪改动**，
+///      不顺手把同目录的其它改动带进去。未被跟踪的新文件要先 `add` 才会进提交，
+///      这是 git 的语义，不是我们藏起来的行为。
+pub fn commit_paths(
+    repo: &Path,
+    paths: &[String],
+    message: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    if message.trim().is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    if paths.is_empty() {
+        return Err("要 paths（至少要勾一个文件）—— 不默认全选".to_string());
+    }
+    let mut rel: Vec<String> = Vec::new();
+    for p in paths {
+        let r = safe_relpath(repo, p)?;
+        if !rel.contains(&r) {
+            rel.push(r);
+        }
+    }
+
+    // ⚠️ detached HEAD 的检查必须**排在 `git add` 之前**：先 add 再报错，
+    // 就把用户的索引改了一半又什么都没做成（2026-12-09 自查发现）。
+    let branch = current_branch(repo).unwrap_or_default();
+    if branch.is_empty() {
+        return Err("当前是 detached HEAD，先切到分支再提交".to_string());
+    }
+
+    // 未跟踪的新文件：`git commit -- <path>` 对它们无效，必须先 add。
+    // ⚠️ 只 add 勾选的、且只 add 确实未跟踪的；已跟踪文件不动索引，
+    //    否则会把暂存区里别人的改动一起提交进去。
+    let untracked = untracked_among(repo, &rel)?;
+    if !untracked.is_empty() {
+        let mut args = vec![a("add"), a("--")];
+        args.extend(untracked.iter().cloned());
+        git::git(repo, &args)?;
+    }
+
+    let mut args = vec![a("commit"), a("-m"), message.to_string()];
+    args.push(a("--"));
+    args.extend(rel.iter().cloned());
+    if let Err(e) = run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS) {
+        // ⚠️ 提交失败就把自己 add 过的未跟踪文件退回未暂存状态：
+        // 失败的调用不该在用户索引里留痕（「没做成」和「做成了一半」要能区分）。
+        if !untracked.is_empty() {
+            let mut undo = vec![a("reset"), a("--quiet"), a("--")];
+            undo.extend(untracked.iter().cloned());
+            let _ = git::git(repo, &undo);
+        }
+        // git 在「这些路径没有改动」时退出码 1，报错文案是 "nothing to commit"
+        return Err(if e.contains("nothing to commit") || e.contains("no changes added") {
+            format!("勾选的文件没有可提交的改动：{e}")
+        } else {
+            e
+        });
+    }
+
+    let sha = resolve_commit(repo, "HEAD")?;
+    let short = git::git(repo, &[a("rev-parse"), a("--short"), a("HEAD")])
+        .unwrap_or_else(|_| sha.chars().take(7).collect());
+    // 合并真的完成了：**本仓库**的恢复信息留着没用了（分支本身保留，这是定案要的）
+    // ⚠️ 只清自己这一份：别的仓库可能正停在中间点合并里（定案 #4767②）
+    let _ = clear_pending_merge(attr_dir, repo);
+
+    // 归因：提交必须先记，记不进去就当失败处理（宁可报错也不要「悄悄没记上」）
+    let rec = attribution::commit_record(
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        &sha,
+        &branch,
+        message,
+    );
+    attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached()))?;
+
+    Ok(json!({
+        "sha": sha,
+        "short": short,
+        "branch": branch,
+        "paths": rel,
+        "attribution": rec,
+    }))
+}
+
+/// 勾选的路径里哪些是**未跟踪**的（`git ls-files --others --exclude-standard`）。
+fn untracked_among(repo: &Path, rel: &[String]) -> Result<Vec<String>, String> {
+    let raw = git::git(
+        repo,
+        &[
+            a("ls-files"),
+            a("--others"),
+            a("--exclude-standard"),
+            a("-z"),
+        ],
+    )?;
+    let set: HashSet<String> = raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    Ok(rel
+        .iter()
+        .filter(|r| set.contains(r.as_str()))
+        .cloned()
+        .collect())
+}
+
+// ---------------------------------------------------------------- 分支
+
+/// 从任意已有提交建分支。
+///
+/// `checkout=false` 时只建引用不切（`git branch name <sha>`），
+/// `checkout=true` 时切过去（`git checkout -b name <sha>`，改动被挡就报 dirty-worktree）。
+pub fn branch_create(
+    repo: &Path,
+    from_sha: &str,
+    name: &str,
+    checkout: bool,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    if !is_sha(from_sha) {
+        return Err(format!("fromSha 不是合法的提交号：{from_sha}"));
+    }
+    check_branch_name(repo, name)?;
+    let base = resolve_commit(repo, from_sha)?;
+
+    // 同名分支已存在：明确报出来，不偷偷覆盖（`git branch` 本身也会拒，但错误码要清楚）
+    if ref_exists(repo, &format!("refs/heads/{name}"))? {
+        return Err(format!("分支已存在：{name}"));
+    }
+
+    if checkout {
+        let args = vec![a("checkout"), a("-b"), name.trim().to_string(), base.clone()];
+        run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS).map_err(classify_checkout_err)?;
+    } else {
+        let args = vec![a("branch"), name.trim().to_string(), base.clone()];
+        run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+    }
+
+    let rec = attribution::op_record(
+        if checkout { "branch-create-checkout" } else { "branch-create" },
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        name.trim(),
+        json!({ "fromSha": base }),
+    );
+    // 分支建都建了，归因记失败不该让操作显示失败；但要如实回执
+    let attr_error = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached())).err();
+
+    Ok(json!({
+        "branch": name.trim(),
+        "fromSha": base,
+        "checkedOut": checkout,
+        "attribution": rec,
+        "attributionError": attr_error,
+    }))
+}
+
+/// 切分支。
+///
+/// ⚠️ **不替用户丢改动**：有未提交改动挡住切换时返回以 `dirty-worktree` 开头的错误，
+/// 不 `stash`、不 `-f`、不 `checkout -- .`。用户可以自己处理完再来切。
+pub fn branch_checkout(
+    repo: &Path,
+    name: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    check_branch_name(repo, name)?;
+    if !ref_exists(repo, &format!("refs/heads/{name}"))? {
+        return Err(format!("分支不存在：{name}"));
+    }
+    let prev = current_branch(repo).unwrap_or_default();
+    let args = vec![a("checkout"), name.trim().to_string()];
+    run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS).map_err(classify_checkout_err)?;
+
+    let head = resolve_commit(repo, "HEAD").unwrap_or_default();
+    let rec = attribution::op_record(
+        "branch-checkout",
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        name.trim(),
+        json!({ "from": prev, "head": head }),
+    );
+    let attr_error = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached())).err();
+    Ok(json!({
+        "branch": name.trim(),
+        "previous": prev,
+        "head": head,
+        "attribution": rec,
+        "attributionError": attr_error,
+    }))
+}
+
+/// 把 git checkout 的失败分类。
+///
+/// ⚠️ 文案判据是 git 的稳定输出（`error: Your local changes to the following files
+/// would be overwritten by checkout`），所以这里**只做前缀标记**，路由层再翻成
+/// `dirty-worktree` 错误码；认不出来就原样往上抛，不硬套分类。
+fn classify_checkout_err(e: String) -> String {
+    let low = e.to_lowercase();
+    if low.contains("would be overwritten by checkout")
+        || low.contains("local changes to the following files")
+        || low.contains("please commit your changes or stash them")
+    {
+        format!("dirty-worktree\u{1f}{e}")
+    } else {
+        e
+    }
+}
+
+fn ref_exists(repo: &Path, full_ref: &str) -> Result<bool, String> {
+    git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), full_ref.to_string()],
+    )
+    .map(|_| true)
+    .or_else(|_| Ok::<bool, String>(false))
+}
+
+// ---------------------------------------------------------------- 合并
+
+/// 合并预览（**只读**，不改任何东西）。
+///
+/// 用 `git log target..source` 拿要进来的提交、`git diff --name-status target...source`
+/// 拿受影响文件（三点：从共同祖先算起，跟真实合并会改的东西一致）。
+pub fn merge_preview(repo: &Path, source: &str, target: &str) -> Result<Value, String> {
+    check_branch_name(repo, source)?;
+    check_branch_name(repo, target)?;
+    let src = resolve_commit(repo, source.trim())?;
+    let dst = resolve_commit(repo, target.trim())?;
+
+    // 已经包含：source 是 target 的祖先 → 无事可做
+    let already = git::git(
+        repo,
+        &[a("merge-base"), a("--is-ancestor"), src.clone(), dst.clone()],
+    )
+    .is_ok();
+
+    // 快进判据：target 是 source 的祖先（且不是同一提交），git 会直接挪标签
+    let fast_forward = !already
+        && src != dst
+        && git::git(
+            repo,
+            &[a("merge-base"), a("--is-ancestor"), dst.clone(), src.clone()],
+        )
+        .is_ok();
+
+    let commits = if already {
+        Vec::new()
+    } else {
+        let raw = git::git(
+            repo,
+            &[
+                a("log"),
+                "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s".to_string(),
+                format!("{dst}..{src}"),
+            ],
+        )
+        .unwrap_or_default();
+        parse_commit_lines(&raw)
+    };
+
+    let files = if already {
+        Vec::new()
+    } else {
+        let raw = git::git(
+            repo,
+            &[
+                a("diff"),
+                a("--name-status"),
+                format!("{dst}...{src}"),
+            ],
+        )
+        .unwrap_or_default();
+        parse_name_status(&raw)
+    };
+
+    Ok(json!({
+        "source": source.trim(),
+        "target": target.trim(),
+        "sourceSha": src,
+        "targetSha": dst,
+        "commits": commits,
+        "files": files,
+        "alreadyUpToDate": already,
+        "fastForward": fast_forward,
+    }))
+}
+
+fn parse_commit_lines(raw: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split('\u{1f}').collect();
+        if f.len() < 5 {
+            continue;
+        }
+        out.push(json!({
+            "sha": f[0], "short": f[1], "author": f[2], "date": f[3], "subject": f[4],
+        }));
+    }
+    out
+}
+
+fn parse_name_status(raw: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.split('\t');
+        let Some(code) = parts.next() else { continue };
+        let Some(first_path) = parts.next() else { continue };
+        // ⚠️ 改名/复制是 `R100\told\tnew` / `C100\told\tnew`：**旧路径在前、新路径在后**。
+        //    2026-12-10 复审抓到的真问题：原来把第一个路径当 new、第二个当 old，
+        //    结果 path 和 oldPath 整个颠倒（画布上会把旧文件当成新文件、新文件当成删除源）。
+        let (old_path, new_path) = if code.starts_with('R') || code.starts_with('C') {
+            (
+                Some(first_path.replace('\\', "/")),
+                parts
+                    .next()
+                    .map(|s| s.replace('\\', "/"))
+                    .unwrap_or_else(|| first_path.replace('\\', "/")),
+            )
+        } else {
+            (None, first_path.replace('\\', "/"))
+        };
+        out.push(json!({
+            "status": code.chars().next().unwrap_or('?').to_string(),
+            "path": new_path,
+            "oldPath": old_path,
+        }));
+    }
+    out
+}
+
+/// 合并的三种结局。
+#[derive(Debug)]
+pub enum MergeOutcome {
+    /// 合并成功（含快进 / 已是最新）
+    Done(Value),
+    /// 冲突，工作区里留了冲突标记，等 `/api/merge/resolve`
+    Conflict(Value),
+}
+
+/// 把 source 合进 target。
+///
+/// ⚠️ 保留 Git 默认行为：能快进就快进（只挪 target 标签，**不造 merge commit**），
+/// 不能快进才产生合并提交。这里不传 `--no-ff`、不传 `--ff-only`。
+///
+/// 前置条件：当前必须在 `target` 分支上（合并是「更新接收方」，source 不动）。
+pub fn merge(
+    repo: &Path,
+    source: &str,
+    target: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<MergeOutcome, String> {
+    check_branch_name(repo, source)?;
+    check_branch_name(repo, target)?;
+    let cur = current_branch(repo)?;
+    if cur.is_empty() {
+        return Err(format!(
+            "当前是 detached HEAD，先切到 {target} 再合并（不替你切）"
+        ));
+    }
+    if !cur.eq_ignore_ascii_case(target.trim()) {
+        return Err(format!("当前在 {cur}，要合并进来的目标分支是 {target}，先切过去"));
+    }
+    // ⚠️ 不替用户丢改动：工作区脏就不合（合并会写文件，冲突时更难收拾）
+    if is_dirty(repo)? {
+        return Err("dirty-worktree\u{1f}工作区有未提交改动，先提交或自己处理好再合并".to_string());
+    }
+    let src = resolve_commit(repo, source.trim())?;
+    let before = resolve_commit(repo, "HEAD")?;
+
+    let args = vec![
+        a("merge"),
+        a("--no-edit"),
+        source.trim().to_string(),
+    ];
+    match run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS) {
+        Ok(_) => {
+            let after = resolve_commit(repo, "HEAD").unwrap_or_default();
+            // 快进：提交号变了但没产生新提交（合并后 HEAD 就是 source 的 SHA）
+            let ff = after == src && before != src;
+            let rec = attribution::op_record(
+                "merge",
+                &repo.to_string_lossy(),
+                agent_id,
+                agent_name,
+                target.trim(),
+                json!({ "source": source.trim(), "from": before, "to": after, "fastForward": ff }),
+            );
+            let attr_error = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached())).err();
+            // ⚠️ 2026-12-10 R3 复审：**非快进**合并会真的生成一个合并提交（after != before），
+            //    原来只记了 op 记录 —— 画布上那颗新合并节点按 commit 记录查，会显示「操作者未知」。
+            //    只在真长出提交时补一条 commit 记录；快进没有新提交，绝不冒记。
+            let created_merge_commit = !ff && before != after && !after.is_empty();
+            if created_merge_commit {
+                let crec = attribution::commit_record(
+                    &repo.to_string_lossy(),
+                    agent_id,
+                    agent_name,
+                    &after,
+                    target.trim(),
+                    "合并提交",
+                );
+                let _ = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(crec.clone(), &gh::current_login_cached()));
+            }
+            Ok(MergeOutcome::Done(json!({
+                "target": target.trim(),
+                "source": source.trim(),
+                "before": before,
+                "after": after,
+                "fastForward": ff,
+                "createdCommit": created_merge_commit,
+                "alreadyUpToDate": before == after,
+                "attribution": rec,
+                "attributionError": attr_error,
+            })))
+        }
+        Err(e) => {
+            let conflicted = conflicted_paths(repo).unwrap_or_default();
+            if !conflicted.is_empty() || e.to_lowercase().contains("conflict") {
+                // 冲突：合并**没有回滚**，留在 MERGING 状态等用户逐个解
+                Ok(MergeOutcome::Conflict(json!({
+                    "target": target.trim(),
+                    "source": source.trim(),
+                    "before": before,
+                    "conflicted": conflicted,
+                    "message": e,
+                })))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 「历史中间点合并」：以 `target_sha` 为起点**另建一条新的本地分支**并合并（定案 #4750）。
+///
+/// 为什么必须新建分支：在历史提交上直接合并只会得到**游离**提交（不在任何 ref 上），
+/// 图接口看不到它，刷新就消失。定案因此定为「真建本地分支」——新分支持久存在、
+/// 原分支及其后续提交一动不动、也不碰远端。
+///
+/// 冲突时保留 MERGING 等用户逐处解；恢复信息写进 `<git_dir>/pending-merge.json`，
+/// 这样「取消合并」能把临时分支删掉并切回原分支，不留残留。
+pub fn merge_into_commit(
+    repo: &Path,
+    target_sha: &str,
+    source: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+    target_branch: Option<&str>,
+) -> Result<MergeOutcome, String> {
+    // 同 cherry-pick：先看有没有没解完的操作，再看工作区脏不脏（#4777④）
+    let in_progress = conflict_operation_kind(repo);
+    if !in_progress.is_empty() {
+        return Err(format!(
+            "conflict-pending\u{1f}现在停在一笔没解完的{op}里，先完成或取消它，再合到别处",
+            op = if in_progress == "cherry-pick" { " cherry-pick" } else { " 合并" }
+        ));
+    }
+    check_branch_name(repo, source)?;
+    if is_dirty(repo)? {
+        return Err("dirty-worktree\u{1f}工作区有未提交改动，先提交或自己处理好再合并".to_string());
+    }
+    let original = current_branch(repo)?;
+    if original.is_empty() {
+        return Err("当前是 detached HEAD，先切到一条分支上；中间点合并要能切回来".to_string());
+    }
+    let target = resolve_commit(repo, target_sha.trim())?;
+    let short = target.chars().take(7).collect::<String>();
+
+    // ⚠️ 定案 #4767③：**不能无条件建临时分支**。两种情形要先分出去：
+    //   1. source 已经是 target 的祖先 → 合了也不会产生任何提交，建分支只会留一条空壳；
+    //   2. target 正好是某条正经本地分支的末端 → 那是「普通合并」，走 merge()
+    //      （能快进就快进），不该在它旁边再造一条 uc-merge/* 分支。
+    let src_sha = resolve_commit(repo, source.trim())?;
+    if is_ancestor(repo, &src_sha, &target) {
+        return Ok(MergeOutcome::Done(json!({
+            "alreadyMerged": true,
+            "mode": "noop",
+            "target": target,
+            "source": source.trim(),
+            "createdBranch": false,
+            "message": format!("{} 已经在目标提交里了，不需要再合并", source.trim()),
+        })));
+    }
+    if let Some(tip) = resolve_target_branch(repo, &target, target_branch)? {
+        let outcome = merge(repo, source.trim(), &tip, agent_id, agent_name, attr_dir)?;
+        // 打上「这是普通合并」的标记：前端据此说「合进了哪条分支」，
+        // 而不是「新建了哪条临时分支」。
+        let tag = |mut v: Value| -> Value {
+            if let Some(o) = v.as_object_mut() {
+                o.insert("mode".to_string(), json!("branch"));
+                o.insert("targetBranch".to_string(), json!(tip));
+                o.insert("createdBranch".to_string(), json!(false));
+            }
+            v
+        };
+        return Ok(match outcome {
+            MergeOutcome::Done(v) => MergeOutcome::Done(tag(v)),
+            MergeOutcome::Conflict(v) => MergeOutcome::Conflict(tag(v)),
+        });
+    }
+
+    // 新分支名：`uc-merge/<source>-into-<短 sha>`，重名加序号（不覆盖已有分支）
+    let src_tag = source
+        .trim()
+        .replace(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'), "-");
+    let base = format!("uc-merge/{src_tag}-into-{short}");
+    let mut branch = base.clone();
+    let mut n = 2;
+    while git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), format!("refs/heads/{branch}")]).is_ok() {
+        branch = format!("{base}-{n}");
+        n += 1;
+        if n > 200 {
+            return Err("新分支名撞太多次，先自己清理一下 uc-merge/* 分支".to_string());
+        }
+    }
+
+    // 从目标提交建分支并切过去
+    git::git(repo, &[a("branch"), branch.clone(), target.clone()])?;
+    if let Err(e) = git::git(repo, &[a("checkout"), branch.clone()]) {
+        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+        return Err(format!("切到新分支 {branch} 失败：{e}"));
+    }
+
+    // 先把恢复信息落盘（冲突/意外失败时才能回原状）
+    // ⚠️ 写不进去就当真失败处理：切到临时分支了却没记住怎么回去，就是把用户困在里面。
+    let state = json!({
+        "repo": repo.to_string_lossy(),
+        "newBranch": branch,
+        "originalBranch": original,
+        "target": target,
+        "source": source.trim(),
+    });
+    if let Err(e) = write_pending_merge(attr_dir, repo, &state) {
+        let _ = git::git(repo, &[a("checkout"), original.clone()]);
+        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+        return Err(e);
+    }
+
+    let before = resolve_commit(repo, "HEAD").unwrap_or_default();
+    // ⚠️ 必须 `--no-ff`：新分支是从 target 这个历史点拉出来的，target 本身就是 source 的祖先，
+    // 默认会**快进**（新分支直接指到 source 的末端），既没有合并提交、也看不到「汇入中间点」这件事。
+    // 「普通分支末端合并规则不变（能快进就快进）」只约束原来的 merge()，这条新路径另算。
+    match run_with_timeout(
+        repo,
+        &[
+            a("merge"),
+            a("--no-ff"),
+            a("--no-edit"),
+            source.trim().to_string(),
+        ],
+        WRITE_TIMEOUT_SECS,
+    ) {
+        Ok(_) => {
+            let after = resolve_commit(repo, "HEAD").unwrap_or_default();
+            let src = resolve_commit(repo, source.trim()).unwrap_or_default();
+            let ff = !src.is_empty() && after == src && before != src;
+            // 真实新提交要记操作人（定案 #4694）；快进没有新提交就不记
+            if !after.is_empty() && after != before {
+                let crec = attribution::commit_record(
+                    &repo.to_string_lossy(),
+                    agent_id,
+                    agent_name,
+                    &after,
+                    &branch,
+                    "合并提交",
+                );
+                let _ = attribution::append_for_repo(
+                    attr_dir,
+                    &repo.to_string_lossy(),
+                    &attribution::attach_account(crec, &gh::current_login_cached()),
+                );
+            }
+            // 合并成了：本仓库的恢复信息可以清了。
+            // 清不掉不能一声不响（#4777④）：带上 cleanupWarning，让人知道还留着旧状态
+            let cleanup_warning = clear_pending_merge(attr_dir, repo).err();
+            Ok(MergeOutcome::Done(json!({
+                "newBranch": branch,
+                "originalBranch": original,
+                "target": target,
+                "source": source.trim(),
+                "before": before,
+                "after": after,
+                "fastForward": ff,
+                "createdBranch": true,
+                "cleanupWarning": cleanup_warning,
+            })))
+        }
+        Err(e) => {
+            let conflicted = conflicted_paths(repo).unwrap_or_default();
+            if !conflicted.is_empty() || e.to_lowercase().contains("conflict") {
+                // 留 MERGING 等用户逐处解；pending 文件保留，取消时据此回原状
+                Ok(MergeOutcome::Conflict(json!({
+                    "newBranch": branch,
+                    "originalBranch": original,
+                    "target": target,
+                    "source": source.trim(),
+                    "conflicted": conflicted,
+                    "message": e,
+                    "createdBranch": true,
+                })))
+            } else {
+                // 真失败：回原分支、删新分支，不留残留
+                let _ = git::git(repo, &[a("merge"), a("--abort")]);
+                let _ = git::git(repo, &[a("checkout"), original.clone()]);
+                let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+                let _ = clear_pending_merge(attr_dir, repo);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 取消合并（带「临时分支」感知）：回到原分支、删掉 `uc-merge/*` 临时分支。
+///
+/// ⚠️ 普通合并时行为不变（只 `merge --abort`）；只有存在本库的恢复信息
+/// 且当前就在那条临时分支上，才额外切回原分支并删分支。
+///
+/// ⚠️ 取消失败必须**保留恢复信息并如实报错**（定案 #4767②）：
+/// 回不去原分支还清掉记录，等于把用户和临时分支一起丢在那儿 —— 那种「成功」是假的。
+///
+/// ⚠️ 定案 #4777②：删临时分支失败时**不能说删掉了**。处理方式：
+/// 已经回到原分支就算取消成功，但 `deletedBranch` 留空、`pendingBranch` 带出没删掉的那条、
+/// 恢复信息**保留**，下次再点取消可以重试清理；状态看不清（不在临时分支上）就不冒险删。
+pub fn merge_abort_full(repo: &Path, attr_dir: &Path) -> Result<Value, String> {
+    if !is_conflict_operation(repo) {
+        // 没在合并也可能有待收拾的临时分支（比如上次异常退出、或删分支失败过）
+        let Some(st) = read_pending_merge(attr_dir, repo) else {
+            return Err("现在没有正在进行的合并".to_string());
+        };
+        let cur = current_branch(repo).unwrap_or_default();
+        let newb = st.get("newBranch").and_then(|v| v.as_str()).unwrap_or("");
+        let orig = st.get("originalBranch").and_then(|v| v.as_str()).unwrap_or("");
+        if newb.is_empty() || orig.is_empty() {
+            return Err("恢复信息不完整（缺 newBranch / originalBranch），不自动删任何分支".to_string());
+        }
+        if !cur.eq_ignore_ascii_case(newb) {
+            // 状态看不清：不在临时分支上，删分支可能删错东西，保留记录
+            return Ok(json!({
+                "aborted": false,
+                "pendingBranch": newb,
+                "restoredBranch": cur,
+                "warning": format!(
+                    "当前在 {cur} 而不是临时分支 {newb}，没删任何分支；恢复信息保留，确认后再处理"
+                ),
+            }));
+        }
+        // 回不去就报错，恢复信息留着（下次还能再试）
+        git::git(repo, &[a("checkout"), orig.to_string()])?;
+        return match git::git(repo, &[a("branch"), a("-D"), newb.to_string()]) {
+            Ok(_) => {
+                clear_pending_merge(attr_dir, repo)?;
+                Ok(json!({
+                    "aborted": true,
+                    "restoredBranch": orig,
+                    "deletedBranch": newb,
+                }))
+            }
+            Err(e) => Ok(json!({
+                "aborted": true,
+                "restoredBranch": orig,
+                "deletedBranch": "",
+                "pendingBranch": newb,
+                "warning": format!("已回到 {orig}，但临时分支 {newb} 没删掉（{e}）；记录已保留，可再点一次取消重试"),
+            })),
+        };
+    }
+    // 冲突可能是普通合并，也可能是 cherry-pick —— 用对应的 --abort
+    let kind = conflict_operation_kind(repo);
+    if kind == "cherry-pick" {
+        run_with_timeout(repo, &[a("cherry-pick"), a("--abort")], WRITE_TIMEOUT_SECS)?;
+    } else {
+        run_with_timeout(repo, &[a("merge"), a("--abort")], WRITE_TIMEOUT_SECS)?;
+    }
+    let mut restored = String::new();
+    let mut deleted = String::new();
+    let mut pending_branch = String::new();
+    let mut warning: Option<String> = None;
+    if let Some(st) = read_pending_merge(attr_dir, repo) {
+        let newb = st.get("newBranch").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let orig = st.get("originalBranch").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cur = current_branch(repo).unwrap_or_default();
+        if !newb.is_empty() && cur.eq_ignore_ascii_case(&newb) && !orig.is_empty() {
+            // 切不回原分支就**保留**恢复信息并报错（`?` 直接抛出）
+            git::git(repo, &[a("checkout"), orig.clone()])?;
+            match git::git(repo, &[a("branch"), a("-D"), newb.clone()]) {
+                Ok(_) => {
+                    restored = orig;
+                    deleted = newb;
+                }
+                Err(e) => {
+                    // 取消本身成了（已回原分支），但临时分支没删掉：如实报告，记录留着
+                    restored = orig;
+                    pending_branch = newb;
+                    warning = Some(format!("已回到原分支，但临时分支没删掉：{e}；记录保留，可再点一次取消重试"));
+                }
+            }
+        }
+    }
+    // 只有「该删的都删掉了」才清记录
+    if pending_branch.is_empty() {
+        clear_pending_merge(attr_dir, repo)?;
+    }
+    let head = resolve_commit(repo, "HEAD").unwrap_or_default();
+    Ok(json!({
+        "aborted": true,
+        "head": head,
+        "restoredBranch": restored,
+        "deletedBranch": deleted,
+        "pendingBranch": pending_branch,
+        "warning": warning,
+    }))
+}
+
+/// 「进行中合并」的恢复文件放哪个目录（与归因记录分开，别混在一起）。
+const PENDING_DIR: &str = "pending-merge";
+
+/// 某个仓库的合并恢复文件路径。
+///
+/// ⚠️ 定案 #4767②：原来是**所有仓库共用一个** `<git_dir>/pending-merge.json`。
+/// 那意味着在 A 库做中间点合并、这时在 B 库提交一次，`commit_paths` 会把 A 库的
+/// 恢复记录删掉 —— A 库取消合并时就找不到临时分支、切不回原分支了。
+/// 现在按仓库（路径规范化 + 哈希）各存一份，互不干扰。
+pub fn pending_merge_path(attr_dir: &Path, repo: &Path) -> std::path::PathBuf {
+    attr_dir
+        .join(PENDING_DIR)
+        .join(format!("{}.json", attribution::repo_slug(&repo.to_string_lossy())))
+}
+
+/// 落盘恢复信息；失败要**真的报出来**（写不进去就别假装记住了）。
+fn write_pending_merge(attr_dir: &Path, repo: &Path, state: &Value) -> Result<(), String> {
+    let path = pending_merge_path(attr_dir, repo);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("建恢复信息目录失败：{e}"))?;
+    }
+    let body = serde_json::to_string_pretty(state).map_err(|e| format!("序列化恢复信息失败：{e}"))?;
+    std::fs::write(&path, body).map_err(|e| format!("写恢复信息失败（{}）：{e}", path.display()))
+}
+
+/// 清掉某个仓库的恢复信息。
+///
+/// 文件本来就不存在算成功（没事可清）；但**删失败要报**，不能一声不响留着旧状态。
+fn clear_pending_merge(attr_dir: &Path, repo: &Path) -> Result<(), String> {
+    let path = pending_merge_path(attr_dir, repo);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("清恢复信息失败（{}）：{e}", path.display())),
+    }
+}
+
+/// 读某个仓库的恢复信息（没有/坏掉/不是这个库都返回 None，不猜）。
+///
+/// 文件里带 `repo` 字段，再核一次：万一是旧版本共用文件留下的，不能拿来乱切分支。
+pub fn read_pending_merge(attr_dir: &Path, repo: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(pending_merge_path(attr_dir, repo)).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let recorded = v.get("repo").and_then(|x| x.as_str()).unwrap_or("");
+    if !recorded.is_empty() && !paths_same(recorded, repo) {
+        return None;
+    }
+    Some(v)
+}
+
+/// 两条仓库路径是不是同一个（Windows 路径大小写不敏感、分隔符混用）。
+fn paths_same(a: &str, b: &Path) -> bool {
+    let na = a.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let nb = b.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    na == nb
+}
+
+/// `ancestor` 是不是 `descendant` 的祖先（`git merge-base --is-ancestor`）。
+///
+/// 只用来回答「已经包含了吗」：是的话再做合并不会产生任何提交。
+fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
+    git::git(
+        repo,
+        &[
+            a("merge-base"),
+            a("--is-ancestor"),
+            ancestor.to_string(),
+            descendant.to_string(),
+        ],
+    )
+    .is_ok()
+}
+
+/// 指向这个提交的**正经**本地分支名（分支末端才算；没有就是空表）。
+///
+/// ⚠️ 排除 `uc-merge/*`、`uc-pick/*`：那是上次中间点合并/摘取留下的临时分支，
+/// 它们的末端在用户眼里仍然只是「历史节点」，不能当成普通分支来合并。
+///
+/// ⚠️ 定案 #4777③：可能有多条分支同指一个提交 —— 这里**全部返回**，
+/// 由调用方决定（有显式分支就用它，没有歧义就报错让用户选），绝不 `next()` 猜一条。
+fn branch_tips_at(repo: &Path, sha: &str) -> Vec<String> {
+    let Ok(raw) = git::git(
+        repo,
+        &[
+            a("for-each-ref"),
+            "--format=%(refname:short)".to_string(),
+            format!("--points-at={sha}"),
+            a("refs/heads"),
+        ],
+    ) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("uc-merge/") && !l.starts_with("uc-pick/"))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// 这一笔有几个父提交（0 = 根提交，1 = 普通提交，2+ = 合并提交）。
+fn parent_count(repo: &Path, sha: &str) -> Result<usize, String> {
+    let raw = git::git(repo, &[a("rev-list"), a("--parents"), a("-n"), a("1"), sha.to_string()])?;
+    Ok(raw.split_whitespace().count().saturating_sub(1))
+}
+
+/// **只看这一笔**：它的改动是否已经存在于目标里。
+///
+/// ⚠️ 定案 #4777④：原来拿整段 `git cherry <target> <picked>` 判断，
+/// 只要历史里还有别的「+」就会把「这一笔其实已经复制过」误判成没复制。
+/// 现在用 `<picked>^` 把范围限定到这一笔：输出里没有 `+` 才算已包含。
+fn commit_already_present(repo: &Path, target: &str, picked: &str) -> bool {
+    let limit = format!("{picked}^");
+    match git::git(
+        repo,
+        &[a("cherry"), target.to_string(), picked.to_string(), limit],
+    ) {
+        Ok(out) => !out.lines().any(|l| l.trim_start().starts_with('+')),
+        // 问不出来就返回 false，让正常的 cherry-pick 去试（不假装已包含）
+        Err(_) => false,
+    }
+}
+
+/// 有冲突的路径（`git diff --name-only --diff-filter=U`）。
+pub fn conflicted_paths(repo: &Path) -> Result<Vec<String>, String> {
+    let raw = git::git(
+        repo,
+        &[
+            a("diff"),
+            a("--name-only"),
+            a("--diff-filter=U"),
+            a("-z"),
+        ],
+    )?;
+    Ok(raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect())
+}
+
+/// 正在合并中（`MERGE_HEAD` 存在）。
+///
+/// ⚠️ 不能用 `rev-parse --git-path MERGE_HEAD` 再 `Path::exists()` 来判断 ——
+/// 2026-12-09 实撞：那条命令输出的是**相对某次 git 进程序 cwd** 的路径
+/// （通常是 `.git/MERGE_HEAD`），拿它去 `exists()` 是相对**本进程**的 cwd，
+/// 两者不是一回事，于是冲突后永远判成「没在合并」。
+/// 换成 `rev-parse --verify` 直接问 git 自己，跟 cwd 无关。
+pub fn is_merging(repo: &Path) -> bool {
+    git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("MERGE_HEAD")],
+    )
+    .is_ok()
+}
+
+/// 现在是否停在「冲突待处理」状态（普通合并或 cherry-pick 都算）。
+///
+/// ⚠️ cherry-pick 冲突留的是 `CHERRY_PICK_HEAD`，不是 `MERGE_HEAD` ——
+/// 只看 MERGE_HEAD 会让 cherry-pick 冲突被当成「没在合并」，面板拉不起来。
+pub fn is_conflict_operation(repo: &Path) -> bool {
+    if is_merging(repo) {
+        return true;
+    }
+    git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("CHERRY_PICK_HEAD")],
+    )
+    .is_ok()
+}
+
+/// 当前冲突操作的类型：`merge` / `cherry-pick` / 空（没有）。
+pub fn conflict_operation_kind(repo: &Path) -> &'static str {
+    if git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("CHERRY_PICK_HEAD")],
+    )
+    .is_ok()
+    {
+        return "cherry-pick";
+    }
+    if is_merging(repo) {
+        return "merge";
+    }
+    ""
+}
+
+/// 复制**单个提交**到指定历史提交上（真 `git cherry-pick`，不是合并整条分支）。
+///
+/// 定案 #4752：
+///   · 只复制选中的那一个提交；
+///   · 以 `target_sha` 为起点**另建一条本地分支**再 cherry-pick（原分支一动不动）；
+///   · 冲突时停在 cherry-pick 中，恢复信息写 `pending-merge.json`（kind=cherry-pick），
+///     用户可以逐处解完「完成」或直接取消（取消会删掉临时分支并回原分支）。
+pub fn cherry_pick_into_commit(
+    repo: &Path,
+    target_sha: &str,
+    commit_sha: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<MergeOutcome, String> {
+    // ⚠️ 顺序很重要（#4777④）：先看是不是正停在一笔没解完的 cherry-pick / 合并里。
+    //    那种状态下工作区本来就是脏的，先报「有未提交改动」会把人误导成「去提交一下」。
+    let in_progress = conflict_operation_kind(repo);
+    if in_progress == "cherry-pick" {
+        return Err(
+            "conflict-pending\u{1f}现在停在一笔没解完的 cherry-pick 里，先把这一笔解完或取消，再复制下一笔"
+                .to_string(),
+        );
+    }
+    if in_progress == "merge" {
+        return Err(
+            "conflict-pending\u{1f}现在停在一笔没解完的合并里，先完成或取消那次合并，再复制改动"
+                .to_string(),
+        );
+    }
+    if is_dirty(repo)? {
+        return Err("dirty-worktree\u{1f}工作区有未提交改动，先提交或自己处理好再复制".to_string());
+    }
+    let original = current_branch(repo)?;
+    if original.is_empty() {
+        return Err("当前是 detached HEAD，先切到一条分支上；复制改动要能切回来".to_string());
+    }
+    let target = resolve_commit(repo, target_sha.trim())?;
+    let picked = resolve_commit(repo, commit_sha.trim())?;
+    let target_short: String = target.chars().take(7).collect();
+    let picked_short: String = picked.chars().take(7).collect();
+
+    // ⚠️ 定案 #4777④：三种状态必须分开，不能一律当「空复制」：
+    //   1. 现在还停在一笔 cherry-pick 里（冲突没解完）→ 不许再起一笔，如实说；
+    //   2. 要复制的这一笔是**合并提交** → 必须指定主线才复制，UC 不支持，明确拒绝；
+    //   3. 这一笔的改动已经在目标里（祖先，或 `git cherry` **限定到这一笔** 说已存在）→ 空操作。
+    if conflict_operation_kind(repo) == "cherry-pick" {
+        return Err(
+            "conflict-pending\u{1f}现在停在一笔没解完的 cherry-pick 里，先把这一笔解完或取消，再复制下一笔"
+                .to_string(),
+        );
+    }
+    if parent_count(repo, &picked)? > 1 {
+        return Err(
+            "merge-commit\u{1f}这是一笔合并提交，复制它必须先指定主线；UC 现在不做这件事，请复制普通提交"
+                .to_string(),
+        );
+    }
+    if is_ancestor(repo, &picked, &target) || commit_already_present(repo, &target, &picked) {
+        return Ok(MergeOutcome::Done(json!({
+            "alreadyApplied": true,
+            "mode": "noop",
+            "target": target,
+            "picked": picked,
+            "createdBranch": false,
+            "cherryPicked": false,
+            "message": "这一笔的改动已经在目标里了，不需要再复制",
+        })));
+    }
+
+    let base = format!("uc-pick/{picked_short}-onto-{target_short}");
+    let mut branch = base.clone();
+    let mut n = 2;
+    while git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), format!("refs/heads/{branch}")]).is_ok() {
+        branch = format!("{base}-{n}");
+        n += 1;
+        if n > 200 {
+            return Err("新分支名撞太多次，先自己清理一下 uc-pick/* 分支".to_string());
+        }
+    }
+
+    git::git(repo, &[a("branch"), branch.clone(), target.clone()])?;
+    if let Err(e) = git::git(repo, &[a("checkout"), branch.clone()]) {
+        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+        return Err(format!("切到新分支 {branch} 失败：{e}"));
+    }
+
+    // 先把恢复信息落盘；写不进去就把刚建的临时分支撤掉，别把用户留在里面
+    let state = json!({
+        "repo": repo.to_string_lossy(),
+        "kind": "cherry-pick",
+        "newBranch": branch,
+        "originalBranch": original,
+        "target": target,
+        "source": picked,
+    });
+    if let Err(e) = write_pending_merge(attr_dir, repo, &state) {
+        let _ = git::git(repo, &[a("checkout"), original.clone()]);
+        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+        return Err(e);
+    }
+
+    // `-c core.editor=true`：冲突后 continue 不弹编辑器
+    match run_with_timeout(
+        repo,
+        &[
+            a("-c"),
+            a("core.editor=true"),
+            a("cherry-pick"),
+            picked.clone(),
+        ],
+        WRITE_TIMEOUT_SECS,
+    ) {
+        Ok(_) => {
+            let after = resolve_commit(repo, "HEAD").unwrap_or_default();
+            // 复制出来的也是一笔真实新提交，记操作人
+            if !after.is_empty() {
+                let crec = attribution::commit_record(
+                    &repo.to_string_lossy(),
+                    agent_id,
+                    agent_name,
+                    &after,
+                    &branch,
+                    "复制的提交",
+                );
+                let _ = attribution::append_for_repo(
+                    attr_dir,
+                    &repo.to_string_lossy(),
+                    &attribution::attach_account(crec, &gh::current_login_cached()),
+                );
+            }
+            // 复制成了：清理恢复信息。清不掉不能当成功什么都不说（#4777④）
+            let cleanup_warning = clear_pending_merge(attr_dir, repo).err();
+            Ok(MergeOutcome::Done(json!({
+                "newBranch": branch,
+                "originalBranch": original,
+                "target": target,
+                "picked": picked,
+                "after": after,
+                "createdBranch": true,
+                "cherryPicked": true,
+                "cleanupWarning": cleanup_warning,
+            })))
+        }
+        Err(e) => {
+            let conflicted = conflicted_paths(repo).unwrap_or_default();
+            let low = e.to_lowercase();
+            // ⚠️ #4777④ 追加：这一笔「重放后为空」（目标里已有等价改动）时 git 会退出 1、
+            //    留下 CHERRY_PICK_HEAD 且工作区干净。如果按冲突处理，人就被卡在一个 0 文件的
+            //    「冲突中」里了。这里用 `cherry-pick --skip` 收尾，按「已包含」如实回报。
+            if conflicted.is_empty() && low.contains("is now empty") {
+                let skip = run_with_timeout(
+                    repo,
+                    &[a("cherry-pick"), a("--skip")],
+                    WRITE_TIMEOUT_SECS,
+                );
+                let still_picking = conflict_operation_kind(repo) == "cherry-pick";
+                if skip.is_err() && still_picking {
+                    // 清不掉状态：保留恢复信息并如实报错，不偷偷删记录
+                    return Err(format!(
+                        "empty-pick\u{1f}这一笔重放后没有改动，但清理 CHERRY_PICK_HEAD 失败（{}）；恢复信息已保留，可手动取消",
+                        skip.err().unwrap_or_default()
+                    ));
+                }
+                // 收拾临时分支：回原分支、删新分支
+                let back = git::git(repo, &[a("checkout"), original.clone()]).err();
+                let del = git::git(repo, &[a("branch"), a("-D"), branch.clone()]).err();
+                let cleanup = match (back, del) {
+                    (None, None) => clear_pending_merge(attr_dir, repo).err(),
+                    (b, d) => Some(format!(
+                        "回原分支失败：{}；删临时分支失败：{}",
+                        b.unwrap_or_else(|| "无".to_string()),
+                        d.unwrap_or_else(|| "无".to_string())
+                    )),
+                };
+                return Ok(MergeOutcome::Done(json!({
+                    "alreadyApplied": true,
+                    "mode": "noop",
+                    "target": target,
+                    "picked": picked,
+                    "createdBranch": false,
+                    "cherryPicked": false,
+                    "cleanupWarning": cleanup,
+                    "message": "这一笔重放后没有改动（目标里已有等价改动），已清掉 cherry-pick 状态",
+                })));
+            }
+            if !conflicted.is_empty() || conflict_operation_kind(repo) == "cherry-pick" {
+                Ok(MergeOutcome::Conflict(json!({
+                    "newBranch": branch,
+                    "originalBranch": original,
+                    "target": target,
+                    "picked": picked,
+                    "conflicted": conflicted,
+                    "message": e,
+                    "createdBranch": true,
+                    "cherryPicked": true,
+                })))
+            } else {
+                let _ = git::git(repo, &[a("cherry-pick"), a("--abort")]);
+                let _ = git::git(repo, &[a("checkout"), original.clone()]);
+                let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+                let _ = clear_pending_merge(attr_dir, repo);
+                Err(e)
+            }
+        }
+    }
+}
+/// 逐文件解冲突。
+///
+/// ⚠️ **不默认整份文件全选**：`choice` 必须显式给。
+///   · `ours`   → `git checkout --ours -- <file>` + `add`
+///   · `theirs` → `git checkout --theirs -- <file>` + `add`
+///   · `manual` → 用请求里的 `content` 整份写入（用户自己编好了），再 `add`
+/// 每个文件都要过 `safe_relpath`，不许写仓外路径。
+pub fn merge_resolve(
+    repo: &Path,
+    file: &str,
+    choice: &str,
+    content: Option<&str>,
+) -> Result<Value, String> {
+    let rel = safe_relpath(repo, file)?;
+    // 普通合并和 cherry-pick 都会停在冲突态，这里两种都要放行
+    if !is_conflict_operation(repo) {
+        return Err("现在没有正在进行的合并".to_string());
+    }
+    let conflicted = conflicted_paths(repo)?;
+    if !conflicted.iter().any(|p| p.eq_ignore_ascii_case(&rel)) {
+        return Err(format!("这个文件不在冲突列表里：{rel}"));
+    }
+    match choice {
+        "ours" | "theirs" => {
+            let flag = if choice == "ours" { "--ours" } else { "--theirs" };
+            git::git(repo, &[a("checkout"), a(flag), a("--"), rel.clone()])?;
+        }
+        "manual" => {
+            let Some(body) = content else {
+                return Err("choice=manual 要带 content（解好的整份文件内容）".to_string());
+            };
+            let abs = repo.join(&rel);
+            if let Some(dir) = abs.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
+            }
+            std::fs::write(&abs, body).map_err(|e| format!("写文件失败（{rel}）：{e}"))?;
+        }
+        other => return Err(format!("choice 只能是 ours / theirs / manual，收到：{other}")),
+    }
+    git::git(repo, &[a("add"), a("--"), rel.clone()])?;
+    let remaining = conflicted_paths(repo)?;
+    Ok(json!({
+        "file": rel,
+        "choice": choice,
+        "resolved": !remaining.iter().any(|p| p.eq_ignore_ascii_case(&rel)),
+        "remaining": remaining,
+    }))
+}
+
+/// 两个提交之间的差异（`git diff <from>..<to>`），给「Shift 双选 → 对比」用。
+///
+/// 只读；超 `max_bytes` 截断并如实标记，不假装完整。
+pub fn diff_between(repo: &Path, from: &str, to: &str, max_bytes: usize) -> Result<Value, String> {
+    // ⚠️ 别叫 a / b：ops.rs 里的 `a(...)` 是把 &str 转 String 的辅助函数，
+    // 同名变量会把函数遮蔽掉，下面所有 a("diff") 全部编译不过。
+    let sha_from = resolve_commit(repo, from.trim())?;
+    let sha_to = resolve_commit(repo, to.trim())?;
+    // 名字/状态摘要（谁变了哪些文件）单独给一份，前端不用解析 patch
+    let stat = git::git(
+        repo,
+        &[
+            a("diff"),
+            a("--name-status"),
+            a("--no-color"),
+            format!("{sha_from}..{sha_to}"),
+        ],
+    )
+    .unwrap_or_default();
+    let patch = git::git(
+        repo,
+        &[a("diff"), a("--no-color"), format!("{sha_from}..{sha_to}")],
+    )
+    .unwrap_or_default();
+    let total = patch.len();
+    let truncated = total > max_bytes;
+    let mut end = total.min(max_bytes);
+    while end > 0 && !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(json!({
+        "from": sha_from,
+        "to": sha_to,
+        "files": parse_name_status(&stat),
+        "patch": patch[..end].to_string(),
+        "truncated": truncated,
+        "totalBytes": total,
+    }))
+}
+/// 某条本地分支的上游（`origin/main` 这种）；没有上游返回 None。
+///
+/// ⚠️ 2026-12-10 收口复审（#4751）：推送要按**所选分支**的上游取远端，
+/// 不能看页面当前分支的 status —— 右键推 feature 时当前可能在 main 上。
+pub fn branch_upstream(repo: &Path, branch: &str) -> Option<String> {
+    let b = branch.trim();
+    if b.is_empty() {
+        return None;
+    }
+    let spec = format!("{b}@{{upstream}}");
+    git::git(repo, &[a("rev-parse"), a("--abbrev-ref"), spec])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+/// 当前仓库的合并态（给「关掉弹窗 / 重进页面」恢复用）。
+///
+/// ⚠️ 2026-12-10 R2 复审：关掉冲突弹窗不能把仓库静默留在「合并中」——
+/// 重进页面要能看出还在合并、还剩哪些文件，并把弹窗重新打开。
+/// 源分支名从 `MERGE_HEAD` 反查（拿不到就给短 SHA，不猜）。
+pub fn merge_state(repo: &Path) -> Value {
+    // ⚠️ cherry-pick 冲突留的是 CHERRY_PICK_HEAD，不算 MERGE_HEAD（#4752）
+    let kind = conflict_operation_kind(repo);
+    let merging = !kind.is_empty();
+    if !merging {
+        return json!({ "merging": false, "kind": "", "conflicted": [], "target": "", "source": "" });
+    }
+    let conflicted = conflicted_paths(repo).unwrap_or_default();
+    let target = current_branch(repo).unwrap_or_default();
+    let merge_head = {
+        let rev = if kind == "cherry-pick" { "CHERRY_PICK_HEAD" } else { "MERGE_HEAD" };
+        git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), a(rev)])
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let source = if merge_head.is_empty() {
+        String::new()
+    } else {
+        // 反查：哪个本地分支指向被合入的那笔
+        let raw = git::git(
+            repo,
+            &[
+                a("for-each-ref"),
+                "--format=%(refname:short)".to_string(),
+                format!("--points-at={merge_head}"),
+                a("refs/heads"),
+            ],
+        )
+        .unwrap_or_default();
+        raw.lines()
+            .map(|l| l.trim().to_string())
+            .find(|l| !l.is_empty())
+            .unwrap_or_else(|| merge_head.chars().take(7).collect::<String>())
+    };
+    json!({
+        "merging": true,
+        "kind": kind,
+        "conflicted": conflicted,
+        "target": target,
+        "source": source,
+    })
+}
+
+/// 放弃合并，回到合并前（`git merge --abort`）。
+pub fn merge_abort(repo: &Path) -> Result<Value, String> {
+    // 普通合并和 cherry-pick 都会停在冲突态，这里两种都要放行
+    if !is_conflict_operation(repo) {
+        return Err("现在没有正在进行的合并".to_string());
+    }
+    // 冲突可能是普通合并，也可能是 cherry-pick —— 用对应的 --abort
+    let kind = conflict_operation_kind(repo);
+    if kind == "cherry-pick" {
+        run_with_timeout(repo, &[a("cherry-pick"), a("--abort")], WRITE_TIMEOUT_SECS)?;
+    } else {
+        run_with_timeout(repo, &[a("merge"), a("--abort")], WRITE_TIMEOUT_SECS)?;
+    }
+    let head = resolve_commit(repo, "HEAD").unwrap_or_default();
+    Ok(json!({ "aborted": true, "head": head }))
+}
+
+/// 冲突全部解完之后，真正完成合并（`git commit --no-edit`）。
+///
+/// ⚠️ 2026-12-09 补：`merge_resolve` 只把文件 `add` 进索引，仓库还停在 MERGING 状态；
+/// 原先前端解完最后一个文件就当「完成合并」，其实没有合并提交，仓库卡在半路。
+/// 只有走到这里才会长出那颗汇合节点（老大定案：都解决了再点「完成合并」才长实心节点）。
+///
+/// 前置：必须正在合并，且**没有未解决的冲突文件** —— 还剩就报出来，不替用户硬提交。
+pub fn merge_finish(
+    repo: &Path,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    // 普通合并和 cherry-pick 都会停在冲突态，这里两种都要放行
+    if !is_conflict_operation(repo) {
+        return Err("现在没有正在进行的合并".to_string());
+    }
+    let remaining = conflicted_paths(repo)?;
+    if !remaining.is_empty() {
+        return Err(format!(
+            "还有 {} 个文件没解，解完才能完成合并：{}",
+            remaining.len(),
+            remaining.join(", ")
+        ));
+    }
+    let before = resolve_commit(repo, "HEAD").unwrap_or_default();
+    let branch = current_branch(repo).unwrap_or_default();
+    // cherry-pick 的收尾是 `cherry-pick --continue`（普通合并才是 commit --no-edit）
+    if conflict_operation_kind(repo) == "cherry-pick" {
+        run_with_timeout(
+            repo,
+            &[a("-c"), a("core.editor=true"), a("cherry-pick"), a("--continue")],
+            WRITE_TIMEOUT_SECS,
+        )?;
+    } else {
+        run_with_timeout(repo, &[a("commit"), a("--no-edit")], WRITE_TIMEOUT_SECS)?;
+    }
+    let sha = resolve_commit(repo, "HEAD")?;
+    let short = git::git(repo, &[a("rev-parse"), a("--short"), a("HEAD")])
+        .unwrap_or_else(|_| sha.chars().take(7).collect());
+    // 合并真的完成了：**本仓库**的恢复信息留着没用了（分支本身保留，这是定案要的）
+    // ⚠️ 只清自己这一份：别的仓库可能正停在中间点合并里（定案 #4767②）
+    let _ = clear_pending_merge(attr_dir, repo);
+
+    // 归因：这颗**新生成的合并提交**也是「谁提交的」，要记成 commit 记录 ——
+    // 画布节点的提交者归因是按 commit 记录查的，只记 op 记录会让这颗节点显示「操作者未知」。
+    //
+    // ⚠️ 只有这里真长出了新提交才记这一个 sha；快进合并（`ops::merge` 的 ff 分支）
+    //   没有新提交，只记 op 记录，**不给已有提交冒记作者**，也不改 Git 原生 author。
+    let rec = attribution::commit_record(
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        &sha,
+        &branch,
+        "合并提交",
+    );
+    attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached()))?;
+
+    Ok(json!({
+        "sha": sha,
+        "short": short,
+        "branch": branch,
+        "from": before,
+        "attribution": rec,
+    }))
+}
+
+// ---------------------------------------------------------------- 远端
+
+/// 克隆远端仓库到本机（`git clone <url> <dest>`）。
+///
+/// ⚠️ 目标目录必须**不存在或为空** —— 往已有内容的目录里 clone 会把别人的文件搅乱，
+/// 所以这里直接拒，不替用户清理。
+///
+/// 凭据走跟 fetch / pull / push 同一条路（`run_with_timeout` 里统一塞 `gh_token()`、
+/// `GIT_ASKPASS`、`GIT_TERMINAL_PROMPT=0`），不另起一套。
+/// 不加 `--depth`：画布要完整历史才能连父子关系。
+pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
+    let u = url.trim();
+    if u.is_empty() {
+        return Err("要 url（远端地址）".to_string());
+    }
+    if dest.as_os_str().is_empty() {
+        return Err("要 dest（克隆到哪个目录）".to_string());
+    }
+    if dest.exists() {
+        let mut it = std::fs::read_dir(dest).map_err(|e| format!("读目标目录失败：{e}"))?;
+        if it.next().is_some() {
+            return Err(format!("目标目录不是空的，不往里克隆：{}", dest.display()));
+        }
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "目标目录要有父目录".to_string())?;
+    if !parent.exists() {
+        return Err(format!("父目录不存在：{}", parent.display()));
+    }
+
+    run_with_timeout(
+        parent,
+        &[a("clone"), u.to_string(), dest.to_string_lossy().to_string()],
+        NET_TIMEOUT_SECS,
+    )?;
+
+    let head = resolve_commit(dest, "HEAD").unwrap_or_default();
+    let branch = current_branch(dest).unwrap_or_default();
+    Ok(json!({
+        "url": u,
+        "path": dest.to_string_lossy(),
+        "head": head,
+        "branch": branch,
+    }))
+}
+
+/// `git fetch` —— 只更新远端引用，**不碰工作区**。
+///
+/// ⚠️ 不传 `--prune`：删远端已删的引用是另一种语义，得单独确认。
+pub fn fetch(repo: &Path, remote: &str) -> Result<Value, String> {
+    if remote.trim().is_empty() {
+        return Err("remote 不能为空".to_string());
+    }
+    let before = remote_head_sha(repo, remote, None)?;
+    run_with_timeout(
+        repo,
+        &[a("fetch"), a("--no-tags"), remote.trim().to_string()],
+        NET_TIMEOUT_SECS,
+    )?;
+    let after = remote_head_sha(repo, remote, None)?;
+    Ok(json!({
+        "remote": remote.trim(),
+        "before": before,
+        "after": after,
+        "updated": before != after,
+    }))
+}
+
+fn remote_head_sha(repo: &Path, remote: &str, branch: Option<&str>) -> Result<Option<String>, String> {
+    let full = match branch {
+        Some(b) => format!("refs/remotes/{remote}/{b}"),
+        None => format!("refs/remotes/{remote}/HEAD"),
+    };
+    Ok(git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), full],
+    )
+    .ok()
+    .map(|s| s.trim().to_string()))
+}
+
+/// `git pull` —— 把远端改动带回本地。
+///
+/// ⚠️ **分叉不偷偷改历史**：本地和远端各有独有提交时，直接返回 `diverged` + 两侧信息，
+/// 不跑 merge、不跑 rebase、不 reset。用户要自己决定合并还是变基。
+pub fn pull(
+    repo: &Path,
+    remote: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<PullOutcome, String> {
+    if is_dirty(repo)? {
+        return Err("dirty-worktree\u{1f}工作区有未提交改动，先提交或自己处理好再拉取".to_string());
+    }
+    let branch = current_branch(repo)?;
+    if branch.is_empty() {
+        return Err("当前是 detached HEAD，没有可拉取的分支".to_string());
+    }
+    if is_merging(repo) {
+        return Err("正在合并中，先把合并处理完（或 abort）再拉取".to_string());
+    }
+
+    run_with_timeout(
+        repo,
+        &[a("fetch"), a("--no-tags"), remote.trim().to_string()],
+        NET_TIMEOUT_SECS,
+    )?;
+    let up = format!("refs/remotes/{}/{branch}", remote.trim());
+    let Some(up_sha) = git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), up.clone()])
+        .ok()
+        .map(|s| s.trim().to_string())
+    else {
+        return Ok(PullOutcome::NoUpstream(json!({
+            "branch": branch,
+            "remote": remote.trim(),
+            "message": format!("远端没有跟踪分支 {}/{branch}", remote.trim()),
+        })));
+    };
+    let local = resolve_commit(repo, "HEAD")?;
+
+    let local_only = git::git(
+        repo,
+        &[a("rev-list"), a("--count"), format!("{up_sha}..{local}")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<i64>().ok())
+    .unwrap_or(0);
+    let remote_only = git::git(
+        repo,
+        &[a("rev-list"), a("--count"), format!("{local}..{up_sha}")],
+    )
+    .ok()
+    .and_then(|s| s.trim().parse::<i64>().ok())
+    .unwrap_or(0);
+
+    if remote_only == 0 {
+        // 本地不落后：没有要拉的（可能本地领先，那是 push 的事）
+        return Ok(PullOutcome::Done(json!({
+            "branch": branch,
+            "local": local,
+            "remote": up_sha,
+            "ahead": local_only,
+            "behind": 0,
+            "changed": false,
+            "message": "远端没有新提交",
+        })));
+    }
+    if local_only > 0 {
+        // ⚠️ 分叉：两边各有独有提交。不改历史，把两侧信息给前端让人决定
+        let local_subjects = commit_subjects(repo, &format!("{up_sha}..{local}"), 20);
+        let remote_subjects = commit_subjects(repo, &format!("{local}..{up_sha}"), 20);
+        return Ok(PullOutcome::Diverged(json!({
+            "branch": branch,
+            "remote": remote.trim(),
+            "local": local,
+            "remoteSha": up_sha,
+            "ahead": local_only,
+            "behind": remote_only,
+            "localOnly": local_subjects,
+            "remoteOnly": remote_subjects,
+            "message": "本地和远端各有独有提交（分叉）。不替你改历史：要么合并，要么变基，自己定。",
+        })));
+    }
+
+    // 快进到远端（本地没有独有提交，这就是 --ff-only 能做的全部）
+    run_with_timeout(
+        repo,
+        &[a("merge"), a("--ff-only"), up_sha.clone()],
+        NET_TIMEOUT_SECS,
+    )?;
+    let after = resolve_commit(repo, "HEAD").unwrap_or_default();
+    let rec = attribution::op_record(
+        "pull",
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        &branch,
+        json!({ "remote": remote.trim(), "from": local, "to": after }),
+    );
+    let attr_error = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached())).err();
+    Ok(PullOutcome::Done(json!({
+        "branch": branch,
+        "local": local,
+        "remote": up_sha,
+        "after": after,
+        "ahead": 0,
+        "behind": remote_only,
+        "changed": after != local,
+        "fastForward": true,
+        "attribution": rec,
+        "attributionError": attr_error,
+    })))
+}
+
+/// 拉取的结局：真拉了 / 分叉了 / 远端没有这个跟踪分支。
+#[derive(Debug)]
+pub enum PullOutcome {
+    Done(Value),
+    Diverged(Value),
+    NoUpstream(Value),
+}
+
+fn commit_subjects(repo: &Path, range: &str, limit: u32) -> Vec<Value> {
+    git::git(
+        repo,
+        &[
+            a("log"),
+            format!("--max-count={limit}"),
+            "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s".to_string(),
+            range.to_string(),
+        ],
+    )
+    .map(|raw| parse_commit_lines(&raw))
+    .unwrap_or_default()
+}
+
+/// 某条本地分支自己的同步状态（**只看这条分支**，不看 HEAD）。
+///
+/// ⚠️ 定案 #4767①：同步面板原来拿的是页面当前分支的 `git status`，
+/// 右键推一条非当前分支时 ahead/behind/上游全是别人的 —— 于是「本可推的分支被误禁用」、
+/// 或者按错误的基线算笔数。这里按分支名现算。
+///
+/// 未配上游时 ahead/behind 都是 0（没有基线可算），`firstPush` 用 commitCount 判断。
+pub fn branch_status(repo: &Path, branch: &str) -> Result<Value, String> {
+    let name = branch.trim();
+    if name.is_empty() {
+        return Err("要 branch（哪条分支的状态）".to_string());
+    }
+    check_branch_name(repo, name)?;
+    let head = resolve_commit(repo, name)?;
+    let commit_count = git::git(repo, &[a("rev-list"), a("--count"), name.to_string()])
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let up = upstream_target(repo, name);
+    let (ahead, behind) = match &up {
+        Some(u) => {
+            let base = format!("refs/remotes/{}/{}", u.remote, u.remote_branch);
+            let has_base =
+                git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), base.clone()]).is_ok();
+            if has_base {
+                // left = 上游独有（behind），right = 本地独有（ahead）
+                let raw = git::git(
+                    repo,
+                    &[
+                        a("rev-list"),
+                        a("--left-right"),
+                        a("--count"),
+                        format!("{base}...refs/heads/{name}"),
+                    ],
+                )
+                .unwrap_or_default();
+                let mut it = raw.split_whitespace();
+                let b = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let a = it.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                (a, b)
+            } else {
+                (0, 0)
+            }
+        }
+        None => (0, 0),
+    };
+    let current = current_branch(repo).unwrap_or_default();
+    // 首次推送的判据与 push_plan **完全一致**（#4777①）：远端跟踪引用不存在、
+    // 本地又有提交。用「有没有配上游」判断会在「配了上游但远端还没有这条」时对不上。
+    let has_base = match &up {
+        Some(u) => {
+            let base = format!("refs/remotes/{}/{}", u.remote, u.remote_branch);
+            git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), base]).is_ok()
+        }
+        None => false,
+    };
+    Ok(json!({
+        "branch": name,
+        "head": head,
+        "commitCount": commit_count,
+        "upstream": up.as_ref().map(|u| u.full.clone()),
+        "upstreamRemote": up.as_ref().map(|u| u.remote.clone()),
+        "upstreamBranch": up.as_ref().map(|u| u.remote_branch.clone()),
+        "ahead": ahead,
+        "behind": behind,
+        // 与推送计划同源的「这次算首次推送吗」
+        "firstPush": !has_base && commit_count > 0,
+        // 这条分支是不是当前分支：拉取只作用于当前分支，别把面板里选的当成当前
+        "current": current.eq_ignore_ascii_case(name),
+    }))
+}
+
+
+/// 合到某个提交时，判断「这个提交算不算某条正经分支的末端、该走普通合并吗」。
+///
+/// ⚠️ 定案 #4777③：多条分支同指一个提交时**不许猜**。
+///   · 调用方给了 `explicit` 分支：必须是那几条之一（否则报错，说明它不指向这个提交）；
+///   · 只有一条：用它；
+///   · 多条又没有 explicit：报 `ambiguous-target`，把候选带出去让用户选。
+fn resolve_target_branch(
+    repo: &Path,
+    target: &str,
+    explicit: Option<&str>,
+) -> Result<Option<String>, String> {
+    let tips = branch_tips_at(repo, target);
+    let given = explicit.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(g) = given {
+        if tips.iter().any(|t| t.eq_ignore_ascii_case(g)) {
+            return Ok(Some(g.to_string()));
+        }
+        return Err(format!(
+            "分支 {g} 不指向这个提交（指向它的分支是：{}）。换个分支或改用这条提交",
+            if tips.is_empty() { "没有".to_string() } else { tips.join(", ") }
+        ));
+    }
+    match tips.len() {
+        0 => Ok(None),
+        1 => Ok(Some(tips[0].clone())),
+        _ => Err(format!(
+            "ambiguous-target\u{1f}这个提交有多条本地分支末端指向它：{}。先明确要合进哪一条",
+            tips.join(", ")
+        )),
+    }
+}
+
+/// 推送计划：要推哪条分支、推到远端哪条分支、哪些提交。
+///
+/// 预览与真推**共用这一份计算**，避免「预览看到的和真推出去的不是一回事」。
+struct PushPlan {
+    branch: String,
+    remote: String,
+    /** 远端那边这条分支叫什么（可能是异名：本地 `fix` 跟踪 `origin/hotfix`） */
+    target_branch: String,
+    local_sha: String,
+    shas: Vec<String>,
+    /** 这次一共要推多少笔（`shas` 可能被截断，靠它和 truncated 说清） */
+    total: usize,
+    truncated: bool,
+    /** 远端还没有这条分支（首次推送：这次推的是整条链） */
+    first_push: bool,
+}
+
+/// 分支的上游跟踪目标（从 git 配置读，**不按同名猜**）。
+pub struct UpstreamTarget {
+    pub remote: String,
+    /// 远端那边的分支名
+    pub remote_branch: String,
+    /// `origin/other-name` 这种给人看的写法
+    pub full: String,
+}
+
+/// 某条分支跟踪的远端与远端分支名；没配上游就是 None。
+///
+/// ⚠️ 定案 #4767①：原来推送默认「本地 main 推 origin/main」，可上游可能是
+/// `origin/hotfix`（异名）—— 那样比对的基线错了、推的目标也错了。
+pub fn upstream_target(repo: &Path, branch: &str) -> Option<UpstreamTarget> {
+    let full = branch_upstream(repo, branch)?;
+    let (remote, remote_branch) = full.split_once('/')?;
+    if remote.trim().is_empty() || remote_branch.trim().is_empty() {
+        return None;
+    }
+    Some(UpstreamTarget {
+        remote: remote.to_string(),
+        remote_branch: remote_branch.to_string(),
+        full,
+    })
+}
+
+/// 算「这次推什么」，不执行任何写操作。
+///
+/// ⚠️ 必须按**要推的那条分支**算，不能用 HEAD（2026-12-10 复审抓到的真问题）：
+/// 用户在节点右键推的是那条分支，可能不是当前分支；用 HEAD 算会把另一条分支的提交
+/// 记进这次推送的归因里（归因错位）。
+///
+/// ⚠️ 目标远端分支取**该分支自己的上游**（#4767①）：上游是异名要从上游读；
+/// 上游所在的远端跟要推的远端对不上时**停下报错**，不猜一个目标硬推。
+fn push_plan(repo: &Path, remote: &str, branch: Option<&str>) -> Result<PushPlan, String> {
+    let branch = match branch {
+        Some(b) if !b.trim().is_empty() => b.trim().to_string(),
+        _ => {
+            let cur = current_branch(repo)?;
+            if cur.is_empty() {
+                return Err("当前是 detached HEAD，要显式给 branch".to_string());
+            }
+            cur
+        }
+    };
+    check_branch_name(repo, &branch)?;
+    let up = upstream_target(repo, &branch);
+    // 没显式给远端：优先用上游所在的远端，再退回 origin
+    let remote = if remote.trim().is_empty() {
+        up.as_ref().map(|u| u.remote.clone()).unwrap_or_else(|| "origin".to_string())
+    } else {
+        remote.trim().to_string()
+    };
+    if let Some(u) = &up {
+        if !u.remote.eq_ignore_ascii_case(&remote) {
+            // 不猜：这条分支跟踪的是另一个远端，推错地方比不推更糟
+            return Err(format!(
+                "{branch} 跟踪的上游在远端 {}（{}），跟要推的远端 {remote} 不是同一个 —— 先确认要推到哪",
+                u.remote, u.full
+            ));
+        }
+    }
+    let target_branch = up
+        .as_ref()
+        .map(|u| u.remote_branch.clone())
+        .unwrap_or_else(|| branch.clone());
+
+    let local_sha = resolve_commit(repo, &branch)?;
+    let base = format!("refs/remotes/{remote}/{target_branch}");
+    let branch_ref = format!("refs/heads/{branch}");
+    let has_base = git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), base.clone()]).is_ok();
+    let range = if has_base {
+        format!("{base}..{branch_ref}")
+    } else {
+        branch_ref.clone()
+    };
+    // 首次推送推的是整条链（没有基线可比）；其余推基线之后的提交。
+    // 列表最多 500 笔，超了**如实标截断**，不假装这就是全部。
+    let total = git::git(repo, &[a("rev-list"), a("--count"), range.clone()])
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let shas: Vec<String> = git::git(
+        repo,
+        &[a("rev-list"), a("--reverse"), a("--max-count=500"), range],
+    )
+    .map(|raw| {
+        raw.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+    .unwrap_or_else(|_| vec![local_sha.clone()]);
+    Ok(PushPlan {
+        branch,
+        remote,
+        target_branch,
+        local_sha,
+        truncated: total > shas.len(),
+        shas,
+        total,
+        first_push: !has_base,
+    })
+}
+
+/// 推送预览（**只读**）：给「先预览目标、再由真实确认传入」的两段式用。
+///
+/// 不跑 `git push`、不动任何远端引用 —— 调用方只能拿它给用户看。
+pub fn push_preview(repo: &Path, remote: &str, branch: Option<&str>) -> Result<Value, String> {
+    let plan = push_plan(repo, remote, branch)?;
+    Ok(json!({
+        "remote": plan.remote,
+        "branch": plan.branch,
+        "targetBranch": plan.target_branch,
+        "head": plan.local_sha,
+        "shas": plan.shas,
+        "total": plan.total,
+        "truncated": plan.truncated,
+        "firstPush": plan.first_push,
+        // 工作区有没有未提交改动 —— 如实告知，推的是已提交内容
+        "uncommitted": is_dirty(repo).unwrap_or(false),
+    }))
+}
+/// `git push` —— 只在被显式调用时跑，**不自动强推**。
+///
+/// 被拒（non-fast-forward / 远端更新）返回 `Diverged` 让前端说清原因；
+/// 这里绝不追加 `--force` / `+refs/...`。
+/// 调用方在预览里看到的「目标」，真推时必须还一模一样。
+///
+/// ⚠️ 定案 #4767① / #4777①：确认必须**绑定预览到的完整目标**（仓库、分支、远端、
+/// 远端分支、预览时的 HEAD）。字段为空表示不校验该项 —— 但**整份为空就不许推**：
+/// 没有基线的推送等于没有确认，路由层直接拒（need-preview）。
+#[derive(Debug, Default, Clone)]
+pub struct PushExpectation {
+    pub head: String,
+    pub branch: String,
+    pub remote: String,
+    pub target_branch: String,
+}
+
+impl PushExpectation {
+    /// 一个字段都没给 = 没有预览基线。
+    pub fn is_empty(&self) -> bool {
+        self.head.is_empty()
+            && self.branch.is_empty()
+            && self.remote.is_empty()
+            && self.target_branch.is_empty()
+    }
+}
+
+/// 预览绑定的校验：把「用户确认过的目标」跟现在算出来的计划比一遍。
+///
+/// 返回 Err 时前缀 `stale-preview`，路由层据此给专门的错误码。
+fn expectation_error(plan: &PushPlan, e: &PushExpectation) -> Option<String> {
+    let stale = |what: &str, seen: &str, now: &str| {
+        Some(format!(
+            "stale-preview\u{1f}预览已过期：{what} 从 {seen} 变成了 {now}。重新预览再确认一次"
+        ))
+    };
+    if !e.head.is_empty() && e.head != plan.local_sha {
+        return stale("分支 HEAD", &e.head, &plan.local_sha);
+    }
+    if !e.branch.is_empty() && e.branch != plan.branch {
+        return stale("要推的分支", &e.branch, &plan.branch);
+    }
+    if !e.remote.is_empty() && !e.remote.eq_ignore_ascii_case(&plan.remote) {
+        return stale("目标远端", &e.remote, &plan.remote);
+    }
+    if !e.target_branch.is_empty() && e.target_branch != plan.target_branch {
+        return stale("远端分支", &e.target_branch, &plan.target_branch);
+    }
+    None
+}
+
+/// 真推之前先单验一次「预览绑定」：查得早一点，才能**在要凭据之前**就拒绝过期预览。
+///
+/// ⚠️ #4777①：这一步同时负责「没有预览就不许推」—— 路由层在查 gh 登录态、
+/// 发出任何写请求之前就调它。
+pub fn check_push_expectation(
+    repo: &Path,
+    remote: &str,
+    branch: Option<&str>,
+    expect: &PushExpectation,
+) -> Result<(), String> {
+    if expect.is_empty() {
+        return Err(
+            "need-preview\u{1f}推送要先预览（dryRun）并把预览到的分支 / 远端 / 目标 / HEAD 回传，没有基线不写远端"
+                .to_string(),
+        );
+    }
+    let plan = push_plan(repo, remote, branch)?;
+    match expectation_error(&plan, expect) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+pub fn push(
+    repo: &Path,
+    remote: &str,
+    branch: Option<&str>,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+    expect: &PushExpectation,
+) -> Result<PushOutcome, String> {
+    // ⚠️ 没有预览基线就不许推（#4777①）：真推必须来自一次已看过的预览
+    if expect.is_empty() {
+        return Err(
+            "need-preview\u{1f}推送要先预览（dryRun）并把预览到的分支 / 远端 / 目标 / HEAD 回传，没有基线不写远端"
+                .to_string(),
+        );
+    }
+    // 先算「要推什么」（与预览共用同一份计算，避免预览和真推对不上）
+    let plan = push_plan(repo, remote, branch)?;
+    // 预览之后本地或配置变了就不再是「用户确认过的那一次」——停，不硬推
+    if let Some(msg) = expectation_error(&plan, expect) {
+        return Err(msg);
+    }
+    let branch = plan.branch.clone();
+    let remote = plan.remote.clone();
+    let target_branch = plan.target_branch.clone();
+    let local_sha = plan.local_sha.clone();
+    let shas = plan.shas.clone();
+
+    let args = vec![
+        a("push"),
+        a("--porcelain"),
+        // ⚠️ 2026-12-10 R3 复审：首次推送要**建立上游**，否则推完仍是「无上游」，
+        //    status 的 ahead/behind 永远是 0，下次又变成「首次推送」。
+        //    对已有上游的分支加这个只会刷新它指向的那条，不会改历史。
+        a("--set-upstream"),
+        remote.to_string(),
+        // 目标分支取上游的远端分支名（异名也不能推错），见 #4767①
+        format!("refs/heads/{branch}:refs/heads/{target_branch}"),
+    ];
+    match run_with_timeout(repo, &args, NET_TIMEOUT_SECS) {
+        Ok(_) => {
+            let rec = attribution::push_record(
+                &repo.to_string_lossy(),
+                agent_id,
+                agent_name,
+                &remote,
+                &branch,
+                &shas,
+            );
+            attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(rec.clone(), &gh::current_login_cached()))?;
+            Ok(PushOutcome::Done(json!({
+                "remote": remote,
+                "branch": branch,
+                "targetBranch": target_branch,
+                "head": local_sha,
+                "shas": shas,
+                "total": plan.total,
+                "truncated": plan.truncated,
+                "attribution": rec,
+            })))
+        }
+        Err(e) => {
+            let low = e.to_lowercase();
+            if low.contains("non-fast-forward")
+                || low.contains("rejected")
+                || low.contains("fetch first")
+                || low.contains("stale info")
+            {
+                Ok(PushOutcome::Rejected(json!({
+                    "remote": remote,
+                    "branch": branch,
+                    "targetBranch": target_branch,
+                    "head": local_sha,
+                    "message": e,
+                    "hint": "远端有新提交，本地推不上去。先 fetch/pull 再推；不自动强推。",
+                })))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// 推送的结局：推上去了 / 被远端拒了（不自动强推）。
+#[derive(Debug)]
+pub enum PushOutcome {
+    Done(Value),
+    Rejected(Value),
+}
+
+// ---------------------------------------------------------------- 工作区 diff
+
+/// 某文件的工作区改动（给未提交虚化节点双击打开用）。
+///
+/// 三种组合都返：
+///   · 已跟踪的修改 → `git diff -- <path>`（含已暂存的就加 `--cached` 取全量）
+///   · 未跟踪的新文件 → 没有 diff 可给，返回 `untracked: true` + 文件内容（截断）
+///   · 已删除 → diff 里自有体现
+pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize) -> Result<Value, String> {
+    let rel = safe_relpath(repo, path)?;
+    let abs = repo.join(&rel);
+    let untracked = !git::git(
+        repo,
+        &[a("ls-files"), a("--error-unmatch"), a("--"), rel.clone()],
+    )
+    .is_ok();
+
+    if untracked {
+        let raw = std::fs::read(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?;
+        let total = raw.len();
+        let truncated = total > max_bytes;
+        // 按字符边界截，别把 UTF-8 劈一半（跟 git.rs 的 show 一个做法）
+        let mut end = max_bytes.min(total);
+        while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
+            end -= 1;
+        }
+        return Ok(json!({
+            "path": rel,
+            "untracked": true,
+            "patch": String::from_utf8_lossy(&raw[..end]),
+            "truncated": truncated,
+            "totalBytes": total,
+        }));
+    }
+
+    // 已跟踪：`git diff HEAD -- <path>` 一次覆盖「已暂存 + 未暂存」，
+    // 也就是「相对上次提交的全部改动」，不用拼两段 patch 糊在一起。
+    let patch = git::git(repo, &[a("diff"), a("HEAD"), a("--"), rel.clone()])
+        .unwrap_or_default();
+    let total = patch.len();
+    let truncated = total > max_bytes;
+    let mut end = total.min(max_bytes);
+    while end > 0 && !patch.is_char_boundary(end) {
+        end -= 1;
+    }
+    let patch_out = patch[..end].to_string();
+
+    // 文件被删了 / 二进制 → diff 为空，如实说明，不假装没改动
+    Ok(json!({
+        "path": rel,
+        "untracked": false,
+        "exists": abs.exists(),
+        "patch": patch_out,
+        "truncated": truncated,
+        "totalBytes": total,
+    }))
+}
+
+// ---------------------------------------------------------------- 读工作区文件
+
+/// 读工作区文件全文。
+///
+/// 用途：冲突「自己改」必须**按原文件范围替换、保留未冲突行** ——
+/// 前端得先拿到完整底稿，再把冲突标记段换成用户选的内容；
+/// 只凭 diff 的几行上下文重建完整文件会丢行（2026-12-10 复审抓到的真问题）。
+///
+/// ⚠️ 只读工作区：路径必须在仓库内（`safe_relpath`），`.git` 目录一律不读；
+///    二进制（前 8KB 里有 NUL）只回 `binary:true` 不回内容；
+///    超 `max_bytes` 标 `truncated` —— 截断的内容**不能拿去写回**，前端要拦。
+pub fn read_working_file(repo: &Path, path: &str, max_bytes: usize) -> Result<Value, String> {
+    let rel = safe_relpath(repo, path)?;
+    if rel.split('/').any(|c| c == ".git") {
+        return Err("不读 .git 目录里的文件".to_string());
+    }
+    let abs = repo.join(&rel);
+    let raw = std::fs::read(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?;
+    let total = raw.len();
+    let binary = raw.iter().take(8192).any(|b| *b == 0);
+    if binary {
+        return Ok(json!({
+            "path": rel,
+            "binary": true,
+            "content": "",
+            "truncated": false,
+            "totalBytes": total,
+        }));
+    }
+    let truncated = total > max_bytes;
+    // 按字符边界截，别把 UTF-8 劈一半
+    let mut end = max_bytes.min(total);
+    while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
+        end -= 1;
+    }
+    Ok(json!({
+        "path": rel,
+        "binary": false,
+        "content": String::from_utf8_lossy(&raw[..end]),
+        "truncated": truncated,
+        "totalBytes": total,
+    }))
+}
+
+// ---------------------------------------------------------------- 远端视图（给 state / diverged 用）
+
+/// 远端跟踪引用的快照：`{ "origin/main": "<sha>", ... }`。
+///
+/// 加上 `hasRemoteRefs`：**没查过远端时不能标「仅本地」**。
+/// 一个仓从未 fetch 过，`refs/remotes` 就是空的 —— 这时候所有提交都只能叫 `local`，
+/// 说它是「仅本地」等于暗示「远端没有」，那是错的。
+pub fn remote_snapshot(repo: &Path) -> RemoteSnapshot {
+    let raw = git::git(
+        repo,
+        &[
+            a("for-each-ref"),
+            "--format=%(refname)\t%(objectname)".to_string(),
+            a("refs/remotes"),
+        ],
+    )
+    .unwrap_or_default();
+    let mut map = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 2 || f[0].ends_with("/HEAD") {
+            continue;
+        }
+        map.insert(f[0].to_string(), f[1].to_string());
+    }
+    RemoteSnapshot {
+        has_remote_refs: !map.is_empty(),
+        refs: map,
+    }
+}
+
+pub struct RemoteSnapshot {
+    pub has_remote_refs: bool,
+    pub refs: std::collections::HashMap<String, String>,
+}
+
+impl RemoteSnapshot {
+    /// 这些 SHA 里哪些在远端出现过（直接或作为祖先）。
+    ///
+    /// 不用 `merge-base --is-ancestor` 逐个跑（上千提交会很慢）：
+    /// 取 `git rev-list <remote-ref>` 的集合太贵，所以用「本地已知的 SHA 集合」
+    /// 一次性算：`git rev-list --all --remotes` 与 `git rev-list --all` 差集。
+    /// 一次调用，O(n)。
+    pub fn remote_reachable(&self, repo: &Path) -> HashSet<String> {
+        if !self.has_remote_refs {
+            return HashSet::new();
+        }
+        git::git(repo, &[a("rev-list"), a("--remotes")])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    }
+}
+
+/// 给每个分支补 `diverged` / `ahead` / `behind`。
+///
+/// 判据：本地分支 `x` 对应远端 `origin/x`（按 refname:short 后缀匹配同名的远端分支，
+/// 取第一个匹配的远端）。没有对应远端引用时这三个字段是 null —— **不是 0**，
+/// 「不知道」和「一样多」必须能区分开。
+pub fn augment_branches(repo: &Path, branches: &mut [Value]) -> bool {
+    let snap = remote_snapshot(repo);
+    let has_remote = snap.has_remote_refs;
+
+    // 本地分支名 → 远端同名分支 SHA
+    let mut remote_by_short: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (full, sha) in &snap.refs {
+        // refs/remotes/<remote>/<branch...> → <branch...>
+        let Some(rest) = full.strip_prefix("refs/remotes/") else { continue };
+        let Some((_remote, short)) = rest.split_once('/') else { continue };
+        remote_by_short.entry(short.to_string()).or_insert_with(|| sha.clone());
+    }
+
+    for b in branches.iter_mut() {
+        let is_remote = b.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_remote {
+            // 远端轨道自己没有 ahead/behind 的概念，直接 null
+            if let Some(o) = b.as_object_mut() {
+                o.insert("diverged".to_string(), json!(false));
+                o.insert("ahead".to_string(), Value::Null);
+                o.insert("behind".to_string(), Value::Null);
+            }
+            continue;
+        }
+        let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let head = b.get("head").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let up = remote_by_short.get(&name).cloned();
+        let (diverged, ahead, behind) = match (&up, has_remote) {
+            (Some(up_sha), _) if !head.is_empty() => {
+                let a = count(repo, &format!("{up_sha}..{head}"));
+                let b_ = count(repo, &format!("{head}..{up_sha}"));
+                (a > 0 && b_ > 0, Some(a), Some(b_))
+            }
+            // 没查过远端：给 null（不知道），不给 0（一样多）
+            _ => (false, None, None),
+        };
+        if let Some(o) = b.as_object_mut() {
+            o.insert("diverged".to_string(), json!(diverged));
+            o.insert("ahead".to_string(), ahead.map(|n| json!(n)).unwrap_or(Value::Null));
+            o.insert("behind".to_string(), behind.map(|n| json!(n)).unwrap_or(Value::Null));
+        }
+    }
+    has_remote
+}
+
+fn count(repo: &Path, range: &str) -> i64 {
+    git::git(repo, &[a("rev-list"), a("--count"), range.to_string()])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+/// 给每个提交标 `state`：`"both" | "local" | "remote"`。
+///
+/// ⚠️ **没查过远端时不能标「仅本地」**（老大定的，2026-12-09）：
+/// `has_remote == false` ⇒ 所有提交统一 `"local"`，不区分。
+/// 只有确认过远端引用存在，才分三档：
+///   · `both`   远端和本地分支都能到
+///   · `local`  只有本地分支能到
+///   · `remote` 只有远端跟踪引用能到（别人推上去、本地还没 pull）
+pub fn augment_commit_states(repo: &Path, commits: &mut [Value]) -> bool {
+    let snap = remote_snapshot(repo);
+    let has_remote = snap.has_remote_refs;
+    let remote_set: HashSet<String> = if has_remote {
+        git::git(repo, &[a("rev-list"), a("--remotes")])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let local_set: HashSet<String> = if has_remote {
+        git::git(repo, &[a("rev-list"), a("--branches")])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    for c in commits.iter_mut() {
+        let sha = c.get("sha").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let state = if !has_remote {
+            // 没查过远端：一律 local，不暗示「远端没有」
+            "local"
+        } else {
+            match (local_set.contains(&sha), remote_set.contains(&sha)) {
+                (true, true) => "both",
+                (true, false) => "local",
+                (false, true) => "remote",
+                // 两边都没有：连不上任何分支（悬空/被 reset 掉的旧提交）—— 保守给 local
+                (false, false) => "local",
+            }
+        };
+        if let Some(o) = c.as_object_mut() {
+            o.insert("state".to_string(), json!(state));
+        }
+    }
+    has_remote
+}
+
+/// 把 `git log --all` 之外的「只在远端的提交」补进来。
+///
+/// ⚠️ 实测：`--all` **已经包含 `refs/remotes`**，所以「只在远端」的提交本来就会画出来。
+/// 这里不做额外拼接（不硬造数据），只把本地没有分支指向的远端提交标成 `remote`。
+pub fn remote_only_shas(repo: &Path) -> HashSet<String> {
+    let snap = remote_snapshot(repo);
+    if !snap.has_remote_refs {
+        return HashSet::new();
+    }
+    let remote: HashSet<String> = git::git(repo, &[a("rev-list"), a("--remotes")])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let local: HashSet<String> = git::git(repo, &[a("rev-list"), a("--branches")])
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    remote.difference(&local).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 空目录能建；建完没有提交、没有远端（不做首提、不接远端）。
+    #[test]
+    fn init_in_empty_dir_creates_repo_without_commit_or_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("fresh");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let out = init_repo(&dest).unwrap();
+        assert_eq!(out["initialized"], true);
+        assert!(dest.join(".git").exists(), "应该建出 .git");
+
+        // 没提交：HEAD 指向的分支还不存在任何提交
+        let commits = git::git(&dest, &[a("rev-list"), a("--all")]).unwrap_or_default();
+        assert!(commits.trim().is_empty(), "新建库不该有任何提交：{commits}");
+        // 没远端
+        let remotes = git::git(&dest, &[a("remote")]).unwrap_or_default();
+        assert!(remotes.trim().is_empty(), "新建库不该有远端：{remotes}");
+    }
+
+    /// 非空目录一律拒 —— 不覆盖任何文件。
+    #[test]
+    fn init_refuses_non_empty_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("notempty");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "别覆盖我").unwrap();
+
+        let e = init_repo(&dest).unwrap_err();
+        assert!(e.contains("不是空的"), "{e}");
+        // 文件一个字节都不能动
+        assert_eq!(std::fs::read_to_string(dest.join("keep.txt")).unwrap(), "别覆盖我");
+        assert!(!dest.join(".git").exists(), "被拒的目录不该留下 .git");
+    }
+
+    /// 已有仓库的目录 → 提示用「添加已有仓库」，不重新初始化。
+    #[test]
+    fn init_refuses_existing_repo_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("already");
+        std::fs::create_dir_all(dest.join(".git")).unwrap();
+
+        let e = init_repo(&dest).unwrap_err();
+        assert!(e.contains("添加已有仓库"), "{e}");
+    }
+
+    /// 仓库内的子目录 → 拒（不给仓库里塞嵌套库）。
+    #[test]
+    fn init_refuses_path_inside_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer = tmp.path().join("outer");
+        std::fs::create_dir_all(outer.join(".git")).unwrap();
+        let inner = outer.join("sub").join("deep");
+        std::fs::create_dir_all(&inner).unwrap();
+
+        let e = init_repo(&inner).unwrap_err();
+        assert!(e.contains("已经在 Git 仓库里"), "{e}");
+        assert!(!inner.join(".git").exists(), "仓库内不该建出嵌套库");
+    }
+
+    /// 不存在的目录 → 不替用户建目录。
+    #[test]
+    fn init_refuses_missing_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("nope").join("deeper");
+        let e = init_repo(&dest).unwrap_err();
+        assert!(e.contains("目录不存在"), "{e}");
+        assert!(!dest.exists(), "不该顺手把目录建出来");
+    }
+
+    /// 相对路径 / 空路径 → 拒。
+    #[test]
+    fn init_refuses_relative_and_empty() {
+        assert!(init_repo(Path::new("relative/dir")).is_err());
+        assert!(init_repo(Path::new("")).is_err());
+    }
+
+    /// 建在文件上 → 拒。
+    #[test]
+    fn init_refuses_file_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let f = tmp.path().join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        let e = init_repo(&f).unwrap_err();
+        assert!(e.contains("不是目录"), "{e}");
+    }
+
+    /// rename / copy 的 name-status 解析：**旧路径在前、新路径在后**。
+    ///
+    /// 反判据（2026-12-10 复审抓到的真问题）：实现若把第一个路径当 new，
+    /// path 与 oldPath 会整个颠倒 —— 下面断言会红。
+    #[test]
+    fn parse_name_status_rename_old_then_new() {
+        let rows = parse_name_status("R100\told/a.txt\tnew/a.txt\nM\tb.txt\nC75\tsrc.txt\tcopy.txt\n");
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0]["status"], "R");
+        assert_eq!(rows[0]["path"], "new/a.txt", "path 必须是新路径");
+        assert_eq!(rows[0]["oldPath"], "old/a.txt", "oldPath 必须是旧路径");
+
+        assert_eq!(rows[1]["path"], "b.txt");
+        assert!(rows[1]["oldPath"].is_null(), "普通修改没有旧路径");
+
+        assert_eq!(rows[2]["status"], "C");
+        assert_eq!(rows[2]["path"], "copy.txt");
+        assert_eq!(rows[2]["oldPath"], "src.txt");
+    }
+}

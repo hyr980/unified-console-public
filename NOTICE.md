@@ -17,8 +17,23 @@
 | [manifolds-rs](https://github.com/bixverse/manifolds-rs) / [ann-search-rs](https://github.com/bixverse/ann-search-rs) | 0.11.0 / 0.14.0 | 桌面端「向量图谱」的 UMAP 投影与近邻图构建 | 均为 MIT |
 | [faer](https://codeberg.org/sarah-quinones/faer) / [ndarray](https://github.com/rust-ndarray/ndarray) | 0.24.4 / 0.17.2 | 上述投影用到的线性代数与数组运算（连同上游 `gemm`、`nano-gemm`、`pulp`、`equator`，均为 MIT） | MIT / MIT OR Apache-2.0 |
 | [qrcode](https://github.com/kennytm/qrcode-rust)，kennytm | 0.15.0 | B 站扫码登录时把上游返回的二维码内容编成 SVG 图（后端 `/api/login/qr` 的 `qrDataUrl`）。只开 `svg` 特性，未启用会带入 `image` 库的默认特性。 | [MIT](third-party-licenses/qrcode-0.15.0.txt)（上游为 MIT OR Apache-2.0，按 MIT 用） |
+| [tauri-plugin-dialog](https://github.com/tauri-apps/plugins-workspace) | 2.9.0 | Git 板块「选择文件夹」用的系统原生文件夹选择器（`plugin:dialog\|open`，权限只放行 `dialog:allow-open`）。Windows 上关掉默认的 `gtk3` 特性，非 Windows 保留默认。 | [Apache-2.0 OR MIT](third-party-licenses/tauri-plugin-dialog-2.9.0.txt) |
+| [tauri-plugin-fs](https://github.com/tauri-apps/plugins-workspace) | 2.8.0 | dialog 插件的传递依赖（选择器拿到路径后登记目录范围），本项目自身不直接调用它的命令 | [Apache-2.0 OR MIT](third-party-licenses/tauri-plugin-fs-2.8.0.txt) |
+| [tauri-plugin](https://github.com/tauri-apps/tauri) | 2.8.0 | 上面两个插件的构建期依赖（生成命令与权限清单），不随运行期接口暴露 | Apache-2.0 OR MIT |
+| [rfd](https://github.com/PolyMeilex/rfd)（Rusty File Dialog），Bartłomiej Maryńczak | 0.18.0 | dialog 插件底层的原生对话框实现；Windows 上走系统 Shell 对话框 | [MIT](third-party-licenses/rfd-0.18.0.txt) |
 
 核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/distribution.md)。
+
+### 内置运行时（安装包随包，不是源码依赖）
+
+Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（定案 #4720 / #4768③）。两者的版本与 SHA256 固定在一个清单里，打包脚本按清单取官方资产、校验后解进安装包；两者的许可文本在打包时从官方包里复制出来一起分发。
+
+| 组件 | 固定方式 | 在统一控制台里做什么 | 上游许可 |
+| --- | --- | --- | --- |
+| [Git for Windows](https://gitforwindows.org/) | [scripts/bundle/git-gh-pins.json](scripts/bundle/git-gh-pins.json) 固定 tag / 资产名 / SHA256；`scripts/bundle/bundle-git-gh.ps1` 校验后才使用 | Git 板块的一切本地读写（提交图、提交、合并、推送）都用随包 git，不去找系统 PATH | GPL-2.0；随包附 `third-party-licenses/git-for-windows-<版本>.txt`（取自官方包 `COPYING`） |
+| [GitHub CLI](https://cli.github.com/)（`gh`） | 同上 | GitHub 登录、仓库/搜索/PR/Issue、Star、Fork 全部经它，UC 不直连 API、不存令牌 | MIT；随包附 `third-party-licenses/github-cli-<版本>.txt`（取自官方包 `LICENSE`） |
+
+本文只列来源与许可归属；具体版本号以 `git-gh-pins.json` 的实际内容为准（空值表示尚未固定）。核对工具：`node scripts/bundle/check-bundle.mjs --strict`（逐个复算哈希、检查是否绑定了作者机器路径）。细节见 [内置 Git 与 gh](docs/内置Git与gh.md)。
 
 ## 当前源码保留的移植或兼容实现
 

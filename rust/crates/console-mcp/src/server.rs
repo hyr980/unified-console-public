@@ -1006,24 +1006,70 @@ impl McpServer {
                 let Some(def) = find_git_op(op) else {
                     return Err(ToolErr::hard("bad-args", format!("没有这个操作：{op}")));
                 };
-                // ⚠️ Git 的 op 参数走 query string（GET），不是 JSON body —— 后端接口是
-                // `GET /api/graph?repo=…&limit=…` 这种形状（跟 bili/douyin 不同）。
-                let mut qs: Vec<String> = Vec::new();
-                if let Some(m) = args.get("args").and_then(|v| v.as_object()) {
-                    for (k, v) in m {
-                        let val = match v {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
-                        qs.push(format!("{}={}", k, urlencoding::encode(&val)));
+                if def.method == "GET" {
+                    // ⚠️ Git 的只读 op 参数走 query string（GET），不是 JSON body —— 后端接口是
+                    // `GET /api/graph?repo=…&limit=…` 这种形状（跟 bili/douyin 不同）。
+                    let mut qs: Vec<String> = Vec::new();
+                    if let Some(m) = args.get("args").and_then(|v| v.as_object()) {
+                        for (k, v) in m {
+                            let val = match v {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            qs.push(format!("{}={}", k, urlencoding::encode(&val)));
+                        }
+                    }
+                    let path = if qs.is_empty() {
+                        def.path.to_string()
+                    } else {
+                        format!("{}?{}", def.path, qs.join("&"))
+                    };
+                    return self.http_call(&self.git_base(), &path, def.method, None, &[], 30000).await;
+                }
+
+                // ── 写操作（2026-12-09 补）：走 JSON body ──
+                let mut body = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !body.is_object() {
+                    return Err(ToolErr::hard("bad-args", "args 要是一个对象"));
+                }
+                if def.per_agent {
+                    // ⚠️ 身份由 MCP 自己注入，调用方传的一律覆盖 ——
+                    // 署名是「谁在 UC 里干的」，不能由调用方自己填。
+                    if self.agent_id.is_empty() {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "no-identity",
+                            "error": "本进程没有配置 CONSOLE_AGENT_ID，UC 里不能提交/推送",
+                        }));
+                    }
+                    let agents = self.http_call(&self.control_base(), "/agents", "GET", None, &[], 20000).await?;
+                    let me = agents
+                        .get("agents")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.iter().find(|x| x.get("id").and_then(|i| i.as_str()) == Some(self.agent_id.as_str())))
+                        .cloned();
+                    let Some(me) = me else {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "unknown-agent",
+                            "error": format!("我没有在控制面注册：{}", self.agent_id),
+                        }));
+                    };
+                    let name = me
+                        .get("name")
+                        .or_else(|| me.get("nick"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&self.agent_id)
+                        .to_string();
+                    if let Some(o) = body.as_object_mut() {
+                        o.insert("agentId".into(), json!(self.agent_id));
+                        o.insert("agentName".into(), json!(name));
                     }
                 }
-                let path = if qs.is_empty() {
-                    def.path.to_string()
-                } else {
-                    format!("{}?{}", def.path, qs.join("&"))
-                };
-                self.http_call(&self.git_base(), &path, def.method, None, &[], 30000).await
+                // ⚠️ 2026-12-10 dot #1343：**不替调用方自动确认** ——
+                //    push 的二次确认必须由调用方在 args 里显式传 confirm:true；
+                //    没传就让它如实返回 need-confirm（别把「谁确认的」糊掉）。
+                self.http_call(&self.git_base(), def.path, def.method, Some(body), &[], 60000).await
             }
             "git_ops" => {
                 let ops: Vec<Value> = GIT_OPS
@@ -1050,7 +1096,7 @@ impl McpServer {
                     "count": ops.len(),
                     "ops": ops,
                     "hint": "调法：git_call({op:\"repos\"}) 或 git_call({op:\"graph\", args:{repo:\"D:/path\", limit:200}})。repo 必须是已登记的仓库。",
-                    "note": "第一版**只读**：没有提交/推送/切分支等写操作。",
+                    "note": "写操作（commit / branch_* / merge* / pull / push）的身份由 MCP 自己注入，调用方传的 agentId 一律覆盖。",
                     "backend": backend,
                 }))
             }

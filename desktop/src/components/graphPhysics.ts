@@ -55,14 +55,16 @@ const DEFAULTS = {
 
 // Exact damped-spring step: position and velocity are in world units and
 // seconds. Advancing by real time keeps the same response at 60 or 144 Hz.
-interface SpringMotion {
+//
+// ⚠️ 2026-12-09 导出：Git 画布拖节点松手弹回要用同一套（老大：「跟向量图谱那样子」）。
+export interface SpringMotion {
   x: number;
   y: number;
   vx: number;
   vy: number;
 }
 
-function advanceSpring(
+export function advanceSpring(
   motion: SpringMotion, x: number, y: number, dt: number, frequency: number, damping: number,
 ): void {
   const decay = frequency * damping;

@@ -756,6 +756,14 @@ fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
             if p.is_file() {
                 return (p.to_string_lossy().to_string(), true);
             }
+            // ⚠️ 便携包/安装包的布局：后端在 UC.exe 旁边的 bin\ 里（或 resources/bin）。
+            // 少了这一档，向导会去指仓库里的 rust/target —— 换台机器就是一条废路径。
+            for sub in ["bin", "resources/bin", "resources"] {
+                let q = dir.join(sub).join(exe_name);
+                if q.is_file() {
+                    return (q.to_string_lossy().to_string(), true);
+                }
+            }
         }
     }
     for profile in ["release", "debug"] {
@@ -978,6 +986,34 @@ fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Re
     #[cfg(not(target_os = "windows"))]
     {
         let _ = target;
+        Err("unsupported platform".into())
+    }
+}
+
+/// 用系统默认浏览器打开链接（GitHub 设备授权页用）。
+///
+/// ⚠️ 跟 `open_external_path` 分开是有原因的：那个会把相对路径拼到工作区下面，
+///    传 URL 进来会拼成 `工作区\https:\github.com\...` —— 必须在拼路径之前就分流。
+/// ⚠️ 只放行 http/https：别的协议（file:、自定义 scheme）不该由这里打开。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let u = url.trim();
+    let low = u.to_lowercase();
+    if !(low.starts_with("http://") || low.starts_with("https://")) {
+        return Err("只放行 http/https 链接".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", u])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("failed to open url: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = u;
         Err("unsupported platform".into())
     }
 }
@@ -1310,6 +1346,10 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }));
+        // 原生文件夹选择器（Git 板块「选择文件夹」按钮，dot #4701）。
+        // 前端调 `plugin:dialog|open` 传 directory:true；权限只放行 dialog:allow-open
+        // （见 capabilities/default.json），save / message 不开。
+        builder = builder.plugin(tauri_plugin_dialog::init());
     }
 
     builder
@@ -1393,6 +1433,7 @@ pub fn run() {
             read_image_data_url,
             run_shell_command,
             open_external_path,
+            open_external_url,
             get_quick_start_status,
             open_models_dir,
             win_start_drag,

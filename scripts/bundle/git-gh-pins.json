@@ -1,0 +1,30 @@
+{
+  "$comment": [
+    "内置二进制固定清单（#4768③）。这里只放版本、官方资产名、官方下载地址、SHA256。",
+    "空字段 = 还没固定：打包脚本会拒绝在未固定状态下出包。",
+    "填法：pwsh scripts/bundle/bundle-git-gh.ps1 -Pin -GitTag <tag> -GhTag <tag>",
+    "校验：node scripts/bundle/check-bundle.mjs --strict"
+  ],
+  "schemaVersion": 1,
+  "updatedAt": "2026-12-10T12:08:18Z",
+  "gitForWindows": {
+    "version": "2.56.1.windows.2",
+    "tag": "v2.56.1.windows.2",
+    "asset": "MinGit-2.56.1.2-64-bit.zip",
+    "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
+    "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28",
+    "format": "zip",
+    "license": "GPL-2.0",
+    "licenseFileInArchive": "LICENSE.txt",
+    "note": "MinGit 是官方给嵌入用的最小发行包（纯 ZIP，不用执行自解压）；若实测缺少 UC 要用的子命令，再退回 PortableGit 全包"
+  },
+  "githubCli": {
+    "version": "2.106.1",
+    "tag": "v2.106.1",
+    "asset": "gh_2.106.1_windows_amd64.zip",
+    "url": "https://github.com/cli/cli/releases/download/v2.106.1/gh_2.106.1_windows_amd64.zip",
+    "sha256": "13a7ffb0aee8d0a172a6749916dd6d7b6b5013d4c3b08ef0533c6be769f61425",
+    "license": "MIT",
+    "licenseFileInArchive": "LICENSE"
+  }
+}

@@ -25,3 +25,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 base64 = "0.22"
+
+# 原生文件夹选择器（Git 板块「选择文件夹」按钮）。
+#
+# ⚠️ 为什么分平台写（dot #4701）：插件默认 feature 带 `gtk3`，那只影响 Linux/BSD，
+#    Windows 上完全用不到。Windows 关掉它省一条 gtk 依赖链；**非 Windows 保留原默认**，
+#    不在全平台一刀切 —— 所以这里用 target 段分成两条，而不是给整包写 default-features = false。
+[target.'cfg(windows)'.dependencies]
+tauri-plugin-dialog = { version = "2", default-features = false }
+
+[target.'cfg(not(windows))'.dependencies]
+tauri-plugin-dialog = "2"

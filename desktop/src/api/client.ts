@@ -2,7 +2,31 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
+  GitAttribution,
+  GitBranchCheckoutResult,
+  GitBranchCreateResult,
+  GitBranchStatus,
+  GitCommitResult,
+  GitDiff,
+  GitFetchResult,
+  GitFile,
   GitGraph,
+  GitHubIssue,
+  GitHubLoginSession,
+  GitHubPr,
+  GitHubRemoteGraph,
+  GitHubRemoteLink,
+  GitHubRepo,
+  GitHubSearchRepo,
+  GitHubStatus,
+  GitMergePreview,
+  GitMergeResolveResult,
+  GitMergeResult,
+  GitMergeState,
+  GitPullDiverged,
+  GitPullResult,
+  GitPushExpectation,
+  GitPushResult,
   GitRepo,
   GitScanResult,
   GitShow,
@@ -309,6 +333,45 @@ export async function openExternalPath(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * 用系统默认浏览器打开链接（GitHub 设备授权页用）。
+ *
+ * ⚠️ 不能拿 `openExternalPath` 顶：那个会把相对路径拼到工作区下面，
+ *    传 URL 进来会拼成 `工作区\https:\...`。Rust 侧只放行 http/https。
+ */
+export async function openExternalUrl(url: string): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    await invoke('open_external_url', { url });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 弹系统原生的文件夹选择器，返回选中的绝对路径；取消返回 null。
+ *
+ * ⚠️ 走的是 Tauri 官方 dialog 插件的 `plugin:dialog|open`（Rust 侧注册在 lib.rs，
+ *    权限只放行 `dialog:allow-open`）。项目**没有**装 `@tauri-apps/plugin-dialog`
+ *    这个 npm 包，所以 `window.__TAURI__.dialog` 不存在，只能直接 invoke 命令名。
+ *
+ * ⚠️ 返回值形状：桌面端是 `Folder(Option<FilePath>)`，`FilePath` 是 untagged 的
+ *    Path/Url —— Windows 上就是普通字符串路径；移动端可能是 URL 对象。
+ *    这里只认字符串，其余一律当取消（不猜、不硬转）。
+ *
+ * 选不上（没在 Tauri 里跑、权限没放行、插件没注册）会抛错，调用方自己决定怎么提示。
+ */
+export async function pickFolder(title = '选择文件夹'): Promise<string | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) throw new Error('当前不是桌面端环境，没有原生文件夹选择器');
+  const res = await invoke<unknown>('plugin:dialog|open', {
+    options: { directory: true, multiple: false, title },
+  });
+  return typeof res === 'string' && res.trim() ? res : null;
 }
 
 const PROFILES_STORAGE_KEY = 'uc.memberProfiles.v1';
@@ -2205,6 +2268,63 @@ export async function addGitRepo(path: string): Promise<{ ok: boolean; path?: st
   };
 }
 
+/**
+ * 在**用户选定的空目录**里新建仓库并登记（dot #4712）。
+ *
+ * ⚠️ 后端只做最小 `git init`：目录必须已存在且为空，不替你建目录、不覆盖文件；
+ * 已有仓库的目录会被拒（那种情况走 `addGitRepo`）；仓库内的路径会被拒；
+ * 不做首提、不接远端。
+ */
+export async function createGitRepo(
+  path: string,
+): Promise<{ ok: boolean; path?: string; branch?: string; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; path?: string; branch?: string; error?: string }>(
+    'git',
+    '/api/repos/init',
+    {
+      method: 'POST',
+      body: { path },
+      timeoutMs: 30000,
+    },
+  );
+  return {
+    ok: res.ok && res.data?.ok !== false,
+    path: res.data?.path,
+    branch: res.data?.branch,
+    error: res.data?.error ?? res.error ?? undefined,
+  };
+}
+
+/**
+ * 克隆远端仓库到本机并直接登记（2026-12-09 补）。
+ *
+ * ⚠️ 目标目录必须不存在或为空 —— 后端会拒，不替用户清理。
+ */
+export async function cloneGitRepo(
+  url: string,
+  dest: string,
+): Promise<{ ok: boolean; path?: string; head?: string; branch?: string; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    path?: string;
+    head?: string;
+    branch?: string;
+    error?: string;
+  }>('git', '/api/repos/clone', {
+    method: 'POST',
+    body: { url, dest },
+    // 克隆要走网络，给足时间
+    timeoutMs: 300000,
+  });
+  return {
+    ok: res.ok && res.data?.ok !== false,
+    path: res.data?.path,
+    head: res.data?.head,
+    branch: res.data?.branch,
+    error: res.data?.error ?? res.error ?? undefined,
+  };
+}
+
 export async function scanGitRepos(
   root: string,
   maxRepos = 500,
@@ -2252,10 +2372,13 @@ export async function fetchGitShow(
   repo: string,
   sha: string,
   maxBytes = 512 * 1024,
+  /** 合并提交看哪一边：1 = 目标分支那边，2 = 带进来的那边；不给走后端默认 */
+  parent?: number,
 ): Promise<{ ok: boolean; show?: GitShow; error?: string }> {
   const res = await requestBackend<GitShow & { ok?: boolean; error?: string }>(
     'git',
-    `/api/show?repo=${encodeURIComponent(repo)}&sha=${encodeURIComponent(sha)}&maxBytes=${maxBytes}`,
+    `/api/show?repo=${encodeURIComponent(repo)}&sha=${encodeURIComponent(sha)}&maxBytes=${maxBytes}` +
+      (parent ? `&parent=${parent}` : ''),
     { timeoutMs: 30000 },
   );
   if (!res.ok || res.data?.ok === false) {
@@ -2270,6 +2393,900 @@ export async function fetchGitVersion(): Promise<{ live: boolean; version?: stri
   });
   if (!res.ok || res.data?.ok === false) return { live: false };
   return { live: true, version: res.data?.version, bin: res.data?.bin };
+}
+
+// ── Git 写操作与归因（2026-12-09）──────────────────────────────────────────
+//
+// ⚠️ 全部返回 `{ ok, code?, error?, ... }`，**不抛异常** —— 调用方要按 code 分支：
+//   no-identity     没成员卡认领这个仓库 → UC 里提交/推送必须带身份（跟记忆库条目一个口径）
+//   dirty-worktree  有未提交改动挡住切分支 → 提示先提交或暂存，**不替用户丢改动**
+//   merge-conflict  合并冲突 → 走冲突面板，conflicted 是文件列表
+//   diverged        pull 时两边各有新提交 → 告知分叉，走合并流程，**不偷偷改历史**
+//   push-rejected   推送被拒 → 说明原因，**不自动强推**
+//   not-registered  仓库没登记过
+
+/** 统一错误码 —— 前端按这个分支，别按 error 文案匹配 */
+export type GitErrorCode =
+  | 'bad-args'
+  | 'not-registered'
+  | 'no-identity'
+  | 'dirty-worktree'
+  | 'merge-conflict'
+  | 'diverged'
+  | 'push-rejected'
+  | 'git-failed'
+  // GitHub 侧（gh CLI 那一层）
+  | 'gh-not-installed'
+  | 'gh-not-logged-in'
+  | 'gh-offline'
+  | 'gh-forbidden'
+  | 'gh-rate-limited'
+  | 'gh-failed'
+  | 'need-confirm'
+  /** 预览之后目标/提交变了：重新预览再确认（#4767①） */
+  | 'stale-preview'
+  /** 真推之前没给预览基线（#4777①） */
+  | 'need-preview'
+  /** 多条本地分支同指一个提交，必须明确选一条（#4777③） */
+  | 'ambiguous-target'
+  /** 已经停在没解完的合并 / cherry-pick 里（#4777④） */
+  | 'conflict-pending'
+  /** 试图把合并提交当普通提交复制（#4777④） */
+  | 'merge-commit'
+  | 'unknown';
+
+/**
+ * 从失败响应里取出错误码和文案。
+ *
+ * ⚠️ 参数类型故意写宽（`data?: unknown`）而不是 `ProxyResponse<T>` 或具体接口类型：
+ * `ProxyResponse<T>` 的 `data` 是 `T | null`、`error` 是 `string | null`（必填可空，不是可选），
+ * 各接口的具体类型（`GitAttribution & { ok?: boolean }` 等）既不能赋给 `Record<string, unknown>`，
+ * 也不满足带 `code`/`error` 字段的泛型约束 —— 写死任何一种都会全量报 TS2345。
+ * 所以这里只读两个字段，形状在函数内部收窄。
+ */
+function gitError(res: { ok: boolean; data?: unknown; error?: string | null }): {
+  code: GitErrorCode;
+  error: string;
+} {
+  const data = (res.data ?? {}) as { code?: unknown; error?: unknown };
+  const raw = typeof data.code === 'string' ? data.code : '';
+  const known: GitErrorCode[] = [
+    'bad-args',
+    'not-registered',
+    'no-identity',
+    'dirty-worktree',
+    'merge-conflict',
+    'diverged',
+    'push-rejected',
+    'git-failed',
+    'gh-not-installed',
+    'gh-not-logged-in',
+    'gh-offline',
+    'gh-forbidden',
+    'gh-rate-limited',
+    'gh-failed',
+    'need-confirm',
+  ];
+  const code = (known.find((k) => k === raw) ?? 'unknown') as GitErrorCode;
+  const error = (typeof data.error === 'string' ? data.error : null) ?? res.error ?? '未知错误';
+  return { code, error };
+}
+
+/**
+ * 读工作区文件全文（只读）。
+ *
+ * 冲突「自己改」用它做底稿：按冲突标记范围替换，保留未冲突行。
+ * ⚠️ 返回的 `truncated` 为 true 时内容不全，**不能拿去写回**（调用方要拦）。
+ */
+export async function fetchGitFile(
+  repo: string,
+  path: string,
+): Promise<{ ok: boolean; file?: GitFile; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitFile & { ok?: boolean }>(
+    'git',
+    `/api/file?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}`,
+    { timeoutMs: 15000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, file: res.data ?? undefined };
+}
+
+/**
+ * 历史中间点合并（定案 #4750）：以 `targetSha` 为起点**另建一条本地分支**再合并。
+ *
+ * 原分支与其后续提交不动；冲突时返回 `merge-conflict` + 文件列表并停在合并中。
+ */
+export async function mergeGitIntoCommit(
+  repo: string,
+  targetSha: string,
+  source: string,
+  agentId: string,
+  agentName: string,
+  /** 多条分支同指这个提交时**必须明确给一条**（#4777③）；只有一条时可省略 */
+  targetBranch?: string,
+): Promise<{
+  ok: boolean;
+  result?: {
+    /** 只有真建了临时分支才有 */
+    newBranch?: string;
+    originalBranch?: string;
+    target?: string;
+    source?: string;
+    createdBranch?: boolean;
+    /** `noop` = 已经包含、什么都没做；`branch` = 目标是分支末端，走普通合并（#4767③） */
+    mode?: 'noop' | 'branch';
+    alreadyMerged?: boolean;
+    targetBranch?: string;
+  };
+  conflicted?: string[];
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    conflicted?: string[];
+    newBranch?: string;
+    originalBranch?: string;
+    target?: string;
+    source?: string;
+    createdBranch?: boolean;
+    mode?: string;
+    alreadyMerged?: boolean;
+    targetBranch?: string;
+  }>('git', '/api/merge/into-commit', {
+    method: 'POST',
+    body: { repo, targetSha, source, agentId, agentName, ...(targetBranch ? { targetBranch } : {}) },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    const d = res.data;
+    if (d?.code === 'merge-conflict') {
+      return {
+        ok: false,
+        code: 'merge-conflict',
+        error: d.error ?? '合并有冲突',
+        conflicted: d.conflicted ?? [],
+      };
+    }
+    return { ok: false, ...gitError(res) };
+  }
+  const mode = res.data?.mode;
+  return {
+    ok: true,
+    result: {
+      newBranch: res.data?.newBranch || undefined,
+      originalBranch: res.data?.originalBranch ?? '',
+      target: res.data?.target ?? '',
+      source: res.data?.source ?? '',
+      createdBranch: res.data?.createdBranch ?? false,
+      mode: mode === 'noop' || mode === 'branch' ? mode : undefined,
+      alreadyMerged: res.data?.alreadyMerged ?? false,
+      targetBranch: res.data?.targetBranch,
+    },
+  };
+}
+
+/**
+ * 复制**单个提交**到某个历史提交上（真 cherry-pick，定案 #4752）。
+ *
+ * 只复制选中的那一个提交、不合并整条分支；以 target 为起点另建本地分支，原分支不动。
+ * 冲突时返回 `merge-conflict` + 文件列表并停在 cherry-pick 中。
+ */
+export async function cherryPickCommit(
+  repo: string,
+  targetSha: string,
+  commitSha: string,
+  agentId: string,
+  agentName: string,
+): Promise<{
+  ok: boolean;
+  result?: {
+    /** 只有真建了临时分支才有 */
+    newBranch?: string;
+    originalBranch: string;
+    target: string;
+    picked: string;
+    cherryPicked: boolean;
+    /** 这一笔的改动已经在目标里，什么都没做（#4767「空 cherry-pick 别卡」） */
+    alreadyApplied?: boolean;
+    mode?: 'noop';
+  };
+  conflicted?: string[];
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    conflicted?: string[];
+    newBranch?: string;
+    originalBranch?: string;
+    target?: string;
+    picked?: string;
+    cherryPicked?: boolean;
+    alreadyApplied?: boolean;
+    mode?: string;
+  }>('git', '/api/cherry-pick', {
+    method: 'POST',
+    body: { repo, targetSha, commitSha, agentId, agentName },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    const d = res.data;
+    if (d?.code === 'merge-conflict') {
+      return {
+        ok: false,
+        code: 'merge-conflict',
+        error: d.error ?? '复制改动有冲突',
+        conflicted: d.conflicted ?? [],
+      };
+    }
+    return { ok: false, ...gitError(res) };
+  }
+  return {
+    ok: true,
+    result: {
+      newBranch: res.data?.newBranch || undefined,
+      originalBranch: res.data?.originalBranch ?? '',
+      target: res.data?.target ?? '',
+      picked: res.data?.picked ?? '',
+      cherryPicked: res.data?.cherryPicked ?? false,
+      alreadyApplied: res.data?.alreadyApplied ?? false,
+      mode: res.data?.mode === 'noop' ? 'noop' : undefined,
+    },
+  };
+}
+
+/** 两个提交之间的差异（Shift 双选 → 对比用）。 *//** 两个提交之间的差异（Shift 双选 → 对比用）。 */
+export async function fetchGitDiffBetween(
+  repo: string,
+  from: string,
+  to: string,
+): Promise<{
+  ok: boolean;
+  result?: { from: string; to: string; files: { path: string; oldPath: string | null; status?: string }[]; patch: string; truncated: boolean; totalBytes: number };
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    from?: string;
+    to?: string;
+    files?: { path: string; oldPath: string | null; status?: string }[];
+    patch?: string;
+    truncated?: boolean;
+    totalBytes?: number;
+  }>('git', `/api/diff-between?repo=${encodeURIComponent(repo)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, {
+    timeoutMs: 30000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return {
+    ok: true,
+    result: {
+      from: res.data?.from ?? '',
+      to: res.data?.to ?? '',
+      files: res.data?.files ?? [],
+      patch: res.data?.patch ?? '',
+      truncated: res.data?.truncated ?? false,
+      totalBytes: res.data?.totalBytes ?? 0,
+    },
+  };
+}
+/** 某条分支的上游（`origin/main`）；没有就是 null。推送远端要按**所选分支**的上游取。 */
+export async function fetchGitBranchUpstream(
+  repo: string,
+  branch: string,
+): Promise<{ ok: boolean; upstream?: string | null }> {
+  const res = await requestBackend<{ ok?: boolean; upstream?: string | null }>(
+    'git',
+    `/api/branch/upstream?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`,
+    { timeoutMs: 10000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false };
+  return { ok: true, upstream: res.data?.upstream ?? null };
+}
+
+/**
+ * **某条分支自己**的同步状态（ahead/behind/上游/提交数）。
+ *
+ * ⚠️ 同步面板打开时用它，别拿页面当前分支的 `git status` 顶替（#4767①）。
+ */
+export async function fetchGitBranchStatus(
+  repo: string,
+  branch: string,
+): Promise<{ ok: boolean; status?: GitBranchStatus; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitBranchStatus & { ok?: boolean }>(
+    'git',
+    `/api/branch/status?repo=${encodeURIComponent(repo)}&branch=${encodeURIComponent(branch)}`,
+    { timeoutMs: 15000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, status: res.data ?? undefined };
+}
+
+/** 读合并态：还在合并吗、还剩哪些文件、源和目标是谁（重进页面恢复用）。 */
+export async function fetchGitMergeState(
+  repo: string,
+): Promise<{ ok: boolean; state?: GitMergeState; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; state?: GitMergeState }>(
+    'git',
+    `/api/merge/state?repo=${encodeURIComponent(repo)}`,
+    { timeoutMs: 10000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, state: res.data?.state };
+}
+
+/** 读某仓库的归因记录（谁提交的、谁推送的）。 */
+export async function fetchGitAttribution(
+  repo: string,
+): Promise<{ ok: boolean; attribution?: GitAttribution; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitAttribution & { ok?: boolean }>(
+    'git',
+    `/api/attribution?repo=${encodeURIComponent(repo)}`,
+    { timeoutMs: 15000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, attribution: res.data ?? undefined };
+}
+
+/** 读某个文件的工作区改动（未提交虚化节点双击打开用）。 */
+export async function fetchGitDiff(
+  repo: string,
+  path: string,
+  maxBytes = 256 * 1024,
+): Promise<{ ok: boolean; diff?: GitDiff; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitDiff & { ok?: boolean }>(
+    'git',
+    `/api/diff?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}&maxBytes=${maxBytes}`,
+    { timeoutMs: 20000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, diff: res.data ?? undefined };
+}
+
+/**
+ * 提交勾选的文件。⚠️ `paths` 必填且不默认全选 —— 空数组后端会拒。
+ * 提交不自动推送。
+ */
+export async function commitGit(
+  repo: string,
+  paths: string[],
+  message: string,
+  agentId: string,
+  agentName: string,
+): Promise<{ ok: boolean; result?: GitCommitResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitCommitResult & { ok?: boolean }>('git', '/api/commit', {
+    method: 'POST',
+    body: { repo, paths, message, agentId, agentName },
+    timeoutMs: 30000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 从任意已有提交建分支（不一定从最新那笔）。 */
+export async function createGitBranch(
+  repo: string,
+  fromSha: string,
+  name: string,
+  checkout: boolean,
+  agentId: string,
+  agentName: string,
+): Promise<{ ok: boolean; result?: GitBranchCreateResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitBranchCreateResult & { ok?: boolean }>('git', '/api/branch/create', {
+    method: 'POST',
+    body: { repo, fromSha, name, checkout, agentId, agentName },
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 切分支。⚠️ 未提交改动挡住时后端返 `dirty-worktree`，前端提示先提交或暂存。 */
+export async function checkoutGitBranch(
+  repo: string,
+  name: string,
+  agentId: string,
+  agentName: string,
+): Promise<{ ok: boolean; result?: GitBranchCheckoutResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitBranchCheckoutResult & { ok?: boolean }>('git', '/api/branch/checkout', {
+    method: 'POST',
+    body: { repo, name, agentId, agentName },
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 合并预览：只读，列出会带进去的提交和文件，不执行合并。 */
+export async function previewGitMerge(
+  repo: string,
+  source: string,
+  target: string,
+): Promise<{ ok: boolean; preview?: GitMergePreview; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitMergePreview & { ok?: boolean }>('git', '/api/merge/preview', {
+    method: 'POST',
+    body: { repo, source, target },
+    timeoutMs: 30000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, preview: res.data ?? undefined };
+}
+
+/**
+ * 执行合并：source 合进 target（target 是接收方被更新，source 不动）。
+ * ⚠️ 冲突时 `code === 'merge-conflict'` 且 `conflicted` 是文件列表 —— 前端据此开冲突面板。
+ */
+export async function mergeGit(
+  repo: string,
+  source: string,
+  target: string,
+  agentId: string,
+  agentName: string,
+): Promise<{
+  ok: boolean;
+  result?: GitMergeResult;
+  conflicted?: string[];
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<GitMergeResult & { ok?: boolean; conflicted?: string[] }>('git', '/api/merge', {
+    method: 'POST',
+    body: { repo, source, target, agentId, agentName },
+    timeoutMs: 60000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    const e = gitError(res);
+    return { ok: false, ...e, conflicted: res.data?.conflicted };
+  }
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 逐文件解冲突。⚠️ `manual` 会整份覆盖文件，`content` 必须是完整内容。 */
+export async function resolveGitMerge(
+  repo: string,
+  file: string,
+  choice: 'ours' | 'theirs' | 'manual',
+  content?: string,
+): Promise<{ ok: boolean; result?: GitMergeResolveResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitMergeResolveResult & { ok?: boolean }>('git', '/api/merge/resolve', {
+    method: 'POST',
+    body: { repo, file, choice, ...(content !== undefined ? { content } : {}) },
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 取消合并，回到合并前状态。 */
+export async function abortGitMerge(repo: string): Promise<{ ok: boolean; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean }>('git', '/api/merge/abort', {
+    method: 'POST',
+    body: { repo },
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true };
+}
+
+/**
+ * 冲突全解完后真正完成合并（2026-12-09 补）。
+ *
+ * ⚠️ 逐文件 resolve 只是把文件暂存，仓库还停在 MERGING；不调这个就没有合并提交，
+ * 画布上也不会长出那颗汇合节点。
+ */
+export async function finishGitMerge(
+  repo: string,
+  agentId: string,
+  agentName: string,
+): Promise<{ ok: boolean; result?: { sha?: string; short?: string; branch?: string }; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ sha?: string; short?: string; branch?: string; ok?: boolean }>(
+    'git',
+    '/api/merge/finish',
+    {
+      method: 'POST',
+      body: { repo, agentId, agentName },
+      timeoutMs: 30000,
+    },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/** 只更新远端引用，**不碰工作区**。 */
+export async function fetchGitRemote(
+  repo: string,
+  remote = 'origin',
+): Promise<{ ok: boolean; result?: GitFetchResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitFetchResult & { ok?: boolean }>('git', '/api/fetch', {
+    method: 'POST',
+    body: { repo, remote },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/**
+ * 把远端改动带回本地。
+ * ⚠️ 分叉时后端返 `code:'diverged'` + `diverged` 两侧信息，**不偷偷改历史** ——
+ * 前端要告知用户并走合并流程。
+ */
+export async function pullGit(
+  repo: string,
+  agentId: string,
+  agentName: string,
+  remote = 'origin',
+): Promise<{
+  ok: boolean;
+  result?: GitPullResult;
+  diverged?: GitPullDiverged;
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<GitPullResult & { ok?: boolean } & Partial<GitPullDiverged>>('git', '/api/pull', {
+    method: 'POST',
+    body: { repo, remote, agentId, agentName },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    const e = gitError(res);
+    const d = res.data;
+    return {
+      ok: false,
+      ...e,
+      diverged:
+        e.code === 'diverged'
+          ? {
+              ahead: d?.ahead ?? 0,
+              behind: d?.behind ?? 0,
+              localOnly: d?.localOnly ?? [],
+              remoteOnly: d?.remoteOnly ?? [],
+            }
+          : undefined,
+    };
+  }
+  return { ok: true, result: res.data ?? undefined };
+}
+
+/**
+ * 推送。⚠️ 被拒时返 `push-rejected`，**不自动强推**。
+ *
+ * `confirmed` 必须是 `true` 才真发 —— 推送是写操作，调用方必须先弹二次确认
+ * （后端也拦一道：缺 `confirm:true` 返 `need-confirm`）。
+ *
+ * 只推**已提交**的内容：工作区未提交的改动不会被带走，响应里的 `uncommitted`
+ * 如实告诉前端「有未提交改动没推上去」。
+ */
+/**
+ * 推送预览（dryRun）：只算「要推什么」，**不发任何写请求**（定案 #4759 两段式第一步）。
+ */
+export async function previewGitPush(
+  repo: string,
+  agentId: string,
+  agentName: string,
+  remote = 'origin',
+  branch?: string,
+): Promise<{
+  ok: boolean;
+  result?: {
+    remote: string;
+    branch: string;
+    /** 远端那边这条分支叫什么（异名上游时跟本地名不同） */
+    targetBranch: string;
+    head: string;
+    shas: string[];
+    /** 这次一共多少笔（`shas` 超过 500 会被截断） */
+    total: number;
+    truncated: boolean;
+    firstPush: boolean;
+    uncommitted: boolean;
+  };
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    remote?: string;
+    branch?: string;
+    targetBranch?: string;
+    head?: string;
+    shas?: string[];
+    total?: number;
+    truncated?: boolean;
+    firstPush?: boolean;
+    uncommitted?: boolean;
+  }>('git', '/api/push', {
+    method: 'POST',
+    body: { repo, remote, ...(branch ? { branch } : {}), agentId, agentName, dryRun: true },
+    timeoutMs: 30000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return {
+    ok: true,
+    result: {
+      remote: res.data?.remote ?? '',
+      branch: res.data?.branch ?? '',
+      targetBranch: res.data?.targetBranch ?? res.data?.branch ?? '',
+      head: res.data?.head ?? '',
+      shas: res.data?.shas ?? [],
+      total: res.data?.total ?? res.data?.shas?.length ?? 0,
+      truncated: res.data?.truncated ?? false,
+      firstPush: res.data?.firstPush ?? false,
+      uncommitted: res.data?.uncommitted ?? false,
+    },
+  };
+}
+export async function pushGit(
+  repo: string,
+  agentId: string,
+  agentName: string,
+  remote = 'origin',
+  branch?: string,
+  confirmed = false,
+  /** 预览时看到的目标与提交：后端核一遍，对不上就报预览过期（#4767①） */
+  expect?: GitPushExpectation,
+): Promise<{
+  ok: boolean;
+  result?: GitPushResult;
+  uncommitted?: boolean;
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  if (!confirmed) {
+    return { ok: false, code: 'need-confirm', error: '推送要先二次确认。' };
+  }
+  const res = await requestBackend<GitPushResult & { ok?: boolean; uncommitted?: boolean }>('git', '/api/push', {
+    method: 'POST',
+    body: {
+      repo,
+      remote,
+      ...(branch ? { branch } : {}),
+      agentId,
+      agentName,
+      confirm: true,
+      ...(expect?.head ? { expectHead: expect.head } : {}),
+      ...(expect?.branch ? { expectBranch: expect.branch } : {}),
+      ...(expect?.remote ? { expectRemote: expect.remote } : {}),
+      ...(expect?.targetBranch ? { expectTarget: expect.targetBranch } : {}),
+    },
+    timeoutMs: 180000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, ...gitError(res), uncommitted: res.data?.uncommitted };
+  }
+  return { ok: true, result: res.data ?? undefined, uncommitted: res.data?.uncommitted };
+}
+
+// ── GitHub 侧（2026-12-10）──────────────────────────────────────────────────
+//
+// 全部经后端 → gh CLI。**远端层只在「已登录且联网」时显示**（#4690）：
+// 断网或未登录就隐藏远端层和纯远端仓库，不删仓库、不退出账号，本地 Git 照常。
+
+/** gh 装没装、联网没、登录没。 */
+export async function fetchGitHubStatus(): Promise<{
+  ok: boolean;
+  status?: GitHubStatus;
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<GitHubStatus & { ok?: boolean }>('git', '/api/github/status', {
+    timeoutMs: 15000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, status: res.data ?? undefined };
+}
+
+/**
+ * 发起 GitHub 登录（设备码流程）。
+ *
+ * 返回一次性码和授权 URL；用户去浏览器输码，前端轮询 `fetchGitHubLoginStatus`。
+ * ⚠️ 已知副作用：gh 会把一次性码复制到用户剪贴板。
+ */
+export async function startGitHubLogin(): Promise<{
+  ok: boolean;
+  session?: GitHubLoginSession;
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<GitHubLoginSession & { ok?: boolean }>('git', '/api/github/login/start', {
+    method: 'POST',
+    body: {},
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, session: res.data ?? undefined };
+}
+
+export async function fetchGitHubLoginStatus(): Promise<{ ok: boolean; session?: GitHubLoginSession }> {
+  const res = await requestBackend<GitHubLoginSession & { ok?: boolean }>('git', '/api/github/login/status', {
+    timeoutMs: 8000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false };
+  return { ok: true, session: res.data ?? undefined };
+}
+
+export async function cancelGitHubLogin(): Promise<{ ok: boolean; session?: GitHubLoginSession }> {
+  const res = await requestBackend<GitHubLoginSession & { ok?: boolean }>('git', '/api/github/login/cancel', {
+    method: 'POST',
+    body: {},
+    timeoutMs: 8000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false };
+  return { ok: true, session: res.data ?? undefined };
+}
+
+/** 本地仓库 ↔ 远端仓库的关联（按 remote URL 归一化，不按路径）。 */
+export async function fetchGitHubLinks(): Promise<{
+  ok: boolean;
+  links?: GitHubRemoteLink[];
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{ ok?: boolean; links?: GitHubRemoteLink[] }>('git', '/api/github/links', {
+    timeoutMs: 15000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, links: res.data?.links ?? [] };
+}
+
+/** 本人账号下能看到的仓库。 */
+export async function fetchGitHubRepos(limit = 50): Promise<{
+  ok: boolean;
+  repos?: GitHubRepo[];
+  code?: GitErrorCode;
+  error?: string;
+}> {
+  const res = await requestBackend<{ ok?: boolean; repos?: GitHubRepo[] }>(
+    'git',
+    `/api/github/repos?limit=${limit}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, repos: res.data?.repos ?? [] };
+}
+
+/** GitHub 风格仓库搜索。 */
+export async function searchGitHubRepos(
+  query: string,
+  limit = 20,
+): Promise<{ ok: boolean; results?: GitHubSearchRepo[]; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; results?: GitHubSearchRepo[] }>(
+    'git',
+    `/api/github/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, results: res.data?.results ?? [] };
+}
+
+/** 仓库详情（外部仓库也用它）。 */
+export async function fetchGitHubRepo(
+  owner: string,
+  name: string,
+): Promise<{ ok: boolean; repo?: GitHubRepo; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; repo?: GitHubRepo }>(
+    'git',
+    `/api/github/repo?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, repo: res.data?.repo };
+}
+
+/** 远端提交图（不克隆）—— 外部仓库独立画布用。 */
+export async function fetchGitHubRepoGraph(
+  owner: string,
+  name: string,
+  limit = 60,
+): Promise<{ ok: boolean; graph?: GitHubRemoteGraph; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitHubRemoteGraph & { ok?: boolean }>(
+    'git',
+    `/api/github/repo/graph?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&limit=${limit}`,
+    { timeoutMs: 60000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, graph: res.data ?? undefined };
+}
+
+/** PR 列表。同仓分支 vs Fork 看 `isCrossRepository`；源/目标是 `headRefName` / `baseRefName`。 */
+export async function fetchGitHubPrs(
+  owner: string,
+  name: string,
+  state: 'open' | 'closed' | 'all' = 'open',
+  limit = 30,
+): Promise<{ ok: boolean; prs?: GitHubPr[]; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; prs?: GitHubPr[] }>(
+    'git',
+    `/api/github/repo/prs?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&state=${state}&limit=${limit}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, prs: res.data?.prs ?? [] };
+}
+
+export async function fetchGitHubPr(
+  owner: string,
+  name: string,
+  number: number,
+): Promise<{ ok: boolean; pr?: GitHubPr; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; pr?: GitHubPr }>(
+    'git',
+    `/api/github/repo/pr?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&number=${number}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, pr: res.data?.pr };
+}
+
+export async function fetchGitHubIssues(
+  owner: string,
+  name: string,
+  state: 'open' | 'closed' | 'all' = 'open',
+  limit = 30,
+): Promise<{ ok: boolean; issues?: GitHubIssue[]; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; issues?: GitHubIssue[] }>(
+    'git',
+    `/api/github/repo/issues?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&state=${state}&limit=${limit}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, issues: res.data?.issues ?? [] };
+}
+
+export async function fetchGitHubIssue(
+  owner: string,
+  name: string,
+  number: number,
+): Promise<{ ok: boolean; issue?: GitHubIssue; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; issue?: GitHubIssue }>(
+    'git',
+    `/api/github/repo/issue?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&number=${number}`,
+    { timeoutMs: 30000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, issue: res.data?.issue };
+}
+
+/** Star / 取消 Star（**写操作**，调用方必须先二次确认）。 */
+export async function setGitHubStar(
+  owner: string,
+  name: string,
+  on: boolean,
+  confirmed = false,
+): Promise<{ ok: boolean; starred?: boolean; code?: GitErrorCode; error?: string }> {
+  if (!confirmed) return { ok: false, code: 'need-confirm', error: 'Star 是写操作，要先确认。' };
+  const res = await requestBackend<{ ok?: boolean; starred?: boolean }>('git', '/api/github/repo/star', {
+    method: 'POST',
+    body: { owner, name, on, confirm: true },
+    timeoutMs: 30000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, starred: res.data?.starred };
+}
+
+/**
+ * Fork 到本人账号（**写操作**，调用方必须先二次确认）。
+ *
+ * 不自动克隆、不加 remote；Fork 完前端回到本人画布刷新。
+ */
+export async function forkGitHubRepo(
+  owner: string,
+  name: string,
+  confirmed = false,
+): Promise<{ ok: boolean; output?: string; code?: GitErrorCode; error?: string }> {
+  if (!confirmed) return { ok: false, code: 'need-confirm', error: 'Fork 是写操作，要先确认。' };
+  const res = await requestBackend<{ ok?: boolean; output?: string }>('git', '/api/github/repo/fork', {
+    method: 'POST',
+    body: { owner, name, confirm: true },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, output: res.data?.output };
 }
 
 export async function startDouyinQrAuth(): Promise<{ ok: boolean; qrDataUrl?: string; error?: string }> {

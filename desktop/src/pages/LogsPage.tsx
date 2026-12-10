@@ -21,15 +21,12 @@ const SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
   { id: 'douyin', label: '抖音' },
 ];
 
-// 命中区扩展：局部注入，不动 global.css。视觉尺寸不变，只扩可点范围。
-// - 28×28 的 icon-btn → 40×40（inset -6px）
+// 命中区扩展（2026-12-10）：共用的 `.hit-40` 已归并到 global.css，这里只留 LogsPage 独有的两条。
 // - 22×22 的日志行复制按钮 → 40×32：行高至少 22+8(行内边距)+3(行间距)=33px，
 //   上下相邻两个按钮之间只剩 ≥11px，竖向各扩 5px 正好不重叠；扩到 40px 需要各 9px，
 //   下一行的按钮会抢走上行按钮下方 7px 的点击（复制错行），所以竖向只到 32px。
 // - 终端标题栏改成真 <button> 后，全局 button:active 的 scale(0.95) 会让整条栏缩一下，这里关掉。
 const HIT_AREA_CSS = `
-.hit-40 { position: relative; }
-.hit-40::after { content: ''; position: absolute; inset: -6px; }
 .hit-40.hit-40-log::after { inset: -5px -9px; }
 .term-bar-toggle:active:not(:disabled) { transform: none; }
 .term-bar-toggle:hover:not(:disabled) { filter: none; }

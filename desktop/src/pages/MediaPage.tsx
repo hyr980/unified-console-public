@@ -20,11 +20,8 @@ interface MediaPageProps {
 /** B 站可切换的开关：就是后端 settings.rs 认的那六个顶层键。 */
 type BiliSwitchKey = 'enabled' | 'recommend' | 'search' | 'watch' | 'im' | 'login';
 
-// 命中区扩展：局部注入，不动 global.css。28×28 的 icon-btn → 40×40，视觉尺寸不变。
-const HIT_AREA_CSS = `
-.hit-40 { position: relative; }
-.hit-40::after { content: ''; position: absolute; inset: -6px; }
-`;
+// ⚠️ 2026-12-10：原来的 HIT_AREA_CSS（`.hit-40` 局部注入）已归并到 global.css，
+//    MediaPage / LogsPage / GitPanels 三处不再各写一份。这里删掉注入，className 照用。
 
 export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: MediaPageProps) {
   const [qrModal, setQrModal] = useState<'bili' | 'douyin' | null>(null);
@@ -249,7 +246,6 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
         transition: 'left 0.26s var(--spring)',
       }}
     >
-      <style>{HIT_AREA_CSS}</style>
       <div
         style={{
           width: 'min(840px, 100%)',
