@@ -193,11 +193,13 @@ export function GitDiffViewer({
   patch,
   hideFileHeader = true,
   maxHeight = 320,
+  embedded = false,
   emptyText = '（没有文本差异）',
 }: {
   patch: string;
   hideFileHeader?: boolean;
-  maxHeight?: number;
+  maxHeight?: number | 'none';
+  embedded?: boolean;
   emptyText?: string;
 }) {
   const rows = useMemo(() => parseUnifiedDiff(patch, hideFileHeader), [patch, hideFileHeader]);
@@ -211,7 +213,11 @@ export function GitDiffViewer({
   }
 
   return (
-    <div className="git-diff-box git-diff-reveal mono" style={{ maxHeight }}>
+    <div
+      className="git-diff-box git-diff-reveal mono"
+      data-embedded={embedded || undefined}
+      style={maxHeight === 'none' ? undefined : { maxHeight }}
+    >
       <div className="git-diff-table" role="region" aria-label="代码差异对比">
         {rows.map((row, idx) => {
           if (row.kind === 'file') {

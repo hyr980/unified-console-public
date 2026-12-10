@@ -2158,6 +2158,59 @@ button:disabled {
   user-select: text;
 }
 
+.git-diff-box[data-embedded="true"] {
+  margin-top: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.git-diff-file-card {
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.git-diff-file-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-primary);
+  transition: background 0.14s ease;
+}
+
+.git-diff-file-head:hover {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.04));
+}
+
+.git-diff-commit-meta {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+
+.git-diff-commit-body {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-glass);
+}
+
 .git-diff-empty {
   margin-top: 5px;
   padding: 12px;

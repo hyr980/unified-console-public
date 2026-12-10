@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, GitCommitHorizontal, GitFork, Star, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, GitCommitHorizontal, GitFork, Maximize2, Minimize2, Star, X } from 'lucide-react';
 import {
   fetchGitHubIssues,
   fetchGitHubPrs,
@@ -22,7 +22,15 @@ import type {
   GitHubStatus,
 } from '../api/types';
 import { NODE_R, layoutRepoBlock, type CanvasBranch, type CanvasCommit } from './gitCanvasLayout';
-import { useExitClose } from '../hooks/usePresence';
+import { useExitClose, usePresence } from '../hooks/usePresence';
+
+function formatCommitDate(raw: string): string {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
 
 /**
  * 外部仓库的独立画布 + 侧栏（#4720）。
@@ -72,6 +80,8 @@ export function GitHubRepoView({
   const [commitLoading, setCommitLoading] = useState(false);
   const [commitErr, setCommitErr] = useState<string | null>(null);
   const [expandedFiles, setExpandedFiles] = useState<Set<string>>(() => new Set());
+  const [diffExpanded, setDiffExpanded] = useState(false);
+  const diffPresence = usePresence(selectedSha, 175);
   const loadSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const commitSeqRef = useRef(0);
@@ -374,7 +384,16 @@ export function GitHubRepoView({
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
         {/* 独立画布：远端提交图 + 底部可展开红绿 Diff 面板 */}
         <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
-          <div style={{ flex: selectedSha ? '0 0 42%' : 1, overflow: 'auto', padding: 14, minHeight: 160 }}>
+          {(!diffExpanded || !diffPresence.present) && (
+          <div
+            style={{
+              flex: diffPresence.present ? '0 0 34%' : 1,
+              overflow: 'auto',
+              padding: 14,
+              minHeight: diffPresence.present ? 130 : 160,
+              maxHeight: diffPresence.present ? 220 : undefined,
+            }}
+          >
             {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在拉取全量远端提交图…</div>}
             {!loading && block && (
               <>
@@ -505,15 +524,17 @@ export function GitHubRepoView({
               <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这个仓库没有可画的提交。</div>
             )}
           </div>
+          )}
 
           {/* 远端提交详情与红绿 Diff 面板 */}
-          {selectedSha && (
+          {diffPresence.present && diffPresence.value && (
             <div
               className="enter-swap"
+              data-closing={diffPresence.closing || undefined}
               style={{
                 flex: 1,
-                minHeight: 220,
-                borderTop: '1px solid var(--hairline)',
+                minHeight: 240,
+                borderTop: diffExpanded ? 'none' : '1px solid var(--hairline)',
                 display: 'flex',
                 flexDirection: 'column',
                 overflow: 'hidden',
@@ -525,14 +546,14 @@ export function GitHubRepoView({
                   display: 'flex',
                   alignItems: 'center',
                   gap: 8,
-                  padding: '8px 14px',
+                  padding: '9px 14px',
                   borderBottom: '1px solid var(--hairline)',
                   flexShrink: 0,
                 }}
               >
                 <GitCommitHorizontal size={14} style={{ color: 'var(--accent-blue)', flexShrink: 0 }} />
                 <span className="mono" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {commitDetail?.short ?? selectedSha.slice(0, 7)}
+                  {commitDetail?.short ?? diffPresence.value.slice(0, 7)}
                 </span>
                 {commitDetail && (
                   <>
@@ -575,9 +596,19 @@ export function GitHubRepoView({
                 <button
                   type="button"
                   className="icon-btn"
+                  aria-label={diffExpanded ? '还原分栏' : '全屏查看差异'}
+                  title={diffExpanded ? '还原分栏' : '全屏查看差异'}
+                  onClick={() => setDiffExpanded((v) => !v)}
+                >
+                  {diffExpanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
                   aria-label="关闭差异面板"
                   onClick={() => {
                     commitSeqRef.current += 1;
+                    setDiffExpanded(false);
                     setSelectedSha(null);
                     setCommitDetail(null);
                     setCommitErr(null);
@@ -587,20 +618,25 @@ export function GitHubRepoView({
                 </button>
               </div>
 
-              <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
                 {commitLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在加载该笔提交的改动差异…</div>}
                 {commitErr && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{commitErr}</div>}
                 {commitDetail && (
                   <>
-                    <div className="git-panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        {commitDetail.author}
-                        {commitDetail.authorEmail ? ` <${commitDetail.authorEmail}>` : ''} · {commitDetail.date}
+                    <div className="git-diff-commit-meta">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, fontSize: 11.5 }}>
+                        <span
+                          style={{ color: 'var(--text-primary)', fontWeight: 500 }}
+                          title={commitDetail.authorEmail || undefined}
+                        >
+                          {commitDetail.author}
+                        </span>
+                        <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                          {formatCommitDate(commitDetail.date)}
+                        </span>
                       </div>
                       {commitDetail.body && (
-                        <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap', marginTop: 4, lineHeight: 1.55 }}>
-                          {commitDetail.body}
-                        </div>
+                        <div className="git-diff-commit-body">{commitDetail.body}</div>
                       )}
                     </div>
 
@@ -624,26 +660,11 @@ export function GitHubRepoView({
                               ? 'var(--accent-red)'
                               : 'var(--accent-amber)';
                         return (
-                          <div
-                            key={f.filename}
-                            className="git-panel-card"
-                            style={{ padding: 0, overflow: 'hidden' }}
-                          >
+                          <div key={f.filename} className="git-diff-file-card">
                             <button
                               type="button"
+                              className="git-diff-file-head"
                               onClick={() => toggleFileDiff(f.filename)}
-                              style={{
-                                width: '100%',
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: 8,
-                                padding: '7px 10px',
-                                background: 'transparent',
-                                border: 'none',
-                                cursor: 'pointer',
-                                textAlign: 'left',
-                                color: 'var(--text-primary)',
-                              }}
                             >
                               {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                               <span
@@ -662,7 +683,7 @@ export function GitHubRepoView({
                               <span
                                 className="mono"
                                 style={{
-                                  fontSize: 11.5,
+                                  fontSize: 12,
                                   flex: 1,
                                   overflow: 'hidden',
                                   textOverflow: 'ellipsis',
@@ -677,9 +698,9 @@ export function GitHubRepoView({
                             {isOpen && (
                               <div className="git-diff-expand-body" style={{ borderTop: '1px solid var(--hairline)' }}>
                                 {f.patch ? (
-                                  <GitDiffViewer patch={f.patch} hideFileHeader />
+                                  <GitDiffViewer patch={f.patch} hideFileHeader embedded maxHeight="none" />
                                 ) : (
-                                  <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  <div style={{ padding: '10px 12px', fontSize: 11.5, color: 'var(--text-muted)' }}>
                                     二进制文件或改动过大，GitHub API 未返回文本 patch。
                                   </div>
                                 )}
