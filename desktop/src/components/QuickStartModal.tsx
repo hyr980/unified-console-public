@@ -42,6 +42,7 @@ export function QuickStartModal({
   const [copiedStep, setCopiedStep] = useState<number | null>(null);
   const [showManualJson, setShowManualJson] = useState(false);
   const prevDoneRef = useRef(false);
+  const { closing, requestClose } = useExitClose(onClose, 170);
 
   async function refresh(markChecked = false) {
     setChecking(true);
@@ -228,7 +229,6 @@ export function QuickStartModal({
 
   const activeMeta = stepsMeta[step];
   const progressPct = ((step + 1) / 3) * 100;
-  const { closing, requestClose } = useExitClose(onClose, 170);
 
   return (
     <div

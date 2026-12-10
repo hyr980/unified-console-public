@@ -3765,6 +3765,105 @@ export const INITIAL_LOGS: LogEntry[] = [
   { seq: 1, ts: '20:00:00', service: 'control', level: 'INFO', message: 'UC 桌面端已就绪，正在探测本地控制面服务…' },
 ];
 
+interface TauriEventListen {
+  <T = unknown>(event: string, handler: (e: { payload: T }) => void): Promise<() => void>;
+}
+
+function getTauriEventListen(): TauriEventListen | null {
+  const w = window as unknown as {
+    __TAURI__?: { event?: { listen?: TauriEventListen } };
+  };
+  return w.__TAURI__?.event?.listen ?? null;
+}
+
+export async function setAudioReactive(enabled: boolean): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return false;
+  try {
+    return await invoke<boolean>('set_audio_reactive', { enabled });
+  } catch {
+    return false;
+  }
+}
+
+export async function getAudioSpectrum(): Promise<{
+  active: boolean;
+  level: number;
+  bass: number;
+  mid: number;
+  high: number;
+  bands: number[];
+} | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return await invoke('get_audio_spectrum');
+  } catch {
+    return null;
+  }
+}
+
+export function listenAudioSpectrum(
+  onFrame: (frame: { active: boolean; level: number; bass: number; mid: number; high: number; bands: number[] }) => void,
+): () => void {
+  let disposed = false;
+  let unlisten: (() => void) | null = null;
+  let pollId: number | null = null;
+
+  const readLatest = () => {
+    void getAudioSpectrum().then((frame) => {
+      if (!disposed && frame) onFrame(frame);
+    });
+  };
+  let lastEventAt = Number.NEGATIVE_INFINITY;
+  const listen = getTauriEventListen();
+  if (listen) {
+    void listen<{ active: boolean; level: number; bass: number; mid: number; high: number; bands: number[] }>(
+      'uc-audio-spectrum',
+      (ev) => {
+        if (!disposed && ev?.payload) {
+          lastEventAt = performance.now();
+          onFrame(ev.payload);
+        }
+      },
+    )
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        if (disposed) return;
+        if (pollId !== null) window.clearInterval(pollId);
+        pollId = window.setInterval(readLatest, 33);
+      });
+    // Fill the gap if events are delayed or the WebView loses a subscription.
+    // A hot stream still uses events, not ~30 IPC calls per second.
+    pollId = window.setInterval(() => {
+      if (performance.now() - lastEventAt > 350) readLatest();
+    }, 120);
+    readLatest();
+  } else if (getTauriInvoke()) {
+    pollId = window.setInterval(readLatest, 33);
+    readLatest();
+  }
+
+  return () => {
+    disposed = true;
+    if (unlisten) {
+      try {
+        unlisten();
+      } catch {
+        // ignore unlisten error
+      }
+      unlisten = null;
+    }
+    if (pollId !== null) {
+      window.clearInterval(pollId);
+      pollId = null;
+    }
+  };
+}
+
 export const INITIAL_SETTINGS: AppSettings = {
   address: '老大',
   theme: 'dark',

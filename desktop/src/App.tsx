@@ -32,6 +32,7 @@ import {
   saveMemberAvatar,
   saveOfficeAddress,
   sendOfficeMessage,
+  setAudioReactive,
   setInstanceConfig,
   setOfficeBinding,
   setOfficeDebug,
@@ -75,7 +76,13 @@ import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
 import { SettingsPage } from './pages/SettingsPage';
 import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
-import { loadAnimationsEnabled } from './styles/animations';
+import { loadAnimationsEnabled, saveAnimationsEnabled } from './styles/animations';
+import {
+  loadAudioReactiveConfig,
+  saveAudioReactiveConfig,
+  shouldCaptureAudio,
+  type AudioReactiveConfig,
+} from './styles/audioReactive';
 
 export function App() {
   const [activePage, setActivePage] = useState<NavPage>('office');
@@ -138,6 +145,11 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<'dark' | 'light'>(() =>
     applyThemeToDom(loadSavedTheme()),
   );
+  const [animationsEnabled, setAnimationsEnabled] = useState<boolean>(() => loadAnimationsEnabled());
+  const [audioReactive, setAudioReactiveState] = useState<AudioReactiveConfig>(() => loadAudioReactiveConfig());
+  const [windowVisible, setWindowVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden,
+  );
   const [settingsFocus, setSettingsFocus] = useState<'dotWake' | null>(null);
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'err' } | null>(null);
@@ -185,11 +197,47 @@ export function App() {
 
   // ⚠️ 2026-12-09：动效开关是软件内部行为（不读系统偏好/注册表）。
   // 关闭时给 <html> 加 .animations-off，global.css 按类名关过渡与主题渐变。
-  // 启动时先按 localStorage 里的值挂一次类名，避免首屏先播一遍动效再关掉。
   useEffect(() => {
-    const enabled = loadAnimationsEnabled();
-    document.documentElement.classList.toggle('animations-off', !enabled);
+    document.documentElement.classList.toggle('animations-off', !animationsEnabled);
+  }, [animationsEnabled]);
+
+  const handleAnimationsChange = useCallback((next: boolean) => {
+    setAnimationsEnabled(next);
+    saveAnimationsEnabled(next);
+    document.documentElement.classList.toggle('animations-off', !next);
   }, []);
+
+  const handleAudioReactiveChange = useCallback((next: AudioReactiveConfig) => {
+    setAudioReactiveState(next);
+    saveAudioReactiveConfig(next);
+  }, []);
+
+  useEffect(() => {
+    const onVis = () => setWindowVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  // 背景音频响应：仅在「窗口可见 + 动效开 + 总开关开 + 至少一个子开关开」时启动后端 WASAPI Loopback
+  const audioCaptureActive = windowVisible && shouldCaptureAudio(audioReactive, animationsEnabled);
+  useEffect(() => {
+    let cancelled = false;
+    let retry: number | undefined;
+    const apply = async (attempt = 0) => {
+      const started = await setAudioReactive(audioCaptureActive);
+      if (cancelled || !audioCaptureActive || started) return;
+      if (attempt < 2) {
+        retry = window.setTimeout(() => void apply(attempt + 1), 300 * (attempt + 1));
+      } else {
+        notify('背景音频响应没启动，请关掉再打开试一次');
+      }
+    };
+    void apply();
+    return () => {
+      cancelled = true;
+      if (retry !== undefined) window.clearTimeout(retry);
+    };
+  }, [audioCaptureActive, notify]);
 
   useEffect(() => {
     setResolvedTheme(saveAndApplyTheme(settings.theme));
@@ -743,6 +791,8 @@ export function App() {
         replayKey={replayKey}
         onboardingMode={onboardingMode}
         onboardingRevealRef={wizardRevealRef}
+        audioReactive={audioReactive}
+        animationsEnabled={animationsEnabled}
         onOnboardingReveal={() => {
           setWizardFromSplash(true);
           setQuickStartOpen(true);
@@ -860,6 +910,10 @@ export function App() {
           onClearFocus={() => setSettingsFocus(null)}
           onSaveSettings={handleSaveSettings}
           onThemeChange={handleThemeChange}
+          animationsEnabled={animationsEnabled}
+          onAnimationsChange={handleAnimationsChange}
+          audioReactive={audioReactive}
+          onAudioReactiveChange={handleAudioReactiveChange}
           onOpenQuickStart={() => {
             setWizardFromSplash(false);
             setQuickStartOpen(true);

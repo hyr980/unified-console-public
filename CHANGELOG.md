@@ -15,7 +15,7 @@
 
 ### 通用宿主接入、桌面引导与记忆向量增强
 
-- **桌面端引导与托盘打磨**：新增首次启动双线拉开三步「快速开始」引导（`UC` 居中后两线反抽对齐卡片中心并沿外侧拉开，提供向量模型、宿主 MCP 与可选抖音 CLI 的检测、Agent 提示词复制与刷新检测；仅首次自动展开，之后可在设置页重开。引导里原来的 `emotion-word-vad.json` 检测条目已随情绪 v3 移除 —— v3 默认用结构化事实状态机不读词表，只有显式 `CONSOLE_EMOTION_ENGINE=legacy` 回退旧引擎时才可选读取该文件）。修复托盘双主题图标与自绘透明托盘菜单（补齐 `tray-menu` 权限、右键仅响应 `Up`、`win_show`/`win_minimize_main` 明确操作主窗口、失焦防抖隐藏），新增 `npm run build:tauri` 自动同步根目录 `UC.exe`。
+- **桌面端引导与托盘打磨**：新增首次启动双线拉开三步「快速开始」引导（`UC` 居中后两线反抽对齐卡片中心并沿外侧拉开，提供向量模型、宿主 MCP 与可选抖音 CLI 的检测、Agent 提示词复制与刷新检测；仅首次自动展开，之后可在设置页重开。引导里原来的 `emotion-word-vad.json` 检测条目已随情绪 v3 移除 —— v3 默认用结构化事实状态机不读词表，只有显式 `CONSOLE_EMOTION_ENGINE=legacy` 回退旧引擎时才可选读取该文件）。修复快速开始弹窗从关闭切到打开时的渲染错误。修复托盘双主题图标与自绘透明托盘菜单（补齐 `tray-menu` 权限、右键仅响应 `Up`、`win_show`/`win_minimize_main` 明确操作主窗口、失焦防抖隐藏），新增 `npm run build:tauri` 自动同步根目录 `UC.exe`。
 - **通用宿主 L1–L3 接入与生命周期租约**：`console-shared` 与桌面端支持 `UC_BIN_DIR`/`CONSOLE_BIN_DIR` → 同级目录 → 源码仓库自动发现，数据与模型支持 `.uc-portable` 便携目录及 Windows `%LOCALAPPDATA%\UnifiedConsole`。`console-mcp.exe` 新增零 Node 依赖 detached 拉起 `console-supervisor.exe` 并每 15 秒续租 `kind=host`（退出释放）；`console-supervisor` 新增 `/leases`、`/lease/acquire`、`/lease/heartbeat`、`/lease/release` 及无活跃租约满 45 秒宽限自动停服；`UC.exe` 持续续租 `kind=desktop`（托盘退出释放）。放开任意合法 `agentId` + `hostName` 登记；`console-office` 唤醒优先 `/console/wake` 并兼容回退 `/dsh-office/wake`。
 - **稳定与性能修复**：`console-supervisor` 子进程启用 `CREATE_NO_WINDOW` 启动，消除 Windows 命令行黑框；`console-mcp`、`console-office` 与 `console-supervisor` 本地 HTTP 客户端显式启用 `.no_proxy()`，避免系统代理拦截 `127.0.0.1` 导致 `502`。
 - **办公室会话绑定与归档过滤修复**：修复 DSH 宿主插件（`host/plugin/lib/workspaces.mjs`）未读取 `~/.dsh/storages/workspace.json` 的 `global.archivedSessionIds` 导致已归档会话仍出现在绑定列表的问题；修复 `console-supervisor` `DELETE /bindings` 仅接受 JSON 请求体导致前端 Query 解绑报 `415` 的问题；修复 `/agents/:id/workspaces` 命中空缓存时阻断回退到 `sessions-fallback` 的问题。
@@ -102,6 +102,8 @@
 - **右键菜单可用键盘**：右键菜单原先打开后焦点不进入、也没有菜单语义；现在焦点自动落在第一项，可用 Esc 关闭。
 
 ### 深浅色切换与界面动效
+
+- **背景音频响应（Windows，默认关闭）**：设置里可以让底部点阵显示微光频谱、让鼠标周围的光晕随声音变化，两种效果可单独开关。可同时跟随 Windows 已启用的多个输出设备（例如耳机和音箱），不再局限于默认输出；接入或拔掉设备后自动更新。在本机计算，不使用麦克风，不录音保存。窗口隐藏或最小化且 WebView 报告不可见时暂停采集，恢复可见后按原设置继续；关闭「界面动效」或退出 UC 会停止采集。补上音频启动重试、频谱事件丢失时的读取补偿，提高底部微光频谱对较弱声音的可见度。
 
 - **切换主题不再硬切**：原先切深浅色时所有颜色瞬间跳变；现在背景、文字、边框、图标一起平滑渐变，图谱画布同步淡出换色再淡入，不会出现界面在渐变而图谱已经换完色的错位。
 - **新增「界面动效」开关**（设置页）：这是软件自己的开关，不跟随系统偏好。关掉后主题切换与各类过渡变为瞬时完成，点了立即生效不必保存。默认开启。

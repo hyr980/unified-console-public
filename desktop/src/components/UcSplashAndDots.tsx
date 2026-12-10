@@ -1,4 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react';
+import { listenAudioSpectrum } from '../api/client';
+import { shouldCaptureAudio, type AudioReactiveConfig } from '../styles/audioReactive';
 import { fadeCanvasOnThemeTransition } from '../styles/themeMix';
 
 interface UcSplashAndDotsProps {
@@ -10,6 +12,10 @@ interface UcSplashAndDotsProps {
   onboardingMode?: boolean;
   /** Card element ref driven frame-by-frame by retracting UC beam tails */
   onboardingRevealRef?: RefObject<HTMLDivElement | null>;
+  /** Background dot-matrix audio reactive preferences */
+  audioReactive?: AudioReactiveConfig;
+  /** Global in-app animations switch */
+  animationsEnabled?: boolean;
   /** Called right before pulling open so wizard DOM mounts in clipped 0-width state */
   onOnboardingReveal?: () => void;
   /** Called when cards should begin springing in from nearest window edges */
@@ -44,6 +50,8 @@ export function UcSplashAndDots({
   replayKey,
   onboardingMode = false,
   onboardingRevealRef,
+  audioReactive,
+  animationsEnabled = true,
   onOnboardingReveal,
   onWorkspaceEnter,
   onLogoLanded,
@@ -58,6 +66,26 @@ export function UcSplashAndDots({
   const onRevealRef = useRef(onOnboardingReveal);
   const onEnterRef = useRef(onWorkspaceEnter);
   const onLandedRef = useRef(onLogoLanded);
+  const audioCfgRef = useRef<AudioReactiveConfig>(
+    audioReactive ?? { enabled: false, bottomSpectrum: true, cursorReactive: true },
+  );
+  const animationsRef = useRef(animationsEnabled);
+  const audioDataRef = useRef({
+    active: false,
+    targetLevel: 0,
+    targetBass: 0,
+    targetMid: 0,
+    targetHigh: 0,
+    targetBands: new Float32Array(24),
+    level: 0,
+    bass: 0,
+    mid: 0,
+    high: 0,
+    bands: new Float32Array(24),
+    bottomStrength: 0,
+    colorPhase: 0,
+  });
+  const wakeCanvasRef = useRef<((forceFull?: boolean) => void) | null>(null);
 
   progressRef.current = bootProgress;
   onboardingRef.current = onboardingMode;
@@ -65,6 +93,52 @@ export function UcSplashAndDots({
   onRevealRef.current = onOnboardingReveal;
   onEnterRef.current = onWorkspaceEnter;
   onLandedRef.current = onLogoLanded;
+  audioCfgRef.current = audioReactive ?? { enabled: false, bottomSpectrum: true, cursorReactive: true };
+  animationsRef.current = animationsEnabled;
+
+  const captureActive = shouldCaptureAudio(audioCfgRef.current, animationsEnabled);
+
+  useEffect(() => {
+    const a = audioDataRef.current;
+    if (!captureActive) {
+      a.active = false;
+      a.targetLevel = 0;
+      a.targetBass = 0;
+      a.targetMid = 0;
+      a.targetHigh = 0;
+      a.targetBands.fill(0);
+      wakeCanvasRef.current?.(true);
+      return;
+    }
+    const stop = listenAudioSpectrum((frame) => {
+      a.active = frame.active;
+      a.targetLevel = frame.level;
+      a.targetBass = frame.bass;
+      a.targetMid = frame.mid;
+      a.targetHigh = frame.high;
+      const src = frame.bands;
+      for (let i = 0; i < 24; i++) {
+        a.targetBands[i] = i < src.length ? src[i] : 0;
+      }
+      if (frame.active || a.bottomStrength > 0.004 || a.level > 0.004) {
+        wakeCanvasRef.current?.(false);
+      }
+    });
+    return () => {
+      stop();
+      a.active = false;
+      a.targetLevel = 0;
+      a.targetBass = 0;
+      a.targetMid = 0;
+      a.targetHigh = 0;
+      a.targetBands.fill(0);
+      wakeCanvasRef.current?.(true);
+    };
+  }, [captureActive]);
+
+  useEffect(() => {
+    wakeCanvasRef.current?.(true);
+  }, [audioReactive?.enabled, audioReactive?.bottomSpectrum, audioReactive?.cursorReactive, animationsEnabled]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -80,7 +154,9 @@ export function UcSplashAndDots({
     const RIPPLE_DURATION = 960;
     const RIPPLE_BAND = 115;
     const POINTER_RADIUS = 220;
-    const SPOT_PAD = POINTER_RADIUS + 6;
+    const POINTER_AUDIO_EXTRA = 72;
+    const SPOT_PAD = POINTER_RADIUS + POINTER_AUDIO_EXTRA + 8;
+    const SPECTRUM_HEIGHT = 176;
     const STILL_INTERVAL = 1000 / 30;
 
     const LETTER_W = 54;
@@ -210,6 +286,15 @@ export function UcSplashAndDots({
     let fullDraw = true;
     let lastDraw = -Infinity;
     let previousSpot: { x: number; y: number } | null = null;
+    let previousBottomLive = false;
+
+    wakeCanvasRef.current = (forceFull = false) => {
+      if (forceFull) fullDraw = true;
+      if (!rafId) {
+        lastFrame = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
 
     ucGroup.style.opacity = '1';
     ucGroup.style.transform = 'none';
@@ -240,36 +325,22 @@ export function UcSplashAndDots({
       const paintAll = fullDraw || !rippleDone;
       fullDraw = false;
       lastDraw = now;
+
+      const animOn = animationsRef.current;
+      const aCfg = audioCfgRef.current;
+      const audio = audioDataRef.current;
+      const bottomOn = animOn && aCfg.enabled && aCfg.bottomSpectrum;
+      const cursorAudioOn = animOn && aCfg.enabled && aCfg.cursorReactive && audio.level > 0.004;
+      const bottomLive = bottomOn && audio.bottomStrength > 0.004;
+
       const spot = mouse.strength > 0.005 ? { x: mouse.sx, y: mouse.sy } : null;
-      let left = 0, top = 0, right = W, bottom = H;
-      // Once the opening ripple ends, only the halo can change. Repaint the
-      // union of its old/new bounds so the old colors are cleared as it moves.
-      if (!paintAll && !spot && !previousSpot) return;
-      if (!paintAll) {
-        const a = spot ?? previousSpot!;
-        const b = previousSpot ?? a;
-        left = Math.max(0, Math.floor(Math.min(a.x, b.x) - SPOT_PAD));
-        top = Math.max(0, Math.floor(Math.min(a.y, b.y) - SPOT_PAD));
-        right = Math.min(W, Math.ceil(Math.max(a.x, b.x) + SPOT_PAD));
-        bottom = Math.min(H, Math.ceil(Math.max(a.y, b.y) + SPOT_PAD));
-        if (right <= left || bottom <= top) return;
-        ctx!.save();
-        ctx!.beginPath();
-        ctx!.rect(left, top, right - left, bottom - top);
-        ctx!.clip();
-      }
-      ctx!.clearRect(left, top, right - left, bottom - top);
+      const needSpot = Boolean(spot || previousSpot);
+      const needBottom = bottomLive || previousBottomLive;
+      if (!paintAll && !needSpot && !needBottom) return;
+
+      const prevSpotSnapshot = previousSpot;
       previousSpot = spot;
-      if (!rippleDone && !rippleActive) return;
-
-      const rippleT = rippleDone ? 1 : clamp01((now - rippleStartTime) / RIPPLE_DURATION);
-      const currentR = easeOutCubic(rippleT) * geom.maxRadius;
-      if (rippleT >= 1) rippleDone = true;
-
-      const cols = Math.ceil(W / GRID_SPACING);
-      const rows = Math.ceil(H / GRID_SPACING);
-      const offsetX = (W - (cols - 1) * GRID_SPACING) / 2;
-      const offsetY = (H - (rows - 1) * GRID_SPACING) / 2;
+      previousBottomLive = bottomLive;
 
       const geminiStops: ReadonlyArray<[number, number, number]> = [
         [66, 133, 244],  // Gemini Blue
@@ -277,96 +348,194 @@ export function UcSplashAndDots({
         [217, 101, 112], // Gemini Coral Rose
         [78, 196, 184],  // Gemini Soft Teal
       ];
-      const angleDrift = now * 0.00028;
+      const sampleGemini = (tRaw: number): [number, number, number] => {
+        let t = tRaw % 1;
+        if (t < 0) t += 1;
+        const scaled = t * 4;
+        const idx0 = Math.floor(scaled) % 4;
+        const idx1 = (idx0 + 1) % 4;
+        const frac = scaled - Math.floor(scaled);
+        const c0 = geminiStops[idx0];
+        const c1 = geminiStops[idx1];
+        return [
+          c0[0] + (c1[0] - c0[0]) * frac,
+          c0[1] + (c1[1] - c0[1]) * frac,
+          c0[2] + (c1[2] - c0[2]) * frac,
+        ];
+      };
 
-      const isLight = document.documentElement.dataset.theme === 'light';
-      const baseR = isLight ? 15 : 255;
-      const baseG = isLight ? 23 : 255;
-      const baseB = isLight ? 42 : 255;
-      const baseAlpha = isLight ? 0.11 : 0.14;
+      const sampleBand = (nx: number): number => {
+        const pos = clamp01(nx) * 23;
+        const i0 = Math.floor(pos);
+        const i1 = Math.min(23, i0 + 1);
+        const frac = pos - i0;
+        // 余弦插值让相邻频带像丝绸波浪一样自然衔接
+        const mu = (1 - Math.cos(frac * Math.PI)) * 0.5;
+        return audio.bands[i0] * (1 - mu) + audio.bands[i1] * mu;
+      };
 
-      const firstRow = Math.max(0, Math.floor((top - offsetY - 4) / GRID_SPACING));
-      const lastRow = Math.min(rows, Math.ceil((bottom - offsetY + 4) / GRID_SPACING));
-      const firstCol = Math.max(0, Math.floor((left - offsetX - 4) / GRID_SPACING));
-      const lastCol = Math.min(cols, Math.ceil((right - offsetX + 4) / GRID_SPACING));
-
-      for (let r = firstRow; r < lastRow; r++) {
-        const y = offsetY + r * GRID_SPACING;
-        for (let c = firstCol; c < lastCol; c++) {
-          const x = offsetX + c * GRID_SPACING;
-          const distFromCenter = rippleDone ? 0 : Math.hypot(x - geom.cx, y - geom.cy);
-
-          if (!rippleDone && distFromCenter > currentR) continue;
-
-          let radius = 1.15;
-          let alpha = baseAlpha;
-          let pointerMix = 0;
-          let rgbR = baseR;
-          let rgbG = baseG;
-          let rgbB = baseB;
-
-          if (!rippleDone) {
-            const behindWave = currentR - distFromCenter;
-            if (behindWave < RIPPLE_BAND) {
-              const u = behindWave / RIPPLE_BAND;
-              const swell = Math.pow(Math.sin(u * Math.PI), 1.35);
-              radius = 1.15 + swell * 2.55;
-              alpha = baseAlpha + swell * (isLight ? 0.34 : 0.56);
-            }
-          }
-
-          // Smooth magnetic pointer-following dot scale & Gemini 4-color nebula gradient (never washes out white text)
-          if (mouse.strength > 0.005 && (rippleDone || rippleT > 0.55)) {
-            const dx = x - mouse.sx;
-            const dy = y - mouse.sy;
-            const md = Math.hypot(dx, dy);
-            if (md < POINTER_RADIUS) {
-              const norm = 1 - md / POINTER_RADIUS;
-              const curve = norm * norm * (3 - 2 * norm) * mouse.strength; // smoothstep
-              radius = Math.max(radius, 1.1 + curve * 2.25);
-              alpha = Math.min(0.52, alpha + curve * 0.36);
-              pointerMix = Math.min(1, curve * 1.15);
-
-              // Sample flowing 4-stop Gemini gradient around cursor angle
-              let t = ((Math.atan2(dy, dx) + Math.PI) / (Math.PI * 2) + angleDrift) % 1;
-              if (t < 0) t += 1;
-              const scaled = t * 4;
-              const idx0 = Math.floor(scaled) % 4;
-              const idx1 = (idx0 + 1) % 4;
-              const frac = scaled - Math.floor(scaled);
-              const c0 = geminiStops[idx0];
-              const c1 = geminiStops[idx1];
-              const gr = c0[0] + (c1[0] - c0[0]) * frac;
-              const gg = c0[1] + (c1[1] - c0[1]) * frac;
-              const gb = c0[2] + (c1[2] - c0[2]) * frac;
-
-              const mixBaseR = isLight ? 30 : 230;
-              const mixBaseG = isLight ? 41 : 234;
-              const mixBaseB = isLight ? 59 : 242;
-              rgbR = Math.round(mixBaseR + (gr - mixBaseR) * pointerMix);
-              rgbG = Math.round(mixBaseG + (gg - mixBaseG) * pointerMix);
-              rgbB = Math.round(mixBaseB + (gb - mixBaseB) * pointerMix);
-            }
-          }
-
+      const paintRegion = (left: number, top: number, right: number, bottom: number, clip: boolean) => {
+        if (right <= left || bottom <= top) return;
+        if (clip) {
+          ctx!.save();
           ctx!.beginPath();
-          ctx!.arc(x, y, radius, 0, Math.PI * 2);
-          ctx!.fillStyle = `rgba(${rgbR}, ${rgbG}, ${rgbB}, ${alpha.toFixed(3)})`;
-          ctx!.fill();
+          ctx!.rect(left, top, right - left, bottom - top);
+          ctx!.clip();
         }
+        ctx!.clearRect(left, top, right - left, bottom - top);
+        if (!rippleDone && !rippleActive) {
+          if (clip) ctx!.restore();
+          return;
+        }
+
+        const rippleT = rippleDone ? 1 : clamp01((now - rippleStartTime) / RIPPLE_DURATION);
+        const currentR = easeOutCubic(rippleT) * geom.maxRadius;
+        if (rippleT >= 1) rippleDone = true;
+
+        const cols = Math.ceil(W / GRID_SPACING);
+        const rows = Math.ceil(H / GRID_SPACING);
+        const offsetX = (W - (cols - 1) * GRID_SPACING) / 2;
+        const offsetY = (H - (rows - 1) * GRID_SPACING) / 2;
+
+        const angleDrift = cursorAudioOn ? audio.colorPhase : now * 0.00028;
+        const effectivePointerRadius =
+          POINTER_RADIUS + (cursorAudioOn ? audio.bass * 58 + audio.level * 14 : 0);
+
+        const isLight = document.documentElement.dataset.theme === 'light';
+        const baseR = isLight ? 15 : 255;
+        const baseG = isLight ? 23 : 255;
+        const baseB = isLight ? 42 : 255;
+        const baseAlpha = isLight ? 0.11 : 0.14;
+        const mixBaseR = isLight ? 30 : 230;
+        const mixBaseG = isLight ? 41 : 234;
+        const mixBaseB = isLight ? 59 : 242;
+
+        const firstRow = Math.max(0, Math.floor((top - offsetY - 4) / GRID_SPACING));
+        const lastRow = Math.min(rows, Math.ceil((bottom - offsetY + 4) / GRID_SPACING));
+        const firstCol = Math.max(0, Math.floor((left - offsetX - 4) / GRID_SPACING));
+        const lastCol = Math.min(cols, Math.ceil((right - offsetX + 4) / GRID_SPACING));
+
+        for (let r = firstRow; r < lastRow; r++) {
+          const y = offsetY + r * GRID_SPACING;
+          const distFromBottom = H - y;
+          const inSpectrumZone = bottomLive && distFromBottom <= SPECTRUM_HEIGHT + 16;
+
+          for (let c = firstCol; c < lastCol; c++) {
+            const x = offsetX + c * GRID_SPACING;
+            const distFromCenter = rippleDone ? 0 : Math.hypot(x - geom.cx, y - geom.cy);
+
+            if (!rippleDone && distFromCenter > currentR) continue;
+
+            let radius = 1.15;
+            let alpha = baseAlpha;
+            let rgbR = baseR;
+            let rgbG = baseG;
+            let rgbB = baseB;
+            let colorWeight = 0;
+
+            if (!rippleDone) {
+              const behindWave = currentR - distFromCenter;
+              if (behindWave < RIPPLE_BAND) {
+                const u = behindWave / RIPPLE_BAND;
+                const swell = Math.pow(Math.sin(u * Math.PI), 1.35);
+                radius = 1.15 + swell * 2.55;
+                alpha = baseAlpha + swell * (isLight ? 0.34 : 0.56);
+              }
+            }
+
+            // 子模式 1：底部固定微光频谱轻浪（克制柔和，不抢前景文字）
+            if (inSpectrumZone && (rippleDone || rippleT > 0.55)) {
+              const nx = x / Math.max(1, W);
+              const bandVal = sampleBand(nx);
+              const organic = Math.sin(nx * Math.PI * 3.5 - now * 0.0022) * 0.055 * audio.level;
+              const waveHeight = Math.sqrt(bandVal) * 0.73 + Math.sqrt(audio.level) * 0.16;
+              const colHeight = clamp01(0.06 + waveHeight + organic) * SPECTRUM_HEIGHT * audio.bottomStrength;
+              if (distFromBottom < colHeight) {
+                const vNorm = 1 - distFromBottom / Math.max(1, colHeight);
+                const vCurve = vNorm * vNorm * (3 - 2 * vNorm);
+                // 波峰边缘略微提亮，层次更像水面反光
+                const crest = Math.exp(-Math.pow((vNorm - 0.22) * 3.8, 2)) * 0.24 * bandVal;
+                const specPower = clamp01(vCurve * 0.88 + crest);
+                radius = Math.max(radius, 1.15 + specPower * 1.9);
+                alpha = Math.min(isLight ? 0.44 : 0.52, Math.max(alpha, baseAlpha + specPower * (isLight ? 0.31 : 0.38)));
+                const [gr, gg, gb] = sampleGemini(nx * 0.85 + audio.colorPhase * 0.45);
+                const mix = Math.min(1, specPower * 1.15);
+                rgbR = Math.round(mixBaseR + (gr - mixBaseR) * mix);
+                rgbG = Math.round(mixBaseG + (gg - mixBaseG) * mix);
+                rgbB = Math.round(mixBaseB + (gb - mixBaseB) * mix);
+                colorWeight = mix;
+              }
+            }
+
+            // Smooth magnetic pointer-following dot scale & Gemini 4-color nebula gradient
+            // 子模式 2 开启时，鼠标所在光晕随低频节拍呼吸、中高频流光加速
+            if (mouse.strength > 0.005 && (rippleDone || rippleT > 0.55)) {
+              const dx = x - mouse.sx;
+              const dy = y - mouse.sy;
+              const md = Math.hypot(dx, dy);
+              if (md < effectivePointerRadius) {
+                const norm = 1 - md / effectivePointerRadius;
+                const curve = norm * norm * (3 - 2 * norm) * mouse.strength; // smoothstep
+                let audioBoost = 0;
+                if (cursorAudioOn) {
+                  const rippleShimmer = Math.sin(md * 0.052 - now * 0.0072) * 0.5 + 0.5;
+                  audioBoost = (audio.bass * 0.82 + audio.high * 0.34 * rippleShimmer) * curve;
+                }
+                radius = Math.max(radius, 1.1 + curve * 2.25 + audioBoost * 1.15);
+                alpha = Math.min(
+                  isLight ? 0.50 : 0.58,
+                  Math.max(alpha, baseAlpha + curve * 0.36 + audioBoost * 0.16),
+                );
+                const pointerMix = Math.min(1, curve * 1.15 + audioBoost * 0.25);
+                if (pointerMix >= colorWeight * 0.7) {
+                  const t = (Math.atan2(dy, dx) + Math.PI) / (Math.PI * 2) + angleDrift;
+                  const [gr, gg, gb] = sampleGemini(t);
+                  rgbR = Math.round(mixBaseR + (gr - mixBaseR) * pointerMix);
+                  rgbG = Math.round(mixBaseG + (gg - mixBaseG) * pointerMix);
+                  rgbB = Math.round(mixBaseB + (gb - mixBaseB) * pointerMix);
+                }
+              }
+            }
+
+            ctx!.beginPath();
+            ctx!.arc(x, y, radius, 0, Math.PI * 2);
+            ctx!.fillStyle = `rgba(${rgbR}, ${rgbG}, ${rgbB}, ${alpha.toFixed(3)})`;
+            ctx!.fill();
+          }
+        }
+
+        if (!rippleDone && rippleT < 0.92) {
+          const ringAlpha = (1 - rippleT) * 0.2;
+          ctx!.beginPath();
+          ctx!.arc(geom.cx, geom.cy, Math.max(1, currentR - 18), 0, Math.PI * 2);
+          ctx!.strokeStyle = isLight
+            ? `rgba(15, 23, 42, ${(ringAlpha * 0.85).toFixed(3)})`
+            : `rgba(255, 255, 255, ${ringAlpha.toFixed(3)})`;
+          ctx!.lineWidth = 1.5;
+          ctx!.stroke();
+        }
+        if (clip) ctx!.restore();
+      };
+
+      if (paintAll) {
+        paintRegion(0, 0, W, H, false);
+        return;
       }
 
-      if (!rippleDone && rippleT < 0.92) {
-        const ringAlpha = (1 - rippleT) * 0.2;
-        ctx!.beginPath();
-        ctx!.arc(geom.cx, geom.cy, Math.max(1, currentR - 18), 0, Math.PI * 2);
-        ctx!.strokeStyle = isLight
-          ? `rgba(15, 23, 42, ${(ringAlpha * 0.85).toFixed(3)})`
-          : `rgba(255, 255, 255, ${ringAlpha.toFixed(3)})`;
-        ctx!.lineWidth = 1.5;
-        ctx!.stroke();
+      if (needSpot) {
+        const a = spot ?? prevSpotSnapshot!;
+        const b = prevSpotSnapshot ?? a;
+        const sl = Math.max(0, Math.floor(Math.min(a.x, b.x) - SPOT_PAD));
+        const st = Math.max(0, Math.floor(Math.min(a.y, b.y) - SPOT_PAD));
+        const sr = Math.min(W, Math.ceil(Math.max(a.x, b.x) + SPOT_PAD));
+        const sb = Math.min(H, Math.ceil(Math.max(a.y, b.y) + SPOT_PAD));
+        paintRegion(sl, st, sr, sb, true);
       }
-      if (!paintAll) ctx!.restore();
+
+      if (needBottom) {
+        const bt = Math.max(0, Math.floor(H - SPECTRUM_HEIGHT - 20));
+        paintRegion(0, bt, W, H, true);
+      }
     }
 
     function tick(now: number) {
@@ -379,6 +548,27 @@ export function UcSplashAndDots({
       mouse.sy += (mouse.y - mouse.sy) * follow;
       const targetStr = mouse.active ? 1 : 0;
       mouse.strength += (targetStr - mouse.strength) * (1 - Math.exp(-0.014 * dt));
+
+      // Smooth 60fps audio envelope interpolation (on top of ~30fps WASAPI frames)
+      const audio = audioDataRef.current;
+      const aCfg = audioCfgRef.current;
+      const animOn = animationsRef.current;
+      const aAttack = 1 - Math.exp(-0.022 * dt);
+      const aRelease = 1 - Math.exp(-0.010 * dt);
+      const lerpEnv = (cur: number, target: number) => {
+        const next = cur + (target - cur) * (target > cur ? aAttack : aRelease);
+        return next < 0.002 ? 0 : next;
+      };
+      audio.level = lerpEnv(audio.level, audio.targetLevel);
+      audio.bass = lerpEnv(audio.bass, audio.targetBass);
+      audio.mid = lerpEnv(audio.mid, audio.targetMid);
+      audio.high = lerpEnv(audio.high, audio.targetHigh);
+      for (let i = 0; i < 24; i++) {
+        audio.bands[i] = lerpEnv(audio.bands[i], audio.targetBands[i]);
+      }
+      const wantBottom = animOn && aCfg.enabled && aCfg.bottomSpectrum && (audio.active || audio.level > 0.008);
+      audio.bottomStrength = lerpEnv(audio.bottomStrength, wantBottom ? 1 : 0);
+      audio.colorPhase += dt * (0.00028 + audio.mid * 0.0012 + audio.bass * 0.0016);
 
       if (phase === 'loading') {
         const target = clamp01(progressRef.current);
@@ -523,15 +713,25 @@ export function UcSplashAndDots({
       const animating = phase !== 'done';
       const following = Math.abs(mouse.x - mouse.sx) > 0.5 || Math.abs(mouse.y - mouse.sy) > 0.5;
       const pointerAlive = mouse.active || mouse.strength > 0.004;
+      const bottomAlive = audio.bottomStrength > 0.004 || previousBottomLive;
+      const cursorAudioAlive =
+        animOn && aCfg.enabled && aCfg.cursorReactive && pointerAlive && (audio.active || audio.level > 0.004);
+      const audioAlive = bottomAlive || cursorAudioAlive;
       // A stationary cursor keeps the slowly rotating local glow; it is
       // not idle until the cursor actually leaves and its halo fades away.
-      if (fullDraw || rippleRunning || animating || following ||
-          (!mouse.active && previousSpot && mouse.strength <= 0.005) ||
-          now - lastDraw >= STILL_INTERVAL - 1) {
+      if (
+        fullDraw ||
+        rippleRunning ||
+        animating ||
+        following ||
+        audioAlive ||
+        (!mouse.active && previousSpot && mouse.strength <= 0.005) ||
+        now - lastDraw >= STILL_INTERVAL - 1
+      ) {
         renderDots(now);
       }
 
-      if (!rippleRunning && !pointerAlive && !animating) {
+      if (!rippleRunning && !pointerAlive && !animating && !audioAlive) {
         if (rafId) {
           cancelAnimationFrame(rafId);
           rafId = 0;
@@ -544,6 +744,7 @@ export function UcSplashAndDots({
 
     rafId = requestAnimationFrame(tick);
     return () => {
+      wakeCanvasRef.current = null;
       cancelAnimationFrame(rafId);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);

@@ -3,6 +3,11 @@ import { usePresence } from '../hooks/usePresence';
 import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
+import {
+  loadAudioReactiveConfig,
+  saveAudioReactiveConfig,
+  type AudioReactiveConfig,
+} from '../styles/audioReactive';
 import type { AppSettings } from '../api/types';
 
 const PORT_FIELDS = [
@@ -32,6 +37,10 @@ interface SettingsPageProps {
   onClearFocus?: () => void;
   onSaveSettings: (next: AppSettings) => void | Promise<string[]>;
   onThemeChange?: (nextTheme: AppSettings['theme']) => void;
+  animationsEnabled?: boolean;
+  onAnimationsChange?: (enabled: boolean) => void;
+  audioReactive?: AudioReactiveConfig;
+  onAudioReactiveChange?: (next: AudioReactiveConfig) => void;
   onOpenQuickStart?: () => void;
   onNotify: (msg: string) => void;
 }
@@ -45,6 +54,10 @@ export function SettingsPage({
   onClearFocus,
   onSaveSettings,
   onThemeChange,
+  animationsEnabled: externalAnimations,
+  onAnimationsChange,
+  audioReactive: externalAudioReactive,
+  onAudioReactiveChange,
   onOpenQuickStart,
   onNotify,
 }: SettingsPageProps) {
@@ -55,7 +68,17 @@ export function SettingsPage({
   // ⚠️ 2026-12-09：保存中状态（防连点并发保存 + 按钮给反馈）
   const [saving, setSaving] = useState(false);
   // 界面动效开关：软件内部行为，存 localStorage，点了立即生效（不进 draft / 不走保存流程）
-  const [animationsOn, setAnimationsOn] = useState(() => loadAnimationsEnabled());
+  const [localAnimationsOn, setLocalAnimationsOn] = useState(() => loadAnimationsEnabled());
+  const animationsOn = externalAnimations !== undefined ? externalAnimations : localAnimationsOn;
+  const [localAudioCfg, setLocalAudioCfg] = useState<AudioReactiveConfig>(() => loadAudioReactiveConfig());
+  const audioCfg = externalAudioReactive !== undefined ? externalAudioReactive : localAudioCfg;
+
+  const updateAudioCfg = (patch: Partial<AudioReactiveConfig>) => {
+    const next: AudioReactiveConfig = { ...audioCfg, ...patch };
+    setLocalAudioCfg(next);
+    if (onAudioReactiveChange) onAudioReactiveChange(next);
+    else saveAudioReactiveConfig(next);
+  };
   const [oauthOpen, setOauthOpen] = useState(false);
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [highlightDotWake, setHighlightDotWake] = useState(false);
@@ -381,13 +404,96 @@ export function SettingsPage({
             data-checked={animationsOn}
             onClick={() => {
               const next = !animationsOn;
-              setAnimationsOn(next);
-              saveAnimationsEnabled(next);
-              // 立即生效：挂/摘 <html> 上的类名，CSS 与 canvas 两边都看它
-              document.documentElement.classList.toggle('animations-off', !next);
-              onNotify(next ? '已开启界面动效' : '已关闭界面动效（主题切换与过渡变为瞬时）');
+              setLocalAnimationsOn(next);
+              if (onAnimationsChange) {
+                onAnimationsChange(next);
+              } else {
+                saveAnimationsEnabled(next);
+                document.documentElement.classList.toggle('animations-off', !next);
+              }
+              onNotify(next ? '已开启界面动效' : '已关闭界面动效');
             }}
           />
+        </div>
+
+        {/* 背景音频响应：总开关 + 两个独立子开关（底部固定频谱 / 鼠标声场随动） */}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 0 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span
+              id="uc-sw-audio"
+              title="跟随 Windows 已启用的输出设备驱动点阵背景，不读取麦克风；静音时动效渐隐"
+            >
+              背景音频响应
+            </span>
+            <button
+              type="button"
+              className="toggle-switch"
+              role="switch"
+              aria-checked={audioCfg.enabled}
+              aria-labelledby="uc-sw-audio"
+              data-checked={audioCfg.enabled}
+              onClick={() => {
+                const next = !audioCfg.enabled;
+                updateAudioCfg({ enabled: next });
+                onNotify(next ? '已开启背景音频响应' : '已关闭背景音频响应');
+              }}
+            />
+          </div>
+
+          <div className="accordion-grid" data-open={audioCfg.enabled}>
+            <div className="accordion-inner">
+              <div
+                style={{
+                  marginTop: 10,
+                  paddingLeft: 14,
+                  marginLeft: 2,
+                  borderLeft: '1px solid var(--hairline)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                  opacity: animationsOn ? 1 : 0.5,
+                  transition: 'opacity 0.18s ease',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span
+                    id="uc-sw-audio-bottom"
+                    style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}
+                    title="在背景底部几排点阵呈现柔和微光频谱，不打扰正文阅读"
+                  >
+                    底部微光频谱
+                  </span>
+                  <button
+                    type="button"
+                    className="toggle-switch"
+                    role="switch"
+                    aria-checked={audioCfg.bottomSpectrum}
+                    aria-labelledby="uc-sw-audio-bottom"
+                    data-checked={audioCfg.bottomSpectrum}
+                    onClick={() => updateAudioCfg({ bottomSpectrum: !audioCfg.bottomSpectrum })}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span
+                    id="uc-sw-audio-cursor"
+                    style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}
+                    title="鼠标移到哪，光标周围的 Gemini 光晕就随节拍呼吸与流转"
+                  >
+                    鼠标声场随动
+                  </span>
+                  <button
+                    type="button"
+                    className="toggle-switch"
+                    role="switch"
+                    aria-checked={audioCfg.cursorReactive}
+                    aria-labelledby="uc-sw-audio-cursor"
+                    data-checked={audioCfg.cursorReactive}
+                    onClick={() => updateAudioCfg({ cursorReactive: !audioCfg.cursorReactive })}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

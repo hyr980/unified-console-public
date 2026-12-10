@@ -1,3 +1,5 @@
+mod audio_reactive;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1103,6 +1105,7 @@ async fn win_quit(
         .json(&serde_json::json!({ "id": lease_id }))
         .send()
         .await;
+    app.state::<audio_reactive::AudioReactiveState>().stop();
     app.exit(0);
     Ok(())
 }
@@ -1322,6 +1325,22 @@ fn win_set_tray_theme(app: tauri::AppHandle, theme: String) -> Result<(), String
     Ok(())
 }
 
+#[tauri::command]
+fn set_audio_reactive(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, audio_reactive::AudioReactiveState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state.set_enabled(&app, enabled)
+}
+
+#[tauri::command]
+fn get_audio_spectrum(
+    state: tauri::State<'_, audio_reactive::AudioReactiveState>,
+) -> audio_reactive::AudioSpectrumFrame {
+    state.latest_frame()
+}
+
 /// 把主窗口叫到前台：还原 → 显示 → 聚焦。任一环节失败都不抛出（托盘不该因此崩）。
 #[cfg(desktop)]
 fn show_main_window(app: &tauri::AppHandle) {
@@ -1361,6 +1380,7 @@ pub fn run() {
             client,
             workspace_root,
         })
+        .manage(audio_reactive::AudioReactiveState::new())
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -1377,6 +1397,7 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
+                        window.state::<audio_reactive::AudioReactiveState>().stop();
                         #[cfg(desktop)]
                         if let Some(tray_win) = window.app_handle().get_webview_window("tray-menu") {
                             let _ = tray_win.close();
@@ -1452,7 +1473,9 @@ pub fn run() {
             win_minimize_main,
             win_quit,
             win_set_tray_theme,
-            win_hide_tray_menu
+            win_hide_tray_menu,
+            set_audio_reactive,
+            get_audio_spectrum
         ])
         .run(tauri::generate_context!())
         .expect("error while running UC desktop application");
