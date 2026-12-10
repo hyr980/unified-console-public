@@ -23,6 +23,7 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
     };
     let state = SupervisorState::new(layout, ports, None);
     let store = state.store.clone();
+    let token = state.internal_token.clone();
     let app = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -32,7 +33,19 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
 
     // 1. Douyin is stopped by default
     let st: Value = client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
-    assert_eq!(st["services"]["douyin"]["phase"], "stopped");
+    assert_eq!(st["required"], json!(["office", "memory", "git"]));
+    for name in ["bili", "douyin"] {
+        assert_eq!(st["services"][name]["phase"], "stopped");
+        assert_eq!(st["services"][name]["enabled"], false);
+        let retry = client.post(format!("{base}/retry")).json(&json!({"service": name})).send().await.unwrap();
+        assert_eq!(retry.status(), 409);
+        let denied = client.post(format!("{base}/media/service")).json(&json!({"service": name, "enabled": true})).send().await.unwrap();
+        assert_eq!(denied.status(), 403);
+    }
+    let bad = client.post(format!("{base}/media/service"))
+        .header("x-console-internal", &token)
+        .json(&json!({"service": "git", "enabled": false})).send().await.unwrap();
+    assert_eq!(bad.status(), 400);
 
     // 2. Invalid agent id with spaces rejected (400)
     let bad_id = client

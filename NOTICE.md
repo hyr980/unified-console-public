@@ -53,6 +53,10 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 | [MiniSearch 7.2.0](https://github.com/lucaong/minisearch)，Luca Ongaro | [`multi.rs`](rust/crates/console-memory/src/multi.rs) 在 Rust 中复现 BM25 参数与评分逻辑，当前后端不加载 `minisearch` npm 包。 | [MIT](third-party-licenses/MiniSearch-7.2.0.txt) |
 | [ts-fsrs 6.0.0](https://github.com/open-spaced-repetition/ts-fsrs)，Open Spaced Repetition | [`heat.rs`](rust/crates/console-memory/src/heat.rs) 移植用于记忆热度计算的参数和公式，当前后端不加载 `ts-fsrs` npm 包。 | [MIT](third-party-licenses/ts-fsrs-6.0.0.txt) |
 
+## 可选外部工具
+
+- **抖音开放平台 `douyin-open-cli`**：外部命令行工具，由 [抖音开放平台](https://developer.open-douyin.com/forum/synthesize/post/6b11b48ad8bbe09fad62690b) 提供。UC 仅查找并调用用户自行安装的可执行文件，不随源码或安装包分发该工具。放置方法见 [Windows 部署](docs/deploy.md)。
+
 ## 可选模型与数据
 
 - **语义检索**：启用 `onnx` 构建选项并备齐本机分词器、BGE 模型文件和 ONNX Runtime 动态库后才可使用向量编码。未启用或加载失败时使用关键词检索，从结果里区分是否实际使用了向量。底座与转换产物见 [可选模型指南](docs/models.md)。

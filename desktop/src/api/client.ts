@@ -625,7 +625,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
   if (res.ok && res.data) {
     const rawServices = (res.data.services ?? {}) as Record<
       string,
-      { phase?: string; port?: number; pid?: number | null }
+      { phase?: string; port?: number; pid?: number | null; enabled?: boolean }
     >;
     const mapPhase = (p?: string): ServiceStatusItem['phase'] => {
       if (p === 'ready' || p === 'running') return 'ready';
@@ -659,6 +659,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
           phase: mapPhase(rawServices.bili?.phase),
           port: rawServices.bili?.port ?? ports.bili,
           pid: rawServices.bili?.pid,
+          enabled: rawServices.bili?.enabled ?? mapPhase(rawServices.bili?.phase) === 'ready',
         },
         {
           id: 'douyin',
@@ -666,6 +667,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
           phase: mapPhase(rawServices.douyin?.phase),
           port: rawServices.douyin?.port ?? ports.douyin,
           pid: rawServices.douyin?.pid,
+          enabled: rawServices.douyin?.enabled ?? mapPhase(rawServices.douyin?.phase) === 'ready',
         },
         {
           id: 'git',
@@ -694,6 +696,27 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
 export async function ensureAllServices(): Promise<{ ok: boolean; error?: string }> {
   const res = await requestBackend('control', '/ensure', { method: 'POST', timeoutMs: 15000 });
   return { ok: res.ok, error: res.error ?? undefined };
+}
+
+export async function ensureDesktopServices(): Promise<{ ok: boolean; error?: string }> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return ensureAllServices();
+  try {
+    await invoke('ensure_desktop_services');
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}
+
+export async function setMediaService(service: 'bili' | 'douyin', enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ error?: string }>('control', '/media/service', {
+    method: 'POST',
+    body: { service, enabled },
+    withInternalToken: true,
+    timeoutMs: 15000,
+  });
+  return { ok: res.ok, error: res.data?.error ?? res.error ?? undefined };
 }
 
 export async function stopAllServices(): Promise<{ ok: boolean; error?: string }> {

@@ -1,11 +1,12 @@
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use console_shared::env::{mint_internal_token, resolve_binary, service_id, LocalLayout, Ports, HOST};
+use console_shared::douyin_cli::resolve_douyin_cli;
+use console_shared::env::{constant_time_eq, mint_internal_token, resolve_binary, service_id, LocalLayout, Ports, HOST};
 use console_shared::identity::{is_valid_agent_id, normalize_agent_id};
 use console_shared::logs::LogHub;
 use console_shared::probe::{identify, ProbeState};
@@ -57,7 +58,8 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
-pub const REQUIRED_SERVICES: &[&str] = &["office", "memory"];
+pub const REQUIRED_SERVICES: &[&str] = &["office", "memory", "git"];
+const MEDIA_SERVICES: &[&str] = &["bili", "douyin"];
 pub const ALL_SERVICES: &[&str] = &["office", "memory", "bili", "douyin", "git"];
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const RECONCILE_MISS_LIMIT: u32 = 3;
@@ -111,6 +113,7 @@ pub struct ServiceRuntime {
     pub ready_at: Option<String>,
     pub failures: u32,
     pub total_restarts: u32,
+    pub enabled: bool,
     pub last_error: String,
     pub epoch: u64,
     pub reconcile_miss: u32,
@@ -127,6 +130,7 @@ impl ServiceRuntime {
             ready_at: None,
             failures: 0,
             total_restarts: 0,
+            enabled: true,
             last_error: String::new(),
             epoch: 0,
             reconcile_miss: 0,
@@ -134,34 +138,6 @@ impl ServiceRuntime {
     }
 }
 
-pub fn douyin_enabled() -> bool {
-    matches!(
-        std::env::var("CONSOLE_ENABLE_DOUYIN")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
-/// Git 板块是否启用。
-///
-/// ⚠️ 2026-12-09 改成**默认启用**（原本跟抖音一样默认不启）。
-///
-/// 改的理由：默认不启的话，Git 页永远显示「后端没启动」，用户得先知道要去设
-/// `CONSOLE_ENABLE_GIT=1` 再重启控制面 —— 第一版功能等于要用户先配环境才能看见。
-///
-/// 那「没装 git 的机器会不会因此报 failed」呢？不会造成实质影响：
-///   · Git 板块**不在** `REQUIRED_SERVICES` 里，`allReady` 不看它；
-///   · 起不来只是那一项 `phase=failed` 并写明原因，记忆库/办公室照常工作；
-///   · 要关掉设 `CONSOLE_ENABLE_GIT=0`。
-pub fn git_enabled() -> bool {
-    let raw = std::env::var("CONSOLE_ENABLE_GIT").unwrap_or_default();
-    let v = raw.trim().to_ascii_lowercase();
-    // 显式关掉才不启；没设或设成开启值都启
-    !matches!(v.as_str(), "0" | "false" | "no" | "off")
-}
 
 #[derive(Clone)]
 pub struct SupervisorState {
@@ -176,6 +152,8 @@ pub struct SupervisorState {
     pub client: reqwest::Client,
     pub services: Arc<Mutex<BTreeMap<String, ServiceRuntime>>>,
     pub children: Arc<AsyncMutex<HashMap<String, Child>>>,
+    media_gate: Arc<AsyncMutex<()>>,
+    ensure_gate: Arc<AsyncMutex<()>>,
     pub workspaces_cache: Arc<Mutex<BTreeMap<String, Value>>>,
     pub leases: Arc<Mutex<LeaseTracker>>,
     pub bin_dir: Option<PathBuf>,
@@ -192,15 +170,10 @@ impl SupervisorState {
         for &name in ALL_SERVICES {
             services.insert(name.to_string(), ServiceRuntime::new(name));
         }
-        if !douyin_enabled() {
-            if let Some(s) = services.get_mut("douyin") {
-                s.phase = "stopped".to_string();
-            }
-        }
-        if !git_enabled() {
-            if let Some(s) = services.get_mut("git") {
-                s.phase = "stopped".to_string();
-            }
+        for &name in MEDIA_SERVICES {
+            let svc = services.get_mut(name).expect("known media service");
+            svc.enabled = false;
+            svc.phase = "stopped".to_string();
         }
         let logs = LogHub::new(Some(&layout.data_root));
         let store = ControlStore::new(&layout.data_root);
@@ -235,6 +208,8 @@ impl SupervisorState {
             client,
             services: Arc::new(Mutex::new(services)),
             children: Arc::new(AsyncMutex::new(HashMap::new())),
+            media_gate: Arc::new(AsyncMutex::new(())),
+            ensure_gate: Arc::new(AsyncMutex::new(())),
             workspaces_cache: Arc::new(Mutex::new(initial_ws)),
             leases: Arc::new(Mutex::new(LeaseTracker::default())),
             bin_dir,
@@ -345,7 +320,7 @@ impl SupervisorState {
                     // 人为停下的不管
                     let manual_stop = {
                         let g = state.services.lock().unwrap();
-                        g.get(name).map(|s| s.phase == "stopped").unwrap_or(true)
+                        g.get(name).map(|s| !s.enabled || s.phase == "stopped").unwrap_or(true)
                     };
                     if manual_stop {
                         continue;
@@ -355,6 +330,7 @@ impl SupervisorState {
                     if matches!(probe.state, ProbeState::Ready) {
                         let mut g = state.services.lock().unwrap();
                         if let Some(s) = g.get_mut(name) {
+                            if !s.enabled || s.phase == "stopped" { continue; }
                             s.reconcile_miss = 0;
                             s.failures = 0;
                             if s.phase != "ready" {
@@ -428,7 +404,8 @@ impl SupervisorState {
         let mut out = serde_json::Map::new();
         for &name in ALL_SERVICES {
             let port = self.ports.for_service(name).unwrap_or(0);
-            let probe = if do_probe {
+            let enabled = self.services.lock().unwrap()[name].enabled;
+            let probe = if do_probe && enabled {
                 if let Some(expect) = service_id(name) {
                     Some(identify(&self.client, port, expect, 800, Some(&self.layout.data_root)).await)
                 } else {
@@ -440,11 +417,11 @@ impl SupervisorState {
 
             let g = self.services.lock().unwrap();
             let s = &g[name];
-            let phase = match probe.as_ref().map(|p| &p.state) {
+            let phase = if !s.enabled { "stopped".to_string() } else { match probe.as_ref().map(|p| &p.state) {
                 Some(ProbeState::Ready) => "ready".to_string(),
                 Some(_) if s.phase == "ready" => "stale".to_string(),
                 _ => s.phase.clone(),
-            };
+            }};
             let backend_pid = probe
                 .as_ref()
                 .and_then(|p| p.body.as_ref())
@@ -456,6 +433,7 @@ impl SupervisorState {
                 name.to_string(),
                 json!({
                     "phase": phase,
+                    "enabled": s.enabled,
                     "port": port,
                     "pid": s.pid,
                     "backendPid": backend_pid,
@@ -530,6 +508,17 @@ impl SupervisorState {
     }
 
     pub async fn start_service(&self, name: &str, force_restart: bool) {
+        if MEDIA_SERVICES.contains(&name) {
+            let _gate = self.media_gate.lock().await;
+            if !self.services.lock().unwrap()[name].enabled {
+                return;
+            }
+            return self.start_service_inner(name, force_restart).await;
+        }
+        self.start_service_inner(name, force_restart).await;
+    }
+
+    async fn start_service_inner(&self, name: &str, force_restart: bool) {
         let Some(port) = self.ports.for_service(name) else {
             return;
         };
@@ -688,26 +677,23 @@ impl SupervisorState {
     }
 
     pub async fn ensure_running(&self) -> Value {
+        let _gate = self.ensure_gate.lock().await;
         self.logs.info("supervisor", format!("ensureRunning 开始（实例 {}）", self.instance_id));
-        let f_off = self.start_service("office", false);
-        let f_mem = self.start_service("memory", false);
-        let f_bili = self.start_service("bili", false);
-        tokio::join!(f_off, f_mem, f_bili);
-        if douyin_enabled() {
-            self.start_service("douyin", false).await;
-        } else {
-            self.services.lock().unwrap().get_mut("douyin").unwrap().phase = "stopped".to_string();
-        }
-        if git_enabled() {
-            self.start_service("git", false).await;
-        } else {
-            self.services.lock().unwrap().get_mut("git").unwrap().phase = "stopped".to_string();
-        }
+        tokio::join!(
+            self.start_service("office", false),
+            self.start_service("memory", false),
+            self.start_service("git", false),
+        );
         self.snapshot(true).await
     }
 
     pub async fn stop_all(&self, reason: &str) {
         self.logs.info("supervisor", format!("停止整套服务（{reason}）"));
+        let _core = self.ensure_gate.lock().await;
+        let _media = self.media_gate.lock().await;
+        for &name in MEDIA_SERVICES {
+            self.services.lock().unwrap().get_mut(name).unwrap().enabled = false;
+        }
         for &name in ALL_SERVICES {
             self.stop_service(name).await;
         }
@@ -720,6 +706,7 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/status", get(status))
         .route("/ensure", get(ensure).post(ensure))
         .route("/retry", post(retry))
+        .route("/media/service", post(set_media_service))
         .route("/stop", post(stop))
         .route("/logs", get(logs_poll))
         .route("/logs/stream", get(logs_stream))
@@ -755,6 +742,43 @@ async fn ensure(State(st): State<SupervisorState>) -> Json<Value> {
     Json(st.ensure_running().await)
 }
 
+async fn set_media_service(
+    State(st): State<SupervisorState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let supplied = headers.get("x-console-internal").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if st.internal_token.is_empty() || !constant_time_eq(&st.internal_token, supplied) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "需要本机授权" }))).into_response();
+    }
+    let name = body.get("service").and_then(Value::as_str).unwrap_or("");
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool).filter(|_| MEDIA_SERVICES.contains(&name)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "需要指定 B 站或抖音服务及开关状态" }))).into_response();
+    };
+    let _gate = st.media_gate.lock().await;
+    if enabled && name == "douyin" && resolve_douyin_cli(&st.layout.data_root).is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "error": "找不到抖音 CLI。请按「快速开始」检查文件位置；如果改了环境变量，需要退出 UC 并重启控制面。"
+        }))).into_response();
+    }
+    st.services.lock().unwrap().get_mut(name).unwrap().enabled = enabled;
+    if enabled {
+        st.start_service_inner(name, false).await;
+        let error = {
+            let g = st.services.lock().unwrap();
+            (g[name].phase != "ready").then(|| g[name].last_error.clone())
+        };
+        if let Some(error) = error {
+            st.services.lock().unwrap().get_mut(name).unwrap().enabled = false;
+            st.stop_service(name).await;
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": if error.is_empty() { "服务没有就绪".to_string() } else { error } }))).into_response();
+        }
+    } else {
+        st.stop_service(name).await;
+    }
+    Json(json!({ "ok": true, "enabled": enabled })).into_response()
+}
+
 async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
     let svc = body.get("service").and_then(|v| v.as_str()).unwrap_or("");
     if !ALL_SERVICES.contains(&svc) {
@@ -767,6 +791,9 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
     {
         let mut g = st.services.lock().unwrap();
         let s = g.get_mut(svc).unwrap();
+        if !s.enabled {
+            return (StatusCode::CONFLICT, Json(json!({ "error": "请先在媒体账号页启用服务" }))).into_response();
+        }
         s.epoch += 1;
         s.failures = 0;
     }
@@ -969,8 +996,8 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
     if douyin.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         hints.push("抖音后端不可达（可选能力，不影响另两路）");
     }
-    if git_enabled() && git.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        hints.push("Git 后端不可达（可选能力，不影响主链路）");
+    if git.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        hints.push("Git 后端不可达");
     }
 
     Json(json!({

@@ -8,6 +8,7 @@ export interface ServiceStatusItem {
   phase: 'ready' | 'starting' | 'stopped' | 'error';
   port: number;
   pid?: number | null;
+  enabled?: boolean;
 }
 
 export interface AgentMood {

@@ -1,5 +1,9 @@
 mod audio_reactive;
 
+// Keep Windows setup and the independently built backends on the same lookup rules.
+#[path = "../../../rust/crates/console-shared/src/douyin_cli.rs"]
+mod douyin_cli;
+
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -204,6 +208,67 @@ fn resolve_workspace_paths(state: tauri::State<'_, BackendState>) -> Result<Work
         models_dir: models_dir.to_string_lossy().to_string(),
         logs_dir: logs_dir.to_string_lossy().to_string(),
     })
+}
+
+#[tauri::command]
+async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Result<(), String> {
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let base = format!("http://127.0.0.1:{}", cfg.control_port);
+    let is_supervisor = || async {
+        let response = state.client.get(format!("{base}/health"))
+            .timeout(Duration::from_millis(3200)).send().await;
+        match response {
+            Ok(res) if res.status().is_success() => res.json::<Value>().await.ok()
+                .and_then(|v| v.get("service").and_then(Value::as_str).map(|s| s == "console-supervisor"))
+                .unwrap_or(false),
+            _ => false,
+        }
+    };
+    let already_running = is_supervisor().await;
+    if !already_running {
+        let (path, exists) = resolve_local_service_bin(&state.workspace_root, "console-supervisor");
+        if !exists {
+            return Err("找不到控制面程序 console-supervisor".into());
+        }
+        let log_dir = PathBuf::from(&cfg.data_root).join("control").join("logs");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let mut cmd = Command::new(path);
+        cmd.current_dir(&state.workspace_root)
+            .stdin(std::process::Stdio::null())
+            .env("CONSOLE_DATA_ROOT", &cfg.data_root)
+            .env("CONSOLE_MODELS_ROOT", &cfg.models_root)
+            .env("CONSOLE_PORT", cfg.control_port.to_string())
+            .env("OFFICE_PORT", cfg.office_port.to_string())
+            .env("MEM3_PORT", cfg.memory_port.to_string())
+            .env("BILI_PORT", cfg.bili_port.to_string())
+            .env("DOUYIN_PORT", cfg.douyin_port.to_string())
+            .env("GIT_PORT", cfg.git_port.to_string());
+        if let Ok(out) = std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("supervisor.log")) {
+            if let Ok(err) = out.try_clone() { cmd.stderr(err); }
+            cmd.stdout(out);
+        } else {
+            cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW | 0x0000_0008);
+        cmd.spawn().map_err(|e| format!("控制面无法启动：{e}"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if is_supervisor().await { break; }
+            if std::time::Instant::now() >= deadline {
+                return Err("控制面启动后未能连通".into());
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    // The new Supervisor starts the core services itself. Re-ensure a running
+    // instance to support reopening UC after its services have been stopped.
+    if already_running {
+        state.client.post(format!("{base}/ensure")).timeout(Duration::from_secs(16))
+            .send().await.map_err(|e| format!("启动核心服务失败：{e}"))?
+            .error_for_status().map_err(|e| format!("启动核心服务失败：{e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -740,12 +805,16 @@ struct QuickStartStatus {
 }
 
 fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
-    let exe_name = if cfg!(windows) { "console-mcp.exe" } else { "console-mcp" };
+    resolve_local_service_bin(workspace_root, "console-mcp")
+}
+
+fn resolve_local_service_bin(workspace_root: &Path, name: &str) -> (String, bool) {
+    let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
     for var in ["UC_BIN_DIR", "CONSOLE_BIN_DIR"] {
         if let Ok(dir) = std::env::var(var) {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed).join(exe_name);
+                let p = PathBuf::from(trimmed).join(&exe_name);
                 if p.is_file() {
                     return (p.to_string_lossy().to_string(), true);
                 }
@@ -754,14 +823,14 @@ fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
     }
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
-            let p = dir.join(exe_name);
+            let p = dir.join(&exe_name);
             if p.is_file() {
                 return (p.to_string_lossy().to_string(), true);
             }
             // ⚠️ 便携包/安装包的布局：后端在 UC.exe 旁边的 bin\ 里（或 resources/bin）。
             // 少了这一档，向导会去指仓库里的 rust/target —— 换台机器就是一条废路径。
             for sub in ["bin", "resources/bin", "resources"] {
-                let q = dir.join(sub).join(exe_name);
+                let q = dir.join(sub).join(&exe_name);
                 if q.is_file() {
                     return (q.to_string_lossy().to_string(), true);
                 }
@@ -769,15 +838,15 @@ fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
         }
     }
     for profile in ["release", "debug"] {
-        let p = workspace_root.join("rust").join("target").join(profile).join(exe_name);
+        let p = workspace_root.join("rust").join("target").join(profile).join(&exe_name);
         if p.is_file() {
             return (p.to_string_lossy().to_string(), true);
         }
     }
     let fallback = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join(exe_name)))
-        .unwrap_or_else(|| workspace_root.join(exe_name));
+        .and_then(|p| p.parent().map(|d| d.join(&exe_name)))
+        .unwrap_or_else(|| workspace_root.join(&exe_name));
     let exists = fallback.is_file();
     (fallback.to_string_lossy().to_string(), exists)
 }
@@ -816,32 +885,6 @@ fn find_onnxruntime_for_ui(workspace_root: &Path, models_dir: &Path) -> Option<S
         return Some(node_dll.to_string_lossy().to_string());
     }
     None
-}
-
-fn check_douyin_cli_found() -> bool {
-    if let Ok(bin) = std::env::var("DOUYIN_CLI_BIN") {
-        let trimmed = bin.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-            return true;
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        return Command::new("where")
-            .arg("douyin-open-cli")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("which")
-            .arg("douyin-open-cli")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
 }
 
 #[tauri::command]
@@ -929,6 +972,8 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         .unwrap_or(false);
     let host_connected = connected_hosts > 0 || !registered_agents.is_empty();
 
+    let douyin_cli_found = douyin_cli::resolve_douyin_cli(Path::new(&cfg.data_root)).is_some();
+
     Ok(QuickStartStatus {
         models_dir: cfg.models_root,
         data_dir: cfg.data_root,
@@ -944,7 +989,7 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         connected_hosts,
         registered_agents,
         host_connected,
-        douyin_cli_found: check_douyin_cli_found(),
+        douyin_cli_found,
     })
 }
 
@@ -1426,7 +1471,7 @@ pub fn run() {
                     let st = lease_app.state::<BackendState>();
                     let port = st.config.lock().map(|g| g.control_port).unwrap_or(19395);
                     let url = format!("http://127.0.0.1:{port}/lease/acquire");
-                    let _ = tauri::async_runtime::block_on(
+                    let _ = tauri::async_runtime::block_on(async {
                         st.client
                             .post(&url)
                             .timeout(Duration::from_millis(1200))
@@ -1436,8 +1481,8 @@ pub fn run() {
                                 "pid": std::process::id(),
                                 "ttlMs": 60_000,
                             }))
-                            .send(),
-                    );
+                            .send().await
+                    });
                     std::thread::sleep(Duration::from_secs(15));
                 }
             });
@@ -1448,6 +1493,7 @@ pub fn run() {
             set_instance_config,
             resolve_workspace_paths,
             backend_request,
+            ensure_desktop_services,
             read_dot_wake_config,
             write_dot_wake_config,
             read_window_prefs,

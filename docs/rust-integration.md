@@ -37,7 +37,7 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 | 抖音（可选） | `DOUYIN_PORT` | 19396 | 29396 |
 | Git | `GIT_PORT` | 19398 | 29398 |
 
-在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面以 `CREATE_NO_WINDOW` 自动托管同目录的服务程序（不弹出命令行窗口）；只要从未收到过任何 `host`/`desktop` 租约，手工裸起的控制面会保持运行，一旦有过租约并在全数释放或过期后持续 45 秒无新租约则自动停服。联调时保持 `CONSOLE_ENABLE_DOUYIN=0`，不要沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
+在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面以 `CREATE_NO_WINDOW` 自动托管同目录的服务程序（不弹出命令行窗口）；只要从未收到过任何 `host`/`desktop` 租约，手工裸起的控制面会保持运行，一旦有过租约并在全数释放或过期后持续 45 秒无新租约则自动停服。联调时保持可选媒体服务默认关闭；需要验收启停或版本检测时，使用隔离实例和模拟 CLI，不沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
 
 ## Tauri 桌面端联调
 

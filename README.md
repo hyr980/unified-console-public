@@ -14,7 +14,7 @@
 - **记忆库**：永久层放长期规则，竞争档放近期进展和经验，静态层放可复用的知识。默认可按关键词检索；启用向量模型后，写入静态层会自动补算向量（竞争档与永久层不入向量池）。
 - **换会话**：交接按作者和工作区存放。Agent 默认只读自己在当前工作区的最新一份；要查别的工作区或成员时再主动查。新会话不会被塞进整份交接。
 - **维护记忆**：「消化」整理竞争档里的零散记录，「做梦」回看静态层，判断哪些该更新、合并或归档。后端安排任务，接入的 Agent 领取和执行。
-- **桌面与媒体**：用 Tauri 桌面端查看办公室、记忆、Git、媒体、日志和设置。B 站和抖音是可选模块，需要单独配置，办公室和记忆库不依赖它们的登录态。
+- **桌面与媒体**：用 Tauri 桌面端查看办公室、记忆、Git、媒体、日志和设置。启动时只加载办公室、记忆库和 Git；B 站和抖音默认关闭，可在「媒体账号」分别开启。已有抖音 CLI 可放在当前数据目录的 `douyin/bin/`，无需重装，见 [Windows 部署](docs/deploy.md)。
 
 ## 快速开始
 
@@ -44,7 +44,7 @@ https://github.com/hyr980/unified-console-public
 2. 把仓库克隆到新的、可写的本地目录。进入仓库根目录，按 docs/deploy.md 从当前源码构建后端（如需启用语义向量检索，追加 `--features console-memory/onnx`）：
    cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 
-3. 在仓库下用 local/data 和 local/models 保存数据，别用临时目录。把 CONSOLE_DATA_ROOT、CONSOLE_MODELS_ROOT 设为这两个目录的绝对路径。确认端口空闲；发现已有实例或端口被占用时不要停旧进程、改旧配置或共用数据，给新实例换端口。设置 CONSOLE_ENABLE_DOUYIN=0 和 OFFICE_DOT_WAKE_ENABLED=0，从 rust/target/release/ 启动 console-supervisor.exe（或直接用 L1 console-mcp.exe 自动拉起）。用本机 /health 和 /status 验证 allReady、实例 ID 和 dataRoot，确认通的是刚启动的这一套。
+3. 在仓库下用 local/data 和 local/models 保存数据，别用临时目录。把 CONSOLE_DATA_ROOT、CONSOLE_MODELS_ROOT 设为这两个目录的绝对路径。确认端口空闲；发现已有实例或端口被占用时不要停旧进程、改旧配置或共用数据，给新实例换端口。保持两个可选媒体服务关闭，设置 OFFICE_DOT_WAKE_ENABLED=0，从 rust/target/release/ 启动 console-supervisor.exe（或直接用 L1 console-mcp.exe 自动拉起）。用本机 /health 和 /status 验证 allReady、实例 ID 和 dataRoot，确认通的是刚启动的这一套。
 
 4. 构建并打开桌面端。保持与后端一致的 CONSOLE_PORT，再从仓库根目录依次执行：
    npm --prefix desktop ci

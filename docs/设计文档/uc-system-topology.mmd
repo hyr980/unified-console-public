@@ -69,14 +69,14 @@ flowchart TB
         end
 
         subgraph P_MEDIA["媒体后端进程群"]
-            BILI["进程: console-bili (:19394)<br/>WBI/扫码/视频/弹幕/私信监听"]
+            BILI["进程: console-bili (:19394，默认关闭)<br/>WBI/扫码/视频/弹幕/私信监听"]
             DOUYIN["进程: console-douyin (:19396, 默认关闭)<br/>包装外部 douyin-open-cli"]
         end
 
         SUP -->|"spawn (CREATE_NO_WINDOW) + 15s /health 探活"| OFFICE
         SUP -->|"spawn + 15s /health 探活"| MEM
-        SUP -->|"spawn + 15s /health 探活"| BILI
-        SUP -.->|"CONSOLE_ENABLE_DOUYIN=1 时 spawn"| DOUYIN
+        SUP -.->|"媒体账号单独开启后托管"| BILI
+        SUP -.->|"媒体账号单独开启后托管"| DOUYIN
         BILI -->|"HTTP POST /api/call (sys-im-* 私信唤醒)"| OFFICE
     end
 

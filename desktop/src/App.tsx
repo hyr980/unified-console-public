@@ -5,6 +5,7 @@ import {
   clearOfficeBinding,
   closeOfficeTask,
   ensureAllServices,
+  ensureDesktopServices,
   fetchControlLogs,
   fetchGitHubStatus,
   fetchMediaState,
@@ -90,6 +91,7 @@ export function App() {
 
   // Splash & Boot Progress State (dual white beams act as real backend boot progress)
   const [bootProgress, setBootProgress] = useState(0);
+  const [bootFailed, setBootFailed] = useState(false);
   const [replayKey, setReplayKey] = useState(0);
   const [workspaceEntered, setWorkspaceEntered] = useState(false);
   const [logoLanded, setLogoLanded] = useState(false);
@@ -423,30 +425,48 @@ export function App() {
     return probe;
   }, []);
 
-  // Run backend startup probe and drive the dual-beam progress bar monotonically
+  // 开屏两条光束就是核心服务的真实进度；媒体不参与启动等待。
+  const bootStart = useRef<{ replayKey: number; promise: ReturnType<typeof ensureDesktopServices> } | null>(null);
   useEffect(() => {
     let cancelled = false;
-    const timers: number[] = [];
-    const advance = (v: number) => {
-      if (!cancelled) setBootProgress((prev) => Math.max(prev, v));
-    };
+    let timer: number | undefined;
+    const deadline = performance.now() + 18_000;
+    const core = ['office', 'memory', 'git'];
+    let startupError: string | undefined;
 
-    advance(0.22);
-    timers.push(window.setTimeout(() => advance(0.55), 220));
-    timers.push(window.setTimeout(() => advance(0.84), 520));
-    timers.push(window.setTimeout(() => advance(1), 980));
+    if (bootStart.current?.replayKey !== replayKey) {
+      bootStart.current = { replayKey, promise: ensureDesktopServices() };
+    }
+    void bootStart.current.promise.then((result) => { if (!result.ok) startupError = result.error; });
 
-    hydrateFromBackend(true).then(() => {
+    const poll = async () => {
+      const probe = await probeBackendServices();
       if (cancelled) return;
-      advance(0.9);
-      timers.push(window.setTimeout(() => advance(1), 220));
-    });
-
+      setServices(probe.services);
+      setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });
+      const ready = probe.services.filter((service) => core.includes(service.id) && service.phase === 'ready').length;
+      if (ready === core.length) {
+        setBootProgress(1);
+        void hydrateFromBackend(true);
+        return;
+      }
+      if (startupError || performance.now() >= deadline) {
+        const missing = probe.services.filter((service) => core.includes(service.id) && service.phase !== 'ready').map((service) => service.label);
+        notify(`未能启动：${missing.join('、')}${startupError ? `（${startupError}）` : ''}`);
+        setBootFailed(true); // 不伪造 100%，仍可进入工作区重试
+        void hydrateFromBackend(true);
+        return;
+      }
+      const progress = (ready + (probe.live ? 0.35 : 0)) / core.length;
+      setBootProgress((prev) => Math.max(prev, progress));
+      timer = window.setTimeout(() => void poll(), 400);
+    };
+    void poll();
     return () => {
       cancelled = true;
-      timers.forEach((id) => window.clearTimeout(id));
+      if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [replayKey, hydrateFromBackend]);
+  }, [replayKey, hydrateFromBackend, notify]);
 
   // Periodic lightweight sync with live Rust services (4s interval)
   useEffect(() => {
@@ -460,6 +480,7 @@ export function App() {
     setWorkspaceEntered(false);
     setLogoLanded(false);
     setBootProgress(0);
+    setBootFailed(false);
     setActivePage('office');
     setReplayKey((k) => k + 1);
   }, []);
@@ -788,6 +809,7 @@ export function App() {
       */}
       <UcSplashAndDots
         bootProgress={bootProgress}
+        bootFailed={bootFailed}
         replayKey={replayKey}
         onboardingMode={onboardingMode}
         onboardingRevealRef={wizardRevealRef}
@@ -872,7 +894,14 @@ export function App() {
       )}
 
       {activePage === 'media' && (
-        <MediaPage navCollapsed={navCollapsed} media={media} onUpdateMedia={setMedia} onNotify={notify} />
+        <MediaPage
+          navCollapsed={navCollapsed}
+          media={media}
+          services={services}
+          onUpdateMedia={setMedia}
+          onRefreshServices={async () => { await hydrateFromBackend(true); }}
+          onNotify={notify}
+        />
       )}
 
       {activePage === 'git' && (

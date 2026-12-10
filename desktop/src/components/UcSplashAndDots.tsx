@@ -6,6 +6,7 @@ import { fadeCanvasOnThemeTransition } from '../styles/themeMix';
 interface UcSplashAndDotsProps {
   /** 0..1 backend startup progress; reaching 1 triggers UC folding & entrance */
   bootProgress: number;
+  bootFailed?: boolean;
   /** Incrementing key to replay splash animation cleanly */
   replayKey: number;
   /** When true, UC retracts outward after centering to pull open onboarding */
@@ -47,6 +48,7 @@ export function UcLogoMark({ width = 42, height = 24 }: { width?: number; height
 
 export function UcSplashAndDots({
   bootProgress,
+  bootFailed = false,
   replayKey,
   onboardingMode = false,
   onboardingRevealRef,
@@ -61,6 +63,7 @@ export function UcSplashAndDots({
   const pathCRef = useRef<SVGPathElement | null>(null);
   const groupRef = useRef<SVGGElement | null>(null);
   const progressRef = useRef(bootProgress);
+  const bootFailedRef = useRef(bootFailed);
   const onboardingRef = useRef(onboardingMode);
   const revealElRef = useRef(onboardingRevealRef);
   const onRevealRef = useRef(onOnboardingReveal);
@@ -88,6 +91,7 @@ export function UcSplashAndDots({
   const wakeCanvasRef = useRef<((forceFull?: boolean) => void) | null>(null);
 
   progressRef.current = bootProgress;
+  bootFailedRef.current = bootFailed;
   onboardingRef.current = onboardingMode;
   revealElRef.current = onboardingRevealRef;
   onRevealRef.current = onOnboardingReveal;
@@ -574,8 +578,8 @@ export function UcSplashAndDots({
         const target = clamp01(progressRef.current);
         const speed = target >= 1 ? 0.012 : 0.007;
         smoothProgress += (target - smoothProgress) * (1 - Math.exp(-speed * dt));
-        if (target >= 1 && smoothProgress > 0.992) {
-          smoothProgress = 1;
+        if (bootFailedRef.current || (target >= 1 && smoothProgress > 0.992)) {
+          if (!bootFailedRef.current) smoothProgress = 1;
           phase = 'folding';
           phaseStart = now;
         }

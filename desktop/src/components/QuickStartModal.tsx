@@ -142,20 +142,22 @@ export function QuickStartModal({
       `• 保存配置并重载 MCP 后，调用一次 console_status 确认已连上控制面（http://127.0.0.1:${controlPort}）。`,
     ].join('\n');
 
+    const douyinBin = status?.dataDir
+      ? `${status.dataDir.replace(/[\\/]+$/, '')}\\douyin\\bin\\douyin-open-cli.exe`
+      : null;
     const p3 = [
-      '请帮我为统一控制台安装「抖音开放平台命令行工具（douyin-open-cli）」（可选，开启抖音插件时使用）：',
+      '抖音 CLI 是可选工具。已检测到就不用重装；不用抖音可以跳过。',
       '',
-      '【是什么 & 去哪里拿】',
-      '• 工具名：douyin-open-cli（用于抖音登录、搜索、视频与互动数据拉取）',
-      '• 通过 npm 全局安装或从其官方仓库下载对应 Windows 可执行文件。',
-      '',
-      '【装在哪 & 怎么验证】',
-      '• 安装到系统 PATH 目录中，或设置环境变量 DOUYIN_CLI_BIN 指向其绝对路径。',
-      '• 完成后在终端执行 douyin-open-cli --version 确认能正常输出版本号。',
+      '• 没检测到时，把从官方渠道获取的 Windows 可执行文件 douyin-open-cli.exe 放到下面的位置：',
+      douyinBin ?? 'UC 数据目录 / douyin / bin / douyin-open-cli.exe',
+      '• 放好后点「刷新」。也可在 PowerShell 用完整路径检查版本：',
+      douyinBin ? `& '${douyinBin.replaceAll("'", "''")}' --version` : "& '抖音 CLI 的完整路径' --version",
+      '• 自定义位置可用 DOUYIN_CLI_BIN 指定绝对路径，它优先于数据目录和 PATH。旧路径失效时，先修正或清除这个变量。改过环境变量后，需要完全退出并重新启动 UC 和控制面（只点刷新不会读取新环境）。',
+      '• 抖音默认关闭。检测到文件后，到「媒体账号」手动开启「抖音 CLI」。',
     ].join('\n');
 
     return [p1, p2, p3] as const;
-  }, [modelsDir, mcpBinPath, controlPort]);
+  }, [modelsDir, mcpBinPath, controlPort, status?.dataDir]);
 
   const manualMcpJson = useMemo(
     () =>
@@ -400,9 +402,9 @@ export function QuickStartModal({
               >
                 <span className={`status-dot ${currentDone ? 'online dot-pulse' : ''}`} />
                 {currentDone
-                  ? '检测成功 · 已就绪'
+                  ? step === 2 ? '已找到 CLI · 无需重装' : '检测成功 · 已就绪'
                   : hasExplicitRefresh
-                    ? '未检测到，装好后再点刷新'
+                    ? step === 2 ? '未找到 CLI · 可跳过' : '未检测到，装好后再点刷新'
                     : '待配置'}
               </div>
             </div>

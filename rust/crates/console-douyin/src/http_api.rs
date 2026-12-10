@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::Utc;
+use console_shared::douyin_cli::resolve_douyin_cli;
 use console_shared::env::{constant_time_eq, read_internal_token};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ pub struct DouyinState {
     pub data_dir: PathBuf,
     pub data_root: PathBuf,
     pub internal_token_env: String,
-    pub cli_bin: String,
+    pub cli_bin: Option<PathBuf>,
     pub started_at: i64,
     pub auth_complete_lock: Arc<Mutex<()>>,
 }
@@ -26,10 +27,7 @@ impl DouyinState {
     pub fn new(data_dir: PathBuf, data_root: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
         let internal_token_env = std::env::var("CONSOLE_INTERNAL_TOKEN").unwrap_or_default();
-        let cli_bin = std::env::var("DOUYIN_CLI_BIN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "douyin-open-cli".to_string());
+        let cli_bin = resolve_douyin_cli(&data_root);
         Self {
             data_dir,
             data_root,
@@ -159,7 +157,14 @@ async fn run_cli(st: &DouyinState, args: &[String], timeout_ms: u64) -> Value {
     let cfg_dir = st.data_dir.join("config");
     let _ = std::fs::create_dir_all(&cfg_dir);
 
-    let mut cmd = Command::new(&st.cli_bin);
+    let Some(cli_bin) = &st.cli_bin else {
+        return json!({
+            "ok": false,
+            "code": "cli-spawn-failed",
+            "error": "找不到抖音 CLI，请检查「快速开始」中的路径。",
+        });
+    };
+    let mut cmd = Command::new(cli_bin);
     cmd.args(args);
     // ② 配置隔离
     cmd.env("DOUYIN_OPEN_CLI_CONFIG_DIR", &cfg_dir);
@@ -241,7 +246,7 @@ async fn api_business(
     //    后果：`search_all {keyword:"猫"}` 会变成 `console 19396 search_all` 这样一个
     //    CLI 根本不认识的命令 —— 报错还算好，有些会静默返回空。
     //    参数映射照抄旧 Node `server.mjs` 的 switch（31 个 op，一个不多一个不少）。
-    let (cli_args, timeout_ms) = build_cli_args(&rest, &b);
+    let (cli_args, timeout_ms) = build_cli_args(op, &b);
 
     if op == "avatar_call" {
         let raw_args: Vec<String> = b

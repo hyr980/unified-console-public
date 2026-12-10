@@ -6,14 +6,17 @@ import {
   runDouyinDoctor,
   saveBiliConfig,
   saveDouyinConfig,
+  setMediaService,
   startBiliQrLogin,
   startDouyinQrAuth,
 } from '../api/client';
-import type { MediaState } from '../api/types';
+import type { MediaState, ServiceStatusItem } from '../api/types';
 
 interface MediaPageProps {
   navCollapsed: boolean;
   media: MediaState;
+  services: ServiceStatusItem[];
+  onRefreshServices: () => Promise<void>;
   onUpdateMedia: (next: MediaState) => void;
   onNotify: (msg: string) => void;
 }
@@ -24,7 +27,48 @@ type BiliSwitchKey = 'enabled' | 'recommend' | 'search' | 'watch' | 'im';
 // ⚠️ 2026-12-10：原来的 HIT_AREA_CSS（`.hit-40` 局部注入）已归并到 global.css，
 //    MediaPage / LogsPage / GitPanels 三处不再各写一份。这里删掉注入，className 照用。
 
-export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: MediaPageProps) {
+export function MediaPage({ navCollapsed, media, services, onRefreshServices, onUpdateMedia, onNotify }: MediaPageProps) {
+  const [mediaBusy, setMediaBusy] = useState<'bili' | 'douyin' | null>(null);
+  const mediaBusyRef = useRef(false);
+  const bili = services.find((svc) => svc.id === 'bili');
+  const douyin = services.find((svc) => svc.id === 'douyin');
+  const controlReady = services.some((svc) => svc.id === 'control' && svc.phase === 'ready');
+  const biliReady = bili?.enabled !== false && bili?.phase === 'ready';
+  const douyinReady = douyin?.enabled !== false && douyin?.phase === 'ready';
+
+  async function toggleMedia(id: 'bili' | 'douyin') {
+    if (mediaBusyRef.current) return;
+    const name = id === 'bili' ? 'B 站后端' : '抖音 CLI';
+    const enabled = !(id === 'bili' ? bili?.enabled : douyin?.enabled);
+    mediaBusyRef.current = true;
+    setMediaBusy(id);
+    try {
+      const result = await setMediaService(id, enabled);
+      await onRefreshServices();
+      onNotify(result.ok
+        ? `${name}${enabled ? '已启动' : '已停止'}`
+        : `${name}操作失败：${result.error ?? '请检查控制面'}`);
+    } finally {
+      mediaBusyRef.current = false;
+      setMediaBusy(null);
+    }
+  }
+
+  function serviceSwitch(id: 'bili' | 'douyin', svc: ServiceStatusItem | undefined) {
+    const label = id === 'bili' ? 'B 站后端' : '抖音 CLI';
+    const status = mediaBusy === id ? '正在切换…' : svc?.enabled
+      ? (svc.phase === 'ready' ? '运行中' : svc.phase === 'error' ? '启动失败' : '等待就绪')
+      : '未启用';
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <span>{label} <small style={{ color: 'var(--text-muted)' }}>{status}</small></span>
+        <button type="button" className="toggle-switch" role="switch"
+          aria-label={label} aria-checked={Boolean(svc?.enabled)} data-checked={Boolean(svc?.enabled)}
+          disabled={!controlReady || mediaBusy !== null} onClick={() => void toggleMedia(id)}
+        />
+      </div>
+    );
+  }
   const [qrModal, setQrModal] = useState<'bili' | 'douyin' | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [qrHint, setQrHint] = useState<string>('等待扫码 · 有效期 120s');
@@ -176,7 +220,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
   }
 
   async function toggleDouyinSwitch(field: keyof MediaState['douyin']['switches']) {
-    if (!media.douyin.isolatedEnabled) return;
+    if (!douyinReady) return;
     const current = media.douyin.switches[field];
     if (!current && (field === 'write' || field === 'avatar')) {
       guardTriggerRef.current = document.activeElement as HTMLElement | null;
@@ -260,12 +304,13 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       >
         {/* Card 1: Bilibili */}
         <section className="glass-island enter-left" style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {serviceSwitch('bili', bili)}
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span style={{ fontSize: 16, fontWeight: 600 }}>B 站</span>
+              <span style={{ fontSize: 16, fontWeight: 600 }}>B 站账号</span>
               <span className={`status-dot ${media.bili.loggedIn ? 'online' : ''}`} />
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                {media.bili.loggedIn ? '已登录' : '未登录'}
+                {!biliReady ? '服务未启动' : media.bili.loggedIn ? '已登录' : '未登录'}
               </span>
             </div>
             {/* ⚠️ 2026-12-09 修：这个按钮原先只翻转本地 state、**不调任何后端**，
@@ -273,7 +318,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 只有 /api/login/qr 和 /api/login/poll，**没有登出接口**，登录态只能
                 靠扫码重新获取。所以登录态一律以后端为准：登录走扫码弹窗，
                 「退出」不提供假按钮，改为说明。 */}
-            <button type="button" className="ghost-btn" disabled={!media.bili.enabled || !media.bili.login} onClick={() => void openQrModal('bili')}>
+            <button type="button" className="ghost-btn" disabled={!biliReady || !media.bili.enabled || !media.bili.login} onClick={() => void openQrModal('bili')}>
               <QrCode size={14} strokeWidth={1.8} aria-hidden />
               {media.bili.loggedIn ? '切换账号' : '扫码登录'}
             </button>
@@ -316,7 +361,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
             {(
               [
-                { key: 'enabled', label: 'B 站总开关' },
+                { key: 'enabled', label: 'B 站功能总开关' },
                 { key: 'im', label: '读私信' },
                 { key: 'watch', label: '看视频' },
                 { key: 'search', label: '搜索视频' },
@@ -331,7 +376,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                   aria-checked={media.bili[row.key]}
                   aria-label={row.label}
                   data-checked={media.bili[row.key]}
-                  disabled={row.key !== 'enabled' && !media.bili.enabled}
+                  disabled={!biliReady || (row.key !== 'enabled' && !media.bili.enabled)}
                   onClick={() => toggleBili(row.key)}
                 />
               </div>
@@ -344,7 +389,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             <button
               type="button"
               className="ghost-btn"
-              disabled={refreshing}
+              disabled={refreshing || (!biliReady && !douyinReady)}
               aria-busy={refreshing}
               onClick={() => void refreshMediaState()}
             >
@@ -357,16 +402,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
 
         {/* Card 2: Douyin */}
         <section className="glass-island enter-right" style={{ padding: 22, display: 'flex', flexDirection: 'column', gap: 16, animationDelay: '0.04s' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <span style={{ fontSize: 16, fontWeight: 600 }}>抖音</span>
-              <span className={`status-dot ${media.douyin.isolatedEnabled ? 'online' : ''}`} />
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                {media.douyin.isolatedEnabled ? '运行中' : '已隔离停用'}
-              </span>
-            </div>
-
-          </div>
+          {serviceSwitch('douyin', douyin)}
 
           <div
             style={{
@@ -382,7 +418,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
               {media.douyin.authorized ? `已授权 · ${media.douyin.nick}` : '未授权'}
             </span>
-            <button className="ghost-btn" disabled={!media.douyin.isolatedEnabled || !media.douyin.switches.enabled || !media.douyin.switches.login} onClick={() => void openQrModal('douyin')}>
+            <button className="ghost-btn" disabled={!douyinReady || !media.douyin.switches.enabled || !media.douyin.switches.login} onClick={() => void openQrModal('douyin')}>
               <QrCode size={14} strokeWidth={1.8} />
               扫码授权
             </button>
@@ -395,13 +431,13 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               display: 'flex',
               flexDirection: 'column',
               gap: 12,
-              opacity: media.douyin.isolatedEnabled ? 1 : 0.52,
+              opacity: douyinReady ? 1 : 0.52,
               transition: 'opacity 0.2s ease',
             }}
           >
             {(
               [
-                { key: 'enabled', label: '服务启用', guarded: false },
+                { key: 'enabled', label: '抖音功能总开关', guarded: false },
                 { key: 'read', label: '数据读取', guarded: false },
                 { key: 'write', label: '对外写入', guarded: true },
                 { key: 'avatar', label: 'AI 分身', guarded: true },
@@ -418,7 +454,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                   aria-checked={media.douyin.switches[row.key]}
                   aria-label={row.label}
                   data-checked={media.douyin.switches[row.key]}
-                  disabled={!media.douyin.isolatedEnabled}
+                  disabled={!douyinReady}
                   onClick={() => toggleDouyinSwitch(row.key)}
                 />
               </div>

@@ -47,3 +47,46 @@ async fn douyin_defaults_off_internal_token_guards_config_and_avatar_whitelist()
     assert_eq!(bad_avatar["ok"], false);
     assert_eq!(bad_avatar["code"], "bad-args");
 }
+
+#[tokio::test]
+async fn version_route_executes_version_flag() {
+    let tmp = TempDir::new().unwrap();
+    let data_root = tmp.path().to_path_buf();
+    let token = mint_internal_token(&data_root);
+    let mut state = DouyinState::new(data_root.join("douyin"), data_root.clone());
+    state.internal_token_env = token.clone();
+    #[cfg(windows)]
+    let (cli, script) = (
+        data_root.join("fake cli.cmd"),
+        "@echo off\r\nif not \"%~1\"==\"--version\" exit /b 42\r\necho isolated-cli-version\r\n",
+    );
+    #[cfg(unix)]
+    let (cli, script) = (
+        data_root.join("fake cli"),
+        "#!/bin/sh\n[ \"$1\" = \"--version\" ] || exit 42\necho isolated-cli-version\n",
+    );
+    std::fs::write(&cli, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    state.cli_bin = Some(cli);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap(); });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    client
+        .post(format!("{base}/api/config"))
+        .header("x-console-internal", token)
+        .json(&json!({ "enabled": true, "read": true }))
+        .send().await.unwrap().error_for_status().unwrap();
+    let version: Value = client
+        .post(format!("{base}/api/cli/version"))
+        .json(&json!({}))
+        .send().await.unwrap().error_for_status().unwrap()
+        .json().await.unwrap();
+    assert_eq!(version["ok"], true, "{version}");
+    assert_eq!(version["stdout"].as_str().unwrap().trim(), "isolated-cli-version");
+}
