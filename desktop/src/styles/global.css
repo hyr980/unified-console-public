@@ -2472,3 +2472,138 @@ button:disabled {
   color: var(--text-muted);
   font-size: 11px;
 }
+
+/* ── 左侧导航栏 GitHub 账号入口与浮卡 ── */
+.sidebar-account-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s var(--spring);
+}
+
+.sidebar-account-btn:hover {
+  background: var(--surface-hover, rgba(255, 255, 255, 0.06));
+  border-color: var(--hairline);
+}
+
+.sidebar-account-btn:active {
+  transform: scale(0.985);
+}
+
+.sidebar-account-btn.active {
+  background: var(--surface-chip-active, rgba(255, 255, 255, 0.09));
+  border-color: var(--border-glass);
+}
+
+.sidebar-account-btn[data-collapsed="true"] {
+  justify-content: center;
+  padding: 6px 0;
+}
+
+.sidebar-account-avatar {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: var(--surface-avatar, var(--surface-chip));
+  border: 1px solid var(--border-glass);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  transition: transform 0.2s var(--spring), border-color 0.16s ease;
+}
+
+.sidebar-account-btn:hover .sidebar-account-avatar {
+  border-color: var(--accent-blue);
+}
+
+.sidebar-account-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sidebar-account-text {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sidebar-account-login {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-account-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sidebar-account-card {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 12px);
+  width: 236px;
+  padding: 14px;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sidebar-account-card-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.sidebar-account-card-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  background: var(--surface-avatar, var(--surface-chip));
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.sidebar-account-card-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.popover-up[data-closing="true"] {
+  animation: ucMenuOut 0.14s cubic-bezier(0.4, 0, 1, 1) forwards;
+  pointer-events: none;
+}

@@ -6,6 +6,7 @@ import {
   closeOfficeTask,
   ensureAllServices,
   fetchControlLogs,
+  fetchGitHubStatus,
   fetchMediaState,
   fetchMemoryGraph,
   fetchMemoryRuntimeMetrics,
@@ -20,6 +21,7 @@ import {
   INITIAL_MEDIA,
   INITIAL_SETTINGS,
   kickOfficeMember,
+  logoutGitHub,
   probeBackendServices,
   readDotWakeConfig,
   readMemberProfiles,
@@ -42,6 +44,7 @@ import {
 } from './api/client';
 import type {
   AppSettings,
+  GitHubStatus,
   GraphMemoryEdge,
   GraphMemoryNode,
   LogEntry,
@@ -59,6 +62,7 @@ import type {
   ServiceStatusItem,
 } from './api/types';
 import { CustomContextMenu } from './components/ContextMenu';
+import { GitHubLoginModal } from './components/GitHubLoginModal';
 import { LeftNavIsland } from './components/LeftNavIsland';
 import { QuickStartModal } from './components/QuickStartModal';
 import { UcSplashAndDots } from './components/UcSplashAndDots';
@@ -146,6 +150,9 @@ export function App() {
   // 计数器只在整轮 hydrate 重置一次（见 handleSaveSettings），清屏不影响它继续涨。
   const localLogSeqRef = useRef(1_000_000);
   const profilesRef = useRef<MemberProfileMap>({});
+  const [ghStatus, setGhStatus] = useState<GitHubStatus | null>(null);
+  const [ghLoginOpen, setGhLoginOpen] = useState(false);
+  const ghSeqRef = useRef(0);
 
   useEffect(() => {
     profilesRef.current = memberProfiles;
@@ -170,7 +177,7 @@ export function App() {
         ? 'err'
         : /离线|取消|未落盘|受限|较长|警告|冲突|合并中/.test(msg)
           ? 'warn'
-          : /已保存|已复制|已剪切|已重启|已拉起|已停止|已派发|已开启|已关闭|已更新|已确认|已恢复|已刷新|已 Star|已 Fork|已解除|已将|已为|已加载|已收口/.test(msg)
+          : /已保存|已复制|已剪切|已重启|已拉起|已停止|已派发|已开启|已关闭|已更新|已确认|已恢复|已刷新|已 Star|已 Fork|已解除|已将|已为|已加载|已收口|已登录|已退出/.test(msg)
             ? 'ok'
             : 'info';
     setToast({ id: ++toastSeqRef.current, text: msg, tone });
@@ -207,6 +214,40 @@ export function App() {
     const t = window.setTimeout(() => setToast(null), 2800);
     return () => window.clearTimeout(t);
   }, [toast?.id]);
+
+  const refreshGitHubStatus = useCallback(async () => {
+    const seq = ++ghSeqRef.current;
+    const r = await fetchGitHubStatus();
+    if (seq !== ghSeqRef.current) return;
+    setGhStatus(r.ok && r.status ? r.status : null);
+  }, []);
+
+  const gitServiceReady = services.some((s) => s.id === 'git' && s.phase === 'ready');
+
+  useEffect(() => {
+    void refreshGitHubStatus();
+    const id = window.setInterval(() => void refreshGitHubStatus(), 60000);
+    const onFocus = () => void refreshGitHubStatus();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [refreshGitHubStatus]);
+
+  useEffect(() => {
+    if (gitServiceReady) void refreshGitHubStatus();
+  }, [gitServiceReady, refreshGitHubStatus]);
+
+  const handleLogoutGitHub = useCallback(async () => {
+    const r = await logoutGitHub();
+    if (!r.ok) {
+      notify(`退出 GitHub 失败：${r.error ?? '未知错误'}`);
+      return;
+    }
+    notify('已退出 GitHub 登录');
+    await refreshGitHubStatus();
+  }, [notify, refreshGitHubStatus]);
 
   const hydrateFromBackend = useCallback(async (full = false) => {
     // Probe control /status FIRST so Tauri shell auto-syncs live dataRoot & internal.token before protected calls
@@ -720,6 +761,10 @@ export function App() {
         services={services}
         instanceId={liveInstanceInfo.instanceId}
         dataRoot={liveInstanceInfo.dataRoot}
+        bossName={settings.address || '老大'}
+        ghStatus={ghStatus}
+        onOpenGitHubLogin={() => setGhLoginOpen(true)}
+        onLogoutGitHub={handleLogoutGitHub}
         onRestartService={handleRestartService}
         onEnsureAllServices={handleEnsureAllServices}
         onStopAllServices={handleStopAllServices}
@@ -730,7 +775,13 @@ export function App() {
           entered={workspaceEntered}
           dotWakeEnabled={settings.dotWake.enabled}
           bossName={settings.address || '老大'}
-          bossAvatarUrl={memberProfiles.boss?.avatarDataUrl}
+          bossAvatarUrl={
+            ghStatus?.loggedIn && ghStatus.login
+              ? `https://github.com/${encodeURIComponent(ghStatus.login)}.png?size=96`
+              : memberProfiles.boss?.avatarDataUrl
+          }
+          bossAvatarFallbackUrl={memberProfiles.boss?.avatarDataUrl}
+          bossAvatarFromGitHub={Boolean(ghStatus?.loggedIn && ghStatus.login)}
           members={members}
           messages={messages}
           tasks={tasks}
@@ -776,7 +827,14 @@ export function App() {
 
       {activePage === 'git' && (
         <PageErrorBoundary label="Git 画布">
-          <GitPage navCollapsed={navCollapsed} onNotify={notify} bossName={settings.address || '老大'} members={members} />
+          <GitPage
+            navCollapsed={navCollapsed}
+            onNotify={notify}
+            bossName={settings.address || '老大'}
+            members={members}
+            ghStatus={ghStatus}
+            onRefreshGitHub={refreshGitHubStatus}
+          />
         </PageErrorBoundary>
       )}
 
@@ -827,6 +885,17 @@ export function App() {
           }
         }}
         onNotify={notify}
+      />
+
+      <GitHubLoginModal
+        open={ghLoginOpen}
+        status={ghStatus}
+        onClose={() => setGhLoginOpen(false)}
+        onLoggedIn={(login) => {
+          setGhLoginOpen(false);
+          notify(`已登录 GitHub：${login || '账号已就绪'}`);
+          void refreshGitHubStatus();
+        }}
       />
 
       {toast && (

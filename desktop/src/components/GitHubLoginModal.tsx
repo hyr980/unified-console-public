@@ -20,17 +20,23 @@ import type { GitHubLoginSession, GitHubStatus } from '../api/types';
  *   · **断网不退出账号**（#4690）：登录状态读本机 gh 配置，断网照样读得到。
  *   · 已知副作用：gh 会把一次性码**复制到用户剪贴板**（`--clipboard=false` 实测会让登录直接失败）。
  */
-export function GitHubLoginModal({
-  open,
-  status,
-  onClose,
-  onLoggedIn,
-}: {
+interface GitHubLoginModalProps {
   open: boolean;
   status: GitHubStatus | null;
   onClose: () => void;
   onLoggedIn: (login: string) => void;
-}) {
+}
+
+export function GitHubLoginModal({ open, ...props }: GitHubLoginModalProps) {
+  // Each opening mounts fresh animation and login state, without changing Hook order.
+  return open ? <GitHubLoginDialog {...props} /> : null;
+}
+
+function GitHubLoginDialog({
+  status,
+  onClose,
+  onLoggedIn,
+}: Omit<GitHubLoginModalProps, 'open'>) {
   const [session, setSession] = useState<GitHubLoginSession | null>(null);
   const [starting, setStarting] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -60,7 +66,7 @@ export function GitHubLoginModal({
 
   // 轮询登录结果：pending 时每 2 秒问一次
   useEffect(() => {
-    if (!open || !session || session.state !== 'pending') {
+    if (!session || session.state !== 'pending') {
       stopPoll();
       return;
     }
@@ -76,15 +82,7 @@ export function GitHubLoginModal({
       })();
     }, 2000);
     return stopPoll;
-  }, [open, session, stopPoll, onLoggedIn]);
-
-  useEffect(() => {
-    if (!open) {
-      stopPoll();
-      setSession(null);
-      setErr(null);
-    }
-  }, [open, stopPoll]);
+  }, [session, stopPoll, onLoggedIn]);
 
   /**
    * 关闭引导：**还在等授权就顺手取消**。
@@ -99,23 +97,20 @@ export function GitHubLoginModal({
     onClose();
   }, [session, onClose]);
 
+  const ghMissing = status !== null && !status.ghInstalled;
+  const offline = status !== null && status.ghInstalled && !status.online;
+  const { closing, requestClose } = useExitClose(close, 170);
+
   useEffect(() => {
-    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        close();
+        requestClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, close]);
-
-  if (!open) return null;
-
-  const ghMissing = status !== null && !status.ghInstalled;
-  const offline = status !== null && status.ghInstalled && !status.online;
-  const { closing, requestClose } = useExitClose(close, 170);
+  }, [requestClose]);
 
   return (
     <div
@@ -151,19 +146,15 @@ export function GitHubLoginModal({
           </button>
         </div>
 
-        <div style={{ fontSize: 12, color: 'var(--text-muted)', lineHeight: 1.6 }}>
-          远端仓库、PR、Issue、Fork 这些要登录 GitHub 才开放；本地仓库不用登录也能用。
-        </div>
-
         {ghMissing && (
-          <div style={{ fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.6 }}>
-            这台机器上没找到 gh（内置二进制没装，PATH 里也没有）。{status?.reason ?? ''}
+          <div style={{ fontSize: 12, color: 'var(--accent-amber)' }} title={status?.reason ?? ''}>
+            未检测到 gh CLI
           </div>
         )}
 
         {offline && (
-          <div style={{ fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.6 }}>
-            现在连不上 GitHub。先登录也行（登录状态存在本机），但授权页要联网才打得开。
+          <div style={{ fontSize: 12, color: 'var(--accent-amber)' }} title="登录状态保存在本机，但浏览器授权页需要联网打开">
+            当前离线，打开授权页需要联网
           </div>
         )}
 
@@ -181,14 +172,13 @@ export function GitHubLoginModal({
                   animation: 'ucLivePulse 1.8s ease-in-out infinite',
                 }}
               />
-              <span>等待浏览器完成授权，输入以下一次性码：</span>
+              <span>在浏览器输入一次性授权码</span>
             </div>
-            <div className="mono git-device-code">
+            <div className="mono git-device-code" title="已自动复制到剪贴板">
               {session.code || '…'}
             </div>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              授权页：<span className="mono">{session.url || 'https://github.com/login/device'}</span>
-              （gh 顺手把码复制到剪贴板了）
+            <div style={{ fontSize: 11, color: 'var(--text-muted)' }} title="一次性码已自动复制到剪贴板">
+              <span className="mono">{session.url || 'https://github.com/login/device'}</span> · 已复制
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button
@@ -210,7 +200,7 @@ export function GitHubLoginModal({
                   })();
                 }}
               >
-                取消登录
+                取消
               </button>
             </div>
           </div>
@@ -218,7 +208,7 @@ export function GitHubLoginModal({
 
         {session?.state === 'failed' && (
           <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>登录没完成：{session.message ?? '未知原因'}</div>
+            <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>登录未完成：{session.message ?? '未知原因'}</div>
             <button type="button" className="ghost-btn" onClick={() => void start()}>
               重试
             </button>
@@ -226,7 +216,7 @@ export function GitHubLoginModal({
         )}
 
         {session?.state === 'cancelled' && (
-          <div className="enter-swap" style={{ fontSize: 12, color: 'var(--text-muted)' }}>已取消。随时可以再点「登录 GitHub」。</div>
+          <div className="enter-swap" style={{ fontSize: 12, color: 'var(--text-muted)' }}>已取消登录</div>
         )}
 
         {(!session || session.state === 'cancelled' || session.state === 'none') && (
@@ -236,11 +226,12 @@ export function GitHubLoginModal({
               className="primary-btn"
               style={{ flex: 1 }}
               disabled={starting || ghMissing}
+              title="通过 GitHub CLI 设备码登录，本地仓库不受影响"
               onClick={() => void start()}
             >
               {starting ? '正在发起…' : '登录 GitHub'}
             </button>
-            <button type="button" className="ghost-btn" onClick={close}>
+            <button type="button" className="ghost-btn" onClick={requestClose}>
               暂不登录
             </button>
           </div>

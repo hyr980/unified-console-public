@@ -731,29 +731,17 @@ export function UncommittedDrawer({
   return (
     <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={600}>
       {!actor && <NoIdentityNotice pending={identityPending} />}
-      {initialAction === 'discard' && (
-        <div
-          style={{
-            padding: '8px 10px',
-            borderRadius: 'var(--radius-sm)',
-            background: 'var(--accent-red-soft)',
-            border: '1px solid var(--accent-red)',
-            fontSize: 12,
-            color: 'var(--text-primary)',
-            lineHeight: 1.5,
-          }}
-        >
-          先勾选要丢弃的文件，再点「丢弃已选」并二次确认。丢弃后若还有改动会保留未提交节点，已提交历史不受影响。
-        </div>
-      )}
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读工作区…</div>}
       {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
       {status && !loading && (
         <>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                勾上这次要交的（{checked.size}/{allFiles.length}）· 没勾的留在下一颗虚化节点里
+              <div
+                style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
+                title="未勾选的文件会继续留在工作区，不会随本次操作提交或丢弃"
+              >
+                已选 {checked.size} / {allFiles.length}
               </div>
               {allFiles.length > 1 && (
                 <button
@@ -774,16 +762,13 @@ export function UncommittedDrawer({
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>工作区是干净的</div>
               )}
               {allFiles.map((f) => (
-                <div key={f.path}>
+                <div key={f.path} className="git-diff-file-card">
                   <div
                     style={{
                       display: 'flex',
                       alignItems: 'center',
                       gap: 8,
-                      padding: '6px 8px',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--surface-subtle)',
-                      border: '1px solid var(--hairline)',
+                      padding: '6px 10px',
                     }}
                   >
                     <input
@@ -814,15 +799,19 @@ export function UncommittedDrawer({
                     <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>{f.kind}</span>
                   </div>
                   {openFile === f.path && (
-                    diffLoading ? (
-                      <div className="git-diff-empty mono">正在读差异…</div>
-                    ) : (
-                      <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader maxHeight={300} />
-                    )
-                  )}
-                  {openFile === f.path && fileDiff?.truncated && (
-                    <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
-                      ⚠️ 差异太长，这里只显示前面一段
+                    <div style={{ borderTop: '1px solid var(--hairline)' }}>
+                      {diffLoading ? (
+                        <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }} className="mono">
+                          正在读差异…
+                        </div>
+                      ) : (
+                        <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader embedded maxHeight={340} />
+                      )}
+                      {fileDiff?.truncated && (
+                        <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-amber)', padding: '4px 10px 6px' }}>
+                          差异较长，仅显示前段
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -857,10 +846,13 @@ export function UncommittedDrawer({
           </div>
 
           {confirmDiscard && checked.size > 0 && (
-            <div className="git-diff-reveal">
+            <div className="enter-swap">
               <Card>
-                <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
-                  确认丢弃已勾选的 <strong>{checked.size}</strong> 个文件的未提交改动？未跟踪文件将被直接删除，此操作不可撤销；已提交历史不受影响。
+                <div
+                  style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.5 }}
+                  title="未跟踪文件将被直接删除，已提交历史不受影响"
+                >
+                  确认丢弃 <strong>{checked.size}</strong> 个文件的改动？（不可撤销）
                 </div>
                 <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
                   <button
@@ -870,7 +862,7 @@ export function UncommittedDrawer({
                     onClick={() => setConfirmDiscard(false)}
                     style={{ flex: 1 }}
                   >
-                    再想想
+                    取消
                   </button>
                   <button
                     type="button"
@@ -884,7 +876,7 @@ export function UncommittedDrawer({
                       borderColor: 'var(--accent-red)',
                     }}
                   >
-                    {discarding ? '丢弃中…' : `确认丢弃 ${checked.size} 个文件`}
+                    {discarding ? '丢弃中…' : `确认丢弃 (${checked.size})`}
                   </button>
                 </div>
               </Card>
@@ -898,7 +890,7 @@ export function UncommittedDrawer({
               disabled={busy || allFiles.length === 0}
               aria-busy={stashing}
               onClick={() => void runStash()}
-              title="将当前未提交改动临时收起，节点原位变灰，切回分支可随时恢复"
+              title="将当前未提交改动临时收起，节点原位变灰，可随时恢复"
             >
               {stashing ? '搁置中…' : '临时搁置'}
             </button>
@@ -907,9 +899,10 @@ export function UncommittedDrawer({
               className="ghost-btn"
               disabled={busy || checked.size === 0}
               onClick={() => setConfirmDiscard(true)}
+              title="丢弃已勾选文件的未提交改动，已提交历史不受影响"
               style={checked.size > 0 ? { color: 'var(--accent-red)', borderColor: 'var(--accent-red)' } : undefined}
             >
-              丢弃已选{checked.size > 0 ? ` (${checked.size})` : ''}
+              丢弃{checked.size > 0 ? ` (${checked.size})` : ''}
             </button>
             <button
               type="button"
@@ -917,9 +910,10 @@ export function UncommittedDrawer({
               disabled={!canSubmit}
               aria-busy={submitting}
               onClick={() => void submit()}
+              title="仅创建本地提交，不自动推送"
               style={{ flex: 1 }}
             >
-              {submitting ? '提交中…' : `提交 ${checked.size} 个文件（不推送）`}
+              {submitting ? '提交中…' : `提交${checked.size > 0 ? ` (${checked.size})` : ''}`}
             </button>
           </div>
         </>
@@ -1114,14 +1108,6 @@ export function ConflictDrawer({
       dismissable={false}
     >
       {!actor && <NoIdentityNotice />}
-      <Card>
-        <div style={{ fontSize: 12, color: 'var(--accent-amber)', fontWeight: 600, marginBottom: 4 }}>
-          冲突期间这两个节点只读
-        </div>
-        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-          能点开看历史，但不能从它们拉新分支、做普通提交或再发起合并。只有「完成合并」能创建合并提交。
-        </div>
-      </Card>
 
       {/* 文件切换 */}
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -1780,46 +1766,49 @@ export function SyncDrawer({
       {!actor && <NoIdentityNotice />}
       <Card>
         {status ? (
-          <>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              本地领先 {status.ahead} 笔 · 落后 {status.behind} 笔
-              {status.upstream ? ` · 上游 ${status.upstream}` : ' · 还没有上游'}
-            </div>
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>
+              领先 {status.ahead} · 落后 {status.behind}
+              {status.upstream ? ` · ${status.upstream}` : ' · 无上游'}
+            </span>
             {!status.current && (
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
-                这是 <span className="mono">{branch}</span> 的状态，不是你当前所在的分支。
-              </div>
+              <span className="git-meta-pill" title={`当前选中的是 ${branch}，并非当前检出分支`}>
+                非当前分支
+              </span>
             )}
-          </>
+          </div>
         ) : (
           <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            {statusError ? `读不到 ${branch} 的同步状态：${statusError}` : `正在读 ${branch} 的同步状态…`}
+            {statusError ? `读取失败：${statusError}` : '正在读取同步状态…'}
           </div>
         )}
       </Card>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <button type="button" className="ghost-btn" disabled={working !== null} onClick={() => void doFetch()}>
-          {working === 'fetch' ? '刷新中…' : '只刷新画布（不碰文件）'}
+        <button
+          type="button"
+          className="ghost-btn"
+          disabled={working !== null}
+          title="仅更新远端引用并刷新画布，不改动本地工作区文件"
+          onClick={() => void doFetch()}
+        >
+          {working === 'fetch' ? '刷新中…' : '刷新远端'}
         </button>
         <button
           type="button"
           className="ghost-btn"
           disabled={!actor || working !== null || !!pullBlockedReason}
-          title={pullBlockedReason ?? ''}
+          title={pullBlockedReason ?? '拉取远端改动到本地当前分支'}
           onClick={() => void doPull()}
         >
-          {working === 'pull' ? '拉取中…' : '拉取远端改动到本地'}
+          {working === 'pull' ? '拉取中…' : '拉取'}
         </button>
-        {pullBlockedReason && (
-          <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>{pullBlockedReason}</div>
-        )}
         <button
           type="button"
           className="primary-btn"
           disabled={!actor || working !== null || previewing || !canPush}
           aria-busy={previewing || working === 'push'}
-          title={pushEnabled ? '' : (pushDisabledReason ?? '未登录或断网，不能推送')}
+          title={pushEnabled ? '推送前先预览提交清单，被拒时不自动强推' : (pushDisabledReason ?? '未登录或离线，无法推送')}
           onClick={() => {
             if (!actor || previewing) return;
             const seq = ++previewSeqRef.current;
@@ -1852,19 +1841,20 @@ export function SyncDrawer({
       </div>
 
       {noRemote && (
-        <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
-          这个仓库没有配置远端（git remote 是空的）—— 先加远端才能推送。
+        <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }} title="请先为仓库配置 git remote">
+          未配置远端仓库
         </div>
       )}
 
       {!pushEnabled && (
         <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
-          {pushDisabledReason ?? '未登录或断网，不能推送。'}
+          {pushDisabledReason ?? '未登录或离线，无法推送'}
         </div>
       )}
 
       {/* 二次确认：推的是已提交内容，未提交的不带走 */}
       {confirmPush && (
+        <div className="enter-swap">
         <Card>
           <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 8 }}>
             {/* 笔数用预览拿到的真实提交列表，不用本地估算（定案 #4759）
@@ -1929,22 +1919,21 @@ export function SyncDrawer({
             </button>
           </div>
         </Card>
+        </div>
       )}
 
       {diverged && (
-        <Card>
-          <div style={{ fontSize: 12, color: 'var(--accent-amber)', fontWeight: 600, marginBottom: 4 }}>
-            分叉了：本地领先 {diverged.ahead}、远端领先 {diverged.behind}
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            两边各有对方没有的新提交。我没替你合并也没改历史 —— 关掉这个面板，把一条分支的节点拖到另一条上走合并流程。
-          </div>
-        </Card>
+        <div className="enter-swap">
+          <Card>
+            <div style={{ fontSize: 12, color: 'var(--accent-amber)', fontWeight: 600 }}>
+              本地领先 {diverged.ahead} · 远端领先 {diverged.behind}
+            </div>
+            <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 4 }}>
+              分支已分叉，可在画布拖动节点合并。
+            </div>
+          </Card>
+        </div>
       )}
-
-      <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 'auto' }}>
-        推送被拒时只说明原因，不会自动强推。
-      </div>
     </GitModal>
   );
 }
@@ -2073,16 +2062,13 @@ export function MergeIntoCommitModal({
       dismissable={!working}
     >
       {!actor && <NoIdentityNotice />}
-      <Card>
-        <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 6 }}>
-          会以 <span className="mono">{targetShort}</span> 为起点另建一条本地分支，再把{' '}
-          <span className="mono">{source}</span> 合进去。
-        </div>
-        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.7 }}>
-          原分支和它后面的提交一动不动；不推送。冲突时停在合并中，可以逐处解或取消
-          （取消会把新建的那条分支删掉、切回原分支）。
-        </div>
-      </Card>
+      <div
+        style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}
+        title="原分支及后续提交不受影响，不自动推送；若发生冲突可逐处解决或取消"
+      >
+        将以 <span className="mono" style={{ color: 'var(--text-primary)' }}>{targetShort}</span> 新建本地分支并合入{' '}
+        <span className="mono" style={{ color: 'var(--text-primary)' }}>{source}</span>
+      </div>
 
       <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
         <button type="button" className="ghost-btn" disabled={working} onClick={onClose} style={{ flex: 1 }}>
@@ -2256,11 +2242,24 @@ export function CompareCommitsModal({
       onClose={onClose}
     >
       {operation !== null && operation !== 'compare' && !actor && <NoIdentityNotice />}
-      {operation !== null && <button type="button" className="ghost-btn" disabled={working} onClick={() => setOperation(null)}>返回操作</button>}
-      {operation && <button type="button" className="ghost-btn" disabled={working} onClick={() => {
-        setReverse((value) => !value);
-        setChosenTip('');
-      }}>交换来源与目标</button>}
+      {operation !== null && (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button type="button" className="ghost-btn" disabled={working} onClick={() => setOperation(null)}>
+            返回
+          </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            disabled={working}
+            onClick={() => {
+              setReverse((value) => !value);
+              setChosenTip('');
+            }}
+          >
+            交换方向
+          </button>
+        </div>
+      )}
       {operation === 'compare' && loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读差异…</div>}
       {operation === 'compare' && error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
       {operation === 'compare' && diff && (() => {
@@ -2278,31 +2277,33 @@ export function CompareCommitsModal({
               </div>
             </Card>
             {parsedFiles.length > 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {parsedFiles.map((f) => {
                   const isOpen = openCompareFile === f.path || (openCompareFile === null && parsedFiles.length === 1);
                   return (
-                    <div key={f.path}>
+                    <div key={f.path} className="git-diff-file-card">
                       <button
                         type="button"
-                        className="git-diff-file-btn mono"
+                        className="git-diff-file-head mono"
                         aria-expanded={isOpen}
                         onClick={() => setOpenCompareFile(isOpen ? '__none__' : f.path)}
                       >
-                        <span className="git-diff-file-name">
+                        <span style={{ fontSize: 12, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {isOpen ? '▾' : '▸'} {f.path}
                         </span>
                         <GitDiffStatBadge added={f.added} removed={f.removed} />
                       </button>
                       {isOpen && (
-                        <GitDiffViewer patch={f.body} hideFileHeader maxHeight={340} />
+                        <div style={{ borderTop: '1px solid var(--hairline)' }}>
+                          <GitDiffViewer patch={f.body} hideFileHeader embedded maxHeight="none" />
+                        </div>
                       )}
                     </div>
                   );
                 })}
               </div>
             ) : (
-              <GitDiffViewer patch={diff.patch} hideFileHeader={false} maxHeight={340} />
+              <GitDiffViewer patch={diff.patch} hideFileHeader={false} maxHeight={380} />
             )}
             {diff.truncated && (
               <div style={{ fontSize: 11, color: 'var(--accent-amber)' }}>差异太大，只显示了前一部分</div>
@@ -2426,20 +2427,18 @@ export function MergeToModal({
     <GitModal title="合并到指定提交" dismissable={!working} badge={source} badgeTone="amber" subtitle={repo} onClose={onClose}>
       {!actor && <NoIdentityNotice />}
       <Card>
-        <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 8 }}>
-          把 <span className="mono">{source}</span> 合到哪个提交上？
-        </div>
         <input
           value={target}
           onChange={(e) => setTarget(e.target.value)}
           aria-label="目标提交或分支"
-          placeholder="提交哈希或分支名"
+          placeholder="输入目标分支名或提交哈希"
+          title={explicit ? `将在 ${explicit} 上合并，必要时自动切换分支` : '合入历史提交时将自动另建本地分支'}
           onKeyDown={(e) => {
             if (e.key === 'Enter') void submit();
           }}
           style={{
             width: '100%',
-            padding: '6px 10px',
+            padding: '7px 10px',
             borderRadius: 'var(--radius-sm)',
             background: 'var(--surface-input)',
             border: '1px solid var(--border-glass)',
@@ -2448,14 +2447,11 @@ export function MergeToModal({
             fontFamily: 'var(--font-mono, monospace)',
           }}
         />
-        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 8, lineHeight: 1.6 }}>
-          {explicit ? `确认后将在 ${explicit} 上合并，必要时先切换分支。` : '合入历史提交时将另建本地分支。'}
-        </div>
         {/* 多条分支同指这个提交：让用户明确选一条，不替他猜（#4777③） */}
         {needsChoice && (
-          <div style={{ marginTop: 10 }}>
+          <div className="enter-swap" style={{ marginTop: 10 }}>
             <div style={{ fontSize: 12, color: 'var(--accent-amber)', marginBottom: 6 }}>
-              这个提交上有 {tips.length} 条分支末端：{tips.join('、')}。要先明确合进哪一条。
+              选择目标分支
             </div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {tips.map((t) => (
@@ -2571,21 +2567,31 @@ export function RollbackModal({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <button type="button" style={optionStyle(mode === 'revert')} onClick={() => setMode('revert')}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
-            生成新提交（推荐，保留历史）
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-            保留当前分支的所有历史记录，在末端新增一笔内容与 {short} 完全一致的真实提交，适合已推送或协作分支。
+        <button
+          type="button"
+          style={optionStyle(mode === 'revert')}
+          onClick={() => setMode('revert')}
+          title={`保留当前分支所有历史记录，在末端新增一笔内容与 ${short} 一致的提交（适合已推送分支）`}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>生成新提交</span>
+            <span className="git-meta-pill">保留历史</span>
           </div>
         </button>
 
-        <button type="button" style={optionStyle(mode === 'reset', true)} onClick={() => setMode('reset')}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: mode === 'reset' ? 'var(--accent-red)' : 'var(--text-primary)' }}>
-            恢复当时提交（移动分支指针）
-          </div>
-          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-            直接把 {branch || '当前分支'} 退回到 {short}（git reset --hard），该节点之后的提交将不再留在这条分支线上。
+        <button
+          type="button"
+          style={optionStyle(mode === 'reset', true)}
+          onClick={() => setMode('reset')}
+          title={`将 ${branch || '当前分支'} 直接重置到 ${short}（git reset --hard），之后的提交不再留在分支线上`}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 8 }}>
+            <span style={{ fontSize: 12.5, fontWeight: 600, color: mode === 'reset' ? 'var(--accent-red)' : 'var(--text-primary)' }}>
+              重置分支指针
+            </span>
+            <span className="git-meta-pill" style={mode === 'reset' ? { color: 'var(--accent-red)' } : undefined}>
+              不可撤销
+            </span>
           </div>
         </button>
       </div>
@@ -2614,8 +2620,8 @@ export function RollbackModal({
           {working
             ? '执行中…'
             : mode === 'revert'
-              ? `确认生成退回提交（回到 ${short}）`
-              : `确认恢复到当时提交 ${short}`}
+              ? '确认退回'
+              : '确认重置'}
         </button>
       </div>
     </GitModal>

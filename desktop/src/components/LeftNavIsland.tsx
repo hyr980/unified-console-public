@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   BrainCircuit,
+  ExternalLink,
   FolderGit2,
+  Github,
+  LogOut,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -10,7 +13,9 @@ import {
   Settings,
   Terminal,
 } from 'lucide-react';
-import type { NavPage, ServiceId, ServiceStatusItem } from '../api/types';
+import { openExternalUrl } from '../api/client';
+import type { GitHubStatus, NavPage, ServiceId, ServiceStatusItem } from '../api/types';
+import { usePresence } from '../hooks/usePresence';
 import { UcLogoMark } from './UcSplashAndDots';
 
 interface LeftNavIslandProps {
@@ -23,6 +28,10 @@ interface LeftNavIslandProps {
   services: ServiceStatusItem[];
   instanceId?: string;
   dataRoot?: string;
+  bossName: string;
+  ghStatus: GitHubStatus | null;
+  onOpenGitHubLogin: () => void;
+  onLogoutGitHub: () => Promise<void>;
   onRestartService: (id: ServiceId) => void;
   onEnsureAllServices: () => void;
   onStopAllServices: () => void;
@@ -59,18 +68,43 @@ export function LeftNavIsland({
   services,
   instanceId,
   dataRoot,
+  bossName,
+  ghStatus,
+  onOpenGitHubLogin,
+  onLogoutGitHub,
   onRestartService,
   onEnsureAllServices,
   onStopAllServices,
 }: LeftNavIslandProps) {
   const [statusOpen, setStatusOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
   // ⚠️ 2026-12-09：「全部停止」的二次确认态（见按钮处说明）
   const [confirmStopAll, setConfirmStopAll] = useState(false);
   const stopConfirmTimerRef = useRef<number | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
+  const ghLoggedIn = ghStatus?.loggedIn === true && Boolean(ghStatus.login);
+  const ghLogin = ghLoggedIn ? ghStatus!.login : '';
+  const ghAvatarUrl = ghLogin ? `https://github.com/${encodeURIComponent(ghLogin)}.png?size=96` : '';
+
   useEffect(() => {
-    if (!statusOpen) {
+    setAvatarFailed(false);
+  }, [ghLogin]);
+
+  useEffect(() => {
+    if (!ghLoggedIn && accountOpen) setAccountOpen(false);
+  }, [ghLoggedIn, accountOpen]);
+
+  const statusPresence = usePresence(statusOpen, 145);
+  const accountPresence = usePresence(
+    accountOpen && ghLoggedIn ? { login: ghLogin, avatarUrl: ghAvatarUrl } : null,
+    145,
+  );
+
+  useEffect(() => {
+    if (!statusOpen && !accountOpen) {
       setConfirmStopAll(false);
       if (stopConfirmTimerRef.current !== null) {
         window.clearTimeout(stopConfirmTimerRef.current);
@@ -81,10 +115,14 @@ export function LeftNavIsland({
     const onDown = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         setStatusOpen(false);
+        setAccountOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setStatusOpen(false);
+      if (e.key === 'Escape') {
+        setStatusOpen(false);
+        setAccountOpen(false);
+      }
     };
     window.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey);
@@ -92,7 +130,7 @@ export function LeftNavIsland({
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [statusOpen]);
+  }, [statusOpen, accountOpen]);
 
   useEffect(() => {
     return () => {
@@ -181,18 +219,60 @@ export function LeftNavIsland({
         </nav>
       </div>
 
-      {/* Bottom Pinned: Settings + 4-Dot Service Status Capsule */}
+      {/* Bottom Pinned: GitHub Account + Settings + Service Status Capsule */}
       <div
         ref={popoverRef}
         style={{
           position: 'relative',
           display: 'flex',
           flexDirection: 'column',
-          gap: 10,
+          gap: 8,
           paddingTop: 10,
           borderTop: '1px solid var(--hairline)',
         }}
       >
+        <button
+          type="button"
+          className={`sidebar-account-btn ${accountOpen ? 'active' : ''}`}
+          data-collapsed={collapsed || undefined}
+          aria-expanded={ghLoggedIn ? accountOpen : undefined}
+          title={
+            ghLoggedIn
+              ? `${ghLogin} · ${bossName}`
+              : `登录 GitHub · ${bossName}`
+          }
+          onClick={() => {
+            setStatusOpen(false);
+            if (!ghLoggedIn) {
+              onOpenGitHubLogin();
+              return;
+            }
+            setAccountOpen((v) => !v);
+          }}
+        >
+          <span className="sidebar-account-avatar">
+            {ghLoggedIn && ghAvatarUrl && !avatarFailed ? (
+              <img
+                src={ghAvatarUrl}
+                alt={ghLogin}
+                onError={() => setAvatarFailed(true)}
+              />
+            ) : ghLoggedIn ? (
+              ghLogin.slice(0, 1).toUpperCase()
+            ) : (
+              <Github size={15} strokeWidth={1.8} />
+            )}
+          </span>
+          {!collapsed && (
+            <span className="sidebar-account-text">
+              <span className="sidebar-account-login">
+                {ghLoggedIn ? ghLogin : '登录 GitHub'}
+              </span>
+              <span className="sidebar-account-sub">{bossName}</span>
+            </span>
+          )}
+        </button>
+
         <button
           className={`nav-item-btn ${activePage === 'settings' ? 'active' : ''}`}
           onClick={() => onSelectPage('settings')}
@@ -213,7 +293,10 @@ export function LeftNavIsland({
         <button
           type="button"
           className={`service-capsule-btn ${statusOpen ? 'active' : ''}`}
-          onClick={() => setStatusOpen((v) => !v)}
+          onClick={() => {
+            setAccountOpen(false);
+            setStatusOpen((v) => !v);
+          }}
           aria-expanded={statusOpen}
           aria-label={services.map((svc) => svc.label + ' ' + STATUS_LABELS[svc.phase]).join('、')}
           style={{
@@ -232,9 +315,73 @@ export function LeftNavIsland({
           ))}
         </button>
 
-        {statusOpen && (
+        {accountPresence.present && accountPresence.value && (
+          <div
+            className="glass-island-strong popover-up sidebar-account-card"
+            data-closing={accountPresence.closing || undefined}
+            role="dialog"
+            aria-label="GitHub 账号"
+          >
+            <div className="sidebar-account-card-head">
+              <span className="sidebar-account-card-avatar">
+                {accountPresence.value.avatarUrl && !avatarFailed ? (
+                  <img
+                    src={accountPresence.value.avatarUrl}
+                    alt={accountPresence.value.login}
+                    onError={() => setAvatarFailed(true)}
+                  />
+                ) : (
+                  (accountPresence.value.login || 'G').slice(0, 1).toUpperCase()
+                )}
+              </span>
+              <div className="sidebar-account-text">
+                <div className="sidebar-account-login" style={{ fontSize: 13.5 }}>
+                  {accountPresence.value.login}
+                </div>
+                <div className="sidebar-account-sub">{bossName}</div>
+              </div>
+            </div>
+            <div className="hairline" />
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ padding: '6px 8px', fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+                onClick={() => {
+                  const targetLogin = accountPresence.value?.login;
+                  if (targetLogin) void openExternalUrl(`https://github.com/${encodeURIComponent(targetLogin)}`);
+                  setAccountOpen(false);
+                }}
+              >
+                <ExternalLink size={12.5} />
+                打开主页
+              </button>
+              <button
+                type="button"
+                className="ghost-btn danger"
+                disabled={loggingOut}
+                aria-busy={loggingOut}
+                style={{ padding: '6px 8px', fontSize: 12, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 5 }}
+                onClick={() => {
+                  if (loggingOut) return;
+                  setLoggingOut(true);
+                  void onLogoutGitHub().finally(() => {
+                    setLoggingOut(false);
+                    setAccountOpen(false);
+                  });
+                }}
+              >
+                <LogOut size={12.5} />
+                {loggingOut ? '退出中…' : '退出登录'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {statusPresence.present && (
           <div
             className="glass-island-strong popover-up"
+            data-closing={statusPresence.closing || undefined}
             style={{
               position: 'absolute',
               left: 0,

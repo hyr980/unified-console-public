@@ -279,6 +279,8 @@ interface OfficePageProps {
   dotWakeEnabled: boolean;
   bossName: string;
   bossAvatarUrl?: string;
+  bossAvatarFallbackUrl?: string;
+  bossAvatarFromGitHub?: boolean;
   members: OfficeMember[];
   messages: OfficeMessage[];
   tasks: OfficeTask[];
@@ -309,6 +311,8 @@ export function OfficePage({
   dotWakeEnabled,
   bossName,
   bossAvatarUrl,
+  bossAvatarFallbackUrl,
+  bossAvatarFromGitHub = false,
   members,
   messages,
   tasks,
@@ -328,6 +332,13 @@ export function OfficePage({
 }: OfficePageProps) {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>('members');
+  const [bossAvatarBroken, setBossAvatarBroken] = useState(false);
+
+  useEffect(() => {
+    setBossAvatarBroken(false);
+  }, [bossAvatarUrl]);
+
+  const effectiveBossAvatarUrl = bossAvatarBroken ? bossAvatarFallbackUrl : bossAvatarUrl;
   const [bindPickerMember, setBindPickerMember] = useState<OfficeMember | null>(null);
   const [bindWorkspaces, setBindWorkspaces] = useState<AgentWorkspaceGroup[]>([]);
   const [bindSource, setBindSource] = useState<string>('');
@@ -1071,8 +1082,9 @@ export function OfficePage({
           const olderStaggerMs = isNewlyLoadedOlder ? Math.min(idx, 12) * 28 : 0;
           const memberMatch = members.find((mem) => mem.id === m.source);
           const displayName = m.isBoss ? bossName : (memberMatch?.name ?? m.sourceName);
-          const avatarUrl = m.isBoss ? bossAvatarUrl : memberMatch?.avatarUrl;
+          const avatarUrl = m.isBoss ? effectiveBossAvatarUrl : memberMatch?.avatarUrl;
           const avatarChar = m.isBoss ? (displayName.slice(0, 1) || '老') : (memberMatch?.short ?? displayName.slice(0, 1));
+          const canChangeAvatar = m.isBoss ? !bossAvatarFromGitHub : Boolean(memberMatch);
           const targetLabels = (m.to ?? [])
             .filter((t) => t && t !== 'all' && t !== '@all')
             .map((id) => (id === 'boss' ? bossName : (members.find((mem) => mem.id === id)?.name ?? id)));
@@ -1091,11 +1103,14 @@ export function OfficePage({
                 ...(isNewlyLoadedOlder ? { animationDelay: `${olderStaggerMs}ms` } : {}),
               }}
             >
-              {/* Member / Boss Avatar (click to change avatar) */}
+              {/* Member / Boss Avatar (click to change avatar when not synced from GitHub) */}
               <button
                 onClick={() => {
-                  if (m.isBoss) openAvatarPicker('boss');
-                  else if (memberMatch) openAvatarPicker(memberMatch.id);
+                  if (m.isBoss) {
+                    if (!bossAvatarFromGitHub) openAvatarPicker('boss');
+                  } else if (memberMatch) {
+                    openAvatarPicker(memberMatch.id);
+                  }
                 }}
                 style={{
                   width: 30,
@@ -1116,9 +1131,15 @@ export function OfficePage({
                   fontWeight: 500,
                   color: 'var(--text-primary)',
                   boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.16)',
-                  cursor: m.isBoss || memberMatch ? 'pointer' : 'default',
+                  cursor: canChangeAvatar ? 'pointer' : 'default',
                 }}
-                title={`${displayName}（点击更换头像）`}
+                title={
+                  m.isBoss && bossAvatarFromGitHub
+                    ? `${displayName} · GitHub 头像`
+                    : canChangeAvatar
+                      ? `${displayName}（点击更换头像）`
+                      : displayName
+                }
               >
                 {/* ⚠️ 2026-12-09 修：自定义头像淡入，不要硬切。
                     原先 avatarUrl 一有值就直接渲染 <img> —— 图片解码需要时间，
@@ -1130,6 +1151,11 @@ export function OfficePage({
                     alt={displayName}
                     onLoad={(e) => {
                       e.currentTarget.style.opacity = '1';
+                    }}
+                    onError={() => {
+                      if (m.isBoss && bossAvatarFromGitHub && !bossAvatarBroken) {
+                        setBossAvatarBroken(true);
+                      }
                     }}
                     style={{
                       width: '100%',

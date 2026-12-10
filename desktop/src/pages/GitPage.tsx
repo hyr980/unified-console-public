@@ -34,7 +34,6 @@ import type {
 } from '../api/types';
 import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../components/GitCanvas';
 import { usePresence } from '../hooks/usePresence';
-import { GitHubLoginModal } from '../components/GitHubLoginModal';
 import { GitHubRepoView } from '../components/GitHubRepoView';
 import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
 import { layoutCanvas, type CanvasBranch, type CanvasCommit, type RepoOrigin } from '../components/gitCanvasLayout';
@@ -72,6 +71,8 @@ interface GitPageProps {
    * 改名后新旧记录一起更新；卡不在（成员删了）就退回记录里的名字快照。
    */
   members?: { id: string; name: string }[];
+  ghStatus?: GitHubStatus | null;
+  onRefreshGitHub?: () => Promise<void> | void;
 }
 
 /** 某个仓库路径认到的操作身份 */
@@ -119,7 +120,7 @@ interface RepoData {
  * ## 画布透明底
  * 页面背景是 `transparent`，让全局那层带鼠标动效的点阵（UcSplashAndDots）透出来。
  */
-export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPageProps) {
+export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: externalGhStatus, onRefreshGitHub }: GitPageProps) {
   const [live, setLive] = useState<boolean | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [repos, setRepos] = useState<GitRepo[]>([]);
@@ -198,8 +199,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const stashBusyRef = useRef(false);
 
   // ── GitHub 侧（2026-12-10）───────────────────────────────────────────────
-  const [ghStatus, setGhStatus] = useState<GitHubStatus | null>(null);
-  const [loginOpen, setLoginOpen] = useState(false);
+  const [localGhStatus, setLocalGhStatus] = useState<GitHubStatus | null>(null);
+  const ghStatus = externalGhStatus !== undefined ? externalGhStatus : localGhStatus;
   const [searchOpen, setSearchOpen] = useState(false);
   /** 正在看的外部仓库（独立画布）。null = 没开。 */
   const [externalRepo, setExternalRepo] = useState<{ owner: string; name: string } | null>(null);
@@ -304,13 +305,18 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    */
   const ghSeqRef = useRef(0);
   const loadGh = useCallback(async () => {
+    if (onRefreshGitHub) {
+      await onRefreshGitHub();
+      return;
+    }
     const seq = ++ghSeqRef.current;
     const r = await fetchGitHubStatus();
-    if (seq !== ghSeqRef.current) return; // 已经有人发起了更新的一次，我不覆盖
-    setGhStatus(r.ok && r.status ? r.status : null);
-  }, []);
+    if (seq !== ghSeqRef.current) return;
+    setLocalGhStatus(r.ok && r.status ? r.status : null);
+  }, [onRefreshGitHub]);
 
   useEffect(() => {
+    if (onRefreshGitHub) return;
     void loadGh();
     const id = window.setInterval(() => void loadGh(), 60000);
     const onFocus = () => void loadGh();
@@ -319,7 +325,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       window.clearInterval(id);
       window.removeEventListener('focus', onFocus);
     };
-  }, [loadGh]);
+  }, [loadGh, onRefreshGitHub]);
 
 
   // 打开同步面板时查「所选分支」自己的状态与上游（#4751 / #4767①：不能看页面当前分支）
@@ -892,9 +898,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           <button type="button" className="ghost-btn" onClick={() => setSearchOpen((v) => !v)}>
             <Github size={14} strokeWidth={1.8} aria-hidden />
             GitHub
-          </button>
-          <button type="button" className="ghost-btn" onClick={() => setLoginOpen(true)}>
-            {ghStatus?.loggedIn ? `@${ghStatus.login}` : '登录 GitHub'}
           </button>
           <button type="button" className="ghost-btn" disabled={loading} aria-busy={loading} onClick={() => void loadAll()}>
             <RefreshCw size={14} strokeWidth={1.8} className={loading ? 'uc-spin' : undefined} aria-hidden />
@@ -1542,18 +1545,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           onNotify={onNotify}
         />
       )}
-
-      {/* 首次登录引导（#4698）；「暂不登录」只是关掉，本地照常 */}
-      <GitHubLoginModal
-        open={loginOpen}
-        status={ghStatus}
-        onClose={() => setLoginOpen(false)}
-        onLoggedIn={(login) => {
-          setLoginOpen(false);
-          onNotify(`已登录 GitHub：${login || '（账号已就绪）'}`);
-          void loadGh();
-        }}
-      />
     </div>
   );
 }

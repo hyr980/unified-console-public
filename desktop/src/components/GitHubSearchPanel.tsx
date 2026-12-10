@@ -156,12 +156,16 @@ export function GitHubSearchPanel({
       </div>
 
       {!remoteAvailable && (
-        <div className="fade-in" style={{ padding: '10px 12px', fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.6 }}>
+        <div
+          className="fade-in"
+          style={{ padding: '10px 12px', fontSize: 12, color: 'var(--accent-amber)' }}
+          title="本地仓库不受影响，联网并登录 GitHub 后即可浏览远端仓库"
+        >
           {status && !status.ghInstalled
-            ? '这台机器没找到 gh，远端功能不可用。本地仓库照常。'
+            ? '未安装 gh CLI'
             : !status?.loggedIn
-              ? '还没登录 GitHub，远端层隐藏。本地仓库照常。'
-              : '现在连不上 GitHub，远端层隐藏（不删仓库、不退出账号）。本地仓库照常。'}
+              ? '未登录 GitHub（可在左下角登录）'
+              : '当前离线，暂无法读取远端'}
         </div>
       )}
 

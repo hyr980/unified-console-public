@@ -357,12 +357,12 @@ export function GitHubRepoView({
             color: 'var(--text-primary)',
           }}
         >
-          <span>
+          <span title={confirming === 'fork' ? '仅创建远端 Fork，不会自动克隆到本地' : undefined}>
             {confirming === 'star'
               ? repo?.viewerHasStarred
                 ? `确认取消 Star ${owner}/${name}？`
-                : `确认给 ${owner}/${name} 点 Star？`
-              : `确认把 ${owner}/${name} Fork 到本人账号？只建远端仓库，不自动克隆。`}
+                : `确认 Star ${owner}/${name}？`
+              : `确认 Fork ${owner}/${name} 到本人账号？`}
           </span>
           <div style={{ flex: 1 }} />
           <button
@@ -401,17 +401,16 @@ export function GitHubRepoView({
                   style={{
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 10,
+                    gap: 8,
                     flexWrap: 'wrap',
                     marginBottom: 8,
                     fontSize: 11.5,
                     color: 'var(--text-muted)',
                   }}
                 >
-                  <span className="git-meta-pill">
-                    共 {block.commits.length} 笔提交 · {graph?.branches.length ?? 0} 条分支
+                  <span className="git-meta-pill" title="点击任意提交节点查看红绿差异对比">
+                    {block.commits.length} 笔提交 · {graph?.branches.length ?? 0} 条分支
                   </span>
-                  <span>点击任意提交节点查看红绿差异对比</span>
                 </div>
                 {/*
                   ⚠️ 2026-12-10 R2 复审：不能只看「总截断」就断定历史齐了 ——

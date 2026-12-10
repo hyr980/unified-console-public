@@ -3342,6 +3342,18 @@ export async function cancelGitHubLogin(): Promise<{ ok: boolean; session?: GitH
   return { ok: true, session: res.data ?? undefined };
 }
 
+export async function logoutGitHub(): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; loggedOut?: boolean; error?: string }>('git', '/api/github/logout', {
+    method: 'POST',
+    body: {},
+    timeoutMs: 20000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, error: res.data?.error ?? res.error ?? '退出登录失败' };
+  }
+  return { ok: true };
+}
+
 /** 本地仓库 ↔ 远端仓库的关联（按 remote URL 归一化，不按路径）。 */
 export async function fetchGitHubLinks(): Promise<{
   ok: boolean;

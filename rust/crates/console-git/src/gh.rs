@@ -278,6 +278,102 @@ pub fn auth_status_from_value(v: &Value) -> Value {
     }
 }
 
+/// 退出本机 GitHub CLI 登录态（`gh auth logout --hostname github.com`）。
+///
+/// 非交互式执行：通过 piped stdin 传入 `Y\n` 自动确认，超时 15 秒。
+/// 若旧版 `gh`（< 2.40）不支持 `--user` 参数，自动回退为不带 `--user` 重试一次。
+pub fn auth_logout() -> Result<Value, GhError> {
+    let bin = resolve_gh_bin();
+    let cur = auth_status().unwrap_or_else(|_| json!({ "loggedIn": false, "login": "" }));
+    let logged_in = cur.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false);
+    let login = cur.get("login").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+    if !logged_in {
+        return Ok(json!({ "loggedOut": true, "alreadyLoggedOut": true }));
+    }
+
+    let user_arg = if !login.is_empty() && valid_slug(&login) {
+        Some(login.as_str())
+    } else {
+        None
+    };
+
+    let mut result = run_logout_cmd(&bin, user_arg)?;
+    if !result.0 && user_arg.is_some() && result.1.to_ascii_lowercase().contains("unknown flag") {
+        result = run_logout_cmd(&bin, None)?;
+    }
+
+    if !result.0 {
+        // 若实际已经退出登录，按成功处理
+        let after = auth_status().unwrap_or_else(|_| json!({ "loggedIn": false }));
+        if !after.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return Ok(json!({ "loggedOut": true }));
+        }
+        return Err(GhError::Failed(if result.1.is_empty() {
+            "退出 GitHub 登录失败".to_string()
+        } else {
+            result.1
+        }));
+    }
+
+    Ok(json!({ "loggedOut": true }))
+}
+
+fn run_logout_cmd(bin: &str, user: Option<&str>) -> Result<(bool, String), GhError> {
+    use std::io::Write;
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "logout", "--hostname", HOST]);
+    if let Some(u) = user {
+        cmd.args(["--user", u]);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            GhError::NotInstalled(format!("找不到 gh 可执行文件（{bin}）"))
+        } else {
+            GhError::Failed(format!("启动 gh auth logout 失败：{e}"))
+        }
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"Y\n");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(GhError::Failed("退出 GitHub 登录超时".to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(GhError::Failed(format!("等待 gh auth logout 失败：{e}")));
+            }
+        }
+    }
+
+    let out = child
+        .wait_with_output()
+        .map_err(|e| GhError::Failed(format!("读取 gh auth logout 输出失败：{e}")))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Ok((out.status.success(), detail))
+}
+
 // ------------------------------------------------------------------ 仓库
 
 const REPO_FIELDS: &str = "nameWithOwner,name,owner,isPrivate,isFork,parent,stargazerCount,forkCount,description,url,defaultBranchRef,pushedAt,updatedAt,isArchived,viewerPermission,viewerHasStarred,hasIssuesEnabled,primaryLanguage,licenseInfo,visibility";

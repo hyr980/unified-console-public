@@ -166,6 +166,7 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/github/login/start", post(api_github_login_start))
         .route("/api/github/login/status", get(api_github_login_status))
         .route("/api/github/login/cancel", post(api_github_login_cancel))
+        .route("/api/github/logout", post(api_github_logout))
         .route("/api/github/links", get(api_github_links))
         .route("/api/github/repos", get(api_github_repos))
         .route("/api/github/search", get(api_github_search))
@@ -1377,6 +1378,15 @@ async fn api_github_login_status(State(st): State<GitState>) -> Response {
 /// `POST /api/github/login/cancel` —— 取消登录（杀掉 gh 进程）。
 async fn api_github_login_cancel(State(st): State<GitState>) -> Response {
     ok(gh::login_cancel(&st.login_slot, &st.login_child))
+}
+
+/// `POST /api/github/logout` —— 退出本机 GitHub CLI 登录态。
+async fn api_github_logout(State(st): State<GitState>) -> Response {
+    let _ = gh::login_cancel(&st.login_slot, &st.login_child);
+    match run_gh_blocking(gh::auth_logout).await {
+        Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
 }
 
 /// `GET /api/github/links` —— 本地仓库 ↔ 远端仓库的关联。
