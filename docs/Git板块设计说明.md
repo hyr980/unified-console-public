@@ -149,4 +149,4 @@
 - [gtv](https://github.com/beihai23/gtv) —— 横向提交轨道
 - [Git Whiteboard](https://github.com/rolandkrueger/git-whiteboard-app) —— 多图共画布
 
-实际参考了谁，就按交接第 8 条在 [第三方来源与致谢](../../NOTICE.md) 里放原链接并写明参考的点；哪怕只借鉴思路也标。实际复用代码或分发依赖再按许可证保留通知。
+实际参考了谁，就按交接第 8 条在 [第三方来源与致谢](../NOTICE.md) 里放原链接并写明参考的点；哪怕只借鉴思路也标。实际复用代码或分发依赖再按许可证保留通知。

@@ -13,8 +13,8 @@
  * 纯函数、零 import、不碰 DOM —— 能用 node --experimental-strip-types 直接跑。
  */
 
-/** 缩放硬上下限（跟 GitCanvas 原来写死的一致） */
-export const ZOOM_MIN = 0.35;
+/** 画布缩放范围：10% 至 220% */
+export const ZOOM_MIN = 0.1;
 export const ZOOM_MAX = 2.2;
 
 /**

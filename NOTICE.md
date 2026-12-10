@@ -10,6 +10,8 @@
 - [GitGraph.js](https://github.com/nicoespeon/gitgraph.js)，参考提交图中的分支泳道与合并关系。
 - [React Flow 自定义连线教程](https://reactflow.dev/learn/customization/custom-edges)与[图交互设计参考](https://github.com/cheneeheng/agent-skills/blob/main/plugins/ceh-web-frontend/skills/visualize-graph-cytoscape/SKILL.md)，参考连线分层及命中范围。
 
+- [GitHub Desktop](https://github.com/desktop/desktop)：参考提交差异视图的红绿增删标记与双列行号。UC 的差异查看器用自己的 React 组件解析 Git 补丁；GitHub Desktop 是界面参考，不是运行依赖，也不随包分发。
+
 ## 当前 4.0：主要依赖
 
 | 组件 | 已锁定版本 | 在统一控制台里做什么 | 上游声明 |

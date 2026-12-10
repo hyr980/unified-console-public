@@ -167,15 +167,12 @@ interface GitCanvasProps {
 
   /**
    * 空白处右键「添加已有仓库」：外层拿路径去登记（画布不碰后端）。
-   *
-   * `anchorX` 是右键位置的世界 x —— 定案第 1 节「从右键位置向右展开」，
-   * 新块从那儿往右摆（不压已有块）。
    */
-  onAddRepo: (path: string, anchor: RepoOrigin) => void;
+  onAddRepo: (path: string) => void;
   /** 空白处右键「新建 Git 仓库」：外层拿路径去 init 并登记（画布不碰后端） */
-  onCreateRepo: (path: string, anchor: RepoOrigin) => void;
+  onCreateRepo: (path: string) => void;
   /** 空白处右键「扫描本地仓库」：外层拿起点目录去扫 */
-  onScanRoot: (root: string, anchorX: number) => void;
+  onScanRoot: (root: string) => void;
   /**
    * 锁定的仓库（定案第 1 节「选择此仓库」）。
    *
@@ -291,8 +288,8 @@ export function GitCanvas({
   // ── 聚焦 / 锁定（定案第 1 节）──────────────────────────────────────────
   /** 聚焦的仓库：镜头居中 + 缩放到刚好看全，其他仓库变灰。null = 没聚焦。 */
   const [focusRepo, setFocusRepo] = useState<string | null>(null);
-  /** 空白处右键菜单。wx/wy 是右键位置的世界坐标（「从右键位置向右展开」要用）。 */
-  const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; wx: number; wy: number; locateOnly?: boolean } | null>(null);
+  /** 空白处右键菜单在窗口中的位置。 */
+  const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; locateOnly?: boolean } | null>(null);
   /** 可开关图例侧栏（状态记住在 localStorage） */
   const [legendOpen, setLegendOpen] = useState<boolean>(() => {
     try {
@@ -541,11 +538,10 @@ export function GitCanvas({
     if (e.button !== 2) return;
     e.preventDefault();
     e.stopPropagation();
-    const w = toWorld(e.clientX, e.clientY);
     setHover(null);
     setBranchMenu(null);
     setWorkingMenu(null);
-    setBlankMenu({ x: e.clientX, y: e.clientY, wx: w.x, wy: w.y });
+    setBlankMenu({ x: e.clientX, y: e.clientY });
   };
 
   // ⚠️ 事件监听只装一次：`view` 一变就卸载重装的话，拖拽途中会丢 mousemove/mouseup。
@@ -1008,15 +1004,15 @@ export function GitCanvas({
           onClose={() => setBlankMenu(null)}
           onAdd={(path) => {
             setBlankMenu(null);
-            onAddRepo(path, { x: blankMenu.wx, y: blankMenu.wy });
+            onAddRepo(path);
           }}
           onCreate={(path) => {
             setBlankMenu(null);
-            onCreateRepo(path, { x: blankMenu.wx, y: blankMenu.wy });
+            onCreateRepo(path);
           }}
           onScan={(root) => {
             setBlankMenu(null);
-            onScanRoot(root, blankMenu.wx);
+            onScanRoot(root);
           }}
           onLocate={(repo) => {
             setBlankMenu(null);
@@ -1047,7 +1043,7 @@ export function GitCanvas({
               }
               const rect = event.currentTarget.getBoundingClientRect();
               setBranchMenu(null);
-              setBlankMenu({ x: rect.left, y: rect.bottom + 4, wx: 0, wy: 0, locateOnly: true });
+              setBlankMenu({ x: rect.left, y: rect.bottom + 4, locateOnly: true });
             }}>定位当前提交</button>
           {focusRepo && !lockedRepo && (
             <button type="button" className="primary-btn enter-swap" onClick={() => onLockRepo(focusRepo)}>

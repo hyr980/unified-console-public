@@ -6,7 +6,7 @@
  * ⚠️ 核心判据：**空仓（刚 init 还没首提）有未跟踪文件时也要画得出未提交节点**。
  *    旧实现在 commits.length===0 时直接 return null —— 新建仓库里用户看不到「有东西可提交」。
  */
-import { COL_START_X, LANE_START_Y, commitEdgePath, commitHitLimits, commitHitRadius, layoutCanvas, layoutRepoBlock, uncommittedNodePosition } from './gitCanvasLayout.ts';
+import { CANVAS_PAD_X, CANVAS_PAD_Y, REPO_GAP, COL_START_X, LANE_START_Y, commitEdgePath, commitHitLimits, commitHitRadius, layoutCanvas, layoutRepoBlock, uncommittedNodePosition } from './gitCanvasLayout.ts';
 import { buildBranchModel } from './gitBranchModel.ts';
 
 let failed = 0;
@@ -266,13 +266,18 @@ check('reverse merge bends without overshooting the child',
   const initial = layoutCanvas([repo('A'), repo('B')]);
   const previous = new Map(initial.blocks.map((b) => [b.path, { x: b.x, y: b.y }]));
   const changedOrder = layoutCanvas([repo('B'), repo('A')], previous);
-  check('repository discovery order does not move an existing block', origin(changedOrder, 'B').x === origin(initial, 'B').x);
+  check('repositories share a left edge and stack below the previous block',
+    initial.blocks.every((b) => b.x === CANVAS_PAD_X) && origin(initial, 'A').y === CANVAS_PAD_Y &&
+    origin(initial, 'B').y === origin(initial, 'A').y + origin(initial, 'A').height + REPO_GAP);
+  check('repository discovery order does not reverse existing blocks',
+    changedOrder.blocks.map((b) => b.path).join(',') === 'A,B');
   const removed = layoutCanvas([repo('B')], previous);
-  check('removing the preceding repository does not pull the remaining block left', origin(removed, 'B').x === origin(initial, 'B').x);
-  const anchored = layoutCanvas([repo('A'), { ...repo('B'), anchor: { x: -340, y: 610 } }]);
-  check('a new row keeps both coordinates of a context-menu placement', origin(anchored, 'B').x === -340 && origin(anchored, 'B').y === 610);
-  const collision = layoutCanvas([repo('A'), { ...repo('B'), anchor: { x: 90, y: origin(initial, 'A').y } }]);
-  check('a new repository advances right when its intended location is occupied', origin(collision, 'B').x > origin(collision, 'A').x + origin(collision, 'A').width);
+  check('removing a repository closes the gap', origin(removed, 'B').y === CANVAS_PAD_Y);
+  const added = layoutCanvas([repo('C'), repo('B'), repo('A')], previous);
+  check('new repositories append below existing blocks',
+    added.blocks.map((b) => b.path).join(',') === 'A,B,C' &&
+    origin(added, 'C').y === origin(added, 'B').y + origin(added, 'B').height + REPO_GAP);
+  check('canvas bounds enclose the last repository', added.height >= origin(added, 'C').y + origin(added, 'C').height);
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

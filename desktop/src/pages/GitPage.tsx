@@ -185,7 +185,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
   /** 锁定的仓库（定案第 1 节「选择此仓库」）。null = 没锁。 */
   const [lockedRepo, setLockedRepo] = useState<string | null>(null);
-  const [anchors, setAnchors] = useState<Record<string, RepoOrigin>>({});
   /**
    * 当前打开的冲突面板（用 ref 让 loadAll 读到最新值，又不必把它塞进依赖）。
    *
@@ -606,7 +605,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       stashes?: GitStashEntry[];
       stashCount?: number;
       hasRemoteRefs: boolean;
-      anchor?: RepoOrigin;
     }> = [];
     for (const r of repos) {
       const d = repoData.get(r.path);
@@ -625,8 +623,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         stashes: d.status?.stashes ?? [],
         stashCount: d.status?.stashCount ?? 0,
         hasRemoteRefs: remoteKey !== 'off' && d.graph.hasRemoteRefs,
-        // 右键新建/添加时记下的世界 x ——「从右键位置向右展开」（定案第 1 节）
-        anchor: anchors[r.path],
         // ⚠️ conflictTips 已删（dot #4653 / #4709）：它只用来在画布上画冲突方框，
         //    方框整块废除了，冲突改走 ConflictDrawer 弹窗。
       });
@@ -663,7 +659,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       });
     }
     return layoutCanvas(inputs, layoutOrigins.current);
-  }, [repos, repoData, anchors, remoteKey, remoteLayer]);
+  }, [repos, repoData, remoteKey, remoteLayer]);
 
   useEffect(() => {
     for (const block of blocks) {
@@ -1105,13 +1101,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               })();
             }}
             // 空白处右键「添加已有仓库」：路径由画布菜单给，登记还是走后端（定案第 1 节）
-            onAddRepo={(path, anchor) => {
+            onAddRepo={(path) => {
               void (async () => {
                 const res = await addGitRepo(path);
                 if (res.ok) {
                   const key = res.path ?? path;
-                  // 「从右键位置向右展开」：记下世界 x，下次排版从那儿开始
-                  setAnchors((prev) => ({ ...prev, [key]: anchor }));
                   onNotify(`已添加仓库：${key}`);
                   await loadAll();
                 } else {
@@ -1119,12 +1113,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
                 }
               })();
             }}
-            onCreateRepo={(path, anchor) => {
+            onCreateRepo={(path) => {
               void (async () => {
                 const res = await createGitRepo(path);
                 if (res.ok) {
                   const key = res.path ?? path;
-                  setAnchors((prev) => ({ ...prev, [key]: anchor }));
                   onNotify(`已新建仓库：${key}${res.branch ? `（${res.branch}）` : ''}`);
                   await loadAll();
                 } else {

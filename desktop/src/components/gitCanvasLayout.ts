@@ -24,7 +24,7 @@ import {
 
 // ── 几何常量 ───────────────────────────────────────────────────────────────
 
-/** 仓库块之间的横向间距（老大定案：像摆在同一张大桌上） */
+/** 默认仓库列中相邻块的纵向间距 */
 export const REPO_GAP = 80;
 /** 第一个仓库块的左上角 */
 export const CANVAS_PAD_X = 80;
@@ -505,7 +505,7 @@ export interface RepoOrigin {
   y: number;
 }
 
-/** Reuse visible origins, moving a block only when its row has become occupied. */
+/** Keep existing repository order; append new repositories below the current column. */
 export function layoutCanvas(
   repos: Array<{
     path: string;
@@ -520,35 +520,20 @@ export function layoutCanvas(
     stashCount?: number;
     hasRemoteRefs: boolean;
     conflictTips?: [string, string];
-    anchor?: RepoOrigin;
   }>,
   previous: ReadonlyMap<string, RepoOrigin> = new Map(),
 ): { blocks: CanvasRepoBlock[]; width: number; height: number } {
-  const blocks = repos.map((repo) => layoutRepoBlock({ ...repo, index: 0, previousRight: 0 }));
-  const positioned: CanvasRepoBlock[] = [];
-  const place = (block: CanvasRepoBlock, origin: RepoOrigin) => {
-    block.x = origin.x;
-    block.y = origin.y;
-    const sameRow = positioned
-      .filter((item) => block.y < item.y + item.height + REPO_GAP && item.y < block.y + block.height + REPO_GAP)
-      .sort((a, b) => a.x - b.x);
-    for (const item of sameRow) {
-      if (block.x + block.width + REPO_GAP <= item.x) break;
-      if (block.x < item.x + item.width + REPO_GAP) block.x = item.x + item.width + REPO_GAP;
-    }
-    positioned.push(block);
-  };
-
-  // Preserve the left-to-right priority of existing blocks even if discovery returns a new order.
-  const existing = blocks
-    .filter((block) => previous.has(block.path))
-    .sort((a, b) => previous.get(a.path)!.x - previous.get(b.path)!.x);
-  for (const block of existing) place(block, previous.get(block.path)!);
-
-  const anchors = new Map(repos.map((repo) => [repo.path, repo.anchor]));
-  for (const block of blocks) {
-    if (!previous.has(block.path)) place(block, anchors.get(block.path) ?? { x: CANVAS_PAD_X, y: CANVAS_PAD_Y });
-  }
+  const existing = repos.filter((repo) => previous.has(repo.path))
+    .sort((a, b) => previous.get(a.path)!.y - previous.get(b.path)!.y);
+  const added = repos.filter((repo) => !previous.has(repo.path));
+  let nextY = CANVAS_PAD_Y;
+  const blocks = [...existing, ...added].map((repo) => {
+    const block = layoutRepoBlock({ ...repo, index: 0, previousRight: 0 });
+    block.x = CANVAS_PAD_X;
+    block.y = nextY;
+    nextY += block.height + REPO_GAP;
+    return block;
+  });
   const width = Math.max(CANVAS_PAD_X * 2, ...blocks.map((block) => block.x + block.width + CANVAS_PAD_X));
   const height = Math.max(400, ...blocks.map((block) => block.y + block.height + CANVAS_PAD_Y));
   return { blocks, width, height };

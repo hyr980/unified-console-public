@@ -48,9 +48,9 @@ console.log('场景1：世界↔视口坐标互逆');
 
 // ── 场景 2：缩放夹取 ──────────────────────────────────────────────────────
 console.log('场景2：缩放夹取');
-check('下限', clampZoom(0.001) === ZOOM_MIN, String(clampZoom(0.001)));
+check('缩放下限是 10%', ZOOM_MIN === 0.1 && clampZoom(0.001) === 0.1, String(clampZoom(0.001)));
 check('上限', clampZoom(99) === ZOOM_MAX, String(clampZoom(99)));
-check('区间内不动', clampZoom(1) === 1);
+check('区间内不动，允许缩到原下限以下', clampZoom(1) === 1 && clampZoom(0.2) === 0.2);
 check('NaN 回落下限', clampZoom(Number.NaN) === ZOOM_MIN);
 check('Infinity 回落下限', clampZoom(Number.POSITIVE_INFINITY) === ZOOM_MIN);
 check('0 / 负数回落下限', clampZoom(0) === ZOOM_MIN && clampZoom(-3) === ZOOM_MIN);
@@ -143,7 +143,7 @@ console.log('场景6：看不全判据');
   check('偏右溢出', isRectVisible({ zoom: 1, x: 500, y: 350 }, rect, VP) === false);
   check('偏左溢出', isRectVisible({ zoom: 1, x: -500, y: 350 }, rect, VP) === false);
   check('偏下溢出', isRectVisible({ zoom: 1, x: 100, y: 900 }, rect, VP) === false);
-  check('缩到下限仍放得下（1000 宽 × 0.35 = 350 < 1200）', isRectVisible({ zoom: 0.35, x: 0, y: 0 }, rect, VP));
+  check('缩到 10% 仍放得下', isRectVisible({ zoom: ZOOM_MIN, x: 0, y: 0 }, rect, VP));
   check('放大到上限就溢出（1000 宽 × 2.2 = 2200 > 1200）', isRectVisible({ zoom: 2.2, x: 0, y: 0 }, rect, VP) === false);
 }
 
