@@ -18,7 +18,7 @@ interface MediaPageProps {
 }
 
 /** B 站可切换的开关：就是后端 settings.rs 认的那六个顶层键。 */
-type BiliSwitchKey = 'enabled' | 'recommend' | 'search' | 'watch' | 'im' | 'login';
+type BiliSwitchKey = 'enabled' | 'recommend' | 'search' | 'watch' | 'im';
 
 // ⚠️ 2026-12-10：原来的 HIT_AREA_CSS（`.hit-40` 局部注入）已归并到 global.css，
 //    MediaPage / LogsPage / GitPanels 三处不再各写一份。这里删掉注入，className 照用。
@@ -28,7 +28,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [qrHint, setQrHint] = useState<string>('等待扫码 · 有效期 120s');
   const [confirmGuard, setConfirmGuard] = useState<'write' | 'avatar' | null>(null);
-  const [cliStatus, setCliStatus] = useState<string | null>(null);
+  const [cliStatus, setCliStatus] = useState<{ summary: string; ok?: boolean } | null>(null);
   // ⚠️ 2026-12-09：真刷新媒体态（「刷新状态」按钮原先不请求后端）
   const [refreshing, setRefreshing] = useState(false);
 
@@ -270,17 +270,10 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 只有 /api/login/qr 和 /api/login/poll，**没有登出接口**，登录态只能
                 靠扫码重新获取。所以登录态一律以后端为准：登录走扫码弹窗，
                 「退出」不提供假按钮，改为说明。 */}
-            {media.bili.loggedIn ? (
-              <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>如需换号请扫码重登</span>
-            ) : (
-              <button
-                type="button"
-                className="ghost-btn"
-                onClick={() => void openQrModal('bili')}
-              >
-                扫码登录
-              </button>
-            )}
+            <button type="button" className="ghost-btn" disabled={!media.bili.enabled || !media.bili.login} onClick={() => void openQrModal('bili')}>
+              <QrCode size={14} strokeWidth={1.8} aria-hidden />
+              {media.bili.loggedIn ? '切换账号' : '扫码登录'}
+            </button>
           </div>
 
           <div
@@ -310,7 +303,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             <div>
               <div style={{ fontSize: 13.5, fontWeight: 500 }}>{media.bili.loggedIn ? media.bili.nick : '未绑定账号'}</div>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                {media.bili.loggedIn ? `UID ${media.bili.uid}` : '等待扫码'}
+                {media.bili.loggedIn && media.bili.uid ? `UID ${media.bili.uid}` : null}
               </div>
             </div>
           </div>
@@ -320,25 +313,22 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
           <div style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
             {(
               [
-                { key: 'enabled', label: 'B 站总开关', hint: '关掉后除状态查询外全部不可用' },
-                { key: 'im', label: '读私信', hint: '只读；不会替你把消息标成已读' },
-                { key: 'watch', label: '看视频', hint: '详情/字幕/评论/弹幕/抽帧（只读）' },
-                { key: 'search', label: '搜索视频', hint: '按关键词搜' },
-                { key: 'recommend', label: '刷首页推荐', hint: '耗 B 站风控额度最多的一个' },
-                { key: 'login', label: '扫码登录', hint: '重新登录同一个 B 站号' },
+                { key: 'enabled', label: 'B 站总开关' },
+                { key: 'im', label: '读私信' },
+                { key: 'watch', label: '看视频' },
+                { key: 'search', label: '搜索视频' },
+                { key: 'recommend', label: '首页推荐' },
               ] as const
             ).map((row) => (
               <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                <span style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                  <span style={{ fontSize: 13.5 }}>{row.label}</span>
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{row.hint}</span>
-                </span>
+                <span style={{ fontSize: 13.5 }}>{row.label}</span>
                 <button
                   className="toggle-switch"
                   role="switch"
                   aria-checked={media.bili[row.key]}
                   aria-label={row.label}
                   data-checked={media.bili[row.key]}
+                  disabled={row.key !== 'enabled' && !media.bili.enabled}
                   onClick={() => toggleBili(row.key)}
                 />
               </div>
@@ -358,10 +348,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               <RefreshCw size={14} strokeWidth={1.8} className={refreshing ? 'uc-spin' : undefined} aria-hidden />
               {refreshing ? '刷新中…' : '刷新状态'}
             </button>
-            <button className="ghost-btn" onClick={() => void openQrModal('bili')}>
-              <QrCode size={14} strokeWidth={1.8} />
-              扫码重登
-            </button>
+
           </div>
         </section>
 
@@ -375,26 +362,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                 {media.douyin.isolatedEnabled ? '运行中' : '已隔离停用'}
               </span>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>隔离启用</span>
-              <button
-                className="toggle-switch"
-                role="switch"
-                aria-checked={media.douyin.isolatedEnabled}
-                aria-label="隔离启用"
-                data-checked={media.douyin.isolatedEnabled}
-                onClick={() => {
-                  // ⚠️ 2026-12-09 修：原先只改本地 state、**没有后端调用**，
-                  // 却提示「已启用抖音隔离服务」—— 纯假装，用户以为服务起来了。
-                  // 后端没有启停接口，所以这里不翻转状态，只说明真实情况。
-                  onNotify(
-                    media.douyin.isolatedEnabled
-                      ? '抖音隔离服务当前运行中（后端未提供启停接口，无法从界面停用）'
-                      : '抖音隔离服务当前已停用（需在数据目录的配置文件里启用）',
-                  );
-                }}
-              />
-            </div>
+
           </div>
 
           <div
@@ -409,9 +377,9 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             }}
           >
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
-              {media.douyin.authorized ? `已授权 · ${media.douyin.nick}` : '未授权 · DPAPI 加密隔离'}
+              {media.douyin.authorized ? `已授权 · ${media.douyin.nick}` : '未授权'}
             </span>
-            <button className="ghost-btn" onClick={() => void openQrModal('douyin')}>
+            <button className="ghost-btn" disabled={!media.douyin.isolatedEnabled || !media.douyin.switches.enabled || !media.douyin.switches.login} onClick={() => void openQrModal('douyin')}>
               <QrCode size={14} strokeWidth={1.8} />
               扫码授权
             </button>
@@ -431,7 +399,6 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             {(
               [
                 { key: 'enabled', label: '服务启用', guarded: false },
-                { key: 'login', label: '扫码登录', guarded: false },
                 { key: 'read', label: '数据读取', guarded: false },
                 { key: 'write', label: '对外写入', guarded: true },
                 { key: 'avatar', label: 'AI 分身', guarded: true },
@@ -448,6 +415,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
                   aria-checked={media.douyin.switches[row.key]}
                   aria-label={row.label}
                   data-checked={media.douyin.switches[row.key]}
+                  disabled={!media.douyin.isolatedEnabled}
                   onClick={() => toggleDouyinSwitch(row.key)}
                 />
               </div>
@@ -458,18 +426,18 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             <button
               className="ghost-btn"
               onClick={async () => {
-                setCliStatus('正在自检…');
+                setCliStatus({ summary: '正在自检…' });
                 const res = await runDouyinDoctor();
-                setCliStatus(res.summary);
+                setCliStatus(res);
                 onNotify(res.summary);
               }}
             >
               CLI 自检
             </button>
             {cliStatus && (
-              <span className="mono" style={{ fontSize: 11, color: 'var(--accent-green)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <CheckCircle2 size={14} strokeWidth={1.8} />
-                {cliStatus}
+              <span className="mono" style={{ fontSize: 11, color: cliStatus.ok === undefined ? 'var(--text-secondary)' : cliStatus.ok ? 'var(--accent-green)' : 'var(--accent-red)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                {cliStatus.ok && <CheckCircle2 size={14} strokeWidth={1.8} />}
+                {cliStatus.summary}
               </span>
             )}
           </div>
@@ -556,16 +524,16 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             className="glass-island-strong"
             role="dialog"
             aria-modal="true"
-            aria-label="需内部凭条确认"
+            aria-label="确认开启权限"
             onClick={(e) => e.stopPropagation()}
             style={{ width: 340, padding: 20, display: 'flex', flexDirection: 'column', gap: 14 }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent-amber)', fontWeight: 600 }}>
               <ShieldAlert size={14} strokeWidth={1.8} />
-              <span>需内部凭条确认</span>
+              <span>确认开启权限</span>
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              开启抖音「{confirmGuard === 'write' ? '对外写入' : 'AI 分身'}」将携带 `x-console-internal` 凭条生效，是否确认？
+              {confirmGuard === 'write' ? '开启后，抖音工具可以通过当前账号执行写入操作。' : '开启后，抖音工具可以使用当前账号的 AI 分身功能。'}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button ref={guardCancelRef} className="ghost-btn" onClick={closeConfirmGuard}>

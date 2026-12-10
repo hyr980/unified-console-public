@@ -43,6 +43,8 @@ export interface Rect {
 }
 
 export interface Viewport {
+  left?: number;
+  top?: number;
   width: number;
   height: number;
 }
@@ -95,7 +97,8 @@ export function zoomAt(view: View, factor: number, cx: number, cy: number): View
  */
 export function centerOn(point: { x: number; y: number }, zoom: number, viewport: Viewport): View {
   const z = clampZoom(zoom);
-  return { zoom: z, x: viewport.width / 2 - point.x * z, y: viewport.height / 2 - point.y * z };
+  return { zoom: z, x: (viewport.left ?? 0) + viewport.width / 2 - point.x * z,
+    y: (viewport.top ?? 0) + viewport.height / 2 - point.y * z };
 }
 
 /**
@@ -115,8 +118,8 @@ export function fitRect(rect: Rect, viewport: Viewport, padding = FIT_PADDING): 
   const zoom = clampZoom(Math.min(availW / Math.max(1, rect.width), availH / Math.max(1, rect.height)));
   return {
     zoom,
-    x: (viewport.width - rect.width * zoom) / 2 - rect.x * zoom,
-    y: (viewport.height - rect.height * zoom) / 2 - rect.y * zoom,
+    x: (viewport.left ?? 0) + (viewport.width - rect.width * zoom) / 2 - rect.x * zoom,
+    y: (viewport.top ?? 0) + (viewport.height - rect.height * zoom) / 2 - rect.y * zoom,
   };
 }
 
@@ -124,10 +127,12 @@ export function fitRect(rect: Rect, viewport: Viewport, padding = FIT_PADDING): 
 export function isRectVisible(view: View, rect: Rect, viewport: Viewport, tolerance = 0.5): boolean {
   const a = worldToScreen(view, rect.x, rect.y);
   const b = worldToScreen(view, rect.x + rect.width, rect.y + rect.height);
+  const left = viewport.left ?? 0;
+  const top = viewport.top ?? 0;
   return (
-    a.x >= -tolerance &&
-    a.y >= -tolerance &&
-    b.x <= viewport.width + tolerance &&
-    b.y <= viewport.height + tolerance
+    a.x >= left - tolerance &&
+    a.y >= top - tolerance &&
+    b.x <= left + viewport.width + tolerance &&
+    b.y <= top + viewport.height + tolerance
   );
 }

@@ -15,6 +15,7 @@ export type DropDecision =
   | { kind: 'merge'; repo: string; source: string; target: string }
   /** 落到历史中间节点：**另建一条新本地分支**再合并（定案 #4750），原分支不动 */
   | { kind: 'merge-into-commit'; repo: string; source: string; targetSha: string; targetShort: string }
+  | { kind: 'choose-target'; repo: string; source: string; targets: string[] }
   | { kind: 'reject'; reason: string };
 
 export interface DropBranch {
@@ -61,11 +62,14 @@ export function decideDrop(input: DropInput): DropDecision {
   }
 
   const local = branchesOf(fromRepo).filter((b) => !b.remote);
-  const source = local.find((b) => b.head === fromSha)?.name ?? fromSha.slice(0, 7);
-  const target = local.find((b) => b.head === targetSha);
+  const sources = local.filter((b) => b.head === fromSha);
+  const source = sources.length === 1 ? sources[0].name : fromSha;
+  const targets = local.filter((b) => b.head === targetSha).map((b) => b.name);
+  if (targets.length > 1) return { kind: 'choose-target', repo: fromRepo, source, targets };
+  const [target] = targets;
   if (target) {
     // 落到分支末端：按老规矩更新那条分支
-    return { kind: 'merge', repo: fromRepo, source, target: target.name };
+    return { kind: 'merge', repo: fromRepo, source, target };
   }
   // 落到历史中间节点：必须是这个仓库里真实存在的提交，然后**另建一条新本地分支**再合并
   // （定案 #4750：在历史提交上直接合并只会得到游离提交，刷新就没了）

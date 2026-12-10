@@ -317,6 +317,91 @@ pub fn repo_view(owner: &str, name: &str) -> Result<Value, GhError> {
     ])
 }
 
+pub fn release_tags(owner: &str, name: &str) -> Result<Value, GhError> {
+    check_slug("owner", owner)?;
+    check_slug("name", name)?;
+    let all = run_json(&[s("api"), format!("repos/{owner}/{name}/tags?per_page=100")])?;
+    let tags: Vec<_> = all.as_array().into_iter().flatten()
+        .filter_map(|tag| tag.get("name").and_then(Value::as_str)).collect();
+    Ok(json!({ "tags": tags }))
+}
+
+pub fn release_view(owner: &str, name: &str, tag: &str) -> Result<Value, GhError> {
+    check_slug("owner", owner)?;
+    check_slug("name", name)?;
+    validate_release_tag(tag)?;
+    run_json(&[
+        s("release"), s("view"), s("--repo"), format!("{HOST}/{owner}/{name}"),
+        s("--json"), s("url,isDraft"), s("--"), s(tag),
+    ])
+}
+
+fn validate_release_tag(tag: &str) -> Result<(), GhError> {
+    if tag.is_empty() || tag.len() > 255 || tag.starts_with('-')
+        || tag.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(GhError::Failed("远端标签无效".into()));
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseRequest {
+    pub owner: String,
+    pub name: String,
+    pub login: String,
+    pub tag: String,
+    pub title: String,
+    pub notes: String,
+    pub assets: Vec<String>,
+}
+
+pub fn release_create(input: &ReleaseRequest) -> Result<Value, GhError> {
+    let ReleaseRequest { owner, name, tag, login, title, notes, assets } = input;
+    check_slug("owner", owner)?;
+    check_slug("name", name)?;
+    validate_release_tag(tag)?;
+    if title.is_empty() || title.len() > 1024 || notes.len() > 16000 || assets.len() > 20 {
+        return Err(GhError::Failed("标题、说明或附件数量超出支持范围".into()));
+    }
+    let mut names = std::collections::HashSet::new();
+    for asset in assets {
+        let path = std::path::Path::new(asset);
+        if !path.is_absolute() || asset.chars().any(|ch| ch.is_control() || "#*?[]".contains(ch))
+            || !std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+        {
+            return Err(GhError::Failed("有附件路径无效或文件已不存在，请重新选择".into()));
+        }
+        let filename = path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+        if filename.is_none() || !names.insert(filename) {
+            return Err(GhError::Failed("有同名附件，请重命名后重新选择".into()));
+        }
+    }
+    let repo = repo_view(owner, name)?;
+    if repo.get("isArchived").and_then(Value::as_bool) == Some(true)
+        || !matches!(repo.get("viewerPermission").and_then(Value::as_str), Some("ADMIN" | "MAINTAIN" | "WRITE"))
+    {
+        return Err(GhError::Forbidden("当前账号在此仓库没有发布权限".into()));
+    }
+    let auth = auth_status()?;
+    if login.is_empty() || auth.get("login").and_then(Value::as_str) != Some(login) {
+        return Err(GhError::NotLoggedIn("GitHub 账号已变化，请重新打开发布预览".into()));
+    }
+    let mut args = vec![
+        s("release"), s("create"), s("--repo"), format!("{HOST}/{owner}/{name}"),
+        s("--verify-tag"), format!("--title={title}"), format!("--notes={notes}"), s("--"), tag.clone(),
+    ];
+    args.extend(assets.iter().cloned());
+    let url = run_with(&resolve_gh_bin(), &args, 240)?;
+    let url = url.trim();
+    let expected_prefix = format!("https://github.com/{owner}/{name}/releases/tag/").to_ascii_lowercase();
+    if !url.to_ascii_lowercase().starts_with(&expected_prefix) {
+        return Err(GhError::Failed("没有收到可确认的发布地址，请先检查 GitHub 发布列表".into()));
+    }
+    Ok(json!({ "url": url }))
+}
+
 /// 远端仓库的提交图（**不克隆**，外部仓库独立画布用）。
 ///
 /// 返回形状跟 `git::log_graph` 对齐：`{ commits:[{sha,short,parents,author,authorEmail,date,subject}], branches:[{name,head}], truncated }`，

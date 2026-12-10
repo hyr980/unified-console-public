@@ -166,5 +166,16 @@ console.log('场景7：仓库名按钮缩放');
   check('上限边界连续', near(buttonScale(ZOOM_COMMON_MAX + eps), buttonScale(ZOOM_COMMON_MAX), 1e-3));
 }
 
+{
+  const viewport = { left: 40, top: 72, width: 600, height: 440 };
+  const point = { x: 900, y: 123 };
+  const located = centerOn(point, 0.62, viewport);
+  const screen = worldToScreen(located, point.x, point.y);
+  check('locate centers in the usable viewport and keeps zoom', screen.x === 340 && screen.y === 292 && located.zoom === 0.62);
+  const repo = { x: 0, y: 0, width: 200, height: 100 };
+  check('focus fits inside the usable viewport', isRectVisible(fitRect(repo, viewport), repo, viewport));
+  check('top obstruction is outside the usable viewport', !isRectVisible({ zoom: 1, x: 40, y: 0 }, repo, viewport));
+}
+
 console.log(`\n${passed} passed / ${failed} failed`);
 if (failed > 0) throw new Error(`${failed} 条断言失败`);

@@ -23,6 +23,7 @@ if "%1"=="search" goto search
 if "%1"=="repo" goto repo
 if "%1"=="pr" goto pr
 if "%1"=="issue" goto issue
+if "%1"=="release" goto release
 echo unexpected-args 1>&2
 exit /b 1
 :ver
@@ -32,13 +33,39 @@ exit /b 0
 echo {"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"tester","tokenSource":"keyring","scopes":"repo","gitProtocol":"https"}]}}
 exit /b 0
 :api
+if "%~2"=="repos/tester/release-demo/tags?per_page" goto release-tags
+if "%~2"=="repos/tester/release-demo/tags?per_page=100" goto release-tags
 echo {"ok":true}
 exit /b 0
 :search
 echo [{"fullName":"cli/cli","description":"d","stargazersCount":1,"forksCount":2,"language":"Go","updatedAt":"2026-01-01T00:00:00Z","isPrivate":false,"isFork":false,"owner":{"login":"cli"},"url":"https://github.com/cli/cli","license":null,"openIssuesCount":0,"visibility":"public","pushedAt":"2026-01-01T00:00:00Z","defaultBranch":"trunk"}]
 exit /b 0
 :repo
+if "%3"=="tester/release-demo" goto release-repo
 echo {"nameWithOwner":"cli/cli","name":"cli","owner":{"login":"cli"},"isPrivate":false,"isFork":false,"parent":null,"stargazerCount":1,"forkCount":2,"description":"d","url":"https://github.com/cli/cli","defaultBranchRef":{"name":"trunk"},"pushedAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","isArchived":false,"viewerPermission":"READ","viewerHasStarred":false,"hasIssuesEnabled":true,"primaryLanguage":{"name":"Go"},"licenseInfo":null,"visibility":"PUBLIC"}
+exit /b 0
+:release-tags
+echo [{"name":"v0.1.0"}]
+exit /b 0
+:release-repo
+echo {"nameWithOwner":"tester/release-demo","viewerPermission":"WRITE","isArchived":false}
+exit /b 0
+:release
+if "%2"=="view" goto release-view
+if not "%2"=="create" exit /b 1
+if not "%4"=="github.com/tester/release-demo" exit /b 1
+if not "%5"=="--verify-tag" exit /b 1
+:find-tag
+if "%~1"=="" exit /b 1
+if "%~1"=="v0.1.0" goto release-success
+shift
+goto find-tag
+:release-success
+if not "%~nx2"=="UC-win.zip" exit /b 1
+echo https://github.com/tester/release-demo/releases/tag/v0.1.0
+exit /b 0
+:release-view
+echo {"url":"https://github.com/tester/release-demo/releases/tag/v0.1.0","isDraft":false}
 exit /b 0
 :pr
 echo [{"number":1,"title":"t","author":{"login":"a"},"headRefName":"feat","headRepository":{"nameWithOwner":"forker/cli"},"headRepositoryOwner":{"login":"forker"},"baseRefName":"trunk","isCrossRepository":true,"state":"OPEN","isDraft":false,"createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","url":"u","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED"}]
@@ -348,4 +375,45 @@ async fn push_requires_login() {
     .await;
     assert_eq!(v["ok"], false, "未登录不许推：{v}");
     assert_eq!(v["code"], "gh-not-logged-in", "{v}");
+}
+
+#[tokio::test]
+async fn release_needs_token_and_confirmation_and_uses_existing_tag() {
+    let _serial = serial();
+    let server = spawn().await;
+    let token_dir = server._tmp.path().join("data").join("control");
+    std::fs::create_dir_all(&token_dir).unwrap();
+    std::fs::write(token_dir.join("internal.token"), "release-test-token").unwrap();
+    let asset_path = server._tmp.path().join("UC-win.zip");
+    std::fs::write(&asset_path, b"fixture").unwrap();
+
+    let (_, tags) = get(&server.base, "/api/github/repo/release-tags?owner=tester&name=release-demo").await;
+    assert_eq!(tags["tags"], json!(["v0.1.0"]), "{tags}");
+    let mut request = json!({
+        "owner": "tester", "name": "release-demo", "login": "tester", "tag": "v0.1.0",
+        "title": "UC", "notes": "Release", "assets": [asset_path], "confirm": true,
+    });
+    let (_, no_token) = post(&server.base, "/api/github/repo/release", request.clone()).await;
+    assert_eq!(no_token["ok"], false, "{no_token}");
+    let call = |body: Value| {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("{}/api/github/repo/release", server.base))
+            .header("x-console-internal", "release-test-token").json(&body).send()
+    };
+    request["confirm"] = json!(false);
+    let refused: Value = call(request.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(refused["code"], "need-confirm", "{refused}");
+    request["confirm"] = json!(true);
+    request["login"] = json!("old-account");
+    let changed: Value = call(request.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(changed["code"], "gh-not-logged-in", "{changed}");
+    request["login"] = json!("tester");
+    let mut missing_file = request.clone();
+    missing_file["assets"] = json!([server._tmp.path().join("missing.zip")]);
+    let invalid: Value = call(missing_file).await.unwrap().json().await.unwrap();
+    assert_eq!(invalid["code"], "gh-failed", "{invalid}");
+    let published: Value = call(request).await.unwrap().json().await.unwrap();
+    assert_eq!(published["url"], "https://github.com/tester/release-demo/releases/tag/v0.1.0", "{published}");
+    let (_, release) = get(&server.base, "/api/github/repo/release?owner=tester&name=release-demo&tag=v0.1.0").await;
+    assert_eq!(release["isDraft"], false, "{release}");
 }

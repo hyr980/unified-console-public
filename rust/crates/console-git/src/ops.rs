@@ -108,6 +108,44 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<String, String> {
     Ok(sha)
 }
 
+/// Map lightweight and annotated tags to the commit shown on the graph.
+pub fn commit_tags(repo: &Path) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let refs = git::git(
+        repo,
+        &[
+            a("for-each-ref"),
+            a("--format=%(refname:strip=2)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)"),
+            a("refs/tags"),
+        ],
+    )?;
+    let mut tags = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for line in refs.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [name, kind, object, rest @ ..] = fields.as_slice() else {
+            continue;
+        };
+        let sha = match (*kind, rest) {
+            ("commit", _) => *object,
+            ("tag", ["commit", peeled, ..]) => *peeled,
+            _ => continue,
+        };
+        tags.entry(sha.to_string()).or_default().push(name.to_string());
+    }
+    Ok(tags)
+}
+
+pub fn create_tag(repo: &Path, name: &str, commit: &str) -> Result<Value, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 255 || name.starts_with('-') || !is_sha(commit) {
+        return Err("bad-args\u{1f}请填写有效的标签名和提交哈希".to_string());
+    }
+    git::git(repo, &[a("check-ref-format"), format!("refs/tags/{name}")])
+        .map_err(|_| "bad-args\u{1f}标签名不符合 Git 规则".to_string())?;
+    let sha = resolve_commit(repo, commit.trim())?;
+    git::git(repo, &[a("tag"), a("--"), name.to_string(), sha.clone()])?;
+    Ok(json!({ "name": name, "sha": sha }))
+}
+
 /// `git status --porcelain` 里有没有未提交改动。
 pub fn is_dirty(repo: &Path) -> Result<bool, String> {
     let raw = git::git(
@@ -1019,8 +1057,7 @@ fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
 
 /// 指向这个提交的**正经**本地分支名（分支末端才算；没有就是空表）。
 ///
-/// ⚠️ 排除 `uc-merge/*`、`uc-pick/*`：那是上次中间点合并/摘取留下的临时分支，
-/// 它们的末端在用户眼里仍然只是「历史节点」，不能当成普通分支来合并。
+/// 操作完成后，UC 创建的分支与用户创建的分支一样可以继续接收提交。
 ///
 /// ⚠️ 定案 #4777③：可能有多条分支同指一个提交 —— 这里**全部返回**，
 /// 由调用方决定（有显式分支就用它，没有歧义就报错让用户选），绝不 `next()` 猜一条。
@@ -1038,7 +1075,7 @@ fn branch_tips_at(repo: &Path, sha: &str) -> Vec<String> {
     };
     raw.lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("uc-merge/") && !l.starts_with("uc-pick/"))
+        .filter(|l| !l.is_empty())
         .map(|l| l.to_string())
         .collect()
 }
@@ -1145,6 +1182,20 @@ pub fn cherry_pick_into_commit(
     agent_name: &str,
     attr_dir: &Path,
 ) -> Result<MergeOutcome, String> {
+    cherry_pick(repo, target_sha, commit_sha, agent_id, agent_name, attr_dir, None)
+}
+
+/// Pick onto an explicitly selected branch, or preserve the historical-point behavior
+/// by creating a branch from the target commit.
+pub fn cherry_pick(
+    repo: &Path,
+    target_sha: &str,
+    commit_sha: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+    target_branch: Option<&str>,
+) -> Result<MergeOutcome, String> {
     // ⚠️ 顺序很重要（#4777④）：先看是不是正停在一笔没解完的 cherry-pick / 合并里。
     //    那种状态下工作区本来就是脏的，先报「有未提交改动」会把人误导成「去提交一下」。
     let in_progress = conflict_operation_kind(repo);
@@ -1168,6 +1219,16 @@ pub fn cherry_pick_into_commit(
         return Err("当前是 detached HEAD，先切到一条分支上；复制改动要能切回来".to_string());
     }
     let target = resolve_commit(repo, target_sha.trim())?;
+    let target_branch = match target_branch {
+        Some(branch) => {
+            check_branch_name(repo, branch)?;
+            if resolve_commit(repo, &format!("refs/heads/{branch}"))? != target {
+                return Err("ambiguous-target\u{1f}目标分支已移动，请刷新画布后重新选择".to_string());
+            }
+            Some(branch)
+        }
+        None => None,
+    };
     let picked = resolve_commit(repo, commit_sha.trim())?;
     let target_short: String = target.chars().take(7).collect();
     let picked_short: String = picked.chars().take(7).collect();
@@ -1200,37 +1261,61 @@ pub fn cherry_pick_into_commit(
         })));
     }
 
-    let base = format!("uc-pick/{picked_short}-onto-{target_short}");
-    let mut branch = base.clone();
-    let mut n = 2;
-    while git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), format!("refs/heads/{branch}")]).is_ok() {
-        branch = format!("{base}-{n}");
-        n += 1;
-        if n > 200 {
-            return Err("新分支名撞太多次，先自己清理一下 uc-pick/* 分支".to_string());
+    let created_branch = target_branch.is_none();
+    let branch = if let Some(branch) = target_branch {
+        if original != branch {
+            git::git(repo, &[a("checkout"), branch.to_string()])?;
         }
-    }
+        if resolve_commit(repo, "HEAD")? != target {
+            return Err("ambiguous-target\u{1f}目标分支已移动，请刷新画布后重新选择".to_string());
+        }
+        branch.to_string()
+    } else {
+        let base = format!("uc-pick/{picked_short}-onto-{target_short}");
+        let mut branch = base.clone();
+        let mut n = 2;
+        while git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), format!("refs/heads/{branch}")]).is_ok() {
+            branch = format!("{base}-{n}");
+            n += 1;
+            if n > 200 {
+                return Err("新分支名撞太多次，先自己清理一下 uc-pick/* 分支".to_string());
+            }
+        }
 
-    git::git(repo, &[a("branch"), branch.clone(), target.clone()])?;
-    if let Err(e) = git::git(repo, &[a("checkout"), branch.clone()]) {
-        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
-        return Err(format!("切到新分支 {branch} 失败：{e}"));
-    }
+        git::git(repo, &[a("branch"), branch.clone(), target.clone()])?;
+        if let Err(e) = git::git(repo, &[a("checkout"), branch.clone()]) {
+            let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+            return Err(format!("切到新分支 {branch} 失败：{e}"));
+        }
 
-    // 先把恢复信息落盘；写不进去就把刚建的临时分支撤掉，别把用户留在里面
-    let state = json!({
-        "repo": repo.to_string_lossy(),
-        "kind": "cherry-pick",
-        "newBranch": branch,
-        "originalBranch": original,
-        "target": target,
-        "source": picked,
-    });
-    if let Err(e) = write_pending_merge(attr_dir, repo, &state) {
-        let _ = git::git(repo, &[a("checkout"), original.clone()]);
-        let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
-        return Err(e);
-    }
+        // 先把恢复信息落盘；写不进去就把刚建的临时分支撤掉，别把用户留在里面
+        let state = json!({
+            "repo": repo.to_string_lossy(),
+            "kind": "cherry-pick",
+            "newBranch": branch,
+            "originalBranch": original,
+            "target": target,
+            "source": picked,
+        });
+        if let Err(e) = write_pending_merge(attr_dir, repo, &state) {
+            let _ = git::git(repo, &[a("checkout"), original.clone()]);
+            let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
+            return Err(e);
+        }
+
+        branch
+    };
+
+    let cleanup_empty = || -> Result<(), String> {
+        if original != branch {
+            git::git(repo, &[a("checkout"), original.clone()])?;
+        }
+        if created_branch {
+            git::git(repo, &[a("branch"), a("-D"), branch.clone()])?;
+            clear_pending_merge(attr_dir, repo)?;
+        }
+        Ok(())
+    };
 
     // `-c core.editor=true`：冲突后 continue 不弹编辑器
     match run_with_timeout(
@@ -1262,25 +1347,27 @@ pub fn cherry_pick_into_commit(
                 );
             }
             // 复制成了：清理恢复信息。清不掉不能当成功什么都不说（#4777④）
-            let cleanup_warning = clear_pending_merge(attr_dir, repo).err();
+            let cleanup_warning = if created_branch { clear_pending_merge(attr_dir, repo).err() } else { None };
             Ok(MergeOutcome::Done(json!({
-                "newBranch": branch,
+                "newBranch": created_branch.then_some(&branch),
+                "targetBranch": branch,
                 "originalBranch": original,
                 "target": target,
                 "picked": picked,
                 "after": after,
-                "createdBranch": true,
+                "createdBranch": created_branch,
                 "cherryPicked": true,
                 "cleanupWarning": cleanup_warning,
             })))
         }
         Err(e) => {
             let conflicted = conflicted_paths(repo).unwrap_or_default();
-            let low = e.to_lowercase();
-            // ⚠️ #4777④ 追加：这一笔「重放后为空」（目标里已有等价改动）时 git 会退出 1、
-            //    留下 CHERRY_PICK_HEAD 且工作区干净。如果按冲突处理，人就被卡在一个 0 文件的
-            //    「冲突中」里了。这里用 `cherry-pick --skip` 收尾，按「已包含」如实回报。
-            if conflicted.is_empty() && low.contains("is now empty") {
+            // Inspect the repository immediately after this pick fails. A pending pick
+            // with a clean index and worktree has nothing to commit.
+            if conflicted.is_empty()
+                && conflict_operation_kind(repo) == "cherry-pick"
+                && matches!(is_dirty(repo), Ok(false))
+            {
                 let skip = run_with_timeout(
                     repo,
                     &[a("cherry-pick"), a("--skip")],
@@ -1294,17 +1381,7 @@ pub fn cherry_pick_into_commit(
                         skip.err().unwrap_or_default()
                     ));
                 }
-                // 收拾临时分支：回原分支、删新分支
-                let back = git::git(repo, &[a("checkout"), original.clone()]).err();
-                let del = git::git(repo, &[a("branch"), a("-D"), branch.clone()]).err();
-                let cleanup = match (back, del) {
-                    (None, None) => clear_pending_merge(attr_dir, repo).err(),
-                    (b, d) => Some(format!(
-                        "回原分支失败：{}；删临时分支失败：{}",
-                        b.unwrap_or_else(|| "无".to_string()),
-                        d.unwrap_or_else(|| "无".to_string())
-                    )),
-                };
+                let cleanup = cleanup_empty().err();
                 return Ok(MergeOutcome::Done(json!({
                     "alreadyApplied": true,
                     "mode": "noop",
@@ -1318,20 +1395,20 @@ pub fn cherry_pick_into_commit(
             }
             if !conflicted.is_empty() || conflict_operation_kind(repo) == "cherry-pick" {
                 Ok(MergeOutcome::Conflict(json!({
-                    "newBranch": branch,
+                    "newBranch": created_branch.then_some(&branch),
+                "targetBranch": branch,
                     "originalBranch": original,
                     "target": target,
                     "picked": picked,
                     "conflicted": conflicted,
                     "message": e,
-                    "createdBranch": true,
+                    "createdBranch": created_branch,
                     "cherryPicked": true,
                 })))
             } else {
-                let _ = git::git(repo, &[a("cherry-pick"), a("--abort")]);
-                let _ = git::git(repo, &[a("checkout"), original.clone()]);
-                let _ = git::git(repo, &[a("branch"), a("-D"), branch.clone()]);
-                let _ = clear_pending_merge(attr_dir, repo);
+                if let Err(cleanup) = cleanup_empty() {
+                    return Err(format!("{e}；恢复仓库状态失败：{cleanup}"));
+                }
                 Err(e)
             }
         }
@@ -1684,7 +1761,11 @@ pub fn pull(
         &[a("fetch"), a("--no-tags"), remote.trim().to_string()],
         NET_TIMEOUT_SECS,
     )?;
-    let up = format!("refs/remotes/{}/{branch}", remote.trim());
+    let tracked = upstream_target(repo, &branch);
+    let upstream_branch = tracked.as_ref()
+        .filter(|upstream| upstream.remote == remote.trim())
+        .map_or(branch.as_str(), |upstream| upstream.remote_branch.as_str());
+    let up = format!("refs/remotes/{}/{upstream_branch}", remote.trim());
     let Some(up_sha) = git::git(repo, &[a("rev-parse"), a("--verify"), a("--quiet"), up.clone()])
         .ok()
         .map(|s| s.trim().to_string())
@@ -1692,7 +1773,7 @@ pub fn pull(
         return Ok(PullOutcome::NoUpstream(json!({
             "branch": branch,
             "remote": remote.trim(),
-            "message": format!("远端没有跟踪分支 {}/{branch}", remote.trim()),
+            "message": format!("远端没有跟踪分支 {}/{upstream_branch}", remote.trim()),
         })));
     };
     let local = resolve_commit(repo, "HEAD")?;

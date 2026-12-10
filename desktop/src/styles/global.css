@@ -576,6 +576,7 @@ button:disabled {
   border-radius: var(--radius-pill);
   font-size: 12.5px;
   color: var(--text-secondary);
+  transition: color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 .segmented-btn:hover:not(:disabled) {
   color: var(--text-primary);
@@ -600,6 +601,11 @@ button:disabled {
   background: rgba(255, 255, 255, 0.12);
   border: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
+  transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, transform 0.16s ease;
+}
+.toggle-switch:disabled {
+  opacity: 0.48;
+  cursor: default;
 }
 .toggle-switch:hover:not(:disabled) {
   border-color: rgba(255, 255, 255, 0.24);
@@ -1244,3 +1250,270 @@ button:disabled {
 
 /* 加载圈与在线呼吸点保留 —— 它们是「正在加载 / 在线」的状态指示，
    停住会让人误以为界面卡死。关动效只针对位移和颜色渐变。 */
+
+.git-repo-actions {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 8px;
+}
+
+.git-target-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: grid;
+  place-items: center;
+  background: var(--backdrop-scrim);
+}
+
+.git-target-dialog {
+  display: grid;
+  gap: 8px;
+  width: min(320px, 90vw);
+  max-height: 80vh;
+  overflow: auto;
+  padding: 20px;
+}
+
+.git-drop-hint {
+  position: absolute;
+  z-index: 2;
+  transform: translate(14px, 14px);
+  pointer-events: none;
+  white-space: nowrap;
+  color: var(--text-primary);
+  background: var(--surface-input);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.git-drop-hint[data-blocked="true"] {
+  color: var(--accent-red);
+  border-color: var(--accent-red-border);
+}
+
+.git-empty-state {
+  position: absolute;
+  inset: 56px 0 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.git-empty-state button {
+  pointer-events: auto;
+}
+
+.git-commit-edge {
+  fill: none;
+  stroke: var(--text-secondary);
+  stroke-width: 1.15;
+  stroke-linecap: round;
+  opacity: 0.48;
+  pointer-events: none;
+  vector-effect: non-scaling-stroke;
+  transition: stroke 140ms ease, opacity 140ms ease;
+}
+
+.git-commit-edge[data-merge="true"] {
+  opacity: 0.72;
+}
+
+.git-commit-edge[data-active="true"],
+.git-commit-edge[data-related="true"] {
+  stroke: var(--accent-blue);
+  opacity: 0.9;
+}
+
+.git-commit-edge[data-related="true"] {
+  stroke-width: 1.65;
+}
+
+.git-commit-node {
+  cursor: pointer;
+}
+
+.git-commit-core {
+  opacity: 0.78;
+  transition: opacity 140ms ease;
+}
+
+.git-commit-core[data-current="true"],
+.git-commit-core[data-source="true"],
+.git-commit-node:hover .git-commit-core {
+  opacity: 1;
+}
+
+.git-commit-ring {
+  fill: none;
+  stroke: var(--accent-blue);
+  stroke-width: 1.3;
+  opacity: 0;
+  pointer-events: none;
+  vector-effect: non-scaling-stroke;
+  transition: opacity 140ms ease, stroke 140ms ease;
+}
+
+.git-commit-ring[data-visible="true"],
+.git-commit-node:focus-visible .git-commit-ring {
+  opacity: 0.88;
+}
+
+.git-commit-ring[data-drop="true"] {
+  stroke: var(--accent-green);
+  opacity: 1;
+}
+
+.git-commit-edge.git-state-edge {
+  stroke: var(--accent-amber);
+  opacity: 0.55;
+  stroke-dasharray: 3 3;
+}
+
+.git-compare-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.git-viewport-tools {
+  position: absolute;
+  right: 16px;
+  top: 58px;
+  z-index: var(--z-popover);
+  display: flex;
+  gap: 4px;
+}
+
+.git-viewport-tools[data-docked="true"] {
+  right: calc(min(360px, 36vw) + 24px);
+}
+
+.git-viewport-tools button {
+  min-width: 28px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+
+.git-locate-menu {
+  position: fixed;
+  z-index: var(--z-menu);
+  width: min(240px, calc(100vw - 16px));
+  max-height: min(320px, calc(100vh - 16px));
+  overflow: auto;
+  padding: 5px;
+  display: grid;
+  gap: 2px;
+}
+
+.git-version-tag {
+  pointer-events: none;
+}
+
+.git-version-tag[data-action="true"] {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.git-version-tag[data-action="true"]:hover rect {
+  stroke: var(--accent-blue);
+}
+
+.git-version-tag text {
+  fill: var(--text-primary);
+  font: 10px var(--font-mono, monospace);
+}
+
+.git-version-tag rect {
+  fill: var(--bg-canvas);
+  stroke: var(--hairline);
+}
+
+.git-version-tag .git-version-tag-marker {
+  fill: var(--accent-blue);
+  stroke: none;
+}
+
+.git-tag-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.git-tag-field input {
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.git-tag-list,
+.git-tag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.git-tag-list span {
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-chip);
+  overflow-wrap: anywhere;
+}
+
+.git-tag-actions {
+  margin-top: 12px;
+  justify-content: flex-end;
+}
+
+.git-tag-error {
+  color: var(--accent-red);
+}
+
+.git-tag-field textarea,
+.git-tag-field select {
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: var(--surface-input);
+  color: var(--text-primary);
+}
+
+.git-release-fields,
+.git-release-preview {
+  display: grid;
+  gap: 10px;
+}
+
+.git-release-preview p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.git-release-assets {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.git-release-assets li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.git-release-limit {
+  color: var(--text-muted);
+  font-size: 11px;
+}

@@ -50,6 +50,7 @@ export const BLOCK_HEADER_H = 58;
 export const MAX_COMMITS_PER_BLOCK = 24;
 
 export interface CanvasCommit {
+  tags?: string[];
   sha: string;
   short: string;
   parents: string[];
@@ -483,7 +484,12 @@ export function layoutRepoBlock(input: {
   };
 }
 
-/** 排所有仓库块：横向一字排开，块间距固定。 */
+export interface RepoOrigin {
+  x: number;
+  y: number;
+}
+
+/** Reuse visible origins, moving a block only when its row has become occupied. */
 export function layoutCanvas(
   repos: Array<{
     path: string;
@@ -496,23 +502,37 @@ export function layoutCanvas(
     dirtyCount: number;
     hasRemoteRefs: boolean;
     conflictTips?: [string, string];
-    /** 右键位置的世界 x（「从右键位置向右展开」） */
-    anchorX?: number;
+    anchor?: RepoOrigin;
   }>,
+  previous: ReadonlyMap<string, RepoOrigin> = new Map(),
 ): { blocks: CanvasRepoBlock[]; width: number; height: number } {
-  const blocks: CanvasRepoBlock[] = [];
-  let previousRight = 0;
+  const blocks = repos.map((repo) => layoutRepoBlock({ ...repo, index: 0, previousRight: 0 }));
+  const positioned: CanvasRepoBlock[] = [];
+  const place = (block: CanvasRepoBlock, origin: RepoOrigin) => {
+    block.x = origin.x;
+    block.y = origin.y;
+    const sameRow = positioned
+      .filter((item) => block.y < item.y + item.height + REPO_GAP && item.y < block.y + block.height + REPO_GAP)
+      .sort((a, b) => a.x - b.x);
+    for (const item of sameRow) {
+      if (block.x + block.width + REPO_GAP <= item.x) break;
+      if (block.x < item.x + item.width + REPO_GAP) block.x = item.x + item.width + REPO_GAP;
+    }
+    positioned.push(block);
+  };
 
-  repos.forEach((r, index) => {
-    const block = layoutRepoBlock({ ...r, index, previousRight });
-    blocks.push(block);
-    previousRight = block.x + block.width;
-  });
+  // Preserve the left-to-right priority of existing blocks even if discovery returns a new order.
+  const existing = blocks
+    .filter((block) => previous.has(block.path))
+    .sort((a, b) => previous.get(a.path)!.x - previous.get(b.path)!.x);
+  for (const block of existing) place(block, previous.get(block.path)!);
 
-  const width = blocks.length > 0 ? previousRight + CANVAS_PAD_X : CANVAS_PAD_X * 2;
-  const height =
-    blocks.length > 0 ? CANVAS_PAD_Y + Math.max(...blocks.map((b) => b.height)) + CANVAS_PAD_Y : 400;
-
+  const anchors = new Map(repos.map((repo) => [repo.path, repo.anchor]));
+  for (const block of blocks) {
+    if (!previous.has(block.path)) place(block, anchors.get(block.path) ?? { x: CANVAS_PAD_X, y: CANVAS_PAD_Y });
+  }
+  const width = Math.max(CANVAS_PAD_X * 2, ...blocks.map((block) => block.x + block.width + CANVAS_PAD_X));
+  const height = Math.max(400, ...blocks.map((block) => block.y + block.height + CANVAS_PAD_Y));
   return { blocks, width, height };
 }
 
@@ -524,6 +544,46 @@ export function layoutCanvas(
  * ⚠️ 老大要求「时间得全一点」—— 节点和悬浮都要到年月日时分秒 + 时区。
  * 后端给的是 ISO8601（`2026-12-08T16:20:34+08:00`），这里只做展示换算，不改语义。
  */
+/** Each hit area stops before the midpoint to its closest visible neighbor. */
+export function commitHitLimits(
+  positions: ReadonlyMap<string, { x: number; y: number }>,
+  otherNodes: ReadonlyArray<{ x: number; y: number }> = [],
+): Map<string, number> {
+  const limits = new Map<string, number>();
+  const nodes = [...positions];
+  for (let i = 0; i < nodes.length; i++) {
+    const [sha, point] = nodes[i];
+    let nearest = limits.get(sha) ?? Infinity;
+    for (let j = i + 1; j < nodes.length; j++) {
+      const [peer, position] = nodes[j];
+      const distance = Math.hypot(point.x - position.x, point.y - position.y);
+      nearest = Math.min(nearest, distance);
+      limits.set(peer, Math.min(limits.get(peer) ?? Infinity, distance));
+    }
+    for (const position of otherNodes) {
+      nearest = Math.min(nearest, Math.hypot(point.x - position.x, point.y - position.y));
+    }
+    limits.set(sha, nearest);
+  }
+  return limits;
+}
+
+export function commitHitRadius(nearest: number, zoom: number): number {
+  return Math.max(0, Math.min(nearest / 2 - 0.75, Math.max(NODE_R + 2, 11 / zoom)));
+}
+
+/** Route between rows near the child, leaving the parent lane readable. */
+export function commitEdgePath(from: { x: number; y: number }, to: { x: number; y: number }): string {
+  const start = `M ${from.x} ${from.y}`;
+  if (from.y === to.y || from.x === to.x) return `${start} L ${to.x} ${to.y}`;
+
+  const direction = Math.sign(to.x - from.x);
+  const approach = Math.min(42, Math.abs(to.x - from.x));
+  const bend = to.x - approach * direction;
+  const mid = bend + approach * direction / 2;
+  return `${start} H ${bend} C ${mid} ${from.y}, ${mid} ${to.y}, ${to.x} ${to.y}`;
+}
+
 export function formatFullTime(iso: string): string {
   if (!iso) return '';
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(.*)$/.exec(iso.trim());

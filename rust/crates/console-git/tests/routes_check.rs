@@ -517,3 +517,23 @@ fn urlencode(s: &str) -> String {
     }
     out
 }
+
+#[tokio::test]
+async fn tag_roundtrip_keeps_commit_history_and_rejects_duplicate_overwrite() {
+    let server = spawn().await;
+    let tip = console_git::ops::resolve_commit(&server.registered, "HEAD").unwrap();
+    git_in(&server.registered, &["-c", "tag.gpgSign=false", "tag", "-a", "old-version", "-m", "version"]);
+    let actor = json!({"agentId": "codex", "agentName": "Codex"});
+    let mut body = json!({"repo": server.registered, "sha": tip, "name": "v0.1.0"});
+    merge_actor(&mut body, &actor);
+    let (_, created) = post(&server.base, "/api/tag/create", body.clone()).await;
+    assert_eq!(created["ok"], true, "{created}");
+    let (_, duplicate) = post(&server.base, "/api/tag/create", body).await;
+    assert_eq!(duplicate["ok"], false, "{duplicate}");
+    let graph: Value = client().get(format!("{}/api/graph", server.base))
+        .query(&[("repo", server.registered.to_string_lossy().as_ref())])
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(graph["canCreateTag"], true);
+    assert_eq!(graph["commits"][0]["tags"], json!(["old-version", "v0.1.0"]));
+    assert_eq!(console_git::ops::resolve_commit(&server.registered, "HEAD").unwrap(), tip);
+}

@@ -684,6 +684,59 @@ fn fast_forward_merge_does_not_attribute_existing_commit() {
 
 // ================================================================ 复制改动（真 cherry-pick，#4752）
 
+#[test]
+fn cherry_pick_targets_only_the_selected_branch_and_rejects_stale_targets() {
+    let f = fixture();
+    f.write("base.txt", "base\n");
+    f.commit_all("base");
+    let base = f.head();
+    git_run(&f.repo, &["branch", "destination"]);
+    git_run(&f.repo, &["checkout", "-b", "source"]);
+    f.write("source-only.txt", "source\n");
+    f.commit_all("source only");
+    f.write("picked.txt", "picked\n");
+    let picked = f.commit_all("copy this");
+
+    let rejected = ops::cherry_pick(
+        &f.repo, &picked, &picked, "fish", "fish", &f.attr, Some("destination"),
+    );
+    assert!(rejected.unwrap_err().contains("ambiguous-target"));
+    assert_eq!(ops::current_branch(&f.repo).unwrap(), "source");
+
+    let result = ops::cherry_pick(
+        &f.repo, &base, &picked, "fish", "fish", &f.attr, Some("destination"),
+    ).unwrap();
+    assert!(matches!(result, ops::MergeOutcome::Done(v) if v["createdBranch"] == false));
+    assert_eq!(ops::current_branch(&f.repo).unwrap(), "destination");
+    assert_eq!(git_run(&f.repo, &["rev-parse", "main"]), base);
+    assert_eq!(git_run(&f.repo, &["rev-parse", "source"]), picked);
+    assert!(f.repo.join("picked.txt").exists());
+    assert!(!f.repo.join("source-only.txt").exists());
+    assert_eq!(git_run(&f.repo, &["branch", "--list", "uc-pick/*"]), "");
+}
+
+#[test]
+fn aborting_copy_to_existing_branch_keeps_both_branch_refs() {
+    let f = fixture();
+    f.write("shared.txt", "base\n");
+    let base = f.commit_all("base");
+    f.write("shared.txt", "destination\n");
+    let destination = f.commit_all("destination");
+    git_run(&f.repo, &["checkout", "-b", "source", &base]);
+    f.write("shared.txt", "source\n");
+    let source = f.commit_all("source");
+
+    let outcome = ops::cherry_pick(
+        &f.repo, &destination, &source, "fish", "fish", &f.attr, Some("main"),
+    ).unwrap();
+    assert!(matches!(outcome, ops::MergeOutcome::Conflict(v) if v["createdBranch"] == false));
+    assert!(ops::read_pending_merge(&f.attr, &f.repo).is_none());
+    assert_eq!(ops::merge_abort_full(&f.repo, &f.attr).unwrap()["aborted"], true);
+    assert_eq!(git_run(&f.repo, &["rev-parse", "main"]), destination);
+    assert_eq!(git_run(&f.repo, &["rev-parse", "source"]), source);
+    assert!(!ops::is_dirty(&f.repo).unwrap());
+}
+
 /// 只复制**选中的一个提交**到历史提交上：新建分支、原分支不动、只多出那一笔。
 #[test]
 fn cherry_pick_copies_single_commit_and_creates_branch() {

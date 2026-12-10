@@ -5,6 +5,7 @@ import {
   checkoutGitBranch,
   commitGit,
   createGitBranch,
+  createGitTag,
   fetchGitDiff,
   fetchGitDiffBetween,
   fetchGitFile,
@@ -12,7 +13,6 @@ import {
   fetchGitShow,
   fetchGitStatus,
   finishGitMerge,
-  mergeGit,
   cherryPickCommit,
   previewGitPush,
   mergeGitIntoCommit,
@@ -25,6 +25,7 @@ import {
 import type { GitAttributionBySha, GitBranchStatus, GitShow, GitStatus } from '../api/types';
 import { applyConflictChoices, splitConflictText, unchosenHunks, type ConflictSegment } from './conflictText';
 import { mergeOutcomeText } from './mergeOutcome';
+import { formatFullTime } from './gitCanvasLayout';
 
 // ── 身份 ───────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,24 @@ function NoIdentityNotice({ pending }: { pending?: boolean }) {
   );
 }
 
+async function mergeIntoSelectedTarget(
+  repo: string,
+  sha: string,
+  source: string,
+  actor: PanelActor,
+  targetBranch?: string,
+): ReturnType<typeof mergeGitIntoCommit> {
+  if (targetBranch) {
+    const current = await fetchGitStatus(repo);
+    if (!current.ok || !current.status) return { ok: false, error: current.error || '无法读取工作区状态' };
+    if (current.status.branch !== targetBranch) {
+      const checkout = await checkoutGitBranch(repo, targetBranch, actor.id, actor.name);
+      if (!checkout.ok) return { ok: false, code: checkout.code, error: checkout.error };
+    }
+  }
+  return mergeGitIntoCommit(repo, sha, source, actor.id, actor.name, targetBranch);
+}
+
 // ── 通用弹窗外壳 ───────────────────────────────────────────────────────────
 
 interface ModalProps {
@@ -99,39 +118,70 @@ export function GitModal({
   children,
   width = 360,
   dismissable = true,
-}: ModalProps & { width?: number; /** false = 不许 Esc/遮罩/X 隐式关闭（只能走面板里的明确按钮） */ dismissable?: boolean }) {
+  docked = false,
+}: ModalProps & { width?: number; docked?: boolean; /** false = 不许 Esc/遮罩/X 隐式关闭（只能走面板里的明确按钮） */ dismissable?: boolean }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && dismissable) onClose();
+    if (docked) return;
+    const previousFocus = document.activeElement;
+    dialogRef.current?.focus();
+    return () => {
+      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus();
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, dismissable]);
+  }, [docked]);
 
   return (
     <div
-      onClick={dismissable ? onClose : undefined}
+      data-git-docked={docked || undefined}
+      onClick={!docked && dismissable ? onClose : undefined}
       style={{
         position: 'fixed',
-        inset: 0,
-        background: 'var(--backdrop-scrim)',
-        backdropFilter: 'blur(4px)',
+        inset: docked ? '68px 16px 16px auto' : 0,
+        width: docked ? 'min(360px, 36vw)' : undefined,
+        background: docked ? undefined : 'var(--backdrop-scrim)',
+        backdropFilter: docked ? undefined : 'blur(4px)',
         zIndex: 'var(--z-modal)',
         display: 'grid',
-        placeItems: 'center',
-        pointerEvents: 'auto',
+        placeItems: docked ? 'start stretch' : 'center',
+        pointerEvents: docked ? 'none' : 'auto',
       }}
     >
       <div
         className="glass-island-strong"
+        ref={dialogRef}
         role="dialog"
-        aria-modal="true"
+        aria-modal={!docked}
         aria-label={title}
+        tabIndex={-1}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.stopPropagation();
+            if (dismissable) onClose();
+            return;
+          }
+          if (event.key !== 'Tab' || docked) return;
+          const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href]',
+          )).filter((control) => control.tabIndex >= 0 && control.getClientRects().length > 0);
+          const first = controls[0];
+          const last = controls.at(-1);
+          const active = document.activeElement;
+          if (!first || !last) {
+            event.preventDefault();
+          } else if (event.shiftKey && (active === first || active === event.currentTarget)) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first.focus();
+          }
+        }}
         onClick={(e) => e.stopPropagation()}
         style={{
-          width,
-          maxWidth: '92%',
-          maxHeight: '80%',
+          width: docked ? '100%' : width,
+          maxWidth: docked ? undefined : '92%',
+          maxHeight: docked ? '100%' : '80%',
+          pointerEvents: 'auto',
           display: 'flex',
           flexDirection: 'column',
           borderRadius: 'var(--radius-card)',
@@ -232,12 +282,63 @@ function Card({ children }: { children: React.ReactNode }) {
  *   - **点某个文件才展开具体差异** —— 不点不加载
  *   - 差异是**跟它提交前的版本比**，不跟现在工作区文件比
  */
+export function CreateTagModal({
+  repo, sha, actor, onClose, onCreated,
+}: {
+  repo: string;
+  sha: string;
+  actor?: PanelActor;
+  onClose: () => void;
+  onCreated: (name: string) => void;
+}) {
+  const [name, setName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  return (
+    <GitModal title="添加版本标签" badge={sha.slice(0, 7)} onClose={onClose} dismissable={!working}>
+      {!actor && <NoIdentityNotice />}
+      <form onSubmit={async (event) => {
+        event.preventDefault();
+        if (!actor || working || !name.trim()) return;
+        setWorking(true);
+        setError(null);
+        try {
+          const result = await createGitTag(repo, sha, name.trim(), actor.id, actor.name);
+          if (result.ok) onCreated(name.trim());
+          else setError(result.error || '添加标签失败');
+        } finally {
+          setWorking(false);
+        }
+      }}>
+        <label className="git-tag-field">
+          标签名称
+          <input className="mono" value={name} placeholder="v0.1.0" disabled={working}
+            onChange={(event) => { setName(event.target.value); setError(null); }}
+            maxLength={255} autoComplete="off" spellCheck={false} aria-invalid={!!error} />
+        </label>
+        {error && <p role="alert" className="git-tag-error">{error}</p>}
+        <div className="git-tag-actions">
+          <button type="button" className="ghost-btn" disabled={working} onClick={onClose}>取消</button>
+          <button type="submit" className="primary-btn" disabled={working || !actor || !name.trim()}>
+            {working ? '添加中…' : '添加本地标签'}
+          </button>
+        </div>
+      </form>
+    </GitModal>
+  );
+}
+
 export function CommitDetailDrawer({
   repo,
   sha,
   attribution,
   resolveActorName,
   onClose,
+  compact = false,
+  onExpand,
+  tags,
+  onOpenTag,
+  onOpenGithub,
 }: {
   repo: string;
   sha: string;
@@ -245,6 +346,11 @@ export function CommitDetailDrawer({
   /** 名字解析（成员卡当前称呼 → 名字快照）；不传就一律用快照 */
   resolveActorName?: (agentId: string | null | undefined, snapshot: string) => string;
   onClose: () => void;
+  compact?: boolean;
+  onExpand?: () => void;
+  tags?: string[];
+  onOpenTag?: (tag: string) => void;
+  onOpenGithub?: () => void;
 }) {
   const [show, setShow] = useState<GitShow | null>(null);
   const [loading, setLoading] = useState(true);
@@ -258,7 +364,7 @@ export function CommitDetailDrawer({
     setLoading(true);
     setError(null);
     void (async () => {
-      const res = await fetchGitShow(repo, sha, undefined, parent);
+      const res = await fetchGitShow(repo, sha, compact ? 1024 : undefined, parent);
       if (cancelled) return;
       setLoading(false);
       if (!res.ok || !res.show) {
@@ -271,7 +377,7 @@ export function CommitDetailDrawer({
     return () => {
       cancelled = true;
     };
-  }, [repo, sha, parent]);
+  }, [repo, sha, parent, compact]);
 
   // ⚠️ 形状要点（2026-12-10 对齐）：committedBy 是名字字符串，结构化署名在 committed / pushed
   const committed = attribution?.committed ?? null;
@@ -294,16 +400,25 @@ export function CommitDetailDrawer({
     <GitModal
       title="提交详情"
       badge={show?.short ?? sha.slice(0, 7)}
-      subtitle={show?.date}
+      subtitle={show ? formatFullTime(show.date) : undefined}
       onClose={onClose}
       width={460}
+      docked={compact}
     >
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读改动…</div>}
       {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
+      {onOpenGithub && <button type="button" className="ghost-btn" onClick={onOpenGithub}>GitHub 概况</button>}
+      {!!tags?.length && (
+        <div className="git-tag-list" aria-label="版本标签">
+          {tags.map((tag) => onOpenTag ? <button key={tag} type="button" className="ghost-btn mono" onClick={() => onOpenTag(tag)}>{tag}</button> : <span key={tag} className="mono">{tag}</span>)}
+        </div>
+      )}
       {show && !loading && (
         <>
+          <Card>
+            <div className="mono" style={{ overflowWrap: 'anywhere', userSelect: 'text' }}>{show.sha}</div>
+          </Card>
           <div>
-            <SectionLabel>提交说明</SectionLabel>
             <Card>
               <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>{show.subject}</div>
               {show.body && (
@@ -319,7 +434,7 @@ export function CommitDetailDrawer({
               <SectionLabel>提交者</SectionLabel>
               <Card>
                 <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
-                  {committedBy ?? '操作者未知'}
+                  {committedBy ?? show.author ?? '未知'}
                 </div>
               </Card>
             </div>
@@ -327,13 +442,14 @@ export function CommitDetailDrawer({
               <SectionLabel>推送者</SectionLabel>
               <Card>
                 <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
-                  {pushedBy ?? (known ? '还没推送' : '没有 UC 推送记录')}
+                  {pushedBy ?? (known ? '还没推送' : '无记录')}
+                  {pushed?.at && <div className="mono" style={{ fontSize: 11 }}>{formatFullTime(pushed.at)}</div>}
                 </div>
               </Card>
             </div>
           </div>
 
-          {show.merge && (show.parentCount ?? 0) > 1 && (
+          {!compact && show.merge && (show.parentCount ?? 0) > 1 && (
             <div>
               <SectionLabel>这是合并提交 · 看哪一边</SectionLabel>
               <div style={{ display: 'flex', gap: 6 }}>
@@ -354,69 +470,73 @@ export function CommitDetailDrawer({
                   另一边的改动
                 </button>
               </div>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
-                合并提交本身没有「唯一的上一版」，所以按相对哪一边来算。
-              </div>
+
             </div>
           )}
 
-          <div>
-            <SectionLabel>改动文件（{files.length}）· 点文件看差异</SectionLabel>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {files.length === 0 && (
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这次提交没有文本改动</div>
-              )}
-              {files.map((f) => (
-                <div key={f.path}>
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    aria-expanded={openFile === f.path}
-                    onClick={() => setOpenFile(openFile === f.path ? null : f.path)}
-                    style={{
-                      width: '100%',
-                      justifyContent: 'flex-start',
-                      textAlign: 'left',
-                      padding: '7px 10px',
-                      fontSize: 12,
-                      fontFamily: 'var(--font-mono, monospace)',
-                    }}
-                  >
-                    {openFile === f.path ? '▾' : '▸'} {f.path}
-                    {f.added + f.removed > 0 && (
-                      <span style={{ marginLeft: 8, color: 'var(--text-muted)' }}>
-                        +{f.added} -{f.removed}
-                      </span>
-                    )}
-                  </button>
-                  {openFile === f.path && (
-                    <pre
-                      className="mono"
-                      style={{
-                        margin: '4px 0 0',
-                        padding: 10,
-                        borderRadius: 'var(--radius-sm)',
-                        background: 'var(--surface-input)',
-                        border: '1px solid var(--hairline)',
-                        fontSize: 11,
-                        lineHeight: 1.5,
-                        overflow: 'auto',
-                        maxHeight: 260,
-                        whiteSpace: 'pre',
-                      }}
-                    >
-                      {f.body || '（没有文本差异）'}
-                    </pre>
+          {compact ? (
+            <button type="button" className="ghost-btn" onClick={onExpand}>查看改动</button>
+          ) : (
+            <>
+              <div>
+                <SectionLabel>改动文件（{files.length}）</SectionLabel>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {files.length === 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这次提交没有文本改动</div>
                   )}
+                  {files.map((f) => (
+                    <div key={f.path}>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        aria-expanded={openFile === f.path}
+                        onClick={() => setOpenFile(openFile === f.path ? null : f.path)}
+                        style={{
+                          width: '100%',
+                          justifyContent: 'flex-start',
+                          textAlign: 'left',
+                          padding: '7px 10px',
+                          fontSize: 12,
+                          fontFamily: 'var(--font-mono, monospace)',
+                        }}
+                      >
+                        {openFile === f.path ? '▾' : '▸'} {f.path}
+                        {f.added + f.removed > 0 && (
+                          <span style={{ marginLeft: 8, color: 'var(--text-muted)' }}>
+                            +{f.added} -{f.removed}
+                          </span>
+                        )}
+                      </button>
+                      {openFile === f.path && (
+                        <pre
+                          className="mono"
+                          style={{
+                            margin: '4px 0 0',
+                            padding: 10,
+                            borderRadius: 'var(--radius-sm)',
+                            background: 'var(--surface-input)',
+                            border: '1px solid var(--hairline)',
+                            fontSize: 11,
+                            lineHeight: 1.5,
+                            overflow: 'auto',
+                            maxHeight: 260,
+                            whiteSpace: 'pre',
+                          }}
+                        >
+                          {f.body || '（没有文本差异）'}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          </div>
+              </div>
 
-          {show.truncated && (
-            <div className="mono" style={{ fontSize: 11, color: 'var(--accent-amber)' }}>
-              ⚠️ 改动有 {show.totalBytes} 字节，这里只显示前 {show.patch.length} 字节（已截断）
-            </div>
+              {show.truncated && (
+                <div className="mono" style={{ fontSize: 11, color: 'var(--accent-amber)' }}>
+                  ⚠️ 改动有 {show.totalBytes} 字节，这里只显示前 {show.patch.length} 字节（已截断）
+                </div>
+              )}
+            </>
           )}
         </>
       )}
@@ -846,8 +966,12 @@ export function ConflictDrawer({
       onNotify(`取消合并失败：${res.error ?? '未知错误'}`);
       return;
     }
+    if (res.result?.aborted === false) {
+      onNotify(res.result.warning || '合并未取消，请检查仓库状态');
+      return;
+    }
     finishedRef.current = true;
-    onNotify('已取消合并，仓库回到合并前');
+    onNotify(res.result?.warning || '已取消合并');
     onResolved();
     onClose();
   };
@@ -1019,6 +1143,8 @@ export function MergeConfirmModal({
   repo,
   source,
   target,
+  targetSha,
+  fromSha,
   actor,
   onClose,
   onMerged,
@@ -1028,6 +1154,8 @@ export function MergeConfirmModal({
   repo: string;
   source: string;
   target: string;
+  targetSha: string;
+  fromSha: string;
   actor?: PanelActor;
   onClose: () => void;
   onMerged: () => void;
@@ -1060,7 +1188,7 @@ export function MergeConfirmModal({
     let cancelled = false;
     setLoading(true);
     void (async () => {
-      const res = await previewGitMerge(repo, source, target);
+      const res = await previewGitMerge(repo, fromSha, target);
       if (cancelled) return;
       setLoading(false);
       if (!res.ok || !res.preview) {
@@ -1077,21 +1205,32 @@ export function MergeConfirmModal({
     return () => {
       cancelled = true;
     };
-  }, [repo, source, target]);
+  }, [repo, fromSha, target]);
+
+  const copy = async () => {
+    if (!actor || working) return;
+    setWorking(true);
+    const result = await cherryPickCommit(repo, targetSha, fromSha, actor.id, actor.name, target);
+    setWorking(false);
+    if (result.code === 'merge-conflict' && result.conflicted) {
+      onConflict(result.conflicted);
+      return;
+    }
+    if (!result.ok) {
+      onNotify(`复制失败：${gitErrorText(result.code, result.error)}`);
+      return;
+    }
+    onNotify(result.result?.cleanupWarning || (result.result?.alreadyApplied
+      ? '目标已包含这次改动，未生成新提交'
+      : `已复制到 ${target}`));
+    onMerged();
+    onClose();
+  };
 
   const confirm = async () => {
-    if (!actor) return;
+    if (!actor || working) return;
     setWorking(true);
-    if (needCheckout) {
-      const co = await checkoutGitBranch(repo, target, actor.id, actor.name);
-      if (!co.ok) {
-        setWorking(false);
-        // dirty-worktree：让用户先提交或暂存，不替他丢改动
-        onNotify(`先切到 ${target} 失败：${gitErrorText(co.code, co.error)}`);
-        return;
-      }
-    }
-    const res = await mergeGit(repo, source, target, actor.id, actor.name);
+    const res = await mergeIntoSelectedTarget(repo, targetSha, fromSha, actor, target);
     setWorking(false);
     if (res.code === 'merge-conflict' && res.conflicted) {
       onConflict(res.conflicted);
@@ -1102,7 +1241,7 @@ export function MergeConfirmModal({
       onNotify(`合并失败：${gitErrorText(res.code, res.error)}`);
       return;
     }
-    onNotify(`已把 ${source} 合进 ${target}（没推送）`);
+    onNotify(mergeOutcomeText(res.result, source, target));
     onMerged();
     onClose();
   };
@@ -1111,7 +1250,7 @@ export function MergeConfirmModal({
     // 居中弹窗（老大 2026-12-09：「弹窗问我是否合并然后取消键跟确定键」）。
     // 壳跟前端已有的居中弹窗一致：backdrop-scrim + blur + glass-island-strong + ghost/primary 按钮。
     <div
-      onClick={onClose}
+      onClick={working ? undefined : onClose}
       style={{
         position: 'fixed',
         inset: 0,
@@ -1149,11 +1288,11 @@ export function MergeConfirmModal({
         {!actor && <NoIdentityNotice />}
         {needCheckout && (
           <div style={{ fontSize: 11.5, color: 'var(--accent-amber)' }}>
-            当前在 {currentBranch}，要先切到 {target} 再合（不替你切；有未提交改动挡住时会让你先处理）。
+            确认后将切到 {target} 并合并。
           </div>
         )}
 
-        {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在算会带进去什么…</div>}
+        {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在生成合并预览…</div>}
         {error && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{error}</div>}
 
         {/* 老大 2026-12-09：「这种就只有几个字的弹窗也没必要用上那么大页面」——
@@ -1169,8 +1308,11 @@ export function MergeConfirmModal({
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="ghost-btn" onClick={onClose}>
+          <button type="button" className="ghost-btn" disabled={working} onClick={onClose}>
             取消
+          </button>
+          <button type="button" className="ghost-btn" disabled={!actor || working} onClick={() => void copy()}>
+            复制这次改动
           </button>
           <button
             type="button"
@@ -1179,7 +1321,7 @@ export function MergeConfirmModal({
             aria-busy={working}
             onClick={() => void confirm()}
           >
-            {working ? '合并中…' : '确定'}
+            {working ? '处理中…' : '合并分支'}
           </button>
         </div>
       </div>
@@ -1414,7 +1556,7 @@ export function SyncDrawer({
 
   const doFetch = async () => {
     setWorking('fetch');
-    const res = await fetchGitRemote(repo);
+    const res = await fetchGitRemote(repo, remoteName);
     setWorking(null);
     if (!res.ok) {
       onNotify(`刷新远端失败：${res.error ?? '未知错误'}`);
@@ -1431,7 +1573,7 @@ export function SyncDrawer({
       return;
     }
     setWorking('pull');
-    const res = await pullGit(repo, actor.id, actor.name);
+    const res = await pullGit(repo, actor.id, actor.name, remoteName);
     setWorking(null);
     if (res.code === 'diverged' && res.diverged) {
       setDiverged({ ahead: res.diverged.ahead, behind: res.diverged.behind });
@@ -1743,7 +1885,7 @@ export function MergeIntoCommitModal({
       return;
     }
     if (res.result?.alreadyApplied) {
-      onNotify('这一笔的改动已经在目标里了，没有新建分支也没提交');
+      onNotify(res.result.cleanupWarning || '目标已包含这次改动，未生成新提交');
       onMerged();
       onClose();
       return;
@@ -1781,6 +1923,7 @@ export function MergeIntoCommitModal({
       badgeTone="amber"
       subtitle={`${source} → ${targetShort}`}
       onClose={onClose}
+      dismissable={!working}
     >
       {!actor && <NoIdentityNotice />}
       <Card>
@@ -1835,11 +1978,12 @@ export function MergeIntoCommitModal({
  */
 export function CompareCommitsModal({
   repo,
-  aSha,
-  bSha,
-  aLabel,
-  bLabel,
+  aSha: firstSha,
+  bSha: secondSha,
+  aLabel: firstLabel,
+  bLabel: secondLabel,
   actor,
+  canWrite,
   tipsAt,
   onClose,
   onMerged,
@@ -1853,14 +1997,15 @@ export function CompareCommitsModal({
   aLabel: string;
   bLabel: string;
   actor?: PanelActor;
+  canWrite: boolean;
   /** B 那个提交上有哪些本地分支末端（多于一条必须让用户选，#4777③） */
   tipsAt?: (sha: string) => string[];
   onClose: () => void;
   onMerged: () => void;
-  onConflict: (files: string[]) => void;
+  onConflict: (files: string[], source: string, target: string) => void;
   onNotify: (msg: string) => void;
 }) {
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [diff, setDiff] = useState<{
     files: { path: string; oldPath: string | null; status?: string }[];
@@ -1868,11 +2013,18 @@ export function CompareCommitsModal({
     truncated: boolean;
   } | null>(null);
   const [working, setWorking] = useState(false);
+  const [reverse, setReverse] = useState(false);
+  const [operation, setOperation] = useState<'compare' | 'merge' | 'copy' | null>(null);
+  const [aSha, bSha] = reverse ? [secondSha, firstSha] : [firstSha, secondSha];
+  const [aLabel, bLabel] = reverse ? [secondLabel, firstLabel] : [firstLabel, secondLabel];
   const bTips = tipsAt ? tipsAt(bSha) : [];
   const [chosenTip, setChosenTip] = useState('');
+  const targetBranch = bTips.includes(chosenTip) ? chosenTip : bTips.length === 1 ? bTips[0] : undefined;
 
   useEffect(() => {
+    if (operation !== 'compare') return;
     let cancelled = false;
+    setDiff(null);
     setLoading(true);
     setError(null);
     void (async () => {
@@ -1888,27 +2040,32 @@ export function CompareCommitsModal({
     return () => {
       cancelled = true;
     };
-  }, [repo, aSha, bSha]);
+  }, [repo, aSha, bSha, operation]);
 
   /** 复制改动：真 cherry-pick，只复制 A 这一笔 */
   const pick = async () => {
-    if (!actor || working) return;
+    if (!canWrite || !actor || working) return;
     setWorking(true);
-    const r = await cherryPickCommit(repo, bSha, aSha, actor.id, actor.name);
+    const r = await cherryPickCommit(repo, bSha, aSha, actor.id, actor.name, targetBranch);
     setWorking(false);
     if (!r.ok) {
       if (r.code === 'merge-conflict' && r.conflicted) {
         onNotify('复制改动有冲突，逐个文件解（解完点「完成合并」提交这一笔）');
-        onConflict(r.conflicted);
+        onConflict(r.conflicted, aLabel, targetBranch || bLabel);
         return;
       }
       onNotify(`复制改动失败：${gitErrorText(r.code, r.error)}`);
       return;
     }
-    const branch = r.result?.newBranch ?? '';
+    if (r.result?.alreadyApplied) {
+      onNotify(r.result.cleanupWarning || '目标已包含这次改动，未生成新提交');
+      onClose();
+      return;
+    }
+    const branch = r.result?.targetBranch ?? r.result?.newBranch ?? '';
     onNotify(
       branch
-        ? `已把 ${aLabel} 这一笔复制到新分支 ${branch}（原分支没动）`
+        ? `已把 ${aLabel} 这一笔复制到 ${branch}`
         : `已把 ${aLabel} 这一笔复制过去`,
     );
     onMerged();
@@ -1916,20 +2073,19 @@ export function CompareCommitsModal({
   };
 
   const merge = async () => {
-    if (!actor || working) return;
+    if (!canWrite || !actor || working) return;
     // 多条分支同指 B：必须用户先选一条（后端也会拒 ambiguous-target）
-    if (bTips.length > 1 && !chosenTip) {
+    if (bTips.length > 1 && !targetBranch) {
       onNotify(`B 上有 ${bTips.length} 条分支末端（${bTips.join('、')}），先选一条再合`);
       return;
     }
     setWorking(true);
-    const explicit = chosenTip || (bTips.length === 1 ? bTips[0] : undefined);
-    const r = await mergeGitIntoCommit(repo, bSha, aLabel, actor.id, actor.name, explicit);
+    const r = await mergeIntoSelectedTarget(repo, bSha, aSha, actor, targetBranch);
     setWorking(false);
     if (!r.ok) {
       if (r.code === 'merge-conflict' && r.conflicted) {
         onNotify('合并有冲突，逐个文件解（解完点「完成合并」才生成新分支上的合并提交）');
-        onConflict(r.conflicted);
+        onConflict(r.conflicted, aLabel, targetBranch || bLabel);
         return;
       }
       onNotify(`合并失败：${gitErrorText(r.code, r.error)}`);
@@ -1942,16 +2098,23 @@ export function CompareCommitsModal({
 
   return (
     <GitModal
-      title="对比两个提交"
+      title={operation === 'compare' ? '对比提交' : operation === 'copy' ? '复制改动' : operation === 'merge' ? '合并分支' : '已选两个提交'}
+      width={operation === 'compare' ? 760 : 380}
+      dismissable={!working}
       badge={`${aLabel} → ${bLabel}`}
       badgeTone="amber"
       subtitle={repo}
       onClose={onClose}
     >
-      {!actor && <NoIdentityNotice />}
-      {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读差异…</div>}
-      {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
-      {diff && (
+      {operation !== null && operation !== 'compare' && !actor && <NoIdentityNotice />}
+      {operation !== null && <button type="button" className="ghost-btn" disabled={working} onClick={() => setOperation(null)}>返回操作</button>}
+      {operation && <button type="button" className="ghost-btn" disabled={working} onClick={() => {
+        setReverse((value) => !value);
+        setChosenTip('');
+      }}>交换来源与目标</button>}
+      {operation === 'compare' && loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读差异…</div>}
+      {operation === 'compare' && error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
+      {operation === 'compare' && diff && (
         <>
           <Card>
             <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 6 }}>
@@ -1978,10 +2141,10 @@ export function CompareCommitsModal({
       )}
 
       {/* 多条分支同指 B：让用户明确选一条，不替他猜（#4777③） */}
-      {bTips.length > 1 && (
+      {(operation === 'merge' || operation === 'copy') && bTips.length > 1 && (
         <Card>
           <div style={{ fontSize: 12, color: 'var(--accent-amber)', marginBottom: 6 }}>
-            B 上有 {bTips.length} 条分支末端：{bTips.join('、')}。先选一条作为合并目标。
+            选择目标分支
           </div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {bTips.map((t) => (
@@ -1990,6 +2153,8 @@ export function CompareCommitsModal({
                 type="button"
                 className={chosenTip === t ? 'primary-btn' : 'ghost-btn'}
                 style={{ fontSize: 11.5, padding: '3px 10px' }}
+                disabled={working}
+                aria-pressed={chosenTip === t}
                 onClick={() => setChosenTip(t)}
               >
                 {t}
@@ -1999,33 +2164,28 @@ export function CompareCommitsModal({
         </Card>
       )}
 
-      <div style={{ display: 'flex', gap: 8, marginTop: 'auto' }}>
-        <button type="button" className="ghost-btn" disabled={working} onClick={onClose} style={{ flex: 1 }}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="ghost-btn"
-          disabled={!actor || working}
-          aria-busy={working}
-          onClick={() => void pick()}
-          style={{ flex: 1 }}
-          title={`只复制 ${aLabel} 这一个提交（真 cherry-pick），不合并整条分支`}
-        >
-          复制改动
-        </button>
-        <button
-          type="button"
-          className="primary-btn"
-          disabled={!actor || working || (bTips.length > 1 && !chosenTip)}
-          aria-busy={working}
-          onClick={() => void merge()}
-          style={{ flex: 2 }}
-          title={`把 ${aLabel} 合到 ${bLabel}：目标是分支末端就普通合并，是历史提交才新建本地分支（不改原分支）`}
-        >
-          {working ? '合并中…' : `把 ${aLabel} 合到 ${bLabel}`}
-        </button>
-      </div>
+      {(operation === 'merge' || operation === 'copy') && (
+        <Card>
+          <strong>{operation === 'copy' ? '确认复制这次改动' : '确认合并分支'}</strong>
+          <p>{aLabel} → {targetBranch || bLabel}</p>
+          {!targetBranch && bTips.length === 0 && <p>从目标提交创建本地分支。</p>}
+          {targetBranch && <p>必要时会切到 {targetBranch}。</p>}
+          <button type="button" className="primary-btn"
+            disabled={!canWrite || !actor || working || (bTips.length > 1 && !targetBranch)}
+            onClick={() => void (operation === 'copy' ? pick() : merge())}>确认</button>
+        </Card>
+      )}
+
+      {!operation && (
+        <div className="git-compare-actions">
+          <button type="button" className="primary-btn" onClick={() => setOperation('compare')}>对比</button>
+          <button type="button" className="ghost-btn" disabled={!canWrite}
+            title={canWrite ? undefined : '先选择此仓库'} onClick={() => setOperation('merge')}>合并</button>
+          <button type="button" className="ghost-btn" disabled={!canWrite}
+            title={canWrite ? undefined : '先选择此仓库'} onClick={() => setOperation('copy')}>复制改动</button>
+          <button type="button" className="ghost-btn" onClick={onClose}>取消</button>
+        </div>
+      )}
     </GitModal>
   );
 }
@@ -2063,20 +2223,19 @@ export function MergeToModal({
   const [target, setTarget] = useState('');
   const [working, setWorking] = useState(false);
   const value = target.trim();
-  // 用户输入的是分支名时直接当显式分支；是哈希时才需要看有没有歧义
-  const tips = tipsAt && value.length >= 4 && !value.includes('/') ? tipsAt(value) : [];
+  const tips = value ? tipsAt?.(value) ?? [] : [];
   const needsChoice = tips.length > 1;
   const [chosen, setChosen] = useState('');
   useEffect(() => {
     setChosen('');
   }, [value]);
-  const canSubmit = !!actor && value.length >= 4 && !working && (!needsChoice || !!chosen);
+  const explicit = chosen || (tips.length === 1 ? tips[0] : undefined);
+  const canSubmit = !!actor && !!value && !working && (!needsChoice || tips.includes(chosen));
 
   const submit = async () => {
     if (!canSubmit) return;
     setWorking(true);
-    const explicit = chosen || (tips.length === 1 ? tips[0] : undefined);
-    const r = await mergeGitIntoCommit(repo, value, source, actor!.id, actor!.name, explicit);
+    const r = await mergeIntoSelectedTarget(repo, value, source, actor!, explicit);
     setWorking(false);
     if (!r.ok) {
       if (r.code === 'merge-conflict' && r.conflicted) {
@@ -2093,7 +2252,7 @@ export function MergeToModal({
   };
 
   return (
-    <GitModal title="合并到指定提交" badge={source} badgeTone="amber" subtitle={repo} onClose={onClose}>
+    <GitModal title="合并到指定提交" dismissable={!working} badge={source} badgeTone="amber" subtitle={repo} onClose={onClose}>
       {!actor && <NoIdentityNotice />}
       <Card>
         <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 8 }}>
@@ -2102,7 +2261,8 @@ export function MergeToModal({
         <input
           value={target}
           onChange={(e) => setTarget(e.target.value)}
-          placeholder="提交哈希或分支名（至少 4 位）"
+          aria-label="目标提交或分支"
+          placeholder="提交哈希或分支名"
           onKeyDown={(e) => {
             if (e.key === 'Enter') void submit();
           }}
@@ -2118,7 +2278,7 @@ export function MergeToModal({
           }}
         />
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 8, lineHeight: 1.6 }}>
-          落到历史提交上会另建一条本地分支再合并，原分支和它后面的提交不动；不推送。
+          {explicit ? `确认后将在 ${explicit} 上合并，必要时先切换分支。` : '合入历史提交时将另建本地分支。'}
         </div>
         {/* 多条分支同指这个提交：让用户明确选一条，不替他猜（#4777③） */}
         {needsChoice && (

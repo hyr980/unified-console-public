@@ -2,6 +2,14 @@
 
 这里区分当前 4.0 的依赖、仍保留在源码中的移植，以及旧版的历史致谢。感谢这些项目和作者。版本以仓库锁文件为准；下面是主要依赖和来源，不是完整的安装包物料清单。
 
+## Git 画布设计参考
+
+- [React Flow / xyflow](https://github.com/xyflow/xyflow/tree/main/packages/react)（MIT），参考画布平移、缩放和拖动阈值的交互设计。
+- [D3 Zoom](https://github.com/d3/d3/blob/main/docs/d3-zoom.md)，参考以指针为锚点缩放及区分点击与拖动。
+
+- [GitGraph.js](https://github.com/nicoespeon/gitgraph.js)，参考提交图中的分支泳道与合并关系。
+- [React Flow 自定义连线教程](https://reactflow.dev/learn/customization/custom-edges)与[图交互设计参考](https://github.com/cheneeheng/agent-skills/blob/main/plugins/ceh-web-frontend/skills/visualize-graph-cytoscape/SKILL.md)，参考连线分层及命中范围。
+
 ## 当前 4.0：主要依赖
 
 | 组件 | 已锁定版本 | 在统一控制台里做什么 | 上游声明 |

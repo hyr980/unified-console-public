@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BLOCK_HEADER_H,
   DRAG_BRANCH_THRESHOLD,
   NODE_R,
   branchStateSuffix,
+  commitEdgePath,
   formatFullTime,
   nodeStateColor,
-  nodeStateLabel,
+  commitHitLimits,
+  commitHitRadius,
   uncommittedNodePosition,
   type CanvasRepoBlock,
+  type RepoOrigin,
 } from './gitCanvasLayout';
-import { advanceSpring, type SpringMotion } from './graphPhysics';
-import { buttonScale, centerOn, fitRect, isRectVisible, zoomAt } from './gitCanvasCamera';
+import { ZOOM_MAX, ZOOM_MIN, buttonScale, centerOn, fitRect, isRectVisible, zoomAt, type Viewport } from './gitCanvasCamera';
 import { pickFolder } from '../api/client';
 import type { GitAttributionBySha } from '../api/types';
 
@@ -82,16 +84,15 @@ export interface DragState {
 }
 
 interface GitCanvasProps {
+  hasDockedDetail?: boolean;
   blocks: CanvasRepoBlock[];
   /** 归因：谁提交的、谁推送的（悬浮提示用） */
-  attributionBySha: Record<string, GitAttributionBySha>;
-  selectedSha: string | null;
+  attributionFor: (repo: string, sha: string) => GitAttributionBySha | undefined;
+  selectedCommit: { repo: string; sha: string } | null;
   onSelect: (repo: string, sha: string) => void;
-  onOpenCommit: (repo: string, sha: string) => void;
+  onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
   onOpenUncommitted: (repo: string) => void;
-  onDragStart: (d: DragState) => void;
-  onDragMove: (d: DragState) => void;
-  onDragEnd: () => void;
+  onDragEnd: (drop: DragState | null) => void;
   /**
    * 切分支（任务二，2026-12-09）。
    *
@@ -114,6 +115,9 @@ interface GitCanvasProps {
   /** 点纯远端块的节点：打开外部仓库独立画布（#4720） */
   onOpenRemote?: (owner: string, name: string) => void;
   /** 右键「合并到…」：把该节点所属分支合到用户输入的提交（#4751） */
+  onCreateTag?: (repo: string, sha: string) => void;
+  onOpenTag?: (repo: string, tag: string) => void;
+  canOpenTag?: (repo: string) => boolean;
   onMergeTo?: (repo: string, sourceBranch: string) => void;
   /** Shift+点第二个节点：进入对比/合并（#4751） */
   onShiftSelect?: (repo: string, sha: string) => void;
@@ -136,9 +140,9 @@ interface GitCanvasProps {
    * `anchorX` 是右键位置的世界 x —— 定案第 1 节「从右键位置向右展开」，
    * 新块从那儿往右摆（不压已有块）。
    */
-  onAddRepo: (path: string, anchorX: number) => void;
+  onAddRepo: (path: string, anchor: RepoOrigin) => void;
   /** 空白处右键「新建 Git 仓库」：外层拿路径去 init 并登记（画布不碰后端） */
-  onCreateRepo: (path: string, anchorX: number) => void;
+  onCreateRepo: (path: string, anchor: RepoOrigin) => void;
   /** 空白处右键「扫描本地仓库」：外层拿起点目录去扫 */
   onScanRoot: (root: string, anchorX: number) => void;
   /**
@@ -190,14 +194,13 @@ export function parseRemotePath(path: string): { owner: string; name: string } |
  * 老大明确「节点漂移就不要」。固定轨道、左旧右新、连线按真实父提交关系。
  */
 export function GitCanvas({
+  hasDockedDetail = false,
   blocks,
-  attributionBySha,
-  selectedSha,
+  attributionFor,
+  selectedCommit,
   onSelect,
   onOpenCommit,
   onOpenUncommitted,
-  onDragStart,
-  onDragMove,
   onDragEnd,
   onCheckoutBranch,
   onPushBranch,
@@ -205,6 +208,9 @@ export function GitCanvas({
   pushDisabledReason,
   onOpenRemote,
   onMergeTo,
+  onCreateTag,
+  onOpenTag,
+  canOpenTag,
   onShiftSelect,
   resolveActorName,
   onAddRepo,
@@ -219,19 +225,22 @@ export function GitCanvas({
   const [view, setView] = useState({ zoom: 0.62, x: 16, y: 96 });
   const [hover, setHover] = useState<{ repo: string; sha: string; cx: number; cy: number } | null>(null);
   // 右键节点弹的切分支菜单（任务二）。null = 没开。
+  const branchMenuOrigin = useRef<SVGElement | null>(null);
   const [branchMenu, setBranchMenu] = useState<{ repo: string; sha: string; x: number; y: number } | null>(null);
   const panRef = useRef<{ sx: number; sy: number; vx: number; vy: number } | null>(null);
   const dragRef = useRef<DragState | null>(null);
+  const suppressNodeClick = useRef(false);
 
   // ── 整仓平移（定案第 1 节）──────────────────────────────────────────────
   //
   // 「长按拖动则整仓平移，节点、连线和标签相对位置不变，松手保留新位置，不改 Git」。
-  // 所以偏移量存在画布这一层（世界坐标），渲染时加到 block.x / block.y 上，
+  // 记录绝对世界坐标，使后续的自动布局无法挪动用户手动摆好的仓库。
   // 块内部的东西一律不动 —— 相对位置天然不变。
-  /** 仓库路径 → 用户拖出来的偏移（世界坐标）。没拖过的不在里面。 */
-  const [repoOffset, setRepoOffset] = useState<Record<string, { x: number; y: number }>>({});
+  /** 用户手动摆放的仓库位置。 */
+  const cameraAnimationRef = useRef(0);
+  const [repoLocations, setRepoLocations] = useState<Record<string, { x: number; y: number }>>({});
   /** 正在长按拖动的仓库。null = 没在拖。 */
-  const repoDragRef = useRef<{ path: string; sx: number; sy: number; ox: number; oy: number; active: boolean } | null>(null);
+  const repoDragRef = useRef<{ path: string; sx: number; sy: number; ox: number; oy: number; active: boolean; moved: boolean; manualOrigin?: RepoOrigin } | null>(null);
   /** 长按计时器：按住够久才算「长按拖动」，否则算单击（展开简要信息）。 */
   const longPressRef = useRef<number | null>(null);
   /** 单击仓库名展开的简要信息（定案第 1 节「单击展开简要信息，详情在侧栏」）。 */
@@ -240,42 +249,14 @@ export function GitCanvas({
   // ── 聚焦 / 锁定（定案第 1 节）──────────────────────────────────────────
   /** 聚焦的仓库：镜头居中 + 缩放到刚好看全，其他仓库变灰。null = 没聚焦。 */
   const [focusRepo, setFocusRepo] = useState<string | null>(null);
-  /** 聚焦后鼠标旁浮出的两个按钮的位置（屏幕坐标）。null = 不显示。 */
-  const [focusBtns, setFocusBtns] = useState<{ x: number; y: number } | null>(null);
   /** 空白处右键菜单。wx/wy 是右键位置的世界坐标（「从右键位置向右展开」要用）。 */
-  const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; wx: number; wy: number } | null>(null);
+  const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; wx: number; wy: number; locateOnly?: boolean } | null>(null);
 
-  // ── 拖拽手感（老大 2026-12-09 定案）────────────────────────────────────
-  //
-  // 阶段一「跟手」：按住节点在一定范围内拖，原节点跟着鼠标走；松手弹回去，弹弹弹。
-  // 阶段二「拉出分支」：拖过阈值，原节点弹回去（同样是物理模拟），鼠标底下出一个虚节点
-  //   跟着鼠标；松手才弹「确定新建分支」。
-  //
-  // 弹簧直接复用向量图谱那套 `advanceSpring`（frequency 25 / damping 0.69，跟它松手一样）。
-  /** 被拖节点的**视觉**位置（画布世界坐标）。逻辑位置永远不动，动的只是画面。 */
-  const [dragVis, setDragVis] = useState<{ repo: string; sha: string; x: number; y: number } | null>(null);
-  /** 阶段二的虚节点：跟着鼠标（画布世界坐标），记着它是从哪个节点拉出来的 */
-  const [ghost, setGhost] = useState<{ x: number; y: number; fromRepo: string; fromSha: string } | null>(null);
-  const springRef = useRef<{
-    repo: string;
-    sha: string;
-    home: { x: number; y: number };
-    motion: SpringMotion;
-    last: number;
+  // A drag preview never changes the commit positions.
+  const [ghost, setGhost] = useState<{
+    x: number; y: number; fromRepo: string; fromSha: string;
+    targetRepo?: string; targetSha?: string; hint: string; blocked: boolean;
   } | null>(null);
-  const [springOn, setSpringOn] = useState(false);
-  /** 阶段：跟手 / 已经拉出虚节点 */
-  const phaseRef = useRef<'idle' | 'follow' | 'ghost'>('idle');
-  /** 抓的时候节点中心跟鼠标的偏移（不让节点在按下的瞬间跳一下） */
-  const grabOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
-  /** 鼠标速度（松手时带给弹簧，才有「甩出去再弹回来」的手感） */
-  const pointerMotionRef = useRef<{ x: number; y: number; vx: number; vy: number; time: number }>({
-    x: 0,
-    y: 0,
-    vx: 0,
-    vy: 0,
-    time: 0,
-  });
   /** blocks 走 ref 读：window 监听只装一次，不能跟着 blocks 反复重装 */
   const blocksRef = useRef(blocks);
   blocksRef.current = blocks;
@@ -289,7 +270,7 @@ export function GitCanvas({
    */
   const graphOrigin = useCallback((repo: string) => {
     const wrap = wrapRef.current;
-    const svg = wrap?.querySelector<SVGSVGElement>(`[data-block-path="${CSS.escape(repo)}"] svg`);
+    const svg = wrap?.querySelector<SVGSVGElement>(`[data-block-path="${CSS.escape(repo)}"] .git-repo-graph`);
     if (!wrap || !svg) return null;
     const wr = wrap.getBoundingClientRect();
     const r = svg.getBoundingClientRect();
@@ -309,66 +290,6 @@ export function GitCanvas({
     return { x: origin.x + p.x, y: origin.y + p.y };
   }, [graphOrigin]);
 
-  /** 从当前位置弹回家。已经在家里就什么都不做（顺手把视觉位置清掉，别让它一直挂着）。 */
-  const startRebound = useCallback((repo: string, sha: string, vx: number, vy: number) => {
-    const home = homeOf(repo, sha);
-    const cur = dragVisRef.current;
-    if (!home || !cur) return;
-    if (Math.abs(cur.x - home.x) < 0.01 && Math.abs(cur.y - home.y) < 0.01 && vx === 0 && vy === 0) {
-      setDragVis(null);
-      return;
-    }
-    springRef.current = {
-      repo,
-      sha,
-      home,
-      motion: { x: cur.x, y: cur.y, vx, vy },
-      last: performance.now(),
-    };
-    setSpringOn(true);
-  }, [homeOf]);
-
-  const dragVisRef = useRef(dragVis);
-  dragVisRef.current = dragVis;
-
-  // 弹簧动画：只在真有节点在弹的时候跑 rAF
-  useEffect(() => {
-    if (!springOn) return;
-    let raf = 0;
-    const tick = () => {
-      const s = springRef.current;
-      if (!s) {
-        setSpringOn(false);
-        return;
-      }
-      const now = performance.now();
-      const dt = Math.max(0, (now - s.last) / 1000);
-      s.last = now;
-      advanceSpring(s.motion, s.home.x, s.home.y, dt, 25, 0.69);
-      const stopped =
-        Math.hypot(s.motion.x - s.home.x, s.motion.y - s.home.y) < 0.12 &&
-        Math.hypot(s.motion.vx, s.motion.vy) < 2;
-      if (stopped) {
-        springRef.current = null;
-        setDragVis(null);
-        setSpringOn(false);
-        return;
-      }
-      setDragVis({ repo: s.repo, sha: s.sha, x: s.motion.x, y: s.motion.y });
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [springOn]);
-
-  // ⚠️ 冲突方框与节点抖动已整块删除（dot #4653 / #4709）：
-  //    「有冲突直接弹窗」「旧方框抖动废除」。冲突由 GitPage 直接弹 ConflictDrawer
-  //    （逐处选 A / 选 B / 自己改），画布上不再画框、不再抖、不再锁节点。
-
-  const applyTransform = useCallback((v: { zoom: number; x: number; y: number }) => {
-    setView(v);
-  }, []);
-
   // 切分支菜单：Esc / 点外面关掉（跟全局 CustomContextMenu 一个口径）。
   // ⚠️ 菜单自己 onPointerDown stopPropagation，所以点菜单项不会把菜单关掉。
   useEffect(() => {
@@ -377,6 +298,7 @@ export function GitCanvas({
       if (e.key === 'Escape') {
         e.preventDefault();
         setBranchMenu(null);
+        branchMenuOrigin.current?.focus();
       }
     };
     const onDown = () => setBranchMenu(null);
@@ -408,17 +330,55 @@ export function GitCanvas({
     (path: string) => {
       const b = blocksRef.current.find((x) => x.path === path);
       if (!b) return null;
-      const off = repoOffsetRef.current[path] ?? { x: 0, y: 0 };
-      return { x: b.x + off.x, y: b.y + off.y, width: b.width, height: b.height };
+      const origin = repoLocationsRef.current[path] ?? b;
+      return { x: origin.x, y: origin.y, width: b.width, height: b.height };
     },
     [],
   );
 
   /** 视口尺寸（从 DOM 量，不猜常量）。 */
-  const viewportOf = useCallback(() => {
+  const viewportOf = useCallback((): Viewport => {
     const rect = wrapRef.current?.getBoundingClientRect();
-    return rect ? { width: rect.width, height: rect.height } : { width: 1200, height: 800 };
+    if (!rect) return { width: 1200, height: 800 };
+    const docked = wrapRef.current?.closest('[data-git-page]')?.querySelector('[data-git-docked]');
+    const side = docked?.getBoundingClientRect();
+    const top = Math.min(72, rect.height / 4);
+    const right = side ? Math.max(rect.left + rect.width / 2, side.left - 12) : rect.right;
+    return { top, width: right - rect.left, height: Math.max(1, rect.height - top - 44) };
   }, []);
+
+  const moveCamera = useCallback((destination: { zoom: number; x: number; y: number }) => {
+    cancelAnimationFrame(cameraAnimationRef.current);
+    if (document.documentElement.classList.contains('animations-off')) {
+      setView(destination);
+      return;
+    }
+    const start = performance.now();
+    const origin = viewRef.current;
+    const tick = (now: number) => {
+      const elapsed = Math.min(1, (now - start) / 220);
+      if (elapsed === 1 || document.documentElement.classList.contains('animations-off')) {
+        setView(destination);
+        return;
+      }
+      const progress = 1 - Math.pow(1 - elapsed, 3);
+      setView({
+        x: origin.x + (destination.x - origin.x) * progress,
+        y: origin.y + (destination.y - origin.y) * progress,
+        zoom: origin.zoom + (destination.zoom - origin.zoom) * progress,
+      });
+      cameraAnimationRef.current = requestAnimationFrame(tick);
+    };
+    cameraAnimationRef.current = requestAnimationFrame(tick);
+  }, []);
+
+  useEffect(() => () => cancelAnimationFrame(cameraAnimationRef.current), []);
+
+  function zoomFromCenter(factor: number) {
+    const viewport = viewportOf();
+    moveCamera(zoomAt(viewRef.current, factor, (viewport.left ?? 0) + viewport.width / 2,
+      (viewport.top ?? 0) + viewport.height / 2));
+  }
 
   /**
    * 「定位」：镜头把某个世界点挪到正中，**缩放不变**（定案第 1 节）。
@@ -426,9 +386,9 @@ export function GitCanvas({
    */
   const locatePoint = useCallback(
     (wx: number, wy: number) => {
-      setView((v) => centerOn({ x: wx, y: wy }, v.zoom, viewportOf()));
+      moveCamera(centerOn({ x: wx, y: wy }, viewRef.current.zoom, viewportOf()));
     },
-    [viewportOf],
+    [moveCamera, viewportOf],
   );
 
   /** 定位「当前提交」：把该仓库当前分支末端那颗节点挪到正中。 */
@@ -465,24 +425,31 @@ export function GitCanvas({
       if (!rect) return;
       const vp = viewportOf();
       const v = fitRect(rect, vp);
-      setView(v);
       setFocusRepo(path);
-      setFocusBtns(null);
-      if (!isRectVisible(v, rect, vp)) {
-        onNotify?.(`这个仓库太宽了，缩到最小也看不全 —— 横向滚或用「定位当前提交」跳过去`);
+      if (isRectVisible(v, rect, vp)) {
+        moveCamera(v);
+        return;
+      }
+      const block = blocksRef.current.find((item) => item.path === path);
+      const tip = block?.branches.find((branch) => !branch.remote && branch.name === block.branch);
+      const position = tip ? homeOf(path, tip.head) : null;
+      if (position) {
+        moveCamera(centerOn(position, v.zoom, vp));
+        onNotify?.('仓库较长，已聚焦当前提交');
+      } else {
+        moveCamera(v);
       }
     },
-    [blockRect, onNotify, viewportOf],
+    [blockRect, homeOf, moveCamera, onNotify, viewportOf],
   );
 
   /** 退出聚焦：恢复其他仓库颜色、收起按钮。缩放和位置不动。 */
   const exitFocus = useCallback(() => {
     setFocusRepo(null);
-    setFocusBtns(null);
   }, []);
 
-  const repoOffsetRef = useRef(repoOffset);
-  repoOffsetRef.current = repoOffset;
+  const repoLocationsRef = useRef(repoLocations);
+  repoLocationsRef.current = repoLocations;
 
   // 拖空白平移
   //
@@ -491,6 +458,7 @@ export function GitCanvas({
   //    左键留给「点空白退出聚焦 / 收菜单」。
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 1) {
+      cancelAnimationFrame(cameraAnimationRef.current);
       // 中键默认是浏览器自动滚动，不拦住会跳
       e.preventDefault();
       panRef.current = { sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
@@ -518,8 +486,8 @@ export function GitCanvas({
   // 所以最新的 view / 回调都走 ref 读，不进依赖数组。
   const viewRef = useRef(view);
   viewRef.current = view;
-  const cbRef = useRef({ onDragStart, onDragMove, onDragEnd, toWorld, startRebound });
-  cbRef.current = { onDragStart, onDragMove, onDragEnd, toWorld, startRebound };
+  const cbRef = useRef({ onDragEnd, toWorld });
+  cbRef.current = { onDragEnd, toWorld };
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -527,21 +495,13 @@ export function GitCanvas({
       // 松手保留新位置，所以直接把偏移写进 repoOffset；块内部相对位置不动。
       const rd = repoDragRef.current;
       if (rd) {
-        const moved = Math.hypot(e.clientX - rd.sx, e.clientY - rd.sy);
-        // 还没到长按时长、也没挪开：先不动（等长按计时器或超过阈值）
-        if (!rd.active && moved < 6) return;
-        if (!rd.active) {
-          // 挪开了就算拖动（不用等长按计时器），顺手把定时器收掉
-          if (longPressRef.current !== null) {
-            window.clearTimeout(longPressRef.current);
-            longPressRef.current = null;
-          }
-          rd.active = true;
-        }
+        if (!rd.active) return;
         const v = viewRef.current;
         const dx = (e.clientX - rd.sx) / v.zoom;
         const dy = (e.clientY - rd.sy) / v.zoom;
-        setRepoOffset((prev) => ({ ...prev, [rd.path]: { x: rd.ox + dx, y: rd.oy + dy } }));
+        if (!rd.moved && Math.hypot(e.clientX - rd.sx, e.clientY - rd.sy) < 4) return;
+        rd.moved = true;
+        setRepoLocations((prev) => ({ ...prev, [rd.path]: { x: rd.ox + dx, y: rd.oy + dy } }));
         return;
       }
       // ⚠️ 必须在判断时就把 pan 快照读出来：setView 的 updater 是**异步**执行的，
@@ -558,69 +518,50 @@ export function GitCanvas({
       const d = dragRef.current;
       if (!d) return;
 
-      const w = cbRef.current.toWorld(e.clientX, e.clientY);
-      const now = performance.now();
-
-      // 记鼠标速度（跟 graphPhysics.movePinned 同一套平滑），松手时带给弹簧
-      const pm = pointerMotionRef.current;
-      const dt = (now - pm.time) / 1000;
-      if (dt >= 0.004) {
-        const gain = 1 - Math.exp(-dt / 0.022);
-        const dx = e.clientX - pm.x;
-        const dy = e.clientY - pm.y;
-        const scale = Math.min(1 / dt, 1400 / Math.max(1, Math.hypot(dx, dy)));
-        pm.vx += (dx * scale - pm.vx) * gain;
-        pm.vy += (dy * scale - pm.vy) * gain;
-        pm.x = e.clientX;
-        pm.y = e.clientY;
-        pm.time = now;
-      }
-
       const moved = Math.hypot(e.clientX - d.fromX, e.clientY - d.fromY);
-
-      // ── 阶段一：还在范围内 → 原节点跟着鼠标走 ──
-      if (moved <= DRAG_BRANCH_THRESHOLD) {
-        if (phaseRef.current === 'follow') {
-          setDragVis({
-            repo: d.fromRepo,
-            sha: d.fromSha,
-            x: w.x + grabOffsetRef.current.x,
-            y: w.y + grabOffsetRef.current.y,
-          });
-        }
-        return;
-      }
-
-      // ── 阶段二：拖过阈值 → 原节点弹回去，鼠标底下出虚节点 ──
-      if (phaseRef.current === 'follow') {
-        phaseRef.current = 'ghost';
-        // 弹回时带上鼠标速度（跟向量图谱松手一样：0.85 的动量）
-        const carry = 0.85 * Math.exp(-Math.max(0, now - pm.time) / 32);
-        cbRef.current.startRebound(d.fromRepo, d.fromSha, pm.vx * carry, pm.vy * carry);
-      }
+      if (!d.moved && moved < 6) return;
+      const w = cbRef.current.toWorld(e.clientX, e.clientY);
 
       // 找鼠标下的节点（merge 目标）
       const el = document.elementFromPoint(e.clientX, e.clientY);
       const nodeEl = el?.closest('[data-node-sha]') as HTMLElement | null;
       const targetSha = nodeEl?.dataset.nodeSha;
       const targetRepo = nodeEl?.dataset.nodeRepo;
-      const hit = targetSha && targetSha !== d.fromSha;
+      const hit = targetSha && (targetRepo !== d.fromRepo || targetSha !== d.fromSha);
+      const onAnotherRepo = blocksRef.current.some((block) => {
+        if (block.path === d.fromRepo) return false;
+        const origin = repoLocationsRef.current[block.path] ?? block;
+        const x = w.x - origin.x;
+        const y = w.y - origin.y;
+        return x >= 0 && y >= 0 && x <= block.width && y <= block.height;
+      });
+      const opensBranch = !nodeEl && !onAnotherRepo && e.clientY - d.fromY > DRAG_BRANCH_THRESHOLD &&
+        !el?.closest('button, input, [role="menu"], [role="dialog"]');
+      const hint = hit
+        ? (targetRepo === d.fromRepo ? '选择合并或复制改动' : '不能跨仓库操作')
+        : (onAnotherRepo ? '不能跨仓库操作' : opensBranch ? '松手新建分支' : '向下拖动可新建分支');
+      const blocked = hit ? targetRepo !== d.fromRepo : !opensBranch;
       const next: DragState = {
         ...d,
-        kind: hit ? 'merge' : 'branch',
+        kind: hit || !opensBranch ? 'merge' : 'branch',
         toX: w.x,
         toY: w.y,
         moved: true,
         targetSha: hit ? targetSha : undefined,
         targetRepo: hit ? targetRepo : undefined,
       };
-      const first = !d.moved;
       dragRef.current = next;
-      setGhost({ x: w.x, y: w.y, fromRepo: d.fromRepo, fromSha: d.fromSha });
-      if (first) cbRef.current.onDragStart(next);
-      else cbRef.current.onDragMove(next);
+      const target = hit && !blocked && targetRepo && targetSha ? homeOf(targetRepo, targetSha) : null;
+      setGhost({ x: target?.x ?? w.x, y: target?.y ?? w.y, fromRepo: d.fromRepo, fromSha: d.fromSha,
+        targetRepo: next.targetRepo, targetSha: next.targetSha, hint, blocked });
+      setHover(null);
     };
-    const onUp = () => {
+    const onUp = (event: MouseEvent) => {
+      if (event.button !== 0 && event.button !== 1) return;
+      if (event.button === 1) {
+        panRef.current = null;
+        return;
+      }
       panRef.current = null;
       // ── 整仓平移松手：保留新位置（定案第 1 节「松手保留新位置」）──
       const rd = repoDragRef.current;
@@ -632,65 +573,85 @@ export function GitCanvas({
         }
         if (!rd.active) {
           // 没拖动 ⇒ 这是单击：展开简要信息（定案第 1 节「单击展开简要信息」）
-          setInfoRepo((cur) => (cur === rd.path ? null : rd.path));
+          if (Math.hypot(event.clientX - rd.sx, event.clientY - rd.sy) < 6) {
+            setInfoRepo((cur) => (cur === rd.path ? null : rd.path));
+          }
         }
         return;
       }
+      if (dragRef.current?.moved) onMove(event);
       const d = dragRef.current;
       if (!d) return;
       dragRef.current = null;
-      if (phaseRef.current === 'follow') {
-        // 没拖出去：只是点了一下 / 在范围内晃了晃 → 弹回家，不上报
-        phaseRef.current = 'idle';
-        const pm = pointerMotionRef.current;
-        const carry = 0.85 * Math.exp(-Math.max(0, performance.now() - pm.time) / 32);
-        cbRef.current.startRebound(d.fromRepo, d.fromSha, pm.vx * carry, pm.vy * carry);
-        return;
-      }
-      // 阶段二松手：虚节点消失，交给外层弹「确定新建分支」/ 合并确认
-      phaseRef.current = 'idle';
+      if (!d.moved) return;
+      suppressNodeClick.current = true;
       setGhost(null);
-      cbRef.current.onDragEnd();
+      cbRef.current.onDragEnd(d);
     };
+    const cancelGesture = () => {
+      const rd = repoDragRef.current;
+      if (dragRef.current?.moved) suppressNodeClick.current = true;
+      if (rd?.moved) {
+        setRepoLocations((prev) => {
+          const restored = { ...prev };
+          if (rd.manualOrigin) restored[rd.path] = rd.manualOrigin;
+          else delete restored[rd.path];
+          return restored;
+        });
+      }
+      repoDragRef.current = null;
+      if (longPressRef.current !== null) window.clearTimeout(longPressRef.current);
+      longPressRef.current = null;
+      panRef.current = null;
+      dragRef.current = null;
+      setGhost(null);
+      cbRef.current.onDragEnd(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && (dragRef.current || repoDragRef.current || panRef.current)) cancelGesture();
+    };
+    window.addEventListener('blur', cancelGesture);
+    window.addEventListener('keydown', onKey);
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     return () => {
+      if (longPressRef.current !== null) window.clearTimeout(longPressRef.current);
+      window.removeEventListener('blur', cancelGesture);
+      window.removeEventListener('keydown', onKey);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    // 滚轮以鼠标指着的位置缩放（定案第 1 节）：锚点下的世界坐标钉住不动。
-    // 数学抽在 gitCanvasCamera.zoomAt，有断言（锚点不动 / 顶到上限仍不动）。
-    const rect = wrapRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const factor = e.deltaY < 0 ? 1.08 : 0.92;
-    applyTransform(zoomAt(view, factor, e.clientX - rect.left, e.clientY - rect.top));
-  };
+  useEffect(() => {
+    const canvas = wrapRef.current;
+    if (!canvas) return;
+    const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented || (event.target instanceof Element &&
+        event.target.closest('button, input, [role="menu"], [role="dialog"]'))) return;
+      event.preventDefault();
+      if (panRef.current || dragRef.current || repoDragRef.current) return;
+      cancelAnimationFrame(cameraAnimationRef.current);
+      const rect = canvas.getBoundingClientRect();
+      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
+      const delta = Math.max(-160, Math.min(160, event.deltaY * unit));
+      const factor = Math.exp(-delta * 0.0015);
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      setView((current) => zoomAt(current, factor, x, y));
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, []);
 
-  /**
-   * 节点 mousedown：按住节点。
-   *
-   * 老大 2026-12-09 定案的手感：
-   *   · 按住 → 阶段一「跟手」：节点跟着鼠标走（记下抓取偏移，按下瞬间不跳）
-   *   · 松手 / 拖过阈值 → 节点弹回家（物理模拟，弹弹弹）
-   *   · 拖过阈值后鼠标底下出虚节点，松手才弹「确定新建分支」
-   */
+  // Record the drag origin; the preview appears after the pointer moves far enough.
   const startNodeDrag = (e: React.MouseEvent, repo: string, sha: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (e.shiftKey || lockedRepo !== repo) return;
+    cancelAnimationFrame(cameraAnimationRef.current);
     const w = toWorld(e.clientX, e.clientY);
-    const home = homeOf(repo, sha);
-    // 抓取偏移 = 节点中心 - 鼠标。跟着鼠标走时加上它，节点不会在按下的瞬间跳到光标上。
-    grabOffsetRef.current = home ? { x: home.x - w.x, y: home.y - w.y } : { x: 0, y: 0 };
-    pointerMotionRef.current = { x: e.clientX, y: e.clientY, vx: 0, vy: 0, time: performance.now() };
-    phaseRef.current = 'follow';
-    // 正在弹回去的节点被重新抓住：停掉弹簧
-    springRef.current = null;
-    setSpringOn(false);
     dragRef.current = {
       kind: 'branch',
       fromRepo: repo,
@@ -701,7 +662,6 @@ export function GitCanvas({
       toY: w.y,
       moved: false,
     };
-    if (home) setDragVis({ repo, sha, x: home.x, y: home.y });
   };
 
   /**
@@ -711,11 +671,11 @@ export function GitCanvas({
    * 不拦住就会在节点上弹出那个「复制」菜单。`preventDefault` 挡住浏览器原生菜单。
    * 同时把 hover 清掉：悬浮署名提示就摆在鼠标旁边，会跟菜单叠在一起。
    */
-  const openBranchMenu = (e: React.MouseEvent, repo: string, sha: string) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const openBranchMenu = (repo: string, sha: string, x: number, y: number, origin: SVGElement) => {
+    branchMenuOrigin.current = origin;
     setHover(null);
-    setBranchMenu({ repo, sha, x: e.clientX, y: e.clientY });
+    setBlankMenu(null);
+    setBranchMenu({ repo, sha, x, y });
   };
 
   const hoveredSha = hover?.sha ?? null;
@@ -724,14 +684,19 @@ export function GitCanvas({
    * 仓库名按钮按下：起长按计时器。
    *
    * 定案第 1 节：「单击展开简要信息，详情在侧栏；长按拖动则整仓平移」。
-   * 所以按下先不动，等长按时长到了（或鼠标挪开超过 6px）才进拖动；
+   * 按下先不动，等长按时长到了才进拖动；
    * 没拖就松手 = 单击，展开简要信息。
    */
   const startRepoDrag = (e: React.MouseEvent, path: string) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    const off = repoOffsetRef.current[path] ?? { x: 0, y: 0 };
-    repoDragRef.current = { path, sx: e.clientX, sy: e.clientY, ox: off.x, oy: off.y, active: false };
+    cancelAnimationFrame(cameraAnimationRef.current);
+    const manualOrigin = repoLocationsRef.current[path];
+    const origin = manualOrigin ?? blocksRef.current.find((block) => block.path === path);
+    if (!origin) return;
+    repoDragRef.current = {
+      path, sx: e.clientX, sy: e.clientY, ox: origin.x, oy: origin.y, active: false, moved: false, manualOrigin,
+    };
     if (longPressRef.current !== null) window.clearTimeout(longPressRef.current);
     longPressRef.current = window.setTimeout(() => {
       const rd = repoDragRef.current;
@@ -744,11 +709,13 @@ export function GitCanvas({
     <div
       ref={wrapRef}
       onMouseDown={handleMouseDown}
-      onWheel={handleWheel}
       onContextMenu={openBlankMenu}
-      onMouseMove={(e) => {
-        // 聚焦后鼠标旁浮出「定位当前提交」「选择此仓库」（定案第 1 节）
-        if (focusRepo) setFocusBtns({ x: e.clientX, y: e.clientY });
+      onMouseDownCapture={() => { suppressNodeClick.current = false; }}
+      onClickCapture={(event) => {
+        if (!suppressNodeClick.current || event.detail === 0) return;
+        suppressNodeClick.current = false;
+        event.stopPropagation();
+        event.preventDefault();
       }}
       style={{
         position: 'absolute',
@@ -776,12 +743,11 @@ export function GitCanvas({
               key={block.path}
               block={block}
               remoteOnly={remote !== null}
-              selectedSha={selectedSha}
+              selectedSha={selectedCommit?.repo === block.path ? selectedCommit.sha : null}
               hoveredSha={hoveredSha}
               hoverRepo={hover?.repo ?? null}
               // 整仓平移的偏移（世界坐标）。块内部一律不动 ⇒ 相对位置不变。
-              offsetX={repoOffset[block.path]?.x ?? 0}
-              offsetY={repoOffset[block.path]?.y ?? 0}
+              origin={repoLocations[block.path] ?? block}
               // 聚焦 / 锁定：非当前仓库变灰（定案第 1 节）
               dimmed={!!focusRepo && focusRepo !== block.path}
               lockedOut={!!lockedRepo && lockedRepo !== block.path}
@@ -790,34 +756,20 @@ export function GitCanvas({
               nameScale={buttonScale(view.zoom)}
               onNameDown={startRepoDrag}
               onFocus={() => focusOn(block.path)}
-              // 被拖节点的视觉位置（世界坐标 → 块内 SVG 坐标）。没拖就是 null。
-              dragNode={
-                dragVis && dragVis.repo === block.path
-                  ? (() => {
-                      const origin = graphOrigin(block.path);
-                      return origin
-                        ? { sha: dragVis.sha, x: dragVis.x - origin.x, y: dragVis.y - origin.y }
-                        : null;
-                    })()
-                  : null
-              }
+              zoom={view.zoom}
+              dropSha={!ghost?.blocked && ghost?.targetRepo === block.path ? ghost?.targetSha : undefined}
+              dragSourceSha={ghost?.fromRepo === block.path ? ghost.fromSha : undefined}
               onHover={setHover}
               onShiftSelect={remote ? undefined : onShiftSelect}
               onSelect={remote ? () => {} : onSelect}
               // 远端块点节点 → 打开外部仓库独立画布，不去查本地提交详情
+              onOpenTag={canOpenTag?.(block.path) && onOpenTag ? (tag) => onOpenTag(block.path, tag) : undefined}
               onOpenCommit={remote ? () => onOpenRemote?.(remote.owner, remote.name) : onOpenCommit}
               onOpenUncommitted={remote ? () => {} : onOpenUncommitted}
               // 远端块不拖拽建分支（那会改本地 Git）
               onStartDrag={remote ? () => {} : startNodeDrag}
               // 远端块不弹切分支 / 推送菜单（没有本地分支可切、可推）
-              onContextMenu={
-                remote
-                  ? (e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                    }
-                  : openBranchMenu
-              }
+              onNodeMenu={remote ? undefined : openBranchMenu}
             />
           );
         })}
@@ -826,7 +778,6 @@ export function GitCanvas({
             ⚠️ 虚线起点用节点的**家**，不用它正在弹回去的当前位置 —— 线不会跟着抖。 */}
         {ghost && (() => {
           const from = homeOf(ghost.fromRepo, ghost.fromSha);
-          const midX = from ? (from.x + ghost.x) / 2 : ghost.x;
           return (
             <svg
               style={{ position: 'absolute', left: 0, top: 0, overflow: 'visible', pointerEvents: 'none' }}
@@ -835,29 +786,34 @@ export function GitCanvas({
             >
               {from && (
                 <path
-                  d={`M ${from.x} ${from.y} C ${midX} ${from.y}, ${midX} ${ghost.y}, ${ghost.x} ${ghost.y}`}
+                  d={commitEdgePath(from, ghost)}
                   fill="none"
-                  stroke="var(--accent-amber)"
+                  stroke={ghost.blocked ? "var(--accent-red)" : "var(--accent-amber)"}
                   strokeWidth={1.25}
                   strokeDasharray="4 3"
                 />
               )}
-              {/* 柔光：跟节点悬停那圈一个做法，只是换成琥珀色 */}
-              <circle cx={ghost.x} cy={ghost.y} r={(NODE_R + 2) * 3.4} fill="var(--accent-amber-soft)" opacity={0.5} />
-              <circle
+
+              {!ghost.targetSha && <circle
                 cx={ghost.x}
                 cy={ghost.y}
                 r={NODE_R + 2}
                 fill="var(--accent-amber)"
                 fillOpacity={0.28}
-                stroke="var(--accent-amber)"
+                stroke={ghost.blocked ? "var(--accent-red)" : "var(--accent-amber)"}
                 strokeWidth={1.6}
                 strokeDasharray="2.5 2"
-              />
+              />}
             </svg>
           );
         })()}
       </div>
+      {ghost && (
+        <div className="git-drop-hint" data-blocked={ghost.blocked}
+          style={{ left: ghost.x * view.zoom + view.x, top: ghost.y * view.zoom + view.y }}>
+          {ghost.hint}
+        </div>
+      )}
 
       {/* 悬浮署名提示：跟鼠标走，只在悬浮时出现 */}
       {hover && (() => {
@@ -867,7 +823,7 @@ export function GitCanvas({
         return (
           <AttributionTooltip
             commit={commit}
-            attribution={attributionBySha[commit.sha]}
+            attribution={attributionFor(hover.repo, commit.sha)}
             // 名字显示：能查到成员卡就用办公室**当前**称呼（改名后新旧记录一起更新），
             // 查不到退回名字快照（成员卡删了也不让旧记录变空）
             resolveActorName={resolveActorName}
@@ -891,6 +847,8 @@ export function GitCanvas({
             sha={branchMenu.sha}
             x={branchMenu.x}
             y={branchMenu.y}
+            locked={lockedRepo === block.path}
+            onLock={() => onLockRepo(block.path)}
             onClose={() => setBranchMenu(null)}
             onPick={(name) => {
               setBranchMenu(null);
@@ -902,6 +860,10 @@ export function GitCanvas({
             }}
             pushEnabled={pushEnabled ?? false}
             pushDisabledReason={pushDisabledReason}
+            onCreateTag={onCreateTag ? () => {
+              setBranchMenu(null);
+              onCreateTag(block.path, branchMenu.sha);
+            } : undefined}
             onMergeTo={(branch) => {
               setBranchMenu(null);
               onMergeTo?.(block.path, branch);
@@ -915,15 +877,16 @@ export function GitCanvas({
         <BlankMenu
           x={blankMenu.x}
           y={blankMenu.y}
+          locateOnly={blankMenu.locateOnly}
           repos={blocks.map((b) => ({ path: b.path, name: b.name }))}
           onClose={() => setBlankMenu(null)}
           onAdd={(path) => {
             setBlankMenu(null);
-            onAddRepo(path, blankMenu.wx);
+            onAddRepo(path, { x: blankMenu.wx, y: blankMenu.wy });
           }}
           onCreate={(path) => {
             setBlankMenu(null);
-            onCreateRepo(path, blankMenu.wx);
+            onCreateRepo(path, { x: blankMenu.wx, y: blankMenu.wy });
           }}
           onScan={(root) => {
             setBlankMenu(null);
@@ -940,44 +903,34 @@ export function GitCanvas({
         />
       )}
 
-      {/*
-        聚焦后鼠标旁浮出的两个按钮（定案第 1 节）：
-        「定位当前提交」定位所聚焦仓库当前提交；「选择此仓库」锁定它。
-        ⚠️ 没锁定时左键点空白退出聚焦 —— 见 handleMouseDown。
-      */}
-      {focusRepo && focusBtns && !lockedRepo && (
-        <div
-          style={{
-            position: 'fixed',
-            left: focusBtns.x + 16,
-            top: focusBtns.y + 16,
-            display: 'flex',
-            gap: 6,
-            zIndex: 'var(--z-popover)',
-            pointerEvents: 'auto',
-          }}
-        >
-          <button
-            type="button"
-            className="ghost-btn"
-            style={{ fontSize: 11.5, padding: '4px 10px' }}
-            onClick={() => locateCurrentCommit(focusRepo)}
-          >
-            定位当前提交
-          </button>
-          <button
-            type="button"
-            className="primary-btn"
-            style={{ fontSize: 11.5, padding: '4px 10px' }}
-            onClick={() => {
-              onLockRepo(focusRepo);
-              setFocusBtns(null);
-            }}
-          >
-            选择此仓库
-          </button>
+      {blocks.length > 0 && (
+        <div className="git-viewport-tools" data-docked={hasDockedDetail}
+          onMouseDown={(event) => event.stopPropagation()}>
+          <button type="button" className="ghost-btn" title="缩小" aria-label="缩小画布"
+            disabled={view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
+          <button type="button" className="ghost-btn" title="缩放至 100%" aria-label={`缩放 ${Math.round(view.zoom * 100)}%，点此回到 100%`}
+            onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{Math.round(view.zoom * 100)}%</button>
+          <button type="button" className="ghost-btn" title="放大" aria-label="放大画布"
+            disabled={view.zoom >= ZOOM_MAX} onClick={() => zoomFromCenter(1.25)}>+</button>
+          <button type="button" className="ghost-btn" aria-haspopup={blocks.length > 1 && !lockedRepo && !focusRepo ? 'menu' : undefined}
+            onClick={(event) => {
+              const repo = lockedRepo ?? focusRepo ?? (blocks.length === 1 ? blocks[0].path : null);
+              if (repo) {
+                locateCurrentCommit(repo);
+                return;
+              }
+              const rect = event.currentTarget.getBoundingClientRect();
+              setBranchMenu(null);
+              setBlankMenu({ x: rect.left, y: rect.bottom + 4, wx: 0, wy: 0, locateOnly: true });
+            }}>定位当前提交</button>
+          {focusRepo && !lockedRepo && (
+            <button type="button" className="primary-btn" onClick={() => onLockRepo(focusRepo)}>
+              选择此仓库
+            </button>
+          )}
         </div>
       )}
+
     </div>
   );
 }
@@ -999,10 +952,46 @@ export function GitCanvas({
  *   · 已聚焦 / 已锁定时直接作用于那个仓库，不再展开列表
  *   · 否则展开仓库列表（定案第 1 节「未聚焦且画布有多个仓库时，空白右键『定位当前提交』展开仓库列表」）
  */
+function useGitMenuPosition(x: number, y: number) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    if (!menu) return;
+    const update = () => {
+      const { width, height } = menu.getBoundingClientRect();
+      menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - width - 8))}px`;
+      menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - height - 8))}px`;
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(menu);
+    window.addEventListener('resize', update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [x, y]);
+  return ref;
+}
+
+function navigateGitMenu(event: React.KeyboardEvent<HTMLDivElement>) {
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+  if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+  if (!items.length) return;
+  event.preventDefault();
+  const current = items.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+    : event.key === 'ArrowDown' ? (current + 1) % items.length
+    : (current <= 0 ? items.length - 1 : current - 1);
+  items[next]?.focus();
+}
+
 function BlankMenu({
   x,
   y,
   repos,
+  locateOnly = false,
   onClose,
   onAdd,
   onCreate,
@@ -1013,6 +1002,7 @@ function BlankMenu({
   x: number;
   y: number;
   repos: Array<{ path: string; name: string }>;
+  locateOnly?: boolean;
   onClose: () => void;
   onAdd: (path: string) => void;
   onCreate: (path: string) => void;
@@ -1020,7 +1010,7 @@ function BlankMenu({
   onLocate: (repo: string) => void;
   onFocus: (repo: string) => void;
 }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useGitMenuPosition(x, y);
   const [sub, setSub] = useState<'locate' | 'focus' | null>(null);
   const [adding, setAdding] = useState(false);
   const [scanning, setScanning] = useState(false);
@@ -1067,9 +1057,22 @@ function BlankMenu({
     if (!e.currentTarget.disabled) e.currentTarget.style.background = on ? 'var(--bg-hover)' : 'transparent';
   };
 
+  if (locateOnly) {
+    return (
+      <div ref={menuRef} onKeyDown={navigateGitMenu} className="glass-island-strong git-locate-menu"
+        role="menu" aria-label="选择要定位的仓库" onPointerDown={(event) => event.stopPropagation()}>
+        {repos.map((repo) => (
+          <button key={repo.path} type="button" role="menuitem" className="ghost-btn"
+            title={repo.path} onClick={() => onLocate(repo.path)}>{repo.name}</button>
+        ))}
+      </div>
+    );
+  }
+
   return (
     <div
       ref={menuRef}
+      onKeyDown={navigateGitMenu}
       className="glass-island-strong"
       role="menu"
       aria-label="画布操作"
@@ -1080,10 +1083,10 @@ function BlankMenu({
       }}
       style={{
         position: 'fixed',
-        left: Math.max(8, Math.min(x, window.innerWidth - 260)),
-        top: Math.max(8, Math.min(y, window.innerHeight - 280)),
+        left: x,
+        top: y,
         width: 240,
-        maxHeight: 320,
+        maxHeight: 'min(320px, calc(100vh - 16px))',
         overflowY: 'auto',
         padding: 5,
         borderRadius: 'var(--radius-control)',
@@ -1316,8 +1319,7 @@ interface RepoBlockProps {
   hoveredSha: string | null;
   hoverRepo: string | null;
   /** 整仓平移的偏移（世界坐标）。块内部不动 ⇒ 节点、连线、标签相对位置不变。 */
-  offsetX: number;
-  offsetY: number;
+  origin: RepoOrigin;
   /** 聚焦别的仓库时变灰（定案第 1 节「其他仓库显示为灰色」） */
   dimmed: boolean;
   /** 锁定了别的仓库：变灰且不可操作（定案第 1 节） */
@@ -1331,15 +1333,18 @@ interface RepoBlockProps {
   /** 聚焦这个仓库 */
   onFocus: () => void;
   /** 被拖节点的视觉位置（块内坐标）。逻辑位置不变，只是画的时候挪一下。 */
-  dragNode: { sha: string; x: number; y: number } | null;
+  zoom: number;
+  dropSha?: string;
+  dragSourceSha?: string;
   onHover: (h: { repo: string; sha: string; cx: number; cy: number } | null) => void;
   onSelect: (repo: string, sha: string) => void;
-  onOpenCommit: (repo: string, sha: string) => void;
+  onOpenTag?: (tag: string) => void;
+  onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
   onOpenUncommitted: (repo: string) => void;
   /** 按住节点。越过阈值后由画布上报成拖拽 */
   onStartDrag: (e: React.MouseEvent, repo: string, sha: string) => void;
   /** 右键节点：弹切分支菜单（任务二） */
-  onContextMenu: (e: React.MouseEvent, repo: string, sha: string) => void;
+  onNodeMenu?: (repo: string, sha: string, x: number, y: number, origin: SVGElement) => void;
   /** Shift+点第二个节点（#4751：对比/合并） */
   onShiftSelect?: (repo: string, sha: string) => void;
   /**
@@ -1356,24 +1361,28 @@ function RepoBlock({
   selectedSha,
   hoveredSha,
   hoverRepo,
-  offsetX,
-  offsetY,
+  origin,
   dimmed,
   lockedOut,
   showInfo,
   nameScale,
   onNameDown,
   onFocus,
-  dragNode,
+  zoom,
+  dropSha,
+  dragSourceSha,
   onHover,
   onSelect,
+  onOpenTag,
   onOpenCommit,
   onOpenUncommitted,
   onStartDrag,
-  onContextMenu,
+  onNodeMenu,
   onShiftSelect,
   remoteOnly = false,
 }: RepoBlockProps) {
+  const [keyboardSha, setKeyboardSha] = useState<string | null>(null);
+  const focusedSha = keyboardSha && block.pos.has(keyboardSha) ? keyboardSha : null;
   const graphH = block.height - BLOCK_HEADER_H - 16;
   const isHoverRepo = hoverRepo === block.path;
 
@@ -1381,7 +1390,6 @@ function RepoBlock({
   const at = (sha: string) => {
     const p = block.pos.get(sha);
     if (!p) return null;
-    if (dragNode && dragNode.sha === sha) return { ...p, x: dragNode.x, y: dragNode.y };
     return p;
   };
 
@@ -1409,7 +1417,17 @@ function RepoBlock({
    * 「还没有自己提交」的本地分支（新建的分支就是这种）：自己一条道、末端右边一列放虚化节点，
    * 虚线连回末端那颗实节点。老大 2026-12-09：真提交第一笔才变成实心。
    */
-  const emptyGhosts = block.emptyGhosts;
+  const currentBranch = block.branches.find((branch) => !branch.remote && branch.name === block.branch);
+  const tabStopSha = focusedSha || selectedSha || currentBranch?.head || block.commits[0]?.sha;
+  const currentTip = currentBranch ? block.pos.get(currentBranch.head) : undefined;
+  const emptyGhosts = block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch);
+  const hitLimits = useMemo(
+    () => commitHitLimits(block.pos, [
+      ...block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch),
+      ...(uncommittedPos ? [uncommittedPos] : []),
+    ]),
+    [block.pos, block.emptyGhosts, block.branch, uncommittedPos],
+  );
 
   return (
     // ⚠️ 故意**不用** glass-island / 任何卡片底色：仓库块直接浮在全局点阵上，
@@ -1420,8 +1438,8 @@ function RepoBlock({
       style={{
         position: 'absolute',
         // 整仓平移：只挪块的外框，块内部一律不动（定案第 1 节「相对位置不变」）
-        left: block.x + offsetX,
-        top: block.y + offsetY,
+        left: origin.x,
+        top: origin.y,
         width: block.width,
         height: block.height,
         padding: 16,
@@ -1443,7 +1461,7 @@ function RepoBlock({
           justifyContent: 'space-between',
           gap: 10,
           paddingBottom: 8,
-          borderBottom: '1px solid var(--hairline)',
+          position: 'relative',
           minHeight: BLOCK_HEADER_H - 16,
         }}
       >
@@ -1464,7 +1482,7 @@ function RepoBlock({
                 onFocus();
               }
             }}
-            title="单击看简要信息 · 长按拖动整仓平移"
+            title={block.path}
             style={{
               // 文字按钮：不要 ghost-btn 的边框底色，只要字
               padding: 0,
@@ -1486,20 +1504,6 @@ function RepoBlock({
           >
             {block.name}
           </button>
-          <div
-            className="mono"
-            title={block.path}
-            style={{
-              fontSize: 11.5,
-              color: 'var(--text-muted)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-              marginTop: 2,
-            }}
-          >
-            {block.path}
-          </div>
           {/*
             单击展开的简要信息（定案第 1 节「单击展开简要信息，详情在侧栏」）。
             ⚠️ 这里只给概览：当前分支、提交数、分支数、有没有未提交改动。
@@ -1509,7 +1513,10 @@ function RepoBlock({
             <div
               className="mono"
               style={{
-                marginTop: 6,
+                position: 'absolute',
+                top: 26,
+                left: 0,
+                zIndex: 2,
                 padding: '6px 8px',
                 borderRadius: 'var(--radius-sm)',
                 background: 'var(--surface-chip)',
@@ -1520,13 +1527,12 @@ function RepoBlock({
                 // 简要信息跟着名字一起保持屏幕大小
                 transform: `scale(${nameScale})`,
                 transformOrigin: '0 0',
-                width: `${100 / nameScale}%`,
+                width: 'max-content',
               }}
             >
               <div>当前分支：{block.branch || '（未知）'}</div>
               <div>提交 {block.commits.length} 笔 · 本地分支 {block.branches.filter((b) => !b.remote).length} 条</div>
               <div>{block.dirty ? `有 ${block.dirtyCount} 个文件未提交` : '工作区干净'}</div>
-              <div style={{ color: 'var(--text-muted)' }}>点节点看提交详情</div>
             </div>
           )}
         </div>
@@ -1589,7 +1595,7 @@ function RepoBlock({
       </header>
 
       {/* 提交图 */}
-      <svg width={block.width - 32} height={graphH} style={{ overflow: 'visible', display: 'block' }}>
+      <svg className="git-repo-graph" width={block.width - 32} height={graphH} style={{ overflow: 'visible', display: 'block' }}>
         {/* ⚠️ 轨道虚线删了（老大 2026-12-09：「会有那条线也不要」）。
             只留节点和按真实父提交关系连的贝塞尔线。 */}
 
@@ -1602,22 +1608,48 @@ function RepoBlock({
           return c.parents.map((parent) => {
             const p1 = at(parent);
             if (!p1) return null;
-            const dx = (p2.x - p1.x) * 0.5;
-            const d = `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`;
-            const related = isHoverRepo && (hoveredSha === c.sha || hoveredSha === parent);
-            const dimmed = hoveredSha !== null && isHoverRepo && !related;
+            const activeRow = block.branchLaneY[block.branch];
+            const active = p1.y === activeRow && p2.y === activeRow;
+            const related = (isHoverRepo && (hoveredSha === c.sha || hoveredSha === parent))
+              || selectedSha === c.sha || selectedSha === parent;
             return (
               <path
                 key={`${parent}->${c.sha}`}
-                d={d}
-                fill="none"
-                stroke={related ? 'var(--accent-blue)' : 'var(--text-muted)'}
-                strokeWidth={related ? 1.5 : 0.85}
-                opacity={dimmed ? 0.3 : 1}
-                style={{ transition: 'opacity 120ms ease-out, stroke 120ms ease-out' }}
+                d={commitEdgePath(p1, p2)}
+                className="git-commit-edge"
+                data-active={active}
+                data-related={related}
+                data-merge={parent !== c.parents[0]}
               />
             );
           });
+        })}
+
+        {block.commits.map((commit) => {
+          const tags = commit.tags;
+          const pos = tags?.length ? block.pos.get(commit.sha) : undefined;
+          if (!tags?.length || !pos) return null;
+          const first = Array.from(tags[0]);
+          const limit = Math.max(3, Math.min(18, Math.floor((block.spacing * zoom - 14) / 7)));
+          const label = first.length > limit ? first.slice(0, limit - 1).join('') + '…' : tags[0];
+          const text = tags.length > 1 ? `${label} +${tags.length - 1}` : label;
+          const condensed = block.spacing * zoom < 38 && selectedSha !== commit.sha && hoveredSha !== commit.sha;
+          const width = Math.max(22, Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0)! > 255 ? 10 : 6.2), 10));
+          return (
+            <g key={commit.sha} className="git-version-tag" data-action={!!onOpenTag}
+              onMouseDown={(event) => { if (onOpenTag && event.button === 0) event.stopPropagation(); }}
+              onClick={(event) => {
+                if (!onOpenTag) return;
+                event.stopPropagation();
+                onOpenTag(tags[0]);
+              }}
+              transform={`translate(${pos.x} ${pos.y - (NODE_R + 4)}) scale(${1 / zoom})`}>
+              {condensed ? <rect x={-4} y={-9} width={8} height={4} rx={2} className="git-version-tag-marker" />
+                : <><rect x={-width / 2} y={-19} width={width} height={17} rx={5} />
+                    <text x={0} y={-7} textAnchor="middle">{text}</text></>}
+
+            </g>
+          );
         })}
 
         {/* 节点 */}
@@ -1627,18 +1659,62 @@ function RepoBlock({
           const isSelected = selectedSha === c.sha;
           const isHovered = isHoverRepo && hoveredSha === c.sha;
           const color = nodeStateColor(c.state, block.hasRemoteRefs);
-          const stateLabel = nodeStateLabel(c.state, block.hasRemoteRefs);
+          const isCurrent = currentBranch?.head === c.sha;
+          const isDrop = dropSha === c.sha;
+          const hitRadius = commitHitRadius(hitLimits.get(c.sha) ?? Infinity, zoom);
           // ⚠️ 抖动与只读锁已删除（dot #4653 / #4709）：冲突走弹窗，画布节点不再抖、不再锁。
           const cx = p.x;
           const cy = p.y;
-          const r = NODE_R + (isHovered ? 2 : 0);
 
           return (
             <g
               key={c.sha}
               data-node-sha={c.sha}
               data-node-repo={block.path}
-              style={{ cursor: 'pointer' }}
+              className="git-commit-node"
+              role="button"
+              tabIndex={c.sha === tabStopSha && !lockedOut ? 0 : -1}
+              onFocus={() => setKeyboardSha(c.sha)}
+              aria-label={c.short + ' ' + c.subject}
+              aria-pressed={isSelected}
+              onKeyDown={(event) => {
+                if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                  event.preventDefault();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  onNodeMenu?.(block.path, c.sha, rect.right, rect.bottom, event.currentTarget);
+                  return;
+                }
+                const direction = event.key === 'ArrowLeft' ? [-1, 0] : event.key === 'ArrowRight' ? [1, 0]
+                  : event.key === 'ArrowUp' ? [0, -1] : event.key === 'ArrowDown' ? [0, 1] : null;
+                if (direction) {
+                  event.preventDefault();
+                  let nearest = '';
+                  let distance = Infinity;
+                  for (const [sha, point] of block.pos) {
+                    const dx = point.x - cx;
+                    const dy = point.y - cy;
+                    const forward = dx * direction[0] + dy * direction[1];
+                    if (forward <= 0) continue;
+                    const lateral = Math.abs(dx * direction[1] + dy * direction[0]);
+                    const score = forward + lateral * 3;
+                    if (score < distance) {
+                      distance = score;
+                      nearest = sha;
+                    }
+                  }
+                  if (nearest) event.currentTarget.ownerSVGElement
+                    ?.querySelector<SVGElement>(`[data-node-sha="${CSS.escape(nearest)}"]`)?.focus();
+                  return;
+                }
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                if (event.shiftKey && onShiftSelect) onShiftSelect(block.path, c.sha);
+                else if (event.key === 'Enter') {
+                  onSelect(block.path, c.sha);
+                  onOpenCommit(block.path, c.sha);
+                }
+                else onSelect(block.path, c.sha);
+              }}
               onMouseEnter={(e) => onHover({ repo: block.path, sha: c.sha, cx: e.clientX, cy: e.clientY })}
               onMouseMove={(e) => onHover({ repo: block.path, sha: c.sha, cx: e.clientX, cy: e.clientY })}
               onMouseLeave={() => onHover(null)}
@@ -1650,69 +1726,39 @@ function RepoBlock({
                   return;
                 }
                 onSelect(block.path, c.sha);
+                if (e.detail <= 1) onOpenCommit(block.path, c.sha, true);
               }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 onOpenCommit(block.path, c.sha);
               }}
               onMouseDown={(e) => onStartDrag(e, block.path, c.sha)}
-              onContextMenu={(e) => onContextMenu(e, block.path, c.sha)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onNodeMenu?.(block.path, c.sha, e.clientX, e.clientY, e.currentTarget);
+              }}
             >
               {/* ⚠️ 分支名标签整块删了（老大 2026-12-09：「这种废话都不要」）。
                   平时节点就是个干净圆点，分支名和分叉状态在悬浮提示里给。 */}
 
-              {/* 选中环 */}
-              {isSelected && (
-                <circle cx={cx} cy={cy} r={NODE_R + 4} fill="none" stroke="var(--accent-blue)" strokeWidth={1.5} />
-              )}
-
-              {/* 悬停柔光 */}
-              {isHovered && (
-                <circle cx={cx} cy={cy} r={r * 3.4} fill="var(--accent-blue-soft)" opacity={0.5} />
-              )}
-
-              {/* 节点本体 */}
+              <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
               <circle
-                cx={cx}
-                cy={cy}
-                r={r}
+                className="git-commit-ring"
+                data-visible={isSelected || isHovered || isDrop}
+                data-drop={isDrop}
+                cx={cx} cy={cy}
+                r={NODE_R + 4}
+              />
+              <circle
+                className="git-commit-core"
+                cx={cx} cy={cy}
+                r={isCurrent ? NODE_R + 0.75 : NODE_R}
                 fill={color}
-                style={{
-                  transition: 'r 120ms ease-out',
-                  filter: isHovered ? 'drop-shadow(0 0 6px var(--accent-blue))' : undefined,
-                }}
+                data-current={isCurrent}
+                data-source={dragSourceSha === c.sha}
               />
 
-              {/* ⚠️ 只读锁已删除（dot #4653 / #4709）：冲突走弹窗，画布节点不再上锁。 */}
-
-              {/* 提交号 / 时间 / 状态：**只在悬浮时显示**。
-                  老大 2026-12-09：「鼠标悬浮才是显示提交号，不然就是一个节点而已」。
-                  完整信息在悬浮提示里（署名 + 完整时间），节点上不留常驻文字。 */}
-              {isHovered && (
-                <g style={{ pointerEvents: 'none' }}>
-                  <text
-                    x={p.x}
-                    y={p.y + 18}
-                    textAnchor="middle"
-                    fontSize={11}
-                    fontFamily="var(--font-mono, monospace)"
-                    fill="var(--text-primary)"
-                  >
-                    {c.short}
-                  </text>
-                  {stateLabel && (
-                    <text
-                      x={p.x}
-                      y={p.y + 31}
-                      textAnchor="middle"
-                      fontSize={9}
-                      fill={color}
-                    >
-                      {stateLabel}
-                    </text>
-                  )}
-                </g>
-              )}
             </g>
           );
         })}
@@ -1722,7 +1768,6 @@ function RepoBlock({
         {emptyGhosts.map((g) => {
           const hoverKey = `__empty__:${g.branch.name}`;
           const hovered = isHoverRepo && hoveredSha === hoverKey;
-          const midX = (g.fromX + g.x) / 2;
           return (
             <g
               key={`empty-${g.branch.ref}`}
@@ -1733,7 +1778,8 @@ function RepoBlock({
               onMouseLeave={() => onHover(null)}
             >
               <path
-                d={`M ${g.fromX} ${g.fromY} C ${midX} ${g.fromY}, ${midX} ${g.y}, ${g.x} ${g.y}`}
+                d={commitEdgePath({ x: g.fromX, y: g.fromY }, g)}
+                className="git-commit-edge git-state-edge"
                 fill="none"
                 stroke="var(--accent-amber)"
                 strokeWidth={1.1}
@@ -1772,15 +1818,28 @@ function RepoBlock({
         {uncommittedPos && (
           <g
             data-uncommitted-repo={block.path}
-            style={{ cursor: 'pointer' }}
+            className='git-commit-node'
+            role='button'
+            tabIndex={lockedOut ? -1 : 0}
+            aria-label='查看未提交改动'
             onMouseEnter={(e) => onHover({ repo: block.path, sha: '__uncommitted__', cx: e.clientX, cy: e.clientY })}
             onMouseMove={(e) => onHover({ repo: block.path, sha: '__uncommitted__', cx: e.clientX, cy: e.clientY })}
             onMouseLeave={() => onHover(null)}
-            onDoubleClick={(e) => {
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              onOpenUncommitted(block.path);
+            }}
+            onClick={(e) => {
               e.stopPropagation();
               onOpenUncommitted(block.path);
             }}
           >
+            {currentTip && (
+              <path className="git-commit-edge git-state-edge" d={commitEdgePath(currentTip, uncommittedPos)} />
+            )}
+            <circle cx={uncommittedPos.x} cy={uncommittedPos.y}
+              r={Math.max(NODE_R + 3, Math.min(block.spacing / 2 - 1, 10 / zoom))} fill="transparent" />
             <circle
               cx={uncommittedPos.x}
               cy={uncommittedPos.y}
@@ -1833,26 +1892,33 @@ function BranchMenu({
   x,
   y,
   onClose,
+  locked,
+  onLock,
   onPick,
   onPush,
   pushEnabled,
   pushDisabledReason,
   onMergeTo,
+  onCreateTag,
 }: {
   block: CanvasRepoBlock;
   sha: string;
   x: number;
   y: number;
   onClose: () => void;
+  locked: boolean;
+  onLock: () => void;
   onPick: (name: string) => void;
   onPush: (branch: string) => void;
   pushEnabled: boolean;
   pushDisabledReason?: string;
   onMergeTo: (branch: string) => void;
+  onCreateTag?: () => void;
 }) {
-  const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useGitMenuPosition(x, y);
   /** 右键的这个节点若是某条本地分支的末端，就是它 —— 推送 / 合并到都按它来 */
-  const nodeBranchName = block.branches.find((b) => !b.remote && b.head === sha)?.name ?? null;
+  const tips = block.branches.filter((branch) => !branch.remote && branch.head === sha);
+  const nodeBranchName = tips.length === 1 ? tips[0].name : null;
 
   // 打开后把焦点移进第一个可用项，键盘用户不用先 Tab 一圈。
   useEffect(() => {
@@ -1883,6 +1949,7 @@ function BranchMenu({
   return (
     <div
       ref={menuRef}
+      onKeyDown={navigateGitMenu}
       className="glass-island-strong"
       role="menu"
       aria-label="切分支"
@@ -1895,10 +1962,10 @@ function BranchMenu({
       }}
       style={{
         position: 'fixed',
-        left: Math.max(8, Math.min(x, window.innerWidth - 216)),
-        top: Math.max(8, Math.min(y, window.innerHeight - 220)),
+        left: x,
+        top: y,
         width: 200,
-        maxHeight: 300,
+        maxHeight: 'min(300px, calc(100vh - 16px))',
         overflowY: 'auto',
         padding: 5,
         borderRadius: 'var(--radius-control)',
@@ -1915,6 +1982,9 @@ function BranchMenu({
         切分支 · {sha.slice(0, 7)}
       </div>
 
+      {!locked && <button type="button" role="menuitem" style={itemStyle()}
+        onClick={onLock}>选择此仓库</button>}
+
       {locals.length === 0 && (
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 8px' }}>
           这个仓库没有本地分支
@@ -1929,8 +1999,8 @@ function BranchMenu({
             key={b.ref}
             type="button"
             role="menuitem"
-            disabled={isCurrent}
-            style={itemStyle(isCurrent)}
+            disabled={!locked || isCurrent}
+            style={itemStyle(!locked || isCurrent)}
             onClick={() => onPick(b.name)}
             onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
             onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
@@ -1962,15 +2032,15 @@ function BranchMenu({
         // ⚠️ 2026-12-10 收口复审（#4749）：推送要按**右键的这个节点**所属的分支来，
         //    不能一律递当前分支 —— 右键一个 feature 末端却推了 main，推的内容和点的不一致。
         const nodeBranch = nodeBranchName;
-        const canPushThis = pushEnabled && !!nodeBranch;
+        const canPushThis = locked && pushEnabled && tips.length > 0;
         return (
           <button
             type="button"
             role="menuitem"
-            disabled={!canPushThis}
+            disabled={!canPushThis || !nodeBranch}
             title={
               !nodeBranch
-                ? '这个节点不是某个本地分支的末端 —— 没有可推的分支'
+                ? (tips.length ? '选择要推送的本地分支' : '仅分支末端可推送')
                 : canPushThis
                   ? ''
                   : (pushDisabledReason ?? '未登录或断网，不能推送')
@@ -1980,10 +2050,15 @@ function BranchMenu({
             onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
             onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
           >
-            <span>{nodeBranchName ? `推送 ${nodeBranchName} 到远端` : '推送（此节点不是分支末端）'}</span>
+            <span>{nodeBranchName ? `推送 ${nodeBranchName} 到远端` : tips.length ? '推送到远端…' : '推送到远端'}</span>
           </button>
         );
       })()}
+
+      {tips.length > 1 && locked && pushEnabled && tips.map((branch) => (
+        <button key={branch.ref} type="button" role="menuitem" style={itemStyle()}
+          onClick={() => onPush(branch.name)}>推送 {branch.name}</button>
+      ))}
 
       {/*
         合并到…（#4751）：把这个节点所属的分支合到用户输入的提交上。
@@ -1992,15 +2067,20 @@ function BranchMenu({
       <button
         type="button"
         role="menuitem"
-        disabled={!nodeBranchName}
-        title={nodeBranchName ? '' : '这个节点不是某个本地分支的末端 —— 不知道要合什么'}
-        style={itemStyle(!nodeBranchName)}
-        onClick={() => nodeBranchName && onMergeTo(nodeBranchName)}
+        disabled={!locked}
+        style={itemStyle(!locked)}
+        onClick={() => onMergeTo(sha)}
         onMouseEnter={(e) => !e.currentTarget.disabled && (e.currentTarget.style.background = 'var(--bg-hover)')}
         onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
       >
         <span>合并到指定提交…</span>
       </button>
+
+      {locked && onCreateTag && (
+        <button type="button" role="menuitem" className="ghost-btn" style={itemStyle()} onClick={onCreateTag}>
+          添加版本标签…
+        </button>
+      )}
 
       <button
         type="button"
@@ -2067,21 +2147,21 @@ export function AttributionTooltip({
       className="glass-island-strong"
       style={{
         position: 'fixed',
-        left: (x ?? 0) + 14,
-        top: (y ?? 0) + 14,
+        left: Math.max(8, Math.min((x ?? 0) + 14, window.innerWidth - 292)),
+        top: (y ?? 0) > window.innerHeight - 150 ? undefined : (y ?? 0) + 14,
+        bottom: (y ?? 0) > window.innerHeight - 150 ? window.innerHeight - (y ?? 0) + 10 : undefined,
         padding: '6px 10px',
         borderRadius: 'var(--radius-control)',
         fontSize: 11.5,
         pointerEvents: 'none',
-        maxWidth: 360,
+        maxWidth: 280,
         zIndex: 'var(--z-popover)',
       }}
     >
       <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-        {!known && '操作者未知'}
-        {known && committedBy && `提交：${committedBy}`}
-        {known && pushedBy && ` · 推送：${pushedBy}`}
+        {commit.subject || commit.short}
       </div>
+      {known && (committedBy || pushedBy) && <div>{[committedBy && `提交 ${committedBy}`, pushedBy && `推送 ${pushedBy}`].filter(Boolean).join(' · ')}</div>}
       <div className="mono" style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
         {commit.short} · {formatFullTime(commit.date)}
       </div>

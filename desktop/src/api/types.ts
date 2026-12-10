@@ -272,6 +272,7 @@ export interface GitRepo {
 export type GitCommitState = 'both' | 'local' | 'remote';
 
 export interface GitCommit {
+  tags?: string[];
   sha: string;
   short: string;
   parents: string[];
@@ -295,6 +296,7 @@ export interface GitBranch {
 }
 
 export interface GitGraph {
+  canCreateTag?: boolean;
   repo: string;
   commits: GitCommit[];
   branches: GitBranch[];
@@ -609,6 +611,7 @@ export interface GitHubLoginSession {
 }
 
 export interface GitHubRepo {
+  releaseSupported?: boolean;
   nameWithOwner: string;
   name: string;
   owner: { login: string };

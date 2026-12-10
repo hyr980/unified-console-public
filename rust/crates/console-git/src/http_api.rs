@@ -30,12 +30,13 @@
 
 use crate::{attribution, gh, git, ops, repos};
 use axum::{
+    http::HeaderMap,
     extract::{Query, State},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use console_shared::env::{read_internal_token, LocalLayout};
+use console_shared::env::{constant_time_eq, read_internal_token, LocalLayout};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -119,6 +120,7 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/repos/scan", post(api_repos_scan))
         .route("/canvas", get(api_canvas))
         .route("/api/graph", get(api_graph))
+        .route("/api/tag/create", post(api_create_tag))
         .route("/api/status", get(api_status))
         .route("/api/show", get(api_show))
         .route("/api/diff", get(api_diff))
@@ -155,6 +157,8 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/github/repo/pr", get(api_github_pr))
         .route("/api/github/repo/issues", get(api_github_issues))
         .route("/api/github/repo/issue", get(api_github_issue))
+        .route("/api/github/repo/release-tags", get(api_github_release_tags))
+        .route("/api/github/repo/release", get(api_github_release_view).post(api_github_release_create))
         .route("/api/github/repo/star", post(api_github_star))
         .route("/api/github/repo/fork", post(api_github_fork))
         .with_state(state)
@@ -382,6 +386,14 @@ async fn api_graph(
             let has_remote = ops::augment_commit_states(&path, &mut commits);
             ops::augment_branches(&path, &mut branches);
             let r = repos::remotes(&path);
+            if let Ok(tags) = ops::commit_tags(&path) {
+                for commit in &mut commits {
+                    let names = commit["sha"].as_str().and_then(|sha| tags.get(sha));
+                    if let Some(names) = names {
+                        commit["tags"] = json!(names);
+                    }
+                }
+            }
             ok(json!({
                 "repo": path.to_string_lossy(),
                 "commits": commits,
@@ -390,9 +402,24 @@ async fn api_graph(
                 "originNormalized": r["originNormalized"],
                 // 前端据此决定要不要显示「仅本地」图例
                 "hasRemoteRefs": has_remote,
+                "canCreateTag": true,
             }))
         }
         Err(e) => err("git-failed", e),
+    }
+}
+
+async fn api_create_tag(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if let Err(response) = require_actor(&body) {
+        return response;
+    }
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(path) => path,
+        Err(response) => return response,
+    };
+    match ops::create_tag(&root, body_str(&body, "name"), body_str(&body, "sha")) {
+        Ok(result) => ok(result),
+        Err(error) => map_op_err(error),
     }
 }
 
@@ -798,7 +825,8 @@ async fn api_cherry_pick(State(st): State<GitState>, Json(body): Json<Value>) ->
     if target.is_empty() || commit.is_empty() {
         return err("bad-args", "要 targetSha（复制到哪个提交上）和 commitSha（复制哪一个）");
     }
-    match ops::cherry_pick_into_commit(&root, &target, &commit, &actor.id, &actor.name, &attr_dir(&st)) {
+    let branch = body.get("targetBranch").and_then(Value::as_str).map(str::trim);
+    match ops::cherry_pick(&root, &target, &commit, &actor.id, &actor.name, &attr_dir(&st), branch) {
         Ok(ops::MergeOutcome::Done(v)) => ok(v),
         Ok(ops::MergeOutcome::Conflict(v)) => {
             let mut out = v;
@@ -1267,7 +1295,12 @@ async fn api_github_repo(
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     match gh::repo_view(q_str(&q, "owner"), q_str(&q, "name")) {
-        Ok(v) => ok(json!({ "repo": v })),
+        Ok(mut value) => {
+            if let Some(repo) = value.as_object_mut() {
+                repo.insert("releaseSupported".into(), json!(true));
+            }
+            ok(json!({ "repo": value }))
+        }
         Err(e) => gh_err(e),
     }
 }
@@ -1337,6 +1370,41 @@ async fn api_github_issue(
     match gh::issue_view(q_str(&q, "owner"), q_str(&q, "name"), q_u64(&q, "number")) {
         Ok(v) => ok(json!({ "issue": v })),
         Err(e) => gh_err(e),
+    }
+}
+
+async fn api_github_release_tags(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    match gh::release_tags(q_str(&q, "owner"), q_str(&q, "name")) {
+        Ok(value) => ok(value),
+        Err(error) => gh_err(error),
+    }
+}
+
+async fn api_github_release_view(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    match gh::release_view(q_str(&q, "owner"), q_str(&q, "name"), q_str(&q, "tag")) {
+        Ok(value) => ok(value),
+        Err(error) => gh_err(error),
+    }
+}
+
+async fn api_github_release_create(
+    State(st): State<GitState>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Response {
+    let token = read_internal_token(&st.data_root);
+    let supplied = headers.get("x-console-internal").and_then(|raw| raw.to_str().ok()).unwrap_or("");
+    if token.is_empty() || !constant_time_eq(&token, supplied) {
+        return err("bad-args", "请从 UC 桌面端确认发布");
+    }
+    if let Err(response) = require_confirm(&body) {
+        return response;
+    }
+    let Ok(request) = serde_json::from_value::<gh::ReleaseRequest>(body) else {
+        return err("bad-args", "发布预览缺少仓库、标签、账号或附件信息");
+    };
+    match tokio::task::spawn_blocking(move || gh::release_create(&request)).await {
+        Ok(Ok(value)) => ok(value),
+        Ok(Err(error)) => gh_err(error),
+        Err(_) => err("gh-failed", "发布结果未知，请检查 GitHub 发布列表"),
     }
 }
 

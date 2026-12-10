@@ -10,6 +10,7 @@ import {
   forkGitHubRepo,
   setGitHubStar,
 } from '../api/client';
+import { GitHubReleaseModal } from './GitHubReleaseModal';
 import type { GitHubIssue, GitHubPr, GitHubRemoteGraph, GitHubRepo, GitHubStatus } from '../api/types';
 import { NODE_R, layoutRepoBlock, type CanvasBranch, type CanvasCommit } from './gitCanvasLayout';
 
@@ -54,6 +55,7 @@ export function GitHubRepoView({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [releaseOpen, setReleaseOpen] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -131,6 +133,8 @@ export function GitHubRepoView({
   }, [block]);
 
   const canWrite = status?.loggedIn === true && status?.online === true;
+  const canRelease = canWrite && !!status?.login && repo?.releaseSupported === true && !repo.isArchived
+    && ['WRITE', 'MAINTAIN', 'ADMIN'].includes(repo.viewerPermission ?? '');
 
   /** 打开 PR / Issue 详情（后端详情接口已接）。 */
   const openDetail = useCallback(
@@ -254,6 +258,10 @@ export function GitHubRepoView({
       </div>
 
       {/* 二次确认条（写操作必须先确认） */}
+      {releaseOpen && canRelease && status?.login && (
+        <GitHubReleaseModal owner={owner} name={name} login={status.login} onClose={() => setReleaseOpen(false)} />
+      )}
+
       {confirming && (
         <div
           style={{
@@ -389,6 +397,9 @@ export function GitHubRepoView({
                 <div style={{ color: 'var(--text-muted)' }}>
                   最后推送：{repo.pushedAt ?? '—'}
                 </div>
+                {canRelease && (
+                  <button type="button" className="ghost-btn" onClick={() => setReleaseOpen(true)}>发布版本</button>
+                )}
                 {repo.isFork && repo.parent?.nameWithOwner && (
                   <div style={{ color: 'var(--text-muted)' }}>
                     Fork 自：<span className="mono">{repo.parent.nameWithOwner}</span>

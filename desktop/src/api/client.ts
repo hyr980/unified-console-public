@@ -374,6 +374,47 @@ export async function pickFolder(title = '选择文件夹'): Promise<string | nu
   return typeof res === 'string' && res.trim() ? res : null;
 }
 
+export async function pickReleaseAssets(): Promise<string[]> {
+  const invoke = getTauriInvoke();
+  if (!invoke) throw new Error('请在 UC 桌面端选择附件');
+  const picked = await invoke<unknown>('plugin:dialog|open', {
+    options: { directory: false, multiple: true, title: '选择发布附件' },
+  });
+  return Array.isArray(picked) ? picked.filter((path): path is string => typeof path === 'string' && !!path.trim()) : [];
+}
+
+export interface GitHubReleasePreview {
+  owner: string;
+  name: string;
+  login: string;
+  tag: string;
+  title: string;
+  notes: string;
+  assets: string[];
+}
+
+export async function fetchGitHubReleaseTags(owner: string, name: string) {
+  const query = new URLSearchParams({ owner, name });
+  const res = await requestBackend<{ ok?: boolean; tags?: string[] }>('git', `/api/github/repo/release-tags?${query}`);
+  if (!res.ok || res.data?.ok === false) return { ok: false as const, ...gitError(res) };
+  return { ok: true as const, tags: res.data?.tags ?? [] };
+}
+
+export async function fetchGitHubRelease(owner: string, name: string, tag: string) {
+  const query = new URLSearchParams({ owner, name, tag });
+  const res = await requestBackend<{ ok?: boolean; url?: string; isDraft?: boolean }>('git', `/api/github/repo/release?${query}`);
+  if (!res.ok || res.data?.ok === false) return { ok: false as const, ...gitError(res) };
+  return { ok: true as const, url: res.data?.isDraft ? undefined : res.data?.url };
+}
+
+export async function publishGitHubRelease(preview: GitHubReleasePreview) {
+  const res = await requestBackend<{ ok?: boolean; url?: string }>('git', '/api/github/repo/release', {
+    method: 'POST', body: { ...preview, confirm: true }, withInternalToken: true, timeoutMs: 270000,
+  });
+  if (!res.ok || res.data?.ok === false) return { ok: false as const, ...gitError(res) };
+  return { ok: true as const, url: res.data?.url };
+}
+
 const PROFILES_STORAGE_KEY = 'uc.memberProfiles.v1';
 const imageDataUrlCache = new Map<string, string>();
 
@@ -576,6 +617,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
     memory: cfg?.memoryPort ?? 19391,
     bili: cfg?.biliPort ?? 19394,
     douyin: cfg?.douyinPort ?? 19396,
+    git: cfg?.gitPort ?? 19398,
   };
 
   const res = await requestBackend<Record<string, unknown>>('control', '/status', { timeoutMs: 2500 });
@@ -624,6 +666,13 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
           port: rawServices.douyin?.port ?? ports.douyin,
           pid: rawServices.douyin?.pid,
         },
+        {
+          id: 'git',
+          label: 'Git',
+          phase: mapPhase(rawServices.git?.phase),
+          port: rawServices.git?.port ?? ports.git,
+          pid: rawServices.git?.pid,
+        },
       ],
     };
   }
@@ -636,6 +685,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
       { id: 'memory', label: '记忆库', phase: 'stopped', port: ports.memory },
       { id: 'bili', label: 'B站', phase: 'stopped', port: ports.bili },
       { id: 'douyin', label: '抖音', phase: 'stopped', port: ports.douyin },
+      { id: 'git', label: 'Git', phase: 'stopped', port: ports.git },
     ],
   };
 }
@@ -2466,6 +2516,11 @@ function gitError(res: { ok: boolean; data?: unknown; error?: string | null }): 
     'gh-rate-limited',
     'gh-failed',
     'need-confirm',
+    'stale-preview',
+    'need-preview',
+    'ambiguous-target',
+    'conflict-pending',
+    'merge-commit',
   ];
   const code = (known.find((k) => k === raw) ?? 'unknown') as GitErrorCode;
   const error = (typeof data.error === 'string' ? data.error : null) ?? res.error ?? '未知错误';
@@ -2580,11 +2635,14 @@ export async function cherryPickCommit(
   commitSha: string,
   agentId: string,
   agentName: string,
+  targetBranch?: string,
 ): Promise<{
   ok: boolean;
   result?: {
     /** 只有真建了临时分支才有 */
     newBranch?: string;
+    targetBranch?: string;
+    cleanupWarning?: string;
     originalBranch: string;
     target: string;
     picked: string;
@@ -2603,6 +2661,8 @@ export async function cherryPickCommit(
     error?: string;
     conflicted?: string[];
     newBranch?: string;
+    targetBranch?: string;
+    cleanupWarning?: string;
     originalBranch?: string;
     target?: string;
     picked?: string;
@@ -2611,7 +2671,7 @@ export async function cherryPickCommit(
     mode?: string;
   }>('git', '/api/cherry-pick', {
     method: 'POST',
-    body: { repo, targetSha, commitSha, agentId, agentName },
+    body: { repo, targetSha, commitSha, agentId, agentName, targetBranch },
     timeoutMs: 120000,
   });
   if (!res.ok || res.data?.ok === false) {
@@ -2630,6 +2690,8 @@ export async function cherryPickCommit(
     ok: true,
     result: {
       newBranch: res.data?.newBranch || undefined,
+      targetBranch: res.data?.targetBranch || undefined,
+      cleanupWarning: res.data?.cleanupWarning || undefined,
       originalBranch: res.data?.originalBranch ?? '',
       target: res.data?.target ?? '',
       picked: res.data?.picked ?? '',
@@ -2640,7 +2702,7 @@ export async function cherryPickCommit(
   };
 }
 
-/** 两个提交之间的差异（Shift 双选 → 对比用）。 *//** 两个提交之间的差异（Shift 双选 → 对比用）。 */
+/** 两个提交之间的差异（Shift 双选 → 对比用）。 */
 export async function fetchGitDiffBetween(
   repo: string,
   from: string,
@@ -2768,6 +2830,17 @@ export async function commitGit(
   return { ok: true, result: res.data ?? undefined };
 }
 
+export async function createGitTag(
+  repo: string, sha: string, name: string, agentId: string, agentName: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean }>('git', '/api/tag/create', {
+    method: 'POST',
+    body: { repo, sha, name, agentId, agentName },
+    timeoutMs: 15000,
+  });
+  return res.ok && res.data?.ok !== false ? { ok: true } : { ok: false, ...gitError(res) };
+}
+
 /** 从任意已有提交建分支（不一定从最新那笔）。 */
 export async function createGitBranch(
   repo: string,
@@ -2863,14 +2936,23 @@ export async function resolveGitMerge(
 }
 
 /** 取消合并，回到合并前状态。 */
-export async function abortGitMerge(repo: string): Promise<{ ok: boolean; code?: GitErrorCode; error?: string }> {
-  const res = await requestBackend<{ ok?: boolean }>('git', '/api/merge/abort', {
+interface GitAbortResult {
+  ok?: boolean;
+  aborted?: boolean;
+  pendingBranch?: string;
+  warning?: string;
+}
+
+export async function abortGitMerge(repo: string): Promise<{
+  ok: boolean; result?: GitAbortResult; code?: GitErrorCode; error?: string;
+}> {
+  const res = await requestBackend<GitAbortResult>('git', '/api/merge/abort', {
     method: 'POST',
     body: { repo },
     timeoutMs: 20000,
   });
   if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
-  return { ok: true };
+  return { ok: true, result: res.data ?? undefined };
 }
 
 /**

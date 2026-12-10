@@ -28,6 +28,19 @@ interface LeftNavIslandProps {
   onStopAllServices: () => void;
 }
 
+const STATUS_CLASSES: Record<ServiceStatusItem['phase'], string> = {
+  ready: 'status-dot online',
+  starting: 'status-dot warn',
+  error: 'status-dot error',
+  stopped: 'status-dot',
+};
+const STATUS_LABELS: Record<ServiceStatusItem['phase'], string> = {
+  ready: '已就绪',
+  starting: '启动中',
+  error: '异常',
+  stopped: '已停止',
+};
+
 const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof MessageSquare }> = [
   { id: 'office', label: '办公室', icon: MessageSquare },
   { id: 'memory', label: '记忆库', icon: BrainCircuit },
@@ -72,12 +85,6 @@ export function LeftNavIsland({
       window.removeEventListener('keydown', onKey);
     };
   }, [statusOpen]);
-
-  // ⚠️ 2026-12-09：改名（原先叫 fourServices）+ 排除 git。
-  // 控制面自己不算托管服务；git 板块默认启但起不来只标 failed，
-  // 塞进这个胶囊会让「四个圆点」变成五个，跟下面的重启/停止按钮语义也对不上。
-  // Git 的状态在 Git 页顶部显示，不进这个胶囊。
-  const managedServices = services.filter((s) => s.id !== 'control' && s.id !== 'git');
 
   return (
     <aside
@@ -188,29 +195,27 @@ export function LeftNavIsland({
         </button>
 
         <button
+          type="button"
           className={`service-capsule-btn ${statusOpen ? 'active' : ''}`}
           onClick={() => setStatusOpen((v) => !v)}
-          title="服务状态与单路控制"
+          aria-expanded={statusOpen}
+          aria-label={services.map((svc) => svc.label + ' ' + STATUS_LABELS[svc.phase]).join('、')}
           style={{
-            display: 'flex',
+            display: collapsed ? 'grid' : 'flex',
+            gridTemplateColumns: collapsed ? 'repeat(3, 6px)' : undefined,
             alignItems: 'center',
             justifyContent: 'center',
-            gap: collapsed ? 5 : 10,
-            padding: collapsed ? '9px 6px' : '9px 12px',
+            gap: collapsed ? 4 : 10,
+            padding: collapsed ? '7px 6px' : '9px 12px',
             borderRadius: 'var(--radius-pill)',
           }}
         >
-          {managedServices.map((svc) => (
-            <span
-              key={svc.id}
-              className={`status-dot ${
-                svc.phase === 'ready' ? 'online' : svc.phase === 'error' ? 'error' : svc.phase === 'starting' ? 'warn' : ''
-              }`}
-            />
+          {services.map((svc) => (
+            <span key={svc.id} className={STATUS_CLASSES[svc.phase]}
+              title={svc.label + ' · ' + STATUS_LABELS[svc.phase]} aria-hidden="true" />
           ))}
         </button>
 
-        {/* Anchored Frosted Popover Above 4-Dot Capsule */}
         {statusOpen && (
           <div
             className="glass-island-strong popover-up"
@@ -257,11 +262,8 @@ export function LeftNavIsland({
                 }}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span
-                    className={`status-dot ${
-                      svc.phase === 'ready' ? 'online' : svc.phase === 'error' ? 'error' : svc.phase === 'starting' ? 'warn' : ''
-                    }`}
-                  />
+                  <span className={STATUS_CLASSES[svc.phase]}
+                    role="img" aria-label={STATUS_LABELS[svc.phase]} title={STATUS_LABELS[svc.phase]} />
                   <span style={{ fontSize: 13 }}>{svc.label}</span>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
                     :{svc.port}

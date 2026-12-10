@@ -90,7 +90,7 @@ console.log('场景3：落点不是分支末端但在提交里 → 走「新建�
   check('产出 merge-into-commit', d.kind === 'merge-into-commit', JSON.stringify(d));
 }
 
-console.log('场景4：拖出去的节点不是分支末端 → 用短 SHA 当 source');
+console.log('场景4：拖出去的节点不是分支末端 → 用完整 SHA 当 source');
 {
   const d = decideDrop({
     dragKind: 'merge',
@@ -103,7 +103,7 @@ console.log('场景4：拖出去的节点不是分支末端 → 用短 SHA 当 s
   });
   check('仍是 merge', d.kind === 'merge', JSON.stringify(d));
   if (d.kind === 'merge') {
-    check('source 用短 SHA', d.source === SHA_FEAT2.slice(0, 7), d.source);
+    check('source 用完整 SHA', d.source === SHA_FEAT2, d.source);
     check('target 仍是分支名', d.target === 'main', d.target);
   }
 }
@@ -169,6 +169,17 @@ console.log('场景8：落点不在提交列表里 → 拒');
     commitsOf: () => [{ sha: SHA_MAIN }, { sha: SHA_FEAT }],
   });
   check('拒掉不存在的落点', d.kind === 'reject', JSON.stringify(d));
+}
+
+{
+  const decision = decideDrop({
+    dragKind: 'merge', fromRepo: REPO_A, fromSha: SHA_FEAT,
+    targetRepo: REPO_A, targetSha: SHA_MAIN,
+    branchesOf: () => [...branchesA, { name: 'experiment', head: SHA_MAIN, remote: false }],
+    commitsOf: () => [{ sha: SHA_MAIN }, { sha: SHA_FEAT }],
+  });
+  check('同点两条本地分支要求选择，不默选 main',
+    decision.kind === 'choose-target' && decision.targets.join(',') === 'main,experiment');
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

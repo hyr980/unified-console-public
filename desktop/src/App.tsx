@@ -100,6 +100,7 @@ export function App() {
     { id: 'memory', label: '记忆库', phase: 'starting', port: 19391 },
     { id: 'bili', label: 'B站', phase: 'starting', port: 19394 },
     { id: 'douyin', label: '抖音', phase: 'stopped', port: 19396 },
+    { id: 'git', label: 'Git', phase: 'starting', port: 19398 },
   ]);
   const [backendLive, setBackendLive] = useState(false);
   const [liveInstanceInfo, setLiveInstanceInfo] = useState<{ instanceId?: string; dataRoot?: string }>({});

@@ -12,6 +12,8 @@ import {
   fetchGitHubLinks,
   fetchGitHubRepoGraph,
   fetchGitHubRepos,
+  fetchGitHubRelease,
+  openExternalUrl,
   fetchGitHubStatus,
   fetchGitRepos,
   fetchGitStatus,
@@ -31,12 +33,13 @@ import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../compo
 import { GitHubLoginModal } from '../components/GitHubLoginModal';
 import { GitHubRepoView } from '../components/GitHubRepoView';
 import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
-import { layoutCanvas, type CanvasBranch, type CanvasCommit } from '../components/gitCanvasLayout';
+import { layoutCanvas, type CanvasBranch, type CanvasCommit, type RepoOrigin } from '../components/gitCanvasLayout';
 import { decideDrop } from '../components/gitDropDecision';
 import { remoteLayerKey } from '../components/gitRemoteKey';
 import {
   BranchCreateModal,
   CommitDetailDrawer,
+  CreateTagModal,
   ConflictDrawer,
   MergeConfirmModal,
   MergeIntoCommitModal,
@@ -75,7 +78,7 @@ interface RepoActor {
 /** 单个仓库的加载结果 */
 interface RepoData {
   repo: GitRepo;
-  graph: { commits: CanvasCommit[]; branches: CanvasBranch[]; hasRemoteRefs: boolean } | null;
+  graph: { commits: CanvasCommit[]; branches: CanvasBranch[]; hasRemoteRefs: boolean; canCreateTag?: boolean } | null;
   status: {
     branch: string;
     dirty: boolean;
@@ -128,11 +131,12 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
   // 交互态
   const [selected, setSelected] = useState<{ repo: string; sha: string } | null>(null);
-  const [drag, setDrag] = useState<DragState | null>(null);
-  const [detail, setDetail] = useState<{ repo: string; sha: string } | null>(null);
+  const [detail, setDetail] = useState<{ repo: string; sha: string; compact: boolean } | null>(null);
   const [uncommitted, setUncommitted] = useState<string | null>(null);
   const [conflict, setConflict] = useState<{ repo: string; source: string; target: string; files: string[] } | null>(null);
-  const [mergeConfirm, setMergeConfirm] = useState<{ repo: string; source: string; target: string } | null>(null);
+  const [repoAction, setRepoAction] = useState<'add' | 'scan' | 'clone' | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ repo: string; source: string; targets: string[]; fromSha: string; targetSha: string } | null>(null);
+  const [mergeConfirm, setMergeConfirm] = useState<{ repo: string; source: string; target: string; fromSha: string; targetSha: string } | null>(null);
   /** 右键「合并到指定提交」：输入的提交/分支 + 源分支（#4751） */
   const [mergeTo, setMergeTo] = useState<{ repo: string; source: string } | null>(null);
   /** Shift 双选：两个节点（#4751） */
@@ -146,6 +150,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     /** 被拖的那个节点（复制改动要的是具体提交） */
     fromSha: string;
   } | null>(null);
+  const [tagCreate, setTagCreate] = useState<{ repo: string; sha: string } | null>(null);
   const [branchCreate, setBranchCreate] = useState<{ repo: string; fromSha: string } | null>(null);
   const [sync, setSync] = useState<string | null>(null);
   /** 节点右键时选的那条分支（不传就用当前分支）；推送必须按它来 */
@@ -156,6 +161,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    * ⚠️ 2026-12-10 R3 复审：原来推送写死 origin —— 仓库用别的远端名就推错地方，
    * 没有远端时还让用户点了确认才失败。远端名来自 git remote，跟登不登录无关。
    */
+  const [githubTargetByRepo, setGitHubTargetByRepo] = useState<Map<string, { owner: string; name: string }>>(new Map());
   const [remotesByRepo, setRemotesByRepo] = useState<Map<string, string[]>>(new Map());
   /** 所选分支自己的上游（origin/main 这种）—— 推送远端名按它取，不看当前分支 */
   const [syncUpstream, setSyncUpstream] = useState<string | null>(null);
@@ -169,13 +175,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
   /** 锁定的仓库（定案第 1 节「选择此仓库」）。null = 没锁。 */
   const [lockedRepo, setLockedRepo] = useState<string | null>(null);
-  /**
-   * 右键新建/添加时记下的「从哪儿向右展开」（世界 x），按仓库路径存。
-   *
-   * 定案第 1 节：「新建或添加时通过原生文件夹选择器选择位置，从右键位置向右展开」。
-   * 布局里取 max(默认位置, anchorX)，所以不会压到已有块。
-   */
-  const [anchors, setAnchors] = useState<Record<string, number>>({});
+  const [anchors, setAnchors] = useState<Record<string, RepoOrigin>>({});
   /**
    * 当前打开的冲突面板（用 ref 让 loadAll 读到最新值，又不必把它塞进依赖）。
    *
@@ -197,7 +197,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    *
    * #4690：断网或未登录就**隐藏**远端层和纯远端仓库（不删仓库、不退出账号）。
    */
-  const [remoteGraphs, setRemoteGraphs] = useState<Map<string, GitHubRemoteGraph>>(new Map());
+  const [remoteLayer, setRemoteLayer] = useState<{ key: string; graphs: Map<string, GitHubRemoteGraph> } | null>(null);
 
   const leftOffset = navCollapsed ? 96 : 244;
 
@@ -255,10 +255,12 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               date: c.date,
               subject: c.subject,
               state: c.state,
+              tags: c.tags,
             })),
             branches: g.graph.branches,
             // ⚠️ 后端没给 hasRemoteRefs 就按「没查过远端」处理，不能标「仅本地」
             hasRemoteRefs: g.graph.hasRemoteRefs ?? false,
+            canCreateTag: g.graph.canCreateTag === true,
           }
         : null,
       status: s.ok && s.status
@@ -347,19 +349,33 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     const r = await fetchGitHubLinks();
     if (!r.ok || !r.links) return;
     const m = new Map<string, string[]>();
+    const targets = new Map<string, { owner: string; name: string }>();
     for (const l of r.links) {
+      const githubRemotes = l.remotes.filter((remote) => remote.isGitHub && remote.owner && remote.repo);
+      const unique = new Map(githubRemotes.map((remote) => [
+        `${remote.owner}/${remote.repo}`.toLowerCase(), remote,
+      ]));
+      const target = unique.size === 1 ? githubRemotes[0] : githubRemotes.find((remote) => remote.name === 'origin');
+      if (target?.owner && target.repo) targets.set(l.repo, { owner: target.owner, name: target.repo });
       m.set(
         l.repo,
         l.remotes.map((x) => x.name).filter((n) => n.length > 0),
       );
     }
+    setGitHubTargetByRepo(targets);
     setRemotesByRepo(m);
   }, []);
 
+  const repoLoadSeq = useRef(0);
+  const foregroundBusy = useRef(false);
   const loadAll = useCallback(async () => {
+    const sequence = ++repoLoadSeq.current;
+    foregroundBusy.current = true;
+    const stale = () => sequence !== repoLoadSeq.current;
     setLoading(true);
     try {
       const res = await fetchGitRepos();
+      if (stale()) return;
       // 顺手刷新 GitHub 可用态：掉线/恢复、登录/退出都在这里跟上
       void loadGh();
         // 远端名（推送要用）也一起刷
@@ -371,14 +387,17 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         return;
       }
       const v = await fetchGitVersion();
+      if (stale()) return;
       setVersion(v.version ?? null);
 
       const results = await Promise.all(res.repos.map((r) => loadOne(r)));
+      if (stale()) return;
       setRepoData(new Map(results.map((r) => [r.repo.path, r])));
 
       // 恢复合并态：**每次都查**（刷新、掉线恢复、重进页面都要能找到），
       // 但不打扰已经打开的那个面板。关窗 ≠ 放弃合并，剩余 0 个文件也要能继续完成或取消。
       const states = await Promise.all(res.repos.map((r) => fetchGitMergeState(r.path)));
+      if (stale()) return;
       for (let i = 0; i < states.length; i += 1) {
         const st = states[i];
         const s = st.ok ? st.state : undefined;
@@ -400,31 +419,41 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         break;
       }
     } finally {
-      setLoading(false);
+      if (!stale()) {
+        foregroundBusy.current = false;
+        setLoading(false);
+      }
     }
-  }, [loadOne, loadGh]);
+  }, [loadOne, loadGh, loadRemotes]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
 
-  // 首次使用 Git 板块须先登录 GitHub（#4698）：没登录就引导一次。
-  // 「暂不登录」只是关掉引导 —— 本地 Git 照常、远端层隐藏（#4690）。
-  useEffect(() => {
-    if (!ghStatus || !ghStatus.ghInstalled || ghStatus.loggedIn) return;
-    try {
-      if (window.localStorage.getItem('uc-git-gh-login-prompted') === '1') return;
-      window.localStorage.setItem('uc-git-gh-login-prompted', '1');
-    } catch {
-      // localStorage 不可用就每次都引导，不静默跳过
-    }
-    setLoginOpen(true);
-  }, [ghStatus]);
-
   /** 推送能不能用：未登录或断网就禁用（#4720「离线/未登录禁用」）。 */
   const pushEnabled =
     ghStatus?.ghInstalled === true && ghStatus.loggedIn === true && ghStatus.online === true;
+  function openLinkedGithub(repo: string) {
+    const target = githubTargetByRepo.get(repo);
+    if (!target || !pushEnabled) return;
+    setDetail(null);
+    setExternalRepo(target);
+  }
+
+  async function openTagRelease(repo: string, tag: string) {
+    const target = githubTargetByRepo.get(repo);
+    if (!target || !pushEnabled) return;
+    const identity = remoteKeyRef.current;
+    const result = await fetchGitHubRelease(target.owner, target.name, tag);
+    if (remoteKeyRef.current !== identity) return;
+    if (result.ok && result.url) {
+      await openExternalUrl(result.url);
+    } else {
+      onNotify(result.ok ? '该标签尚无已发布版本' : (result.code === 'gh-forbidden' ? '找不到该标签的发布，或当前账号无权查看' : result.error));
+    }
+  }
+
   const pushDisabledReason = !ghStatus
     ? '正在确认 GitHub 状态…'
     : !ghStatus.ghInstalled
@@ -444,6 +473,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const remoteKey = remoteLayerKey(ghStatus);
   const remoteKeyRef = useRef(remoteKey);
   remoteKeyRef.current = remoteKey;
+  useEffect(() => setExternalRepo(null), [remoteKey]);
 
   /**
    * 刷新远端层：按 remote URL 把本地仓库和远端仓库对上，
@@ -454,15 +484,16 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    * ⚠️ #4768②：每个 await 之后都核对身份键 —— 换号/掉线期间返回的旧响应
    * 一律丢弃，不能把上一个账号的数据（或空结果）盖到当前画布上。
    */
+  const remoteLoadSeq = useRef(0);
   const loadRemote = useCallback(async () => {
+    const sequence = ++remoteLoadSeq.current;
     const key = remoteKey;
     if (key === 'off') {
-      setRemoteGraphs(new Map());
+      setRemoteLayer(null);
       return;
     }
     // 换号瞬间先清空，避免新号的画布上短暂挂着旧号的仓库
-    setRemoteGraphs(new Map());
-    const stale = () => remoteKeyRef.current !== key;
+    const stale = () => remoteLoadSeq.current !== sequence || remoteKeyRef.current !== key;
     const [linksRes, reposRes] = await Promise.all([fetchGitHubLinks(), fetchGitHubRepos(50)]);
     if (stale()) return;
     const links = linksRes.ok && linksRes.links ? linksRes.links : [];
@@ -478,14 +509,17 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     const pure = mine.filter((r) => !linked.has(r.nameWithOwner.toLowerCase()));
     const graphs = new Map<string, GitHubRemoteGraph>();
     // 一次最多拉 12 个，别把 GitHub 限流打爆
-    await Promise.all(
-      pure.slice(0, 12).map(async (r) => {
-        const g = await fetchGitHubRepoGraph(r.owner.login, r.name, 40);
-        if (g.ok && g.graph) graphs.set(remotePath(r.owner.login, r.name), g.graph);
-      }),
+    const loaded = await Promise.all(
+      pure.slice(0, 12).map(async (r) => ({
+        path: remotePath(r.owner.login, r.name),
+        result: await fetchGitHubRepoGraph(r.owner.login, r.name, 40),
+      })),
     );
     if (stale()) return;
-    setRemoteGraphs(graphs);
+    for (const { path, result } of loaded) {
+      if (result.ok && result.graph) graphs.set(path, result.graph);
+    }
+    setRemoteLayer({ key, graphs });
   }, [remoteKey]);
 
   useEffect(() => {
@@ -500,10 +534,12 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    */
   const pollingRef = useRef(false);
   const refreshSilently = useCallback(async () => {
-    if (pollingRef.current) return;
+    if (pollingRef.current || foregroundBusy.current) return;
+    const sequence = ++repoLoadSeq.current;
     pollingRef.current = true;
     try {
       const res = await fetchGitRepos();
+      if (sequence !== repoLoadSeq.current) return;
       setLive(res.live);
       // ⚠️ 2026-12-09 修：原先这里只刷 repoData，没刷 repos ——
       // 画布是按 repos 列表去 repoData 里取数据的，仓库登记/卸掉之后列表还是挂载时那份，
@@ -519,6 +555,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         return;
       }
       const results = await Promise.all(res.repos.map((r) => loadOne(r)));
+      if (sequence !== repoLoadSeq.current) return;
       setRepoData(new Map(results.map((r) => [r.repo.path, r])));
     } finally {
       pollingRef.current = false;
@@ -532,6 +569,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
   // ── 画布布局 ────────────────────────────────────────────────────────────
 
+  const layoutOrigins = useRef(new Map<string, RepoOrigin>());
   const { blocks } = useMemo(() => {
     const inputs: Array<{
       path: string;
@@ -543,7 +581,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       dirty: boolean;
       dirtyCount: number;
       hasRemoteRefs: boolean;
-      anchorX?: number;
+      anchor?: RepoOrigin;
     }> = [];
     for (const r of repos) {
       const d = repoData.get(r.path);
@@ -553,20 +591,22 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         name: r.name,
         branch: d.status?.branch ?? '',
         originNormalized: r.originNormalized,
-        commits: d.graph.commits,
-        branches: d.graph.branches,
+        commits: remoteKey === 'off'
+          ? d.graph.commits.map((commit) => ({ ...commit, state: undefined }))
+          : d.graph.commits,
+        branches: remoteKey === 'off' ? d.graph.branches.filter((branch) => !branch.remote) : d.graph.branches,
         dirty: d.status?.dirty ?? false,
         dirtyCount: d.status?.dirtyCount ?? 0,
-        hasRemoteRefs: d.graph.hasRemoteRefs,
+        hasRemoteRefs: remoteKey !== 'off' && d.graph.hasRemoteRefs,
         // 右键新建/添加时记下的世界 x ——「从右键位置向右展开」（定案第 1 节）
-        anchorX: anchors[r.path],
+        anchor: anchors[r.path],
         // ⚠️ conflictTips 已删（dot #4653 / #4709）：它只用来在画布上画冲突方框，
         //    方框整块废除了，冲突改走 ConflictDrawer 弹窗。
       });
     }
     // 纯远端仓库（没有本地副本的本人远端仓库）：摆上画布，只画远端提交图。
-    // ⚠️ 断网 / 未登录时 remoteGraphs 是空的 ⇒ 整层隐藏（#4690）。
-    for (const [path, g] of remoteGraphs) {
+    const visibleRemoteGraphs = remoteKey !== 'off' && remoteLayer?.key === remoteKey ? remoteLayer.graphs : [];
+    for (const [path, g] of visibleRemoteGraphs) {
       const parsed = parseRemotePath(path);
       if (!parsed) continue;
       inputs.push({
@@ -595,21 +635,34 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         hasRemoteRefs: true,
       });
     }
-    return layoutCanvas(inputs);
-  }, [repos, repoData, anchors, remoteGraphs]);
+    return layoutCanvas(inputs, layoutOrigins.current);
+  }, [repos, repoData, anchors, remoteKey, remoteLayer]);
+
+  useEffect(() => {
+    for (const block of blocks) {
+      layoutOrigins.current.set(block.path, { x: block.x, y: block.y });
+    }
+    if (!live) return;
+    const registered = new Set(repos.map((repo) => repo.path));
+    for (const path of layoutOrigins.current.keys()) {
+      if (!parseRemotePath(path) && !registered.has(path)) layoutOrigins.current.delete(path);
+    }
+    if (lockedRepo && !registered.has(lockedRepo)) setLockedRepo(null);
+    setSelected((current) => current && !registered.has(current.repo) ? null : current);
+    setDetail((current) => current && !registered.has(current.repo) ? null : current);
+  }, [blocks, live, lockedRepo, repos]);
 
   /** 归因合并表（悬浮署名用） */
-  const attributionBySha = useMemo(() => {
-    const merged: Record<string, GitAttributionBySha> = {};
-    for (const d of repoData.values()) Object.assign(merged, d.attribution);
-    return merged;
-  }, [repoData]);
+  const attributionFor = (repo: string, sha: string) => repoData.get(repo)?.attribution[sha];
 
   // ── 添加 / 扫描 ─────────────────────────────────────────────────────────
 
   async function handleAdd() {
     const p = addPath.trim();
-    if (!p) return;
+    if (!p) {
+      onNotify('请选择仓库目录');
+      return;
+    }
     const res = await addGitRepo(p);
     if (!res.ok) {
       onNotify(`添加失败：${res.error || '未知错误'}`);
@@ -617,6 +670,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     }
     onNotify(`已添加仓库：${res.path}`);
     setAddPath('');
+    setRepoAction(null);
     await loadAll();
   }
 
@@ -675,6 +729,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       onNotify(`已克隆并登记：${res.path}${res.branch ? `（${res.branch}）` : ''}`);
       setCloneUrl('');
       setCloneDest('');
+      setRepoAction(null);
       await loadAll();
     } finally {
       setCloning(false);
@@ -702,7 +757,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
    *   · 落到谁身上谁接收：A 拖到 B ⇒ source=A、target=B；
    *   · 后端 merge 要「当前就在 target 分支上」且 target 是分支名，所以落点必须是本地分支末端。
    */
-  const handleDragEnd = useCallback(() => {
+  const handleDragEnd = useCallback((drag: DragState | null) => {
     if (!drag) return;
     const d = decideDrop({
       dragKind: drag.kind === 'merge' ? 'merge' : 'branch',
@@ -718,8 +773,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     } else if (d.kind === 'branch') {
       // 老大 2026-12-09 定案：松手弹**居中弹窗**「确定新建分支」（不是右侧抽屉）
       setBranchCreate({ repo: d.repo, fromSha: d.fromSha });
+    } else if (d.kind === 'choose-target') {
+      if (drag.targetSha) setDropTarget({ ...d, fromSha: drag.fromSha, targetSha: drag.targetSha });
     } else if (d.kind === 'merge') {
-      setMergeConfirm({ repo: d.repo, source: d.source, target: d.target });
+      if (drag.targetSha) setMergeConfirm({ ...d, fromSha: drag.fromSha, targetSha: drag.targetSha });
     } else if (d.kind === 'merge-into-commit') {
       // 落到历史中间节点：会**另建一条本地分支**再合并，原分支一动不动（定案 #4750）
       setMergeIntoCommit({
@@ -731,8 +788,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         fromSha: drag.fromSha,
       });
     }
-    setDrag(null);
-  }, [drag, repoData, onNotify]);
+  }, [repoData, onNotify]);
 
   /** 节点显示用：所属的本地分支名，没有就短 SHA */
   const labelOfSha = useCallback(
@@ -755,14 +811,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     [repoData],
   );
 
-  // 拖拽结束要读最新的 drag，所以用 ref 存一份
-  const dragEndRef = useRef(handleDragEnd);
-  dragEndRef.current = handleDragEnd;
-
   const anyDrawer = detail || uncommitted || sync;
 
   return (
     <div
+      data-git-page
       style={{
         position: 'fixed',
         top: 48,
@@ -797,7 +850,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           <span style={{ fontSize: 14, fontWeight: 600 }}>Git 画布</span>
           {live === false && (
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              后端没启动 · 设 CONSOLE_ENABLE_GIT=1 后重启控制面
+              Git 服务未连接
             </span>
           )}
           {live && version && (
@@ -808,6 +861,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           {/* GitHub 侧入口（2026-12-10）：搜索 / 本人远端仓库；远端层只在登录且联网时可用 */}
+          {live && <button type="button" className="ghost-btn" aria-expanded={repoAction !== null}
+            onClick={() => setRepoAction((value) => value ? null : 'add')}>
+            <FolderOpen size={14} aria-hidden /> 仓库
+          </button>}
           <button type="button" className="ghost-btn" onClick={() => setSearchOpen((v) => !v)}>
             <Github size={14} strokeWidth={1.8} aria-hidden />
             GitHub
@@ -823,7 +880,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       </div>
 
       {/* 添加与扫描 —— 同样不用玻璃卡 */}
-      {live && (
+      {live && repoAction && (
         <div
           style={{
             position: 'absolute',
@@ -836,15 +893,25 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             flexDirection: 'column',
             gap: 8,
             zIndex: 'var(--z-page-sticky)',
-            background: 'transparent',
+            background: 'var(--surface-input)',
+            border: '1px solid var(--hairline)',
+            borderRadius: 'var(--radius-card)',
           }}
+          onKeyDown={(event) => { if (event.key === 'Escape') setRepoAction(null); }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div className="git-repo-actions">
+            {([['add', '添加'], ['scan', '扫描'], ['clone', '克隆']] as const).map(([key, label]) => (
+              <button key={key} type="button" className={`segmented-btn ${repoAction === key ? 'active' : ''}`}
+                aria-pressed={repoAction === key} onClick={() => setRepoAction(key)}>{label}</button>
+            ))}
+          </div>
+          {repoAction === 'add' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={addPath}
               onChange={(e) => setAddPath(e.target.value)}
-              placeholder="手动添加：仓库目录的绝对路径"
+              aria-label="本地仓库目录"
+              placeholder="仓库目录"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleAdd();
               }}
@@ -874,13 +941,14 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             <button type="button" className="primary-btn" style={{ flexShrink: 0 }} onClick={() => void handleAdd()}>
               添加
             </button>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          </div>}
+          {repoAction === 'scan' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={scanRoot}
               onChange={(e) => setScanRoot(e.target.value)}
-              placeholder="扫描起点（必填，不填不扫）"
+              aria-label="扫描目录"
+              placeholder="扫描目录"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleScan();
               }}
@@ -897,14 +965,15 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               <FolderSearch size={14} strokeWidth={1.8} aria-hidden />
               {scanning ? '扫描中…' : '扫描'}
             </button>
-          </div>
+          </div>}
           {/* 克隆（2026-12-09 补）：远端地址 + 克隆到哪个目录，克隆完自动登记 */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoAction === 'clone' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={cloneUrl}
               onChange={(e) => setCloneUrl(e.target.value)}
-              placeholder="克隆：远端地址（https / ssh / 本地路径）"
+              aria-label="克隆来源"
+              placeholder="仓库地址"
               style={{
                 flex: 1,
                 minWidth: 0,
@@ -919,7 +988,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               className="mono"
               value={cloneDest}
               onChange={(e) => setCloneDest(e.target.value)}
-              placeholder="克隆到（绝对路径，目录得不存在或为空）"
+              aria-label="克隆目标目录"
+              placeholder="目标目录"
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void handleClone();
               }}
@@ -936,8 +1006,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             <button type="button" className="ghost-btn" disabled={cloning} aria-busy={cloning} onClick={() => void handleClone()}>
               {cloning ? '克隆中…' : '克隆'}
             </button>
-          </div>
-          {scanResult && (
+          </div>}
+          {repoAction === 'scan' && scanResult && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
               <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                 扫到 {scanResult.count} 个{scanResult.truncated && '（达到上限，没扫完）'}
@@ -987,22 +1057,16 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
       {/* 画布 */}
       <div style={{ position: 'absolute', inset: 0, paddingTop: 56 }}>
-        {live && repos.length === 0 && !loading && (
-          <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-            还没登记任何仓库 —— 左上角手动添加，或填个目录扫描
-          </div>
-        )}
-        {live && blocks.length > 0 && (
+        <div inert={!live} style={{ position: 'absolute', inset: 0 }}>
           <GitCanvas
             blocks={blocks}
-            attributionBySha={attributionBySha}
-            selectedSha={selected?.sha ?? null}
+            hasDockedDetail={detail?.compact === true}
+            attributionFor={attributionFor}
+            selectedCommit={selected}
             onSelect={(repo, sha) => setSelected({ repo, sha })}
-            onOpenCommit={(repo, sha) => setDetail({ repo, sha })}
-            onOpenUncommitted={(repo) => setUncommitted(repo)}
-            onDragStart={setDrag}
-            onDragMove={setDrag}
-            onDragEnd={() => dragEndRef.current()}
+            onOpenCommit={(repo, sha, compact = false) => setDetail({ repo, sha, compact })}
+            onOpenUncommitted={(repo) => { setDetail(null); setUncommitted(repo); }}
+            onDragEnd={handleDragEnd}
             onCheckoutBranch={(repo, name) => {
               void (async () => {
                 const res = await tryCheckout(repo, name, actorOf(repo));
@@ -1011,13 +1075,13 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               })();
             }}
             // 空白处右键「添加已有仓库」：路径由画布菜单给，登记还是走后端（定案第 1 节）
-            onAddRepo={(path, anchorX) => {
+            onAddRepo={(path, anchor) => {
               void (async () => {
                 const res = await addGitRepo(path);
                 if (res.ok) {
                   const key = res.path ?? path;
                   // 「从右键位置向右展开」：记下世界 x，下次排版从那儿开始
-                  setAnchors((prev) => ({ ...prev, [key]: anchorX }));
+                  setAnchors((prev) => ({ ...prev, [key]: anchor }));
                   onNotify(`已添加仓库：${key}`);
                   await loadAll();
                 } else {
@@ -1025,12 +1089,12 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
                 }
               })();
             }}
-            onCreateRepo={(path, anchorX) => {
+            onCreateRepo={(path, anchor) => {
               void (async () => {
                 const res = await createGitRepo(path);
                 if (res.ok) {
                   const key = res.path ?? path;
-                  setAnchors((prev) => ({ ...prev, [key]: anchorX }));
+                  setAnchors((prev) => ({ ...prev, [key]: anchor }));
                   onNotify(`已新建仓库：${key}${res.branch ? `（${res.branch}）` : ''}`);
                   await loadAll();
                 } else {
@@ -1045,7 +1109,9 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
                   onNotify(`扫描失败：${res.error || '未知错误'}`);
                   return;
                 }
+                setScanRoot(root);
                 setScanResult(res.result);
+                setRepoAction('scan');
                 onNotify(`扫到 ${res.result.count} 个仓库${res.result.truncated ? '（达到上限，没扫完）' : ''}`);
               })();
             }}
@@ -1062,6 +1128,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             pushDisabledReason={pushDisabledReason}
             // 纯远端块的节点：打开外部仓库独立画布
             onOpenRemote={(owner, name) => setExternalRepo({ owner, name })}
+            onOpenTag={(repo, tag) => void openTagRelease(repo, tag)}
+            canOpenTag={(repo) => pushEnabled && githubTargetByRepo.has(repo)}
             // 署名名字：成员卡当前称呼优先，退回名字快照
             resolveActorName={resolveActorName}
             // Shift+点第二个节点 → 对比/合并（#4751）；第一个节点用当前选中的那个
@@ -1079,12 +1147,21 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
                 onNotify('两个节点是同一个提交');
                 return;
               }
+              setDetail(null);
               setCompare({ repo, aSha: first.sha, bSha: sha });
             }}
             // 右键「合并到…」：走同一条真链路（落到分支末端/历史提交由后端落定）
             onMergeTo={(repo, branch) => setMergeTo({ repo, source: branch })}
+            onCreateTag={lockedRepo && repoData.get(lockedRepo)?.graph?.canCreateTag
+              ? (repo, sha) => setTagCreate({ repo, sha }) : undefined}
             onNotify={onNotify}
           />
+        </div>
+        {live && blocks.length === 0 && !loading && !repoAction && (
+          <div className="git-empty-state">
+            <span>暂无仓库</span>
+            <button type="button" className="ghost-btn" onClick={() => setRepoAction('add')}>添加仓库</button>
+          </div>
         )}
       </div>
 
@@ -1112,37 +1189,37 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           <span className="mono" style={{ color: 'var(--text-primary)' }}>
             {repos.find((r) => r.path === lockedRepo)?.name ?? lockedRepo}
           </span>
+          {!conflict && (
+            <button type="button" className="ghost-btn" onClick={() => {
+              setDetail(null);
+              setSyncBranch(null);
+              setSync(lockedRepo);
+            }}>
+              <Upload size={14} strokeWidth={1.8} aria-hidden />
+              同步
+            </button>
+          )}
           <button type="button" className="ghost-btn" style={{ fontSize: 11.5, padding: '3px 10px' }} onClick={() => setLockedRepo(null)}>
             退出选择
           </button>
         </div>
       )}
 
-      {/* 悬浮时显示每个仓库的同步入口（⚠️ 冲突没处理掉之前不给同步：那是操作仓库） */}
-      {live && selected && !conflict && (
-        <button
-          type="button"
-          className="ghost-btn"
-          onClick={() => setSync(selected.repo)}
-          style={{ position: 'absolute', right: 16, top: 8, zIndex: 'var(--z-page-float)' }}
-        >
-          <Upload size={14} strokeWidth={1.8} aria-hidden />
-          同步
-        </button>
-      )}
-
-      {/* ⚠️ 底部操作提示删了（老大 2026-12-09：「怎么会有那么多废话解释」）。
-          交互方式不常驻显示。 */}
-
       {/* 抽屉层 */}
       {anyDrawer && (
         <div style={{ position: 'absolute', inset: 0, zIndex: 'var(--z-panel)', pointerEvents: 'none' }}>
-          <div style={{ position: 'absolute', inset: 0, pointerEvents: 'auto' }}>
+          <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
             {detail && (
               <CommitDetailDrawer
+                key={`${detail.repo}:${detail.sha}`}
                 repo={detail.repo}
                 sha={detail.sha}
-                attribution={attributionBySha[detail.sha]}
+                compact={detail.compact}
+                onOpenTag={pushEnabled && githubTargetByRepo.has(detail.repo) ? (tag) => void openTagRelease(detail.repo, tag) : undefined}
+                onOpenGithub={pushEnabled && githubTargetByRepo.has(detail.repo) ? () => openLinkedGithub(detail.repo) : undefined}
+                tags={repoData.get(detail.repo)?.graph?.commits.find((commit) => commit.sha === detail.sha)?.tags}
+                onExpand={() => setDetail((current) => current && { ...current, compact: false })}
+                attribution={attributionFor(detail.repo, detail.sha)}
                 resolveActorName={resolveActorName}
                 onClose={() => setDetail(null)}
               />
@@ -1192,6 +1269,14 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       )}
 
       {/* 拖出分支松手后的居中弹窗（老大 2026-12-09 定案）。放最外层：盖在抽屉层之上 */}
+      {tagCreate && (
+        <CreateTagModal repo={tagCreate.repo} sha={tagCreate.sha} actor={actorOf(tagCreate.repo)}
+          onClose={() => setTagCreate(null)} onCreated={(name) => {
+            setTagCreate(null);
+            onNotify(`已添加本地标签 ${name}`);
+            void loadAll();
+          }} />
+      )}
       {branchCreate && (
         <BranchCreateModal
           repo={branchCreate.repo}
@@ -1204,11 +1289,29 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       )}
 
       {/* 合并确认：居中弹窗，取消 / 确定（老大 2026-12-09 定案） */}
+      {dropTarget && (
+        <div className="git-target-backdrop" onClick={() => setDropTarget(null)}>
+          <div className="glass-island-strong git-target-dialog" role="dialog" aria-modal="true"
+            aria-label="选择目标分支" onClick={(event) => event.stopPropagation()}
+            onKeyDown={(event) => { if (event.key === 'Escape') setDropTarget(null); }}>
+            <strong>选择目标分支</strong>
+            {dropTarget.targets.map((target) => (
+              <button key={target} type="button" className="ghost-btn" onClick={() => {
+                setMergeConfirm({ ...dropTarget, target });
+                setDropTarget(null);
+              }}>{target}</button>
+            ))}
+            <button type="button" autoFocus className="ghost-btn" onClick={() => setDropTarget(null)}>取消</button>
+          </div>
+        </div>
+      )}
       {mergeConfirm && (
         <MergeConfirmModal
           repo={mergeConfirm.repo}
           source={mergeConfirm.source}
           target={mergeConfirm.target}
+          targetSha={mergeConfirm.targetSha}
+          fromSha={mergeConfirm.fromSha}
           actor={actorOf(mergeConfirm.repo)}
           onClose={() => setMergeConfirm(null)}
           onMerged={() => void loadAll()}
@@ -1232,7 +1335,18 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         <MergeToModal
           repo={mergeTo.repo}
           source={mergeTo.source}
-          tipsAt={(sha) => tipsAt(mergeTo.repo, sha)}
+          tipsAt={(value) => {
+            const branches = (repoData.get(mergeTo.repo)?.graph?.branches ?? []).filter((branch) => !branch.remote);
+            const named = branches.find((branch) => branch.name === value || branch.ref === value);
+            if (named) return [named.name];
+            if (!/^[0-9a-f]{4,64}$/i.test(value)) return [];
+            const graph = repoData.get(mergeTo.repo)?.graph;
+            const hashes = new Set([
+              ...(graph?.commits ?? []).map((commit) => commit.sha),
+              ...branches.map((branch) => branch.head),
+            ].filter((sha) => sha.startsWith(value.toLowerCase())));
+            return hashes.size === 1 ? tipsAt(mergeTo.repo, [...hashes][0]) : [];
+          }}
           actor={actorOf(mergeTo.repo)}
           onClose={() => setMergeTo(null)}
           onMerged={() => void loadAll()}
@@ -1255,14 +1369,15 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
           aLabel={labelOfSha(compare.repo, compare.aSha)}
           bLabel={labelOfSha(compare.repo, compare.bSha)}
           actor={actorOf(compare.repo)}
+          canWrite={lockedRepo === compare.repo}
           onClose={() => setCompare(null)}
           onMerged={() => void loadAll()}
-          onConflict={(files) => {
+          onConflict={(files, source, target) => {
             setCompare(null);
             setConflict({
               repo: compare.repo,
-              source: labelOfSha(compare.repo, compare.aSha),
-              target: labelOfSha(compare.repo, compare.bSha),
+              source,
+              target,
               files,
             });
             void loadAll();
@@ -1319,6 +1434,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
       {/* GitHub 搜索 / 本人远端仓库（远端层只在登录且联网时可用，#4690） */}
       <GitHubSearchPanel
+        key={remoteKey}
         open={searchOpen}
         status={ghStatus}
         onClose={() => setSearchOpen(false)}
@@ -1330,8 +1446,9 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       />
 
       {/* 外部仓库：独立画布 + 侧栏（信息 / Star / Issues / PR / Fork） */}
-      {externalRepo && (
+      {externalRepo && remoteKey !== 'off' && (
         <GitHubRepoView
+          key={`${remoteKey}:${externalRepo.owner}/${externalRepo.name}`}
           owner={externalRepo.owner}
           name={externalRepo.name}
           status={ghStatus}

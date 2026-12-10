@@ -173,6 +173,22 @@ async fn pull_fast_forwards_when_behind_only() {
     );
 }
 
+#[tokio::test]
+async fn pull_uses_the_configured_upstream_branch() {
+    let r = setup();
+    let other = other_clone(&r);
+    std::fs::write(other.join("hotfix.txt"), "hotfix").unwrap();
+    git_at(&other, &["add", "-A"]);
+    git_at(&other, &["commit", "-m", "hotfix"]);
+    git_at(&other, &["push", "origin", "HEAD:refs/heads/hotfix"]);
+    git_at(&r.work, &["fetch", "origin"]);
+    git_at(&r.work, &["branch", "--set-upstream-to=origin/hotfix", "main"]);
+
+    let out = ops::pull(&r.work, "origin", "fish", "fish", &r.attr).unwrap();
+    assert!(matches!(out, ops::PullOutcome::Done(v) if v["fastForward"] == true));
+    assert_eq!(git_at(&r.work, &["rev-parse", "HEAD"]), git_at(&other, &["rev-parse", "HEAD"]));
+}
+
 /// ⚠️ 核心判据：分叉时**不偷偷改历史**，返回 diverged 且两侧信息都给。
 ///
 /// 反判据：如果实现偷偷 merge / rebase / reset，本地历史就变了（SHA 变了、

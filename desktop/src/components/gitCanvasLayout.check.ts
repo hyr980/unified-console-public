@@ -6,7 +6,7 @@
  * ⚠️ 核心判据：**空仓（刚 init 还没首提）有未跟踪文件时也要画得出未提交节点**。
  *    旧实现在 commits.length===0 时直接 return null —— 新建仓库里用户看不到「有东西可提交」。
  */
-import { COL_START_X, LANE_START_Y, layoutRepoBlock, uncommittedNodePosition } from './gitCanvasLayout.ts';
+import { COL_START_X, LANE_START_Y, commitEdgePath, commitHitLimits, commitHitRadius, layoutCanvas, layoutRepoBlock, uncommittedNodePosition } from './gitCanvasLayout.ts';
 import { buildBranchModel } from './gitBranchModel.ts';
 
 let failed = 0;
@@ -242,6 +242,37 @@ console.log('场景8：空分支未提交节点不重叠');
   check('未提交节点落在自己那一行', p?.y === block.branchLaneY['feat'], `${p?.y} vs ${block.branchLaneY['feat']}`);
   // 反判据：落在父行时它正好压住 a3（a2 右边一列）
   check('不压在 a3 上', !(p?.x === a3.x && p?.y === a3.y), `${p?.x},${p?.y} vs ${a3.x},${a3.y}`);
+}
+
+check('same-row commits get a straight edge',
+  commitEdgePath({ x: 10, y: 5 }, { x: 90, y: 5 }) === 'M 10 5 L 90 5');
+check('lane change keeps a long straight segment and bends near the child',
+  commitEdgePath({ x: 10, y: 5 }, { x: 90, y: 35 }) === 'M 10 5 H 48 C 69 5, 69 35, 90 35');
+check('reverse merge bends without overshooting the child',
+  commitEdgePath({ x: 30, y: 40 }, { x: 10, y: 5 }) === 'M 30 40 H 30 C 20 40, 20 5, 10 5');
+
+{
+  const limits = commitHitLimits(new Map([['a', { x: 0, y: 0 }], ['b', { x: 14, y: 0 }]]), [{ x: 14, y: 12 }]);
+  check('dense commits cannot overlap the next hit area', commitHitRadius(limits.get('a')!, 0.35) < 7);
+  check('nearby pending node also caps the hit radius', commitHitRadius(limits.get('b')!, 0.35) < 6);
+  check('sparse commit targets stay usable when zoomed out', commitHitRadius(Infinity, 0.5) * 0.5 === 11);
+}
+
+{
+  const repo = (name: string) => ({
+    path: name, name, branch: 'main', commits: [], branches: [], dirty: false, dirtyCount: 0, hasRemoteRefs: false,
+  });
+  const origin = (layout: ReturnType<typeof layoutCanvas>, name: string) => layout.blocks.find((b) => b.path === name)!;
+  const initial = layoutCanvas([repo('A'), repo('B')]);
+  const previous = new Map(initial.blocks.map((b) => [b.path, { x: b.x, y: b.y }]));
+  const changedOrder = layoutCanvas([repo('B'), repo('A')], previous);
+  check('repository discovery order does not move an existing block', origin(changedOrder, 'B').x === origin(initial, 'B').x);
+  const removed = layoutCanvas([repo('B')], previous);
+  check('removing the preceding repository does not pull the remaining block left', origin(removed, 'B').x === origin(initial, 'B').x);
+  const anchored = layoutCanvas([repo('A'), { ...repo('B'), anchor: { x: -340, y: 610 } }]);
+  check('a new row keeps both coordinates of a context-menu placement', origin(anchored, 'B').x === -340 && origin(anchored, 'B').y === 610);
+  const collision = layoutCanvas([repo('A'), { ...repo('B'), anchor: { x: 90, y: origin(initial, 'A').y } }]);
+  check('a new repository advances right when its intended location is occupied', origin(collision, 'B').x > origin(collision, 'A').x + origin(collision, 'A').width);
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

@@ -601,6 +601,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
             fontSize: 11,
             color: showSunk ? 'var(--text-secondary)' : 'var(--text-muted)',
             opacity: showSunk ? 1 : 0.55,
+            transition: 'color 0.16s ease, opacity 0.16s ease',
             background: 'transparent',
             border: 'none',
             padding: '2px 4px',
