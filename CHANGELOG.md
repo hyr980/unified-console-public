@@ -65,6 +65,15 @@
 - **Tauri 壳层与 Windows 子进程加固**：`open_models_dir` / `open_external_path` / `open_external_url` 从 `cmd /C start ""` 改为直接调用 `explorer.exe`，并拦截 URL 中的空白与控制字符，消除 `&` 截断与命令注入风险；主窗口关闭且未开启「最小化到托盘」时联动关闭隐藏的 `tray-menu` 窗口，防止退出后残留僵尸进程；`console-git`（`git` / `gh`）与 `console-memory`（`cloudsync`）在 Windows 下统一追加 `CREATE_NO_WINDOW`，消除子进程闪黑框。
 - **Git 后端参数与路径边界加固**：`console-git` 的 `clone_repo` 与 `fetch` 拦截 `-` 开头参数及控制字符并补齐 `--` 参数分隔符；`POST /api/repos/clone` 增加 `path_within` 校验，禁止克隆目标落入 `data_root` 或 `git_dir` 内部。
 - **Git 板块前后端契约对齐**：`console-supervisor` 的 `GET /overview` 补齐 `git` 服务并发探活与 `backends.git`；前端 `fetchControlLogs` 新增 `'git'` 服务归类（不再误归入 `control`），日志页支持按 `git` 过滤；`vite.config.ts` 补齐 `/proxy/git` 开发代理；`client.ts` 的 `GitErrorCode` 补齐 `not-found` / `not-a-repo` / `forbidden-path` / `git-unavailable`。
+
+### Git 画布视觉系统、写操作补齐、红绿 Diff 与记忆页修复（待本地编译验收）
+
+- **Git 画布正交视觉系统、连线统一与自适应图例侧栏**：新增 `desktop/src/components/gitVisualSystem.ts` 及深浅双主题语义 token，区分已同步、仅本地、远端独有、冲突、未提交虚化与已搁置灰化 6 类节点及分支状态标签；统一实线（已提交）与虚线（未提交/预览/虚拟分支）几何轨迹，新增分支的首个未提交节点与虚拟分支节点均对齐分叉点正下方，消除首提交跳位；新增可折叠自适应图例侧栏（状态持久化至 `localStorage['uc-git-legend-open']`，按容器高度 `calc(100% - 108px)` 自适应，吸顶标题配合主题色 6px 滚动条，滚轮独立滚动不截断、不误触画布缩放）。
+- **全量提交图与 4 个本地写接口**：`console-git` 的 `GET /api/graph` 与前端 `fetchGitGraph` 默认 `limit=0` 返回完整提交历史（移除 200 条截断，前端超时放宽至 60 秒）；`GET /api/status` 新增 `stashes` 与 `stashCount`；后端新增 `POST /api/discard`（按文件丢弃改动，支持已修改、仅暂存新文件与未跟踪文件三类路径并在冲突态拦截）、`POST /api/stash/push`、`POST /api/stash/pop`（临时搁置与原位灰化节点恢复，前端加 `stashBusyRef` 互斥防连点 `.git/index.lock` 竞态）与 `POST /api/rollback`（显式区分保留历史的「生成新提交 `revert`」与重写分支指针的「恢复当时提交 `reset`」，弹窗补齐异常 `finally` 状态恢复）；并在 `console-git/src/ops.rs` 补充 3 个真实临时仓库集成单测。
+- **GitHub Desktop 风格红绿 Diff、子菜单视觉打磨与全站微动效**：新增 `desktop/src/components/GitDiffViewer.tsx`（旧/新双列行号、增删块着色、词级/字符级行内红绿高亮与 `GitDiffStatBadge` 变更条，多文件文件头采用 4 格 `table-row` 对齐），接入提交详情抽屉、未提交改动抽屉与提交对比弹窗；统一 Git 画布右键菜单、弹窗头部/卡片、远端搜索/仓库详情/设备码登录视觉体系（`.git-menu` / `.git-modal-header` / `.git-panel-card` / `.git-remote-card` / `.git-kv-list` / `.git-device-code`）；补齐 Git 顶栏、操作面板、Diff 展开、未提交节点呼吸脉冲、冲突与未提交虚线流动、非已提交节点按压缩放、远端 GitHub 状态切换，以及 3D 图谱空态/错误卡与记忆库空交接微动效（均遵循设置页「界面动效」开关）。
+- **GitHub 远端读取稳定性修复**：`console-git` 全部 14 个 GitHub HTTP 路由统一改为 `tokio::task::spawn_blocking`（`run_gh_blocking`），防止阻塞 Tokio 工作线程拖慢 `/health`；在线探测升级为代理感知的 `gh::probe_online`（2s 直连 TCP → 环境代理 TCP → 6s `gh api zen`）；修复空仓拉取提交图触发 HTTP 409 报错、多分支头拉取遇离线/限流短路、`gh::search_repos` 补 `--` 参数分隔符、`gh::classify` 覆盖 Windows/代理断连错误、`gh::run_with` 在 `stderr` 为空时回退 `stdout` 及 `gh::normalize_remote_url` 兼容尾部 `/`。
+- **Git 交互细节打磨**：画布节点/分支/工作区右键菜单互斥；未锁定仓库点击节点直接切换焦点；虚拟分支节点支持点击交互；提交详情支持一键复制完整 SHA 与单文件自动展开 Diff；未提交改动抽屉默认 0 勾选并提供显式全选/清空、丢弃二次确认及 `Ctrl+Enter` 快捷提交。
+- **记忆库「运行里程」卡片排版修复**：收紧收起态内边距与零间距消除底部多余留白，展开态加宽至 308px 并采用 `repeat(3, minmax(0, 1fr))`、`tabular-nums` 与省略号悬停提示，消除三列数字溢出与换行。
 - **日志行可用键盘展开**：带详情的日志行原先只能用鼠标点开，且拖选文字时会误触展开；现在可用键盘操作，拖选不再误触。
 - **终端命令不再并发**：原先连按回车会同时执行多条命令、输出交错在一起；现在按顺序执行并显示「运行中」。
 - **数字输入框右键菜单失效**：在数字类型的输入框上点右键，原先会抛异常导致菜单完全出不来；现在正常可用。

@@ -27,8 +27,10 @@ import {
 } from '../api/client';
 import type { GitAttributionBySha, GitBranchStatus, GitShow, GitStatus } from '../api/types';
 import { applyConflictChoices, splitConflictText, unchosenHunks, type ConflictSegment } from './conflictText';
+import { GitDiffStatBadge, GitDiffViewer } from './GitDiffViewer';
 import { mergeOutcomeText } from './mergeOutcome';
 import { formatFullTime } from './gitCanvasLayout';
+import { copyText } from '../utils/clipboard';
 
 // ── 身份 ───────────────────────────────────────────────────────────────────
 
@@ -184,23 +186,15 @@ export function GitModal({
         style={{
           width: docked ? '100%' : width,
           maxWidth: docked ? undefined : '92%',
-          maxHeight: docked ? '100%' : '80%',
+          maxHeight: docked ? '100%' : '82%',
           pointerEvents: 'auto',
           display: 'flex',
           flexDirection: 'column',
           borderRadius: 'var(--radius-card)',
+          overflow: 'hidden',
         }}
       >
-        <header
-          style={{
-            padding: '12px 16px',
-            borderBottom: '1px solid var(--hairline)',
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: 10,
-          }}
-        >
+        <header className="git-modal-header">
         <div style={{ minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {badge && (
@@ -248,7 +242,7 @@ export function GitModal({
           <X size={14} strokeWidth={1.8} />
         </button>
       </header>
-      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="git-modal-body">
         {children}
       </div>
       </div>
@@ -259,22 +253,11 @@ export function GitModal({
 // ── 提交详情 ───────────────────────────────────────────────────────────────
 
 function SectionLabel({ children }: { children: React.ReactNode }) {
-  return <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>{children}</div>;
+  return <div className="git-section-label">{children}</div>;
 }
 
 function Card({ children }: { children: React.ReactNode }) {
-  return (
-    <div
-      style={{
-        padding: 10,
-        borderRadius: 'var(--radius-sm)',
-        background: 'var(--surface-subtle)',
-        border: '1px solid var(--hairline)',
-      }}
-    >
-      {children}
-    </div>
-  );
+  return <div className="git-panel-card">{children}</div>;
 }
 
 /**
@@ -360,6 +343,7 @@ export function CommitDetailDrawer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [openFile, setOpenFile] = useState<string | null>(null);
+  const [copiedSha, setCopiedSha] = useState(false);
   // 合并提交看哪一边：1 = 目标分支那边（默认），2 = 带进来的那边
   const [parent, setParent] = useState<number | undefined>(undefined);
 
@@ -406,7 +390,7 @@ export function CommitDetailDrawer({
       badge={show?.short ?? sha.slice(0, 7)}
       subtitle={show ? formatFullTime(show.date) : undefined}
       onClose={onClose}
-      width={460}
+      width={compact ? 460 : 660}
       docked={compact}
     >
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读改动…</div>}
@@ -420,24 +404,49 @@ export function CommitDetailDrawer({
       {show && !loading && (
         <>
           <Card>
-            <div className="mono" style={{ overflowWrap: 'anywhere', userSelect: 'text' }}>{show.sha}</div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.45 }}>
+              {show.subject}
+            </div>
+            {show.body && (
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6, whiteSpace: 'pre-wrap', lineHeight: 1.55 }}>
+                {show.body}
+              </div>
+            )}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                marginTop: 10,
+                paddingTop: 8,
+                borderTop: '1px dashed var(--hairline)',
+              }}
+            >
+              <div className="mono" style={{ overflowWrap: 'anywhere', userSelect: 'text', fontSize: 11, color: 'var(--text-muted)' }}>
+                {show.sha}
+              </div>
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ flexShrink: 0, fontSize: 11, padding: '2px 8px' }}
+                onClick={() => {
+                  void copyText(show.sha).then(() => {
+                    setCopiedSha(true);
+                    window.setTimeout(() => setCopiedSha(false), 1600);
+                  }).catch(() => {});
+                }}
+              >
+                {copiedSha ? '已复制' : '复制 SHA'}
+              </button>
+            </div>
           </Card>
-          <div>
-            <Card>
-              <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>{show.subject}</div>
-              {show.body && (
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 6, whiteSpace: 'pre-wrap' }}>
-                  {show.body}
-                </div>
-              )}
-            </Card>
-          </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
             <div>
               <SectionLabel>提交者</SectionLabel>
               <Card>
-                <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
+                <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
                   {committedBy ?? show.author ?? '未知'}
                 </div>
               </Card>
@@ -445,9 +454,9 @@ export function CommitDetailDrawer({
             <div>
               <SectionLabel>推送者</SectionLabel>
               <Card>
-                <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
+                <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
                   {pushedBy ?? (known ? '还没推送' : '无记录')}
-                  {pushed?.at && <div className="mono" style={{ fontSize: 11 }}>{formatFullTime(pushed.at)}</div>}
+                  {pushed?.at && <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{formatFullTime(pushed.at)}</div>}
                 </div>
               </Card>
             </div>
@@ -455,26 +464,23 @@ export function CommitDetailDrawer({
 
           {!compact && show.merge && (show.parentCount ?? 0) > 1 && (
             <div>
-              <SectionLabel>这是合并提交 · 看哪一边</SectionLabel>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <SectionLabel>合并提交视角</SectionLabel>
+              <div className="segmented" style={{ width: 'fit-content' }}>
                 <button
                   type="button"
-                  className={(show.parent ?? 1) === 1 ? 'primary-btn' : 'ghost-btn'}
+                  className={`segmented-btn${(show.parent ?? 1) === 1 ? ' active' : ''}`}
                   onClick={() => setParent(1)}
-                  style={{ fontSize: 11.5, padding: '4px 10px' }}
                 >
                   带进目标分支的改动
                 </button>
                 <button
                   type="button"
-                  className={show.parent === 2 ? 'primary-btn' : 'ghost-btn'}
+                  className={`segmented-btn${show.parent === 2 ? ' active' : ''}`}
                   onClick={() => setParent(2)}
-                  style={{ fontSize: 11.5, padding: '4px 10px' }}
                 >
                   另一边的改动
                 </button>
               </div>
-
             </div>
           )}
 
@@ -488,50 +494,27 @@ export function CommitDetailDrawer({
                   {files.length === 0 && (
                     <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这次提交没有文本改动</div>
                   )}
-                  {files.map((f) => (
-                    <div key={f.path}>
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        aria-expanded={openFile === f.path}
-                        onClick={() => setOpenFile(openFile === f.path ? null : f.path)}
-                        style={{
-                          width: '100%',
-                          justifyContent: 'flex-start',
-                          textAlign: 'left',
-                          padding: '7px 10px',
-                          fontSize: 12,
-                          fontFamily: 'var(--font-mono, monospace)',
-                        }}
-                      >
-                        {openFile === f.path ? '▾' : '▸'} {f.path}
-                        {f.added + f.removed > 0 && (
-                          <span style={{ marginLeft: 8, color: 'var(--text-muted)' }}>
-                            +{f.added} -{f.removed}
-                          </span>
-                        )}
-                      </button>
-                      {openFile === f.path && (
-                        <pre
-                          className="mono"
-                          style={{
-                            margin: '4px 0 0',
-                            padding: 10,
-                            borderRadius: 'var(--radius-sm)',
-                            background: 'var(--surface-input)',
-                            border: '1px solid var(--hairline)',
-                            fontSize: 11,
-                            lineHeight: 1.5,
-                            overflow: 'auto',
-                            maxHeight: 260,
-                            whiteSpace: 'pre',
-                          }}
+                  {files.map((f) => {
+                    const isOpen = openFile === f.path || (openFile === null && files.length === 1);
+                    return (
+                      <div key={f.path}>
+                        <button
+                          type="button"
+                          className="git-diff-file-btn mono"
+                          aria-expanded={isOpen}
+                          onClick={() => setOpenFile(isOpen ? '__none__' : f.path)}
                         >
-                          {f.body || '（没有文本差异）'}
-                        </pre>
-                      )}
-                    </div>
-                  ))}
+                          <span className="git-diff-file-name">
+                            {isOpen ? '▾' : '▸'} {f.path}
+                          </span>
+                          <GitDiffStatBadge added={f.added} removed={f.removed} />
+                        </button>
+                        {isOpen && (
+                          <GitDiffViewer patch={f.body} hideFileHeader maxHeight={340} />
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -742,7 +725,7 @@ export function UncommittedDrawer({
   };
 
   return (
-    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={460}>
+    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={600}>
       {!actor && <NoIdentityNotice pending={identityPending} />}
       {initialAction === 'discard' && (
         <div
@@ -764,9 +747,24 @@ export function UncommittedDrawer({
       {status && !loading && (
         <>
           <div>
-            <SectionLabel>
-              勾上这次要交的（{checked.size}/{allFiles.length}）· 没勾的留在下一颗虚化节点里
-            </SectionLabel>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                勾上这次要交的（{checked.size}/{allFiles.length}）· 没勾的留在下一颗虚化节点里
+              </div>
+              {allFiles.length > 1 && (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  style={{ fontSize: 11, padding: '2px 8px', flexShrink: 0 }}
+                  onClick={() => {
+                    if (checked.size === allFiles.length) setChecked(new Set());
+                    else setChecked(new Set(allFiles.map((f) => f.path)));
+                  }}
+                >
+                  {checked.size === allFiles.length ? '取消全选' : '全选'}
+                </button>
+              )}
+            </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {allFiles.length === 0 && (
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>工作区是干净的</div>
@@ -812,23 +810,11 @@ export function UncommittedDrawer({
                     <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>{f.kind}</span>
                   </div>
                   {openFile === f.path && (
-                    <pre
-                      className="mono"
-                      style={{
-                        margin: '4px 0 0',
-                        padding: 10,
-                        borderRadius: 'var(--radius-sm)',
-                        background: 'var(--surface-input)',
-                        border: '1px solid var(--hairline)',
-                        fontSize: 11,
-                        lineHeight: 1.5,
-                        overflow: 'auto',
-                        maxHeight: 220,
-                        whiteSpace: 'pre',
-                      }}
-                    >
-                      {diffLoading ? '正在读差异…' : fileDiff?.patch ?? ''}
-                    </pre>
+                    diffLoading ? (
+                      <div className="git-diff-empty mono">正在读差异…</div>
+                    ) : (
+                      <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader maxHeight={300} />
+                    )
                   )}
                   {openFile === f.path && fileDiff?.truncated && (
                     <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-amber)', marginTop: 2 }}>
@@ -845,7 +831,13 @@ export function UncommittedDrawer({
             <textarea
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              placeholder="一句话写清这次改了什么"
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && canSubmit) {
+                  e.preventDefault();
+                  void submit();
+                }
+              }}
+              placeholder="一句话写清这次改了什么（Ctrl+Enter 快速提交）"
               rows={3}
               style={{
                 width: '100%',
@@ -861,36 +853,38 @@ export function UncommittedDrawer({
           </div>
 
           {confirmDiscard && checked.size > 0 && (
-            <Card>
-              <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
-                确认丢弃已勾选的 <strong>{checked.size}</strong> 个文件的未提交改动？未跟踪文件将被直接删除，此操作不可撤销；已提交历史不受影响。
-              </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  disabled={discarding}
-                  onClick={() => setConfirmDiscard(false)}
-                  style={{ flex: 1 }}
-                >
-                  再想想
-                </button>
-                <button
-                  type="button"
-                  className="primary-btn"
-                  disabled={discarding}
-                  aria-busy={discarding}
-                  onClick={() => void runDiscard()}
-                  style={{
-                    flex: 1,
-                    background: 'var(--accent-red)',
-                    borderColor: 'var(--accent-red)',
-                  }}
-                >
-                  {discarding ? '丢弃中…' : `确认丢弃 ${checked.size} 个文件`}
-                </button>
-              </div>
-            </Card>
+            <div className="git-diff-reveal">
+              <Card>
+                <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+                  确认丢弃已勾选的 <strong>{checked.size}</strong> 个文件的未提交改动？未跟踪文件将被直接删除，此操作不可撤销；已提交历史不受影响。
+                </div>
+                <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={discarding}
+                    onClick={() => setConfirmDiscard(false)}
+                    style={{ flex: 1 }}
+                  >
+                    再想想
+                  </button>
+                  <button
+                    type="button"
+                    className="primary-btn"
+                    disabled={discarding}
+                    aria-busy={discarding}
+                    onClick={() => void runDiscard()}
+                    style={{
+                      flex: 1,
+                      background: 'var(--accent-red)',
+                      borderColor: 'var(--accent-red)',
+                    }}
+                  >
+                    {discarding ? '丢弃中…' : `确认丢弃 ${checked.size} 个文件`}
+                  </button>
+                </div>
+              </Card>
+            </div>
           )}
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -2159,6 +2153,7 @@ export function CompareCommitsModal({
   const [working, setWorking] = useState(false);
   const [reverse, setReverse] = useState(false);
   const [operation, setOperation] = useState<'compare' | 'merge' | 'copy' | null>(null);
+  const [openCompareFile, setOpenCompareFile] = useState<string | null>(null);
   const [aSha, bSha] = reverse ? [secondSha, firstSha] : [firstSha, secondSha];
   const [aLabel, bLabel] = reverse ? [secondLabel, firstLabel] : [firstLabel, secondLabel];
   const bTips = tipsAt ? tipsAt(bSha) : [];
@@ -2169,6 +2164,7 @@ export function CompareCommitsModal({
     if (operation !== 'compare') return;
     let cancelled = false;
     setDiff(null);
+    setOpenCompareFile(null);
     setLoading(true);
     setError(null);
     void (async () => {
@@ -2258,31 +2254,53 @@ export function CompareCommitsModal({
       }}>交换来源与目标</button>}
       {operation === 'compare' && loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读差异…</div>}
       {operation === 'compare' && error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
-      {operation === 'compare' && diff && (
-        <>
-          <Card>
-            <div style={{ fontSize: 12, color: 'var(--text-primary)', marginBottom: 6 }}>
-              {diff.files.length === 0 ? '这两个提交之间没有文件差异' : `${diff.files.length} 个文件不同`}
-            </div>
-            <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', maxHeight: 120, overflowY: 'auto' }}>
-              {diff.files.map((f) => (
-                <div key={f.path}>
-                  {f.status ? `${f.status} ` : ''}
-                  {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
-                </div>
-              ))}
-            </div>
-          </Card>
-          <Card>
-            <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-secondary)', maxHeight: 220, overflow: 'auto', whiteSpace: 'pre' }}>
-              {diff.patch || '（没有文本差异）'}
-            </div>
-            {diff.truncated && (
-              <div style={{ fontSize: 11, color: 'var(--accent-amber)', marginTop: 6 }}>差异太大，只显示了前一部分</div>
+      {operation === 'compare' && diff && (() => {
+        const parsedFiles = splitPatchByFile(diff.patch);
+        const totalAdded = parsedFiles.reduce((sum, f) => sum + f.added, 0);
+        const totalRemoved = parsedFiles.reduce((sum, f) => sum + f.removed, 0);
+        return (
+          <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <Card>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-primary)', fontWeight: 500 }}>
+                  {diff.files.length === 0 ? '这两个提交之间没有文件差异' : `共 ${diff.files.length} 个文件不同`}
+                </span>
+                <GitDiffStatBadge added={totalAdded} removed={totalRemoved} />
+              </div>
+            </Card>
+            {parsedFiles.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {parsedFiles.map((f) => {
+                  const isOpen = openCompareFile === f.path || (openCompareFile === null && parsedFiles.length === 1);
+                  return (
+                    <div key={f.path}>
+                      <button
+                        type="button"
+                        className="git-diff-file-btn mono"
+                        aria-expanded={isOpen}
+                        onClick={() => setOpenCompareFile(isOpen ? '__none__' : f.path)}
+                      >
+                        <span className="git-diff-file-name">
+                          {isOpen ? '▾' : '▸'} {f.path}
+                        </span>
+                        <GitDiffStatBadge added={f.added} removed={f.removed} />
+                      </button>
+                      {isOpen && (
+                        <GitDiffViewer patch={f.body} hideFileHeader maxHeight={340} />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <GitDiffViewer patch={diff.patch} hideFileHeader={false} maxHeight={340} />
             )}
-          </Card>
-        </>
-      )}
+            {diff.truncated && (
+              <div style={{ fontSize: 11, color: 'var(--accent-amber)' }}>差异太大，只显示了前一部分</div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* 多条分支同指 B：让用户明确选一条，不替他猜（#4777③） */}
       {(operation === 'merge' || operation === 'copy') && bTips.length > 1 && (
@@ -2494,19 +2512,24 @@ export function RollbackModal({
     if (!actor || working) return;
     setWorking(true);
     setError(null);
-    const res = await rollbackGitCommit(repo, sha, mode, actor.id, actor.name);
-    setWorking(false);
-    if (!res.ok) {
-      setError(gitErrorText(res.code, res.error));
-      return;
+    try {
+      const res = await rollbackGitCommit(repo, sha, mode, actor.id, actor.name);
+      if (!res.ok) {
+        setError(gitErrorText(res.code, res.error));
+        return;
+      }
+      if (mode === 'revert') {
+        onNotify(`已在 ${branch || '当前分支'} 生成新提交 ${res.result?.short ?? ''}（内容退回至 ${short}，历史保留）`);
+      } else {
+        onNotify(`已将 ${branch || '当前分支'} 指针恢复至提交 ${short}`);
+      }
+      onDone();
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '退回请求失败');
+    } finally {
+      setWorking(false);
     }
-    if (mode === 'revert') {
-      onNotify(`已在 ${branch || '当前分支'} 生成新提交 ${res.result?.short ?? ''}（内容退回至 ${short}，历史保留）`);
-    } else {
-      onNotify(`已将 ${branch || '当前分支'} 指针恢复至提交 ${short}`);
-    }
-    onDone();
-    onClose();
   };
 
   const optionStyle = (active: boolean, danger = false): React.CSSProperties => ({
@@ -2520,6 +2543,7 @@ export function RollbackModal({
     display: 'flex',
     flexDirection: 'column',
     gap: 4,
+    transition: 'background 150ms ease, border-color 150ms ease, transform 160ms var(--spring)',
   });
 
   return (

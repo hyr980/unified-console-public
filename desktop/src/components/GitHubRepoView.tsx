@@ -233,20 +233,12 @@ export function GitHubRepoView({
       onPointerDown={(e) => e.stopPropagation()}
     >
       {/* 顶栏 */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 10,
-          padding: '10px 14px',
-          borderBottom: '1px solid var(--hairline)',
-        }}
-      >
+      <div className="git-modal-header" style={{ alignItems: 'center', padding: '10px 14px' }}>
         <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
           {owner}/{name}
         </div>
-        {repo?.isPrivate && <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>私有</span>}
-        {repo?.isFork && <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>Fork</span>}
+        {repo?.isPrivate && <span className="git-meta-pill">私有</span>}
+        {repo?.isFork && <span className="git-meta-pill">Fork</span>}
         <div style={{ flex: 1 }} />
         <button
           type="button"
@@ -282,6 +274,7 @@ export function GitHubRepoView({
 
       {confirming && (
         <div
+          className="enter-swap"
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -352,9 +345,11 @@ export function GitHubRepoView({
                   const p = block.pos.get(c.sha);
                   if (!p) return null;
                   return (
-                    <circle key={c.sha} cx={p.x} cy={p.y} r={NODE_R} fill="var(--accent-blue)">
-                      <title>{`${c.short} · ${c.subject}\n${c.author} · ${c.date}`}</title>
-                    </circle>
+                    <g key={c.sha} className="git-commit-node">
+                      <circle cx={p.x} cy={p.y} r={NODE_R} fill="var(--accent-blue)" className="git-commit-core">
+                        <title>{`${c.short} · ${c.subject}\n${c.author} · ${c.date}`}</title>
+                      </circle>
+                    </g>
                   );
                 })}
               </svg>
@@ -399,31 +394,34 @@ export function GitHubRepoView({
             </button>
           </div>
 
-          <div key={tab} className="enter-swap" style={{ flex: 1, overflowY: 'auto', padding: '0 12px 12px' }}>
+          <div key={tab} className="git-modal-body enter-swap" style={{ padding: '0 12px 12px', gap: 10 }}>
             {tab === 'info' && repo && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
-                <div style={{ color: 'var(--text-primary)', lineHeight: 1.6 }}>{repo.description || '（没有简介）'}</div>
-                <div style={{ color: 'var(--text-muted)' }}>
-                  默认分支：<span className="mono">{repo.defaultBranchRef?.name ?? '—'}</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12 }}>
+                <div className="git-panel-card" style={{ color: 'var(--text-primary)', lineHeight: 1.6 }}>
+                  {repo.description || '（没有简介）'}
                 </div>
-                <div style={{ color: 'var(--text-muted)' }}>
-                  语言：{repo.primaryLanguage?.name ?? '—'} · 许可：{repo.licenseInfo?.name ?? '—'}
-                </div>
-                <div style={{ color: 'var(--text-muted)' }}>
-                  我的权限：<span className="mono">{repo.viewerPermission ?? '—'}</span>
-                </div>
-                <div style={{ color: 'var(--text-muted)' }}>
-                  最后推送：{repo.pushedAt ?? '—'}
+                <div className="git-panel-card git-kv-list">
+                  <span className="git-kv-label">默认分支</span>
+                  <span className="git-kv-value mono">{repo.defaultBranchRef?.name ?? '—'}</span>
+                  <span className="git-kv-label">语言</span>
+                  <span className="git-kv-value">{repo.primaryLanguage?.name ?? '—'}</span>
+                  <span className="git-kv-label">许可</span>
+                  <span className="git-kv-value">{repo.licenseInfo?.name ?? '—'}</span>
+                  <span className="git-kv-label">我的权限</span>
+                  <span className="git-kv-value mono">{repo.viewerPermission ?? '—'}</span>
+                  <span className="git-kv-label">最后推送</span>
+                  <span className="git-kv-value mono" style={{ fontSize: 11 }}>{repo.pushedAt ?? '—'}</span>
+                  {repo.isFork && repo.parent?.nameWithOwner && (
+                    <>
+                      <span className="git-kv-label">Fork 自</span>
+                      <span className="git-kv-value mono">{repo.parent.nameWithOwner}</span>
+                    </>
+                  )}
                 </div>
                 {canRelease && (
-                  <button type="button" className="ghost-btn" onClick={() => setReleaseOpen(true)}>发布版本</button>
+                  <button type="button" className="primary-btn" onClick={() => setReleaseOpen(true)}>发布版本</button>
                 )}
-                {repo.isFork && repo.parent?.nameWithOwner && (
-                  <div style={{ color: 'var(--text-muted)' }}>
-                    Fork 自：<span className="mono">{repo.parent.nameWithOwner}</span>
-                  </div>
-                )}
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all', padding: '0 2px' }}>
                   {repo.url}
                 </div>
               </div>

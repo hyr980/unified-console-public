@@ -1380,7 +1380,7 @@ export function MemoryPage({
               }}
             >
               {filteredHandovers.length === 0 ? (
-                <div className="glass-island" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+                <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
                   当前筛选条件下暂无交接记录
                 </div>
               ) : (

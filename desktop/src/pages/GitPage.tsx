@@ -192,6 +192,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const conflictRef = useRef<{ repo: string; source: string; target: string; files: string[] } | null>(null);
   // 让 loadAll 读到「当前正开着哪个面板」（ref 不进依赖，避免 loadAll 反复重建）
   conflictRef.current = conflict;
+  /** 防止连续点击临时搁置/恢复导致并发抢锁 */
+  const stashBusyRef = useRef(false);
 
   // ── GitHub 侧（2026-12-10）───────────────────────────────────────────────
   const [ghStatus, setGhStatus] = useState<GitHubStatus | null>(null);
@@ -245,7 +247,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
 
   const loadOne = useCallback(async (repo: GitRepo): Promise<RepoData> => {
     const [g, s, a] = await Promise.all([
-      fetchGitGraph(repo.path, 200),
+      fetchGitGraph(repo.path, 0),
       fetchGitStatus(repo.path),
       fetchGitAttribution(repo.path),
     ]);
@@ -844,6 +846,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     >
       {/* 顶部状态条 —— ⚠️ 不用玻璃卡：玻璃卡会盖住全局点阵 */}
       <div
+        className="enter-top"
         style={{
           position: 'absolute',
           top: 0,
@@ -919,7 +922,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
                 aria-pressed={repoAction === key} onClick={() => setRepoAction(key)}>{label}</button>
             ))}
           </div>
-          {repoAction === 'add' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoAction === 'add' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={addPath}
@@ -956,7 +959,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               添加
             </button>
           </div>}
-          {repoAction === 'scan' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoAction === 'scan' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={scanRoot}
@@ -981,7 +984,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             </button>
           </div>}
           {/* 克隆（2026-12-09 补）：远端地址 + 克隆到哪个目录，克隆完自动登记 */}
-          {repoAction === 'clone' && <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoAction === 'clone' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={cloneUrl}
@@ -1022,7 +1025,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             </button>
           </div>}
           {repoAction === 'scan' && scanResult && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
+            <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: 4, maxHeight: 160, overflowY: 'auto' }}>
               <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                 扫到 {scanResult.count} 个{scanResult.truncated && '（达到上限，没扫完）'}
               </div>
@@ -1169,25 +1172,37 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             onCreateTag={lockedRepo && repoData.get(lockedRepo)?.graph?.canCreateTag
               ? (repo, sha) => setTagCreate({ repo, sha }) : undefined}
             onStashPush={(repo) => {
+              if (stashBusyRef.current) return;
+              stashBusyRef.current = true;
               void (async () => {
-                const res = await stashGitPush(repo);
-                if (!res.ok) {
-                  onNotify(`临时搁置失败：${gitErrorText(res.code, res.error)}`);
-                  return;
+                try {
+                  const res = await stashGitPush(repo);
+                  if (!res.ok) {
+                    onNotify(`临时搁置失败：${gitErrorText(res.code, res.error)}`);
+                    return;
+                  }
+                  onNotify('已临时搁置工作区改动，节点已原位变灰');
+                  await loadAll();
+                } finally {
+                  stashBusyRef.current = false;
                 }
-                onNotify('已临时搁置工作区改动，节点已原位变灰');
-                await loadAll();
               })();
             }}
             onStashPop={(repo, stashRef) => {
+              if (stashBusyRef.current) return;
+              stashBusyRef.current = true;
               void (async () => {
-                const res = await stashGitPop(repo, stashRef);
-                if (!res.ok) {
-                  onNotify(`恢复搁置失败：${gitErrorText(res.code, res.error)}`);
-                  return;
+                try {
+                  const res = await stashGitPop(repo, stashRef);
+                  if (!res.ok) {
+                    onNotify(`恢复搁置失败：${gitErrorText(res.code, res.error)}`);
+                    return;
+                  }
+                  onNotify('已恢复临时搁置的改动');
+                  await loadAll();
+                } finally {
+                  stashBusyRef.current = false;
                 }
-                onNotify('已恢复临时搁置的改动');
-                await loadAll();
               })();
             }}
             onRollbackCommit={(repo, sha) => {

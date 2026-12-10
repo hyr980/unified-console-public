@@ -2393,12 +2393,12 @@ export async function scanGitRepos(
 
 export async function fetchGitGraph(
   repo: string,
-  limit = 200,
+  limit = 0,
 ): Promise<{ ok: boolean; graph?: GitGraph; error?: string }> {
   const res = await requestBackend<GitGraph & { ok?: boolean; error?: string }>(
     'git',
     `/api/graph?repo=${encodeURIComponent(repo)}&limit=${limit}`,
-    { timeoutMs: 30000 },
+    { timeoutMs: 60000 },
   );
   if (!res.ok || res.data?.ok === false) {
     return { ok: false, error: res.data?.error ?? res.error ?? '读提交图失败' };

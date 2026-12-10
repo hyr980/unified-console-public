@@ -106,11 +106,17 @@ pub fn classify(exit: Option<i32>, stderr: &str) -> GhError {
     if low.contains("dial tcp")
         || low.contains("no such host")
         || low.contains("connection refused")
+        || low.contains("connection reset")
+        || low.contains("forcibly closed")
+        || low.contains("wsarecv")
         || low.contains("network is unreachable")
+        || low.contains("no route to host")
         || low.contains("i/o timeout")
         || low.contains("tls handshake timeout")
         || low.contains("proxyconnect")
         || low.contains("context deadline exceeded")
+        || low.contains("unexpected eof")
+        || low.trim() == "eof"
     {
         return GhError::Offline(if text.is_empty() {
             "连不上 GitHub".to_string()
@@ -152,7 +158,10 @@ pub fn run_with(bin: &str, args: &[String], timeout_secs: u64) -> Result<String,
 
     match crate::git::run_capture(&mut cmd, Duration::from_secs(timeout_secs)) {
         Ok((Some(0), out, _)) => Ok(out.trim_end().to_string()),
-        Ok((code, _out, err)) => Err(classify(code, &err)),
+        Ok((code, out, err)) => {
+            let detail = if err.trim().is_empty() { &out } else { &err };
+            Err(classify(code, detail))
+        }
         Err(crate::git::RunFail::Spawn(e)) => Err(GhError::NotInstalled(format!(
             "跑 {bin} 失败（机器上可能没有 gh）：{e}"
         ))),
@@ -287,6 +296,66 @@ pub fn repo_list(limit: u32) -> Result<Value, GhError> {
     ])
 }
 
+/// 代理感知的 GitHub 连通性探测（零外部依赖）。
+///
+/// 1. 先尝试直连 `api.github.com:443`（2 秒）；
+/// 2. 若配置了 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 且代理端口可达，或已登录时走 `gh api zen`
+///    轻量探活（6 秒，自动遵循 Windows 系统代理与环境变量代理），避免代理环境下被裸 TCP 误判离线。
+pub fn probe_online(logged_in: bool) -> bool {
+    if tcp_probe("api.github.com", 443, Duration::from_secs(2)) {
+        return true;
+    }
+    if let Some((host, port)) = env_proxy_addr() {
+        if tcp_probe(&host, port, Duration::from_millis(1500)) {
+            return true;
+        }
+    }
+    if logged_in {
+        // gh 会自动走系统代理 / 环境变量代理；只要不是断网错误（哪怕限流或 403），网络就是通的
+        match run_with(&resolve_gh_bin(), &[s("api"), s("zen")], 6) {
+            Ok(_) => return true,
+            Err(GhError::Offline(_) | GhError::NotInstalled(_)) => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn tcp_probe(host: &str, port: u16, timeout: Duration) -> bool {
+    use std::net::ToSocketAddrs;
+    let Ok(addrs) = (host, port).to_socket_addrs() else {
+        return false;
+    };
+    for a in addrs.take(4) {
+        if std::net::TcpStream::connect_timeout(&a, timeout).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+fn env_proxy_addr() -> Option<(String, u16)> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        let Ok(raw) = std::env::var(key) else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rest = trimmed.split("://").nth(1).unwrap_or(trimmed);
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        if let Some((h, p)) = host_port.rsplit_once(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                let host = h.trim_matches(['[', ']']);
+                if !host.is_empty() {
+                    return Some((host.to_string(), port));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// GitHub 风格仓库搜索。
 pub fn search_repos(query: &str, limit: u32) -> Result<Value, GhError> {
     let q = query.trim();
@@ -297,10 +366,11 @@ pub fn search_repos(query: &str, limit: u32) -> Result<Value, GhError> {
     run_json(&[
         s("search"),
         s("repos"),
-        q.to_string(),
         format!("--limit={limit}"),
         s("--json"),
         s(SEARCH_FIELDS),
+        s("--"),
+        q.to_string(),
     ])
 }
 
@@ -418,10 +488,14 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
         s("api"),
         format!("repos/{owner}/{name}/branches?per_page={limit}"),
     ])?;
-    let commits = run_json(&[
+    let commits = match run_json(&[
         s("api"),
         format!("repos/{owner}/{name}/commits?per_page={limit}"),
-    ])?;
+    ]) {
+        Ok(v) => v,
+        Err(e) if is_empty_repo_error(&e) => json!([]),
+        Err(e) => return Err(e),
+    };
 
     let mut out_commits: Vec<Value> = Vec::new();
     if let Some(arr) = commits.as_array() {
@@ -478,6 +552,8 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
                     extra += 1;
                 }
             }
+            // 断网或限流时立刻中止补拉，避免连续超时拖垮请求
+            Err(GhError::Offline(_) | GhError::RateLimited(_)) => break,
             // 拿不到就算了：留 incomplete，不假装拿到
             Err(_) => continue,
         }
@@ -491,6 +567,12 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
         "truncated": truncated,
         "limit": limit,
     }))
+}
+
+/// 空远端仓库调用 `/commits` 时 GitHub API 返回 HTTP 409 ("Git Repository is empty.")。
+fn is_empty_repo_error(e: &GhError) -> bool {
+    let low = e.message().to_lowercase();
+    low.contains("git repository is empty") || low.contains("http 409")
 }
 
 /// 把 GitHub 的 commit 对象转成画布用的提交形状（`log_graph` 同款）。
@@ -566,8 +648,9 @@ pub fn normalize_remote_url(url: &str) -> Option<(String, String, String)> {
         return None;
     };
 
-    let path = path.trim_start_matches('/');
+    let path = path.trim_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = path.trim_end_matches('/');
     let mut it = path.split('/');
     let owner = it.next()?.to_string();
     let name = it.next()?.to_string();
@@ -1196,6 +1279,12 @@ mod tests {
 
         let other = classify(Some(1), "something weird happened");
         assert!(matches!(other, GhError::Failed(_)), "认不出来就老实报失败");
+
+        let rst = classify(Some(1), "read tcp 127.0.0.1:1234->127.0.0.1:7890: wsarecv: An existing connection was forcibly closed by the remote host.");
+        assert!(matches!(rst, GhError::Offline(_)), "Windows 代理/连接重置应判离线");
+
+        let empty = GhError::Failed("gh: Git Repository is empty. (HTTP 409)".into());
+        assert!(is_empty_repo_error(&empty), "空仓库 409 应被识别");
     }
 
     /// slug 校验是安全边界：`--flag` 和 `../` 都要拒。
@@ -1271,6 +1360,8 @@ mod tests {
         for u in [
             "https://github.com/cli/cli.git",
             "https://github.com/cli/cli",
+            "https://github.com/cli/cli/",
+            "https://github.com/cli/cli.git/",
             "http://GitHub.com/cli/cli.git",
             "git@github.com:cli/cli.git",
             "ssh://git@github.com/cli/cli.git",

@@ -166,21 +166,20 @@ export function GitHubLoginModal({
         {err && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{err}</div>}
 
         {session?.state === 'pending' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>在浏览器里输入这个一次性码：</div>
-            <div
-              className="mono"
-              style={{
-                fontSize: 22,
-                letterSpacing: 2,
-                color: 'var(--text-primary)',
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-control)',
-                background: 'var(--surface-subtle)',
-                textAlign: 'center',
-                userSelect: 'text',
-              }}
-            >
+          <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--text-muted)' }}>
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: 'var(--accent-blue)',
+                  animation: 'ucLivePulse 1.8s ease-in-out infinite',
+                }}
+              />
+              <span>等待浏览器完成授权，输入以下一次性码：</span>
+            </div>
+            <div className="mono git-device-code">
               {session.code || '…'}
             </div>
             <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -214,7 +213,7 @@ export function GitHubLoginModal({
         )}
 
         {session?.state === 'failed' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>登录没完成：{session.message ?? '未知原因'}</div>
             <button type="button" className="ghost-btn" onClick={() => void start()}>
               重试
@@ -223,11 +222,11 @@ export function GitHubLoginModal({
         )}
 
         {session?.state === 'cancelled' && (
-          <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>已取消。随时可以再点「登录 GitHub」。</div>
+          <div className="enter-swap" style={{ fontSize: 12, color: 'var(--text-muted)' }}>已取消。随时可以再点「登录 GitHub」。</div>
         )}
 
         {(!session || session.state === 'cancelled' || session.state === 'none') && (
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="enter-swap" style={{ display: 'flex', gap: 8 }}>
             <button
               type="button"
               className="primary-btn"

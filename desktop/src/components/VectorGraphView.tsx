@@ -85,7 +85,7 @@ class Graph3DErrorBoundary extends Component<
         }}
       >
         <div
-          className="glass-island-strong"
+          className="glass-island-strong modal-pop"
           style={{
             padding: '18px 22px',
             borderRadius: 18,

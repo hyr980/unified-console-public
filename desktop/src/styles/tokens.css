@@ -119,6 +119,19 @@
   --git-edge-base: rgba(148, 163, 184, 0.46);
   --git-edge-active: rgba(226, 232, 240, 0.92);
   --git-edge-merged: rgba(148, 163, 184, 0.62);
+
+  /* GitHub Desktop Style Diff Tokens (Obsidian Dark) */
+  --diff-add-bg: rgba(46, 160, 67, 0.16);
+  --diff-add-gutter: rgba(46, 160, 67, 0.28);
+  --diff-add-word: rgba(46, 160, 67, 0.44);
+  --diff-add-text: #4ade80;
+  --diff-del-bg: rgba(248, 81, 73, 0.16);
+  --diff-del-gutter: rgba(248, 81, 73, 0.28);
+  --diff-del-word: rgba(248, 81, 73, 0.44);
+  --diff-del-text: #fb7185;
+  --diff-hunk-bg: rgba(56, 139, 253, 0.13);
+  --diff-hunk-gutter: rgba(56, 139, 253, 0.22);
+  --diff-hunk-text: #7dd3fc;
 }
 
 :root[data-theme="light"] {
@@ -203,4 +216,17 @@
   --git-edge-base: rgba(71, 85, 105, 0.38);
   --git-edge-active: rgba(15, 23, 42, 0.86);
   --git-edge-merged: rgba(71, 85, 105, 0.54);
+
+  /* GitHub Desktop Style Diff Tokens (Daylight Light) */
+  --diff-add-bg: rgba(22, 163, 74, 0.11);
+  --diff-add-gutter: rgba(22, 163, 74, 0.20);
+  --diff-add-word: rgba(22, 163, 74, 0.30);
+  --diff-add-text: #15803d;
+  --diff-del-bg: rgba(220, 38, 38, 0.10);
+  --diff-del-gutter: rgba(220, 38, 38, 0.19);
+  --diff-del-word: rgba(220, 38, 38, 0.28);
+  --diff-del-text: #b91c1c;
+  --diff-hunk-bg: rgba(37, 99, 235, 0.08);
+  --diff-hunk-gutter: rgba(37, 99, 235, 0.15);
+  --diff-hunk-text: #1d4ed8;
 }

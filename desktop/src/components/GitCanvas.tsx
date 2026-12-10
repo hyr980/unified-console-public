@@ -1,5 +1,23 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
+  CheckCircle2,
+  Crosshair,
+  Focus,
+  FolderOpen,
+  FolderPlus,
+  GitBranch,
+  GitMerge,
+  Lock,
+  Radar,
+  RotateCcw,
+  Tag,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import {
   BLOCK_HEADER_H,
   COL_START_X,
   DRAG_BRANCH_THRESHOLD,
@@ -511,6 +529,8 @@ export function GitCanvas({
     // 左键点空白：收起菜单；没锁定时退出聚焦（定案第 1 节）。
     // ⚠️ 锁定后点空白只收菜单、不退出选择。
     setBlankMenu(null);
+    setBranchMenu(null);
+    setWorkingMenu(null);
     setInfoRepo(null);
     if (focusRepo && !lockedRepo) exitFocus();
   };
@@ -522,6 +542,8 @@ export function GitCanvas({
     e.stopPropagation();
     const w = toWorld(e.clientX, e.clientY);
     setHover(null);
+    setBranchMenu(null);
+    setWorkingMenu(null);
     setBlankMenu({ x: e.clientX, y: e.clientY, wx: w.x, wy: w.y });
   };
 
@@ -675,7 +697,7 @@ export function GitCanvas({
     if (!canvas) return;
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented || (event.target instanceof Element &&
-        event.target.closest('button, input, [role="menu"], [role="dialog"]'))) return;
+        event.target.closest('button, input, [role="menu"], [role="dialog"], .git-legend-panel'))) return;
       event.preventDefault();
       if (panRef.current || dragRef.current || repoDragRef.current) return;
       cancelAnimationFrame(cameraAnimationRef.current);
@@ -721,6 +743,7 @@ export function GitCanvas({
     branchMenuOrigin.current = origin;
     setHover(null);
     setBlankMenu(null);
+    setWorkingMenu(null);
     setBranchMenu({ repo, sha, x, y });
   };
 
@@ -807,7 +830,22 @@ export function GitCanvas({
               dragSourceSha={ghost?.fromRepo === block.path ? ghost.fromSha : undefined}
               onHover={setHover}
               onShiftSelect={remote ? undefined : onShiftSelect}
-              onSelect={remote ? () => {} : onSelect}
+              onSelect={remote ? () => {} : (repo, sha) => {
+                if (!lockedRepo) setFocusRepo(repo);
+                onSelect(repo, sha);
+              }}
+              onCheckoutEmptyBranch={remote ? undefined : (branchName) => {
+                if (lockedRepo !== block.path) {
+                  setFocusRepo(block.path);
+                  onNotify?.('先点右上角「选择此仓库」后再切换分支');
+                  return;
+                }
+                if (block.dirty) {
+                  onNotify?.('当前有未提交改动，先提交、搁置或丢弃后再切分支');
+                  return;
+                }
+                onCheckoutBranch(block.path, branchName);
+              }}
               // 远端块点节点 → 打开外部仓库独立画布，不去查本地提交详情
               onOpenTag={canOpenTag?.(block.path) && onOpenTag ? (tag) => onOpenTag(block.path, tag) : undefined}
               onOpenCommit={remote ? () => onOpenRemote?.(remote.owner, remote.name) : onOpenCommit}
@@ -1011,7 +1049,7 @@ export function GitCanvas({
               setBlankMenu({ x: rect.left, y: rect.bottom + 4, wx: 0, wy: 0, locateOnly: true });
             }}>定位当前提交</button>
           {focusRepo && !lockedRepo && (
-            <button type="button" className="primary-btn" onClick={() => onLockRepo(focusRepo)}>
+            <button type="button" className="primary-btn enter-swap" onClick={() => onLockRepo(focusRepo)}>
               选择此仓库
             </button>
           )}
@@ -1140,28 +1178,19 @@ function BlankMenu({
   /** 弹原生文件夹选择器；取消返回 null，调不起来抛错（调用方退到手填）。 */
   const pick = async (title: string): Promise<string | null> => pickFolder(title);
 
-  const itemStyle = (disabled = false): React.CSSProperties => ({
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    width: '100%',
-    padding: '7px 10px',
-    borderRadius: 'var(--radius-sm)',
-    fontSize: 12.5,
-    color: disabled ? 'var(--text-muted)' : 'var(--text-primary)',
-    opacity: disabled ? 0.5 : 1,
-    cursor: disabled ? 'default' : 'pointer',
-    textAlign: 'left',
-  });
-
   if (locateOnly) {
     return (
-      <div ref={menuRef} onKeyDown={navigateGitMenu} className="glass-island-strong git-locate-menu uc-menu-pop"
+      <div ref={menuRef} onKeyDown={navigateGitMenu} className="glass-island-strong git-menu git-locate-menu uc-menu-pop"
         role="menu" aria-label="选择要定位的仓库" onPointerDown={(event) => event.stopPropagation()}>
+        <div className="git-menu-header">选择要定位的仓库</div>
         {repos.map((repo) => (
-          <button key={repo.path} type="button" role="menuitem" className="uc-menu-item"
-            title={repo.path} onClick={() => onLocate(repo.path)}>{repo.name}</button>
+          <button key={repo.path} type="button" role="menuitem" className="uc-menu-item git-menu-item"
+            title={repo.path} onClick={() => onLocate(repo.path)}>
+            <span className="git-menu-item-main">
+              <Crosshair size={13} className="git-menu-icon" />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{repo.name}</span>
+            </span>
+          </button>
         ))}
       </div>
     );
@@ -1171,7 +1200,7 @@ function BlankMenu({
     <div
       ref={menuRef}
       onKeyDown={navigateGitMenu}
-      className="glass-island-strong uc-menu-pop"
+      className="glass-island-strong git-menu uc-menu-pop"
       role="menu"
       aria-label="画布操作"
       onPointerDown={(e) => e.stopPropagation()}
@@ -1183,17 +1212,13 @@ function BlankMenu({
         position: 'fixed',
         left: x,
         top: y,
-        width: 240,
-        maxHeight: 'min(320px, calc(100vh - 16px))',
+        width: 244,
+        maxHeight: 'min(360px, calc(100vh - 16px))',
         overflowY: 'auto',
-        padding: 5,
-        borderRadius: 'var(--radius-control)',
         zIndex: 'var(--z-menu)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 2,
       }}
     >
+      <div className="git-menu-header">画布操作</div>
       {/*
         新建 Git 仓库：先弹原生选择器选空目录，再让用户确认（dot #4712）。
         ⚠️ 后端只做最小 git init：目录必须已存在且为空，不覆盖文件、不做首提、不接远端。
@@ -1202,8 +1227,7 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
-          className="uc-menu-item"
-          style={itemStyle()}
+          className="uc-menu-item git-menu-item"
           onClick={() => {
             setSub(null);
             setAdding(false);
@@ -1222,7 +1246,10 @@ function BlankMenu({
             })();
           }}
         >
-          <span>新建 Git 仓库</span>
+          <span className="git-menu-item-main">
+            <FolderPlus size={13} className="git-menu-icon" />
+            <span>新建 Git 仓库</span>
+          </span>
         </button>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 4, padding: '4px 6px' }}>
@@ -1268,8 +1295,7 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
-          className="uc-menu-item"
-          style={itemStyle()}
+          className="uc-menu-item git-menu-item"
           onClick={() => {
             setSub(null);
             void (async () => {
@@ -1285,7 +1311,10 @@ function BlankMenu({
             })();
           }}
         >
-          <span>添加已有仓库</span>
+          <span className="git-menu-item-main">
+            <FolderOpen size={13} className="git-menu-icon" />
+            <span>添加已有仓库</span>
+          </span>
         </button>
       )}
       {adding && (
@@ -1325,14 +1354,16 @@ function BlankMenu({
         <button
           type="button"
           role="menuitem"
-          className="uc-menu-item"
-          style={itemStyle()}
+          className="uc-menu-item git-menu-item"
           onClick={() => {
             setSub(null);
             setScanning(true);
           }}
         >
-          <span>扫描本地仓库</span>
+          <span className="git-menu-item-main">
+            <Radar size={13} className="git-menu-icon" />
+            <span>扫描本地仓库</span>
+          </span>
         </button>
       )}
       {scanning && (
@@ -1375,29 +1406,34 @@ function BlankMenu({
           <button
             type="button"
             role="menuitem"
-            className="uc-menu-item"
-            style={itemStyle(repos.length === 0)}
+            className="uc-menu-item git-menu-item"
             disabled={repos.length === 0}
             onClick={() => setSub((cur) => (cur === kind ? null : kind))}
           >
-            <span>{kind === 'locate' ? '定位当前提交' : '聚焦仓库'}</span>
+            <span className="git-menu-item-main">
+              {kind === 'locate' ? <Crosshair size={13} className="git-menu-icon" /> : <Focus size={13} className="git-menu-icon" />}
+              <span>{kind === 'locate' ? '定位当前提交' : '聚焦仓库'}</span>
+            </span>
             <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{sub === kind ? '▴' : '▾'}</span>
           </button>
-          {sub === kind &&
-            repos.map((r) => (
-              <button
-                key={r.path}
-                type="button"
-                role="menuitem"
-                className="uc-menu-item"
-                style={{ ...itemStyle(), paddingLeft: 22, fontSize: 12 }}
-                onClick={() => (kind === 'locate' ? onLocate(r.path) : onFocus(r.path))}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.path}>
-                  {r.name}
-                </span>
-              </button>
-            ))}
+          {sub === kind && (
+            <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
+              {repos.map((r) => (
+                <button
+                  key={r.path}
+                  type="button"
+                  role="menuitem"
+                  className="uc-menu-item git-menu-item"
+                  style={{ paddingLeft: 28, fontSize: 12 }}
+                  onClick={() => (kind === 'locate' ? onLocate(r.path) : onFocus(r.path))}
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.path}>
+                    {r.name}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       ))}
     </div>
@@ -1434,6 +1470,7 @@ interface RepoBlockProps {
   onOpenTag?: (tag: string) => void;
   onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
   onOpenUncommitted: (repo: string, action?: 'commit' | 'discard') => void;
+  onCheckoutEmptyBranch?: (branchName: string) => void;
   onStashPop?: (repo: string, stashRef?: string) => void;
   onWorkingMenu?: (repo: string, kind: 'uncommitted' | 'stashed', x: number, y: number, stashRef?: string) => void;
   /** 按住节点。越过阈值后由画布上报成拖拽 */
@@ -1471,6 +1508,7 @@ function RepoBlock({
   onOpenTag,
   onOpenCommit,
   onOpenUncommitted,
+  onCheckoutEmptyBranch,
   onStashPop,
   onWorkingMenu,
   onStartDrag,
@@ -1562,7 +1600,7 @@ function RepoBlock({
     // 跟向量图谱一个做法（那边是 clearRect 清成透明，节点直接浮着）。
     // 套了玻璃卡就会把点阵和鼠标四色流光盖掉 —— 老大 2026-12-09 明确要求背景是圆点矩阵。
     <article
-      className="git-repo-block"
+      className="git-repo-block fade-in"
       data-block-path={block.path}
       data-dimmed={dimmed || lockedOut}
       style={{
@@ -1638,7 +1676,7 @@ function RepoBlock({
           */}
           {showInfo && (
             <div
-              className="mono enter-swap"
+              className="mono fade-in"
               style={{
                 position: 'absolute',
                 top: 26,
@@ -1931,15 +1969,29 @@ function RepoBlock({
           const hoverKey = `__empty__:${g.branch.name}`;
           const hovered = isHoverRepo && hoveredSha === hoverKey;
           const isActiveGhost = g.branch.name === block.branch;
+          const canSwitchGhost = !remoteOnly && !isActiveGhost && !!onCheckoutEmptyBranch;
           return (
             <g
               key={`empty-${g.branch.ref}`}
               data-empty-branch={g.branch.name}
               className="git-commit-node"
-              style={{ cursor: 'default' }}
+              role={canSwitchGhost ? 'button' : undefined}
+              tabIndex={canSwitchGhost && !lockedOut ? 0 : undefined}
+              aria-label={canSwitchGhost ? `切换到新分支 ${g.branch.name}` : `当前空分支 ${g.branch.name}`}
+              style={{ cursor: canSwitchGhost ? 'pointer' : 'default' }}
               onMouseEnter={(e) => onHover({ repo: block.path, sha: hoverKey, cx: e.clientX, cy: e.clientY })}
               onMouseMove={(e) => onHover({ repo: block.path, sha: hoverKey, cx: e.clientX, cy: e.clientY })}
               onMouseLeave={() => onHover(null)}
+              onKeyDown={(e) => {
+                if (!canSwitchGhost || (e.key !== 'Enter' && e.key !== ' ')) return;
+                e.preventDefault();
+                onCheckoutEmptyBranch?.(g.branch.name);
+              }}
+              onClick={(e) => {
+                if (!canSwitchGhost) return;
+                e.stopPropagation();
+                onCheckoutEmptyBranch?.(g.branch.name);
+              }}
             >
               <path
                 d={commitEdgePath({ x: g.fromX, y: g.fromY }, g)}
@@ -1947,6 +1999,12 @@ function RepoBlock({
                 data-edge-style="dashed"
                 data-active={isActiveGhost}
                 style={{ stroke: isActiveGhost ? undefined : workingNodeColor }}
+              />
+              <circle
+                cx={g.x}
+                cy={g.y}
+                r={Math.max(NODE_R + 4, Math.min(block.spacing / 2 - 1, 10 / zoom))}
+                fill="transparent"
               />
               <circle
                 cx={g.x}
@@ -1965,7 +2023,7 @@ function RepoBlock({
                   fill={workingNodeColor}
                   style={{ pointerEvents: 'none' }}
                 >
-                  {g.branch.name}
+                  {canSwitchGhost ? `${g.branch.name}（点击切换）` : `${g.branch.name}（尚无提交）`}
                 </text>
               )}
             </g>
@@ -2164,26 +2222,11 @@ function BranchMenu({
     [block.branches],
   );
 
-  const itemStyle = (disabled = false): React.CSSProperties => ({
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    width: '100%',
-    padding: '7px 10px',
-    borderRadius: 'var(--radius-sm)',
-    fontSize: 12.5,
-    color: disabled ? 'var(--text-muted)' : 'var(--text-primary)',
-    opacity: disabled ? 0.5 : 1,
-    cursor: disabled ? 'default' : 'pointer',
-    textAlign: 'left',
-  });
-
   return (
     <div
       ref={menuRef}
       onKeyDown={navigateGitMenu}
-      className="glass-island-strong uc-menu-pop"
+      className="glass-island-strong git-menu uc-menu-pop"
       role="menu"
       aria-label="切分支"
       // ⚠️ 点菜单内部不能触发外层的「点外面就关」
@@ -2197,29 +2240,28 @@ function BranchMenu({
         position: 'fixed',
         left: x,
         top: y,
-        width: 200,
-        maxHeight: 'min(300px, calc(100vh - 16px))',
+        width: 236,
+        maxHeight: 'min(360px, calc(100vh - 16px))',
         overflowY: 'auto',
-        padding: 5,
-        borderRadius: 'var(--radius-control)',
         zIndex: 'var(--z-menu)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 2,
       }}
     >
-      <div
-        className="mono"
-        style={{ fontSize: 10.5, color: 'var(--text-muted)', padding: '3px 8px 4px' }}
-      >
-        切分支 · {sha.slice(0, 7)}
+      <div className="git-menu-header">
+        <span>提交节点</span>
+        <span className="git-menu-pill mono">{sha.slice(0, 7)}</span>
       </div>
 
-      {!locked && <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()}
-        onClick={onLock}>选择此仓库</button>}
+      {!locked && (
+        <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onLock}>
+          <span className="git-menu-item-main">
+            <Lock size={13} className="git-menu-icon" />
+            <span>选择此仓库</span>
+          </span>
+        </button>
+      )}
 
       {locals.length === 0 && (
-        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 8px' }}>
+        <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 9px' }}>
           这个仓库没有本地分支
         </div>
       )}
@@ -2233,32 +2275,34 @@ function BranchMenu({
             key={b.ref}
             type="button"
             role="menuitem"
-            className="uc-menu-item"
+            className="uc-menu-item git-menu-item"
             disabled={switchDisabled}
             title={
               block.dirty && !isCurrent
                 ? '当前有未提交改动，请先提交或清理后再切换分支'
                 : b.name
             }
-            style={itemStyle(switchDisabled)}
             onClick={() => onPick(b.name)}
           >
-            <span
-              className="mono"
-              style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-            >
-              {b.name}
+            <span className="git-menu-item-main">
+              <GitBranch size={13} className="git-menu-icon" />
+              <span
+                className="mono"
+                style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+              >
+                {b.name}
+              </span>
             </span>
             {isCurrent ? (
-              <span style={{ flexShrink: 0, fontSize: 10, color: 'var(--accent-blue)' }}>当前</span>
+              <span className="git-menu-pill" data-tone="blue">当前</span>
             ) : atThisCommit ? (
-              <span style={{ flexShrink: 0, fontSize: 10, color: 'var(--text-muted)' }}>在此提交</span>
+              <span className="git-menu-pill">在此提交</span>
             ) : null}
           </button>
         );
       })}
 
-      <div className="hairline" style={{ margin: '2px 0' }} />
+      <div className="hairline" style={{ margin: '3px 0' }} />
 
       {/*
         推送（#4720：推送在节点右键）。
@@ -2274,7 +2318,7 @@ function BranchMenu({
           <button
             type="button"
             role="menuitem"
-            className="uc-menu-item"
+            className="uc-menu-item git-menu-item"
             disabled={!canPushThis || !nodeBranch}
             title={
               !nodeBranch
@@ -2283,17 +2327,26 @@ function BranchMenu({
                   ? ''
                   : (pushDisabledReason ?? '未登录或断网，不能推送')
             }
-            style={itemStyle(!canPushThis)}
             onClick={() => nodeBranchName && onPush(nodeBranchName)}
           >
-            <span>{nodeBranchName ? `推送 ${nodeBranchName} 到远端` : tips.length ? '推送到远端…' : '推送到远端'}</span>
+            <span className="git-menu-item-main">
+              <Upload size={13} className="git-menu-icon" />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {nodeBranchName ? `推送 ${nodeBranchName}` : tips.length ? '推送到远端…' : '推送到远端'}
+              </span>
+            </span>
           </button>
         );
       })()}
 
       {tips.length > 1 && locked && pushEnabled && tips.map((branch) => (
-        <button key={branch.ref} type="button" role="menuitem" className="uc-menu-item" style={itemStyle()}
-          onClick={() => onPush(branch.name)}>推送 {branch.name}</button>
+        <button key={branch.ref} type="button" role="menuitem" className="uc-menu-item git-menu-item"
+          onClick={() => onPush(branch.name)}>
+          <span className="git-menu-item-main">
+            <Upload size={13} className="git-menu-icon" />
+            <span>推送 {branch.name}</span>
+          </span>
+        </button>
       ))}
 
       {/*
@@ -2303,17 +2356,22 @@ function BranchMenu({
       <button
         type="button"
         role="menuitem"
-        className="uc-menu-item"
+        className="uc-menu-item git-menu-item"
         disabled={!locked}
-        style={itemStyle(!locked)}
         onClick={() => onMergeTo(sha)}
       >
-        <span>合并到指定提交…</span>
+        <span className="git-menu-item-main">
+          <GitMerge size={13} className="git-menu-icon" />
+          <span>合并到指定提交…</span>
+        </span>
       </button>
 
       {locked && onCreateTag && (
-        <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onCreateTag}>
-          添加版本标签…
+        <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onCreateTag}>
+          <span className="git-menu-item-main">
+            <Tag size={13} className="git-menu-icon" />
+            <span>添加版本标签…</span>
+          </span>
         </button>
       )}
 
@@ -2321,24 +2379,31 @@ function BranchMenu({
         <button
           type="button"
           role="menuitem"
-          className="uc-menu-item"
+          className="uc-menu-item git-menu-item"
+          data-danger="true"
           disabled={!locked || block.dirty}
           title={block.dirty ? '当前有未提交改动，请先提交、搁置或丢弃后再退回' : '选择「生成新提交」或「恢复当时提交」'}
-          style={itemStyle(!locked || block.dirty)}
           onClick={onRollback}
         >
-          <span>退回到这次提交…</span>
+          <span className="git-menu-item-main">
+            <RotateCcw size={13} className="git-menu-icon" />
+            <span>退回到这次提交…</span>
+          </span>
         </button>
       )}
+
+      <div className="hairline" style={{ margin: '3px 0' }} />
 
       <button
         type="button"
         role="menuitem"
-        className="uc-menu-item"
-        style={itemStyle(false)}
+        className="uc-menu-item git-menu-item"
         onClick={onClose}
       >
-        <span>取消</span>
+        <span className="git-menu-item-main">
+          <X size={13} className="git-menu-icon" />
+          <span>取消</span>
+        </span>
       </button>
     </div>
   );
@@ -2381,25 +2446,11 @@ function WorkingNodeMenu({
     };
   }, [onClose]);
 
-  const itemStyle = (danger = false): React.CSSProperties => ({
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    width: '100%',
-    padding: '7px 10px',
-    borderRadius: 'var(--radius-sm)',
-    fontSize: 12.5,
-    color: danger ? 'var(--accent-red)' : 'var(--text-primary)',
-    cursor: 'pointer',
-    textAlign: 'left',
-  });
-
   return (
     <div
       ref={menuRef}
       onKeyDown={navigateGitMenu}
-      className="glass-island-strong uc-menu-pop"
+      className="glass-island-strong git-menu uc-menu-pop"
       role="menu"
       aria-label={kind === 'uncommitted' ? '未提交改动操作' : '临时搁置操作'}
       onPointerDown={(e) => e.stopPropagation()}
@@ -2411,42 +2462,52 @@ function WorkingNodeMenu({
         position: 'fixed',
         left: x,
         top: y,
-        width: 184,
-        padding: 5,
-        borderRadius: 'var(--radius-control)',
+        width: 204,
         zIndex: 'var(--z-menu)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 2,
       }}
     >
-      <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', padding: '3px 8px 4px' }}>
-        {kind === 'uncommitted' ? '未提交改动' : '临时搁置'}
+      <div className="git-menu-header">
+        <span>{kind === 'uncommitted' ? '未提交改动' : '临时搁置'}</span>
       </div>
       {kind === 'uncommitted' ? (
         <>
-          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onCommit}>
-            提交改动…
+          <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onCommit}>
+            <span className="git-menu-item-main">
+              <CheckCircle2 size={13} className="git-menu-icon" />
+              <span>提交改动…</span>
+            </span>
           </button>
           {onStashPush && (
-            <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onStashPush}>
-              临时搁置改动
+            <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onStashPush}>
+              <span className="git-menu-item-main">
+                <Archive size={13} className="git-menu-icon" />
+                <span>临时搁置改动</span>
+              </span>
             </button>
           )}
-          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle(true)} onClick={onDiscard}>
-            丢弃改动…
+          <button type="button" role="menuitem" className="uc-menu-item git-menu-item" data-danger="true" onClick={onDiscard}>
+            <span className="git-menu-item-main">
+              <Trash2 size={13} className="git-menu-icon" />
+              <span>丢弃改动…</span>
+            </span>
           </button>
         </>
       ) : (
         onStashPop && (
-          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onStashPop}>
-            恢复搁置改动
+          <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onStashPop}>
+            <span className="git-menu-item-main">
+              <ArchiveRestore size={13} className="git-menu-icon" />
+              <span>恢复搁置改动</span>
+            </span>
           </button>
         )
       )}
-      <div className="hairline" style={{ margin: '2px 0' }} />
-      <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onClose}>
-        取消
+      <div className="hairline" style={{ margin: '3px 0' }} />
+      <button type="button" role="menuitem" className="uc-menu-item git-menu-item" onClick={onClose}>
+        <span className="git-menu-item-main">
+          <X size={13} className="git-menu-icon" />
+          <span>取消</span>
+        </span>
       </button>
     </div>
   );
@@ -2600,7 +2661,7 @@ function GitLegendPanel({ docked, onClose }: { docked: boolean; onClose: () => v
         e.stopPropagation();
       }}
     >
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+      <div className="git-legend-header">
         <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>画布图例</span>
         <button
           type="button"
@@ -2612,99 +2673,101 @@ function GitLegendPanel({ docked, onClose }: { docked: boolean; onClose: () => v
         </button>
       </div>
 
-      <div className="hairline" />
+      <div className="hairline" style={{ flexShrink: 0 }} />
 
-      <div className="git-legend-section">
-        <div className="git-legend-title">节点形态（提交与工作状态）</div>
-        {NODE_KIND_LEGEND.map((item) => (
-          <div key={item.kind} className="git-legend-row">
-            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
-              {item.kind === 'committed' && (
-                <circle cx={14} cy={8} r={5.2} className="git-commit-core" fill="var(--git-sync-synced)" />
-              )}
-              {item.kind === 'uncommitted' && (
-                <>
+      <div className="git-legend-body">
+        <div className="git-legend-section">
+          <div className="git-legend-title">节点形态（提交与工作状态）</div>
+          {NODE_KIND_LEGEND.map((item) => (
+            <div key={item.kind} className="git-legend-row">
+              <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+                {item.kind === 'committed' && (
+                  <circle cx={14} cy={8} r={5.2} className="git-commit-core" fill="var(--git-sync-synced)" />
+                )}
+                {item.kind === 'uncommitted' && (
+                  <>
+                    <circle
+                      cx={14}
+                      cy={8}
+                      r={5.4}
+                      className="git-node-uncommitted-outer"
+                      style={{ fill: 'var(--git-sync-local)', stroke: 'var(--git-sync-local)' }}
+                    />
+                    <circle cx={14} cy={8} r={2.2} className="git-node-uncommitted-inner" style={{ fill: 'var(--git-sync-local)' }} />
+                  </>
+                )}
+                {item.kind === 'virtual-branch' && (
                   <circle
                     cx={14}
                     cy={8}
-                    r={5.4}
-                    className="git-node-uncommitted-outer"
+                    r={5.2}
+                    className="git-node-virtual"
                     style={{ fill: 'var(--git-sync-local)', stroke: 'var(--git-sync-local)' }}
                   />
-                  <circle cx={14} cy={8} r={2.2} className="git-node-uncommitted-inner" style={{ fill: 'var(--git-sync-local)' }} />
-                </>
-              )}
-              {item.kind === 'virtual-branch' && (
-                <circle
-                  cx={14}
-                  cy={8}
-                  r={5.2}
-                  className="git-node-virtual"
-                  style={{ fill: 'var(--git-sync-local)', stroke: 'var(--git-sync-local)' }}
+                )}
+                {item.kind === 'empty-root' && (
+                  <circle cx={14} cy={8} r={5.2} className="git-node-empty-root" />
+                )}
+                {item.kind === 'stashed' && (
+                  <circle cx={14} cy={8} r={5.2} className="git-node-stashed" />
+                )}
+                {item.kind === 'conflict' && (
+                  <>
+                    <circle cx={14} cy={8} r={7.2} className="git-node-conflict-ring" />
+                    <circle cx={14} cy={8} r={4.4} fill="var(--git-sync-diverged)" fillOpacity={0.75} />
+                  </>
+                )}
+              </svg>
+              <div style={{ minWidth: 0 }}>
+                <div className="git-legend-label">{item.label}</div>
+                <div className="git-legend-desc">{item.desc}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="hairline" />
+
+        <div className="git-legend-section">
+          <div className="git-legend-title">节点颜色（本地 / 远端同步）</div>
+          {SYNC_STATE_LEGEND.map((item) => (
+            <div key={item.state} className="git-legend-row">
+              <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+                {item.state === 'diverged' && (
+                  <circle cx={14} cy={8} r={7.2} className="git-node-diverged-ring" />
+                )}
+                <circle cx={14} cy={8} r={5} fill={item.colorVar} />
+              </svg>
+              <div style={{ minWidth: 0 }}>
+                <div className="git-legend-label">{item.label}</div>
+                <div className="git-legend-desc">{item.desc}</div>
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="hairline" />
+
+        <div className="git-legend-section">
+          <div className="git-legend-title">连线样式（同几何、实虚分态）</div>
+          {EDGE_LEGEND.map((item) => (
+            <div key={item.id} className="git-legend-row">
+              <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+                <path
+                  d="M 2 11 C 10 11, 16 5, 26 5"
+                  className="git-commit-edge"
+                  data-edge-style={item.style}
+                  data-active={item.active ? 'true' : 'false'}
+                  style={item.style === 'preview' ? { stroke: 'var(--git-sync-local)' } : undefined}
                 />
-              )}
-              {item.kind === 'empty-root' && (
-                <circle cx={14} cy={8} r={5.2} className="git-node-empty-root" />
-              )}
-              {item.kind === 'stashed' && (
-                <circle cx={14} cy={8} r={5.2} className="git-node-stashed" />
-              )}
-              {item.kind === 'conflict' && (
-                <>
-                  <circle cx={14} cy={8} r={7.2} className="git-node-conflict-ring" />
-                  <circle cx={14} cy={8} r={4.4} fill="var(--git-sync-diverged)" fillOpacity={0.75} />
-                </>
-              )}
-            </svg>
-            <div style={{ minWidth: 0 }}>
-              <div className="git-legend-label">{item.label}</div>
-              <div className="git-legend-desc">{item.desc}</div>
+              </svg>
+              <div style={{ minWidth: 0 }}>
+                <div className="git-legend-label">{item.label}</div>
+                <div className="git-legend-desc">{item.desc}</div>
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="hairline" />
-
-      <div className="git-legend-section">
-        <div className="git-legend-title">节点颜色（本地 / 远端同步）</div>
-        {SYNC_STATE_LEGEND.map((item) => (
-          <div key={item.state} className="git-legend-row">
-            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
-              {item.state === 'diverged' && (
-                <circle cx={14} cy={8} r={7.2} className="git-node-diverged-ring" />
-              )}
-              <circle cx={14} cy={8} r={5} fill={item.colorVar} />
-            </svg>
-            <div style={{ minWidth: 0 }}>
-              <div className="git-legend-label">{item.label}</div>
-              <div className="git-legend-desc">{item.desc}</div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      <div className="hairline" />
-
-      <div className="git-legend-section">
-        <div className="git-legend-title">连线样式（同几何、实虚分态）</div>
-        {EDGE_LEGEND.map((item) => (
-          <div key={item.id} className="git-legend-row">
-            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
-              <path
-                d="M 2 11 C 10 11, 16 5, 26 5"
-                className="git-commit-edge"
-                data-edge-style={item.style}
-                data-active={item.active ? 'true' : 'false'}
-                style={item.style === 'preview' ? { stroke: 'var(--git-sync-local)' } : undefined}
-              />
-            </svg>
-            <div style={{ minWidth: 0 }}>
-              <div className="git-legend-label">{item.label}</div>
-              <div className="git-legend-desc">{item.desc}</div>
-            </div>
-          </div>
-        ))}
+          ))}
+        </div>
       </div>
     </aside>
   );

@@ -2602,6 +2602,10 @@ fn valid_stash_ref(s: &str) -> bool {
 ///   · 丢弃后仍有未提交改动时保留未提交节点，已提交历史不动；
 ///   · 未跟踪文件直接删除；已跟踪文件按 HEAD 还原工作区与暂存区（空仓则取消暂存并删除）。
 pub fn discard_paths(repo: &Path, paths: &[String]) -> Result<Value, String> {
+    let in_progress = conflict_operation_kind(repo);
+    if !in_progress.is_empty() {
+        return Err("conflict-pending\u{1f}当前有未完成的冲突，请先解决或取消后再丢弃改动".to_string());
+    }
     if paths.is_empty() {
         return Err("要 paths（至少要勾一个要丢弃的文件）—— 不默认全丢".to_string());
     }
@@ -2624,9 +2628,36 @@ pub fn discard_paths(repo: &Path, paths: &[String]) -> Result<Value, String> {
     let has_head = resolve_commit(repo, "HEAD").is_ok();
     if !tracked.is_empty() {
         if has_head {
-            let mut args = vec![a("checkout"), a("HEAD"), a("--")];
-            args.extend(tracked.iter().cloned());
-            run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+            // 区分「HEAD 里已有」与「仅暂存新增（HEAD 里不存在）」：
+            // 对 staged-new 文件直接跑 `git checkout HEAD --` 会报错，需改走 `git rm -f -r --`。
+            let mut ls_args = vec![a("ls-tree"), a("-r"), a("--name-only"), a("HEAD"), a("--")];
+            ls_args.extend(tracked.iter().cloned());
+            let head_raw = git::git(repo, &ls_args).unwrap_or_default();
+            let in_head_set: HashSet<String> = head_raw
+                .lines()
+                .map(|l| l.trim().replace('\\', "/"))
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut in_head: Vec<String> = Vec::new();
+            let mut staged_new: Vec<String> = Vec::new();
+            for p in &tracked {
+                let norm = p.replace('\\', "/");
+                if in_head_set.contains(&norm) {
+                    in_head.push(p.clone());
+                } else {
+                    staged_new.push(p.clone());
+                }
+            }
+            if !in_head.is_empty() {
+                let mut args = vec![a("checkout"), a("HEAD"), a("--")];
+                args.extend(in_head);
+                run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+            }
+            if !staged_new.is_empty() {
+                let mut args = vec![a("rm"), a("-f"), a("-r"), a("--")];
+                args.extend(staged_new);
+                run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+            }
         } else {
             let mut args = vec![a("rm"), a("-f"), a("-r"), a("--")];
             args.extend(tracked.iter().cloned());
@@ -2942,5 +2973,110 @@ mod tests {
         assert_eq!(rows[2]["status"], "C");
         assert_eq!(rows[2]["path"], "copy.txt");
         assert_eq!(rows[2]["oldPath"], "src.txt");
+    }
+
+    fn setup_test_repo() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "init.defaultBranch=main", "-c", "user.name=测试", "-c", "user.email=t@local", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} 失败: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init"]);
+        run(&["config", "user.name", "测试"]);
+        run(&["config", "user.email", "t@local"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(p.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "init"]);
+        tmp
+    }
+
+    /// 丢弃改动应同时支持：已跟踪修改、已暂存新增（不在 HEAD 中）与未跟踪文件。
+    #[test]
+    fn discard_handles_modified_staged_new_and_untracked() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        std::fs::write(p.join("a.txt"), "v2\n").unwrap();
+        std::fs::write(p.join("staged_new.txt"), "new\n").unwrap();
+        std::fs::write(p.join("untracked.txt"), "u\n").unwrap();
+        let status = std::process::Command::new("git")
+            .args(["add", "staged_new.txt"])
+            .current_dir(p)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let res = discard_paths(
+            p,
+            &[
+                "a.txt".to_string(),
+                "staged_new.txt".to_string(),
+                "untracked.txt".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(res["remainingDirty"], false);
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "v1\n");
+        assert!(!p.join("staged_new.txt").exists());
+        assert!(!p.join("untracked.txt").exists());
+    }
+
+    /// 临时搁置（含未跟踪文件）与恢复往返。
+    #[test]
+    fn stash_push_and_pop_roundtrip() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        std::fs::write(p.join("a.txt"), "wip\n").unwrap();
+        std::fs::write(p.join("extra.txt"), "untracked\n").unwrap();
+
+        let pushed = stash_push(p, Some("test stash")).unwrap();
+        assert_eq!(pushed["stashed"], true);
+        assert_eq!(pushed["stashCount"], 1);
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "v1\n");
+        assert!(!p.join("extra.txt").exists());
+
+        let popped = stash_pop(p, Some("stash@{0}")).unwrap();
+        assert_eq!(popped["restored"], true);
+        assert_eq!(popped["stashCount"], 0);
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "wip\n");
+        assert!(p.join("extra.txt").exists());
+    }
+
+    /// 回滚两种模式：revert 生成新提交并保留历史，reset 直接移动分支指针。
+    #[test]
+    fn rollback_revert_and_reset_modes() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let first_sha = resolve_commit(p, "HEAD").unwrap();
+
+        std::fs::write(p.join("a.txt"), "v2\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["commit", "-am", "second"])
+            .current_dir(p)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let second_sha = resolve_commit(p, "HEAD").unwrap();
+        assert_ne!(first_sha, second_sha);
+
+        // revert 模式：内容回到 v1，但 HEAD 是新提交且父提交仍为 second_sha
+        let rev = rollback_to_commit(p, &first_sha, "revert", "boss", "老大", attr.path()).unwrap();
+        assert_eq!(rev["mode"], "revert");
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "v1\n");
+        let after_rev = resolve_commit(p, "HEAD").unwrap();
+        assert_ne!(after_rev, first_sha);
+        assert_ne!(after_rev, second_sha);
+
+        // reset 模式：指针直接回到 first_sha
+        let rst = rollback_to_commit(p, &first_sha, "reset", "boss", "老大", attr.path()).unwrap();
+        assert_eq!(rst["mode"], "reset");
+        assert_eq!(resolve_commit(p, "HEAD").unwrap(), first_sha);
     }
 }

@@ -21,7 +21,7 @@
 | `console-memory` | `console-memory` | 记忆库 HTTP API、`mem.db`/`handover.db` 物理分库（交接 ID >= 1,000,000）、按工作区与作者隔离交接、永久层身份隔离与三版留档、`/inject` 冻结与内容版本指纹、乐观锁 `/edit`、竞争档 `/pool`、后台维护任务/做梦落地/夜间闸门、按 Agent 隔离情绪引擎 |
 | `console-bili` | `console-bili` | B 站 HTTP API、开关统一拦截（严格后台校验）、按 Agent 隔离 `seen/profile/digest`、推荐参数 `limit` 优先 `count`、图片代理白名单、私信署名与经办公室共用唤醒通道通知 |
 | `console-douyin` | `console-douyin` | 可选抖音后端（默认关闭、隔离）、`x-console-internal` 保护 `/api/config`、开关拦截、AI 分身前缀白名单与串行授权完成 |
-| `console-git` | `console-git` | Git 板块后端（默认启用、`CONSOLE_ENABLE_GIT=0` 可关闭），提供本地多仓登记/扫描/克隆、提交图 DAG、分支/合并/同步、本地归因与经 `gh` CLI 的 GitHub 视图（Windows 子进程带 `CREATE_NO_WINDOW`，参数 `--` 与 `data_root` 护栏） |
+| `console-git` | `console-git` | Git 板块后端（默认启用、`CONSOLE_ENABLE_GIT=0` 可关闭），提供本地多仓登记/扫描/克隆、全量提交图 DAG、分支/合并/同步/搁置/丢弃/回滚、本地归因与经 `gh` CLI 的 GitHub 视图（Windows 子进程带 `CREATE_NO_WINDOW`，参数 `--` 与 `data_root` 护栏，14 个 GitHub 路由走 `spawn_blocking` 且在线探测支持代理感知，含真仓写操作与远端解析单测） |
 | `console-supervisor` | `console-supervisor` | 控制面 HTTP、单实例端口互斥、子进程托管（默认管理 `office`/`memory`/`bili`/`git`，`CONSOLE_ENABLE_DOUYIN` 默认关闭抖音）、实时探活 `/status`、`/overview`（含 `git`）、SSE `/logs/stream` |
 | `console-mcp` | `console-mcp` | 统一 MCP stdio JSON-RPC 2.0 服务端，严格保持固定 16 项 `CORE_NAMES` 前部顺序与 Schema（不破提示词缓存前缀），覆盖全部 32 个工具与 5 分钟心跳 |
 

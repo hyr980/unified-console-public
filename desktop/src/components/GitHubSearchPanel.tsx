@@ -153,7 +153,7 @@ export function GitHubSearchPanel({
       </div>
 
       {!remoteAvailable && (
-        <div style={{ padding: '10px 12px', fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.6 }}>
+        <div className="fade-in" style={{ padding: '10px 12px', fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.6 }}>
           {status && !status.ghInstalled
             ? '这台机器没找到 gh，远端功能不可用。本地仓库照常。'
             : !status?.loggedIn
@@ -162,34 +162,35 @@ export function GitHubSearchPanel({
         </div>
       )}
 
-      {err && <div style={{ padding: '8px 12px', fontSize: 12, color: 'var(--accent-red)' }}>{err}</div>}
+      {err && <div className="fade-in" style={{ padding: '8px 12px', fontSize: 12, color: 'var(--accent-red)' }}>{err}</div>}
 
-      <div style={{ flex: 1, overflowY: 'auto', padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="git-modal-body" style={{ padding: 12, gap: 12 }}>
         {results.length > 0 && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>搜索结果 · {results.length}</div>
+          <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            <div className="git-section-label" style={{ marginBottom: 0 }}>搜索结果 · {results.length}</div>
             {results.map((r) => (
               <button
                 key={r.fullName}
                 type="button"
-                className="ghost-btn"
-                style={{ textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 3, padding: 8 }}
+                className="git-remote-card"
                 onClick={() => {
                   const [owner, name] = r.fullName.split('/');
                   if (owner && name) onOpen(owner, name);
                   else onNotify(`认不出仓库名：${r.fullName}`);
                 }}
               >
-                <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
-                  {r.fullName}
-                  {r.isPrivate ? ' · 私有' : ''}
-                  {r.isFork ? ' · Fork' : ''}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{r.fullName}</span>
+                  {r.isPrivate && <span className="git-meta-pill">私有</span>}
+                  {r.isFork && <span className="git-meta-pill">Fork</span>}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  ★ {r.stargazersCount} · {r.language ?? '—'} · {r.updatedAt?.slice(0, 10) ?? ''}
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>★ {r.stargazersCount}</span>
+                  <span>{r.language ?? '—'}</span>
+                  {r.updatedAt && <span>{r.updatedAt.slice(0, 10)}</span>}
                 </div>
                 {r.description && (
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)', lineHeight: 1.5 }}>{r.description}</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>{r.description}</div>
                 )}
               </button>
             ))}
@@ -197,24 +198,25 @@ export function GitHubSearchPanel({
         )}
 
         {remoteAvailable && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>我的远端仓库 · {mine.length}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+            <div className="git-section-label" style={{ marginBottom: 0 }}>我的远端仓库 · {mine.length}</div>
             {mine.length === 0 && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>（没有读到仓库）</div>}
             {mine.map((r) => (
               <button
                 key={r.nameWithOwner}
                 type="button"
-                className="ghost-btn"
-                style={{ textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 3, padding: 8 }}
+                className="git-remote-card"
                 onClick={() => onOpen(r.owner.login, r.name)}
               >
-                <div style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>
-                  {r.nameWithOwner}
-                  {r.isPrivate ? ' · 私有' : ''}
-                  {r.isFork ? ' · Fork' : ''}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>{r.nameWithOwner}</span>
+                  {r.isPrivate && <span className="git-meta-pill">私有</span>}
+                  {r.isFork && <span className="git-meta-pill">Fork</span>}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  ★ {r.stargazerCount} · {r.primaryLanguage?.name ?? '—'} · 权限 {r.viewerPermission ?? '—'}
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>★ {r.stargazerCount}</span>
+                  <span>{r.primaryLanguage?.name ?? '—'}</span>
+                  <span>权限 {r.viewerPermission ?? '—'}</span>
                 </div>
               </button>
             ))}

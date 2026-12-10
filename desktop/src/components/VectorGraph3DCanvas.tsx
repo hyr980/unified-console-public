@@ -1695,7 +1695,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           }}
         >
           <div
-            className="glass-island"
+            className="glass-island fade-in"
             style={{
               padding: '16px 22px',
               borderRadius: 18,
@@ -1727,7 +1727,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           }}
         >
           <div
-            className="glass-island-strong"
+            className="glass-island-strong modal-pop"
             style={{
               padding: '18px 22px',
               borderRadius: 18,

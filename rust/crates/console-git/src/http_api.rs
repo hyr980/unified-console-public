@@ -385,10 +385,11 @@ async fn api_graph(
     let Some(path) = resolve_registered(&st, repo) else {
         return err("not-registered", format!("这个仓库没登记过：{repo}"));
     };
+    // 默认 0 = 全量返回所有节点（不截断历史）；显式传 limit>0 时仍按上限截
     let limit = q
         .get("limit")
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(200);
+        .unwrap_or(0);
     match git::log_graph(&path, limit) {
         Ok(v) => {
             let mut commits = v["commits"].as_array().cloned().unwrap_or_default();
@@ -1249,21 +1250,15 @@ fn require_confirm(body: &Value) -> Result<(), Response> {
     }
 }
 
-/// TCP 探针：只判「网络通不通」，不碰 TLS。
-///
-/// ⚠️ 不用 `gh api` 探联网：未登录时 `gh api` 会直接报「没登录」，
-///    分不清「断网」和「没登录」—— 而 #4690 要求这两者表现不同。
-fn tcp_probe(host: &str, port: u16, timeout: std::time::Duration) -> bool {
-    use std::net::ToSocketAddrs;
-    let Ok(addrs) = (host, port).to_socket_addrs() else {
-        return false; // DNS 都解不出来 = 断网
-    };
-    for a in addrs.take(4) {
-        if std::net::TcpStream::connect_timeout(&a, timeout).is_ok() {
-            return true;
-        }
+/// 在独立阻塞线程池执行 `gh` / 远端探测，避免阻塞 Axum/Tokio 异步工作线程导致并发读取或 `/health` 探活卡顿。
+async fn run_gh_blocking<F>(f: F) -> Result<Value, gh::GhError>
+where
+    F: FnOnce() -> Result<Value, gh::GhError> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => res,
+        Err(e) => Err(gh::GhError::Failed(format!("后台执行中断：{e}"))),
     }
-    false
 }
 
 fn q_str<'a>(q: &'a std::collections::HashMap<String, String>, k: &str) -> &'a str {
@@ -1283,33 +1278,43 @@ fn q_u64(q: &std::collections::HashMap<String, String>, k: &str) -> u64 {
 /// 远端层要不要显示 = `loggedIn && online`（#4690）。
 /// 断网**不退出账号**：`loggedIn` 读的是本机 gh 配置，断网照样读得到。
 async fn api_github_status(State(_st): State<GitState>) -> Response {
-    let version = match gh::run(&["--version".to_string()]) {
-        Ok(v) => v.lines().next().unwrap_or("").to_string(),
-        Err(e) => {
-            return ok(json!({
-                "ghInstalled": false,
-                "ghVersion": "",
-                "online": false,
-                "loggedIn": false,
-                "login": "",
-                "scopes": "",
-                "gitProtocol": "",
-                "reason": e.message(),
-            }));
-        }
-    };
-    let online = tcp_probe("api.github.com", 443, std::time::Duration::from_secs(3));
-    let auth = gh::auth_status().unwrap_or_else(|_| json!({ "loggedIn": false, "login": "", "scopes": "", "gitProtocol": "" }));
-    ok(json!({
-        "ghInstalled": true,
-        "ghVersion": version,
-        "online": online,
-        "loggedIn": auth.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false),
-        "login": auth.get("login").and_then(|v| v.as_str()).unwrap_or(""),
-        "scopes": auth.get("scopes").and_then(|v| v.as_str()).unwrap_or(""),
-        "gitProtocol": auth.get("gitProtocol").and_then(|v| v.as_str()).unwrap_or(""),
-        // ⚠️ 令牌一律不外带：前端和署名都不需要凭据。
-    }))
+    let res = tokio::task::spawn_blocking(|| {
+        let version = match gh::run(&["--version".to_string()]) {
+            Ok(v) => v.lines().next().unwrap_or("").to_string(),
+            Err(e) => {
+                return json!({
+                    "ghInstalled": false,
+                    "ghVersion": "",
+                    "online": false,
+                    "loggedIn": false,
+                    "login": "",
+                    "scopes": "",
+                    "gitProtocol": "",
+                    "reason": e.message(),
+                });
+            }
+        };
+        let auth = gh::auth_status().unwrap_or_else(|_| {
+            json!({ "loggedIn": false, "login": "", "scopes": "", "gitProtocol": "" })
+        });
+        let logged_in = auth.get("loggedIn").and_then(|b| b.as_bool()).unwrap_or(false);
+        let online = gh::probe_online(logged_in);
+        json!({
+            "ghInstalled": true,
+            "ghVersion": version,
+            "online": online,
+            "loggedIn": logged_in,
+            "login": auth.get("login").and_then(|v| v.as_str()).unwrap_or(""),
+            "scopes": auth.get("scopes").and_then(|v| v.as_str()).unwrap_or(""),
+            "gitProtocol": auth.get("gitProtocol").and_then(|v| v.as_str()).unwrap_or(""),
+            // ⚠️ 令牌一律不外带：前端和署名都不需要凭据。
+        })
+    })
+    .await;
+    match res {
+        Ok(v) => ok(v),
+        Err(e) => err("gh-failed", format!("检测 GitHub 状态中断：{e}")),
+    }
 }
 
 /// `POST /api/github/login/start` —— 发起 GitHub 登录（设备码流程）。
@@ -1339,18 +1344,25 @@ async fn api_github_login_cancel(State(st): State<GitState>) -> Response {
 /// 按 remote URL 归一化认成同一库（不按路径）。只读 `git remote -v`，不联网。
 async fn api_github_links(State(st): State<GitState>) -> Response {
     let list = st.registry.lock().unwrap().clone();
-    let mut out: Vec<Value> = Vec::new();
-    for p in list {
-        let root = PathBuf::from(&p);
-        if !root.exists() {
-            continue;
+    let res = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<Value> = Vec::new();
+        for p in list {
+            let root = PathBuf::from(&p);
+            if !root.exists() {
+                continue;
+            }
+            out.push(json!({
+                "repo": p,
+                "remotes": gh::repo_remotes(&root),
+            }));
         }
-        out.push(json!({
-            "repo": p,
-            "remotes": gh::repo_remotes(&root),
-        }));
+        out
+    })
+    .await;
+    match res {
+        Ok(out) => ok(json!({ "links": out })),
+        Err(e) => err("git-failed", format!("读取远端关联中断：{e}")),
     }
-    ok(json!({ "links": out }))
 }
 
 /// `GET /api/github/repos?limit=` —— 本人账号下能看到的仓库。
@@ -1358,7 +1370,8 @@ async fn api_github_repos(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::repo_list(q_u32(&q, "limit", 50)) {
+    let limit = q_u32(&q, "limit", 50);
+    match run_gh_blocking(move || gh::repo_list(limit)).await {
         Ok(v) => ok(json!({ "repos": v })),
         Err(e) => gh_err(e),
     }
@@ -1369,7 +1382,9 @@ async fn api_github_search(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::search_repos(q_str(&q, "q"), q_u32(&q, "limit", 20)) {
+    let query = q_str(&q, "q").to_string();
+    let limit = q_u32(&q, "limit", 20);
+    match run_gh_blocking(move || gh::search_repos(&query, limit)).await {
         Ok(v) => ok(json!({ "results": v })),
         Err(e) => gh_err(e),
     }
@@ -1380,7 +1395,9 @@ async fn api_github_repo(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::repo_view(q_str(&q, "owner"), q_str(&q, "name")) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    match run_gh_blocking(move || gh::repo_view(&owner, &name)).await {
         Ok(mut value) => {
             if let Some(repo) = value.as_object_mut() {
                 repo.insert("releaseSupported".into(), json!(true));
@@ -1396,7 +1413,10 @@ async fn api_github_repo_graph(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::repo_graph(q_str(&q, "owner"), q_str(&q, "name"), q_u32(&q, "limit", 60)) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let limit = q_u32(&q, "limit", 60);
+    match run_gh_blocking(move || gh::repo_graph(&owner, &name, limit)).await {
         Ok(v) => ok(v),
         Err(e) => gh_err(e),
     }
@@ -1410,12 +1430,11 @@ async fn api_github_prs(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::pr_list(
-        q_str(&q, "owner"),
-        q_str(&q, "name"),
-        q_str(&q, "state"),
-        q_u32(&q, "limit", 30),
-    ) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let state = q_str(&q, "state").to_string();
+    let limit = q_u32(&q, "limit", 30);
+    match run_gh_blocking(move || gh::pr_list(&owner, &name, &state, limit)).await {
         Ok(v) => ok(json!({ "prs": v })),
         Err(e) => gh_err(e),
     }
@@ -1426,7 +1445,10 @@ async fn api_github_pr(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::pr_view(q_str(&q, "owner"), q_str(&q, "name"), q_u64(&q, "number")) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let number = q_u64(&q, "number");
+    match run_gh_blocking(move || gh::pr_view(&owner, &name, number)).await {
         Ok(v) => ok(json!({ "pr": v })),
         Err(e) => gh_err(e),
     }
@@ -1437,12 +1459,11 @@ async fn api_github_issues(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::issue_list(
-        q_str(&q, "owner"),
-        q_str(&q, "name"),
-        q_str(&q, "state"),
-        q_u32(&q, "limit", 30),
-    ) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let state = q_str(&q, "state").to_string();
+    let limit = q_u32(&q, "limit", 30);
+    match run_gh_blocking(move || gh::issue_list(&owner, &name, &state, limit)).await {
         Ok(v) => ok(json!({ "issues": v })),
         Err(e) => gh_err(e),
     }
@@ -1453,21 +1474,29 @@ async fn api_github_issue(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    match gh::issue_view(q_str(&q, "owner"), q_str(&q, "name"), q_u64(&q, "number")) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let number = q_u64(&q, "number");
+    match run_gh_blocking(move || gh::issue_view(&owner, &name, number)).await {
         Ok(v) => ok(json!({ "issue": v })),
         Err(e) => gh_err(e),
     }
 }
 
 async fn api_github_release_tags(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
-    match gh::release_tags(q_str(&q, "owner"), q_str(&q, "name")) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    match run_gh_blocking(move || gh::release_tags(&owner, &name)).await {
         Ok(value) => ok(value),
         Err(error) => gh_err(error),
     }
 }
 
 async fn api_github_release_view(Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
-    match gh::release_view(q_str(&q, "owner"), q_str(&q, "name"), q_str(&q, "tag")) {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let tag = q_str(&q, "tag").to_string();
+    match run_gh_blocking(move || gh::release_view(&owner, &name, &tag)).await {
         Ok(value) => ok(value),
         Err(error) => gh_err(error),
     }
@@ -1502,7 +1531,7 @@ async fn api_github_star(State(_st): State<GitState>, Json(body): Json<Value>) -
     let owner = body_str(&body, "owner").trim().to_string();
     let name = body_str(&body, "name").trim().to_string();
     let on = body.get("on").and_then(|v| v.as_bool()).unwrap_or(false);
-    match gh::set_star(&owner, &name, on) {
+    match run_gh_blocking(move || gh::set_star(&owner, &name, on)).await {
         Ok(v) => ok(v),
         Err(e) => gh_err(e),
     }
@@ -1517,7 +1546,7 @@ async fn api_github_fork(State(_st): State<GitState>, Json(body): Json<Value>) -
     }
     let owner = body_str(&body, "owner").trim().to_string();
     let name = body_str(&body, "name").trim().to_string();
-    match gh::fork(&owner, &name) {
+    match run_gh_blocking(move || gh::fork(&owner, &name)).await {
         Ok(v) => ok(v),
         Err(e) => gh_err(e),
     }

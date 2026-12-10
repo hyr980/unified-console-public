@@ -95,9 +95,11 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
     <GitModal title={publishedUrl ? '版本已发布' : preview ? '确认发布版本' : '发布版本'}
       subtitle={`${repo} · @${login}`} width={520} dismissable={!publishing && !picking} onClose={onClose}>
       {publishedUrl ? (
-        <button type="button" className="primary-btn" onClick={() => void openExternalUrl(publishedUrl)}>
-          查看 GitHub Release
-        </button>
+        <div className="enter-swap">
+          <button type="button" className="primary-btn" onClick={() => void openExternalUrl(publishedUrl)}>
+            查看 GitHub Release
+          </button>
+        </div>
       ) : preview ? (
         <div className="enter-swap">
           <div className="git-release-preview">
