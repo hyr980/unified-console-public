@@ -92,3 +92,5 @@ https://github.com/hyr980/unified-console-public
 ## 许可
 
 当前版本的项目自有代码采用 [GPL-3.0-only](LICENSE)。第三方素材、依赖、模型和数据各按自己的条款处理，见 [NOTICE](NOTICE.md) 和[分发清单](docs/distribution.md)。
+
+![统一控制台团队合照](docs/assets/uc-team.png)
