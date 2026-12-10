@@ -31,6 +31,7 @@ import { GitDiffStatBadge, GitDiffViewer } from './GitDiffViewer';
 import { mergeOutcomeText } from './mergeOutcome';
 import { formatFullTime } from './gitCanvasLayout';
 import { copyText } from '../utils/clipboard';
+import { useExitClose } from '../hooks/usePresence';
 
 // ── 身份 ───────────────────────────────────────────────────────────────────
 
@@ -126,6 +127,7 @@ export function GitModal({
   docked = false,
 }: ModalProps & { width?: number; docked?: boolean; /** false = 不许 Esc/遮罩/X 隐式关闭（只能走面板里的明确按钮） */ dismissable?: boolean }) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const { closing, requestClose } = useExitClose(onClose, docked ? 180 : 170);
   useEffect(() => {
     if (docked) return;
     const previousFocus = document.activeElement;
@@ -139,7 +141,8 @@ export function GitModal({
     <div
       className={docked ? undefined : 'backdrop-in'}
       data-git-docked={docked || undefined}
-      onClick={!docked && dismissable ? onClose : undefined}
+      data-closing={closing || undefined}
+      onClick={!docked && dismissable ? requestClose : undefined}
       style={{
         position: 'fixed',
         inset: docked ? '68px 16px 16px auto' : 0,
@@ -154,6 +157,7 @@ export function GitModal({
     >
       <div
         className={`glass-island-strong ${docked ? 'docked-slide-in' : 'modal-pop'}`}
+        data-closing={closing || undefined}
         ref={dialogRef}
         role="dialog"
         aria-modal={!docked}
@@ -162,7 +166,7 @@ export function GitModal({
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
             event.stopPropagation();
-            if (dismissable) onClose();
+            if (dismissable) requestClose();
             return;
           }
           if (event.key !== 'Tab' || docked) return;
@@ -237,7 +241,7 @@ export function GitModal({
           aria-label="关闭"
           // 不可隐式关闭时按钮不显示：面板里会给明确的「稍后处理」入口
           style={dismissable ? undefined : { display: 'none' }}
-          onClick={onClose}
+          onClick={requestClose}
         >
           <X size={14} strokeWidth={1.8} />
         </button>
@@ -1349,6 +1353,8 @@ export function MergeConfirmModal({
     onClose();
   };
 
+  const { closing, close: handleClose } = useExitClose(onClose);
+
   const confirm = async () => {
     if (!actor || working) return;
     setWorking(true);
@@ -1356,7 +1362,7 @@ export function MergeConfirmModal({
     setWorking(false);
     if (res.code === 'merge-conflict' && res.conflicted) {
       onConflict(res.conflicted);
-      onClose();
+      handleClose();
       return;
     }
     if (!res.ok) {
@@ -1365,23 +1371,24 @@ export function MergeConfirmModal({
     }
     onNotify(mergeOutcomeText(res.result, source, target));
     onMerged();
-    onClose();
+    handleClose();
   };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !working) onClose();
+      if (e.key === 'Escape' && !working) handleClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [working, onClose]);
+  }, [working, handleClose]);
 
   return (
     // 居中弹窗（老大 2026-12-09：「弹窗问我是否合并然后取消键跟确定键」）。
     // 壳跟前端已有的居中弹窗一致：backdrop-scrim + blur + glass-island-strong + ghost/primary 按钮。
     <div
       className="backdrop-in"
-      onClick={working ? undefined : onClose}
+      data-closing={closing || undefined}
+      onClick={working ? undefined : handleClose}
       style={{
         position: 'fixed',
         inset: 0,
@@ -1439,7 +1446,7 @@ export function MergeConfirmModal({
         )}
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="ghost-btn" disabled={working} onClick={onClose}>
+          <button type="button" className="ghost-btn" disabled={working} onClick={handleClose}>
             取消
           </button>
           <button type="button" className="ghost-btn" disabled={!actor || working} aria-busy={working} onClick={() => void copy()}>
@@ -1495,15 +1502,16 @@ export function BranchCreateModal({
   const [name, setName] = useState('');
   const [working, setWorking] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const { closing, close: handleClose } = useExitClose(onClose);
 
   useEffect(() => {
     inputRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !working) onClose();
+      if (e.key === 'Escape' && !working) handleClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [working, onClose]);
+  }, [working, handleClose]);
 
   const canConfirm = name.trim().length > 0 && !!actor && !working;
 
@@ -1519,13 +1527,14 @@ export function BranchCreateModal({
     }
     onNotify(`已建分支 ${name.trim()}（还没有自己的提交，先是虚化的）`);
     onCreated();
-    onClose();
+    handleClose();
   };
 
   return (
     <div
       className="backdrop-in"
-      onClick={working ? undefined : onClose}
+      data-closing={closing || undefined}
+      onClick={working ? undefined : handleClose}
       style={{
         position: 'fixed',
         inset: 0,
@@ -1572,7 +1581,7 @@ export function BranchCreateModal({
         />
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" className="ghost-btn" onClick={onClose}>
+          <button type="button" className="ghost-btn" onClick={handleClose}>
             取消
           </button>
           <button

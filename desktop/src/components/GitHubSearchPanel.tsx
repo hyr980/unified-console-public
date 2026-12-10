@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Search, X } from 'lucide-react';
+import { usePresence } from '../hooks/usePresence';
 import { fetchGitHubRepos, searchGitHubRepos } from '../api/client';
 import type { GitHubRepo, GitHubSearchRepo, GitHubStatus } from '../api/types';
 
@@ -81,11 +82,13 @@ export function GitHubSearchPanel({
     }
   }, [query]);
 
-  if (!open) return null;
+  const { present, closing } = usePresence(open, 145);
+  if (!present) return null;
 
   return (
     <div
       className="glass-island-strong uc-menu-pop"
+      data-closing={closing || undefined}
       style={{
         position: 'absolute',
         top: 56,

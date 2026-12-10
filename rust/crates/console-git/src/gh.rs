@@ -477,38 +477,27 @@ pub fn release_create(input: &ReleaseRequest) -> Result<Value, GhError> {
 /// 返回形状跟 `git::log_graph` 对齐：`{ commits:[{sha,short,parents,author,authorEmail,date,subject}], branches:[{name,head}], truncated }`，
 /// 这样前端能直接复用同一套分支模型与布局。
 ///
-/// ⚠️ 这里的 `limit` 是**全局上限**（GitHub API 的 `per_page`），不是每分支；
-///    远端历史不足时前端要标「合并状态未判定」，不能当未合并。
+/// - `limit == 0`：分页拉取全量提交（安全上限 20 页 = 2000 笔），只有真正触顶时才标 `truncated: true`；
+/// - `limit > 0`：按上限截断并如实标记 `truncated`。
 pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError> {
     check_slug("owner", owner)?;
     check_slug("name", name)?;
-    let limit = limit.clamp(1, 100);
-
-    let branches = run_json(&[
-        s("api"),
-        format!("repos/{owner}/{name}/branches?per_page={limit}"),
-    ])?;
-    let commits = match run_json(&[
-        s("api"),
-        format!("repos/{owner}/{name}/commits?per_page={limit}"),
-    ]) {
-        Ok(v) => v,
-        Err(e) if is_empty_repo_error(&e) => json!([]),
-        Err(e) => return Err(e),
+    const FULL_CAP: usize = 2000;
+    const PER_PAGE: usize = 100;
+    let target_cap: usize = if limit == 0 {
+        FULL_CAP
+    } else {
+        (limit as usize).min(FULL_CAP)
     };
 
-    let mut out_commits: Vec<Value> = Vec::new();
-    if let Some(arr) = commits.as_array() {
-        for c in arr {
-            // 提交形状只留一处正本（push_commit_item），列表和「补拉分支 head」共用
-            if let Some(item) = push_commit_item(c) {
-                out_commits.push(item);
-            }
-        }
-    }
-
+    // 1. 分页拉全部分支（最多 5 页 = 500 条分支）
     let mut out_branches: Vec<Value> = Vec::new();
-    if let Some(arr) = branches.as_array() {
+    for page in 1..=5u32 {
+        let branches = run_json(&[
+            s("api"),
+            format!("repos/{owner}/{name}/branches?per_page={PER_PAGE}&page={page}"),
+        ])?;
+        let Some(arr) = branches.as_array() else { break };
         for b in arr {
             let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let head = b
@@ -521,21 +510,53 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
             }
             out_branches.push(json!({ "name": bname, "head": head }));
         }
+        if arr.len() < PER_PAGE {
+            break;
+        }
     }
 
-    let truncated = out_commits.len() as u32 >= limit;
+    // 2. 分页拉默认分支完整提交历史
+    let mut out_commits: Vec<Value> = Vec::new();
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut truncated = false;
+    let max_pages = ((target_cap + PER_PAGE - 1) / PER_PAGE).max(1) as u32;
+    for page in 1..=max_pages {
+        let commits = match run_json(&[
+            s("api"),
+            format!("repos/{owner}/{name}/commits?per_page={PER_PAGE}&page={page}"),
+        ]) {
+            Ok(v) => v,
+            Err(e) if is_empty_repo_error(&e) => json!([]),
+            Err(e) => return Err(e),
+        };
+        let Some(arr) = commits.as_array() else { break };
+        let page_len = arr.len();
+        for c in arr {
+            if out_commits.len() >= target_cap {
+                truncated = true;
+                break;
+            }
+            if let Some(item) = push_commit_item(c) {
+                if let Some(sha) = item.get("sha").and_then(|v| v.as_str()) {
+                    if known.insert(sha.to_string()) {
+                        out_commits.push(item);
+                    }
+                }
+            }
+        }
+        if page_len < PER_PAGE {
+            break;
+        }
+        if out_commits.len() >= target_cap {
+            truncated = true;
+            break;
+        }
+    }
 
-    // ⚠️ `/commits` 只回**默认分支**的历史（2026-12-10 复审核查项「默认分支之外的远端图」）。
-    //    非默认分支的 head 因此不在集合里 ⇒ 前端连分支实体都建不出来（全被当「判不出」）。
-    //    补救：对 head 不在集合里的分支各补拉**这一笔**（上限 8 个，别把请求打爆）。
-    //    拿不到就跳过，让前端如实标「合并状态未判定」，不编。
-    let mut known: std::collections::HashSet<String> = out_commits
-        .iter()
-        .filter_map(|c| c.get("sha").and_then(|v| v.as_str()).map(|s| s.to_string()))
-        .collect();
-    let mut extra = 0usize;
-    for b in &out_branches {
-        if extra >= 8 {
+    // 3. 补拉非默认分支的独有提交（最多 12 条分支、每分支最多 3 页，一旦连回 known 立刻停止）
+    let mut extra_branches = 0usize;
+    'branches: for b in &out_branches {
+        if extra_branches >= 12 {
             break;
         }
         let Some(head) = b.get("head").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
@@ -544,18 +565,34 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
         if known.contains(head) {
             continue;
         }
-        match run_json(&[s("api"), format!("repos/{owner}/{name}/commits/{head}")]) {
-            Ok(c) => {
-                if let Some(item) = push_commit_item(&c) {
-                    known.insert(head.to_string());
-                    out_commits.push(item);
-                    extra += 1;
+        extra_branches += 1;
+        for page in 1..=3u32 {
+            match run_json(&[
+                s("api"),
+                format!("repos/{owner}/{name}/commits?sha={head}&per_page={PER_PAGE}&page={page}"),
+            ]) {
+                Ok(v) => {
+                    let Some(arr) = v.as_array() else { break };
+                    let mut hit_known = false;
+                    for c in arr {
+                        if let Some(item) = push_commit_item(c) {
+                            if let Some(sha) = item.get("sha").and_then(|x| x.as_str()) {
+                                if known.contains(sha) {
+                                    hit_known = true;
+                                    break;
+                                }
+                                known.insert(sha.to_string());
+                                out_commits.push(item);
+                            }
+                        }
+                    }
+                    if hit_known || arr.len() < PER_PAGE {
+                        break;
+                    }
                 }
+                Err(GhError::Offline(_) | GhError::RateLimited(_)) => break 'branches,
+                Err(_) => break,
             }
-            // 断网或限流时立刻中止补拉，避免连续超时拖垮请求
-            Err(GhError::Offline(_) | GhError::RateLimited(_)) => break,
-            // 拿不到就算了：留 incomplete，不假装拿到
-            Err(_) => continue,
         }
     }
 
@@ -565,7 +602,92 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
         "commits": out_commits,
         "branches": out_branches,
         "truncated": truncated,
-        "limit": limit,
+        "limit": if limit == 0 { out_commits.len() as u32 } else { limit },
+    }))
+}
+
+/// 远端单笔提交详情与文件级红绿 Diff（`GET /api/github/repo/commit`）。
+pub fn repo_commit(owner: &str, name: &str, sha: &str) -> Result<Value, GhError> {
+    check_slug("owner", owner)?;
+    check_slug("name", name)?;
+    let sha = sha.trim();
+    if sha.len() < 4 || sha.len() > 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(GhError::Failed(format!("sha 不是合法的提交号：{sha:?}")));
+    }
+    let c = run_json(&[s("api"), format!("repos/{owner}/{name}/commits/{sha}")])?;
+    let full_sha = c.get("sha").and_then(|v| v.as_str()).unwrap_or(sha);
+    let commit = c.get("commit");
+    let author = commit
+        .and_then(|x| x.get("author"))
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let email = commit
+        .and_then(|x| x.get("author"))
+        .and_then(|a| a.get("email"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let date = commit
+        .and_then(|x| x.get("author"))
+        .and_then(|a| a.get("date"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let message = commit
+        .and_then(|x| x.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut lines = message.lines();
+    let subject = lines.next().unwrap_or("").to_string();
+    let body = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    let parents: Vec<String> = c
+        .get("parents")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("sha").and_then(|x| x.as_str()).map(|x| x.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stats = c.get("stats");
+    let additions = stats.and_then(|s| s.get("additions")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let deletions = stats.and_then(|s| s.get("deletions")).and_then(|v| v.as_u64()).unwrap_or(0);
+    let total = stats.and_then(|s| s.get("total")).and_then(|v| v.as_u64()).unwrap_or(additions + deletions);
+    let files: Vec<Value> = c
+        .get("files")
+        .and_then(|f| f.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|f| {
+                    json!({
+                        "filename": f.get("filename").and_then(|v| v.as_str()).unwrap_or(""),
+                        "previousFilename": f.get("previous_filename").and_then(|v| v.as_str()),
+                        "status": f.get("status").and_then(|v| v.as_str()).unwrap_or("modified"),
+                        "additions": f.get("additions").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "deletions": f.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "changes": f.get("changes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "patch": f.get("patch").and_then(|v| v.as_str()).unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(json!({
+        "sha": full_sha,
+        "short": full_sha.chars().take(7).collect::<String>(),
+        "author": author,
+        "authorEmail": email,
+        "date": date,
+        "subject": subject,
+        "body": body,
+        "parents": parents,
+        "htmlUrl": c.get("html_url").and_then(|v| v.as_str()).unwrap_or(""),
+        "stats": {
+            "additions": additions,
+            "deletions": deletions,
+            "total": total,
+        },
+        "files": files,
     }))
 }
 

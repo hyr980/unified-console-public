@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePresence } from '../hooks/usePresence';
 import {
   Activity,
   ChevronDown,
@@ -289,6 +290,7 @@ export function MemoryPage({
   const [historyMemoId, setHistoryMemoId] = useState<string | null>(null);
   const [maintOpen, setMaintOpen] = useState(false);
   const [activeReaderNode, setActiveReaderNode] = useState<GraphMemoryNode | null>(null);
+  const readerPresence = usePresence(activeReaderNode, 175);
 
   // 维护任务列表：真实数据来自 GET /tasks，不再有硬编码演示记录。
   const [maintTasks, setMaintTasks] = useState<MaintTask[]>([]);
@@ -301,6 +303,7 @@ export function MemoryPage({
   const [histLoading, setHistLoading] = useState(false);
   const [histError, setHistError] = useState<string | null>(null);
   const [pendingRestore, setPendingRestore] = useState<{ memo: PermanentMemo; version: MemoVersion } | null>(null);
+  const restorePresence = usePresence(pendingRestore, 175);
   const [restoring, setRestoring] = useState(false);
   // 恢复成功后后端库里已换成正文本，但父组件的 permanentMemos 不会立刻重拉，
   // 这里用本地覆盖显示刚写进去的那份内容，避免面板继续展示旧正文。
@@ -1701,9 +1704,10 @@ export function MemoryPage({
       )}
 
       {/* Centered Large Frosted Markdown Reader Modal (Double-Click Graph Node) */}
-      {activeReaderNode && (
+      {readerPresence.present && readerPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={readerPresence.closing || undefined}
           // ⚠️ 2026-12-09 修：补对话框语义 + 遮罩点击只判遮罩本身
           role="dialog"
           aria-modal="true"
@@ -1736,14 +1740,14 @@ export function MemoryPage({
           >
             <div style={{ padding: '18px 22px 14px', display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16 }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>{activeReaderNode.title}</h2>
+                <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>{readerPresence.value.title}</h2>
                 <div className="mono" style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
                   {/* ⚠️ 2026-12-09 修：图谱节点后端不返回 date / heat（实测节点键只有
                       id/title/category/status/tier/x/y），原先这里显示的「热度 50%」是
                       client.ts 里硬编码的常数 —— 属于显示假数据，直接不显示。
                       date 同理为空，只有确实有值才渲染。 */}
-                  #{activeReaderNode.id} · {activeReaderNode.category}
-                  {activeReaderNode.date ? ` · ${activeReaderNode.date}` : ''}
+                  #{readerPresence.value.id} · {readerPresence.value.category}
+                  {readerPresence.value.date ? ` · ${readerPresence.value.date}` : ''}
                 </div>
               </div>
               <button type="button" className="icon-btn" aria-label="关闭阅读弹窗" onClick={() => setActiveReaderNode(null)}>
@@ -1752,9 +1756,9 @@ export function MemoryPage({
             </div>
 
             {/* Conditional Attachment Strip: ONLY rendered when attachments exist; completely omitted when empty */}
-            {activeReaderNode.attachments.length > 0 && (
+            {readerPresence.value.attachments.length > 0 && (
               <div style={{ padding: '0 22px 14px', display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                {activeReaderNode.attachments.map((att) => (
+                {readerPresence.value.attachments.map((att) => (
                   <button
                     key={att.name}
                     className="ghost-btn composer-chip"
@@ -1782,7 +1786,7 @@ export function MemoryPage({
                 color: 'var(--text-primary)',
               }}
             >
-              {activeReaderNode.markdown}
+              {readerPresence.value.markdown}
             </div>
           </div>
         </div>
@@ -1978,9 +1982,10 @@ export function MemoryPage({
       </div>
 
       {/* 恢复历史版本的确认弹窗（破坏性操作，必须二次确认；确认后才真的调 POST /bucket/:which/restore） */}
-      {pendingRestore && (
+      {restorePresence.present && restorePresence.value && (
         <div
           className="backdrop-in"
+          data-closing={restorePresence.closing || undefined}
           // ⚠️ 2026-12-09 修：补对话框语义 + 遮罩点击只判遮罩本身（原先点弹窗内容也会关）
           role="dialog"
           aria-modal="true"
@@ -2007,8 +2012,8 @@ export function MemoryPage({
           >
             <div id="uc-restore-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>确认恢复历史版本</div>
             <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-              将把「{pendingRestore.memo.topic}」的正文换回 v{pendingRestore.version.version}
-              ，当前内容会先归档成一个新的历史版本（版本号 +1）。来源桶：{pendingRestore.memo.owner === 'shared' ? 'user' : 'agent'}。
+              将把「{restorePresence.value.memo.topic}」的正文换回 v{restorePresence.value.version.version}
+              ，当前内容会先归档成一个新的历史版本（版本号 +1）。来源桶：{restorePresence.value.memo.owner === 'shared' ? 'user' : 'agent'}。
             </div>
             <div
               className="mono"
@@ -2025,8 +2030,8 @@ export function MemoryPage({
                 whiteSpace: 'pre-wrap',
               }}
             >
-              {pendingRestore.version.content.slice(0, 400)}
-              {pendingRestore.version.content.length > 400 ? '…' : ''}
+              {restorePresence.value.version.content.slice(0, 400)}
+              {restorePresence.value.version.content.length > 400 ? '…' : ''}
             </div>
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
               <button

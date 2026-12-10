@@ -33,6 +33,7 @@ import type {
   GitStashEntry,
 } from '../api/types';
 import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../components/GitCanvas';
+import { usePresence } from '../hooks/usePresence';
 import { GitHubLoginModal } from '../components/GitHubLoginModal';
 import { GitHubRepoView } from '../components/GitHubRepoView';
 import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
@@ -143,6 +144,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   const [conflict, setConflict] = useState<{ repo: string; source: string; target: string; files: string[] } | null>(null);
   const [repoAction, setRepoAction] = useState<'add' | 'scan' | 'clone' | null>(null);
   const [dropTarget, setDropTarget] = useState<{ repo: string; source: string; targets: string[]; fromSha: string; targetSha: string } | null>(null);
+  const repoActionPresence = usePresence(live ? repoAction : null, 145);
+  const dropTargetPresence = usePresence(dropTarget, 170);
   const [mergeConfirm, setMergeConfirm] = useState<{ repo: string; source: string; target: string; fromSha: string; targetSha: string } | null>(null);
   /** 右键「合并到指定提交」：输入的提交/分支 + 源分支（#4751） */
   const [mergeTo, setMergeTo] = useState<{ repo: string; source: string } | null>(null);
@@ -404,6 +407,15 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       const results = await Promise.all(res.repos.map((r) => loadOne(r)));
       if (stale()) return;
       setRepoData(new Map(results.map((r) => [r.repo.path, r])));
+      const failed = results.filter((r) => r.error);
+      if (failed.length > 0) {
+        const first = failed[0];
+        onNotify(
+          failed.length === 1
+            ? `读取本地仓库「${first.repo.name}」失败：${first.error}`
+            : `有 ${failed.length} 个本地仓库读取失败（${first.repo.name}：${first.error}）`,
+        );
+      }
 
       // 恢复合并态：**每次都查**（刷新、掉线恢复、重进页面都要能找到），
       // 但不打扰已经打开的那个面板。关窗 ≠ 放弃合并，剩余 0 个文件也要能继续完成或取消。
@@ -519,11 +531,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     }
     const pure = mine.filter((r) => !linked.has(r.nameWithOwner.toLowerCase()));
     const graphs = new Map<string, GitHubRemoteGraph>();
-    // 一次最多拉 12 个，别把 GitHub 限流打爆
+    // 一次最多拉 12 个，别把 GitHub 限流打爆；limit=0 分页拉全量
     const loaded = await Promise.all(
       pure.slice(0, 12).map(async (r) => ({
         path: remotePath(r.owner.login, r.name),
-        result: await fetchGitHubRepoGraph(r.owner.login, r.name, 40),
+        result: await fetchGitHubRepoGraph(r.owner.login, r.name, 0),
       })),
     );
     if (stale()) return;
@@ -896,9 +908,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       </div>
 
       {/* 添加与扫描 —— 同样不用玻璃卡 */}
-      {live && repoAction && (
+      {repoActionPresence.present && repoActionPresence.value && (
         <div
           className="uc-menu-pop"
+          data-closing={repoActionPresence.closing || undefined}
           style={{
             position: 'absolute',
             top: 56,
@@ -918,11 +931,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         >
           <div className="git-repo-actions">
             {([['add', '添加'], ['scan', '扫描'], ['clone', '克隆']] as const).map(([key, label]) => (
-              <button key={key} type="button" className={`segmented-btn ${repoAction === key ? 'active' : ''}`}
-                aria-pressed={repoAction === key} onClick={() => setRepoAction(key)}>{label}</button>
+              <button key={key} type="button" className={`segmented-btn ${repoActionPresence.value === key ? 'active' : ''}`}
+                aria-pressed={repoActionPresence.value === key} onClick={() => setRepoAction(key)}>{label}</button>
             ))}
           </div>
-          {repoAction === 'add' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoActionPresence.value === 'add' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={addPath}
@@ -959,7 +972,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
               添加
             </button>
           </div>}
-          {repoAction === 'scan' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoActionPresence.value === 'scan' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={scanRoot}
@@ -984,7 +997,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             </button>
           </div>}
           {/* 克隆（2026-12-09 补）：远端地址 + 克隆到哪个目录，克隆完自动登记 */}
-          {repoAction === 'clone' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {repoActionPresence.value === 'clone' && <div className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input
               className="mono"
               value={cloneUrl}
@@ -1357,15 +1370,19 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       )}
 
       {/* 合并确认：居中弹窗，取消 / 确定（老大 2026-12-09 定案） */}
-      {dropTarget && (
-        <div className="git-target-backdrop backdrop-in" onClick={() => setDropTarget(null)}>
+      {dropTargetPresence.present && dropTargetPresence.value && (
+        <div
+          className="git-target-backdrop backdrop-in"
+          data-closing={dropTargetPresence.closing || undefined}
+          onClick={() => setDropTarget(null)}
+        >
           <div className="glass-island-strong git-target-dialog modal-pop" role="dialog" aria-modal="true"
             aria-label="选择目标分支" onClick={(event) => event.stopPropagation()}
             onKeyDown={(event) => { if (event.key === 'Escape') setDropTarget(null); }}>
             <strong>选择目标分支</strong>
-            {dropTarget.targets.map((target) => (
+            {dropTargetPresence.value.targets.map((target) => (
               <button key={target} type="button" className="ghost-btn" onClick={() => {
-                setMergeConfirm({ ...dropTarget, target });
+                setMergeConfirm({ ...dropTargetPresence.value!, target });
                 setDropTarget(null);
               }}>{target}</button>
             ))}

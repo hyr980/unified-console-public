@@ -349,6 +349,74 @@ button {
   animation: ucModalPop 0.34s var(--spring) both;
 }
 
+/* 弹窗、遮罩、侧滑抽屉与弹出卡片的统一退场动效（配合 data-closing="true"） */
+@keyframes ucBackdropOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ucModalOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(12px) scale(0.95);
+  }
+}
+
+@keyframes ucMenuOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+}
+
+@keyframes ucDockedSlideOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+}
+
+.backdrop-in[data-closing="true"] {
+  animation: ucBackdropOut 0.17s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.modal-pop[data-closing="true"],
+.modal-spring[data-closing="true"],
+[data-closing="true"] > .modal-pop,
+[data-closing="true"] > .modal-spring {
+  animation: ucModalOut 0.17s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.uc-menu-pop[data-closing="true"],
+[data-closing="true"] > .uc-menu-pop {
+  animation: ucMenuOut 0.14s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.docked-slide-in[data-closing="true"],
+[data-closing="true"] > .docked-slide-in {
+  animation: ucDockedSlideOut 0.18s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
 /* Smooth Accordion Drawer (used in Permanent Layer, History Versions, Log Meta) */
 .accordion-grid {
   display: grid;

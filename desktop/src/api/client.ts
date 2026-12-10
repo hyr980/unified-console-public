@@ -3399,19 +3399,34 @@ export async function fetchGitHubRepo(
   return { ok: true, repo: res.data?.repo };
 }
 
-/** 远端提交图（不克隆）—— 外部仓库独立画布用。 */
+/** 远端提交图（不克隆）—— 外部仓库独立画布用（默认 limit=0 拉全量）。 */
 export async function fetchGitHubRepoGraph(
   owner: string,
   name: string,
-  limit = 60,
+  limit = 0,
 ): Promise<{ ok: boolean; graph?: GitHubRemoteGraph; code?: GitErrorCode; error?: string }> {
   const res = await requestBackend<GitHubRemoteGraph & { ok?: boolean }>(
     'git',
     `/api/github/repo/graph?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&limit=${limit}`,
-    { timeoutMs: 60000 },
+    { timeoutMs: 120000 },
   );
   if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
   return { ok: true, graph: res.data ?? undefined };
+}
+
+/** 远端单笔提交详情与文件级红绿 Diff。 */
+export async function fetchGitHubRepoCommit(
+  owner: string,
+  name: string,
+  sha: string,
+): Promise<{ ok: boolean; commit?: GitHubCommitDetail; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; commit?: GitHubCommitDetail }>(
+    'git',
+    `/api/github/repo/commit?owner=${encodeURIComponent(owner)}&name=${encodeURIComponent(name)}&sha=${encodeURIComponent(sha)}`,
+    { timeoutMs: 60000 },
+  );
+  if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
+  return { ok: true, commit: res.data?.commit };
 }
 
 /** PR 列表。同仓分支 vs Fork 看 `isCrossRepository`；源/目标是 `headRefName` / `baseRefName`。 */

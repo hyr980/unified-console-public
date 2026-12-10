@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { usePresence } from '../hooks/usePresence';
 import {
   Archive,
   ArchiveRestore,
@@ -1067,9 +1068,7 @@ export function GitCanvas({
         </div>
       )}
 
-      {blocks.length > 0 && legendOpen && (
-        <GitLegendPanel docked={hasDockedDetail} onClose={() => setLegendOpen(false)} />
-      )}
+      <GitLegendPresence open={blocks.length > 0 && legendOpen} docked={hasDockedDetail} onClose={() => setLegendOpen(false)} />
 
     </div>
   );
@@ -2637,7 +2636,13 @@ export function AttributionTooltip({
 
 // ── 可开关图例侧栏 ─────────────────────────────────────────────────────────
 
-function GitLegendPanel({ docked, onClose }: { docked: boolean; onClose: () => void }) {
+function GitLegendPresence({ open, docked, onClose }: { open: boolean; docked: boolean; onClose: () => void }) {
+  const { present, closing } = usePresence(open, 145);
+  if (!present) return null;
+  return <GitLegendPanel docked={docked} closing={closing} onClose={onClose} />;
+}
+
+function GitLegendPanel({ docked, closing, onClose }: { docked: boolean; closing?: boolean; onClose: () => void }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -2654,6 +2659,7 @@ function GitLegendPanel({ docked, onClose }: { docked: boolean; onClose: () => v
       id="git-canvas-legend"
       className="glass-island-strong git-legend-panel uc-menu-pop"
       data-docked={docked}
+      data-closing={closing || undefined}
       aria-label="画布节点与连线图例"
       onMouseDown={(e) => e.stopPropagation()}
       onContextMenu={(e) => {

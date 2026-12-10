@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { usePresence } from '../hooks/usePresence';
 import {
   ArrowDown,
   ArrowUp,
@@ -434,6 +435,8 @@ export function OfficePage({
   // 这两个都是不可撤销的（改派会把任务转走、收口会结束任务），原先单击即执行。
   const [reassignTask, setReassignTask] = useState<OfficeTask | null>(null);
   const [overTask, setOverTask] = useState<OfficeTask | null>(null);
+  const reassignPresence = usePresence(reassignTask, 170);
+  const overPresence = usePresence(overTask, 170);
   const [taskActing, setTaskActing] = useState(false);
   const [nickDraft, setNickDraft] = useState('');
   const [avatarHover, setAvatarHover] = useState(false);
@@ -614,6 +617,10 @@ export function OfficePage({
   // （keydown 冒不到它，**Esc 根本关不掉**），另两个靠 window 监听但互相不认层级，
   // 两个弹窗同时开时按 Esc 关的是先注册的那个，屏幕上还留着一个。
   // 层级从高到低：改派/收口确认 > 绑定弹窗 > mdReader > lightbox > 收件人菜单。
+  const lightboxPresence = usePresence(lightboxImage, 175);
+  const mdReaderPresence = usePresence(mdReader, 175);
+  const bindPickerPresence = usePresence(bindPickerMember, 175);
+
   const anyModalOpen = Boolean(
     reassignTask || overTask || bindPickerMember || mdReader || lightboxImage,
   );
@@ -2535,9 +2542,10 @@ export function OfficePage({
       />
 
       {/* Frosted Glass Lightbox Preview Modal */}
-      {lightboxImage && (
+      {lightboxPresence.present && lightboxPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={lightboxPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           aria-label="图片预览"
@@ -2568,14 +2576,14 @@ export function OfficePage({
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
               <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                {lightboxImage.name}
+                {lightboxPresence.value.name}
               </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                 <button
                   type="button"
                   className="ghost-btn"
                   style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={() => void openExternalPath(lightboxImage.path)}
+                  onClick={() => void openExternalPath(lightboxPresence.value!.path)}
                 >
                   <ExternalLink size={12} />
                   外部打开
@@ -2586,8 +2594,8 @@ export function OfficePage({
               </div>
             </div>
             <img
-              src={lightboxImage.src}
-              alt={lightboxImage.name}
+              src={lightboxPresence.value.src}
+              alt={lightboxPresence.value.name}
               style={{
                 maxWidth: '82vw',
                 maxHeight: '74vh',
@@ -2600,9 +2608,10 @@ export function OfficePage({
       )}
 
       {/* Markdown Attachment Reader Modal */}
-      {mdReader && (
+      {mdReaderPresence.present && mdReaderPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={mdReaderPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           aria-label="Markdown 正文阅读"
@@ -2636,11 +2645,11 @@ export function OfficePage({
                 <div style={{ fontSize: 15, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
                   <FileText size={15} color="var(--accent-blue)" />
                   <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {mdReader.title}
+                    {mdReaderPresence.value.title}
                   </span>
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 3 }}>
-                  {mdReader.subtitle}
+                  {mdReaderPresence.value.subtitle}
                 </div>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
@@ -2651,7 +2660,7 @@ export function OfficePage({
                   onClick={async () => {
                     // ⚠️ 2026-12-09 修：await + catch（同气泡复制那个坑）
                     try {
-                      await copyText(mdReader.content);
+                      await copyText(mdReaderPresence.value!.content);
                       onNotify('已复制 Markdown 全文');
                     } catch (err) {
                       onNotify(`复制失败：${err instanceof Error ? err.message : '剪贴板不可用'}`);
@@ -2661,11 +2670,11 @@ export function OfficePage({
                   <Copy size={12} aria-hidden />
                   复制全文
                 </button>
-                {mdReader.filePath && (
+                {mdReaderPresence.value.filePath && (
                   <button
                     className="ghost-btn"
                     style={{ fontSize: 11.5, padding: '4px 9px' }}
-                    onClick={() => void openExternalPath(mdReader.filePath!)}
+                    onClick={() => void openExternalPath(mdReaderPresence.value!.filePath!)}
                   >
                     <ExternalLink size={12} />
                     打开文件
@@ -2689,16 +2698,17 @@ export function OfficePage({
                 paddingRight: 6,
               }}
             >
-              {mdReader.content}
+              {mdReaderPresence.value.content}
             </div>
           </div>
         </div>
       )}
 
       {/* Workspace & Session Binding Picker Modal (UC Frosted Island) */}
-      {bindPickerMember && (
+      {bindPickerPresence.present && bindPickerPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={bindPickerPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           aria-labelledby="uc-bind-title"
@@ -2755,19 +2765,19 @@ export function OfficePage({
                     flexShrink: 0,
                   }}
                 >
-                  {bindPickerMember.avatarUrl ? (
+                  {bindPickerPresence.value.avatarUrl ? (
                     <img
-                      src={bindPickerMember.avatarUrl}
-                      alt={bindPickerMember.name}
+                      src={bindPickerPresence.value.avatarUrl}
+                      alt={bindPickerPresence.value.name}
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     />
                   ) : (
-                    bindPickerMember.short
+                    bindPickerPresence.value.short
                   )}
                 </span>
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 7 }}>
-                    <span id="uc-bind-title">绑定 {bindPickerMember.name} 的会话</span>
+                    <span id="uc-bind-title">绑定 {bindPickerPresence.value.name} 的会话</span>
                     {bindSource && (
                       <span
                         style={{
@@ -2788,8 +2798,8 @@ export function OfficePage({
                     )}
                   </div>
                   <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 1 }}>
-                    {bindPickerMember.sessionId
-                      ? `当前：${bindPickerMember.sessionId.slice(0, 18)}`
+                    {bindPickerPresence.value.sessionId
+                      ? `当前：${bindPickerPresence.value.sessionId.slice(0, 18)}`
                       : '当前未绑定办公会话'}
                   </div>
                 </div>
@@ -2798,7 +2808,7 @@ export function OfficePage({
                 <button
                   className="icon-btn"
                   title="刷新列表"
-                  onClick={() => void loadMemberWorkspaces(bindPickerMember)}
+                  onClick={() => void loadMemberWorkspaces(bindPickerPresence.value!)}
                 >
                   <RefreshCw size={13} className={bindLoading ? 'spin-icon' : undefined} />
                 </button>
@@ -2944,7 +2954,7 @@ export function OfficePage({
                       <div className="accordion-inner">
                         <div style={{ paddingLeft: 18, paddingBottom: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
                           {ws.sessions.map((s) => {
-                            const isBound = bindPickerMember.sessionId === s.sessionId;
+                            const isBound = bindPickerPresence.value!.sessionId === s.sessionId;
                             const isBusy = bindingSessionId === s.sessionId;
                             return (
                               <button
@@ -2954,7 +2964,7 @@ export function OfficePage({
                                 title={`${s.title}\n${s.sessionId}`}
                                 onClick={async () => {
                                   setBindingSessionId(s.sessionId);
-                                  const ok = await onBindSession(bindPickerMember.id, s.sessionId, ws.path);
+                                  const ok = await onBindSession(bindPickerPresence.value!.id, s.sessionId, ws.path);
                                   setBindingSessionId(null);
                                   if (ok) closeBindPicker();
                                 }}
@@ -3003,9 +3013,10 @@ export function OfficePage({
 
       {/* ⚠️ 2026-12-09 新增：改派成员选择器。
           原先点「改派」直接盲转给成员列表里的下一个人，没有任何选择余地。 */}
-      {reassignTask && (
+      {reassignPresence.present && reassignPresence.value && (
         <div
           className="modal-scrim backdrop-in"
+          data-closing={reassignPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           aria-labelledby="uc-reassign-title"
@@ -3022,9 +3033,9 @@ export function OfficePage({
               改派任务给谁？
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              {reassignTask.title}
+              {reassignPresence.value.title}
               <br />
-              <span style={{ color: 'var(--text-muted)' }}>当前负责人：{reassignTask.assignee}</span>
+              <span style={{ color: 'var(--text-muted)' }}>当前负责人：{reassignPresence.value.assignee}</span>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
               {members.length === 0 ? (
@@ -3033,7 +3044,8 @@ export function OfficePage({
                 </div>
               ) : (
                 members.map((m) => {
-                  const isCurrent = m.name === reassignTask.assignee || m.id === reassignTask.assignee;
+                  const activeTask = reassignPresence.value!;
+                  const isCurrent = m.name === activeTask.assignee || m.id === activeTask.assignee;
                   return (
                     <button
                       key={m.id}
@@ -3043,7 +3055,7 @@ export function OfficePage({
                       onClick={() => {
                         if (taskActing) return;
                         setTaskActing(true);
-                        onTaskAction(reassignTask.id, 'reassign', m.id);
+                        onTaskAction(activeTask.id, 'reassign', m.id);
                         setTaskActing(false);
                         setReassignTask(null);
                       }}
@@ -3080,9 +3092,10 @@ export function OfficePage({
       )}
 
       {/* ⚠️ 2026-12-09 新增：收口二次确认。收口会结束任务，不可撤销。 */}
-      {overTask && (
+      {overPresence.present && overPresence.value && (
         <div
           className="modal-scrim backdrop-in"
+          data-closing={overPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           aria-labelledby="uc-over-title"
@@ -3099,9 +3112,9 @@ export function OfficePage({
               确认收口这个任务？
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              {overTask.title}
+              {overPresence.value.title}
               <br />
-              <span style={{ color: 'var(--text-muted)' }}>负责人：{overTask.assignee} · 收口后不可撤销</span>
+              <span style={{ color: 'var(--text-muted)' }}>负责人：{overPresence.value.assignee} · 收口后不可撤销</span>
             </div>
             <div style={{ display: 'flex', gap: 8 }}>
               <button
@@ -3119,8 +3132,9 @@ export function OfficePage({
                 disabled={taskActing}
                 onClick={() => {
                   if (taskActing) return;
+                  const activeOver = overPresence.value!;
                   setTaskActing(true);
-                  onTaskAction(overTask.id, 'over');
+                  onTaskAction(activeOver.id, 'over');
                   setTaskActing(false);
                   setOverTask(null);
                 }}

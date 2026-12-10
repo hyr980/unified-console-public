@@ -758,6 +758,34 @@ export interface GitHubRemoteGraph {
   limit: number;
 }
 
+export interface GitHubCommitFile {
+  filename: string;
+  previousFilename?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  changes: number;
+  patch: string;
+}
+
+export interface GitHubCommitDetail {
+  sha: string;
+  short: string;
+  author: string;
+  authorEmail: string;
+  date: string;
+  subject: string;
+  body: string;
+  parents: string[];
+  htmlUrl: string;
+  stats: {
+    additions: number;
+    deletions: number;
+    total: number;
+  };
+  files: GitHubCommitFile[];
+}
+
 /**
  * 设置页可改的端口。
  *

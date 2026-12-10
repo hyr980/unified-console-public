@@ -38,10 +38,15 @@ fn run_with_timeout(cwd: &Path, args: &[String], timeout_secs: u64) -> Result<St
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // ⚠️ 票跟 `git::git()` 走同一条路（`gh auth token` → 子进程环境），
-    // 不在这里另起一套 —— 两套就是两个可能漏票的地方（设计说明第 2.2 节）。
-    cmd.env("MEM3_TOKEN", git::gh_token());
-    cmd.env("GIT_ASKPASS", std::env::var("CONSOLE_GIT_ASKPASS").unwrap_or_default());
+    // ⚠️ 仅联网子命令按需注入 `MEM3_TOKEN` + `GIT_ASKPASS`，本地提交/分支/合并等操作不再每次 spawn `gh auth token`。
+    let needs_net_token = matches!(
+        args.first().map(|s| s.as_str()),
+        Some("fetch" | "pull" | "push" | "clone" | "ls-remote")
+    );
+    if needs_net_token {
+        cmd.env("MEM3_TOKEN", git::gh_token());
+        cmd.env("GIT_ASKPASS", std::env::var("CONSOLE_GIT_ASKPASS").unwrap_or_default());
+    }
 
     match git::run_capture(&mut cmd, Duration::from_secs(timeout_secs)) {
         Ok((code, out, err)) => {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ExternalLink, X } from 'lucide-react';
+import { useExitClose } from '../hooks/usePresence';
 import {
   cancelGitHubLogin,
   fetchGitHubLoginStatus,
@@ -114,10 +115,12 @@ export function GitHubLoginModal({
 
   const ghMissing = status !== null && !status.ghInstalled;
   const offline = status !== null && status.ghInstalled && !status.online;
+  const { closing, requestClose } = useExitClose(close, 170);
 
   return (
     <div
       className="backdrop-in"
+      data-closing={closing || undefined}
       style={{
         position: 'fixed',
         inset: 0,
@@ -130,11 +133,12 @@ export function GitHubLoginModal({
       }}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => {
-        if (e.target === e.currentTarget) close();
+        if (e.target === e.currentTarget) requestClose();
       }}
     >
       <div
         className="glass-island-strong modal-pop"
+        data-closing={closing || undefined}
         role="dialog"
         aria-modal="true"
         aria-label="登录 GitHub"
@@ -142,7 +146,7 @@ export function GitHubLoginModal({
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>登录 GitHub</div>
-          <button type="button" className="icon-btn" onClick={close} aria-label="关闭">
+          <button type="button" className="icon-btn" onClick={requestClose} aria-label="关闭">
             <X size={14} />
           </button>
         </div>

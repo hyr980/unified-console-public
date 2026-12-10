@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useExitClose } from '../hooks/usePresence';
 import {
   ArrowLeft,
   ArrowRight,
@@ -227,9 +228,12 @@ export function QuickStartModal({
 
   const activeMeta = stepsMeta[step];
   const progressPct = ((step + 1) / 3) * 100;
+  const { closing, requestClose } = useExitClose(onClose, 170);
 
   return (
     <div
+      className={fromSplash ? undefined : 'backdrop-in'}
+      data-closing={closing || undefined}
       style={{
         position: 'fixed',
         inset: 0,
@@ -243,12 +247,13 @@ export function QuickStartModal({
         pointerEvents: fromSplash ? 'none' : 'auto',
       }}
       onMouseDown={(e) => {
-        if (!fromSplash && e.target === e.currentTarget) onClose();
+        if (!fromSplash && e.target === e.currentTarget) requestClose();
       }}
     >
       <div
         ref={revealRef}
         className={`glass-island-strong ${fromSplash ? '' : 'modal-pop'}`}
+        data-closing={closing || undefined}
         style={{
           width: 'min(760px, 100%)',
           maxHeight: '84vh',
@@ -322,7 +327,7 @@ export function QuickStartModal({
 
           <button
             className="icon-btn"
-            onClick={onClose}
+            onClick={requestClose}
             title="退出向导"
             aria-label="关闭"
             style={{ justifySelf: 'end', marginRight: -4 }}

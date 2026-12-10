@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { usePresence } from '../hooks/usePresence';
 import { CheckCircle2, Lock, QrCode, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import {
   fetchMediaState,
@@ -28,6 +29,8 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [qrHint, setQrHint] = useState<string>('等待扫码 · 有效期 120s');
   const [confirmGuard, setConfirmGuard] = useState<'write' | 'avatar' | null>(null);
+  const qrPresence = usePresence(qrModal, 170);
+  const guardPresence = usePresence(confirmGuard, 170);
   const [cliStatus, setCliStatus] = useState<{ summary: string; ok?: boolean } | null>(null);
   // ⚠️ 2026-12-09：真刷新媒体态（「刷新状态」按钮原先不请求后端）
   const [refreshing, setRefreshing] = useState(false);
@@ -445,9 +448,10 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       </div>
 
       {/* Centered Compact Frosted QR Modal */}
-      {qrModal && (
+      {qrPresence.present && qrPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={qrPresence.closing || undefined}
           onClick={closeQrModal}
           style={{
             position: 'fixed',
@@ -464,12 +468,12 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
             className="glass-island-strong modal-pop"
             role="dialog"
             aria-modal="true"
-            aria-label={qrModal === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}
+            aria-label={qrPresence.value === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}
             onClick={(e) => e.stopPropagation()}
             style={{ width: 320, padding: 22, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 14 }}
           >
             <div style={{ width: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <span style={{ fontWeight: 600 }}>{qrModal === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}</span>
+              <span style={{ fontWeight: 600 }}>{qrPresence.value === 'bili' ? 'B 站扫码登录' : '抖音扫码授权'}</span>
               <button
                 ref={qrCloseRef}
                 className="icon-btn hit-40"
@@ -507,9 +511,10 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
       )}
 
       {/* Guarded High-Risk Switch Confirmation Modal */}
-      {confirmGuard && (
+      {guardPresence.present && guardPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={guardPresence.closing || undefined}
           onClick={closeConfirmGuard}
           style={{
             position: 'fixed',
@@ -535,7 +540,7 @@ export function MediaPage({ navCollapsed, media, onUpdateMedia, onNotify }: Medi
               <span>确认开启权限</span>
             </div>
             <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
-              {confirmGuard === 'write' ? '开启后，抖音工具可以通过当前账号执行写入操作。' : '开启后，抖音工具可以使用当前账号的 AI 分身功能。'}
+              {guardPresence.value === 'write' ? '开启后，抖音工具可以通过当前账号执行写入操作。' : '开启后，抖音工具可以使用当前账号的 AI 分身功能。'}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button ref={guardCancelRef} className="ghost-btn" onClick={closeConfirmGuard}>

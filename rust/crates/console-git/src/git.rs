@@ -114,9 +114,8 @@ pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // 票走 `gh auth token` 现取，只塞进子进程环境，本进程不落盘、不打日志。
-    cmd.env("MEM3_TOKEN", gh_token());
-    cmd.env("GIT_ASKPASS", askpass());
+    // ⚠️ 本地只读/状态命令不联网，绝不在这里每次同步 spawn `gh auth token`（Windows 下每次耗时 200~500ms 且访问凭据管理器）；
+    // 联网写/同步命令统一走 `ops::run_with_timeout` 按需注入 `MEM3_TOKEN` + `GIT_ASKPASS`。
 
     let out = cmd.output().map_err(|e| format!("跑 {bin} 失败：{e}"))?;
     if out.status.success() {
@@ -178,10 +177,6 @@ pub(crate) fn gh_token() -> String {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()
-}
-
-fn askpass() -> String {
-    std::env::var("CONSOLE_GIT_ASKPASS").unwrap_or_default()
 }
 
 /// 子进程跑完的结局（给 [`run_capture`] 用）。
@@ -343,7 +338,22 @@ pub fn log_graph(repo: &Path, limit: u32) -> Result<Value, String> {
     if limit > 0 {
         args.push(format!("--max-count={limit}"));
     }
-    let raw = git(repo, &args)?;
+    // 空仓（刚 git init 尚无首笔提交）跑 `git log --all` 会退出码 128；如实返回空提交列表而不是报错。
+    let raw = match git(repo, &args) {
+        Ok(s) => s,
+        Err(e) => {
+            let low = e.to_ascii_lowercase();
+            if low.contains("does not have any commits yet")
+                || low.contains("bad default revision")
+                || low.contains("ambiguous argument 'head'")
+                || low.contains("your current branch") && low.contains("no commits")
+            {
+                String::new()
+            } else {
+                return Err(e);
+            }
+        }
+    };
 
     let mut commits: Vec<Value> = Vec::new();
     for line in raw.lines() {

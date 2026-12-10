@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ClipboardPaste, Copy, Scissors, TextSelect } from 'lucide-react';
 import { copyText } from '../utils/clipboard';
+import { usePresence } from '../hooks/usePresence';
 
 interface ContextMenuState {
   x: number;
@@ -129,7 +130,9 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
     };
   }, []);
 
-  if (!menu) return null;
+  const menuPresence = usePresence(menu, 140);
+  if (!menuPresence.present || !menuPresence.value) return null;
+  const activeMenu = menuPresence.value;
 
   async function handleCopy() {
     if (!menu) return;
@@ -201,6 +204,7 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
   return (
     <div
       className="glass-island-strong uc-menu-pop"
+      data-closing={menuPresence.closing || undefined}
       // ⚠️ 2026-12-09 修：补菜单语义 + 打开时焦点进菜单。
       // 原先整个菜单没有 role，读屏不知道这是菜单；打开后焦点也留在原处，
       // 键盘用户得先 Tab 走一遍才能操作。
@@ -210,9 +214,9 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
       onPointerDown={(e) => e.stopPropagation()}
       style={{
         position: 'fixed',
-        top: menu.y,
-        left: menu.x,
-        width: menu.mode === 'editable' ? 142 : 118,
+        top: activeMenu.y,
+        left: activeMenu.x,
+        width: activeMenu.mode === 'editable' ? 142 : 118,
         padding: 5,
         borderRadius: 'var(--radius-control)',
         zIndex: 'var(--z-menu)',
@@ -221,14 +225,14 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
         gap: 2,
       }}
     >
-      {menu.mode === 'editable' ? (
+      {activeMenu.mode === 'editable' ? (
         <>
           <button
             type="button"
             role="menuitem"
             className="uc-menu-item"
-            style={itemStyle(!menu.selectedText)}
-            disabled={!menu.selectedText}
+            style={itemStyle(!activeMenu.selectedText)}
+            disabled={!activeMenu.selectedText}
             onClick={handleCut}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -242,8 +246,8 @@ export function CustomContextMenu({ onNotify }: { onNotify: (msg: string) => voi
             type="button"
             role="menuitem"
             className="uc-menu-item"
-            style={itemStyle(!menu.selectedText)}
-            disabled={!menu.selectedText}
+            style={itemStyle(!activeMenu.selectedText)}
+            disabled={!activeMenu.selectedText}
             onClick={handleCopy}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>

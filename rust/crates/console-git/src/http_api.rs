@@ -94,17 +94,31 @@ fn ok(v: Value) -> Response {
     Json(out).into_response()
 }
 
+/// 统一路径比较键：把 Windows 反斜杠和末尾斜杠归一，避免 `D:/foo` 与 `D:\foo` 失配。
+fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') && !s.ends_with(":/") {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
+    }
+}
+
 /// 仓库路径必须是**已登记**的，否则谁都能读本机任意目录。
 ///
 /// ⚠️ 第一版靠登记表做访问控制；没有登记表的话 `/api/graph?repo=C:\Users\...`
 /// 就成了任意路径读取。
 fn resolve_registered(state: &GitState, repo: &str) -> Option<PathBuf> {
+    let target_key = normalize_path_key(repo);
     let p = PathBuf::from(repo);
     let list = state.registry.lock().unwrap();
     list.iter()
         .find(|r| {
             let rp = PathBuf::from(r);
-            rp == p || rp.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())
+            rp == p || normalize_path_key(r) == target_key
         })
         .map(|r| PathBuf::from(r))
 }
@@ -157,6 +171,7 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/github/search", get(api_github_search))
         .route("/api/github/repo", get(api_github_repo))
         .route("/api/github/repo/graph", get(api_github_repo_graph))
+        .route("/api/github/repo/commit", get(api_github_repo_commit))
         .route("/api/github/repo/prs", get(api_github_prs))
         .route("/api/github/repo/pr", get(api_github_pr))
         .route("/api/github/repo/issues", get(api_github_issues))
@@ -195,21 +210,32 @@ async fn api_version(State(_st): State<GitState>) -> Response {
 
 async fn api_repos(State(st): State<GitState>) -> Response {
     let list = st.registry.lock().unwrap().clone();
-    let items: Vec<Value> = list
-        .iter()
-        .map(|p| {
-            let path = PathBuf::from(p);
-            let r = repos::remotes(&path);
-            json!({
-                "path": p,
-                "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                "isRepo": git::is_repo(&path),
-                "origin": r["origin"],
-                "originNormalized": r["originNormalized"],
+    let res = tokio::task::spawn_blocking(move || {
+        list.iter()
+            .map(|p| {
+                let path = PathBuf::from(p);
+                let exists = path.exists();
+                let is_repo = exists && git::is_repo(&path);
+                let r = if is_repo {
+                    repos::remotes(&path)
+                } else {
+                    json!({ "origin": Value::Null, "originNormalized": Value::Null })
+                };
+                json!({
+                    "path": p,
+                    "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                    "isRepo": is_repo,
+                    "origin": r["origin"],
+                    "originNormalized": r["originNormalized"],
+                })
             })
-        })
-        .collect();
-    ok(json!({ "repos": items, "count": items.len() }))
+            .collect::<Vec<Value>>()
+    })
+    .await;
+    match res {
+        Ok(items) => ok(json!({ "repos": items, "count": items.len() })),
+        Err(e) => err("git-failed", format!("读取本地仓库列表中断：{e}")),
+    }
 }
 
 async fn api_repos_add(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
@@ -221,14 +247,16 @@ async fn api_repos_add(State(st): State<GitState>, Json(body): Json<Value>) -> R
         return err("not-found", format!("目录不存在：{}", path.display()));
     }
     // 传的是子目录就解析到顶层，别登记一半
-    let top = match git::repo_root(&path) {
-        Ok(t) => t,
-        Err(e) => return err("not-a-repo", format!("不是 git 仓库：{e}")),
+    let top = match tokio::task::spawn_blocking(move || git::repo_root(&path)).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return err("not-a-repo", format!("不是 git 仓库：{e}")),
+        Err(e) => return err("git-failed", format!("校验仓库中断：{e}")),
     };
     let key = top.to_string_lossy().to_string();
+    let norm = normalize_path_key(&key);
     {
         let mut list = st.registry.lock().unwrap();
-        if !list.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+        if !list.iter().any(|r| normalize_path_key(r) == norm) {
             list.push(key.clone());
             list.sort();
         }
@@ -390,35 +418,39 @@ async fn api_graph(
         .get("limit")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    match git::log_graph(&path, limit) {
-        Ok(v) => {
-            let mut commits = v["commits"].as_array().cloned().unwrap_or_default();
-            let mut branches = v["branches"].as_array().cloned().unwrap_or_default();
-            // ⚠️ 远端状态：没查过远端（refs/remotes 为空）时一律 local，
-            // 不标「仅本地」—— 那会暗示「远端没有」，而实际只是我们不知道。
-            let has_remote = ops::augment_commit_states(&path, &mut commits);
-            ops::augment_branches(&path, &mut branches);
-            let r = repos::remotes(&path);
-            if let Ok(tags) = ops::commit_tags(&path) {
-                for commit in &mut commits {
-                    let names = commit["sha"].as_str().and_then(|sha| tags.get(sha));
-                    if let Some(names) = names {
-                        commit["tags"] = json!(names);
-                    }
+    let res = tokio::task::spawn_blocking(move || {
+        let v = git::log_graph(&path, limit)?;
+        let mut commits = v["commits"].as_array().cloned().unwrap_or_default();
+        let mut branches = v["branches"].as_array().cloned().unwrap_or_default();
+        // ⚠️ 远端状态：没查过远端（refs/remotes 为空）时一律 local，
+        // 不标「仅本地」—— 那会暗示「远端没有」，而实际只是我们不知道。
+        let has_remote = ops::augment_commit_states(&path, &mut commits);
+        ops::augment_branches(&path, &mut branches);
+        let r = repos::remotes(&path);
+        if let Ok(tags) = ops::commit_tags(&path) {
+            for commit in &mut commits {
+                let names = commit["sha"].as_str().and_then(|sha| tags.get(sha));
+                if let Some(names) = names {
+                    commit["tags"] = json!(names);
                 }
             }
-            ok(json!({
-                "repo": path.to_string_lossy(),
-                "commits": commits,
-                "branches": branches,
-                "origin": r["origin"],
-                "originNormalized": r["originNormalized"],
-                // 前端据此决定要不要显示「仅本地」图例
-                "hasRemoteRefs": has_remote,
-                "canCreateTag": true,
-            }))
         }
-        Err(e) => err("git-failed", e),
+        Ok::<Value, String>(json!({
+            "repo": path.to_string_lossy(),
+            "commits": commits,
+            "branches": branches,
+            "origin": r["origin"],
+            "originNormalized": r["originNormalized"],
+            // 前端据此决定要不要显示「仅本地」图例
+            "hasRemoteRefs": has_remote,
+            "canCreateTag": true,
+        }))
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => ok(payload),
+        Ok(Err(e)) => err("git-failed", e),
+        Err(e) => err("git-failed", format!("读取提交图中断：{e}")),
     }
 }
 
@@ -446,9 +478,15 @@ async fn api_status(
     let Some(path) = resolve_registered(&st, repo) else {
         return err("not-registered", format!("这个仓库没登记过：{repo}"));
     };
-    match git::status(&path) {
-        Ok(v) => ok(json!({ "repo": path.to_string_lossy(), "status": v })),
-        Err(e) => err("git-failed", e),
+    let res = tokio::task::spawn_blocking(move || {
+        let v = git::status(&path)?;
+        Ok::<Value, String>(json!({ "repo": path.to_string_lossy(), "status": v }))
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err("git-failed", e),
+        Err(e) => err("git-failed", format!("读取工作区状态中断：{e}")),
     }
 }
 
@@ -475,9 +513,11 @@ async fn api_show(
         .unwrap_or(512 * 1024);
     // 合并提交看哪一边（1 = 目标分支那边，2 = 带进来的那边）；不给就由后端按合并提交默认
     let parent = q.get("parent").and_then(|v| v.parse::<usize>().ok());
-    match git::show(&path, sha, max_bytes, parent) {
-        Ok(v) => ok(v),
-        Err(e) => err("git-failed", e),
+    let sha_owned = sha.to_string();
+    match tokio::task::spawn_blocking(move || git::show(&path, &sha_owned, max_bytes, parent)).await {
+        Ok(Ok(v)) => ok(v),
+        Ok(Err(e)) => err("git-failed", e),
+        Err(e) => err("git-failed", format!("读取提交详情中断：{e}")),
     }
 }
 
@@ -1408,16 +1448,30 @@ async fn api_github_repo(
     }
 }
 
-/// `GET /api/github/repo/graph?owner=&name=&limit=` —— 远端提交图（不克隆）。
+/// `GET /api/github/repo/graph?owner=&name=&limit=` —— 远端提交图（不克隆，默认 limit=0 分页拉全量）。
 async fn api_github_repo_graph(
     State(_st): State<GitState>,
     Query(q): Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let owner = q_str(&q, "owner").to_string();
     let name = q_str(&q, "name").to_string();
-    let limit = q_u32(&q, "limit", 60);
+    let limit = q_u32(&q, "limit", 0);
     match run_gh_blocking(move || gh::repo_graph(&owner, &name, limit)).await {
         Ok(v) => ok(v),
+        Err(e) => gh_err(e),
+    }
+}
+
+/// `GET /api/github/repo/commit?owner=&name=&sha=` —— 远端单笔提交详情与文件级红绿 Diff。
+async fn api_github_repo_commit(
+    State(_st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let owner = q_str(&q, "owner").to_string();
+    let name = q_str(&q, "name").to_string();
+    let sha = q_str(&q, "sha").to_string();
+    match run_gh_blocking(move || gh::repo_commit(&owner, &name, &sha)).await {
+        Ok(v) => ok(json!({ "commit": v })),
         Err(e) => gh_err(e),
     }
 }

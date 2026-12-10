@@ -1,18 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, Star, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, GitCommitHorizontal, GitFork, Star, X } from 'lucide-react';
 import {
   fetchGitHubIssues,
   fetchGitHubPrs,
   fetchGitHubIssue,
   fetchGitHubPr,
   fetchGitHubRepo,
+  fetchGitHubRepoCommit,
   fetchGitHubRepoGraph,
   forkGitHubRepo,
   setGitHubStar,
 } from '../api/client';
+import { GitDiffStatBadge, GitDiffViewer } from './GitDiffViewer';
 import { GitHubReleaseModal } from './GitHubReleaseModal';
-import type { GitHubIssue, GitHubPr, GitHubRemoteGraph, GitHubRepo, GitHubStatus } from '../api/types';
+import type {
+  GitHubCommitDetail,
+  GitHubIssue,
+  GitHubPr,
+  GitHubRemoteGraph,
+  GitHubRepo,
+  GitHubStatus,
+} from '../api/types';
 import { NODE_R, layoutRepoBlock, type CanvasBranch, type CanvasCommit } from './gitCanvasLayout';
+import { useExitClose } from '../hooks/usePresence';
 
 /**
  * 外部仓库的独立画布 + 侧栏（#4720）。
@@ -56,8 +66,16 @@ export function GitHubRepoView({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [releaseOpen, setReleaseOpen] = useState(false);
+  /** 选中的远端提交节点与红绿 Diff 详情 */
+  const [selectedSha, setSelectedSha] = useState<string | null>(null);
+  const [commitDetail, setCommitDetail] = useState<GitHubCommitDetail | null>(null);
+  const [commitLoading, setCommitLoading] = useState(false);
+  const [commitErr, setCommitErr] = useState<string | null>(null);
+  const [expandedFiles, setExpandedFiles] = useState<Set<string>>(() => new Set());
   const loadSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const commitSeqRef = useRef(0);
+  const { closing, requestClose } = useExitClose(onClose, 170);
 
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -72,7 +90,7 @@ export function GitHubRepoView({
       }
       setRepo(r.repo);
       const [g, p, i] = await Promise.all([
-        fetchGitHubRepoGraph(owner, name, 60),
+        fetchGitHubRepoGraph(owner, name, 0),
         fetchGitHubPrs(owner, name, 'open', 30),
         fetchGitHubIssues(owner, name, 'open', 30),
       ]);
@@ -88,10 +106,15 @@ export function GitHubRepoView({
 
   useEffect(() => {
     detailSeqRef.current += 1;
+    commitSeqRef.current += 1;
     setDetail(null);
     setPrDetail(null);
     setIssueDetail(null);
     setDetailError(null);
+    setSelectedSha(null);
+    setCommitDetail(null);
+    setCommitErr(null);
+    setExpandedFiles(new Set());
     setConfirming(null);
     setReleaseOpen(false);
     void load();
@@ -99,6 +122,44 @@ export function GitHubRepoView({
       loadSeqRef.current += 1;
     };
   }, [load]);
+
+  const openCommitDiff = useCallback(
+    async (sha: string) => {
+      const seq = ++commitSeqRef.current;
+      setSelectedSha(sha);
+      setCommitLoading(true);
+      setCommitErr(null);
+      setCommitDetail(null);
+      setExpandedFiles(new Set());
+      const r = await fetchGitHubRepoCommit(owner, name, sha);
+      if (seq !== commitSeqRef.current) return;
+      setCommitLoading(false);
+      if (!r.ok || !r.commit) {
+        setCommitErr(r.error ?? '读取提交差异失败');
+        return;
+      }
+      setCommitDetail(r.commit);
+      // 少量文件默认全展开，多文件默认展开第一个
+      const initialOpen = new Set<string>();
+      const files = r.commit.files ?? [];
+      if (files.length <= 3) {
+        for (const f of files) initialOpen.add(f.filename);
+      } else if (files[0]) {
+        initialOpen.add(files[0].filename);
+      }
+      setExpandedFiles(initialOpen);
+    },
+    [owner, name],
+  );
+
+  const toggleFileDiff = useCallback((filename: string) => {
+    setExpandedFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(filename)) next.delete(filename);
+      else next.add(filename);
+      return next;
+    });
+  }, []);
 
   const block = useMemo(() => {
     if (!graph) return null;
@@ -221,6 +282,7 @@ export function GitHubRepoView({
   return (
     <div
       className="glass-island-strong modal-pop"
+      data-closing={closing || undefined}
       style={{
         position: 'absolute',
         inset: 0,
@@ -262,7 +324,7 @@ export function GitHubRepoView({
           <GitFork size={13} />
           Fork · {repo?.forkCount ?? 0}
         </button>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+        <button type="button" className="icon-btn" onClick={requestClose} aria-label="关闭">
           <X size={14} />
         </button>
       </div>
@@ -310,53 +372,327 @@ export function GitHubRepoView({
       {err && <div style={{ padding: '8px 14px', fontSize: 12, color: 'var(--accent-red)' }}>{err}</div>}
 
       <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-        {/* 独立画布：远端提交图 */}
-        <div style={{ flex: 1, overflow: 'auto', padding: 14 }}>
-          {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>加载中…</div>}
-          {!loading && block && (
-            <>
-              {/*
-                ⚠️ 2026-12-10 R2 复审：不能只看「总截断」就断定历史齐了 ——
-                分支模型自报的 incompleteBranches 才是「哪些分支真的判不出合并状态」。
-                两者任一成立都要如实标，不能给用户「历史是全的」的错觉。
-              */}
-              {(graph?.truncated || (block?.incompleteBranches.length ?? 0) > 0) && (
-                <div style={{ fontSize: 11.5, color: 'var(--accent-amber)', marginBottom: 8 }}>
-                  {graph?.truncated ? `只取了最近 ${graph.limit} 笔提交（更早的没看）` : ''}
-                  {graph?.truncated && (block?.incompleteBranches.length ?? 0) > 0 ? ' · ' : ''}
-                  {(block?.incompleteBranches.length ?? 0) > 0
-                    ? `${block!.incompleteBranches.length} 条分支的合并状态未判定：${block!.incompleteBranches.join('、')}`
-                    : ''}
+        {/* 独立画布：远端提交图 + 底部可展开红绿 Diff 面板 */}
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
+          <div style={{ flex: selectedSha ? '0 0 42%' : 1, overflow: 'auto', padding: 14, minHeight: 160 }}>
+            {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在拉取全量远端提交图…</div>}
+            {!loading && block && (
+              <>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    flexWrap: 'wrap',
+                    marginBottom: 8,
+                    fontSize: 11.5,
+                    color: 'var(--text-muted)',
+                  }}
+                >
+                  <span className="git-meta-pill">
+                    共 {block.commits.length} 笔提交 · {graph?.branches.length ?? 0} 条分支
+                  </span>
+                  <span>点击任意提交节点查看红绿差异对比</span>
                 </div>
-              )}
-              <svg width={block.width} height={block.height} role="img" aria-label={`${owner}/${name} 提交图`}>
-                {edges.map((e) => (
-                  <line
-                    key={e.key}
-                    x1={e.x1}
-                    y1={e.y1}
-                    x2={e.x2}
-                    y2={e.y2}
-                    stroke="var(--border-glass)"
-                    strokeWidth={1.2}
-                  />
-                ))}
-                {block.commits.map((c) => {
-                  const p = block.pos.get(c.sha);
-                  if (!p) return null;
-                  return (
-                    <g key={c.sha} className="git-commit-node">
-                      <circle cx={p.x} cy={p.y} r={NODE_R} fill="var(--accent-blue)" className="git-commit-core">
-                        <title>{`${c.short} · ${c.subject}\n${c.author} · ${c.date}`}</title>
-                      </circle>
-                    </g>
-                  );
-                })}
-              </svg>
-            </>
-          )}
-          {!loading && !block && !err && (
-            <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这个仓库没有可画的提交。</div>
+                {/*
+                  ⚠️ 2026-12-10 R2 复审：不能只看「总截断」就断定历史齐了 ——
+                  分支模型自报的 incompleteBranches 才是「哪些分支真的判不出合并状态」。
+                  两者任一成立都要如实标，不能给用户「历史是全的」的错觉。
+                */}
+                {(graph?.truncated || (block?.incompleteBranches.length ?? 0) > 0) && (
+                  <div style={{ fontSize: 11.5, color: 'var(--accent-amber)', marginBottom: 8 }}>
+                    {graph?.truncated ? `已达远端单次上限（共 ${block.commits.length} 笔提交，更早历史未拉取）` : ''}
+                    {graph?.truncated && (block?.incompleteBranches.length ?? 0) > 0 ? ' · ' : ''}
+                    {(block?.incompleteBranches.length ?? 0) > 0
+                      ? `${block!.incompleteBranches.length} 条分支的合并状态未判定：${block!.incompleteBranches.join('、')}`
+                      : ''}
+                  </div>
+                )}
+                <svg width={block.width} height={block.height + 24} role="img" aria-label={`${owner}/${name} 提交图`}>
+                  {edges.map((e) => {
+                    const sameRow = Math.abs(e.y1 - e.y2) < 1;
+                    if (sameRow) {
+                      return (
+                        <line
+                          key={e.key}
+                          x1={e.x1}
+                          y1={e.y1}
+                          x2={e.x2}
+                          y2={e.y2}
+                          stroke="var(--git-edge-solid, var(--border-glass))"
+                          strokeWidth={1.6}
+                        />
+                      );
+                    }
+                    const midX = (e.x1 + e.x2) / 2;
+                    return (
+                      <path
+                        key={e.key}
+                        d={`M ${e.x1} ${e.y1} C ${midX} ${e.y1}, ${midX} ${e.y2}, ${e.x2} ${e.y2}`}
+                        fill="none"
+                        stroke="var(--git-edge-solid, var(--border-glass))"
+                        strokeWidth={1.6}
+                      />
+                    );
+                  })}
+                  {/* 分支标签 */}
+                  {(graph?.branches ?? []).map((b) => {
+                    const p = block.pos.get(b.head);
+                    if (!p) return null;
+                    const isDef = b.name === (repo?.defaultBranchRef?.name ?? 'main');
+                    const labelW = Math.max(42, b.name.length * 7 + 16);
+                    return (
+                      <g key={`branch-${b.name}`} transform={`translate(${p.x - labelW / 2}, ${Math.max(2, p.y - NODE_R - 22)})`}>
+                        <rect
+                          width={labelW}
+                          height={17}
+                          rx={8.5}
+                          fill={isDef ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)'}
+                          stroke={isDef ? 'var(--accent-blue)' : 'var(--border-glass)'}
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={labelW / 2}
+                          y={11.5}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fontWeight={isDef ? 600 : 500}
+                          fill={isDef ? 'var(--accent-blue)' : 'var(--text-secondary)'}
+                          className="mono"
+                        >
+                          {b.name}
+                        </text>
+                      </g>
+                    );
+                  })}
+                  {block.commits.map((c) => {
+                    const p = block.pos.get(c.sha);
+                    if (!p) return null;
+                    const isSelected = selectedSha === c.sha;
+                    return (
+                      <g
+                        key={c.sha}
+                        className="git-commit-node"
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => void openCommitDiff(c.sha)}
+                      >
+                        {isSelected && (
+                          <circle
+                            cx={p.x}
+                            cy={p.y}
+                            r={NODE_R + 4}
+                            fill="none"
+                            stroke="var(--accent-blue)"
+                            strokeWidth={2}
+                          />
+                        )}
+                        <circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={isSelected ? NODE_R + 1 : NODE_R}
+                          fill="var(--accent-blue)"
+                          className="git-commit-core"
+                        >
+                          <title>{`${c.short} · ${c.subject}\n${c.author} · ${c.date}\n点击查看红绿差异对比`}</title>
+                        </circle>
+                      </g>
+                    );
+                  })}
+                </svg>
+              </>
+            )}
+            {!loading && !block && !err && (
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这个仓库没有可画的提交。</div>
+            )}
+          </div>
+
+          {/* 远端提交详情与红绿 Diff 面板 */}
+          {selectedSha && (
+            <div
+              className="enter-swap"
+              style={{
+                flex: 1,
+                minHeight: 220,
+                borderTop: '1px solid var(--hairline)',
+                display: 'flex',
+                flexDirection: 'column',
+                overflow: 'hidden',
+                background: 'var(--surface-panel, transparent)',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '8px 14px',
+                  borderBottom: '1px solid var(--hairline)',
+                  flexShrink: 0,
+                }}
+              >
+                <GitCommitHorizontal size={14} style={{ color: 'var(--accent-blue)', flexShrink: 0 }} />
+                <span className="mono" style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                  {commitDetail?.short ?? selectedSha.slice(0, 7)}
+                </span>
+                {commitDetail && (
+                  <>
+                    <span
+                      style={{
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        color: 'var(--text-primary)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        flex: 1,
+                      }}
+                      title={commitDetail.subject}
+                    >
+                      {commitDetail.subject}
+                    </span>
+                    <GitDiffStatBadge
+                      added={commitDetail.stats.additions}
+                      removed={commitDetail.stats.deletions}
+                    />
+                    <span className="git-meta-pill">{commitDetail.files.length} 个文件</span>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      style={{ padding: '3px 7px', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(commitDetail.sha).then(
+                          () => onNotify(`已复制完整 SHA：${commitDetail.short}`),
+                          () => onNotify('复制失败，请手动选中复制'),
+                        );
+                      }}
+                    >
+                      <Copy size={11} />
+                      SHA
+                    </button>
+                  </>
+                )}
+                {!commitDetail && <div style={{ flex: 1 }} />}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="关闭差异面板"
+                  onClick={() => {
+                    commitSeqRef.current += 1;
+                    setSelectedSha(null);
+                    setCommitDetail(null);
+                    setCommitErr(null);
+                  }}
+                >
+                  <X size={13} />
+                </button>
+              </div>
+
+              <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {commitLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在加载该笔提交的改动差异…</div>}
+                {commitErr && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{commitErr}</div>}
+                {commitDetail && (
+                  <>
+                    <div className="git-panel-card" style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        {commitDetail.author}
+                        {commitDetail.authorEmail ? ` <${commitDetail.authorEmail}>` : ''} · {commitDetail.date}
+                      </div>
+                      {commitDetail.body && (
+                        <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap', marginTop: 4, lineHeight: 1.55 }}>
+                          {commitDetail.body}
+                        </div>
+                      )}
+                    </div>
+
+                    {commitDetail.files.length === 0 ? (
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这笔提交没有可展示的文件改动。</div>
+                    ) : (
+                      commitDetail.files.map((f) => {
+                        const isOpen = expandedFiles.has(f.filename);
+                        const statusChar =
+                          f.status === 'added'
+                            ? 'A'
+                            : f.status === 'removed'
+                              ? 'D'
+                              : f.status === 'renamed'
+                                ? 'R'
+                                : 'M';
+                        const statusColor =
+                          statusChar === 'A'
+                            ? 'var(--accent-green)'
+                            : statusChar === 'D'
+                              ? 'var(--accent-red)'
+                              : 'var(--accent-amber)';
+                        return (
+                          <div
+                            key={f.filename}
+                            className="git-panel-card"
+                            style={{ padding: 0, overflow: 'hidden' }}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleFileDiff(f.filename)}
+                              style={{
+                                width: '100%',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                padding: '7px 10px',
+                                background: 'transparent',
+                                border: 'none',
+                                cursor: 'pointer',
+                                textAlign: 'left',
+                                color: 'var(--text-primary)',
+                              }}
+                            >
+                              {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  color: statusColor,
+                                  width: 14,
+                                  textAlign: 'center',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {statusChar}
+                              </span>
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 11.5,
+                                  flex: 1,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={f.previousFilename ? `${f.previousFilename} → ${f.filename}` : f.filename}
+                              >
+                                {f.previousFilename ? `${f.previousFilename} → ${f.filename}` : f.filename}
+                              </span>
+                              <GitDiffStatBadge added={f.additions} removed={f.deletions} />
+                            </button>
+                            {isOpen && (
+                              <div className="git-diff-expand-body" style={{ borderTop: '1px solid var(--hairline)' }}>
+                                {f.patch ? (
+                                  <GitDiffViewer patch={f.patch} hideFileHeader />
+                                ) : (
+                                  <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                    二进制文件或改动过大，GitHub API 未返回文本 patch。
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
           )}
         </div>
 

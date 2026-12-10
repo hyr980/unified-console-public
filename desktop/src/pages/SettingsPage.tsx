@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePresence } from '../hooks/usePresence';
 import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
@@ -65,6 +66,7 @@ export function SettingsPage({
    * 只在 dataRoot 真的变了时弹；其他字段照常直接保存。
    */
   const [confirmDataRoot, setConfirmDataRoot] = useState<AppSettings | null>(null);
+  const confirmDataRootPresence = usePresence(confirmDataRoot, 170);
   const dataRootCancelRef = useRef<HTMLButtonElement | null>(null);
   const [resolvedDirs, setResolvedDirs] = useState<{ dataDir: string; modelsDir: string; logsDir: string }>({
     dataDir: 'local/data',
@@ -704,9 +706,10 @@ export function SettingsPage({
       )}
 
       {/* ⚠️ 2026-12-09：数据根目录变更确认（范式照 MediaPage 的高危开关确认框） */}
-      {confirmDataRoot && (
+      {confirmDataRootPresence.present && confirmDataRootPresence.value && (
         <div
           className="backdrop-in"
+          data-closing={confirmDataRootPresence.closing || undefined}
           onClick={() => setConfirmDataRoot(null)}
           style={{
             position: 'fixed',
@@ -751,7 +754,7 @@ export function SettingsPage({
               }}
             >
               <span>原：{settings.dataRoot || '（空）'}</span>
-              <span style={{ color: 'var(--text-primary)' }}>新：{confirmDataRoot.dataRoot || '（空）'}</span>
+              <span style={{ color: 'var(--text-primary)' }}>新：{confirmDataRootPresence.value.dataRoot || '（空）'}</span>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button ref={dataRootCancelRef} className="ghost-btn" onClick={() => setConfirmDataRoot(null)}>
@@ -762,7 +765,7 @@ export function SettingsPage({
                 disabled={saving}
                 aria-busy={saving}
                 onClick={async () => {
-                  const next = confirmDataRoot;
+                  const next = confirmDataRootPresence.value!;
                   setConfirmDataRoot(null);
                   await commitSave(next);
                 }}
