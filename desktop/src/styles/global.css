@@ -1403,54 +1403,171 @@ button:disabled {
   pointer-events: auto;
 }
 
+.git-repo-block {
+  transition: opacity 160ms ease-out, filter 180ms ease-out;
+}
+
+.git-repo-block[data-dimmed="true"] {
+  filter: grayscale(0.85);
+  opacity: 0.36;
+}
+
 .git-commit-edge {
   fill: none;
-  stroke: var(--text-secondary);
-  stroke-width: 1.15;
+  stroke: var(--git-edge-base);
+  stroke-width: 1.45;
   stroke-linecap: round;
-  opacity: 0.48;
+  stroke-linejoin: round;
+  opacity: 0.65;
   pointer-events: none;
   vector-effect: non-scaling-stroke;
   transition: stroke 140ms ease, opacity 140ms ease, stroke-width 140ms ease;
 }
 
 .git-commit-edge[data-merge="true"] {
+  stroke: var(--git-edge-merged);
   opacity: 0.72;
 }
 
-.git-commit-edge[data-active="true"],
-.git-commit-edge[data-related="true"] {
-  stroke: var(--accent-blue);
-  opacity: 0.9;
+.git-commit-edge[data-active="true"] {
+  stroke: var(--git-edge-active);
+  stroke-width: 2.1;
+  opacity: 0.94;
 }
 
 .git-commit-edge[data-related="true"] {
+  stroke: var(--accent-blue);
+  stroke-width: 2.15;
+  opacity: 0.96;
+}
+
+.git-commit-edge[data-edge-style="dashed"],
+.git-commit-edge.git-state-edge {
+  stroke-dasharray: 5 4;
+  stroke-width: 1.45;
+  opacity: 0.82;
+}
+
+.git-commit-edge[data-edge-style="dashed"][data-active="true"] {
+  stroke: var(--git-edge-active);
+  stroke-width: 2;
+  opacity: 0.94;
+}
+
+.git-commit-edge[data-edge-style="preview"] {
+  stroke-dasharray: 4 3;
   stroke-width: 1.65;
+  opacity: 0.92;
+}
+
+.git-commit-edge[data-edge-style="conflict"] {
+  stroke: var(--git-sync-diverged);
+  stroke-dasharray: 4 3;
+  stroke-width: 1.85;
+  opacity: 0.94;
 }
 
 .git-commit-node {
   cursor: pointer;
 }
 
+/* 已真实提交：实心、完全不透明 */
 .git-commit-core {
-  opacity: 0.78;
+  opacity: 1;
   transform-box: fill-box;
   transform-origin: center;
-  transition: opacity 140ms ease, transform 160ms var(--spring);
+  transition: opacity 140ms ease, transform 160ms var(--spring), fill 160ms ease;
 }
 
-.git-commit-core[data-current="true"],
-.git-commit-core[data-source="true"],
-.git-commit-node:hover .git-commit-core {
-  opacity: 1;
+.git-commit-core[data-source="true"] {
+  filter: drop-shadow(0 0 4px var(--accent-blue));
 }
 
 .git-commit-node:hover .git-commit-core {
-  transform: scale(1.16);
+  transform: scale(1.18);
 }
 
 .git-commit-node:active .git-commit-core {
   transform: scale(0.94);
+}
+
+/* 空仓起点：半透明占位 */
+.git-node-empty-root {
+  fill: var(--git-sync-offline);
+  fill-opacity: 0.14;
+  stroke: var(--git-sync-offline);
+  stroke-opacity: 0.58;
+  stroke-width: 1.4;
+  stroke-dasharray: 2.5 2;
+  vector-effect: non-scaling-stroke;
+}
+
+/* 有改动未提交：半透半实（实线外环 + 半透底 + 实心小核） */
+.git-node-uncommitted-outer {
+  fill-opacity: 0.42;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  transition: transform 160ms var(--spring), fill-opacity 140ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.git-node-uncommitted-inner {
+  opacity: 0.95;
+  pointer-events: none;
+}
+
+.git-commit-node:hover .git-node-uncommitted-outer {
+  transform: scale(1.14);
+  fill-opacity: 0.56;
+}
+
+/* 新分支虚节点：虚线空心占位 */
+.git-node-virtual {
+  fill-opacity: 0.10;
+  stroke-width: 1.45;
+  stroke-dasharray: 2.5 2;
+  vector-effect: non-scaling-stroke;
+  transition: transform 160ms var(--spring), fill-opacity 140ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.git-commit-node:hover .git-node-virtual {
+  transform: scale(1.14);
+  fill-opacity: 0.2;
+}
+
+/* 临时搁置：原位中性灰点状轮廓 */
+.git-node-stashed {
+  fill: var(--git-node-stash);
+  fill-opacity: 0.24;
+  stroke: var(--git-node-stash);
+  stroke-width: 1.4;
+  stroke-dasharray: 1.8 2.2;
+  opacity: 0.72;
+  vector-effect: non-scaling-stroke;
+}
+
+/* 合并冲突 / 分叉末端双环指示 */
+.git-node-diverged-ring {
+  fill: none;
+  stroke: var(--git-sync-diverged);
+  stroke-width: 1.4;
+  stroke-dasharray: 2.5 2;
+  opacity: 0.92;
+  pointer-events: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.git-node-conflict-ring {
+  fill: none;
+  stroke: var(--git-sync-diverged);
+  stroke-width: 1.6;
+  stroke-dasharray: 3 2;
+  opacity: 0.96;
+  pointer-events: none;
+  vector-effect: non-scaling-stroke;
 }
 
 .git-commit-ring {
@@ -1477,10 +1594,63 @@ button:disabled {
   opacity: 1;
 }
 
-.git-commit-edge.git-state-edge {
-  stroke: var(--accent-amber);
-  opacity: 0.55;
-  stroke-dasharray: 3 3;
+/* 可开关图例侧栏 */
+.git-legend-panel {
+  position: absolute;
+  right: 16px;
+  top: 98px;
+  z-index: var(--z-popover);
+  width: 264px;
+  max-height: calc(100vh - 132px);
+  overflow-y: auto;
+  padding: 12px 13px;
+  border-radius: var(--radius-card);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  transition: right 0.24s var(--ease-smooth);
+}
+
+.git-legend-panel[data-docked="true"] {
+  right: calc(min(360px, 36vw) + 24px);
+}
+
+.git-legend-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.git-legend-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.git-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.git-legend-swatch {
+  flex: 0 0 28px;
+  height: 16px;
+  overflow: visible;
+}
+
+.git-legend-label {
+  color: var(--text-primary);
+  font-weight: 500;
+  font-size: 12px;
+}
+
+.git-legend-desc {
+  color: var(--text-muted);
+  font-size: 11px;
 }
 
 .git-compare-actions {

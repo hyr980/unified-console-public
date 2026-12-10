@@ -15,6 +15,12 @@
 //    tsconfig 开了 allowImportingTsExtensions，Vite 也能解析，所以两边都过。
 import { buildBranchModel, type BranchModel } from './gitBranchModel.ts';
 import { layoutLanes, rowY, type LaneLayout } from './gitLaneLayout.ts';
+import {
+  formatBranchSyncSuffix,
+  resolveNodeSyncState,
+  syncStateColor,
+  syncStateLabel,
+} from './gitVisualSystem.ts';
 
 // ── 几何常量 ───────────────────────────────────────────────────────────────
 
@@ -101,6 +107,10 @@ export interface CanvasRepoBlock {
   dirty: boolean;
   /** 未提交文件数 */
   dirtyCount: number;
+  /** 临时搁置列表（用于原位显示变灰的搁置节点及恢复） */
+  stashes: Array<{ ref: string; branch: string; message: string }>;
+  /** 临时搁置条数 */
+  stashCount: number;
   /** 后端是否见过远端引用 —— false 时不标「仅本地」 */
   hasRemoteRefs: boolean;
   /** 本块实际用的列间距（拥挤时缩过档）；未提交节点位置要按它算 */
@@ -312,6 +322,8 @@ export function layoutRepoBlock(input: {
   branches: CanvasBranch[];
   dirty: boolean;
   dirtyCount: number;
+  stashes?: Array<{ ref: string; branch: string; message: string }>;
+  stashCount?: number;
   hasRemoteRefs: boolean;
   conflictTips?: [string, string];
   index: number;
@@ -403,15 +415,16 @@ export function layoutRepoBlock(input: {
     });
   });
 
-  // 空分支的虚节点（拉出去还没提交过的分支）：自己一行、fork 节点右边一列，虚线连回 fork。
-  // ⚠️ 坐标在这里算，不再散到 GitCanvas 里（那边原来重算了一遍，还用 DOM 量原点补救）。
+  // 空分支的虚节点（拉出去还没提交过的分支）：在来源节点正下方占位，虚线连回 fork。
+  // 与新分支第一笔真实提交的落点（gitLaneLayout startX = forkX）完全一致，
+  // 从而保证虚线与实线几何完全统一，首提后原位变实不跳动。
   const emptyGhosts: CanvasRepoBlock['emptyGhosts'] = [];
   const taken = new Set<string>();
   for (const p of laneLayout.branches) {
     const entity = entityByName.get(p.name);
     if (!entity || entity.ownShas.length > 0) continue; // 有自己提交的分支不画虚节点
     if (p.forkX === null || p.forkRow === null) continue; // 独立历史没有出生点
-    const x = p.forkX + laneLayout.spacing;
+    const x = p.forkX;
     const y = rowY(p.row, laneLayout.minRow);
     const key = `${x}:${y}`;
     if (taken.has(key)) continue; // 两条空分支落在同一点只画一个
@@ -438,8 +451,9 @@ export function layoutRepoBlock(input: {
     maxX = Math.max(maxX, g.x);
     maxY = Math.max(maxY, g.y);
   }
-  // 未提交虚化节点会再往右一列
-  if (input.dirty) maxX += laneLayout.spacing;
+  // 未提交或临时搁置占位节点会再往右一列
+  const stashCount = input.stashCount ?? input.stashes?.length ?? 0;
+  if (input.dirty || stashCount > 0) maxX += laneLayout.spacing;
 
   const width = maxX + laneLayout.spacing + BLOCK_PAD;
   const graphHeight = maxY + 44;
@@ -464,6 +478,8 @@ export function layoutRepoBlock(input: {
     height,
     dirty: input.dirty,
     dirtyCount: input.dirtyCount,
+    stashes: input.stashes ?? [],
+    stashCount,
     hasRemoteRefs: input.hasRemoteRefs,
     conflictTips: input.conflictTips,
     // 不再截断，这个字段恒为 0 —— 保留字段是因为 GitCanvas 还在读它。
@@ -500,6 +516,8 @@ export function layoutCanvas(
     branches: CanvasBranch[];
     dirty: boolean;
     dirtyCount: number;
+    stashes?: Array<{ ref: string; branch: string; message: string }>;
+    stashCount?: number;
     hasRemoteRefs: boolean;
     conflictTips?: [string, string];
     anchor?: RepoOrigin;
@@ -594,42 +612,26 @@ export function formatFullTime(iso: string): string {
   return `${y}-${mo}-${d} ${h}:${mi}:${s}${zone ? ` ${zone}` : ''}`;
 }
 
-// ── 四态配色 ───────────────────────────────────────────────────────────────
+// ── 同步状态配色与标签（统一走 gitVisualSystem） ───────────────────────────
 
-/**
- * 提交节点的状态色。
- *
- * ⚠️ 2026-12-10（dot #1276 定）：**本轮只画本地色，不加远端紫**。
- * 原来这里对 `remote` 返回 `#9B72CB` —— 那档紫在 tokens.css 的深/浅两套主题里
- * 都不存在（外来色），而且本轮不做远端，标了也没有对应的数据来源。
- * 所以现在一律给本地色；远端三态配色等做远端那一轮再加进 tokens.css。
- *
- * 参数保留原签名（两个调用点都传），本轮不用它们，故加下划线前缀避开
- * tsconfig 的 `noUnusedParameters`。
- */
-export function nodeStateColor(_state: CanvasCommit['state'], _hasRemoteRefs: boolean): string {
-  return 'var(--accent-blue)';
+export function nodeStateColor(
+  state: CanvasCommit['state'],
+  hasRemoteRefs: boolean,
+  isDivergedTip = false,
+): string {
+  return syncStateColor(resolveNodeSyncState(state, hasRemoteRefs, isDivergedTip));
 }
 
-/**
- * 状态标签文字。
- *
- * ⚠️ 2026-12-10（dot #1276 定）：本轮不做远端，节点旁一律不给同步状态标签 ——
- * 「还没查远端」「仅本地」「两边都有」这几种说法在只有本地数据时都无从判断，
- * 标了就是误导。等做远端那一轮再恢复。
- */
-export function nodeStateLabel(_state: CanvasCommit['state'], _hasRemoteRefs: boolean): string {
-  return '';
+export function nodeStateLabel(
+  state: CanvasCommit['state'],
+  hasRemoteRefs: boolean,
+  isDivergedTip = false,
+): string {
+  return syncStateLabel(resolveNodeSyncState(state, hasRemoteRefs, isDivergedTip));
 }
 
-/**
- * 分支名标签的状态后缀。
- *
- * ⚠️ 2026-12-10（dot #1276 定）：本轮不做远端，分叉/领先/落后都无从判断，
- * 一律空串。旧口径（两边各有对方没有的新提交才算「已分叉」）留在这里备查。
- */
-export function branchStateSuffix(_b: CanvasBranch): string {
-  return '';
+export function branchStateSuffix(b: CanvasBranch): string {
+  return formatBranchSyncSuffix(b);
 }
 
 /**
@@ -665,8 +667,13 @@ export function uncommittedNodePosition(input: {
   //   闭环且疏密不一致时列距会被重新分配，重算出来的 x 会落在别的列上。
   const cur = input.branches.find((b) => !b.remote && b.name === input.branch);
   const tip = cur ? input.pos.get(cur.head) : undefined;
-  // ⚠️ y 用当前分支自己的行：空分支的 head 指着父节点，直接给 tip.y 会与父分支节点重叠
-  if (tip) return { x: tip.x + input.spacing, y: input.currentLaneY ?? tip.y };
+  // 空分支尚未产生自己的提交时（当前分支行 !== tip.y），未提交节点落在来源节点正下方（与虚节点及首提同位），
+  // 已有独立提交时落在末端右侧一列。
+  if (tip) {
+    const laneY = input.currentLaneY ?? tip.y;
+    const isEmptyBranch = laneY !== tip.y;
+    return { x: isEmptyBranch ? tip.x : tip.x + input.spacing, y: laneY };
+  }
 
   // 认不出当前分支（detached HEAD 之类）→ 退回「最右那笔提交」
   let maxX = Number.NEGATIVE_INFINITY;

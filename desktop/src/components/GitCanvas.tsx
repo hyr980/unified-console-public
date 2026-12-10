@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   BLOCK_HEADER_H,
+  COL_START_X,
   DRAG_BRANCH_THRESHOLD,
+  LANE_START_Y,
   NODE_R,
   branchStateSuffix,
   commitEdgePath,
   formatFullTime,
-  nodeStateColor,
+  nodeStateLabel,
   commitHitLimits,
   commitHitRadius,
   uncommittedNodePosition,
   type CanvasRepoBlock,
   type RepoOrigin,
 } from './gitCanvasLayout';
+import {
+  EDGE_LEGEND,
+  NODE_KIND_LEGEND,
+  SYNC_STATE_LEGEND,
+  resolveNodeSyncState,
+  syncStateColor,
+} from './gitVisualSystem';
 import { ZOOM_MAX, ZOOM_MIN, buttonScale, centerOn, fitRect, isRectVisible, zoomAt, type Viewport } from './gitCanvasCamera';
 import { pickFolder } from '../api/client';
 import type { GitAttributionBySha } from '../api/types';
@@ -91,7 +100,10 @@ interface GitCanvasProps {
   selectedCommit: { repo: string; sha: string } | null;
   onSelect: (repo: string, sha: string) => void;
   onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
-  onOpenUncommitted: (repo: string) => void;
+  onOpenUncommitted: (repo: string, action?: 'commit' | 'discard') => void;
+  onStashPush?: (repo: string) => void;
+  onStashPop?: (repo: string, stashRef?: string) => void;
+  onRollbackCommit?: (repo: string, sha: string) => void;
   onDragEnd: (drop: DragState | null) => void;
   /**
    * 切分支（任务二，2026-12-09）。
@@ -201,6 +213,9 @@ export function GitCanvas({
   onSelect,
   onOpenCommit,
   onOpenUncommitted,
+  onStashPush,
+  onStashPop,
+  onRollbackCommit,
   onDragEnd,
   onCheckoutBranch,
   onPushBranch,
@@ -227,6 +242,13 @@ export function GitCanvas({
   // 右键节点弹的切分支菜单（任务二）。null = 没开。
   const branchMenuOrigin = useRef<SVGElement | null>(null);
   const [branchMenu, setBranchMenu] = useState<{ repo: string; sha: string; x: number; y: number } | null>(null);
+  const [workingMenu, setWorkingMenu] = useState<{
+    repo: string;
+    kind: 'uncommitted' | 'stashed';
+    stashRef?: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [panning, setPanning] = useState(false);
   const panRef = useRef<{ sx: number; sy: number; vx: number; vy: number } | null>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -252,6 +274,25 @@ export function GitCanvas({
   const [focusRepo, setFocusRepo] = useState<string | null>(null);
   /** 空白处右键菜单。wx/wy 是右键位置的世界坐标（「从右键位置向右展开」要用）。 */
   const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; wx: number; wy: number; locateOnly?: boolean } | null>(null);
+  /** 可开关图例侧栏（状态记住在 localStorage） */
+  const [legendOpen, setLegendOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('uc-git-legend-open') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleLegend = useCallback(() => {
+    setLegendOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('uc-git-legend-open', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   // A drag preview never changes the commit positions.
   const [ghost, setGhost] = useState<{
@@ -771,6 +812,12 @@ export function GitCanvas({
               onOpenTag={canOpenTag?.(block.path) && onOpenTag ? (tag) => onOpenTag(block.path, tag) : undefined}
               onOpenCommit={remote ? () => onOpenRemote?.(remote.owner, remote.name) : onOpenCommit}
               onOpenUncommitted={remote ? () => {} : onOpenUncommitted}
+              onStashPop={remote ? undefined : onStashPop}
+              onWorkingMenu={remote ? undefined : (repo, kind, x, y, stashRef) => {
+                setBranchMenu(null);
+                setBlankMenu(null);
+                setWorkingMenu({ repo, kind, stashRef, x, y });
+              }}
               // 远端块不拖拽建分支（那会改本地 Git）
               onStartDrag={remote ? () => {} : startNodeDrag}
               // 远端块不弹切分支 / 推送菜单（没有本地分支可切、可推）
@@ -792,10 +839,9 @@ export function GitCanvas({
               {from && (
                 <path
                   d={commitEdgePath(from, ghost)}
-                  fill="none"
-                  stroke={ghost.blocked ? "var(--accent-red)" : "var(--accent-amber)"}
-                  strokeWidth={1.25}
-                  strokeDasharray="4 3"
+                  className="git-commit-edge"
+                  data-edge-style="preview"
+                  style={{ stroke: ghost.blocked ? 'var(--git-sync-diverged)' : 'var(--git-sync-local)' }}
                 />
               )}
 
@@ -803,11 +849,11 @@ export function GitCanvas({
                 cx={ghost.x}
                 cy={ghost.y}
                 r={NODE_R + 2}
-                fill="var(--accent-amber)"
-                fillOpacity={0.28}
-                stroke={ghost.blocked ? "var(--accent-red)" : "var(--accent-amber)"}
-                strokeWidth={1.6}
-                strokeDasharray="2.5 2"
+                className="git-node-virtual"
+                style={{
+                  fill: ghost.blocked ? 'var(--git-sync-diverged)' : 'var(--git-sync-local)',
+                  stroke: ghost.blocked ? 'var(--git-sync-diverged)' : 'var(--git-sync-local)',
+                }}
               />}
             </svg>
           );
@@ -835,6 +881,7 @@ export function GitCanvas({
             // ⚠️ 2026-12-09 补：分支名标签整块删了之后，「已分叉/领先/落后」（第四态）
             // 没地方显示了 —— 挪进悬浮提示。平时节点仍然只是个干净圆点。
             branches={block ? block.branches.filter((b) => !b.remote && b.head === commit.sha) : []}
+            hasRemoteRefs={block?.hasRemoteRefs ?? false}
             incompleteBranches={block?.incompleteBranches}
             x={hover.cx}
             y={hover.cy}
@@ -873,9 +920,44 @@ export function GitCanvas({
               setBranchMenu(null);
               onMergeTo?.(block.path, branch);
             }}
+            onRollback={onRollbackCommit ? () => {
+              setBranchMenu(null);
+              onRollbackCommit(block.path, branchMenu.sha);
+            } : undefined}
           />
         );
       })()}
+
+      {/* 未提交 / 临时搁置节点右键菜单 */}
+      {workingMenu && (
+        <WorkingNodeMenu
+          kind={workingMenu.kind}
+          x={workingMenu.x}
+          y={workingMenu.y}
+          onClose={() => setWorkingMenu(null)}
+          onCommit={() => {
+            const repo = workingMenu.repo;
+            setWorkingMenu(null);
+            onOpenUncommitted(repo, 'commit');
+          }}
+          onDiscard={() => {
+            const repo = workingMenu.repo;
+            setWorkingMenu(null);
+            onOpenUncommitted(repo, 'discard');
+          }}
+          onStashPush={onStashPush ? () => {
+            const repo = workingMenu.repo;
+            setWorkingMenu(null);
+            onStashPush(repo);
+          } : undefined}
+          onStashPop={onStashPop ? () => {
+            const repo = workingMenu.repo;
+            const ref = workingMenu.stashRef;
+            setWorkingMenu(null);
+            onStashPop(repo, ref);
+          } : undefined}
+        />
+      )}
 
       {/* 空白处右键菜单（定案第 1 节）。放变换层外面：不跟着缩放。 */}
       {blankMenu && (
@@ -933,7 +1015,22 @@ export function GitCanvas({
               选择此仓库
             </button>
           )}
+          <button
+            type="button"
+            className="ghost-btn"
+            aria-expanded={legendOpen}
+            aria-controls="git-canvas-legend"
+            title={legendOpen ? '收起图例侧栏' : '展开图例侧栏'}
+            style={legendOpen ? { background: 'var(--surface-chip-active)', borderColor: 'var(--border-strong)' } : undefined}
+            onClick={toggleLegend}
+          >
+            图例
+          </button>
         </div>
+      )}
+
+      {blocks.length > 0 && legendOpen && (
+        <GitLegendPanel docked={hasDockedDetail} onClose={() => setLegendOpen(false)} />
       )}
 
     </div>
@@ -1336,7 +1433,9 @@ interface RepoBlockProps {
   onSelect: (repo: string, sha: string) => void;
   onOpenTag?: (tag: string) => void;
   onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
-  onOpenUncommitted: (repo: string) => void;
+  onOpenUncommitted: (repo: string, action?: 'commit' | 'discard') => void;
+  onStashPop?: (repo: string, stashRef?: string) => void;
+  onWorkingMenu?: (repo: string, kind: 'uncommitted' | 'stashed', x: number, y: number, stashRef?: string) => void;
   /** 按住节点。越过阈值后由画布上报成拖拽 */
   onStartDrag: (e: React.MouseEvent, repo: string, sha: string) => void;
   /** 右键节点：弹切分支菜单（任务二） */
@@ -1372,6 +1471,8 @@ function RepoBlock({
   onOpenTag,
   onOpenCommit,
   onOpenUncommitted,
+  onStashPop,
+  onWorkingMenu,
   onStartDrag,
   onNodeMenu,
   onShiftSelect,
@@ -1417,12 +1518,43 @@ function RepoBlock({
   const tabStopSha = focusedSha || selectedSha || currentBranch?.head || block.commits[0]?.sha;
   const currentTip = currentBranch ? block.pos.get(currentBranch.head) : undefined;
   const emptyGhosts = block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch);
+  const divergedTips = useMemo(() => {
+    const s = new Set<string>();
+    for (const b of block.branches) {
+      if (!b.remote && (b.diverged || ((b.ahead ?? 0) > 0 && (b.behind ?? 0) > 0))) {
+        s.add(b.head);
+      }
+    }
+    return s;
+  }, [block.branches]);
+  const conflictSet = useMemo(() => new Set(block.conflictTips ?? []), [block.conflictTips]);
+  const stashedEntry = useMemo(() => {
+    if (block.dirty || block.stashCount <= 0) return null;
+    return block.stashes.find((s) => s.branch === block.branch) ?? block.stashes[0] ?? null;
+  }, [block.dirty, block.stashCount, block.stashes, block.branch]);
+
+  const stashedPos = useMemo(() => {
+    if (!stashedEntry) return null;
+    return uncommittedNodePosition({
+      dirty: true,
+      branch: block.branch,
+      commits: block.commits,
+      branches: block.branches,
+      pos: block.pos,
+      spacing: block.spacing,
+      currentLaneY: block.branchLaneY[block.branch],
+    });
+  }, [stashedEntry, block]);
+
+  const workingNodeColor = block.hasRemoteRefs ? 'var(--git-sync-local)' : 'var(--git-sync-offline)';
+  const showEmptyRoot = block.commits.length === 0 && !block.dirty && !stashedPos;
   const hitLimits = useMemo(
     () => commitHitLimits(block.pos, [
       ...block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch),
       ...(uncommittedPos ? [uncommittedPos] : []),
+      ...(stashedPos ? [stashedPos] : []),
     ]),
-    [block.pos, block.emptyGhosts, block.branch, uncommittedPos],
+    [block.pos, block.emptyGhosts, block.branch, uncommittedPos, stashedPos],
   );
 
   return (
@@ -1430,7 +1562,9 @@ function RepoBlock({
     // 跟向量图谱一个做法（那边是 clearRect 清成透明，节点直接浮着）。
     // 套了玻璃卡就会把点阵和鼠标四色流光盖掉 —— 老大 2026-12-09 明确要求背景是圆点矩阵。
     <article
+      className="git-repo-block"
       data-block-path={block.path}
+      data-dimmed={dimmed || lockedOut}
       style={{
         position: 'absolute',
         // 整仓平移：只挪块的外框，块内部一律不动（定案第 1 节「相对位置不变」）
@@ -1443,10 +1577,7 @@ function RepoBlock({
         flexDirection: 'column',
         gap: 8,
         background: 'transparent',
-        // 聚焦 / 锁定别的仓库时变灰（定案第 1 节）。锁定时连操作一起禁掉。
-        opacity: dimmed || lockedOut ? 0.32 : 1,
         pointerEvents: lockedOut ? 'none' : undefined,
-        transition: 'opacity 160ms ease-out',
       }}
     >
       {/* 块头：仓库名（按钮）+ 本地路径 + 当前分支 */}
@@ -1613,6 +1744,7 @@ function RepoBlock({
                 key={`${parent}->${c.sha}`}
                 d={commitEdgePath(p1, p2)}
                 className="git-commit-edge"
+                data-edge-style="solid"
                 data-active={active}
                 data-related={related}
                 data-merge={parent !== c.parents[0]}
@@ -1648,17 +1780,45 @@ function RepoBlock({
           );
         })}
 
+        {/* 空仓起点：无提交且无改动时的半透明占位 */}
+        {showEmptyRoot && (
+          <g
+            data-empty-root={block.path}
+            style={{ cursor: 'default' }}
+            onMouseEnter={(e) => onHover({ repo: block.path, sha: '__empty_root__', cx: e.clientX, cy: e.clientY })}
+            onMouseMove={(e) => onHover({ repo: block.path, sha: '__empty_root__', cx: e.clientX, cy: e.clientY })}
+            onMouseLeave={() => onHover(null)}
+          >
+            <circle cx={COL_START_X} cy={LANE_START_Y} r={NODE_R + 0.5} className="git-node-empty-root" />
+            {isHoverRepo && hoveredSha === '__empty_root__' && (
+              <text
+                x={COL_START_X}
+                y={LANE_START_Y + 18}
+                textAnchor="middle"
+                fontSize={11}
+                fontFamily="var(--font-mono, monospace)"
+                fill="var(--text-secondary)"
+                style={{ pointerEvents: 'none' }}
+              >
+                空仓起点
+              </text>
+            )}
+          </g>
+        )}
+
         {/* 节点 */}
         {block.commits.map((c) => {
           const p = at(c.sha);
           if (!p) return null;
           const isSelected = selectedSha === c.sha;
           const isHovered = isHoverRepo && hoveredSha === c.sha;
-          const color = nodeStateColor(c.state, block.hasRemoteRefs);
+          const isDiverged = divergedTips.has(c.sha);
+          const isConflict = conflictSet.has(c.sha);
+          const syncState = resolveNodeSyncState(c.state, block.hasRemoteRefs, isDiverged);
+          const color = syncStateColor(syncState);
           const isCurrent = currentBranch?.head === c.sha;
           const isDrop = dropSha === c.sha;
           const hitRadius = commitHitRadius(hitLimits.get(c.sha) ?? Infinity, zoom);
-          // ⚠️ 抖动与只读锁已删除（dot #4653 / #4709）：冲突走弹窗，画布节点不再抖、不再锁。
           const cx = p.x;
           const cy = p.y;
 
@@ -1739,12 +1899,18 @@ function RepoBlock({
                   平时节点就是个干净圆点，分支名和分叉状态在悬浮提示里给。 */}
 
               <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
+              {isDiverged && !isConflict && (
+                <circle className="git-node-diverged-ring" cx={cx} cy={cy} r={NODE_R + 3.2} />
+              )}
+              {isConflict && (
+                <circle className="git-node-conflict-ring" cx={cx} cy={cy} r={NODE_R + 3.8} />
+              )}
               <circle
                 className="git-commit-ring"
                 data-visible={isSelected || isHovered || isDrop}
                 data-drop={isDrop}
                 cx={cx} cy={cy}
-                r={NODE_R + 4}
+                r={NODE_R + 4.5}
               />
               <circle
                 className="git-commit-core"
@@ -1753,21 +1919,23 @@ function RepoBlock({
                 fill={color}
                 data-current={isCurrent}
                 data-source={dragSourceSha === c.sha}
+                data-sync={syncState}
               />
 
             </g>
           );
         })}
 
-        {/* 空分支：拉出来还没提交过的分支，末端右边一列放虚化节点，虚线连回末端。
-            老大 2026-12-09：真提交第一笔才变成实心。悬浮只显示分支名（平时就是个虚线圈）。 */}
+        {/* 空分支：从来源节点正下方占位，与实线共享完全一致的几何路径，仅以虚线区分 */}
         {emptyGhosts.map((g) => {
           const hoverKey = `__empty__:${g.branch.name}`;
           const hovered = isHoverRepo && hoveredSha === hoverKey;
+          const isActiveGhost = g.branch.name === block.branch;
           return (
             <g
               key={`empty-${g.branch.ref}`}
               data-empty-branch={g.branch.name}
+              className="git-commit-node"
               style={{ cursor: 'default' }}
               onMouseEnter={(e) => onHover({ repo: block.path, sha: hoverKey, cx: e.clientX, cy: e.clientY })}
               onMouseMove={(e) => onHover({ repo: block.path, sha: hoverKey, cx: e.clientX, cy: e.clientY })}
@@ -1775,23 +1943,17 @@ function RepoBlock({
             >
               <path
                 d={commitEdgePath({ x: g.fromX, y: g.fromY }, g)}
-                className="git-commit-edge git-state-edge"
-                fill="none"
-                stroke="var(--accent-amber)"
-                strokeWidth={1.1}
-                strokeDasharray="4 3"
-                opacity={0.75}
-                style={{ pointerEvents: 'none' }}
+                className="git-commit-edge"
+                data-edge-style="dashed"
+                data-active={isActiveGhost}
+                style={{ stroke: isActiveGhost ? undefined : workingNodeColor }}
               />
               <circle
                 cx={g.x}
                 cy={g.y}
-                r={NODE_R + (hovered ? 2 : 0)}
-                fill="var(--accent-amber)"
-                fillOpacity={0.18}
-                stroke="var(--accent-amber)"
-                strokeWidth={1.4}
-                strokeDasharray="2.5 2"
+                r={NODE_R}
+                className="git-node-virtual"
+                style={{ fill: workingNodeColor, stroke: workingNodeColor }}
               />
               {hovered && (
                 <text
@@ -1800,7 +1962,7 @@ function RepoBlock({
                   textAnchor="middle"
                   fontSize={11}
                   fontFamily="var(--font-mono, monospace)"
-                  fill="var(--accent-amber)"
+                  fill={workingNodeColor}
                   style={{ pointerEvents: 'none' }}
                 >
                   {g.branch.name}
@@ -1810,7 +1972,7 @@ function RepoBlock({
           );
         })}
 
-        {/* 未提交：虚化节点。文字只在悬浮时显示（平时就是个虚线圈） */}
+        {/* 未提交：半透半实（实线外环 + 半透填充 + 实心内核），与虚线共享统一几何 */}
         {uncommittedPos && (
           <g
             data-uncommitted-repo={block.path}
@@ -1828,23 +1990,38 @@ function RepoBlock({
             }}
             onClick={(e) => {
               e.stopPropagation();
-              onOpenUncommitted(block.path);
+              onOpenUncommitted(block.path, 'commit');
+            }}
+            onContextMenu={(e) => {
+              if (!onWorkingMenu || lockedOut) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onWorkingMenu(block.path, 'uncommitted', e.clientX, e.clientY);
             }}
           >
             {currentTip && (
-              <path className="git-commit-edge git-state-edge" d={commitEdgePath(currentTip, uncommittedPos)} />
+              <path
+                className="git-commit-edge"
+                data-edge-style="dashed"
+                data-active="true"
+                d={commitEdgePath(currentTip, uncommittedPos)}
+              />
             )}
             <circle cx={uncommittedPos.x} cy={uncommittedPos.y}
               r={Math.max(NODE_R + 3, Math.min(block.spacing / 2 - 1, 10 / zoom))} fill="transparent" />
             <circle
               cx={uncommittedPos.x}
               cy={uncommittedPos.y}
-              r={NODE_R}
-              fill="var(--accent-amber)"
-              fillOpacity={0.14}
-              stroke="var(--accent-amber)"
-              strokeWidth={1.4}
-              strokeDasharray="2.5 2"
+              r={NODE_R + 0.4}
+              className="git-node-uncommitted-outer"
+              style={{ fill: workingNodeColor, stroke: workingNodeColor }}
+            />
+            <circle
+              cx={uncommittedPos.x}
+              cy={uncommittedPos.y}
+              r={2.3}
+              className="git-node-uncommitted-inner"
+              style={{ fill: workingNodeColor }}
             />
             {isHoverRepo && hoveredSha === '__uncommitted__' && (
               <text
@@ -1853,10 +2030,68 @@ function RepoBlock({
                 textAnchor="middle"
                 fontSize={11}
                 fontFamily="var(--font-mono, monospace)"
-                fill="var(--accent-amber)"
+                fill={workingNodeColor}
                 style={{ pointerEvents: 'none' }}
               >
-                未提交
+                {block.dirtyCount > 0 ? `未提交 · ${block.dirtyCount}` : '未提交'}
+              </text>
+            )}
+          </g>
+        )}
+
+        {/* 临时搁置：原位变灰占位，点击或右键可恢复未提交样式 */}
+        {stashedPos && stashedEntry && (
+          <g
+            data-stashed-repo={block.path}
+            className="git-commit-node"
+            role="button"
+            tabIndex={lockedOut ? -1 : 0}
+            aria-label="恢复临时搁置的改动"
+            onMouseEnter={(e) => onHover({ repo: block.path, sha: '__stashed__', cx: e.clientX, cy: e.clientY })}
+            onMouseMove={(e) => onHover({ repo: block.path, sha: '__stashed__', cx: e.clientX, cy: e.clientY })}
+            onMouseLeave={() => onHover(null)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              onStashPop?.(block.path, stashedEntry.ref);
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStashPop?.(block.path, stashedEntry.ref);
+            }}
+            onContextMenu={(e) => {
+              if (!onWorkingMenu || lockedOut) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onWorkingMenu(block.path, 'stashed', e.clientX, e.clientY, stashedEntry.ref);
+            }}
+          >
+            {currentTip && (
+              <path
+                className="git-commit-edge"
+                data-edge-style="dashed"
+                d={commitEdgePath(currentTip, stashedPos)}
+              />
+            )}
+            <circle cx={stashedPos.x} cy={stashedPos.y}
+              r={Math.max(NODE_R + 3, Math.min(block.spacing / 2 - 1, 10 / zoom))} fill="transparent" />
+            <circle
+              cx={stashedPos.x}
+              cy={stashedPos.y}
+              r={NODE_R + 0.2}
+              className="git-node-stashed"
+            />
+            {isHoverRepo && hoveredSha === '__stashed__' && (
+              <text
+                x={stashedPos.x}
+                y={stashedPos.y + 18}
+                textAnchor="middle"
+                fontSize={11}
+                fontFamily="var(--font-mono, monospace)"
+                fill="var(--git-node-stash)"
+                style={{ pointerEvents: 'none' }}
+              >
+                {block.stashCount > 1 ? `已搁置 · ${block.stashCount}（点此恢复）` : '已搁置（点此恢复）'}
               </text>
             )}
           </g>
@@ -1896,6 +2131,7 @@ function BranchMenu({
   pushDisabledReason,
   onMergeTo,
   onCreateTag,
+  onRollback,
 }: {
   block: CanvasRepoBlock;
   sha: string;
@@ -1910,6 +2146,7 @@ function BranchMenu({
   pushDisabledReason?: string;
   onMergeTo: (branch: string) => void;
   onCreateTag?: () => void;
+  onRollback?: () => void;
 }) {
   const menuRef = useGitMenuPosition(x, y);
   /** 右键的这个节点若是某条本地分支的末端，就是它 —— 推送 / 合并到都按它来 */
@@ -1990,20 +2227,25 @@ function BranchMenu({
       {locals.map((b) => {
         const isCurrent = b.name === block.branch;
         const atThisCommit = b.head === sha;
+        const switchDisabled = !locked || isCurrent || block.dirty;
         return (
           <button
             key={b.ref}
             type="button"
             role="menuitem"
             className="uc-menu-item"
-            disabled={!locked || isCurrent}
-            style={itemStyle(!locked || isCurrent)}
+            disabled={switchDisabled}
+            title={
+              block.dirty && !isCurrent
+                ? '当前有未提交改动，请先提交或清理后再切换分支'
+                : b.name
+            }
+            style={itemStyle(switchDisabled)}
             onClick={() => onPick(b.name)}
           >
             <span
               className="mono"
               style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-              title={b.name}
             >
               {b.name}
             </span>
@@ -2075,6 +2317,20 @@ function BranchMenu({
         </button>
       )}
 
+      {onRollback && (
+        <button
+          type="button"
+          role="menuitem"
+          className="uc-menu-item"
+          disabled={!locked || block.dirty}
+          title={block.dirty ? '当前有未提交改动，请先提交、搁置或丢弃后再退回' : '选择「生成新提交」或「恢复当时提交」'}
+          style={itemStyle(!locked || block.dirty)}
+          onClick={onRollback}
+        >
+          <span>退回到这次提交…</span>
+        </button>
+      )}
+
       <button
         type="button"
         role="menuitem"
@@ -2083,6 +2339,114 @@ function BranchMenu({
         onClick={onClose}
       >
         <span>取消</span>
+      </button>
+    </div>
+  );
+}
+
+/** 未提交 / 临时搁置节点右键菜单 */
+function WorkingNodeMenu({
+  kind,
+  x,
+  y,
+  onClose,
+  onCommit,
+  onDiscard,
+  onStashPush,
+  onStashPop,
+}: {
+  kind: 'uncommitted' | 'stashed';
+  x: number;
+  y: number;
+  onClose: () => void;
+  onCommit: () => void;
+  onDiscard: () => void;
+  onStashPush?: () => void;
+  onStashPop?: () => void;
+}) {
+  const menuRef = useGitMenuPosition(x, y);
+
+  useEffect(() => {
+    const first = menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)');
+    first?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    const onDown = () => onClose();
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onDown);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onDown);
+    };
+  }, [onClose]);
+
+  const itemStyle = (danger = false): React.CSSProperties => ({
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    width: '100%',
+    padding: '7px 10px',
+    borderRadius: 'var(--radius-sm)',
+    fontSize: 12.5,
+    color: danger ? 'var(--accent-red)' : 'var(--text-primary)',
+    cursor: 'pointer',
+    textAlign: 'left',
+  });
+
+  return (
+    <div
+      ref={menuRef}
+      onKeyDown={navigateGitMenu}
+      className="glass-island-strong uc-menu-pop"
+      role="menu"
+      aria-label={kind === 'uncommitted' ? '未提交改动操作' : '临时搁置操作'}
+      onPointerDown={(e) => e.stopPropagation()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      style={{
+        position: 'fixed',
+        left: x,
+        top: y,
+        width: 184,
+        padding: 5,
+        borderRadius: 'var(--radius-control)',
+        zIndex: 'var(--z-menu)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 2,
+      }}
+    >
+      <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', padding: '3px 8px 4px' }}>
+        {kind === 'uncommitted' ? '未提交改动' : '临时搁置'}
+      </div>
+      {kind === 'uncommitted' ? (
+        <>
+          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onCommit}>
+            提交改动…
+          </button>
+          {onStashPush && (
+            <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onStashPush}>
+              临时搁置改动
+            </button>
+          )}
+          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle(true)} onClick={onDiscard}>
+            丢弃改动…
+          </button>
+        </>
+      ) : (
+        onStashPop && (
+          <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onStashPop}>
+            恢复搁置改动
+          </button>
+        )
+      )}
+      <div className="hairline" style={{ margin: '2px 0' }} />
+      <button type="button" role="menuitem" className="uc-menu-item" style={itemStyle()} onClick={onClose}>
+        取消
       </button>
     </div>
   );
@@ -2102,6 +2466,7 @@ export function AttributionTooltip({
   attribution,
   resolveActorName,
   branches,
+  hasRemoteRefs = false,
   incompleteBranches,
   x,
   y,
@@ -2112,6 +2477,7 @@ export function AttributionTooltip({
   resolveActorName?: (agentId: string | null | undefined, snapshot: string) => string;
   /** 指向这笔提交的本地分支（2026-12-09 补：分叉/领先/落后在这里给） */
   branches?: CanvasBranchVM[];
+  hasRemoteRefs?: boolean;
   /** 历史不足、合并状态判不出来的分支名（dot #1288）。给了就在分支名后标出来 */
   incompleteBranches?: string[];
   /** 屏幕坐标（跟鼠标走，不固定在角落） */
@@ -2122,6 +2488,10 @@ export function AttributionTooltip({
   const known = attribution?.known ?? false;
   const committed = attribution?.committed ?? null;
   const pushed = attribution?.pushed ?? null;
+  const isDiverged = (branches ?? []).some((b) => b.diverged || ((b.ahead ?? 0) > 0 && (b.behind ?? 0) > 0));
+  const syncState = resolveNodeSyncState(commit.state, hasRemoteRefs, isDiverged);
+  const syncColor = syncStateColor(syncState);
+  const syncText = nodeStateLabel(commit.state, hasRemoteRefs, isDiverged);
   // ⚠️ 形状要点（2026-12-10 对齐）：`committedBy` 是**名字字符串**（兼容字段），
   //    结构化署名在 `committed` / `pushed`。原来这里读 `committedBy.agentName`
   //    永远是 undefined —— 署名一直不显示。
@@ -2150,8 +2520,24 @@ export function AttributionTooltip({
         zIndex: 'var(--z-popover)',
       }}
     >
-      <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>
-        {commit.subject || commit.short}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ fontWeight: 600, color: 'var(--text-primary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {commit.subject || commit.short}
+        </div>
+        <span
+          className="mono"
+          style={{
+            flexShrink: 0,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            fontSize: 10.5,
+            color: syncColor,
+          }}
+        >
+          <span style={{ width: 6, height: 6, borderRadius: '50%', background: syncColor, display: 'inline-block' }} />
+          {syncText}
+        </span>
       </div>
       {known && (committedBy || pushedBy) && <div>{[committedBy && `提交 ${committedBy}`, pushedBy && `推送 ${pushedBy}`].filter(Boolean).join(' · ')}</div>}
       <div className="mono" style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
@@ -2185,5 +2571,141 @@ export function AttributionTooltip({
         </div>
       )}
     </div>
+  );
+}
+
+// ── 可开关图例侧栏 ─────────────────────────────────────────────────────────
+
+function GitLegendPanel({ docked, onClose }: { docked: boolean; onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  return (
+    <aside
+      id="git-canvas-legend"
+      className="glass-island-strong git-legend-panel uc-menu-pop"
+      data-docked={docked}
+      aria-label="画布节点与连线图例"
+      onMouseDown={(e) => e.stopPropagation()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <span style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>画布图例</span>
+        <button
+          type="button"
+          className="ghost-btn"
+          style={{ padding: '2px 7px', fontSize: 11 }}
+          onClick={onClose}
+        >
+          收起
+        </button>
+      </div>
+
+      <div className="hairline" />
+
+      <div className="git-legend-section">
+        <div className="git-legend-title">节点形态（提交与工作状态）</div>
+        {NODE_KIND_LEGEND.map((item) => (
+          <div key={item.kind} className="git-legend-row">
+            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+              {item.kind === 'committed' && (
+                <circle cx={14} cy={8} r={5.2} className="git-commit-core" fill="var(--git-sync-synced)" />
+              )}
+              {item.kind === 'uncommitted' && (
+                <>
+                  <circle
+                    cx={14}
+                    cy={8}
+                    r={5.4}
+                    className="git-node-uncommitted-outer"
+                    style={{ fill: 'var(--git-sync-local)', stroke: 'var(--git-sync-local)' }}
+                  />
+                  <circle cx={14} cy={8} r={2.2} className="git-node-uncommitted-inner" style={{ fill: 'var(--git-sync-local)' }} />
+                </>
+              )}
+              {item.kind === 'virtual-branch' && (
+                <circle
+                  cx={14}
+                  cy={8}
+                  r={5.2}
+                  className="git-node-virtual"
+                  style={{ fill: 'var(--git-sync-local)', stroke: 'var(--git-sync-local)' }}
+                />
+              )}
+              {item.kind === 'empty-root' && (
+                <circle cx={14} cy={8} r={5.2} className="git-node-empty-root" />
+              )}
+              {item.kind === 'stashed' && (
+                <circle cx={14} cy={8} r={5.2} className="git-node-stashed" />
+              )}
+              {item.kind === 'conflict' && (
+                <>
+                  <circle cx={14} cy={8} r={7.2} className="git-node-conflict-ring" />
+                  <circle cx={14} cy={8} r={4.4} fill="var(--git-sync-diverged)" fillOpacity={0.75} />
+                </>
+              )}
+            </svg>
+            <div style={{ minWidth: 0 }}>
+              <div className="git-legend-label">{item.label}</div>
+              <div className="git-legend-desc">{item.desc}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="hairline" />
+
+      <div className="git-legend-section">
+        <div className="git-legend-title">节点颜色（本地 / 远端同步）</div>
+        {SYNC_STATE_LEGEND.map((item) => (
+          <div key={item.state} className="git-legend-row">
+            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+              {item.state === 'diverged' && (
+                <circle cx={14} cy={8} r={7.2} className="git-node-diverged-ring" />
+              )}
+              <circle cx={14} cy={8} r={5} fill={item.colorVar} />
+            </svg>
+            <div style={{ minWidth: 0 }}>
+              <div className="git-legend-label">{item.label}</div>
+              <div className="git-legend-desc">{item.desc}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="hairline" />
+
+      <div className="git-legend-section">
+        <div className="git-legend-title">连线样式（同几何、实虚分态）</div>
+        {EDGE_LEGEND.map((item) => (
+          <div key={item.id} className="git-legend-row">
+            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+              <path
+                d="M 2 11 C 10 11, 16 5, 26 5"
+                className="git-commit-edge"
+                data-edge-style={item.style}
+                data-active={item.active ? 'true' : 'false'}
+                style={item.style === 'preview' ? { stroke: 'var(--git-sync-local)' } : undefined}
+              />
+            </svg>
+            <div style={{ minWidth: 0 }}>
+              <div className="git-legend-label">{item.label}</div>
+              <div className="git-legend-desc">{item.desc}</div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </aside>
   );
 }

@@ -127,6 +127,10 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/file", get(api_file))
         .route("/api/attribution", get(api_attribution))
         .route("/api/commit", post(api_commit))
+        .route("/api/discard", post(api_discard))
+        .route("/api/stash/push", post(api_stash_push))
+        .route("/api/stash/pop", post(api_stash_pop))
+        .route("/api/rollback", post(api_rollback))
         .route("/api/branch/create", post(api_branch_create))
         .route("/api/branch/checkout", post(api_branch_checkout))
         .route("/api/merge/preview", post(api_merge_preview))
@@ -810,6 +814,80 @@ async fn api_merge_resolve(State(st): State<GitState>, Json(body): Json<Value>) 
     }
     let content = body.get("content").and_then(|v| v.as_str());
     match ops::merge_resolve(&root, &file, choice.trim(), content) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/discard {repo, paths:[...], confirm:true}` —— 按文件丢弃未提交改动。
+async fn api_discard(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    match ops::discard_paths(&root, &paths) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/stash/push {repo, message?}` —— 临时搁置当前工作区改动。
+async fn api_stash_push(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let message = body.get("message").and_then(|v| v.as_str());
+    match ops::stash_push(&root, message) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/stash/pop {repo, stashRef?}` —— 恢复临时搁置改动。
+async fn api_stash_pop(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let stash_ref = body.get("stashRef").and_then(|v| v.as_str());
+    match ops::stash_pop(&root, stash_ref) {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/rollback {repo, sha, mode:"revert"|"reset", confirm:true, agentId, agentName}`
+async fn api_rollback(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let sha = body_str(&body, "sha").trim().to_string();
+    let mode = body_str(&body, "mode").trim().to_string();
+    if sha.is_empty() || mode.is_empty() {
+        return err("bad-args", "要 sha 和 mode（revert 或 reset）");
+    }
+    match ops::rollback_to_commit(&root, &sha, &mode, &actor.id, &actor.name, &attr_dir(&st)) {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }

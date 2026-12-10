@@ -512,6 +512,9 @@ pub fn status(repo: &Path) -> Result<Value, String> {
         }
     }
 
+    let stashes = list_stashes(repo);
+    let stash_count = stashes.len();
+
     Ok(json!({
         "branch": branch,
         "upstream": upstream,
@@ -521,7 +524,54 @@ pub fn status(repo: &Path) -> Result<Value, String> {
         "unstaged": unstaged,
         "untracked": untracked,
         "dirty": !staged.is_empty() || !unstaged.is_empty() || !untracked.is_empty(),
+        "stashes": stashes,
+        "stashCount": stash_count,
     }))
+}
+
+/// 从 `git stash list` 的 subject 中提取搁置时所在分支名（`WIP on main: ...` / `On feat: ...`）。
+fn parse_stash_branch(subject: &str) -> String {
+    for prefix in ["WIP on ", "On "] {
+        if let Some(rest) = subject.strip_prefix(prefix) {
+            if let Some((branch, _)) = rest.split_once(':') {
+                let b = branch.trim();
+                if !b.is_empty() && b != "(no branch)" {
+                    return b.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// 当前仓库的临时搁置列表（按最新在前，空仓或无搁置返回空列表）。
+pub fn list_stashes(repo: &Path) -> Vec<Value> {
+    let Ok(raw) = git(
+        repo,
+        &[
+            "stash".to_string(),
+            "list".to_string(),
+            "--format=%gd%x1f%gs".to_string(),
+        ],
+    ) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let (r, msg) = line.split_once('\u{1f}')?;
+            let r = r.trim();
+            if r.is_empty() {
+                return None;
+            }
+            let message = msg.trim().to_string();
+            let branch = parse_stash_branch(&message);
+            Some(json!({
+                "ref": r,
+                "branch": branch,
+                "message": message,
+            }))
+        })
+        .collect()
 }
 
 /// 某次提交的改动内容（`git show`）。

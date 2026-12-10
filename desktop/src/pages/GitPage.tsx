@@ -20,6 +20,8 @@ import {
   fetchGitVersion,
   pickFolder,
   scanGitRepos,
+  stashGitPop,
+  stashGitPush,
 } from '../api/client';
 import type {
   GitAttributionBySha,
@@ -28,6 +30,7 @@ import type {
   GitHubStatus,
   GitRepo,
   GitScanResult,
+  GitStashEntry,
 } from '../api/types';
 import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../components/GitCanvas';
 import { GitHubLoginModal } from '../components/GitHubLoginModal';
@@ -45,6 +48,7 @@ import {
   MergeIntoCommitModal,
   MergeToModal,
   CompareCommitsModal,
+  RollbackModal,
   SyncDrawer,
   UncommittedDrawer,
   gitErrorText,
@@ -83,6 +87,8 @@ interface RepoData {
     branch: string;
     dirty: boolean;
     dirtyCount: number;
+    stashes: GitStashEntry[];
+    stashCount: number;
     ahead: number;
     behind: number;
     /** 上游分支；null = 还没推过（新分支首次推送靠它判断） */
@@ -132,7 +138,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
   // 交互态
   const [selected, setSelected] = useState<{ repo: string; sha: string } | null>(null);
   const [detail, setDetail] = useState<{ repo: string; sha: string; compact: boolean } | null>(null);
-  const [uncommitted, setUncommitted] = useState<string | null>(null);
+  const [uncommitted, setUncommitted] = useState<{ repo: string; action?: 'commit' | 'discard' } | null>(null);
+  const [rollback, setRollback] = useState<{ repo: string; sha: string; branch: string } | null>(null);
   const [conflict, setConflict] = useState<{ repo: string; source: string; target: string; files: string[] } | null>(null);
   const [repoAction, setRepoAction] = useState<'add' | 'scan' | 'clone' | null>(null);
   const [dropTarget, setDropTarget] = useState<{ repo: string; source: string; targets: string[]; fromSha: string; targetSha: string } | null>(null);
@@ -268,6 +275,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             branch: s.status.branch,
             dirty: s.status.dirty,
             dirtyCount: s.status.staged.length + s.status.unstaged.length + s.status.untracked.length,
+            stashes: s.status.stashes ?? [],
+            stashCount: s.status.stashCount ?? s.status.stashes?.length ?? 0,
             ahead: s.status.ahead,
             behind: s.status.behind,
             // ⚠️ 无上游（新分支还没推过）时 ahead/behind 恒为 0 —— 不能只靠 ahead 判断能不能推
@@ -580,6 +589,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
       branches: CanvasBranch[];
       dirty: boolean;
       dirtyCount: number;
+      stashes?: GitStashEntry[];
+      stashCount?: number;
       hasRemoteRefs: boolean;
       anchor?: RepoOrigin;
     }> = [];
@@ -597,6 +608,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
         branches: remoteKey === 'off' ? d.graph.branches.filter((branch) => !branch.remote) : d.graph.branches,
         dirty: d.status?.dirty ?? false,
         dirtyCount: d.status?.dirtyCount ?? 0,
+        stashes: d.status?.stashes ?? [],
+        stashCount: d.status?.stashCount ?? 0,
         hasRemoteRefs: remoteKey !== 'off' && d.graph.hasRemoteRefs,
         // 右键新建/添加时记下的世界 x ——「从右键位置向右展开」（定案第 1 节）
         anchor: anchors[r.path],
@@ -811,7 +824,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
     [repoData],
   );
 
-  const anyDrawer = detail || uncommitted || sync;
+  const anyDrawer = detail || uncommitted || sync || rollback;
 
   return (
     <div
@@ -1066,7 +1079,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             selectedCommit={selected}
             onSelect={(repo, sha) => setSelected({ repo, sha })}
             onOpenCommit={(repo, sha, compact = false) => setDetail({ repo, sha, compact })}
-            onOpenUncommitted={(repo) => { setDetail(null); setUncommitted(repo); }}
+            onOpenUncommitted={(repo, action) => { setDetail(null); setUncommitted({ repo, action }); }}
             onDragEnd={handleDragEnd}
             onCheckoutBranch={(repo, name) => {
               void (async () => {
@@ -1155,6 +1168,33 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             onMergeTo={(repo, branch) => setMergeTo({ repo, source: branch })}
             onCreateTag={lockedRepo && repoData.get(lockedRepo)?.graph?.canCreateTag
               ? (repo, sha) => setTagCreate({ repo, sha }) : undefined}
+            onStashPush={(repo) => {
+              void (async () => {
+                const res = await stashGitPush(repo);
+                if (!res.ok) {
+                  onNotify(`临时搁置失败：${gitErrorText(res.code, res.error)}`);
+                  return;
+                }
+                onNotify('已临时搁置工作区改动，节点已原位变灰');
+                await loadAll();
+              })();
+            }}
+            onStashPop={(repo, stashRef) => {
+              void (async () => {
+                const res = await stashGitPop(repo, stashRef);
+                if (!res.ok) {
+                  onNotify(`恢复搁置失败：${gitErrorText(res.code, res.error)}`);
+                  return;
+                }
+                onNotify('已恢复临时搁置的改动');
+                await loadAll();
+              })();
+            }}
+            onRollbackCommit={(repo, sha) => {
+              const branch = repoData.get(repo)?.status?.branch ?? '';
+              setDetail(null);
+              setRollback({ repo, sha, branch });
+            }}
             onNotify={onNotify}
           />
         </div>
@@ -1227,10 +1267,22 @@ export function GitPage({ navCollapsed, onNotify, bossName, members }: GitPagePr
             )}
             {uncommitted && (
               <UncommittedDrawer
-                repo={uncommitted}
-                actor={actorOf(uncommitted)}
+                repo={uncommitted.repo}
+                initialAction={uncommitted.action}
+                actor={actorOf(uncommitted.repo)}
                 onClose={() => setUncommitted(null)}
                 onCommitted={() => void loadAll()}
+                onNotify={onNotify}
+              />
+            )}
+            {rollback && (
+              <RollbackModal
+                repo={rollback.repo}
+                sha={rollback.sha}
+                branch={rollback.branch}
+                actor={actorOf(rollback.repo)}
+                onClose={() => setRollback(null)}
+                onDone={() => void loadAll()}
                 onNotify={onNotify}
               />
             )}

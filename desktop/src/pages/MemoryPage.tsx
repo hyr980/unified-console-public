@@ -1796,15 +1796,15 @@ export function MemoryPage({
           left: navCollapsed ? 96 : 244,
           // 与顶部切换岛同一水平线：切换岛在 top 48 上下，这里让两者顶部对齐
           top: 52,
-          width: metricsExpanded ? 268 : 'auto',
-          padding: metricsExpanded ? '11px 13px' : '7px 12px',
+          width: metricsExpanded ? 308 : 'auto',
+          padding: metricsExpanded ? '12px 14px' : '5px 10px 5px 12px',
           borderRadius: metricsExpanded ? 18 : 999,
           zIndex: 'var(--z-page-overlay)',
           pointerEvents: 'auto',
           display: 'flex',
           flexDirection: 'column',
-          gap: 9,
-          transition: 'left 0.26s var(--spring), width 0.24s var(--spring)',
+          gap: metricsExpanded ? 10 : 0,
+          transition: 'left 0.26s var(--spring), width 0.24s var(--spring), padding 0.22s var(--spring), border-radius 0.22s var(--spring)',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -1829,6 +1829,7 @@ export function MemoryPage({
               color: 'var(--text-primary)',
               background: 'transparent',
               cursor: 'pointer',
+              whiteSpace: 'nowrap',
             }}
             title={metricsExpanded ? '收起运行仪表盘' : '展开运行仪表盘'}
           >
@@ -1878,8 +1879,8 @@ export function MemoryPage({
                 className="mono"
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(3, 1fr)',
-                  gap: 6,
+                  gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                  gap: 7,
                 }}
               >
                 {[
@@ -1890,27 +1891,64 @@ export function MemoryPage({
                   <div
                     key={m.label}
                     style={{
-                      padding: '6px 7px',
+                      minWidth: 0,
+                      padding: '7px 8px',
                       borderRadius: 'var(--radius-sm)',
                       background: 'var(--surface-subtle)',
                       border: '1px solid var(--hairline)',
                       display: 'flex',
                       flexDirection: 'column',
-                      gap: 3,
+                      gap: 4,
                     }}
                   >
-                    <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{m.label}</span>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>{m.val}</span>
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        lineHeight: 1.2,
+                        color: 'var(--text-muted)',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {m.label}
+                    </span>
+                    <span
+                      title={m.val}
+                      style={{
+                        fontSize: 12,
+                        lineHeight: 1.25,
+                        fontWeight: 600,
+                        fontVariantNumeric: 'tabular-nums',
+                        color: 'var(--text-primary)',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {m.val}
+                    </span>
                   </div>
                 ))}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-secondary)' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    fontSize: 11,
+                    lineHeight: 1.3,
+                    color: 'var(--text-secondary)',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
                   <span>沉降红线 &lt;{sinkPct}% · 缓冲进度</span>
                   <span
                     className="mono"
                     style={{
+                      flexShrink: 0,
+                      fontVariantNumeric: 'tabular-nums',
                       color:
                         runtimeMetrics.bufferTotal >= runtimeMetrics.refineNoteCount
                           ? 'var(--accent-red)'

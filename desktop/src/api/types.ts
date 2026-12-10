@@ -312,6 +312,12 @@ export interface GitStatusEntry {
   status?: string;
 }
 
+export interface GitStashEntry {
+  ref: string;
+  branch: string;
+  message: string;
+}
+
 export interface GitStatus {
   branch: string;
   upstream: string | null;
@@ -321,6 +327,8 @@ export interface GitStatus {
   unstaged: GitStatusEntry[];
   untracked: GitStatusEntry[];
   dirty: boolean;
+  stashes?: GitStashEntry[];
+  stashCount?: number;
 }
 
 export interface GitShow {
@@ -416,6 +424,34 @@ export interface GitCommitResult {
   short: string;
   branch: string;
   paths: string[];
+}
+
+export interface GitDiscardResult {
+  discarded: string[];
+  remainingDirty: boolean;
+}
+
+export interface GitStashPushResult {
+  stashed: boolean;
+  branch: string;
+  stashCount: number;
+  stashes: GitStashEntry[];
+}
+
+export interface GitStashPopResult {
+  restored: boolean;
+  branch: string;
+  stashCount: number;
+  stashes: GitStashEntry[];
+}
+
+export interface GitRollbackResult {
+  mode: 'revert' | 'reset';
+  branch: string;
+  before: string;
+  after: string;
+  short: string;
+  target: string;
 }
 
 export interface GitBranchCreateResult {

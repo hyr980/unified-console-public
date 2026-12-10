@@ -2631,6 +2631,137 @@ export async function mergeGitIntoCommit(
   };
 }
 
+/** 按文件丢弃未提交改动（必须显式传 paths 与 confirm:true，不默认全丢） */
+export async function discardGitChanges(
+  repo: string,
+  paths: string[],
+): Promise<{ ok: boolean; result?: import('./types').GitDiscardResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    discarded?: string[];
+    remainingDirty?: boolean;
+  }>('git', '/api/discard', {
+    method: 'POST',
+    body: { repo, paths, confirm: true },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, ...gitError(res) };
+  }
+  return {
+    ok: true,
+    result: {
+      discarded: res.data?.discarded ?? paths,
+      remainingDirty: Boolean(res.data?.remainingDirty),
+    },
+  };
+}
+
+/** 临时搁置当前工作区改动（git stash push -u） */
+export async function stashGitPush(
+  repo: string,
+  message?: string,
+): Promise<{ ok: boolean; result?: import('./types').GitStashPushResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    stashed?: boolean;
+    branch?: string;
+    stashCount?: number;
+    stashes?: import('./types').GitStashEntry[];
+  }>('git', '/api/stash/push', {
+    method: 'POST',
+    body: message ? { repo, message } : { repo },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, ...gitError(res) };
+  }
+  return {
+    ok: true,
+    result: {
+      stashed: Boolean(res.data?.stashed),
+      branch: res.data?.branch ?? '',
+      stashCount: res.data?.stashCount ?? 0,
+      stashes: res.data?.stashes ?? [],
+    },
+  };
+}
+
+/** 恢复临时搁置的改动（git stash pop） */
+export async function stashGitPop(
+  repo: string,
+  stashRef?: string,
+): Promise<{ ok: boolean; result?: import('./types').GitStashPopResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    restored?: boolean;
+    branch?: string;
+    stashCount?: number;
+    stashes?: import('./types').GitStashEntry[];
+  }>('git', '/api/stash/pop', {
+    method: 'POST',
+    body: stashRef ? { repo, stashRef } : { repo },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, ...gitError(res) };
+  }
+  return {
+    ok: true,
+    result: {
+      restored: Boolean(res.data?.restored),
+      branch: res.data?.branch ?? '',
+      stashCount: res.data?.stashCount ?? 0,
+      stashes: res.data?.stashes ?? [],
+    },
+  };
+}
+
+/** 退回到指定历史提交：明确区分「生成新提交（revert）」与「恢复当时提交（reset）」 */
+export async function rollbackGitCommit(
+  repo: string,
+  sha: string,
+  mode: 'revert' | 'reset',
+  agentId: string,
+  agentName: string,
+): Promise<{ ok: boolean; result?: import('./types').GitRollbackResult; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    code?: string;
+    error?: string;
+    mode?: 'revert' | 'reset';
+    branch?: string;
+    before?: string;
+    after?: string;
+    short?: string;
+    target?: string;
+  }>('git', '/api/rollback', {
+    method: 'POST',
+    body: { repo, sha, mode, confirm: true, agentId, agentName },
+    timeoutMs: 120000,
+  });
+  if (!res.ok || res.data?.ok === false) {
+    return { ok: false, ...gitError(res) };
+  }
+  return {
+    ok: true,
+    result: {
+      mode: res.data?.mode ?? mode,
+      branch: res.data?.branch ?? '',
+      before: res.data?.before ?? '',
+      after: res.data?.after ?? sha,
+      short: res.data?.short ?? sha.slice(0, 7),
+      target: res.data?.target ?? sha,
+    },
+  };
+}
+
 /**
  * 复制**单个提交**到某个历史提交上（真 cherry-pick，定案 #4752）。
  *

@@ -2582,6 +2582,257 @@ pub fn remote_only_shas(repo: &Path) -> HashSet<String> {
     remote.difference(&local).cloned().collect()
 }
 
+// ---------------------------------------------------------------- 丢弃 / 搁置 / 退回
+
+/// 校验 `stash@{N}` 引用格式，挡住以 `-` 开头或含非法字符的参数注入。
+fn valid_stash_ref(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("stash@{") else {
+        return false;
+    };
+    let Some(num) = rest.strip_suffix('}') else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 按文件丢弃工作区未提交改动（《节点专项说明》第 3 节）。
+///
+/// 约束：
+///   · 不默认全丢：`paths` 为空直接报错；每个路径必须经 `safe_relpath` 校验；
+///   · 丢弃后仍有未提交改动时保留未提交节点，已提交历史不动；
+///   · 未跟踪文件直接删除；已跟踪文件按 HEAD 还原工作区与暂存区（空仓则取消暂存并删除）。
+pub fn discard_paths(repo: &Path, paths: &[String]) -> Result<Value, String> {
+    if paths.is_empty() {
+        return Err("要 paths（至少要勾一个要丢弃的文件）—— 不默认全丢".to_string());
+    }
+    let mut rel: Vec<String> = Vec::new();
+    for p in paths {
+        let r = safe_relpath(repo, p)?;
+        if !rel.contains(&r) {
+            rel.push(r);
+        }
+    }
+
+    let untracked_vec = untracked_among(repo, &rel)?;
+    let untracked_set: HashSet<String> = untracked_vec.iter().cloned().collect();
+    let tracked: Vec<String> = rel
+        .iter()
+        .filter(|p| !untracked_set.contains(*p))
+        .cloned()
+        .collect();
+
+    let has_head = resolve_commit(repo, "HEAD").is_ok();
+    if !tracked.is_empty() {
+        if has_head {
+            let mut args = vec![a("checkout"), a("HEAD"), a("--")];
+            args.extend(tracked.iter().cloned());
+            run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+        } else {
+            let mut args = vec![a("rm"), a("-f"), a("-r"), a("--")];
+            args.extend(tracked.iter().cloned());
+            run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+        }
+    }
+
+    for p in &untracked_vec {
+        let full = repo.join(p);
+        if full.is_dir() {
+            std::fs::remove_dir_all(&full).map_err(|e| format!("删除未跟踪目录失败（{p}）：{e}"))?;
+        } else if full.exists() {
+            std::fs::remove_file(&full).map_err(|e| format!("删除未跟踪文件失败（{p}）：{e}"))?;
+        }
+    }
+
+    let st = git::status(repo).unwrap_or_else(|_| json!({ "dirty": false }));
+    Ok(json!({
+        "discarded": rel,
+        "remainingDirty": st["dirty"].as_bool().unwrap_or(false),
+    }))
+}
+
+/// 临时搁置当前工作区改动（含未跟踪文件 `git stash push -u`）。
+pub fn stash_push(repo: &Path, message: Option<&str>) -> Result<Value, String> {
+    let in_progress = conflict_operation_kind(repo);
+    if !in_progress.is_empty() {
+        return Err(format!(
+            "conflict-pending\u{1f}当前有未完成的{}冲突，请先解决或取消后再搁置",
+            if in_progress == "cherry-pick" { "复制" } else { "合并" }
+        ));
+    }
+    if resolve_commit(repo, "HEAD").is_err() {
+        return Err("空仓库尚无首次提交，无法临时搁置改动".to_string());
+    }
+    if !is_dirty(repo)? {
+        return Err("工作区没有可搁置的未提交改动".to_string());
+    }
+
+    let branch = current_branch(repo).unwrap_or_default();
+    let msg = message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            if branch.is_empty() {
+                "UC 临时搁置".to_string()
+            } else {
+                format!("UC 临时搁置（{branch}）")
+            }
+        });
+
+    let out = run_with_timeout(
+        repo,
+        &[a("stash"), a("push"), a("-u"), a("-m"), msg],
+        WRITE_TIMEOUT_SECS,
+    )?;
+    if out.contains("No local changes to save") {
+        return Err("工作区没有可搁置的未提交改动".to_string());
+    }
+
+    let stashes = git::list_stashes(repo);
+    Ok(json!({
+        "stashed": true,
+        "branch": branch,
+        "stashCount": stashes.len(),
+        "stashes": stashes,
+    }))
+}
+
+/// 恢复临时搁置的改动（`git stash pop`）。
+pub fn stash_pop(repo: &Path, stash_ref: Option<&str>) -> Result<Value, String> {
+    let in_progress = conflict_operation_kind(repo);
+    if !in_progress.is_empty() {
+        return Err("conflict-pending\u{1f}当前有未完成的冲突，请先处理后再恢复搁置".to_string());
+    }
+    let stashes_before = git::list_stashes(repo);
+    if stashes_before.is_empty() {
+        return Err("当前仓库没有可恢复的临时搁置".to_string());
+    }
+
+    let mut args = vec![a("stash"), a("pop")];
+    if let Some(r) = stash_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_stash_ref(r) {
+            return Err(format!("搁置引用不合法：{r}"));
+        }
+        args.push(r.to_string());
+    }
+
+    if let Err(e) = run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS) {
+        let low = e.to_lowercase();
+        if low.contains("conflict") || low.contains("merge") {
+            return Err(format!("stash-conflict\u{1f}恢复搁置时出现冲突，请先检查工作区：{e}"));
+        }
+        return Err(e);
+    }
+
+    let branch = current_branch(repo).unwrap_or_default();
+    let stashes = git::list_stashes(repo);
+    Ok(json!({
+        "restored": true,
+        "branch": branch,
+        "stashCount": stashes.len(),
+        "stashes": stashes,
+    }))
+}
+
+/// 退回到指定历史提交（《节点专项说明》第 3 节）。
+///
+/// 明确区分两种模式：
+///   · `revert`（生成新提交）：保留全部已有历史，在当前分支末端用 `git commit-tree <target>^{tree} -p HEAD`
+///     生成一笔与目标提交内容完全一致的新提交并记录署名；
+///   · `reset`（恢复当时提交）：直接将当前分支指针移回目标提交（`git reset --hard <target>`）。
+///
+/// 两种模式均要求工作区干净且无未完成冲突，绝不悄悄丢弃未提交改动。
+pub fn rollback_to_commit(
+    repo: &Path,
+    target_sha: &str,
+    mode: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    let in_progress = conflict_operation_kind(repo);
+    if !in_progress.is_empty() {
+        return Err("conflict-pending\u{1f}当前有未完成的冲突，请先完成或取消后再退回".to_string());
+    }
+    if is_dirty(repo)? {
+        return Err("dirty-worktree\u{1f}当前有未提交改动，请先提交、搁置或丢弃后再退回".to_string());
+    }
+    let branch = current_branch(repo)?;
+    if branch.is_empty() {
+        return Err("当前是 detached HEAD，先切到分支再执行退回".to_string());
+    }
+    let sha_trimmed = target_sha.trim();
+    if !is_sha(sha_trimmed) {
+        return Err(format!("不是合法的提交号：{target_sha}"));
+    }
+    let target = resolve_commit(repo, sha_trimmed)?;
+    let head = resolve_commit(repo, "HEAD")?;
+    if target == head {
+        return Err("当前分支已经停在这次提交上，无需退回".to_string());
+    }
+    let target_short: String = target.chars().take(7).collect();
+
+    match mode {
+        "revert" => {
+            let msg = format!("退回到 {target_short}（保留历史）");
+            let new_sha = run_with_timeout(
+                repo,
+                &[
+                    a("commit-tree"),
+                    format!("{target}^{{tree}}"),
+                    a("-p"),
+                    head.clone(),
+                    a("-m"),
+                    msg.clone(),
+                ],
+                WRITE_TIMEOUT_SECS,
+            )?
+            .trim()
+            .to_string();
+            if !is_sha(&new_sha) {
+                return Err(format!("生成退回提交失败：{new_sha}"));
+            }
+            run_with_timeout(repo, &[a("reset"), a("--hard"), new_sha.clone()], WRITE_TIMEOUT_SECS)?;
+            let short = git::git(repo, &[a("rev-parse"), a("--short"), a("HEAD")])
+                .unwrap_or_else(|_| new_sha.chars().take(7).collect());
+            let rec = attribution::commit_record(
+                &repo.to_string_lossy(),
+                agent_id,
+                agent_name,
+                &new_sha,
+                &branch,
+                &msg,
+            );
+            attribution::append_for_repo(
+                attr_dir,
+                &repo.to_string_lossy(),
+                &attribution::attach_account(rec.clone(), &gh::current_login_cached()),
+            )?;
+            Ok(json!({
+                "mode": "revert",
+                "branch": branch,
+                "before": head,
+                "after": new_sha,
+                "short": short,
+                "target": target,
+                "attribution": rec,
+            }))
+        }
+        "reset" => {
+            run_with_timeout(repo, &[a("reset"), a("--hard"), target.clone()], WRITE_TIMEOUT_SECS)?;
+            Ok(json!({
+                "mode": "reset",
+                "branch": branch,
+                "before": head,
+                "after": target,
+                "short": target_short,
+                "target": target,
+            }))
+        }
+        other => Err(format!("不支持的退回模式：{other}（请选 revert 或 reset）")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

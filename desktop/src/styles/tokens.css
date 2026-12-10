@@ -108,6 +108,17 @@
   --locked-bg: rgba(91, 157, 249, 0.06);
   --locked-border: rgba(91, 157, 249, 0.22);
   --locked-badge-bg: rgba(91, 157, 249, 0.12);
+
+  /* Git Canvas Orthogonal Visual System (Obsidian Dark) */
+  --git-sync-synced: #34d399;
+  --git-sync-local: #f59e0b;
+  --git-sync-remote: #38bdf8;
+  --git-sync-diverged: #fb7185;
+  --git-sync-offline: #94a3b8;
+  --git-node-stash: #71717a;
+  --git-edge-base: rgba(148, 163, 184, 0.46);
+  --git-edge-active: rgba(226, 232, 240, 0.92);
+  --git-edge-merged: rgba(148, 163, 184, 0.62);
 }
 
 :root[data-theme="light"] {
@@ -181,4 +192,15 @@
   --locked-bg: rgba(37, 99, 235, 0.06);
   --locked-border: rgba(37, 99, 235, 0.24);
   --locked-badge-bg: rgba(37, 99, 235, 0.12);
+
+  /* Git Canvas Orthogonal Visual System (Daylight Light) */
+  --git-sync-synced: #059669;
+  --git-sync-local: #d97706;
+  --git-sync-remote: #0284c7;
+  --git-sync-diverged: #e11d48;
+  --git-sync-offline: #475569;
+  --git-node-stash: #94a3b8;
+  --git-edge-base: rgba(71, 85, 105, 0.38);
+  --git-edge-active: rgba(15, 23, 42, 0.86);
+  --git-edge-merged: rgba(71, 85, 105, 0.54);
 }

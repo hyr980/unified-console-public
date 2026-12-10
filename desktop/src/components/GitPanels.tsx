@@ -6,6 +6,7 @@ import {
   commitGit,
   createGitBranch,
   createGitTag,
+  discardGitChanges,
   fetchGitDiff,
   fetchGitDiffBetween,
   fetchGitFile,
@@ -20,6 +21,8 @@ import {
   pullGit,
   pushGit,
   resolveGitMerge,
+  rollbackGitCommit,
+  stashGitPush,
   type GitErrorCode,
 } from '../api/client';
 import type { GitAttributionBySha, GitBranchStatus, GitShow, GitStatus } from '../api/types';
@@ -583,6 +586,7 @@ export function UncommittedDrawer({
   repo,
   actor,
   identityPending,
+  initialAction = 'commit',
   onClose,
   onCommitted,
   onNotify,
@@ -591,6 +595,8 @@ export function UncommittedDrawer({
   actor?: PanelActor;
   /** 身份还在认（别急着报「没有成员卡」） */
   identityPending?: boolean;
+  /** 右键未提交节点直接选「丢弃改动」时高亮提示 */
+  initialAction?: 'commit' | 'discard';
   onClose: () => void;
   onCommitted: () => void;
   onNotify: (msg: string) => void;
@@ -602,10 +608,22 @@ export function UncommittedDrawer({
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [discarding, setDiscarding] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [stashing, setStashing] = useState(false);
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState<{ path: string; patch: string; truncated: boolean } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const diffSeqRef = useRef(0);
+
+  const reloadStatus = async () => {
+    const res = await fetchGitStatus(repo);
+    if (!res.ok || !res.status) {
+      setError(res.error ?? '读状态失败');
+      return;
+    }
+    setStatus(res.status);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -666,7 +684,8 @@ export function UncommittedDrawer({
     setFileDiff({ path, patch: res.diff.patch || '（没有文本差异）', truncated: res.diff.truncated });
   };
 
-  const canSubmit = !!actor && checked.size > 0 && message.trim().length > 0 && !submitting;
+  const busy = submitting || discarding || stashing;
+  const canSubmit = !!actor && checked.size > 0 && message.trim().length > 0 && !busy;
 
   const submit = async () => {
     if (!canSubmit || !actor) return;
@@ -684,9 +703,62 @@ export function UncommittedDrawer({
     onClose();
   };
 
+  const runDiscard = async () => {
+    if (checked.size === 0 || busy) return;
+    setDiscarding(true);
+    const res = await discardGitChanges(repo, [...checked]);
+    setDiscarding(false);
+    if (!res.ok) {
+      onNotify(`丢弃失败：${res.error ?? '未知错误'}`);
+      return;
+    }
+    const count = res.result?.discarded.length ?? checked.size;
+    setChecked(new Set());
+    setConfirmDiscard(false);
+    setOpenFile(null);
+    setFileDiff(null);
+    onCommitted();
+    if (res.result?.remainingDirty) {
+      onNotify(`已丢弃 ${count} 个文件的改动，其余未提交改动已保留`);
+      await reloadStatus();
+    } else {
+      onNotify(`已丢弃全部选中改动（${count} 个文件），工作区已清空`);
+      onClose();
+    }
+  };
+
+  const runStash = async () => {
+    if (busy || allFiles.length === 0) return;
+    setStashing(true);
+    const res = await stashGitPush(repo);
+    setStashing(false);
+    if (!res.ok) {
+      onNotify(`临时搁置失败：${res.error ?? '未知错误'}`);
+      return;
+    }
+    onNotify('已临时搁置工作区改动，原位节点已变灰，点此可随时恢复');
+    onCommitted();
+    onClose();
+  };
+
   return (
-    <GitModal title="未提交改动" badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={460}>
+    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={460}>
       {!actor && <NoIdentityNotice pending={identityPending} />}
+      {initialAction === 'discard' && (
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 'var(--radius-sm)',
+            background: 'var(--accent-red-soft)',
+            border: '1px solid var(--accent-red)',
+            fontSize: 12,
+            color: 'var(--text-primary)',
+            lineHeight: 1.5,
+          }}
+        >
+          先勾选要丢弃的文件，再点「丢弃已选」并二次确认。丢弃后若还有改动会保留未提交节点，已提交历史不受影响。
+        </div>
+      )}
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读工作区…</div>}
       {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
       {status && !loading && (
@@ -788,9 +860,58 @@ export function UncommittedDrawer({
             />
           </div>
 
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="ghost-btn" onClick={onClose} style={{ flex: 1 }}>
-              取消
+          {confirmDiscard && checked.size > 0 && (
+            <Card>
+              <div style={{ fontSize: 12.5, color: 'var(--text-primary)', lineHeight: 1.55 }}>
+                确认丢弃已勾选的 <strong>{checked.size}</strong> 个文件的未提交改动？未跟踪文件将被直接删除，此操作不可撤销；已提交历史不受影响。
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={discarding}
+                  onClick={() => setConfirmDiscard(false)}
+                  style={{ flex: 1 }}
+                >
+                  再想想
+                </button>
+                <button
+                  type="button"
+                  className="primary-btn"
+                  disabled={discarding}
+                  aria-busy={discarding}
+                  onClick={() => void runDiscard()}
+                  style={{
+                    flex: 1,
+                    background: 'var(--accent-red)',
+                    borderColor: 'var(--accent-red)',
+                  }}
+                >
+                  {discarding ? '丢弃中…' : `确认丢弃 ${checked.size} 个文件`}
+                </button>
+              </div>
+            </Card>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={busy || allFiles.length === 0}
+              aria-busy={stashing}
+              onClick={() => void runStash()}
+              title="将当前未提交改动临时收起，节点原位变灰，切回分支可随时恢复"
+            >
+              {stashing ? '搁置中…' : '临时搁置'}
+            </button>
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={busy || checked.size === 0}
+              onClick={() => setConfirmDiscard(true)}
+              style={checked.size > 0 ? { color: 'var(--accent-red)', borderColor: 'var(--accent-red)' } : undefined}
+            >
+              丢弃已选{checked.size > 0 ? ` (${checked.size})` : ''}
             </button>
             <button
               type="button"
@@ -798,7 +919,7 @@ export function UncommittedDrawer({
               disabled={!canSubmit}
               aria-busy={submitting}
               onClick={() => void submit()}
-              style={{ flex: 2 }}
+              style={{ flex: 1 }}
             >
               {submitting ? '提交中…' : `提交 ${checked.size} 个文件（不推送）`}
             </button>
@@ -2339,6 +2460,129 @@ export function MergeToModal({
           style={{ flex: 2 }}
         >
           {working ? '合并中…' : '合并'}
+        </button>
+      </div>
+    </GitModal>
+  );
+}
+
+// ── 退回到历史提交（明确区分「生成新提交」与「恢复当时提交」）───────────────
+
+export function RollbackModal({
+  repo,
+  sha,
+  branch,
+  actor,
+  onClose,
+  onDone,
+  onNotify,
+}: {
+  repo: string;
+  sha: string;
+  branch: string;
+  actor?: PanelActor;
+  onClose: () => void;
+  onDone: () => void;
+  onNotify: (msg: string) => void;
+}) {
+  const [mode, setMode] = useState<'revert' | 'reset'>('revert');
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const short = sha.slice(0, 7);
+
+  const run = async () => {
+    if (!actor || working) return;
+    setWorking(true);
+    setError(null);
+    const res = await rollbackGitCommit(repo, sha, mode, actor.id, actor.name);
+    setWorking(false);
+    if (!res.ok) {
+      setError(gitErrorText(res.code, res.error));
+      return;
+    }
+    if (mode === 'revert') {
+      onNotify(`已在 ${branch || '当前分支'} 生成新提交 ${res.result?.short ?? ''}（内容退回至 ${short}，历史保留）`);
+    } else {
+      onNotify(`已将 ${branch || '当前分支'} 指针恢复至提交 ${short}`);
+    }
+    onDone();
+    onClose();
+  };
+
+  const optionStyle = (active: boolean, danger = false): React.CSSProperties => ({
+    width: '100%',
+    textAlign: 'left',
+    padding: '10px 12px',
+    borderRadius: 'var(--radius-sm)',
+    background: active ? (danger ? 'var(--accent-red-soft)' : 'var(--surface-chip-active)') : 'var(--surface-subtle)',
+    border: `1px solid ${active ? (danger ? 'var(--accent-red)' : 'var(--accent-blue)') : 'var(--hairline)'}`,
+    cursor: 'pointer',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  });
+
+  return (
+    <GitModal
+      title="退回到这次提交"
+      badge={short}
+      badgeTone={mode === 'reset' ? 'amber' : 'blue'}
+      subtitle={`当前分支：${branch || '（未命名）'}`}
+      onClose={onClose}
+      dismissable={!working}
+      width={460}
+    >
+      {!actor && <NoIdentityNotice />}
+      <div style={{ fontSize: 12, color: 'var(--text-secondary)', lineHeight: 1.55 }}>
+        目标提交：<span className="mono" style={{ color: 'var(--text-primary)' }}>{sha}</span>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <button type="button" style={optionStyle(mode === 'revert')} onClick={() => setMode('revert')}>
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+            生成新提交（推荐，保留历史）
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            保留当前分支的所有历史记录，在末端新增一笔内容与 {short} 完全一致的真实提交，适合已推送或协作分支。
+          </div>
+        </button>
+
+        <button type="button" style={optionStyle(mode === 'reset', true)} onClick={() => setMode('reset')}>
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: mode === 'reset' ? 'var(--accent-red)' : 'var(--text-primary)' }}>
+            恢复当时提交（移动分支指针）
+          </div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+            直接把 {branch || '当前分支'} 退回到 {short}（git reset --hard），该节点之后的提交将不再留在这条分支线上。
+          </div>
+        </button>
+      </div>
+
+      {error && (
+        <div style={{ fontSize: 12, color: 'var(--accent-red)', lineHeight: 1.5 }}>
+          {error}
+        </div>
+      )}
+
+      <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
+        <button type="button" className="ghost-btn" disabled={working} onClick={onClose} style={{ flex: 1 }}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="primary-btn"
+          disabled={!actor || working}
+          aria-busy={working}
+          onClick={() => void run()}
+          style={{
+            flex: 2,
+            ...(mode === 'reset' ? { background: 'var(--accent-red)', borderColor: 'var(--accent-red)' } : {}),
+          }}
+        >
+          {working
+            ? '执行中…'
+            : mode === 'revert'
+              ? `确认生成退回提交（回到 ${short}）`
+              : `确认恢复到当时提交 ${short}`}
         </button>
       </div>
     </GitModal>
