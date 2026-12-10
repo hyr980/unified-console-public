@@ -11,6 +11,7 @@ import type {
   GitFetchResult,
   GitFile,
   GitGraph,
+  GitHubCommitDetail,
   GitHubIssue,
   GitHubLoginSession,
   GitHubPr,

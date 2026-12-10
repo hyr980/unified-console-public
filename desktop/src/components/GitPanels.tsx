@@ -1353,7 +1353,7 @@ export function MergeConfirmModal({
     onClose();
   };
 
-  const { closing, close: handleClose } = useExitClose(onClose);
+  const { closing, requestClose: handleClose } = useExitClose(onClose);
 
   const confirm = async () => {
     if (!actor || working) return;
@@ -1502,7 +1502,7 @@ export function BranchCreateModal({
   const [name, setName] = useState('');
   const [working, setWorking] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const { closing, close: handleClose } = useExitClose(onClose);
+  const { closing, requestClose: handleClose } = useExitClose(onClose);
 
   useEffect(() => {
     inputRef.current?.focus();
