@@ -65,8 +65,18 @@ function GitHubLoginDialog({
   }, []);
 
   // 轮询登录结果：pending 时每 2 秒问一次
+  //
+  // ⚠️ 2026-12-11 复审（L1）：依赖不能是整个 `session` 对象 —— 每次轮询 `setSession`
+  //    都会产生新引用，effect 跟着每 2 秒拆一次、重建一次定时器（白白抖动）。
+  //    只盯 `state`；回调放 ref，避免把它也拖进依赖。
+  const sessionState = session?.state ?? 'none';
+  const onLoggedInRef = useRef(onLoggedIn);
   useEffect(() => {
-    if (!session || session.state !== 'pending') {
+    onLoggedInRef.current = onLoggedIn;
+  }, [onLoggedIn]);
+
+  useEffect(() => {
+    if (sessionState !== 'pending') {
       stopPoll();
       return;
     }
@@ -77,12 +87,12 @@ function GitHubLoginDialog({
         setSession(r.session);
         if (r.session.state === 'done') {
           stopPoll();
-          onLoggedIn(r.session.login ?? '');
+          onLoggedInRef.current(r.session.login ?? '');
         }
       })();
     }, 2000);
     return stopPoll;
-  }, [session, stopPoll, onLoggedIn]);
+  }, [sessionState, stopPoll]);
 
   /**
    * 关闭引导：**还在等授权就顺手取消**。

@@ -317,8 +317,11 @@ export function MediaPage({ navCollapsed, media, services, onRefreshServices, on
                 却提示「已退出 B 站账号」—— 纯假装。实测 console-bili 的路由表里
                 只有 /api/login/qr 和 /api/login/poll，**没有登出接口**，登录态只能
                 靠扫码重新获取。所以登录态一律以后端为准：登录走扫码弹窗，
-                「退出」不提供假按钮，改为说明。 */}
-            <button type="button" className="ghost-btn" disabled={!biliReady || !media.bili.enabled || !media.bili.login} onClick={() => void openQrModal('bili')}>
+                「退出」不提供假按钮，改为说明。
+                ⚠️ 2026-12-11 复审（M1）：单独的 `login` 开关已经从界面撤掉，
+                这里也不再拿它当禁用条件 —— 否则历史上关过它的人会永远点不动扫码。
+                能不能登录只看「服务就绪 + B 站功能总开关」。 */}
+            <button type="button" className="ghost-btn" disabled={!biliReady || !media.bili.enabled} onClick={() => void openQrModal('bili')}>
               <QrCode size={14} strokeWidth={1.8} aria-hidden />
               {media.bili.loggedIn ? '切换账号' : '扫码登录'}
             </button>
@@ -418,7 +421,7 @@ export function MediaPage({ navCollapsed, media, services, onRefreshServices, on
             <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
               {media.douyin.authorized ? `已授权 · ${media.douyin.nick}` : '未授权'}
             </span>
-            <button className="ghost-btn" disabled={!douyinReady || !media.douyin.switches.enabled || !media.douyin.switches.login} onClick={() => void openQrModal('douyin')}>
+            <button className="ghost-btn" disabled={!douyinReady || !media.douyin.switches.enabled} onClick={() => void openQrModal('douyin')}>
               <QrCode size={14} strokeWidth={1.8} />
               扫码授权
             </button>

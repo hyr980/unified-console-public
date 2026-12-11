@@ -72,6 +72,9 @@ pub struct BackendState {
     pub config: Mutex<InstanceConfig>,
     pub client: reqwest::Client,
     pub workspace_root: PathBuf,
+    /// 拉起控制面的串行锁：开屏阶段可能被并发触发两次（开发态 StrictMode 双挂载、
+    /// 用户快速重播开屏），没锁就会同时 spawn 两个 supervisor。
+    pub ensure_lock: tokio::sync::Mutex<()>,
 }
 
 fn find_workspace_root() -> PathBuf {
@@ -212,6 +215,9 @@ fn resolve_workspace_paths(state: tauri::State<'_, BackendState>) -> Result<Work
 
 #[tauri::command]
 async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Result<(), String> {
+    // ⚠️ 2026-12-11 复审（M3）：先拿串行锁 —— 没锁时两次并发进来都会看到「没在跑」，
+    //    各 spawn 一个 supervisor（第二个端口抢占失败，日志里只剩看不懂的错）。
+    let _serial = state.ensure_lock.lock().await;
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let base = format!("http://127.0.0.1:{}", cfg.control_port);
     let is_supervisor = || async {
@@ -258,7 +264,9 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
             if std::time::Instant::now() >= deadline {
                 return Err("控制面启动后未能连通".into());
             }
-            std::thread::sleep(Duration::from_millis(150));
+            // ⚠️ 2026-12-11 复审（M3）：`async fn` 里不能 `std::thread::sleep` ——
+            //    那会把 Tokio worker 线程整段堵住（最多 5 秒的等待窗口）。
+            tokio::time::sleep(Duration::from_millis(150)).await;
         }
     }
     // The new Supervisor starts the core services itself. Re-ensure a running
@@ -1150,7 +1158,7 @@ async fn win_quit(
         .json(&serde_json::json!({ "id": lease_id }))
         .send()
         .await;
-    app.state::<audio_reactive::AudioReactiveState>().stop();
+    app.state::<audio_reactive::AudioReactiveState>().stop_detached();
     app.exit(0);
     Ok(())
 }
@@ -1424,6 +1432,7 @@ pub fn run() {
             config: Mutex::new(cfg),
             client,
             workspace_root,
+            ensure_lock: tokio::sync::Mutex::new(()),
         })
         .manage(audio_reactive::AudioReactiveState::new())
         .on_window_event(|window, event| {
@@ -1442,7 +1451,9 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        window.state::<audio_reactive::AudioReactiveState>().stop();
+                        // 关窗路径在 UI 线程上：只置退出标志，**不要 join**
+                        // （声卡驱动的 COM 调用卡住时会把主线程一起拖死，窗口关不掉）
+                        window.state::<audio_reactive::AudioReactiveState>().signal_stop();
                         #[cfg(desktop)]
                         if let Some(tray_win) = window.app_handle().get_webview_window("tray-menu") {
                             let _ = tray_win.close();

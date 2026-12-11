@@ -25,6 +25,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 base64 = "0.22"
+# 只要 sync（拉起控制面的串行锁）和 time（异步等待探活）。tauri 自己已依赖 tokio，
+# 这里声明直接依赖不会再拉一份运行时，只是把这两个 feature 打开。
+tokio = { version = "1", features = ["sync", "time"] }
 
 # 原生文件夹选择器（Git 板块「选择文件夹」按钮）。
 #

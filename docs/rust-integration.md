@@ -39,6 +39,8 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 
 在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面以 `CREATE_NO_WINDOW` 自动托管同目录的服务程序（不弹出命令行窗口）；只要从未收到过任何 `host`/`desktop` 租约，手工裸起的控制面会保持运行，一旦有过租约并在全数释放或过期后持续 45 秒无新租约则自动停服。联调时保持可选媒体服务默认关闭；需要验收启停或版本检测时，使用隔离实例和模拟 CLI，不沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
 
+**直接调 Git 接口时的凭条**（2026-12-11 起）：`console-git` 的所有非 GET 请求都要带 `x-console-internal`，凭条取自 `<数据根>/control/internal.token`（控制面启动时由 `mint_internal_token` 生成）。所以用 `curl` 或脚本直接打 `/api/repos/add`、`/api/commit`、`/api/push` 会被拒成 `401 need-internal` —— 要么把这个头带上，要么换一个**还没有 `internal.token` 的全新数据根**（那种情况下服务按单机模式放行写请求，集成测试就是这么跑的）。桌面端 `backend_request` 与 `console-mcp` 的 `git_call` 都会自动带，不需要手工处理。`clone` 还只接受远端地址（`https`/`http`/`ssh`/`git` 与 `user@host:repo`），本地目录请用「添加已有仓库」。
+
 ## Tauri 桌面端联调
 
 1. `desktop/` 已入仓，按[部署指南](deploy.md#3-桌面端与插件)构建。不提交 `node_modules/`、`dist/`、`target/`、真实配置或本地数据。

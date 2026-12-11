@@ -1963,6 +1963,8 @@ export function gitErrorText(code?: GitErrorCode, error?: string): string {
       return '还有一笔合并/复制没解完，先完成或取消它。';
     case 'merge-commit':
       return '这是合并提交，复制它要先指定主线，UC 现在不做这件事。';
+    case 'need-internal':
+      return '这个操作只接受 UC 自己的请求（本机凭条不对）—— 多半是数据目录和控制面对不上，重启 UC 再试。';
     default:
       return error ?? '未知错误';
   }

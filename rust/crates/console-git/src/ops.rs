@@ -1658,6 +1658,54 @@ pub fn merge_finish(
 
 // ---------------------------------------------------------------- 远端
 
+/// 克隆地址的协议白名单：只放行 `https://` / `http://` / `ssh://` / `git://`
+/// 和 scp 写法 `user@host:owner/repo`。
+///
+/// 明确拒绝：UNC（`\\host\share`）、`file://`、`ext::`、盘符路径与普通本地路径。
+/// 理由不是"本地路径用不了"，而是 clone 的入参是可被脚本直接喂进来的字符串，
+/// 一旦允许 UNC，Windows 会先把 SMB 认证（NTLM）发给对方主机。
+fn check_clone_url(url: &str) -> Result<(), String> {
+    let low = url.to_ascii_lowercase();
+    if low.starts_with("\\\\") || low.starts_with("//") {
+        return Err(format!("不支持 UNC / 网络共享路径，请用 https 或 ssh 地址：{url}"));
+    }
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if low.starts_with(scheme) {
+            return if url.len() > scheme.len() {
+                Ok(())
+            } else {
+                Err(format!("远端地址不完整：{url}"))
+            };
+        }
+    }
+    if let Some(colon) = url.find(':') {
+        let head = &url[..colon];
+        let rest = &url[colon + 1..];
+        let maybe_scheme = head.len() >= 2
+            && head
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.' | '@'))
+            && !head.contains('@');
+        if maybe_scheme {
+            // `file:` / `ext::` / `ftp://` 之类：一律不认，别让 git 自己去解释协议
+            return Err(format!("只支持 https / http / ssh / git 地址：{url}"));
+        }
+        // scp 写法 `user@host:owner/repo`
+        if head.contains('@') && !head.starts_with('@') && !head.ends_with('@') && !rest.is_empty() {
+            return Ok(());
+        }
+        return Err(format!("远端地址不完整：{url}"));
+    }
+    Err(format!(
+        "只接受远端地址（https / http / ssh / git / user@host:repo）；本地目录请用「添加已有仓库」：{url}"
+    ))
+}
+
 /// 克隆远端仓库到本机（`git clone <url> <dest>`）。
 ///
 /// ⚠️ 目标目录必须**不存在或为空** —— 往已有内容的目录里 clone 会把别人的文件搅乱，
@@ -1666,6 +1714,10 @@ pub fn merge_finish(
 /// 凭据走跟 fetch / pull / push 同一条路（`run_with_timeout` 里统一塞 `gh_token()`、
 /// `GIT_ASKPASS`、`GIT_TERMINAL_PROMPT=0`），不另起一套。
 /// 不加 `--depth`：画布要完整历史才能连父子关系。
+///
+/// ⚠️ 2026-12-11 复审（H1）：原来只挡 `-` 开头和控制字符，本地路径 / UNC / `file://`
+/// 都能塞进来。UNC（`\\host\share`）会让 Windows 先把 SMB 认证打出去，等于把 NTLM
+/// 交给对方主机。这条闸门只管「远端」，本地目录请走「添加已有仓库」。
 pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
     let u = url.trim();
     if u.is_empty() {
@@ -1673,6 +1725,9 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
     }
     if u.starts_with('-') || u.chars().any(|c| c.is_control()) {
         return Err(format!("远端地址不合法：{u}"));
+    }
+    if let Err(why) = check_clone_url(u) {
+        return Err(why);
     }
     if dest.as_os_str().is_empty() {
         return Err("要 dest（克隆到哪个目录）".to_string());
@@ -2873,6 +2928,47 @@ pub fn rollback_to_commit(
 mod tests {
     use super::*;
 
+    /// 克隆地址白名单：远端放行，本地/UNC/怪协议一律拒。
+    #[test]
+    fn clone_url_whitelist_rejects_local_and_unc() {
+        for good in [
+            "https://github.com/hyr980/uc.git",
+            "HTTPS://github.com/hyr980/uc.git",
+            "http://127.0.0.1:8080/x.git",
+            "ssh://git@github.com/hyr980/uc.git",
+            "git://example.com/repo.git",
+            "git@github.com:hyr980/uc.git",
+        ] {
+            assert!(check_clone_url(good).is_ok(), "应该放行：{good}");
+        }
+        for bad in [
+            r"\\server\share\repo",
+            "//server/share/repo",
+            "file:///D:/repos/x",
+            "file://server/share/x",
+            "ext::sh -c whoami",
+            r"D:\repos\x",
+            "D:/repos/x",
+            "./local-repo",
+            "../up",
+            "https://",
+            "user@:repo",
+        ] {
+            let e = check_clone_url(bad).unwrap_err();
+            assert!(!e.is_empty(), "应该拒：{bad}");
+        }
+    }
+
+    /// clone 的入参闸门在真正动磁盘之前就拦住：UNC 不会走到 git。
+    #[test]
+    fn clone_repo_refuses_unc_before_running_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("out");
+        let e = clone_repo(r"\\server\share\repo", &dest).unwrap_err();
+        assert!(e.contains("UNC"), "{e}");
+        assert!(!dest.exists(), "被拒的克隆不该建目录");
+    }
+
     /// 空目录能建；建完没有提交、没有远端（不做首提、不接远端）。
     #[test]
     fn init_in_empty_dir_creates_repo_without_commit_or_remote() {
@@ -2996,6 +3092,10 @@ mod tests {
         run(&["config", "user.name", "测试"]);
         run(&["config", "user.email", "t@local"]);
         run(&["config", "commit.gpgsign", "false"]);
+        // ⚠️ 2026-12-11：本机 `git config --system core.autocrlf` 是 `true`，
+        // checkout 出来的文本会被悄悄换成 CRLF，下面「读回来必须是 v1\n」的断言
+        // 就随机器红。测试库自己钉死一次，不依赖机器全局配置。
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(p.join("a.txt"), "v1\n").unwrap();
         run(&["add", "a.txt"]);
         run(&["commit", "-m", "init"]);

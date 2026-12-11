@@ -537,3 +537,73 @@ async fn tag_roundtrip_keeps_commit_history_and_rejects_duplicate_overwrite() {
     assert_eq!(graph["commits"][0]["tags"], json!(["old-version", "v0.1.0"]));
     assert_eq!(console_git::ops::resolve_commit(&server.registered, "HEAD").unwrap(), tip);
 }
+
+// ================================================================ 本机凭条闸门（H1）
+
+/// 磁盘上有 `control/internal.token` 时，**写请求**没带凭条就进不来；
+/// 带上才往下走；GET 不受影响。
+///
+/// 判据要能区分正反：缺凭条 = 401 `need-internal`；带了凭条 = 不再是这个码
+/// （会走到后续闸门，比如缺身份 `no-identity`）。
+#[tokio::test]
+async fn writes_need_internal_token_when_one_exists() {
+    let s = spawn().await;
+    let control = s._tmp.path().join("data").join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::write(control.join("internal.token"), "route-test-token").unwrap();
+
+    let repo = s.registered.to_string_lossy().to_string();
+    let body = json!({
+        "repo": repo, "paths": ["a.txt"], "message": "x",
+        "agentId": "fish", "agentName": "鱼",
+    });
+
+    let (code, denied) = post(&s.base, "/api/commit", body.clone()).await;
+    assert_eq!(code, 401, "缺凭条要 401：{denied}");
+    assert_eq!(denied["code"], "need-internal", "{denied}");
+
+    let wrong = client()
+        .post(format!("{}/api/commit", s.base))
+        .header("x-console-internal", "not-the-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 401, "凭条对不上也要 401");
+
+    let ok: Value = client()
+        .post(format!("{}/api/commit", s.base))
+        .header("x-console-internal", "route-test-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(ok["code"], "need-internal", "带对凭条就不该被凭条闸门拦住：{ok}");
+
+    // 读接口不挂凭条：GET /api/repos 照常能读
+    let (code, repos) = get(&s.base, "/api/repos").await;
+    assert_eq!(code, 200, "{repos}");
+    assert_eq!(repos["count"], 1, "{repos}");
+}
+
+/// 克隆接口只收远端地址：UNC / file:// / 本地盘符全部拒，且**不动磁盘**。
+#[tokio::test]
+async fn clone_route_refuses_local_and_unc_urls() {
+    let s = spawn().await;
+    let dest = s._tmp.path().join("clone-out").to_string_lossy().to_string();
+    for bad in [r"\\server\share\repo", "file:///D:/repos/x", r"D:\repos\x"] {
+        let (_, v) = post(&s.base, "/api/repos/clone", json!({"url": bad, "dest": dest})).await;
+        assert_eq!(v["ok"], false, "应该拒：{bad} → {v}");
+        assert!(
+            v["error"].as_str().unwrap_or("").contains("远端地址")
+                || v["error"].as_str().unwrap_or("").contains("UNC")
+                || v["error"].as_str().unwrap_or("").contains("只支持"),
+            "要说清是地址类型被拒：{bad} → {v}"
+        );
+        assert!(!Path::new(&dest).exists(), "被拒的克隆不该建目录");
+    }
+}
+

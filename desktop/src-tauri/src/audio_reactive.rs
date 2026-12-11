@@ -104,11 +104,23 @@ impl AudioReactiveState {
         }
     }
 
-    pub fn stop(&self) {
+    /// 只置退出标志，**不等线程收尾**。
+    ///
+    /// ⚠️ 2026-12-11 复审（L3）：`CloseRequested` 跑在 UI 线程，原来这里同步 `join()`。
+    /// 采集线程每 33ms 转一圈，正常情况是瞬时的；但声卡驱动的 WASAPI COM 调用
+    /// （`IAudioClient::Stop`、设备枚举）卡住时，主线程会跟着一起卡死，窗口关不掉。
+    pub fn signal_stop(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// 置标志 + **后台** join：交给退出流程用，别让退出路径等线程收尾。
+    pub fn stop_detached(&self) {
         self.running.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.worker.lock() {
             if let Some(handle) = guard.take() {
-                let _ = handle.join();
+                std::thread::spawn(move || {
+                    let _ = handle.join();
+                });
             }
         }
     }

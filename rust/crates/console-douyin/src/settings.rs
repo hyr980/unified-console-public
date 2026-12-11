@@ -146,7 +146,10 @@ pub fn op_switch(op: &str) -> Option<&'static str> {
         | "user_profile" | "user_follower_count" | "user_likes" | "user_favorites"
         | "user_following" | "user_mutuals" | "history_video" | "history_live"
         | "history_comment" | "history_search" | "cli_version" | "cli_check_update" => Some("read"),
-        "auth_login_begin" | "auth_login_complete" | "auth_logout" => Some("login"),
+        // ⚠️ 2026-12-11 复审（M1）：`login` 独立开关已从界面撤掉，不再当闸门
+        //    （老配置关过它的人界面上没有入口能再打开，扫码会永久禁用）。
+        //    登录/登出只看总开关 `enabled`，字段保留兼容旧配置。
+        "auth_login_begin" | "auth_login_complete" | "auth_logout" => Some("enabled"),
         "video_upload" | "video_upload_image" | "video_publish" | "comment_create"
         | "comment_reply" => Some("write"),
         "avatar_call" => Some("avatar"),
@@ -163,6 +166,7 @@ pub fn check_op_allowed(data_dir: &Path, op: &str) -> Result<DouyinConfig, (&'st
         return Err(("unknown", format!("未登记的操作：{op}")));
     };
     let on = match sw {
+        "enabled" => cfg.enabled,
         "login" => cfg.login,
         "read" => cfg.read,
         "write" => cfg.write,
@@ -173,4 +177,35 @@ pub fn check_op_allowed(data_dir: &Path, op: &str) -> Result<DouyinConfig, (&'st
         return Err((sw, format!("抖音「{sw}」开关已关闭（{sw}=false），请先经用户确认后开启")));
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⚠️ 2026-12-11 复审（M1）回归：`login` 开关界面上已经没了，就不能再拿它当闸门 ——
+    /// 否则历史配置里关过它的人，扫码按钮会永久禁用且无法恢复。
+    #[test]
+    fn login_ops_are_gated_by_enabled_not_by_login_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("config.json"),
+            json!({ "enabled": true, "login": false, "read": false }).to_string(),
+        )
+        .unwrap();
+        for op in ["auth_login_begin", "auth_login_complete", "auth_logout"] {
+            assert!(
+                check_op_allowed(tmp.path(), op).is_ok(),
+                "login=false 不该挡住 {op}"
+            );
+        }
+        // 总开关仍然是闸门：关了全拒
+        std::fs::write(
+            tmp.path().join("config.json"),
+            json!({ "enabled": false, "login": true }).to_string(),
+        )
+        .unwrap();
+        let err = check_op_allowed(tmp.path(), "auth_login_begin").unwrap_err();
+        assert_eq!(err.0, "enabled", "{err:?}");
+    }
 }

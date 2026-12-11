@@ -1077,6 +1077,32 @@ fn now_ms() -> i64 {
     chrono::Local::now().timestamp_millis()
 }
 
+/// 登录会话 id：以毫秒为底、单调整数兜底，**同毫秒内也不重号**。
+///
+/// ⚠️ 2026-12-11 复审（M4）：原来直接 `now_ms() as u64`，两个请求落在同一毫秒就拿
+/// 同一个 id —— 后台线程按 `sess.id == my_id` 做的隔离会失效（旧线程认领新会话）。
+fn next_session_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let mut prev = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = (now_ms() as u64).max(prev.saturating_add(1));
+        match LAST.compare_exchange_weak(prev, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => prev = seen,
+        }
+    }
+}
+
+/// 起进程失败 / 占位期间被取消时，把还没推进的占位会话撤掉（只撤自己的）。
+fn clear_pending_session(slot: &LoginSlot, id: u64) {
+    let mut g = slot.lock().unwrap();
+    let mine = g.as_ref().map(|s| s.id == id && s.state == "pending").unwrap_or(false);
+    if mine {
+        *g = None;
+    }
+}
+
 /// 从一行里取一次性码：`! One-time code (B5AA-5D39) copied to clipboard`
 fn parse_code(line: &str) -> Option<String> {
     let key = "One-time code (";
@@ -1206,20 +1232,33 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
     // 新一次登录：账号可能要变，署名缓存先作废
     invalidate_login_cache();
 
-    // 短锁：只看一眼有没有在跑的，不在这里干活
+    // 短锁：看一眼有没有在跑的，没有就**当场占位**再放锁
+    //
+    // ⚠️ 2026-12-11 复审（M4）：原来"检查完就放锁、起完进程才写 pending"，
+    //    两个并发请求会双双通过检查各起一个 `gh auth login`。占位和检查现在同一把锁。
+    let session_id = next_session_id();
     {
-        let g = slot.lock().unwrap();
+        let mut g = slot.lock().unwrap();
         if let Some(existing) = g.as_ref() {
             if existing.state == "pending" {
                 return Ok(existing.snapshot());
             }
         }
+        *g = Some(LoginSession {
+            id: session_id,
+            state: "pending".to_string(),
+            code: String::new(),
+            url: String::new(),
+            message: "正在唤起 gh 登录…".to_string(),
+            login: String::new(),
+            started_at_ms: now_ms(),
+        });
     }
 
     let bin = resolve_gh_bin();
     let mut cmd = Command::new(&bin);
     crate::git::hide_window(&mut cmd);
-    let mut child = cmd
+    let mut child = match cmd
         .args([
             "auth",
             "login",
@@ -1234,17 +1273,29 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| GhError::NotInstalled(format!("跑 {bin} 失败（机器上可能没有 gh）：{e}")))?;
+    {
+        Ok(c) => c,
+        Err(e) => {
+            clear_pending_session(slot, session_id);
+            return Err(GhError::NotInstalled(format!(
+                "跑 {bin} 失败（机器上可能没有 gh）：{e}"
+            )));
+        }
+    };
 
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| GhError::Failed("拿不到 gh 的 stderr".to_string()))?;
+    let stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            clear_pending_session(slot, session_id);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GhError::Failed("拿不到 gh 的 stderr".to_string()));
+        }
+    };
 
     // ⚠️ 2026-12-10 收口复审（#4749）：子进程槽要连**会话 id** 一起存 ——
     // 旧线程用 as_mut() 拿到的是「槽里当前那个 child」，新会话起来后会拿到**新的**
     // 并 try_wait/kill 它（旧任务把新任务的子进程取走）。按 id 认领才安全。
-    let session_id = now_ms() as u64;
     // 旧的登录进程（如果有）先收掉，别留两个抢状态
     {
         let mut cg = child_slot.lock().unwrap();
@@ -1266,6 +1317,25 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
     };
     {
         let mut g = slot.lock().unwrap();
+        // 占位期间被取消 / 被新请求取代：别覆盖那个状态，也别把子进程留着
+        let replaced = g
+            .as_ref()
+            .map(|s| s.id != session_id || s.state != "pending")
+            .unwrap_or(false);
+        if replaced {
+            let nxt = g.as_ref().map(|s| s.snapshot()).unwrap_or(json!({ "state": "none" }));
+            drop(g);
+            let mut cg = child_slot.lock().unwrap();
+            if let Some((id, mut c)) = cg.take() {
+                if id == session_id {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                } else {
+                    *cg = Some((id, c));
+                }
+            }
+            return Ok(nxt);
+        }
         *g = Some(session.clone());
     }
 

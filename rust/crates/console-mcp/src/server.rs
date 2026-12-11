@@ -1006,6 +1006,15 @@ impl McpServer {
                 let Some(def) = find_git_op(op) else {
                     return Err(ToolErr::hard("bad-args", format!("没有这个操作：{op}")));
                 };
+                // ⚠️ 2026-12-11 复审（H1）：console-git 的非 GET 路由要 `x-console-internal`
+                // 凭条（同机其他用户进程连得进来，登记表挡不住它们）。MCP 是「本机合法
+                // 调用方」，读一次凭条就带上；读不到（单机独立跑、没控制面）就照旧空着，
+                // 后端那边同样允许无凭条模式，两边口径一致。
+                let tok = self.internal_token(false).await;
+                let mut git_hdrs: Vec<(&str, String)> = Vec::new();
+                if !tok.is_empty() {
+                    git_hdrs.push(("x-console-internal", tok));
+                }
                 if def.method == "GET" {
                     // ⚠️ Git 的只读 op 参数走 query string（GET），不是 JSON body —— 后端接口是
                     // `GET /api/graph?repo=…&limit=…` 这种形状（跟 bili/douyin 不同）。
@@ -1024,7 +1033,9 @@ impl McpServer {
                     } else {
                         format!("{}?{}", def.path, qs.join("&"))
                     };
-                    return self.http_call(&self.git_base(), &path, def.method, None, &[], 30000).await;
+                    return self
+                        .http_call(&self.git_base(), &path, def.method, None, &git_hdrs, 30000)
+                        .await;
                 }
 
                 // ── 写操作（2026-12-09 补）：走 JSON body ──
@@ -1069,7 +1080,7 @@ impl McpServer {
                 // ⚠️ 2026-12-10 dot #1343：**不替调用方自动确认** ——
                 //    push 的二次确认必须由调用方在 args 里显式传 confirm:true；
                 //    没传就让它如实返回 need-confirm（别把「谁确认的」糊掉）。
-                self.http_call(&self.git_base(), def.path, def.method, Some(body), &[], 60000).await
+                self.http_call(&self.git_base(), def.path, def.method, Some(body), &git_hdrs, 60000).await
             }
             "git_ops" => {
                 let ops: Vec<Value> = GIT_OPS

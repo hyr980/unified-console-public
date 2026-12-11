@@ -142,7 +142,11 @@ pub fn op_switch(op: &str) -> Option<&'static str> {
         "recommend" => Some("recommend"),
         "search" => Some("search"),
         "im_sessions" | "im_messages" | "im_unread" | "im_inbox" | "im_send" | "im_check" | "im_watch" => Some("im"),
-        "login_qr" | "login_poll" => Some("login"),
+        // ⚠️ 2026-12-11 复审（M1）：`login` 这个独立开关已从界面撤掉，不再当闸门 ——
+        //    否则历史配置里关过它的人，界面上再没有任何入口能打开，扫码会永久禁用。
+        //    能不能扫码只看 `enabled`（下面 check_op_allowed 先查了）与服务就绪态。
+        //    字段本身保留，老配置仍然能存能读，只是不再拦路。
+        "login_qr" | "login_poll" => Some("enabled"),
         "seen_mark" | "seen_list" | "seen_has" | "profile_get" | "profile_update"
         | "digest_write" | "digest_list" | "pick" | "status" => Some("enabled"),
         _ => None,
@@ -172,4 +176,24 @@ pub fn check_op_allowed(cfg: &BiliConfig, op: &str) -> Result<&'static str, (&'s
         return Err((sw, format!("开关「{sw}」是关的")));
     }
     Ok(sw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ⚠️ 2026-12-11 复审（M1）回归：`login` 开关界面上已经撤掉，就不能再拿它当闸门 ——
+    /// 否则历史配置里关过它的人，扫码按钮会永久禁用且界面无法恢复。
+    #[test]
+    fn login_ops_are_gated_by_enabled_not_by_login_switch() {
+        let mut cfg = BiliConfig::default();
+        cfg.login = false;
+        for op in ["login_qr", "login_poll"] {
+            assert!(check_op_allowed(&cfg, op).is_ok(), "login=false 不该挡住 {op}");
+        }
+        // 总开关仍然是闸门
+        cfg.enabled = false;
+        let err = check_op_allowed(&cfg, "login_qr").unwrap_err();
+        assert_eq!(err.0, "enabled", "{err:?}");
+    }
 }

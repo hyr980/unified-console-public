@@ -2,6 +2,7 @@
 // UC 宿主适配器（Qoder 插件版）：MCP stdio 服务 + 本机回调端点 + 登记与租约。
 // stdout 只走 JSON-RPC，日志一律 stderr。唤醒默认 queue-only —— 后台进程没法替 Qoder 起一轮。
 import http from 'node:http'
+import { timingSafeEqual } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { jsonRes, loadConfig, log, missingConfig, readBody, readInternalToken, req } from './lib.mjs'
@@ -14,7 +15,26 @@ const SERVER_VERSION = '0.1.0'
 const cfg = loadConfig()
 const missing = missingConfig(cfg)
 const startedAt = new Date().toISOString()
-const token = readInternalToken(cfg.dataRoot)
+/**
+ * 内部凭条**按需读**，不在启动时读死。
+ *
+ * ⚠️ 2026-12-11 复审（M2）：原来 `const token = readInternalToken(...)` 只在进程启动时
+ * 读一次。Qoder 先于控制面拉起（磁盘上还没有 `control/internal.token`），或控制面重启
+ * 后换了凭条，这个守护进程就一直拿着空值/旧值：所有唤醒回调永久 503 / 401，
+ * 登记也一直失败，只能手动重启宿主。
+ */
+function currentToken() {
+  return readInternalToken(cfg.dataRoot)
+}
+
+/** 定长比较，别用 `!==` 把凭条逐字符泄漏给计时攻击。 */
+function sameToken(a, b) {
+  const ea = Buffer.from(String(a || ''), 'utf8')
+  const eb = Buffer.from(String(b || ''), 'utf8')
+  if (ea.length === 0 || ea.length !== eb.length) return false
+  return timingSafeEqual(ea, eb)
+}
+
 const claimed = new Set()
 
 const state = {
@@ -71,7 +91,7 @@ function statusPayload() {
     consoleUrl: cfg.consoleUrl,
     officeUrl: cfg.officeUrl,
     dataRoot: cfg.dataRoot,
-    internalToken: token ? 'present' : 'missing',
+    internalToken: currentToken() ? 'present' : 'missing',
     delivery: cfg.delivery,
     wakeSupported: cfg.delivery !== 'queue-only',
     registration: state.registration,
@@ -224,9 +244,10 @@ function startCallbackServer() {
     }
 
     const got = String(rq.headers['x-console-internal'] || '').trim()
+    const token = currentToken()
     if (!token) return jsonRes(res, 503, { ok: false, code: 'no-internal-token', error: '读不到 control/internal.token，无法验明推送方' })
     if (!got) return jsonRes(res, 401, { ok: false, code: 'internal-token-required', error: '缺少 x-console-internal 发送方凭条' })
-    if (got !== token) return jsonRes(res, 401, { ok: false, code: 'internal-token-mismatch', error: '内部凭条对不上' })
+    if (!sameToken(got, token)) return jsonRes(res, 401, { ok: false, code: 'internal-token-mismatch', error: '内部凭条对不上' })
 
     if (rq.method !== 'POST') return jsonRes(res, 405, { ok: false, error: '只收 POST' })
     let body = {}
@@ -300,9 +321,10 @@ async function becomeLeader() {
   }, null, 2), 'utf8')
 
   await syncRegistration()
+  const cardToken = currentToken()
   const card = await req(`${cfg.officeUrl}/api/call`, {
     method: 'POST',
-    headers: { 'x-console-internal': token },
+    headers: cardToken ? { 'x-console-internal': cardToken } : {},
     body: { memberId: cfg.agentId, tool: 'open_account', args: { host: state.hostPort } },
   })
   state.officeCard = card.data?.ok === true
@@ -315,6 +337,16 @@ async function becomeLeader() {
   timer = setInterval(() => {
     req(`${cfg.consoleUrl}/lease/heartbeat`, { method: 'POST', body: leaseBody }).catch(() => {})
     syncRegistration().catch((e) => { state.lastError = String(e?.message || e) })
+    // ⚠️ 2026-12-11 复审（M2）：开号名片只在启动时试一次，凭条那时可能还没有。
+    // 没成功就跟着心跳重试 —— 否则办公室那头一直看不到这张门牌。
+    if (state.officeCard !== true) {
+      const tok = currentToken()
+      req(`${cfg.officeUrl}/api/call`, {
+        method: 'POST',
+        headers: tok ? { 'x-console-internal': tok } : {},
+        body: { memberId: cfg.agentId, tool: 'open_account', args: { host: state.hostPort } },
+      }).then((r) => { state.officeCard = r.data?.ok === true }).catch(() => {})
+    }
   }, 15000)
 
   log('ready', { mode: 'leader', hostPort: state.hostPort, agent: state.registration?.agent, officeCard: state.officeCard, lease: state.lease.ok, delivery: cfg.delivery })
