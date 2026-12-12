@@ -2306,7 +2306,7 @@ async fn handle_dream_pending(State(st): State<MemoryState>) -> Json<Value> {
 async fn handle_nightly(State(st): State<MemoryState>) -> Json<Value> {
     let last = *st.last_nightly_ms.lock().unwrap();
     let db = st.main_db.lock().unwrap();
-    let gate = tasks::check_nightly_gate(&db, last);
+    let gate = tasks::check_nightly_gate(&db, last, chrono::Utc::now().timestamp_millis());
     Json(json!({ "ok": true, "gate": gate }))
 }
 

@@ -44,11 +44,31 @@ export const name = 'console-host'
  *    `cannot get property "systemPrompt" without inject`。
  *    宿主的规矩是「没声明 inject 的服务不许取」，这是防止插件悄悄依赖别的服务。
  *
- * ⚠️ 但**取的时候一律走 `ctx.get('systemPrompt')`**，不要用 `ctx.systemPrompt`：
+ * ⚠️⚠️ 2026-12-12 实撞：**`sessionController` 也漏了，后果比 systemPrompt 那次更隐蔽。**
+ *
+ *    现象：调度器建出了做梦任务，插件每 60 秒也真去 `tasks/notify/claim` 领到了
+ *    （`maint_notify.lease_owner=fish`、`notify_token` 有、`lease_until` 每轮都在续），
+ *    但 `last_attempt_at` 恒为 null、任务永远停在 `claimable` ——
+ *    **领了却从没尝试投递**，也不留任何错误码。
+ *
+ *    根因：维护会话走 `freshMaintenanceSession: true` 分支，必须
+ *    `ctx.get('sessionController').create({cwd})` 现开一个会话。而 `sessionController`
+ *    没写进 inject ⇒ `ctx.get` 回 undefined ⇒ `targetErr = 'no-session-controller'`。
+ *    这条分支原本还会回执（code='no-session'），但更早的 `call('/bindings')` 那步
+ *    抛错被外层 catch 吞了，于是连回执都没发出去 ⇒ 后端看到的是「从没试过」，
+ *    只能一直重领、一直超时，形成每 60 秒一次的空转。
+ *
+ *    为什么以前没暴露：历史那几次 dreamed 成功时，维护会话**已经绑好了**，
+ *    走的是 `prevSessionId` 分支，压根不需要 `sc`。只有「需要现开一个新会话」时才会撞。
+ *
+ *    `sessions` 与 `tokenMeter` 同样在用，一并声明（它们都有空值保护，缺了不崩，
+ *    但声明上更诚实：插件确实依赖它们）。
+ *
+ * ⚠️ 但**取的时候一律走 `ctx.get('xxx')`**，不要用 `ctx.xxx`：
  *    前者拿不到就回 undefined（能优雅降级），后者在服务缺失时直接抛。
  *    这样「宿主刚好没这个服务」不至于把整个插件废掉。
  */
-export const inject = ['systemPrompt', 'tools']
+export const inject = ['systemPrompt', 'tools', 'sessionController', 'sessions', 'tokenMeter']
 
 const DEFAULTS = {
   enabled: true,
@@ -184,6 +204,14 @@ const DEFAULTS = {
    *    ⚠️ 代价说清楚：**不是实时的**，最坏要等一个间隔。60 秒对"夜间整理"这类活足够。
    */
   maintenancePollMs: 60000,
+  /**
+   * 维护链路诊断日志落点。空串＝不写；未设置（undefined）＝默认写
+   * `<DSH_HOME>/console-host/maint-diag.jsonl`。
+   *
+   * ⚠️ 2026-12-12 加：这条链路失败是静默的（后端只看到 attempts=0，等于"从没试过"），
+   *    没有这个文件，排查「领了但没投」只能靠猜。
+   */
+  maintDiagFile: undefined,
   /**
    * ⭐ B 站私信自动交接（2026-11-22 加，依据 `docs/B站私信自动交接/README.md`）。
    *
@@ -1820,9 +1848,84 @@ export function apply(ctx, rawConfig) {
   let maintInflight = null
   let unboundMaintenanceSession = null
 
+  /**
+   * 维护链路的诊断落盘。
+   *
+   * ⚠️ 2026-12-12 加：这条链路失败是**静默**的 —— 后端看到的是
+   *    `attempts=0 / last_attempt_at=null`（等于"从没试过"），
+   *    而宿主的控制台输出用户看不到。没有这个文件，排查只能靠猜。
+   *
+   *    写 `<DSH_HOME>/console-host/maint-diag.jsonl`，与 reminder-diag.jsonl 同一个目录。
+   *    写失败绝不影响主流程。
+   */
+  const maintDiagFile = (() => {
+    if (cfg.maintDiagFile !== undefined) {
+      return cfg.maintDiagFile ? String(cfg.maintDiagFile) : null
+    }
+    const home = process.env.DSH_HOME
+    return home ? path.join(home, 'console-host', 'maint-diag.jsonl') : null
+  })()
+  function maintDiag(tag, extra) {
+    if (!maintDiagFile) return
+    try {
+      fs.mkdirSync(path.dirname(maintDiagFile), { recursive: true })
+      fs.appendFileSync(
+        maintDiagFile,
+        JSON.stringify({ at: new Date().toISOString(), tag, ...(extra || {}) }) + '\n',
+        'utf8',
+      )
+    } catch {
+      /* 诊断写失败不影响投递 */
+    }
+  }
+  /**
+   * 维护轮询的"上一轮还没结束"保护。
+   *
+   * ⚠️⚠️ 2026-12-12 实撞（这是任务卡死的第二个原因，比 inject 那个更隐蔽）：
+   *
+   *    原来只有 `if (maintInflight) return maintInflight` —— 一旦某一轮
+   *    **永不 settle**（宿主的 `sc.create` / `sc.prompt` 不理会传入的 AbortSignal），
+   *    这个 `maintInflight` 就永远非空：
+   *       · 之后每 60 秒的定时器调用都只是把同一个挂起的 Promise 返回出去
+   *       · ⇒ **再也不会发起新的 /tasks/notify/claim**
+   *       · 现象：`lease_until` 停在某一刻不再续、`last_attempt_at` 恒 null、
+   *         任务永远 `claimable` —— 看起来像"插件死了"，实际是它卡在一个永不返回的 Promise 上。
+   *
+   *    修法：给上一轮加一个硬性"最长存活时间"。超过就丢弃它、允许开新一轮
+   *    （旧那轮即使后来真返回了，`.finally` 里比对身份、不会误清掉新一轮的引用）。
+   */
+  const MAINT_INFLIGHT_MAX_MS = 90_000
+  let maintInflightAt = 0
+
   function pullMaintenanceNotices() {
-    if (maintInflight) return maintInflight
-    maintInflight = doPullMaintenanceNotices().finally(() => { maintInflight = null })
+    const now = Date.now()
+    if (maintInflight) {
+      // 上一轮还在合理时间内 ⇒ 复用它，别并发起第二轮（后端是原子领取，并发没意义）
+      if (now - maintInflightAt < MAINT_INFLIGHT_MAX_MS) return maintInflight
+      // 超过上限还没结束 ⇒ 认为它卡死了，丢弃引用、开新一轮
+      warn('维护轮询上一轮超过', MAINT_INFLIGHT_MAX_MS, 'ms 未结束，丢弃并重开')
+      maintInflight = null
+    }
+    maintInflightAt = now
+    // ⚠️ 整轮再套一层硬超时：即使内部某个 await 卡住（宿主的 sc.create / sc.prompt
+    //    不理会 AbortSignal 的情况实测出现过），这一轮也必须在 80 秒内结束，
+    //    否则下一个 60 秒周期又会被上面那段"卡死"逻辑判定重开，日志会刷屏。
+    const work = doPullMaintenanceNotices()
+    const guard = new Promise((resolve) => {
+      const t = setTimeout(() => resolve({ ok: false, reason: 'maintenance-round-timeout' }), 80_000)
+      if (typeof t.unref === 'function') t.unref()
+    })
+    let mine = null
+    mine = Promise.race([work, guard])
+      .catch((e) => {
+        warn('维护轮询异常：', String((e && e.message) || e))
+        return { ok: false, reason: String((e && e.message) || e) }
+      })
+      .finally(() => {
+        // ⚠️ 只清自己这一轮的引用：若已被新的轮次接手，别把它的引用清掉。
+        if (maintInflight === mine) maintInflight = null
+      })
+    maintInflight = mine
     return maintInflight
   }
 
@@ -1835,7 +1938,7 @@ export function apply(ctx, rawConfig) {
     try { fs.mkdirSync(maintWorkspace, { recursive: true }) } catch { /* 建目录失败后面照常报错 */ }
     try {
       const mb = await memoryBase()
-      if (!mb) return { ok: false, reason: 'no-memory-backend' }
+      if (!mb) { maintDiag('no-memory-backend'); return { ok: false, reason: 'no-memory-backend' } }
 
       // ⚠️ **领取**（POST /tasks/notify/claim），不是"看一眼"（2026-11-18 GPT 评审第 3 条）：
       //    看一眼不占位 ⇒ 三个入口同时看，各自都以为"还没人投过" ⇒ 同一批投三遍。
@@ -1846,8 +1949,39 @@ export function apply(ctx, rawConfig) {
         body: JSON.stringify({ owner: cfg.agentId, limit: 20 }),
         signal: AbortSignal.timeout(8000),
       })
-      const j = await r.json()
-      const pending = (j && j.claimed) || []
+      let j = null
+      try {
+        j = await r.json()
+      } catch (e) {
+        maintDiag('claim-json-failed', { status: r.status, err: String(e?.message || e) })
+        return { ok: false, reason: 'claim-json-failed' }
+      }
+      // ⚠️⚠️ 2026-12-12 实撞（这是整条链路卡死的**真正根因**）：
+      //
+      //    后端 `claim_notifications` 返回的是 `{ ok, count, items: [...] }`，
+      //    而这里原来读的是 `j.claimed` —— 那个字段**根本不存在**，永远是 undefined，
+      //    于是 `pending` 恒为空数组，函数直接 `return { delivered: 0 }` 收工。
+      //
+      //    后果是个很难看出来的死锁：
+      //      · 后端那边**已经把通知租给它了**（lease_owner / notify_token / lease_until 都写了）
+      //      · 插件却以为"没领到"，什么都不投、也不发回执
+      //      · 租约因此一直占着，下一轮 claim 因为 `lease_until > now` 被拒
+      //      · ⇒ 每 60 秒循环一次：后端续租、插件报 count=0、任务永远 claimable
+      //
+      //    排查时最迷惑的地方：诊断里 `count=0` 与库里 token 每轮都在变**同时成立** ——
+      //    看起来像"两个调用者"，实际是同一个调用：后端给了、插件没认。
+      //
+      //    兼容写法：两个字段都认（`items` 是当前正本，`claimed` 留给历史后端）。
+      const pending = (j && (j.items || j.claimed)) || []
+      maintDiag('claimed', {
+        status: r.status,
+        count: pending.length,
+        // ⚠️ 2026-12-12：把实际请求的 URL 和原始响应体也记下来 ——
+        //    "插件报 count=0 但手动 curl 能领到"这种矛盾，只能靠这两项分辨：
+        //    是打错了地址，还是后端真的判它领不到。
+        url: `${mb}/tasks/notify/claim`,
+        bodyHead: JSON.stringify(j).slice(0, 300),
+      })
       if (!pending.length) return { ok: true, delivered: 0 }
 
       // 只有成功读取绑定列表并确认无目标时，才能首次创建维护会话。
@@ -1857,6 +1991,7 @@ export function apply(ctx, rawConfig) {
       let targetErr = ''
       try {
         const reply = await call('/bindings', { timeoutMs: 4000 })
+        maintDiag('bindings', { ok: reply.ok, status: reply.status, hasArray: Array.isArray(reply.data?.bindings) })
         if (!reply.ok || !Array.isArray(reply.data?.bindings)) {
           throw new Error(`bindings-unavailable: HTTP ${reply.status}`)
         }
@@ -1866,6 +2001,13 @@ export function apply(ctx, rawConfig) {
         const prevSessionId = binding?.sessionId || null
         const wantFresh = cfg.freshMaintenanceSession !== false
         sc = ctx.get('sessionController')
+        maintDiag('session-controller', {
+          hasSc: !!sc,
+          hasCreate: !!(sc && typeof sc.create === 'function'),
+          hasPrompt: !!(sc && typeof sc.prompt === 'function'),
+          prevSessionId,
+          wantFresh,
+        })
         if (!wantFresh && prevSessionId) {
           target = prevSessionId
           unboundMaintenanceSession = null
@@ -1877,7 +2019,15 @@ export function apply(ctx, rawConfig) {
           }
         } else {
           if (!unboundMaintenanceSession) {
-            const made = await sc.create({ cwd: maintWorkspace })
+            // ⚠️ 2026-12-12：`sc.create` 同样加硬超时。它会拉起一个真会话，
+            //    宿主忙或磁盘慢时可能很久不返回；没有超时就会把整轮投递吊死，
+            //    连带所有回执都发不出去（现象与 prompt 挂住完全一样）。
+            const made = await Promise.race([
+              sc.create({ cwd: maintWorkspace }),
+              new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('create-session-timeout-30s')), 30000).unref?.(),
+              ),
+            ])
             const id = made?.sessionId || made?.session?.id || made?.id
             if (typeof id !== 'string' || !id) throw new Error('create-returned-no-session')
             unboundMaintenanceSession = id
@@ -1966,26 +2116,53 @@ export function apply(ctx, rawConfig) {
 
       let delivered = 0
       let deliveryError = targetErr
+      maintDiag('deliver-start', { pending: pending.length, target, targetErr })
       for (const n of pending) {
-        const line = await renderMaintPrompt(n)
+        // ⚠️ 2026-12-12 实撞：`renderMaintPrompt` 若抛异常，循环会整个中断，
+        //    后面所有通知的回执都发不出去 ⇒ 后端看到 attempts=0（等于"从没试过"），
+        //    于是无限重试。这里兜住，渲染失败也要走完回执那一步。
+        let line = ''
+        try {
+          line = await renderMaintPrompt(n)
+        } catch (e) {
+          deliveryError ||= 'render-prompt-failed'
+          maintDiag('render-failed', { id: n.id, err: String(e?.message || e) })
+          warn('维护任务提示词渲染失败：', n.id, String(e?.message || e))
+        }
+        maintDiag('rendered', { id: n.id, len: line.length })
         let ok = false
         let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
         let code = targetErr ? 'no-session' : null
-        if (!targetErr) {
+        if (!line && !targetErr) {
+          // 渲染不出来就别试图投递，直接按失败回执。
+          err = 'render-prompt-failed'
+          code = 'prompt-failed'
+        } else if (!targetErr) {
           try {
             if (sc && typeof sc.prompt === 'function') {
-              await sc.prompt({
-                // ⚠️ **稳定 ID**：一条通知永远同一个 requestId（2026-11-18 GPT 评审第 3 条）。
-                //    原来拼了 `Date.now()` ⇒ 同一条通知每次重投都换 ID ⇒
-                //    宿主即便支持去重也认不出来，结果就是重复投递。
-                //    ID 里只放通知自身的 id：它才是"这件事的唯一身份"，
-                //    重试是同一件事的又一次尝试，不是新的一件事。
-                requestId: `console-maint-${n.id}`,
-                sessionId: target,
-                mode: 'queue',
-                content: [{ type: 'text', text: line }],
-                clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-              }, AbortSignal.timeout(15000))
+              // ⚠️⚠️ 2026-12-12 实撞：`sc.prompt` 收了一个 AbortSignal.timeout(15000)，
+              //    但**宿主的实现不一定理会它**。一旦它永不 settle，这一轮
+              //    `doPullMaintenanceNotices` 就永远不返回 ⇒ 回执永远发不出去 ⇒
+              //    任务永远停在 claimable，而 `last_attempt_at` 恒为 null
+              //    （后端看到的是"从没试过"，只能无限重领，每 60 秒空转一次）。
+              //    ⇒ 外面再套一层硬超时：到点就当失败处理，保证回执照发。
+              await Promise.race([
+                sc.prompt({
+                  // ⚠️ **稳定 ID**：一条通知永远同一个 requestId（2026-11-18 GPT 评审第 3 条）。
+                  //    原来拼了 `Date.now()` ⇒ 同一条通知每次重投都换 ID ⇒
+                  //    宿主即便支持去重也认不出来，结果就是重复投递。
+                  //    ID 里只放通知自身的 id：它才是"这件事的唯一身份"，
+                  //    重试是同一件事的又一次尝试，不是新的一件事。
+                  requestId: `console-maint-${n.id}`,
+                  sessionId: target,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: line }],
+                  clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                }, AbortSignal.timeout(15000)),
+                new Promise((_, reject) =>
+                  setTimeout(() => reject(new Error('prompt-timeout-20s')), 20000).unref?.(),
+                ),
+              ])
               ok = true
             } else {
               err = 'no-session-controller.prompt'
@@ -2006,6 +2183,7 @@ export function apply(ctx, rawConfig) {
         //    ⇒ 失败也要记 attempts 和原因，让后端能判断"是不是该停手了"。
         // ⚠️ 并且要**带回 notify_token**：后端靠它认"这一笔是我领的"，
         //    对不上就说明被别人接手了（409），不能覆盖别人。
+        maintDiag('receipt-sending', { id: n.id, ok, code, err })
         try {
           const receipt = await fetch(`${mb}/tasks/notify/${n.id}`, {
             method: 'POST',
@@ -2014,6 +2192,7 @@ export function apply(ctx, rawConfig) {
             signal: AbortSignal.timeout(6000),
           })
           const result = await receipt.json()
+          maintDiag('receipt-result', { id: n.id, status: receipt.status, result })
           if (!receipt.ok || result?.ok !== true) {
             throw new Error(result?.code || `HTTP ${receipt.status}`)
           }

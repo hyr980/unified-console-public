@@ -39,6 +39,7 @@ pub mod removal;
 // 真删／分类试算／域同步（正本 `index.mjs` + `lib/items.mjs` / `lib/remember.mjs` / `lib/domain.mjs`）
 // SHA-256（只为 `text_hash` 用；见文件头说明为什么不加 sha2 依赖）
 pub mod resident;
+pub mod scheduler;
 pub mod sha256;
 // 冻结快照（正本 `lib/protocol/snapshot.mjs` + `lib/protocol/visibility.mjs`）—— /snapshot
 pub mod snapshot;

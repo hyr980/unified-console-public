@@ -851,8 +851,19 @@ pub fn list_dream_pending(db: &Connection) -> Value {
 
 /// Nightly gate: counts ONLY genuine new knowledge (`version = 1 AND COALESCE(origin,'') != 'pool'`),
 /// enforces `minNewItems = 20` and `maxGapDays = 7`.
-pub fn check_nightly_gate(db: &Connection, last_nightly_ms: i64) -> Value {
-    let now = Utc::now().timestamp_millis();
+/// 做梦闸门：料攒够 `NIGHTLY_MIN_NEW_ITEMS` 条，或距上次超过 `NIGHTLY_MAX_GAP_DAYS` 天。
+///
+/// ⚠️ 2026-12-12：新增 `now_ms` 参数（原来内部直接调 `Utc::now()`）。
+///
+///    原因有两个：
+///    ① **可测**：闸门判断原本锁死在真实时钟上，测试没法构造「距上次 100 天」
+///       这类场景 —— 传进去的时间被忽略，结果永远按今天算。
+///    ② **口径一致**：调度器（`scheduler.rs`）和 HTTP `/nightly` 必须用同一个
+///       时间基准判断同一件事，否则会出现「界面说该跑了、调度器说没到」。
+///
+///    调用方传真实时钟即可；测试传构造值。
+pub fn check_nightly_gate(db: &Connection, last_nightly_ms: i64, now_ms: i64) -> Value {
+    let now = now_ms;
     let new_items: i64 = db
         .query_row(
             "SELECT COUNT(*) FROM items

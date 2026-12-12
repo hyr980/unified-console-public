@@ -1,4 +1,4 @@
-UC — Unified Console 0.1.0
+UC — Unified Console 0.1.1
 =========================
 
 统一控制台：记忆库、办公室协作、Git 与媒体管理的桌面端。
@@ -53,7 +53,7 @@ UC — Unified Console 0.1.0
   bin\                  后端服务、内置 Git 与 gh
   host\                 宿主插件源码（见第四节）
   shared\               插件共用模块
-  tools\                （0.1.0 未提供）
+  tools\                （0.1.1 未提供）
   NOTICE.md             第三方来源与许可
   third-party-licenses\ 各依赖的许可证原文
   uninstall.exe         卸载程序
