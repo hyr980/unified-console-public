@@ -417,3 +417,38 @@ async fn release_needs_token_and_confirmation_and_uses_existing_tag() {
     let (_, release) = get(&server.base, "/api/github/repo/release?owner=tester&name=release-demo&tag=v0.1.0").await;
     assert_eq!(release["isDraft"], false, "{release}");
 }
+
+/// 没有 internal.token 时必须**拒绝发版**，而不是像普通写接口那样放行。
+///
+/// 反判据（2026-12-12 审查 H1）：统一中间件在「磁盘上没有凭条」时放行，
+/// 那是为了单机 `cargo run` 能改本地仓库；但发版是对外不可逆动作，
+/// 那个口径不能套过来。这条测试在改成 fail-open 时会红。
+#[tokio::test]
+async fn release_without_internal_token_is_rejected() {
+    let _serial = serial();
+    let server = spawn().await;
+    // 刻意**不**创建 data/control/internal.token
+    let asset_path = server._tmp.path().join("UC-win.zip");
+    std::fs::write(&asset_path, b"fixture").unwrap();
+
+    let body = json!({
+        "owner": "tester", "name": "release-demo", "login": "tester", "tag": "v0.1.0",
+        "title": "UC", "notes": "Release", "assets": [asset_path], "confirm": true,
+    });
+    // 连凭条头都不带：普通写接口这里会放行并继续走到 gh，
+    // 发版必须在这一步就被挡下。
+    let (_, response) = post(&server.base, "/api/github/repo/release", body.clone()).await;
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(
+        response["code"], "release-needs-internal-token",
+        "缺凭条时必须 fail-closed：{response}"
+    );
+
+    // 带了**错的**凭条也不能过（中间件 + 这里都该拒）
+    let wrong = reqwest::Client::builder().no_proxy().build().unwrap()
+        .post(format!("{}/api/github/repo/release", server.base))
+        .header("x-console-internal", "not-the-token")
+        .json(&body).send().await.unwrap()
+        .json::<Value>().await.unwrap();
+    assert_eq!(wrong["ok"], false, "{wrong}");
+}

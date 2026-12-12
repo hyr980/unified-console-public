@@ -1709,8 +1709,24 @@ async fn api_github_release_view(Query(q): Query<std::collections::HashMap<Strin
 
 /// `POST /api/github/repo/release` —— 真的建一个 Release（发布是写远端，要 `confirm:true`）。
 ///
-/// ⚠️ `x-console-internal` 凭条由 `require_internal_token` 中间件统一查，这里不再重复。
-async fn api_github_release_create(State(_st): State<GitState>, Json(body): Json<Value>) -> Response {
+/// ⚠️ 普通本地写接口的凭条由 `require_internal_token` 中间件统一查。
+/// 但**发版这一步要额外再查一次，而且必须 fail-closed**：
+///
+///    中间件在「磁盘上没有 `control/internal.token`」时放行（单机 `cargo run`、
+///    集成测试需要，否则本地起不来）。那个口径对「改本地工作区」可以接受，
+///    对「对外发布 GitHub Release」不行 —— 后者是不可逆的对外动作。
+///
+///    2026-12-12 审查（H1）：这个强校验在 05442c3 重构成统一中间件时被一起搬走了，
+///    于是从 fail-closed 退化成 fail-open：只要凭条文件丢失/不可读，
+///    同机任何进程都能替仓库发版。这里加回来，且只针对这一个接口。
+async fn api_github_release_create(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    if read_internal_token(&st.data_root).trim().is_empty() {
+        return err(
+            "release-needs-internal-token",
+            "发布 Release 需要本机 UC 的内部凭条，但没读到 control/internal.token。\
+             这是对外发布动作，凭条缺失时一律拒绝。请先启动一次控制面让它生成凭条。",
+        );
+    }
     if let Err(response) = require_confirm(&body) {
         return response;
     }

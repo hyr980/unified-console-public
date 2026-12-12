@@ -18,12 +18,40 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 /** 仓库根 —— 所有相对路径都从它算，不写死盘符 */
 export const REPO_ROOT = resolve(HERE, '..')
 
-/** 数据根：一切可变数据（库、账本、日志、注册表）都在它下面 */
-export const DATA_ROOT = process.env.CONSOLE_DATA_ROOT
-  ? resolve(process.env.CONSOLE_DATA_ROOT)
-  : existsSync(join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'console-supervisor.exe' : 'console-supervisor'))
-    ? join(REPO_ROOT, 'local', 'data')
-    : join(REPO_ROOT, 'data')
+/**
+ * 数据根：一切可变数据（库、账本、日志、注册表）都在它下面。
+ *
+ * ⚠️ 2026-12-12 审查（M3）：开发仓库场景原来回退到 `REPO_ROOT/data`，
+ *    而 Rust 后端（`console-shared/src/env.rs`）与桌面端（`lib.rs`）都已统一
+ *    用 `local/data`。三处口径不一致时，插件读的库和界面看到的库不是同一个。
+ *
+ *    现在统一：
+ *      1. `CONSOLE_DATA_ROOT` 显式指定，最高优先
+ *      2. 发行形态（`.uc-portable` 标记 / 有后端的 bin/ / host/ 或 tools/）⇒ `<根>/local/data`
+ *      3. 其余（开发仓库）⇒ `<仓库>/local/data`
+ *      4. 只有旧布局真的存在于 `data/` 且没有 `local/data` 时，才回退旧路径（兼容）
+ */
+function resolveDataRoot() {
+  if (process.env.CONSOLE_DATA_ROOT) {
+    return resolve(process.env.CONSOLE_DATA_ROOT)
+  }
+  const supervisor = process.platform === 'win32' ? 'console-supervisor.exe' : 'console-supervisor'
+  const looksInstalled =
+    existsSync(join(REPO_ROOT, '.uc-portable')) ||
+    existsSync(join(REPO_ROOT, 'bin', supervisor)) ||
+    existsSync(join(REPO_ROOT, 'host')) ||
+    existsSync(join(REPO_ROOT, 'tools', 'install-host-plugin.mjs'))
+  const localData = join(REPO_ROOT, 'local', 'data')
+  if (looksInstalled || existsSync(localData)) {
+    return localData
+  }
+  // 旧仓库布局兼容：local/data 还没有、但旧 data/ 已经存在（有历史数据，别让用户丢库）
+  const legacy = join(REPO_ROOT, 'data')
+  if (existsSync(legacy)) return legacy
+  return localData
+}
+
+export const DATA_ROOT = resolveDataRoot()
 
 /** 控制面（托管进程）本身的目录 */
 export const CONTROL_DATA = join(DATA_ROOT, 'control')

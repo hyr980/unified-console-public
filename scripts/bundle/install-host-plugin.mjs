@@ -75,6 +75,9 @@ const PORT = {
   memory: 19391,
   bili: 19394,
   douyin: 19396,
+  // ⚠️ 2026-12-12 审查（M2）：原来漏了 Git。Git 板块是默认启用的，
+  //    不传 GIT_PORT 时插件会去打默认端口，跟 UC 实际的不一定是同一个。
+  git: 19398,
 }
 
 // ---------------------------------------------------------------- 工具
@@ -163,7 +166,9 @@ function detectNode() {
 function detectDshHome() {
   const forced = override('dsh-home')
   if (forced) return existsSync(join(forced, 'profiles')) ? forced : ''
-  for (const c of [process.env.DSH_HOME, join(os.homedir(), '.dsh'), 'D:\\DSH-data\\dsh\\data'].filter(Boolean)) {
+  // ⚠️ 2026-12-12 审查（L1）：这里原来还带一条作者本机的 `D:\DSH-data\dsh\data` 兜底。
+  //    公开发行的脚本不该出现个人盘符路径，删掉。只认环境变量与标准位置。
+  for (const c of [process.env.DSH_HOME, join(os.homedir(), '.dsh')].filter(Boolean)) {
     if (existsSync(join(c, 'profiles'))) return c
   }
   return ''
@@ -397,7 +402,13 @@ function installCodex(codexHome) {
   }
   if (!hooksObj.hooks || typeof hooksObj.hooks !== 'object') hooksObj.hooks = {}
 
-  const hasMcp = configText.includes(`[mcp_servers.${UC_MCP_NAME}]`)
+  // ⚠️ 2026-12-12 审查（M2）：不能直接用 includes 找段名 —— 用户 config.toml 里
+  //    若留着被注释掉的 `# [mcp_servers.unified_console_v4]`，会被误判成「已装」而跳过写入。
+  //    按行匹配、要求行首（允许缩进）就是段头、且不是注释。
+  const hasMcp = new RegExp(
+    `^[ \\t]*\\[mcp_servers\\.${UC_MCP_NAME}\\]`,
+    'm'
+  ).test(configText)
 
   const wantedHooks = {
     Stop: [
@@ -458,6 +469,7 @@ function installCodex(codexHome) {
       `MEM3_PORT = "${PORT.memory}"`,
       `BILI_PORT = "${PORT.bili}"`,
       `DOUYIN_PORT = "${PORT.douyin}"`,
+      `GIT_PORT = "${PORT.git}"`,
       `CONSOLE_DATA_ROOT = ${JSON.stringify(detectDataRoot())}`,
       '',
     ].join('\n')
@@ -614,8 +626,9 @@ function installAntigravity(geminiHome) {
   }
 
   // 备份既有目标目录（如果确实是我们的旧版本）
+  let bak = null
   if (existsSync(target)) {
-    const bak = `${target}.bak-uc-${stamp()}`
+    bak = `${target}.bak-uc-${stamp()}`
     try {
       execFileSync('cmd', ['/c', 'xcopy', target, bak, '/E', '/I', '/Q', '/Y'], { stdio: 'pipe' })
       say('  b', `已备份到 ${bak}`)
@@ -630,7 +643,24 @@ function installAntigravity(geminiHome) {
     log(out.trim())
     return 1
   } catch (e) {
-    abort(`Antigravity 安装失败：${e.message}${e.stdout ? '\n' + e.stdout : ''}${e.stderr ? '\n' + e.stderr : ''}`)
+    // ⚠️ 2026-12-12 审查（M2）：install.mjs 可能改到一半才失败。
+    //    顶层承诺「失败 = 没有改动任何东西（或已回滚）」，所以这里必须真的把
+    //    备份拷回去，否则目标目录处于半新半旧的状态，而提示还说没改动。
+    if (bak) {
+      try {
+        // 先清掉可能被改坏的目标，再从备份恢复
+        rmSync(target, { recursive: true, force: true })
+        execFileSync('cmd', ['/c', 'xcopy', bak, target, '/E', '/I', '/Q', '/Y'], { stdio: 'pipe' })
+        say('!', `安装失败，已从备份恢复：${bak}`)
+      } catch (re) {
+        abort(
+          `Antigravity 安装失败，且恢复备份也失败：${re.message}\n` +
+            `  备份还在 ${bak}，请手动把它拷回 ${target}。\n` +
+            `  原始错误：${e.message}`
+        )
+      }
+    }
+    abort(`Antigravity 安装失败（已回滚）：${e.message}${e.stdout ? '\n' + e.stdout : ''}${e.stderr ? '\n' + e.stderr : ''}`)
   }
 }
 

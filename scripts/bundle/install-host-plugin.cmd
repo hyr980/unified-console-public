@@ -11,7 +11,6 @@ set "NODE_EXE="
 for %%N in (node.exe) do if not defined NODE_EXE set "NODE_EXE=%%~$PATH:N"
 if not defined NODE_EXE if exist "%ProgramFiles%\nodejs\node.exe" set "NODE_EXE=%ProgramFiles%\nodejs\node.exe"
 if not defined NODE_EXE if exist "%LOCALAPPDATA%\Programs\nodejs\node.exe" set "NODE_EXE=%LOCALAPPDATA%\Programs\nodejs\node.exe"
-if not defined NODE_EXE if exist "D:\node22LTS\node.exe" set "NODE_EXE=D:\node22LTS\node.exe"
 
 if not defined NODE_EXE (
   echo.
@@ -23,11 +22,20 @@ if not defined NODE_EXE (
   exit /b 1
 )
 
-rem ---- 版本检查：主版本必须 >= 22
-for /f "tokens=1 delims=." %%v in ('"%NODE_EXE%" -v 2^>nul') do set "NODE_MAJOR=%%v"
+rem ---- 版本检查：要求 22.19+（主版本 22 时次级也要 >= 19；主版本 > 22 直接放行）
+rem     2026-12-12 审查（L1）：原来只比主版本 >= 22，而报错文案写的是「22.19 或更新」，
+rem     两者对不上 —— Node 22.0~22.18 会被放过。这里把次级也一起比。
+for /f "tokens=1,2 delims=." %%a in ('"%NODE_EXE%" -v 2^>nul') do (
+  set "NODE_MAJOR=%%a"
+  set "NODE_MINOR=%%b"
+)
 set "NODE_MAJOR=%NODE_MAJOR:v=%"
 if not defined NODE_MAJOR set "NODE_MAJOR=0"
-if %NODE_MAJOR% LSS 22 (
+if not defined NODE_MINOR set "NODE_MINOR=0"
+set "NODE_OK=0"
+if %NODE_MAJOR% GTR 22 set "NODE_OK=1"
+if %NODE_MAJOR% EQU 22 if %NODE_MINOR% GEQ 19 set "NODE_OK=1"
+if "%NODE_OK%"=="0" (
   echo.
   echo [错误] Node 版本太旧：找的是 "%NODE_EXE%"
   "%NODE_EXE%" -v
@@ -36,7 +44,6 @@ if %NODE_MAJOR% LSS 22 (
   pause
   exit /b 1
 )
-
 echo.
 echo 用 Node: "%NODE_EXE%"
 "%NODE_EXE%" "%TOOLS_DIR%install-host-plugin.mjs" %*

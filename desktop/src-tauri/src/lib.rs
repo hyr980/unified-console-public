@@ -75,6 +75,34 @@ pub struct BackendState {
     /// 拉起控制面的串行锁：开屏阶段可能被并发触发两次（开发态 StrictMode 双挂载、
     /// 用户快速重播开屏），没锁就会同时 spawn 两个 supervisor。
     pub ensure_lock: tokio::sync::Mutex<()>,
+    /// `probe_supervisor` 的短 TTL 缓存。
+    ///
+    /// ⚠️ 2026-12-12 审查（H2）：`backend_request` 原来**每个请求**都先打一次
+    ///    `GET /identity`。Git 画布 + 办公室轮询一起跑时，本机 HTTP 短连接数量
+    ///    直接翻倍（Windows 环回端口 TIME_WAIT 压力），而且控制面瞬时繁忙或重启时，
+    ///    即便目标业务服务本身健康，所有请求也会被前置探活一刀切拦死。
+    ///
+    ///    TTL 2 秒：足够把同一批并发请求（一次渲染里十几个）合成一次探测，
+    ///    又短到控制面换了数据根/实例时能及时发现。
+    pub probe_cache: Mutex<Option<ProbeCacheEntry>>,
+}
+
+/// `probe_supervisor` 的缓存条目：记住「哪个端口 + 哪个数据根 + 哪个实例」验过了。
+#[derive(Clone)]
+pub struct ProbeCacheEntry {
+    pub control_port: u16,
+    pub data_root: String,
+    pub instance_id: String,
+    pub at: std::time::Instant,
+}
+
+impl ProbeCacheEntry {
+    /// 缓存还新不新。按 (端口, 数据根) 判是不是同一套配置，避免配置改了还吃旧结论。
+    fn fresh_for(&self, cfg: &InstanceConfig, ttl: Duration) -> bool {
+        self.control_port == cfg.control_port
+            && self.data_root == cfg.data_root
+            && self.at.elapsed() < ttl
+    }
 }
 
 fn find_workspace_root() -> PathBuf {
@@ -83,11 +111,26 @@ fn find_workspace_root() -> PathBuf {
     //    原来只按 workspace 特征往上找，找不到就退到 exe 目录。但安装版有个坑：
     //    若 `current_dir()` 恰好落在源码仓库里（有人从仓库目录启动安装版 exe），
     //    会被判成 dev checkout，数据根跟着跑到仓库 local 去。
-    //    判据：exe 同级有 uc-desktop.exe + bin/ + host/（或 tools/）就是安装目录，
-    //    这时候**只认它**，不去看 current_dir。
+    //
+    //    ⚠️ 2026-12-12 审查（M1）：这份判据必须与后端
+    //    `console_shared::env::looks_like_install_root` **逐条一致**
+    //    （桌面壳没有依赖 console-shared，只能各写一份；改一边就得改另一边）。
+    //    之前两边不一致：桌面端只认 bin/ 与 tools/，后端只认 host/ 与 tools/，
+    //    便携包（有 .uc-portable + bin/，没有 host/ 和 tools/）就出现
+    //    「桌面端指向包内 local、后端落回仓库 local」，被 check_supervisor_root 拒连。
+    //
+    //    三处特征都要认：`.uc-portable` 标记、`bin/console-supervisor[.exe]`、
+    //    `host/` 或 `tools/install-host-plugin.mjs`。
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let looks_installed = dir.join("bin").join("console-supervisor.exe").exists()
+            let supervisor = if cfg!(windows) {
+                "console-supervisor.exe"
+            } else {
+                "console-supervisor"
+            };
+            let looks_installed = dir.join(".uc-portable").exists()
+                || dir.join("bin").join(supervisor).exists()
+                || dir.join("host").exists()
                 || dir.join("tools").join("install-host-plugin.mjs").exists();
             if looks_installed {
                 return dir.to_path_buf();
@@ -234,6 +277,9 @@ fn set_instance_config(
 ) -> Result<InstanceConfig, String> {
     let mut g = state.config.lock().map_err(|e| e.to_string())?;
     *g = config.clone();
+    drop(g);
+    // 配置换了（端口或数据根可能变）⇒ 之前验过的身份不再代表这套配置，清掉缓存。
+    invalidate_probe_cache(&state.probe_cache);
     Ok(config)
 }
 
@@ -251,14 +297,35 @@ fn resolve_workspace_paths(state: tauri::State<'_, BackendState>) -> Result<Work
     })
 }
 
+/// 两个数据根是不是同一个。
+///
+/// ⚠️ 2026-12-12 审查（H2）：`canonicalize()` 在路径还不存在时（首次启动
+/// `local/data` 尚未建完）会失败，原来直接回退成 `Path::eq`。而 Windows 上
+/// 路径比较区分大小写、也不归一 `\` 与 `/` ⇒ `d:\UC\local\data` 与
+/// `D:\UC\local\data` 会被判成两个目录，报「端口 19395 上的后台不属于当前数据目录」。
+///
+/// 现在回退分支统一做字符串规范化（斜杠归一、去末尾斜杠、Windows 下转小写），
+/// 与 `console-git` 的 `normalize_path_key` 同一口径。
 fn same_data_root(expected: &str, reported: &str) -> bool {
     if expected.trim().is_empty() || reported.trim().is_empty() {
         return false;
     }
-    let (expected, reported) = (Path::new(expected), Path::new(reported));
-    match (expected.canonicalize(), reported.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => expected == reported,
+    let (expected_path, reported_path) = (Path::new(expected), Path::new(reported));
+    if let (Ok(a), Ok(b)) = (expected_path.canonicalize(), reported_path.canonicalize()) {
+        return a == b;
+    }
+    normalize_path_key(expected) == normalize_path_key(reported)
+}
+
+fn normalize_path_key(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s
     }
 }
 
@@ -273,9 +340,29 @@ fn check_supervisor_root(cfg: &InstanceConfig, status: &Value) -> Result<(), Str
     ))
 }
 
+/// 探活缓存 TTL。见 `BackendState::probe_cache` 的注释。
+const PROBE_TTL: Duration = Duration::from_secs(2);
+
 // 严格按当前配置认领后台，不随探测结果切换数据目录。
 // /identity 不探测各服务；为还没更新的开发版后台保留 /status 兼容。
-async fn probe_supervisor(client: &reqwest::Client, cfg: &InstanceConfig) -> Result<bool, String> {
+//
+// ⚠️ 2026-12-12 审查（H2）：本函数被 `backend_request` **每请求**调用一次。
+//    加 TTL 缓存后，同一批并发请求只探一次；连不上时立即返回 false（不入缓存，
+//    下次仍然真探，保证控制面刚起来能被发现）。
+async fn probe_supervisor(
+    client: &reqwest::Client,
+    cfg: &InstanceConfig,
+    cache: &Mutex<Option<ProbeCacheEntry>>,
+) -> Result<bool, String> {
+    // 命中缓存：这套配置刚验过，直接放行，不再打 HTTP。
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.fresh_for(cfg, PROBE_TTL) {
+                return Ok(true);
+            }
+        }
+    }
+
     let base = format!("http://127.0.0.1:{}", cfg.control_port);
     let unknown = || format!("无法确认端口 {} 上的 UC 后台身份", cfg.control_port);
     let mut response = match client.get(format!("{base}/identity"))
@@ -298,7 +385,27 @@ async fn probe_supervisor(client: &reqwest::Client, cfg: &InstanceConfig) -> Res
         return Err(unknown());
     }
     check_supervisor_root(cfg, &status)?;
+    // 验过了：记进缓存，2 秒内的后续请求不再重复探活。
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(ProbeCacheEntry {
+            control_port: cfg.control_port,
+            data_root: cfg.data_root.clone(),
+            instance_id: status
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            at: std::time::Instant::now(),
+        });
+    }
     Ok(true)
+}
+
+/// 让缓存失效：连接失败、配置改了、控制面重启时都要清掉，避免拿旧结论放行。
+fn invalidate_probe_cache(cache: &Mutex<Option<ProbeCacheEntry>>) {
+    if let Ok(mut guard) = cache.lock() {
+        *guard = None;
+    }
 }
 
 #[cfg(test)]
@@ -342,7 +449,7 @@ mod supervisor_identity_tests {
             cfg.control_port = port;
             let result = tauri::async_runtime::block_on(async {
                 let client = reqwest::Client::builder().no_proxy().build().unwrap();
-                probe_supervisor(&client, &cfg).await
+                probe_supervisor(&client, &cfg, &Mutex::new(None)).await
             });
             worker.join().unwrap();
             if expected {
@@ -354,6 +461,48 @@ mod supervisor_identity_tests {
     }
 }
 
+/// `same_data_root` 的规范化比较。
+///
+/// 反判据（2026-12-12 审查 H2）：原来回退分支用的是 `Path::eq`，Windows 上
+/// 区分大小写、也不归一 `\` 与 `/`。首次启动时 `local/data` 可能还没建完，
+/// `canonicalize()` 会失败并走这条回退 ⇒ 同一个目录被判成两个，
+/// 报「端口 19395 上的后台不属于当前数据目录」，界面直接连不上。
+///
+/// 这些用例都刻意用**不存在**的路径，保证走的是回退分支（canonicalize 必失败）。
+#[cfg(test)]
+mod same_data_root_tests {
+    use super::same_data_root;
+
+    const BASE: &str = r"D:\uc-same-root-test\local\data";
+
+    #[test]
+    fn trailing_separator_and_slash_style_do_not_matter() {
+        assert!(same_data_root(BASE, &format!("{BASE}\\")));
+        assert!(same_data_root(BASE, r"D:/uc-same-root-test/local/data"));
+        assert!(same_data_root(&format!("{BASE}\\"), r"D:\uc-same-root-test\local\data"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_letter_and_path_case_do_not_matter_on_windows() {
+        assert!(same_data_root(BASE, r"d:\uc-same-root-test\local\data"));
+        assert!(same_data_root(BASE, r"D:\UC-SAME-ROOT-TEST\LOCAL\DATA"));
+    }
+
+    #[test]
+    fn different_roots_still_differ() {
+        assert!(!same_data_root(BASE, r"D:\other\local\data"));
+        // 只差最后一段也必须判不同，别把规范化做成"前缀匹配"
+        assert!(!same_data_root(BASE, r"D:\uc-same-root-test\local\data2"));
+    }
+
+    #[test]
+    fn empty_side_is_never_a_match() {
+        assert!(!same_data_root("", BASE));
+        assert!(!same_data_root(BASE, "   "));
+    }
+}
+
 #[tauri::command]
 async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Result<(), String> {
     // ⚠️ 2026-12-11 复审（M3）：先拿串行锁 —— 没锁时两次并发进来都会看到「没在跑」，
@@ -361,7 +510,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
     let _serial = state.ensure_lock.lock().await;
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let base = format!("http://127.0.0.1:{}", cfg.control_port);
-    let already_running = probe_supervisor(&state.client, &cfg).await?;
+    let already_running = probe_supervisor(&state.client, &cfg, &state.probe_cache).await?;
     if !already_running {
         let (path, exists) = resolve_local_service_bin(&state.workspace_root, "console-supervisor");
         if !exists {
@@ -391,7 +540,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
         cmd.spawn().map_err(|e| format!("控制面无法启动：{e}"))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if probe_supervisor(&state.client, &cfg).await? { break; }
+            if probe_supervisor(&state.client, &cfg, &state.probe_cache).await? { break; }
             if std::time::Instant::now() >= deadline {
                 return Err("控制面启动后未能连通".into());
             }
@@ -424,7 +573,7 @@ async fn backend_request(
 ) -> Result<ProxyResponse, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let port = resolve_service_port(&cfg, &service)?;
-    if !probe_supervisor(&state.client, &cfg).await? {
+    if !probe_supervisor(&state.client, &cfg, &state.probe_cache).await? {
         return Err("当前 UC 的后台尚未启动".into());
     }
     let normalized_path = if path.starts_with('/') {
@@ -1017,7 +1166,7 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
 
     let mut control_live = false;
     let mut connected_hosts: u64 = 0;
-    if matches!(probe_supervisor(&state.client, &cfg).await, Ok(true)) {
+    if matches!(probe_supervisor(&state.client, &cfg, &state.probe_cache).await, Ok(true)) {
         if let Ok(resp) = state.client.get(format!("{base_url}/status"))
             .timeout(Duration::from_millis(1200)).send().await
         {
@@ -1244,7 +1393,7 @@ async fn win_quit(
 ) -> Result<(), String> {
     let cfg = state.config.lock().ok().map(|g| g.clone());
     if let Some(cfg) = cfg {
-        if matches!(probe_supervisor(&state.client, &cfg).await, Ok(true)) {
+        if matches!(probe_supervisor(&state.client, &cfg, &state.probe_cache).await, Ok(true)) {
             let lease_id = format!("desktop:{}", std::process::id());
             let url = format!("http://127.0.0.1:{}/lease/release", cfg.control_port);
             let _ = state.client.post(&url).timeout(Duration::from_millis(800))
@@ -1529,6 +1678,7 @@ pub fn run() {
             client,
             workspace_root,
             ensure_lock: tokio::sync::Mutex::new(()),
+            probe_cache: Mutex::new(None),
         })
         .manage(audio_reactive::AudioReactiveState::new())
         .on_window_event(|window, event| {
@@ -1644,7 +1794,7 @@ pub fn run() {
                     let cfg = st.config.lock().ok().map(|g| g.clone());
                     tauri::async_runtime::block_on(async {
                         let Some(cfg) = cfg else { return };
-                        if !matches!(probe_supervisor(&st.client, &cfg).await, Ok(true)) {
+                        if !matches!(probe_supervisor(&st.client, &cfg, &st.probe_cache).await, Ok(true)) {
                             return;
                         }
                         let url = format!("http://127.0.0.1:{}/lease/acquire", cfg.control_port);

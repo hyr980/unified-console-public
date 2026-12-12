@@ -214,6 +214,32 @@ pub struct LocalLayout {
     pub models_root: PathBuf,
 }
 
+/// 这个目录像不像「UC 的发行根」（安装包 / 便携包）。
+///
+/// ⚠️ 2026-12-12 审查（M1）：桌面端 `desktop/src-tauri/src/lib.rs` 与后端这里
+///    原来各判一套，判据不一致 ⇒ 便携包场景桌面端指向包内 `local/`、后端却
+///    落回仓库 `local/`，被 `check_supervisor_root` 拒连。
+///
+///    现在三处特征都认，两边用同一套：
+///      · `.uc-portable` 标记（便携包，`scripts/bundle/portable-package.ps1` 会建）
+///      · `bin/console-supervisor[.exe]`（安装包与便携包都有后端）
+///      · `host/` 或 `tools/`（安装包特有；便携包没有，所以不能只认这个）
+///
+///    注意：**不能用「local/data 是否已存在」来判断** —— 首次启动时它还没建出来。
+pub fn looks_like_install_root(root: &Path) -> bool {
+    if root.join(".uc-portable").exists() {
+        return true;
+    }
+    let exe = if cfg!(windows) {
+        "console-supervisor.exe"
+    } else {
+        "console-supervisor"
+    };
+    root.join("bin").join(exe).exists()
+        || root.join("host").exists()
+        || root.join("tools").join("install-host-plugin.mjs").exists()
+}
+
 impl LocalLayout {
     pub fn from_env() -> Self {
         let exe_dir = std::env::current_exe()
@@ -226,9 +252,11 @@ impl LocalLayout {
         //    （双击的快捷方式工作目录、或宿主进程继承了 cwd）就会被误判成 dev checkout，
         //    数据根跟着跑到仓库 `local/` 去 —— 实测就是 `D:\unified-console-public\local\data`。
         //
-        //    判据：exe 旁边有 `tools/install-host-plugin.mjs` 或 `bin/console-supervisor.exe`
-        //    且**上一级不像源码仓库** ⇒ 安装根 = exe 目录（后端 exe 就在安装根\bin 里，
-        //    所以 exe_dir 本身是 bin；往上提一级才是安装根）。
+        //    ⚠️ 2026-12-12 审查（M1）：这里的判据必须与桌面端
+        //    `desktop/src-tauri/src/lib.rs::find_workspace_root` **保持一致**，
+        //    否则会出现「桌面端指向便携包 local、后端指向仓库 local」，
+        //    进而被 `check_supervisor_root` 拒连。
+        //    三处形态都要认：`.uc-portable` 标记、`bin/console-supervisor(.exe)`、`host/` 或 `tools/`。
         let install_local = exe_dir.as_ref().and_then(|d| {
             let is_bin = d
                 .file_name()
@@ -239,9 +267,7 @@ impl LocalLayout {
             if root.join("rust").join("Cargo.toml").exists() {
                 return None;
             }
-            let looks_installed =
-                root.join("tools").join("install-host-plugin.mjs").exists() || root.join("host").exists();
-            looks_installed.then(|| root.join("local"))
+            looks_like_install_root(&root).then(|| root.join("local"))
         });
 
         let checkout_root = if install_local.is_some() {
