@@ -23,17 +23,13 @@
 //   // → { ok, started, instanceId, status }
 
 import { spawn } from 'node:child_process'
-import { openSync, closeSync, existsSync, mkdirSync } from 'node:fs'
+import { openSync, closeSync, mkdirSync } from 'node:fs'
+import { resolveServiceBin } from './service-bin.mjs'
 import { join } from 'node:path'
 import { PORTS, HOST, DATA_ROOT, REPO_ROOT } from './env.mjs'
 
 function resolveSupervisorBin() {
-  const exe = process.platform === 'win32' ? 'console-supervisor.exe' : 'console-supervisor'
-  const rel = join(REPO_ROOT, 'rust', 'target', 'release', exe)
-  if (existsSync(rel)) return rel
-  const dbg = join(REPO_ROOT, 'rust', 'target', 'debug', exe)
-  if (existsSync(dbg)) return dbg
-  return rel
+  return resolveServiceBin(REPO_ROOT, 'console-supervisor')
 }
 const SUPERVISOR_LOG = join(DATA_ROOT, 'control', 'logs', 'supervisor.log')
 
@@ -69,6 +65,8 @@ export async function ensureSupervisor({ timeoutMs = 40000, force = false } = {}
   }
 
   // ── 起一个 ──
+  const bin = resolveSupervisorBin()
+  if (!bin) return { ok: false, started: false, error: '找不到 console-supervisor（安装版 bin 或开发构建）' }
   mkdirSync(join(DATA_ROOT, 'control', 'logs'), { recursive: true })
   let fd
   try {
@@ -77,7 +75,6 @@ export async function ensureSupervisor({ timeoutMs = 40000, force = false } = {}
     return { ok: false, started: false, error: `托管日志打不开：${String(e.message || e)}` }
   }
 
-  const bin = resolveSupervisorBin()
   let child
   try {
     child = spawn(bin, [], {

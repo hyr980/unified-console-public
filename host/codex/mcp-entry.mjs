@@ -22,8 +22,8 @@
  *    每次宿主拉起 MCP 都刷一次 —— 模型换了、改名了，下次开机自然就对了。
  */
 import { spawn } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { statSync } from 'node:fs'
+import { resolveServiceBin } from '../../shared/service-bin.mjs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './lib/codex-config.mjs'
@@ -96,12 +96,9 @@ const childEnv = {
   CONSOLE_DATA_ROOT: cfg.dataRoot,
 }
 
-const mcpExe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
-const mcpRel = join(REPO_ROOT, 'rust', 'target', 'release', mcpExe)
-const mcpDebug = join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
-const mcpBin = [mcpRel, mcpDebug].find(path => existsSync(path))
+const mcpBin = resolveServiceBin(REPO_ROOT, 'console-mcp')
 if (!mcpBin) {
-  process.stderr.write('[codex-mcp-entry] 找不到 console-mcp，请在仓库根目录运行 cargo build --locked --release --manifest-path rust/Cargo.toml -p console-mcp。\n')
+  process.stderr.write('[codex-mcp-entry] 找不到 console-mcp：安装版请检查 bin 目录；开发版请先构建后端。\n')
   process.exit(1)
 }
 

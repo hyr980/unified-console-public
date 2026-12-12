@@ -12,7 +12,7 @@
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 /** 仓库根 —— 所有相对路径都从它算，不写死盘符 */
@@ -21,7 +21,9 @@ export const REPO_ROOT = resolve(HERE, '..')
 /** 数据根：一切可变数据（库、账本、日志、注册表）都在它下面 */
 export const DATA_ROOT = process.env.CONSOLE_DATA_ROOT
   ? resolve(process.env.CONSOLE_DATA_ROOT)
-  : join(REPO_ROOT, 'data')
+  : existsSync(join(REPO_ROOT, 'bin', process.platform === 'win32' ? 'console-supervisor.exe' : 'console-supervisor'))
+    ? join(REPO_ROOT, 'local', 'data')
+    : join(REPO_ROOT, 'data')
 
 /** 控制面（托管进程）本身的目录 */
 export const CONTROL_DATA = join(DATA_ROOT, 'control')

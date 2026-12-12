@@ -7,11 +7,9 @@
 // exe 同级 → bin/ → resources/bin/ 里找 console-supervisor，
 // 全都没有就停在「找不到控制面程序 console-supervisor」。
 //
-// 源目录默认取 $UC_BACKEND_BIN，其次 D:\DSH-data\uc-installer-build\target\release，
-// 最后退回仓库内的 rust/target/release（⚠️ 那份正被生产实例锁着，读取可以、覆盖不行，
-// 所以这里只读源、只写 src-tauri/bin，不去动 rust/target）。
-
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+// 先从当前工作树构建到独立目标目录，避免捡到开发版或旧打包目录里的二进制。
+import { spawnSync } from 'node:child_process'
+import { copyFileSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -27,32 +25,15 @@ const REQUIRED = [
   'console-douyin.exe',
 ]
 
-const CANDIDATE_DIRS = [
-  process.env.UC_BACKEND_BIN,
-  join(root, '..', 'uc-installer-build', 'target', 'release'),
-  'D:\\DSH-data\\uc-installer-build\\target\\release',
-  join(root, 'rust', 'target', 'release'),
-].filter(Boolean)
-
-function pickSourceDir() {
-  for (const dir of CANDIDATE_DIRS) {
-    if (!existsSync(dir)) continue
-    const found = REQUIRED.filter((n) => existsSync(join(dir, n)))
-    if (found.length === REQUIRED.length) return dir
-  }
-  return null
-}
-
-const srcDir = pickSourceDir()
-if (!srcDir) {
-  console.error('[stage-installer-bin] 找不到完整的后端产物目录。依次找过：')
-  for (const d of CANDIDATE_DIRS) {
-    const hit = existsSync(d) ? REQUIRED.filter((n) => existsSync(join(d, n))).length : 0
-    console.error(`  ${d}  ->  ${hit}/${REQUIRED.length}`)
-  }
-  console.error('先构建：cargo build --locked --release --workspace --manifest-path rust/Cargo.toml')
-  process.exit(1)
-}
+const targetDir = resolve(root, process.env.UC_BACKEND_TARGET_DIR || 'rust/target/installer-build')
+const build = spawnSync('cargo', [
+  'build', '--locked', '--release', '--workspace', '--features', 'console-memory/onnx',
+  '--manifest-path', join(root, 'rust', 'Cargo.toml'),
+  '--target-dir', targetDir,
+], { cwd: root, stdio: 'inherit' })
+if (build.error) throw build.error
+if (build.status !== 0) process.exit(build.status ?? 1)
+const srcDir = join(targetDir, 'release')
 
 const destDir = join(root, 'desktop', 'src-tauri', 'bin')
 mkdirSync(destDir, { recursive: true })

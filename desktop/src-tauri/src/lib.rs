@@ -251,6 +251,109 @@ fn resolve_workspace_paths(state: tauri::State<'_, BackendState>) -> Result<Work
     })
 }
 
+fn same_data_root(expected: &str, reported: &str) -> bool {
+    if expected.trim().is_empty() || reported.trim().is_empty() {
+        return false;
+    }
+    let (expected, reported) = (Path::new(expected), Path::new(reported));
+    match (expected.canonicalize(), reported.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => expected == reported,
+    }
+}
+
+fn check_supervisor_root(cfg: &InstanceConfig, status: &Value) -> Result<(), String> {
+    let reported = status.get("dataRoot").and_then(Value::as_str).unwrap_or_default();
+    if same_data_root(&cfg.data_root, reported) {
+        return Ok(());
+    }
+    Err(format!(
+        "端口 {} 上的 UC 后台不属于当前数据目录。请先退出另一套 UC 并停止其后台，再重试。",
+        cfg.control_port,
+    ))
+}
+
+// 严格按当前配置认领后台，不随探测结果切换数据目录。
+// /identity 不探测各服务；为还没更新的开发版后台保留 /status 兼容。
+async fn probe_supervisor(client: &reqwest::Client, cfg: &InstanceConfig) -> Result<bool, String> {
+    let base = format!("http://127.0.0.1:{}", cfg.control_port);
+    let unknown = || format!("无法确认端口 {} 上的 UC 后台身份", cfg.control_port);
+    let mut response = match client.get(format!("{base}/identity"))
+        .timeout(Duration::from_millis(3200)).send().await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() && !e.is_timeout() => return Ok(false),
+        Err(_) => return Err(unknown()),
+    };
+    let legacy = response.status() == reqwest::StatusCode::NOT_FOUND;
+    if legacy {
+        response = client.get(format!("{base}/status"))
+            .timeout(Duration::from_millis(3200)).send().await.map_err(|_| unknown())?;
+    }
+    let status: Value = response.error_for_status().map_err(|_| unknown())?
+        .json().await.map_err(|_| unknown())?;
+    let known = status.get("service").and_then(Value::as_str) == Some("console-supervisor")
+        || (legacy && status.get("service").is_none() && status.get("services").is_some_and(Value::is_object));
+    if !known || status.get("instanceId").and_then(Value::as_str).is_none() {
+        return Err(unknown());
+    }
+    check_supervisor_root(cfg, &status)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod supervisor_identity_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn fixture(replies: Vec<(&'static str, String)>) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            for (code, body) in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    let mut next = [0];
+                    socket.read_exact(&mut next).unwrap();
+                    request.push(next[0]);
+                }
+                write!(socket, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        (port, worker)
+    }
+
+    #[test]
+    fn accepts_own_data_rejects_other_data_and_handles_old_supervisor() {
+        let mut cfg = default_instance_config(Path::new("uc-fixture"));
+        cfg.data_root = Path::new("uc-fixture").join("own").to_string_lossy().into_owned();
+        let own = serde_json::json!({"service":"console-supervisor","instanceId":"fixture","dataRoot":cfg.data_root});
+        let foreign = serde_json::json!({"service":"console-supervisor","instanceId":"fixture","dataRoot":"another-data-root"});
+        let legacy = serde_json::json!({"services":{},"instanceId":"fixture","dataRoot":cfg.data_root});
+        for (replies, expected) in [
+            (vec![("200 OK", own.to_string())], true),
+            (vec![("200 OK", foreign.to_string())], false),
+            (vec![("404 Not Found", String::new()), ("200 OK", legacy.to_string())], true),
+        ] {
+            let (port, worker) = fixture(replies);
+            cfg.control_port = port;
+            let result = tauri::async_runtime::block_on(async {
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                probe_supervisor(&client, &cfg).await
+            });
+            worker.join().unwrap();
+            if expected {
+                assert_eq!(result, Ok(true));
+            } else {
+                assert!(result.unwrap_err().contains("不属于当前数据目录"));
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Result<(), String> {
     // ⚠️ 2026-12-11 复审（M3）：先拿串行锁 —— 没锁时两次并发进来都会看到「没在跑」，
@@ -258,17 +361,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
     let _serial = state.ensure_lock.lock().await;
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let base = format!("http://127.0.0.1:{}", cfg.control_port);
-    let is_supervisor = || async {
-        let response = state.client.get(format!("{base}/health"))
-            .timeout(Duration::from_millis(3200)).send().await;
-        match response {
-            Ok(res) if res.status().is_success() => res.json::<Value>().await.ok()
-                .and_then(|v| v.get("service").and_then(Value::as_str).map(|s| s == "console-supervisor"))
-                .unwrap_or(false),
-            _ => false,
-        }
-    };
-    let already_running = is_supervisor().await;
+    let already_running = probe_supervisor(&state.client, &cfg).await?;
     if !already_running {
         let (path, exists) = resolve_local_service_bin(&state.workspace_root, "console-supervisor");
         if !exists {
@@ -298,7 +391,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
         cmd.spawn().map_err(|e| format!("控制面无法启动：{e}"))?;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if is_supervisor().await { break; }
+            if probe_supervisor(&state.client, &cfg).await? { break; }
             if std::time::Instant::now() >= deadline {
                 return Err("控制面启动后未能连通".into());
             }
@@ -331,6 +424,9 @@ async fn backend_request(
 ) -> Result<ProxyResponse, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let port = resolve_service_port(&cfg, &service)?;
+    if !probe_supervisor(&state.client, &cfg).await? {
+        return Err("当前 UC 的后台尚未启动".into());
+    }
     let normalized_path = if path.starts_with('/') {
         path
     } else {
@@ -409,29 +505,10 @@ async fn backend_request(
                 match resp.text().await {
                     Ok(txt) => {
                         let parsed = serde_json::from_str::<Value>(&txt).ok();
-                        // Auto-sync data_root when control /status reports the live instance's dataRoot
-                        if is_ok && (service == "control" || service == "supervisor") && normalized_path.starts_with("/status") {
-                            if let Some(live_root) = parsed
-                                .as_ref()
-                                .and_then(|v| v.get("dataRoot"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                if let Ok(mut g) = state.config.lock() {
-                                    g.data_root = live_root.to_string();
-                                    let models_explicit = std::env::var("CONSOLE_MODELS_ROOT")
-                                        .or_else(|_| std::env::var("MEM3_MODELS_ROOT"))
-                                        .ok()
-                                        .map(|s| !s.trim().is_empty())
-                                        .unwrap_or(false);
-                                    if !models_explicit {
-                                        if let Some(parent) = Path::new(live_root).parent() {
-                                            g.models_root = parent.join("models").to_string_lossy().to_string();
-                                        }
-                                    }
-                                }
-                            }
+                        if is_ok && matches!(service.as_str(), "control" | "supervisor")
+                            && normalized_path.split('?').next() == Some("/status")
+                        {
+                            check_supervisor_root(&cfg, parsed.as_ref().unwrap_or(&Value::Null))?;
                         }
                         let err_msg = if !is_ok {
                             parsed
@@ -935,41 +1012,20 @@ fn find_onnxruntime_for_ui(workspace_root: &Path, models_dir: &Path) -> Option<S
 
 #[tauri::command]
 async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result<QuickStartStatus, String> {
-    let mut cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
+    let cfg = state.config.lock().map_err(|_| "config lock poisoned".to_string())?.clone();
     let base_url = format!("http://127.0.0.1:{}", cfg.control_port);
 
     let mut control_live = false;
     let mut connected_hosts: u64 = 0;
-    if let Ok(resp) = state
-        .client
-        .get(format!("{base_url}/status"))
-        .timeout(Duration::from_millis(1200))
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            control_live = true;
-            if let Ok(v) = resp.json::<Value>().await {
-                connected_hosts = v
-                    .get("leases")
-                    .and_then(|l| l.get("hosts"))
-                    .and_then(|h| h.as_u64())
-                    .unwrap_or(0);
-                if let Some(live_root) = v.get("dataRoot").and_then(|r| r.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    cfg.data_root = live_root.to_string();
-                    let models_explicit = std::env::var("CONSOLE_MODELS_ROOT")
-                        .or_else(|_| std::env::var("MEM3_MODELS_ROOT"))
-                        .ok()
-                        .map(|s| !s.trim().is_empty())
-                        .unwrap_or(false);
-                    if !models_explicit {
-                        if let Some(parent) = Path::new(live_root).parent() {
-                            cfg.models_root = parent.join("models").to_string_lossy().to_string();
-                        }
-                    }
-                    if let Ok(mut g) = state.config.lock() {
-                        g.data_root = cfg.data_root.clone();
-                        g.models_root = cfg.models_root.clone();
+    if matches!(probe_supervisor(&state.client, &cfg).await, Ok(true)) {
+        if let Ok(resp) = state.client.get(format!("{base_url}/status"))
+            .timeout(Duration::from_millis(1200)).send().await
+        {
+            if let Ok(resp) = resp.error_for_status() {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if check_supervisor_root(&cfg, &v).is_ok() {
+                        control_live = true;
+                        connected_hosts = v.pointer("/leases/hosts").and_then(Value::as_u64).unwrap_or(0);
                     }
                 }
             }
@@ -1186,16 +1242,15 @@ async fn win_quit(
     app: tauri::AppHandle,
     state: tauri::State<'_, BackendState>,
 ) -> Result<(), String> {
-    let port = state.config.lock().map(|g| g.control_port).unwrap_or(19395);
-    let lease_id = format!("desktop:{}", std::process::id());
-    let url = format!("http://127.0.0.1:{port}/lease/release");
-    let _ = state
-        .client
-        .post(&url)
-        .timeout(Duration::from_millis(800))
-        .json(&serde_json::json!({ "id": lease_id }))
-        .send()
-        .await;
+    let cfg = state.config.lock().ok().map(|g| g.clone());
+    if let Some(cfg) = cfg {
+        if matches!(probe_supervisor(&state.client, &cfg).await, Ok(true)) {
+            let lease_id = format!("desktop:{}", std::process::id());
+            let url = format!("http://127.0.0.1:{}/lease/release", cfg.control_port);
+            let _ = state.client.post(&url).timeout(Duration::from_millis(800))
+                .json(&serde_json::json!({ "id": lease_id })).send().await;
+        }
+    }
     app.state::<audio_reactive::AudioReactiveState>().stop_detached();
     app.exit(0);
     Ok(())
@@ -1586,10 +1641,14 @@ pub fn run() {
                 let lease_id = format!("desktop:{}", std::process::id());
                 loop {
                     let st = lease_app.state::<BackendState>();
-                    let port = st.config.lock().map(|g| g.control_port).unwrap_or(19395);
-                    let url = format!("http://127.0.0.1:{port}/lease/acquire");
-                    let _ = tauri::async_runtime::block_on(async {
-                        st.client
+                    let cfg = st.config.lock().ok().map(|g| g.clone());
+                    tauri::async_runtime::block_on(async {
+                        let Some(cfg) = cfg else { return };
+                        if !matches!(probe_supervisor(&st.client, &cfg).await, Ok(true)) {
+                            return;
+                        }
+                        let url = format!("http://127.0.0.1:{}/lease/acquire", cfg.control_port);
+                        let _ = st.client
                             .post(&url)
                             .timeout(Duration::from_millis(1200))
                             .json(&serde_json::json!({
@@ -1598,7 +1657,7 @@ pub fn run() {
                                 "pid": std::process::id(),
                                 "ttlMs": 60_000,
                             }))
-                            .send().await
+                            .send().await;
                     });
                     std::thread::sleep(Duration::from_secs(15));
                 }

@@ -1,11 +1,16 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { resolveServiceBin } from '../../shared/service-bin.mjs'
 import { REPO_ROOT, loadConfig, statePaths } from './lib/config.mjs'
 import { checkServicesAndEnsure, registerAgent, registerSession, startCallbackServer } from './lib/core.mjs'
 import { defaultTurnsState, logDiag, readJson } from './lib/state.mjs'
 
 const cfg = loadConfig()
+const mcpBin = resolveServiceBin(REPO_ROOT, 'console-mcp')
+if (!mcpBin) {
+  process.stderr.write('[antigravity-mcp-entry] 找不到 console-mcp：安装版请检查 bin 目录；开发版请先构建后端。\n')
+  process.exit(1)
+}
+
 const cb = await startCallbackServer(cfg)
 
 // Non-blocking boot: ensure services (respecting explicit stop), register agent + actual callback port,
@@ -43,10 +48,6 @@ const childEnv = {
   ...(cb.hostPort ? { CONSOLE_HOST_PORT: cb.hostPort } : {}),
 }
 
-const mcpExe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
-const mcpRel = join(REPO_ROOT, 'rust', 'target', 'release', mcpExe)
-const mcpBin = existsSync(mcpRel) ? mcpRel : join(REPO_ROOT, 'rust', 'target', 'debug', mcpExe)
-
 const child = spawn(mcpBin, [], {
   cwd: REPO_ROOT,
   env: childEnv,
@@ -69,6 +70,10 @@ async function shutdown(code = 0) {
 
 process.stdin.on('end', () => shutdown(0))
 process.stdin.on('close', () => shutdown(0))
+child.on('error', (error) => {
+  process.stderr.write('[antigravity-mcp-entry] 无法启动 MCP：' + error.message + '\n')
+  void shutdown(1)
+})
 child.on('exit', (code) => shutdown(code ?? 0))
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => shutdown(0))

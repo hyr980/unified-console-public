@@ -4,7 +4,7 @@
 
 ## 文件结构
 
-- `mcp-entry.mjs`：启动本机回调端点（默认 `127.0.0.1:19392`），并以 stdio 透传拉起 Rust 的 `console-mcp.exe`（优先 `rust/target/release/`，找不到时尝试 `rust/target/debug/`；注入 `CONSOLE_HOST_PORT`）。
+- `mcp-entry.mjs`：启动本机回调端点（默认 `127.0.0.1:19392`），并以 stdio 透传拉起 Rust 的 `console-mcp.exe`（安装版用 `bin/`，开发版查 `rust/target/release/` 或 `rust/target/debug/`；注入 `CONSOLE_HOST_PORT`）。
 - `hooks/hook.mjs`：接入 Antigravity 生命周期钩子：
   - `SessionStart`：服务状态检查（遵守用户显式停止）、会话登记（`/sessions`）、首轮常量记忆快照拉取并冻结（`/inject`，限时等待不阻塞）、队列通知注入。
   - `PreInvocation`：标记活跃轮次、兜底补登记/补冻结、把排队给当前绑定会话的办公室通知注入当前调用。

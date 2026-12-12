@@ -456,6 +456,7 @@ impl SupervisorState {
         let (host_count, desktop_count, idle_ms) = self.prune_expired_leases();
         json!({
             "instanceId": self.instance_id,
+            "service": "console-supervisor",
             "startedAt": self.started_at_iso,
             "uptimeMs": Utc::now().timestamp_millis() - self.started_at_ms,
             "dataRoot": self.layout.data_root.to_string_lossy(),
@@ -703,6 +704,7 @@ impl SupervisorState {
 pub fn build_router(state: SupervisorState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/identity", get(identity))
         .route("/status", get(status))
         .route("/ensure", get(ensure).post(ensure))
         .route("/retry", post(retry))
@@ -721,6 +723,14 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/lease/heartbeat", post(lease_acquire))
         .route("/lease/release", post(lease_release))
         .with_state(state)
+}
+
+async fn identity(State(st): State<SupervisorState>) -> Json<Value> {
+    Json(json!({
+        "service": "console-supervisor",
+        "instanceId": st.instance_id,
+        "dataRoot": st.layout.data_root.to_string_lossy(),
+    }))
 }
 
 async fn health(State(st): State<SupervisorState>) -> Json<Value> {

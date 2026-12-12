@@ -54,15 +54,10 @@ const profileName = profileArg ? profileArg.split('=')[1] : 'hostproof'
 
 // `--data-root=`：显式指定数据根。必须在取 `profile` 之前处理。
 //
-// ⚠️ 2026-12-12 加：UC 装成安装包以后，桌面端的数据根在
-//    `%LOCALAPPDATA%\UnifiedConsole`（见 desktop/src-tauri/src/lib.rs 的
-//    default_user_data_base），而不是仓库的 `data/`。在安装目录里跑本脚本时
-//    REPO_ROOT 会算成安装根，于是 prod profile 的 dataRoot 落到 `<安装目录>\data`
-//    —— 插件连的是一份空数据，跟桌面端看到的不是同一个库。
-//    安装器要把真实数据根传进来。
+// 从安装目录接入时，将 <安装目录>/local/data 显式传给宿主。
 const dataRootArg = process.argv.find((a) => a.startsWith('--data-root='))
 if (dataRootArg && PROFILES[profileName]) {
-  PROFILES[profileName] = { ...PROFILES[profileName], dataRoot: dataRootArg.split('=')[1] }
+  PROFILES[profileName] = { ...PROFILES[profileName], dataRoot: dataRootArg.slice('--data-root='.length) }
 }
 
 const profile = PROFILES[profileName]
