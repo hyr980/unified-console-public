@@ -78,6 +78,23 @@ pub struct BackendState {
 }
 
 fn find_workspace_root() -> PathBuf {
+    // ⚠️ 2026-12-12：先看「这是不是安装形态」，再看「是不是源码仓库」。
+    //
+    //    原来只按 workspace 特征往上找，找不到就退到 exe 目录。但安装版有个坑：
+    //    若 `current_dir()` 恰好落在源码仓库里（有人从仓库目录启动安装版 exe），
+    //    会被判成 dev checkout，数据根跟着跑到仓库 local 去。
+    //    判据：exe 同级有 uc-desktop.exe + bin/ + host/（或 tools/）就是安装目录，
+    //    这时候**只认它**，不去看 current_dir。
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let looks_installed = dir.join("bin").join("console-supervisor.exe").exists()
+                || dir.join("tools").join("install-host-plugin.mjs").exists();
+            if looks_installed {
+                return dir.to_path_buf();
+            }
+        }
+    }
+
     let candidates = [
         std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)),
         std::env::current_dir().ok(),
@@ -100,19 +117,40 @@ fn find_workspace_root() -> PathBuf {
 }
 
 fn default_user_data_base(workspace_root: &Path) -> PathBuf {
-    let is_checkout = workspace_root.join("rust").join("Cargo.toml").exists()
-        || (workspace_root.join("desktop").exists() && workspace_root.join("CHANGELOG.md").exists());
-    if is_checkout || workspace_root.join("local").join("data").exists() || workspace_root.join(".uc-portable").exists() {
-        return workspace_root.join("local");
-    }
-    #[cfg(windows)]
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let trimmed = local.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("UnifiedConsole");
-        }
-    }
+    // 数据一律跟着程序目录走：`<程序目录>\local`（数据 `local\data`、模型 `local\models`）。
+    //
+    // ⚠️ 2026-12-12 用户定：**别往 %LOCALAPPDATA% 塞**。
+    //
+    //    原来安装包场景回落到 `%LOCALAPPDATA%\UnifiedConsole`，等于把用户数据放到
+    //    C 盘一个隐蔽位置：装到 D 盘、数据却还在 C 盘；要整体搬走也不方便。
+    //    现在源码仓库、便携包、安装包**同一个口径**——都是程序目录下的 `local`。
+    //    卸载/搬迁/备份都只是处理一个目录的事。
+    //
+    //    首次启动时 `local` 可能还不存在，不影响：后续 create_dir_all 会建。
     workspace_root.join("local")
+}
+
+/// WebView2 的浏览器数据目录（localStorage / IndexedDB / cache）放哪。
+///
+/// ⚠️ 2026-12-12 用户定：**跟着程序目录走**，别留 `%LOCALAPPDATA%\com.hyr980.uc`。
+///
+///    那个目录由 Tauri 按 identifier 命名，后果有两个：
+///    ① 开发版和新装的发行版**共用同一份**。用户在开发版点过「快速开始」，
+///       它的 `uc.quickstart.seen.v8` 已置 1；发行版首次启动读到同一份 localStorage，
+///       判定「看过」⇒ 不弹快速开始。（2026-12-12 实撞：装完第一次打开没向导）
+///    ② 装到 D 盘，浏览器数据却留在 C 盘，跟「数据都归安装目录」的口径不一致。
+///
+///    这里返回 `None` 表示「用默认」（源码仓库开发时照旧），
+///    返回 `Some(dir)` 时由调用方塞进 `WebviewWindowBuilder::data_directory`。
+///
+///    注意：`dataDirectory` 的**配置项**只接受相对 localDataDir 的路径，
+///    绝对路径必须走 builder，所以这个值只能在代码里用（见 setup 里重建主窗口那段）。
+fn webview_data_dir(workspace_root: &Path) -> Option<PathBuf> {
+    // 源码仓库：维持原来的默认行为，开发时不打乱现有 localStorage。
+    if workspace_root.join("rust").join("Cargo.toml").exists() {
+        return None;
+    }
+    Some(workspace_root.join("local").join("webview"))
 }
 
 fn env_port(name: &str, default: u16) -> u16 {
@@ -1427,6 +1465,9 @@ pub fn run() {
         builder = builder.plugin(tauri_plugin_dialog::init());
     }
 
+    // 先算好 WebView2 数据目录（要在 workspace_root 被 move 进 BackendState 之前取）。
+    let webview_dir = webview_data_dir(&workspace_root);
+
     builder
         .manage(BackendState {
             config: Mutex::new(cfg),
@@ -1462,12 +1503,77 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
+            // ── 建主窗口 ─────────────────────────────────────────────────────────
+            //
+            // ⚠️ 2026-12-12 改法：tauri.conf.json 里主窗口设了 `"create": false`，
+            //    Tauri **不再自动建**它，由这里统一建一次。
+            //
+            //    为什么绕这一圈：WebView2 的数据目录（localStorage / 缓存）要跟着
+            //    安装目录走（`<安装目录>\local\webview`），而
+            //    `WebviewWindowBuilder::data_directory` 只能在**建窗口时**给，
+            //    建好以后没有接口能改。
+            //
+            //    先后试过两种更绕的写法，都实测失败：
+            //    ① 配置里照旧自动建，setup 里 destroy 再 build
+            //       → `a webview with label 'main' already exists`
+            //          （destroy 是异步的，label 没立刻释放；而在 setup 里同步轮询等它
+            //           又会堵住事件循环，等到的概率极低）
+            //    ② 只给安装形态重建 → 同样撞上面的 label 冲突
+            //
+            //    所以现在：`create: false` ⇒ 没有竞争，建一次就成。
+            #[cfg(desktop)]
+            {
+                use tauri::WebviewWindowBuilder;
+                let wc = app.config().app.windows.first().cloned();
+                let built = match wc {
+                    Some(cfg) => WebviewWindowBuilder::from_config(app.handle(), &cfg).and_then(|b| {
+                        let b = if let Some(dir) = webview_dir.clone() {
+                            let _ = std::fs::create_dir_all(&dir);
+                            b.data_directory(dir)
+                        } else {
+                            b
+                        };
+                        b.build()
+                    }),
+                    None => Err(tauri::Error::UnknownPath),
+                };
+                match built {
+                    Ok(win) => {
+                        let _ = win.unminimize();
+                        let _ = win.center();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                    Err(e) => {
+                        // 兜底：配置读不出来时至少别让程序没窗口。
+                        eprintln!("[uc-desktop] 按配置建主窗口失败，用内置默认参数重试：{e}");
+                        let mut b = WebviewWindowBuilder::new(
+                            app,
+                            "main",
+                            tauri::WebviewUrl::App("index.html".into()),
+                        )
+                        .title("UC")
+                        .inner_size(1380.0, 860.0)
+                        .min_inner_size(1180.0, 720.0)
+                        .decorations(false)
+                        .shadow(true);
+                        if let Some(dir) = webview_dir.clone() {
+                            b = b.data_directory(dir);
+                        }
+                        match b.build() {
+                            Ok(win) => {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            Err(e2) => eprintln!("[uc-desktop] 兜底建窗也失败：{e2}"),
+                        }
+                    }
+                }
+            }
+            #[cfg(not(desktop))]
             if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.center();
                 let _ = win.show();
-                let _ = win.set_focus();
             }
             // 托盘挂了不该拦住主窗口 —— 记一笔错误但继续跑。
             #[cfg(desktop)]

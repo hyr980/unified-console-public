@@ -18,11 +18,12 @@
 
 ## 快速开始
 
-Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入与可选抖音 CLI，之后可在设置页重开）。当前提供源码构建，暂无安装包。
+Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入与可选抖音 CLI，之后可在设置页重开）。源码版可自行构建。0.1.0 Windows 安装包仍在验收，未公开发布；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)和[随包宿主接入说明](host/安装包接入说明.md)，两份都与安装包共用源码。
 
 | 你想做什么 | 直接去这里 |
 | --- | --- |
 | 第一次用，想跑通一条办公室消息 | [第一次协作](docs/第一次协作.md) |
+| 想看安装包怎么用、插件怎么接 | [安装版使用说明](scripts/bundle/README-安装包.txt) · [随包宿主接入说明](host/安装包接入说明.md) |
 | 已经在用任意 stdio MCP 宿主（L1 零代码即连） | [通用与三宿主模板](docs/4.0接入候选/README.md) · [宿主接入](docs/host-and-remote.md) |
 | 想让远程 Dot 收消息或被邮件唤醒 | [Dot 接入与 Gmail 唤醒](docs/dot-remote-wake.md) |
 | 想给一种新宿主写插件 | [插件作者教程](docs/4.0插件标准包/新宿主接入指南.md) |
@@ -74,10 +75,11 @@ https://github.com/hyr980/unified-console-public
 
 | 目录 | 存放内容 |
 | --- | --- |
-| `local/data/`（源码版）或 `%LOCALAPPDATA%\UnifiedConsole\data\`（发行版） | 记忆、交接、办公室消息、配置、附件和日志 |
-| `local/models/`（源码版）或 `%LOCALAPPDATA%\UnifiedConsole\models\`（发行版） | 可选模型和本地配套文件（在发行版同目录放空文件 `.uc-portable` 可改用同级 `local/`） |
+| `local/data/` | 记忆、交接、办公室消息、配置、附件和日志 |
+| `local/models/` | 可选模型和本地配套文件 |
+| `local/webview/`（安装版） | 界面缓存与本地设置 |
 
-这两个目录都不进 Git，仓库不附账号凭据、模型权重或情绪词表。没有可选模型也能启动，记忆库仍可按关键词查找。[模型指南](docs/models.md)说明各模型用在哪里，以及没装时会怎样。
+默认情况下，源码版的 local/ 在仓库根目录，安装版的 local/ 在安装目录；两者不要共用数据。local/ 不进 Git，仓库不附账号凭据、模型权重或情绪词表。没有可选模型也能启动，记忆库仍可按关键词查找。[模型指南](docs/models.md)说明各模型用在哪里，以及没装时会怎样。
 
 ## 文档
 

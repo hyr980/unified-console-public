@@ -557,7 +557,7 @@ export function App() {
             seq: nextSeq,
             id: `local-${Date.now()}`,
             source: 'boss',
-            sourceName: settings.address || '老大',
+            sourceName: settings.address || '用户',
             to,
             type: task ? 'task.assign' : 'chat.message',
             text: task ? `[任务 · ${task.title} · ${task.timeoutMinutes}分钟]\n${body}` : body,
@@ -833,7 +833,7 @@ export function App() {
         services={services}
         instanceId={liveInstanceInfo.instanceId}
         dataRoot={liveInstanceInfo.dataRoot}
-        bossName={settings.address || '老大'}
+        bossName={settings.address || '用户'}
         ghStatus={ghStatus}
         onOpenGitHubLogin={() => setGhLoginOpen(true)}
         onLogoutGitHub={handleLogoutGitHub}
@@ -846,7 +846,7 @@ export function App() {
         <OfficePage
           entered={workspaceEntered}
           dotWakeEnabled={settings.dotWake.enabled}
-          bossName={settings.address || '老大'}
+          bossName={settings.address || '用户'}
           bossAvatarUrl={
             ghStatus?.loggedIn && ghStatus.login
               ? `https://github.com/${encodeURIComponent(ghStatus.login)}.png?size=96`
@@ -909,7 +909,7 @@ export function App() {
           <GitPage
             navCollapsed={navCollapsed}
             onNotify={notify}
-            bossName={settings.address || '老大'}
+            bossName={settings.address || '用户'}
             members={members}
             ghStatus={ghStatus}
             onRefreshGitHub={refreshGitHubStatus}

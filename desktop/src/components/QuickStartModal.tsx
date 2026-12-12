@@ -91,7 +91,9 @@ export function QuickStartModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  const modelsDir = status?.modelsDir || '%LOCALAPPDATA%\\UnifiedConsole\\models';
+  // 后端没返回时的文字回退。数据跟着程序目录走（2026-12-12 用户定），
+  // 不再指向 %LOCALAPPDATA%。正常情况 status.modelsDir 一定有值，这里只是兜底。
+  const modelsDir = status?.modelsDir || '<UC 安装目录>\\local\\models';
   const mcpBinPath = status?.mcpBinPath || 'console-mcp.exe';
   const controlPort = status?.controlPort ?? 19395;
 

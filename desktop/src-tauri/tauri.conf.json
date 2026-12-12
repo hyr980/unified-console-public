@@ -13,6 +13,8 @@
     "withGlobalTauri": true,
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "UC",
         "width": 1380,
         "height": 860,
@@ -30,10 +32,49 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "hyr980",
+    "license": "GPL-3.0-only",
+    "licenseFile": "../../LICENSE",
+    "shortDescription": "UC — Unified Console",
+    "longDescription": "统一控制台：记忆库、办公室协作、Git 与媒体管理的一体化桌面端。",
+    "category": "DeveloperTool",
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
     "resources": {
       "bin/git/": "bin/git/",
-      "bin/gh.exe": "bin/gh.exe"
+      "bin/gh.exe": "bin/gh.exe",
+      "bin/gh-LICENSE.txt": "bin/gh-LICENSE.txt",
+      "bin/manifest.json": "bin/manifest.json",
+      "../../NOTICE.md": "NOTICE.md",
+      "../../third-party-licenses/": "third-party-licenses/",
+      "../../host/plugin/": "host/plugin/",
+      "../../host/codex/": "host/codex/",
+      "../../host/antigravity/": "host/antigravity/",
+      "../../host/安装包接入说明.md": "host/安装包接入说明.md",
+      "../../shared/": "shared/",
+      "../../scripts/bundle/README-安装包.txt": "README.txt",
+      "bin/console-supervisor.exe": "bin/console-supervisor.exe",
+      "bin/console-mcp.exe": "bin/console-mcp.exe",
+      "bin/console-office.exe": "bin/console-office.exe",
+      "bin/console-memory.exe": "bin/console-memory.exe",
+      "bin/console-git.exe": "bin/console-git.exe",
+      "bin/console-bili.exe": "bin/console-bili.exe",
+      "bin/console-douyin.exe": "bin/console-douyin.exe"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false
+      }
     }
   }
 }

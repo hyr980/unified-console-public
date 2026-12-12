@@ -103,49 +103,41 @@ pub fn find_repo_root() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-/// Standard per-user app data directory when running as an installed release outside a repo checkout.
+/// 程序目录下的 `local/`——源码仓库、便携包、安装包**同一个口径**。
+///
+/// ⚠️ 2026-12-12 用户定：**数据跟着程序目录走，别往 %LOCALAPPDATA% 塞**。
+///
+///    原来在「已安装的 release、又不在 repo checkout 里」时回落到
+///    `%LOCALAPPDATA%\UnifiedConsole`。后果：装到 D 盘，数据却在 C 盘一个隐蔽位置；
+///    想整体搬迁、备份、卸载都得分两处处理。
+///    现在一律用**安装根**下的 `local`（数据 `local/data`、模型 `local/models`）。
+///
+/// ⚠️ 关键：安装包里**后端 exe 在 `<安装目录>\bin\`**，所以「exe 同级」是 `bin`，
+///    不是安装根。直接用 exe 同级会得到 `<安装目录>\bin\local\data`（2026-12-12 实撞）。
+///    判据：exe 所在目录名叫 `bin`（且上一级不像源码仓库）⇒ 安装根 = 上一级。
+///
+///    首次启动时 `local/` 还不存在，本函数不判存在性，调用方 create_dir_all。
 pub fn default_app_data_root() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let trimmed = local.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("UnifiedConsole");
-            }
-        }
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            let trimmed = profile.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed)
-                    .join("AppData")
-                    .join("Local")
-                    .join("UnifiedConsole");
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed).join("unified-console");
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let trimmed = home.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed)
-                    .join(".local")
-                    .join("share")
-                    .join("unified-console");
-            }
-        }
-    }
-    std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("local")
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    // 安装包布局：<安装根>\bin\console-*.exe
+    if exe_dir
+        .file_name()
+        .map(|n| n.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false)
+    {
+        if let Some(parent) = exe_dir.parent() {
+            // 上一级要是源码仓库的 rust\target\release，就别往上提 —— 那种情况
+            // 走的是 checkout 分支，根目录由 find_repo_root 给，不该落到这儿。
+            if !parent.join("rust").join("Cargo.toml").exists() {
+                return parent.join("local");
+            }
+        }
+    }
+    exe_dir.join("local")
 }
 
 /// Resolve a sibling UC binary (`console-supervisor`, `console-office`, etc.) across:
@@ -227,16 +219,41 @@ impl LocalLayout {
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
-        let portable_root = exe_dir
-            .as_ref()
-            .filter(|d| d.join("local").join("data").exists() || d.join(".uc-portable").exists())
-            .map(|d| d.join("local"));
 
-        let checkout_root = try_find_repo_root();
-        let default_base = if let Some(ref repo) = checkout_root {
+        // ⚠️ 2026-12-12 顺序很关键：**先判断是不是安装形态，再看源码仓库**。
+        //
+        //    `try_find_repo_root()` 会看 `current_dir()`。安装版若从仓库目录被拉起，
+        //    （双击的快捷方式工作目录、或宿主进程继承了 cwd）就会被误判成 dev checkout，
+        //    数据根跟着跑到仓库 `local/` 去 —— 实测就是 `D:\unified-console-public\local\data`。
+        //
+        //    判据：exe 旁边有 `tools/install-host-plugin.mjs` 或 `bin/console-supervisor.exe`
+        //    且**上一级不像源码仓库** ⇒ 安装根 = exe 目录（后端 exe 就在安装根\bin 里，
+        //    所以 exe_dir 本身是 bin；往上提一级才是安装根）。
+        let install_local = exe_dir.as_ref().and_then(|d| {
+            let is_bin = d
+                .file_name()
+                .map(|n| n.eq_ignore_ascii_case("bin"))
+                .unwrap_or(false);
+            let root = if is_bin { d.parent()?.to_path_buf() } else { d.clone() };
+            // 源码仓库的 rust/target/release 不认（那是开发构建）
+            if root.join("rust").join("Cargo.toml").exists() {
+                return None;
+            }
+            let looks_installed =
+                root.join("tools").join("install-host-plugin.mjs").exists() || root.join("host").exists();
+            looks_installed.then(|| root.join("local"))
+        });
+
+        let checkout_root = if install_local.is_some() {
+            None
+        } else {
+            try_find_repo_root()
+        };
+
+        let default_base = if let Some(local) = install_local {
+            local
+        } else if let Some(ref repo) = checkout_root {
             repo.join("local")
-        } else if let Some(portable) = portable_root {
-            portable
         } else {
             default_app_data_root()
         };

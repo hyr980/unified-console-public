@@ -53,6 +53,15 @@ pub fn resolve_git_bin() -> String {
         }
     }
     if let Ok(me) = std::env::current_exe() {
+        // ⚠️ 2026-12-12 实撞：安装包里 console-git.exe 自己就在 `<安装目录>\bin\`，
+        //    它的「同级目录」就是 bin 本身，而 MinGit 在 `bin\git\cmd\git.exe`。
+        //    只走 bundled_bin 会去找 `bin\bin\...`，永远找不到 → 回落系统 PATH
+        //    （实测安装后 /api/version 报系统 2.56.0，包里是 2.56.1）。
+        if let Some(dir) = me.parent() {
+            if let Some(found) = bin_in_dir(dir, exe_name) {
+                return found.to_string_lossy().to_string();
+            }
+        }
         if let Some(found) = bundled_bin(&me, exe_name) {
             return found.to_string_lossy().to_string();
         }
@@ -79,10 +88,23 @@ fn bin_in_dir(dir: &Path, exe_name: &str) -> Option<PathBuf> {
 /// 只能把候选规律当纯逻辑验。
 pub(crate) fn bundled_bin(exe: &Path, exe_name: &str) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    let mut candidates: Vec<PathBuf> = ["bin", "resources/bin", "resources"]
-        .iter()
-        .map(|sub| dir.join(sub).join(exe_name))
-        .collect();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // 每一档都要认 MinGit/PortableGit 布局：`<sub>/git/cmd/git.exe`、`<sub>/cmd/git.exe`。
+    //
+    // ⚠️ 2026-12-12 实撞：原来这里只拼 `<sub>/git.exe`（平铺），而安装包把 MinGit
+    //    整棵树放进 `bin/`，真正的 git 在 `bin/git/cmd/git.exe`。于是包内 git 被判成
+    //    「没有」，静默回落到系统 PATH —— 实测安装后 `/api/version` 报 2.56.0（系统那份），
+    //    包里明明是 2.56.1。`bin_in_dir` 早就认 MinGit 布局，这里漏了同一手。
+    for sub in ["bin", "resources/bin", "resources"] {
+        let base = dir.join(sub);
+        for p in [
+            base.join(exe_name),
+            base.join("git").join("cmd").join(exe_name),
+            base.join("cmd").join(exe_name),
+        ] {
+            candidates.push(p);
+        }
+    }
     // macOS 风格：xxx.app/Contents/MacOS/UC → Contents/Resources
     if let Some(contents) = dir.parent() {
         candidates.push(contents.join("Resources").join(exe_name));
@@ -156,6 +178,13 @@ pub fn resolve_gh_bin() -> String {
         }
     }
     if let Ok(me) = std::env::current_exe() {
+        // 与 resolve_git_bin 同理：安装包里 console-git.exe 就在 `<安装目录>\bin\`，
+        // 它的同级目录本身就是要找的目录，gh.exe 也躺在那里。
+        if let Some(dir) = me.parent() {
+            if let Some(found) = bin_in_dir(dir, exe_name) {
+                return found.to_string_lossy().to_string();
+            }
+        }
         if let Some(found) = bundled_bin(&me, exe_name) {
             return found.to_string_lossy().to_string();
         }
@@ -953,6 +982,39 @@ mod tests {
 
         // 名字要对得上：找 gh 不该拿到 git
         assert_eq!(bundled_bin(&exe, "gh.exe"), None);
+    }
+
+    /// 安装包把 MinGit 整棵树放在 `bin/` 下时，`bundled_bin` 必须认 `bin/git/cmd/git.exe`。
+    ///
+    /// 反判据（2026-12-12 实撞）：`bundled_bin` 原来只拼平铺的 `<sub>/git.exe`，
+    /// 于是装完 UC 后 `/api/version` 报系统 PATH 的 2.56.0，而包里是 2.56.1 ——
+    /// 「Git 随包内置」在真实安装场景下失效。`bin_in_dir` 早就认 MinGit 布局，这里漏了。
+    #[test]
+    fn bundled_bin_recognises_mingit_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe_dir = tmp.path().join("Program Files").join("统一控制台");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("UC.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        // 安装包的布局：bin/git/cmd/git.exe（MinGit 官方 ZIP 的结构）
+        let mingit = exe_dir.join("bin").join("git").join("cmd");
+        std::fs::create_dir_all(&mingit).unwrap();
+        assert_eq!(bundled_bin(&exe, "git.exe"), None, "文件还没写就没有");
+        std::fs::write(mingit.join("git.exe"), b"").unwrap();
+        assert_eq!(
+            bundled_bin(&exe, "git.exe"),
+            Some(mingit.join("git.exe")),
+            "bin/git/cmd/git.exe 必须被认出来，否则会静默回落系统 PATH"
+        );
+
+        // 平铺的仍然优先（发行版平铺目录的约定不变）
+        std::fs::write(exe_dir.join("bin").join("git.exe"), b"").unwrap();
+        assert_eq!(
+            bundled_bin(&exe, "git.exe"),
+            Some(exe_dir.join("bin").join("git.exe")),
+            "平铺的 bin/git.exe 要排在 MinGit 布局前面"
+        );
     }
 
     /// 钉住 `for-each-ref --format=` 不认 `%x1f` 这个坑（2026-12-09 实撞）。

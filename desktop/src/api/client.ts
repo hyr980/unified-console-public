@@ -3893,7 +3893,10 @@ export function listenAudioSpectrum(
 }
 
 export const INITIAL_SETTINGS: AppSettings = {
-  address: '老大',
+  // 默认称呼是「用户」，不是任何称呼作者的口语词。
+  // ⚠️ 2026-12-12：原来写死 '老大'，安装包发出去陌生人看到的是别人的叫法。
+  //    用户自己在设置页改（或办公室成员卡里改）就覆盖这里；这只是一次性默认值。
+  address: '用户',
   theme: 'dark',
   minimizeToTray: true,
   closingReminder: true,
