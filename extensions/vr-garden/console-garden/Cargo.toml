@@ -1,0 +1,72 @@
+[package]
+name = "console-garden"
+version = "0.1.0"
+# ⚠️ edition 从原 pc-console 的 "2024" 降到 "2021"。理由（不是口味问题）：
+#   原工程写的是 `edition = "2024"` + `rust-version = "1.100"`。2024 edition 的
+#   let-chains（`if let Some(x) = a && cond`）在 2021 下是**语法错误**，所以降 edition
+#   前必须确认全仓没有这种写法。实测 `grep "&&"` 扫过全部源文件，命中的 6 处都在
+#   普通布尔表达式里、没有一处是 let-chain；`gen` 标识符与 `#[unsafe(...)]` 也零命中。
+#   ⇒ 2021 能编，且不必逼本机必须 ≥1.100 工具链。
+#   （2021 也避免了 2024 下 `unsafe extern` / `unsafe attributes` 那批破坏性变更的牵连。）
+edition = "2021"
+# 只要 1.80：`Result` 的 `inspect` 之类没用到，真正吃版本的是 tokio/axum 拉进来的
+# MSRV，写一个宽松下限即可，不学原工程钉死 1.100。
+rust-version = "1.80"
+description = "《共在之境》VR 花园后端（UC 4.0 可选扩展，独立 Cargo 包）"
+license = "GPL-3.0-only"
+# 两个 bin 时 `cargo run` 必须有默认值。
+default-run = "console-garden"
+
+# ⚠️⚠️ 这个包**故意不属于** `D:\unified-console-public\rust\` 的 workspace。
+#   蓝图 §二 的物理边界红线：删掉整个 `extensions/vr-garden/` 之后主仓 `rust/`
+#   必须仍能独立 `cargo build` / `cargo test`。一旦把它加进 `rust/Cargo.toml` 的
+#   `members`，主仓的 `cargo` 就会去编这个目录，删了扩展主仓当场炸。
+#   ⇒ 这里显式声明空 workspace，让它**自成根**，并且**拒绝**被上面任何一个
+#   workspace 认领（否则 `cargo test --manifest-path ...` 会报 "believes it's in a
+#   workspace when it's not"，或反过来把它塞进主仓 lockfile）。
+[workspace]
+
+[[bin]]
+name = "console-garden"
+path = "src/main.rs"
+
+[dependencies]
+# 通用能力：`ControlStore`（读 CONSOLE_DATA_ROOT/control/bindings.json）
+# 与 `wake::deliver_wake`（purpose="garden" 唤醒投递）。
+# ⚠️ 这是 **path 依赖**，只引用不改动；蓝图 §三.1 就是把投递器下沉到这里的。
+console-shared = { path = "../../../rust/crates/console-shared" }
+
+# ⚠️ axum 版本：**继续用 0.8**（原 pc-console 就是 0.8）。实测理由见回报：
+#    `console-shared` 只在 `[dev-dependencies]` 里写 axum，而 **依赖方的 dev-deps
+#    不会被编译**，所以 path 进来之后本项目里只有 0.8 这一个 axum，
+#    不存在「0.7 与 0.8 双版本」的 trait 冲突（`Router`/`Handler` 混用会在编译期炸）。
+#    ⇒ 不用把原代码那些 0.8 API（`axum::serve`、`{param}` 路径语法）降回 0.7。
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+toml = "0.8"
+# 发唤醒要一个 HTTP client。**不自己写 socket**：`deliver_wake` 的签名就是
+# `&reqwest::Client`，边沿上不能有第二套 HTTP 实现。
+# 特性对齐主仓 `rust/Cargo.toml` 的选择（native-tls + 全套解压），理由那边的注释
+# 写得很清楚：上游按 TLS 指纹区分，rustls 拿不到大响应体。花园推的都是本机回环，
+# 理论上用不上，但**保持与主仓同一套 TLS 栈**比"省几十 KB 依赖"重要得多——
+# 两套栈意味着排障时要先分清楚是谁的失败。
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "native-tls",
+    "gzip",
+    "brotli",
+    "deflate",
+    "zstd",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+# 内存内直接打路由，不起真端口。`oneshot` 要 `tower::util`。
+tower = { version = "0.5", features = ["util"] }

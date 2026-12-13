@@ -1,0 +1,78 @@
+# console-garden 配置示例。复制成 config.toml 再改。
+#
+# ⚠️ 优先级是：**环境变量 > 这个文件 > 相对扩展目录的缺省值**。
+#    `console-supervisor` 拉起本进程时通常一个配置文件都不给，全靠环境变量注入
+#    （GARDEN_PORT / GARDEN_DATA_DIR / GARDEN_WORKSPACE_DIR / GARDEN_MODELS_DIR /
+#    GARDEN_WORKERS_DIR / CONSOLE_DATA_ROOT / CONSOLE_INTERNAL_TOKEN）。
+#    这个文件是「自己手动起」时的回退。
+#
+# 三个子进程各自独立开关：关掉一个不影响其余模块。
+# 运行时还能用 GET/POST /v1/config/switches 切，切完落到 data/switches.json。
+
+# ── 端口 ───────────────────────────────────────────────────────────────
+# 只写端口就够了；监听地址**永远是 127.0.0.1**（见 src/lib.rs 的 BIND_HOST）。
+# 写成 "0.0.0.0:19390" 也只取端口，地址仍被强制回落环——这个进程没有鉴权面，
+# 绑到局域网等于把花园控制权交出去。
+listen = "127.0.0.1:19390"
+
+# ── 目录 ───────────────────────────────────────────────────────────────
+# 相对路径按「扩展根目录」（带 extension.json 那一层）解析。
+data_dir = "data"                # garden.db + assets/
+workspace_dir = "workspace"      # 三家花园长会话共用的工作目录
+models_dir = "models"            # 模型权重（用户自己放）
+workers_dir = "workers"          # 3 个 Python worker 所在目录
+
+# ── 模型子进程 ──────────────────────────────────────────────────────────
+# program 为空表示这个模块不启用；enabled = false 会把它标成 Disabled。
+#
+# ⚠️ 缺省值就是 **enabled = false**（原 pc-console 是 true）。
+#    「3 个重型模型子进程默认全部关」是这个扩展的红线，写漏一个 enabled
+#    不等于「开了」。而且运行时还有一道 settings::Switches，两层都关才真不拉起。
+#
+# program 写相对路径时按 workers_dir 解析；args 里的 {models} 会换成 models_dir。
+
+[models.speechOutput]
+enabled = false
+# program = "speech_output/main.py"
+# args = ["--model", "{models}/speech_output"]
+# cwd = "."
+timeoutMs = 30000
+
+[models.motion]
+enabled = false
+# program = "motion/main.py"
+# args = ["--model", "{models}/motion"]
+timeoutMs = 60000
+
+# 转写与语音情绪共用一个子进程、一个开关。
+[models.speechInput]
+enabled = false
+# program = "speech_input/main.py"
+# args = ["--model", "{models}/speech_input"]
+timeoutMs = 30000
+
+# ── 队列与超时 ─────────────────────────────────────────────────────────
+#
+# ⚠️ 这一段的字段名是 camelCase，与 `src/lib.rs` 里 `Limits` 的
+# `#[serde(rename_all = "camelCase")]` 对应。写成 snake_case 也认
+# （每个字段都挂了 alias），但别指望「拼错一个单词还能生效」——
+# 不认识的键会被 serde 忽略，表现为「配了没反应」。
+# `src/lib.rs` 的 `example_config_parses_and_covers_every_limit` 会逐字段核对这里。
+
+[limits]
+speechQueue = 256
+motionQueue = 64
+# Unity 领指令的长轮询单次等待上限（毫秒）。0 = 不挂起
+longPollMs = 25000
+# 单次模型推理超时（毫秒）
+modelTimeoutMs = 60000
+# 子进程连续失败多少次后停止自动重启
+maxRestarts = 3
+# 去重表保留多少条（定时清理）
+eventRetention = 20000
+# 每个角色保留多少条已回执的历史（未回执的一条都不清）
+historyRetention = 2000
+# 多久清一次旧数据（秒）。0 = 不清
+pruneIntervalSecs = 600
+# 上帝视角事件流在内存里保留多少条（重启即清，这是调试视图）
+godViewCapacity = 2000

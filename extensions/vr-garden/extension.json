@@ -1,0 +1,15 @@
+{
+  "id": "vr-garden",
+  "name": "《共在之境》VR 花园",
+  "version": "0.1.0",
+  "description": "AI 角色共在的 VR 花园控制台（可选扩展）。未手动启动时零进程、零端口；删掉本目录即彻底卸载。",
+  "entry": "console-garden.exe",
+  "defaultPort": 19390,
+  "healthPath": "/healthz",
+  "workspaceRel": "workspace",
+  "dataRel": "data",
+  "modelsRel": "models",
+  "workersRel": "workers",
+  "enabled": false,
+  "autostart": false
+}

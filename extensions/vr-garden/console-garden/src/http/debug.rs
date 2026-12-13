@@ -1,0 +1,390 @@
+//! 本机模拟调试接口：**没有 Unity 也要能测全链路**。
+//!
+//! # 三个端点各自的用途（别混）
+//!
+//! | 端点 | 扮演谁 | 干什么 |
+//! | --- | --- | --- |
+//! | `POST /v1/debug/presence` | Unity | 模拟 AI 进场/离场与坐标 |
+//! | `POST /v1/debug/player-speech` | Unity 的收音段 | 模拟玩家在某坐标说一句话 |
+//! | `GET  /v1/debug/events` | — | 拉上帝视角事件流 |
+//!
+//! 前两个走的是**与真实路径完全相同的业务代码**（`utterance::deliver_utterance`），
+//! 不是「另一套简化实现」。这一点很重要：如果调试接口自己拼一套，
+//! 那么「调试全绿但真 Unity 不通」会变成常态，而调试结果反而误导人。
+//!
+//! 唯一的差别在**输入来源**：
+//! - 真实路径要从资源库里读 WAV、调 `speech_input` 子进程转写；
+//! - 调试路径直接给文本。
+//!
+//! ⚠️ 所以调试接口**不能**证明「转写链路通」——那条只能靠真 WAV + `speech_input`
+//! 开关打开来验。这里只证明「路由 → 刹车 → 简报 → 唤醒 → 回执」这一段。
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{CharacterSample, ErrorCode, Posture, Vec3};
+use crate::utterance::{deliver_utterance, UtteranceInput};
+
+use super::state::{AppState, active_scene_key, bad_request, fail, uuid_like};
+
+/// `POST /v1/debug/presence` 的请求体。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceRequest {
+    /// 哪个角色。必填。
+    pub character_id: String,
+    /// 进场还是离场。
+    pub present: bool,
+    /// 平面坐标 `[x, z]`（与拓扑正本 §四.1 的扁平写法一致）。
+    /// 离场时可以不给。
+    #[serde(default)]
+    pub position: Option<[f64; 2]>,
+    /// 姿态。缺省站着。
+    #[serde(default)]
+    pub posture: Option<Posture>,
+    /// 玩家位置（可选）。给了就顺手把玩家挪过去——
+    /// 否则「测试玩家在 5 米内」这件事没法摆出来。
+    #[serde(default)]
+    pub player_position: Option<[f64; 2]>,
+    /// 指定实例；不给就用最活跃的那个。
+    #[serde(default)]
+    pub scene_run_id: Option<String>,
+}
+
+/// `POST /v1/debug/presence` 的回包。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresenceResponse {
+    pub ok: bool,
+    pub scene_run_id: String,
+    pub character_id: String,
+    pub present: bool,
+    /// 摆好之后的在场 AI 数（正好验证槽位规则要看这个数）。
+    pub present_ai_count: usize,
+    /// 当前生效槽位数。
+    pub active_slots: usize,
+    /// 一句话说明为什么是这个套位数。
+    pub slot_reason: String,
+}
+
+/// 模拟 AI 进场/离场。
+///
+/// ⚠️ 这个接口**绕过 Unity**，直接改控制台的现场副本。所以它只在调试时用；
+///    真实部署里 Unity 上报的 `Presence` 事件才是权威。
+///    这也是 `/v1/debug/*` 只绑回环的原因之一（见 `lib.rs::BIND_HOST` 的注释）。
+pub async fn debug_presence(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PresenceRequest>,
+) -> Response {
+    if req.character_id.trim().is_empty() {
+        return bad_request("characterId 必填");
+    }
+
+    let run_id = {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        match req.scene_run_id.clone().or_else(|| active_scene_key(&scenes)) {
+            Some(id) => id,
+            None => {
+                return fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::NotFound,
+                    "还没有活跃的花园实例；先 POST /v1/scene/connect（或 /v1/debug/connect）",
+                );
+            }
+        }
+    };
+
+    // 槽位要按「改完之后」的在场数算，所以在改之前先拿锁、改完再算。
+    let (present_count, slots, reason) = {
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        let Some(rt) = scenes.get_mut(&run_id) else {
+            return fail(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                format!("实例 {run_id} 未连接"),
+            );
+        };
+
+        // 玩家位置：先挪，因为后面的距离判断都用它。
+        if let Some([x, z]) = req.player_position {
+            rt.scene.snapshot.player.position = Vec3::new(x, 0.0, z);
+        }
+
+        // 把视角里的角色位置写进快照，再改在场标记。
+        // 顺序反了的话：`set_present` 会在 `characters` 里找不到这个角色，
+        // 于是「在场但没坐标」，后面算距离全部落空。
+        if let Some([x, z]) = req.position {
+            let posture = req.posture.unwrap_or(Posture::Standing);
+            let mut chars = rt.scene.snapshot.characters.clone();
+            match chars.iter_mut().find(|c| c.character_id == req.character_id) {
+                Some(c) => {
+                    c.transform.position = Vec3::new(x, 0.0, z);
+                    c.posture = posture;
+                    c.present = req.present;
+                }
+                None => chars.push(crate::protocol::CharacterState {
+                    character_id: req.character_id.clone(),
+                    present: req.present,
+                    transform: crate::protocol::Transform {
+                        position: Vec3::new(x, 0.0, z),
+                        yaw: 0.0,
+                    },
+                    posture,
+                    seat_id: None,
+                    playing_reply_id: None,
+                }),
+            }
+            chars.sort_by(|a, b| a.character_id.cmp(&b.character_id));
+            rt.scene.snapshot.characters = chars;
+            // 快照序号要往前推，否则 `GET /v1/scene/*` 那头会认为快照过期。
+            rt.scene.snapshot.scene_seq += 1;
+        } else if req.present {
+            // 进场但没给坐标：默认落在原点旁，避免「在场但没位置」。
+            let mut chars = rt.scene.snapshot.characters.clone();
+            if !chars.iter().any(|c| c.character_id == req.character_id) {
+                chars.push(crate::protocol::CharacterState {
+                    character_id: req.character_id.clone(),
+                    present: true,
+                    transform: crate::protocol::Transform {
+                        position: Vec3::new(0.0, 0.0, 0.0),
+                        yaw: 0.0,
+                    },
+                    posture: Posture::Standing,
+                    seat_id: None,
+                    playing_reply_id: None,
+                });
+                chars.sort_by(|a, b| a.character_id.cmp(&b.character_id));
+                rt.scene.snapshot.characters = chars;
+                rt.scene.snapshot.scene_seq += 1;
+            }
+        }
+
+        // 真正改在场标记（`set_present` 只管这个，坐标已经摆好）。
+        rt.scene.set_present(&req.character_id, req.present);
+
+        // 玩家走近/走远会改变刹车档位：5 米内就该按「有人听」算。
+        let player_near = rt
+            .scene
+            .character(&req.character_id)
+            .map(|c| {
+                c.transform
+                    .position
+                    .horizontal_distance(&rt.scene.snapshot.player.position)
+                    <= crate::protocol::HEARING_NEAR_M
+            })
+            .unwrap_or(false);
+        if player_near {
+            // 文档给的重开条件之一：玩家走近 → 解除熔断。
+            rt.brake.on_player_approached();
+        }
+
+        let present_count = rt.scene.present.values().filter(|p| **p).count();
+        drop(scenes);
+
+        // 槽位按新的人数算，并回写进实例（`/v1/status` 要回显它）。
+        let mode = st.switches_now().concurrency_mode;
+        let plan = crate::settings::plan_slots(present_count, mode);
+        {
+            let mut scenes = st.scenes.lock().expect("scenes 锁");
+            if let Some(rt) = scenes.get_mut(&run_id) {
+                rt.active_slots = plan.active_slots;
+            }
+        }
+        (present_count, plan.active_slots, plan.reason.to_string())
+    };
+
+    st.god.push(
+        "presence",
+        format!(
+            "调试：{} {}（在场 AI {} 人，槽位 {}）",
+            req.character_id,
+            if req.present { "进场" } else { "离场" },
+            present_count,
+            slots
+        ),
+        serde_json::json!({
+            "characterId": req.character_id,
+            "present": req.present,
+            "position": req.position,
+            "playerPosition": req.player_position,
+            "presentAiCount": present_count,
+            "activeSlots": slots,
+        }),
+    );
+
+    Json(PresenceResponse {
+        ok: true,
+        scene_run_id: run_id,
+        character_id: req.character_id,
+        present: req.present,
+        present_ai_count: present_count,
+        active_slots: slots,
+        slot_reason: reason,
+    })
+    .into_response()
+}
+
+/// `POST /v1/debug/player-speech` 的请求体。
+///
+/// ⚠️ 名字叫 `player-speech`，但 `speakerId` 允许填角色 ID：
+/// 这样可以模拟「AI 说话」而**不新增一条实现路径**。
+///
+/// 为什么必须能模拟 AI 说话：3/8/10 句刹车只在 **AI→AI** 这条路上起作用，
+/// 只测玩家发言根本走不到刹车。如果为此另写一个 `/v1/debug/ai-speech`
+/// 各自拼一套投递链，「调试接口跑通、真实路径不一致」就会变成常态。
+/// 让同一个入口带个 `speakerId` 是最省事又不分叉的做法。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerSpeechRequest {
+    /// 玩家说的话。必填（空串会被拒：空正文路由出去等于让 AI 对着空气接话）。
+    pub text: String,
+    /// 谁说的。缺省 `"player"`；填角色 ID 表示「模拟这个 AI 开口」。
+    #[serde(default)]
+    pub speaker_id: Option<String>,
+    /// 说话时的平面坐标 `[x, z]`。不给就用当前玩家位置（AI 说话时用它自己的位置更合理，
+    /// 但调试时显式给坐标最清楚）。
+    #[serde(default)]
+    pub position: Option<[f64; 2]>,
+    /// 可选：显式指定听众采样。不给就用现场快照现取（推荐，跟真实路径一致）。
+    #[serde(default)]
+    pub listeners: Option<Vec<CharacterSample>>,
+    /// 指定实例；不给就用最活跃的。
+    #[serde(default)]
+    pub scene_run_id: Option<String>,
+}
+
+/// 模拟一段发言：走**完整**的路由→刹车→简报→唤醒链路。
+pub async fn debug_player_speech(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<PlayerSpeechRequest>,
+) -> Response {
+    if req.text.trim().is_empty() {
+        return bad_request("text 必填；空正文路由出去等于让 AI 对着空气接话");
+    }
+
+    let run_id = {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        match req.scene_run_id.clone().or_else(|| active_scene_key(&scenes)) {
+            Some(id) => id,
+            None => {
+                return fail(
+                    StatusCode::CONFLICT,
+                    ErrorCode::NotFound,
+                    "还没有活跃的花园实例；先 POST /v1/scene/connect",
+                );
+            }
+        }
+    };
+
+    let speaker_id = req
+        .speaker_id
+        .clone()
+        .unwrap_or_else(|| "player".to_string());
+
+    let origin = {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        let Some(rt) = scenes.get(&run_id) else {
+            return fail(
+                StatusCode::NOT_FOUND,
+                ErrorCode::NotFound,
+                format!("实例 {run_id} 未连接"),
+            );
+        };
+        match req.position {
+            Some([x, z]) => Vec3::new(x, 0.0, z),
+            None => {
+                // 说话人不给坐标时：玩家用玩家位置，AI 用它自己在快照里的位置。
+                if speaker_id == "player" {
+                    rt.scene.player_position()
+                } else {
+                    rt.scene
+                        .character(&speaker_id)
+                        .map(|c| c.transform.position)
+                        .unwrap_or_else(|| rt.scene.player_position())
+                }
+            }
+        }
+    };
+
+    // 记录玩家位置：真实路径里 Unity 会在快照里带上它，调试路径得自己补，
+    // 否则刹车档位会按旧位置算，测出来的行为跟真机不一致。
+    if req.position.is_some() && speaker_id == "player" {
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        if let Some(rt) = scenes.get_mut(&run_id) {
+            rt.scene.snapshot.player.position = origin;
+            rt.scene.present.insert("player".into(), true);
+        }
+    }
+
+    let summary = deliver_utterance(
+        &st,
+        UtteranceInput {
+            scene_run_id: run_id.clone(),
+            event_id: format!("debug-{}", uuid_like()),
+            speaker_id: speaker_id.clone(),
+            text: req.text.clone(),
+            emotion: None,
+            origin,
+            listeners: req.listeners,
+        },
+    )
+    .await;
+
+    Json(serde_json::json!({
+        "ok": true,
+        "sceneRunId": run_id,
+        "speakerId": speaker_id,
+        "text": req.text,
+        "origin": { "x": origin.x, "y": origin.y, "z": origin.z },
+        "heard": summary.heard,
+        "nudged": summary.nudged,
+        "brakeBlocked": summary.brake_blocked,
+        "unreached": summary.unreached,
+        "hint": summary.hint,
+        "brakeReason": summary.brake_reason,
+        "wokeCount": summary.woke_count(),
+        "wakes": summary.wakes.iter().map(|(t, r)| r.to_json(t)).collect::<Vec<_>>(),
+        "silent": summary.silent(),
+    }))
+    .into_response()
+}
+
+/// `GET /v1/debug/events?after=N&limit=M`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GodEventsQuery {
+    #[serde(default)]
+    pub after: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 拉上帝视角事件流。
+///
+/// **与各 AI 各自的听觉视图分开**：这里不做任何权限裁剪，全量给出。
+/// 理由见 [`crate::god_view`] 的文件头。
+pub async fn debug_events(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<GodEventsQuery>,
+) -> Response {
+    let after = q.after.unwrap_or(0);
+    // 上限 500：一次拉太多会把调试前端卡住，而调试本来就要按需翻。
+    let limit = q.limit.unwrap_or(200).min(500);
+    let events = st.god.since(after, limit);
+    let (buffered, next_seq) = st.god.stats();
+    Json(serde_json::json!({
+        "ok": true,
+        "events": events,
+        "buffered": buffered,
+        "nextSeq": next_seq,
+        "cursor": events.last().map(|e| e.seq).unwrap_or(after),
+    }))
+    .into_response()
+}
