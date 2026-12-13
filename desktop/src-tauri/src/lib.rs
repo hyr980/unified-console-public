@@ -408,6 +408,41 @@ fn invalidate_probe_cache(cache: &Mutex<Option<ProbeCacheEntry>>) {
     }
 }
 
+/// 发送失败时按需清缓存（`backend_request` 的 `Err(e)` 分支只调这一个函数）。
+///
+/// ⚠️ 2026-12-13 修 M3 时定的口径（原审查 L689 只写「Err(e) 要清」，粒度太粗）：
+///    `req.send()` 返回 `Err` 的**只有传输层**问题。HTTP 404/500 这类「后端活着但报错」
+///    压根不会进 `Err` 分支 —— 这里没调 `error_for_status()`，非 2xx 是正常的
+///    `Ok(resp)`，在 `Ok` 分支里按 status 回给前端。所以按「连不上」判不会误伤活着的后端。
+///
+/// 真要清缓存的是两类 `Err`：
+///   · `is_connect()`：连接被拒 / 连接超时 / TLS 握手失败 ⇒ 端口上很可能已经没人了；
+///   · `is_timeout()`：连接连上了但迟迟不回 ⇒ 已经不算「刚验过的健康状态」，按可疑处理。
+/// 其余 `Err`（请求构造错误、非法 header、URL 拼错）跟控制面死活无关，清了纯属白清，
+/// 所以不做「只要是 Err 就清」。
+///
+/// 代价（明说，不假装没成本）：这条规则只认「传输层失败」，**分不出**是哪一方没了。
+///   · 控制面活着、只是某个子服务（office/memory/git…）被 `/stop` 停了或崩了 ⇒ 也会白清。
+///     缓存语义是「控制面还认这个数据根」，子服务死活本来不该影响它，所以这属于误清。
+///     代价有限：清掉以后下一次请求多打一次 `/identity`（本机环回、毫秒级、控制面还在就立刻
+///     重新命中缓存），且只在有服务处于下跌状态时才会发生 —— 正是最该拿新结论的时刻。
+///     所以**不做**「只清控制服务那条」：控制面一死，子服务全跟着死，若只在控制请求上清，
+///     打到 office/memory 的并发请求还得白耗完这 2 秒才回到「后台尚未启动」。
+///   · 控制面活着但被别的请求拖到 `timeout_ms` 超时 ⇒ 同样白清一次，理由同上，可接受。
+/// 换来的是「控制面在 2 秒窗口内退出」时，下一个请求立刻回到「后台尚未启动」，
+/// 而不是继续各自去打业务端口、刷一串底层连接失败。
+///
+/// 单独抽成函数是为了能对着**真实** `reqwest::Error` 做单测（见
+/// `probe_cache_invalidation_tests`），不用为了测这一行去构造 Tauri 状态。
+fn invalidate_probe_cache_on_send_error(
+    cache: &Mutex<Option<ProbeCacheEntry>>,
+    e: &reqwest::Error,
+) {
+    if e.is_connect() || e.is_timeout() {
+        invalidate_probe_cache(cache);
+    }
+}
+
 #[cfg(test)]
 mod supervisor_identity_tests {
     use super::*;
@@ -503,6 +538,185 @@ mod same_data_root_tests {
     }
 }
 
+/// 「探活缓存在连接失败时被清掉」的单测。
+///
+/// 为什么这些能测：缓存本身是 `Mutex<Option<ProbeCacheEntry>>`，判失效的那一步被抽成了
+/// `invalidate_probe_cache_on_send_error(cache, &reqwest::Error)` —— 只要手上有
+/// **真实的** `reqwest::Error` 就能验，不用起 Tauri app、不用 `tauri::State`。
+/// 这里全部用真 TCP 服务/真空端口造错误，不 mock 错误结构体。
+///
+/// ⚠️ 测不到的边界（老实说）：`backend_request` / `ensure_desktop_services` 两个命令本身
+///    拿的是 `tauri::State<'_, BackendState>`，脱离 Tauri 运行时构造不出来，所以
+///    「命令行里有没有调对函数」只能靠代码审查；能机械验证的是**判据**本身
+///    （哪种错误清、哪种不清）和「清完以后探活真的回头报未启动」。
+#[cfg(test)]
+mod probe_cache_invalidation_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn seeded_cache(port: u16, data_root: &str) -> Mutex<Option<ProbeCacheEntry>> {
+        Mutex::new(Some(ProbeCacheEntry {
+            control_port: port,
+            data_root: data_root.to_string(),
+            instance_id: "already-dead-instance".to_string(),
+            at: std::time::Instant::now(),
+        }))
+    }
+
+    fn seeded(cache: &Mutex<Option<ProbeCacheEntry>>) -> bool {
+        cache.lock().unwrap().is_some()
+    }
+
+    /// 拿一个**确实没人监听**的端口：绑一下拿到系统分配，然后立刻放掉。
+    fn closed_port() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    /// 极简 HTTP 应答器：按给定 (状态行, body) 顺序各回一次，然后线程退出。
+    fn http_fixture(replies: Vec<(&'static str, &'static str)>) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(4)));
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                    let mut one = [0];
+                    if socket.read_exact(&mut one).is_err() {
+                        break;
+                    }
+                    request.push(one[0]);
+                }
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(body.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        (port, worker)
+    }
+
+    /// 连接被拒 ⇒ 清缓存。这是 M3 的主场景：控制面在 TTL 窗口内退出去了。
+    #[test]
+    fn connect_refused_clears_cache() {
+        let port = closed_port();
+        let cache = seeded_cache(port, "uc-fixture-m3-connect");
+        let err = tauri::async_runtime::block_on(async {
+            test_client()
+                .get(format!("http://127.0.0.1:{port}/identity"))
+                .send()
+                .await
+                .expect_err("端口没人监听，必须发不出去")
+        });
+        assert!(err.is_connect(), "预期是连接类错误，实际：{err}");
+        invalidate_probe_cache_on_send_error(&cache, &err);
+        assert!(!seeded(&cache), "连不上必须清掉探活缓存");
+    }
+
+    /// 连上了但迟迟不回、被 `timeout_ms` 打断 ⇒ 也清（健康状态已经不可信）。
+    #[test]
+    fn request_timeout_clears_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            // 只 accept、不应答：把连接挂着，等客户端自己超时。
+            if let Ok((socket, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(2));
+                drop(socket);
+            }
+        });
+        let cache = seeded_cache(port, "uc-fixture-m3-timeout");
+        let err = tauri::async_runtime::block_on(async {
+            test_client()
+                .get(format!("http://127.0.0.1:{port}/identity"))
+                .timeout(Duration::from_millis(200))
+                .send()
+                .await
+                .expect_err("对端不应答，必须超时")
+        });
+        assert!(err.is_timeout(), "预期是超时类错误，实际：{err}");
+        invalidate_probe_cache_on_send_error(&cache, &err);
+        assert!(!seeded(&cache), "超时同样意味着「不再确定它还活着」");
+        worker.join().unwrap();
+    }
+
+    /// 跟控制面死活无关的 `Err`（URL 都拼不对）⇒ **不许**清缓存，
+    /// 否则前端某次参数写错就能把整个探活缓存打掉。
+    #[test]
+    fn unrelated_send_error_keeps_cache() {
+        let cache = seeded_cache(19395, "uc-fixture-m3-url");
+        let err = tauri::async_runtime::block_on(async {
+            test_client().get("这不是一个 URL").send().await.expect_err("URL 非法，必须失败")
+        });
+        assert!(!err.is_connect() && !err.is_timeout(), "构造期错误不该被当成连接类：{err}");
+        invalidate_probe_cache_on_send_error(&cache, &err);
+        assert!(seeded(&cache), "非连接类错误不该清缓存");
+    }
+
+    /// HTTP 500 根本进不了 `Err` 分支（这个函数没调 `error_for_status`，非 2xx 是 `Ok`），
+    /// 所以「404/500 会不会误清缓存」这个问题从根上不存在。这里把这句结论钉死。
+    #[test]
+    fn http_500_arrives_as_ok_and_keeps_cache() {
+        let (port, worker) = http_fixture(vec![("500 Internal Server Error", r#"{"error":"boom"}"#)]);
+        let cache = seeded_cache(port, "uc-fixture-m3-500");
+        let resp = tauri::async_runtime::block_on(async {
+            test_client()
+                .get(format!("http://127.0.0.1:{port}/status"))
+                .send()
+                .await
+        })
+        .expect("HTTP 500 是 Ok(Response)，不是 Err");
+        assert_eq!(resp.status().as_u16(), 500);
+        // 这条路径压根没调清缓存函数 —— 后端活着只是报错，缓存该留着。
+        assert!(seeded(&cache), "后端活着只是报错，不该清缓存");
+        worker.join().unwrap();
+    }
+
+    /// 端到端一点：同一份缓存、同一个死端口 —— 清之前仍然「放行」，清之后立刻「未启动」。
+    /// 这就是 M3 里那 2 秒的表现，以及修完之后应有的表现。
+    #[test]
+    fn stale_cache_masks_dead_control_plane_until_invalidated() {
+        let port = closed_port();
+        let mut cfg = default_instance_config(Path::new("uc-fixture-m3-flow"));
+        cfg.control_port = port;
+        let cache = seeded_cache(port, &cfg.data_root);
+        let client = test_client();
+
+        let before = tauri::async_runtime::block_on(probe_supervisor(&client, &cfg, &cache))
+            .expect("命中缓存不该报错");
+        assert!(before, "2 秒窗口内还在拿旧结论放行（M3 的现象）");
+
+        // 模拟 `backend_request` 真的去发请求、撞上连接失败。
+        let err = tauri::async_runtime::block_on(async {
+            client
+                .get(format!("http://127.0.0.1:{port}/status"))
+                .send()
+                .await
+                .expect_err("端口没人监听")
+        });
+        invalidate_probe_cache_on_send_error(&cache, &err);
+
+        let after = tauri::async_runtime::block_on(probe_supervisor(&client, &cfg, &cache))
+            .expect("探活本身不该报错");
+        assert!(!after, "清缓存后必须立刻回到「后台尚未启动」");
+    }
+}
+
 #[tauri::command]
 async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Result<(), String> {
     // ⚠️ 2026-12-11 复审（M3）：先拿串行锁 —— 没锁时两次并发进来都会看到「没在跑」，
@@ -538,6 +752,10 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW | 0x0000_0008);
         cmd.spawn().map_err(|e| format!("控制面无法启动：{e}"))?;
+        // ⚠️ 2026-12-13 修（M3）：刚拉起的控制面是**新进程**，`instanceId` 必然跟缓存里
+        //    记着的那个不同；缓存里若有旧条目，它描述的是已经死掉的那一个。这里清一次，
+        //    下面的轮询从第一拍就真打 `/identity`，不会拿旧结论放行。
+        invalidate_probe_cache(&state.probe_cache);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             if probe_supervisor(&state.client, &cfg, &state.probe_cache).await? { break; }
@@ -552,9 +770,19 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
     // The new Supervisor starts the core services itself. Re-ensure a running
     // instance to support reopening UC after its services have been stopped.
     if already_running {
-        state.client.post(format!("{base}/ensure")).timeout(Duration::from_secs(16))
-            .send().await.map_err(|e| format!("启动核心服务失败：{e}"))?
-            .error_for_status().map_err(|e| format!("启动核心服务失败：{e}"))?;
+        // ⚠️ 2026-12-13 修（M3）：这里判「已在跑」用的是 `probe_supervisor` ——
+        //    也就是说这一支大概率是**吃 2 秒缓存**进来的。控制面若正好在窗口里死掉，
+        //    `/ensure` 就会撞连接失败；不清缓存的话，调用者重试的下一拍还是吃旧缓存，
+        //    继续报底层连接错误而不是「后台尚未启动」。传输层失败才清，口径同上。
+        match state.client.post(format!("{base}/ensure")).timeout(Duration::from_secs(16)).send().await {
+            Ok(resp) => {
+                resp.error_for_status().map_err(|e| format!("启动核心服务失败：{e}"))?;
+            }
+            Err(e) => {
+                invalidate_probe_cache_on_send_error(&state.probe_cache, &e);
+                return Err(format!("启动核心服务失败：{e}"));
+            }
+        }
     }
     Ok(())
 }
@@ -686,13 +914,23 @@ async fn backend_request(
                 }
             }
         }
-        Err(e) => Ok(ProxyResponse {
-            ok: false,
-            status: 0,
-            data: None,
-            text: None,
-            error: Some(format!("连接 {service} (127.0.0.1:{port}) 失败：{e}")),
-        }),
+        Err(e) => {
+            // ⚠️ 2026-12-13 修（M3）：这条路原来只甩个错误回去，`probe_cache` 原样留着
+            //    上一轮的「验过了」。控制面若在 2 秒 TTL 内退出/重启，接下来最长 2 秒里
+            //    所有并发请求都继续命中旧缓存、各自去打业务端口，刷出一串底层连接失败，
+            //    而不是立刻切回「当前 UC 的后台尚未启动」。
+            //
+            //    只有「连不上」（连接被拒 / 超时）才清，见
+            //    `invalidate_probe_cache_on_send_error` 的注释；HTTP 404/500 不会走到这里。
+            invalidate_probe_cache_on_send_error(&state.probe_cache, &e);
+            Ok(ProxyResponse {
+                ok: false,
+                status: 0,
+                data: None,
+                text: None,
+                error: Some(format!("连接 {service} (127.0.0.1:{port}) 失败：{e}")),
+            })
+        }
     }
 }
 

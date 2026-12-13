@@ -20,13 +20,14 @@ async fn main() {
     //    问一次「该不该建任务」，Rust 重构时这一块没迁过来 ⇒ 实测 9 天零任务，
     //    而 /nightly 闸门明明回 run:true。详见 scheduler.rs 头注。
     //
-    //    ⚠️ 共用 build_router 里那个 last_nightly_ms：
-    //       界面问 /nightly 看到的状态，必须就是调度器实际判断用的那个数，
-    //       否则会出现「界面说该跑了，调度器却还在用旧时间」。
+    //    ⚠️ 2026-12-13 改（审查报告 H1）：原来这里还传了 `state.last_nightly_ms`
+    //       那个共享内存变量，现在**不再有这个东西**了。「上次做梦时间」的正本
+    //       改成 `maint_tasks` 里最近一条 dream 任务的 `created_at`
+    //       （`tasks::last_dream_at_ms`）。调度的和 HTTP `/nightly` 问的是同一个来源，
+    //       重启不会归零，也不会出现「界面上说该跑了、调度器却按旧时间算」。
     tokio::spawn(console_memory::scheduler::run_scheduler(
         state.main_db.clone(),
         layout.data_root.clone(),
-        state.last_nightly_ms.clone(),
     ));
 
     let app = build_router(state);

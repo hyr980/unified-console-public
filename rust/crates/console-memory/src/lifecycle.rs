@@ -347,17 +347,24 @@ pub fn realtime_sunk(
 ///    这里跟 `realtime_sunk` 用**同一套** `decayed_pct` + `effective_hours_between`，
 ///    只是不做 `heat >= sink_pct` 的过滤，返回全量，阈值切分交给前端。
 ///
-/// 返回 `(id, workspace, kind, event_at, body, mtime, author_id, author_name, 实时热度)`。
+/// 返回 `(id, workspace, kind, event_at, body, mtime, author_id, author_name, 实时热度, 来源空间)`。
+///
+/// ⚠️ 2026-12-13 尾部加 `source_space`（可空）：`/pool` 读出来的每条要能带出
+///    "来自 VR 空间"这类来源标记。老库老行是 NULL ⇒ 调用方（`pool::attach_space`）
+///    不插字段，返回形状与改动前一致。
+///    这里没有新开一次查询去单独捞标记：`pool_rows_realtime` 本来就是 `/pool` 的
+///    唯一数据源，多查一列只多一次内存读，比起再扫一遍 items 表干净得多。
 pub fn pool_rows_realtime(
     db: &Connection,
     now: i64,
     half_life_hours: f64,
-) -> Vec<(i64, String, String, Option<i64>, String, String, Option<String>, Option<String>, f64)> {
+) -> Vec<(i64, String, String, Option<i64>, String, String, Option<String>, Option<String>, f64, Option<String>)> {
     let marks = active_hour_marks(db);
     let mut stmt = match db.prepare(
         "SELECT i.id, COALESCE(i.workspace_key,''), COALESCE(i.event_kind,''),
                 COALESCE(i.event_at, i.indexed_at), COALESCE(i.body,''), COALESCE(i.mtime,''),
-                i.author_id, i.author_name, h.heat_pct AS pct, h.last_review AS lr
+                i.author_id, i.author_name, h.heat_pct AS pct, h.last_review AS lr,
+                i.source_space
            FROM items i LEFT JOIN heat h ON h.item_id = i.id
           WHERE i.status = 'active' AND i.event_kind IS NOT NULL
           ORDER BY COALESCE(i.event_at, i.indexed_at) DESC, i.id DESC",
@@ -377,12 +384,13 @@ pub fn pool_rows_realtime(
             r.get::<_, Option<String>>(7)?,
             r.get::<_, Option<f64>>(8)?,
             r.get::<_, Option<i64>>(9)?,
+            r.get::<_, Option<String>>(10)?,
         ))
     });
     let Ok(rows) = rows else { return Vec::new() };
     let mut out = Vec::new();
     for r in rows.flatten() {
-        let (id, ws, kind, event_at, body, mtime, aid, aname, pct, lr) = r;
+        let (id, ws, kind, event_at, body, mtime, aid, aname, pct, lr, space) = r;
         let hours = effective_hours_between(&marks, lr.unwrap_or(0), now);
         let heat = decayed_pct(pct, hours, half_life_hours);
         out.push((
@@ -395,6 +403,7 @@ pub fn pool_rows_realtime(
             aid,
             aname,
             (heat * 10.0).round() / 10.0,
+            space,
         ));
     }
     out

@@ -849,6 +849,40 @@ pub fn list_dream_pending(db: &Connection) -> Value {
     json!({ "ok": true, "count": items.len(), "items": items })
 }
 
+/// 上一次「**真的建出**做梦任务」的时间（毫秒），从没建过就返回 0。
+///
+/// ⚠️⚠️ 2026-12-13 新增（审查报告 H1：`last_nightly_ms` 只存在内存里）。
+///
+///    **为什么正本是 `maint_tasks` 而不是一张 `meta` 表**（这个选择要看得懂）：
+///
+///    ① 这个库的 `db.rs::SCHEMA` 里**根本不存在 `meta` 表**（全仓 grep 零命中）。
+///      想走 `meta` 就得新建表 + 补迁移逻辑，而这份 schema 是逐字对齐旧 Node 库的
+///       正本，多一张表等于把两边结构搞分叉。判据：能不加表就不加。
+///
+///    ② 「上次做梦时间」的真实定义就是「上一次真的建出做梦任务是什么时候」。
+///       `maint_tasks.created_at` 正是那个事件发生时的真实时间戳 ⇒ **它就是事实源本身**。
+///       用 `meta` 存一份副本，等于给同一件事维护两个正本：建单成功但写 meta 失败、
+///       或者 meta 被手工改，两边就开始各算各的，而没有任何东西会报错。
+///
+///    ③ 配合 `scheduler.rs` 把推进条件收紧到「真的建出单」（`dream_task.is_some()`）之后，
+///       「建单」与「时间戳前进」变成同一个原子事件 ⇒ 从任务表恢复天然不会漂移。
+///
+///    **已知取舍（写出来免后人踩）**：如果有人给 `maint_tasks` 加保留期清理、
+///    把旧的 dream 任务删了，这里会退化成「没做过梦」⇒ 7 天保底闸门失效。
+///    目前全仓没有任何 `DELETE FROM maint_tasks`，所以这条只是预案。真要加清理，
+///    必须顺手把最后一条 dream 任务的时间另存下来（那时才轮到 `meta` 表）。
+///
+///    取 `MAX(created_at)` 包含失败/取消状态的 dream 任务 —— 这是故意的：
+///    「试过了、没成」也算这个 7 天周期走过一轮，否则失败任务会让闸门每小时都重开。
+pub fn last_dream_at_ms(db: &Connection) -> i64 {
+    db.query_row(
+        "SELECT COALESCE(MAX(created_at), 0) FROM maint_tasks WHERE kind = 'dream'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap_or(0)
+}
+
 /// Nightly gate: counts ONLY genuine new knowledge (`version = 1 AND COALESCE(origin,'') != 'pool'`),
 /// enforces `minNewItems = 20` and `maxGapDays = 7`.
 /// 做梦闸门：料攒够 `NIGHTLY_MIN_NEW_ITEMS` 条，或距上次超过 `NIGHTLY_MAX_GAP_DAYS` 天。

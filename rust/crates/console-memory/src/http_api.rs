@@ -33,7 +33,6 @@ pub struct MemoryState {
     pub main_db: Arc<Mutex<Connection>>,
     pub handover_db: Arc<Mutex<Connection>>,
     pub started_at: i64,
-    pub last_nightly_ms: Arc<Mutex<i64>>,
     pub internal_token_env: String,
     pub vector_graph_cache: Arc<Mutex<readonly::VectorGraphCache>>,
 }
@@ -49,7 +48,6 @@ impl MemoryState {
             main_db: Arc::new(Mutex::new(main_db)),
             handover_db: Arc::new(Mutex::new(handover_db)),
             started_at: Utc::now().timestamp_millis(),
-            last_nightly_ms: Arc::new(Mutex::new(0)),
             internal_token_env,
             vector_graph_cache: Arc::new(Mutex::new(readonly::VectorGraphCache::default())),
         })
@@ -556,15 +554,20 @@ pub(crate) fn query_db_items(
         })
         .unwrap_or_default();
 
-    let sql = r#"
+    // ⚠️ `source_space` 走 `pool::space_col`：极简 items 表的库没有这一列，
+    //    写死会让 `/recall`+`/find` 整条挂掉。缺列时求值成 NULL。
+    let sql = format!(
+        r#"
         SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''),
                status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
-               COALESCE(workspace_key,''), indexed_at
+               COALESCE(workspace_key,''), indexed_at, {}
         FROM items
         WHERE status IN ('active', 'superseded')
         ORDER BY indexed_at DESC, id DESC
-    "#;
-    let Ok(mut stmt) = db.prepare(sql) else {
+    "#,
+        pool::space_col(db)
+    );
+    let Ok(mut stmt) = db.prepare(&sql) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -588,6 +591,7 @@ pub(crate) fn query_db_items(
             r.get::<_, Option<String>>(11)?,
             r.get::<_, String>(12)?,
             r.get::<_, i64>(13)?,
+            r.get::<_, Option<String>>(14)?,
         ))
     }) {
         for r in rows.flatten() {
@@ -614,25 +618,27 @@ pub(crate) fn query_db_items(
             }
             let revived = revive_ids.contains(&r.0);
             let final_score = if revived { base_score * 1.2 } else { base_score };
-            out.push((
-                final_score,
-                is_superseded,
-                json!({
-                    "id": r.0,
-                    "title": r.1,
-                    "category": r.2,
-                    "summary": if r.3.is_empty() { r.4 } else { r.3 },
-                    "status": r.6,
-                    "version": r.7,
-                    "domain": r.8,
-                    "mtime": r.9,
-                    "authorId": r.10,
-                    "authorName": r.11,
-                    "workspace": if is_handover_db { Some(handover_workspace_from_row(Some(&r.12), &r.2)) } else { None },
-                    "score": (final_score * 1000.0).round() / 1000.0,
-                    "revived": revived,
-                }),
-            ));
+            let mut item = json!({
+                "id": r.0,
+                "title": r.1,
+                "category": r.2,
+                "summary": if r.3.is_empty() { r.4 } else { r.3 },
+                "status": r.6,
+                "version": r.7,
+                "domain": r.8,
+                "mtime": r.9,
+                "authorId": r.10,
+                "authorName": r.11,
+                "workspace": if is_handover_db { Some(handover_workspace_from_row(Some(&r.12), &r.2)) } else { None },
+                "score": (final_score * 1000.0).round() / 1000.0,
+                "revived": revived,
+            });
+            // ⚠️ 2026-12-13 加：`/recall`（也就是 MCP 的 memory_search）也要能看见来源标记，
+            //    否则"普通查询能查到 VR 条目并且看得到标签"就只对 /pool 成立。
+            //    仍然只在真有标记时插字段，老条目的键集合不变。
+            let space = pool::space_of_row(r.14);
+            pool::attach_space(&mut item, space.as_deref());
+            out.push((final_score, is_superseded, item));
         }
     }
     out
@@ -931,37 +937,49 @@ fn models_root_of(st: &MemoryState) -> std::path::PathBuf {
 }
 
 fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool) -> Option<Value> {
+    // ⚠️ `source_space` 用 `pool::space_col` 而不是写死：极简 items 表的库
+    //    （单元测试/工具造的那种）没有这一列，写死会让 `/get` 直接 404
+    //    —— 一个可选标签不该让单条读取整条挂掉。缺列时它求值成 NULL。
+    let sql = format!(
+        "SELECT id, title, category, COALESCE(summary,''), COALESCE(body,''), status, version,
+                COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
+                COALESCE(read_count,0), verified_at, COALESCE(workspace_key,''),
+                COALESCE(scope,'user-global'), COALESCE(agent_key,''),
+                {}
+         FROM items WHERE id = ?",
+        pool::space_col(db)
+    );
     let row = db
-        .query_row(
-            "SELECT id, title, category, COALESCE(summary,''), COALESCE(body,''), status, version,
-                    COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
-                    COALESCE(read_count,0), verified_at, COALESCE(workspace_key,''),
-                    COALESCE(scope,'user-global'), COALESCE(agent_key,'')
-             FROM items WHERE id = ?",
-            params![id],
-            |r| {
-                Ok(json!({
-                    "ok": true,
-                    "id": r.get::<_, i64>(0)?,
-                    "title": r.get::<_, String>(1)?,
-                    "category": r.get::<_, String>(2)?,
-                    "summary": r.get::<_, String>(3)?,
-                    "body": r.get::<_, String>(4)?,
-                    "status": r.get::<_, String>(5)?,
-                    "version": r.get::<_, i64>(6)?,
-                    "domain": r.get::<_, String>(7)?,
-                    "mtime": r.get::<_, String>(8)?,
-                    "authorId": r.get::<_, Option<String>>(9)?,
-                    "authorName": r.get::<_, Option<String>>(10)?,
-                    "readCount": r.get::<_, i64>(11)?,
-                    "verifiedAt": r.get::<_, Option<i64>>(12)?,
-                    "workspaceKey": r.get::<_, String>(13)?,
-                    // ⚠️ 2026-12-06 加：这两个是 `/get` 做归属校验的判据（见 `item_visible_to`）。
-                    //    不返回它们，那道闸就只能盲判 —— 盲判的结果是"要么全放、要么全拦"。
-                    "scope": r.get::<_, String>(14)?,
-                    "agentKey": r.get::<_, String>(15)?,
-                }))
-            },
+        .query_row(&sql, params![id], |r| {
+            let mut v = json!({
+                "ok": true,
+                "id": r.get::<_, i64>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "category": r.get::<_, String>(2)?,
+                "summary": r.get::<_, String>(3)?,
+                "body": r.get::<_, String>(4)?,
+                "status": r.get::<_, String>(5)?,
+                "version": r.get::<_, i64>(6)?,
+                "domain": r.get::<_, String>(7)?,
+                "mtime": r.get::<_, String>(8)?,
+                "authorId": r.get::<_, Option<String>>(9)?,
+                "authorName": r.get::<_, Option<String>>(10)?,
+                "readCount": r.get::<_, i64>(11)?,
+                "verifiedAt": r.get::<_, Option<i64>>(12)?,
+                "workspaceKey": r.get::<_, String>(13)?,
+                // ⚠️ 2026-12-06 加：这两个是 `/get` 做归属校验的判据（见 `item_visible_to`）。
+                //    不返回它们，那道闸就只能盲判 —— 盲判的结果是"要么全放、要么全拦"。
+                "scope": r.get::<_, String>(14)?,
+                "agentKey": r.get::<_, String>(15)?,
+            });
+            // ⚠️ 2026-12-13 加：来源空间（VR 花园等）在**单条读取**里也要看得见 ——
+            //    `memory_get` 走的就是这条路。照旧只在真有标记时才插字段：
+            //    老条目返回的键集合与改动前一致。
+            let space: Option<String> = r.get::<_, Option<String>>(16)?;
+            let space = pool::space_of_row(space);
+            pool::attach_space(&mut v, space.as_deref());
+            Ok(v)
+        },
         )
         .ok()?;
 
@@ -1185,7 +1203,7 @@ async fn handle_find(
         .iter()
         .take(top_k)
         .map(|h| {
-            json!({
+            let mut item = json!({
                 "id": h.get("id").cloned().unwrap_or(Value::Null),
                 "title": h.get("title").cloned().unwrap_or(json!("")),
                 "category": h.get("category").cloned().unwrap_or(json!("")),
@@ -1197,7 +1215,19 @@ async fn handle_find(
                 "star": h.get("both").cloned().unwrap_or(json!(false)),
                 "score": h.get("score").cloned().unwrap_or(json!(0.0)),
                 "baseScore": h.get("baseScore").cloned().unwrap_or(json!(0.0)),
-            })
+            });
+            // ⚠️ 2026-12-13 加：`/find` 的 `top` 是显式挑字段组装出来的，
+            //    上游 `query_db_items` 已经带了 `sourceSpace`/`spaceLabel`，
+            //    这里不搬过来就会被静默丢掉 ⇒ 来源标记只在 /recall 有、/find 没有。
+            //    照旧只在真有标记时才插字段。
+            for key in ["sourceSpace", "spaceLabel"] {
+                if let Some(v) = h.get(key) {
+                    if let Some(o) = item.as_object_mut() {
+                        o.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+            item
         })
         .collect();
 
@@ -1764,9 +1794,38 @@ async fn handle_pool_post(
         .unwrap_or("");
     let by = body.get("by").and_then(|v| v.as_str()).unwrap_or("pool");
     let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    // ⚠️ 2026-12-13 加：可选来源空间（VR 花园自动打标签用）。
+    //
+    //    契约：`sourceSpace`（JSON body，可选，字符串）。目前只认 `"vr-garden"`
+    //    ＝ 当前会话在 VR 花园专用工作区；不传/传 null/传空串 ⇒ 普通写入。
+    //
+    //    为什么在 HTTP 层就拦一次非法取值：pool_write 里也拦，但这一层先拦能给出
+    //    明确的 400 + 文案，调用方（console-mcp 那边的花园收尾工具）一眼看出是自己
+    //    字段拼错了，而不是从 ok:false 的堆栈里猜。
+    //    ⚠️ 只在「传了非空值」时才校验 —— 老调用方不带这个字段，走的是完全相同的
+    //       旧路径，回执形状也不变（见 pool.rs 的 attach_space 注释）。
+    let source_space = match body.get("sourceSpace").and_then(|v| v.as_str()) {
+        Some(raw) if !raw.trim().is_empty() => match pool::norm_source_space(Some(raw)) {
+            Ok(v) => v,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response();
+            }
+        },
+        _ => None,
+    };
 
     let db = st.main_db.lock().unwrap();
-    let r = pool::pool_write(&db, ws, kind, text, by, dry_run, hdr_id.as_deref(), hdr_name.as_deref());
+    let r = pool::pool_write(
+        &db,
+        ws,
+        kind,
+        text,
+        by,
+        dry_run,
+        hdr_id.as_deref(),
+        hdr_name.as_deref(),
+        source_space,
+    );
     let code = if r["ok"].as_bool() == Some(true) {
         StatusCode::OK
     } else {
@@ -2303,9 +2362,19 @@ async fn handle_dream_pending(State(st): State<MemoryState>) -> Json<Value> {
     Json(tasks::list_dream_pending(&db))
 }
 
+/// `/nightly` —— 问「现在该不该做梦」。
+///
+/// ⚠️⚠️ 2026-12-13 改（审查报告 H1）：原来「上次做梦时间」读的是
+///    `MemoryState.last_nightly_ms` 那个**内存变量**，启动初值 0、重启归零。
+///    现在改成现查 `tasks::last_dream_at_ms`（`maint_tasks` 最近一条 dream 的
+///    `created_at`），和 `scheduler::run_scheduler` 用的是**同一个函数同一个来源**。
+///
+///    为什么必须这样：这条接口就是给人/插件「界面问一句要不要跑」用的。若它还读内存
+///    变量，就会出现「进程刚重启 ⇒ /nightly 说该跑了，但调度器查库说才刚做过」——
+///    两边各算各的，谁都不知道该信哪个。正本只有一个：任务表。
 async fn handle_nightly(State(st): State<MemoryState>) -> Json<Value> {
-    let last = *st.last_nightly_ms.lock().unwrap();
     let db = st.main_db.lock().unwrap();
+    let last = tasks::last_dream_at_ms(&db);
     let gate = tasks::check_nightly_gate(&db, last, chrono::Utc::now().timestamp_millis());
     Json(json!({ "ok": true, "gate": gate }))
 }

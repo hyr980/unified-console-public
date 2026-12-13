@@ -49,7 +49,22 @@ CREATE TABLE IF NOT EXISTS items (
   event_kind    TEXT,
   event_at      INTEGER,
   author_id     TEXT,
-  author_name   TEXT
+  author_name   TEXT,
+  -- ⚠️ 2026-12-13 加：条目「来自哪个空间」（VR 花园等专用空间自动打标签用）。
+  --
+  --    为什么单独开一列，而不是复用现有的 `kind` / `tag` / 正文前缀：
+  --      · `kind`（`event_kind`）的取值是六种事件类别（rule/pitfall/...），
+  --        蓝图明确要求「不改原有 kind」，塞进去会让 /pool/stats 的 byKind
+  --        多出一格它不认识的类别，分布统计直接错；
+  --      · `tag` 这一列在正本里有另一套语义（'常规' / '历史'，
+  --        `readonly.rs` 的 `item_folder_name` 拿它决定导出目录名），借来用会互相覆盖；
+  --      · 塞正文前缀会污染 `body`：竞争档的 body 就是记忆全文，
+  --        加前缀之后 `pool_search` 的关键词匹配、`summary_head` 截断、
+  --        导出／做梦的正文都跟着变，而且想按「哪些条目来自 VR」筛根本没法筛。
+  --
+  --    ⇒ 独立可空列：老行是 NULL（读出来就是"没有来源标记"），
+  --      新行按写入方给的值填，读接口原样带出来，语义单一、可筛可统计。
+  source_space  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS vectors (
@@ -323,6 +338,20 @@ fn migrate_columns_transactional(conn: &mut Connection) -> rusqlite::Result<()> 
             ("event_at", "INTEGER"),
             ("author_id", "TEXT"),
             ("author_name", "TEXT"),
+            // ⚠️ 2026-12-13 加（老库兼容的关键一步）：
+            //    线上 `mem.db` 的 `items` 表**没有** `source_space` 列 ——
+            //    `CREATE TABLE IF NOT EXISTS` 对已存在的表是空操作，补不了列，
+            //    所以必须在迁移里显式 `ALTER TABLE ADD COLUMN`。
+            //    这里声明成 **可空、无默认值**：
+            //      · 老行加完列后是 NULL ⇒ 读接口认为"没有来源标记"，
+            //        连字段都不插（见 `pool::attach_space`），
+            //        跟改动前返回的形状逐字一致，导出/检索不会误判成 VR；
+            //      · 不给 DEFAULT 是为了不用 `DEFAULT ''` 那种"空字符串也算值"的假值，
+            //        NULL 才是"没标记"，判据写 `IS NOT NULL` 不会有歧义；
+            //      · ADD COLUMN 带可空列在 SQLite 上只改 schema、不重写表，
+            //        大库（实测 2941 条）也是毫秒级，且整个迁移包在一个事务里，
+            //        失败会整体回滚，不会留下半张表。
+            ("source_space", "TEXT"),
         ],
     )?;
     ensure_cols(
