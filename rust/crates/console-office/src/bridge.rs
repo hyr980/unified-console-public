@@ -458,7 +458,9 @@ impl OfficeBridge {
             )
             .await;
             match outcome {
-                DeliverTargetOutcome::Woke { delivered: d } => {
+                // `via` 是 2026-12-13 下沉投递器时新增的（直写队列 / HTTP 插件），
+                // 办公室的回执形状不变 —— `delivered[]` 里的字段由投递器给，这里原样搬。
+                DeliverTargetOutcome::Woke { delivered: d, .. } => {
                     delivered.push(d);
                     woke.push(target_id.clone());
                 }

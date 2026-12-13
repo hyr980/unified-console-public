@@ -97,3 +97,25 @@ docs/README-repair-handoff-*.md
 
 # 编译产物：根目录的桌面端 exe（由 scripts/copy-desktop-exe.mjs 从 target 复制过来）
 /UC.exe
+
+# ═══════════════════════════════════════════════════════════
+# 《共在之境》VR 花园扩展（extensions/vr-garden/）—— 2026-12-13 加
+#
+# ⚠️ 这个目录是**可整删的 DLC**：删掉它主仓 rust/ 照样能独立编译测试，
+#    本体零残留（物理边界见《共在之境接入UC开工蓝图-2026-12-13.md》§2.2）。
+#    所以这里只忽略「不可分发的大件与运行期产物」，源码照常进仓库。
+# ═══════════════════════════════════════════════════════════
+
+# 模型权重：数百 MB 起且有各自第三方许可，绝不进仓库（用户按 README.txt 自放）
+/extensions/vr-garden/models/
+# 运行期数据：garden.db、音频、眼部截图、SVG、动作包（首次启动自动建）
+/extensions/vr-garden/data/
+# 花园专用长会话工作区（purpose="garden" 绑的那个目录，里面是会话产物）
+/extensions/vr-garden/workspace/
+# DLC 分发形态的入口 exe（由构建产出后拷到扩展根，属二进制产物）
+/extensions/vr-garden/console-garden.exe
+# 独立 Cargo 包的构建产物（它不是 workspace 成员，有自己的 target/）
+/extensions/vr-garden/console-garden/target/
+# Python worker 的虚拟环境与缓存（模型子进程运行时）
+/extensions/vr-garden/workers/**/__pycache__/
+/extensions/vr-garden/workers/**/.venv/

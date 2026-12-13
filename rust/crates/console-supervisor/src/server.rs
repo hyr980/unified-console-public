@@ -11,6 +11,11 @@ use console_shared::identity::{is_valid_agent_id, normalize_agent_id};
 use console_shared::logs::LogHub;
 use console_shared::probe::{identify, ProbeState};
 use console_shared::store::{write_json_atomic, ControlStore, FieldPatch};
+use crate::extensions::{
+    is_port_listening, kill_tree_by_pid, normalize_abs_path, pick_extension_port, probe_health,
+    resolve_extension_roots, resolve_entry_exe, spawn_extension, wait_port_released,
+    ExtensionRegistry, EXT_PORT_FALLBACK_RANGE, READY_TIMEOUT, STOP_TIMEOUT,
+};
 use futures::stream::{Stream, StreamExt};
 use rand::Rng;
 use serde_json::{json, Value};
@@ -157,10 +162,60 @@ pub struct SupervisorState {
     pub workspaces_cache: Arc<Mutex<BTreeMap<String, Value>>>,
     pub leases: Arc<Mutex<LeaseTracker>>,
     pub bin_dir: Option<PathBuf>,
+    /**
+     * 可选扩展（DLC）登记表。
+     *
+     * ⚠️ 2026-12-13 加：只做「扫描 + 手动托管」，**不参与 ensureRunning / watchdog**。
+     *    扩展默认 installed 但 stopped；进程句柄单独放 `ext_children`，
+     *    与内置服务的 `services` / `children` 完全隔离 ——
+     *    这样 office/memory/bili/douyin/git 的启停行为不会因为多了 DLC 而变一丝。
+     *
+     * 锁口径：`Mutex`（std，非 async）。所有持锁段都是纯内存读写、无 `.await`，
+     * 跟 `services` 一致；真需要跨 await 的地方（拉起/等就绪）都在**放锁之后**做。
+     */
+    pub extensions: Arc<Mutex<ExtensionRegistry>>,
+    /** 扩展子进程句柄，键是扩展 id。 */
+    pub ext_children: Arc<AsyncMutex<HashMap<String, Child>>>,
+    /**
+     * 扩展端口的**显式覆盖**（对应运维手动指定 `GARDEN_PORT` 的语义）。
+     *
+     * ⚠️⚠️ 2026-12-13 加（块 3 分组 A 的测试暴露出来的设计问题）：
+     *
+     *    端口递推的规则是「**没显式指定**才递推，指定了被占就报错」。一开始我直接
+     *    `std::env::var("GARDEN_PORT")` 去读环境变量判断"有没有显式指定"——
+     *    这在真实进程里能用，但在**测试里是灾难**：
+     *      · `set_var` 改的是整个进程的全局状态，测试是并行跑的
+     *      · 一个测试设了 `GARDEN_PORT`，另一个测试就会看到它，从而"以为自己被显式指定了"
+     *      · 实测就是这个症状：期望递推到 19410，实际用了别的端口，而且残留进程不退出
+     *    ⇒ 改成**显式字段**：生产路径由 `main.rs` 从环境变量初始化一次，
+     *      测试直接构造这个字段（每个 `SupervisorState` 各带一份，天然隔离）。
+     *
+     *    `None` ⇒ 没指定，允许递推；`Some(p)` ⇒ 用户指定了 p，被占就报错。
+     */
+    pub ext_port_override: Option<u16>,
 }
 
 impl SupervisorState {
     pub fn new(layout: LocalLayout, ports: Ports, bin_dir: Option<PathBuf>) -> Self {
+        // ⚠️ 2026-12-13：生产路径下从环境变量读一次「用户显式指定的扩展端口」，
+        //    之后所有判断只看 `ext_port_override` 字段（不反复读环境变量）——
+        //    理由见那个字段的注释（主要是为了让测试能隔离）。
+        let ext_port_override = std::env::var("GARDEN_PORT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok());
+        Self::new_with_ext_port(layout, ports, bin_dir, ext_port_override)
+    }
+
+    /// 带显式扩展端口的构造（测试用；也供将来配置化调用）。
+    ///
+    /// `ext_port_override = Some(p)` ⇒ 等价于「用户指定了 GARDEN_PORT=p」：被占就报错。
+    /// `None` ⇒ 允许自动递推。
+    pub fn new_with_ext_port(
+        layout: LocalLayout,
+        ports: Ports,
+        bin_dir: Option<PathBuf>,
+        ext_port_override: Option<u16>,
+    ) -> Self {
         let _ = layout.ensure_dirs();
         let internal_token = mint_internal_token(&layout.data_root);
         let now = Utc::now();
@@ -196,6 +251,36 @@ impl SupervisorState {
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+
+        // ⚠️ 扩展只在**这里**扫一次（构造时）。扫描是纯读盘：不启进程、不占端口、
+        //    找不到就空表。公开版没有 `extensions/` 是常态，绝不能因此报错或变慢。
+        let ext_registry = ExtensionRegistry::new(resolve_extension_roots());
+        if !ext_registry.roots.is_empty() {
+            let names: Vec<String> = ext_registry
+                .roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect();
+            // 只在「真有扩展」时打一行 info，避免每次启动都刷一条无关日志。
+            if ext_registry.installed_count() > 0 {
+                logs.info(
+                    "extensions",
+                    format!(
+                        "扫到 {} 个可选扩展（默认不启动）：{}",
+                        ext_registry.installed_count(),
+                        ext_registry
+                            .entries
+                            .keys()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            } else {
+                eprintln!("[extensions] 未扫到扩展（扫描根：{}）", names.join(" | "));
+            }
+        }
+
         Self {
             instance_id,
             started_at_ms: now.timestamp_millis(),
@@ -212,8 +297,25 @@ impl SupervisorState {
             ensure_gate: Arc::new(AsyncMutex::new(())),
             workspaces_cache: Arc::new(Mutex::new(initial_ws)),
             leases: Arc::new(Mutex::new(LeaseTracker::default())),
+            extensions: Arc::new(Mutex::new(ext_registry)),
+            ext_children: Arc::new(AsyncMutex::new(HashMap::new())),
+            ext_port_override,
             bin_dir,
         }
+    }
+
+    /// 换掉扩展扫描根并立即重扫（只改内存里的登记表，没有任何磁盘副作用）。
+    ///
+    /// 用途：
+    ///   · **测试**：不依赖机器上真实存在 `extensions/`（公开版本就没有），
+    ///     也不必设进程级环境变量（`UC_EXTENSIONS_DIR` 是进程全局的，
+    ///     同进程里多个测试并行会互相踩），直接给临时目录最干净。
+    ///   · 运维：将来若要支持「运行时切换扩展目录」也走这条，不用重启控制面。
+    ///
+    /// ⚠️ 不处理「换根时旧扩展还在跑」的情况 —— 调用方自己负责先停。
+    pub fn set_extension_roots(&self, roots: Vec<PathBuf>) {
+        let fresh = ExtensionRegistry::new(roots);
+        *self.extensions.lock().unwrap() = fresh;
     }
 
     pub fn acquire_lease(
@@ -454,6 +556,9 @@ impl SupervisorState {
         });
 
         let (host_count, desktop_count, idle_ms) = self.prune_expired_leases();
+        // ⚠️ 2026-12-13 加：`extensions` 摘要（只加字段，现有字段一个不动）。
+        //    单独取一次是为了先放掉 `services` 的锁再去做扫盘，避免锁序纠缠。
+        let extensions = self.extensions_summary();
         json!({
             "instanceId": self.instance_id,
             "service": "console-supervisor",
@@ -463,6 +568,9 @@ impl SupervisorState {
             "services": out,
             "required": REQUIRED_SERVICES,
             "allReady": all_ready,
+            // 可选扩展：`count` 是扫到的数量，`runningCount` 是真正在跑的。
+            // 公开版没装 DLC 时这里是 `{"count":0,"runningCount":0,"items":[]}`。
+            "extensions": extensions,
             "leases": {
                 "hosts": host_count,
                 "desktops": desktop_count,
@@ -505,6 +613,482 @@ impl SupervisorState {
                 self.logs
                     .info(name, format!("没有进程句柄，按 pid {pid} 强制结束"));
             }
+        }
+    }
+
+    // =======================================================================
+    // 可选扩展（DLC）托管
+    //
+    // ⚠️ 这一块与内置服务（office/memory/bili/douyin/git）**完全隔离**：
+    //    独立的登记表 `extensions`、独立的子进程表 `ext_children`、
+    //    独立的 gate。不进 ensureRunning、不进 watchdog、不进 stop_all 的
+    //    「服务循环」（只在最后单独收一次扩展）。
+    //    理由：内置服务是「有没有都得就绪」的硬要求，扩展是「装了才可选启动」的
+    //    软能力。混在一起必然会出现「巡检把没启的扩展当故障反复重拉」这类坏行为。
+    // =======================================================================
+
+    /// `GET /extensions` 与 `/status.extensions` 用的序列化。
+    ///
+    /// 字段口径按蓝图：`id` / `installed` / `running` / `port` / `workspacePath`。
+    /// `workspacePath` 是**规范化的绝对路径**（`<UC 根>\extensions\vr-garden\workspace`），
+    /// 前端「首次点开弹窗一键复制」直接用它，所以这里不能给相对路径、不能带 `\\?\` 前缀。
+    pub async fn extensions_json(&self, force_scan: bool, do_probe: bool) -> Value {
+        // ⚠️ 先把「扫盘结果」整份抄出来、**放锁**，再做 http 探测。
+        //    绝不能拿着 `std::sync::MutexGuard` 去 `.await` —— 那个 guard 不是 `Send`，
+        //    整个 handler 的 future 就不再 `Send`，axum 直接编不过
+        //    （报的是「Handler trait bound 不满足」，很容易误导人）。
+        let (roots, snapshots) = {
+            let mut reg = self.extensions.lock().unwrap();
+            reg.refresh(force_scan);
+            let roots: Vec<String> = reg.roots.iter().map(|r| r.display().to_string()).collect();
+            let snaps: Vec<crate::extensions::ExtensionEntry> =
+                reg.entries.values().cloned().collect();
+            (roots, snaps)
+        };
+
+        let mut list: Vec<Value> = Vec::new();
+        for e in snapshots {
+            let (health_ok, health_detail) = if do_probe && e.running {
+                probe_health(&self.client, e.port(), &e.health_path()).await
+            } else {
+                (false, String::new())
+            };
+            // ⚠️ 探测结果只用于展示，**不回写登记表** —— 读接口不该有副作用。
+            let ws = e.workspace_path();
+            let dirs = e.dirs();
+            list.push(json!({
+                "id": e.id,
+                "name": if e.manifest.name.is_empty() { e.id.clone() } else { e.manifest.name.clone() },
+                "version": e.manifest.version,
+                "description": e.manifest.description,
+                "installed": e.installed,
+                "running": e.running,
+                "ready": if e.running { health_ok } else { false },
+                // `port` = 当前**生效**的端口（跑起来后可能是自动递推出来的那个），
+                // `defaultPort` = 清单里写的那个（19390）。
+                // ⚠️ 两个必须都给：调用方要连的是 `port`；界面展示"默认 19390"用 `defaultPort`。
+                //    只给一个就会出现"显示 19390、实际连 19410"这种最难查的错。
+                "port": e.port(),
+                "defaultPort": e.default_port(),
+                "portFallback": e.port() != e.default_port(),
+                "pid": e.pid,
+                "startedAt": e.started_at,
+                "healthPath": e.health_path(),
+                "healthError": health_detail,
+                // 规范化绝对路径（前端一键复制用）
+                "workspacePath": ws.to_string_lossy(),
+                "dataPath": normalize_abs_path(&dirs.data).to_string_lossy(),
+                "modelsPath": normalize_abs_path(&dirs.models).to_string_lossy(),
+                "workersPath": normalize_abs_path(&dirs.workers).to_string_lossy(),
+                "entry": e.manifest.entry,
+                "dir": e.dir.to_string_lossy(),
+                "lastError": e.last_error,
+            }));
+        }
+        let running = list
+            .iter()
+            .filter(|v| v.get("running").and_then(Value::as_bool) == Some(true))
+            .count();
+        json!({
+            "ok": true,
+            // `roots` 同时给出扫描根，便于排障（「为什么我放了目录没显示」）。
+            "roots": roots,
+            "count": list.len(),
+            "runningCount": running,
+            "extensions": list,
+        })
+    }
+
+    /// `/status` 里的扩展摘要。**只读、不探测**（高频轮询，别每次都打 http）。
+    /// 扫盘走 1 秒 TTL 缓存，避免桌面端每秒一次 `/status` 时反复 readdir。
+    pub fn extensions_summary(&self) -> Value {
+        let mut reg = self.extensions.lock().unwrap();
+        reg.refresh(false);
+        let list: Vec<Value> = reg
+            .entries
+            .values()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "name": if e.manifest.name.is_empty() { e.id.clone() } else { e.manifest.name.clone() },
+                    "installed": e.installed,
+                    "running": e.running,
+                    // `port` = 当前生效（可能是递推后的），`defaultPort` = 清单那个
+                    "port": e.port(),
+                    "defaultPort": e.default_port(),
+                    "workspacePath": e.workspace_path().to_string_lossy(),
+                })
+            })
+            .collect();
+        json!({
+            "count": list.len(),
+            "runningCount": reg.running_count(),
+            "items": list,
+        })
+    }
+
+    /// 停掉一个扩展。
+    ///
+    /// 返回 `(是否真的停过, 备注)`。`stopped=false` 表示本来就没在跑（幂等）。
+    ///
+    /// ⚠️ 两条路径：
+    ///   · 有 `Child` 句柄 ⇒ 先 `kill()`（本代拉起的）；
+    ///   · 没有句柄（认领来的孤儿 / 上一代 supervisor 遗留）⇒ 按 pid 杀进程树。
+    ///     与 `stop_service` 里 2026-12-06 那个坑同一个道理：只清状态不杀进程，
+    ///     下次界面还是「已停止」而 19390 一直有人听着。
+    ///
+    /// ⚠️ 杀完必须**确认端口真的空了**再返回。否则前端「启动 → 停止 → 立刻再启动」
+    ///    会撞上「端口被占用」，用户以为是启动坏了。
+    pub async fn stop_extension(&self, id: &str) -> (bool, String) {
+        let (was_running, pid, port) = {
+            let mut reg = self.extensions.lock().unwrap();
+            match reg.get_mut(id) {
+                Some(e) => {
+                    let snap = (e.running, e.pid, e.port());
+                    e.mark_stopped();
+                    snap
+                }
+                None => return (false, format!("未登记的扩展：{id}")),
+            }
+        };
+
+        let mut ch = self.ext_children.lock().await;
+        let removed = ch.remove(id);
+        drop(ch);
+
+        if let Some(mut child) = removed {
+            // ⚠️ 顺序很重要：**先按 pid 杀进程树，再 `kill()` 收割句柄**。
+            //    反过来的话 `kill()` 会 `wait()` 掉子进程，pid 立刻可能被系统复用，
+            //    这时再 `taskkill /PID` 就有杀错进程的风险（虽然窗口极小，但没必要赌）。
+            //    garden 会再拉 worker，所以必须整棵树带走，不能只杀父进程。
+            if let Some(p) = child.id() {
+                kill_tree_by_pid(p);
+            }
+            let _ = child.kill().await;
+            let released = wait_port_released(port, STOP_TIMEOUT).await;
+            let detail = if released {
+                format!("已停止（端口 {port} 已释放）")
+            } else {
+                format!("已发出停止，但端口 {port} 仍被占用（可能有别的进程）")
+            };
+            self.logs.info("extensions", format!("{id}: {detail}"));
+            return (true, detail);
+        }
+
+        if let Some(p) = pid {
+            kill_tree_by_pid(p);
+            let released = wait_port_released(port, STOP_TIMEOUT).await;
+            let detail = if released {
+                format!("没有进程句柄，按 pid {p} 结束进程树（端口 {port} 已释放）")
+            } else {
+                format!("按 pid {p} 结束进程树后端口 {port} 仍被占用")
+            };
+            self.logs.info("extensions", format!("{id}: {detail}"));
+            return (true, detail);
+        }
+
+        if was_running {
+            return (true, "已标记停止（未找到对应进程，可能已自行退出）".to_string());
+        }
+        (false, format!("{id} 本来就没在运行"))
+    }
+
+    /// 拉起一个扩展。
+    ///
+    /// 流程（每一步失败都要把原因写进 `lastError` 并保持 `running=false`）：
+    ///   1. 重扫 + 取登记项（必须 `installed`，否则明确报「未安装」）；
+    ///   2. 已经在跑 ⇒ 幂等返回；
+    ///   3. 端口被别人占着 ⇒ 拒绝启动（**绝不**抢端口、绝不杀别人的进程）；
+    ///   4. `create_dir_all` 出 workspace/data；
+    ///   5. 按 dist → release → debug 找可执行文件；
+    ///   6. 拉起并注入 GARDEN_* / CONSOLE_* 环境变量；
+    ///   7. 等 `/healthz` 就绪（上限 `READY_TIMEOUT`），超时则杀进程并报错。
+    pub async fn start_extension(&self, id: &str) -> Result<Value, (StatusCode, Value)> {
+        // 1. 重扫后取项。`/extensions/:id/start` 之前先强制重扫，保证
+        //    「刚编译出来的 exe」立刻能被找到（开发态最常见的一个坑）。
+        let (dir, entry, port, health_path, dirs, workspace_shown) = {
+            let mut reg = self.extensions.lock().unwrap();
+            reg.scan();
+            let Some(e) = reg.get(id).cloned() else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "ok": false, "code": "unknown-extension", "error": format!("没有这个扩展：{id}") }),
+                ));
+            };
+            if !e.installed {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({ "ok": false, "code": "not-installed", "error": format!("{id} 的清单已不在磁盘上（可能已被卸载）") }),
+                ));
+            }
+            if e.running {
+                return Ok(json!({
+                    "ok": true,
+                    "alreadyRunning": true,
+                    "id": e.id,
+                    "port": e.port(),
+                    "pid": e.pid,
+                }));
+            }
+            (
+                e.dir.clone(),
+                e.manifest.entry.clone(),
+                e.port(),
+                e.health_path(),
+                e.dirs(),
+                e.workspace_path(),
+            )
+        };
+
+        // 3. 端口选择：先用清单的 defaultPort；被占就**自动递推**找空闲端口。
+        //
+        // ⚠️⚠️ 2026-12-13 改（猫猫拍板，块 3 分组 A）：原来这里是「被占就 409 拒绝」。
+        //    实测 19390 会被 UC 桌面端自己占走 —— 它连接控制面 19395 时，系统给它分配
+        //    的**本地出站端口**可能正好落在 19390，而且这条连接是常驻的（20 秒后仍不退）。
+        //    蓝图 §2 那句「19390 不与现有端口冲突」只考虑了监听端口，漏了出站临时端口。
+        //    ⇒ 死守 19390 的结果是：用户点「开启花园」时随机撞上一次 409 卡死，
+        //      而他完全看不出为什么（那是 UC 自己的连接占的）。
+        //
+        //    规则（猫猫定）：
+        //      · 未显式覆盖端口时，defaultPort 被占就往后递推；
+        //      · **跳过 UC 保留段 `19391..=19409`**（里面有 memory 19391、bili 19394、
+        //        控制面 19395、douyin 19396、DSH 门牌 19397、git 19398…）；
+        //      · 在 `19410..=19430` 里取第一个本机空闲端口；
+        //      · 递推出来的端口要**如实回显**（`port` 是实际跑的，`defaultPort` 是清单那个）。
+        //
+        //    ⚠️ 仍然不抢：递推只找**没人监听**的端口，绝不 kill 别人进程。
+        //    ⚠️ 显式 GARDEN_PORT 时不递推：用户明确指定的端口被占，就该报错让他知道，
+        //       而不是偷偷换一个 —— 那种"看起来起了、其实在别的端口"最难查。
+        let preferred_port = port;
+        let port = match self.ext_port_override {
+            // 显式指定了端口 ⇒ 不递推，被占就报错（见字段注释）
+            Some(_) => preferred_port,
+            None => {
+                if is_port_listening(preferred_port) {
+                    match pick_extension_port() {
+                        Some(p) => {
+                            self.logs.info(
+                                "extensions",
+                                format!(
+                                    "{id}: 默认端口 {preferred_port} 已被占用（可能是 UC 桌面的出站临时端口），自动改用 {p}"
+                                ),
+                            );
+                            p
+                        }
+                        None => {
+                            let msg = format!(
+                                "端口 {preferred_port} 已被占用，且在 {:?} 里也没找到空闲端口",
+                                EXT_PORT_FALLBACK_RANGE
+                            );
+                            self.set_extension_error(id, msg.clone());
+                            self.logs.error("extensions", format!("{id}: {msg}"));
+                            return Err((
+                                StatusCode::CONFLICT,
+                                json!({ "ok": false, "code": "no-free-port", "error": msg, "port": preferred_port }),
+                            ));
+                        }
+                    }
+                } else {
+                    preferred_port
+                }
+            }
+        };
+
+        if is_port_listening(port) {
+            let msg = format!("端口 {port} 已被占用，不是本托管器拉起的进程，拒绝启动");
+            self.set_extension_error(id, msg.clone());
+            self.logs.error("extensions", format!("{id}: {msg}"));
+            return Err((
+                StatusCode::CONFLICT,
+                json!({ "ok": false, "code": "port-in-use", "error": msg, "port": port }),
+            ));
+        }
+
+        // 4. 点「启动」才建目录（扫描阶段绝不建，保持「只读清单」的语义）。
+        for d in [&dirs.workspace, &dirs.data] {
+            if let Err(e) = std::fs::create_dir_all(d) {
+                let msg = format!("创建目录失败 {}：{e}", d.display());
+                self.set_extension_error(id, msg.clone());
+                self.logs.error("extensions", format!("{id}: {msg}"));
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "code": "mkdir-failed", "error": msg }),
+                ));
+            }
+        }
+
+        // 5. 找可执行文件（dist → release → debug）。
+        let exe = match resolve_entry_exe(&dir, &entry) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.set_extension_error(id, msg.clone());
+                self.logs.error("extensions", format!("{id}: {msg}"));
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "ok": false, "code": "entry-not-found", "error": msg }),
+                ));
+            }
+        };
+
+        // 6. 拉起。
+        let child = match spawn_extension(
+            &exe,
+            &dirs,
+            port,
+            &self.layout.data_root,
+            &self.internal_token,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("拉起失败（{}）：{e}", exe.display());
+                self.set_extension_error(id, msg.clone());
+                self.logs.error("extensions", format!("{id}: {msg}"));
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "code": "spawn-failed", "error": msg }),
+                ));
+            }
+        };
+        let child_pid = child.id();
+        {
+            let mut reg = self.extensions.lock().unwrap();
+            if let Some(e) = reg.get_mut(id) {
+                e.mark_running(child_pid, port);
+            }
+        }
+        self.ext_children.lock().await.insert(id.to_string(), child);
+        self.logs.info(
+            "extensions",
+            format!(
+                "{id}: 已拉起 {}（pid {:?}，端口 {port}），等待 {health_path} 就绪",
+                exe.display(),
+                child_pid
+            ),
+        );
+
+        // 7. 等就绪。
+        //
+        // ⚠️ 这个循环里**不持任何锁**等。每轮重新取锁只做「状态没被别人停掉吧」的检查，
+        //    否则 `stop_extension` 会被卡在这 15 秒里，用户点「停止」会像死了一样。
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let mut last_detail = String::new();
+        while tokio::time::Instant::now() < deadline {
+            {
+                // 被 stop 了（running 变 false）⇒ 立刻退出，别再把状态改回 running。
+                let reg = self.extensions.lock().unwrap();
+                match reg.get(id) {
+                    Some(e) if e.running => {}
+                    _ => {
+                        return Ok(json!({
+                            "ok": true,
+                            "id": id,
+                            "stoppedDuringStart": true,
+                        }));
+                    }
+                }
+            }
+            // 子进程自己退了（比如缺 dll、参数不对）⇒ 别干等到 15 秒。
+            let exited = {
+                let mut ch = self.ext_children.lock().await;
+                match ch.get_mut(id) {
+                    Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                    None => true,
+                }
+            };
+            if exited {
+                let msg = format!("子进程启动后立刻退出（{}）", exe.display());
+                self.set_extension_error(id, msg.clone());
+                let mut ch = self.ext_children.lock().await;
+                ch.remove(id);
+                {
+                    let mut reg = self.extensions.lock().unwrap();
+                    if let Some(e) = reg.get_mut(id) {
+                        e.mark_stopped();
+                    }
+                }
+                self.logs.error("extensions", format!("{id}: {msg}"));
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "ok": false, "code": "exited-early", "error": msg }),
+                ));
+            }
+
+            let (ok, detail) = probe_health(&self.client, port, &health_path).await;
+            if ok {
+                {
+                    let mut reg = self.extensions.lock().unwrap();
+                    if let Some(e) = reg.get_mut(id) {
+                        e.ready = true;
+                        e.last_error.clear();
+                    }
+                }
+                self.logs
+                    .info("extensions", format!("{id}: 就绪（端口 {port}{health_path}）"));
+                return Ok(json!({
+                    "ok": true,
+                    "id": id,
+                    "port": port,
+                    // 与 port 不同 ⇒ 说明默认端口被占、自动递推过了。
+                    // 两个都给，界面/调用方能一眼看出"为什么不是 19390"。
+                    "defaultPort": preferred_port,
+                    "portFallback": port != preferred_port,
+                    "pid": child_pid,
+                    "workspacePath": workspace_shown.to_string_lossy(),
+                }));
+            }
+            if !detail.is_empty() {
+                last_detail = detail;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // 超时：把进程收掉，状态归零，报错。
+        // ⚠️ 超时**不能留着进程不管** —— 否则界面上「启动失败」，端口却被占着，
+        //    用户再点启动会撞 port-in-use，怎么试都起不来。
+        let msg = format!(
+            "启动超时：{} 秒内 {health_path} 未就绪{}",
+            READY_TIMEOUT.as_secs(),
+            if last_detail.is_empty() { String::new() } else { format!("（最后错误：{last_detail}）") }
+        );
+        let _ = self.stop_extension(id).await;
+        self.set_extension_error(id, msg.clone());
+        self.logs.error("extensions", format!("{id}: {msg}"));
+        Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "code": "not-ready", "error": msg }),
+        ))
+    }
+
+    fn set_extension_error(&self, id: &str, msg: String) {
+        let mut reg = self.extensions.lock().unwrap();
+        if let Some(e) = reg.get_mut(id) {
+            e.last_error = msg;
+        }
+    }
+
+    /// supervisor 退出时收掉所有扩展子进程。
+    ///
+    /// ⚠️ 与 `stop_all` 的关系：`stop_all` 收的是内置服务，扩展单独收
+    ///    （见 `stop_all` 末尾那次 `stop_all_extensions`）。
+    ///    预留成独立函数是为了将来「只停扩展不停服务」之类的场景能复用。
+    pub async fn stop_all_extensions(&self, reason: &str) {
+        let ids: Vec<String> = {
+            let reg = self.extensions.lock().unwrap();
+            reg.entries
+                .values()
+                .filter(|e| e.running)
+                .map(|e| e.id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.logs.info(
+            "extensions",
+            format!("停止全部扩展（{reason}）：{}", ids.join(", ")),
+        );
+        for id in ids {
+            let _ = self.stop_extension(&id).await;
         }
     }
 
@@ -698,6 +1282,12 @@ impl SupervisorState {
         for &name in ALL_SERVICES {
             self.stop_service(name).await;
         }
+        // ⚠️ 2026-12-13 加：扩展子进程也要收。
+        //    ⚠️ 放在内置服务循环**之后**、且用独立函数：内置服务的停止逻辑一个字不改
+        //    （零回归要求），扩展在它们停完之后再多收一次。
+        //    ⚠️ 这里**不能**把扩展塞进 `ALL_SERVICES` —— watchdog 会把「没启的扩展」
+        //    当成掉线的内置服务反复重拉，那就直接违背「默认绝不自动拉起」。
+        self.stop_all_extensions(reason).await;
     }
 }
 
@@ -722,6 +1312,11 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/lease/acquire", post(lease_acquire))
         .route("/lease/heartbeat", post(lease_acquire))
         .route("/lease/release", post(lease_release))
+        // ⚠️ 2026-12-13 加：可选扩展（DLC）的发现与手动托管。
+        //    放在最后、独立前缀 `/extensions`，不碰任何现有路由。
+        .route("/extensions", get(extensions_list))
+        .route("/extensions/:id/start", post(extensions_start))
+        .route("/extensions/:id/stop", post(extensions_stop))
         .with_state(state)
 }
 
@@ -821,6 +1416,65 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
 async fn stop(State(st): State<SupervisorState>) -> Json<Value> {
     st.stop_all("api").await;
     Json(st.snapshot(false).await)
+}
+
+/**
+ * `GET /extensions` —— 列出所有扩展。
+ *
+ * ⚠️ 每次都**强制重扫**（`force_scan=true`）：用户可能刚把目录拷进来 / 刚编译出 exe，
+ *    这个接口本来就是「我现在到底装了啥」的答案，给缓存只会让人怀疑人生。
+ *    `/status` 里那份摘要才走 TTL 缓存（它被高频轮询）。
+ *
+ * ⚠️ 没装任何扩展时返回 `count: 0` + 空数组，**不是 404、不是错误**。
+ */
+async fn extensions_list(State(st): State<SupervisorState>) -> Json<Value> {
+    Json(st.extensions_json(true, true).await)
+}
+
+/// `POST /extensions/:id/start` —— 手动拉起。成功 200，失败带 `code` 便于前端分支。
+async fn extensions_start(
+    State(st): State<SupervisorState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match st.start_extension(&id).await {
+        Ok(body) => Json(body).into_response(),
+        Err((code, body)) => (code, Json(body)).into_response(),
+    }
+}
+
+/// `POST /extensions/:id/stop` —— 手动停止。
+///
+/// ⚠️ 幂等：本来就没在跑也返回 200（`stopped: false`），
+///    前端「点停止」不该因为「已经停了」而弹红框。
+async fn extensions_stop(
+    State(st): State<SupervisorState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    {
+        // 先确认这个 id 至少是我们登记过的（否则 404 比静默 200 更有用）。
+        let mut reg = st.extensions.lock().unwrap();
+        reg.refresh(true);
+        if reg.get(&id).is_none() {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "code": "unknown-extension", "error": format!("没有这个扩展：{id}") })),
+            )
+                .into_response();
+        }
+    }
+    let (stopped, detail) = st.stop_extension(&id).await;
+    let port_free = {
+        let reg = st.extensions.lock().unwrap();
+        reg.get(&id).map(|e| !is_port_listening(e.port())).unwrap_or(true)
+    };
+    Json(json!({
+        "ok": true,
+        "id": id,
+        "stopped": stopped,
+        "portFree": port_free,
+        "detail": detail,
+    }))
+    .into_response()
 }
 
 async fn logs_poll(State(st): State<SupervisorState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {

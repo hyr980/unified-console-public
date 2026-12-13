@@ -125,21 +125,44 @@ export async function startWakeServer(cfg) {
   }
 
   /**
+   * 唤醒用的 purpose 归一化：从请求体读，缺省回落 office。
+   *
+   * ⭐ 2026-12-13（花园接入）：同一个 agent 现在会同时有 office 与 garden 两条绑定，
+   *    唤起时必须按 purpose 各找各的，绝不能串线。
+   *    统一规则（三个宿主一致）：`String(body.purpose || '').trim() || 'office'`。
+   *    ⚠️ 不传 purpose 的老调用方 ⇒ 恒为 'office' ⇒ 查的绑定、拼的正文与改动前一致。
+   */
+  function purposeOf(body) {
+    return String((body && body.purpose) || '').trim() || 'office'
+  }
+
+  /** 在途/已确认去重键：office 用裸 eventId，其余 purpose 加前缀（理由见 `handleWake`） */
+  function dedupeKeyOf(purpose, eventId) {
+    const id = String(eventId || '')
+    if (!id) return ''
+    return purpose === 'office' ? id : `${purpose}:${id}`
+  }
+
+  /**
    * 拿"该叫哪个会话"：
-   *   ① 优先用**控制面的最新绑定**（`GET /bindings`，找 agentId=我 且 purpose=office 那条）
+   *   ① 优先用**控制面的最新绑定**（`GET /bindings`，找 agentId=我 且 purpose=**该 purpose** 那条）
    *   ② 拿不到才退回请求体里的 `sessionId`（办公室也会带，但它可能没带——实测第一次推送
    *      回执里 `sessionId` 是空的，因为它从自己的会话表取、而那张表只认"挂着 SSE"的接入方）
    *
    * ⚠️ 顺序不能反：绑定的正本在控制面（`bindings.json`），办公室那张会话表是运行时视图；
    *    拿旧视图去叫，会把消息排进用户早就不看的会话里。
+   *
+   * ⚠️⚠️ purpose 必须透到这一层（2026-12-13）：原来写死 `purpose === 'office'`，
+   *    garden 绑定存在时**永远查不到**它 ⇒ 要么回退到请求体里的 sessionId（可能是错的），
+   *    要么直接报 no-binding。现在按传入的 purpose 找；缺省 office 时与原来等价。
    */
-  async function resolveThreadId(bodySessionId) {
+  async function resolveThreadId(bodySessionId, purpose = 'office') {
     // 用户的明确改绑要能立刻生效 ⇒ 每次都问，不缓存
     try {
       const r = await fetch(`${String(consoleUrl).replace(/\/+$/, '')}/bindings`, { signal: AbortSignal.timeout(2000) })
       const j = await r.json()
       const list = Array.isArray(j && j.bindings) ? j.bindings : []
-      const mine = list.find((b) => b && b.agentId === agentId && b.purpose === 'office')
+      const mine = list.find((b) => b && b.agentId === agentId && b.purpose === purpose)
       if (mine && mine.sessionId) return { threadId: String(mine.sessionId), from: 'binding', version: mine.version }
     } catch { /* 控制面没答：往下退 */ }
     const fb = String(bodySessionId || cfg.threadId || '').trim()
@@ -148,20 +171,27 @@ export async function startWakeServer(cfg) {
 
   /** 真正干活的：收到 wake → 排队 → 核实 */
   async function handleWake(body) {
-    const resolved = await resolveThreadId(body.sessionId)
+    // ⭐ 2026-12-13：purpose 从请求体读（缺省 office），下面查绑定、拼正文、去重全用它。
+    const purpose = purposeOf(body)
+    const resolved = await resolveThreadId(body.sessionId, purpose)
     const threadId = resolved.threadId
     const eventId = String(body.eventId || '').trim()
+    // ⚠️ 去重键带 purpose：office 与 garden 的 eventId 来自不同生产方、不保证不撞；
+    //    共用一个键的话，后到的那条会被当成"重复"直接回 ok:true、**消息丢掉**。
+    //    office 仍然用裸 eventId ⇒ 旧调用方的去重口径与改动前一致。
+    const dedupeKey = dedupeKeyOf(purpose, eventId)
 
     if (!threadId) {
       return {
         ok: false, code: 'no-binding', recoverable: true,
         wakeSupported: false, deliveryCapability: 'queue-only',
-        error: '没有目标 Codex 会话：控制面没有 codex 的 office 绑定，请求里也没带 sessionId',
+        // 话术里带上 purpose：多绑定之后"没有 office 绑定"这句话本身就不够用了
+        error: `没有目标 Codex 会话：控制面没有 codex 的 ${purpose} 绑定，请求里也没带 sessionId`,
       }
     }
 
     // ① 已确认过的不重复排（办公室重推时靠它去重）
-    if (eventId && cfg.claimed && cfg.claimed.has(eventId)) {
+    if (dedupeKey && cfg.claimed && cfg.claimed.has(dedupeKey)) {
       return { ok: true, duplicate: true, stage: 'session_received', threadId }
     }
 
@@ -170,8 +200,8 @@ export async function startWakeServer(cfg) {
       const db = historyDbPath(cfg)
       const already = findDeliveredEvent(db, threadId, eventId)
       if (already && already.found) {
-        if (cfg.claimed) cfg.claimed.add(eventId)
-        log('wake-already-delivered', { eventId, threadId, atMs: already.atMs })
+        if (cfg.claimed && dedupeKey) cfg.claimed.add(dedupeKey)
+        log('wake-already-delivered', { eventId, purpose, threadId, atMs: already.atMs })
         return { ok: true, delivered: true, stage: 'session_received', threadId, deliveryCapability: 'queue-and-verify' }
       }
     }
@@ -182,10 +212,35 @@ export async function startWakeServer(cfg) {
     //    坏了退回 cli）。实测直写 3.6 秒、走 cli 7.6 秒 —— 省掉的是
     //    「起一个 369MB 的 codex.exe，它再走一遍 RPC 写同一个库」。
     //    ⚠️ 但直写依赖 Codex 的内部格式，所以下面 ④ 的核实一步都不能省。
-    const text = buildNudgeMessage(threadId, { eventId, msgId: body.msgId, seq: body.seq })
+    //
+    // ⭐⭐ 2026-12-13 花园直塞：`purpose === 'garden'` 且 `body.text` 非空时，
+    //    排进队列的正文**直接用 `String(body.text)`**，一个字的寻址模板都不套
+    //    （不用 `buildNudgeMessage`，所以也不带 eventId / msgId / seq 那串）。
+    //    为什么：花园简报本身就是写给会话看的正文（VR 花园模块生成的），它不是办公室消息，
+    //    套上"调用 office_call(read_messages) 读取正文"只会让花园会话读错地方。
+    //    其余情况（非 garden / text 为空）**整条走原来的 buildNudgeMessage**，逐字节不变。
+    const gardenDirect = purpose === 'garden' && String(body.text || '').trim() !== ''
+    const text = gardenDirect
+      ? String(body.text)
+      : buildNudgeMessage(threadId, { eventId, msgId: body.msgId, seq: body.seq })
+    // ⚠️ 排队正文里如果没有 eventId，④ 的核实就查不到东西（history LIKE 搜的是 eventId）。
+    //    花园直塞是故意不套模板的，所以这条路径可能核实不了 —— 明确记一笔，
+    //    让排障时能一眼分清"没落地"和"落地了但没法确认"。
+    //
+    // ⚠️⚠️ 2026-12-13 修（猫猫审查实锤）：`verifiable` 不能只看 `Boolean(eventId)`。
+    //    控制面（`console-shared/src/wake.rs` 的 `deliver_wake`）推 `/console/wake` 时
+    //    **一定会带 eventId**；而花园直塞的 `text` 是原样简报、**不含** eventId。
+    //    于是 ④ 会拿一个正文里根本不会出现的 eventId 去 history 里盲搜整整
+    //    `verifyWaitMs`（默认 8000ms，实测就是这个窗口），必然搜不到 → 回
+    //    `ok:false, queued:true` → 上层 `deliver_wake` 把**已经排进队列的唤醒**
+    //    判成 `Silent`（办公室那条路会记成"没叫醒"，还会重推）。
+    //    真正的判据是「正文里到底有没有把 eventId 写进去」—— 没有就无从核实，
+    //    这跟"核了但没到"是两件事，必须分开。
+    const verifiable = Boolean(eventId) && (!gardenDirect || String(text).includes(eventId))
+    log('wake-queueing', { eventId, purpose, threadId, threadFrom: resolved.from, gardenDirect, verifiable })
     const q = await queueMessage(cfg, threadId, text, { timeoutMs: cfg.queueTimeoutMs || 20000 })
     log(q.ok ? 'wake-queued' : 'wake-queue-failed', {
-      eventId, threadId, threadFrom: resolved.from, queueId: q.queueId || null, code: q.code || null,
+      eventId, purpose, threadId, threadFrom: resolved.from, queueId: q.queueId || null, code: q.code || null,
       // ⭐ 记下这次走的是哪条路：事后"为什么这次慢/快"只看这一格
       queueMode: q.mode || null,
       ...(q.fellBackFrom ? { fellBackFrom: String(q.fellBackFrom).slice(0, 160) } : {}),
@@ -202,28 +257,45 @@ export async function startWakeServer(cfg) {
 
     // ④ 核实：去会话历史里找那条 eventId 真的落成了 userMessage
     //    ⚠️ 桌面端消费队列通常 1-3 秒；给它 cfg.verifyWaitMs 的时间，超时就如实说"排了但没确认"
+    //    ⚠️ `!verifiable` 时**整段跳过**（判据见上面 `verifiable` 那段注释）：
+    //       · 没有 eventId ⇒ `findDeliveredEvent(db, threadId, '')` 会退化成 `LIKE '%%'`
+    //         命中任意历史 userMessage 报"已投递" ⇒ **假成功**
+    //       · garden 直塞带 eventId 但正文里没有 ⇒ 白等满窗口再判失败 ⇒ **假失败**
+    //      两种都是判据不成立。没有可核实的抓手时，正确答复是"已入队但无法核实"。
+    if (!verifiable) {
+      log('wake-queued-unverifiable', { eventId, purpose, threadId, queueId: q.queueId, gardenDirect })
+      return {
+        ok: true, accepted: true, queued: true, stage: 'queued',
+        threadId, queueId: q.queueId, deliveryCapability: 'queue-only',
+        ...(purpose === 'office' ? {} : { purpose }),
+        note: '已排进 Codex 队列；这条正文不含 eventId，无法在会话历史里核实落地（按设计：花园直塞不套寻址模板）',
+      }
+    }
+
     const db = historyDbPath(cfg)
     const deadline = Date.now() + (cfg.verifyWaitMs || 8000)
     while (Date.now() < deadline) {
       const r = findDeliveredEvent(db, threadId, eventId)
       if (r === null) break                       // 库打不开：查不了，别假装查了
       if (r.found) {
-        if (cfg.claimed) cfg.claimed.add(eventId)
-        log('wake-delivered', { eventId, threadId, queueId: q.queueId, atMs: r.atMs, turnId: r.turnId })
+        if (cfg.claimed && dedupeKey) cfg.claimed.add(dedupeKey)
+        log('wake-delivered', { eventId, purpose, threadId, queueId: q.queueId, atMs: r.atMs, turnId: r.turnId })
         return {
           ok: true, delivered: true, stage: 'session_received',
           threadId, queueId: q.queueId, deliveryCapability: 'queue-and-verify',
+          ...(purpose === 'office' ? {} : { purpose }),
         }
       }
       await new Promise((r2) => setTimeout(r2, 250))
     }
 
     const canVerify = findDeliveredEvent(db, threadId, eventId) !== null
-    log('wake-queued-unverified', { eventId, threadId, queueId: q.queueId, canVerify })
+    log('wake-queued-unverified', { eventId, purpose, threadId, queueId: q.queueId, canVerify, gardenDirect })
     return {
       ok: false, accepted: true, queued: true, recoverable: true,
       wakeSupported: false, deliveryCapability: 'queue-only',
       threadId, queueId: q.queueId,
+      ...(purpose === 'office' ? {} : { purpose }),
       error: canVerify
         ? '已排进 Codex 队列，但在等待窗口内没在会话历史里看到它落地（桌面端可能没在跑这个会话）'
         : '已排进 Codex 队列；会话历史库不可读，无法确认落地',

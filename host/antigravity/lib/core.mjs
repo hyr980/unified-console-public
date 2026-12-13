@@ -924,6 +924,87 @@ export async function confirmHookDelivery(cfg, sessionId, {
 }
 
 /**
+ * 唤醒的**去重键**：office 用裸 eventId（保持旧口径），其余 purpose 加前缀。
+ *
+ * ⚠️ 2026-12-13（花园接入）：同一个 agent 现在同时持 office 与 garden 两条绑定，
+ *    两个生产方各自生成的 eventId 不保证不撞。共用一个键时，后到的那条会被
+ *    当成"同一事件正在处理中"直接挡掉（回 `inflight`、`ok:false`）—— 而它毫无关系，
+ *    只是被邻居的编号撞了。office 不加前缀 ⇒ 老调用方的去重口径、进程内已有的键都不变。
+ *
+ * ⚠️ 放在**模块级**（不是 `createCallbackHandler` 闭包里）：`claimQueuedWakesForSession`
+ *    是模块级导出函数，它也要用同一个口径比 `st.seen` 与 `st.items`。
+ *    放进闭包里的话钩子那条路径拿不到它 —— 两处口径必然漂。
+ *
+ * @param {string} purpose
+ * @param {string} eventId
+ */
+function wakeDedupeKey(purpose, eventId) {
+  const id = String(eventId || '').trim()
+  if (!id) return ''
+  const p = String(purpose || '').trim() || 'office'
+  return p === 'office' ? id : `${p}:${id}`
+}
+
+/**
+ * `st.seen` 里的一条 与 队列 `item` 是不是"同一件事"。
+ *
+ * ⚠️ 2026-12-13 加（多 purpose 之后必须带 purpose 比）：
+ *    原来两处 superseded 判定只比 `eventId + sessionId + bindingVersion`。
+ *    同一 agent 现在能同时收 office 与 garden 两条投递，两边的 eventId 来自不同生产方、
+ *    **不保证不撞**。撞上时那段会把另一条待领条目一起标成 `superseded_by_rebind`
+ *    —— 它跟这次改绑毫无关系，等于被邻居的编号悄悄作废（而且不报错、不崩溃）。
+ *
+ * ⚠️ 老记录兼容：`seen` 里 2026-12-13 之前的条目没有 `purpose` 字段。
+ *    那时只可能是 office ⇒ 缺省按 `'office'` 兜底，与改动前的比较**完全等价**
+ *    （office 的 `wakeDedupeKey` 就是裸 eventId）。
+ *
+ * @param {object} seen `st.seen` 里的一条
+ * @param {object} item 队列 `st.items` 里的一条
+ * @returns {boolean}
+ */
+function sameSeenAsItem(seen, item) {
+  if (!seen || !item) return false
+  if (seen.sessionId !== item.sessionId) return false
+  if (Number(seen.bindingVersion) !== Number(item.bindingVersion)) return false
+  const seenKey = wakeDedupeKey(seen.purpose || 'office', seen.eventId)
+  const itemKey = wakeDedupeKey(item.purpose || 'office', item.eventId)
+  return seenKey === itemKey
+}
+
+/**
+ * 按**会话 id** 找它自己属于哪条绑定（任意 purpose），找不到才回落 office。
+ *
+ * ⚠️ 2026-12-13 加（多 purpose 之后必须有这一层）：
+ *    `claimQueuedWakesForSession` 原来固定查 `office` 那条，于是花园会话的钩子
+ *    永远认不出自己 ⇒ 它名下的待领条目每轮都被自己作废一次。
+ *
+ * ⚠️ 回落必须是 office：单绑定老环境、以及"这条会话还没绑过"的情况，
+ *    行为要和改动前**完全一致**（查 office 那条、拿不到就是 null）。
+ *
+ * @returns {Promise<{ok:boolean, binding:object|null, code?:string, error?:string}>}
+ */
+async function resolveBindingForSession(cfg, sessionId) {
+  const sid = String(sessionId || '')
+  try {
+    const r = await httpJson(`${cfg.consoleUrl}/bindings`, { timeoutMs: 3000 })
+    if (!r.ok || !Array.isArray(r.data?.bindings)) {
+      return { ok: false, code: 'bindings-unavailable', error: `GET /bindings HTTP ${r.status}` }
+    }
+    const list = r.data.bindings
+    // ① 先认它自己（任何 purpose）
+    const own = sid
+      ? list.find((b) => b && b.agentId === cfg.agentId && String(b.sessionId || '') === sid) || null
+      : null
+    if (own) return { ok: true, binding: own }
+    // ② 认不出 ⇒ 与改动前一样回落 office 那条
+    const office = list.find((b) => b && b.agentId === cfg.agentId && b.purpose === 'office') || null
+    return { ok: true, binding: office }
+  } catch (e) {
+    return { ok: false, code: 'bindings-unavailable', error: String(e?.message || e) }
+  }
+}
+
+/**
  * Claim queued notifications for hook injection ONLY after live-verifying current office binding.
  * Marks claimed items as `hook_emitted` (NOT `session_received`) so unconfirmed emits remain recoverable.
  */
@@ -933,9 +1014,27 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
   initialNumSteps,
   lastUserInput,
   transcriptPath,
+  purpose,
 } = {}) {
   if (!sessionId) return []
-  const bindingRes = await resolveBinding(cfg, 'office')
+
+  // ⚠️⚠️ 2026-12-13 修（多 purpose 之后这里会**把花园队列整个作废**）：
+  //    原来这一行写死 `resolveBinding(cfg, 'office')`。同一个 agent 现在同时有
+  //    office 与 garden 两条绑定时，花园会话的钩子一跑就是：
+  //      · 查到的是 office 那条绑定，`binding.sessionId !== sessionId` ⇒ 走进第 1002 行
+  //        「不是当前绑定 ⇒ 把你名下 queued 条目全标 superseded」那段
+  //      · 于是**花园自己的待领条目被自己的钩子作废**，每轮都作废一次，永远领不到。
+  //    这不是理论风险：`tools/test-wake-purpose.mjs` 里那条同号用例实测抓到了
+  //    （garden 条目 stage 变成 superseded_by_rebind）。
+  //
+  // 修法：先按**这条会话自己**是哪条绑定去认（任何 purpose），认不出来才回落 office。
+  //   · 花园会话 ⇒ 拿到 garden 那条 ⇒ 校验通过，正常领取
+  //   · office 会话 / 单绑定老环境 ⇒ 认出来就是 office 那条，与改动前完全等价
+  //   · 两条都认不出 ⇒ 仍旧用 office 那条走原来的"不是当前绑定就作废"分支（旧行为）
+  const wantPurpose = String(purpose || '').trim()
+  let bindingRes = wantPurpose
+    ? await resolveBinding(cfg, wantPurpose)
+    : await resolveBindingForSession(cfg, sessionId)
   if (!bindingRes.ok) {
     logDiag(cfg, 'claim-skipped-bindings-unavailable', { sessionId, hookEvent, error: bindingRes.error })
     return []
@@ -958,7 +1057,10 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
           item.supersededAt = nowIso
           changed = true
           if (item.eventId) {
-            const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+            // ⚠️ 2026-12-13：比较要带上 purpose（见 `sameSeenAsItem`）。
+            //    只比 eventId 的话，同号不同用途的那条会被一起标成"被顶掉"——
+            //    它其实跟自己无关，等于把花园的待领条目悄悄作废。
+            const s = st.seen.find((x) => sameSeenAsItem(x, item))
             if (s) s.stage = 'superseded_by_rebind'
           }
         }
@@ -983,7 +1085,7 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
         item.supersededAt = nowIso
         changed = true
         if (item.eventId) {
-          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          const s = st.seen.find((x) => sameSeenAsItem(x, item))
           if (s) s.stage = 'superseded_by_rebind'
         }
         continue
@@ -1075,8 +1177,19 @@ export function createCallbackHandler(cfg, runtime = {}) {
    * ⚠️ 这里**只放寻址信息**（eventId / msgId / seq / 绑定版本），不放办公室消息正文：
    *    接入契约要求正文一律由会话自己去统一 MCP 读（`office_call(read_messages)`），
    *    回调通道只承担"有人找你"这个信号。会话拿到这句就知道该读哪里。
+   * ⚠️⚠️ 唯一的例外是 `item.directText`（2026-12-13 加，花园直塞）：
+   *    花园（`purpose="garden"`）推来的简报**本身就是正文**，它不是办公室消息，
+   *    让它去 `office_call(read_messages)` 读只会读错地方（办公室消息里根本没有它）。
+   *    ⇒ 有 `directText` 就直接原样投它，一个字的寻址话术都不套。
+   *    这个字段**只在 garden 分支写入**（见 `processWake` 里入队那段的注释），
+   *    office 事件的 item 永远没有它 ⇒ 这条早退路径对旧调用方不可达，
+   *    下面的原话术逐字节不变（包括 `parts` 的顺序与分隔符）。
    */
   function buildNudgeText(sessionId, item) {
+    // ⚠️ 顺序：先判 directText。空串/纯空白当作"没有" —— 免得推来一句空正文，
+    //    却把会话叫醒去读一个空东西。
+    const direct = item && item.directText != null ? String(item.directText) : ''
+    if (direct.trim() !== '') return direct
     const parts = [
       '[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理：',
       `调用 office_call(tool="read_messages") 读取正文。`,
@@ -1091,12 +1204,14 @@ export function createCallbackHandler(cfg, runtime = {}) {
 
   async function processWake(body, { kind = 'wake', purpose = 'office' } = {}) {
     const eventId = body.eventId ? String(body.eventId).trim() : ''
+    // ⚠️ 去重一律走这个键（下面所有 `inflight` / 判重都用它，不再直接用 eventId）
+    const dedupeEventKey = wakeDedupeKey(purpose, eventId)
     const { wakeQueueFile } = statePaths(cfg)
 
-    if (eventId && inflight.has(eventId)) {
+    if (dedupeEventKey && inflight.has(dedupeEventKey)) {
       return { ok: false, code: 'inflight', inflight: true, recoverable: true, error: '同一事件正在处理中（inflight）' }
     }
-    if (eventId) inflight.add(eventId)
+    if (dedupeEventKey) inflight.add(dedupeEventKey)
 
     try {
       const bindingRes = await resolveBinding(cfg, purpose)
@@ -1112,7 +1227,9 @@ export function createCallbackHandler(cfg, runtime = {}) {
           wakeSupported: false,
           deliveryCapability: 'queue-and-poll-only',
           recoverable: true,
-          error: '没有有效绑定（antigravity 暂无 office 绑定）；消息在账本中待绑定后主动读取',
+          // ⚠️ 2026-12-13：话术里的 purpose 不能写死 office（猫猫审查指出）——
+          //    多绑定之后，garden 没绑上时回一句"暂无 office 绑定"会把人引到错的方向。
+          error: `没有有效绑定（antigravity 暂无 ${purpose} 绑定）；消息在账本中待绑定后主动读取`,
         }
       }
 
@@ -1148,9 +1265,26 @@ export function createCallbackHandler(cfg, runtime = {}) {
         recoverExpiredEmitsInState(st)
 
         if (eventId) {
+          // ⚠️⚠️ 2026-12-13 补（猫猫审查实锤）：这一段和下面 `sameBindingSeen` /
+          //    `sameBindingItem` **都必须带 purpose 比较**。
+          //
+          //    原来只比 `eventId + sessionId + bindingVersion`。office 与 garden 两条绑定的
+          //    sessionId 本来就不一样，所以当两条投递**碰巧同 eventId** 时：
+          //      · 后入队的那条会走进这个 for，把**另一条用途**的待领条目标成
+          //        `superseded_by_rebind`（它跟这次投递毫无关系）
+          //      · 而且 `sameBindingItem` 也命中不了、`sameBindingSeen` 也命中不了，
+          //        于是去重也失效，同一条会被投两遍
+          //    结果都是"看着成功、消息没了/重了"，不报错不崩溃。
+          //
+          //    ⚠️ 老记录兜底用 `'office'` 而不是"当前 purpose"：2026-12-13 之前的条目
+          //    只可能是 office，兜成当前 purpose 会让 garden 入队时把老 office 记录判成
+          //    "不同一条"从而漏判重（或反过来误删 `seen` 里的老记录）。
+          //    口径与模块级 `sameSeenAsItem` 一致。
+          const itemPurpose = (x) => String((x && x.purpose) || 'office')
           for (const oldItem of st.items) {
             if (
               oldItem.eventId === eventId
+              && itemPurpose(oldItem) === purpose
               && (oldItem.sessionId !== binding.sessionId || Number(oldItem.bindingVersion) !== Number(binding.version))
               && (oldItem.stage === 'queued' || oldItem.stage === 'hook_emitted')
             ) {
@@ -1160,10 +1294,12 @@ export function createCallbackHandler(cfg, runtime = {}) {
           }
 
           const sameBindingSeen = st.seen.find(
-            (x) => x.eventId === eventId && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+            (x) => x.eventId === eventId && itemPurpose(x) === purpose
+              && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
           )
           const sameBindingItem = st.items.find(
-            (x) => x.eventId === eventId && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+            (x) => x.eventId === eventId && itemPurpose(x) === purpose
+              && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
           )
           if (sameBindingSeen || sameBindingItem) {
             const curStage = (sameBindingItem && sameBindingItem.stage) || (sameBindingSeen && sameBindingSeen.stage) || 'queued'
@@ -1178,6 +1314,25 @@ export function createCallbackHandler(cfg, runtime = {}) {
         }
 
         // Security & contract: store ONLY event ID and addressing fields; never accept raw body text/why.
+        //
+        // ⚠️⚠️ 唯一的例外：`purpose === 'garden'` 且 `body.text` 非空时，额外存一个
+        //    **可选字段 `directText`**（2026-12-13，花园直塞）。
+        //    为什么这个例外是安全的、跟上面那条契约不冲突：
+        //      ① 上面那条契约要挡的是「**办公室消息正文**走回调通道」—— 那会让正文和
+        //         账本里的正本各存一份、可能不一致，还会绕过 `office_call(read_messages)`。
+        //         而 `purpose="garden"` 推来的是 **UC 内部可信调用方**（VR 花园模块经控制面
+        //         转进来的花园简报），它在办公室账本里**根本没有对应的消息可读** ——
+        //         不直塞，会话去 read_messages 只会什么也读不到（消息直接丢）。
+        //      ② 只在 garden 且 text 非空时写；office / online / interrupt 的 item
+        //         **结构完全不变**（连这个字段都不存在），所以旧路径的落盘形状逐字节一致。
+        //      ③ `directText` 只影响 `buildNudgeText` 的返回值（见那段注释），
+        //         不参与任何寻址判定（sessionId / bindingVersion / stage 都不看它）。
+        //    往返安全：它就是 item 上的一个字符串字段，`st.items` 整份 JSON 落盘/
+        //    读出（`withFileLock` + `writeJsonAtomic` / `readJson`）天然带得回来，
+        //    不需要任何额外序列化处理 —— `claimed` 出来的 item 一样带着它。
+        const directText = purpose === 'garden' && String(body.text || '').trim() !== ''
+          ? String(body.text)
+          : ''
         const item = {
           id: eventId || `ev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           eventId,
@@ -1188,6 +1343,8 @@ export function createCallbackHandler(cfg, runtime = {}) {
           msgId: body.msgId ? String(body.msgId) : null,
           seq: body.seq != null ? Number(body.seq) : null,
           reason: body.reason ? String(body.reason) : null,
+          // ⚠️ 只在有值时才挂上去：office 的 item 上连这个键都不出现（落盘形状不变）
+          ...(directText ? { directText } : {}),
           stage: 'queued',
           attempts: 0,
           receivedAt: new Date().toISOString(),
@@ -1196,9 +1353,22 @@ export function createCallbackHandler(cfg, runtime = {}) {
         st.items.push(item)
 
         if (eventId) {
-          st.seen = st.seen.filter((x) => x.eventId !== eventId)
+          // ⚠️ `st.seen` 里 kept 的是裸 eventId（落盘格式不动），但**比较时要带上 purpose**：
+          //    否则 garden 的 eventId 撞上 office 的同一个编号时，这里会把 office 那条
+          //    当成"已见过"直接判重（回 duplicate，消息丢掉）。见 `seenKey`。
+          //
+          // ⚠️⚠️ 老记录（无 `purpose` 字段）必须兜底成 `'office'`，不能兜成"当前 purpose"
+          //    （猫猫审查指出的第二条）：兜成当前 purpose 时，garden 入队会把
+          //    **老的 office seen 记录**当成"同一条"过滤删掉 —— 那条记录是办公室去重
+          //    的唯一凭据，删掉之后 office 重推会再投一遍。口径与 `sameSeenAsItem` 一致。
+          const seenKey = (x) => wakeDedupeKey(x && x.purpose ? x.purpose : 'office', x && x.eventId)
+          const mineKey = wakeDedupeKey(purpose, eventId)
+          st.seen = st.seen.filter((x) => seenKey(x) !== mineKey)
           st.seen.push({
             eventId,
+            // ⚠️ 新增字段：purpose。老记录没有它 ⇒ `seenKey` 按"当前 purpose"兜底，
+            //    对 office 那条路径刚好等价于裸 eventId 比较（旧行为不变）。
+            purpose,
             stage: 'queued',
             sessionId: binding.sessionId,
             bindingVersion: binding.version,
@@ -1377,7 +1547,12 @@ export function createCallbackHandler(cfg, runtime = {}) {
         error: whyNotConfirmed,
       }
     } finally {
-      if (eventId) inflight.delete(eventId)
+      // ⚠️ 2026-12-13：inflight **按 purpose 分开**（与 DSH 侧同一个理由）。
+      //    同一个 agent 现在能同时收 office 与 garden 两条投递，两边的 eventId 来自
+      //    不同生产方、不保证不撞；共用一个键的话，后到的那条会被当成"同一事件处理中"
+      //    被挡掉（回 inflight），而它其实完全没关系。
+      //    office 仍然用裸 eventId ⇒ 旧调用方的去重口径与改动前一致。
+      if (dedupeEventKey) inflight.delete(dedupeEventKey)
     }
   }
 
@@ -1479,7 +1654,14 @@ export function createCallbackHandler(cfg, runtime = {}) {
     switch (p) {
       case '/console/wake':
       case '/dsh-office/wake': {
-        const r = await processWake(body, { kind: 'wake', purpose: 'office' })
+        // ⭐ 2026-12-13（花园接入）：purpose 从**请求体**读，缺省回落 office。
+        //    统一规则（三个宿主一致）：`String(body.purpose || '').trim() || 'office'`。
+        //    ⚠️ 不传 purpose 的老调用方 ⇒ 恒为 'office' ⇒ 查的绑定、拼的话术、
+        //       落的队列 item 形状都与改动前一致（`directText` 只在 garden 时才会出现）。
+        //    ⚠️ 不在这里判 `body.text`：直塞的判定放在 `processWake` 里（贴近入队点），
+        //       这里只把 purpose 递下去。
+        const purpose = String(body.purpose || '').trim() || 'office'
+        const r = await processWake(body, { kind: 'wake', purpose })
         return jsonRes(res, 200, r)
       }
       case '/console/steer':
@@ -1515,6 +1697,13 @@ export function createCallbackHandler(cfg, runtime = {}) {
        */
       case '/console/switch-session':
       case '/dsh-console/switch-session': {
+        // ⭐⭐ 2026-12-13（花园接入）：purpose 从请求体读，缺省 office。
+        //    统一规则：`String(body.purpose || '').trim() || 'office'`。
+        //    ⚠️ 本宿主的换会话**不读绑定、也不写绑定**（见下），所以 purpose 在这里
+        //       只干一件事：**分开幂等键**。不这么做的话，同一个 fromSid 上 office 换过之后，
+        //       garden 再来换会直接命中"已换过"的缓存、回一个 **office 的 conversationId**
+        //       —— 那就串线了。office 不加前缀 ⇒ 老调用方的幂等口径逐字节不变。
+        const purpose = String(body.purpose || '').trim() || 'office'
         const ws = String(body.workspace || '').trim()
         if (!ws) {
           return jsonRes(res, 200, {
@@ -1527,7 +1716,8 @@ export function createCallbackHandler(cfg, runtime = {}) {
 
         // ── 防重 / 幂等（修复方案第 7 块）──────────────────────────────
         // ⚠️ 必须放在 startNewConversation 之前：放后面就已经开了。
-        const dedupeKey = fromSid || `(ws:${ws})`
+        // ⚠️ 幂等键带 purpose（office 前缀为空）—— 理由见上面那段注释。
+        const dedupeKey = `${purpose === 'office' ? '' : purpose + ':'}${fromSid || `(ws:${ws})`}`
         const nowMs = Date.now()
 
         // ① 已经换成功过 ⇒ 回同一个结果，不再开
@@ -1584,8 +1774,12 @@ export function createCallbackHandler(cfg, runtime = {}) {
         //    ⚠️ 为什么必须等换成功才结算：`startNewConversation` 可能因为
         //       "找不到 project" / "没有活着的 hub" 而失败 —— 那时候应用户重试，
         //       不该因为一次失败的开会话把计数推进（那会让标签提前一次）。
+        //
+        //    ⚠️ 2026-12-13：只对 **office** 换会话结算。自动交接（B 站私信）从来只跟
+        //       办公室绑定有关；garden 换一次会话若也走这段，就会把办公室那条连续计数
+        //       推进/清掉 —— 那等于花园的动作改了办公室的状态。
         let settled = null
-        if (r.ok && fromSid) {
+        if (purpose === 'office' && r.ok && fromSid) {
           try {
             const armed = getArmed(cfg, fromSid)
             if (armed) {
@@ -1601,10 +1795,19 @@ export function createCallbackHandler(cfg, runtime = {}) {
         }
         const next = r.ok
           ? `新会话 ${r.sessionId} 已开在 project ${r.projectId}（含该项目的全部工作区）。`
-            + '办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。'
+            + (purpose === 'office'
+              ? '办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。'
+              // ⭐ 花园换会话的下一步话术：不能再说"办公室还没绑过去"——那会让花园会话
+              //    去 bind office，而它该绑的是 garden。同理也**不提任何绑定**：
+              //    本端点不写绑定，绑定归新会话自己按 purpose 决定。
+              : `这一条是 ${purpose} 用途的换会话，控制面的 office 绑定没有被动过；`
+                + `新会话的 ${purpose} 绑定由它自己（按 ${purpose} 用途）去绑。`)
           : undefined
         return jsonRes(res, 200, {
           ...r, workspace: ws,
+          // ⚠️ 只在非 office 时才多回一个 `purpose` —— office 的回执字段保持与改动前
+          //    完全一致（MCP 那层是按字段名解析的，能不增就不增）。
+          ...(purpose === 'office' ? {} : { purpose }),
           ...(fromSid ? { fromSessionId: fromSid } : {}),
           ...(settled ? { chain: settled } : {}),
           ...(next ? { next } : {}),

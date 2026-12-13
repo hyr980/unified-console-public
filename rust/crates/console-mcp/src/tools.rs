@@ -2,6 +2,7 @@
 //! CRITICAL: `visible_tools(agent_id)` MUST emit the exact 16 tools in the exact same order and schema
 //! as `control/mcp.mjs` so LLM prompt-cache prefixes are NEVER invalidated!
 
+use crate::garden::GardenCtx;
 use console_shared::address::address_template;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -186,17 +187,201 @@ fn slim_tool(def: &Value) -> Value {
     })
 }
 
-/// 按名字取某个工具的完整定义（含 inputSchema）。
+// ---------------------------------------------------------------------------
+// VR 花园工具（块 3）
+// ---------------------------------------------------------------------------
+
+/// 读花园的工具名。
+pub const GARDEN_READ: &str = "garden_read";
+/// 写花园的工具名。
+pub const GARDEN_WRITE: &str = "garden_write";
+/// 花园工作区专用收尾工具名。
+///
+/// ⚠️ 这个名字是**跨仓契约**：`host/plugin/lib/reminder.js` 的
+/// `gardenWrapupPromptText` 直接把它写进自动提醒文案里、
+/// `console-memory` 那边要靠它的写入识别「来自 VR 空间」。
+/// 改名字必须同时改那两处，否则提醒会指向一个不存在的工具。
+pub const GARDEN_POOL_WRITE: &str = "garden_pool_write";
+
+/// 三个花园工具（`tools/list` 里是否出现由 [`GardenCtx`] 决定）。
+pub const GARDEN_TOOL_NAMES: &[&str] = &[GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE];
+
+/// 花园工具定义（`garden_read`）。
+///
+/// 参数按 `extensions/vr-garden/console-garden/src/http/tools.rs` 的**扁平契约**给：
+/// 花园那边收的是 `ReadRequest { characterId, query }`，其中 `query` 是个带
+/// `kind` 标签的枚举。这里把它拍平成一层 —— Agent 只填 `view` 和几个可选参数，
+/// `characterId` 由 MCP 用 `agent_id` 自动补，`kind` 由 `view` 映射过去。
+///
+/// 为什么要"扁平"：模型每次调用都要现编 JSON，多一层嵌套就多一处编错。
+/// 蓝图 §三.4 与三方拓扑 §4.1 都写了「插件自动补全机器字段」这条。
+fn garden_read_def() -> Value {
+    json!({
+        "name": GARDEN_READ,
+        "description": "读 VR 花园现场（附近的人 / 历史 / 动作索引 / 当前视角截图）。view=view 或 board 时可能会当轮直接返回图片内容块。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {
+                    "type": "string",
+                    "enum": ["nearby", "places", "interactables", "history", "motion_index", "view", "board"],
+                    "description": "读什么：nearby=附近的人（默认）；places=已知地点；interactables=交互点；history=我能感知到的历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）"
+                },
+                "radiusM": { "type": "number", "description": "view=nearby 时的半径（米），默认 15" },
+                "limit": { "type": "number", "description": "view=history/places/motion_index 时的条数上限" },
+                "sinceSeq": { "type": "number", "description": "view=history 时只要这个序号之后的" },
+                "query": { "type": "string", "description": "view=motion_index 的动作词过滤" }
+            },
+            "required": []
+        }
+    })
+}
+
+/// 花园工具定义（`garden_write`）。
+///
+/// 同样是扁平契约：一次调用把这一轮想做的**所有**事打包提交（说 + 动 + 表情 +
+/// 移动 + 交互），花园那边分配同一个 `replyId` 分轨执行，毫秒级返回 `accepted`。
+///
+/// ⚠️ `requestId` 的用法必须写清：花园按 `(场景, 调用方, requestId)` 去重，
+/// **重试要沿用同一个 ID**（换了就是两条指令，Unity 会把同一个动作演两遍）。
+/// 不传则由 MCP 生成一个带时间戳与随机数的 ID 并回显在结果里，
+/// 这样"失败重试"这一轮也有 ID 可用。
+fn garden_write_def() -> Value {
+    json!({
+        "name": GARDEN_WRITE,
+        "description": "在 VR 花园里行动一次（说话 / 动作 / 表情 / 移动 / 坐下站起触碰进出场），可一次打包多件；身份由 MCP 自动补。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "requestId": { "type": "string", "description": "可选幂等键。重试请沿用同一个（换了会重复执行）；不传由 MCP 生成并在结果里回显" },
+                "text": { "type": "string", "description": "要说的话（走语音合成）" },
+                "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
+                "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
+                "motion": { "type": "string", "description": "动作提示词（如「挥手」）。花园先查动作索引，没有才生成" },
+                "expression": { "type": "string", "description": "表情名" },
+                "moveTo": {
+                    "type": "object",
+                    "description": "走到某个坐标 {x,y,z}",
+                    "properties": {
+                        "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" }
+                    }
+                },
+                "follow": { "type": "boolean", "description": "true=跟随玩家，false=停止跟随" },
+                "lookAt": { "type": "string", "description": "看向某个角色 id 或点名物" },
+                "sit": { "type": "string", "description": "坐到某个座位 id" },
+                "stand": { "type": "boolean", "description": "true=站起来" },
+                "touch": { "type": "string", "description": "碰某个角色 id" },
+                "enter": { "type": "boolean", "description": "true=进场（要求该角色有 purpose=garden 的会话绑定）" },
+                "leave": { "type": "boolean", "description": "true=离场" },
+                "stopSpeech": { "type": "string", "description": "停播：填要停的 replyId，或填 \"current\" 停当前在播的那条" },
+                // ⚠️ 2026-12-14（块 4）：画板写入参数。
+                //    不加这一项的话调用方**根本不知道能传**，而 MCP 侧原来也确实没实现它 ——
+                //    两边任何一个缺了，`garden_read(board)` 就永远读到空板。
+                "board": {
+                    "type": "object",
+                    "description": "画板写入（整块覆盖，不是增量）。只想更新矢量就把 image 留空 —— 那时旧图会被清掉，避免图和 svg 对不上。",
+                    "properties": {
+                        "svg": { "type": "string", "description": "画板矢量源码（正本，可编辑）" },
+                        "summary": { "type": "string", "description": "一句话说明画着什么；不填由后端按 svg 长度给默认描述" },
+                        "image": {
+                            "type": "object",
+                            "description": "预览位图（可选，必须 data 与 mimeType 成对）",
+                            "properties": {
+                                "data": { "type": "string", "description": "base64（不含 data: 前缀）" },
+                                "mimeType": { "type": "string", "description": "如 image/png、image/jpeg" }
+                            },
+                            "required": ["data", "mimeType"]
+                        }
+                    },
+                    "required": ["svg"]
+                }
+            },
+            "required": []
+        }
+    })
+}
+
+/// 花园工作区专用收尾工具定义（`garden_pool_write`）。
+///
+/// 参数与 `pool_write` **完全一致**，只多一件事：MCP 会往请求体里自动注入
+/// 「来自 VR 空间」的来源标记（字段名见 [`crate::garden::VR_SOURCE_SPACE_FIELD`]）。
+///
+/// ⚠️ 为什么不复用 `pool_write` 而是另开一个工具：宿主的自动收尾提醒在花园工作区
+/// 走的是另一套文案（`reminder.js` 的 `gardenWrapupPromptText`），它要点名一个
+/// **只在花园里存在**的工具名 —— 这样模型在花园会话里看到 `pool_write` 被屏蔽、
+/// `garden_pool_write` 在上面，不会把 VR 里的对话记到办公室的竞争档里去。
+fn garden_pool_write_def() -> Value {
+    json!({
+        "name": GARDEN_POOL_WRITE,
+        "description": "花园工作区专用收尾写入（等价 pool_write，但会自动打上「来自 VR 空间」的来源标记）。花园工作区里请用它，别用 pool_write。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": { "type": "string", "description": "工作区绝对路径（花园会话就是花园专用工作区）" },
+                "kind": { "type": "string", "description": "事件类别：rule=规则 / pitfall=坑 / fact=事实 / todo=待办 / work=干活 / said=他说过的话" },
+                "body": { "type": "string", "description": "正文（竞争档没有标题，正文就是全部内容）" },
+                "dryRun": { "type": "boolean", "description": "true=只校验不落库" }
+            },
+            "required": ["workspace", "kind", "body"]
+        }
+    })
+}
+
+/// 按名字取某个工具的完整定义（含 inputSchema）。不含花园工具（旧口径，测试与兼容用）。
 pub fn full_tool_def(agent_id: &str, data_root: &Path, name: &str) -> Option<Value> {
     visible_tools(agent_id, data_root)
         .into_iter()
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
 }
 
-/// `tools/list` 的实际返回：驻留工具给完整定义，其余给目录级。
+/// 花园上下文下的完整工具定义查询（`tool_schema` 走这条）。
+pub fn full_tool_def_with_garden(
+    agent_id: &str,
+    data_root: &Path,
+    garden: &GardenCtx,
+    name: &str,
+) -> Option<Value> {
+    visible_tools_with_garden(agent_id, data_root, garden)
+        .into_iter()
+        .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// 花园上下文下的 `is_known_tool`。
+///
+/// ⚠️ 为什么不在 `is_known_tool` 里直接把花园工具名写死：那个函数是**全局**的，
+///    而花园工具的存在性取决于「装没装 DLC / 在不在花园工作区」。
+///    写死之后，没装 DLC 的公开版调 `garden_read` 会通过第一道校验、再在 dispatch
+///    里报一个后端错 —— 而正确行为是像任何不存在的工具一样回 `-32602`。
+pub fn is_known_tool_gated(name: &str, garden: &GardenCtx) -> bool {
+    if is_known_tool(name) {
+        return true;
+    }
+    if !garden.installed {
+        return false;
+    }
+    if name == GARDEN_READ || name == GARDEN_WRITE {
+        return true;
+    }
+    // ⚠️ `garden_pool_write` 只在「已装 + 在花园工作区」时才是一等工具。
+    if name == GARDEN_POOL_WRITE {
+        return garden.in_garden_workspace();
+    }
+    false
+}
+
+/// `tools/list` 的实际返回（不含花园工具，旧口径）。
 pub fn tools_list_response(agent_id: &str, data_root: &Path) -> Vec<Value> {
+    tools_list_response_with_garden(agent_id, data_root, &GardenCtx::absent())
+}
+
+/// 花园上下文下的 `tools/list`。
+pub fn tools_list_response_with_garden(
+    agent_id: &str,
+    data_root: &Path,
+    garden: &GardenCtx,
+) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
-    for def in visible_tools(agent_id, data_root) {
+    for def in visible_tools_with_garden(agent_id, data_root, garden) {
         let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
         if RESIDENT_TOOLS.contains(&name) {
             out.push(def);
@@ -247,7 +432,10 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "pool_write", what: "往竞争档（短期记忆池）记一条：工作区＋事件类别＋正文", args: "workspace kind body dryRun?" },
     CatalogBrief { name: "pool_search", what: "检索竞争档（短期记忆池）", args: "workspace? kind? q? limit?" },
     CatalogBrief { name: "feel", what: "上报当前情绪事件（写入本 agent 独立情绪库）", args: "emotion? reason(causeZh) strength? scope? checkKey? | (legacy: who good reason)" },
-    CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）", args: "workspace? fromSessionId?" },
+    // ⚠️ 2026-12-13：补 `purpose` 参数说明。宿主的 `/console/switch-session` 已支持
+    //    按 purpose 换会话（花园满上下文换会话只动 garden 绑定），这里不写的话
+    //    调用方根本不知道能传 —— 参数存在但没人知道，等于没做。
+    CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）；purpose 缺省 office，花园传 garden", args: "workspace? fromSessionId? purpose?" },
 ];
 
 pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
@@ -386,7 +574,54 @@ pub fn find_git_op(op: &str) -> Option<&'static OpSpec> {
 }
 
 /// Deterministic `tools/list` definitions matching `control/mcp.mjs` verbatim to preserve prompt-cache prefixes.
-pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
+pub fn visible_tools(agent_id: &str, data_root: &Path) -> Vec<Value> {
+    visible_tools_with_garden(agent_id, data_root, &GardenCtx::absent())
+}
+
+/// 花园上下文下的核心工具表。
+///
+/// 与 [`visible_tools`] 的唯一差别（**其余工具一个字都不改**）：
+///   · 已装扩展 ⇒ 表尾追加 `garden_read` / `garden_write`；
+///   · 已装 + 在花园工作区 ⇒ 再追加 `garden_pool_write`，
+///     并把 `memory_call` 的 description 改成提示「花园里请改用 garden_pool_write」。
+///
+/// ⚠️ 追加在**表尾**、且不动前面任何一项的顺序与 schema：宿主侧的工具表是
+///    按前部顺序做缓存的，改中间一项就会破掉那一整段前缀。
+pub fn visible_tools_with_garden(
+    agent_id: &str,
+    data_root: &Path,
+    garden: &GardenCtx,
+) -> Vec<Value> {
+    let mut list = core_visible_tools(agent_id, data_root, garden);
+    if garden.installed {
+        list.push(garden_read_def());
+        list.push(garden_write_def());
+        if garden.in_garden_workspace() {
+            list.push(garden_pool_write_def());
+        }
+    }
+    list
+}
+
+/// `memory_call` 的 description：花园工作区里要多一句「别用 pool_write」。
+///
+/// 单独抽出来是因为它出现在**两个**地方：`tools/list` 的工具定义，
+/// 以及 `console_catalog({group:"memory"})` 的 brief。两处必须一致 ——
+/// 一处说「请用 garden_pool_write」、另一处还写着「用 pool_write」，
+/// 模型就会照着后一处去调一个被拦掉的工具。
+fn memory_call_desc(garden: &GardenCtx) -> String {
+    let base = "调记忆库其余工具（pool_search / pool_write / memory_list / memory_edit / memory_budget / feel / console_switch_session）；清单见 console_catalog({group:\"memory\"})。";
+    if garden.in_garden_workspace() {
+        // ⚠️ 屏蔽说明写在这里而不是只靠 dispatch 拦截：模型是先读 description 再决定调什么的。
+        //    只在 dispatch 拦，它得先撞一次错才知道，那一轮就白烧了。
+        return format!(
+            "{base}⚠️ 当前在 VR 花园工作区：收尾写入请改用 {GARDEN_POOL_WRITE}（自动带 VR 来源标记），pool_write 已屏蔽；其余读记忆工具照常。"
+        );
+    }
+    base.to_string()
+}
+
+fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
     let is_fish = agent_id == "fish";
     let office_call_desc = if is_fish {
         "调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。普通回信用 tool=reply，另填 to 和 text，不传信封。"
@@ -438,12 +673,17 @@ pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
         }),
         json!({
             "name": "console_bind_session",
-            "description": "绑定当前会话为 office 或 maintenance 入口。带 expectedVersion 作乐观锁；host/workspace 不传则沿用原值。",
+            "description": "绑定当前会话为 office / maintenance / garden 入口。带 expectedVersion 作乐观锁；host/workspace 不传则沿用原值。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sessionId": { "type": "string", "description": "要绑定的会话 id" },
-                    "purpose": { "type": "string", "enum": ["office", "maintenance"], "description": "用途：office / maintenance" },
+                    // ⚠️ 2026-12-13：加 `garden`（《共在之境》VR 花园专用工作区，purpose="garden"）。
+                    //    后端 `set_binding` 本来就接任意 purpose 字符串（不是白名单），
+                    //    挡路的只有这个 enum —— 不放开的话，花园会话在真链路上根本绑不上，
+                    //    块 1 的"双绑定互不串线"就无法落地（测试里是直接写 store 造出来的，
+                    //    那不算真链路能绑）。
+                    "purpose": { "type": "string", "enum": ["office", "maintenance", "garden"], "description": "用途：office / maintenance / garden" },
                     "workspace": { "type": "string", "description": "工作区标识；不传沿用原值，传 null 清空" },
                     "host": { "type": "string", "description": "宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空" },
                     "expectedVersion": { "type": "number", "description": "乐观锁版本号" }
@@ -499,7 +739,7 @@ pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
         }),
         json!({
             "name": "memory_call",
-            "description": "调记忆库其余工具（pool_search / pool_write / memory_list / memory_edit / memory_budget / feel / console_switch_session）；清单见 console_catalog({group:\"memory\"})。",
+            "description": memory_call_desc(garden),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -576,16 +816,39 @@ pub fn visible_tools(agent_id: &str, _data_root: &Path) -> Vec<Value> {
         }),
         json!({
             "name": "console_catalog",
-            "description": "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin / git。",
+            // ⚠️ 花园已装时才在枚举里加 `garden`：没装 DLC 的公开版不该冒出一个
+            //    点进去就报「没有这个目录」的选项（那算痕迹，也算挖坑）。
+            "description": if garden.installed {
+                "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin / git / garden。"
+            } else {
+                "查各域非前部工具及用法（只读，不改变前部工具表）。域：console / memory / office / bili / douyin / git。"
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "group": { "type": "string", "enum": ["console", "memory", "office", "bili", "douyin", "git"], "description": "域：console / memory / office / bili / douyin / git" }
+                    "group": {
+                        "type": "string",
+                        "enum": catalog_groups(garden),
+                        "description": if garden.installed {
+                            "域：console / memory / office / bili / douyin / git / garden"
+                        } else {
+                            "域：console / memory / office / bili / douyin / git"
+                        }
+                    }
                 },
                 "required": []
             }
         }),
     ]
+}
+
+/// `console_catalog` 的 `group` 枚举值。未装花园时与改动前**逐字一致**。
+fn catalog_groups(garden: &GardenCtx) -> Vec<&'static str> {
+    let mut g = vec!["console", "memory", "office", "bili", "douyin", "git"];
+    if garden.installed {
+        g.push("garden");
+    }
+    g
 }
 
 fn briefs_to_json(list: &[CatalogBrief]) -> Vec<Value> {
@@ -594,9 +857,59 @@ fn briefs_to_json(list: &[CatalogBrief]) -> Vec<Value> {
         .collect()
 }
 
+/// `memory` 域的 brief 表在花园工作区下的版本。
+///
+/// ⚠️ 为什么在**返回值**上改而不是给 `CATALOG_MEMORY_BRIEFS` 加一个花园版本常量：
+///    那个常量是编译期固定表，一旦拆成两份，"以后改一条 brief 要不要两边都改"
+///    就成了新坑（这个仓库里已经有过同款）。这里只做最小变换：
+///    把 `pool_write` 那条的 what 换掉、再补一条 `garden_pool_write`，其余原样。
+fn memory_briefs_for(garden: &GardenCtx) -> Vec<Value> {
+    let blocked = garden.in_garden_workspace();
+    let mut out: Vec<Value> = CATALOG_MEMORY_BRIEFS
+        .iter()
+        .map(|b| {
+            if blocked && b.name == "pool_write" {
+                return json!({
+                    "name": "pool_write",
+                    "what": format!("【花园工作区已屏蔽】请改用 {GARDEN_POOL_WRITE}（等价，但会自动带 VR 来源标记）"),
+                    "args": b.args,
+                    "blocked": true,
+                    "useInstead": GARDEN_POOL_WRITE,
+                });
+            }
+            json!({ "name": b.name, "what": b.what, "args": b.args })
+        })
+        .collect();
+    if blocked {
+        out.push(json!({
+            "name": GARDEN_POOL_WRITE,
+            "what": "花园工作区专用收尾写入：等价 pool_write，自动打「来自 VR 空间」来源标记",
+            "args": "workspace kind body dryRun?",
+        }));
+    }
+    out
+}
+
 pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, (String, String)> {
+    catalog_response_with_garden(group, data_root, &GardenCtx::absent())
+}
+
+/// 花园上下文下的 `console_catalog`。
+///
+/// 花园相关的两处差别（**其余域一个字都不改**）：
+///   · `memory` 域：`pool_write` 那条 brief 换成「请改用 garden_pool_write」，
+///     并补一条 `garden_pool_write` 的 brief；
+///   · 无 group 的总览：多一行花园说明，让模型知道还有个花园域。
+///
+/// ⚠️ `pool_write` 是**替换**不是删除：删掉之后模型在清单里找不到它，
+///    会以为这个能力丢了；换成「已屏蔽，请改用 X」才是它真正需要知道的事实。
+pub fn catalog_response_with_garden(
+    group: Option<&str>,
+    data_root: &Path,
+    garden: &GardenCtx,
+) -> Result<Value, (String, String)> {
     let Some(g) = group else {
-        return Ok(json!({
+        let mut base = json!({
             "ok": true,
             "resident": VISIBLE_CORE_ORDER,
             "note": "这些是开机常驻的（请求前部，永不改动）。其余工具在目录里，按名字直接调即可。",
@@ -609,7 +922,13 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
                 { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数（读 + 写）；清单用 git_ops 查", "count": 0 },
             ],
             "hint": "看某个域的具体工具：console_catalog({group:\"office\"})",
-        }));
+        });
+        // ⚠️ 花园已装时才提一句；未装时这个键**根本不存在**（零痕迹）。
+        //    写成 `"garden": null` 也算「提到了花园」，老用户会看到一份多出来的字段。
+        if garden.installed {
+            base["garden"] = garden_overview(garden);
+        }
+        return Ok(base);
     };
     let _ = address_template(data_root, "{user}");
     match g {
@@ -625,7 +944,7 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
             "ok": true,
             "group": "memory",
             "what": "记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）",
-            "tools": briefs_to_json(CATALOG_MEMORY_BRIEFS),
+            "tools": memory_briefs_for(garden),
             "howToCall": "⚠️ 这一域的工具**不能按名字直接调**（宿主会回 unknown tool）。统一走 memory_call：memory_call({tool:\"<名字>\", args:{…}})；参数见上面的 args。常驻的 memory_search / memory_get / memory_write 直接调即可，不用过这里。",
             "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜）。它们靠 memory_call 转发调用，不是被藏起来。",
         })),
@@ -664,11 +983,70 @@ pub fn catalog_response(group: Option<&str>, data_root: &Path) -> Result<Value, 
             "howToCall": "这个域没有独立工具：调 git_ops 看清单，再按清单用 git_call 的 op 参数走。repo 必须是已登记的仓库路径（未登记会返回 not-registered）。",
             "note": "Git 板块默认不启动（CONSOLE_ENABLE_GIT=1 才启）；没启时调会连不上。",
         })),
+        "garden" => {
+            // 花园没装 ⇒ 这个域不存在（连"有这个目录"都不该透露）。
+            if !garden.installed {
+                return Err((
+                    "bad-args".to_string(),
+                    format!("没有这个目录：{g}（有：console / memory / office / bili / douyin / git）"),
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "group": "garden",
+                "what": "VR 花园：读现场 / 行动一次 / 花园工作区专用收尾写入",
+                "tools": garden_tool_briefs(garden),
+                "howToCall": "garden_read / garden_write 按名字直接调，身份由 MCP 自动补（agent_id）。",
+                "note": if garden.in_garden_workspace() {
+                    "当前会话在花园专用工作区：收尾写入请用 garden_pool_write（自动带 VR 来源标记），pool_write 已屏蔽；读记忆工具照常。"
+                } else {
+                    "当前会话不在花园工作区：garden_pool_write 未加载，收尾写入照常用 pool_write。"
+                },
+            }))
+        }
         _ => Err((
             "bad-args".to_string(),
             format!("没有这个目录：{g}（有：console / memory / office / bili / douyin / git）"),
         )),
     }
+}
+
+/// 花园域的 brief 清单（只在已装时才会被调用）。
+fn garden_tool_briefs(garden: &GardenCtx) -> Vec<Value> {
+    let mut out = vec![
+        json!({
+            "name": GARDEN_READ,
+            "what": "读花园现场：附近的人 / 历史 / 动作索引 / 当前视角截图 / 画板（view=view|board 可能当轮直接回图片）",
+            "args": "view? radiusM? limit? sinceSeq? query?",
+        }),
+        json!({
+            "name": GARDEN_WRITE,
+            "what": "在花园里行动一次（说话 / 动作 / 表情 / 移动 / 交互），可打包多件；身份自动补",
+            "args": "requestId? text? to? voiceId? motion? expression? moveTo? follow? lookAt? sit? stand? touch? enter? leave? stopSpeech?",
+        }),
+    ];
+    if garden.in_garden_workspace() {
+        out.push(json!({
+            "name": GARDEN_POOL_WRITE,
+            "what": "花园工作区专用收尾写入：等价 pool_write，自动打「来自 VR 空间」来源标记",
+            "args": "workspace kind body dryRun?",
+        }));
+    }
+    out
+}
+
+/// `console_catalog()` 总览里的花园摘要（只在已装时插入）。
+fn garden_overview(garden: &GardenCtx) -> Value {
+    json!({
+        "installed": true,
+        "inGardenWorkspace": garden.in_garden_workspace(),
+        "tools": if garden.in_garden_workspace() {
+            GARDEN_TOOL_NAMES.to_vec()
+        } else {
+            vec![GARDEN_READ, GARDEN_WRITE]
+        },
+        "what": "VR 花园扩展已安装。garden_read / garden_write 转发到本地花园后端；未启动时调用会明确提示去 UC 手动开启。",
+    })
 }
 
 pub fn sniff_image_ext(buf: &[u8]) -> Option<&'static str> {

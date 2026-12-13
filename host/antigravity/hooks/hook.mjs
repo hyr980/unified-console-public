@@ -39,13 +39,32 @@ async function readStdin() {
 }
 
 function formatQueuedWakeMessage(items) {
+  // ⭐ 2026-12-13（花园接入）：队列 item 上可能带 `directText`（只在 `purpose="garden"`
+  //    且推来的 body.text 非空时才有，见 `lib/core.mjs` 里入队那段的安全说明）。
+  //    这类条目**本身就是正文**，不能只回寻址字段让会话去 `office_call(read_messages)`
+  //    读 —— 花园简报在办公室账本里根本不存在，那样读只会读到别的东西。
+  //
+  // ⚠️ 向后兼容：`directText` 一条都没有时，下面拼出来的字符串与改动前**逐字节相同**
+  //    （顺序、抬头、结尾那句都没动）。
+  const direct = items.filter((it) => it && it.directText != null && String(it.directText).trim() !== '')
+  const addressed = items.filter((it) => !(it && it.directText != null && String(it.directText).trim() !== ''))
+  if (!addressed.length) {
+    // 全是直塞条目 ⇒ 原样投正文，一条一个段落，不套任何寻址话术
+    return direct.map((it) => String(it.directText)).join('\n\n')
+  }
   const lines = [
+    // ⚠️ 抬头里的条数用 `items.length`（含直塞条目）—— 说"收到几条"要说实话，
+    //    但下面**只列寻址条目**：直塞条目没有 eventId/msgId/seq，列出来是一串 `-`，只会干扰。
+    //    没有直塞条目时 `addressed.length === items.length` ⇒ 这段与改动前逐字节相同。
     `[Unified Console 4.0 办公室通知] 收到 ${items.length} 条定向到当前绑定会话的提醒（仅含事件编号与寻址字段，正式正文请通过统一 MCP 读取）：`,
   ]
-  for (const it of items) {
+  for (const it of addressed) {
     lines.push(`- eventId=${it.eventId || it.id} kind=${it.kind} msgId=${it.msgId ?? '-'} seq=${it.seq ?? '-'} sessionId=${it.sessionId} bindingVersion=v${it.bindingVersion ?? '-'} receivedAt=${it.receivedAt}`)
   }
   lines.push('请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）读取办公室消息正文。需要处理任务时，先用 `office_tools` 查找对应任务工具。')
+  // ⚠️ 直塞正文追加在**末尾**：它不需要上面那套"去哪读"的指引，
+  //    但它必须出现在同一批注入里，否则会话这一轮只看到寻址、看不到花园简报。
+  for (const it of direct) lines.push('', String(it.directText))
   return lines.join('\n')
 }
 

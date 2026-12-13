@@ -1,6 +1,8 @@
+use crate::garden::{self, GardenCtx, ImageBlock};
 use crate::tools::{
-    catalog_response, find_bili_op, find_douyin_op, find_git_op, full_tool_def, is_known_tool,
-    sniff_image_ext, tools_list_response, BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, GIT_OPS,
+    catalog_response_with_garden, find_bili_op, find_douyin_op, find_git_op,
+    full_tool_def_with_garden, is_known_tool_gated, sniff_image_ext, tools_list_response_with_garden,
+    BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, GARDEN_POOL_WRITE, GARDEN_READ, GARDEN_WRITE, GIT_OPS,
     PROTOCOL_VERSION, RESIDENT_TOOLS, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
     VISIBLE_CORE_ORDER,
 };
@@ -35,6 +37,386 @@ impl ToolErr {
     }
 }
 
+// ---------------------------------------------------------------------------
+// VR 花园：转发层用的类型与纯函数
+// ---------------------------------------------------------------------------
+
+/// 一次 `tools/call` 的结果。
+///
+/// ⚠️ 引入它的唯一目的是**多块 content**：MCP 协议允许一次工具结果里既有文字
+/// 又有图片块，而现有 `dispatch_tool` 的返回类型是 `Value`（只能装一个文字块）。
+/// 为了不给全部工具改签名（那会牵动每一个分支、风险极大），这里只让花园两条
+/// 读/写工具走 [`VisibleResult`]，其余工具原样返回 `Value` 再包一层纯文字块。
+///
+/// **普通工具 100% 保持原来的纯 text 返回**是硬要求，见 `handle_rpc` 里的注释。
+#[derive(Debug, Clone)]
+pub struct VisibleResult {
+    /// 结构化结果（`structuredContent`，宿主与程序化消费方仍能读到）。
+    pub value: Value,
+    /// 额外要附的图片块（花园 read 的 view/board 才有）。
+    pub images: Vec<ImageBlock>,
+}
+
+impl VisibleResult {
+    pub fn json(value: Value) -> Self {
+        Self { value, images: Vec::new() }
+    }
+
+    pub fn json_with_images(value: Value, images: Vec<ImageBlock>) -> Self {
+        Self { value, images }
+    }
+
+    /// 是否要输出多块 content（有图才算）。
+    pub fn has_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+}
+
+/// supervisor 视角下花园后端的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GardenState {
+    /// 能连的端口已经确定（supervisor 报告在跑，或环境变量给了）。
+    Running,
+    /// supervisor 明确说「已安装但没启动」——**这时才报友好提示**。
+    InstalledNotRunning,
+    /// 没见到 supervisor 的登记：不知道，按缺省端口试一把，连不上再如实说。
+    Unknown,
+}
+
+/// [`McpServer::garden_endpoint`] 的结果。
+#[derive(Debug, Clone)]
+pub struct GardenEndpoint {
+    pub state: GardenState,
+    pub port: Option<u16>,
+    /// 端口是从哪儿来的（排障用：`supervisor` / `env` / `default`）。
+    pub source: &'static str,
+    /// supervisor 报的工作区路径（有就用它判「在不在花园」）。
+    pub workspace: Option<String>,
+}
+
+/// 把 reqwest 的错误连同它的 source 链拼成一句可读、可判的文字。
+///
+/// ⚠️ 为什么要拼 source 链（本块实测撞到）：`reqwest::Error` 的 `Display`
+///    只输出最外层的那一句（`error sending request for url (...)`），
+///    而 `connection refused` / `dns error` / TLS 握手失败全在 `source()` 里。
+///    不拼的话「连接被拒」和「超时」在文本上长得一样，
+///    上层就没法据此给用户不同的提示（一个该去 UC 点开启，一个该看日志）。
+///
+/// 去重：同一条消息在链上可能重复出现（reqwest 的包装层会复述内层），
+/// 拼完把相邻重复项压掉，避免报错里同一句话出现三遍。
+fn describe_reqwest_error(e: &reqwest::Error) -> String {
+    // reqwest 的错误链深度有限（通常 3–4 层），8 层足够且不会失控。
+    const MAX_DEPTH: usize = 8;
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    let mut depth = 0;
+    while let Some(err) = cur {
+        if depth >= MAX_DEPTH {
+            break;
+        }
+        let msg = err.to_string();
+        let msg = msg.trim();
+        if !msg.is_empty() && parts.last().map(|p| p.as_str()) != Some(msg) {
+            parts.push(msg.to_string());
+        }
+        cur = err.source();
+        depth += 1;
+    }
+    if parts.is_empty() {
+        e.to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
+fn garden_base(port: u16) -> String {
+    format!("http://{HOST}:{port}")
+}
+
+/// 「已安装但未启动」的友好提示。
+///
+/// ⚠️ 这里**故意不抛 connection refused**：后台进程没起是常态（蓝图 §一.3：
+///    默认绝不自动拉起），模型的正确反应是提醒人「去 UC 点开花园」，
+///    而不是去排查网络。所以这条回的是 `ok:false` + 明确的下一步，
+///    还不带 `isError` 之外的任何技术噪声。
+fn unstarted_hint() -> VisibleResult {
+    VisibleResult::json(json!({
+        "ok": false,
+        "code": "garden-not-running",
+        "error": "VR 花园后端已安装但未启动，请先在统一控制台手动开启 VR 花园模块。",
+        "hint": "统一控制台里「扩展 / VR 花园」那一栏点开启即可；这不是网络问题，不用重试。",
+    }))
+}
+
+/// 转发失败时的回包：**区分「没启动」与「真出错了」**。
+///
+/// ⚠️ 这条分支是本次最容易糊掉的地方。reqwest 连不上时 `Display` 只给
+///    `error sending request for url (...)`，**`connection refused` 只存在于 source 链里**
+///    （本块测试抓到过：按「文本里有没有 refused」判，判据根本抓不到，
+///    于是"已安装未启动"落到了 `garden-unreachable`，用户看到"连不上后端"而不是"去 UC 开启"）。
+///    所以判据不靠猜措辞，改成**直接探一次那个端口有没有人在听**：
+///      · supervisor 说没启动，或端口上没人 listen ⇒ 回"去 UC 开启"的人话；
+///      · 端口有人在听但请求失败（超时 / 5xx / 非 JSON）⇒ 如实说哪个端口、什么错，
+///        因为那时用户确实该看到技术细节（可能是花园自己崩了）。
+fn garden_transport_error(
+    ep: &GardenEndpoint,
+    port: u16,
+    e: ToolErr,
+    tool: &str,
+) -> VisibleResult {
+    // 业务层错误（4xx/5xx）不是"没人监听"，先排除掉，别把它们翻成"去开启模块"。
+    let business_error = e.status.is_some();
+    let nobody_listening = !business_error
+        && (ep.state == GardenState::InstalledNotRunning || !port_listening(port));
+    if nobody_listening {
+        let mut v = unstarted_hint().value;
+        v["port"] = json!(port);
+        v["portSource"] = json!(ep.source);
+        // 保留原始错误文本供排障，但放在 `detail` 里（模型看到的是上面那句人话）。
+        v["detail"] = json!(e.message.chars().take(300).collect::<String>());
+        return VisibleResult::json(v);
+    }
+    VisibleResult::json(json!({
+        "ok": false,
+        "code": "garden-unreachable",
+        "error": format!("{tool} 连不上花园后端（127.0.0.1:{port}，端口来源 {}）：{}", ep.source, e.message),
+        "port": port,
+        "portSource": ep.source,
+        "httpStatus": e.status,
+        "detail": e.body,
+        "hint": "如果刚在 UC 里点过开启，等它把 /healthz 探通再试；一直不通就看 UC 里 VR 花园模块的日志。",
+    }))
+}
+
+/// 端口上有没有人在 listen（150ms 连接探测）。
+///
+/// 口径与 `console-supervisor::extensions::is_port_listening` 一致：**用 connect 而不是 bind**。
+/// bind 的语义有 SO_REUSEADDR 差异，「能不能 bind 上」不等于「对面有没有人」；
+/// 只有 connect 的结果直接回答"有人在听吗"。150ms 足够本机，也不会真的占用端口。
+fn port_listening(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+/// 把 `garden_read` 的扁平参数翻译成花园的 `ReadQuery` 枚举（带 `kind` 标签）。
+///
+/// ⚠️ 字段名是**跨仓契约**（`console-garden/src/protocol.rs`）：`kind` 用 snake_case、
+///    枚举内部的字段用 camelCase（`radiusM` / `sinceSeq`）。改这里必须同时改那边。
+fn garden_read_query(view: &str, args: &Value) -> Result<Value, ToolErr> {
+    let num = |k: &str| args.get(k).and_then(Value::as_u64);
+    let query = match view {
+        "nearby" => {
+            let radius = args
+                .get("radiusM")
+                .and_then(Value::as_f64)
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(15.0);
+            json!({ "kind": "nearby", "radiusM": radius })
+        }
+        "places" => match num("limit") {
+            Some(l) => json!({ "kind": "places", "limit": l }),
+            None => json!({ "kind": "places" }),
+        },
+        "interactables" => json!({ "kind": "interactables" }),
+        "history" => {
+            let mut q = json!({ "kind": "history" });
+            if let Some(s) = num("sinceSeq") {
+                q["sinceSeq"] = json!(s);
+            }
+            if let Some(l) = num("limit") {
+                q["limit"] = json!(l);
+            }
+            q
+        }
+        "motion_index" => match args.get("query").and_then(Value::as_str).map(str::trim) {
+            Some(q) if !q.is_empty() => json!({ "kind": "motion_index", "query": q }),
+            _ => json!({ "kind": "motion_index" }),
+        },
+        // 取景：真要下发一条 CaptureFrame 给 Unity（花园那边建指令），
+        // 当轮往往还拿不到图，回 `frame_pending` —— MCP 照原样透传。
+        "view" => json!({ "kind": "other_view" }),
+        // 画板：**直接转发**（2026-12-14，块 4 补齐）。
+        //
+        // ⚠️ 这里原来是 `return Err(garden-unsupported)` —— 因为当时花园侧
+        //    `ReadQuery` 确实没有 `board` 这一支，如实报错比偷偷退化成 other_view 好
+        //    （退化会让模型以为在看画板、其实看的是自己的视角）。
+        //    现在花园侧补上了 `ReadQuery::Board`（`console-garden/src/protocol.rs`），
+        //    这一支就改成真转发。
+        //
+        // ⚠️ 仍然**不退化**：如果对面是老版本花园（不认识 `kind: "board"`），
+        //    它自己会回 400/err，MCP 原样带出去 —— 比 MCP 这边猜要准。
+        "board" => json!({ "kind": "board" }),
+        other => {
+            return Err(ToolErr::hard(
+                "bad-args",
+                format!("不认识的 view：{other}（可用：nearby / places / interactables / history / motion_index / view / board）"),
+            ))
+        }
+    };
+    Ok(query)
+}
+
+/// 把 `garden_write` 的扁平参数翻译成花园的 `WriteRequest`。
+///
+/// 返回 `(请求体, requestId)`。`requestId` 一定非空 —— 不传就现生成一个
+/// 并回显，这样"失败了想重试"的那一轮手里也有 ID 可用（花园按
+/// `(场景, 调用方, requestId)` 去重，重试必须沿用同一个）。
+fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String), ToolErr> {
+    let request_id = args
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            use rand::Rng;
+            let rnd: u32 = rand::thread_rng().gen();
+            format!("mcp-{}-{rnd:08x}", chrono::Utc::now().timestamp_millis())
+        });
+
+    let mut body = json!({
+        "characterId": agent_id,
+        "requestId": request_id,
+    });
+
+    if let Some(text) = args
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut speech = json!({ "text": text });
+        if let Some(to) = args.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            speech["to"] = json!(to);
+        }
+        if let Some(v) = args.get("voiceId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            speech["voiceId"] = json!(v);
+        }
+        body["speech"] = speech;
+    }
+    if let Some(p) = args.get("motion").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        body["motion"] = json!({ "prompt": p });
+    }
+    if let Some(e) = args.get("expression").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        body["expression"] = json!(e);
+    }
+    if let Some(m) = args.get("moveTo") {
+        // 只接受完整三个分量：花园那边是 `Vec3`，缺一个字段整条请求都反序列化不了。
+        let (x, y, z) = (
+            m.get("x").and_then(Value::as_f64),
+            m.get("y").and_then(Value::as_f64),
+            m.get("z").and_then(Value::as_f64),
+        );
+        match (x, y, z) {
+            (Some(x), Some(y), Some(z)) if x.is_finite() && y.is_finite() && z.is_finite() => {
+                body["moveTo"] = json!({ "x": x, "y": y, "z": z });
+            }
+            _ => {
+                return Err(ToolErr::hard(
+                    "bad-args",
+                    "moveTo 要给完整的 x / y / z 三个数（花园那边是 Vec3，缺一个整条请求都会被拒）",
+                ))
+            }
+        }
+    }
+    if let Some(f) = args.get("follow").and_then(Value::as_bool) {
+        body["follow"] = json!(f);
+    }
+    if let Some(t) = args.get("lookAt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        body["lookAt"] = json!(t);
+    }
+
+    // 交互是**带标签的枚举**：`{op:"sit", seatId}` / `{op:"stand"}` …
+    // ⚠️ 一次只能表达一个交互（花园那边 `interaction` 是单值）。
+    //    多个一起传时按"最具体的优先"取一个，并在结果里说明取了哪个 ——
+    //    静默丢一个会让模型以为自己安排了两件事。
+    let mut interaction: Option<Value> = None;
+    if let Some(seat) = args.get("sit").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        interaction = Some(json!({ "op": "sit", "seatId": seat }));
+    } else if args.get("stand").and_then(Value::as_bool) == Some(true) {
+        interaction = Some(json!({ "op": "stand" }));
+    } else if let Some(t) = args.get("touch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        interaction = Some(json!({ "op": "touch", "target": t }));
+    } else if args.get("enter").and_then(Value::as_bool) == Some(true) {
+        interaction = Some(json!({ "op": "enter" }));
+    } else if args.get("leave").and_then(Value::as_bool) == Some(true) {
+        interaction = Some(json!({ "op": "leave" }));
+    }
+    if let Some(i) = interaction {
+        body["interaction"] = i;
+    }
+
+    if let Some(stop) = args.get("stopSpeech").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        // `"current"` 是个好用的口语说法，翻译成"不指定 replyId"（花园的语义就是
+        // 停这个角色当前在播的那条），别让它变成一个真的叫 current 的 replyId。
+        body["stopSpeech"] = if stop.eq_ignore_ascii_case("current") {
+            json!({})
+        } else {
+            json!({ "replyId": stop })
+        };
+    }
+
+    // 画板（2026-12-14，块 4 补齐）。
+    //
+    // ⚠️⚠️ 这个分支原来**根本不存在** —— `garden_write` 的 schema 里没有 board 字段，
+    //    翻译函数也不认它。后果是：调用方传了 `board`，MCP 这边静默丢掉，
+    //    花园那边收到的是一个"除 characterId/requestId 之外什么都没带"的写请求，
+    //    回 `bad_request("没有任何可执行的动作")`。
+    //    更迷惑的是**有些情况下它不报错**（如果同时带了 text 之类），
+    //    于是"画板写进去了"这个错觉能一直持续到读的时候才发现是空的。
+    //    实测就是靠块 4 的端到端联调抓出来的：直接问花园，板子一直是空态。
+    //
+    // 形状对齐花园的 `BoardIntent`：`{ svg, summary?, image?: {data, mimeType} }`。
+    if let Some(b) = args.get("board") {
+        if b.is_object() {
+            let svg = b.get("svg").and_then(Value::as_str).unwrap_or("");
+            let mut board = json!({ "svg": svg });
+            if let Some(s) = b.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                board["summary"] = json!(s);
+            }
+            if let Some(img) = b.get("image") {
+                if img.is_object() {
+                    // data 与 mimeType 必须成对；只给一半就交给花园去拒（它那边有明确 400），
+                    // 这里不替它猜，也不静默丢掉其中一半。
+                    let data = img.get("data").and_then(Value::as_str).unwrap_or("");
+                    let mime = img.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                    board["image"] = json!({ "data": data, "mimeType": mime });
+                }
+            }
+            body["board"] = board;
+        } else {
+            return Err(ToolErr::hard(
+                "bad-args",
+                "board 要给对象：{ svg: \"…\", summary?: \"…\", image?: { data, mimeType } }",
+            ));
+        }
+    }
+
+    // 至少要有一件事可做。空请求会被花园回 `bad_request("没有任何可执行的动作")`，
+    // 与其让它往返一趟，不如在这里就说清楚。
+    //
+    // ⚠️⚠️ 2026-12-14（块 4 端到端抓到）：这个清单里**必须有 "board"**。
+    //    上面虽然加了 board 的翻译分支，但这里没同步 ⇒ 只传 board 的请求会被判成
+    //    "没有任何可执行的动作"直接拒掉，**根本到不了花园**。
+    //    而调用方看到的错误信息里还列了一串"该给什么"，偏偏没有 board ——
+    //    照着改也改不对。实测就是靠块 4 联调抓出来的：
+    //    garden_write(board) 回 bad-args，板上一直是空的。
+    let has_action = ["speech", "motion", "expression", "moveTo", "follow", "lookAt", "interaction", "stopSpeech", "board"]
+        .iter()
+        .any(|k| body.get(*k).is_some());
+    if !has_action {
+        return Err(ToolErr::hard(
+            "bad-args",
+            "没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch|enter|leave / stopSpeech / board 之一",
+        ));
+    }
+
+    Ok((body, request_id))
+}
+
 #[derive(Clone)]
 pub struct McpServer {
     pub agent_id: String,
@@ -45,6 +427,12 @@ pub struct McpServer {
     pub client: reqwest::Client,
     cached_name: Arc<Mutex<String>>,
     token_cache: Arc<Mutex<(String, String)>>,
+    /// supervisor 报的花园工作区路径缓存（`(取的时刻, 值)`，1 秒 TTL）。
+    ///
+    /// ⚠️ 为什么要缓存：`tools/list` / `tools/call` 每次都要判「在不在花园」，
+    ///    而控制面没起时那条 HTTP 要等 1.5 秒超时 —— 每次都等会把
+    ///    `tools/list` 从毫秒级拖到秒级，宿主的握手就可能超时。
+    garden_ws_cache: Arc<Mutex<Option<(std::time::Instant, Option<String>)>>>,
 }
 
 impl McpServer {
@@ -76,6 +464,7 @@ impl McpServer {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             cached_name: Arc::new(Mutex::new(String::new())),
             token_cache: Arc::new(Mutex::new((String::new(), String::new()))),
+            garden_ws_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -96,6 +485,208 @@ impl McpServer {
     }
     fn git_base(&self) -> String {
         format!("http://{HOST}:{}", self.ports.git)
+    }
+
+    // -----------------------------------------------------------------------
+    // VR 花园（块 3）
+    // -----------------------------------------------------------------------
+
+    /// 花园后端的**当前生效端口**。
+    ///
+    /// ⚠️⚠️ 绝不能假设 19390。2026-12-13 supervisor 加了端口自动递推：
+    ///    桌面端连控制面 19395 时系统分配的**出站**临时端口可能正好落在 19390
+    ///    且常驻不退，那时花园会被挪到 19410 之类。硬写 19390 的症状是
+    ///    「明明在 UC 里开着花园，MCP 却一直说没启动」——最难查的那种。
+    ///
+    /// 三级兜底，顺序不能换：
+    ///   1. `GET /extensions` 问 supervisor 要 `vr-garden` 的**实时** `port`
+    ///      （这条最准：它是端口递推的决策方）；
+    ///   2. 失败就探 `GARDEN_PORT` 环境变量（手动起 garden 调试时用得着）；
+    ///   3. 最后退回缺省的 19390。
+    ///
+    /// ⚠️ 只有在 supervisor 明确说「running:false」且三级都连不上时，调用方才报「未启动」。
+    ///    不能因为 supervisor 自己没起（比如单跑 MCP 测试）就直接判未启动 ——
+    ///    那种场景下环境变量/缺省端口里的花园可能活得好好的。
+    async fn garden_endpoint(&self) -> GardenEndpoint {
+        let wanted = crate::garden::GARDEN_EXT_ID;
+
+        // 1) 问 supervisor
+        let mut supervisor_seen = false;
+        let mut ext_workspace: Option<String> = None;
+        let mut reported_running = false;
+        if let Ok(v) = self
+            .http_call(&self.control_base(), "/extensions", "GET", None, &[], 3000)
+            .await
+        {
+            if let Some(arr) = v.get("extensions").and_then(Value::as_array) {
+                if let Some(entry) = arr
+                    .iter()
+                    .find(|e| e.get("id").and_then(Value::as_str) == Some(wanted))
+                {
+                    supervisor_seen = true;
+                    reported_running = entry.get("running").and_then(Value::as_bool).unwrap_or(false);
+                    ext_workspace = entry
+                        .get("workspacePath")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    // ⚠️⚠️ 顺序不能反：supervisor 明确说 `running:false` 时，它给的 `port`
+                    //    只是清单里的 defaultPort（19390），**不代表那儿有人在听**。
+                    //    先按 port 判 Running 会让"已安装未启动"永远落到 `garden-unreachable`，
+                    //    用户看到的是"连不上后端"而不是"请去 UC 开启" —— 这条被本块测试抓到过。
+                    if reported_running {
+                        // `port` = 当前生效端口（可能递推过），`defaultPort` = 清单里的 19390。
+                        if let Some(p) = entry.get("port").and_then(Value::as_u64) {
+                            if (1..=65535).contains(&p) {
+                                return GardenEndpoint {
+                                    state: GardenState::Running,
+                                    port: Some(p as u16),
+                                    source: "supervisor",
+                                    workspace: ext_workspace,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) 环境变量
+        if let Some(p) = std::env::var(crate::garden::GARDEN_PORT_ENV)
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+        {
+            return GardenEndpoint {
+                state: GardenState::Running,
+                port: Some(p),
+                source: "env",
+                workspace: ext_workspace,
+            };
+        }
+
+        // 3) 缺省端口
+        GardenEndpoint {
+            state: if supervisor_seen && !reported_running {
+                GardenState::InstalledNotRunning
+            } else if supervisor_seen {
+                // supervisor 说 running 但没给端口（理论上不会）：仍然试缺省端口，
+                // 让调用方拿到真实的 connection refused 细节而不是我们瞎猜的结论。
+                GardenState::Unknown
+            } else {
+                // 没见到 supervisor 的登记（MCP 单跑 / 控制面没起）：试缺省端口。
+                GardenState::Unknown
+            },
+            port: Some(crate::garden::GARDEN_DEFAULT_PORT),
+            source: "default",
+            workspace: ext_workspace,
+        }
+    }
+
+    /// `garden_read` 的实现：扁平参数 → 花园 `ReadRequest`。
+    async fn garden_read_call(&self, args: &Value) -> Result<VisibleResult, ToolErr> {
+        if self.agent_id.is_empty() {
+            return Ok(VisibleResult::json(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，不知道是哪个角色在花园里读",
+            })));
+        }
+        let view = args
+            .get("view")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("nearby");
+        let query = garden_read_query(view, args)?;
+
+        let ep = self.garden_endpoint().await;
+        let Some(port) = ep.port else {
+            return Ok(unstarted_hint());
+        };
+        let body = json!({ "characterId": self.agent_id, "query": query });
+        match self
+            .http_call(&garden_base(port), "/v1/read", "POST", Some(body), &[], 15_000)
+            .await
+        {
+            Ok(v) => {
+                // ⚠️ 先抽图片，再动 `v`：`extract_image_blocks` 要在原始回包上认字段，
+                //    而下面往同一个对象里插 `ok` / `gardenView` 是给模型看的补充说明。
+                let images = garden::extract_image_blocks(&v);
+                let mut out = v;
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("ok".into(), json!(true));
+                    o.insert("gardenView".into(), json!(view));
+                }
+                Ok(VisibleResult::json_with_images(out, images))
+            }
+            Err(e) => Ok(garden_transport_error(&ep, port, e, "garden_read")),
+        }
+    }
+
+    /// `garden_write` 的实现：扁平参数 → 花园 `WriteRequest`。
+    ///
+    /// 花园的 `WriteRequest` 是**带标签的枚举**（`interaction: {op:"sit", seatId}`）。
+    /// MCP 这边收的是扁平参数（`sit: "seat-1"`），在这里翻译成那边要的形状 ——
+    /// 翻译只做一次，别让模型每次自己拼枚举（拼错一次就是一轮白跑）。
+    async fn garden_write_call(&self, args: &Value) -> Result<VisibleResult, ToolErr> {
+        if self.agent_id.is_empty() {
+            return Ok(VisibleResult::json(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，不知道是哪个角色在花园里行动",
+            })));
+        }
+        let (body, request_id) = garden_write_request(&self.agent_id, args)?;
+
+        let ep = self.garden_endpoint().await;
+        let Some(port) = ep.port else {
+            return Ok(unstarted_hint());
+        };
+        match self
+            .http_call(&garden_base(port), "/v1/write", "POST", Some(body), &[], 15_000)
+            .await
+        {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    // 回显 requestId：模型重试要沿用同一个，不然花园会当成两条新指令。
+                    o.insert("ok".into(), json!(true));
+                    o.insert("requestId".into(), json!(request_id));
+                }
+                Ok(VisibleResult::json(v))
+            }
+            Err(e) => Ok(garden_transport_error(&ep, port, e, "garden_write")),
+        }
+    }
+
+    /// `garden_pool_write` 的实现：与 `pool_write` 等价，但自动注入 VR 来源标记。
+    ///
+    /// ⚠️ 来源标记用 `garden::vr_source_patch()` 注入，**字段名只在 garden.rs 里有一处**。
+    ///    `console-memory` 那边若是改了字段名，改那一处即可，这里不用动。
+    async fn garden_pool_write_call(&self, args: &Value) -> Result<Value, ToolErr> {
+        if self.agent_id.is_empty() {
+            return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
+        }
+        let name = self.ensure_name().await;
+        let mut body = args.clone();
+        if !body.is_object() {
+            return Err(ToolErr::hard("bad-args", "参数要是一个对象"));
+        }
+        body["by"] = json!(self.agent_id);
+        // 来源标记：覆盖调用方传的任何值（这是"谁记的、在哪个空间记的"，不许伪造）。
+        if let Some(o) = body.as_object_mut() {
+            if let Value::Object(patch) = garden::vr_source_patch() {
+                for (k, v) in patch {
+                    o.insert(k, v);
+                }
+            }
+        }
+        let mut r = self
+            .http_call(&self.memory_base(), "/pool", "POST", Some(body), &self.mem_headers(), 20000)
+            .await?;
+        r["authorId"] = json!(self.agent_id);
+        r["authorName"] = json!(name);
+        r["sourceSpace"] = json!(garden::VR_SOURCE_SPACE);
+        Ok(r)
     }
 
     async fn http_call(
@@ -124,7 +715,12 @@ impl McpServer {
         }
         let resp = req.send().await.map_err(|e| ToolErr {
             tool_code: None,
-            message: e.to_string(),
+            // ⚠️ 2026-12-13：把 source 链一起带上。
+            //    reqwest 的 `Display` 只给 `error sending request for url (...)`，
+            //    真正的原因（`connection refused` / DNS / TLS）在一层层 source 里。
+            //    只留 Display 的后果是本块实测撞到的：报错文本里**看不到** refused，
+            //    人只能看到"发请求失败"，排障时要自己去猜是没人监听还是被防火墙挡了。
+            message: describe_reqwest_error(&e),
             status: None,
             body: None,
         })?;
@@ -298,22 +894,55 @@ impl McpServer {
                 "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({
-                // ⚠️ 2026-12-09：改回瘦目录。驻留工具给完整 schema，其余只给一句话 + 参数名，
-                // 完整 schema 走 tool_schema({name})。这样不依赖任何宿主的懒加载插件。
-                "tools": tools_list_response(&self.agent_id, &self.layout.data_root)
-            })),
+            "tools/list" => {
+                // ⚠️ 2026-12-13（块 3）：这里开始区分"装没装 VR 花园"。
+                //    花园上下文走 1 秒 TTL 缓存的扫描（`garden::scan_cached`），
+                //    未装时它返回 `GardenCtx::absent()`，下面的工具表**与改动前逐字一致**。
+                let gctx = self.garden_ctx().await;
+                Ok(json!({
+                    // ⚠️ 2026-12-09：改回瘦目录。驻留工具给完整 schema，其余只给一句话 + 参数名，
+                    // 完整 schema 走 tool_schema({name})。这样不依赖任何宿主的懒加载插件。
+                    "tools": tools_list_response_with_garden(&self.agent_id, &self.layout.data_root, &gctx)
+                }))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                if !is_known_tool(name) {
+                let gctx = self.garden_ctx().await;
+                if !is_known_tool_gated(name, &gctx) {
                     Err((-32602, format!("没有这个工具：{name}")))
                 } else {
                     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    match self.dispatch_tool(name, &args).await {
-                        Ok(res) => Ok(json!({
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap_or_default() }],
-                            "structuredContent": res,
-                        })),
+                    match self.dispatch_tool_result(name, &args, &gctx).await {
+                        Ok(res) => {
+                            // ⚠️⚠️ 兼容硬点：**除了带图的花园读工具，所有工具都必须保持
+                            //    原来的「单个 text 块」返回**。多块 content 虽然合法，
+                            //    但宿主对它的渲染路径不同（有的会把多块拼成一段、
+                            //    有的逐块单独出），换掉就等于给每一个现有工具改行为。
+                            //    所以只有 `images` 非空时才走多块分支。
+                            if res.has_images() {
+                                let mut content: Vec<Value> = Vec::with_capacity(res.images.len() + 1);
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": serde_json::to_string_pretty(&res.value).unwrap_or_default(),
+                                }));
+                                for img in &res.images {
+                                    content.push(json!({
+                                        "type": "image",
+                                        "data": img.data,
+                                        "mimeType": img.mime,
+                                    }));
+                                }
+                                Ok(json!({
+                                    "content": content,
+                                    "structuredContent": res.value,
+                                }))
+                            } else {
+                                Ok(json!({
+                                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&res.value).unwrap_or_default() }],
+                                    "structuredContent": res.value,
+                                }))
+                            }
+                        }
                         Err(e) => {
                             let code = e.tool_code.unwrap_or_else(|| {
                                 if e.status.map(|s| (400..500).contains(&s)).unwrap_or(false) {
@@ -348,6 +977,119 @@ impl McpServer {
     }
 
     pub async fn dispatch_tool(&self, name: &str, args: &Value) -> Result<Value, ToolErr> {
+        let gctx = self.garden_ctx().await;
+        let res = self.dispatch_tool_result(name, args, &gctx).await?;
+        Ok(res.value)
+    }
+
+    /// 花园上下文：扫盘结果 + supervisor 报的工作区（如果有）。
+    ///
+    /// ⚠️ 为什么要问 supervisor 要 `workspacePath`：`UC_EXTENSIONS_DIR` 能把扩展根
+    ///    指到任意位置，那时路径里没有 `extensions/vr-garden/workspace` 这个固定片段，
+    ///    只能靠 supervisor 报的规范化绝对路径来判「这个会话在不在花园」。
+    ///    supervisor 没起（MCP 单跑 / 测试）就只用固定片段那条判据 —— 那是老路径，够用。
+    ///
+    /// ⚠️⚠️ **只在需要时才打这趟 HTTP**（本块自查抓到的一条性能坑）：
+    ///    固定路径片段已经命中时（正常安装形态就是这种），再问 supervisor 完全是白烧 ——
+    ///    而控制面没起时那一问要等满 1.5 秒超时。`tools/list` 是每次握手都要调的高频入口，
+    ///    为一条已经能确定的结论付 1.5 秒，代价是宿主握手可能超时、工具表直接不注册。
+    ///    所以：**片段没命中才去问**（那是「扩展被重定位」这种少数情形）。
+    pub async fn garden_ctx(&self) -> GardenCtx {
+        let mut ctx = garden::scan_cached();
+        if ctx.installed && !ctx.workspace_matches(&ctx.current_workspace) {
+            if let Some(ws) = self.garden_workspace_from_supervisor().await {
+                // 只在 supervisor 报的值看起来确实是路径时采用（防脏数据把判据带歪）。
+                if ws.contains("vr-garden") || ws.replace('\\', "/").to_lowercase().contains("/workspace") {
+                    ctx.workspace = Some(std::path::PathBuf::from(ws));
+                }
+            }
+        }
+        ctx
+    }
+
+    /// 问 supervisor 要 `vr-garden` 的 `workspacePath`。
+    ///
+    /// ⚠️ 带一个 1 秒的进程内缓存：`tools/list` 是高频调用，每次都打一趟控制面
+    ///    属于白烧（而且控制面没起时每次都要等超时，那会把 `tools/list` 拖慢到不能用）。
+    ///    ⚠️ **失败也要缓存**：控制面没起时如果只缓存成功值，那么每秒都会重试一次、
+    ///    每次都等满超时 —— 缓存空值的意义在于"这一秒内别再去撞同一堵墙"。
+    async fn garden_workspace_from_supervisor(&self) -> Option<String> {
+        let now = std::time::Instant::now();
+        {
+            let g = self.garden_ws_cache.lock().unwrap();
+            if let Some((at, val)) = g.as_ref() {
+                if now.duration_since(*at) < Duration::from_secs(1) {
+                    return val.clone();
+                }
+            }
+        }
+        let val = match self
+            .http_call(&self.control_base(), "/extensions", "GET", None, &[], 1_500)
+            .await
+        {
+            Ok(v) => v
+                .get("extensions")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|e| e.get("id").and_then(Value::as_str) == Some(crate::garden::GARDEN_EXT_ID))
+                })
+                .and_then(|e| e.get("workspacePath"))
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Err(_) => None,
+        };
+        let mut g = self.garden_ws_cache.lock().unwrap();
+        *g = Some((now, val.clone()));
+        val
+    }
+
+    /// 真正的分发。`Value` 装不下"文字 + 图片"多块，所以这里返回 [`VisibleResult`]。
+    ///
+    /// ⚠️ 除花园两条工具外，所有分支都是 `VisibleResult::json(...)`，`images` 恒空，
+    ///    最终在 `handle_rpc` 里落回与改动前完全一致的单个 text 块。
+    pub async fn dispatch_tool_result(
+        &self,
+        name: &str,
+        args: &Value,
+        gctx: &GardenCtx,
+    ) -> Result<VisibleResult, ToolErr> {
+        // ── VR 花园（块 3）─────────────────────────────────────────────────
+        // 这三条先过一道开关判断，避免未装 DLC 时被任何路径调到。
+        if name == GARDEN_READ || name == GARDEN_WRITE || name == GARDEN_POOL_WRITE {
+            if !gctx.installed {
+                return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}")));
+            }
+            if name == GARDEN_POOL_WRITE {
+                // ⚠️ 双重保险：`is_known_tool_gated` 已经拦过一道，这里再拦一次。
+                //    原因是 `dispatch_tool` 是 pub 的，别的地方可能直接按名字调进来
+                //    （测试、未来的内部调用），只靠入口那一道不够。
+                if !gctx.in_garden_workspace() {
+                    return Ok(VisibleResult::json(json!({
+                        "ok": false,
+                        "code": "not-garden-workspace",
+                        "error": format!("{GARDEN_POOL_WRITE} 只在花园工作区可用；当前工作区不在花园，请照常用 pool_write。"),
+                    })));
+                }
+                return Ok(VisibleResult::json(self.garden_pool_write_call(args).await?));
+            }
+            return if name == GARDEN_READ {
+                self.garden_read_call(args).await
+            } else {
+                self.garden_write_call(args).await
+            };
+        }
+
+        let value = self.dispatch_core_tool(name, args, gctx).await?;
+        Ok(VisibleResult::json(value))
+    }
+
+    async fn dispatch_core_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        gctx: &GardenCtx,
+    ) -> Result<Value, ToolErr> {
         match name {
             "now" => {
                 let now = Local::now();
@@ -785,12 +1527,33 @@ impl McpServer {
                 }
                 let allowed = CATALOG_MEMORY_NAMES.contains(&target)
                     || (VISIBLE_CORE_ORDER.contains(&target)
-                        && (target.starts_with("memory_") || target.starts_with("pool_") || target == "feel"));
+                        && (target.starts_with("memory_") || target.starts_with("pool_") || target == "feel"))
+                    // 花园专用收尾工具也走 memory_call 的转发口（它和 pool_write 是一族）。
+                    || (target == GARDEN_POOL_WRITE && gctx.in_garden_workspace());
                 if !allowed {
                     return Err(ToolErr::hard("bad-args", format!("memory_call 不放行 {target}")));
                 }
+                // ⚠️⚠️ 花园工作区里**真正拦掉** `pool_write`。
+                //
+                //    这不是"多此一举的通知"：说明文字（tools/list 的 description、
+                //    console_catalog 的 brief）只能影响模型的判断，模型仍可能照着
+                //    旧习惯直接调 pool_write。那一下如果不拦，VR 里的对话就会落到
+                //    办公室口径的竞争档里、也不带来源标记 —— 蓝图 §一.6 要的
+                //    「自动打标签」就整个落空。所以这里是**最后一道真拦截**。
+                //
+                //    ⚠️ 拦的只有 pool_write 一条。所有**读**记忆的工具
+                //    （memory_search / memory_get / pool_search / memory_list …）
+                //    一个字都不动 —— 蓝图明确「不改读取权限」。
+                if target == "pool_write" && gctx.in_garden_workspace() {
+                    return Err(ToolErr::hard(
+                        "garden-use-garden-pool-write",
+                        format!(
+                            "当前在 VR 花园工作区，pool_write 已屏蔽。请改用 {GARDEN_POOL_WRITE}（参数与 pool_write 完全一致，MCP 会自动加上「来自 VR 空间」的来源标记）。"
+                        ),
+                    ));
+                }
                 let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-                Box::pin(self.dispatch_tool(target, &inner_args)).await
+                Box::pin(self.dispatch_core_tool(target, &inner_args, gctx)).await
             }
             "office_members" => {
                 let caller = if self.agent_id.is_empty() { "boss" } else { &self.agent_id };
@@ -832,9 +1595,10 @@ impl McpServer {
                     if recipient.is_empty() || reply_text.is_empty() {
                         return Ok(json!({ "ok": false, "code": "invalid-arguments", "error": "请填写收件人 to 和正文 text" }));
                     }
-                    return Box::pin(self.dispatch_tool(
+                    return Box::pin(self.dispatch_core_tool(
                         "office_send",
                         &json!({ "to": [recipient], "type": "chat.message", "data": { "text": reply_text } }),
+                        gctx,
                     ))
                     .await;
                 }
@@ -912,9 +1676,10 @@ impl McpServer {
                 let header = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let body_text = if header.is_empty() { dest_str.clone() } else { format!("{header}\n{dest_str}") };
                 let mtype = args.get("type").and_then(|v| v.as_str()).unwrap_or("chat.message");
-                let mut r = Box::pin(self.dispatch_tool(
+                let mut r = Box::pin(self.dispatch_core_tool(
                     "office_send",
                     &json!({ "to": to, "type": mtype, "data": { "text": body_text } }),
+                    gctx,
                 ))
                 .await?;
                 r["image"] = json!({ "path": dest_str, "bytes": bytes.len(), "ext": ext });
@@ -1113,7 +1878,9 @@ impl McpServer {
             }
             "console_catalog" => {
                 let group = args.get("group").and_then(|v| v.as_str());
-                catalog_response(group, &self.layout.data_root)
+                // ⚠️ 走带花园上下文的版本：花园工作区里 `pool_write` 那条 brief 要换成
+                //    「请改用 garden_pool_write」。未装 DLC 时输出与改动前逐字一致。
+                catalog_response_with_garden(group, &self.layout.data_root, gctx)
                     .map_err(|(code, msg)| ToolErr::hard(&code, msg))
             }
             TOOL_SCHEMA_NAME => {
@@ -1121,23 +1888,26 @@ impl McpServer {
                 let want = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if want.is_empty() {
                     // 不传名字：列出全部工具名 + 是否驻留，方便模型知道有什么
-                    let names: Vec<Value> = tools_list_response(&self.agent_id, &self.layout.data_root)
-                        .iter()
-                        .map(|t| {
-                            let n = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            json!({
-                                "name": n,
-                                "resident": RESIDENT_TOOLS.contains(&n),
+                    let names: Vec<Value> =
+                        tools_list_response_with_garden(&self.agent_id, &self.layout.data_root, gctx)
+                            .iter()
+                            .map(|t| {
+                                let n = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                json!({
+                                    "name": n,
+                                    "resident": RESIDENT_TOOLS.contains(&n),
+                                })
                             })
-                        })
-                        .collect();
+                            .collect();
                     return Ok(json!({
                         "ok": true,
                         "tools": names,
                         "note": "resident=true 的工具在 tools/list 里就带完整 schema；其余的用 tool_schema({name}) 查。",
                     }));
                 }
-                let Some(def) = full_tool_def(&self.agent_id, &self.layout.data_root, want) else {
+                let Some(def) =
+                    full_tool_def_with_garden(&self.agent_id, &self.layout.data_root, gctx, want)
+                else {
                     return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{want}")));
                 };
                 Ok(json!({
@@ -1176,11 +1946,22 @@ impl McpServer {
                 } else {
                     format!("http://{host_port}")
                 };
-                let body = json!({
+                // ⚠️ 2026-12-13（猫猫审查）：必须透传 purpose。
+                //    宿主的 `/console/switch-session` 已经支持按 purpose 换会话了，
+                //    但 MCP 这一层不带，就等于整条链断在这里：花园满上下文时调
+                //    `console_switch_session` 换出来的是**办公室那条绑定**的会话。
+                //    ⚠️ 缺省不传（不是显式 "office"）：三宿主都把"没有这个字段"当 office，
+                //       少塞一个字段就少一处可能与旧调用方不一致的地方。
+                let mut body = json!({
                     "agentId": self.agent_id,
                     "workspace": args.get("workspace").and_then(|v| v.as_str()).unwrap_or(""),
                     "fromSessionId": args.get("fromSessionId").and_then(|v| v.as_str()).unwrap_or(""),
                 });
+                if let Some(p) = args.get("purpose").and_then(|v| v.as_str()).map(str::trim) {
+                    if !p.is_empty() {
+                        body["purpose"] = json!(p);
+                    }
+                }
                 match self
                     .http_call(&base, "/console/switch-session", "POST", Some(body), &[("x-console-internal", tok)], 30000)
                     .await

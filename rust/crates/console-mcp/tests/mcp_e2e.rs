@@ -15,7 +15,26 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e() {
+    // ⚠️⚠️ 2026-12-13（块 3）：先把扩展根指到一个**空的临时目录**。
+    //
+    //    这条测试断言的「tools/list 只应比常驻表多一个 tool_schema」是**未装 VR 花园**
+    //    时的公开版行为。而它一旦在真实仓库里跑（`cargo test` 的常态），
+    //    `<仓库根>/extensions/vr-garden/extension.json` 就在盘上，扫描会发现「已安装」，
+    //    于是工具表多出 garden_read / garden_write —— 断言随机器上装没装扩展而变，
+    //    那是测试脆弱性的根源，不是这条测试要验的东西。
+    //
+    //    所以显式钉死一个空扩展根：这条测试从此与「机器上装了什么」无关。
+    //    花园已安装/未安装两种情况由 `tests/garden_tools.rs` 专门覆盖。
+    //
+    //    ⚠️ `UC_EXTENSIONS_DIR` 是进程级变量：本文件只有这一个测试函数，
+    //    不会与别的测试抢同一个变量（这也是这个 e2e 写成单函数的原因）。
     let tmp = TempDir::new().unwrap();
+    let empty_ext_root = tmp.path().join("no-extensions-here");
+    std::fs::create_dir_all(&empty_ext_root).unwrap();
+    std::env::set_var("UC_EXTENSIONS_DIR", &empty_ext_root);
+    // 顺便把当前工作区钉到非花园目录：万一将来有别的路径判据，这条测试也不该漂。
+    std::env::set_var("CONSOLE_WORKSPACE", tmp.path().join("office-ws"));
+
     let data_root = tmp.path().join("local").join("data");
     let models_root = tmp.path().join("local").join("models");
     let layout = LocalLayout::from_roots(tmp.path().to_path_buf(), data_root.clone(), models_root);

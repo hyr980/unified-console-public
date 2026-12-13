@@ -17,10 +17,14 @@ import crypto from 'node:crypto'
 // 身份正本：id 从宿主进程名推导（2026-11-17 用户定，见该文件头）
 import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
 // 收尾提醒的判据与文案全在 lib/reminder.js（那份是从 3.0 移植的，文件头有完整出处）
+// ⭐ 2026-12-13：多了 `reminderTextFor` / `idleWrapupPromptTextFor` —— 按工作区
+//    分流到"花园口径"的文案（花园工作区专用），office 那两句原封不动。
+//    ⚠️ 本文件现在**只调 `*For` 这两个**（它们内部才调 `reminderText` / `idleWrapupPromptText`），
+//    所以不再单独 import 后者 —— 留着未使用的名字会让读者以为这里还有直接调用点。
 import {
   REMINDER_DEFAULTS, DEFAULT_IDLE_WRAPUP_EXCLUDES, classifyMemoryTool,
-  newRoundState, sessionKeyOf, settleRound, reminderText,
-  isIdleWrapupExcluded, idleWrapupPromptText,
+  newRoundState, sessionKeyOf, settleRound, reminderTextFor,
+  isIdleWrapupExcluded, idleWrapupPromptTextFor,
 } from './reminder.js'
 // B 站私信自动交接的判据（`docs/B站私信自动交接/README.md`），纯函数，接线在本文件
 import {
@@ -1309,7 +1313,19 @@ export function apply(ctx, rawConfig) {
       if (!key) return ''
       const b = remStates.get(key)
       if (!b) return ''
-      return reminderText(b.pending)
+      // ⭐ 2026-12-13（花园接入）：花园工作区要换成花园口径的文案（催"花园专用收尾工具"，
+      //    而不是 `pool_write` 那套办公室口径 —— 否则花园会话会把结论记进办公室竞争档）。
+      //
+      // ⚠️ 这里**只能同步取工作区**（本函数是 `systemPrompt.context` 的 text 回调，必须同步返回
+      //    字符串，不能 await），所以挑的来源是这两个，顺序也就固定了：
+      //      ① `b.idle.workspace` —— 空闲收尾那条线已经算好并存下来的工作区，最贴近、零成本；
+      //      ② `sessionCwd(b.idle.sessionId)` —— 同步读会话记录的 cwd（不查网络），
+      //         给"空闲状态还没武装过、但会话记录里已经有 cwd"的情况兜底。
+      //    ⚠️ 故意**不**调 `resolveWorkspace()`：它内部可能发一次 `/bindings`（4s 超时），
+      //       而这里每轮组装提示词都会被调用 —— 同步回调里挂网络请求等于把对话卡住。
+      //    两路都拿不到（ws 为空）⇒ `reminderTextFor` 走 office 原文案，与改动前完全一致。
+      const ws = (b.idle && b.idle.workspace) || sessionCwd(b.idle && b.idle.sessionId) || ''
+      return reminderTextFor(ws, b.pending)
     } catch { return '' }
   }
 
@@ -1385,7 +1401,13 @@ export function apply(ctx, rawConfig) {
           requestId: `console-idle-wrapup-${idle.sessionId}-${idle.lastActiveAt}`,
           sessionId: idle.sessionId,
           mode: 'queue',
-          content: [{ type: 'text', text: idleWrapupPromptText() }],
+          // ⭐ 2026-12-13（花园接入）：这里用**上面已经算好的 `ws`**（就是刚拿来判
+          //    `isIdleWrapupExcluded` 的那个工作区）分流文案 —— 它已经过两路兜底
+          //    （`idle.workspace` → `resolveWorkspace(...).cwd`），是本循环里唯一
+          //    权威的工作区来源，不必再算一次。
+          //    `ws` 为空 / 不是花园 ⇒ `idleWrapupPromptTextFor` 原样返回旧文案，
+          //    与改动前的 `idleWrapupPromptText()` 逐字节一致。
+          content: [{ type: 'text', text: idleWrapupPromptTextFor(ws) }],
           clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         }, AbortSignal.timeout(15000))
         remindDiag('idle_wrapup_sent', { key, sessionId: idle.sessionId, workspace: ws || null })
@@ -1519,15 +1541,41 @@ export function apply(ctx, rawConfig) {
    * ⚠️ 所以退一步用**绑定记录里的 workspace**：那是用户自己点出来的、也正是"这个会话
    *    现在归属哪个工作区"的权威记录（`console_bind_session` 写的就是它）。
    *    两路都拿不到才拒绝 —— 那时确实没有任何依据。
+   *
+   * ⭐ 2026-12-13（花园接入）：同一个 agent 现在会**同时**有 office 和 garden 两条绑定。
+   *    原来第二路写死 `purpose === 'office'` ⇒ 一个 garden 会话在拿不到 cwd 时，
+   *    会被算成**办公室工作区**，于是换会话开到办公室那边去（串线）。
+   *    ⇒ 第二路改成三段，从精确到兜底：
+   *      ① **该 purpose 的绑定正好就是这条会话** ⇒ 用它（最精确；也保证 office 换会话
+   *         在极端情况下（同一会话被绑了两个 purpose）仍然取 office 那条，与改动前一致）；
+   *      ② 否则按会话 id 认出它属于哪条绑定（任何 purpose）⇒ 用它自己的 workspace
+   *         （garden 会话拿 garden 的）；
+   *      ③ 都认不出 ⇒ 与改动前一模一样用 office 那条，旧调用方行为不变。
+   *
+   * @param {string} sessionId 会话 id；传空串时只能走第 ③ 段的 office 兜底（旧行为）
+   * @param {string} [purpose] 想为哪个用途解析工作区（缺省 office）
+   * @returns {Promise<{cwd: string, from: string}>}
    */
-  async function resolveWorkspace(sessionId) {
+  async function resolveWorkspace(sessionId, purpose) {
     const direct = sessionCwd(sessionId)
     if (direct) return { cwd: direct, from: 'session' }
     try {
       const r = await call('/bindings', { timeoutMs: 4000 })
       const list = (r.data && r.data.bindings) || []
+      const sid = String(sessionId || '')
+      const want = String(purpose || '').trim() || 'office'
+      const wsOf = (x) => (x && typeof x.workspace === 'string' ? x.workspace : '')
+      if (sid) {
+        // ① 精确：该 purpose 的绑定就是这条会话
+        const exact = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === want && String(x.sessionId || '') === sid)
+        if (wsOf(exact)) return { cwd: wsOf(exact), from: 'binding' }
+        // ② 这条会话自己的绑定（任何 purpose）
+        const own = list.find((x) => x && x.agentId === cfg.agentId && String(x.sessionId || '') === sid)
+        if (wsOf(own)) return { cwd: wsOf(own), from: 'binding' }
+      }
+      // ③ 认不出来（或没给 sessionId）⇒ 和改动前一样用 office 那条
       const b = list.find((x) => x && x.agentId === cfg.agentId && x.purpose === 'office')
-      const ws = b && typeof b.workspace === 'string' ? b.workspace : ''
+      const ws = wsOf(b)
       if (ws) return { cwd: ws, from: 'binding' }
     } catch { /* 读不到就当没有 */ }
     return { cwd: '', from: '' }
@@ -1626,6 +1674,27 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * 换会话的**幂等键**：`purpose` + `fromSessionId`。
+   *
+   * ⭐ 2026-12-13 加（花园接入）：同一个 agent 现在能同时有 office 与 garden 两条绑定，
+   *    而这两个 Map（`st.switchState.done` / `st.switchState.inflight`）原来只用
+   *    `fromSessionId` 当键。于是：
+   *      · office 刚换成功 ⇒ garden 用同一个 from 来换 ⇒ 直接命中"已换过"的缓存，
+   *        回一个 **office 的 sessionId** 说"这个会话已经换过了"——花园那边就等于串线了；
+   *      · 反过来 garden 在途时，office 的请求会被 `switch-in-progress` 挡掉。
+   *    ⇒ 键里带上 purpose。**office 不加前缀**（键与改动前逐字节相同），
+   *      这样老调用方的去重口径、甚至进程内已经存在的缓存键都还能对上。
+   *
+   * @param {string} purpose 缺省 office
+   * @param {string} fromSessionId
+   */
+  const switchKey = (purpose, fromSessionId) => {
+    const base = String(fromSessionId || '') || '(no-from)'
+    const p = String(purpose || '').trim() || 'office'
+    return p === 'office' ? base : `${p}:${base}`
+  }
+
+  /**
    * 换会话：开一个新的、投固定开场。**不绑办公室**。
    *
    * ⚠️ 这是 README §2 的第 2、3 步（第 1 步写交接是 Agent 自己做的，插件不管）。
@@ -1644,16 +1713,32 @@ export function apply(ctx, rawConfig) {
    *
    * @returns {Promise<{ok: boolean, sessionId?: string, workspace?: string, steps?: object, error?: string}>}
    */
-  async function switchSession({ fromSessionId, workspace }) {
+  async function switchSession({ fromSessionId, workspace, purpose }) {
     const sc = ctx.get('sessionController')
     if (!sc || typeof sc.create !== 'function') {
       return { ok: false, error: 'no-session-controller：宿主没提供 sessionController.create，开不了新会话' }
     }
 
+    // ⚠️⚠️ 2026-12-13 修（猫猫复审抓到的 2 行洞）：purpose 必须在这里**归一化一次**
+    //    并显式传下去。
+    //
+    //    原来 `doSwitchSession({ sc, fromSessionId, workspace })` 漏传了它 ⇒
+    //    `doSwitchSession` 里的 purpose 恒为 `undefined`，后果不止花园那边：
+    //      · `purpose === 'office'` 恒为 false ⇒ **office 换会话也不再累加
+    //        `st.biliAuto.switches`**（老功能被这行洞带坏）
+    //      · `next` 话术拼出"这一条是 undefined 用途的换会话"
+    //      · 回执里多塞一个 `purpose: undefined`（对宿主/JSON 都是脏值）
+    //      · garden 的幂等键（`switchKey`）退化成 office 的键 ⇒ 两条绑定共用幂等位
+    //    归一化口径与三宿主一致：空/未传 ⇒ 'office'（旧调用方行为与改动前完全一致）。
+    const wantPurpose = String(purpose || '').trim() || 'office'
+
     // ── 防重 / 幂等（修复方案第 7 块「按一次换会话请求做幂等，重复调用返回同一结果」）──
     // ⚠️ 原来这里一条防护都没有：MCP 层连点两次 = 两次 sc.create() = **开两个会话**。
     const ss = st.switchState
-    const fromKey = String(fromSessionId || '') || '(no-from)'
+    // ⭐ 2026-12-13：幂等键带上 purpose（见 `switchKey` 的注释）。
+    //    office 的键与改动前**逐字节相同**（`switchKey` 对 office 不加前缀），
+    //    所以老调用方的去重口径一点没变。
+    const fromKey = switchKey(wantPurpose, fromSessionId)
     const now = Date.now()
 
     // ① 已经换成功过 ⇒ 直接回同一个结果（幂等）
@@ -1730,7 +1815,7 @@ export function apply(ctx, rawConfig) {
     ss.inflightAt = now
 
     try {
-      return await doSwitchSession({ sc, fromSessionId, workspace })
+      return await doSwitchSession({ sc, fromSessionId, workspace, purpose: wantPurpose })
     } finally {
       // ⚠️ 只清自己那一把锁（并发被挡的那次不会走到这里）
       if (ss.inflight === fromKey) { ss.inflight = null; ss.inflightAt = 0 }
@@ -1741,12 +1826,24 @@ export function apply(ctx, rawConfig) {
    * 真正的换会话动作（不含防重）。
    * 拆出来是为了让 `switchSession` 的锁/幂等逻辑能包住它而不被 return 语句绕开。
    */
-  async function doSwitchSession({ sc, fromSessionId, workspace }) {
+  async function doSwitchSession({ sc, fromSessionId, workspace, purpose }) {
     const ss = st.switchState
-    const fromKey = String(fromSessionId || '') || '(no-from)'
-    const resolved = String(workspace || '') ? { cwd: String(workspace), from: 'arg' } : await resolveWorkspace(fromSessionId)
+    // ⚠️ 2026-12-13：这里**再归一化一次**，不是重复劳动 —— 本函数也可能被别处直接调用，
+    //    不能指望每个调用方都记得归一化。口径与 `switchSession` 入口一致。
+    //    （猫猫复审的原话：两个入口统一归一化，别只堵一处。）
+    const wantPurpose = String(purpose || '').trim() || 'office'
+    // ⚠️ 必须与 `switchSession` 用**同一个** `switchKey`（purpose + from），
+    //    否则写进去的幂等键和查的键各算各的，等于没做幂等。
+    const fromKey = switchKey(wantPurpose, fromSessionId)
+    // ⚠️ `resolveWorkspace` 的第二参是**用途**：garden 换会话拿不到 session cwd 时，
+    //    必须去认它自己那条 garden 绑定的工作区，不能落到办公室那条（否则花园会话
+    //    会被开到办公室目录里）。缺省 office ⇒ 老调用方取到的工作区与改动前一致。
+    const resolved = String(workspace || '') ? { cwd: String(workspace), from: 'arg' } : await resolveWorkspace(fromSessionId, wantPurpose)
     const cwd = resolved.cwd
     if (!cwd) {
+      // ⚠️ 文案保持与改动前**一字不差**（向后兼容：调用方/测试可能按这句匹配）。
+      //    它现在对 garden 也成立 —— `resolveWorkspace` 认的是"这条会话自己的绑定"，
+      //    只是措辞里还留着"办公室"（历史包袱，不改，免得动到既有判据）。
       return { ok: false, error: 'no-workspace：会话记录和办公室绑定里都没有工作区。请在调用时显式给 workspace，否则新会话不知道该开在哪' }
     }
     const steps = { created: false, prompted: false }
@@ -1781,6 +1878,11 @@ export function apply(ctx, rawConfig) {
 
     // ③ 只**上报**新会话（登记，让控制面认识它）；**不绑 office** —— 那一步归新会话自己。
     //    ⚠️ 上报失败不拦：新会话自己绑的时候也会顺手报一次（`console_bind_session` 走同一条路）。
+    //
+    //    ⭐⭐ 这一句就是「garden 换会话不会动 office 绑定」的依据之一（2026-12-13 复核）：
+    //       整个换会话链路里**没有任何一次写绑定**（`/bindings` 只被 GET 读）。
+    //       `reportSession` 打的是 `POST /sessions`（登记会话），不是 `/bindings`（写绑定）。
+    //       ⇒ 无论 purpose 是 office 还是 garden，这里都不可能覆盖/清掉任何一条绑定。
     try {
       await reportSession(sessionId, 'auto-switch')
       steps.reported = true
@@ -1788,7 +1890,10 @@ export function apply(ctx, rawConfig) {
       steps.reportError = String((e && e.message) || e)
     }
 
-    st.biliAuto.switches += 1
+    // ⚠️ 2026-12-13（猫猫审查）：这个计数是 **B 站自动交接链** 的计数，只跟办公室有关。
+    //    garden 换一次会话把办公室的连续计数也 +1，会让下一次自动交接的标签打成"第 2 次"，
+    //    而实际办公室只换过一次。⇒ 只对 office 累加（与 Antigravity/Codex 两侧口径一致）。
+    if (wantPurpose === 'office') st.biliAuto.switches += 1
     const ok = steps.created && steps.prompted
     // ⚠️ 2026-12-05：只在"真换成了"（会话开了、开场也投了）才记幂等 ——
     //    半成品（开了但开场没投）不记，否则重试会被当成"已完成"直接回同一个结果，
@@ -1803,9 +1908,18 @@ export function apply(ctx, rawConfig) {
     }
     return {
       ok, sessionId, workspace: cwd, workspaceFrom: resolved.from, steps,
-      // ⚠️ 这句是给调用方（Agent）看的下一步，不是给人看的报错
+      // ⚠️ 只在非 office 时多回一格 `purpose` —— office 的回执字段保持与改动前一致
+      //    （MCP 那层按字段名解析，能不增就不增）。
+      ...(wantPurpose === 'office' ? {} : { purpose: wantPurpose }),
+      // ⚠️ 这句是给调用方（Agent）看的下一步，不是给人看的报错。
+      //    ⚠️ 2026-12-13（猫猫审查）：必须像 Antigravity/Codex 那样按 purpose 分流 ——
+      //    花园换会话若还说"办公室还没绑过去"，会把花园会话引去绑 office（串线），
+      //    而它该绑的是 garden。office 那句一字不改。
       next: ok
-        ? `新会话 ${sessionId} 已开在 ${cwd}，开场已投。办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。`
+        ? (wantPurpose === 'office'
+          ? `新会话 ${sessionId} 已开在 ${cwd}，开场已投。办公室还没绑过去——那是新会话读完交接后自己做的（README §2 第 5 步）。`
+          // 花园这条**不提任何绑定**：本链路不写绑定，绑定归新会话自己按 purpose 决定。
+          : `新会话 ${sessionId} 已开在 ${cwd}，开场已投。这一条是 ${wantPurpose} 用途的换会话，办公室绑定没有被动过；新会话的 ${wantPurpose} 绑定由它自己（按 ${wantPurpose} 用途）去绑。`)
         : undefined,
       ...(ok ? {} : { error: `部分步骤失败：${JSON.stringify(steps)}` }),
     }
@@ -1847,6 +1961,13 @@ export function apply(ctx, rawConfig) {
    */
   let maintInflight = null
   let unboundMaintenanceSession = null
+  /**
+   * 当前这一轮维护投递的取消令牌（`{ cancelled, owner }`）。
+   * ⚠️ 2026-12-13（M2）：`cancelled` 由 80 秒硬超时置位，循环每条投递前检查。
+   *    这是"超时之后别再往会话里塞东西"的唯一开关 —— 光靠 Promise.race 只结束外层，
+   *    底层循环是停不下来的。
+   */
+  let maintRound = null
 
   /**
    * 维护链路的诊断落盘。
@@ -1865,10 +1986,77 @@ export function apply(ctx, rawConfig) {
     const home = process.env.DSH_HOME
     return home ? path.join(home, 'console-host', 'maint-diag.jsonl') : null
   })()
+
+  /**
+   * 诊断目录**只建一次**。
+   * ⚠️ 2026-12-13（UC 0.1.1 审查 L2）：原来每条记录都 `fs.mkdirSync(..., {recursive:true})`，
+   *    而这条链路默认每 60 秒跑一轮、每轮写 3~5 条 ⇒ 一小时几百次同步建目录调用，
+   *    全在插件主线程上。目录不会自己消失，建一次就够。
+   *    建失败不抛（盘满/权限问题不该让维护链路陪葬），`maintDiag` 里写文件那步也会兜。
+   */
+  let maintDiagDirReady = false
+  function ensureMaintDiagDir() {
+    if (maintDiagDirReady || !maintDiagFile) return
+    try {
+      fs.mkdirSync(path.dirname(maintDiagFile), { recursive: true })
+      maintDiagDirReady = true
+    } catch {
+      /* 建不出来就算了 —— 下次写文件时还会再试一次，且失败不影响投递 */
+    }
+  }
+
+  /** 诊断文件体积上限：超过就轮转成 `.old`（只留一代，够排查用）。 */
+  const MAINT_DIAG_MAX_BYTES = 2 * 1024 * 1024
+
+  /**
+   * ⚠️ 2026-12-13（L2）：体积轮转。
+   *    这条文件原来只增不减，长期挂机会一直涨（每轮至少一条 `claimed` 带 300 字符 bodyHead）。
+   *    检查时机放在 run_maintenance 里"即将写一条"之前，代价是一次 `statSync`，
+   *    比"每轮多写一条"便宜。轮转策略是最朴素的"改名顶掉上一代"：
+   *      `maint-diag.jsonl` → `maint-diag.jsonl.old`（旧的 .old 直接被覆盖）
+   *    ⇒ 最多占 2 份 = 约 4MB，且永远保留**最近**那一段，这是排查最需要的部分。
+   */
+  function rotateMaintDiagIfNeeded() {
+    if (!maintDiagFile) return
+    try {
+      const st = fs.statSync(maintDiagFile)
+      if (st.size < MAINT_DIAG_MAX_BYTES) return
+      const old = `${maintDiagFile}.old`
+      try { fs.rmSync(old, { force: true }) } catch { /* 删不掉就尝试直接覆盖写 */ }
+      fs.renameSync(maintDiagFile, old)
+    } catch {
+      /* 文件还不存在 / 改名失败：都不影响主流程，下一轮再试 */
+    }
+  }
+
+  /**
+   * 空轮询降频的状态记忆。
+   *
+   * ⚠️ 2026-12-13（L2）：正常空轮询（`count === 0` + HTTP 200）原来是**每轮必写一条**，
+   *    一小时 60 条、一天 1440 条，而内容几乎完全一样（status 200 / count 0 / 同 URL）。
+   *    真正需要留痕的是**状态变化**：从"领到东西"变回"领不到"、
+   *    或 HTTP 状态码变了 —— 那才是"链路是不是断了"的证据。
+   *    ⇒ 空轮询只在首次、以及从非空转空时写一条；持续空就静默。
+   */
+  let maintDiagLastEmpty = null   // null=还没写过；true=上次是空轮询
+
   function maintDiag(tag, extra) {
     if (!maintDiagFile) return
     try {
-      fs.mkdirSync(path.dirname(maintDiagFile), { recursive: true })
+      // ① 空轮询降频：只有"第一次空"和"从有到无"这两种值得记。
+      //    ⚠️ 判断放在这里而不是调用点，是为了让所有 `claimed` 记录口径一致 ——
+      //       分散到调用点就会出现"这个分支降频了、那个没降"。
+      if (tag === 'claimed') {
+        const isEmpty = Number(extra && extra.count) === 0 && Number(extra && extra.status) === 200
+        if (isEmpty && maintDiagLastEmpty === true) return    // 持续空：静默
+        maintDiagLastEmpty = isEmpty
+      } else if (tag === 'deliver-start' || tag === 'receipt-result') {
+        // 有活干就说明不空了，下一轮从非空转空时该留一条
+        if (tag === 'deliver-start') maintDiagLastEmpty = false
+      }
+
+      ensureMaintDiagDir()
+      rotateMaintDiagIfNeeded()
       fs.appendFileSync(
         maintDiagFile,
         JSON.stringify({ at: new Date().toISOString(), tag, ...(extra || {}) }) + '\n',
@@ -1897,6 +2085,44 @@ export function apply(ctx, rawConfig) {
   const MAINT_INFLIGHT_MAX_MS = 90_000
   let maintInflightAt = 0
 
+  /**
+   * 带**可清理定时器**的超时包装。
+   *
+   * ⚠️⚠️ 2026-12-13 加（UC 0.1.1 审查 M2）：原来三处都是裸 `new Promise((_, reject) =>
+   *    setTimeout(...).unref?.())` —— `unref()` 只保证"这个定时器不挡进程退出"，
+   *    **它不会因为 work 先返回而消失**。于是每次正常投递都会留下一个还活着的定时器，
+   *    60 秒一轮、每轮几条通知，这些定时器会一直累积到各自到期才释放。
+   *
+   *    这条比"内存涨一点"更严重的后果是：`setTimeout` 回调里如果拿着旧的闭包
+   *    （比如旧的 `unboundMaintenanceSession` 引用），到点触发时改的是早就过期的状态。
+   *
+   *    修法：`finally` 里无条件 `clearTimeout` —— 无论 work 成功、失败还是超时，
+   *    定时器都在这一刻被收掉。三处（guard / sc.create / sc.prompt）统一走这一个函数。
+   *
+   * @param {Promise} work 真正的工作
+   * @param {number} ms 超时毫秒
+   * @param {string} reason 超时时的错误消息
+   * @param {Function} [onTimeout] 超时瞬间的钩子（用来置取消标志）
+   */
+  async function withDeadline(work, ms, reason, onTimeout) {
+    let timer = null
+    try {
+      return await Promise.race([
+        work,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            try { if (typeof onTimeout === 'function') onTimeout() } catch { /* 钩子失败不影响超时本身 */ }
+            reject(new Error(reason))
+          }, ms)
+          // 仍然 unref：不挡进程退出（但这**不是**清理手段，清理在 finally）
+          if (typeof timer.unref === 'function') timer.unref()
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   function pullMaintenanceNotices() {
     const now = Date.now()
     if (maintInflight) {
@@ -1904,19 +2130,31 @@ export function apply(ctx, rawConfig) {
       if (now - maintInflightAt < MAINT_INFLIGHT_MAX_MS) return maintInflight
       // 超过上限还没结束 ⇒ 认为它卡死了，丢弃引用、开新一轮
       warn('维护轮询上一轮超过', MAINT_INFLIGHT_MAX_MS, 'ms 未结束，丢弃并重开')
+      // ⚠️ 2026-12-13（M2）：丢弃引用时要**同时叫停那一轮**，否则它会在后台
+      //    继续跑 `for (const n of pending)` 循环 —— 与新一轮并发投递，
+      //    两边一起改 `unboundMaintenanceSession`，往同一个维护会话交错塞消息。
+      if (maintRound && maintRound.owner === maintInflight) maintRound.cancelled = true
       maintInflight = null
     }
     maintInflightAt = now
-    // ⚠️ 整轮再套一层硬超时：即使内部某个 await 卡住（宿主的 sc.create / sc.prompt
-    //    不理会 AbortSignal 的情况实测出现过），这一轮也必须在 80 秒内结束，
-    //    否则下一个 60 秒周期又会被上面那段"卡死"逻辑判定重开，日志会刷屏。
-    const work = doPullMaintenanceNotices()
-    const guard = new Promise((resolve) => {
-      const t = setTimeout(() => resolve({ ok: false, reason: 'maintenance-round-timeout' }), 80_000)
-      if (typeof t.unref === 'function') t.unref()
-    })
+
+    // ⚠️⚠️ 2026-12-13 加（UC 0.1.1 审查 M2 的核心）：**取消令牌**。
+    //
+    //    原来 `Promise.race([work, guard])` 在 80 秒超时后只结束外层、清空
+    //    `maintInflight`，而 `work`（`doPullMaintenanceNotices`）**仍在后台继续跑**
+    //    `for (const n of pending)`。单轮 limit 是 20 条、每条 sc.prompt 最长 20 秒 +
+    //    回执 6 秒 ⇒ 最坏一轮能跑几分钟。而下一轮 60 秒轮询照常启动
+    //    ⇒ 两轮并发，共享修改 `unboundMaintenanceSession`、向同一个维护会话交错投递。
+    //    现象是"同一件事投两遍""会话里两条不相干的提示词交叉"。
+    //
+    //    修法：这一轮带一个 `cancelled` 标志，超时时置位；底层循环**每条投递前检查**
+    //    并提前中止。已经发出去的回执照常发（不回执会让后端无限重试）。
+    const round = { cancelled: false, owner: null }
+    maintRound = round
+
+    const work = doPullMaintenanceNotices(round)
     let mine = null
-    mine = Promise.race([work, guard])
+    mine = withDeadline(work, 80_000, 'maintenance-round-timeout', () => { round.cancelled = true })
       .catch((e) => {
         warn('维护轮询异常：', String((e && e.message) || e))
         return { ok: false, reason: String((e && e.message) || e) }
@@ -1924,12 +2162,18 @@ export function apply(ctx, rawConfig) {
       .finally(() => {
         // ⚠️ 只清自己这一轮的引用：若已被新的轮次接手，别把它的引用清掉。
         if (maintInflight === mine) maintInflight = null
+        if (maintRound === round) maintRound = null
       })
+    round.owner = mine
     maintInflight = mine
     return maintInflight
   }
 
-  async function doPullMaintenanceNotices() {
+  async function doPullMaintenanceNotices(round = null) {
+    // ⚠️ 2026-12-13（M2）：这一轮的取消令牌。`round` 为 null 时（老调用方/测试直接调）
+    //    造一个永不取消的哑令牌，行为与改动前一致。
+    const rnd = round || { cancelled: false }
+    const isCancelled = () => rnd.cancelled === true
     if (cfg.maintenanceWorkspace === false) return { ok: false, reason: 'disabled' }
     const defaultMaintDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../local/maintenance')
     const maintWorkspace = (typeof cfg.maintenanceWorkspace === 'string' && cfg.maintenanceWorkspace.trim())
@@ -1946,7 +2190,12 @@ export function apply(ctx, rawConfig) {
       const r = await fetch(`${mb}/tasks/notify/claim`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ owner: cfg.agentId, limit: 20 }),
+        // ⚠️ 2026-12-13（M2）：单轮领取上限 20 → 5。
+        //    20 条 × 每条最坏 26 秒（prompt 20s + 回执 6s）远超整轮 80 秒上限，
+        //    必然出现"超时了但循环还在跑"。5 条 × 26s = 130s 仍可能超，
+        //    但配合下面的取消令牌，超时后能立刻停手（剩下一轮再领）。
+        //    要放大得先改整轮上限，两个数字是一对。
+        body: JSON.stringify({ owner: cfg.agentId, limit: 5 }),
         signal: AbortSignal.timeout(8000),
       })
       let j = null
@@ -2022,12 +2271,11 @@ export function apply(ctx, rawConfig) {
             // ⚠️ 2026-12-12：`sc.create` 同样加硬超时。它会拉起一个真会话，
             //    宿主忙或磁盘慢时可能很久不返回；没有超时就会把整轮投递吊死，
             //    连带所有回执都发不出去（现象与 prompt 挂住完全一样）。
-            const made = await Promise.race([
+            const made = await withDeadline(
               sc.create({ cwd: maintWorkspace }),
-              new Promise((_, reject) =>
-                setTimeout(() => reject(new Error('create-session-timeout-30s')), 30000).unref?.(),
-              ),
-            ])
+              30000,
+              'create-session-timeout-30s',
+            )
             const id = made?.sessionId || made?.session?.id || made?.id
             if (typeof id !== 'string' || !id) throw new Error('create-returned-no-session')
             unboundMaintenanceSession = id
@@ -2118,6 +2366,18 @@ export function apply(ctx, rawConfig) {
       let deliveryError = targetErr
       maintDiag('deliver-start', { pending: pending.length, target, targetErr })
       for (const n of pending) {
+        // ⚠️⚠️ 2026-12-13（M2）：每条投递**之前**先看这一轮是否已被叫停。
+        //
+        //    80 秒硬超时只结束外层 Promise，底层这个循环是停不下来的 ——
+        //    不停就会与下一轮并发，两边一起改 `unboundMaintenanceSession`、
+        //    往同一个维护会话交错塞提示词。
+        //    ⇒ 超时后立刻停手：剩下的通知**不回执**（不回执 = 没投，后端会重领），
+        //      让下一轮干净地接过去。这比"投一半又并发一轮"明确得多。
+        //    ⚠️ 已经发出去的那几条回执照常发（在循环体后半段，不在这里）。
+        if (isCancelled()) {
+          maintDiag('deliver-cancelled', { remaining: pending.length - delivered, target })
+          break
+        }
         // ⚠️ 2026-12-12 实撞：`renderMaintPrompt` 若抛异常，循环会整个中断，
         //    后面所有通知的回执都发不出去 ⇒ 后端看到 attempts=0（等于"从没试过"），
         //    于是无限重试。这里兜住，渲染失败也要走完回执那一步。
@@ -2146,7 +2406,7 @@ export function apply(ctx, rawConfig) {
               //    任务永远停在 claimable，而 `last_attempt_at` 恒为 null
               //    （后端看到的是"从没试过"，只能无限重领，每 60 秒空转一次）。
               //    ⇒ 外面再套一层硬超时：到点就当失败处理，保证回执照发。
-              await Promise.race([
+              await withDeadline(
                 sc.prompt({
                   // ⚠️ **稳定 ID**：一条通知永远同一个 requestId（2026-11-18 GPT 评审第 3 条）。
                   //    原来拼了 `Date.now()` ⇒ 同一条通知每次重投都换 ID ⇒
@@ -2159,10 +2419,9 @@ export function apply(ctx, rawConfig) {
                   content: [{ type: 'text', text: line }],
                   clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
                 }, AbortSignal.timeout(15000)),
-                new Promise((_, reject) =>
-                  setTimeout(() => reject(new Error('prompt-timeout-20s')), 20000).unref?.(),
-                ),
-              ])
+                20000,
+                'prompt-timeout-20s',
+              )
               ok = true
             } else {
               err = 'no-session-controller.prompt'
@@ -2256,6 +2515,9 @@ export function apply(ctx, rawConfig) {
       warn('拿不到 sessionController，叫不醒')
       return { ok: false, reason: 'no-session-controller' }
     }
+    // ⚠️ 2026-12-13：`opts.purpose` 现在真的会带值（office / garden / maintenance），
+    //    同一个 agent 会同时存在多条绑定 ⇒ 必须按 purpose 各找各的，绝不能串线。
+    //    不传时仍回落 office（`resolveTarget` 里那层兜底没动），旧调用方行为不变。
     const target = await resolveTarget(opts.purpose)
     if (!target) {
       warn('没有有效绑定 ⇒ 没人可叫；事件在账本里，等绑定后自己来读')
@@ -2334,9 +2596,20 @@ export function apply(ctx, rawConfig) {
    * ⚠️ 失败时**释放**占位而不是留着：这一轮失败的通知要能被对方重试（第 ①条）。
    */
   async function handleWake(body, opts = {}) {
+    // ⭐ 2026-12-13：purpose 从**请求体**读（调用方显式给），缺省回落 office。
+    //    统一规则（三个宿主一致）：`String(body.purpose || '').trim() || 'office'`。
+    //    ⚠️ 不传 purpose 的老调用方 ⇒ 恒为 'office' ⇒ 查的绑定、投的话术与改动前**完全一致**。
+    //    ⚠️ `opts.purpose` 仍然作为**兜底**保留（`/dsh-office/online` 这类内部调用会带它），
+    //       但优先信请求体：body 才是外部调用方真实意图的载体。
+    const purpose = String(body.purpose || '').trim() || String(opts.purpose || '').trim() || 'office'
     const eventId = body.eventId ? String(body.eventId) : ''
+    // ⚠️ 去重键按 purpose 分开（2026-12-13）：同一个 agent 现在可能同时收 office 与 garden
+    //    两条投递，两边的 eventId 来自不同生产方、**不保证不撞**。若共用一个键，
+    //    后到的那条会被当成"重复"直接丢掉，回执还是 ok:true —— 典型串线且看不出错。
+    //    office 保持裸 eventId 不变（`/console/steer` 等旧路径记的也是它，不能改口径）。
+    const dedupeKey = purpose === 'office' ? eventId : (eventId ? `${purpose}:${eventId}` : '')
     // ① 已经叫醒过 ⇒ 直接回重复（这次不再叫）。**这一档才能回 ok:true**
-    if (eventId && st.seen.has(eventId)) return { ok: true, duplicate: true }
+    if (dedupeKey && st.seen.has(dedupeKey)) return { ok: true, duplicate: true }
     // ② 正在叫（另一个请求已经占位）⇒ **不能回 ok:true**（2026-11-17 gpt 第三轮第 2 条）
     //
     //    ⚠️⚠️ 原来这里回的是 `{ok:true, duplicate:true, inflight:true}`，
@@ -2349,38 +2622,50 @@ export function apply(ctx, rawConfig) {
     //      办公室会记成 `silent`（该叫、这次没叫成），重发时照样会再推一次。
     //      如果第一个最后成功了，它自己会把事件记进 `seen`，后来的重复会被第 ① 档挡住 ——
     //      两个请求的结论因此**都对**。
-    if (eventId && st.inflight.has(eventId)) {
+    if (dedupeKey && st.inflight.has(dedupeKey)) {
       return { ok: false, reason: 'inflight', inflight: true }
     }
     // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
-    if (eventId) st.inflight.add(eventId)
+    if (dedupeKey) st.inflight.add(dedupeKey)
     try {
       // ⚠️ 2026-11-19 用户报的：「有事情需要你看一眼」跟他说的话混在一起，分不清是谁发的。
       //    这句是**办公室的唤醒话术**，不是用户的话 ⇒ 前面必须带来源标识。
       //    `body.text`／`body.why` 是调用方明确写的正文，照原样用（那是它自己的意思）；
       //    只有落到这句兜底话术时才加抬头。
-      const why = String(body.text || body.why || (
-        body.reason === 'called-online'
-          ? addressTemplate('【办公室自动提醒｜不是{user}发的】{user}在办公室叫你上线，进来自己上线')
-          : addressTemplate('【办公室自动提醒｜不是{user}发的】有事情需要你看一眼')
-      ))
+      //
+      // ⭐⭐ 2026-12-13 花园直塞：`purpose="garden"` 且 `body.text` 非空时，
+      //    投进会话的正文**直接用 body.text 原文**，一个字的模板都不套。
+      //    为什么：花园简报是 VR 花园模块自己写好的正文（"今天这株该浇水了"这类），
+      //    它跟办公室事件是两回事 —— 套上 `【办公室自动提醒｜不是{user}发的】` 的寻址话术
+      //    会把它变成"让你去 office_call 读消息"，花园会话照着做就读错地方了。
+      //    反过来，只要不是 garden、或 body.text 为空，就**整条走原来的逻辑**（含兜底话术）。
+      const gardenDirect = purpose === 'garden' && String(body.text || '').trim() !== ''
+      const why = gardenDirect
+        ? String(body.text)
+        : String(body.text || body.why || (
+          body.reason === 'called-online'
+            ? addressTemplate('【办公室自动提醒｜不是{user}发的】{user}在办公室叫你上线，进来自己上线')
+            : addressTemplate('【办公室自动提醒｜不是{user}发的】有事情需要你看一眼')
+        ))
       const r = await wake(why, {
-        purpose: opts.purpose || 'office',
+        purpose,
         expectSessionId: body.sessionId ? String(body.sessionId) : '',
         expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
       })
-      if (r.ok) rememberEvent(eventId)     // 只有真叫醒了才转进 seen
+      if (r.ok) rememberEvent(dedupeKey)     // 只有真叫醒了才转进 seen
       // ⭐ B 站私信自动交接：只在**这条唤醒真是 B 站私信**时才判用量（README §1）。
       //    ⚠️ 放在 `wake` 成功之后：没叫醒就没有"这一轮"，提醒也无处武装。
       //    ⚠️ **要 await**（2026-11-22 自查）：它内部可能要问一次绑定（会话记录里没 cwd 时），
       //       不 await 的话武装动作会晚于唤醒回执 ⇒ 紧接着那次请求的上下文里还没有这句话，
       //       等于“提醒晚了一轮”。代价最多一次 /bindings（4s 超时），而且只在缺 cwd 时才发。
       //    失败静默（函数内部自己兜），绝不影响唤醒结论。
-      if (r.ok && r.sessionId) await maybeArmBiliAuto(r.sessionId, eventId)
+      //    ⚠️ 2026-12-13：只在 office 唤醒上判（B 站私信只会走办公室那条绑定）。
+      //       garden 唤醒跟私信无关，别往花园会话身上挂办公室的自动交接提醒。
+      if (purpose === 'office' && r.ok && r.sessionId) await maybeArmBiliAuto(r.sessionId, eventId)
       return r
     } finally {
       // 成功：已经进 seen（再留着 inflight 没意义）；失败：释放，让重试能进来
-      if (eventId) st.inflight.delete(eventId)
+      if (dedupeKey) st.inflight.delete(dedupeKey)
     }
   }
 
@@ -2435,6 +2720,8 @@ export function apply(ctx, rawConfig) {
       case '/dsh-office/wake': {
         // ⚠️ 去重全在 `handleWake` 里做（含在途集合）—— 这里再判一次 `seen`
         //    只能挡"已叫完"，挡不住并发（gpt 第二轮第 3 条就是这么来的）。
+        // ⭐ 2026-12-13：`body.purpose` 由 `handleWake` 自己读（`garden` 走直塞、缺省 office），
+        //    这里**原样透传整个 body**，不在这儿再解一次 purpose —— 解两处迟早会漂。
         const r = await handleWake(body)
         return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, duplicate: r.duplicate, error: r.ok ? undefined : r.reason })
       }
@@ -2483,21 +2770,32 @@ export function apply(ctx, rawConfig) {
        *    插件这边只留这个端点，由 MCP 按 agent 身份找到对应宿主再敲进来。
        *
        * ⚠️ `fromSessionId` 可不传：换会话真正需要的是**新会话开在哪**（workspace）。
-       *    不传时退回"当前 office 绑定"那个会话；再没有才报错。
+       *    不传时退回"**该 purpose 的**当前绑定"那个会话；再没有才报错。
        *    传了才有额外好处 —— 能把旧会话身上挂着的自动交接提醒清掉（see 下面的清理）。
+       *
+       * ⭐⭐ 2026-12-13（花园接入）：`body.purpose` 从请求体读，缺省 office。
+       *    同一个 agent 现在会同时有 office 与 garden 两条绑定 ⇒ 换会话**只影响该 purpose**：
+       *      ① `fromSessionId` 的兜底来源按 purpose 查（garden 请求绝不拿 office 的会话当 from）；
+       *      ② 本端点从来不绑任何 purpose（绑定归新会话自己，见 `doSwitchSession` 第 ③ 步），
+       *         所以这里**不会**出现"把新会话绑成 office"这种动作 —— 也就不存在覆盖 garden 的机会；
+       *      ③ 幂等键 / 在途锁按 `purpose + fromSessionId` 分开，免得 garden 的换会话
+       *         被 office 那次的结果挡成"重复"（那会直接回一个 office 的 sessionId，串档）。
        */
       case '/console/switch-session':
       case '/dsh-console/switch-session': {
+        const purpose = String(body.purpose || '').trim() || 'office'
         const ws = body.workspace ? String(body.workspace) : ''
         let from = body.fromSessionId ? String(body.fromSessionId) : ''
         if (!from) {
-          const t = await resolveTarget('office').catch(() => null)
+          const t = await resolveTarget(purpose).catch(() => null)
           if (t) from = t.sessionId
         }
-        const out = await switchSession({ fromSessionId: from, workspace: ws })
+        const out = await switchSession({ fromSessionId: from, workspace: ws, purpose })
         // ⚠️ 清理逻辑必须与工具版**一字不差**（那段注释解释了为什么只有真写过交接才计数）。
         //    两份各写一套迟早会漂；这里是同一个 switchSession 之后同一件善后事。
-        if (out.ok && from) {
+        //    ⚠️ 2026-12-13：自动交接只跟 office 绑定有关 ⇒ 只对 office 换会话结算连续计数，
+        //       garden 的换会话不动办公室那条链（否则花园换一次会话就把办公室的标签打歪了）。
+        if (out.ok && from && purpose === 'office') {
           try {
             const key = remKeyOf(from)
             const armed = key ? biliAuto.armed.get(key) : null
@@ -2679,7 +2977,11 @@ export function apply(ctx, rawConfig) {
       parameters: {
         type: 'object',
         properties: {
-          purpose: { type: 'string', enum: ['office', 'maintenance'], description: '默认 office' },
+          // ⚠️ 2026-12-13：加 garden（花园专用工作区用 purpose="garden" 绑）。
+          //    后端 `set_binding` 本来就收任意 purpose，挡路的只有这个 enum。
+          //    ⚠️ 这行曾被并行写同一文件的子代理覆盖过一次（猫猫审查抓到"回报说改了、源码没改"），
+          //       改完必须回读确认，别只看改成功。
+          purpose: { type: 'string', enum: ['office', 'maintenance', 'garden'], description: '默认 office' },
           workspace: { type: 'string', description: '可选：这个会话所在的工作区绝对路径。不传＝沿用原值，传空串＝清空' },
         },
       },

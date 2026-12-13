@@ -1,26 +1,26 @@
 //! Split wake channel (2026-12-06 refactor):
 //!   1. `plan_wake` — PURE target decision (confirm-only, empty targets, @all expansion,
 //!      echo protection, per-target dedup). Performs ZERO network/disk/state mutation.
-//!   2. `deliver_to_target` — Delivery & confirmation (Dot wake queue enqueue, binding session priority,
-//!      Codex SQLite direct queue `queued_items` with exact `UserInput` JSON & HTTP fallback,
-//!      HTTP plugin push waiting for `{ok:true}`).
+//!   2. `deliver_to_target` — Delivery & confirmation. 2026-12-13 起**底层投递已下沉**
+//!      到 `console_shared::wake`（花园 `purpose="garden"` 要共用同一条链路），
+//!      这里只保留办公室自己的两件事：挑宿主门牌号（`pick_host`，依赖办公室成员卡）
+//!      和办公室话术（`build_wake_text`）。
 //!
 //! Shared by BOTH office `@` messages and Bilibili IM notifications (office never parses or
 //! rewrites Bilibili `note`/`imUnread` fields).
 
 use crate::data::OfficeDataLayer;
 use crate::dot_wake::{DotWakeQueue, DOT_ID};
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use console_shared::store::ControlStore;
-use rand::RngCore;
-use rusqlite::{params, Connection};
+use console_shared::wake::{
+    self as shared_wake, DeliveryOutcome, DeliveryVia, WakeDelivery,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::time::Duration;
 
-// ⚠️⚠️ 2026-12-06 修（复审发现，阻断 B7）：这行原来写的是 `"/office/wake"`。
+// ⚠️⚠️ 2026-12-06 修（复审发现，阻断 B7）：投递路径原来写的是 `"/office/wake"`。
 //
 //    真实插件（`host/plugin/lib/index.js`）只认两个路径：
 //      · `/dsh-office/wake`（旧 Node 办公室写死的那个，正本）
@@ -30,9 +30,14 @@ use std::time::Duration;
 //
 //    为什么自带测试没抓到：那 20 项测试用的是假插件端点，什么路径都收，
 //    于是"POST 成功"这条断言永远为真 —— 判据不成立。
-pub const PLUGIN_WAKE_PATH: &str = "/console/wake";
-pub const LEGACY_PLUGIN_WAKE_PATH: &str = "/dsh-office/wake";
-pub const DEFAULT_PUSH_TIMEOUT_MS: u64 = 8000;
+//
+//    ⚠️ 2026-12-13：常量已随投递器搬到 `console_shared::wake`，这里保留再导出，
+//       免得外部（测试／诊断脚本）引用路径断掉。
+pub use console_shared::wake::{LEGACY_PLUGIN_WAKE_PATH, PLUGIN_WAKE_PATH};
+/// 与共享投递器同一个常量，再导出让外部引用不断。
+pub use console_shared::wake::DEFAULT_PUSH_TIMEOUT_MS;
+
+const OFFICE_PURPOSE: &str = shared_wake::OFFICE_PURPOSE;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,6 +202,9 @@ pub fn plan_wake(
 ///   1. Control-plane office binding (`boundAt` / `firstBoundAt`)
 ///   2. Office member card (`hostAt`)
 ///   3. Control-plane agent `hosts` (`lastSeenAt`)
+///
+/// ⚠️ 留在办公室这一份：第 2 条读的是**办公室成员卡**，花园没有那张卡。
+///    投递器只收算好的门牌号，不在共享层里摸办公室的数据层。
 pub fn pick_host(dl: &OfficeDataLayer, member_id: &str) -> (String, i64, &'static str) {
     struct Cand {
         host: String,
@@ -207,7 +215,7 @@ pub fn pick_host(dl: &OfficeDataLayer, member_id: &str) -> (String, i64, &'stati
     let mut cands: Vec<Cand> = Vec::new();
     let store = ControlStore::new(&dl.control_data_root);
 
-    if let Some(b) = store.find_binding(member_id, "office") {
+    if let Some(b) = store.find_binding(member_id, OFFICE_PURPOSE) {
         if !b.host.is_empty() {
             let at = parse_ts(&b.bound_at).or_else(|| parse_ts(&b.first_bound_at)).unwrap_or(0);
             cands.push(Cand {
@@ -271,17 +279,6 @@ fn parse_ts(s: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn random_uuid_v4() -> String {
-    let mut b = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut b);
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
-}
-
 pub fn build_wake_text(msg: &Value, event_id: &str) -> String {
     let from = msg.get("source").and_then(|v| v.as_str()).unwrap_or("system");
     let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -290,110 +287,16 @@ pub fn build_wake_text(msg: &Value, event_id: &str) -> String {
     )
 }
 
-/// Exact Codex wake nudge matching `buildCodexNudgeText` in `backend/office/bridge.js:1049-1058`.
-pub fn build_codex_nudge_text(thread_id: &str, event_id: &str, msg_id: &str, seq: Option<u64>) -> String {
-    let ev = if event_id.is_empty() { "-" } else { event_id };
-    let mid = if msg_id.is_empty() { "-" } else { msg_id };
-    let sq = seq.map(|s| s.to_string()).unwrap_or_else(|| "-".to_string());
-    format!(
-        "[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理： 调用 office_call(tool=\"read_messages\") 读取正文。 eventId={ev} msgId={mid} seq={sq} threadId={thread_id}"
-    )
-}
-
-/// Direct SQLite queue write for Codex desktop (`queue_1.sqlite`), matching `backend/office/bridge.js:983-1038`:
-///   - Table: `queued_items(id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms)`
-///   - `queue_order`: 0-based `COALESCE(MAX(queue_order), -1) + 1` inside `BEGIN IMMEDIATE`
-///   - `payload_json`: `{"UserInput":{"content":[{"type":"text","text":"...","text_elements":[]}],"client_id":"<uuid>"}}`
-pub fn queue_direct_to_codex(
-    queue_db_path: &str,
-    thread_id: &str,
-    nudge_text: &str,
-) -> Result<(String, i64), (String, String)> {
-    if queue_db_path.trim().is_empty() || !Path::new(queue_db_path).exists() {
-        return Err((
-            "no-queue-db".to_string(),
-            format!("找不到 Codex 队列库：{queue_db_path}"),
-        ));
-    }
-    let mut conn = Connection::open(queue_db_path)
-        .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-    conn.busy_timeout(Duration::from_millis(5000))
-        .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-
-    let now = Utc::now().timestamp_millis();
-    let id = random_uuid_v4();
-    let payload = json!({
-        "UserInput": {
-            "content": [{ "type": "text", "text": nudge_text, "text_elements": [] }],
-            "client_id": random_uuid_v4(),
-        }
-    })
-    .to_string();
-
-    let tx = conn
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-
-    let next_order: i64 = tx
-        .query_row(
-            "SELECT COALESCE(MAX(queue_order), -1) + 1 FROM queued_items WHERE thread_id = ?",
-            params![thread_id],
-            |r| r.get(0),
-        )
-        .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-
-    tx.execute(
-        "INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms)
-         VALUES (?, ?, ?, ?, ?, ?)",
-        params![id, thread_id, payload, next_order, now, now],
-    )
-    .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-
-    tx.commit()
-        .map_err(|e| classify_sqlite_err(&e.to_string()))?;
-
-    Ok((id, next_order))
-}
-
-fn classify_sqlite_err(msg: &str) -> (String, String) {
-    let low = msg.to_ascii_lowercase();
-    let code = if low.contains("no such table") || low.contains("no such column") {
-        "queue-schema-changed"
-    } else if low.contains("unique constraint") {
-        "queue-order-conflict"
-    } else if low.contains("database is locked") || low.contains("database table is locked") {
-        "queue-busy"
-    } else {
-        "queue-write-failed"
-    };
-    (code.to_string(), msg.chars().take(400).collect())
-}
-
-#[derive(Debug, Clone)]
-pub enum DeliverTargetOutcome {
-    Woke {
-        delivered: Value,
-    },
-    Silent {
-        silent: Value,
-    },
-}
+/// 办公室侧投递结果 —— 与共享层同一个枚举，供 `bridge.rs` 匹配。
+pub type DeliverTargetOutcome = DeliveryOutcome;
 
 /// Delivery & confirmation layer for a single target (`deliverToTarget` in bridge.js).
 ///
-/// ⚠️⚠️ 2026-12-07 修（阻断：定向唤醒全废）：`internal_token` 必须带到插件那一步。
+/// ⚠️⚠️ 2026-12-13：底层已下沉到 `console_shared::wake::deliver_wake`，本函数只做三件事：
+///    ① Dot 唤醒队列入队（办公室独有）；② 挑门牌号；③ 传办公室话术与 `purpose="office"`。
 ///
-///    收端 `host/antigravity/lib/core.mjs:1441` 是**全局闸门** —— 除 `GET /console/status`
-///    外的每个请求都先过 `verifyInternalRequest`，`/dsh-office/wake` 也不例外。没凭条
-///    直接 401 `internal-token-required`「缺少 x-console-internal 发送方凭条」。
-///
-///    旧 Node 版在 `backend/office/bridge.js` 的 `pushToPlugin` 里是带了的：
-///        `...(outboundInternalToken ? { 'x-console-internal': outboundInternalToken } : {})`
-///    其中 `outboundInternalToken = process.env.OFFICE_INTERNAL_TOKEN`。Rust 迁移时漏了这行，
-///    于是**消息入账成功、回执 `delivered` 永远为空**，而办公室自己看不出错。
-///
-///    为什么自带测试没抓到：那套 `spawn_fake_plugin` 对什么请求都回 `{ok:true}`，
-///    不校验凭条 ⇒「推送成功」永远成立，与真链路无关。判据必须让假插件**照真实规则拒**。
+///    `internal_token` 必须带过去（2026-12-07 真故障：漏了这个头，收端 401，
+///    消息入账成功但回执永远 `delivered` 为空）。凭条那一行在共享投递器里。
 #[allow(clippy::too_many_arguments)]
 pub async fn deliver_to_target(
     client: &reqwest::Client,
@@ -411,158 +314,75 @@ pub async fn deliver_to_target(
     }
 
     let store = ControlStore::new(&dl.control_data_root);
-    let binding_session = store
-        .find_binding(target_id, "office")
-        .map(|b| b.session_id)
-        .filter(|s| !s.is_empty());
-    let session_id = binding_session.or_else(|| mem_session.map(String::from));
-
-    // 1. Codex direct SQLite queue (`queued_items`) if agent declared `wakeQueueDb` and has a session_id.
-    //    If direct write fails, DO NOT give up: fall back to HTTP plugin push!
-    let wake_queue_db = store
-        .get_agent(target_id)
-        .map(|a| a.wake_queue_db)
-        .filter(|s| !s.is_empty());
-
-    if let (Some(qdb), Some(sid)) = (wake_queue_db, session_id.as_deref()) {
-        let msg_id = msg.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        let seq = msg.get("seq").and_then(|v| v.as_u64());
-        let nudge = build_codex_nudge_text(sid, event_id, msg_id, seq);
-        match queue_direct_to_codex(&qdb, sid, &nudge) {
-            Ok((queue_id, queue_order)) => {
-                let _ = dl.log_event(json!({
-                    "type": "state",
-                    "who": target_id,
-                    "why": format!("直写队列库（绕开守护）：order={queue_order}"),
-                    "extra": { "event": "push-direct-queue", "queueDb": qdb, "queueId": queue_id }
-                }));
-                return DeliverTargetOutcome::Woke {
-                    delivered: json!({
-                        "targetId": target_id,
-                        "sessionId": sid,
-                        "wake": true,
-                        "via": "direct-queue",
-                        "queueId": queue_id,
-                    }),
-                };
-            }
-            Err((code, err)) => {
-                let _ = dl.log_event(json!({
-                    "type": "state",
-                    "who": target_id,
-                    "why": format!("直写队列库失败（{code}），退回 HTTP 推送：{err}"),
-                    "extra": { "event": "push-direct-queue-failed", "queueDb": qdb, "code": code }
-                }));
-            }
-        }
-    }
-
-    // 2. HTTP plugin push (waits for `{ ok: true }`)
     let (host, _, _) = pick_host(dl, target_id);
-    if host.is_empty() {
-        return DeliverTargetOutcome::Silent {
-            silent: json!({
-                "targetId": target_id,
-                "reason": "没报门牌号，推不到插件（消息在账本里，等它自己来读）"
-            }),
-        };
-    }
 
-    let base_host = if host.starts_with("http://") || host.starts_with("https://") {
-        host.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{host}")
-    };
+    let outcome = shared_wake::deliver_wake(
+        client,
+        WakeDelivery {
+            store: &store,
+            target_id,
+            purpose: OFFICE_PURPOSE,
+            session_id: mem_session,
+            host: &host,
+            text: &build_wake_text(msg, event_id),
+            codex_text: None,
+            msg_id: msg.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+            seq: msg.get("seq").and_then(|v| v.as_u64()),
+            event_id,
+            push_timeout_ms,
+            internal_token,
+        },
+    )
+    .await;
 
-    let payload = json!({
-        "memberId": target_id,
-        "reason": "message",
-        "msgId": msg.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-        "seq": msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
-        "sessionId": session_id,
-        "eventId": event_id,
-        "text": build_wake_text(msg, event_id),
-    });
-
-    // 优先标准路径 `/console/wake`，若旧版插件返回 404/405 再兼容回退 `/dsh-office/wake`
-    let mut last_resp = None;
-    let mut last_err = None;
-    for path in [PLUGIN_WAKE_PATH, LEGACY_PLUGIN_WAKE_PATH] {
-        let url = format!("{base_host}{path}");
-        match client
-            .post(&url)
-            .header("x-console-internal", internal_token)
-            .timeout(Duration::from_millis(push_timeout_ms))
-            .json(&payload)
-            .send()
-            .await
-        {
-            Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) && path == PLUGIN_WAKE_PATH => {
-                last_resp = Some(resp);
-                continue;
-            }
-            Ok(resp) => {
-                last_resp = Some(resp);
-                last_err = None;
-                break;
-            }
-            Err(e) => {
-                last_err = Some(e);
-                break;
+    // 直写队列／HTTP 两条路的落地都记一行，与改造前同一个事件名，方便对照旧日志。
+    match &outcome {
+        DeliveryOutcome::Woke {
+            via: DeliveryVia::DirectQueue,
+            delivered,
+            ..
+        } => {
+            let _ = dl.log_event(json!({
+                "type": "state",
+                "who": target_id,
+                "why": format!("直写队列库（绕开守护）：order={}", delivered.get("queueOrder").and_then(|v| v.as_i64()).unwrap_or(-1)),
+                "extra": { "event": "push-direct-queue", "queueDb": store.get_agent(target_id).map(|a| a.wake_queue_db).unwrap_or_default(), "queueId": delivered.get("queueId").cloned().unwrap_or(Value::Null) }
+            }));
+        }
+        // ⚠️ 2026-12-13 加（猫猫审查建议）：直写失败、但 HTTP 退回**成功**时也要留痕。
+        //    原来只有 `Silent` 分支能看出"直写坏了"；一旦退回到位就什么都不记，
+        //    事后查"为什么这次慢了几秒"无从下手（直写 3.6s vs 走 cli/HTTP 更久）。
+        //    只加日志，不动任何结构。
+        DeliveryOutcome::Woke {
+            via: DeliveryVia::PluginHttp,
+            fell_back_from: Some((code, err)),
+            ..
+        } => {
+            let _ = dl.log_event(json!({
+                "type": "state",
+                "who": target_id,
+                "why": format!("直写队列库失败（{code}），已退回 HTTP 推送并成功：{}", err.chars().take(300).collect::<String>()),
+                "extra": { "event": "push-direct-queue-failed-http-ok", "code": code }
+            }));
+        }
+        DeliveryOutcome::Silent { silent } => {
+            if silent.get("codexDirectCode").is_some() {
+                let _ = dl.log_event(json!({
+                    "type": "state",
+                    "who": target_id,
+                    "why": format!(
+                        "直写队列库失败（{}），退回 HTTP 推送：{}",
+                        silent.get("codexDirectCode").and_then(|v| v.as_str()).unwrap_or("?"),
+                        silent.get("codexDirectError").and_then(|v| v.as_str()).unwrap_or("")
+                    ),
+                    "extra": { "event": "push-direct-queue-failed", "code": silent.get("codexDirectCode").cloned().unwrap_or(Value::Null) }
+                }));
             }
         }
+        _ => {}
     }
 
-    match (last_resp, last_err) {
-        (Some(resp), None) => {
-            let status = resp.status();
-            let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-            if status.is_success() && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                let who = body
-                    .get("sessionId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or(session_id);
-                DeliverTargetOutcome::Woke {
-                    delivered: json!({
-                        "targetId": target_id,
-                        "sessionId": who,
-                        "wake": true,
-                    }),
-                }
-            } else {
-                let err_msg = body
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
-                DeliverTargetOutcome::Silent {
-                    silent: json!({
-                        "targetId": target_id,
-                        "reason": format!("推给插件没成：{err_msg}（消息在账本里，等它自己来读）")
-                    }),
-                }
-            }
-        }
-        (None, Some(e)) => DeliverTargetOutcome::Silent {
-            silent: json!({
-                "targetId": target_id,
-                "reason": format!("推给插件没成：{e}（消息在账本里，等它自己来读）")
-            }),
-        },
-        (Some(_), Some(e)) => DeliverTargetOutcome::Silent {
-            silent: json!({
-                "targetId": target_id,
-                "reason": format!("推给插件没成：{e}（消息在账本里，等它自己来读）")
-            }),
-        },
-        (None, None) => DeliverTargetOutcome::Silent {
-            silent: json!({
-                "targetId": target_id,
-                "reason": "推给插件没成（消息在账本里，等它自己来读）"
-            }),
-        },
-    }
+    outcome
 }
 
 #[cfg(test)]

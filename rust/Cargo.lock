@@ -551,10 +551,12 @@ dependencies = [
 name = "console-shared"
 version = "4.0.0"
 dependencies = [
+ "axum",
  "chrono",
  "hex",
  "rand 0.8.8",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

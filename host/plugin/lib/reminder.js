@@ -224,6 +224,31 @@ export function reminderText(code) {
 export const DEFAULT_IDLE_WRAPUP_EXCLUDES = ['schoolforbots', 'maintenance', '维护区']
 
 /**
+ * ⭐ 花园（VR 花园模块）专用工作区的路径特征片段（2026-12-13 加）。
+ *
+ * ⚠️ 为什么用**路径子串**而不是配置项：花园那条绑定（`purpose="garden"`）指向的是
+ *    一个约定好的专用工作区，路径里必然带这一段；而收尾提醒的调用点手里只有 workspace
+ *    字符串（见 index.js 里那两处注释），没有任何 purpose 信息可传 ——
+ *    要区分"这句话该催 office 的口径还是花园的口径"，唯一**同步可得**的判据就是路径。
+ *
+ * 规范化口径与 `isIdleWrapupExcluded` 完全一致：统一正斜杠 + 小写，按子串匹配
+ * （Windows 路径不区分大小写，也别指望调用方一定用 `\` 还是 `/`）。
+ */
+export const GARDEN_WORKSPACE_MARKER = 'extensions/vr-garden/workspace'
+
+/**
+ * 判断某工作区是不是花园专用工作区。
+ *
+ * @param {string} workspace 工作区绝对路径（随便哪种斜杠、任意大小写）
+ * @returns {boolean}
+ */
+export function isGardenWorkspace(workspace) {
+  const ws = String(workspace || '').replace(/\\/g, '/').toLowerCase().trim()
+  if (!ws) return false
+  return ws.includes(GARDEN_WORKSPACE_MARKER)
+}
+
+/**
  * 判断某工作区是否应跳过「5 分钟空闲自动收尾」。
  * 大小写不敏感、统一斜杠后按子串匹配，支持用户配置自定义追加。
  */
@@ -245,4 +270,65 @@ export function idleWrapupPromptText() {
     + '用 pool_write（填当前工作区绝对路径 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）记入竞争档；'
     + '跳过过程流水账，确实没有值得记的就直接回复「无新增可复用记忆，已收尾」。'
   )
+}
+
+/**
+ * 花园（VR 花园模块）工作区的收尾提醒文案。
+ *
+ * ⚠️ 工具名已定（2026-12-13，块 3 落地）：`garden_pool_write`。
+ *    原先这里故意留白（"当前加载的花园专用收尾工具"），因为那时工具还没落地，
+ *    写死一个名字会指向不存在的东西 —— 那比不提醒更糟（会把人训练成忽略提醒）。
+ *    现在它已经真的存在于 `console-mcp` 的 `tools/list` 里（只在「已装 vr-garden +
+ *    当前工作区是花园工作区」时加载），所以在这里点名，让模型一轮就知道该调什么。
+ *
+ * ⚠️ **这个名字是跨仓契约**：`console-mcp/src/tools.rs` 的 `GARDEN_POOL_WRITE`
+ *    常量是同一件事。改名字必须两处一起改，否则提醒会指向一个不存在的工具
+ *    （而模型不知道，它会照着调然后撞 unknown tool，那一轮就白烧了）。
+ *
+ * ⚠️ 与 office 文案的关系：**office 那几句一个字都没动**（见上面的 `reminderText` /
+ *    `idleWrapupPromptText`）。花园是另一条绑定、另一个工作区，它要催的是"花园的收尾"，
+ *    不能把 `pool_write` 那套办公室口径塞过去 —— 否则花园会话会照着记到办公室的
+ *    竞争档里，那就是串档。而且花园工作区里 `pool_write` 本身**已被 console-mcp 屏蔽**
+ *    （调用会回「请改用 garden_pool_write」），所以这里更不能提它。
+ *
+ * @param {'handover'|'rounds'|'idle'|null} code
+ *   handover=写过交接要补一句结论；rounds=干了几轮该收了；idle=静默 5 分钟的空闲收尾。
+ *   "该不该提醒"的判据完全复用 `settleRound`，这里只换文案。
+ */
+export function gardenWrapupPromptText(code) {
+  if (code !== 'handover' && code !== 'rounds' && code !== 'idle') return ''
+  const why = code === 'handover'
+    ? '交接已写完'
+    : (code === 'idle' ? '本会话已静默超过 5 分钟且尚未收尾' : '本段干了不少活')
+  return addressTemplate(
+    `【花园自动提醒｜不是{user}发的】收尾提醒（必须自觉执行，不要问{user}）：${why}，`
+    + '处理完当前事后请自行判断，并用 garden_pool_write（填工作区绝对路径 workspace、'
+    + 'kind: rule|pitfall|fact|todo|work|said、简短 body）把这句可复用的结论/踩坑/待办收进花园工作区；'
+    + '它和 pool_write 参数一致，只是会自动带上「来自 VR 空间」的标记。'
+    + '确实没有才跳过。'
+  )
+}
+
+/**
+ * 按工作区选提醒文案：花园工作区走花园文案，其余**原样**走 office 文案。
+ *
+ * ⚠️ 为什么把分支收在这里而不是散在两个调用点：文案的正本只有这一个文件
+ *    （`index.js` 只是调用方）。判断散出去迟早会漂 —— 比如某天只改了空闲那一条。
+ * ⚠️ 未传/传空工作区 ⇒ 走 office，保证旧调用方行为与改动前完全一致。
+ *
+ * @param {string} workspace 工作区绝对路径（拿不到就给空串）
+ * @param {'handover'|'rounds'|null} code
+ */
+export function reminderTextFor(workspace, code) {
+  if (isGardenWorkspace(workspace)) return gardenWrapupPromptText(code)
+  return reminderText(code)
+}
+
+/**
+ * 5 分钟空闲自动收尾的提示词 —— 花园工作区走花园口径，否则原样走 office 那条。
+ *
+ * @param {string} workspace 工作区绝对路径（拿不到就给空串）
+ */
+export function idleWrapupPromptTextFor(workspace) {
+  return isGardenWorkspace(workspace) ? gardenWrapupPromptText('idle') : idleWrapupPromptText()
 }
