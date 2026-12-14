@@ -137,7 +137,22 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             .collect();
 
         // ① 听觉路由。**原样复用 `routing::route_utterance`**，不重写规则。
-        let routed = crate::routing::route_utterance(
+        //
+        // ⚠️⚠️ 2026-12-14 修复（猫猫二审 P0-1）：这里原来**无条件**按 5m/15m 衰减，
+        //    根本没读 `hearingRouting` 开关。后果是那个开关是个**假开关**：
+        //    能查、能切、能落盘、`/v1/status` 也回显，但听觉一点都不变。
+        //    表现是「2D 沙盘里把 hearingRouting 设成 false，10 米外的人还是听不清」，
+        //    而且没有任何报错 —— 只有把耳朵贴到那个 AI 身上才看得出。
+        //
+        //    现在按开关走：
+        //      · `hearingRouting == false`（2D 沙盘默认）⇒ 全场在场角色都听到完整原话；
+        //      · `hearingRouting == true`（VR 模式强制）⇒ 按 5m/15m 衰减。
+        //
+        // ⚠️ 开关在进路由**之前**读一次，不在循环里读：一次发言期间不该
+        //    出现"前半句按距离、后半句全场可闻"这种事（中间被切开关的话）。
+        let hearing_mode =
+            crate::routing::HearingMode::from_switch(st.switches_now().hearing_routing);
+        let routed = crate::routing::route_utterance_with(
             input.speaker_label(),
             &input.text,
             input.emotion.clone(),
@@ -145,15 +160,15 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             &input.origin,
             &listeners,
             None,
+            hearing_mode,
         );
 
         // ② 刹车。玩家开口 → 清零；AI 开口 → 按档位累计。
         let (allow_ai_to_ai, hint, brake_reason) = if input.is_ai() {
             // 档位按**玩家离发言点**的距离算：玩家在 5 米内听得见，
             // AI 就不该抢话；他不在，AI 只能自己找话头收尾。
-            let mode = BrakeMode::from_player_distance(
-                player_pos.horizontal_distance(&input.origin),
-            );
+            let mode =
+                BrakeMode::from_player_distance(player_pos.horizontal_distance(&input.origin));
             let d = rt.brake.on_ai_utterance(mode);
             (d.allow_ai_to_ai, d.hint, d.reason)
         } else {
@@ -194,13 +209,8 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                     }
                     let self_pos = rt.scene.character(&to).map(|c| c.transform.position);
                     let self_posture = rt.scene.character(&to).map(|c| c.posture);
-                    let nearby = brief::nearby_speakers(
-                        &listeners,
-                        &input.origin,
-                        &to,
-                        &speaker_name,
-                        true,
-                    );
+                    let nearby =
+                        brief::nearby_speakers(&listeners, &input.origin, &to, &speaker_name, true);
                     let body = brief::render_heard(
                         &HeardBrief {
                             to_character_id: to.clone(),
@@ -233,11 +243,15 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                     // 5–15 米：只发提醒，且要过「20 秒内累计 5 次玩家发言」这道闸。
                     let fired = if input.is_ai() {
                         // AI 之间的旁听提醒不参与玩家计数，只续时间。
-                        tracker.window_mut(&to, now_ms).record_character_reply(now_ms);
+                        tracker
+                            .window_mut(&to, now_ms)
+                            .record_character_reply(now_ms);
                         // AI→AI 也要过刹车。
                         allow_ai_to_ai
                     } else {
-                        tracker.window_mut(&to, now_ms).record_player_utterance(now_ms)
+                        tracker
+                            .window_mut(&to, now_ms)
+                            .record_player_utterance(now_ms)
                     };
                     if input.is_ai() && !allow_ai_to_ai {
                         blocked.push(to.clone());

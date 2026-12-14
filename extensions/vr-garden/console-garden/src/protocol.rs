@@ -256,6 +256,76 @@ pub struct SceneConnectResponse {
     /// 和「这个字段不存在」。
     #[serde(default)]
     pub pending_command_ids: Vec<String>,
+    /// 局域网 VR 客户端拿到的访问令牌（阶段 B，2026-12-14 加）。
+    ///
+    /// # 为什么令牌只在 connect 的**响应**里下发
+    ///
+    /// 这是唯一的握手点：客户端连上来才拿到它，之后所有请求带
+    /// `X-VR-Token`。放在别处（比如单独一个 `/v1/auth`）就等于多开一个
+    /// **未鉴权**的令牌发放口，等于没有鉴权。
+    ///
+    /// ⚠️ 本机回环连接**不回**这个字段（`127.0.0.1` 本来就全放行，
+    ///    给一个用不上的令牌只会让 Unity 端多一套分支）。
+    /// ⚠️ 重连时**换发新令牌**并作废旧令牌：旧令牌可能是从别的机器
+    ///    拷过来的，不能因为「这台机器重连过」就一直有效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vr_token: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 呼叫进房（阶段 B，2026-12-14 加）
+// ---------------------------------------------------------------------------
+
+/// 角色的进场态。
+///
+/// # 为什么需要第三态 `calling`
+///
+/// 只有「在 / 不在」两态时，「已唤醒但 AI 还没进场」会被当成不在场，
+/// 于是界面看不到任何进展，用户会重复点呼叫 ⇒ 重复唤醒 ⇒ 同一个 AI
+/// 被叫好几次，上下文里堆一堆「玩家在叫你」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    /// 不在场，也没在叫。
+    Absent,
+    /// 已发出唤醒，等 AI 自己 `enter=true`。
+    Calling,
+    /// 真的在场（Unity 回报或 AI 已进场）。
+    Present,
+}
+
+/// `POST /v1/scene/call` 的请求：把某个角色叫进房。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneCallRequest {
+    /// 要叫谁。
+    pub character_id: String,
+    /// 可选的场景实例；空则用当前最活跃的那个。
+    /// ⚠️ 不自动新建实例：「叫个人」不该顺手开一个新花园。
+    #[serde(default)]
+    pub scene_run_id: Option<String>,
+    /// 呼叫理由，会拼进唤醒文案。空则用默认话术。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// 呼叫结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneCallResponse {
+    pub scene_run_id: String,
+    pub character_id: String,
+    /// 呼叫后的状态。成功唤醒 ⇒ `calling`；已在场 ⇒ `present`。
+    pub state: PresenceState,
+    /// 唤醒是否真的送达（`false` 时 `state` 不会进 `calling`）。
+    pub woken: bool,
+    /// 送达时走的是哪条路（`plugin-http` / `direct-queue`），排障用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// 多久没进场就自动退回 `absent`（毫秒）。
+    pub timeout_ms: u64,
+    /// 一句人话说明（成功/失败原因都写这里，调用方直接展示）。
+    pub detail: String,
 }
 
 /// 世界坐标。Unity 左手系，米。
@@ -709,6 +779,26 @@ pub enum ReadQuery {
     ///                     任何人都能读到同一份内容）
     ///    所以 Board 不依赖 Unity，电脑端就能闭环 —— 块 4 能验的就是这一支。
     Board,
+    /// 看**俯视平面网格图**（阶段 B，2026-12-14 加）。
+    ///
+    /// 输出是一张 PNG：带 X/Z 刻度网格、可行走区、障碍、座位、地标，
+    /// 以及所有在场角色与玩家**当前位置和朝向箭头**。
+    /// AI 识图后据此挑 `[x, z]` 调 `moveTo` —— 这是「AI 自己看着地图走过去」
+    /// 的唯一入口，比给一串数字让模型自己做几何题可靠得多。
+    ///
+    /// ⚠️ 无参数：坐标范围、缩放、网格步长都由场景清单
+    ///    （`GARDEN_DATA_DIR/scene-map.json`，缺失时用内置默认花园）决定。
+    ///    让调用方传视窗等于把「图怎么画」的责任推给模型。
+    Map,
+    /// 看**斗地主牌桌上发生了什么**（阶段 B，2026-12-14 加）。
+    ///
+    /// ⚠️ 与 `History` 的区别：`History` 是本角色「感知到的事件」，
+    ///    牌桌状态是**裁判视角的确定事实**（还剩几张牌、轮到谁、谁叫了地主）。
+    ///    打牌要求的是后者的精确值，前者只是叙述。
+    ///
+    /// ⚠️ 手牌按 `character_id` 隔离：只能看见自己的手牌 + 底牌是否已翻 + 各家剩几张。
+    ///    把别人的手牌给出来，这个牌局就没得玩了。
+    Cards,
 }
 
 /// 「读」的结果。
@@ -764,6 +854,36 @@ pub enum ReadPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<BoardImage>,
     },
+    /// 俯视平面网格图（阶段 B，2026-12-14 加）。
+    ///
+    /// ⚠️ `image` **不可空**，这和 `Board` 不一样：画板可以只有矢量源码，
+    ///    而地图的**全部价值就是那张图**——没有图这次读等于什么都没给。
+    ///    渲染失败必须整条报错，不能回一个空 `Map`。
+    ///
+    /// ⚠️ `summary` 是给不识图的宿主/N 长文本场景看的兜底：一行说明
+    ///    「玩家在 (3.0, -1.5)、活动范围 X[-12,12] Z[-12,12]」。
+    Map {
+        summary: String,
+        /// 世界边界（米）。调用方拿它对一下 `moveTo` 会不会出界。
+        bounds: MapBounds,
+        image: BoardImage,
+    },
+    /// 斗地主牌桌状态（阶段 B，2026-12-14 加）。
+    Cards(CardTableView),
+}
+
+/// 地图的世界边界与网格步长。与 `map_render` 的取景同源。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MapBounds {
+    /// X 轴最小/最大值。
+    pub min_x: f64,
+    pub max_x: f64,
+    /// Z 轴最小/最大值。
+    pub min_z: f64,
+    pub max_z: f64,
+    /// 刻度网格步长（米）。
+    pub grid_step_m: f64,
 }
 
 /// 画板预览图。
@@ -846,6 +966,13 @@ pub struct WriteRequest {
     ///    也不产生 Unity 指令，只更新共享状态。
     #[serde(default)]
     pub board: Option<BoardIntent>,
+    /// 牌桌动作（阶段 B，2026-12-14 加）。
+    ///
+    /// ⚠️ 只在「坐在 `card-seat-*` 上且轮到自己」时受理，否则回业务错误
+    ///    而不是静默接受。牌局是最不能容忍"看起来成功了其实没执行"的场景：
+    ///    一手牌出重了直接判负。
+    #[serde(default)]
+    pub card_action: Option<CardActionIntent>,
 }
 
 /// 写画板的意图。
@@ -937,6 +1064,177 @@ pub enum ActionKind {
     /// ⚠️ 单独一类而不是并进 `Interaction`：画板没有"到达/触碰"这类时空后果，
     ///    也不下发 Unity 指令，混进去会让 `Interaction` 的语义扩散。
     Board,
+    /// 斗地主出牌 / 叫地主（阶段 B，2026-12-14 加）。
+    /// ⚠️ 同样不并进 `Interaction`：牌桌动作的后果是**裁判状态推进**，
+    ///    不是「角色移动到位」，两者连失败原因都不一样。
+    Card,
+}
+
+// ---------------------------------------------------------------------------
+// 斗地主牌桌（阶段 B，2026-12-14 加）
+// ---------------------------------------------------------------------------
+
+/// 一张牌的规范写法。
+///
+/// # 为什么用字符串码而不是 `{rank, suit}` 两个字段
+///
+/// 这个值最终要**进入模型的上下文**（唤醒消息尾部、`garden_read(cards)`）。
+/// 一局牌里模型要读十几张、写几张，`{"rank":"10","suit":"heart"}` 这种
+/// 每个牌 30 字节，一手 17 张就 500 字节；紧凑码 `"10H"` 是 3 字节。
+///
+/// 格式（**唯一正本**，解析在 [`crate::cards::Card::parse`]）：
+/// - 普通牌：点数 + 花色，点数 `3 4 5 6 7 8 9 10 J Q K A 2`，
+///   花色 `S`(黑桃) `H`(红桃) `C`(梅花) `D`(方块)。例：`"3S"`、`"10H"`、`"2D"`。
+/// - 王：`"SJ"`（小王）、`"BJ"`（大王）。
+///
+/// ⚠️ 大小写不敏感读入、一律大写写出。
+pub type CardCode = String;
+
+/// 牌局阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardPhase {
+    /// 椅子没坐满，等开局。
+    Waiting,
+    /// 叫/抢地主中。
+    Bidding,
+    /// 出牌中。
+    Playing,
+    /// 已结算，等下一局。
+    Settled,
+}
+
+/// 牌桌当前由哪一端接管展示与交互。
+///
+/// ⚠️ 这只是**展示权**，裁判与状态同步始终在花园后端。
+///    VR 端接管后后端照旧判牌、照旧落库 —— 否则「换个端看牌就换了一套规则」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardTableOwner {
+    /// 本机 2D 沙盘。
+    Sandbox2d,
+    /// VR 端。
+    Vr,
+}
+
+/// 牌桌上的一个座位。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardSeatView {
+    /// `card-seat-1` / `card-seat-2` / `card-seat-3`。
+    pub seat_id: String,
+    /// 谁坐着。空 = 空椅子。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_id: Option<String>,
+    /// 这个人手里还剩几张牌。
+    pub cards_left: usize,
+    /// 是否是地主。
+    pub is_landlord: bool,
+    /// 是不是轮到这个人。
+    pub is_turn: bool,
+    /// 本轮是不是已经「不出」过。
+    pub passed: bool,
+}
+
+/// 桌面上一手牌。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardPlayView {
+    pub by: String,
+    /// 牌面码。空 = 这轮「不出」。
+    pub cards: Vec<CardCode>,
+    /// 牌型的中文名，如 `"三带一"`、`"顺子"`。
+    /// ⚠️ 直接给中文而不是枚举：这是**给人话简报和模型看**的，
+    ///    给 `three_with_one` 还得再翻一遍，而且翻译层迟早漂开。
+    pub pattern: String,
+    /// 是不是炸弹（含王炸）。炸弹翻倍，模型判断要不要炸靠它。
+    pub is_bomb: bool,
+}
+
+/// 叫地主的记录。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardBidView {
+    pub by: String,
+    /// `"bid"`（叫地主）/ `"rob"`（抢地主）/ `"pass"`。
+    pub action: String,
+}
+
+/// 一局结算。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardSettleView {
+    pub landlord_won: bool,
+    /// 每个角色这一局的得失分（正负）。
+    pub scores: std::collections::BTreeMap<String, i32>,
+    /// 翻了几倍（底分 × 倍数）。
+    pub multiplier: u32,
+}
+
+/// 牌桌状态。
+///
+/// ⚠️ **手牌按调用方隔离**：`hand` 只有自己的，别人只有 `cardsLeft`。
+///    这个结构体会同时被三个 AI 读到，串牌就等于牌局作废。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CardTableView {
+    pub scene_run_id: String,
+    pub phase: CardPhase,
+    pub seats: Vec<CardSeatView>,
+    /// 地主是谁（还没定就是空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landlord: Option<String>,
+    /// 轮到谁。不在出牌/叫牌阶段时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    /// 底牌是否已翻（叫地主结束后才翻）。
+    pub bottom_cards_revealed: bool,
+    /// 底牌。**没翻之前必须是空数组**——没见过底牌的人不该知道是什么。
+    pub bottom_cards: Vec<CardCode>,
+    /// 调用方自己的手牌。空数组 = 没坐下 / 手上没牌。
+    ///
+    /// ⚠️ 已排序，方便模型按顺子/连对思路直接看。
+    pub hand: Vec<CardCode>,
+    /// 桌面当前待压的牌（空 = 自己是这一轮的出牌方，随便出）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_play: Option<CardPlayView>,
+    /// 叫地主记录。
+    pub bid_history: Vec<CardBidView>,
+    /// 当前倍数。
+    pub multiplier: u32,
+    /// 上一局结算（还没打完就是空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settle: Option<CardSettleView>,
+    /// 牌桌展示权归谁。
+    pub table_owner: CardTableOwner,
+    /// 轮到调用方时，给出「多久之内必须动作」的剩余毫秒。
+    ///
+    /// ⚠️ 只有**轮到调用方自己**时才有值。给别人的思考时长没有意义，
+    ///    而且会诱导模型替别人算时间。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_turn_deadline_ms: Option<u64>,
+}
+
+/// 牌桌动作。
+///
+/// ⚠️ 与 `WriteRequest` 的其它字段共用同一套 `requestId` 去重：
+///    超时重试时不该把同一手牌出两遍（那会直接判负）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum CardActionIntent {
+    /// 叫地主。
+    Bid,
+    /// 抢地主。
+    Rob,
+    /// 不叫 / 不抢。
+    PassBid,
+    /// 出牌。
+    Play {
+        /// 要出的牌面码。必须是自己手上真有的，且能组成合法牌型。
+        cards: Vec<CardCode>,
+    },
+    /// 不出。
+    Pass,
 }
 
 // ---------------------------------------------------------------------------

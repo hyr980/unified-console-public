@@ -47,6 +47,17 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde"] }
+# PNG 编码。只用来给 `garden_read(map)` 出俯视网格图。
+#
+# ⚠️ 为什么加这个依赖而不是自己拼 TIFF/BMP：
+#    MCP 的 `image` 块对 mimeType 有要求，PNG 是唯一三家宿主都能稳定渲染的
+#    无歧义格式。手写 PNG 要自己实现 zlib 的 deflate + CRC32 + 分块，
+#    出错时表现为「图打不开」而不是「编译失败」，是最难查的一类失败。
+#    `png` 是纯 Rust、零 unsafe 面、只依赖 flate2（本项目已经间接依赖了）。
+#
+# ⚠️ 不加 `image` crate：那是解码 + 色彩管理 + 十几套格式支持的大件，
+#    为了画一张纯色块的俯视网格图引入它，编译时间和依赖面都不划算。
+png = "0.18"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

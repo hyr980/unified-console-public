@@ -11,8 +11,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::FakeAdapter;
-use console_garden::http::{AppState, router};
-use serde_json::{Value, json};
+use console_garden::http::{router, AppState};
+use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
 fn state() -> (Arc<AppState>, tempfile::TempDir) {
@@ -33,7 +33,15 @@ fn state_with(
     (st, dir)
 }
 
-async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) {
+async fn call(st: &Arc<AppState>, mut req: Request<Body>) -> (StatusCode, Value) {
+    // ⚠️ 必须手动塞 `ConnectInfo`：`/v1/scene/connect` 与 `POST /v1/config/switches`
+    //    用 `ConnectInfo<SocketAddr>` 判来源（本机 / 局域网）。真跑服务时 axum 从
+    //    TCP 连接里填它；走 `oneshot` 的内存路由没有连接 ⇒ 提取器失败 ⇒ **每个请求 500**。
+    //    2026-12-14 实撞：加鉴权后本文件 33 条一起红，响应体不是 JSON，
+    //    表现却像业务逻辑坏了（`unwrap_or(json!(null))` 把 500 的空体吞成了 null）。
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
     let res = router(st.clone()).oneshot(req).await.expect("路由");
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
@@ -67,11 +75,15 @@ async fn get_uri(st: &Arc<AppState>, uri: &str) -> (StatusCode, Value) {
 }
 
 async fn get_bytes(st: &Arc<AppState>, uri: &str) -> (StatusCode, Vec<u8>) {
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method("GET")
         .uri(uri)
         .body(Body::empty())
         .unwrap();
+    // 同 `call`：手动补 ConnectInfo，否则 500。
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
     let res = router(st.clone()).oneshot(req).await.expect("路由");
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
@@ -529,7 +541,11 @@ async fn mixed_request_partial_failure_leaves_no_half_state() {
         }),
     )
     .await;
-    assert_eq!(code, StatusCode::OK, "重试该能成功（说明上一轮没留半截状态）");
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "重试该能成功（说明上一轮没留半截状态）"
+    );
 }
 
 #[tokio::test]
@@ -965,6 +981,11 @@ async fn utterance_without_model_is_not_routed_as_placeholder() {
 async fn proximity_routing_uses_real_transcript() {
     let adapter = FakeAdapter::ok("你们好啊");
     let (st, _d) = state_with(Some(adapter.clone()));
+    // ⚠️ 这条验的是**按距离路由**（2 米听见、10 米听不清）。
+    //    2026-12-14（二审 P0-1）之后 `hearingRouting` 默认 false = 全场可闻，
+    //    所以这里必须显式打开，否则验的就不是这条规则了。
+    //    开关失效的守门测试在 `tests/hearing_switch.rs`。
+    common::set_hearing_routing(&st, true);
     let (plugin, hits) = common::spawn_fake_plugin("test-token").await;
     let run = connect(&st).await;
     for who in ["near", "far"] {
@@ -1041,6 +1062,9 @@ async fn same_utterance_is_transcribed_once() {
 async fn mid_distance_nudge_fires_once_at_fifth_utterance() {
     let adapter = FakeAdapter::ok("说点什么");
     let (st, _d) = state_with(Some(adapter));
+    // 中距离旁听提醒只在按距离路由时产生（全场可闻时所有人都听得到原话，
+    // 再给"听不清"的提醒是自相矛盾）。所以这里必须打开 hearingRouting。
+    common::set_hearing_routing(&st, true);
     let (plugin, hits) = common::spawn_fake_plugin("test-token").await;
     let run = connect(&st).await;
     common::bind(&st, "mid", "garden", "s-mid", &plugin);
@@ -1056,7 +1080,10 @@ async fn mid_distance_nudge_fires_once_at_fifth_utterance() {
             utterance_event(&run, &format!("utt-{i}"), i + 1, &asset, mid.clone()),
         )
         .await;
-        nudged_total += body["delivery"][0]["nudged"].as_array().map(|a| a.len()).unwrap_or(0);
+        nudged_total += body["delivery"][0]["nudged"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
     }
     assert_eq!(nudged_total, 1, "第 5 次才提醒，全程只提醒一次");
 

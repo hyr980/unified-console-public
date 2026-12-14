@@ -15,7 +15,7 @@
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::channel::{Frame, snippet};
+use super::channel::{snippet, Frame};
 
 /// 头部一行的字节上限。超了判协议违规，不让一个失控的子进程把内存吃满。
 pub const MAX_HEADER_BYTES: usize = 4 * 1024 * 1024;

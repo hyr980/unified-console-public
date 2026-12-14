@@ -272,7 +272,12 @@ async fn two_ai_with_concurrency_off_shares_one_slot() {
     let _run = connect(&st).await;
 
     // 先关掉并发模式
-    let (status, _) = post_json(&st, "/v1/config/switches", json!({ "concurrencyMode": false })).await;
+    let (status, _) = post_json(
+        &st,
+        "/v1/config/switches",
+        json!({ "concurrencyMode": false }),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;

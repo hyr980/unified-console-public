@@ -115,10 +115,7 @@ impl GardenWake<'_> {
 /// 返回 [`WakeReport`]——**不 panic、不返回 Err**：一次唤醒失败不该让
 /// 整条事件处理链断掉。它要能就地降级成「这一句没人听见」，
 /// 并且这个事实要能出现在上帝视角里。
-pub async fn deliver_garden_brief(
-    client: &reqwest::Client,
-    w: GardenWake<'_>,
-) -> WakeReport {
+pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -> WakeReport {
     // ① 先确认真有 garden 绑定。没有就当场如实回 silent，不去惊动投递器。
     //
     //    为什么不在这一步兜回 office：兜回去等于「花园没绑好，就投到开发会话里」，
@@ -234,7 +231,10 @@ mod tests {
         .await;
         match report {
             WakeReport::Silent { reason } => {
-                assert!(reason.contains("garden"), "原因要说清是缺 garden 绑定：{reason}");
+                assert!(
+                    reason.contains("garden"),
+                    "原因要说清是缺 garden 绑定：{reason}"
+                );
             }
             other => panic!("没有绑定时必须如实 silent，实际 {other:?}"),
         }

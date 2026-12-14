@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use super::channel::{
-    ChannelError, ChannelSpawner, Frame, RequestFuture, STDERR_TAIL_LINES, SpawnError,
-    WorkerChannel, describe_label, snippet,
+    describe_label, snippet, ChannelError, ChannelSpawner, Frame, RequestFuture, SpawnError,
+    WorkerChannel, STDERR_TAIL_LINES,
 };
 use super::framing::{self, FrameError};
 use crate::models::{ModelRole, WorkerConfig};

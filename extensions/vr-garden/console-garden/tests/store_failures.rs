@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use console_garden::http::{AppState, router};
+use console_garden::http::{router, AppState};
 use console_garden::store::Store;
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
 mod common;
@@ -64,7 +64,12 @@ fn count_rows(dir: &std::path::Path, table: &str) -> i64 {
         .expect("数行")
 }
 
-async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) {
+async fn call(st: &Arc<AppState>, mut req: Request<Body>) -> (StatusCode, Value) {
+    // 手动补 ConnectInfo：`/v1/scene/connect` 要用它判来源；oneshot 的内存路由
+    // 没有 TCP 连接 ⇒ 提取器失败 ⇒ 500（2026-12-14 实撞）。
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
     let res = router(st.clone()).oneshot(req).await.expect("路由");
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)

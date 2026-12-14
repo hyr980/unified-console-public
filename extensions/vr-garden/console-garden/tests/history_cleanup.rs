@@ -22,10 +22,15 @@ async fn delivery_advances_the_history_ack_cursor() {
     )
     .await;
     assert_eq!(code, axum::http::StatusCode::OK, "{v}");
-    assert_eq!(v["wokeCount"], 0, "没绑定时送不出去（但这不影响历史与游标）");
+    assert_eq!(
+        v["wokeCount"], 0,
+        "没绑定时送不出去（但这不影响历史与游标）"
+    );
 
     let store = st.store.lock().unwrap();
-    let acked = store.host_acked_seq(v["sceneRunId"].as_str().unwrap(), "fish").unwrap();
+    let acked = store
+        .host_acked_seq(v["sceneRunId"].as_str().unwrap(), "fish")
+        .unwrap();
     assert!(acked >= 1, "投递后回执游标必须推进到至少 1，实际 {acked}");
 
     // 历史确实写进去了（游标推进不能是空转）

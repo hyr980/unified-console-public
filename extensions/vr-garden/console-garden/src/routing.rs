@@ -16,8 +16,46 @@
 use std::collections::HashMap;
 
 use crate::protocol::{
-    CharacterSample, HEARING_FAR_M, HEARING_NEAR_M, HostEventBody, VoiceEmotion,
+    CharacterSample, HostEventBody, VoiceEmotion, HEARING_FAR_M, HEARING_NEAR_M,
 };
+
+/// 听觉是否按距离衰减。
+///
+/// # 为什么需要这个开关（阶段 B，2026-12-14）
+///
+/// `hearingRouting` 这个开关原本**是个假开关**：`settings.rs` 里存了、`/v1/status`
+/// 回显了、`POST /v1/config/switches` 也能改，但**听觉路由从来没读过它**。
+/// 于是 2D 沙盘下把它设成 `false` 没有任何效果——5 米外照样听不清、15 米外照样静音。
+///
+/// 这类"开关接线漏了"最难发现：开关本身工作正常（能查能切能落盘），
+/// 只有把耳朵贴到 10 米外那个 AI 身上才看得出根本没变。
+///
+/// # 两种模式
+///
+/// - [`HearingMode::DistanceRouted`]：按 5m / 15m 衰减。VR 模式下**强制**是这个
+///   （3D 声音定位不按距离衰减就没意义了）。
+/// - [`HearingMode::Omnidirectional`]：全场在场角色都听见原话。2D 沙盘默认行为。
+///
+/// ⚠️ 中距离旁听提醒（`NearMissNudge`）**只在 DistanceRouted 下产生**。
+///    Omnidirectional 下所有人都听到原话了，再给一个"听不清"的提醒是自相矛盾。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HearingMode {
+    /// 按 5m/15m 衰减。
+    DistanceRouted,
+    /// 全场可闻（无衰减）。
+    Omnidirectional,
+}
+
+impl HearingMode {
+    /// 从开关值推。**只有一处映射**，别在调用点各写一遍。
+    pub fn from_switch(hearing_routing: bool) -> Self {
+        if hearing_routing {
+            Self::DistanceRouted
+        } else {
+            Self::Omnidirectional
+        }
+    }
+}
 
 /// 一个角色对某段发言的感知结果。
 #[derive(Debug, Clone, PartialEq)]
@@ -158,8 +196,57 @@ pub fn route_utterance(
     listeners: &[CharacterSample],
     addressed: Option<&str>,
 ) -> Vec<RoutedEvent> {
+    route_utterance_with(
+        speaker_name,
+        text,
+        emotion,
+        action,
+        origin,
+        listeners,
+        addressed,
+        HearingMode::DistanceRouted,
+    )
+}
+
+/// 同 [`route_utterance`]，但显式指定听觉模式。
+///
+/// # 为什么保留旧签名而不是把模式做成必填参数
+///
+/// 旧的那几十条测试和调用点验的都是「按距离衰减」这一支。把它们全改成传参，
+/// 改动面会盖过实际修复面，评审时看不出到底动了什么。
+/// 这里让旧签名**固定**走 `DistanceRouted`，新增一条带模式的入口 ——
+/// 语义上是「旧行为不变，新行为单开一条路」。
+///
+/// ⚠️ 生产路径**必须**调这个带模式的那个。漏了就是回到"假开关"。
+pub fn route_utterance_with(
+    speaker_name: &str,
+    text: &str,
+    emotion: Option<VoiceEmotion>,
+    action: Option<String>,
+    origin: &crate::protocol::Vec3,
+    listeners: &[CharacterSample],
+    addressed: Option<&str>,
+    mode: HearingMode,
+) -> Vec<RoutedEvent> {
     let mut out = Vec::new();
     for l in listeners {
+        // 全场可闻：不判距离，直接给原话。
+        //
+        // ⚠️ 这里**不走** `perceive` 再转过 —— 那样 Omnidirectional 得靠
+        //    "把距离当 0" 之类的小动作实现，读代码的人会以为距离真的算了。
+        if mode == HearingMode::Omnidirectional {
+            out.push(RoutedEvent {
+                character_id: l.character_id.clone(),
+                body: HostEventBody::Heard {
+                    speaker_name: speaker_name.to_string(),
+                    text: text.to_string(),
+                    emotion: emotion.clone(),
+                    action: action.clone(),
+                    addressed: addressed == Some(l.character_id.as_str()),
+                },
+            });
+            continue;
+        }
         match perceive(&l.position, origin) {
             Perception::Heard => out.push(RoutedEvent {
                 character_id: l.character_id.clone(),

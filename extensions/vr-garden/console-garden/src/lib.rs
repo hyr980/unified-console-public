@@ -32,10 +32,13 @@
 //!   扁平读写端点 **保留**（供 console-mcp 的 `garden_read` / `garden_write`）。
 //! - 四个运行时开关可查可切可持久化（见 [`settings`]）。
 
+pub mod auth;
 pub mod brake;
 pub mod brief;
+pub mod cards;
 pub mod god_view;
 pub mod http;
+pub mod map_render;
 pub mod models;
 pub mod motion;
 pub mod protocol;
@@ -46,6 +49,7 @@ pub mod speech;
 pub mod speech_pump;
 pub mod store;
 pub mod utterance;
+pub mod voices;
 pub mod wake_bridge;
 
 use std::path::{Path, PathBuf};
@@ -53,13 +57,43 @@ use std::path::{Path, PathBuf};
 /// 默认端口。蓝图 §二 定的，`GARDEN_PORT` 可覆盖。
 pub const DEFAULT_PORT: u16 = 19390;
 
-/// 监听地址**只允许回环**。
+/// 默认监听地址：**只允许回环**。
 ///
-/// ⚠️ 这不是洁癖：这个进程没有任何鉴权面（`/v1/write` 谁调都能让角色开口、
+/// ⚠️ 这不是洁癖：改造前这个进程没有任何鉴权面（`/v1/write` 谁调都能让角色开口、
 ///    `/v1/debug/*` 还能伪造玩家在场）。绑 `0.0.0.0` 等于把花园的控制权
-///    交给整个局域网。Unity 那头走的是本机回环或后续专门开的联调通道，
-///    不属于这一轮的边界。
+///    交给整个局域网。
+///
+/// **阶段 B（2026-12-14）起有例外**：supervisor 读到 `switches.json` 的
+/// `lanEnabled = true` 时会注入 `GARDEN_LISTEN_HOST=0.0.0.0`，让 VR 头显能连。
+/// 那条路径的前提是 [`crate::auth`] 那套「本机 / 局域网未握手 / 局域网已握手」
+/// 三层分级已经建起来了 —— 没有鉴权面时**绝不能**这么绑。
 pub const BIND_HOST: &str = "127.0.0.1";
+
+/// 监听地址来源：环境变量 `GARDEN_LISTEN_HOST`，缺省 [`BIND_HOST`]。
+///
+/// ⚠️ 只认 `127.0.0.1` 与 `0.0.0.0` 两个值，别的一律落回环并 warn。
+///    为什么不做"认任意 IP"：绑到某个具体网卡地址在换网络后会静默连不上，
+///    而那种故障表现为"VR 连不上"，排查时会先怀疑防火墙、再怀疑端口，
+///    最后才发现是个写死的 IP。要么回环、要么全网卡，两个选项够了。
+fn env_listen_host() -> String {
+    match std::env::var("GARDEN_LISTEN_HOST") {
+        Ok(v) => {
+            let v = v.trim().to_string();
+            match v.as_str() {
+                "0.0.0.0" => v,
+                "" | "127.0.0.1" => BIND_HOST.to_string(),
+                other => {
+                    tracing::warn!(
+                        "GARDEN_LISTEN_HOST={other} 不认识（只认 127.0.0.1 / 0.0.0.0），\
+                         按回环处理"
+                    );
+                    BIND_HOST.to_string()
+                }
+            }
+        }
+        Err(_) => BIND_HOST.to_string(),
+    }
+}
 
 /// 服务启动所需的全部配置。**已解析完**：环境变量优先，其次 TOML，最后是
 /// 相对扩展目录推导出来的缺省值。
@@ -104,16 +138,32 @@ impl Config {
         });
 
         let data_dir = env_path("GARDEN_DATA_DIR")
-            .or_else(|| f.data_dir.as_ref().map(|p| resolve_relative(p, extension_root)))
+            .or_else(|| {
+                f.data_dir
+                    .as_ref()
+                    .map(|p| resolve_relative(p, extension_root))
+            })
             .unwrap_or_else(|| extension_root.join("data"));
         let workspace_dir = env_path("GARDEN_WORKSPACE_DIR")
-            .or_else(|| f.workspace_dir.as_ref().map(|p| resolve_relative(p, extension_root)))
+            .or_else(|| {
+                f.workspace_dir
+                    .as_ref()
+                    .map(|p| resolve_relative(p, extension_root))
+            })
             .unwrap_or_else(|| extension_root.join("workspace"));
         let models_dir = env_path("GARDEN_MODELS_DIR")
-            .or_else(|| f.models_dir.as_ref().map(|p| resolve_relative(p, extension_root)))
+            .or_else(|| {
+                f.models_dir
+                    .as_ref()
+                    .map(|p| resolve_relative(p, extension_root))
+            })
             .unwrap_or_else(|| extension_root.join("models"));
         let workers_dir = env_path("GARDEN_WORKERS_DIR")
-            .or_else(|| f.workers_dir.as_ref().map(|p| resolve_relative(p, extension_root)))
+            .or_else(|| {
+                f.workers_dir
+                    .as_ref()
+                    .map(|p| resolve_relative(p, extension_root))
+            })
             .unwrap_or_else(|| extension_root.join("workers"));
         let console_data_root = env_path("CONSOLE_DATA_ROOT")
             .unwrap_or_else(|| guess_console_data_root(extension_root));
@@ -123,7 +173,7 @@ impl Config {
         let models = f.models.into_model_config(&workers_dir, &models_dir);
 
         Self {
-            listen: format!("{BIND_HOST}:{port}"),
+            listen: format!("{}:{port}", env_listen_host()),
             data_dir,
             workspace_dir,
             models_dir,

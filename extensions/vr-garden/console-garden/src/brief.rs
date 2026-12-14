@@ -118,9 +118,7 @@ pub fn render_heard(b: &HeardBrief, time_hms: &str) -> String {
 /// 只两行：抬头 + 提醒正文。正文由 [`crate::routing::nudge_text`] 提供，
 /// 这里不另写一套话术——同一个语义两处措辞是最容易漂的地方。
 pub fn render_nudge(to_character_id: &str, nudge: &str, time_hms: &str) -> String {
-    clamp_chars(format!(
-        "【VR花园·{to_character_id}】{time_hms}\n{nudge}"
-    ))
+    clamp_chars(format!("【VR花园·{to_character_id}】{time_hms}\n{nudge}"))
 }
 
 /// 渲染「有人进场/离场」简报。
@@ -128,12 +126,7 @@ pub fn render_nudge(to_character_id: &str, nudge: &str, time_hms: &str) -> Strin
 /// 这条不是必须回应的，所以只给一行事实 + 一行「你自己在哪」。
 /// 3～4 行的上限是给「有人对你说话」那种要立刻反应的场景留的，
 /// 事件类简报短一点更好。
-pub fn render_presence(
-    to_character_id: &str,
-    who: &str,
-    present: bool,
-    time_hms: &str,
-) -> String {
+pub fn render_presence(to_character_id: &str, who: &str, present: bool, time_hms: &str) -> String {
     let verb = if present { "进来了" } else { "离开了" };
     clamp_chars(format!(
         "【VR花园·{to_character_id}】{time_hms}\n{who}{verb}。"
@@ -228,9 +221,15 @@ mod tests {
         );
         assert_eq!(lines[0], "【VR花园·cat】14:03:21");
         assert!(lines[1].contains('说'), "第二行该是发言");
-        assert!(lines[1].contains("猫猫你过来帮我看看这边花坛"), "原话要逐字带上");
+        assert!(
+            lines[1].contains("猫猫你过来帮我看看这边花坛"),
+            "原话要逐字带上"
+        );
         assert!(out.contains("2.3m"), "该带距离，实际：\n{out}");
-        assert!(out.contains("位置(1.2, -3.4)"), "该带平面坐标，实际：\n{out}");
+        assert!(
+            out.contains("位置(1.2, -3.4)"),
+            "该带平面坐标，实际：\n{out}"
+        );
         assert!(out.contains("语气：好奇"));
         assert!(lines[2].starts_with("5米内正在说话："));
         assert!(lines[3].starts_with("你当前："));
@@ -243,7 +242,14 @@ mod tests {
     #[test]
     fn brief_never_contains_office_addressing() {
         let out = render_heard(&heard(), "14:03:21");
-        for banned in ["office_call", "read_messages", "office_", "threadId", "msgId", "eventId"] {
+        for banned in [
+            "office_call",
+            "read_messages",
+            "office_",
+            "threadId",
+            "msgId",
+            "eventId",
+        ] {
             assert!(
                 !out.contains(banned),
                 "花园简报里不该出现 {banned}，实际：\n{out}"
@@ -286,7 +292,11 @@ mod tests {
     /// 旁听提醒的话术只有一处正本：改 `routing::nudge_text` 就够了。
     #[test]
     fn nudge_text_single_source_of_truth() {
-        let a = render_nudge("x", &crate::routing::nudge_text("玩家", Some("cat")), "00:00:00");
+        let a = render_nudge(
+            "x",
+            &crate::routing::nudge_text("玩家", Some("cat")),
+            "00:00:00",
+        );
         assert!(a.contains("好像是在叫你"));
     }
 
@@ -302,7 +312,11 @@ mod tests {
     /// 名单只收 5 米内的，且不含收件人自己。
     #[test]
     fn nearby_speakers_filters_by_radius_and_excludes_self() {
-        let listeners = vec![sample("cat", 0.0, 0.0), sample("fish", 2.0, 0.0), sample("far", 30.0, 0.0)];
+        let listeners = vec![
+            sample("cat", 0.0, 0.0),
+            sample("fish", 2.0, 0.0),
+            sample("far", 30.0, 0.0),
+        ];
         let got = nearby_speakers(&listeners, &Vec3::new(0.0, 0.0, 0.0), "cat", "玩家", true);
         assert!(got.contains(&"玩家".to_string()), "说话人自己要在名单里");
         assert!(got.contains(&"fish".to_string()));
@@ -316,7 +330,10 @@ mod tests {
         let mut b = heard();
         b.text = "花".repeat(MAX_BRIEF_CHARS * 2);
         let out = render_heard(&b, "10:00:00");
-        assert!(out.chars().count() <= MAX_BRIEF_CHARS + 1, "要多留一个省略号");
+        assert!(
+            out.chars().count() <= MAX_BRIEF_CHARS + 1,
+            "要多留一个省略号"
+        );
         assert!(out.ends_with('…'));
     }
 }

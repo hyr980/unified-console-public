@@ -22,17 +22,17 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{CharacterSample, ErrorCode, Posture, Vec3};
 use crate::utterance::{deliver_utterance, UtteranceInput};
 
-use super::state::{AppState, active_scene_key, bad_request, fail, uuid_like};
+use super::state::{active_scene_key, bad_request, fail, uuid_like, AppState};
 
 /// `POST /v1/debug/presence` 的请求体。
 #[derive(Debug, Clone, Deserialize)]
@@ -89,7 +89,11 @@ pub async fn debug_presence(
 
     let run_id = {
         let scenes = st.scenes.lock().expect("scenes 锁");
-        match req.scene_run_id.clone().or_else(|| active_scene_key(&scenes)) {
+        match req
+            .scene_run_id
+            .clone()
+            .or_else(|| active_scene_key(&scenes))
+        {
             Some(id) => id,
             None => {
                 return fail(
@@ -112,6 +116,27 @@ pub async fn debug_presence(
             );
         };
 
+        // ⚠️ 2026-12-14 新增（猫猫二审 P0-2）：**单一位置权威**。
+        //
+        // 真 VR 接管之后（`authority == Vr`），本机 2D 沙盘不能再写坐标 ——
+        // 否则两边同时改同一个位置，表现是「VR 里玩家往左走，沙盘上有人拖了一下，
+        // 位置开始抖」，而且日志里看到交替出现的坐标，查不出谁在写。
+        //
+        // 判据只看「有没有要改位置」，不看 `present` 标记：
+        // 沙盘上"把人标成进场/退场"在 VR 期间仍可操作（那是名单，不是坐标）。
+        let wants_position = req.position.is_some() || req.player_position.is_some();
+        if wants_position && rt.scene.authority == crate::scene::SpatialAuthority::Vr {
+            return fail(
+                StatusCode::CONFLICT,
+                ErrorCode::Conflict,
+                format!(
+                    "实例 {run_id} 的位置现在由 VR 端权威（真头显已连入），\
+                     本机沙盘不能再改坐标。要看/改请先在 VR 端退出，或调 \
+                     POST /v1/scene/disconnect。发话不受影响：/v1/debug/player-speech 仍可用。"
+                ),
+            );
+        }
+
         // 玩家位置：先挪，因为后面的距离判断都用它。
         if let Some([x, z]) = req.player_position {
             rt.scene.snapshot.player.position = Vec3::new(x, 0.0, z);
@@ -123,7 +148,10 @@ pub async fn debug_presence(
         if let Some([x, z]) = req.position {
             let posture = req.posture.unwrap_or(Posture::Standing);
             let mut chars = rt.scene.snapshot.characters.clone();
-            match chars.iter_mut().find(|c| c.character_id == req.character_id) {
+            match chars
+                .iter_mut()
+                .find(|c| c.character_id == req.character_id)
+            {
                 Some(c) => {
                     c.transform.position = Vec3::new(x, 0.0, z);
                     c.posture = posture;
@@ -271,7 +299,11 @@ pub async fn debug_player_speech(
 
     let run_id = {
         let scenes = st.scenes.lock().expect("scenes 锁");
-        match req.scene_run_id.clone().or_else(|| active_scene_key(&scenes)) {
+        match req
+            .scene_run_id
+            .clone()
+            .or_else(|| active_scene_key(&scenes))
+        {
             Some(id) => id,
             None => {
                 return fail(

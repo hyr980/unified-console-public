@@ -185,9 +185,7 @@ async fn codex_direct_queue_gets_the_same_brief_not_the_office_template() {
         .unwrap();
     assert_eq!(thread_id, "thread-garden", "必须写进 garden 那条 thread");
     let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
-    let text = payload["UserInput"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
+    let text = payload["UserInput"]["content"][0]["text"].as_str().unwrap();
     assert_eq!(text, brief, "Codex 那条也必须原样落库");
     assert!(
         !text.contains("office_call"),
@@ -243,6 +241,16 @@ async fn missing_garden_binding_is_reported_silent_not_faked() {
 async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
     let tmp = tempfile::TempDir::new().unwrap();
     let st = state_at(tmp.path(), test_limits());
+    // ⚠️ 这条验的是「2 米听见、10 米只收提醒、30 米收不到」——按距离路由那一支。
+    //    2026-12-14（二审 P0-1）之后 `hearingRouting` 默认 false = 全场可闻，
+    //    所以必须显式打开，否则三等分全都听见原话了。
+    //    开关关掉时应全场可闻的守门测试在 `tests/review2_fixes.rs`。
+    st.switch_store()
+        .patch(&console_garden::settings::SwitchPatch {
+            hearing_routing: Some(true),
+            ..Default::default()
+        })
+        .expect("打开 hearingRouting");
     let (plugin_host, hits) = spawn_fake_plugin("test-token").await;
 
     let run = connect(&st).await;
@@ -273,10 +281,7 @@ async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
         "2 米的 fish 该听到原话"
     );
     assert!(
-        v["unreached"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("ghost")),
+        v["unreached"].as_array().unwrap().contains(&json!("ghost")),
         "30 米的 ghost 该在 15 米外：{v}"
     );
     assert_eq!(v["wokeCount"], 1, "只有 fish 一条唤醒");
@@ -290,7 +295,10 @@ async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
         let text = h[0]["text"].as_str().unwrap();
         // 人话判据：抬头 + 原话 + 距离 + 坐标
         assert!(text.starts_with("【VR花园·fish】"), "实际：\n{text}");
-        assert!(text.contains("你们谁去看看花坛"), "原话要逐字带上：\n{text}");
+        assert!(
+            text.contains("你们谁去看看花坛"),
+            "原话要逐字带上：\n{text}"
+        );
         assert!(text.contains("2.0m"), "该带距离：\n{text}");
         assert!(text.contains("位置(0.0, 0.0)"), "该带平面坐标：\n{text}");
         assert!(text.contains("你当前："), "该写清它自己站哪：\n{text}");

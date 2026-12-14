@@ -30,7 +30,8 @@ async fn read_board(st: &std::sync::Arc<console_garden::http::AppState>, who: &s
         st,
         "/v1/read",
         json!({ "characterId": who, "query": { "kind": "board" } }),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "读画板应 200：{v}");
     v
 }
@@ -66,7 +67,10 @@ async fn empty_board_returns_explicit_empty_state_not_a_blank_svg() {
     let body = read_board(&st, "artist").await;
     // ⚠️ 读回包**没有 `ok` 字段**（成功由 HTTP 200 表达，read_board 里已经断言过了）。
     //    第一版我写成 `body["ok"] == true`，必然扑空 —— 那是测试错了。
-    assert_eq!(body["sceneSeq"], 0, "新实例没有场景事件，seq 应为 0：{body}");
+    assert_eq!(
+        body["sceneSeq"], 0,
+        "新实例没有场景事件，seq 应为 0：{body}"
+    );
 
     let payload = &body["payload"];
     // ⚠️ 实际形状是**扁平**的：`{"payload":{"result":"board","summary":...,"svg":...}}`，
@@ -77,7 +81,10 @@ async fn empty_board_returns_explicit_empty_state_not_a_blank_svg() {
         "payload.result 应当是 board，实际：{payload}"
     );
     let board = payload;
-    assert_eq!(board["svg"], "", "没画过时 svg 必须为空，不能编一个空画：{board}");
+    assert_eq!(
+        board["svg"], "",
+        "没画过时 svg 必须为空，不能编一个空画：{board}"
+    );
     assert!(
         board.get("image").is_none(),
         "没画过时不该有 image（skip_serializing_if 会省略它）：{board}"
@@ -107,11 +114,16 @@ async fn board_write_then_read_returns_svg_and_image_intact() {
                 "image": { "data": PNG_B64, "mimeType": "image/png" }
             }
         }),
-    ).await.1;
+    )
+    .await
+    .1;
     // ⚠️ 写回包是 `{accepted, replyId}`，**没有 `ok` 字段**（成功是靠 HTTP 200 表达的）。
     //    我第一版断言 `w["ok"] == true` 必然扑空 —— 又是测试错了。
     assert!(
-        w["accepted"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        w["accepted"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
         "写画板应受理（回包是 {{accepted,replyId}}，没有 ok 字段）：{w}"
     );
 
@@ -159,10 +171,14 @@ async fn writing_svg_without_image_clears_the_previous_image() {
             "requestId": "bw-2",
             "board": { "svg": "<svg><circle r=\"3\"/></svg>", "summary": "第二版纯矢量" }
         }),
-    ).await;
+    )
+    .await;
     let second = read_board(&st, "reader").await;
     let board = &second["payload"];
-    assert_eq!(board["svg"], "<svg><circle r=\"3\"/></svg>", "新 svg 要生效");
+    assert_eq!(
+        board["svg"], "<svg><circle r=\"3\"/></svg>",
+        "新 svg 要生效"
+    );
     assert!(
         board.get("image").is_none(),
         "旧图必须被清掉 —— svg 变了图还是旧的比没有图更糟：{board}"
@@ -184,9 +200,12 @@ async fn half_image_payload_is_rejected_not_guessed() {
             "requestId": "bad-1",
             "board": { "svg": SVG, "image": { "data": PNG_B64, "mimeType": "" } }
         }),
-    ).await.0;
+    )
+    .await
+    .0;
     assert_eq!(
-        r, StatusCode::BAD_REQUEST,
+        r,
+        StatusCode::BAD_REQUEST,
         "image 只有 data 没 mimeType 必须拒绝，不能猜"
     );
 
@@ -198,9 +217,12 @@ async fn half_image_payload_is_rejected_not_guessed() {
             "requestId": "bad-2",
             "board": { "svg": SVG, "image": { "data": PNG_B64, "mimeType": "audio/wav" } }
         }),
-    ).await.0;
+    )
+    .await
+    .0;
     assert_eq!(
-        r2, StatusCode::BAD_REQUEST,
+        r2,
+        StatusCode::BAD_REQUEST,
         "mimeType 必须是 image/*，音频不能冒充预览图"
     );
 
@@ -245,12 +267,8 @@ async fn board_survives_restart() {
     // 第二次启动：同一个数据目录 + 同一个 sceneRunId 重连（等价于进程重启后花园再连回来）
     {
         let st = state_at(tmp.path(), test_limits());
-        let (status, v) = post_json(
-            &st,
-            "/v1/scene/connect",
-            json!({ "sceneRunId": run_id }),
-        )
-        .await;
+        let (status, v) =
+            post_json(&st, "/v1/scene/connect", json!({ "sceneRunId": run_id })).await;
         assert_eq!(status, StatusCode::OK, "重连应成功：{v}");
         assert_eq!(v["resumed"], true, "应当是恢复而不是新建：{v}");
 
@@ -285,7 +303,10 @@ async fn board_write_uses_same_request_id_dedup_as_other_writes() {
         "重复提交同样内容应回放而不是报错：{again}"
     );
     assert!(
-        again["accepted"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
+        again["accepted"]
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false),
         "回放也要给出 accepted：{again}"
     );
 
@@ -294,7 +315,9 @@ async fn board_write_uses_same_request_id_dedup_as_other_writes() {
         &st,
         "artist",
         json!({ "requestId": "dedup-1", "board": { "svg": "<svg/>", "summary": "换了内容" } }),
-    ).await.0;
+    )
+    .await
+    .0;
     assert_eq!(
         conflict,
         StatusCode::CONFLICT,
@@ -313,7 +336,9 @@ async fn board_write_is_reported_in_accepted_actions() {
         &st,
         "artist",
         json!({ "requestId": "acc-1", "board": { "svg": SVG } }),
-    ).await.1;
+    )
+    .await
+    .1;
     let accepted = w["accepted"].as_array().expect("要有 accepted 数组");
     assert!(
         accepted.iter().any(|a| a["what"] == "board"),
@@ -332,7 +357,8 @@ async fn missing_summary_falls_back_to_a_truthful_default() {
         &st,
         "artist",
         json!({ "requestId": "nosum-1", "board": { "svg": SVG } }),
-    ).await;
+    )
+    .await;
     let body = read_board(&st, "reader").await;
     let summary = body["payload"]["summary"].as_str().unwrap_or("");
     assert!(!summary.trim().is_empty(), "摘要不能为空：{body}");
@@ -362,7 +388,11 @@ async fn board_is_scoped_per_scene_run() {
         json!({ "requestId": "scoped-1", "board": { "svg": SVG, "summary": "第一个实例画的" } }),
     )
     .await;
-    assert_eq!(w_status, StatusCode::OK, "写第一个实例的画板应成功：{w_body}");
+    assert_eq!(
+        w_status,
+        StatusCode::OK,
+        "写第一个实例的画板应成功：{w_body}"
+    );
 
     let run2 = connect(&st).await;
     assert_ne!(run1, run2, "两次 connect 应当是不同实例");
@@ -373,10 +403,7 @@ async fn board_is_scoped_per_scene_run() {
     let b2 = store.load_board(&run2).expect("查 run2 画板");
     drop(store);
 
-    assert!(
-        b1.is_some(),
-        "第一个实例写过，库里应当有它的板"
-    );
+    assert!(b1.is_some(), "第一个实例写过，库里应当有它的板");
     assert_eq!(b1.unwrap().1, SVG, "run1 的 svg 应原样");
     assert!(
         b2.is_none(),
@@ -403,7 +430,8 @@ async fn board_payload_uses_the_field_names_console_mcp_expects() {
             "requestId": "shape-1",
             "board": { "svg": SVG, "image": { "data": PNG_B64, "mimeType": "image/png" } }
         }),
-    ).await;
+    )
+    .await;
     let body: Value = read_board(&st, "reader").await;
     let image = &body["payload"]["image"];
 

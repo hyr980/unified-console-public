@@ -25,9 +25,7 @@ use serde_json::json;
 use common::*;
 
 /// 造一个「两个 AI 互相能听见、玩家在 5 米内」的现场。
-async fn arena_with_player_near(
-    st: &std::sync::Arc<console_garden::http::AppState>,
-) -> String {
+async fn arena_with_player_near(st: &std::sync::Arc<console_garden::http::AppState>) -> String {
     let run = connect(st).await;
     // 玩家在原点
     presence(st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
@@ -36,9 +34,7 @@ async fn arena_with_player_near(
 }
 
 /// 造一个「两个 AI 互相能听见、玩家在 30 米外」的现场。
-async fn arena_ai_only(
-    st: &std::sync::Arc<console_garden::http::AppState>,
-) -> String {
+async fn arena_ai_only(st: &std::sync::Arc<console_garden::http::AppState>) -> String {
     let run = connect(st).await;
     presence(st, "fish", true, 2.0, 0.0, (30.0, 0.0)).await;
     presence(st, "cat", true, 3.0, 0.0, (30.0, 0.0)).await;

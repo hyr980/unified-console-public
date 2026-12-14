@@ -21,14 +21,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use axum::{
-    Json, Router,
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
+    Json, Router,
 };
 use serde::Deserialize;
 
-use crate::protocol::{CommandBody, ErrorCode, ErrorPayload, SceneCommand, kind};
+use crate::protocol::{kind, CommandBody, ErrorCode, ErrorPayload, SceneCommand};
 use crate::routing::DialogueTracker;
 use crate::scene::SceneInstance;
 use crate::settings::{SwitchStore, Switches};
@@ -70,6 +71,30 @@ pub struct AppState {
     /// 发唤醒用的 HTTP client。**共用一个**：每次投递新建 client 会
     /// 每次重开连接池、重启 TLS 握手，在高频唤醒下就是纯浪费。
     pub http: reqwest::Client,
+    /// 局域网接入鉴权（阶段 B，2026-12-14 加）。
+    ///
+    /// ⚠️ 这里面全是**内存态**，刻意不落盘：详见 [`crate::auth::LanAuth`] 的注释。
+    ///    进程重启 ⇒ 所有 VR 客户端重新握手，这是正确行为。
+    pub auth: crate::auth::LanAuth,
+    /// 角色音色双目录配置（阶段 B，2026-12-14 加）。
+    pub voices: Mutex<crate::voices::VoiceStore>,
+    /// 牌桌状态（阶段 B，2026-12-14 加），按 `scene_run_id` 索引。
+    ///
+    /// ⚠️ 现在**只放内存**。落盘交给 `cards::CardTable::to_json` + store，
+    ///    接入点在 `http/tools.rs`。注释写在这里是为了让"为什么内存里有一份"
+    ///    有据可查：读牌桌是高频操作（每次轮到谁都要看），走库反而慢。
+    pub cards: Mutex<HashMap<String, crate::cards::CardTable>>,
+    /// 数据目录（`garden.db`、`voices/`、`scene-map.json` 都在这下面）。
+    ///
+    /// ⚠️ 2026-12-14 加（猫猫二审 P1-7）：原来 `ReadQuery::Map` 那支去调
+    ///    `load_scene_map_from_env()` 读**进程环境变量**，而不是用实例自己的目录。
+    ///    后果是：① 测试各自起隔离目录时，地图读的是全局 `GARDEN_DATA_DIR`，
+    ///    互相串；② 没设那个环境变量的场景（比如单测、或 supervisor 换了注入方式）
+    ///    会静默回落到内置地图，而调用方以为自己看的是自定义花园。
+    ///
+    ///    这类"绕过状态读全局"最坏的地方是**测试之间互相污染**：A 用例写了
+    ///    scene-map.json，B 用例读到它，而 B 什么都没做。
+    pub data_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -174,14 +199,17 @@ pub struct SceneRuntime {
     /// ⚠️ 存下来而不是每次现算：它是「调度时点」的快照，
     /// 事后要能回答「这句为什么排在第 2 套」。现算会让历史记录随现场漂移。
     pub active_slots: usize,
+    /// 正在呼叫中的角色（阶段 B，2026-12-14 加）。
+    ///
+    /// 键是角色 ID，值是呼叫时刻与事件 ID。三态里的 `calling` 就靠它。
+    /// ⚠️ 超时回退是**惰性求值**（读的时候比一次当前时间），
+    ///    不靠后台定时器 —— 定时器在进程被挂起后会补跑一串，惰性不会。
+    ///    详见 [`crate::http::call`] 的模块注释。
+    pub calling: HashMap<String, crate::http::call::CallingEntry>,
 }
 
 impl SceneRuntime {
-    pub fn new(
-        scene: SceneInstance,
-        speech_capacity: usize,
-        active_slots: usize,
-    ) -> Self {
+    pub fn new(scene: SceneInstance, speech_capacity: usize, active_slots: usize) -> Self {
         Self {
             scene,
             speech: SpeechQueue::new(speech_capacity),
@@ -190,6 +218,7 @@ impl SceneRuntime {
             command_notify: Arc::new(tokio::sync::Notify::new()),
             brake: crate::brake::SpeechBrake::new(),
             active_slots,
+            calling: HashMap::new(),
         }
     }
 
@@ -308,16 +337,52 @@ pub fn uuid_like() -> String {
 
 /// 启动 HTTP 服务。
 ///
-/// 地址由调用方给（`Config::listen` 已经强制成 `127.0.0.1`），
-/// 这里不再有第二个决定绑哪的入口。
+/// 地址由调用方给（`Config::listen`）。**绑哪个地址是 `Config` 的事**，
+/// 这里不再有第二个决定入口。
+///
+/// # ⚠️ 必须用 `into_make_service_with_connect_info`
+///
+/// 阶段 B 起 `/v1/scene/connect` 与 `POST /v1/config/switches` 用
+/// `ConnectInfo<SocketAddr>` 判「本机还是局域网」。用普通的
+/// `axum::serve(listener, app)` 的话，那个提取器拿不到连接信息，
+/// **每个请求都 500**，而且报错是「missing extension」——
+/// 看起来像业务代码坏了。
+///
+/// 实撞过：先写了提取器、忘了改这一行，`tests/board.rs` 十条全挂，
+/// 报「建实例失败：null」。
+///
+/// # 绑非回环时自动上鉴权
+///
+/// 这个函数**不**自己判断要不要鉴权：鉴权在 handler 里按 `Origin` 分级。
+/// 但绑非回环这件事必须在日志里喊一声，因为它是「这个进程现在对整个局域网
+/// 可见」的唯一提示。
 pub async fn serve(state: Arc<AppState>, listen: &str) -> std::io::Result<()> {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!("监听 {listen}");
-    axum::serve(listener, app).await
+    let local = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| listen.to_string());
+    let is_loopback = listener
+        .local_addr()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(true);
+    if is_loopback {
+        tracing::info!("监听 {local}（仅本机）");
+    } else {
+        tracing::warn!(
+            "监听 {local}（**局域网可达**）：未握手的局域网请求只能访问 /healthz，\
+             其余必须先 POST /v1/scene/connect 取 vrToken；/v1/debug/* 与改 lanEnabled 仍仅限本机"
+        );
+    }
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
-use super::{assets, debug, scene, status, tools};
+use super::{assets, call, debug, scene, status, tools};
 
 /// 组装路由。测试可直接用它起内存服务。
 ///
@@ -340,10 +405,23 @@ use super::{assets, debug, scene, status, tools};
 /// | `POST /v1/debug/presence` | **新增**（模拟进出场） |
 /// | `POST /v1/debug/player-speech` | **新增**（模拟玩家说话） |
 /// | `GET  /v1/debug/events` | **新增**（上帝视角） |
+/// | `POST /v1/scene/call` | **阶段 B 新增**（呼叫进房，三态） |
+/// | `GET/POST /v1/config/voices` | **阶段 B 新增**（音色双目录） |
+///
+/// # 监听从哪来
+///
+/// 地址由 `Config::listen` 给：默认 `127.0.0.1:<port>`，`GARDEN_LISTEN_HOST`
+/// 被 supervisor 设成 `0.0.0.0` 时才是局域网可达。**这里不决定绑哪**，
+/// 但一旦绑到非回环，[`crate::auth`] 那套鉴权就生效了（见 `serve`）。
 pub fn router(state: Arc<AppState>) -> Router {
+    let guard_state = state.clone();
     Router::new()
         .route("/v1/scene/connect", post(scene::scene_connect))
         .route("/v1/scene/events", post(scene::scene_events))
+        // 呼叫进房（阶段 B）。三态 + 30 秒超时，见 `call` 模块。
+        .route("/v1/scene/call", post(call::scene_call))
+        // VR 断开：释放独占绑定并把位置权威切回沙盘（阶段 B 二审 P0-3）。
+        .route("/v1/scene/disconnect", post(scene::scene_disconnect))
         // ⚠️⚠️ 这条**必须留**。蓝图 §三.5 点名「保留 `/v1/scene/*` 给后续 Unity 联调」，
         //    而且 Unity 确实要靠它来领指令（`MoveTo` / `PlaySpeech` / `SetPresence`…）。
         //
@@ -363,12 +441,86 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/config/switches",
             get(status::get_switches).post(status::set_switches),
         )
+        // 音色双目录（阶段 B）：列可用音色 + 读写每角色配置。
+        .route(
+            "/v1/config/voices",
+            get(status::get_voices).post(status::set_voices),
+        )
         .route("/v1/status", get(status::get_status))
         .route("/v1/debug/presence", post(debug::debug_presence))
         .route("/v1/debug/player-speech", post(debug::debug_player_speech))
         .route("/v1/debug/events", get(debug::debug_events))
         .route("/healthz", get(status::healthz))
+        // ⚠️ 鉴权中间件必须**最后**加：`middleware::from_fn_with_state` 作用在
+        //    已经组装好的整个 Router 上，加在某个 route 中间只覆盖那一条。
+        //
+        //    这里不用 `route_layer`：那个只作用在**已匹配**的路由上，
+        //    404 的路径会绕过鉴权 —— 于是"探测有哪些接口存在"变成免费信息。
+        //    `layer` 覆盖全部请求，包括未匹配的。
+        .layer(axum::middleware::from_fn_with_state(
+            guard_state,
+            auth_guard,
+        ))
         .with_state(state)
+}
+
+/// 鉴权中间件：按 [`crate::auth::policy_for`] 判每条请求。
+///
+/// # 为什么做成中间件而不是在 8 个 handler 里各判一次
+///
+/// 散在 handler 里的判断，加第 9 条路由时必然漏 —— 而漏掉的后果是那条路由
+/// **对局域网裸奔**，且没有任何征兆（原本的接口照常工作）。做成中间件之后，
+/// 新路由默认落到「回环 or 已握手」（见 `policy_for` 的白名单式默认），
+/// 忘了配也只是"更严"，不会"更松"。
+///
+/// # ⚠️ 取不到 ConnectInfo 时按什么处理
+///
+/// 走 `oneshot` 的内存路由、或者测试没塞扩展时，`ConnectInfo` 拿不到。
+/// 这里**按局域网处理**（也就是更严格）：拿不到来源就无法证明是本机，
+/// 而"证明不了"不该被当成"是本机"。实测代价是测试夹具要手动塞一次，
+/// 但那是一次性的，而按回环放行的后果是真实的越权。
+async fn auth_guard(
+    State(st): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let (origin, ip) = match req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        Some(axum::extract::ConnectInfo(addr)) => {
+            (crate::auth::LanAuth::origin_of(addr), addr.ip())
+        }
+        None => (
+            crate::auth::Origin::Lan,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        ),
+    };
+    let policy = crate::auth::policy_for(req.method().as_str(), req.uri().path());
+    let token = crate::auth::token_from_headers(
+        req.headers()
+            .get("x-vr-token")
+            .and_then(|v| v.to_str().ok()),
+        req.headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok()),
+    );
+    match crate::auth::judge(
+        &st.auth,
+        policy,
+        origin,
+        ip,
+        req.uri().path(),
+        &token,
+    ) {
+        crate::auth::Verdict::Allow => next.run(req).await,
+        crate::auth::Verdict::Deny { status, message } => {
+            let code = if status == 401 {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            fail(code, ErrorCode::BadRequest, message)
+        }
+    }
 }
 
 /// 查哪个实例最活跃。返回 key 的副本，调用方再自己 get / get_mut。
@@ -414,6 +566,10 @@ pub fn test_state_with(
         workspace_path: dir.join("workspace").to_string_lossy().to_string(),
         god: crate::god_view::GodView::new(god_capacity),
         http: reqwest::Client::new(),
+        auth: crate::auth::LanAuth::new(),
+        voices: Mutex::new(crate::voices::VoiceStore::open(dir)),
+        cards: Mutex::new(HashMap::new()),
+        data_dir: dir.to_path_buf(),
     })
 }
 

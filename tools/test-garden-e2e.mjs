@@ -495,6 +495,18 @@ async function main() {
     ok('并发切回开后 activeSlots=2', st2c.json?.activeSlots === 2, st2c.json?.activeSlots)
 
     // 玩家说话 → 听觉路由
+    //
+    // ⚠️ 2026-12-14（二审 P0-1）之后必须先打开 hearingRouting：
+    //    那个开关在此之前是**假开关**（存了、回显了、听觉从来没读过它），
+    //    所以"5 米内给原话 / 10 米只给提醒"在默认配置下也能通过。
+    //    接线修好之后，`hearingRouting=false`（默认）= 全场可闻 —— 那是 2D 沙盘的
+    //    正确行为，但本幕验的是**按距离衰减**那一支，所以要显式打开。
+    const swOn = await httpJson(`${gw}/v1/config/switches`, {
+      method: 'POST',
+      body: { hearingRouting: true },
+    })
+    ok('打开 hearingRouting 成功', swOn.json?.ok === true && swOn.json?.switches?.hearingRouting === true,
+      swOn.json)
     hits.length = 0
     const speechResp = await httpJson(`${gw}/v1/debug/player-speech`, {
       method: 'POST',

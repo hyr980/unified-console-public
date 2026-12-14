@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use console_garden::http::{AppState, router};
+use console_garden::http::{router, AppState};
 use console_garden::Limits;
 use serde_json::Value;
 use tower::util::ServiceExt;
@@ -89,7 +89,10 @@ pub async fn spawn_fake_plugin(token: &str) -> (String, Arc<Mutex<Vec<Value>>>) 
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        (StatusCode::OK, Json(serde_json::json!({ "ok": true, "sessionId": sid })))
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "sessionId": sid })),
+        )
     }
 
     let app = Router::new()
@@ -143,7 +146,9 @@ pub fn state_with_roles(
             speech_input: Some(roles.contains(&ModelRole::SpeechInput)),
             speech_output: Some(roles.contains(&ModelRole::SpeechOutput)),
             motion: Some(roles.contains(&ModelRole::Motion)),
-            concurrency_mode: None,
+            // ⚠️ 刻意**不碰** vrMode：这里只是想「单独打开某几个模型」，
+            //    走 vrMode 会连带锁住 hearingRouting，把听觉相关的老测试全带偏。
+            ..Default::default()
         })
         .expect("打开测试用开关");
     }
@@ -159,14 +164,7 @@ pub fn state_with_roles(
 }
 
 /// 给某个 agent 绑一条 `purpose` 会话。
-pub fn bind(
-    st: &Arc<AppState>,
-    agent: &str,
-    purpose: &str,
-    session: &str,
-    host: &str,
-) {
-    st.control
+pub fn bind(st: &Arc<AppState>, agent: &str, purpose: &str, session: &str, host: &str) {    st.control
         .set_binding(
             agent,
             purpose,
@@ -177,6 +175,27 @@ pub fn bind(
         )
         .expect("写绑定")
         .expect("没有版本冲突");
+}
+
+/// 打开/关掉听觉距离路由。
+///
+/// # 为什么测试需要这个显式开关
+///
+/// 2026-12-14（二审 P0-1）修好接线之前，`hearingRouting` 是个假开关：听觉**永远**
+/// 按 5m/15m 衰减。那批老测试（`proximity_routing_*`、`mid_distance_nudge_*`）
+/// 验的正是衰减规则，所以在"接线修好、默认 false = 全场可闻"之后，它们会红。
+///
+/// 正确做法**不是**把默认值改成 true（那会让 2D 沙盘默认行为被动），
+/// 而是让这些测试**显式声明**自己要验哪一支 —— 测试本来就该说清它验的是什么。
+pub fn set_hearing_routing(st: &Arc<AppState>, on: bool) {
+    if let Err(e) = st.switch_store().patch(&console_garden::settings::SwitchPatch {
+        hearing_routing: Some(on),
+        ..Default::default()
+    }) {
+        // ⚠️ `vrMode` 为 true 时会拒绝关掉它。测试里不该出现那个状态，
+        //    真撞上了要立刻看见，不能静默跳过（否则"以为打开了其实没打开"）。
+        panic!("设置 hearingRouting 失败：{e}");
+    }
 }
 
 /// **兼容层**：模拟原 `POST /v1/hosts/bind`。
@@ -194,7 +213,28 @@ pub fn bind_host(st: &Arc<AppState>, character_id: &str, session_id: &str) {
 }
 
 /// 打一次内存路由。
+///
+/// ⚠️ 必须**手动塞 `ConnectInfo`**：`/v1/scene/connect` 与 `POST /v1/config/switches`
+///    用了 `ConnectInfo<SocketAddr>` 判「本机还是局域网」。真跑服务时 axum 从
+///    TCP 连接里填它；走 `oneshot` 的内存路由没有连接，提取器会失败 ⇒ 500。
+///
+///    2026-12-14 实撞：加鉴权之后 `tests/board.rs` 十条全挂，报的是
+///    「建实例失败：null」—— 看起来像业务逻辑坏了，其实只是测试夹具缺个扩展。
+///
+///    默认塞回环（`127.0.0.1`），因为绝大多数用例要的是"本机全放行"。
+///    要测局域网行为请用 [`call_from`]。
 pub async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) {
+    call_from(st, req, std::net::SocketAddr::from(([127, 0, 0, 1], 0))).await
+}
+
+/// 同 [`call`]，但指定来源地址。测局域网鉴权用这个。
+pub async fn call_from(
+    st: &Arc<AppState>,
+    mut req: Request<Body>,
+    peer: std::net::SocketAddr,
+) -> (StatusCode, Value) {
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
     let res = router(st.clone()).oneshot(req).await.expect("路由");
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
@@ -204,11 +244,7 @@ pub async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value)
     (status, v)
 }
 
-pub async fn post_json(
-    st: &Arc<AppState>,
-    path: &str,
-    body: Value,
-) -> (StatusCode, Value) {
+pub async fn post_json(st: &Arc<AppState>, path: &str, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("POST")
         .uri(path)
@@ -219,7 +255,11 @@ pub async fn post_json(
 }
 
 pub async fn get_uri(st: &Arc<AppState>, uri: &str) -> (StatusCode, Value) {
-    let req = Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap();
+    let req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
     call(st, req).await
 }
 
@@ -227,7 +267,10 @@ pub async fn get_uri(st: &Arc<AppState>, uri: &str) -> (StatusCode, Value) {
 pub async fn connect(st: &Arc<AppState>) -> String {
     let (status, v) = post_json(st, "/v1/scene/connect", serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK, "建实例失败：{v}");
-    v["sceneRunId"].as_str().expect("该有 sceneRunId").to_string()
+    v["sceneRunId"]
+        .as_str()
+        .expect("该有 sceneRunId")
+        .to_string()
 }
 
 /// 摆一个角色进场（走调试接口，与真实路径同一套业务代码）。
@@ -263,10 +306,10 @@ pub async fn presence(
 // 撑着「同一段录音只转写一次」「无 TTS 时发言不假装播」那几条关键断言。
 // 重写一份会让那些断言悄悄换成另一套语义。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use console_garden::models::{
     GeneratedMotion, JobOutcome, ModelAdapter, Synthesis, SynthesizedChunk, Transcription,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// 一个可控的假适配器。
 ///

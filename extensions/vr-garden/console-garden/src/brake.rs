@@ -276,7 +276,11 @@ mod tests {
         assert!(!b.on_ai_utterance(with_player()).allow_ai_to_ai);
         assert_eq!(b.count(), 4);
         let before_reset = b.count();
-        assert_eq!(b.on_player_utterance(), before_reset, "返回清零前的句数，便于记账");
+        assert_eq!(
+            b.on_player_utterance(),
+            before_reset,
+            "返回清零前的句数，便于记账"
+        );
         assert_eq!(b.count(), 0);
         let after = b.on_ai_utterance(with_player());
         assert!(after.allow_ai_to_ai, "清零后该重新放行");
@@ -354,10 +358,7 @@ mod tests {
             BrakeMode::WithPlayer,
             "正好 5 米算在场"
         );
-        assert_eq!(
-            BrakeMode::from_player_distance(5.01),
-            BrakeMode::AiOnly
-        );
+        assert_eq!(BrakeMode::from_player_distance(5.01), BrakeMode::AiOnly);
         assert_eq!(BrakeMode::from_player_distance(0.0), BrakeMode::WithPlayer);
     }
 

@@ -14,6 +14,18 @@
 //! 所以「10 米的角色收到一次提醒」需要先说满 5 句。这个计数是**原工程就有的**
 //! 业务规则，我没有改动它，但必须在这里显式测到——否则「提醒永远发不出来」
 //! 会被误判成我改坏了路由。
+//!
+//! # ⚠️ 2026-12-14 二审 P0-1 之后：本文件必须先打开 `hearingRouting`
+//!
+//! 之前那个开关是个**假开关**（存了、回显了、但听觉从来没读过它），
+//! 所以本文件的判据在"开关默认关"的情况下也照样通过——因为听觉**永远**按距离衰减。
+//!
+//! 接线修好之后，`hearingRouting = false`（默认）= 全场可闻。那正是 2D 沙盘该有的
+//! 行为，但本文件验的恰恰**不是**那个：它验的是「按距离衰减」这一支。
+//!
+//! ⇒ 每个用例都用 [`state_at_with_routing`] 建状态，把开关显式打开。
+//! 这不是"为了让测试变绿而改测试"——是让测试说清它到底验哪一支。
+//! 「开关关掉时全场可闻」的守门测试在 `tests/review2_fixes.rs`。
 
 mod common;
 
@@ -21,6 +33,22 @@ use axum::http::StatusCode;
 use serde_json::json;
 
 use common::*;
+
+/// 建一个**已打开听觉距离路由**的测试状态。
+///
+/// 见文件头：本文件全部用例验的是"按 5m/15m 衰减"，必须先把开关打开。
+fn state_at_with_routing(
+    dir: &std::path::Path,
+) -> std::sync::Arc<console_garden::http::AppState> {
+    let st = state_at(dir, test_limits());
+    st.switch_store()
+        .patch(&console_garden::settings::SwitchPatch {
+            hearing_routing: Some(true),
+            ..Default::default()
+        })
+        .expect("打开 hearingRouting 该成功");
+    st
+}
 
 /// 摆一个三层距离的现场：near=2m（原话）、mid=10m（旁听）、far=30m（什么都没有）。
 async fn three_bands(st: &std::sync::Arc<console_garden::http::AppState>) -> String {
@@ -35,7 +63,7 @@ async fn three_bands(st: &std::sync::Arc<console_garden::http::AppState>) -> Str
 #[tokio::test]
 async fn within_five_metres_receives_the_verbatim_text() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = three_bands(&st).await;
 
@@ -58,7 +86,10 @@ async fn within_five_metres_receives_the_verbatim_text() {
         "sess-near",
         "唤醒该投给 near 的花园会话"
     );
-    let text = hits.lock().unwrap()[0]["text"].as_str().unwrap().to_string();
+    let text = hits.lock().unwrap()[0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(
         text.contains("这朵花该浇水了"),
         "5 米内必须给原话：\n{text}"
@@ -69,7 +100,7 @@ async fn within_five_metres_receives_the_verbatim_text() {
 #[tokio::test]
 async fn exactly_five_metres_still_counts_as_heard() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, _hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
     presence(&st, "edge", true, 5.0, 0.0, (0.0, 0.0)).await;
@@ -89,7 +120,7 @@ async fn exactly_five_metres_still_counts_as_heard() {
 #[tokio::test]
 async fn just_over_five_metres_drops_to_nudge_band() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, _hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
     presence(&st, "edge", true, 5.01, 0.0, (0.0, 0.0)).await;
@@ -110,7 +141,7 @@ async fn just_over_five_metres_drops_to_nudge_band() {
 #[tokio::test]
 async fn mid_band_gets_only_a_nudge_and_never_the_transcript() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
 
@@ -129,10 +160,7 @@ async fn mid_band_gets_only_a_nudge_and_never_the_transcript() {
         assert_eq!(v["nudged"], json!([]), "第 {i} 句还不该提醒：{v}");
         assert_eq!(v["heard"], json!([]), "10 米不该听到原话");
     }
-    assert!(
-        hits.lock().unwrap().is_empty(),
-        "4 句之内一条唤醒都不该有"
-    );
+    assert!(hits.lock().unwrap().is_empty(), "4 句之内一条唤醒都不该有");
 
     // 第 5 句：触发一次提醒
     let (status, v5) = post_json(
@@ -164,7 +192,7 @@ async fn mid_band_gets_only_a_nudge_and_never_the_transcript() {
 #[tokio::test]
 async fn beyond_fifteen_metres_gets_nothing() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
 
@@ -198,7 +226,7 @@ async fn beyond_fifteen_metres_gets_nothing() {
 #[tokio::test]
 async fn exactly_fifteen_metres_is_still_the_nudge_band() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, _hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
     presence(&st, "edge", true, 15.0, 0.0, (0.0, 0.0)).await;
@@ -215,7 +243,11 @@ async fn exactly_fifteen_metres_is_still_the_nudge_band() {
         .await
         .1;
     }
-    assert_eq!(last["nudged"], json!(["edge"]), "正好 15 米该能收到提醒：{last}");
+    assert_eq!(
+        last["nudged"],
+        json!(["edge"]),
+        "正好 15 米该能收到提醒：{last}"
+    );
     assert_eq!(last["heard"], json!([]), "但仍不给原话");
 }
 
@@ -223,7 +255,7 @@ async fn exactly_fifteen_metres_is_still_the_nudge_band() {
 #[tokio::test]
 async fn height_does_not_matter() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
 
@@ -249,7 +281,7 @@ async fn height_does_not_matter() {
 #[tokio::test]
 async fn speaker_does_not_hear_itself() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
@@ -274,7 +306,7 @@ async fn speaker_does_not_hear_itself() {
 #[tokio::test]
 async fn heard_but_unbound_is_recorded_as_silent() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
+    let st = state_at_with_routing(tmp.path());
     let _run = connect(&st).await;
     presence(&st, "lonely", true, 2.0, 0.0, (0.0, 0.0)).await;
     // 故意不绑

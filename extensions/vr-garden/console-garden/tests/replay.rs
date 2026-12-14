@@ -30,7 +30,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use console_garden::http::AppState;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tower::util::ServiceExt;
 
 mod common;
@@ -48,7 +48,12 @@ fn state_at(path: &std::path::Path) -> Arc<AppState> {
     )
 }
 
-async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Value) {
+async fn call(st: &Arc<AppState>, mut req: Request<Body>) -> (StatusCode, Value) {
+    // 手动补 ConnectInfo：`/v1/scene/connect` 要用它判来源；oneshot 的内存路由
+    // 没有 TCP 连接 ⇒ 提取器失败 ⇒ 500（2026-12-14 实撞）。
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
     let res = console_garden::http::router(st.clone())
         .oneshot(req)
         .await
@@ -82,13 +87,7 @@ async fn connect(st: &Arc<AppState>) -> String {
 }
 
 /// 直接写一条该角色的历史（绕过投递：这些用例测的是**读**，不是**投**）。
-fn seed_history(
-    st: &Arc<AppState>,
-    run: &str,
-    who: &str,
-    seq: u64,
-    text: &str,
-) {
+fn seed_history(st: &Arc<AppState>, run: &str, who: &str, seq: u64, text: &str) {
     let body = json!({ "kind": "near_miss_nudge", "text": text }).to_string();
     let store = st.store.lock().expect("store 锁");
     store
@@ -149,9 +148,7 @@ async fn prune_never_deletes_unacked_history() {
         // 只留 64 条（下限），但不该删任何一条——全都没回执
         let (_, deleted_history) = store.prune(20_000, 64).expect("清理");
         assert_eq!(deleted_history, 0, "未回执的历史一条都不许删");
-        let rows = store
-            .history(&run, "fish", None, 200)
-            .expect("读历史");
+        let rows = store.history(&run, "fish", None, 200).expect("读历史");
         assert_eq!(rows.len(), 100, "100 条该全在");
     }
 

@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::protocol::{
     AssetKind, AssetMeta, CharacterState, MotionIndexEntry, Posture, Reply, ReplyState,
@@ -196,6 +196,9 @@ impl Store {
         }
         if version < 2 {
             self.migrate_v2_command_pk()?;
+        }
+        if version < 3 {
+            self.migrate_v3_card_table()?;
         }
         Ok(())
     }
@@ -425,7 +428,44 @@ impl Store {
         Ok(())
     }
 
-    /// `command` 表的主键是不是复合的（含 scene_run_id）。
+    /// 第三版：斗地主牌桌（阶段 B，2026-12-14 加）。
+    ///
+    /// # 为什么牌桌要落库
+    ///
+    /// 任务书要求「斗地主牌局落盘 `garden.db`」，而且语义上必须是**跨进程重启**的：
+    /// 打一半关控制台、明天接着打，牌不能重发。只放内存的话重启就回 `Waiting`，
+    /// 而 AI 那边的手牌记忆还在 —— 于是它按旧手牌出牌，被裁判拒，双方都懵。
+    ///
+    /// # 为什么整局存成一个 JSON 列而不是拆成表
+    ///
+    /// 牌局是一个**强一致的整体**：手牌、桌面、轮次、倍数之间任何一处错位都直接毁掉
+    /// 这一局。拆成 `card_hand` / `card_play` / `card_turn` 三张表之后，"写到一半
+    /// 失败"会留下一个自相矛盾的残局（比如手牌已扣、桌面没写）。存一整列就永远
+    /// 只有一个状态，不存在中间态。
+    ///
+    /// 读的代价是每次都要反序列化整局——但一局就 3 个人 54 张牌，JSON 几十 KB，
+    /// 而读牌桌是低频操作（每轮一次）。用正确性换这点开销是值得的。
+    ///
+    /// ⚠️ `state_json` 的形状由 `cards::CardTable::to_json` 定，版本号在里面
+    ///    （`version: 1`）。将来结构变了要升那个版本号并写迁移，不能靠"多几个字段
+    ///    就当没看见"——`from_json` 会明确拒绝不认识的版本。
+    fn migrate_v3_card_table(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS card_table (
+                scene_run_id  TEXT PRIMARY KEY,
+                state_json    TEXT NOT NULL,
+                phase         TEXT NOT NULL,
+                round_no      INTEGER NOT NULL,
+                updated_at    TEXT NOT NULL
+            );
+            PRAGMA user_version = 3;
+            "#,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
     ///
     /// 用 `PRAGMA index_list` + `index_info` 读，不依赖具体表结构文字。
     fn command_table_has_composite_pk(&self) -> Result<bool> {
@@ -1073,6 +1113,90 @@ impl Store {
         Ok(())
     }
 
+    /// 保存牌桌整局状态（阶段 B，2026-12-14 加）。
+    ///
+    /// 整局覆盖写：牌局只有一个当前状态，不存在"追加历史"的需求。
+    /// 历史要留的话另开表，别塞进这一列。
+    ///
+    /// ⚠️ 序列化失败要**返回错误**，不许静默跳过 —— 静默的后果是
+    ///    "牌局看起来在跑，重启就没了"，而中间没有任何征兆。
+    pub fn save_card_table(&self, scene_run_id: &str, table: &crate::cards::CardTable) -> Result<()> {
+        let phase = match table.phase() {
+            crate::protocol::CardPhase::Waiting => "waiting",
+            crate::protocol::CardPhase::Bidding => "bidding",
+            crate::protocol::CardPhase::Playing => "playing",
+            crate::protocol::CardPhase::Settled => "settled",
+        };
+        let state_json = table.to_json();
+        // `roundNo` 只用于排障展示（"这是第几局"），不是业务判据 ——
+        // 所以从序列化结果里顺手取，取不到写 0，**不因为一个展示字段失败而拒存整局**。
+        // ⚠️ 别把它升级成业务判据：`CardTable` 内部才是 `round_no` 的正本，
+        //    这里只是抄一份方便 SQL 里排序/看。
+        let round_no = serde_json::from_str::<serde_json::Value>(&state_json)
+            .ok()
+            .and_then(|v| v.get("roundNo").and_then(|n| n.as_i64()))
+            .unwrap_or(0);
+        self.conn.execute(
+            "INSERT INTO card_table (scene_run_id, state_json, phase, round_no, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(scene_run_id) DO UPDATE SET
+                state_json = excluded.state_json,
+                phase      = excluded.phase,
+                round_no   = excluded.round_no,
+                updated_at = excluded.updated_at",
+            params![
+                scene_run_id,
+                state_json,
+                phase,
+                round_no,
+                crate::protocol::now_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 读回牌桌。没有记录返回 `Ok(None)`（= 这一场还没开过牌局）。
+    ///
+    /// ⚠️ 反序列化失败**不返回 None**，而是返回详细错误：把它当"没有牌局"处理
+    ///    会让一局进行中的牌凭空消失，而且看起来像"这局从来没开过"。
+    ///    调用方拿这个错误去决定是重建还是报错，选择权在它手里。
+    pub fn load_card_table(&self, scene_run_id: &str) -> Result<Option<crate::cards::CardTable>> {
+        let got: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM card_table WHERE scene_run_id = ?1",
+                params![scene_run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = got else {
+            return Ok(None);
+        };
+        match crate::cards::CardTable::from_json(&json) {
+            Ok(t) => Ok(Some(t)),
+            Err(e) => Err(StoreError::Corrupt(format!(
+                "牌桌状态解析失败（{scene_run_id}）：{e}。库里那一行可能是旧版本或被改坏"
+            ))),
+        }
+    }
+
+    /// 查这个座位现在坐着谁。空椅子或没有这一行都返回 `Ok(None)`。
+    /// ⚠️ 2026-12-14 加（阶段 B）：斗地主开局判据是「三把 `card-seat-*` 坐满」，
+    ///    而这个判据必须读**库**、不能读内存 —— 内存里只有 Unity 回报的
+    ///    `CharacterState::seat_id`，进程重启后要等 Unity 再报一次才有；
+    ///    而牌局要在重启后照样能开。`seat` 表是立刻就有且持久的那一份。
+    pub fn seat_occupant(&self, scene_run_id: &str, seat_id: &str) -> Result<Option<String>> {
+        let got: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT occupied_by FROM seat WHERE scene_run_id = ?1 AND seat_id = ?2",
+                params![scene_run_id, seat_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(got.flatten())
+    }
+
     // -- 角色恢复状态 ------------------------------------------------------
 
     /// 保存角色离场前的状态。玩家关软件时对仍在场的角色调用。
@@ -1087,7 +1211,13 @@ impl Store {
     /// `image` 传 `None` ⇒ 清空预览图（不是"保留旧图"）。
     /// 这个选择是有意的：svg 变了而图还是旧的，读的人会看到**对不上的两张画**，
     /// 比没有图糟糕得多。
-    pub fn save_board(&self, scene_run_id: &str, summary: &str, svg: &str, image: Option<(&str, &str)>) -> Result<()> {
+    pub fn save_board(
+        &self,
+        scene_run_id: &str,
+        summary: &str,
+        svg: &str,
+        image: Option<(&str, &str)>,
+    ) -> Result<()> {
         let (data, mime) = match image {
             Some((d, m)) => (Some(d), Some(m)),
             None => (None, None),
@@ -1114,7 +1244,10 @@ impl Store {
     /// 读画板。没画过 ⇒ `None`（调用方据此给空态提示，别自己编一个空板）。
     ///
     /// 返回 `(summary, svg, image)`；`image` 是 `Option<(base64, mime)>`。
-    pub fn load_board(&self, scene_run_id: &str) -> Result<Option<(String, String, Option<(String, String)>)>> {
+    pub fn load_board(
+        &self,
+        scene_run_id: &str,
+    ) -> Result<Option<(String, String, Option<(String, String)>)>> {
         let mut stmt = self.conn.prepare(
             "SELECT summary, svg, image_data, image_mime FROM board WHERE scene_run_id = ?1",
         )?;
@@ -1135,7 +1268,8 @@ impl Store {
         Ok(Some((summary, svg, image)))
     }
 
-    pub fn save_restore_state(&self, scene_run_id: &str, ch: &CharacterState) -> Result<()> {        let json = serde_json::to_string(ch)
+    pub fn save_restore_state(&self, scene_run_id: &str, ch: &CharacterState) -> Result<()> {
+        let json = serde_json::to_string(ch)
             .map_err(|e| StoreError::Corrupt(format!("角色状态序列化失败：{e}")))?;
         self.conn.execute(
             r#"INSERT INTO restore_state (scene_run_id, character_id, state_json, saved_at)
@@ -1639,7 +1773,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2, "user_version 该升到 2");
+        assert_eq!(version, 3, "user_version 该升到 3");
     }
 
     #[test]
@@ -1663,13 +1797,12 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_lands_on_latest_version() {
-        let (s, _d) = tmp_store();
+    fn fresh_db_lands_on_latest_version() {        let (s, _d) = tmp_store();
         let version: i64 = s
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 2, "新库也要直接是 v2，不能停在 v1");
+        assert_eq!(version, 3, "新库也要直接是 v3，不能停在旧版本");
     }
 
     #[test]
@@ -1866,6 +1999,105 @@ mod tests {
         let sitting = s.find_motions(&[], Some(Posture::Sitting), 10).unwrap();
         assert_eq!(sitting.len(), 1);
         assert_eq!(sitting[0].motion_asset_id, "m2");
+    }
+
+    /// 牌桌整局存进去再读回来，必须一模一样（阶段 B，2026-12-14）。
+    ///
+    /// # 这条守的是什么
+    ///
+    /// 「打一半关控制台、明天接着打」——任务书明确要求牌局落盘。
+    /// 不落盘的表现是：重开控制台后牌桌回到 `Waiting`，而 AI 那边
+    /// **还记得自己手上有什么牌**，于是它按旧牌出，被裁判判非法，双方都懵。
+    ///
+    /// 所以这条测的不是「序列化能跑」，而是「重启后同一批手牌还在」。
+    #[test]
+    fn card_table_survives_a_reopen() {
+        let (s, d) = tmp_store();
+        let mut t = crate::cards::CardTable::new("garden-cards");
+        // 三把椅子坐满 ⇒ 自动发牌
+        let seats = vec![
+            ("card-seat-1".to_string(), Some("near".to_string())),
+            ("card-seat-2".to_string(), Some("mid".to_string())),
+            ("card-seat-3".to_string(), Some("far".to_string())),
+        ];
+        assert!(t.try_start_at(&seats, 1000), "三椅坐满该自动开局");
+        let before = t.view_for("near", 2000);
+        assert_eq!(before.hand.len(), 17, "开局每人 17 张");
+
+        s.save_card_table("garden-cards", &t).expect("落盘该成功");
+        drop(s);
+        drop(t);
+
+        // 「重启」：同一个 data_dir 重新打开
+        let s2 = Store::open(d.path()).expect("重开库");
+        let restored = s2
+            .load_card_table("garden-cards")
+            .expect("读牌桌不该报错")
+            .expect("牌桌必须还在");
+        let after = restored.view_for("near", 2000);
+
+        assert_eq!(
+            after.hand, before.hand,
+            "重启后手牌必须一模一样（丢了就是白打半小时）"
+        );
+        assert_eq!(after.phase, before.phase, "阶段也要恢复");
+        assert_eq!(after.turn, before.turn, "轮到谁也要恢复");
+        assert_eq!(after.multiplier, before.multiplier);
+        assert_eq!(after.seats.len(), 3);
+    }
+
+    /// 没开过牌局 ⇒ `Ok(None)`，不是错误。
+    ///
+    /// 把「没有」当成错误会让「第一次读牌桌」直接 500，而它其实完全正常。
+    #[test]
+    fn missing_card_table_reads_as_none_not_an_error() {
+        let (s, _d) = tmp_store();
+        let got = s.load_card_table("never-played").expect("不该报错");
+        assert!(got.is_none(), "没开过牌局该是 None");
+    }
+
+    /// 库里那一行被改坏 ⇒ **报错**，不许当成「没有牌局」。
+    ///
+    /// ⚠️ 这条是关键判据：静默当 None 的后果是一局进行中的牌凭空消失，
+    ///    而且看起来像"这局从来没开过"—— 排查时根本找不到方向。
+    #[test]
+    fn corrupt_card_table_row_is_reported_not_silently_dropped() {
+        let (s, _d) = tmp_store();
+        s.conn
+            .execute(
+                "INSERT INTO card_table (scene_run_id, state_json, phase, round_no, updated_at)
+                 VALUES ('bad', '{ this is not json', 'playing', 1, '2026-12-14T00:00:00+08:00')",
+                [],
+            )
+            .unwrap();
+        let err = s
+            .load_card_table("bad")
+            .expect_err("坏行必须报错，不能当成没有牌局");
+        let msg = err.to_string();
+        assert!(msg.contains("解析失败"), "原因要说清是解析失败：{msg}");
+    }
+
+    /// 同一场再存一次是**覆盖**，不是追加两行。
+    ///
+    /// 主键 `scene_run_id`。漏了唯一约束的话，每次出牌都插一行，
+    /// 读的时候拿到哪一行全看运气。
+    #[test]
+    fn saving_the_same_scene_twice_overwrites() {
+        let (s, _d) = tmp_store();
+        let mut t = crate::cards::CardTable::new("g");
+        s.save_card_table("g", &t).unwrap();
+        // 再存一次（模拟又过了一轮）
+        t.reset_to_waiting();
+        s.save_card_table("g", &t).unwrap();
+        let n: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM card_table WHERE scene_run_id = 'g'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "同一场只能有一行");
     }
 
     #[test]

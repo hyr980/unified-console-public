@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use console_garden::protocol::ENVELOPE_VERSION;
 use console_garden::settings::SwitchStore;
-use console_garden::{Config, http, load_file_config, models, store::Store};
+use console_garden::{http, load_file_config, models, store::Store, Config};
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
@@ -133,6 +133,10 @@ async fn main() -> std::process::ExitCode {
         workspace_path: workspace_path.clone(),
         god: console_garden::god_view::GodView::new(cfg.limits.god_view_capacity),
         http: reqwest::Client::new(),
+        auth: console_garden::auth::LanAuth::new(),
+        voices: Mutex::new(console_garden::voices::VoiceStore::open(&cfg.data_dir)),
+        cards: Mutex::new(Default::default()),
+        data_dir: cfg.data_dir.clone(),
     });
 
     tracing::info!(
@@ -142,12 +146,35 @@ async fn main() -> std::process::ExitCode {
         workspace_path
     );
     tracing::info!(
-        "开关：speech_input={} speech_output={} motion={} concurrency_mode={}",
+        "开关：vrMode={} speech_input={} speech_output={} motion={} \
+         hearing_routing={} random_wake={} lan_enabled={} concurrency_mode={}",
+        sw.vr_mode,
         sw.speech_input,
         sw.speech_output,
         sw.motion,
+        sw.hearing_routing,
+        sw.random_wake,
+        sw.lan_enabled,
         sw.concurrency_mode
     );
+    // 启动时就提示一次「VR 开着但模型没起来」——
+    // 这个组合是**允许**的（用户可以单独关掉某个模型），但极可能是误操作，
+    // 而它的表现是"角色听不见也不说话"，没有任何报错。
+    if sw.vr_mode && !(sw.speech_input && sw.speech_output && sw.motion) {
+        tracing::warn!(
+            "vrMode 已开，但模型开关没有全开（speech_input={} speech_output={} motion={}）：\
+             这是允许的，但如果是误操作，角色会听不见或不说话",
+            sw.speech_input,
+            sw.speech_output,
+            sw.motion
+        );
+    }
+    if sw.lan_enabled {
+        tracing::info!(
+            "lanEnabled=true：局域网接入需要先 POST /v1/scene/connect 握手取令牌，\
+             未握手只能访问 /healthz"
+        );
+    }
 
     // 定期清旧数据。不跑的话 seen_event 与 host_history 只增不删，
     // 一场几小时的会话就能把库撑到几百 MB。

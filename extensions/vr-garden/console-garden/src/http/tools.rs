@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 
 use crate::protocol::{
@@ -23,7 +23,7 @@ use crate::protocol::{
 // ⚠️ 这里不再 import `SceneRuntime`：改造后本文件没有任何地方直接操作
 //    `SceneRuntime` 类型（碰触摸发那类逻辑走唤醒，不需要它），
 //    留着它会上 unused 警告。
-use super::state::{AppState, active_scene_key, bad_request, fail, uuid_like};
+use super::state::{active_scene_key, bad_request, fail, uuid_like, AppState};
 use crate::store::safe_file_name;
 
 pub(super) async fn tool_read(
@@ -124,7 +124,8 @@ pub(super) async fn tool_read(
                 Ok(Some((summary, svg, image))) => ReadPayload::Board {
                     summary,
                     svg,
-                    image: image.map(|(data, mime_type)| crate::protocol::BoardImage { data, mime_type }),
+                    image: image
+                        .map(|(data, mime_type)| crate::protocol::BoardImage { data, mime_type }),
                 },
                 // 没画过 ⇒ 如实给空态。**不编一个空 svg** —— 那会让 AI 以为板上真有一张空画。
                 Ok(None) => ReadPayload::Board {
@@ -142,7 +143,97 @@ pub(super) async fn tool_read(
                 }
             }
         }
-        crate::protocol::ReadQuery::OtherView => {            // 取景：真要下发一条 CaptureFrame 给 Unity，不是只回一个 pending。
+        // ── 阶段 B（2026-12-14）：地图与牌桌 ──────────────────────────
+        //
+        // 地图：**渲染失败必须整条报错**。理由见 protocol.rs 里 `ReadPayload::Map`
+        // 的注释 —— 地图的全部价值就是那张图，回一个空 Map 等于什么都没给，
+        // 而 AI 会以为自己站在一片虚空里。
+        crate::protocol::ReadQuery::Map => {
+            // ⚠️ 2026-12-14 修复（猫猫二审 P1-7）：原来这里调
+            //    `load_scene_map_from_env()` 读**进程环境变量**。
+            //    后果：① 测试各自起隔离目录时会互相串（A 用例写的 scene-map.json
+            //    被 B 用例读到）；② 没设那个环境变量的场景静默回落到内置地图，
+            //    而调用方以为自己看的是自定义花园。
+            //    改成直接用实例自己的 `data_dir`。
+            let map = crate::map_render::load_scene_map(&st.data_dir);
+            let presence: std::collections::HashMap<
+                String,
+                crate::protocol::PresenceState,
+            > = rt
+                .scene
+                .present
+                .iter()
+                .map(|(id, p)| {
+                    (
+                        id.clone(),
+                        if *p {
+                            crate::protocol::PresenceState::Present
+                        } else {
+                            crate::protocol::PresenceState::Absent
+                        },
+                    )
+                })
+                .collect();
+            // 呼叫中的也标出来：地图上一眼能看出「叫人来了、还没到」。
+            let mut presence = presence;
+            for (id, _) in rt.calling.iter() {
+                presence
+                    .entry(id.clone())
+                    .or_insert(crate::protocol::PresenceState::Calling);
+            }
+            let input = crate::map_render::RenderInput {
+                map: &map,
+                snapshot: &rt.scene.snapshot,
+                presence: &presence,
+            };
+            match crate::map_render::render_read_payload(&input) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::error!("俯视网格图渲染失败：{e}");
+                    return fail(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::Internal,
+                        format!("俯视网格图渲染失败：{e}"),
+                    );
+                }
+            }
+        }
+        // 牌桌：手牌按调用方隔离，`view_for` 负责这件事。
+        crate::protocol::ReadQuery::Cards => {
+            let now = crate::http::call::now_ms();
+            let mut cards = st.cards.lock().expect("cards 锁");
+            let table = cards
+                .entry(run_id.clone())
+                // ⚠️ 内存里没有就**先试从库里恢复**，别直接新开一局。
+                //    直接新开等于"进程重启 = 牌局作废"，而 AI 那边的手牌记忆还在，
+                //    它会按旧牌出，被裁判拒，双方都懵。
+                .or_insert_with(|| {
+                    match store.load_card_table(&run_id) {
+                        Ok(Some(t)) => t,
+                        Ok(None) => crate::cards::CardTable::new(run_id.clone()),
+                        Err(e) => {
+                            // 库里有但坏了：**不能假装没有**。回一个等待态的表，
+                            // 同时把原因留在日志里 —— 不然用户只会看到"牌没了"。
+                            tracing::error!("牌桌恢复失败，本次按新局处理：{e}");
+                            crate::cards::CardTable::new(run_id.clone())
+                        }
+                    }
+                });
+            // ⚠️ 读之前也要**先同步座位并尝试开局**。
+            //    只在写接口里开局的话，会出现"三个人都坐好了但牌桌一直 waiting"——
+            //    因为谁也没再写一次牌桌动作。而玩家/AI 的第一反应恰恰是先读一眼
+            //    "现在什么情况"，那一读就该把局开起来。
+            let seat_rows = table_seats(&store, &run_id);
+            if table.try_start(&seat_rows) {
+                // 刚开局 ⇒ 立刻落盘，别等下一手。
+                if let Err(e) = store.save_card_table(&run_id, table) {
+                    tracing::error!("牌桌开局后落盘失败（内存中已生效）：{e}");
+                }
+            }
+            ReadPayload::Cards(table.view_for(&req.character_id, now))
+        }
+        crate::protocol::ReadQuery::OtherView => {
+            // 取景：真要下发一条 CaptureFrame 给 Unity，不是只回一个 pending。
             //
             // 以前这里只生成一个随机 ID 就返回 `frame_pending`，全工程
             // 没有任何地方真的把取景请求发给 Unity——调用方永远等不到那一帧。
@@ -187,7 +278,7 @@ pub(super) async fn tool_write(
     // 为什么用块而不是在末尾 drop()：`std::sync::MutexGuard` 不是 `Send`，
     // 只要它在 `.await` 之前还没被编译器确认释放，整个 handler 就不满足
     // axum 的 Handler 约束。块作用域能让编译器确定它在块结束时就没了。
-    let (run_id, response, jobs, motion_to_generate, touch_target) = {
+    let (run_id, response, jobs, motion_to_generate, touch_target, card_outcome) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         let mut store = st.store.lock().expect("store 锁");
 
@@ -628,6 +719,61 @@ pub(super) async fn tool_write(
             });
         }
 
+        // ── 牌桌动作（阶段 B，2026-12-14 加）──────────────────────────────
+        //
+        // ⚠️ 牌桌是最不能容忍"看起来成功了其实没执行"的场景：一手牌出重了
+        //    直接判负。所以这里**先真判**、判过了才 push accepted，
+        //    判不过就当场回业务错误（不是静默跳过）。
+        //
+        // ⚠️ 和画板一样，牌桌不产生 Unity 指令 —— 它的后果是**裁判状态推进**，
+        //    由 `CardTable` 自己维护并落库。
+        let mut card_outcome: Option<crate::cards::CardActionOutcome> = None;
+        if let Some(action) = req.card_action.clone() {
+            let now = crate::http::call::now_ms();
+            let mut cards = st.cards.lock().expect("cards 锁");
+            let table = cards.entry(run_id.clone()).or_insert_with(|| {
+                match store.load_card_table(&run_id) {
+                    Ok(Some(t)) => t,
+                    Ok(None) => crate::cards::CardTable::new(run_id.clone()),
+                    Err(e) => {
+                        tracing::error!("牌桌恢复失败，本次按新局处理：{e}");
+                        crate::cards::CardTable::new(run_id.clone())
+                    }
+                }
+            });
+
+            // 先把座位同步进来：可能刚有人坐下，椅子满了就该开局。
+            // 座位来源是库里的 seat 表（`Sit` 动作写的），不是内存 ——
+            // 这样进程重启后座位还在。
+            let seat_rows = table_seats(&store, &run_id);
+            table.try_start_at(&seat_rows, now);
+
+            match table.apply_at(&req.character_id, action, now) {
+                Ok(outcome) => {
+                    // ⚠️ 牌局必须**当场落盘**，不能等下一轮。
+                    //    牌是最不能丢的状态：一次崩溃就让人白打半小时。
+                    if let Err(e) = store.save_card_table(&run_id, table) {
+                        tracing::error!("牌桌落盘失败（内存中已生效）：{e}");
+                        // 落盘失败也继续：这一手已经在内存里生效，
+                        // 回滚它会让「牌已经出了」和「状态没变」打架。
+                        // 但必须让调用方知道 —— 见下面 response 里的 note。
+                    }
+                    card_outcome = Some(outcome);
+                    accepted.push(AcceptedAction {
+                        request_id: format!("{}::card", req.request_id),
+                        what: ActionKind::Card,
+                    });
+                }
+                Err(e) => {
+                    if let Some(seat) = &seat_to_take {
+                        store.release_seat(&run_id, seat, &req.character_id).ok();
+                    }
+                    drop(cards);
+                    return fail(StatusCode::CONFLICT, ErrorCode::BadRequest, e);
+                }
+            }
+        }
+
         if accepted.is_empty() {
             // 动作因模型未接通而落空、又没有别的动作时，要明确报不可用，
             // 不能回一个空的 accepted 让调用方以为成功了。
@@ -703,9 +849,13 @@ pub(super) async fn tool_write(
             commands: &command_rows,
             replies: &new_replies,
             // 画板与回执同事务（块 4 前置，2026-12-14）
-            board: board_to_save
-                .as_ref()
-                .map(|(s, v, i)| (s.as_str(), v.as_str(), i.as_ref().map(|(d, m)| (d.as_str(), m.as_str())))),
+            board: board_to_save.as_ref().map(|(s, v, i)| {
+                (
+                    s.as_str(),
+                    v.as_str(),
+                    i.as_ref().map(|(d, m)| (d.as_str(), m.as_str())),
+                )
+            }),
         }) {
             // 落库失败：内存一点没动过，座位也要退回去。
             if let Some(seat) = &seat_to_take {
@@ -729,6 +879,48 @@ pub(super) async fn tool_write(
             rt.append_command(cmd);
         }
 
+        // ⚠️ 2026-12-14 修复（猫猫二审 P1-5）：`clear_calling` 原来**全局零调用**。
+        //    AI 响应呼叫调 `enter=true` 之后，`calling` 标记会一直留到 30 秒超时，
+        //    期间 `/v1/status` 和地图都把这个人画成"呼叫中"——
+        //    而它其实已经进场了。这类"状态没配对清理"的表现是界面比事实慢半拍，
+        //    用户会以为 AI 没反应、再点一次呼叫。
+        //
+        //    进出场两条都要清：
+        //      · `enter=true` ⇒ 呼叫成功，清掉；
+        //      · `leave=true` ⇒ 人走了，呼叫记录也该走（否则叫一个刚走的人会显示"已经在叫了"）。
+        if let Some(crate::protocol::InteractionIntent::Enter)
+        | Some(crate::protocol::InteractionIntent::Leave) = req.interaction.as_ref()
+        {
+            if rt.clear_calling(&req.character_id) {
+                tracing::info!("{} 进出场，已清掉呼叫标记", req.character_id);
+            }
+
+            // ⚠️ 同一处修复的另一半（猫猫二审 P1-5 后半句）：
+            //    **沙盘权威**下（没有真 VR），`enter/leave` 必须当场改在场态。
+            //
+            //    原来这里只签一条 `SetPresence` 指令给 Unity，在场状态等 Unity 回报 ——
+            //    可 2D 沙盘根本没有 Unity，那条指令永远没人执行，
+            //    于是「AI 说我进来了」之后它一直不在场，谁也叫不动它。
+            //    这是纯电脑端联调时最典型的卡点（块 4 那套就是没有 Unity 的）。
+            //
+            //    VR 权威下**不在这里改**：那种情况位置与在场都由 Unity 回报为准，
+            //    本地抢先改会和 Unity 的下一帧打架（闪一下又变回去）。
+            if rt.scene.authority == crate::scene::SpatialAuthority::Sandbox {
+                let present = matches!(
+                    req.interaction.as_ref(),
+                    Some(crate::protocol::InteractionIntent::Enter)
+                );
+                rt.scene.set_present(&req.character_id, present);
+                // 落盘：重启后这个人的在场态要还在，否则又回到"叫不动"。
+                if let Err(e) = store.save_snapshot(&run_id, &rt.scene.snapshot) {
+                    tracing::warn!(
+                        "{} 在场态已改但快照落盘失败（内存中生效）：{e}",
+                        req.character_id
+                    );
+                }
+            }
+        }
+
         // 有新发言进队：推进一轮，挑出要合成的、以及能立刻下发的播放指令。
         let (_dispatched, jobs) = rt.pump_speech(&run_id, &mut store);
 
@@ -736,19 +928,43 @@ pub(super) async fn tool_write(
         //
         // ⚠️ 改造前这里是 `push_host_event`（塞内存流，零 IO）。现在要发唤醒，
         //    属于网络 IO，**必须在锁外**——所以只把目标收集出来，下面解锁再发。
-        let touch_target = req
-            .interaction
-            .as_ref()
-            .and_then(|i| match i {
-                InteractionIntent::Touch { target } => Some(target.clone()),
-                _ => None,
-            });
+        let touch_target = req.interaction.as_ref().and_then(|i| match i {
+            InteractionIntent::Touch { target } => Some(target.clone()),
+            _ => None,
+        });
 
-        (run_id, response, jobs, motion_to_generate, touch_target)
+        (
+            run_id,
+            response,
+            jobs,
+            motion_to_generate,
+            touch_target,
+            card_outcome,
+        )
     }; // ← 锁在这里全部释放
 
     // 动作作业派给模型：锁外做，因为生成是几十秒的活。
     dispatch_motion(st.clone(), run_id.clone(), motion_to_generate);
+
+    // 牌桌：轮到下一个人就去唤醒他。
+    //
+    // ⚠️ 必须锁外发（网络 IO）。而且这条唤醒**不计闲聊刹车** ——
+    //    3 AI 打牌时每人每轮都要说话，算进 8/10 句刹车会半途熔断。
+    //    这条规则落在 `cards` 侧的唤醒文案里，不走 `utterance` 那条链。
+    if let Some(outcome) = card_outcome {
+        if let Some(next) = outcome.next.as_deref() {
+            wake_card_turn(st.clone(), &run_id, next, &outcome.detail).await;
+        }
+        st.god.push(
+            "cards",
+            format!("牌桌：{}", outcome.detail),
+            serde_json::json!({
+                "sceneRunId": run_id,
+                "next": outcome.next,
+                "settled": outcome.settled,
+            }),
+        );
+    }
 
     // 触碰通知：锁外发。
     if let Some(target) = touch_target {
@@ -1093,6 +1309,145 @@ fn write_fingerprint(req: &WriteRequest) -> String {
     format!("{h:016x}")
 }
 
+/// 从库里读牌桌三个座位的占用情况，喂给 `CardTable::try_start_at`。
+///
+/// # 为什么座位从库里读而不是从内存
+///
+/// 座位是 `InteractionIntent::Sit` 那一支写进 `seat` 表的（`try_occupy_seat`）。
+/// 内存里没有一份座位副本 —— 只有 `CharacterState::seat_id`，而那是 Unity
+/// 回报的现场快照，进程重启后要等 Unity 再报一次才有。
+/// 库里的 `seat` 表是**立刻就有**的那份，重启后依然在。
+///
+/// ⚠️ 读不出来就返回空表（= 三把椅子都空着 ⇒ 不会开局）。
+///    这比"猜一个座位"安全：猜错了会给人发一手别人的牌。
+fn table_seats(store: &crate::store::Store, run_id: &str) -> Vec<(String, Option<String>)> {
+    crate::cards::SEAT_IDS
+        .iter()
+        .map(|seat_id| {
+            let who = store.seat_occupant(run_id, seat_id).ok().flatten();
+            (seat_id.to_string(), who)
+        })
+        .collect()
+}
+
+/// 轮到某人打牌 ⇒ 唤醒他，并在文案尾部附上**当前手牌与能出的参数格式**。
+///
+/// # 为什么把牌附在唤醒消息尾部，而不是让他自己调 garden_read
+///
+/// 一轮牌要经历「唤醒 → 读状态 → 出牌」两次往返。把状态直接附在唤醒里
+/// 就省掉一次往返，而斗地主的节奏**需要快**：一圈三个人，每人两次往返
+/// 就是六次，慢到玩家会以为卡住了。
+///
+/// # 为什么这条唤醒不计闲聊刹车
+///
+/// 3/8/10 句刹车是防「AI 之间没完没了地闲聊」。打牌是**被规则驱动的轮转发言**，
+/// 一场牌局每人要说几十句。计入刹车的话，打不到一半就会被硬切断，
+/// 表现是"牌局突然没人动了"，而且没有任何报错。
+///
+/// ⚠️ 这里**不走** `utterance::deliver_utterance`（那条链里有刹车），
+///    直接调 `wake_bridge::deliver_garden_brief`。
+async fn wake_card_turn(st: Arc<AppState>, run_id: &str, target: &str, detail: &str) {
+    // 取一份「这个人的视角」：手牌、桌面、剩余时间。
+    let view = {
+        let now = crate::http::call::now_ms();
+        let cards = st.cards.lock().expect("cards 锁");
+        cards.get(run_id).map(|t| t.view_for(target, now))
+    };
+
+    let Some(view) = view else {
+        tracing::warn!("唤醒 {target} 打牌时牌桌不在了（{run_id}），跳过这一轮");
+        return;
+    };
+
+    let mut brief = String::new();
+    brief.push_str(&format!("【VR花园·牌桌】"));
+    // ⚠️ 2026-12-14 修复（猫猫二审 P1-6）：原来不分阶段，叫地主时也告诉它
+    //    「你是这一轮的首出，随便出」+ `op:"play"`。AI 照着发 play 会被裁判
+    //    直接拒（那时还没定地主，桌上没有可出的牌），一来一回白跑一轮。
+    //
+    //    现在按 `view.phase` 分支：叫牌阶段只说叫/不叫，出牌阶段才说出牌。
+    match view.phase {
+        crate::protocol::CardPhase::Bidding => {
+            brief.push_str("叫地主阶段，轮到你了。\n");
+            brief.push_str(&format!("刚才：{detail}\n"));
+            let bids = if view.bid_history.is_empty() {
+                "还没有人叫。".to_string()
+            } else {
+                view.bid_history
+                    .iter()
+                    .map(|b| format!("{} {}", b.by, match b.action.as_str() {
+                        "bid" => "叫地主",
+                        "rob" => "抢地主",
+                        _ => "不叫",
+                    }))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            };
+            brief.push_str(&format!("叫牌记录：{bids}\n"));
+            brief.push_str(
+                "要就叫：garden_write(cardAction={\"op\":\"bid\"})；\
+                 不要就叫：garden_write(cardAction={\"op\":\"pass_bid\"})。",
+            );
+        }
+        crate::protocol::CardPhase::Playing => {
+            brief.push_str("轮到你出牌了。");
+            brief.push_str(&format!("刚才：{detail}\n"));
+            brief.push_str(&format!(
+                "你的手牌（{} 张）：{}\n",
+                view.hand.len(),
+                if view.hand.is_empty() {
+                    "（空）".to_string()
+                } else {
+                    view.hand.join(" ")
+                }
+            ));
+            match &view.last_play {
+                Some(p) if !p.cards.is_empty() => {
+                    brief.push_str(&format!(
+                        "桌面待压：{} 出的 {}（{}）\n",
+                        p.by,
+                        p.cards.join(" "),
+                        p.pattern
+                    ));
+                }
+                _ => brief.push_str("桌面是空的，你是这一轮的首出，随便出。\n"),
+            }
+            brief.push_str("怎么出：garden_write(cardAction={\"op\":\"play\",\"cards\":[\"3S\",\"3H\"]})；不出就 {\"op\":\"pass\"}。");
+        }
+        // 其余阶段（Waiting / Settled）不该被叫醒。真到了这里说明上层调度有问题，
+        // 给一句如实话，别拼一个它会照做然后被拒的指令。
+        other => {
+            brief.push_str(&format!(
+                "牌桌现在是 {other:?} 阶段，还不用你动。这一条是误唤醒，忽略即可。"
+            ));
+        }
+    }
+    if let Some(ms) = view.my_turn_deadline_ms {
+        brief.push_str(&format!("\n还剩 {} 秒。", ms / 1000));
+    }
+
+    let event_id = format!("card-turn-{target}-{}", uuid_like());
+    let report = crate::wake_bridge::deliver_garden_brief(
+        &st.http,
+        crate::wake_bridge::GardenWake {
+            store: &st.control,
+            internal_token: &st.internal_token,
+            target_id: target,
+            brief: &brief,
+            event_id: &event_id,
+            msg_id: &event_id,
+            seq: None,
+            push_timeout_ms: 10_000,
+        },
+    )
+    .await;
+
+    // 没送达要留痕：牌局会卡在"等这个人"，而界面上只看到没人动。
+    if let crate::wake_bridge::WakeReport::Silent { reason } = report {
+        tracing::warn!("牌桌唤醒 {target} 失败（{reason}）：这一轮会一直等他");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,6 +1467,8 @@ mod tests {
             stop_speech: None,
             // 2026-12-14：画板字段（块 4 前置加的，夹具也要跟上）
             board: None,
+            // 2026-12-14：牌桌动作（阶段 B 加的）
+            card_action: None,
         }
     }
 

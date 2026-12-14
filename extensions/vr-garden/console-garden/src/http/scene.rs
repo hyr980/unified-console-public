@@ -18,13 +18,14 @@
 //! `Touch` / `Presence` 这类事件仍然要通知其他角色，但它们现在也走唤醒，
 //! 不再是「塞进内存流等宿主来拉」。
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::{
-    Json,
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 
 use crate::protocol::{
@@ -35,8 +36,8 @@ use crate::scene::SceneInstance;
 use crate::store::StoreError;
 use crate::utterance::UtteranceInput;
 
-use super::asr::{PendingUtterance, transcribe_one};
-use super::state::{AfterQuery, AppState, SceneRuntime, bad_request, fail, uuid_like};
+use super::asr::{transcribe_one, PendingUtterance};
+use super::state::{bad_request, fail, uuid_like, AfterQuery, AppState, SceneRuntime};
 
 /// 事务提交后还要处理的后续动作。
 enum AfterCommit {
@@ -53,6 +54,7 @@ fn slots_now(st: &Arc<AppState>) -> usize {
 
 pub async fn scene_connect(
     State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(req): Json<SceneConnectRequest>,
 ) -> Response {
     let player = req.player.unwrap_or(Transform {
@@ -60,24 +62,54 @@ pub async fn scene_connect(
         yaw: 0.0,
     });
 
+    let is_lan = crate::auth::LanAuth::origin_of(&addr) == crate::auth::Origin::Lan;
     let slots = slots_now(&st);
+
+    // ── 局域网：先做**独占绑定**（阶段 B 二审 P0-3）────────────────────
+    //
+    // ⚠️ 这一步必须在建实例之前：绑定失败就不该有副作用（不该顺手开出一个
+    //    新花园实例然后告诉对方"你不能用"）。而且令牌是绑到具体 sceneRunId 上的，
+    //    所以先定实例、再绑令牌的顺序不能反。
+    //
+    // 本机回环不参与独占：本机是"操作者自己"，不该被一台头显挡住。
+    let lan_token_need: Option<std::net::IpAddr> = if is_lan { Some(addr.ip()) } else { None };
 
     let mut scenes = st.scenes.lock().expect("scenes 锁");
     let store = st.store.lock().expect("store 锁");
 
+    // ── ① 显式给了 sceneRunId：按重连处理 ────────────────────────────
     if let Some(run_id) = req.scene_run_id.as_deref() {
-        // 重连：内存里还活着就直接复用。
         if scenes.contains_key(run_id) {
             let cursor = store.counter(run_id, "command").unwrap_or(0);
             let rt = scenes.get(run_id).expect("刚查过");
             let pending_ids: Vec<String> =
                 rt.pending_commands.iter().map(|c| c.id.clone()).collect();
+            let snapshot = rt.scene.snapshot.clone();
+            drop(scenes);
+            drop(store);
+            // 已存在实例：把令牌绑到它上面（重连换发）。占用者检查在这里做。
+            let vr_token = match lan_token_need {
+                None => None,
+                Some(ip) => {
+                    match st.auth.bind_exclusive(ip, run_id, now_ms()) {
+                        crate::auth::BindOutcome::Bound(t) => Some(t),
+                        crate::auth::BindOutcome::OccupiedBy(holder) => {
+                            return occupied_response(run_id, holder, ip)
+                        }
+                    }
+                }
+            };
+            // 局域网 VR 重连 ⇒ 权威切回 VR。
+            if vr_token.is_some() {
+                set_authority(&st, run_id, crate::scene::SpatialAuthority::Vr);
+            }
             return Json(SceneConnectResponse {
                 scene_run_id: run_id.to_string(),
                 resumed: true,
-                snapshot: rt.scene.snapshot.clone(),
+                snapshot,
                 cursor,
                 pending_command_ids: pending_ids,
+                vr_token,
             })
             .into_response();
         }
@@ -106,21 +138,112 @@ pub async fn scene_connect(
                 }
                 Err(e) => tracing::error!("读挂起指令失败：{e}"),
             }
-            // 游标取自持久化计数器，不用 max(1) 那种凑合写法。
             let cursor = store.counter(run_id, "command").unwrap_or(0);
             scenes.insert(run_id.to_string(), rt);
+            drop(scenes);
+            drop(store);
+            let vr_token = match lan_token_need {
+                None => None,
+                Some(ip) => match st.auth.bind_exclusive(ip, run_id, now_ms()) {
+                    crate::auth::BindOutcome::Bound(t) => Some(t),
+                    crate::auth::BindOutcome::OccupiedBy(holder) => {
+                        return occupied_response(run_id, holder, ip)
+                    }
+                },
+            };
+            // 进程重启后 VR 重新连上 ⇒ 权威切回 VR（快照里那批人还在原地）。
+            if vr_token.is_some() {
+                set_authority(&st, run_id, crate::scene::SpatialAuthority::Vr);
+            }
             return Json(SceneConnectResponse {
                 scene_run_id: run_id.to_string(),
                 resumed: true,
                 snapshot: snap,
                 cursor,
                 pending_command_ids: pending_ids,
+                vr_token,
             })
             .into_response();
         }
     }
 
-    // 新开实例。开场只有玩家，座位空置，角色都不在场。
+    // ── ② 没给 sceneRunId：局域网 VR 首次连入 ⇒ 尝试**无缝接管** ──────
+    //
+    // ⚠️ 2026-12-14 修复（猫猫二审 P0-2）：原来这里无条件 `SceneInstance::new`
+    //    新建一个空实例，把 2D 沙盘里已经进场的角色丢在旧实例里。
+    //    表现是：在沙盘里摆好三个人、戴上头显一进 —— 全没了，像被清了场。
+    //
+    //    现在的规则：局域网 VR 且**已有活跃实例里有在场角色** ⇒ 接管它，
+    //    原样返回坐标与姿势（不清空不重置）。否则才新开空花园。
+    if let Some(ip) = lan_token_need {
+        if let Some(active_key) = pick_takeover_candidate(&scenes) {
+            // ⚠️ 顺序：**先**把玩家落点换成 VR 报的，**再**克隆快照回给调用方。
+            //    反过来的话回包里给的是接管**前**的玩家位置，
+            //    而 Unity 那边会以为自己站在旧点 —— 表现是"一进 VR 人就偏了几米"。
+            //    （2026-12-14 二审实测抓到：先克隆后改，回包 player.x 还是 0.0。）
+            if let Some(rt) = scenes.get_mut(&active_key) {
+                rt.scene.snapshot.player = player;
+                rt.scene.authority = crate::scene::SpatialAuthority::Vr;
+            }
+            let snapshot = scenes
+                .get(&active_key)
+                .map(|rt| rt.scene.snapshot.clone())
+                .unwrap_or(crate::protocol::SceneSnapshot {
+                    scene_seq: 0,
+                    player,
+                    characters: Vec::new(),
+                });
+            let cursor = store.counter(&active_key, "command").unwrap_or(0);
+            let pending_ids: Vec<String> = scenes
+                .get(&active_key)
+                .map(|rt| rt.pending_commands.iter().map(|c| c.id.clone()).collect())
+                .unwrap_or_default();
+            drop(scenes);
+            drop(store);
+            let vr_token = match st.auth.bind_exclusive(ip, &active_key, now_ms()) {
+                crate::auth::BindOutcome::Bound(t) => t,
+                crate::auth::BindOutcome::OccupiedBy(holder) => {
+                    return occupied_response(&active_key, holder, ip)
+                }
+            };
+            let present: Vec<String> = snapshot
+                .characters
+                .iter()
+                .filter(|c| c.present)
+                .map(|c| c.character_id.clone())
+                .collect();
+            st.god.push(
+                "presence",
+                format!(
+                    "VR 接管沙盘实例 {active_key}（保留 {} 名在场角色：{}）",
+                    present.len(),
+                    present.join("、")
+                ),
+                serde_json::json!({
+                    "sceneRunId": active_key,
+                    "takeover": true,
+                    "present": present,
+                    "authority": "vr",
+                }),
+            );
+            tracing::info!(
+                "VR {} 无缝接管实例 {active_key}：玩家落点已更新，{} 名在场角色原样保留",
+                ip,
+                present.len()
+            );
+            return Json(SceneConnectResponse {
+                scene_run_id: active_key,
+                resumed: true,
+                snapshot,
+                cursor,
+                pending_command_ids: pending_ids,
+                vr_token: Some(vr_token),
+            })
+            .into_response();
+        }
+    }
+
+    // ── ③ 真的新开一个实例 ────────────────────────────────────────────
     let run_id = format!("garden-{}", uuid_like());
     let scene = SceneInstance::new(&run_id, player);
     let snapshot = scene.snapshot.clone();
@@ -145,13 +268,161 @@ pub async fn scene_connect(
         serde_json::json!({ "sceneRunId": run_id, "activeSlots": slots }),
     );
 
+    let vr_token = match lan_token_need {
+        None => None,
+        Some(ip) => match st.auth.bind_exclusive(ip, &run_id, now_ms()) {
+            crate::auth::BindOutcome::Bound(t) => Some(t),
+            crate::auth::BindOutcome::OccupiedBy(holder) => {
+                return occupied_response(&run_id, holder, ip)
+            }
+        },
+    };
+    // 新开实例且是 VR 连的 ⇒ 权威就是 VR（沙盘那边还没人）。
+    if vr_token.is_some() {
+        set_authority(&st, &run_id, crate::scene::SpatialAuthority::Vr);
+    }
     Json(SceneConnectResponse {
         scene_run_id: run_id,
         resumed: false,
         snapshot,
         cursor: 0,
         pending_command_ids: vec![],
+        vr_token,
     })
+    .into_response()
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 切某个实例的空间权威端。实例不在就静默跳过（刚被别的路径删掉的话）。
+fn set_authority(
+    st: &Arc<AppState>,
+    run_id: &str,
+    authority: crate::scene::SpatialAuthority,
+) {
+    let mut scenes = st.scenes.lock().expect("scenes 锁");
+    if let Some(rt) = scenes.get_mut(run_id) {
+        if rt.scene.authority != authority {
+            tracing::info!(
+                "实例 {run_id} 空间权威：{} → {}",
+                rt.scene.authority.as_str(),
+                authority.as_str()
+            );
+            rt.scene.authority = authority;
+        }
+    }
+}
+
+/// 局域网 VR 抢绑被拒时的回包。
+///
+/// ⚠️ 用 403 而不是 409：409 是"资源状态冲突、你改一下再试"，而这里
+///    "换台机器再试"也不行 —— 必须**当前那台先断开**。403 才表达这个语义。
+fn occupied_response(run_id: &str, holder: std::net::IpAddr, me: std::net::IpAddr) -> Response {
+    let _ = run_id;
+    tracing::warn!("局域网 {me} 尝试握手被拒：{holder} 正占着 VR 绑定");
+    (
+        StatusCode::FORBIDDEN,
+        Json(crate::protocol::Envelope::in_scene(
+            format!("err-{}", uuid_like()),
+            crate::protocol::kind::ERROR,
+            "service",
+            crate::protocol::ErrorPayload::new(
+                ErrorCode::HostOffline,
+                format!(
+                    "已经有另一台设备（{holder}）占着 VR 绑定，同时只允许一台。\
+                     要换设备请先在原设备上调 POST /v1/scene/disconnect，或在本机控制台断开。"
+                ),
+            ),
+        )),
+    )
+        .into_response()
+}
+
+/// 挑一个可以被 VR 接管的实例。
+///
+/// 判据：**有在场角色**的实例里，取 `scene_seq` 最大的那个。
+///
+/// ⚠️ 不接"空实例"：接管一个空实例等于"新开"，但会白占一个 sceneRunId
+///    并让沙盘那边看到一个来历不明的实例。空实例就走正常新开路径。
+fn pick_takeover_candidate(
+    scenes: &std::collections::HashMap<String, crate::http::SceneRuntime>,
+) -> Option<String> {
+    scenes
+        .iter()
+        .filter(|(_, rt)| rt.scene.present.values().any(|p| *p))
+        .max_by_key(|(_, rt)| rt.scene.snapshot.scene_seq)
+        .map(|(k, _)| k.clone())
+}
+
+/// 局域网客户端走握手 ⇒ 发令牌。本机回环不发。
+///
+/// ⚠️ 本机回环不发令牌，理由：回环本来就全放行，给一个用不上的令牌
+///    只会让 Unity 端多一套「有时要带有时不用带」的分支，而分支是 bug 的温床。
+///    Unity 端可以简单实现成「响应里有 vrToken 就带上」，没有就不带。
+/// `POST /v1/scene/disconnect` —— 释放 VR 独占绑定（阶段 B 二审 P0-3）。
+///
+/// # 谁能调
+///
+/// - **本机**（`127.0.0.1`）随时可以：那是操作者在控制台里点"断开"。
+/// - **当前占位的那个局域网 VR** 可以自己断：头显退出游戏时该调一次，
+///   否则它下次换 IP 重连会发现自己被"自己"挡着。
+/// - 别的局域网设备不行（它本来就没绑定，`policy_for` 那层就挡住了）。
+///
+/// # 副作用
+///
+/// 把该实例的空间权威切回 `sandbox`。理由：VR 走了，位置只能由沙盘接管，
+/// 否则沙盘会一直以为自己"只读"，所有人卡在原地动不了。
+pub async fn scene_disconnect(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    let me = addr.ip();
+    let holder = st.auth.holder();
+    if let Some(h) = holder {
+        if h != me && crate::auth::LanAuth::origin_of(&addr) == crate::auth::Origin::Lan {
+            return fail(
+                StatusCode::FORBIDDEN,
+                ErrorCode::HostOffline,
+                format!("当前 VR 绑定属于 {h}，你（{me}）没有权限释放它"),
+            );
+        }
+    }
+    let released = st.auth.release();
+    // 权威切回沙盘。所有已知实例都切 —— 一次 VR 断开影响的是全局，
+    // 而不是"它连的那一个"（它断开之后没有任何实例还该是 vr 权威）。
+    let mut switched = Vec::new();
+    {
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        for rt in scenes.values_mut() {
+            if rt.scene.authority == crate::scene::SpatialAuthority::Vr {
+                rt.scene.authority = crate::scene::SpatialAuthority::Sandbox;
+                switched.push(rt.scene.scene_run_id.clone());
+            }
+        }
+    }
+    st.god.push(
+        "presence",
+        match released {
+            Some(ip) => format!("VR 断开（{ip}），位置权威切回沙盘"),
+            None => "VR 断开（本来就没有绑定），位置权威切回沙盘".to_string(),
+        },
+        serde_json::json!({
+            "released": released.map(|i| i.to_string()),
+            "authority": "sandbox",
+            "switchedScenes": switched,
+        }),
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "released": released.map(|i| i.to_string()),
+        "authority": "sandbox",
+        "switchedScenes": switched,
+    }))
     .into_response()
 }
 

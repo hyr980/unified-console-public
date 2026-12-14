@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::FakeAdapter;
-use console_garden::http::{AppState, router};
+use console_garden::http::{router, AppState};
 use serde_json::json;
 use tower::util::ServiceExt;
 
@@ -50,7 +50,16 @@ fn report(name: &str, mut samples: Vec<f64>) {
     );
 }
 
-async fn call(st: &Arc<AppState>, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+async fn call(st: &Arc<AppState>, mut req: Request<Body>) -> (StatusCode, Vec<u8>) {
+    // ⚠️ 必须手动塞 `ConnectInfo`：`/v1/scene/connect` 与 `POST /v1/config/switches`
+    //    用 `ConnectInfo<SocketAddr>` 判来源。真跑服务时 axum 从 TCP 连接里填它，
+    //    走 `oneshot` 的内存路由没有连接，提取器失败 ⇒ 500 ⇒ 响应体不是 JSON，
+    //    于是测试挂在 `serde_json::from_slice` 上（报 "expected value"），
+    //    看起来像业务坏了。
+    //    2026-12-14 实撞：`tests/board.rs` 十条、本文件三条全挂。
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+    ));
     let res = router(st.clone()).oneshot(req).await.expect("路由");
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)

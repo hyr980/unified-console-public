@@ -28,6 +28,7 @@
 
 pub mod asr;
 pub mod assets;
+pub mod call;
 pub mod debug;
 pub mod scene;
 pub mod state;
@@ -35,6 +36,6 @@ pub mod status;
 pub mod tools;
 
 pub use state::{
-    AppState, SceneRuntime, SharedAdapter, fail, router, serve, test_state, test_state_with,
-    uuid_like,
+    fail, router, serve, test_state, test_state_with, uuid_like, AppState, SceneRuntime,
+    SharedAdapter,
 };

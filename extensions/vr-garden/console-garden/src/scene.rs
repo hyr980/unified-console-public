@@ -8,6 +8,44 @@ use std::collections::HashMap;
 
 use crate::protocol::{CharacterSample, CharacterState, SceneSnapshot, Transform, Vec3};
 
+/// 空间位置的权威端（阶段 B 二审 P0-2 新增）。
+///
+/// # 为什么必须有这个概念
+///
+/// 同一份坐标有两个可能来源：本机 2D 沙盘（鼠标拖/调试接口）和真 VR（Unity 上报）。
+/// 没有权威端的话，两边会**同时写**：VR 里玩家往左走，2D 沙盘上有人拖了一下，
+/// 位置就开始抖，而两边都觉得自己是对的，日志里看到的是交替出现的坐标。
+///
+/// 规则：
+/// - 没 VR 连着 ⇒ `Sandbox`，2D 沙盘可写位置。
+/// - 真 VR `connect` 之后 ⇒ `Vr`，位置只认 Unity 上报；2D 沙盘写位置被拒（409）。
+/// - VR `disconnect` ⇒ 切回 `Sandbox`。
+///
+/// ⚠️ **发话不受影响**：`/v1/debug/player-speech` 在 `Vr` 权威下仍然可用，
+///    按 VR 玩家的真实坐标路由。理由是"备用文字发话"正是为 VR 里打字不便准备的，
+///    禁掉它等于把那条腿砍了。
+/// ⚠️ 刻意**不派生** `Serialize`：`scene.rs` 这个模块原本没引 serde 派生，
+///    而权威端的对外表示只有 `as_str()` 那两个值（`/v1/status` 和事件流里用它）。
+///    为了一个两个值的枚举去给整个模块开 serde 依赖，反而会增加以后
+///    "有人拿它直接序列化进协议"的机会 —— 那种事一旦发生，
+///    协议里就会多出一个本该只出现在状态回显里的字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpatialAuthority {
+    /// 本机 2D 沙盘。
+    Sandbox,
+    /// 真 VR（Unity）。
+    Vr,
+}
+
+impl SpatialAuthority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sandbox => "sandbox",
+            Self::Vr => "vr",
+        }
+    }
+}
+
 /// 一个花园实例的运行时状态。
 #[derive(Debug, Clone)]
 pub struct SceneInstance {
@@ -18,6 +56,11 @@ pub struct SceneInstance {
     pub present: HashMap<String, bool>,
     /// 玩家关软件时保存、下次入场恢复的角色状态。
     pub restore: HashMap<String, CharacterState>,
+    /// 空间位置权威端（阶段 B 二审 P0-2）。
+    ///
+    /// ⚠️ 不能用 `present` 或"有没有 Unity 连过"来推：那些都只是间接迹象。
+    ///    权威是一个**显式状态**，由 `scene_connect` / `scene_disconnect` 明确切换。
+    pub authority: SpatialAuthority,
 }
 
 impl SceneInstance {
@@ -32,10 +75,14 @@ impl SceneInstance {
             },
             present: HashMap::new(),
             restore: HashMap::new(),
+            authority: SpatialAuthority::Sandbox,
         }
     }
 
     /// 从持久化快照恢复。重连用。
+    ///
+    /// ⚠️ 恢复出来的实例一律是 `Sandbox` 权威：进程刚起，还没有 VR 连上来。
+    ///    真 VR 连上时会显式切到 `Vr`（见 `http::scene::scene_connect`）。
     pub fn from_snapshot(scene_run_id: impl Into<String>, snapshot: SceneSnapshot) -> Self {
         let present: HashMap<String, bool> = snapshot
             .characters
@@ -47,6 +94,7 @@ impl SceneInstance {
             snapshot,
             present,
             restore: HashMap::new(),
+            authority: SpatialAuthority::Sandbox,
         }
     }
 

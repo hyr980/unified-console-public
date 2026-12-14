@@ -5,14 +5,14 @@ use std::sync::Arc;
 use axum::{
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use std::collections::HashMap;
 
 use crate::protocol::{AssetKind, AssetMeta, ErrorCode};
 
-use super::state::{AppState, active_scene_key, fail};
+use super::state::{active_scene_key, fail, AppState};
 
 pub(super) async fn put_asset(
     State(st): State<Arc<AppState>>,
