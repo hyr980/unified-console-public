@@ -2332,8 +2332,14 @@ export function apply(ctx, rawConfig) {
 
       const renderMaintPrompt = async (n) => {
         // 优先从后端通用接口拉取同一套 Git 正本渲染结果（保证所有宿主口径完全一致）
+        // 字段名与后端 claim_notifications 的返回对齐：camelCase 的 taskId / notifyToken。
+        // 兼容旧写法 snake_case（历史后端）。2026-12-14 实撞：只读 n.task_id 导致
+        // 任务书里 {{taskId}} 渲染成空串（/tasks//claim），且回执 notifyToken 传 null。
+        const taskId = n.taskId || n.task_id || ''
+        const notifyToken = n.notifyToken || n.notify_token || null
         try {
-          const pr = await fetch(`${mb}/tasks/${encodeURIComponent(n.task_id)}/prompt`, {
+          if (!taskId) throw new Error('notify-missing-taskId')
+          const pr = await fetch(`${mb}/tasks/${encodeURIComponent(taskId)}/prompt`, {
             headers: { 'x-mem3-agent': cfg.agentId },
             signal: AbortSignal.timeout(4000),
           })
@@ -2351,11 +2357,11 @@ export function apply(ctx, rawConfig) {
           tpl = fs.readFileSync(new URL(`../../../prompts/${fileName}`, import.meta.url), 'utf8').trim()
         } catch {
           tpl = isDream
-            ? '【维护任务 · 静态层做梦回看（dream）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 逐条判定（revive/keep/rewrite/merge/archive）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply → POST /tasks/{{taskId}}/complete 自行收官。'
-            : '【维护任务 · 竞争档提炼整理（digest）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 自主判断归属（进特定 Agent 永久层 / 共享永久层 / 静态层热区 / 归档）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply → POST /tasks/{{taskId}}/complete 自行收官。'
+            ? '【维护任务 · 静态层做梦回看（dream）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 逐条判定（revive/keep/rewrite/merge/archive）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply，成功即完成、不再调 complete；rewrite/merge 只进 /dream/pending 待办清单，本任务不改正文。'
+            : '【维护任务 · 竞争档提炼整理（digest）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 自主判断归属（进特定 Agent 永久层 / 共享永久层 / 静态层热区 / 归档）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply，成功即完成、不再调 complete。'
         }
         const filled = tpl
-          .replaceAll('{{taskId}}', String(n.task_id || ''))
+          .replaceAll('{{taskId}}', String(taskId))
           .replaceAll('{{total}}', String(n.total ?? 0))
           .replaceAll('{{memoryBase}}', String(mb || ''))
           .replaceAll('{{agentId}}', String(cfg.agentId || ''))
@@ -2447,7 +2453,7 @@ export function apply(ctx, rawConfig) {
           const receipt = await fetch(`${mb}/tasks/notify/${n.id}`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ok, error: err || null, errorCode: code, notifyToken: n.notify_token || null }),
+            body: JSON.stringify({ ok, error: err || null, errorCode: code, notifyToken }),
             signal: AbortSignal.timeout(6000),
           })
           const result = await receipt.json()
