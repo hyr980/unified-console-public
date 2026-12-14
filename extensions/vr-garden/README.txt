@@ -14,12 +14,13 @@
 二、目录里都有什么
 ------------------
   extension.json        扩展清单。UC 启动时只读这一个文件判断"装没装"。
+  scene-map.json        真实 Unity 花园 1:1 几何地图（可选由 data/scene-map.json 覆盖）
   console-garden.exe    后端入口（由 console-garden/ 编译产出后拷到这一层）
   console-garden/       后端源码（独立 Cargo 包，不属于主仓 workspace）
-  workers/              3 个模型子进程，各自独立开关、默认全关
+  workers/              3 个模型子进程入口占位，各自独立开关、默认全关
   models/               模型权重，**需要你自己放**（见下面第四节）
-  data/                 运行期数据（garden.db、音频、截图等），首次启动自动建
-  workspace/            三家花园长会话共用的工作目录，首次启动自动建
+  data/                 运行期数据（garden.db、switches.json、voices.json、voices/），首次启动自动建
+  workspace/            花园长会话共用的工作目录，首次启动自动建
 
 
 三、怎么启动
@@ -36,7 +37,8 @@ UC 的 console-supervisor 会：
   3. 注入环境变量后拉起进程，监听 127.0.0.1:19390
   4. 停止时干净终止并释放端口
 
-默认端口 19390，可用环境变量 GARDEN_PORT 覆盖。
+默认端口 19390（若被占先清本扩展残留孤儿，仍被占则自动递推 19410..=19430），可用环境变量 GARDEN_PORT 覆盖。
+默认仅监听 127.0.0.1；开启 lanEnabled=true 并平滑重启后由 supervisor 注入 GARDEN_LISTEN_HOST=0.0.0.0。
 （不与 UC 现有的 8787 / 19391 / 19394 / 19395 / 19396 / 19398 冲突。）
 
 自己手动起（开发调试用）：
@@ -62,24 +64,24 @@ motion 各自独立的开关，默认 false）。关着的模块走降级或直�
 不会假装成功——调用方会明确收到"未接通"。
 
 
-五、几个开关
-------------
-三个模型子进程（默认全关，省资源）：
-  speech_input   语音转写
-  speech_output  语音合成
-  motion         动作生成
-
-并发模式 concurrency_mode（默认开）：
-  开  花园里 1 个 AI 在场时用 1 套；来了 2 个或以上，启用第 2 套并发槽位
-  关  不管几个 AI，全部共用 1 套串行，省资源
+五、八个开关（data/switches.json，严格 camelCase）
+------------------------------------------------
+  vrMode           母开关（默认 false）：开⇒拉起 3 个模型并锁定 hearingRouting=true；关⇒卸掉 3 个模型
+  speechInput      语音转写（默认 false，VR 模式下仍可单独开关）
+  speechOutput     语音合成（默认 false，VR 模式下仍可单独开关）
+  motion           动作生成（默认 false，VR 模式下仍可单独开关）
+  hearingRouting   听觉距离路由（默认 false 全场可闻；开则按 5m/15m 衰减；vrMode=true 期间锁死 true）
+  randomWake       空闲随机唤醒（默认 false）
+  lanEnabled       局域网开放偏好（默认 false；仅限本机回环修改，重启生效）
+  concurrencyMode  并发模式（默认 true，与 vrMode 完全独立）：≥2 个 AI 在场时开=2 套槽位，关=1 套串行
 
 查询与切换：GET/POST /v1/config/switches
-当前状态也在 GET /v1/status 里回显（含在场 AI 数、当前生效槽位数）。
+当前状态也在 GET /v1/status 里回显（含在场 AI 数、当前生效槽位数）；详细说明见同级 README.md。
 
 
 六、第一次接花园会话要做什么
 ----------------------------
-三家（DSH / Codex / Antigravity）各开一个会话，工作目录指向：
+在任意已接 UC MCP 的宿主中开一个会话，工作目录指向：
     <UC根目录>\extensions\vr-garden\workspace
 
 然后把它绑成 purpose="garden"（用 console_bind_session 工具，

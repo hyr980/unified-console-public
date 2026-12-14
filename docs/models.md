@@ -1,6 +1,6 @@
 # 可选模型：从哪下载、放在哪里
 
-源码仓库版默认模型根为 `local/models/`；独立发行版默认落到 `%LOCALAPPDATA%\UnifiedConsole\models`（若在发行目录放空文件 `.uc-portable` 则走同级 `local/models/`），均可用 `CONSOLE_MODELS_ROOT` 覆盖。`UC.exe` 桌面端「快速开始引导」弹窗也提供实时检测与一键打开模型目录。以下资源均不随项目分发，先从不装模型的配置启动，再按需加模型。
+源码仓库版、便携包与 Windows 安装版默认模型根均为程序根目录下的 `local/models/`（仅孤立运行态兜底 `%LOCALAPPDATA%\UnifiedConsole\models`），均可用 `CONSOLE_MODELS_ROOT` 覆盖。`UC.exe` 桌面端「快速开始引导」弹窗也提供实时检测与一键打开模型目录。以下资源均不随项目分发，先从不装模型的配置启动，再按需加模型。
 
 | 项目 | 下载与放置 | 不装时 |
 | --- | --- | --- |
@@ -25,3 +25,7 @@ $env:ORT_DYLIB_PATH = 'C:/your-local-models/onnxruntime.dll'
 DLL 从 [ONNX Runtime 官方发行页](https://github.com/microsoft/onnxruntime/releases)取得，架构与当前程序一致，须匹配项目锁定的运行时 API（当前 `api-23`）。程序按顺序查找 `$env:ORT_DYLIB_PATH`、`models_root\onnxruntime.dll`（如 `local/models/onnxruntime.dll` 或 `%LOCALAPPDATA%\UnifiedConsole\models\onnxruntime.dll`）及可执行文件同级目录；使用独立模型目录时，放在对应模型根或显式设置绝对路径均可。DLL 与模型都不随仓库分发。首次加载失败会在当前进程缓存失败，改好配置后重新启动自己的测试实例。
 
 启用 `onnx` 特性且模型与 DLL 就位后，向静态层新建、编辑、消化或合并条目（`/remember`、`/edit`、`/buffer/digested`、`/consolidate`、`/tasks/:id/apply`）会**同步补算该条向量**（仍严格跳过竞争档、永久层与交接）；`POST /embed/backfill` 用于批量补齐历史未编码静态条目或强制重算。验收可用隔离库写入合成静态条目或跑一次 `/embed/backfill`，再用非事实式的不同表述查 `/recall`。看响应里的 `vector.used` 与回执计数；若为 false，读 `vector.reason` 诊断加载失败或该查询按策略跳过。只看到关键词命中不算语义检索验收。
+
+## 可选扩展模型（VR 花园）
+
+若安装了可选扩展 `extensions/vr-garden/`，其语音转写（`speech_input`）、语音合成（`speech_output`）与动作生成（`motion`）模型权重独立存放在 `extensions/vr-garden/models/<role>/`，同样不进 Git、不随包分发；三个模型开关默认全关，未放权重也能在 2D 沙盘模式下完整运行非模型链路。详见 [VR 花园扩展说明](VR花园扩展说明.md)。

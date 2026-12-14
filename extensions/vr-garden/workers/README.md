@@ -17,14 +17,19 @@
 ## 开关怎么切
 
 ```http
-GET  /v1/config/switches      # 查当前四个开关
-POST /v1/config/switches      # 切
+GET  /v1/config/switches      # 查当前 8 个开关
+POST /v1/config/switches      # 局部修改（严格 camelCase，拒绝未知键）
 ```
 
-四个开关：`speech_input` / `speech_output` / `motion` / `concurrency_mode`
-（前三个默认 false，`concurrency_mode` 默认 true）。
+八个开关均为 camelCase：
+- `vrMode`（默认 `false`）：母开关，开则同时拉起以下三个模型并锁定 `hearingRouting=true`，关则同时关掉以下三个模型
+- `speechInput` / `speechOutput` / `motion`（默认 `false`）：三个模型各自独立开关（VR 模式下仍可单独开关）
+- `hearingRouting`（默认 `false`）：听觉距离路由（VR 模式下锁死 `true`）
+- `randomWake`（默认 `false`）：空闲随机唤醒
+- `lanEnabled`（默认 `false`）：局域网监听偏好（仅限回环修改，重启生效）
+- `concurrencyMode`（默认 `true`）：并发槽位开关（与 `vrMode` 完全独立）
 
-持久化在 `GARDEN_DATA_DIR` 下，重启后保留。
+持久化在 `GARDEN_DATA_DIR/switches.json`，重启后保留。
 
 ## 模型权重放哪
 

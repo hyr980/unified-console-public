@@ -22,8 +22,8 @@
 | `console-bili` | `console-bili` | B 站 HTTP API、开关统一拦截（严格后台校验）、按 Agent 隔离 `seen/profile/digest`、推荐参数 `limit` 优先 `count`、图片代理白名单、私信署名与经办公室共用唤醒通道通知 |
 | `console-douyin` | `console-douyin` | 可选抖音后端（默认关闭、隔离）、`x-console-internal` 保护 `/api/config`、开关拦截、AI 分身前缀白名单与串行授权完成 |
 | `console-git` | `console-git` | Git 板块后端（默认启用、`CONSOLE_ENABLE_GIT=0` 可关闭），提供本地多仓登记/扫描/克隆、全量提交图 DAG、分支/合并/同步/搁置/丢弃/回滚、本地归因与经 `gh` CLI 的 GitHub 视图（Windows 子进程带 `CREATE_NO_WINDOW`，参数 `--` 与 `data_root` 护栏，14 个 GitHub 路由走 `spawn_blocking` 且在线探测支持代理感知，含真仓写操作与远端解析单测） |
-| `console-supervisor` | `console-supervisor` | 控制面 HTTP、单实例端口互斥、子进程托管（默认启动 `office`/`memory`/`git`，B 站和抖音在媒体账号页独立启停）、实时探活 `/status`、`/overview`（含 `git`）、SSE `/logs/stream` |
-| `console-mcp` | `console-mcp` | 统一 MCP stdio JSON-RPC 2.0 服务端，严格保持固定 16 项 `CORE_NAMES` 前部顺序与 Schema（不破提示词缓存前缀），覆盖全部 32 个工具与 5 分钟心跳 |
+| `console-supervisor` | `console-supervisor` | 控制面 HTTP、单实例端口互斥、子进程托管（默认启动 `office`/`memory`/`git`，B 站和抖音在媒体账号页独立启停）、实时探活 `/status`、`/overview`（含 `git`）、SSE `/logs/stream`，以及可选扩展（DLC）扫描与托管（`/extensions`、`/extensions/:id/{start,stop,restart}`、端口递推 `19410..=19430`、孤儿清理与防火墙只读检测） |
+| `console-mcp` | `console-mcp` | 统一 MCP stdio JSON-RPC 2.0 服务端，瘦目录机制（`VISIBLE_CORE_ORDER` 18 项 + `tool_schema` 共 19 项，其中 13 项常驻完整 schema，另含 16 项直调兼容工具）与 15 秒租约保活；检测到 `extensions/vr-garden` 时按需追加 `garden_read` / `garden_write`（花园工作区另加载 `garden_pool_write` 并屏蔽 `pool_write`） |
 
 ## 编译与测试
 
@@ -34,6 +34,8 @@ cargo test --workspace
 ```
 
 所有集成测试均使用临时目录（`tempfile::TempDir`）、随机回环端口（`127.0.0.1:0`）、合成数据与假端点，不读真实记忆/凭据/模型，不发真实通知。
+
+> 可选扩展（例如 `extensions/vr-garden/console-garden`）为独立 Cargo 包，物理上不属于 `rust/Cargo.toml` 的 workspace members；删掉扩展目录不影响主仓编译与测试。扩展单独构建方式见 [VR 花园扩展说明](../docs/VR花园扩展说明.md)。
 
 ## 回退说明
 

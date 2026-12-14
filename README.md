@@ -15,6 +15,7 @@
 - **换会话**：交接按作者和工作区存放。Agent 默认只读自己在当前工作区的最新一份；要查别的工作区或成员时再主动查。新会话不会被塞进整份交接。
 - **维护记忆**：「消化」整理竞争档里的零散记录，「做梦」回看静态层，判断哪些该更新、合并或归档。后端安排任务，接入的 Agent 领取和执行。
 - **桌面与媒体**：用 Tauri 桌面端查看办公室、记忆、Git、媒体、日志和设置。启动时只加载办公室、记忆库和 Git；B 站和抖音默认关闭，可在「媒体账号」分别开启。已有抖音 CLI 可放在当前数据目录的 `douyin/bin/`，无需重装，见 [Windows 部署](docs/deploy.md)。
+- **可选扩展（DLC）**：控制面自动扫描 `<UC 根目录>/extensions/*/extension.json`，目前支持可选的 [VR 花园（《共在之境》）](docs/VR花园扩展说明.md)扩展（提供真实比例 2D 沙盘、局域网 VR 接入、共享画板、斗地主与音色配置）。未安装时界面、服务状态与 MCP 工具表均零痕迹；安装后默认不自启动，删掉整个扩展目录即彻底卸载。
 
 ## 快速开始
 
@@ -78,6 +79,7 @@ https://github.com/hyr980/unified-console-public
 | `local/data/` | 记忆、交接、办公室消息、配置、附件和日志 |
 | `local/models/` | 可选模型和本地配套文件 |
 | `local/webview/`（安装版） | 界面缓存与本地设置 |
+| `extensions/<id>/`（可选） | 可选扩展包本体、独立数据 `data/`、专用工作区 `workspace/` 与可选模型 `models/`（模型权重不进 Git） |
 
 默认情况下，源码版的 local/ 在仓库根目录，安装版的 local/ 在安装目录；两者不要共用数据。local/ 不进 Git，仓库不附账号凭据、模型权重或情绪词表。没有可选模型也能启动，记忆库仍可按关键词查找。[模型指南](docs/models.md)说明各模型用在哪里，以及没装时会怎样。
 
@@ -89,6 +91,7 @@ https://github.com/hyr980/unified-console-public
 | 已接入的 Agent 怎么查记忆、用办公室 | [Agent 开工手册](docs/Agent开工手册.md) |
 | 看记忆库怎么整理和做梦 | [记忆维护机制](docs/记忆维护机制.md) · [做梦作业单](docs/做梦作业单.md) |
 | 看系统现行架构与模块设计 | [设计文档总索引](docs/设计文档/00-索引.md) |
+| 看可选扩展与 VR 花园前后端说明 | [VR 花园扩展说明](docs/VR花园扩展说明.md) · [扩展包 README](extensions/vr-garden/README.md) |
 | 报告问题 | [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
 
 ## 许可

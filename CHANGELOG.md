@@ -2,6 +2,24 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="unreleased-2026-12-14"></a>
+
+## 开发中（main）· 2026-12-13 ~ 2026-12-14
+
+### 可选扩展（DLC）托管与 VR 花园（《共在之境》）
+
+- **控制面扩展托管（`console-supervisor`）**：新增 `extensions.rs` 与 `/extensions`、`/extensions/:id/{start,stop,restart}` 路由，按 1 秒 TTL 扫描 `<UC 根目录>/extensions/*/extension.json` 并在 `/status` 的 `extensions.items` 回显；坚持「扫描绝不启进程、默认忽略 `autostart`、清单只读不写」。拉起前按 `data/switches.json` 的 `lanEnabled` 注入 `GARDEN_LISTEN_HOST`（`0.0.0.0` 或 `127.0.0.1`），默认端口 `19390` 被占时先按 PID 与 exe 绝对路径精准清理孤儿进程，仍被占则自动递推至 `19410..=19430`；停止时按进程树终止（`taskkill /F /T`）并等待端口释放；`GET /extensions` 同步提供局域网候选地址 `lanAddress` 与 Windows 防火墙专用网络入站只读检测 `firewall`（仅生成放行命令，绝不自动提权执行）。
+- **MCP 花园工具按需加载（`console-mcp`）**：仅当检测到已安装 `extensions/vr-garden/extension.json` 时在 `tools/list` 暴露 `garden_read` 与 `garden_write`；处于花园专用工作区（`extensions/vr-garden/workspace`）时额外加载 `garden_pool_write`（自动注入 `sourceSpace: "vr-garden"`）并屏蔽普通 `pool_write`；未装扩展时零痕迹、调用返回 `-32602`。`garden_read(view="board"|"map"|"view")` 自动提取标准 MCP `image` 内容块；`console_switch_session` 补齐可选 `purpose` 参数（花园会话传 `"garden"`）。
+- **VR 花园后端（`extensions/vr-garden/console-garden`，独立 Cargo 包）**：
+  - 实现 8 个 camelCase 持久化开关（`vrMode` / `speechInput` / `speechOutput` / `motion` / `hearingRouting` / `randomWake` / `lanEnabled` / `concurrencyMode`，默认仅 `concurrencyMode=true`），其中 `vrMode` 联动 3 个重型模型与强制锁定 `hearingRouting=true`，且绝不改动 `concurrencyMode`。
+  - 实现局域网三层鉴权（回环全放行、局域网未握手仅放行 `/healthz` 与 `/v1/scene/connect`、单设备独占绑定 `IP + vrToken + sceneRunId`，`/v1/debug/*` 与 `/v1/sandbox/state` 强制仅回环）。
+  - 实现 2D 沙盘与 VR 空间位置单一权威（`sandbox` / `vr`）及无缝接管、`/v1/scene/disconnect` 切回沙盘、三态呼叫进房（`absent` / `calling` 30 秒惰性超时 / `present`）、听觉距离路由（5m 原话 / 5–15m 旁听提醒 / 15m 外静默，2D 默认关闭全场可闻）与 3/8/10 句 AI 闲聊刹车、共享 SVG/位图画板、完整斗地主三人裁判与手牌隔离（坐满 3 把牌桌椅自动开局并唤醒首家 AI）、音色双目录（`voices/builtin` 与 `voices/custom`）与缺失回退明示。
+  - 从 Unity 场景提取 1:1 真实地形、48 点可行走边界、16 个旋转建筑多边形与 30 个座位落盘至 `extensions/vr-garden/scene-map.json`，供 `POST /v1/read(map)` 与 `GET /v1/sandbox/state` 同源消费；并打通 2D 沙盘下 AI 响应呼叫自动落位、文字发言直通上帝视角与同场路由、离场/请出自动释放占座。
+- **桌面端 VR 花园页面与动态扩展代理（`desktop/`）**：
+  - Tauri 壳层新增 `extension_request` 命令（共 34 个命令），按需向控制面查询并缓存扩展动态端口（4 秒 TTL）。
+  - 仅在检测到 `vr-garden` 扩展时于左侧导航、左下服务健康胶囊与浮卡（含启动/重启/停止）、以及日志页过滤器中动态显示「VR 花园」。
+  - 新增 `VrGardenPage` 及 `components/garden/*`：1:1 真实旋转多边形 2D 沙盘画布（点击寻路、`WASD`、`E` 入座起身、拖拽 AI、听觉环、浮动气泡）、可独立折叠的左侧聊天/事件双模式栏（收起呈实心圆角绿块事件堆叠）、右上成员（复用 `SidebarMemberList` + 手风琴详情与音色子菜单）/常规与网络卡、右下独立 VR 模式卡、底部上下文斗地主扑克牌桌，以及工作区、画板（兼容 SVG 与位图预览）、防火墙命令弹窗；全面接入 UC 原生弹簧进退场动效，停服时沙盘平滑淡出卸载并禁止交互，服务重启自动重置事件游标防止断流。
+
 <a id="0.1.1"></a>
 
 ## 0.1.1 · 2026-12-12
