@@ -41,7 +41,9 @@
 这部分是在拿**发信器**的凭据，不是在给 Dot 连邮箱。按 Google 的 [Gmail 快速入门](https://developers.google.com/workspace/gmail/api/quickstart/go) 和 [Gmail 权限列表](https://developers.google.com/workspace/gmail/api/auth/scopes)配置：
 
 1. 进 [Google Cloud 控制台](https://console.cloud.google.com/)，顶部选择或新建一个仅用于这个桥接的项目。打开 [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com)，核对顶部项目后点「启用」。
-2. 打开 **Google Auth Platform**。进入 **Branding（品牌）**，填写应用名称、支持邮箱和开发者联系邮箱。个人 Gmail 用 **Audience（受众）→ External（外部）**。保持测试状态先验通路，在 **Test users（测试用户）** 加入发件地址。若账号由单位管理，受众和授权按管理员要求设置。
+2. 打开 **Google Auth Platform**：
+   - 进入 **Branding（品牌）**，填写应用名称、支持邮箱和开发者联系邮箱。**如果要切正式版长期使用**，还需填写 **应用首页**、**应用隐私权政策链接**，并在 **已获授权的网域** 添加对应域名（例如填自己的公开 GitHub 仓库页链接并添加 `github.com`）后保存；否则下一步「发布应用」按钮会保持灰色禁用。
+   - 进入 **Audience（受众群体）**，个人 Gmail 选 **External（外部）**。若仅做短期测试可停留在 Testing 并在 **Test users（测试用户）** 加入发件地址；**长期运行建议直接点「发布应用（Publish app）」→ 确认切到正式版（In production）**，消除 7 天刷新令牌硬过期（只需点确认，无需提交“准备验证 / Prepare for verification”）。若账号由单位管理，受众和授权按管理员要求设置。
 3. 到 **Data Access（数据访问）** 添加 `https://www.googleapis.com/auth/gmail.send`。这只允许发信，不要顺手加读邮箱或修改邮箱权限。
 4. 到 **Clients（客户端）→ Create client（创建客户端）**，应用类型选 **Web application（Web 应用）**。在 **Authorized redirect URIs（已获授权的重定向 URI）** 加入下面这一条，**不是**填到 JavaScript 来源。保存客户端 ID 和密钥：
 
@@ -50,7 +52,7 @@
    ```
 
 5. 打开 Google 官方的 [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/)。右上齿轮勾 **Use your own OAuth credentials**，填刚建的客户端 ID 和密钥；选择 Google 端点、Offline（离线访问）和 Consent Screen（同意提示）。不要创建带凭据或令牌的分享链接。
-6. 左边 **Step 1** 输入发信权限 `https://www.googleapis.com/auth/gmail.send`，点 **Authorize APIs**。Google 弹出账号选择时，用**发件号**登录并核对你刚建的应用和发信权限，再授权。
+6. 左边 **Step 1** 输入发信权限 `https://www.googleapis.com/auth/gmail.send`，点 **Authorize APIs**。Google 弹出账号选择时，用**发件号**登录并核对你刚建的应用和发信权限，再授权（若已切正式版且未走 Google 官方验证，会弹出「Google 尚未验证此应用」，点左下角 **高级 → 转至 \<应用名\>（不安全）** 即可放行）。
 7. 返回 Playground 后，在 **Step 2** 点 **Exchange authorization code for tokens**，保存 **Refresh token（刷新令牌）**，不是短时的 **Access token**。把发件账号、客户端 ID、客户端密钥和刷新令牌填到下面的本地配置；Dot 收件号只填作目标收件人。不要把令牌放进 Git、聊天、环境截图或邮件，也不要填进公开的 UC 模板。
 8. 在隔离实例的 `<CONSOLE_DATA_ROOT>/office/dot-wake-config.json` 写入以下配置，用自己的测试地址和凭据替换占位值。旧 Node 版的嵌套 `oauth` 格式可沿用。
 
@@ -67,14 +69,15 @@
    }
    ```
 
-9. 核对收件人及队列里已有的 `pending` 项，再把 `enabled` 改成 `true`；如果设过 `OFFICE_DOT_WAKE_ENABLED`，环境变量优先。发信器会自动处理待发项，包括重启前积压的通知。发一条合成消息，检查队列变成 `sent`，再去邮箱确认收到；`sent` 只表示 Gmail API 已接收。网络需要代理时，可在本地配置设 `"proxy": "http://127.0.0.1:端口"`。遇到失败会按 5 秒、15 秒、60 秒、5 分钟退避重试，错误可在 `dotWake.lastError` 查看，不会记录凭据。不要让旧发信进程同时操作同一个队列。
+9. 核对收件人及队列里已有的 `pending` 项，再把 `enabled` 改成 `true`；如果设过 `OFFICE_DOT_WAKE_ENABLED`，环境变量优先。后台发信器**每秒热读取 `dot-wake-config.json`，更新 `refreshToken` 或开关后无需重启 `console-office` 即可生效**，并自动处理待发项（包括重启前积压的通知；若因过期积压了大量旧 `pending` 项，建议先备份清理队列再换新令牌，避免补发旧提醒）。发一条合成消息，检查队列变成 `sent`，再去邮箱确认收到；`sent` 只表示 Gmail API 已接收。网络需要代理时，可在本地配置设 `"proxy": "http://127.0.0.1:端口"`。遇到失败会按 5 秒、15 秒、60 秒、5 分钟退避重试，错误可在 `dotWake.lastError` 查看（OAuth/Gmail 错误会附带清洗后的简短机器码，如 `oauth-http-400:invalid_grant`），不会记录凭据。不要让旧发信进程同时操作同一个队列。
 
 | 常见卡点 | 先检查 |
 | --- | --- |
 | `redirect_uri_mismatch` | 重定向 URI 是否逐字一致、是不是填在正确客户端的重定向一栏。 |
-| `access_denied` / 提示账号不在测试名单 | 授权页面选的是不是发件账号；该账号有没有加到当前项目的 Test users。 |
-| 返回了 Access token，没返回 Refresh token | 确认用的是自己的客户端，离线访问已开，重新走同意和交换授权码的步骤。 |
-| 一周左右突然发不了 / `invalid_grant` | 外部应用在 Testing 状态下使用 Gmail scope 时，刷新令牌通常 7 天到期。先核对应用状态并重新授权验证；长期使用按 [Google 的令牌规则](https://developers.google.com/identity/protocols/oauth2#expiration)处理，不把测试令牌当永久授权。 |
+| `access_denied` / 提示账号不在测试名单 | 授权页面选的是不是发件账号；若应用仍在 Testing，该账号有没有加到当前项目的 Test users。 |
+| 受众群体页的「发布应用」按钮是灰色的 | 新版 Google Auth Platform 要求先在 **Branding（品牌）** 页补齐「应用首页」「应用隐私权政策链接」和「已获授权的网域」并保存，再回 **Audience（受众群体）** 即可点亮。 |
+| 返回了 Access token，没返回 Refresh token | 确认用的是自己的客户端，离线访问（Offline）与 Consent Screen 已开，且已在 Step 2 点过 **Exchange authorization code for tokens**。 |
+| 一周左右突然发不了 / `oauth-http-400:invalid_grant` | 外部应用处于 Testing 状态时，`refresh_token` 约 7 天硬过期。先把应用切为 **In production（正式版）**，再走一次 Playground 换取新 `refreshToken` 写回 `dot-wake-config.json`（1 秒热生效，无需重启）。长期规则见 [Google 令牌过期说明](https://developers.google.com/identity/protocols/oauth2#expiration)。 |
 
 ## 5. 在 Dot 的收件 Gmail 上设置触发和分类
 

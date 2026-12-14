@@ -73,6 +73,26 @@ pub(super) struct GmailSender {
     send_url: String,
 }
 
+const MAX_ERROR_CODE_LEN: usize = 48;
+
+fn sanitize_error_code(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ERROR_CODE_LEN {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .then_some(trimmed)
+}
+
+fn format_http_error(prefix: &str, status: u16, code: Option<&str>) -> String {
+    match code.and_then(sanitize_error_code) {
+        Some(c) => format!("{prefix}-{status}:{c}"),
+        None => format!("{prefix}-{status}"),
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -119,7 +139,13 @@ impl GmailSender {
                 .await
                 .map_err(|_| "oauth-network")?;
             if !response.status().is_success() {
-                return Err(format!("oauth-http-{}", response.status().as_u16()));
+                let status = response.status().as_u16();
+                let code = response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
+                return Err(format_http_error("oauth-http", status, code.as_deref()));
             }
             let reply: TokenResponse = response
                 .json()
@@ -161,7 +187,20 @@ impl GmailSender {
             self.token = None;
         }
         if !status.is_success() {
-            return Err(format!("gmail-http-{}", status.as_u16()));
+            let code = response.json::<Value>().await.ok().and_then(|v| {
+                v["error"]["errors"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|e| e.get("reason"))
+                    .and_then(|r| r.as_str())
+                    .or_else(|| v["error"]["status"].as_str())
+                    .map(str::to_owned)
+            });
+            return Err(format_http_error(
+                "gmail-http",
+                status.as_u16(),
+                code.as_deref(),
+            ));
         }
         // Gmail's successful response indicates acceptance, not inbox delivery.
         Ok(())
@@ -337,6 +376,79 @@ mod tests {
         .expect("worker persisted pending -> sent");
         assert_eq!(sends.load(Ordering::SeqCst), 1);
         worker.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn error_responses_surface_sanitized_machine_code_without_leaking_body() {
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let tc = token_calls.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(move || {
+                    let tc = tc.clone();
+                    async move {
+                        match tc.fetch_add(1, Ordering::SeqCst) {
+                            0 => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "invalid_grant",
+                                    "error_description": "Token has been expired or revoked."
+                                })),
+                            )
+                                .into_response(),
+                            1 => (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "error": "contains spaces / secret",
+                                })),
+                            )
+                                .into_response(),
+                            2 => (StatusCode::BAD_REQUEST, "plain-text error").into_response(),
+                            _ => Json(json!({"access_token":"ok-token","expires_in":3600}))
+                                .into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/send",
+                post(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({
+                            "error": {
+                                "code": 403,
+                                "status": "PERMISSION_DENIED",
+                                "errors": [{ "reason": "insufficientPermissions" }]
+                            }
+                        })),
+                    )
+                }),
+            );
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut sender = GmailSender::with_endpoints(
+            GmailConfig::parse(&cfg(), |_| None).unwrap(),
+            &format!("{base}/token"),
+            &format!("{base}/send"),
+        )
+        .unwrap();
+        sender.client = Client::builder().no_proxy().build().unwrap();
+
+        assert_eq!(
+            sender.send(1).await,
+            Err("oauth-http-400:invalid_grant".into())
+        );
+        assert_eq!(sender.send(2).await, Err("oauth-http-400".into()));
+        assert_eq!(sender.send(3).await, Err("oauth-http-400".into()));
+        assert_eq!(
+            sender.send(4).await,
+            Err("gmail-http-403:insufficientPermissions".into())
+        );
         server.abort();
     }
 }
