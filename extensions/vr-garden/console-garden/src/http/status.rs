@@ -342,3 +342,203 @@ pub async fn get_status(State(st): State<Arc<AppState>>) -> Response {
     }))
     .into_response()
 }
+
+/// `GET /v1/sandbox/state` —— 本机 2D 沙盘前端的结构化快照（仅回环）。
+///
+/// 与 `POST /v1/read(map)`（给 AI 看的 1024px PNG）互补：桌面端直接消费结构化
+/// 几何与实时坐标，在前端画布上 1:1 渲染并与 AI 视角完全同源。
+pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
+    let map = crate::map_render::load_scene_map(&st.data_dir);
+    let map_source = match map.source {
+        crate::map_render::MapSource::Builtin => "builtin",
+        crate::map_render::MapSource::File => "file",
+    };
+
+    let garden_bindings: Vec<serde_json::Value> = st
+        .control
+        .load_bindings()
+        .into_iter()
+        .filter(|b| b.purpose == crate::wake_bridge::GARDEN_PURPOSE)
+        .map(|b| {
+            serde_json::json!({
+                "agentId": b.agent_id,
+                "sessionId": b.session_id,
+                "workspace": b.workspace,
+                "host": b.host,
+            })
+        })
+        .collect();
+
+    let now = super::call::now_ms();
+    let (active_run_id, authority, snapshot, presence) = {
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        let Some(run_id) = super::state::active_scene_key(&scenes) else {
+            return Json(serde_json::json!({
+                "ok": true,
+                "activeSceneRunId": serde_json::Value::Null,
+                "spatialAuthority": serde_json::Value::Null,
+                "map": {
+                    "source": map_source,
+                    "bounds": map.bounds,
+                    "walkable": map.walkable,
+                    "obstacles": map.obstacles,
+                    "landmarks": map.landmarks,
+                    "seats": map.seats,
+                    "board": map.board,
+                    "islandPolygon": map.island_polygon,
+                    "walkablePolygon": map.walkable_polygon,
+                    "zones": map.zones,
+                    "paths": map.paths,
+                    "trees": map.trees,
+                    "bushes": map.bushes,
+                    "rocks": map.rocks,
+                    "lights": map.lights,
+                    "benches": map.benches,
+                },
+                "snapshot": serde_json::Value::Null,
+                "presence": [],
+                "seatOccupants": {},
+                "board": {
+                    "summary": "",
+                    "svg": "",
+                    "hasImage": false,
+                },
+                "cards": serde_json::Value::Null,
+                "gardenBindings": garden_bindings,
+            }))
+            .into_response();
+        };
+
+        let rt = scenes.get_mut(&run_id).expect("刚取过 key");
+        let mut ids: Vec<String> = rt
+            .scene
+            .present
+            .iter()
+            .filter(|(_, p)| **p)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in rt.calling.keys() {
+            if !ids.contains(k) {
+                ids.push(k.clone());
+            }
+        }
+        ids.sort();
+        let presence: Vec<serde_json::Value> = ids
+            .into_iter()
+            .map(|k| {
+                let state = rt.presence_state_of(&k, now);
+                let label = match state {
+                    crate::protocol::PresenceState::Present => "present",
+                    crate::protocol::PresenceState::Calling => "calling",
+                    crate::protocol::PresenceState::Absent => "absent",
+                };
+                serde_json::json!({ "characterId": k, "state": label })
+            })
+            .filter(|v| v["state"] != "absent")
+            .collect();
+
+        (
+            run_id,
+            rt.scene.authority.as_str().to_string(),
+            rt.scene.snapshot.clone(),
+            presence,
+        )
+    };
+
+    let (seat_occupants, board_json, cards_view, started_first_ai) = {
+        let store = st.store.lock().expect("store 锁");
+        let occ_rows = store.all_seats(&active_run_id).unwrap_or_default();
+        let seat_map: serde_json::Map<String, serde_json::Value> = occ_rows
+            .iter()
+            .map(|(seat_id, who)| (seat_id.clone(), serde_json::Value::String(who.clone())))
+            .collect();
+
+        let board_json = match store.load_board(&active_run_id) {
+            Ok(Some((summary, svg, image))) => serde_json::json!({
+                "summary": summary,
+                "svg": svg,
+                "hasImage": image.is_some(),
+                "image": image.map(|(data, mime_type)| serde_json::json!({
+                    "data": data,
+                    "mimeType": mime_type,
+                })),
+            }),
+            _ => serde_json::json!({
+                "summary": "",
+                "svg": "",
+                "hasImage": false,
+                "image": serde_json::Value::Null,
+            }),
+        };
+
+        let seat_rows: Vec<(String, Option<String>)> = crate::cards::SEAT_IDS
+            .iter()
+            .map(|seat_id| {
+                let who = store.seat_occupant(&active_run_id, seat_id).ok().flatten();
+                ((*seat_id).to_string(), who)
+            })
+            .collect();
+
+        let mut cards = st.cards.lock().expect("cards 锁");
+        let table = cards
+            .entry(active_run_id.clone())
+            .or_insert_with(|| {
+                store
+                    .load_card_table(&active_run_id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| crate::cards::CardTable::new(active_run_id.clone()))
+            });
+        let mut started_first_ai: Option<String> = None;
+        if table.try_start_at(&seat_rows, now) {
+            let _ = store.save_card_table(&active_run_id, table);
+            if let Some(first) = table.turn_id() {
+                if first != "player" {
+                    started_first_ai = Some(first.to_string());
+                }
+            }
+        }
+        // 只暴露玩家视角，绝不向前端透出 AI 手牌。
+        let view = table.view_for("player", now);
+        (seat_map, board_json, view, started_first_ai)
+    };
+
+    if let Some(first) = started_first_ai {
+        let st2 = st.clone();
+        let run2 = active_run_id.clone();
+        tokio::spawn(async move {
+            super::tools::wake_card_turn(st2, &run2, &first, "三人已入座牌桌，自动发牌开始叫地主").await;
+        });
+    }
+
+    Json(serde_json::json!({
+        "ok": true,
+        "activeSceneRunId": active_run_id,
+        "spatialAuthority": authority,
+        "map": {
+            "source": map_source,
+            "bounds": map.bounds,
+            "walkable": map.walkable,
+            "obstacles": map.obstacles,
+            "landmarks": map.landmarks,
+            "seats": map.seats,
+            "board": map.board,
+            "islandPolygon": map.island_polygon,
+            "walkablePolygon": map.walkable_polygon,
+            "zones": map.zones,
+            "paths": map.paths,
+            "trees": map.trees,
+            "bushes": map.bushes,
+            "rocks": map.rocks,
+            "lights": map.lights,
+            "benches": map.benches,
+        },
+        "snapshot": snapshot,
+        "presence": presence,
+        "seatOccupants": seat_occupants,
+        "board": board_json,
+        "cards": cards_view,
+        "gardenBindings": garden_bindings,
+    }))
+    .into_response()
+}

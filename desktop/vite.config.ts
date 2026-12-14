@@ -39,6 +39,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/proxy\/git/, ''),
       },
+      '/proxy/ext/vr-garden': {
+        target: 'http://127.0.0.1:19410',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/proxy\/ext\/vr-garden/, ''),
+      },
     },
   },
 });

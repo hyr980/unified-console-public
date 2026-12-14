@@ -44,8 +44,10 @@ import {
   writeMemberProfiles,
   writeWindowPrefs,
 } from './api/client';
+import { controlGardenExtension } from './api/garden';
 import type {
   AppSettings,
+  ExtensionSummary,
   GitHubStatus,
   GraphMemoryEdge,
   GraphMemoryNode,
@@ -76,6 +78,7 @@ import { MediaPage } from './pages/MediaPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { VrGardenPage } from './pages/VrGardenPage';
 import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from './styles/animations';
 import {
@@ -115,6 +118,7 @@ export function App() {
     { id: 'douyin', label: '抖音', phase: 'stopped', port: 19396 },
     { id: 'git', label: 'Git', phase: 'starting', port: 19398 },
   ]);
+  const [extensions, setExtensions] = useState<ExtensionSummary[]>([]);
   const [backendLive, setBackendLive] = useState(false);
   const [liveInstanceInfo, setLiveInstanceInfo] = useState<{ instanceId?: string; dataRoot?: string }>({});
   // ⚠️ 2026-12-09：Git 端口不进设置页（Git 板块默认启、端口由环境变量定），
@@ -303,6 +307,7 @@ export function App() {
     // Probe control /status FIRST so Tauri shell auto-syncs live dataRoot & internal.token before protected calls
     const probe = await probeBackendServices();
     setServices(probe.services);
+    setExtensions(probe.extensions);
     setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });
 
     // ⚠️ 2026-12-09 修：成员头像/昵称必须跟成员列表一起到，不能晚一步。
@@ -443,6 +448,7 @@ export function App() {
       const probe = await probeBackendServices();
       if (cancelled) return;
       setServices(probe.services);
+      setExtensions(probe.extensions);
       setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });
       const ready = probe.services.filter((service) => core.includes(service.id) && service.phase === 'ready').length;
       if (ready === core.length) {
@@ -487,13 +493,29 @@ export function App() {
 
   const handleRestartService = useCallback(
     async (id: ServiceId) => {
-      notify(`正在重启 ${id}…`);
+      const label = id === 'vr-garden' ? 'VR 花园' : id;
+      notify(`正在${id === 'vr-garden' ? '启动/重启' : '重启'} ${label}…`);
       const res = await restartService(id);
       if (res.ok) {
-        notify(`${id} 已重启`);
+        notify(`${label} 已就绪`);
         void hydrateFromBackend(false);
       } else {
-        notify(res.error || `${id} 重启失败（请确认控制面已启动）`);
+        notify(res.error || `${label} 操作失败（请确认控制面已启动）`);
+      }
+    },
+    [notify, hydrateFromBackend],
+  );
+
+  const handleStopService = useCallback(
+    async (id: ServiceId) => {
+      if (id !== 'vr-garden') return;
+      notify('正在关闭 VR 花园…');
+      const res = await controlGardenExtension('stop');
+      if (res.ok) {
+        notify('VR 花园已关闭');
+        void hydrateFromBackend(false);
+      } else {
+        notify(res.error || '关闭 VR 花园失败');
       }
     },
     [notify, hydrateFromBackend],
@@ -794,6 +816,16 @@ export function App() {
     [hydrateFromBackend],
   );
 
+  const vrExtension = extensions.find((e) => e.id === 'vr-garden' && e.installed);
+  const hasVrGarden = Boolean(vrExtension);
+  const vrService = services.find((s) => s.id === 'vr-garden');
+
+  useEffect(() => {
+    if (!hasVrGarden && activePage === 'vr-garden') {
+      setActivePage('office');
+    }
+  }, [hasVrGarden, activePage]);
+
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
       <div className="ambient-backlight" />
@@ -831,6 +863,7 @@ export function App() {
         logoVisible={logoLanded}
         onReplaySplash={handleReplaySplash}
         services={services}
+        hasVrGarden={hasVrGarden}
         instanceId={liveInstanceInfo.instanceId}
         dataRoot={liveInstanceInfo.dataRoot}
         bossName={settings.address || '用户'}
@@ -838,6 +871,7 @@ export function App() {
         onOpenGitHubLogin={() => setGhLoginOpen(true)}
         onLogoutGitHub={handleLogoutGitHub}
         onRestartService={handleRestartService}
+        onStopService={handleStopService}
         onEnsureAllServices={handleEnsureAllServices}
         onStopAllServices={handleStopAllServices}
       />
@@ -917,9 +951,27 @@ export function App() {
         </PageErrorBoundary>
       )}
 
+      {activePage === 'vr-garden' && hasVrGarden && (
+        <PageErrorBoundary label="VR 花园">
+          <VrGardenPage
+            navCollapsed={navCollapsed}
+            members={members}
+            bossName={settings.address || '用户'}
+            resolvedTheme={resolvedTheme}
+            vrService={vrService}
+            vrExtension={vrExtension}
+            onRefreshServices={async () => {
+              await hydrateFromBackend(false);
+            }}
+            onNotify={notify}
+          />
+        </PageErrorBoundary>
+      )}
+
       {activePage === 'logs' && (
         <LogsPage
           navCollapsed={navCollapsed}
+          hasVrGarden={hasVrGarden}
           logs={logs}
           onClearLogs={() => setLogs([])}
           onAppendLog={(entry) =>

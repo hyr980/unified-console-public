@@ -307,8 +307,8 @@ pub fn policy_for(method: &str, path: &str) -> RoutePolicy {
     if path == "/v1/scene/connect" && method == "POST" {
         return RoutePolicy::Handshake;
     }
-    // 调试面：本机专用。这一整套能伪造玩家在场、凭空让角色开口。
-    if path.starts_with("/v1/debug/") {
+    // 调试面与本机 2D 沙盘快照：本机专用（含全员坐标、玩家手牌与宿主绑定态）。
+    if path.starts_with("/v1/debug/") || path == "/v1/sandbox/state" {
         return RoutePolicy::LoopbackOnly;
     }
     // 其余一切都要过（下面 `LoopbackOrVr`）。

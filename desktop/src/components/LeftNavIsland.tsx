@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Box,
   BrainCircuit,
   ExternalLink,
   FolderGit2,
@@ -8,6 +9,8 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Play,
+  Power,
   Radio,
   RotateCw,
   Settings,
@@ -26,6 +29,7 @@ interface LeftNavIslandProps {
   logoVisible: boolean;
   onReplaySplash: () => void;
   services: ServiceStatusItem[];
+  hasVrGarden?: boolean;
   instanceId?: string;
   dataRoot?: string;
   bossName: string;
@@ -33,6 +37,7 @@ interface LeftNavIslandProps {
   onOpenGitHubLogin: () => void;
   onLogoutGitHub: () => Promise<void>;
   onRestartService: (id: ServiceId) => void;
+  onStopService?: (id: ServiceId) => void;
   onEnsureAllServices: () => void;
   onStopAllServices: () => void;
 }
@@ -50,7 +55,7 @@ const STATUS_LABELS: Record<ServiceStatusItem['phase'], string> = {
   stopped: '已停止',
 };
 
-const NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof MessageSquare }> = [
+const BASE_NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof MessageSquare }> = [
   { id: 'office', label: '办公室', icon: MessageSquare },
   { id: 'memory', label: '记忆库', icon: BrainCircuit },
   { id: 'git', label: 'Git', icon: FolderGit2 },
@@ -66,6 +71,7 @@ export function LeftNavIsland({
   logoVisible,
   onReplaySplash,
   services,
+  hasVrGarden = false,
   instanceId,
   dataRoot,
   bossName,
@@ -73,6 +79,7 @@ export function LeftNavIsland({
   onOpenGitHubLogin,
   onLogoutGitHub,
   onRestartService,
+  onStopService,
   onEnsureAllServices,
   onStopAllServices,
 }: LeftNavIslandProps) {
@@ -191,9 +198,16 @@ export function LeftNavIsland({
           </button>
         </div>
 
-        {/* Main 4 Nav Items */}
+        {/* Main Nav Items (VR 花园仅在检测到扩展时动态插入) */}
         <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {(hasVrGarden
+            ? [
+                ...BASE_NAV_ITEMS.slice(0, 3),
+                { id: 'vr-garden' as NavPage, label: 'VR 花园', icon: Box },
+                ...BASE_NAV_ITEMS.slice(3),
+              ]
+            : BASE_NAV_ITEMS
+          ).map(({ id, label, icon: Icon }) => {
             const active = activePage === id;
             return (
               <button
@@ -300,11 +314,11 @@ export function LeftNavIsland({
           aria-expanded={statusOpen}
           aria-label={services.map((svc) => svc.label + ' ' + STATUS_LABELS[svc.phase]).join('、')}
           style={{
-            display: collapsed ? 'grid' : 'flex',
-            gridTemplateColumns: collapsed ? 'repeat(3, 6px)' : undefined,
+            display: collapsed ? 'flex' : 'flex',
+            flexWrap: collapsed ? 'wrap' : 'nowrap',
             alignItems: 'center',
             justifyContent: 'center',
-            gap: collapsed ? 4 : 10,
+            gap: collapsed ? 4 : services.length > 6 ? 8 : 10,
             padding: collapsed ? '7px 6px' : '9px 12px',
             borderRadius: 'var(--radius-pill)',
           }}
@@ -432,13 +446,33 @@ export function LeftNavIsland({
                     :{svc.port}
                   </span>
                 </div>
-                <button
-                  className="icon-btn"
-                  title={`重启 ${svc.label}`}
-                  onClick={() => onRestartService(svc.id)}
-                >
-                  <RotateCw size={13} />
-                </button>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                  <button
+                    className="icon-btn"
+                    title={
+                      svc.isExtension && svc.phase === 'stopped'
+                        ? `启动 ${svc.label}`
+                        : `重启 ${svc.label}`
+                    }
+                    onClick={() => onRestartService(svc.id)}
+                  >
+                    {svc.isExtension && svc.phase === 'stopped' ? (
+                      <Play size={12.5} />
+                    ) : (
+                      <RotateCw size={13} />
+                    )}
+                  </button>
+                  {svc.isExtension && svc.phase !== 'stopped' && onStopService && (
+                    <button
+                      className="icon-btn"
+                      title={`关闭 ${svc.label}`}
+                      style={{ color: 'var(--accent-red)' }}
+                      onClick={() => onStopService(svc.id)}
+                    >
+                      <Power size={13} />
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
             <div className="hairline" />

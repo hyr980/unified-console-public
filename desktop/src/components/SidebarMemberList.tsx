@@ -1,12 +1,19 @@
+import type { ReactNode } from 'react';
 import type { OfficeMember } from '../api/types';
 
 interface SidebarMemberListProps {
   members: OfficeMember[];
   selectedId: OfficeMember['id'] | null;
   onSelect: (id: OfficeMember['id'] | null) => void;
+  renderTrailing?: (member: OfficeMember) => ReactNode;
 }
 
-export function SidebarMemberList({ members, selectedId, onSelect }: SidebarMemberListProps) {
+export function SidebarMemberList({
+  members,
+  selectedId,
+  onSelect,
+  renderTrailing,
+}: SidebarMemberListProps) {
   return (
     <div className="sidebar-member-list" aria-label="成员列表">
       {members.map((member) => {
@@ -25,11 +32,15 @@ export function SidebarMemberList({ members, selectedId, onSelect }: SidebarMemb
               </span>
               <span>{member.name}</span>
             </span>
-            <span
-              className={member.online ? 'status-dot online' : 'status-dot'}
-              role="img"
-              aria-label={member.online ? '在线' : '离线'}
-            />
+            {renderTrailing ? (
+              renderTrailing(member)
+            ) : (
+              <span
+                className={member.online ? 'status-dot online' : 'status-dot'}
+                role="img"
+                aria-label={member.online ? '在线' : '离线'}
+              />
+            )}
           </button>
         );
       })}

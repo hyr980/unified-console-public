@@ -2,6 +2,7 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
+  ExtensionSummary,
   GitAttribution,
   GitBranchCheckoutResult,
   GitBranchCreateResult,
@@ -178,6 +179,66 @@ export async function requestBackend<T = Record<string, unknown>>(
     }
     const err = !res.ok
       ? ((data as Record<string, unknown> | null)?.error as string | undefined) || `HTTP ${res.status}`
+      : null;
+    return { ok: res.ok, status: res.status, data, text, error: err };
+  } catch (e) {
+    return { ok: false, status: 0, data: null, text: null, error: String(e) };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+export async function requestExtension<T = Record<string, unknown>>(
+  extensionId: string,
+  path: string,
+  opts?: {
+    method?: 'GET' | 'POST' | 'DELETE' | 'PUT';
+    body?: unknown;
+    headers?: Record<string, string>;
+    binaryBase64?: boolean;
+    timeoutMs?: number;
+  },
+): Promise<ProxyResponse<T>> {
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      return await invoke<ProxyResponse<T>>('extension_request', {
+        extensionId,
+        method: opts?.method ?? 'GET',
+        path,
+        body: opts?.body ?? null,
+        headers: opts?.headers ?? null,
+        binaryBase64: opts?.binaryBase64 ?? false,
+        timeoutMs: opts?.timeoutMs ?? 10000,
+      });
+    } catch (e) {
+      return { ok: false, status: 0, data: null, text: null, error: String(e) };
+    }
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), opts?.timeoutMs ?? 8000);
+  try {
+    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+    const res = await fetch(`/proxy/ext/${encodeURIComponent(extensionId)}${normalizedPath}`, {
+      method: opts?.method ?? 'GET',
+      headers: {
+        ...(opts?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(opts?.headers ?? {}),
+      },
+      body: opts?.body ? JSON.stringify(opts.body) : undefined,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data: T | null = null;
+    try {
+      data = JSON.parse(text) as T;
+    } catch {
+      data = null;
+    }
+    const payloadMsg = (data as { payload?: { message?: string }; error?: string } | null)?.payload?.message;
+    const err = !res.ok
+      ? payloadMsg || ((data as Record<string, unknown> | null)?.error as string | undefined) || `HTTP ${res.status}`
       : null;
     return { ok: res.ok, status: res.status, data, text, error: err };
   } catch (e) {
@@ -611,6 +672,7 @@ export interface BootProbeResult {
   instanceId?: string;
   dataRoot?: string;
   services: ServiceStatusItem[];
+  extensions: ExtensionSummary[];
 }
 
 export async function probeBackendServices(): Promise<BootProbeResult> {
@@ -630,61 +692,91 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
       string,
       { phase?: string; port?: number; pid?: number | null; enabled?: boolean }
     >;
+    const rawExt = (res.data.extensions ?? {}) as { items?: Array<Record<string, unknown>> };
+    const extensions: ExtensionSummary[] = Array.isArray(rawExt.items)
+      ? rawExt.items
+          .filter((item) => typeof item.id === 'string' && item.installed !== false)
+          .map((item) => ({
+            id: String(item.id),
+            name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : String(item.id),
+            installed: item.installed !== false,
+            running: Boolean(item.running),
+            port: typeof item.port === 'number' ? item.port : 19390,
+            defaultPort: typeof item.defaultPort === 'number' ? item.defaultPort : undefined,
+            workspacePath: typeof item.workspacePath === 'string' ? item.workspacePath : undefined,
+            lanAddress: typeof item.lanAddress === 'string' ? item.lanAddress : null,
+            lanEnabled: typeof item.lanEnabled === 'boolean' ? item.lanEnabled : undefined,
+          }))
+      : [];
     const mapPhase = (p?: string): ServiceStatusItem['phase'] => {
       if (p === 'ready' || p === 'running') return 'ready';
       if (p === 'starting') return 'starting';
       if (p === 'error' || p === 'crashed' || p === 'failed') return 'error';
       return 'stopped';
     };
+    const services: ServiceStatusItem[] = [
+      { id: 'control', label: '控制面', phase: 'ready', port: ports.control },
+      {
+        id: 'office',
+        label: '办公室',
+        phase: mapPhase(rawServices.office?.phase),
+        port: rawServices.office?.port ?? ports.office,
+        pid: rawServices.office?.pid,
+      },
+      {
+        id: 'memory',
+        label: '记忆库',
+        phase: mapPhase(rawServices.memory?.phase),
+        port: rawServices.memory?.port ?? ports.memory,
+        pid: rawServices.memory?.pid,
+      },
+      {
+        id: 'bili',
+        label: 'B站',
+        phase: mapPhase(rawServices.bili?.phase),
+        port: rawServices.bili?.port ?? ports.bili,
+        pid: rawServices.bili?.pid,
+        enabled: rawServices.bili?.enabled ?? mapPhase(rawServices.bili?.phase) === 'ready',
+      },
+      {
+        id: 'douyin',
+        label: '抖音',
+        phase: mapPhase(rawServices.douyin?.phase),
+        port: rawServices.douyin?.port ?? ports.douyin,
+        pid: rawServices.douyin?.pid,
+        enabled: rawServices.douyin?.enabled ?? mapPhase(rawServices.douyin?.phase) === 'ready',
+      },
+      {
+        id: 'git',
+        label: 'Git',
+        phase: mapPhase(rawServices.git?.phase),
+        port: rawServices.git?.port ?? ports.git,
+        pid: rawServices.git?.pid,
+      },
+    ];
+    const vrGarden = extensions.find((e) => e.id === 'vr-garden');
+    if (vrGarden) {
+      services.push({
+        id: 'vr-garden',
+        label: 'VR 花园',
+        phase: vrGarden.running ? 'ready' : 'stopped',
+        port: vrGarden.port,
+        enabled: vrGarden.running,
+        isExtension: true,
+      });
+    }
     return {
       live: true,
       instanceId: typeof res.data.instanceId === 'string' ? res.data.instanceId : undefined,
       dataRoot: typeof res.data.dataRoot === 'string' ? res.data.dataRoot : undefined,
-      services: [
-        { id: 'control', label: '控制面', phase: 'ready', port: ports.control },
-        {
-          id: 'office',
-          label: '办公室',
-          phase: mapPhase(rawServices.office?.phase),
-          port: rawServices.office?.port ?? ports.office,
-          pid: rawServices.office?.pid,
-        },
-        {
-          id: 'memory',
-          label: '记忆库',
-          phase: mapPhase(rawServices.memory?.phase),
-          port: rawServices.memory?.port ?? ports.memory,
-          pid: rawServices.memory?.pid,
-        },
-        {
-          id: 'bili',
-          label: 'B站',
-          phase: mapPhase(rawServices.bili?.phase),
-          port: rawServices.bili?.port ?? ports.bili,
-          pid: rawServices.bili?.pid,
-          enabled: rawServices.bili?.enabled ?? mapPhase(rawServices.bili?.phase) === 'ready',
-        },
-        {
-          id: 'douyin',
-          label: '抖音',
-          phase: mapPhase(rawServices.douyin?.phase),
-          port: rawServices.douyin?.port ?? ports.douyin,
-          pid: rawServices.douyin?.pid,
-          enabled: rawServices.douyin?.enabled ?? mapPhase(rawServices.douyin?.phase) === 'ready',
-        },
-        {
-          id: 'git',
-          label: 'Git',
-          phase: mapPhase(rawServices.git?.phase),
-          port: rawServices.git?.port ?? ports.git,
-          pid: rawServices.git?.pid,
-        },
-      ],
+      services,
+      extensions,
     };
   }
 
   return {
     live: false,
+    extensions: [],
     services: [
       { id: 'control', label: '控制面', phase: 'stopped', port: ports.control },
       { id: 'office', label: '办公室', phase: 'stopped', port: ports.office },
@@ -729,6 +821,13 @@ export async function stopAllServices(): Promise<{ ok: boolean; error?: string }
 
 export async function restartService(id: ServiceId): Promise<{ ok: boolean; error?: string }> {
   if (id === 'control') return { ok: false, error: '控制面不可自我重启' };
+  if (id === 'vr-garden') {
+    const res = await requestBackend<{ ok?: boolean; error?: string }>('control', '/extensions/vr-garden/restart', {
+      method: 'POST',
+      timeoutMs: 20000,
+    });
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
+  }
   const res = await requestBackend('control', '/retry', {
     method: 'POST',
     body: { service: id },
@@ -762,6 +861,7 @@ export async function fetchControlLogs(
 
   const normalizeSvc = (s?: string): ServiceId => {
     if (s === 'office' || s === 'memory' || s === 'bili' || s === 'douyin' || s === 'git' || s === 'control') return s;
+    if (s === 'vr-garden' || s === 'extensions' || s === 'garden') return 'vr-garden';
     return 'control';
   };
   const normalizeLevel = (l?: string): LogEntry['level'] => {

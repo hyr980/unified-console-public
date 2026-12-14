@@ -447,6 +447,7 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(status::get_voices).post(status::set_voices),
         )
         .route("/v1/status", get(status::get_status))
+        .route("/v1/sandbox/state", get(status::get_sandbox_state))
         .route("/v1/debug/presence", post(debug::debug_presence))
         .route("/v1/debug/player-speech", post(debug::debug_player_speech))
         .route("/v1/debug/events", get(debug::debug_events))

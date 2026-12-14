@@ -6,13 +6,14 @@ import type { LogEntry, ServiceId } from '../api/types';
 
 interface LogsPageProps {
   navCollapsed: boolean;
+  hasVrGarden?: boolean;
   logs: LogEntry[];
   onClearLogs: () => void;
   onAppendLog: (entry: Omit<LogEntry, 'seq'>) => void;
   onNotify: (msg: string) => void;
 }
 
-const SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
+const BASE_SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
   { id: 'all', label: '全部' },
   { id: 'control', label: '控制面' },
   { id: 'office', label: '办公室' },
@@ -33,8 +34,22 @@ const HIT_AREA_CSS = `
 .term-bar-toggle:hover:not(:disabled) { filter: none; }
 `;
 
-export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotify }: LogsPageProps) {
+export function LogsPage({
+  navCollapsed,
+  hasVrGarden = false,
+  logs,
+  onClearLogs,
+  onAppendLog,
+  onNotify,
+}: LogsPageProps) {
   const [filter, setFilter] = useState<'all' | ServiceId>('all');
+  const serviceFilters = useMemo(
+    () =>
+      hasVrGarden
+        ? [...BASE_SERVICE_FILTERS, { id: 'vr-garden' as ServiceId, label: 'VR 花园' }]
+        : BASE_SERVICE_FILTERS,
+    [hasVrGarden],
+  );
   const [query, setQuery] = useState('');
   const [live, setLive] = useState(true);
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
@@ -179,7 +194,7 @@ export function LogsPage({ navCollapsed, logs, onClearLogs, onAppendLog, onNotif
           }}
         >
           <div className="segmented">
-            {SERVICE_FILTERS.map((s) => (
+            {serviceFilters.map((s) => (
               <button
                 key={s.id}
                 className={`segmented-btn ${filter === s.id ? 'active' : ''}`}

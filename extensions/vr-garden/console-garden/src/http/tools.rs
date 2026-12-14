@@ -278,7 +278,16 @@ pub(super) async fn tool_write(
     // 为什么用块而不是在末尾 drop()：`std::sync::MutexGuard` 不是 `Send`，
     // 只要它在 `.await` 之前还没被编译器确认释放，整个 handler 就不满足
     // axum 的 Handler 约束。块作用域能让编译器确定它在块结束时就没了。
-    let (run_id, response, jobs, motion_to_generate, touch_target, card_outcome) = {
+    let (
+        run_id,
+        response,
+        jobs,
+        motion_to_generate,
+        touch_target,
+        card_outcome,
+        card_start_wake,
+        sandbox_speech,
+    ) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         let mut store = st.store.lock().expect("store 锁");
 
@@ -337,7 +346,17 @@ pub(super) async fn tool_write(
         // 预先占座（唯一有全局副作用的检查，放前面做）
         if let Some(InteractionIntent::Sit { seat_id }) = &req.interaction {
             match store.try_occupy_seat(&run_id, seat_id, &req.character_id) {
-                Ok(true) => seat_to_take = Some(seat_id.clone()),
+                Ok(true) => {
+                    // 换座时清掉该角色原先占着的其他座位，避免一人同时占两把椅子。
+                    if let Ok(all) = store.all_seats(&run_id) {
+                        for (old_seat, occ) in all {
+                            if occ == req.character_id && old_seat != *seat_id {
+                                let _ = store.release_seat(&run_id, &old_seat, &req.character_id);
+                            }
+                        }
+                    }
+                    seat_to_take = Some(seat_id.clone());
+                }
                 Ok(false) => {
                     return fail(
                         StatusCode::CONFLICT,
@@ -888,11 +907,24 @@ pub(super) async fn tool_write(
         //    进出场两条都要清：
         //      · `enter=true` ⇒ 呼叫成功，清掉；
         //      · `leave=true` ⇒ 人走了，呼叫记录也该走（否则叫一个刚走的人会显示"已经在叫了"）。
+        let mut card_start_wake: Option<(String, String)> = None;
+        let mut sandbox_speech: Option<(String, String, crate::protocol::Vec3)> = None;
+
         if let Some(crate::protocol::InteractionIntent::Enter)
         | Some(crate::protocol::InteractionIntent::Leave) = req.interaction.as_ref()
         {
             if rt.clear_calling(&req.character_id) {
                 tracing::info!("{} 进出场，已清掉呼叫标记", req.character_id);
+            }
+
+            let is_leave = matches!(
+                req.interaction.as_ref(),
+                Some(crate::protocol::InteractionIntent::Leave)
+            );
+            if is_leave {
+                if let Err(e) = store.release_all_seats_of(&run_id, &req.character_id) {
+                    tracing::warn!("{} 离场释放座位失败：{e}", req.character_id);
+                }
             }
 
             // ⚠️ 同一处修复的另一半（猫猫二审 P1-5 后半句）：
@@ -906,17 +938,178 @@ pub(super) async fn tool_write(
             //    VR 权威下**不在这里改**：那种情况位置与在场都由 Unity 回报为准，
             //    本地抢先改会和 Unity 的下一帧打架（闪一下又变回去）。
             if rt.scene.authority == crate::scene::SpatialAuthority::Sandbox {
-                let present = matches!(
-                    req.interaction.as_ref(),
-                    Some(crate::protocol::InteractionIntent::Enter)
-                );
+                let present = !is_leave;
+                if present
+                    && req.character_id != "player"
+                    && !rt
+                        .scene
+                        .snapshot
+                        .characters
+                        .iter()
+                        .any(|c| c.character_id == req.character_id)
+                {
+                    // 2D 沙盘首次响应呼叫进场：自动在入口安全点落位，保证画布渲染、
+                    // 听觉路由 listeners() 与后续 moveTo/Sit 都能找到该角色。
+                    let idx = rt.scene.snapshot.characters.len();
+                    let spawn_pts: [(f64, f64); 4] = [
+                        (-1.5, 9.5),
+                        (1.8, 9.5),
+                        (0.0, 6.2),
+                        (-4.2, 7.5),
+                    ];
+                    let (sx, sz) = spawn_pts[idx % spawn_pts.len()];
+                    rt.scene
+                        .snapshot
+                        .characters
+                        .push(crate::protocol::CharacterState {
+                            character_id: req.character_id.clone(),
+                            present: true,
+                            transform: crate::protocol::Transform {
+                                position: crate::protocol::Vec3::new(sx, 0.0, sz),
+                                yaw: 0.0,
+                            },
+                            posture: Posture::Standing,
+                            seat_id: None,
+                            playing_reply_id: None,
+                        });
+                    rt.scene
+                        .snapshot
+                        .characters
+                        .sort_by(|a, b| a.character_id.cmp(&b.character_id));
+                }
                 rt.scene.set_present(&req.character_id, present);
-                // 落盘：重启后这个人的在场态要还在，否则又回到"叫不动"。
+                rt.scene.snapshot.scene_seq += 1;
+                let present_count = rt
+                    .scene
+                    .present
+                    .iter()
+                    .filter(|(k, p)| k.as_str() != "player" && **p)
+                    .count();
+                let mode = st.switches_now().concurrency_mode;
+                rt.active_slots = crate::settings::plan_slots(present_count, mode).active_slots;
+                // 落盘：重启后这个人的在场态与坐标要还在，否则又回到"叫不动"。
                 if let Err(e) = store.save_snapshot(&run_id, &rt.scene.snapshot) {
                     tracing::warn!(
                         "{} 在场态已改但快照落盘失败（内存中生效）：{e}",
                         req.character_id
                     );
+                }
+            }
+        }
+
+        if let Some(InteractionIntent::Stand) = req.interaction.as_ref() {
+            if let Err(e) = store.release_all_seats_of(&run_id, &req.character_id) {
+                tracing::warn!("{} 起身释放座位失败：{e}", req.character_id);
+            }
+        }
+
+        // 2D 沙盘权威下同步落地移动与坐姿/起身：没有 Unity 回报事件时，
+        // 沙盘快照本身就是空间权威，保证地图视图与前端 2D 画布实时一致。
+        if rt.scene.authority == crate::scene::SpatialAuthority::Sandbox {
+            let mut snap_dirty = false;
+            if let Some(target) = req.move_to {
+                if req.character_id == "player" {
+                    rt.scene.snapshot.player.position = target;
+                    snap_dirty = true;
+                } else if let Some(ch) = rt
+                    .scene
+                    .snapshot
+                    .characters
+                    .iter_mut()
+                    .find(|c| c.character_id == req.character_id)
+                {
+                    ch.transform.position = target;
+                    ch.posture = Posture::Standing;
+                    ch.seat_id = None;
+                    snap_dirty = true;
+                }
+            }
+            match req.interaction.as_ref() {
+                Some(InteractionIntent::Sit { seat_id }) => {
+                    let map = crate::map_render::load_scene_map(&st.data_dir);
+                    let spot = map.seats.iter().find(|s| s.seat_id == *seat_id);
+                    if req.character_id == "player" {
+                        if let Some(s) = spot {
+                            rt.scene.snapshot.player.position = s.position;
+                            rt.scene.snapshot.player.yaw = s.yaw;
+                            snap_dirty = true;
+                        }
+                    } else if let Some(ch) = rt
+                        .scene
+                        .snapshot
+                        .characters
+                        .iter_mut()
+                        .find(|c| c.character_id == req.character_id)
+                    {
+                        if let Some(s) = spot {
+                            ch.transform.position = s.position;
+                            ch.transform.yaw = s.yaw;
+                        }
+                        ch.posture = Posture::Sitting;
+                        ch.seat_id = Some(seat_id.clone());
+                        snap_dirty = true;
+                    }
+                    // 坐上牌桌椅后立即检查是否三椅坐满自动开局。
+                    if crate::cards::SEAT_IDS.contains(&seat_id.as_str()) {
+                        let now = crate::http::call::now_ms();
+                        let mut cards = st.cards.lock().expect("cards 锁");
+                        let table = cards.entry(run_id.clone()).or_insert_with(|| {
+                            store
+                                .load_card_table(&run_id)
+                                .ok()
+                                .flatten()
+                                .unwrap_or_else(|| crate::cards::CardTable::new(run_id.clone()))
+                        });
+                        let seat_rows = table_seats(&store, &run_id);
+                        if table.try_start_at(&seat_rows, now) {
+                            let _ = store.save_card_table(&run_id, table);
+                            if let Some(first) = table.turn_id().map(str::to_string) {
+                                card_start_wake =
+                                    Some((first, "三人已入座牌桌，自动发牌开始叫地主".to_string()));
+                            }
+                        }
+                    }
+                }
+                Some(InteractionIntent::Stand) => {
+                    if req.character_id != "player" {
+                        if let Some(ch) = rt
+                            .scene
+                            .snapshot
+                            .characters
+                            .iter_mut()
+                            .find(|c| c.character_id == req.character_id)
+                        {
+                            ch.posture = Posture::Standing;
+                            ch.seat_id = None;
+                            snap_dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if snap_dirty {
+                rt.scene.snapshot.scene_seq += 1;
+                if let Err(e) = store.save_snapshot(&run_id, &rt.scene.snapshot) {
+                    tracing::warn!("沙盘快照落盘失败（内存中生效）：{e}");
+                }
+            }
+        }
+
+        // 2D 沙盘权威下（无 Unity 回传录音），AI 提交文字发言后直接走完整听觉路由与上帝视角，
+        // 保证前端聊天流/地图气泡可见，且同场其他 AI 能按听觉范围与刹车规则听到。
+        if rt.scene.authority == crate::scene::SpatialAuthority::Sandbox {
+            if let Some(speech) = req.speech.as_ref() {
+                let text = speech.text.trim();
+                if !text.is_empty() {
+                    let origin = if req.character_id == "player" {
+                        rt.scene.player_position()
+                    } else {
+                        rt.scene
+                            .character(&req.character_id)
+                            .map(|c| c.transform.position)
+                            .unwrap_or_else(|| rt.scene.player_position())
+                    };
+                    sandbox_speech = Some((req.character_id.clone(), text.to_string(), origin));
                 }
             }
         }
@@ -940,11 +1133,46 @@ pub(super) async fn tool_write(
             motion_to_generate,
             touch_target,
             card_outcome,
+            card_start_wake,
+            sandbox_speech,
         )
     }; // ← 锁在这里全部释放
 
     // 动作作业派给模型：锁外做，因为生成是几十秒的活。
     dispatch_motion(st.clone(), run_id.clone(), motion_to_generate);
+
+    // 2D 沙盘权威下，把文字发言同步送入听觉路由 + 上帝视角（锁外，避免持锁 await）。
+    if let Some((speaker_id, text, origin)) = sandbox_speech {
+        let _ = crate::utterance::deliver_utterance(
+            &st,
+            crate::utterance::UtteranceInput {
+                scene_run_id: run_id.clone(),
+                event_id: format!("write-speech-{}", uuid_like()),
+                speaker_id,
+                text,
+                emotion: None,
+                origin,
+                listeners: None,
+            },
+        )
+        .await;
+    }
+
+    // 坐满三把牌桌椅刚自动开局：记录上帝视角，若首家是 AI 则立即唤醒叫地主。
+    if let Some((first, detail)) = card_start_wake {
+        st.god.push(
+            "cards",
+            format!("牌桌：{detail}，轮到 {first} 叫地主"),
+            serde_json::json!({
+                "sceneRunId": run_id,
+                "next": first,
+                "started": true,
+            }),
+        );
+        if first != "player" {
+            wake_card_turn(st.clone(), &run_id, &first, &detail).await;
+        }
+    }
 
     // 牌桌：轮到下一个人就去唤醒他。
     //
@@ -1306,6 +1534,27 @@ fn write_fingerprint(req: &WriteRequest) -> String {
         }
     }
 
+    if let Some(stop) = &req.stop_speech {
+        feed("stop_speech");
+        feed(stop.reply_id.as_deref().unwrap_or(""));
+    }
+
+    if let Some(ca) = &req.card_action {
+        feed("card_action");
+        match ca {
+            crate::protocol::CardActionIntent::Bid => feed("bid"),
+            crate::protocol::CardActionIntent::Rob => feed("rob"),
+            crate::protocol::CardActionIntent::PassBid => feed("pass_bid"),
+            crate::protocol::CardActionIntent::Pass => feed("pass"),
+            crate::protocol::CardActionIntent::Play { cards } => {
+                feed("play");
+                for c in cards {
+                    feed(c);
+                }
+            }
+        }
+    }
+
     format!("{h:016x}")
 }
 
@@ -1346,7 +1595,7 @@ fn table_seats(store: &crate::store::Store, run_id: &str) -> Vec<(String, Option
 ///
 /// ⚠️ 这里**不走** `utterance::deliver_utterance`（那条链里有刹车），
 ///    直接调 `wake_bridge::deliver_garden_brief`。
-async fn wake_card_turn(st: Arc<AppState>, run_id: &str, target: &str, detail: &str) {
+pub(super) async fn wake_card_turn(st: Arc<AppState>, run_id: &str, target: &str, detail: &str) {
     // 取一份「这个人的视角」：手牌、桌面、剩余时间。
     let view = {
         let now = crate::http::call::now_ms();

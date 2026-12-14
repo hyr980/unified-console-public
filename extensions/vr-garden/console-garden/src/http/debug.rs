@@ -108,6 +108,7 @@ pub async fn debug_presence(
     // 槽位要按「改完之后」的在场数算，所以在改之前先拿锁、改完再算。
     let (present_count, slots, reason) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
+        let store = st.store.lock().expect("store 锁");
         let Some(rt) = scenes.get_mut(&run_id) else {
             return fail(
                 StatusCode::NOT_FOUND,
@@ -196,6 +197,13 @@ pub async fn debug_presence(
 
         // 真正改在场标记（`set_present` 只管这个，坐标已经摆好）。
         rt.scene.set_present(&req.character_id, req.present);
+        if !req.present {
+            // 离场/请出时同步释放该角色在库里占用的椅子，避免座位永久被锁。
+            if let Err(e) = store.release_all_seats_of(&run_id, &req.character_id) {
+                tracing::warn!("调试离场释放 {} 座位失败：{e}", req.character_id);
+            }
+        }
+        let _ = store.save_snapshot(&run_id, &rt.scene.snapshot);
 
         // 玩家走近/走远会改变刹车档位：5 米内就该按「有人听」算。
         let player_near = rt
@@ -213,7 +221,13 @@ pub async fn debug_presence(
             rt.brake.on_player_approached();
         }
 
-        let present_count = rt.scene.present.values().filter(|p| **p).count();
+        let present_count = rt
+            .scene
+            .present
+            .iter()
+            .filter(|(k, p)| k.as_str() != "player" && **p)
+            .count();
+        drop(store);
         drop(scenes);
 
         // 槽位按新的人数算，并回写进实例（`/v1/status` 要回显它）。
@@ -347,11 +361,12 @@ pub async fn debug_player_speech(
 
     // 记录玩家位置：真实路径里 Unity 会在快照里带上它，调试路径得自己补，
     // 否则刹车档位会按旧位置算，测出来的行为跟真机不一致。
+    // ⚠️ 不往 `rt.scene.present` 塞 `"player"`：`present` 表只登记 AI 角色，
+    //    混入 `"player"` 会让 `present_ai_count()` 多算 1 人并污染前端 presence 列表。
     if req.position.is_some() && speaker_id == "player" {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         if let Some(rt) = scenes.get_mut(&run_id) {
             rt.scene.snapshot.player.position = origin;
-            rt.scene.present.insert("player".into(), true);
         }
     }
 

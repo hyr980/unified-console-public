@@ -99,10 +99,25 @@ pub enum SeatKind {
 #[serde(rename_all = "camelCase")]
 pub struct SeatSpot {
     pub seat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub position: Vec3,
     /// 坐下后的朝向（度，绕 Y 轴，与 `Transform::yaw` 同一套约定）。
     pub yaw: f64,
     pub kind: SeatKind,
+}
+
+/// 真实花园中的结构化功能区/建筑（用于 2D 沙盘精确还原真实场景）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MapZone {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub rect: Rect,
+    /// 可选旋转多边形顶点 `[x, z]`（精绘斜向建筑/水池/花架/影院/温室）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polygon: Vec<[f64; 2]>,
 }
 
 /// 场景清单。渲染只读这一份，不再去猜别的东西。
@@ -117,6 +132,24 @@ pub struct SceneMap {
     pub seats: Vec<SeatSpot>,
     /// 画板所占的矩形（贴在某面「墙」上）。
     pub board: Option<Rect>,
+    /// 岛屿外轮廓多边形 `[x, z]`（可选，来自真实 Unity 场景）。
+    pub island_polygon: Vec<[f64; 2]>,
+    /// 真实可行走外围多边形 `[x, z]`（可选，来自 `Stage2WalkableBoundary`）。
+    pub walkable_polygon: Vec<[f64; 2]>,
+    /// 建筑与功能区（可选，凉亭/水池/影院/画画台/花架/温室/雕像/开场门）。
+    pub zones: Vec<MapZone>,
+    /// 石板小路圆点 `[x, z, r]`（可选）。
+    pub paths: Vec<[f64; 3]>,
+    /// 树木位置 `[x, z, r]`（可选）。
+    pub trees: Vec<[f64; 3]>,
+    /// 灌木位置 `[x, z, r]`（可选）。
+    pub bushes: Vec<[f64; 3]>,
+    /// 山石位置 `[x, z, r]`（可选）。
+    pub rocks: Vec<[f64; 3]>,
+    /// 庭院地灯/路灯 `[x, z]`（可选）。
+    pub lights: Vec<[f64; 2]>,
+    /// 长椅/斜放木桌的精确四角多边形（可选）。
+    pub benches: Vec<Vec<[f64; 2]>>,
     pub source: MapSource,
 }
 
@@ -158,6 +191,24 @@ struct SceneMapDoc {
     seats: Vec<SeatSpot>,
     #[serde(default)]
     board: Option<Rect>,
+    #[serde(default)]
+    island_polygon: Vec<[f64; 2]>,
+    #[serde(default)]
+    walkable_polygon: Vec<[f64; 2]>,
+    #[serde(default)]
+    zones: Vec<MapZone>,
+    #[serde(default)]
+    paths: Vec<[f64; 3]>,
+    #[serde(default)]
+    trees: Vec<[f64; 3]>,
+    #[serde(default)]
+    bushes: Vec<[f64; 3]>,
+    #[serde(default)]
+    rocks: Vec<[f64; 3]>,
+    #[serde(default)]
+    lights: Vec<[f64; 2]>,
+    #[serde(default)]
+    benches: Vec<Vec<[f64; 2]>>,
 }
 
 impl SceneMapDoc {
@@ -249,18 +300,21 @@ pub fn builtin_scene_map() -> SceneMap {
             // yaw 都朝桌心，坐下就是互相能看见的姿势。
             SeatSpot {
                 seat_id: "card-seat-1".to_string(),
+                name: None,
                 position: Vec3::new(-1.4, 0.0, 5.1),
                 yaw: 32.7,
                 kind: SeatKind::CardTable,
             },
             SeatSpot {
                 seat_id: "card-seat-2".to_string(),
+                name: None,
                 position: Vec3::new(1.4, 0.0, 5.1),
                 yaw: 147.3,
                 kind: SeatKind::CardTable,
             },
             SeatSpot {
                 seat_id: "card-seat-3".to_string(),
+                name: None,
                 position: Vec3::new(0.0, 0.0, 7.8),
                 yaw: 270.0,
                 kind: SeatKind::CardTable,
@@ -268,18 +322,21 @@ pub fn builtin_scene_map() -> SceneMap {
             // 普通座位：南侧两张长椅 + 亭子下一张。
             SeatSpot {
                 seat_id: "bench-south-1".to_string(),
+                name: None,
                 position: Vec3::new(-4.5, 0.0, -8.5),
                 yaw: 0.0,
                 kind: SeatKind::Normal,
             },
             SeatSpot {
                 seat_id: "bench-south-2".to_string(),
+                name: None,
                 position: Vec3::new(4.5, 0.0, -8.5),
                 yaw: 0.0,
                 kind: SeatKind::Normal,
             },
             SeatSpot {
                 seat_id: "bench-pavilion".to_string(),
+                name: None,
                 position: Vec3::new(-8.5, 0.0, 5.2),
                 yaw: 90.0,
                 kind: SeatKind::Normal,
@@ -287,6 +344,15 @@ pub fn builtin_scene_map() -> SceneMap {
         ],
         // 东墙贴一块竖长画板。
         board: Some(Rect::new(11.0, 11.8, -2.5, 2.5)),
+        island_polygon: Vec::new(),
+        walkable_polygon: Vec::new(),
+        zones: Vec::new(),
+        paths: Vec::new(),
+        trees: Vec::new(),
+        bushes: Vec::new(),
+        rocks: Vec::new(),
+        lights: Vec::new(),
+        benches: Vec::new(),
         source: MapSource::Builtin,
     }
 }
@@ -298,7 +364,16 @@ pub fn builtin_scene_map() -> SceneMap {
 ///    看现场的辅助动作 —— 为了一个坏 JSON 把整条链路打崩，等于让
 ///    一张示意图的错字把花园弄成不能用的东西。
 pub fn load_scene_map(data_dir: &Path) -> SceneMap {
-    let path = data_dir.join(SCENE_MAP_FILE);
+    let mut path = data_dir.join(SCENE_MAP_FILE);
+    if !path.exists() {
+        // 回落查 DLC 根目录（仅当上级存在 extension.json 时，避免单测 temp_dir 误命中）
+        if let Some(parent) = data_dir.parent() {
+            let bundled = parent.join(SCENE_MAP_FILE);
+            if parent.join("extension.json").exists() && bundled.exists() {
+                path = bundled;
+            }
+        }
+    }
     if !path.exists() {
         // 文件不存在是**正常**情况（Unity 还没导出过），不是错误，不告警。
         return builtin_scene_map();
@@ -313,6 +388,15 @@ pub fn load_scene_map(data_dir: &Path) -> SceneMap {
                     landmarks: doc.landmarks,
                     seats: doc.seats,
                     board: doc.board,
+                    island_polygon: doc.island_polygon,
+                    walkable_polygon: doc.walkable_polygon,
+                    zones: doc.zones,
+                    paths: doc.paths,
+                    trees: doc.trees,
+                    bushes: doc.bushes,
+                    rocks: doc.rocks,
+                    lights: doc.lights,
+                    benches: doc.benches,
                     source: MapSource::File,
                 },
                 Err(why) => {

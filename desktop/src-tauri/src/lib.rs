@@ -85,6 +85,8 @@ pub struct BackendState {
     ///    TTL 2 秒：足够把同一批并发请求（一次渲染里十几个）合成一次探测，
     ///    又短到控制面换了数据根/实例时能及时发现。
     pub probe_cache: Mutex<Option<ProbeCacheEntry>>,
+    /// 可选扩展动态端口缓存：键是扩展 id，值是 `(port, cached_at)`。
+    pub ext_port_cache: Mutex<HashMap<String, (u16, std::time::Instant)>>,
 }
 
 /// `probe_supervisor` 的缓存条目：记住「哪个端口 + 哪个数据根 + 哪个实例」验过了。
@@ -280,6 +282,9 @@ fn set_instance_config(
     drop(g);
     // 配置换了（端口或数据根可能变）⇒ 之前验过的身份不再代表这套配置，清掉缓存。
     invalidate_probe_cache(&state.probe_cache);
+    if let Ok(mut ext) = state.ext_port_cache.lock() {
+        ext.clear();
+    }
     Ok(config)
 }
 
@@ -929,6 +934,206 @@ async fn backend_request(
                 data: None,
                 text: None,
                 error: Some(format!("连接 {service} (127.0.0.1:{port}) 失败：{e}")),
+            })
+        }
+    }
+}
+
+const EXT_PORT_TTL: Duration = Duration::from_secs(4);
+
+fn is_valid_extension_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+async fn resolve_extension_port(
+    state: &BackendState,
+    cfg: &InstanceConfig,
+    extension_id: &str,
+) -> Result<u16, String> {
+    if !is_valid_extension_id(extension_id) {
+        return Err(format!("非法扩展标识：{extension_id}"));
+    }
+    if let Ok(guard) = state.ext_port_cache.lock() {
+        if let Some((port, at)) = guard.get(extension_id) {
+            if *port > 0 && at.elapsed() < EXT_PORT_TTL {
+                return Ok(*port);
+            }
+        }
+    }
+    let url = format!("http://127.0.0.1:{}/status", cfg.control_port);
+    let resp = state
+        .client
+        .get(&url)
+        .timeout(Duration::from_millis(2500))
+        .send()
+        .await
+        .map_err(|e| format!("查询扩展 {extension_id} 端口失败：{e}"))?;
+    let status: Value = resp
+        .error_for_status()
+        .map_err(|e| format!("查询扩展 {extension_id} 端口失败：{e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("解析控制面状态失败：{e}"))?;
+    let items = status
+        .get("extensions")
+        .and_then(|e| e.get("items"))
+        .and_then(Value::as_array);
+    if let Some(list) = items {
+        for item in list {
+            if item.get("id").and_then(Value::as_str) == Some(extension_id) {
+                let port = item
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .ok_or_else(|| format!("扩展 {extension_id} 未分配有效端口"))?;
+                if let Ok(mut guard) = state.ext_port_cache.lock() {
+                    guard.insert(extension_id.to_string(), (port, std::time::Instant::now()));
+                }
+                return Ok(port);
+            }
+        }
+    }
+    Err(format!("未安装扩展：{extension_id}"))
+}
+
+#[tauri::command]
+async fn extension_request(
+    state: tauri::State<'_, BackendState>,
+    extension_id: String,
+    method: Option<String>,
+    path: String,
+    body: Option<Value>,
+    headers: Option<HashMap<String, String>>,
+    binary_base64: Option<bool>,
+    timeout_ms: Option<u64>,
+) -> Result<ProxyResponse, String> {
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    if !probe_supervisor(&state.client, &cfg, &state.probe_cache).await? {
+        return Err("当前 UC 的后台尚未启动".into());
+    }
+    let port = resolve_extension_port(&state, &cfg, &extension_id).await?;
+    let normalized_path = if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
+    };
+    let url = format!("http://127.0.0.1:{port}{normalized_path}");
+    let method_str = method.unwrap_or_else(|| "GET".to_string()).to_uppercase();
+    let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
+        .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
+
+    let mut req = state
+        .client
+        .request(req_method, &url)
+        .timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000)));
+
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            req = req.header(k, v);
+        }
+    }
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let is_ok = resp.status().is_success();
+            if binary_base64.unwrap_or(false) {
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                match resp.bytes().await {
+                    Ok(bytes) => {
+                        if is_ok {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let data_url = format!("data:{content_type};base64,{encoded}");
+                            Ok(ProxyResponse {
+                                ok: true,
+                                status,
+                                data: Some(serde_json::json!({ "dataUrl": data_url, "contentType": content_type })),
+                                text: None,
+                                error: None,
+                            })
+                        } else {
+                            let txt = String::from_utf8_lossy(&bytes).to_string();
+                            let parsed = serde_json::from_str::<Value>(&txt).ok();
+                            Ok(ProxyResponse {
+                                ok: false,
+                                status,
+                                data: parsed,
+                                text: Some(txt),
+                                error: Some(format!("HTTP {status}")),
+                            })
+                        }
+                    }
+                    Err(e) => Ok(ProxyResponse {
+                        ok: false,
+                        status,
+                        data: None,
+                        text: None,
+                        error: Some(e.to_string()),
+                    }),
+                }
+            } else {
+                match resp.text().await {
+                    Ok(txt) => {
+                        let parsed = serde_json::from_str::<Value>(&txt).ok();
+                        let err_msg = if !is_ok {
+                            parsed
+                                .as_ref()
+                                .and_then(|v| {
+                                    v.get("error")
+                                        .and_then(|e| e.as_str())
+                                        .or_else(|| {
+                                            v.get("payload")
+                                                .and_then(|p| p.get("message"))
+                                                .and_then(|m| m.as_str())
+                                        })
+                                })
+                                .map(String::from)
+                                .or_else(|| Some(format!("HTTP {status}")))
+                        } else {
+                            None
+                        };
+                        Ok(ProxyResponse {
+                            ok: is_ok,
+                            status,
+                            data: parsed,
+                            text: Some(txt),
+                            error: err_msg,
+                        })
+                    }
+                    Err(e) => Ok(ProxyResponse {
+                        ok: false,
+                        status,
+                        data: None,
+                        text: None,
+                        error: Some(e.to_string()),
+                    }),
+                }
+            }
+        }
+        Err(e) => {
+            if let Ok(mut guard) = state.ext_port_cache.lock() {
+                guard.remove(&extension_id);
+            }
+            invalidate_probe_cache_on_send_error(&state.probe_cache, &e);
+            Ok(ProxyResponse {
+                ok: false,
+                status: 0,
+                data: None,
+                text: None,
+                error: Some(format!("连接扩展 {extension_id} (127.0.0.1:{port}) 失败：{e}")),
             })
         }
     }
@@ -1917,6 +2122,7 @@ pub fn run() {
             workspace_root,
             ensure_lock: tokio::sync::Mutex::new(()),
             probe_cache: Mutex::new(None),
+            ext_port_cache: Mutex::new(HashMap::new()),
         })
         .manage(audio_reactive::AudioReactiveState::new())
         .on_window_event(|window, event| {
@@ -2057,6 +2263,7 @@ pub fn run() {
             set_instance_config,
             resolve_workspace_paths,
             backend_request,
+            extension_request,
             ensure_desktop_services,
             read_dot_wake_config,
             write_dot_wake_config,

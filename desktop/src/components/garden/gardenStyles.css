@@ -1,0 +1,861 @@
+/* VR 花园 · 2D 沙盘专用样式与动效（对齐 UC tokens.css & global.css 弹簧语言） */
+
+.vg-root {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-page);
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.vg-canvas-stage {
+  position: absolute;
+  inset: 0;
+  pointer-events: auto;
+}
+
+.vg-canvas-stage[data-closing="true"] {
+  animation: vgCanvasOut 0.18s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+@keyframes vgCanvasOut {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.975);
+  }
+}
+
+.vg-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+}
+
+/* ── VR 花园专属平滑进退场动效（配合 usePresence + data-closing） ── */
+
+@keyframes vgSlideRightIn {
+  from {
+    opacity: 0;
+    transform: translateX(26px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes vgSlideRightOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px) scale(0.96);
+  }
+}
+
+@keyframes vgPillPopIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes vgPillPopOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(10px) scale(0.92);
+  }
+}
+
+@keyframes vgDockIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 30px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes vgDockOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 22px) scale(0.96);
+  }
+}
+
+@keyframes vgBannerIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes vgBannerOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.96);
+  }
+}
+
+@keyframes vgDropIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes vgDropOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.96);
+  }
+}
+
+.vg-slide-right {
+  animation: vgSlideRightIn 0.34s var(--spring) both;
+}
+
+.vg-slide-right[data-closing="true"] {
+  animation: vgSlideRightOut 0.17s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.vg-pill-anim {
+  animation: vgPillPopIn 0.28s var(--spring) both;
+}
+
+.vg-pill-anim[data-closing="true"] {
+  animation: vgPillPopOut 0.15s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.vg-dock-anim {
+  animation: vgDockIn 0.36s var(--spring) both;
+}
+
+.vg-dock-anim[data-closing="true"] {
+  animation: vgDockOut 0.18s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.vg-drop-menu {
+  animation: vgDropIn 0.2s var(--spring) both;
+  transform-origin: top left;
+}
+
+.vg-drop-menu[data-closing="true"] {
+  animation: vgDropOut 0.14s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.vg-banner-anim {
+  animation: vgBannerIn 0.26s var(--spring) both;
+}
+
+.vg-banner-anim[data-closing="true"] {
+  animation: vgBannerOut 0.16s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.vg-chevron {
+  transition: transform 0.24s var(--spring);
+}
+
+.vg-chevron[data-open="true"] {
+  transform: rotate(180deg);
+}
+
+.vg-chevron-right {
+  transition: transform 0.24s var(--spring);
+}
+
+.vg-chevron-right[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+/* 顶部极简胶囊 */
+.vg-top-pill {
+  position: fixed;
+  top: 48px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-island);
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: var(--radius-pill);
+}
+
+.vg-top-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--hairline);
+}
+
+.vg-top-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.14s ease;
+}
+
+.vg-top-chip:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.vg-top-chip:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.vg-top-chip.active {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  border-color: var(--border-glass);
+}
+
+/* 左侧事件/聊天双模式栏（保持同一 DOM，弹簧平滑伸缩） */
+.vg-feed-rail {
+  position: fixed;
+  top: 48px;
+  bottom: 16px;
+  z-index: var(--z-island);
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition:
+    left 0.28s var(--spring),
+    width 0.3s var(--spring),
+    padding 0.24s ease;
+}
+
+.vg-feed-rail.expanded {
+  width: 268px;
+}
+
+.vg-feed-rail.collapsed {
+  width: 64px;
+  align-items: center;
+  padding: 12px 10px;
+}
+
+.vg-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 12px 12px 10px;
+  flex-shrink: 0;
+}
+
+/* 收起态实心圆角绿块事件堆叠 */
+.vg-collapsed-stack {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0 8px;
+  scrollbar-width: none;
+}
+
+.vg-collapsed-stack::-webkit-scrollbar {
+  display: none;
+}
+
+@keyframes vgGreenCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.vg-event-squircle {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  flex-shrink: 0;
+  border-radius: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #062212;
+  background: linear-gradient(145deg, rgba(74, 222, 128, 0.88), rgba(34, 197, 94, 0.72));
+  border: 1px solid rgba(134, 239, 172, 0.45);
+  box-shadow: 0 4px 12px rgba(34, 197, 94, 0.22);
+  transition: transform 0.18s var(--spring), filter 0.16s ease, box-shadow 0.18s ease;
+  animation: vgGreenCardIn 0.24s var(--spring);
+}
+
+.vg-event-squircle.fresh {
+  background: linear-gradient(145deg, #4ade80, #22c55e);
+  border-color: rgba(187, 247, 208, 0.72);
+  box-shadow: 0 0 0 2px rgba(74, 222, 128, 0.2), 0 6px 16px rgba(34, 197, 94, 0.36);
+}
+
+.vg-event-squircle.older {
+  background: linear-gradient(145deg, rgba(74, 222, 128, 0.56), rgba(34, 197, 94, 0.42));
+  border-color: rgba(134, 239, 172, 0.25);
+  box-shadow: 0 2px 8px rgba(16, 185, 129, 0.14);
+}
+
+.vg-event-squircle:hover {
+  transform: scale(1.07);
+  filter: brightness(1.08);
+}
+
+.vg-event-squircle:active {
+  transform: scale(0.93);
+}
+
+.vg-event-squircle-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid #16a34a;
+}
+
+/* 展开态聊天流与事件流 */
+.vg-feed-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vg-chat-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 92%;
+}
+
+.vg-chat-row.mine {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.vg-chat-row.other {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.vg-chat-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 4px;
+}
+
+.vg-chat-bubble {
+  padding: 7px 11px;
+  border-radius: 13px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  word-break: break-word;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+}
+
+.vg-chat-row.mine .vg-chat-bubble {
+  background: rgba(74, 222, 128, 0.16);
+  border-color: rgba(74, 222, 128, 0.34);
+}
+
+.vg-event-item {
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.vg-event-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.vg-event-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(74, 222, 128, 0.14);
+  color: var(--accent-green);
+}
+
+.vg-event-kind.cards {
+  background: rgba(251, 191, 36, 0.15);
+  color: var(--accent-amber);
+}
+
+.vg-event-kind.speech {
+  background: rgba(96, 165, 250, 0.15);
+  color: var(--accent-blue);
+}
+
+.vg-event-body {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.vg-composer {
+  padding: 10px 10px 11px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.vg-composer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-input);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.vg-composer-input:focus {
+  outline: none;
+  border-color: var(--border-strong);
+}
+
+/* 右侧双独立折叠列（使用独立槽位支持进退场不闪跳） */
+.vg-right-col {
+  position: fixed;
+  top: 48px;
+  right: 16px;
+  bottom: 16px;
+  width: 288px;
+  z-index: var(--z-island);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.vg-right-top-slot {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: none;
+}
+
+.vg-right-vr-slot {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.vg-right-top-card {
+  width: 288px;
+  height: 100%;
+  min-height: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vg-right-vr-card {
+  width: 288px;
+  flex-shrink: 0;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vg-right-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.vg-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 13px 10px;
+  flex-shrink: 0;
+}
+
+.vg-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vg-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 2px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.vg-switch-row.muted {
+  color: var(--text-secondary);
+}
+
+.vg-vr-subbox {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+}
+
+.vg-detail-box {
+  margin-top: 6px;
+  padding: 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vg-voice-sub {
+  margin-top: 2px;
+  padding: 8px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  border: 1px solid var(--border-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.vg-select {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.vg-range {
+  width: 100%;
+  accent-color: var(--text-primary);
+}
+
+/* 底部坐标胶囊 & 上下文扑克牌桌 */
+.vg-bottom-hud {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-island);
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.vg-card-dock {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-island);
+  pointer-events: auto;
+  width: min(720px, calc(100vw - 620px));
+  min-width: 460px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vg-card-arena {
+  display: grid;
+  grid-template-columns: 116px 1fr 116px;
+  gap: 10px;
+  align-items: center;
+}
+
+.vg-card-opp {
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.vg-card-opp.turn {
+  border-color: rgba(74, 222, 128, 0.55);
+  box-shadow: 0 0 0 1px rgba(74, 222, 128, 0.25);
+}
+
+.vg-card-felt {
+  min-height: 76px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: radial-gradient(ellipse at center, rgba(22, 101, 52, 0.28), rgba(15, 23, 42, 0.22));
+  border: 1px solid rgba(74, 222, 128, 0.22);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.vg-hand-strip {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 14px 12px 4px;
+  min-height: 86px;
+  overflow-x: auto;
+  user-select: none;
+}
+
+.vg-poker-card {
+  position: relative;
+  width: 46px;
+  height: 66px;
+  margin-left: -18px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, #ffffff 0%, #f1f5f9 100%);
+  color: #111827;
+  border: 1px solid rgba(15, 23, 42, 0.22);
+  box-shadow: -2px 3px 8px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.16s var(--spring), box-shadow 0.16s ease;
+}
+
+.vg-poker-card:first-child {
+  margin-left: 0;
+}
+
+.vg-poker-card.red {
+  color: #dc2626;
+}
+
+.vg-poker-card.joker-big {
+  color: #b91c1c;
+  background: linear-gradient(180deg, #fffbeb 0%, #fef3c7 100%);
+}
+
+.vg-poker-card.joker-small {
+  color: #1e293b;
+  background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 100%);
+}
+
+.vg-poker-card.selected {
+  transform: translateY(-14px);
+  box-shadow: 0 8px 18px rgba(74, 222, 128, 0.35), 0 0 0 2px #4ade80;
+  z-index: 2;
+}
+
+.vg-poker-card.mini {
+  width: 34px;
+  height: 48px;
+  margin-left: -10px;
+  padding: 3px 4px;
+  cursor: default;
+}
+
+.vg-poker-card.mini:first-child {
+  margin-left: 0;
+}
+
+.vg-poker-corner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  line-height: 1;
+  font-weight: 700;
+  font-size: 12px;
+  width: fit-content;
+}
+
+.vg-poker-card.mini .vg-poker-corner {
+  font-size: 10px;
+}
+
+.vg-poker-pip {
+  align-self: flex-end;
+  font-size: 18px;
+  line-height: 1;
+  opacity: 0.86;
+}
+
+.vg-poker-card.mini .vg-poker-pip {
+  font-size: 13px;
+}
+
+/* 弹窗蒙层（配合 UC global.css 的 .backdrop-in / .modal-pop / data-closing） */
+.vg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  pointer-events: auto;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.vg-modal-card {
+  width: min(560px, 92vw);
+  max-height: 84vh;
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+  box-shadow: var(--modal-shadow);
+}
+
+.vg-vr-banner {
+  position: fixed;
+  top: 90px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-island);
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border-color: rgba(251, 191, 36, 0.35);
+  font-size: 12px;
+}
+
+.animations-off .vg-slide-right,
+.animations-off .vg-pill-anim,
+.animations-off .vg-dock-anim,
+.animations-off .vg-drop-menu,
+.animations-off .vg-banner-anim,
+.animations-off .vg-event-squircle {
+  animation: none !important;
+  transition: none !important;
+}

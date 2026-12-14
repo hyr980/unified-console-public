@@ -1113,6 +1113,28 @@ impl Store {
         Ok(())
     }
 
+    /// 释放某个角色在本实例占着的所有座位（起身或换座时用）。
+    pub fn release_all_seats_of(&self, scene_run_id: &str, who: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE seat SET occupied_by = NULL WHERE scene_run_id = ?1 AND occupied_by = ?2",
+            params![scene_run_id, who],
+        )?;
+        Ok(())
+    }
+
+    /// 列出当前实例所有被占用的 `(seat_id, occupied_by)`。
+    pub fn all_seats(&self, scene_run_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seat_id, occupied_by FROM seat WHERE scene_run_id = ?1 AND occupied_by IS NOT NULL ORDER BY seat_id",
+        )?;
+        let rows = stmt
+            .query_map(params![scene_run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 保存牌桌整局状态（阶段 B，2026-12-14 加）。
     ///
     /// 整局覆盖写：牌局只有一个当前状态，不存在"追加历史"的需求。

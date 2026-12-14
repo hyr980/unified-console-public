@@ -1,6 +1,6 @@
-export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings' | 'git';
+export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings' | 'git' | 'vr-garden';
 
-export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git';
+export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git' | 'vr-garden';
 
 export interface ServiceStatusItem {
   id: ServiceId;
@@ -9,6 +9,19 @@ export interface ServiceStatusItem {
   port: number;
   pid?: number | null;
   enabled?: boolean;
+  isExtension?: boolean;
+}
+
+export interface ExtensionSummary {
+  id: string;
+  name: string;
+  installed: boolean;
+  running: boolean;
+  port: number;
+  defaultPort?: number;
+  workspacePath?: string;
+  lanAddress?: string | null;
+  lanEnabled?: boolean;
 }
 
 export interface AgentMood {
