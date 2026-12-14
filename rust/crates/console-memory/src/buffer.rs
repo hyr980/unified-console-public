@@ -320,7 +320,20 @@ pub fn apply_digest(
             ],
         )
         .map_err(|e| format!("写新条目失败：{e}"))?;
-        new_id = Some(db.last_insert_rowid());
+        let new_id_val = db.last_insert_rowid();
+        new_id = Some(new_id_val);
+        // 变更审计 create（旧 Node buffer/digested 走 saveItem ⇒ auditWrite(create)）
+        crate::audit::audit_write(
+            db,
+            by,
+            new_id_val,
+            "create",
+            &["create".to_string()],
+            None,
+            Some(&crate::audit::snapshot_row(Some(text), Some(&title))),
+            Some(1),
+            Some(&note),
+        );
 
         // ⚠️ 类目不存在且显式要求新建 ⇒ **写成功之后**才补 categories 行。
         //    先写条目再补行 ⇒ 条目写失败时不会留下空类目。
@@ -369,6 +382,27 @@ pub fn apply_digest(
             "UPDATE items SET status = 'superseded' WHERE id = ?"
         };
         if db.execute(sql, params![id]).is_ok() {
+            // 源条目状态变更的审计（旧 Node buffer/digested 走 editItem(status) ⇒ audit 'status'）
+            let row = db
+                .query_row(
+                    "SELECT COALESCE(body,''), COALESCE(summary,''), version FROM items WHERE id = ?",
+                    params![id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                )
+                .ok();
+            let (body_s, summary_s, ver) = row.unwrap_or((String::new(), String::new(), 1));
+            let target_status = if keep == "garbage" { "archived" } else { "superseded" };
+            crate::audit::audit_write(
+                db,
+                body.get("by").and_then(|v| v.as_str()).unwrap_or("lead"),
+                id,
+                "status",
+                &[format!("status→{target_status}")],
+                Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
+                Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
+                Some(ver),
+                new_id.map(|n| format!("并入 #{n}")).as_deref(),
+            );
             done.push(id);
         }
     }
@@ -386,6 +420,22 @@ pub fn apply_digest(
             );
         }
     }
+
+    // 活动流水 digest（旧 Node：`logEventAs(db,'digest',{keep,ids,target:newId})`）
+    // 2026-12-14 补回：旧版消化完成会写这条 events；它是「有效小时」来源之一。
+    let _ = db.execute(
+        "INSERT INTO events (ts, type, payload) VALUES (?1, 'digest', ?2)",
+        params![
+            now,
+            json!({
+                "keep": keep,
+                "ids": done,
+                "target": new_id,
+                "who": body.get("by").and_then(|v| v.as_str()).unwrap_or("lead"),
+            })
+            .to_string()
+        ],
+    );
 
     Ok((new_id, done))
 }

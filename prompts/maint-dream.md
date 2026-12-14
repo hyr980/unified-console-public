@@ -17,6 +17,13 @@
 5. **落库并自行收官**：
    - 调 `POST {{memoryBase}}/tasks/{{taskId}}/apply`。成功即为完成，不再调用 complete。
    - 若返回 stale，整批未写入。重读正文并按现状重新判断，再用 `{token,result}` 带完整修订结果重新 apply，不可只改版本数字。
+   - `apply` 返回里的 `deferred` 是被记进待办清单的条数（rewrite/merge/archive），这是正常结果，不是失败；`deferredCleared` 是本次顺手清掉的已失效待办数（条目被改过、归档或删除了）。
+
+### 待办清单（rewrite / merge 的下场）
+- `apply` 只把 `rewrite` / `merge` / `archive` 记进 `dream_pending` 待办清单，**本任务不改正文**。待办是给后续处理留的线索，不是自动会有人来办。
+- 清单在 `GET {{memoryBase}}/dream/pending`（只读）。条目处理后版本会变（`/edit` 每次 +1），届时该条的旧待办就失效；**`/edit` 改静态层条目时会立即清掉已失效的待办**，调度 tick（每小时）与下一次 `dream` 的 `apply` 也会顺手清（被改过、归档/作废、或已不存在），`apply` 返回的 `deferredCleared` 就是这个数。
+- **只要待办的版本没变，这条就不会再被抽进做梦候选**（抽样时已排除），所以同一个结论不会被反复判；版本一变，旧的待办失效，这条才重新进入候选。
+- 真要消掉待办，得有人按 `reason` 去 `/edit` 改正文（`expectedVersion` 带当前版本）、做合并或归档；这不是做梦任务本身的活。若你被另行指派处理待办，改前先重读正文，改后回读核对。
 
 ### 硬红线
 - **严禁修改正文一个字**、严禁改 `tier / inject_kind / pinned`、严禁自行物理删除。

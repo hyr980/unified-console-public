@@ -399,6 +399,7 @@ fn apply_to_db(
     let mut applied = 0;
     let mut revived = 0;
     let mut deferred = 0;
+    let mut deferred_cleared = 0;
     let mut written = Vec::new();
 
     // Require a specific task candidate and compare versions before any effective decision.
@@ -429,6 +430,15 @@ fn apply_to_db(
             validate_dream_result(result).map_err(|e| ("invalid-result",e))?;
             let items = result.get("items").or_else(|| result.get("judgments")).and_then(Value::as_array).unwrap();
             if items.is_empty() { return Err(invalid("至少需要一条判定")); }
+            // 本轮判为 rewrite/merge 的条目只记待办、不改正文；先撤掉它原来的待办，
+            // 下面按本轮结论重新挂，免得上轮遗留的旧结论挡住同一次的重新判定。
+            for it in items {
+                let iid = candidate_id(it).ok_or_else(|| invalid("缺数字 id"))?;
+                let verdict = it["verdict"].as_str().unwrap_or_default();
+                if matches!(verdict,"rewrite"|"merge") || (verdict == "archive" && !allow_archive) {
+                    db.execute("DELETE FROM dream_pending WHERE item_id=?",params![iid]).map_err(sql_error)?;
+                }
+            }
             for it in items {
                 let (iid,version,_,_,_,_) = load(it,&mut seen)?;
                 let verdict = it["verdict"].as_str().unwrap_or_default();
@@ -447,6 +457,20 @@ fn apply_to_db(
                 } else {
                     db.execute("UPDATE items SET verified_at=? WHERE id=?",params![now,iid]).map_err(sql_error)?;
                 }
+                // 变更审计 dream-review（旧 Node protocol/dream.mjs：actor=`dream:<who>`，不碰 heat/version）
+                let fields = if verdict == "archive" { vec!["verified".to_string(), "status".to_string()] } else { vec!["verified".to_string()] };
+                let note = format!("[{id}] {verdict}：{}", if reason.is_empty() { "（没写理由）" } else { reason });
+                crate::audit::audit_write(
+                    db,
+                    &format!("dream:{}", reviewer.unwrap_or("")),
+                    iid,
+                    "dream-review",
+                    &fields,
+                    Some(&serde_json::json!({"body": null, "summary": null})),
+                    Some(&serde_json::json!({"body": null, "summary": null})),
+                    Some(version),
+                    Some(&note),
+                );
                 if verdict == "revive" {
                     db.execute(
                         "INSERT INTO revive_window (item_id,until,task_id,verdict,reason,reviewer,created_at,refreshed_at)
@@ -457,6 +481,10 @@ fn apply_to_db(
                 }
                 applied += 1;
             }
+            // 清账：待办对应的条目被改过（版本变了＝有人动手）、归档/作废了、或已不存在，
+            // 就不用再等。旧版 Node 的 `sweepPending` 在这里补回；不这样做，待办会越积越多、
+            // 而且永远把已经处理过的条目挡在抽样之外。
+            deferred_cleared = sweep_dream_pending(db).map_err(sql_error)?;
         }
         "digest" => {
             let groups = result.get("groups").and_then(Value::as_array)
@@ -512,7 +540,7 @@ fn apply_to_db(
         }
         _ => return Err(invalid("当前仅支持 dream 和 digest")),
     }
-    Ok(json!({"ok":true,"id":id,"state":"done","applied":applied,"verified":if kind=="dream" {applied} else {0},"revived":revived,"deferred":deferred,"writtenIds":written}))
+    Ok(json!({"ok":true,"id":id,"state":"done","applied":applied,"verified":if kind=="dream" {applied} else {0},"revived":revived,"deferred":deferred,"deferredCleared":deferred_cleared,"writtenIds":written}))
 }
 
 /// Apply exactly once and atomically, including the terminal state.
@@ -812,6 +840,21 @@ pub fn pause_notification(db: &Connection, notify_id: i64, paused: bool) -> Valu
     json!({ "ok": changed > 0, "id": notify_id, "paused": paused })
 }
 
+/// 清掉已失效的做梦待办：条目不存在、已不是 active（归档/作废）、或版本变了（有人改过）。
+/// 返回清掉的条数。对应旧版 Node 的 `sweepPending`。
+/// `apply` 的每一次做梦落库会调它；调度 tick 也每轮调一次，所以改完正文不会等下一次做梦才消。
+pub fn sweep_dream_pending(db: &Connection) -> rusqlite::Result<usize> {
+    db.execute(
+        "DELETE FROM dream_pending WHERE NOT EXISTS (
+             SELECT 1 FROM items i
+             WHERE i.id = dream_pending.item_id
+               AND i.status = 'active'
+               AND COALESCE(i.version,1) = dream_pending.version_at
+         )",
+        [],
+    )
+}
+
 /// Strictly READ-ONLY listing of `dream_pending` (reads `version_at` & `created_at` matching Node.js).
 pub fn list_dream_pending(db: &Connection) -> Value {
     let Ok(mut stmt) = db.prepare(
@@ -985,4 +1028,34 @@ fn abandoned_submission_is_failed_not_applied() {
     db.execute("INSERT INTO maint_tasks(id,kind,state,attempts,created_at,updated_at) VALUES('test','digest','pending_apply',1,0,0)",[]).unwrap();
     assert_eq!(expire_leases(&db)["applyExpired"],1);
     assert_eq!(get_task(&db,"test").unwrap()["state"],"failed");
+}
+
+#[test]
+fn dream_apply_clears_stale_pending_and_keeps_fresh_ones() {
+    let db=rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(crate::db::SCHEMA).unwrap();
+    db.execute_batch("INSERT INTO categories(seq,name,created_at) VALUES(1,'Demo',0);
+        INSERT INTO items(id,rel,title,category,indexed_at,origin,version,status,domain) VALUES
+        (1,'t://fixed','fixed','Demo',0,'manual',1,'active','memory'),
+        (2,'t://dirty','dirty','Demo',0,'manual',1,'active','memory'),
+        (3,'t://left','left','Demo',0,'manual',1,'active','memory');").unwrap();
+    // 两条旧待办：1 已被改过（v1 -> v2），2 没动过；3 是本次新判的 rewrite
+    db.execute_batch("INSERT INTO dream_pending(item_id,verdict,task_id,version_at,reason,reviewer,created_at,refreshed_at) VALUES
+        (1,'rewrite','t-old',1,'旧','t',1,1),(2,'rewrite','t-old',1,'旧','t',1,1);").unwrap();
+    db.execute("UPDATE items SET version=2 WHERE id=1",[]).unwrap();
+
+    let t=create_task(&db,"dream",&json!([3]),None);
+    let id=t["id"].as_str().unwrap();
+    let lease=claim_task(&db,id,"tester",None);
+    let token=lease["token"].as_str().unwrap();
+    let result=json!({"items":[{"id":3,"version":1,"verdict":"rewrite","reason":"口径要改"}]});
+    assert_eq!(submit_task(&db,id,token,&result)["ok"],true);
+    let applied=apply_task(&db,id,Some("tester"),false,None,None);
+    assert_eq!(applied["ok"],true);
+    assert_eq!(applied["deferred"],1);
+    // 1 版本变了该清掉；2 版本没变该留着；3 刚判的 rewrite 该挂上
+    assert_eq!(applied["deferredCleared"],1);
+    let left: Vec<i64> = db.prepare("SELECT item_id FROM dream_pending ORDER BY item_id").unwrap()
+        .query_map([],|r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    assert_eq!(left, vec![2,3]);
 }

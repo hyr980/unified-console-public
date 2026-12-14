@@ -1,7 +1,7 @@
 use crate::buckets::{self, canonical_agent};
 use crate::db::{ensure_handover_id_floor, open_sqlite, MemoryPaths, HANDOVER_ID_FLOOR};
 use crate::domain::{
-    classify_domain, domain_of_category, handover_category, handover_workspace_from_row,
+    classify_domain, domain_of_category, handover_workspace_from_row,
     handover_workspace_label,
 };
 use crate::emotion;
@@ -192,7 +192,7 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/get", get(handle_get))
         .route("/list", get(handle_list))
         .route("/remember", post(handle_remember))
-        .route("/write", post(handle_remember))
+        .route("/write", post(handle_write))
         .route("/save", post(handle_remember))
         .route("/edit", post(handle_edit))
         .route("/pool", get(handle_pool_get).post(handle_pool_post))
@@ -903,6 +903,24 @@ async fn handle_recall(
         format!("<memory-recall>\n{}\n</memory-recall>", block_lines.join("\n"))
     };
 
+    // 活动流水（旧 Node：`logEventAs(db,'recall',{q,mode,topK,took,n,ids,session})`）。
+    // 这是「有效小时」的来源之一：events 里出现过的小时才算有效小时。
+    if domain == "memory" || domain == "all" {
+        if let Ok(db) = st.main_db.lock() {
+            let ids: Vec<i64> = items.iter().take(10).filter_map(|it| it["id"].as_i64()).collect();
+            let session = q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
+            crate::lifecycle::log_activity(&db, "recall", json!({
+                "q": query.chars().take(60).collect::<String>(),
+                "mode": q.get("mode").cloned().unwrap_or_else(|| "hybrid".to_string()),
+                "topK": top_k,
+                "n": items.len(),
+                "ids": ids,
+                "session": session,
+                "who": "agent",
+            }));
+        }
+    }
+
     Json(json!({
         "ok": true,
         "query": query,
@@ -989,6 +1007,11 @@ fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool) -> Option<Value> {
             "UPDATE items SET read_at = ?, read_count = COALESCE(read_count, 0) + 1 WHERE id = ?",
             params![now, id],
         );
+        // 活动流水 read（旧 Node：`if (!noheat) logEventAs(db,'read',{id,db,session})`）：
+        // 只看不记（noheat）不写 events，做梦批量回看不会虚增有效小时。
+        // 注意：这里移到 handle_get 里统一写主库（旧 Node 的 active_hour_marks 只看主库 events；
+        //       交接库条目被读也算一次活动，与旧版一致）。
+        // (see handle_get)
         // ⚠️ 2026-12-06 加：读了正文 ⇒ 回血 depth=3（最重的一档）。
         //
         //    ⚠️ **只在 `!noheat` 时做**：`noheat` 的语义是"只看不记"（`/get?noheat=1`），
@@ -1069,6 +1092,24 @@ async fn handle_get(State(st): State<MemoryState>, Query(q): Query<HashMap<Strin
                 Json(json!({ "ok": false, "error": "条目不存在" })),
             )
                 .into_response();
+        }
+    }
+
+    // 活动流水 read（旧 Node：`if (!noheat) logEventAs(db,'read',{id,db,session})`）。
+    // 只记主库 events（active_hour_marks 只看主库这张表）；noheat=1 是"只看不记"，不写。
+    if !noheat {
+        if let Some(v) = &hit {
+            let rid = v.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+            if rid > 0 {
+                if let Ok(main) = st.main_db.lock() {
+                    crate::lifecycle::log_activity(&main, "read", json!({
+                        "id": rid,
+                        "db": if domain == "handover" { "handover.db" } else { "mem.db" },
+                        "session": q.get("session").cloned(),
+                        "who": "agent",
+                    }));
+                }
+            }
         }
     }
 
@@ -1230,6 +1271,20 @@ async fn handle_find(
             item
         })
         .collect();
+
+    // 活动流水（旧 Node：`logEventAs(db,'find',{q,topK,took,n,ids,session})`）
+    {
+        let ids: Vec<i64> = top.iter().take(10).filter_map(|it| it["id"].as_i64()).collect();
+        crate::lifecycle::log_activity(&db, "find", json!({
+            "q": query.chars().take(60).collect::<String>(),
+            "topK": top_k,
+            "took": t0.elapsed().as_millis() as u64,
+            "n": hits.len(),
+            "ids": ids,
+            "session": q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from)),
+            "who": "agent",
+        }));
+    }
 
     Json(json!({
         "suspectSunk": suspect,
@@ -1432,7 +1487,8 @@ async fn handle_remember(
         .or_else(|| body.get("域"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(auto_dom);
+        .unwrap_or(auto_dom)
+        .to_string();
 
     // Match Node.js index.mjs:2123-2124 workspace aliases + x-console-workspace header
     let workspace = body
@@ -1442,15 +1498,21 @@ async fn handle_remember(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(String::from)
         .or_else(|| {
             headers
                 .get("x-console-workspace")
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(String::from)
         });
 
-    let category = if let Some(explicit_cat) = body.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+    let explicit_cat = body
+        .get("category")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    if let Some(explicit_cat) = explicit_cat {
         let cat_dom = domain_of_category(explicit_cat);
         if cat_dom != domain {
             return (
@@ -1462,12 +1524,138 @@ async fn handle_remember(
             )
                 .into_response();
         }
-        explicit_cat.to_string()
-    } else if domain == "handover" {
-        handover_category(workspace)
+    }
+
+    let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let db_guard = if domain == "handover" {
+        st.handover_db.lock().unwrap()
     } else {
-        "方法论".to_string()
+        st.main_db.lock().unwrap()
     };
+
+    // ── 向量判重（旧 Node lib/remember.mjs）───────────────────────────────
+    // 取本条自己的域做过滤；交接域不判重合并；显式给了 category 或 force 也不并。
+    let models_root = models_root_of(&st);
+    let text600: String = text.chars().take(600).collect();
+    let near: Vec<crate::remember::Near> = crate::remember::near_neighbors(
+        &db_guard,
+        &st.paths.data_root,
+        &models_root,
+        &text600,
+        &domain,
+        3,
+    );
+    let top = near.first().cloned();
+    let near_json = crate::remember::near_to_json(&near);
+
+    // ① 够像就并回已有条目（memory 域；未显式给 category、未 force）
+    if domain != "handover" && explicit_cat.is_none() && !force {
+        if let Some(ref t) = top {
+            if t.score >= crate::remember::MERGE_AT {
+                let decided = format!("dup>={}", crate::remember::MERGE_AT);
+                let tip = "内容并进了已有条目，没新建。要强行另立一条就带 category 或 force:true";
+                if dry_run {
+                    return Json(json!({
+                        "ok": true,
+                        "mode": "would-merge",
+                        "action": "merge",
+                        "target": t,
+                        "chars": text.chars().count(),
+                        "decidedBy": decided,
+                        "near": near_json,
+                        "tip": tip,
+                    }))
+                    .into_response();
+                }
+                // 追加并回：与旧版 editItem append 同构（bump version、写 audit、写 edit/save 事件）
+                let row = db_guard.query_row(
+                    "SELECT COALESCE(body,''), COALESCE(summary,''), COALESCE(title,''), version FROM items WHERE id = ?",
+                    params![t.id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+                );
+                if let Ok((cur_body, cur_summary, cur_title, cur_ver)) = row {
+                    let today = Utc::now().format("%Y-%m-%d").to_string();
+                    let append_txt = format!(
+                        "\n\n## 补（{} 经 /remember 并回，余弦 {}）\n\n{}\n",
+                        today, t.score, text
+                    );
+                    let new_body = format!("{}{}", cur_body.trim_end(), append_txt);
+                    let new_ver = cur_ver + 1;
+                    let now_ms = Utc::now().timestamp_millis();
+                    let by_actor = body.get("by").and_then(|v| v.as_str()).unwrap_or("remember");
+                    let changed = db_guard.execute(
+                        "UPDATE items SET body=?, version=?, indexed_at=? WHERE id=? AND version=?",
+                        params![new_body, new_ver, now_ms, t.id, cur_ver],
+                    );
+                    if changed == Ok(1) {
+                        let _ = crate::backfill::try_embed_static_item(&db_guard, t.id, &st.paths.data_root, &models_root);
+                        let _ = crate::tasks::sweep_dream_pending(&db_guard);
+                        crate::audit::audit_write(
+                            &db_guard,
+                            by_actor,
+                            t.id,
+                            "update",
+                            &["body".to_string()],
+                            Some(&crate::audit::snapshot_row(Some(&cur_body), Some(&cur_summary))),
+                            Some(&crate::audit::snapshot_row(Some(&new_body), Some(&cur_summary))),
+                            Some(new_ver),
+                            body.get("note").and_then(|v| v.as_str()),
+                        );
+                        let note_txt = body.get("note").and_then(|v| v.as_str()).unwrap_or("/remember 自动并回");
+                        crate::lifecycle::log_activity(
+                            &db_guard,
+                            "edit",
+                            json!({
+                                "id": t.id,
+                                "title": cur_title.chars().take(40).collect::<String>(),
+                                "changed": ["append"],
+                                "note": note_txt.chars().take(200).collect::<String>(),
+                                "who": "agent",
+                            }),
+                        );
+                        crate::lifecycle::log_activity(
+                            &db_guard,
+                            "save",
+                            json!({
+                                "id": t.id,
+                                "title": cur_title.chars().take(40).collect::<String>(),
+                                "category": t.category,
+                                "created": false,
+                                "attachments": 0,
+                                "who": "agent",
+                            }),
+                        );
+                        return Json(json!({
+                            "ok": true,
+                            "mode": "merged",
+                            "action": "merge",
+                            "target": t,
+                            "chars": text.chars().count(),
+                            "decidedBy": decided,
+                            "near": near_json,
+                            "changed": true,
+                            "version": new_ver,
+                            "bodyLength": new_body.chars().count(),
+                            "tip": tip,
+                        }))
+                        .into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    // ② 定类目：跟最近邻走（够像才敢跟），否则按域兜底（旧 remember.mjs ②）
+    let cat_exists = |name: &str| crate::remember::category_exists(&db_guard, name);
+    let (category, decided_by) = crate::remember::choose_category(
+        explicit_cat,
+        &domain,
+        workspace.as_deref(),
+        top.as_ref(),
+        &cat_exists,
+    );
 
     let first_line = text
         .lines()
@@ -1485,14 +1673,45 @@ async fn handle_remember(
         .map(|s| s.trim().chars().take(80).collect::<String>())
         .unwrap_or(first_line);
 
+    // 交接兜底类目（交接\<工作区>）第一次用时可能还不存在 ⇒ 旧版由 remember 显式建
+    let need_create_category = domain == "handover" && !crate::remember::category_exists(&db_guard, &category);
+
+    // 摘要 / 摘要头 / 关键词：显式给优先；否则从正文提取（旧 text.mjs extractFields）
+    let summary_param = body.get("summary").and_then(|v| v.as_str());
+    let (auto_summary, auto_kws, auto_head) = crate::remember::derive_fields(text, summary_param);
+    let summary_text: String = match summary_param {
+        Some(s) if !s.trim().is_empty() => s.to_string(),
+        _ => auto_summary,
+    };
+    let summary_head: String = body
+        .get("summaryHead")
+        .and_then(|v| v.as_str())
+        .or_else(|| body.get("summary_head").and_then(|v| v.as_str()))
+        .map(|s| s.to_string())
+        .unwrap_or(auto_head);
+    let keywords: Vec<String> = match body.get("keywords").and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        None => auto_kws,
+    };
+    let keywords_json = if keywords.is_empty() { Value::Null } else { json!(keywords) };
+    let aliases: Vec<String> = match body.get("aliases").and_then(|v| v.as_array()) {
+        Some(arr) => arr.iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        None => Vec::new(),
+    };
+    let aliases_json = json!(aliases);
+
     let (hdr_id, hdr_name) = resolve_write_author(&st.paths.data_root, &headers);
     let by = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
     let now = Utc::now().timestamp_millis();
     let today = Utc::now().format("%Y-%m-%d").to_string();
     let rnd: u32 = rand::thread_rng().gen();
-    let rel = format!("{domain}://{now}-{rnd:08x}");
+    // 显式给了 rel（/save upsert 用）：走 upsert 分支；否则沿用 remember 的随机 rel
+    let explicit_rel = body.get("rel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let rel = explicit_rel
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{domain}://{now}-{rnd:08x}"));
 
-    let ho_mark = "给下一个我：开机后先按这份交接";
+    let ho_mark = crate::remember::HO_MARK;
     let final_body = if domain == "handover" && !text.contains(ho_mark) {
         format!(
             "{text}{}",
@@ -1504,18 +1723,94 @@ async fn handle_remember(
     } else {
         text.to_string()
     };
-    let summary_head: String = title.chars().take(60).collect();
 
-    let db_guard = if domain == "handover" {
-        st.handover_db.lock().unwrap()
-    } else {
-        st.main_db.lock().unwrap()
-    };
+    let warn = top
+        .as_ref()
+        .filter(|t| t.score >= crate::remember::NEAR_WARN_AT)
+        .map(|t| {
+            format!(
+                "注意：id={}（{}）讲的是相近的事，确认不是重复",
+                t.id, t.score
+            )
+        });
 
-    // ── 结构化字段（2026-12-06 补：原来全丢，只剩建表默认值）──
-    //
-    // 取值口径与旧 Node `saveItem` 一致，字段名两种写法都认（驼峰／下划线）。
-    // ⚠️ 值域收紧要挡住非法输入，否则写进库里的 `tier` 会让 `inject` 选不中任何条目。
+    if dry_run {
+        return Json(json!({
+            "ok": true,
+            "mode": "dry-run",
+            "action": "create",
+            "title": title,
+            "category": category,
+            "domain": domain,
+            "decidedBy": decided_by,
+            "near": near_json,
+            "chars": text.chars().count(),
+            "wouldCreateCategory": need_create_category,
+            "dryRun": true,
+            "warn": warn,
+        }))
+        .into_response();
+    }
+
+    // ── /save upsert：rel 已存在则按 COALESCE 语义更新（旧 saveItem） ──
+    if explicit_rel.is_some() {
+        if let Ok((cur_id, cur_ver)) = db_guard.query_row(
+            "SELECT id, version FROM items WHERE rel = ?",
+            params![rel],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ) {
+            // 旧 saveItem：给了 expectedVersion 就把它拼进 WHERE（不匹配 ⇒ changes=0 ⇒ 409）
+            let expected = body.get("expectedVersion").and_then(|v| v.as_i64());
+            let new_ver = cur_ver + 1;
+            let res = if let Some(exp) = expected {
+                db_guard.execute(
+                    "UPDATE items SET title=?, category=?, body=?, status=COALESCE(?, status), version=?, indexed_at=? WHERE id=? AND version=?",
+                    params![title, category, final_body, body.get("status").and_then(|v| v.as_str()), new_ver, now, cur_id, exp],
+                )
+            } else {
+                db_guard.execute(
+                    "UPDATE items SET title=?, category=?, body=?, status=COALESCE(?, status), version=?, indexed_at=? WHERE id=? AND version=?",
+                    params![title, category, final_body, body.get("status").and_then(|v| v.as_str()), new_ver, now, cur_id, cur_ver],
+                )
+            };
+            match res {
+                Ok(0) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "ok": false,
+                            "code": "version-conflict",
+                            "error": format!("版本冲突：期望 v{:?} 与当前 v{} 不一致，未写入", expected, cur_ver),
+                            "current": { "id": cur_id, "version": cur_ver },
+                        })),
+                    )
+                        .into_response();
+                }
+                Ok(_) => {
+                    if domain == "memory" {
+                        let _ = crate::backfill::try_embed_static_item(&db_guard, cur_id, &st.paths.data_root, &models_root);
+                        let _ = crate::tasks::sweep_dream_pending(&db_guard);
+                    }
+                    crate::lifecycle::log_activity(&db_guard, "save", json!({
+                        "id": cur_id, "title": title.chars().take(40).collect::<String>(),
+                        "category": category, "created": false, "attachments": 0, "who": "agent",
+                    }));
+                    return Json(json!({
+                        "ok": true, "mode": "updated", "action": "update", "id": cur_id,
+                        "title": title, "category": category, "domain": domain,
+                        "version": new_ver, "updated": true,
+                        "author": hdr_id, "authorId": hdr_id, "authorName": hdr_name,
+                    }))
+                    .into_response();
+                }
+                Err(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response();
+                }
+            }
+        }
+    }
+
+    // ── 结构化字段（照旧 Node saveItem 口径）──
     let tag = body
         .get("tag")
         .and_then(|v| v.as_str())
@@ -1552,13 +1847,6 @@ async fn handle_remember(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("user-global");
-    // ⚠️⚠️ 2026-12-06 加（隐私，复审最严重那一类的另一半）：
-    //    `agent_key` 是**私有可见性的唯一判据**（旧 Node `lib/protocol/visibility.mjs:60`），
-    //    而原来这条 INSERT **压根没写这一列** ⇒ 落库永远是 `''`。
-    //    后果：任何"只给本人看"的条目，`agent_key=''` 在 SQL 里被当成"大家都能看"
-    //    （`visibility.mjs:64` 那个分支）⇒ **私有隔离根本没生效，而且不报错**。
-    //    实测：fish 写的条码，codex 拿 id 直接读到了正文。
-    //    取值：显式 `agentKey`/`agent_key` 优先，否则用调用者 `agent`。
     let agent_key = body
         .get("agentKey")
         .or_else(|| body.get("agent_key"))
@@ -1580,30 +1868,22 @@ async fn handle_remember(
     }
 
     let res = db_guard.execute(
-        // ⚠️⚠️ 2026-12-06 补（复审发现，阻断 B2「永久层/动态层有读无写」）。
-        //
-        //    原来这条 INSERT 完全不写 `inject_kind` / `importance` / `pinned` / `tier` /
-        //    `track` / `scope`，全部落到建表默认值（`none` / `3` / `0` / `dynamic`）。
-        //    后果：
-        //      · 永久层靠 `pinned=1 || inject_kind='always'` 选，而**没有任何写入路径能设它**
-        //        ⇒ 永久层只有读、没有写，四层模型名存实亡；
-        //      · `tier` 是只写不读的死列（lifecycle 也没实现），层与层永不流动；
-        //      · 调用方传 `importance:5` 想标重要，落库仍是 3，`silent` 丢弃。
-        //    旧 Node 的 `/save` 认这些字段，`/remember` 也认其中一部分。
-        "INSERT INTO items (rel, title, category, tag, mtime, summary, summary_head, body, status, version, source, domain, workspace_key, indexed_at, author_id, author_name, inject_kind, importance, pinned, tier, track, scope, agent_key)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO items (rel, title, category, tag, mtime, aliases, summary, summary_head, body, keywords, status, version, source, domain, workspace_key, indexed_at, author_id, author_name, inject_kind, importance, pinned, tier, track, scope, agent_key, origin, section)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             rel,
             title,
             category,
             tag,
             today,
-            title,
+            aliases_json.to_string(),
+            summary_text,
             summary_head,
             final_body,
+            keywords_json.to_string(),
             format!("填表:{by}"),
             domain,
-            workspace.unwrap_or(""),
+            workspace.clone().unwrap_or_default(),
             now,
             hdr_id,
             hdr_name,
@@ -1613,16 +1893,49 @@ async fn handle_remember(
             tier,
             track,
             scope,
-            agent_key
+            agent_key,
+            body.get("origin").and_then(|v| v.as_str()),
+            body.get("section").and_then(|v| v.as_str()),
         ],
     );
     match res {
         Ok(_) => {
             let id = db_guard.last_insert_rowid();
+            // 交接兜底类目第一次用时自动建出来（旧 remember.mjs 的 needCreateCategory）
+            if need_create_category {
+                let next_seq: i64 = db_guard
+                    .query_row("SELECT COALESCE(MAX(seq),0) FROM categories", [], |r| r.get(0))
+                    .unwrap_or(0)
+                    + 1;
+                let _ = db_guard.execute(
+                    "INSERT OR IGNORE INTO categories (seq, name, description, created_at) VALUES (?1,?2,?3,?4)",
+                    params![next_seq, category, "交接域兜底类目，首次写入时自动建", now],
+                );
+            }
             if domain == "memory" {
-                let models_root = models_root_of(&st);
                 let _ = crate::backfill::try_embed_static_item(&db_guard, id, &st.paths.data_root, &models_root);
             }
+            // 变更审计 create（旧 saveItem：fields=['create']）
+            crate::audit::audit_write(
+                &db_guard,
+                by,
+                id,
+                "create",
+                &["create".to_string()],
+                None,
+                Some(&crate::audit::snapshot_row(Some(&final_body), Some(&summary_text))),
+                Some(1),
+                body.get("note").and_then(|v| v.as_str()),
+            );
+            // 活动流水 save
+            crate::lifecycle::log_activity(&db_guard, "save", json!({
+                "id": id,
+                "title": title.chars().take(40).collect::<String>(),
+                "category": category,
+                "created": true,
+                "attachments": 0,
+                "who": "agent",
+            }));
             let mut resp = json!({
                 "ok": true,
                 "mode": "created",
@@ -1631,12 +1944,20 @@ async fn handle_remember(
                 "title": title,
                 "category": category,
                 "domain": domain,
-                "summary": summary_head,
+                "decidedBy": decided_by,
+                "near": near_json,
+                "summary": summary_text,
                 "chars": text.chars().count(),
                 "author": hdr_id,
                 "authorId": hdr_id,
                 "authorName": hdr_name,
             });
+            if let Some(w) = warn {
+                resp["warn"] = json!(w);
+            }
+            if need_create_category {
+                resp["createdCategory"] = json!(category);
+            }
             if domain == "handover" {
                 resp["table"] = json!("items@handover.db(handover)");
             }
@@ -1652,6 +1973,16 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id 必填" }))).into_response();
     };
     let expected_ver = body.get("expectedVersion").and_then(|v| v.as_i64());
+    // 旧编辑接口 `expectedVersion` 给了就必须是数字（null/缺省 = 没给）
+    if let Some(ev) = body.get("expectedVersion") {
+        if !ev.is_null() && !ev.is_i64() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "code": "bad-expected-version", "error": format!("expectedVersion 要是数字，收到 {}", ev) })),
+            )
+                .into_response();
+        }
+    }
 
     let in_main = st
         .main_db
@@ -1666,11 +1997,26 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         st.handover_db.lock().unwrap()
     };
 
-    let Ok((cur_title, cur_summary, cur_body, cur_cat, cur_status, cur_ver)) = db
-        .query_row::<(String, String, String, String, String, i64), _, _>(
-            "SELECT title, COALESCE(summary,''), COALESCE(body,''), category, status, version FROM items WHERE id = ?",
+    // 读整行能改的列（旧 editItem 支持这些字段透传）
+    type Row = (
+        String, String, String, String, String, i64,        // title, summary, body, category, status, version
+        String, String, Option<i64>, String, String, i64,   // aliases, origin, verified_at, track, scope, pinned
+        String, String, String,                             // section, inject_kind, domain
+    );
+    let Ok((cur_title, cur_summary, cur_body, cur_cat, cur_status, cur_ver, cur_aliases, cur_origin, cur_verified_at, cur_track, cur_scope, cur_pinned, cur_section, cur_inject_kind, cur_domain)) = db
+        .query_row::<Row, _, _>(
+            "SELECT title, COALESCE(summary,''), COALESCE(body,''), category, status, version,
+                    COALESCE(aliases,'[]'), COALESCE(origin,''), verified_at, COALESCE(track,'agent'),
+                    COALESCE(scope,'user-global'), COALESCE(pinned,0), COALESCE(section,''), COALESCE(inject_kind,'none'), COALESCE(domain,'memory')
+             FROM items WHERE id = ?",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| {
+                Ok((
+                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+                    r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(12)?, r.get(13)?, r.get(14)?,
+                ))
+            },
         )
     else {
         return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("条目不存在：{id}") }))).into_response();
@@ -1691,44 +2037,172 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         }
     }
 
-    let mut new_body = body
-        .get("body")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or(cur_body.clone());
+    let mut changed: Vec<String> = Vec::new();
+    let mut new_body = cur_body.clone();
+    if let Some(b) = body.get("body").and_then(|v| v.as_str()) {
+        new_body = b.to_string();
+        changed.push("body".to_string());
+    }
     if let Some(reps) = body.get("replace").and_then(|v| v.as_array()) {
         for r in reps {
             let find = r.get("find").and_then(|v| v.as_str()).unwrap_or("");
             let with = r.get("with").and_then(|v| v.as_str()).unwrap_or("");
-            if find.is_empty() || !new_body.contains(find) {
+            if find.is_empty() {
+                continue;
+            }
+            let hits = new_body.matches(find).count();
+            if hits == 0 {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": format!("正文里找不到要替换的片段：{find:?}") })),
+                    Json(json!({ "ok": false, "error": format!("要替换的片段没找到：「{}」—— 先 /get 看一眼当前正文", find.chars().take(50).collect::<String>()) })),
                 )
                     .into_response();
             }
-            new_body = new_body.replacen(find, with, 1);
+            new_body = new_body.replace(find, with);
+            changed.push(format!("replace×{hits}"));
         }
     }
+    // 旧 editItem：append 先削掉正文尾部空白 + 补两行空行 + trim + 尾换行
     if let Some(app) = body.get("append").and_then(|v| v.as_str()) {
-        new_body.push_str(app);
+        let trimmed = app.trim();
+        if !trimmed.is_empty() {
+            let base = new_body.trim_end();
+            new_body = format!("{base}\n\n{trimmed}\n");
+            changed.push("append".to_string());
+        }
+    }
+
+    // 旧 VALID_STATUS = ['active','superseded','archived']
+    if let Some(s) = body.get("status").and_then(|v| v.as_str()) {
+        if !matches!(s, "active" | "superseded" | "archived") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "status 只能是 active / superseded / archived" })),
+            )
+                .into_response();
+        }
     }
 
     let new_title = body.get("newTitle").and_then(|v| v.as_str()).unwrap_or(&cur_title);
+    if body.get("newTitle").is_some() {
+        changed.push("title".to_string());
+    }
     let new_summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or(&cur_summary);
+    if body.get("summary").is_some() {
+        changed.push("summary".to_string());
+    }
     let new_cat = body.get("category").and_then(|v| v.as_str()).unwrap_or(&cur_cat);
+    if body.get("category").is_some() {
+        changed.push("category".to_string());
+    }
     let new_status = body.get("status").and_then(|v| v.as_str()).unwrap_or(&cur_status);
+    if body.get("status").is_some() {
+        changed.push(format!("status→{new_status}"));
+    }
+    let new_aliases: String = match body.get("aliases").and_then(|v| v.as_array()) {
+        Some(arr) => {
+            changed.push("aliases".to_string());
+            json!(arr).to_string()
+        }
+        None => cur_aliases.clone(),
+    };
+    let new_origin: String = body
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            changed.push("origin".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_origin.clone());
+    let new_domain: String = body
+        .get("domain")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            changed.push("domain".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_domain.clone());
+    let verified_now = body.get("verified").and_then(|v| v.as_bool()).unwrap_or(false);
+    let new_verified_at: Option<i64> = if verified_now {
+        changed.push("verified".to_string());
+        Some(Utc::now().timestamp_millis())
+    } else {
+        cur_verified_at
+    };
+    let new_track: String = body
+        .get("track")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            changed.push("track".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_track.clone());
+    let new_scope: String = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            changed.push("scope".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_scope.clone());
+    let new_section: String = body
+        .get("section")
+        .and_then(|v| v.as_str())
+        .map(|s| {
+            changed.push("section".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_section.clone());
+    let new_inject_kind: String = body
+        .get("injectKind")
+        .or_else(|| body.get("inject_kind"))
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "none" | "index" | "always"))
+        .map(|s| {
+            changed.push("inject_kind".to_string());
+            s.to_string()
+        })
+        .unwrap_or_else(|| cur_inject_kind.clone());
+    let new_pinned: i64 = match body.get("pinned") {
+        Some(Value::Bool(b)) => {
+            changed.push("pinned".to_string());
+            if *b { 1 } else { 0 }
+        }
+        Some(Value::Number(n)) if n.as_i64().is_some() => {
+            changed.push("pinned".to_string());
+            if n.as_i64().unwrap() != 0 { 1 } else { 0 }
+        }
+        _ => cur_pinned,
+    };
+    if verified_now || body.get("pinned").is_some() || body.get("section").is_some() {
+        // 旧 `pinned:false` 显式也能取消置顶（bool 分支已处理）
+    }
+
+    // 旧行为：没给任何要改的东西 ⇒ 直接拦（早期 Rust 实现会白 bump 版本号）
+    if changed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "没给任何要改的东西：body / replace / append / status / summary / aliases / verified 至少给一个" })),
+        )
+            .into_response();
+    }
+
     let new_ver = cur_ver + 1;
     let now = Utc::now().timestamp_millis();
 
-    let changed = db
+    let touched = db
         .execute(
-            "UPDATE items SET title=?, summary=?, body=?, category=?, status=?, version=?, indexed_at=?
+            "UPDATE items SET title=?, summary=?, body=?, category=?, status=?, version=?, indexed_at=?,
+                    aliases=?, origin=?, verified_at=?, track=?, scope=?, section=?, inject_kind=?, pinned=?, domain=?
              WHERE id=? AND version=?",
-            params![new_title, new_summary, new_body, new_cat, new_status, new_ver, now, id, cur_ver],
+            params![
+                new_title, new_summary, new_body, new_cat, new_status, new_ver, now,
+                new_aliases, new_origin, new_verified_at, new_track, new_scope, new_section, new_inject_kind, new_pinned, new_domain,
+                id, cur_ver
+            ],
         )
         .unwrap_or(0);
-    if changed == 0 {
+    if touched == 0 {
         return (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "code": "version-conflict", "error": "并发更新冲突，未写入" })),
@@ -1738,16 +2212,50 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
     if in_main {
         let models_root = models_root_of(&st);
         let _ = crate::backfill::try_embed_static_item(&db, id, &st.paths.data_root, &models_root);
+        // 正文改了（version+1）⇒ 该条在 dream_pending 的旧待办立刻失效，顺手清掉，
+        // 不用等下一次做梦 apply 或每小时一次的调度 tick。
+        let _ = crate::tasks::sweep_dream_pending(&db);
     }
+    let by_actor = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
+    // 变更审计（旧 editItem：status-only 记 'status'，其余记 'update'）
+    let audit_action = if changed.len() == 1 && changed[0].starts_with("status→") {
+        "status"
+    } else {
+        "update"
+    };
+    crate::audit::audit_write(
+        &db,
+        by_actor,
+        id,
+        audit_action,
+        &changed,
+        Some(&crate::audit::snapshot_row(Some(&cur_body), Some(&cur_summary))),
+        Some(&crate::audit::snapshot_row(Some(&new_body), Some(new_summary))),
+        Some(new_ver),
+        body.get("note").and_then(|v| v.as_str()),
+    );
+    // 活动流水 edit（旧 Node items.mjs: `logEventAs(db,'edit',{id,title,changed,note})`）
+    crate::lifecycle::log_activity(&db, "edit", json!({
+        "id": id,
+        "title": new_title.chars().take(40).collect::<String>(),
+        "changed": changed,
+        "note": body.get("note").and_then(|v| v.as_str()).map(|s| s.chars().take(200).collect::<String>()),
+        "who": body.get("by").and_then(|v| v.as_str()).unwrap_or("agent"),
+    }));
     Json(json!({
         "ok": true,
         "id": id,
         "version": new_ver,
-        "changed": true,
+        "changed": changed,
         "bodyLength": new_body.chars().count(),
+        "status": new_status,
+        "summary": new_summary,
+        "title": new_title,
+        "category": new_cat,
     }))
     .into_response()
 }
+
 
 async fn handle_pool_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let db = st.main_db.lock().unwrap();
@@ -1761,14 +2269,32 @@ async fn handle_pool_get(State(st): State<MemoryState>, Query(q): Query<HashMap<
     // ⚠️ 2026-12-09：pool_search 改用实时热度（不再用静态 heat_pct + 硬写 >=30），
     //    half_life_hours 必须从配置读，否则衰减算出来跟 /buffer 对不上。
     let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
-    Json(pool::pool_search(
+    let r = pool::pool_search(
         &db,
         q.get("workspace").map(String::as_str),
         q.get("kind").map(String::as_str),
         q.get("q").map(String::as_str),
         lim,
         cfg.half_life_hours,
-    ))
+    );
+    // 活动流水 pool_hit（旧 Node：items 非空时 `logEventAs(db,'pool_hit',{q,workspace,kind,ids,session})`）
+    let hit_n = r.get("items").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    if hit_n > 0 {
+        let ids: Vec<i64> = r
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().take(10).filter_map(|x| x.get("id").and_then(|i| i.as_i64())).collect())
+            .unwrap_or_default();
+        crate::lifecycle::log_activity(&db, "pool_hit", json!({
+            "q": r.get("q").cloned().unwrap_or(Value::Null),
+            "workspace": json!(q.get("workspace")),
+            "kind": json!(q.get("kind")),
+            "ids": ids,
+            "session": json!(q.get("session")),
+            "who": "agent",
+        }));
+    }
+    Json(r)
 }
 
 async fn handle_pool_post(
@@ -1831,6 +2357,17 @@ async fn handle_pool_post(
     } else {
         StatusCode::BAD_REQUEST
     };
+    // 活动流水 pool_write（旧 Node：成功后 `logEventAs(db,'pool_write',{id,kind,workspace,session,author})`）
+    if r["ok"].as_bool() == Some(true) && !dry_run {
+        crate::lifecycle::log_activity(&db, "pool_write", json!({
+            "id": r.get("id").cloned().unwrap_or(Value::Null),
+            "kind": kind,
+            "workspace": ws,
+            "session": body.get("session").cloned().unwrap_or(Value::Null),
+            "author": hdr_id,
+            "who": "agent",
+        }));
+    }
     (code, Json(r)).into_response()
 }
 
@@ -2494,6 +3031,13 @@ async fn handle_export(State(st): State<MemoryState>, Json(body): Json<Value>) -
             if let Some(o) = v.as_object_mut() {
                 o.insert("ok".into(), json!(true));
             }
+            // 活动流水 export（旧 Node：`logEventAs(db,'export',{written,dir,domain})`）
+            crate::lifecycle::log_activity(&db, "export", json!({
+                "written": v.get("written").cloned().unwrap_or(Value::Null),
+                "dir": out_dir.to_string_lossy(),
+                "domain": domain,
+                "who": "agent",
+            }));
             Json(v).into_response()
         }
         Err(e) => (
@@ -3253,6 +3797,208 @@ async fn handle_write_spec(Query(q): Query<HashMap<String, String>>) -> Response
     readonly::handle_write_spec(q.get("path").map(String::as_str))
 }
 
+/// `POST /write` —— 按目录树路径填表（正本旧 Node `lib/write.mjs` `writeTo`）。
+///
+/// 旧 Rust 把 `/write` 直接指到 `/remember`（要求 text，不认 path）⇒ 整个「按路径填表」
+/// 没迁。2026-12-14 补：按 path 决定落哪张表：
+///   static/memory → mem.db items（domain=memory）
+///   static/handover → handover.db items（domain=handover，落独立库）
+///   dynamic/persona → mem.db items，新建后 pinned=1 + inject_kind='always'
+///   dynamic/compete → mem.db items，新建后 inject_kind='none' + tier='dynamic'
+///   dynamic/builtin/agent|user → memos 表（agent.db / user.db），topic 走白名单
+/// items 路径统一交给 `handle_remember`（含判重合并 / 类目 / 审核）；memos 路径走 `buckets::save_memo`。
+async fn handle_write(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    const AGENT_TOPICS: &[&str] = &["红线", "做事", "思考", "毛病", "交接", "能力", "输出", "演化"];
+    const USER_TOPICS: &[&str] = &["身份", "专业", "能力", "标准", "方式", "偏好", "关系", "设备", "兴趣"];
+    let raw_path = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if raw_path.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "path 必填：你要往哪个目录填" })),
+        )
+            .into_response();
+    }
+    // 路径归一：去首尾斜杠、压缩重复斜杠（旧 write.mjs 用 normalizePath）
+    let norm: String = raw_path.trim().trim_matches('/').split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+    let norm = norm.as_str();
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "text 必填：要记的话发过来" })),
+        )
+            .into_response();
+    }
+    let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // ── memos 两库（只写不检索） ──
+    if norm == "dynamic/builtin/agent" || norm == "dynamic/builtin/user" {
+        let which = if norm == "dynamic/builtin/agent" { "agent" } else { "user" };
+        let topics = if which == "agent" { AGENT_TOPICS } else { USER_TOPICS };
+        let topic_raw = body
+            .get("topic")
+            .or_else(|| body.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let topic = match topic_raw {
+            Some(t) => t,
+            None => {
+                // 旧 defaultTopicFor：按内容粗略猜一个（猜不准落通用组）
+                let t = text.as_str();
+                if which == "agent" {
+                    if ["红线", "禁止", "不许", "绝不"].iter().any(|w| t.contains(w)) {
+                        "红线".to_string()
+                    } else if ["思考", "思维", "判断"].iter().any(|w| t.contains(w)) {
+                        "思考".to_string()
+                    } else if ["毛病", "容易", "偏小", "估不准"].iter().any(|w| t.contains(w)) {
+                        "毛病".to_string()
+                    } else if ["交接", "收尾", "换会话"].iter().any(|w| t.contains(w)) {
+                        "交接".to_string()
+                    } else {
+                        "做事".to_string()
+                    }
+                } else if ["身份", "学生", "学号", "姓名"].iter().any(|w| t.contains(w)) {
+                    "身份".to_string()
+                } else if ["专业", "方向"].iter().any(|w| t.contains(w)) {
+                    "专业".to_string()
+                } else if ["偏好", "喜欢", "讨厌"].iter().any(|w| t.contains(w)) {
+                    "偏好".to_string()
+                } else if ["标准", "验收"].iter().any(|w| t.contains(w)) {
+                    "标准".to_string()
+                } else if ["设备", "机器", "显卡"].iter().any(|w| t.contains(w)) {
+                    "设备".to_string()
+                } else {
+                    "方式".to_string()
+                }
+            }
+        };
+        if !topics.contains(&topic.as_str()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("topic「{topic}」不合法，{which} 库只允许：{}", topics.join(" / "))
+                })),
+            )
+                .into_response();
+        }
+        let agent_id = body
+            .get("agentId")
+            .and_then(|v| v.as_str())
+            .or_else(|| headers.get("x-mem3-agent").and_then(|v| v.to_str().ok()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
+        let table_name = if which == "agent" {
+            format!("memos@agents/{agent_id}.db")
+        } else {
+            "memos@user.db".to_string()
+        };
+        if dry_run {
+            return Json(json!({
+                "ok": true, "dryRun": true, "path": norm, "table": table_name,
+                "topic": topic, "chars": text.chars().count(),
+            }))
+            .into_response();
+        }
+        let detail = body.get("detail").and_then(|v| v.as_str());
+        match buckets::save_memo(&st.paths, which, &agent_id, &topic, &text, detail, None, None, false) {
+            Ok(v) => {
+                let idem = v.get("idempotent").and_then(|x| x.as_bool()).unwrap_or(false);
+                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                let mut out = json!({
+                    "ok": true, "path": norm, "table": table_name,
+                    "id": id, "topic": topic, "idempotent": idem, "chars": text.chars().count(),
+                });
+                if idem {
+                    out["hint"] = json!("同样的话已经在库里，没重复写");
+                }
+                return Json(out).into_response();
+            }
+            Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        }
+    }
+
+    // ── items 四条路径：交给 handle_remember（自动判重 / 定类目 / 建向量） ──
+    enum Preset { Persona, Compete }
+    let (domain, preset): (&str, Option<Preset>) = match norm {
+        "static/memory" => ("memory", None),
+        "static/handover" => ("handover", None),
+        "dynamic/persona" => ("memory", Some(Preset::Persona)),
+        "dynamic/compete" => ("memory", Some(Preset::Compete)),
+        _ => {
+            // 与旧 planFor 错误一致：不存在 → 「没有这个目录：…」；存在但不可写 → 「… 不是可以写入的表」
+            let known = ["", "dynamic", "dynamic/builtin", "dynamic/tools", "static"];
+            let msg = if known.contains(&norm) {
+                format!("{norm} 不是可以写入的表")
+            } else {
+                format!("没有这个目录：{norm}")
+            };
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": msg }))).into_response();
+        }
+    };
+
+    // 组装给 handle_remember 的 body（旧 writeTo 的 opts：text/by/title/category/force/dryRun/workspace）
+    let mut rb = serde_json::Map::new();
+    rb.insert("text".into(), json!(text));
+    rb.insert("domain".into(), json!(domain));
+    rb.insert("by".into(), json!(body.get("by").and_then(|v| v.as_str()).unwrap_or("tree")));
+    for k in ["title", "category", "workspace", "ws"] {
+        if let Some(v) = body.get(k) {
+            if !v.is_null() {
+                rb.insert(k.into(), v.clone());
+            }
+        }
+    }
+    if body.get("force").and_then(|v| v.as_bool()) == Some(true) {
+        rb.insert("force".into(), json!(true));
+    }
+    if dry_run {
+        rb.insert("dryRun".into(), json!(true));
+    }
+    let resp = handle_remember(State(st.clone()), headers, Json(Value::Object(rb))).await;
+    let status = resp.status();
+    let bytes = match axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+    };
+    // 交出去前，按旧 writeTo 的后处理：新建的 persona/compete 补分层字段（并回已有条目时不动别人的层）
+    let mut rv: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "ok": false, "error": "响应解析失败" }));
+    if status == StatusCode::OK {
+        let created = rv.get("mode").and_then(|v| v.as_str()) == Some("created");
+        let id = rv.get("id").and_then(|v| v.as_i64());
+        if created && !dry_run {
+            if let (Some(id), Some(p)) = (id, &preset) {
+                let db = st.main_db.lock().unwrap();
+                match p {
+                    Preset::Persona => {
+                        let _ = db.execute("UPDATE items SET pinned=1, inject_kind='always' WHERE id=?", params![id]);
+                    }
+                    Preset::Compete => {
+                        let _ = db.execute("UPDATE items SET inject_kind='none', tier='dynamic' WHERE id=?", params![id]);
+                    }
+                }
+            }
+        }
+        if let Some(obj) = rv.as_object_mut() {
+            obj.insert("path".into(), json!(norm));
+            let table = if domain == "handover" { "items@handover.db(handover)" } else { "items@mem.db" };
+            obj.insert("table".into(), json!(table));
+        }
+        if !created && rv.get("mode").and_then(|v| v.as_str()) == Some("merged") {
+            rv["note"] = json!("内容并回了已有条目，没有新建 —— 所以没给它打分层标记（不能把别人的条目改层）");
+        }
+    }
+    (status, Json(rv)).into_response()
+}
+
 async fn handle_timeline(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
@@ -3634,6 +4380,23 @@ async fn handle_remove(
     };
     // ⚠️ `q` 只为对齐签名（正本这条不吃 query string）；显式丢弃避免 unused 告警
     let _ = &q;
+    // 活动流水 remove（旧 Node items.mjs：`logEventAs(db,'remove',{id,title,category,removed,filesRemoved})`）
+    if payload.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        if let Ok(p) = serde_json::to_string(&payload) {
+            let _ = p;
+        }
+        let in_a_table = payload.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let logdb = if in_handover { &st.handover_db } else { &st.main_db };
+        if let Ok(dbb) = logdb.lock() {
+            crate::lifecycle::log_activity(&dbb, "remove", json!({
+                "id": in_a_table,
+                "title": payload.get("title").and_then(|v| v.as_str()).map(|s| s.chars().take(40).collect::<String>()),
+                "category": payload.get("category").cloned().unwrap_or(Value::Null),
+                "removed": payload.get("removed").cloned().unwrap_or(Value::Null),
+                "who": "agent",
+            }));
+        }
+    }
     (
         StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
         Json(payload),

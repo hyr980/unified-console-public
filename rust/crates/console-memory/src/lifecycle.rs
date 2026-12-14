@@ -165,6 +165,23 @@ impl LifecycleCfg {
     }
 }
 
+/// 写一条活动流水（旧 Node `logEvent` / `logEventAs` 的等价物）。
+///
+/// ⚠️ Rust 重构把旧版散在 find/recall/read/save/edit/pool_hit/pool_write 等处的
+///    `logEventAs(...)` 丢了，只剩 `/multi` 一处 ⇒ `events` 停在 2026-12-06，
+///    `active_hour_marks()` 不再增长、`effective_hours_between` 恒 0 ⇒ 热度只升不降、
+///    竞争档永不变凉、digest 任务永远攒不够 `refineNoteCount`。2026-12-14 补回。
+///
+/// 语义同旧版：`events(ts, type, payload)`，payload 是 JSON 文本（可为 null）；
+/// 写失败**不影响主流程**（表被锁、磁盘满都可能）。
+pub fn log_activity(db: &Connection, kind: &str, payload: Value) {
+    let now = chrono::Utc::now().timestamp_millis();
+    let _ = db.execute(
+        "INSERT INTO events (ts, type, payload) VALUES (?1, ?2, ?3)",
+        params![now, kind, payload.to_string()],
+    );
+}
+
 /// 所有「有效小时」的零点（毫秒），升序。
 ///
 /// 判据＝`events` 里那一小时有记录。

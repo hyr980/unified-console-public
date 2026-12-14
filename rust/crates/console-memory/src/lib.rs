@@ -23,6 +23,9 @@ pub mod inject;
 // 与 Node 对齐的 JS 语义小工具（日期格式、Number()、padStart）—— 只读接口用
 pub mod jscompat;
 pub mod lifecycle;
+// 变更审计（正本 lib/audit.mjs）与 /remember 判重语义（正本 lib/remember.mjs）2026-12-14 补
+pub mod audit;
+pub mod remember;
 // 多维度检索（正本 `lib/multi.mjs` + `hybrid.mjs` + `factindex.mjs`）—— /multi
 pub mod listing;
 pub mod marvis;

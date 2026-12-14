@@ -68,6 +68,8 @@ pub struct TickOutcome {
     pub digest_task: Option<String>,
     /// 建的做梦任务 id（没建就是 None）
     pub dream_task: Option<String>,
+    /// 本轮清掉的已失效做梦待办数
+    pub dream_pending_cleared: usize,
     /// 消化候选条数（用于判断离阈值还有多远）
     pub digest_candidates: usize,
 }
@@ -86,6 +88,7 @@ impl TickOutcome {
             "dreamGateWhy": self.dream_gate_why,
             "digestTask": self.digest_task,
             "dreamTask": self.dream_task,
+            "dreamPendingCleared": self.dream_pending_cleared,
             "digestCandidates": self.digest_candidates,
         })
     }
@@ -150,6 +153,10 @@ pub fn run_tick(
     }
 
     // ── ③ 消化任务：候选达到 refine_note_count 才建 ───────────────────────
+    // 顺手清掉已失效的做梦待办（条目被改过/归档/删除）——不等下一次做梦落库，
+    // 这样有人改完正文，待办清单当轮就收敛（旧版 sweepPending，2026-12-14 补回）。
+    out.dream_pending_cleared = tasks::sweep_dream_pending(db).unwrap_or(0);
+
     let cands = digest_candidates(db, now_ms, cfg);
     out.digest_candidates = cands.len();
     if cands.len() >= cfg.refine_note_count && cfg.refine_note_count > 0 {
@@ -247,6 +254,9 @@ fn digest_candidates(db: &Connection, now_ms: i64, cfg: &LifecycleCfg) -> Vec<i6
 ///   · `pinned=1`：身份内核，不该被做梦改写
 ///   · `inject_kind='always'`：永久层，每轮已经在场，不需要复核
 ///   · `origin='pool'`：竞争档，走消化那条路，不是做梦的料
+///   · 已在 `dream_pending` 且版本未变：上次判了 rewrite/merge/archive 还没人处理，
+///     再抽只会判同一结论、耗同一个复核额度（旧版 Node 的 `pendingIds` 排除，
+///     2026-12-14 补回；版本变了＝已有人改过，可以重新复核）
 fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
     let sql = "SELECT i.id FROM items i
                LEFT JOIN heat h ON h.item_id = i.id
@@ -255,6 +265,10 @@ fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
                  AND COALESCE(i.origin,'') != 'pool'
                  AND i.pinned = 0
                  AND COALESCE(i.inject_kind,'none') != 'always'
+                 AND NOT EXISTS (
+                     SELECT 1 FROM dream_pending p
+                     WHERE p.item_id = i.id AND p.version_at = COALESCE(i.version, 1)
+                 )
                ORDER BY COALESCE(h.last_review, 0) ASC, i.id ASC
                LIMIT ?1";
     let mut stmt = match db.prepare(sql) {
@@ -525,6 +539,34 @@ mod tests {
 
         let out = run_tick(&db, Path::new("."), now, &LifecycleCfg::default(), 0);
         assert!(out.expired_leases >= 1, "过期租约该被回收，实际 {}", out.expired_leases);
+    }
+
+    /// 待办里版本未变的条目不该再被抽进做梦候选（否则每轮重复判同一个结论）；
+    /// 版本变了（被人改过）或待办已清掉之后，才能重新抽到。
+    #[test]
+    fn deferred_pending_is_skipped_until_version_changes() {
+        let db = fresh_db();
+        db.execute_batch(
+            "INSERT INTO items(id,rel,title,category,indexed_at,origin,version,status,domain)
+             VALUES(1,'t://1','pending','Demo',1000,'manual',3,'active','memory'),
+                   (2,'t://2','fine','Demo',2000,'manual',1,'active','memory');",
+        )
+        .unwrap();
+        // 版本未变的待办：1 应被排除，2 留着
+        db.execute(
+            "INSERT INTO dream_pending(item_id,verdict,task_id,version_at,reason,reviewer,created_at,refreshed_at)
+             VALUES(1,'rewrite','t-old',3,'旧结论','tester',1,1)",
+            [],
+        )
+        .unwrap();
+        let ids = dream_candidates(&db, 20);
+        assert!(!ids.contains(&1), "待办里版本未变的 #1 不该被抽到：{ids:?}");
+        assert!(ids.contains(&2), "没有待办的 #2 该还在候选里：{ids:?}");
+
+        // 版本变了：旧待办失效，允许重新抽到
+        db.execute("UPDATE items SET version=4 WHERE id=1", []).unwrap();
+        let ids = dream_candidates(&db, 20);
+        assert!(ids.contains(&1), "版本已变（有人改过），旧的待办不该再挡着：{ids:?}");
     }
 
     /// 消化候选必须走实时热度；条数不能超过阈值上限。

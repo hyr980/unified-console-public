@@ -245,6 +245,18 @@ pub fn apply(db: &Connection, rows: &[Value], opts: &Value, now: i64) -> Result<
     )
     .map_err(|e| format!("写新条目失败：{e}"))?;
     let nid = db.last_insert_rowid();
+    // 变更审计：新条目 create、源条目 status（旧 consolidateItems 新建走 saveItem、源条目走 editItem）
+    crate::audit::audit_write(
+        db,
+        by,
+        nid,
+        "create",
+        &["create".to_string()],
+        None,
+        Some(&crate::audit::snapshot_row(Some(&body), Some(&summary))),
+        Some(1),
+        Some(&format!("合并自 {} 条", rows.len())),
+    );
 
     let mut marked: Vec<i64> = Vec::new();
     for r in rows {
@@ -256,6 +268,8 @@ pub fn apply(db: &Connection, rows: &[Value], opts: &Value, now: i64) -> Result<
             continue;
         }
         let st = if mode == "supersede" { "superseded" } else { "archived" };
+        let src_body = r.get("body").and_then(|v| v.as_str()).unwrap_or("");
+        let src_summary = r.get("summary").and_then(|v| v.as_str()).unwrap_or("");
         if db
             .execute(
                 "UPDATE items SET status = ?1, version = COALESCE(version,1) + 1 WHERE id = ?2",
@@ -263,6 +277,17 @@ pub fn apply(db: &Connection, rows: &[Value], opts: &Value, now: i64) -> Result<
             )
             .is_ok()
         {
+            crate::audit::audit_write(
+                db,
+                by,
+                id,
+                "status",
+                &[format!("status→{st}")],
+                Some(&crate::audit::snapshot_row(Some(src_body), Some(src_summary))),
+                Some(&crate::audit::snapshot_row(Some(src_body), Some(src_summary))),
+                Some(1),
+                Some(&format!("并入 #{nid}")),
+            );
             marked.push(id);
         }
     }
