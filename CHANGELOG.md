@@ -6,6 +6,17 @@
 
 ## 开发中（main）· 2026-12-13 ~ 2026-12-14
 
+### 记忆库：补齐迁移漏项与维护闭环
+
+- **`/remember` 向量判重恢复**：同域近邻余弦 ≥ 0.86 时不再新建，改为把正文追加并回已有条目（`version+1`、写审计与活动流水，回执 `mode:"merged"`）；≥ 0.72 提示近邻；`dryRun` 只预览、`force` 跳过判重。交接域一律不合并；类目跟随同域近邻（交接要求同工作区），否则落本域兜底。`/save` 带 `rel` 已存在则更新（`expectedVersion` 对不上 409）。
+- **`POST /write` 按目录树路径填表补回**：`static/memory`、`static/handover`（落 `handover.db`）、`dynamic/persona`（新建后 `pinned=1, inject_kind='always'`）、`dynamic/compete`、`dynamic/builtin/agent|user`（永久档 memos，topic 白名单）。此前 `/write` 被错误指向 `/remember`，不认 `path`。
+- **`/edit` 语义补齐**：`replace` 改为全局替换，`append` 规范化空行；支持 `aliases/origin/domain/verified/track/scope/pinned/section/injectKind`；`status` 值域校验；无任何改动回 400；回执 `changed` 改为改动数组。
+- **活动流水与「有效小时」恢复**：`/recall`、`/find`、`/get`（无 `noheat`）、`/remember`、`/edit`、`/pool`、`/export`、`/remove`、消化等入口重新往 `events` 写活动流水（此前只剩 `/multi` 等在写，`events` 停在 12-06）。`active_hour_marks()` 重新增长，沉降衰减与消化触发恢复正常。
+- **变更审计 `audit` 恢复**：新建/编辑/状态变更/消化/合并/做梦复核重新写 `audit`（正文只存 sha256 前 16 位与长度）；此前只有 `/remove` 在写。
+- **做梦待办 `dream_pending` 收口**：`rewrite`/`merge`/`archive` 记入后，版本未变的待办不再被抽进做梦候选；`/edit` 改完立即清失效待办，调度 tick 与下次 `apply` 也清并返回 `deferredCleared`。
+- **维护任务书文案**：`prompts/maint-dream.md` 及维护文档补「待办清单怎么产生、怎么收口」；修复任务书 `{{taskId}}` 为空（宿主插件读错字段名，`taskId` / `notifyToken` 改为 camelCase 兼容）。
+- 相关文档：[记忆维护机制](docs/记忆维护机制.md)、[04-后端与数据设计 5.8](docs/设计文档/04-后端与数据设计.md)。
+
 ### 可选扩展（DLC）托管与 VR 花园（《共在之境》）
 
 - **控制面扩展托管（`console-supervisor`）**：新增 `extensions.rs` 与 `/extensions`、`/extensions/:id/{start,stop,restart}` 路由，按 1 秒 TTL 扫描 `<UC 根目录>/extensions/*/extension.json` 并在 `/status` 的 `extensions.items` 回显；坚持「扫描绝不启进程、默认忽略 `autostart`、清单只读不写」。拉起前按 `data/switches.json` 的 `lanEnabled` 注入 `GARDEN_LISTEN_HOST`（`0.0.0.0` 或 `127.0.0.1`），默认端口 `19390` 被占时先按 PID 与 exe 绝对路径精准清理孤儿进程，仍被占则自动递推至 `19410..=19430`；停止时按进程树终止（`taskkill /F /T`）并等待端口释放；`GET /extensions` 同步提供局域网候选地址 `lanAddress` 与 Windows 防火墙专用网络入站只读检测 `firewall`（仅生成放行命令，绝不自动提权执行）。
