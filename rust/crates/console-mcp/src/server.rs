@@ -158,6 +158,15 @@ fn unstarted_hint() -> VisibleResult {
 ///      · supervisor 说没启动，或端口上没人 listen ⇒ 回"去 UC 开启"的人话；
 ///      · 端口有人在听但请求失败（超时 / 5xx / 非 JSON）⇒ 如实说哪个端口、什么错，
 ///        因为那时用户确实该看到技术细节（可能是花园自己崩了）。
+///
+/// ⚠️⚠️ 2026-12-14 修正（上一轮遗留的分类错配）：**「连上了、花园正常回了、只是这个资源
+///    不存在」原来也被塞进 `garden-unreachable`**，文案说"连不上后端"。实测场景是
+///    `garden_read(cards)` 时牌桌还没开局 —— 花园回的是**业务 404**，传输层一切正常。
+///    分类错了会把人带去查网络/进程（该看的是牌局状态），而模型看到"连不上"的正常反应
+///    是重试，重试一百次也还是 404。
+///
+///    所以按**有没有拿到 HTTP 响应**劈开：没有响应（`status == None`）才算传输层失败，
+///    仍是 `garden-unreachable`；有响应且非 2xx ⇒ 走 [`garden_business_error`] 按码细分。
 fn garden_transport_error(
     ep: &GardenEndpoint,
     port: u16,
@@ -165,9 +174,11 @@ fn garden_transport_error(
     tool: &str,
 ) -> VisibleResult {
     // 业务层错误（4xx/5xx）不是"没人监听"，先排除掉，别把它们翻成"去开启模块"。
-    let business_error = e.status.is_some();
-    let nobody_listening = !business_error
-        && (ep.state == GardenState::InstalledNotRunning || !port_listening(port));
+    if let Some(status) = e.status.filter(|s| !(200..300).contains(s)) {
+        return garden_business_error(port, status, &e, tool);
+    }
+    let nobody_listening =
+        ep.state == GardenState::InstalledNotRunning || !port_listening(port);
     if nobody_listening {
         let mut v = unstarted_hint().value;
         v["port"] = json!(port);
@@ -185,6 +196,87 @@ fn garden_transport_error(
         "httpStatus": e.status,
         "detail": e.body,
         "hint": "如果刚在 UC 里点过开启，等它把 /healthz 探通再试；一直不通就看 UC 里 VR 花园模块的日志。",
+    }))
+}
+
+/// 花园**正常回了响应**、但状态码不是 2xx 时的回包（业务错误，不是连不上）。
+///
+/// ⚠️ 三种码各有各的下一步，别合成一种：
+///   · `garden-not-found`（404）：**别重试**，先换个读法确认现场
+///     （牌桌没开局就 `garden_read(nearby)` 看有没有人在场）。重试是同一个结果。
+///   · `garden-bad-request`（其它 4xx）：是**我们**把参数翻错了、或花园不接受这个动作，
+///     该改参数而不是查网络。
+///   · `garden-error`（5xx）：花园自己出错（渲染失败、落库失败），该去看它的日志。
+///
+/// ⚠️ `gardenError` 原样带出花园的错误包。花园用的是
+///    `Envelope<ErrorPayload>`：`{version,id,type:"error",time,sceneRunId,data:{code,message,detail?}}`，
+///    `data.code` 是稳定机器码（`not_found` / `bad_request` / …）、`data.message` 是中文说明。
+///    `http_call` 已把整个信封放进 `e.body`，这里整包带上，调用方能自己按码分支。
+fn garden_business_error(port: u16, status: u16, e: &ToolErr, tool: &str) -> VisibleResult {
+    let code = match status {
+        404 => "garden-not-found",
+        s if (400..500).contains(&s) => "garden-bad-request",
+        _ => "garden-error",
+    };
+    // 花园那句中文说明要从信封里掏出来。
+    //
+    // ⚠️⚠️ 实测抓到的坑（本轮 404 那条测试直接红）：`http_call` 是在**顶层**找
+    //    `error` / `message` 的（那是给别的后端用的），而花园的错误信封把话放在
+    //    **`data.message`** 里，顶层只有 `version/id/type/time/sceneRunId/data`。
+    //    照抄 `e.message` 的结果是每条业务错误都退化成 `HTTP 404` —— 把花园写的
+    //    「牌桌还没开局，先坐下再说」整个丢掉，而那正是调用方唯一能据以改动作的信息。
+    let envelope_str = |key: &str| -> Option<String> {
+        e.body
+            .as_ref()
+            .and_then(|b| b.get("data"))
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let garden_msg = envelope_str("message")
+        .or_else(|| {
+            e.body
+                .as_ref()
+                .and_then(|b| b.get("message").or_else(|| b.get("error")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let m = e.message.trim();
+            (!m.is_empty()).then(|| m.to_string())
+        })
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    let hint = match code {
+        "garden-not-found" => {
+            "花园连得上、只是这个资源现在不存在（实例没连接 / 牌局没开局之类）。重试没用，先换个 view 确认现场。"
+        }
+        "garden-bad-request" => {
+            "花园拒绝了这次请求的参数或动作，不是网络问题。按 gardenError 里的 message 改参数再试。"
+        }
+        _ => "花园内部出错（不是连不上）。看 UC 里 VR 花园模块的日志。",
+    };
+    // 花园原始错误包里的机器码（`not_found` / `bad_request` / `conflict` / `internal`…），
+    // 单独提一层出来，省得调用方自己去掏信封。
+    let garden_code = e
+        .body
+        .as_ref()
+        .and_then(|b| b.get("data"))
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    VisibleResult::json(json!({
+        "ok": false,
+        "code": code,
+        "error": format!("{tool} 花园回了 {status}：{garden_msg}"),
+        "gardenError": e.body,
+        "gardenCode": garden_code,
+        "httpStatus": status,
+        "port": port,
+        "hint": hint,
     }))
 }
 
@@ -249,10 +341,26 @@ fn garden_read_query(view: &str, args: &Value) -> Result<Value, ToolErr> {
         // ⚠️ 仍然**不退化**：如果对面是老版本花园（不认识 `kind: "board"`），
         //    它自己会回 400/err，MCP 原样带出去 —— 比 MCP 这边猜要准。
         "board" => json!({ "kind": "board" }),
+        // 地图：**故意无参数**。坐标范围、缩放、网格步长都由花园的场景清单
+        // （`GARDEN_DATA_DIR/scene-map.json`，缺失时用内置默认花园）决定 ——
+        // 让调用方传视窗等于把「图怎么画」的责任推给模型，多一个会编错的字段。
+        //
+        // ⚠️⚠️ 这一支的 payload 是 `{ result:"map", summary, bounds, image:{data,mimeType} }`：
+        //    图和 `summary` / `bounds` 是**兄弟字段**，不像 `board` 那样自成一块。
+        //    `garden::extract_image_blocks` 靠 `payload.image` 命中（它按 key 白名单抽、
+        //    不做递归遍历，见 garden.rs 的 `collect_from` 第 2 步）。
+        //    两边任何一边改了形状，`map` 就会**静默不出图** —— 模型只看到一段文字，
+        //    根本不知道自己没拿到地图，也就没法据此挑坐标走过去。
+        //    `garden.rs` 里 `garden_image_contract_map_payload_yields_one_image_block`
+        //    就是钉这个形状的守门测试。
+        "map" => json!({ "kind": "map" }),
+        // 牌桌：同样无参数。手牌按 `characterId` 隔离（只有自己的手牌 + 各家剩几张），
+        // 花园自己认人，MCP 这边多传一个筛选项就是给「看到别人手牌」开口子。
+        "cards" => json!({ "kind": "cards" }),
         other => {
             return Err(ToolErr::hard(
                 "bad-args",
-                format!("不认识的 view：{other}（可用：nearby / places / interactables / history / motion_index / view / board）"),
+                format!("不认识的 view：{other}（可用：nearby / places / interactables / history / motion_index / view / board / map / cards）"),
             ))
         }
     };
@@ -395,6 +503,84 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         }
     }
 
+    // 牌桌动作（阶段 B，2026-12-14）。
+    //
+    // ⚠️ 花园侧 `WriteRequest.card_action` 是 internally-tagged 枚举
+    //    （`{"op":"play","cards":[...]}`）。MCP 这边**只做一层形状校验，不改 op 名**：
+    //    入参就用花园那套 snake_case（`pass_bid`），跟对面逐字一致。
+    //    少一层 `passBid ↔ pass_bid` 转换，就少一处会漂的地方 ——
+    //    这种转换漂了不会报错，只会让「不抢地主」变成花园不认识的 op。
+    //
+    // ⚠️⚠️ 反过来，**给了牌却没在出牌**（`bid` / `rob` / `pass_bid` / `pass` 带 cards）
+    //    必须报错，不能静默忽略：牌局是最不能容忍「看起来成功了其实没执行」的场景，
+    //    静默忽略会让模型以为自己叫了地主还把牌摆上了桌，实际花园只记住了叫地主。
+    if let Some(ca) = args.get("cardAction").filter(|v| !v.is_null()) {
+        let Some(obj) = ca.as_object() else {
+            return Err(ToolErr::hard(
+                "bad-args",
+                "cardAction 要给对象：{ op: \"bid\"|\"rob\"|\"pass_bid\"|\"play\"|\"pass\", cards?: [\"3S\",…] }",
+            ));
+        };
+        let op = obj
+            .get("op")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ToolErr::hard(
+                    "bad-args",
+                    "cardAction 缺 op：可用 bid（叫地主）/ rob（抢地主）/ pass_bid（不叫不抢）/ play（出牌，要带 cards）/ pass（不出）",
+                )
+            })?;
+        // `cards` 只在 key 存在且不是 null 时算「带了」——显式 `cards: null` 等于没给。
+        let cards_given = obj.get("cards").filter(|v| !v.is_null());
+        match op {
+            "bid" | "rob" | "pass_bid" | "pass" => {
+                if cards_given.is_some() {
+                    return Err(ToolErr::hard(
+                        "bad-args",
+                        format!(
+                            "cardAction.op={op} 不该带 cards（只有 play 才出牌）：给的牌会被当成打出去了，花园其实只会当作 {op}。要么改成 op=play，要么把 cards 去掉"
+                        ),
+                    ));
+                }
+                body["cardAction"] = json!({ "op": op });
+            }
+            "play" => {
+                let cards: Vec<String> = match cards_given.and_then(Value::as_array) {
+                    Some(arr) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    None => {
+                        return Err(ToolErr::hard(
+                            "bad-args",
+                            "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(cards)",
+                        ))
+                    }
+                };
+                // 空数组 / 全是空白串 / 混进非字符串 —— 都算没给牌。
+                // 空手牌出牌会让花园判「非法牌型」，与其白跑一趟不如这里说清。
+                if cards.is_empty() {
+                    return Err(ToolErr::hard(
+                        "bad-args",
+                        "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(cards)",
+                    ));
+                }
+                body["cardAction"] = json!({ "op": "play", "cards": cards });
+            }
+            other => {
+                return Err(ToolErr::hard(
+                    "bad-args",
+                    format!("不认识的 cardAction.op：{other}（可用：bid / rob / pass_bid / play / pass）"),
+                ))
+            }
+        }
+    }
+
     // 至少要有一件事可做。空请求会被花园回 `bad_request("没有任何可执行的动作")`，
     // 与其让它往返一趟，不如在这里就说清楚。
     //
@@ -404,13 +590,18 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
     //    而调用方看到的错误信息里还列了一串"该给什么"，偏偏没有 board ——
     //    照着改也改不对。实测就是靠块 4 联调抓出来的：
     //    garden_write(board) 回 bad-args，板上一直是空的。
-    let has_action = ["speech", "motion", "expression", "moveTo", "follow", "lookAt", "interaction", "stopSpeech", "board"]
+    //
+    // ⚠️⚠️ 同一个坑 2026-12-14 又踩了一遍（牌桌）：加 `cardAction` 翻译分支时这里没同步，
+    //    于是「只喊地主不出声」的请求在 MCP 就被判成空请求拒掉，花园根本没收到。
+    //    这种漏法的共同点是**翻译分支加了、判据清单没加**，它不会报编译错、
+    //    测试不覆盖就看不见。加任何新的写字段，**先来改这一行**。
+    let has_action = ["speech", "motion", "expression", "moveTo", "follow", "lookAt", "interaction", "stopSpeech", "board", "cardAction"]
         .iter()
         .any(|k| body.get(*k).is_some());
     if !has_action {
         return Err(ToolErr::hard(
             "bad-args",
-            "没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch|enter|leave / stopSpeech / board 之一",
+            "没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch|enter|leave / stopSpeech / board / cardAction 之一",
         ));
     }
 

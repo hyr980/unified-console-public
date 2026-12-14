@@ -28,7 +28,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use console_shared::env::{looks_like_install_root, normalize_path_for_compare, try_find_repo_root};
+use console_shared::env::{
+    looks_like_install_root, normalize_path_for_compare, try_find_repo_root,
+};
 
 /// 清单文件名（接口契约，扩展作者按这个名字放）。
 pub const EXT_MANIFEST_FILE: &str = "extension.json";
@@ -108,7 +110,13 @@ impl ExtensionManifest {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| if s.starts_with('/') { s.to_string() } else { format!("/{s}") })
+            .map(|s| {
+                if s.starts_with('/') {
+                    s.to_string()
+                } else {
+                    format!("/{s}")
+                }
+            })
             .unwrap_or_else(|| DEFAULT_HEALTH_PATH.to_string())
     }
 
@@ -338,10 +346,7 @@ fn scan_roots(roots: &[PathBuf]) -> BTreeMap<String, ExtensionEntry> {
             let text = match std::fs::read_to_string(&manifest_path) {
                 Ok(t) => t,
                 Err(e) => {
-                    eprintln!(
-                        "[extensions] 清单读不出来 {}: {e}",
-                        manifest_path.display()
-                    );
+                    eprintln!("[extensions] 清单读不出来 {}: {e}", manifest_path.display());
                     continue;
                 }
             };
@@ -363,7 +368,11 @@ fn scan_roots(roots: &[PathBuf]) -> BTreeMap<String, ExtensionEntry> {
                 .to_string();
             let id = {
                 let from_manifest = manifest.id.trim().to_string();
-                if from_manifest.is_empty() { dir_name.clone() } else { from_manifest }
+                if from_manifest.is_empty() {
+                    dir_name.clone()
+                } else {
+                    from_manifest
+                }
             };
             if id.is_empty() {
                 continue;
@@ -642,7 +651,11 @@ pub fn pick_extension_port() -> Option<u16> {
 ///
 /// 判据：2xx 即就绪；若响应是 JSON 且 `ok:false` 则判未就绪（沿用本项目
 /// `/health` 里 `ok` 是总闸的约定）；非 JSON 的 2xx 也认（扩展可以自定健康页格式）。
-pub async fn probe_health(client: &reqwest::Client, port: u16, health_path: &str) -> (bool, String) {
+pub async fn probe_health(
+    client: &reqwest::Client,
+    port: u16,
+    health_path: &str,
+) -> (bool, String) {
     let path = if health_path.starts_with('/') {
         health_path.to_string()
     } else {
@@ -676,6 +689,521 @@ pub async fn probe_health(client: &reqwest::Client, port: u16, health_path: &str
 }
 
 // ---------------------------------------------------------------------------
+// 外部只读查询（端口 → PID → exe 路径 / 防火墙规则）
+// ---------------------------------------------------------------------------
+
+/// 单次外部命令查询的超时。
+///
+/// ⚠️ 这是**只读查询**的超时，不是"操作"的超时：超时的处理一律是
+///    「当作查不到」，绝不留任何副作用。宁可查不出来退化成旧行为，
+///    也不能因为一次慢查询把启动流程卡死在半路。
+pub const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 跑一个命令、把 stdout 收回来（带超时）。
+///
+/// ⚠️⚠️ 这里**不能**用 `Command::output()`，也不能自己 `try_wait` 轮询后
+///    再 `wait_with_output()`。两个坑都是实测出来的：
+///
+///   1. `output()` 没有超时 —— `netsh` / `powershell` 在某些机器上会挂很久
+///      （防火墙有海量规则时尤其明显），而这是个 HTTP 请求路径里的同步调用，
+///      卡住就是把 `/extensions` 一起卡住。
+///   2. **管道缓冲会死锁**：`netsh ... show rule name=all dir=in verbose`
+///      在不同机器上实测 8600+ 行（≈800KB），远超管道缓冲（Windows 64KB）。
+///      子进程写满缓冲就阻塞在 write 上，父进程却在等它退出 ⇒ 双方互等，
+///      只能等超时，而且超时那一刻输出还没读，等于白跑一趟。
+///      ⇒ 必须**另起一个线程专门读 stdout**，父线程只管计时。
+///
+/// 超时 / 拉不起来 / 读不出来一律返回 `None`（调用方按「查不到」处理）。
+fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        // stderr 一律丢弃：这些查询的报错文本对我们没用，混进 stdout 反而污染解析。
+        .stderr(Stdio::null());
+    // 与 `kill_tree_by_pid` 同一条理由：supervisor 是 console 子系统编的，
+    // 每查一次就闪一个黑窗口，用户会以为中病毒了。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut s = stdout;
+        let _ = s.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // 读线程会因为写端关闭而退出，join 一下别让它悬着。
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+    let bytes = reader.join().ok()?;
+    // ⚠️ 用 lossy 而不是 `from_utf8().ok()?`：路径里出现非 UTF-8 字节时
+    //    整条查询就废掉太亏。解错的路径自然对不上预期路径 ⇒ 后面的判据会
+    //    「不杀」，是安全方向。
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// 端口上的监听进程：`pid` 与它的 exe 路径，查不到就是 `None`。
+#[derive(Debug, Clone, Default)]
+pub struct PortListener {
+    pub pid: Option<u32>,
+    pub exe: Option<PathBuf>,
+}
+
+/// 从 `netstat -ano -p TCP` 的输出里解析出监听指定端口的 PID。
+///
+/// ⚠️ 为什么不用 `GetExtendedTcpTable`：那要走 IPHLPAPI 的 FFI + 手写结构体布局，
+///    一旦 MIB_TCPROW 的字段对齐猜错就是读到垃圾 PID —— 而我们拿到 PID 是要
+///    **杀进程**的，猜错 = 杀错人。netstat 的列格式（协议/本地地址/外部地址/状态/PID）
+///    十几年没变过，反而更可靠。
+///
+/// ⚠️ 解析只按**空白切割 + 取最后一列**当 PID，不看列宽、不数前导空格。
+///    原来那种按字符偏移切列的做法，换个 Windows 版本/换个地址长度（`[::]` vs `0.0.0.0`）
+///    就整体错位。也绝不解析表头文字（中文系统表头是「活动连接」）。
+pub fn listener_pid_from_netstat(text: &str, port: u16) -> Option<u32> {
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // 协议 本地地址 外部地址 状态 PID —— 固定 5 列，少一列就是表头/垃圾行。
+        if cols.len() < 5 || !cols[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        // ⚠️ 状态那一列在中文 Windows 上仍是 `LISTENING`（netstat 的状态串不本地化），
+        //    但真本地化过就会变成「侦听」。用前缀匹配两种都能覆盖。
+        if !cols[3].to_ascii_uppercase().starts_with("LISTEN") && !cols[3].starts_with("侦听") {
+            continue;
+        }
+        // 本地地址形如 `0.0.0.0:19390` / `[::]:19390` —— 用 rsplit 取最后一段当端口，
+        // 不要按位置切（IPv6 带方括号，位置不固定）。
+        let local_port = cols[1]
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok());
+        if local_port != Some(port) {
+            continue;
+        }
+        // 同一个端口理论上只会有一个 LISTENING；取第一条即可。
+        if let Ok(pid) = cols[cols.len() - 1].parse::<u32>() {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// 查 PID 对应的可执行文件绝对路径。
+///
+/// ⚠️ 走 `powershell` 而不是 P/Invoke：`QueryFullProcessImageNameW` 要多一个
+///    windows-sys 依赖，而本 crate 现在的依赖表里一个 Windows API crate 都没有，
+///    为一次只读查询引一整套 FFI 不划算。
+///
+/// ⚠️ 输出编码必须显式设 UTF-8。不设的话中文 Windows 上 powershell 按 GBK 输出，
+///    用户目录含中文（`C:\Users\张三\...`）时路径会解成乱码 ⇒ 和预期路径永远对不上
+///    ⇒ 孤儿永远清不掉。这个方向虽然"安全"（不会误杀），但等于功能静默失效。
+///
+/// ⚠️ 查不到 / 超时 / 没权限一律 `None`，调用方按「不杀」处理。
+pub fn process_exe_path(pid: u32) -> Option<PathBuf> {
+    if pid == 0 {
+        return None;
+    }
+    // 把编码设置和取值放在同一条 -Command 里：分两次执行会开两个 powershell，
+    // 而编码设置是**那个进程**的状态，没法跨进程继承。
+    let script = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-Process -Id {pid} -ErrorAction SilentlyContinue).Path"
+    );
+    let out = run_capture(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", &script],
+        QUERY_TIMEOUT,
+    )?;
+    let path = out.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
+/// 查「谁在监听这个端口」。
+///
+/// 两步：netstat 拿 PID → 拿 PID 查 exe。任何一步失败都只是让结论变弱
+/// （`exe` 为 `None`），绝不猜测。
+pub fn inspect_port_listener(port: u16) -> PortListener {
+    if port == 0 {
+        return PortListener::default();
+    }
+    let Some(text) = run_capture("netstat", &["-ano", "-p", "TCP"], QUERY_TIMEOUT) else {
+        return PortListener::default();
+    };
+    let Some(pid) = listener_pid_from_netstat(&text, port) else {
+        return PortListener::default();
+    };
+    PortListener {
+        pid: Some(pid),
+        exe: process_exe_path(pid),
+    }
+}
+
+/// **孤儿判据**（纯函数，不碰系统）。
+///
+/// 只有三件事同时成立才认定为「本扩展上一次遗留的进程」：
+///   1. 端口上确实有监听者，且拿到了 PID；
+///   2. 这个 PID 不在我们手上的 `owned_pids` 里 —— 有句柄的是本代拉起的进程，
+///      它正在被托管，**绝不能**当孤儿杀（杀它等于把用户刚启动的实例干掉）；
+///   3. 监听者的 exe 绝对路径 == 预期 entry exe 的绝对路径（规范化后比较）。
+///
+/// ⚠️ 查不到 exe 路径 ⇒ 返回 false。这是本条需求唯一能接受的方向：
+///    宁可清不掉孤儿（会退化成自动递推端口，行为与改动前一致），
+///    也绝不能凭「端口号差不多」去杀一个来路不明的进程 ——
+///    那个 PID 可能是用户自己的调试进程、可能是别的软件。
+///
+/// ⚠️ 路径比较走 `normalize_path_for_compare`：Windows 上大小写不敏感、
+///    `\` 与 `/` 等价、且 netsh/powershell 回来的路径大小写常与磁盘不一致。
+pub fn orphan_is_ours(
+    listener_pid: Option<u32>,
+    listener_exe: Option<&Path>,
+    expected_exe: &Path,
+    owned_pids: &[u32],
+) -> bool {
+    let Some(pid) = listener_pid else {
+        return false;
+    };
+    if owned_pids.contains(&pid) {
+        return false;
+    }
+    let Some(got) = listener_exe else {
+        return false;
+    };
+    let got = normalize_path_for_compare(&got.to_string_lossy());
+    let want = normalize_path_for_compare(&expected_exe.to_string_lossy());
+    !got.is_empty() && got == want
+}
+
+// ---------------------------------------------------------------------------
+// 防火墙：只读检测专用网络入站放行
+// ---------------------------------------------------------------------------
+
+/// 防火墙规则查询结果缓存 TTL。
+///
+/// 与 `SCAN_CACHE_TTL_MS` 同一个思路：`GET /extensions` 会被界面反复拉，
+/// 而一次全量查询实测要 0.5 秒上下（规则多的机器更慢）。1 秒足够让
+/// 「刚加完规则刷新一下就能看到」成立，又不会把 CPU 烧在重复查询上。
+pub const FIREWALL_CACHE_TTL_MS: i64 = 1_000;
+
+/// 一条入站防火墙规则里我们关心的几个字段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirewallRule {
+    pub name: String,
+    pub enabled: bool,
+    pub inbound: bool,
+    pub private_profile: bool,
+    pub allow: bool,
+    pub program: Option<String>,
+}
+
+/// `netsh` 输出的「标签: 值」切分。
+///
+/// ⚠️ 必须按**第一个冒号**切，不能用 `rsplit_once`：`Program` 的值是
+///    Windows 绝对路径（`C:\...`），本身带冒号，从右边切会把标签切碎。
+///
+/// ⚠️ 中文 Windows 上 `netsh` 的标签会变成本地化的，值也变（`Yes` → `是`）。
+///    而且全角冒号「：」也出现过。这里两种冒号都认，标签/值的比对见
+///    `parse_firewall_rules` —— **不认中文就等于中文机器上永远检测不到**。
+fn split_firewall_label(line: &str) -> Option<(&str, &str)> {
+    let (idx, ch) = line.char_indices().find(|(_, c)| *c == ':' || *c == '：')?;
+    let label = line[..idx].trim();
+    if label.is_empty() {
+        return None;
+    }
+    Some((label, line[idx + ch.len_utf8()..].trim()))
+}
+
+fn label_is(key: &str, english: &str, chinese: &[&str]) -> bool {
+    key == english || chinese.contains(&key)
+}
+
+fn value_is_yes(value: &str) -> bool {
+    value.eq_ignore_ascii_case("yes") || value == "是" || value == "啟用" || value == "启用"
+}
+
+fn value_is_in(value: &str) -> bool {
+    value.eq_ignore_ascii_case("in") || value.starts_with('入')
+}
+
+fn value_is_allow(value: &str) -> bool {
+    value.eq_ignore_ascii_case("allow")
+        || value.contains("允许")
+        || value.contains("允許")
+        || value.contains("是")
+}
+
+fn value_has_private(value: &str) -> bool {
+    value.to_ascii_lowercase().contains("private")
+        || value.contains("专用")
+        || value.contains("專用")
+}
+
+/// 解析 `netsh advfirewall firewall show rule name=all dir=in verbose` 的输出。
+///
+/// ⚠️ 一定要带 `verbose`：不带的话 `Program` 字段**根本不输出**
+///    （2026-12-14 实测，同一台机器不 verbose 时全文没有一处 `Program:`），
+///    于是"按程序找规则"这件事永远返回空集 —— 表现为"防火墙明明放行了却报未放行"。
+pub fn parse_firewall_rules(text: &str) -> Vec<FirewallRule> {
+    let mut out: Vec<FirewallRule> = Vec::new();
+    let mut cur: Option<FirewallRule> = None;
+    for line in text.lines() {
+        let Some((label, value)) = split_firewall_label(line) else {
+            continue;
+        };
+        let key = label.to_ascii_lowercase();
+        if label_is(&key, "rule name", &["规则名称", "規則名稱", "规则名"]) {
+            if let Some(rule) = cur.take() {
+                out.push(rule);
+            }
+            cur = Some(FirewallRule {
+                name: value.to_string(),
+                enabled: false,
+                inbound: false,
+                private_profile: false,
+                allow: false,
+                program: None,
+            });
+            continue;
+        }
+        let Some(rule) = cur.as_mut() else {
+            continue;
+        };
+        if label_is(&key, "enabled", &["已启用", "已啟用", "启用", "啟用"]) {
+            rule.enabled = value_is_yes(value);
+        } else if label_is(&key, "direction", &["方向"]) {
+            rule.inbound = value_is_in(value);
+        } else if label_is(&key, "profiles", &["配置文件", "設定檔", "配置文件类型"]) {
+            rule.private_profile = value_has_private(value);
+        } else if label_is(&key, "action", &["操作", "動作"]) {
+            rule.allow = value_is_allow(value);
+        } else if label_is(&key, "program", &["程序", "程式"]) {
+            rule.program = Some(value.to_string());
+        }
+    }
+    if let Some(rule) = cur {
+        out.push(rule);
+    }
+    out
+}
+
+/// 防火墙检测结果缓存。键是同一次查询的整份规则表 —— 因为一次 `netsh`
+/// 查询就能回答所有扩展的问题，按扩展缓存会让 N 个扩展跑 N 次 netsh。
+static FIREWALL_RULES_CACHE: std::sync::Mutex<Option<(i64, Option<Vec<FirewallRule>>)>> =
+    std::sync::Mutex::new(None);
+
+/// 取规则表（带 1 秒 TTL）。`None` ⇒ 查询没跑成功（不是"没有规则"）。
+fn firewall_rules_cached() -> Option<Vec<FirewallRule>> {
+    let now = Utc::now().timestamp_millis();
+    if let Ok(g) = FIREWALL_RULES_CACHE.lock() {
+        if let Some((ts, cached)) = g.as_ref() {
+            if now - *ts < FIREWALL_CACHE_TTL_MS {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = run_capture(
+        "netsh",
+        &[
+            "advfirewall",
+            "firewall",
+            "show",
+            "rule",
+            "name=all",
+            "dir=in",
+            "verbose",
+        ],
+        QUERY_TIMEOUT,
+    )
+    .map(|t| parse_firewall_rules(&t));
+    if let Ok(mut g) = FIREWALL_RULES_CACHE.lock() {
+        *g = Some((now, fresh.clone()));
+    }
+    fresh
+}
+
+/// 一个扩展的防火墙检测结论。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FirewallStatus {
+    /// 查询是否真的跑成功。跑不动就是 `false` —— **绝不假装查过**
+    /// （假装查过会变成"系统说没放行，其实是我们没查"，比不知道更误导）。
+    pub checked: bool,
+    /// 有没有「已启用 + 入站 + 含 Private + Allow + 程序路径 == 本扩展 exe」的规则。
+    pub allowed: bool,
+    pub program: String,
+    pub hint: String,
+}
+
+/// 生成给用户看的提示文本。
+///
+/// ⚠️⚠️ 这里生成的只是**一行命令文本**，给人看、让人自己决定跑不跑。
+///    本程序**绝不执行它**：改防火墙要提权，而 supervisor 是普通用户身份跑的
+///    常驻进程，"悄悄提权改系统配置"这种事绝不该由一个后台服务做主。
+pub fn firewall_hint(program: Option<&Path>, allowed: bool, checked: bool) -> String {
+    if allowed {
+        return "已检测到专用网络入站放行规则".to_string();
+    }
+    let Some(program) = program else {
+        return "找不到扩展入口可执行文件，无法检测防火墙放行规则".to_string();
+    };
+    let exe = normalize_abs_path(program).to_string_lossy().to_string();
+    let cmd = format!(
+        "netsh advfirewall firewall add rule name=\"UC VR Garden\" dir=in action=allow program=\"{exe}\" enable=yes profile=private"
+    );
+    if checked {
+        format!("未检测到专用网络入站放行。若需被局域网访问，请自行执行（本程序不会执行）：{cmd}")
+    } else {
+        // 查询没跑成功也要给命令文本：用户凭这一行就能自己补上，
+        // 比只回一句「查不了」有用。
+        format!("防火墙规则查询未成功（netsh 超时或不可用）。若需被局域网访问，请自行执行（本程序不会执行）：{cmd}")
+    }
+}
+
+/// 批量算多个程序的防火墙状态，键是 `normalize_path_for_compare(program)`。
+///
+/// 返回 `(查询是否成功, 各程序的结论)`。
+/// ⚠️ 两个值分开给：程序列表为空时（比如 exe 还没编译出来）仍然要能如实回答
+///    「检查跑过了但没东西可判」还是「检查没跑成」，否则界面上 `checked` 会撒谎。
+///
+/// ⚠️ 同步阻塞函数（要跑 netsh），调用方必须用 `spawn_blocking` 包起来，
+///    否则卡住的是 tokio worker。
+pub fn firewall_statuses(programs: &[PathBuf]) -> (bool, BTreeMap<String, FirewallStatus>) {
+    let rules = firewall_rules_cached();
+    let checked = rules.is_some();
+    let mut out = BTreeMap::new();
+    for program in programs {
+        let normalized = normalize_abs_path(program);
+        let key = normalize_path_for_compare(&normalized.to_string_lossy());
+        // 判据严格按需求：Enabled + 入站 + 含 Private + Allow + Program 路径相等。
+        // 少任何一条都不算放行 —— 例如「任何程序、端口覆盖」那种宽规则不算，
+        // 因为用户关心的是"我这个 exe 放行了没有"。
+        let allowed = rules
+            .as_ref()
+            .map(|rules| {
+                rules.iter().any(|r| {
+                    r.enabled
+                        && r.inbound
+                        && r.private_profile
+                        && r.allow
+                        && r.program
+                            .as_deref()
+                            .map(|p| normalize_path_for_compare(p) == key)
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        out.insert(
+            key,
+            FirewallStatus {
+                checked,
+                allowed,
+                program: normalized.to_string_lossy().to_string(),
+                hint: firewall_hint(Some(&normalized), allowed, checked),
+            },
+        );
+    }
+    (checked, out)
+}
+
+// ---------------------------------------------------------------------------
+// 局域网候选地址 / 开关
+// ---------------------------------------------------------------------------
+
+/// 本机局域网候选 IP。
+///
+/// ⚠️ 用 UDP socket trick 而不是枚举网卡：枚举网卡要么引 `if-addrs` 这类 crate
+///    （本 crate 依赖表刻意保持精简），要么手写 `GetAdaptersAddresses` 的 FFI。
+///    trick 的语义是「操作系统决定从哪个本地地址出网」，那正是"局域网里别人
+///    该用哪个地址连我"的答案，比枚举再挑还准。
+///
+/// ⚠️ `connect` 到 8.8.8.8:80 **不会真的发包**（UDP connect 只设对端、不握手），
+///    所以没网也不会卡住，只是会**失败**。失败返回 `None`，不 panic。
+///
+/// ⚠️ 回环 / `0.0.0.0` / APIPA（169.254.x.x）都不算候选：
+///    · 回环是"本机自己"，给前端显示 `127.0.0.1:19390` 毫无意义；
+///    · APIPA 是 DHCP 拿不到地址时的自分配段，那个地址在局域网里根本不可达。
+pub fn local_lan_ip() -> Option<std::net::IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    if let std::net::IpAddr::V4(v4) = ip {
+        let o = v4.octets();
+        if o[0] == 169 && o[1] == 254 {
+            return None;
+        }
+    }
+    Some(ip)
+}
+
+/// 局域网候选地址 `<ip>:<port>`。取不到 IP 就是 `None`（不是错误）。
+pub fn lan_address(port: u16) -> Option<String> {
+    let ip = local_lan_ip()?;
+    Some(match ip {
+        std::net::IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+        std::net::IpAddr::V4(v4) => format!("{v4}:{port}"),
+    })
+}
+
+/// 开关文件名（扩展数据目录下，前端自己写）。
+pub const EXT_SWITCHES_FILE: &str = "switches.json";
+/// 局域网开关的清单键名。
+pub const LAN_ENABLED_KEY: &str = "lanEnabled";
+
+/// 读扩展数据目录下 `switches.json` 的 `lanEnabled`。
+///
+/// ⚠️ 文件不存在 / 不是 JSON / 类型不对一律按 `false`（回环），**不报错**：
+///    这个文件是前端「设置页」的可选产物，绝大多数用户根本没开过局域网，
+///    没有它才是常态。为了一个可选开关让启动流程报错是本末倒置。
+///
+/// ⚠️ 只读 `<data>/switches.json`，不在扫描阶段建目录 ——
+///    与「扫描绝不产生副作用」那条铁律一致。
+pub fn read_lan_enabled(dirs: &ExtensionDirs) -> bool {
+    let path = dirs.data.join(EXT_SWITCHES_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    value
+        .get(LAN_ENABLED_KEY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+// ---------------------------------------------------------------------------
 // 拉起 / 终止
 // ---------------------------------------------------------------------------
 
@@ -686,12 +1214,21 @@ pub async fn probe_health(client: &reqwest::Client, port: u16, health_path: &str
 ///    记忆库整个写到旧目录，日志还照报 ready）。对扩展同理：残留一个 `GARDEN_PORT`
 ///    或 `GARDEN_DATA_DIR`，garden 就会绑到别的端口/写到别的目录，
 ///    而 supervisor 还在 19390 上等它就绪，用户只看到「启动超时」。
+///
+/// `lan_enabled` 来自扩展数据目录下 `switches.json` 的 `lanEnabled`
+/// （见 `read_lan_enabled`）：true ⇒ 监听 `0.0.0.0`（让局域网能连），
+/// false ⇒ 只听 `127.0.0.1`。
+///
+/// ⚠️ **两种值都显式注入**，不能"只在开启时注入"：父环境里若残留一个
+///    `GARDEN_LISTEN_HOST=0.0.0.0`（用户上次手动开过），只注入 true 的情况就
+///    会让"关掉局域网"这件事静默失效 —— 与上一条注释同一个坑。
 pub fn spawn_extension(
     exe: &Path,
     dirs: &ExtensionDirs,
     port: u16,
     console_data_root: &Path,
     internal_token: &str,
+    lan_enabled: bool,
 ) -> io::Result<tokio::process::Child> {
     use std::process::Stdio;
     let mut cmd = tokio::process::Command::new(exe);
@@ -708,13 +1245,24 @@ pub fn spawn_extension(
 
     // 工作目录跟着可执行文件走（开发态就是 target/release）。
     // 所有真实路径都通过下面的环境变量给，cwd 只是兜底。
-    cmd.current_dir(exe.parent().map(Path::to_path_buf).unwrap_or_else(|| dirs.ext_dir.clone()));
+    cmd.current_dir(
+        exe.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dirs.ext_dir.clone()),
+    );
 
     cmd.env("GARDEN_PORT", port.to_string())
         .env("GARDEN_DATA_DIR", &dirs.data)
         .env("GARDEN_WORKSPACE_DIR", &dirs.workspace)
         .env("GARDEN_MODELS_DIR", &dirs.models)
         .env("GARDEN_WORKERS_DIR", &dirs.workers)
+        // 监听地址由 switches.json 的 lanEnabled 决定（见 `read_lan_enabled`）。
+        // 默认只回环：局域网放行是个需要用户明确打开的决定（还要配防火墙规则），
+        // 不能因为"扩展装上了"就默认对局域网敞开。
+        .env(
+            "GARDEN_LISTEN_HOST",
+            if lan_enabled { "0.0.0.0" } else { "127.0.0.1" },
+        )
         // console-shared 靠 CONSOLE_DATA_ROOT 找 `bindings.json` / `control/internal.token`，
         // garden 若要用统一控制台的凭据就得拿到同一个根。
         .env("CONSOLE_DATA_ROOT", console_data_root)
@@ -723,7 +1271,9 @@ pub fn spawn_extension(
     // ⚠️ 标准输出/错误一律丢弃。不读管道的话，子进程写满管道缓冲会**卡死**；
     //    而为了收日志去起读线程，又会把「托管」变成「日志中转」，超出这轮范围。
     //    garden 自己应该把日志写进 `<extDir>/data`。
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     // 显式写出来：进程生命周期由 stop 接口管理，不靠 drop 时隐式杀。
     cmd.kill_on_drop(false);
 
@@ -806,10 +1356,22 @@ mod tests {
         assert_eq!(m.port(), 19390);
         assert_eq!(m.health_path(), "/healthz");
         let dirs = m.dirs(Path::new("D:\\uc\\extensions\\vr-garden"));
-        assert_eq!(dirs.workspace, Path::new("D:\\uc\\extensions\\vr-garden").join("workspace"));
-        assert_eq!(dirs.data, Path::new("D:\\uc\\extensions\\vr-garden").join("data"));
-        assert_eq!(dirs.models, Path::new("D:\\uc\\extensions\\vr-garden").join("models"));
-        assert_eq!(dirs.workers, Path::new("D:\\uc\\extensions\\vr-garden").join("workers"));
+        assert_eq!(
+            dirs.workspace,
+            Path::new("D:\\uc\\extensions\\vr-garden").join("workspace")
+        );
+        assert_eq!(
+            dirs.data,
+            Path::new("D:\\uc\\extensions\\vr-garden").join("data")
+        );
+        assert_eq!(
+            dirs.models,
+            Path::new("D:\\uc\\extensions\\vr-garden").join("models")
+        );
+        assert_eq!(
+            dirs.workers,
+            Path::new("D:\\uc\\extensions\\vr-garden").join("workers")
+        );
     }
 
     #[test]
@@ -841,11 +1403,18 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let ext = tmp.path().join("vr-garden");
         std::fs::create_dir_all(&ext).unwrap();
-        let entry = if cfg!(windows) { "console-garden.exe" } else { "console-garden" };
+        let entry = if cfg!(windows) {
+            "console-garden.exe"
+        } else {
+            "console-garden"
+        };
 
         // 都没有 ⇒ Err 且报出找过的路径
         let err = resolve_entry_exe(&ext, entry).unwrap_err();
-        assert!(err.contains("entry") || err.contains("可执行文件"), "err={err}");
+        assert!(
+            err.contains("entry") || err.contains("可执行文件"),
+            "err={err}"
+        );
 
         // debug 最弱
         let debug = ext.join("console-garden").join("target").join("debug");
@@ -953,7 +1522,9 @@ mod tests {
         std::fs::create_dir_all(&ext).unwrap();
         std::fs::write(ext.join(EXT_MANIFEST_FILE), CONTRACT_JSON).unwrap();
         let mut reg = ExtensionRegistry::new(vec![root]);
-        reg.get_mut("vr-garden").unwrap().mark_running(Some(4242), 19390);
+        reg.get_mut("vr-garden")
+            .unwrap()
+            .mark_running(Some(4242), 19390);
         reg.scan();
         let e = reg.get("vr-garden").unwrap();
         assert!(e.running);
@@ -970,10 +1541,14 @@ mod tests {
         std::fs::create_dir_all(&ext).unwrap();
         std::fs::write(ext.join(EXT_MANIFEST_FILE), CONTRACT_JSON).unwrap();
         let mut reg = ExtensionRegistry::new(vec![root]);
-        reg.get_mut("vr-garden").unwrap().mark_running(Some(4242), 19410);
+        reg.get_mut("vr-garden")
+            .unwrap()
+            .mark_running(Some(4242), 19410);
         std::fs::remove_dir_all(&ext).unwrap();
         reg.scan();
-        let e = reg.get("vr-garden").expect("孤儿进程条目要留着，否则停不掉");
+        let e = reg
+            .get("vr-garden")
+            .expect("孤儿进程条目要留着，否则停不掉");
         assert!(!e.installed);
         assert!(e.running);
     }
@@ -1005,6 +1580,143 @@ mod tests {
         assert!(!is_port_listening(0));
     }
 
+    /// 防火墙规则解析：英文与中文标签**都必须认**。
+    ///
+    /// ⚠️ 这条不是为了覆盖率写的：中文 Windows 上 `netsh` 的标签会是
+    ///    「已启用 / 方向 / 配置文件 / 操作 / 程序」，只认英文的实现到了中文机器上
+    ///    会把每一条规则都解析成"未启用、非入站"，表现为「明明放行了却报未放行」，
+    ///    而且不报错、没有日志 —— 最难查的那一类。
+    ///
+    /// 样本取自本机真实的 `netsh advfirewall firewall show rule name=all dir=in verbose`
+    /// 输出（2026-12-14 实测）。
+    #[test]
+    fn firewall_rules_parse_english_and_chinese_labels() {
+        let english = "\
+Rule Name:                            chrome.exe
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private,Public
+Protocol:                             TCP
+Program:                              C:\\Users\\1\\app\\chrome.exe
+Action:                               Allow
+
+Rule Name:                            ChatGPT
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Private,Public
+Program:                              C:\\other\\chatgpt.exe
+Action:                               Allow
+";
+        let rules = parse_firewall_rules(english);
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(rules[0].name, "chrome.exe");
+        assert!(rules[0].enabled && rules[0].inbound && rules[0].private_profile && rules[0].allow);
+        assert_eq!(
+            rules[0].program.as_deref(),
+            Some(r"C:\Users\1\app\chrome.exe")
+        );
+        // 程序路径带冒号（`C:\`）必须整段保留 —— 按第一个冒号切标签，
+        // 用 rsplit 会把 Program 的值切成 `\Users\1\...`。
+        assert!(
+            rules[0].program.as_deref().unwrap().starts_with("C:\\"),
+            "路径不能被冒号切坏：{:?}",
+            rules[0].program
+        );
+
+        let chinese = "\
+规则名称:                             chrome.exe
+----------------------------------------------------------------------
+已启用:                               是
+方向:                                 入
+配置文件:                             专用,公用
+程序:                                 C:\\Users\\张三\\chrome.exe
+操作:                                 允许
+";
+        let rules = parse_firewall_rules(chinese);
+        assert_eq!(rules.len(), 1, "{rules:?}");
+        assert_eq!(rules[0].name, "chrome.exe");
+        assert!(rules[0].enabled, "「是」= 已启用");
+        assert!(rules[0].inbound, "「入」= 入站");
+        assert!(rules[0].private_profile, "「专用」= Private");
+        assert!(rules[0].allow, "「允许」= Allow");
+        assert_eq!(
+            rules[0].program.as_deref(),
+            Some(r"C:\Users\张三\chrome.exe"),
+            "中文路径也要原样保留"
+        );
+
+        // 反向判据：缺 Private / Action 是 Block / 未启用，都不构成放行
+        let not_allowed = "\
+Rule Name:                            other.exe
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Domain,Public
+Program:                              C:\\other\\other.exe
+Action:                               Allow
+
+Rule Name:                            blocked.exe
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private
+Program:                              C:\\other\\blocked.exe
+Action:                               Block
+
+Rule Name:                            disabled.exe
+Enabled:                              No
+Direction:                            In
+Profiles:                             Private
+Program:                              C:\\other\\disabled.exe
+Action:                               Allow
+";
+        let rules = parse_firewall_rules(not_allowed);
+        assert_eq!(rules.len(), 3, "{rules:?}");
+        assert!(!rules[0].private_profile, "Domain,Public 不含 Private");
+        assert!(!rules[1].allow, "Block 不是放行");
+        assert!(!rules[2].enabled, "Enabled:No 的规则不算");
+    }
+
+    /// 局域网地址：回环/APIPA/未指定一律不算候选。
+    ///
+    /// ⚠️ 这条只能断言"取值合法"而不能断言具体 IP（那取决于跑测试的机器有没有网）。
+    ///    `None`（完全没网）也是合法结果，不许 panic。
+    #[test]
+    fn lan_ip_is_never_loopback_or_apipa() {
+        if let Some(ip) = local_lan_ip() {
+            assert!(!ip.is_loopback(), "回环不是局域网候选：{ip}");
+            assert!(!ip.is_unspecified(), "0.0.0.0 不是候选：{ip}");
+            if let std::net::IpAddr::V4(v4) = ip {
+                let o = v4.octets();
+                assert!(!(o[0] == 169 && o[1] == 254), "APIPA 不是候选：{ip}");
+            }
+        }
+        // 有 IP ⇒ 拼出来的地址里带端口；没 IP ⇒ None。两种都不许 panic。
+        match lan_address(19390) {
+            Some(addr) => assert!(addr.ends_with(":19390"), "{addr}"),
+            None => {}
+        }
+    }
+
+    /// 孤儿判据在 extensions 模块层面也留一条（e2e 里那条是主证据，这条守住纯函数本身）。
+    #[test]
+    fn orphan_judgement_requires_exact_exe_path() {
+        let want = Path::new(r"D:\uc\extensions\vr-garden\console-garden.exe");
+        assert!(orphan_is_ours(
+            Some(11),
+            Some(&want.to_path_buf()),
+            want,
+            &[]
+        ));
+        assert!(!orphan_is_ours(None, None, want, &[]));
+        assert!(!orphan_is_ours(
+            Some(11),
+            Some(Path::new(r"D:\elsewhere\console-garden.exe")),
+            want,
+            &[]
+        ));
+    }
+
     /// 根目录推导：在源码 checkout 里跑测试时，必须能推出 `<仓库根>/extensions`。
     ///
     /// 这条守的是「扫描根推导」这条链：`current_exe` 在 `rust/target/debug/deps/`，
@@ -1014,7 +1726,10 @@ mod tests {
     ///    属测试环境被覆盖，不是代码错）。
     #[test]
     fn resolve_roots_finds_repo_extensions_in_checkout() {
-        if std::env::var(EXT_DIR_ENV).map(|v| !v.trim().is_empty()).unwrap_or(false) {
+        if std::env::var(EXT_DIR_ENV)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
             eprintln!("[test] 跳过：{EXT_DIR_ENV} 已显式设置");
             return;
         }
@@ -1028,10 +1743,7 @@ mod tests {
             .iter()
             .map(|r| normalize_path_for_compare(&r.to_string_lossy()))
             .collect();
-        assert!(
-            got.contains(&want),
-            "候选里必须有 {want}，实际：{got:?}"
-        );
+        assert!(got.contains(&want), "候选里必须有 {want}，实际：{got:?}");
         // 去重后不该出现重复项
         let mut uniq = got.clone();
         uniq.sort();

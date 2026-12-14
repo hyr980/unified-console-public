@@ -644,6 +644,60 @@ mod tests {
         );
     }
 
+    /// **地图 image 契约的守门测试**（2026-12-14，阶段 B）。
+    ///
+    /// 形状照 `console-garden` 的 `ReadPayload::Map` 真实序列化结果抄：
+    /// `{ result:"map", summary, bounds, image:{data,mimeType} }`。
+    ///
+    /// ⚠️ 这条和 `board` 那条差一点、很容易想歪：地图的 `image` **不是**顶层的，
+    ///    它和 `summary` / `bounds` 是**兄弟**，一起挂在 `payload` 下面。
+    ///    `extract_image_blocks` 不是递归遍历，它只认几个固定 key
+    ///    （顶层与 `payload` 下的 `image` / `board` / `images` / `imageBase64` …）。
+    ///    这一支能抽到，靠的正是「`payload.image` 在 `collect_from` 第二步的白名单里」。
+    ///    谁要是把抽取改成别的形状，`map` 会**静默不出图** —— 模型只看到一行 summary，
+    ///    不知道自己没拿到地图，也就没法据此挑坐标走过去。所以这条必须留着。
+    #[test]
+    fn garden_image_contract_map_payload_yields_one_image_block() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let payload = json!({
+            "sceneSeq": 11,
+            "payload": {
+                "result": "map",
+                "summary": "玩家在 (3.0, -1.5)，活动范围 X[-12,12] Z[-12,12]",
+                "bounds": {
+                    "minX": -12.0, "maxX": 12.0,
+                    "minZ": -12.0, "maxZ": 12.0,
+                    "gridStepM": 2.0
+                },
+                "image": { "data": png, "mimeType": "image/png" }
+            }
+        });
+        let blocks = extract_image_blocks(&payload);
+        assert_eq!(blocks.len(), 1, "地图回包应当抽出恰好一张图：{blocks:?}");
+        assert_eq!(blocks[0].mime, "image/png", "mimeType 以花园返回的为准");
+        assert_eq!(blocks[0].data, png, "base64 要原样带上，不能截断");
+    }
+
+    /// 反向判据：`cards`（纯文本牌桌状态）不该凭空抽出图。
+    ///
+    /// ⚠️ 这条不是凑数：牌桌状态里有一堆字符串，抽取逻辑哪天放宽成
+    ///    「见到长串就当 base64」，它就会开始给宿主发假图块。
+    #[test]
+    fn garden_image_contract_cards_payload_yields_no_image_block() {
+        let payload = json!({
+            "sceneSeq": 12,
+            "payload": {
+                "result": "cards",
+                "phase": "playing",
+                "myHand": ["3S", "10H"],
+            }
+        });
+        assert!(
+            extract_image_blocks(&payload).is_empty(),
+            "牌桌状态是纯文本，不该抽出图块"
+        );
+    }
+
     #[test]
     fn no_extensions_dir_means_not_installed_and_no_panic() {
         let tmp = TempDir::new().unwrap();

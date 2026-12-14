@@ -218,14 +218,18 @@ pub const GARDEN_TOOL_NAMES: &[&str] = &[GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_
 fn garden_read_def() -> Value {
     json!({
         "name": GARDEN_READ,
-        "description": "读 VR 花园现场（附近的人 / 历史 / 动作索引 / 当前视角截图）。view=view 或 board 时可能会当轮直接返回图片内容块。",
+        "description": "读 VR 花园现场（附近的人 / 历史 / 动作索引 / 当前视角截图 / 画板 / 地图 / 牌桌）。view=view、board、map 时可能会当轮直接返回图片内容块。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "view": {
                     "type": "string",
-                    "enum": ["nearby", "places", "interactables", "history", "motion_index", "view", "board"],
-                    "description": "读什么：nearby=附近的人（默认）；places=已知地点；interactables=交互点；history=我能感知到的历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）"
+                    "enum": ["nearby", "places", "interactables", "history", "motion_index", "view", "board", "map", "cards"],
+                    // ⚠️ 这里**只写一句人话**，不写玩法规则。理由两条：
+                    //    ① 会话中途改工具描述会让三家宿主的 KV Cache 整段失效；
+                    //    ② 规则写在 schema 里，每次 `tools/list` 都要为它付 token。
+                    //    牌桌怎么打、牌面码长什么样，属于花园自己该讲的事，MCP 只报"有什么可读"。
+                    "description": "读什么：nearby=附近的人（默认）；places=已知地点；interactables=交互点；history=我能感知到的历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；cards 看牌桌状态；map 看俯视网格图（可能回图）"
                 },
                 "radiusM": { "type": "number", "description": "view=nearby 时的半径（米），默认 15" },
                 "limit": { "type": "number", "description": "view=history/places/motion_index 时的条数上限" },
@@ -249,7 +253,7 @@ fn garden_read_def() -> Value {
 fn garden_write_def() -> Value {
     json!({
         "name": GARDEN_WRITE,
-        "description": "在 VR 花园里行动一次（说话 / 动作 / 表情 / 移动 / 坐下站起触碰进出场），可一次打包多件；身份由 MCP 自动补。",
+        "description": "在 VR 花园里行动一次（说话 / 动作 / 表情 / 移动 / 坐下站起触碰进出场 / 打牌），可一次打包多件；身份由 MCP 自动补。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -294,6 +298,33 @@ fn garden_write_def() -> Value {
                         }
                     },
                     "required": ["svg"]
+                },
+                // ⚠️ 2026-12-14（阶段 B）：牌桌动作。
+                //
+                // `op` 的值**故意用 snake_case 的 `pass_bid`**，与花园 `CardActionIntent`
+                // 的 serde 口径逐字一致 —— MCP 这边只校验、不改名。少一层
+                // `passBid ↔ pass_bid` 转换就少一处会漂的地方（那种漂不报错，
+                // 只会让「不抢地主」变成花园不认识的 op）。
+                //
+                // 描述只写形状 + "先读状态确认轮到自己"，**不写斗地主规则**：
+                // 规则进 schema 会让每次 `tools/list` 都为它付 token，
+                // 而且会话中途改描述会把三家宿主的 KV Cache 全打掉。
+                "cardAction": {
+                    "type": "object",
+                    "description": "牌桌动作：**只传这一项也能成一次有效调用**。动之前先 garden_read(cards) 确认轮到自己、手上有哪些牌。",
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": ["bid", "rob", "pass_bid", "play", "pass"],
+                            "description": "bid=叫地主；rob=抢地主；pass_bid=不叫/不抢；play=出牌（要带 cards）；pass=不出"
+                        },
+                        "cards": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "只在 op=play 时给，例如 [\"3S\",\"10H\"]；其它 op 带它会被拒（静默忽略会让你以为牌打出去了）"
+                        }
+                    },
+                    "required": ["op"]
                 }
             },
             "required": []

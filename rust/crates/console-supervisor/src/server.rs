@@ -1,3 +1,9 @@
+use crate::extensions::{
+    firewall_statuses, inspect_port_listener, is_port_listening, kill_tree_by_pid, lan_address,
+    normalize_abs_path, orphan_is_ours, pick_extension_port, probe_health, read_lan_enabled,
+    resolve_entry_exe, resolve_extension_roots, spawn_extension, wait_port_released,
+    ExtensionRegistry, FirewallStatus, EXT_PORT_FALLBACK_RANGE, READY_TIMEOUT, STOP_TIMEOUT,
+};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -6,16 +12,14 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use console_shared::douyin_cli::resolve_douyin_cli;
-use console_shared::env::{constant_time_eq, mint_internal_token, resolve_binary, service_id, LocalLayout, Ports, HOST};
+use console_shared::env::{
+    constant_time_eq, mint_internal_token, normalize_path_for_compare, resolve_binary, service_id,
+    LocalLayout, Ports, HOST,
+};
 use console_shared::identity::{is_valid_agent_id, normalize_agent_id};
 use console_shared::logs::LogHub;
 use console_shared::probe::{identify, ProbeState};
 use console_shared::store::{write_json_atomic, ControlStore, FieldPatch};
-use crate::extensions::{
-    is_port_listening, kill_tree_by_pid, normalize_abs_path, pick_extension_port, probe_health,
-    resolve_extension_roots, resolve_entry_exe, spawn_extension, wait_port_released,
-    ExtensionRegistry, EXT_PORT_FALLBACK_RANGE, READY_TIMEOUT, STOP_TIMEOUT,
-};
 use futures::stream::{Stream, StreamExt};
 use rand::Rng;
 use serde_json::{json, Value};
@@ -143,7 +147,6 @@ impl ServiceRuntime {
     }
 }
 
-
 #[derive(Clone)]
 pub struct SupervisorState {
     pub instance_id: String,
@@ -242,11 +245,15 @@ impl SupervisorState {
                 "dataRoot": layout.data_root.to_string_lossy(),
             }),
         );
-        let workspaces_file = layout.data_root.join("control").join("agent-workspaces.json");
-        let initial_ws: BTreeMap<String, Value> = console_shared::store::read_json_value(&workspaces_file)
-            .and_then(|v| v.as_object().cloned())
-            .map(|m| m.into_iter().collect())
-            .unwrap_or_default();
+        let workspaces_file = layout
+            .data_root
+            .join("control")
+            .join("agent-workspaces.json");
+        let initial_ws: BTreeMap<String, Value> =
+            console_shared::store::read_json_value(&workspaces_file)
+                .and_then(|v| v.as_object().cloned())
+                .map(|m| m.into_iter().collect())
+                .unwrap_or_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -327,7 +334,9 @@ impl SupervisorState {
         ttl_ms: Option<i64>,
     ) -> LeaseEntry {
         let now = Utc::now().timestamp_millis();
-        let ttl = ttl_ms.unwrap_or(DEFAULT_LEASE_TTL_MS).clamp(10_000, 300_000);
+        let ttl = ttl_ms
+            .unwrap_or(DEFAULT_LEASE_TTL_MS)
+            .clamp(10_000, 300_000);
         let norm_kind = if kind == "desktop" { "desktop" } else { "host" };
         let entry = LeaseEntry {
             id: id.to_string(),
@@ -422,17 +431,28 @@ impl SupervisorState {
                     // 人为停下的不管
                     let manual_stop = {
                         let g = state.services.lock().unwrap();
-                        g.get(name).map(|s| !s.enabled || s.phase == "stopped").unwrap_or(true)
+                        g.get(name)
+                            .map(|s| !s.enabled || s.phase == "stopped")
+                            .unwrap_or(true)
                     };
                     if manual_stop {
                         continue;
                     }
 
-                    let probe = identify(&state.client, port, expect, 800, Some(&state.layout.data_root)).await;
+                    let probe = identify(
+                        &state.client,
+                        port,
+                        expect,
+                        800,
+                        Some(&state.layout.data_root),
+                    )
+                    .await;
                     if matches!(probe.state, ProbeState::Ready) {
                         let mut g = state.services.lock().unwrap();
                         if let Some(s) = g.get_mut(name) {
-                            if !s.enabled || s.phase == "stopped" { continue; }
+                            if !s.enabled || s.phase == "stopped" {
+                                continue;
+                            }
                             s.reconcile_miss = 0;
                             s.failures = 0;
                             if s.phase != "ready" {
@@ -457,15 +477,17 @@ impl SupervisorState {
                     if miss < RECONCILE_MISS_LIMIT {
                         state.logs.info(
                             name,
-                            format!("巡检未就绪（{}/{}），再观察一轮", miss, RECONCILE_MISS_LIMIT),
+                            format!(
+                                "巡检未就绪（{}/{}），再观察一轮",
+                                miss, RECONCILE_MISS_LIMIT
+                            ),
                         );
                         continue;
                     }
 
-                    state.logs.info(
-                        name,
-                        format!("连续 {} 轮未就绪，开始重拉", miss),
-                    );
+                    state
+                        .logs
+                        .info(name, format!("连续 {} 轮未就绪，开始重拉", miss));
                     // 计数先清零，免得重拉途中又被判一次
                     {
                         let mut g = state.services.lock().unwrap();
@@ -509,7 +531,16 @@ impl SupervisorState {
             let enabled = self.services.lock().unwrap()[name].enabled;
             let probe = if do_probe && enabled {
                 if let Some(expect) = service_id(name) {
-                    Some(identify(&self.client, port, expect, 800, Some(&self.layout.data_root)).await)
+                    Some(
+                        identify(
+                            &self.client,
+                            port,
+                            expect,
+                            800,
+                            Some(&self.layout.data_root),
+                        )
+                        .await,
+                    )
                 } else {
                     None
                 }
@@ -519,11 +550,15 @@ impl SupervisorState {
 
             let g = self.services.lock().unwrap();
             let s = &g[name];
-            let phase = if !s.enabled { "stopped".to_string() } else { match probe.as_ref().map(|p| &p.state) {
-                Some(ProbeState::Ready) => "ready".to_string(),
-                Some(_) if s.phase == "ready" => "stale".to_string(),
-                _ => s.phase.clone(),
-            }};
+            let phase = if !s.enabled {
+                "stopped".to_string()
+            } else {
+                match probe.as_ref().map(|p| &p.state) {
+                    Some(ProbeState::Ready) => "ready".to_string(),
+                    Some(_) if s.phase == "ready" => "stale".to_string(),
+                    _ => s.phase.clone(),
+                }
+            };
             let backend_pid = probe
                 .as_ref()
                 .and_then(|p| p.body.as_ref())
@@ -647,6 +682,29 @@ impl SupervisorState {
         };
 
         let mut list: Vec<Value> = Vec::new();
+
+        // ⚠️ 防火墙检测要在**放锁之后、拼 JSON 之前**跑，而且要挪到 blocking 线程池：
+        //    netsh 全量查询实测 0.5 秒上下，规则多的机器更慢，直接在 async 里跑
+        //    会把 tokio worker 占死。查询本身带 1 秒 TTL 缓存（`firewall_statuses`），
+        //    N 个扩展也只查一次 netsh。
+        //
+        // ⚠️ 只在 `GET /extensions` 里查，`/status` 里**不查**：
+        //    桌面端每秒轮询一次 `/status`，每次去跑 netsh（0.5s + 8600 行输出）
+        //    等于让用户的风扇一直转。`extensions_json(force_scan, do_probe)` 的
+        //    `do_probe` 已经在区分这两种调用方，这里复用同一个开关。
+        let (firewall_checked, firewall_map) = if do_probe {
+            let programs: Vec<PathBuf> = snapshots
+                .iter()
+                .filter_map(|e| resolve_entry_exe(&e.dir, &e.manifest.entry).ok())
+                .collect();
+            let (checked, map) = tokio::task::spawn_blocking(move || firewall_statuses(&programs))
+                .await
+                .unwrap_or((false, BTreeMap::new()));
+            (checked, Some(map))
+        } else {
+            (false, None)
+        };
+
         for e in snapshots {
             let (health_ok, health_detail) = if do_probe && e.running {
                 probe_health(&self.client, e.port(), &e.health_path()).await
@@ -656,6 +714,43 @@ impl SupervisorState {
             // ⚠️ 探测结果只用于展示，**不回写登记表** —— 读接口不该有副作用。
             let ws = e.workspace_path();
             let dirs = e.dirs();
+
+            // 防火墙：查到就给结论文本；exe 还没编译出来时**照样给键**，
+            // 只是 `checked`/`allowed` 为 false、`program` 为空、`hint` 说明找不到 exe。
+            // 键必须存在 —— 前端按 DTO 反序列化，缺键会让整个列表项解析失败。
+            let firewall = match resolve_entry_exe(&e.dir, &e.manifest.entry) {
+                Ok(exe_path) => {
+                    let key = normalize_path_for_compare(
+                        &normalize_abs_path(&exe_path).to_string_lossy(),
+                    );
+                    match firewall_map.as_ref().and_then(|m| m.get(&key)) {
+                        Some(st) => serde_json::to_value(st).unwrap_or(Value::Null),
+                        None => serde_json::to_value(FirewallStatus {
+                            checked: firewall_checked,
+                            allowed: false,
+                            program: normalize_abs_path(&exe_path).to_string_lossy().to_string(),
+                            hint: crate::extensions::firewall_hint(
+                                Some(&exe_path),
+                                false,
+                                firewall_checked,
+                            ),
+                        })
+                        .unwrap_or(Value::Null),
+                    }
+                }
+                Err(_) => serde_json::to_value(FirewallStatus {
+                    checked: false,
+                    allowed: false,
+                    program: String::new(),
+                    hint: crate::extensions::firewall_hint(None, false, false),
+                })
+                .unwrap_or(Value::Null),
+            };
+            // 局域网候选地址：端口用**当前生效**那个（递推过的也要给对）。
+            // 没网 ⇒ `null`，不是错误。
+            let lan = lan_address(e.port());
+            let lan_enabled = read_lan_enabled(&dirs);
+
             list.push(json!({
                 "id": e.id,
                 "name": if e.manifest.name.is_empty() { e.id.clone() } else { e.manifest.name.clone() },
@@ -683,6 +778,13 @@ impl SupervisorState {
                 "entry": e.manifest.entry,
                 "dir": e.dir.to_string_lossy(),
                 "lastError": e.last_error,
+                // ---- 2026-12-14 加：三个只读字段，现有字段一个不动 ----
+                // 局域网候选地址 `<ip>:<port>`，取不到就是 null（完全没网时）。
+                "lanAddress": lan,
+                // switches.json 里那个开关的值，免得前端去读文件。
+                "lanEnabled": lan_enabled,
+                // 防火墙专用网络入站放行的只读检测结论。
+                "firewall": firewall,
             }));
         }
         let running = list
@@ -717,6 +819,10 @@ impl SupervisorState {
                     "port": e.port(),
                     "defaultPort": e.default_port(),
                     "workspacePath": e.workspace_path().to_string_lossy(),
+                    // 需求规定 `/status.extensions.items` 也要带这两个。
+                    // ⚠️ `firewall` **不在这里** —— 那个要跑 netsh，高频轮询扛不住。
+                    "lanAddress": lan_address(e.port()),
+                    "lanEnabled": read_lan_enabled(&e.dirs()),
                 })
             })
             .collect();
@@ -788,7 +894,10 @@ impl SupervisorState {
         }
 
         if was_running {
-            return (true, "已标记停止（未找到对应进程，可能已自行退出）".to_string());
+            return (
+                true,
+                "已标记停止（未找到对应进程，可能已自行退出）".to_string(),
+            );
         }
         (false, format!("{id} 本来就没在运行"))
     }
@@ -840,6 +949,82 @@ impl SupervisorState {
             )
         };
 
+        // 2b. ⚠️⚠️ **孤儿清理必须在这里做**，也就是在下面「端口被占就递推」**之前**。
+        //
+        //    为什么顺序不能反：上一代 supervisor 被杀（或崩了）时，garden 子进程会
+        //    变成孤儿继续占着默认端口。如果先走递推逻辑，它只会看到"19390 被占"
+        //    然后换到 19410 —— 孤儿永远没人清、端口永远回不来，而且每重启一次
+        //    supervisor 就往后再挪一格。实测（Cargo.lock 那种"看起来起了其实没起"）
+        //    正是这类症状。
+        //
+        //    判据必须是**精确**的（见 `orphan_is_ours`）：只认「端口监听者的 exe 路径
+        //    == 本扩展的 entry exe 路径」。查不到路径、路径对不上、或者是本代已经
+        //    握有句柄的 PID ⇒ 一律不杀，退化回原来的递推行为。
+        //    端口号相近绝不构成杀人的理由。
+        let exe_result = resolve_entry_exe(&dir, &entry);
+        let expected_exe = exe_result.as_ref().ok().cloned();
+        // 清单里的默认端口（下文也可能被递推换成别的，所以先留一份原始值）。
+        let preferred_port = port;
+        if is_port_listening(preferred_port) {
+            if let Some(expected) = expected_exe.as_ref() {
+                let owned: Vec<u32> = {
+                    let g = self.ext_children.lock().await;
+                    g.values().filter_map(|c| c.id()).collect()
+                };
+                // netstat + powershell 是同步阻塞调用，挪到 blocking 线程池里跑，
+                // 别占着 tokio worker。
+                let port_for_probe = preferred_port;
+                let listener =
+                    tokio::task::spawn_blocking(move || inspect_port_listener(port_for_probe))
+                        .await
+                        .unwrap_or_default();
+                let orphan =
+                    orphan_is_ours(listener.pid, listener.exe.as_deref(), expected, &owned);
+                if orphan {
+                    let pid = listener.pid.unwrap_or_default();
+                    self.logs.info(
+                        "extensions",
+                        format!(
+                            "{id}: 端口 {preferred_port} 上的 pid {pid} 的可执行文件正是 {} —— 判定为上次遗留的孤儿进程，先清掉再拉起",
+                            expected.display()
+                        ),
+                    );
+                    kill_tree_by_pid(pid);
+                    if wait_port_released(preferred_port, STOP_TIMEOUT).await {
+                        self.logs.info(
+                            "extensions",
+                            format!("{id}: 孤儿进程 {pid} 已清理，端口 {preferred_port} 已释放"),
+                        );
+                    } else {
+                        // 清不掉也要说清，然后照旧走递推 —— 不能因为清不掉就不启动。
+                        let msg = format!(
+                            "端口 {preferred_port} 上的孤儿进程 {pid} 清理后仍占用端口，将改用其它端口"
+                        );
+                        self.logs.warn("extensions", format!("{id}: {msg}"));
+                    }
+                } else {
+                    // 不是孤儿：把「为什么不杀」写进 lastError，省得用户看着
+                    // 「端口被占却自动换了端口」一头雾水。这条不是失败，
+                    // 所以只记 warn 日志 + 不覆盖真正的错误。
+                    let why = match (listener.pid, listener.exe.as_deref()) {
+                        (None, _) => "查不到占用端口的进程".to_string(),
+                        (Some(pid), None) => format!("pid {pid} 的可执行文件路径查不到"),
+                        (Some(pid), Some(got)) => format!(
+                            "pid {pid} 的可执行文件是 {}，与本扩展的 {} 不一致",
+                            got.display(),
+                            expected.display()
+                        ),
+                    };
+                    self.logs.warn(
+                        "extensions",
+                        format!(
+                            "{id}: 端口 {preferred_port} 被占用但不认定为孤儿（{why}），按原规则递推"
+                        ),
+                    );
+                }
+            }
+        }
+
         // 3. 端口选择：先用清单的 defaultPort；被占就**自动递推**找空闲端口。
         //
         // ⚠️⚠️ 2026-12-13 改（猫猫拍板，块 3 分组 A）：原来这里是「被占就 409 拒绝」。
@@ -859,7 +1044,7 @@ impl SupervisorState {
         //    ⚠️ 仍然不抢：递推只找**没人监听**的端口，绝不 kill 别人进程。
         //    ⚠️ 显式 GARDEN_PORT 时不递推：用户明确指定的端口被占，就该报错让他知道，
         //       而不是偷偷换一个 —— 那种"看起来起了、其实在别的端口"最难查。
-        let preferred_port = port;
+        //    （`preferred_port` 在上面孤儿清理那一段开头就取好了，见那里的注释。）
         let port = match self.ext_port_override {
             // 显式指定了端口 ⇒ 不递推，被占就报错（见字段注释）
             Some(_) => preferred_port,
@@ -918,7 +1103,8 @@ impl SupervisorState {
         }
 
         // 5. 找可执行文件（dist → release → debug）。
-        let exe = match resolve_entry_exe(&dir, &entry) {
+        //    上面孤儿判据已经解析过一次，这里直接复用结果（中间没有任何代码动过磁盘）。
+        let exe = match exe_result {
             Ok(p) => p,
             Err(msg) => {
                 self.set_extension_error(id, msg.clone());
@@ -930,13 +1116,22 @@ impl SupervisorState {
             }
         };
 
-        // 6. 拉起。
+        // 6. 拉起。监听地址由数据目录下 switches.json 的 lanEnabled 决定
+        //    （缺文件/读不出来按 false = 只听回环，见 `read_lan_enabled`）。
+        let lan_enabled = read_lan_enabled(&dirs);
+        if lan_enabled {
+            self.logs.info(
+                "extensions",
+                format!("{id}: switches.json 里 lanEnabled=true，garden 将监听 0.0.0.0"),
+            );
+        }
         let child = match spawn_extension(
             &exe,
             &dirs,
             port,
             &self.layout.data_root,
             &self.internal_token,
+            lan_enabled,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -1022,8 +1217,10 @@ impl SupervisorState {
                         e.last_error.clear();
                     }
                 }
-                self.logs
-                    .info("extensions", format!("{id}: 就绪（端口 {port}{health_path}）"));
+                self.logs.info(
+                    "extensions",
+                    format!("{id}: 就绪（端口 {port}{health_path}）"),
+                );
                 return Ok(json!({
                     "ok": true,
                     "id": id,
@@ -1048,7 +1245,11 @@ impl SupervisorState {
         let msg = format!(
             "启动超时：{} 秒内 {health_path} 未就绪{}",
             READY_TIMEOUT.as_secs(),
-            if last_detail.is_empty() { String::new() } else { format!("（最后错误：{last_detail}）") }
+            if last_detail.is_empty() {
+                String::new()
+            } else {
+                format!("（最后错误：{last_detail}）")
+            }
         );
         let _ = self.stop_extension(id).await;
         self.set_extension_error(id, msg.clone());
@@ -1057,6 +1258,81 @@ impl SupervisorState {
             StatusCode::SERVICE_UNAVAILABLE,
             json!({ "ok": false, "code": "not-ready", "error": msg }),
         ))
+    }
+
+    /// 平滑重启一个扩展：停（如果在跑）→ 等端口释放 → 重新拉起 → 等就绪 → 回包。
+    ///
+    /// **幂等语义**：本来没在跑时等价于 `start_extension`，回包 `wasRunning: false`。
+    ///
+    /// ⚠️ 复用 `stop_extension` / `start_extension`，**不另抄一遍拉起流程**：
+    ///    拉起流程里有端口递推、孤儿清理、环境变量注入、等就绪、失败收尸这一串，
+    ///    抄一份的结果必然是"两份代码各修一半"——那种偏差最后都表现为
+    ///    "start 能用 restart 不能"这类谁也说不清的问题。
+    ///
+    /// ⚠️ 停和起之间**什么都不用额外等**：`stop_extension` 内部已经
+    ///    `wait_port_released(port, STOP_TIMEOUT)` 确认端口真空了才返回。
+    ///    这里再补一次 200ms 的睡眠只会让"重启"变慢，不解决任何问题。
+    ///
+    /// ⚠️ 回包字段与 `/extensions/:id/start` **同构**，另外加两个：
+    ///    `restarted: true`（这是个重启，不是手工启动）与 `wasRunning`（重启前在不在跑）。
+    ///    前端两处共用同一个 DTO，多出来的字段不影响解析。
+    pub async fn restart_extension(&self, id: &str) -> Result<Value, (StatusCode, Value)> {
+        // 先重扫，确保「刚编译出来的 exe」立刻能被找到（与 start 的第一个动作一致）。
+        let was_running = {
+            let mut reg = self.extensions.lock().unwrap();
+            reg.scan();
+            match reg.get(id) {
+                None => {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        json!({ "ok": false, "code": "unknown-extension", "error": format!("没有这个扩展：{id}") }),
+                    ));
+                }
+                Some(e) => e.running,
+            }
+        };
+
+        // 没在跑就跳过停止：`stop_extension` 在这种情况下也会走到登记表里把
+        // last_error 留着、并把 pid 清一遍，虽然幂等，但会白写一次日志。
+        let stop_detail = if was_running {
+            let (stopped, detail) = self.stop_extension(id).await;
+            self.logs.info(
+                "extensions",
+                format!("{id}: 重启前先停止（stopped={stopped}）：{detail}"),
+            );
+            Some(detail)
+        } else {
+            None
+        };
+
+        match self.start_extension(id).await {
+            Ok(mut body) => {
+                // 只加字段，不改 start 原有的任何字段（同构是硬要求）。
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("restarted".to_string(), json!(true));
+                    obj.insert("wasRunning".to_string(), json!(was_running));
+                    if let Some(d) = stop_detail {
+                        obj.insert("stopDetail".to_string(), json!(d));
+                    }
+                }
+                self.logs.info(
+                    "extensions",
+                    format!("{id}: 重启完成（重启前 running={was_running}）"),
+                );
+                Ok(body)
+            }
+            Err((code, mut body)) => {
+                // ⚠️ 失败时 `start_extension` 已经把原因写进 lastError 并记了 error 日志，
+                //    这里只补 `restarted`/`wasRunning`，让前端能区分"这次是重启失败"
+                //    而不是"用户点启动失败"。**不覆盖**它的 error 文本。
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("restarted".to_string(), json!(true));
+                    obj.insert("wasRunning".to_string(), json!(was_running));
+                    obj.insert("stopDetail".to_string(), json!(stop_detail));
+                }
+                Err((code, body))
+            }
+        }
     }
 
     fn set_extension_error(&self, id: &str, msg: String) {
@@ -1116,7 +1392,14 @@ impl SupervisorState {
             self.stop_service(name).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         } else {
-            let p = identify(&self.client, port, expect, 800, Some(&self.layout.data_root)).await;
+            let p = identify(
+                &self.client,
+                port,
+                expect,
+                800,
+                Some(&self.layout.data_root),
+            )
+            .await;
             match p.state {
                 ProbeState::Ready => {
                     let mut g = self.services.lock().unwrap();
@@ -1125,7 +1408,8 @@ impl SupervisorState {
                         s.ready_at = Some(Utc::now().to_rfc3339());
                         s.last_error.clear();
                         s.failures = 0;
-                        let claimed_pid = p.body.and_then(|b| b.get("pid").and_then(|v| v.as_u64()));
+                        let claimed_pid =
+                            p.body.and_then(|b| b.get("pid").and_then(|v| v.as_u64()));
                         s.backend_pid = claimed_pid;
                         // ⚠️⚠️ 2026-12-06 修（复审发现，阻断 C5）：
                         //    原来只写 `backend_pid`，**不写 `s.pid`、也不放进 `children`**。
@@ -1140,7 +1424,8 @@ impl SupervisorState {
                             s.pid = claimed_pid.map(|p| p as u32);
                         }
                     }
-                    self.logs.info(name, format!("端口 {port} 上已是本服务，直接认领"));
+                    self.logs
+                        .info(name, format!("端口 {port} 上已是本服务，直接认领"));
                     return;
                 }
                 ProbeState::Foreign => {
@@ -1149,7 +1434,8 @@ impl SupervisorState {
                         s.phase = "failed".to_string();
                         s.last_error = format!("端口 {port} 被占用：{}", p.detail);
                     }
-                    self.logs.error(name, format!("端口 {port} 被占用：{}", p.detail));
+                    self.logs
+                        .error(name, format!("端口 {port} 被占用：{}", p.detail));
                     return;
                 }
                 ProbeState::Down => {}
@@ -1162,7 +1448,8 @@ impl SupervisorState {
                 s.phase = "failed".to_string();
                 s.last_error = format!("找不到 Rust 可执行文件 console-{name}");
             }
-            self.logs.error(name, format!("找不到 Rust 可执行文件 console-{name}"));
+            self.logs
+                .error(name, format!("找不到 Rust 可执行文件 console-{name}"));
             return;
         };
 
@@ -1235,7 +1522,14 @@ impl SupervisorState {
             if self.services.lock().unwrap()[name].epoch != my_epoch {
                 return;
             }
-            let r = identify(&self.client, port, expect, 600, Some(&self.layout.data_root)).await;
+            let r = identify(
+                &self.client,
+                port,
+                expect,
+                600,
+                Some(&self.layout.data_root),
+            )
+            .await;
             if r.state == ProbeState::Ready {
                 let mut g = self.services.lock().unwrap();
                 if let Some(s) = g.get_mut(name) {
@@ -1263,7 +1557,10 @@ impl SupervisorState {
 
     pub async fn ensure_running(&self) -> Value {
         let _gate = self.ensure_gate.lock().await;
-        self.logs.info("supervisor", format!("ensureRunning 开始（实例 {}）", self.instance_id));
+        self.logs.info(
+            "supervisor",
+            format!("ensureRunning 开始（实例 {}）", self.instance_id),
+        );
         tokio::join!(
             self.start_service("office", false),
             self.start_service("memory", false),
@@ -1273,7 +1570,8 @@ impl SupervisorState {
     }
 
     pub async fn stop_all(&self, reason: &str) {
-        self.logs.info("supervisor", format!("停止整套服务（{reason}）"));
+        self.logs
+            .info("supervisor", format!("停止整套服务（{reason}）"));
         let _core = self.ensure_gate.lock().await;
         let _media = self.media_gate.lock().await;
         for &name in MEDIA_SERVICES {
@@ -1305,9 +1603,15 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/overview", get(overview))
         .route("/agents", get(agents_list).post(agents_upsert))
         .route("/agents/:id", delete(agents_delete))
-        .route("/agents/:id/workspaces", get(agent_workspaces_get).post(agent_workspaces_post))
+        .route(
+            "/agents/:id/workspaces",
+            get(agent_workspaces_get).post(agent_workspaces_post),
+        )
         .route("/sessions", get(sessions_list).post(sessions_register))
-        .route("/bindings", get(bindings_list).post(bindings_set).delete(bindings_clear))
+        .route(
+            "/bindings",
+            get(bindings_list).post(bindings_set).delete(bindings_clear),
+        )
         .route("/leases", get(leases_list))
         .route("/lease/acquire", post(lease_acquire))
         .route("/lease/heartbeat", post(lease_acquire))
@@ -1317,6 +1621,7 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/extensions", get(extensions_list))
         .route("/extensions/:id/start", post(extensions_start))
         .route("/extensions/:id/stop", post(extensions_stop))
+        .route("/extensions/:id/restart", post(extensions_restart))
         .with_state(state)
 }
 
@@ -1352,13 +1657,28 @@ async fn set_media_service(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let supplied = headers.get("x-console-internal").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let supplied = headers
+        .get("x-console-internal")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     if st.internal_token.is_empty() || !constant_time_eq(&st.internal_token, supplied) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "需要本机授权" }))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "需要本机授权" })),
+        )
+            .into_response();
     }
     let name = body.get("service").and_then(Value::as_str).unwrap_or("");
-    let Some(enabled) = body.get("enabled").and_then(Value::as_bool).filter(|_| MEDIA_SERVICES.contains(&name)) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "需要指定 B 站或抖音服务及开关状态" }))).into_response();
+    let Some(enabled) = body
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .filter(|_| MEDIA_SERVICES.contains(&name))
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "需要指定 B 站或抖音服务及开关状态" })),
+        )
+            .into_response();
     };
     let _gate = st.media_gate.lock().await;
     if enabled && name == "douyin" && resolve_douyin_cli(&st.layout.data_root).is_none() {
@@ -1397,7 +1717,11 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
         let mut g = st.services.lock().unwrap();
         let s = g.get_mut(svc).unwrap();
         if !s.enabled {
-            return (StatusCode::CONFLICT, Json(json!({ "error": "请先在媒体账号页启用服务" }))).into_response();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "请先在媒体账号页启用服务" })),
+            )
+                .into_response();
         }
         s.epoch += 1;
         s.failures = 0;
@@ -1465,7 +1789,9 @@ async fn extensions_stop(
     let (stopped, detail) = st.stop_extension(&id).await;
     let port_free = {
         let reg = st.extensions.lock().unwrap();
-        reg.get(&id).map(|e| !is_port_listening(e.port())).unwrap_or(true)
+        reg.get(&id)
+            .map(|e| !is_port_listening(e.port()))
+            .unwrap_or(true)
     };
     Json(json!({
         "ok": true,
@@ -1477,11 +1803,34 @@ async fn extensions_stop(
     .into_response()
 }
 
-async fn logs_poll(State(st): State<SupervisorState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let since_seq = q.get("sinceSeq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+/// `POST /extensions/:id/restart` —— 平滑重启（停 → 等端口释放 → 起 → 等就绪）。
+///
+/// 回包与 `start` 同构，外加 `restarted: true` / `wasRunning`。
+/// 未安装 ⇒ 404（与 start 同一套 `code`，前端可直接复用错误分支）。
+async fn extensions_restart(
+    State(st): State<SupervisorState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match st.restart_extension(&id).await {
+        Ok(body) => Json(body).into_response(),
+        Err((code, body)) => (code, Json(body)).into_response(),
+    }
+}
+
+async fn logs_poll(
+    State(st): State<SupervisorState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let since_seq = q
+        .get("sinceSeq")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     let service = q.get("service").map(String::as_str);
     let level = q.get("level").map(String::as_str);
-    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(500);
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(500);
     let rows = st.logs.since(since_seq, service, level, limit);
     let last_seq = st.logs.current_seq();
     // ⚠️⚠️ 2026-12-06 修（复审发现，阻断 C1）：字段名与旧版对齐。
@@ -1527,7 +1876,10 @@ async fn logs_stream(
     State(st): State<SupervisorState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let from_seq = q.get("sinceSeq").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let from_seq = q
+        .get("sinceSeq")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
     let service = q.get("service").cloned();
     let level = q.get("level").cloned();
 
@@ -1539,14 +1891,18 @@ async fn logs_stream(
         })
         .to_string(),
     );
-    let backlog = st.logs.since(from_seq, service.as_deref(), level.as_deref(), 500);
+    let backlog = st
+        .logs
+        .since(from_seq, service.as_deref(), level.as_deref(), 500);
     let rx = st.logs.subscribe();
 
-    let stream = futures::stream::iter(std::iter::once(Ok(hello)).chain(backlog.into_iter().map(|r| {
-        Ok(Event::default()
-            .event("log")
-            .data(serde_json::to_string(&r).unwrap_or_default()))
-    })))
+    let stream = futures::stream::iter(std::iter::once(Ok(hello)).chain(backlog.into_iter().map(
+        |r| {
+            Ok(Event::default()
+                .event("log")
+                .data(serde_json::to_string(&r).unwrap_or_default()))
+        },
+    )))
     .chain(futures::stream::unfold(
         (rx, service, level),
         |(mut rx, svc, lvl)| async move {
@@ -1575,12 +1931,21 @@ async fn logs_stream(
         },
     ));
 
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(25))
+            .text("ping"),
+    )
 }
 
 async fn probe_backend_health(client: &reqwest::Client, port: u16) -> Value {
     let url = format!("http://{HOST}:{port}/health");
-    match client.get(&url).timeout(Duration::from_millis(1500)).send().await {
+    match client
+        .get(&url)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+    {
         Ok(r) => match r.json::<Value>().await {
             Ok(b) => json!({
                 "ok": b.get("ok").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -1603,7 +1968,9 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
     let mut office_bind: BTreeMap<String, console_shared::store::BindingRecord> = BTreeMap::new();
     let mut any_bind: BTreeMap<String, console_shared::store::BindingRecord> = BTreeMap::new();
     for b in &binds {
-        any_bind.entry(b.agent_id.clone()).or_insert_with(|| b.clone());
+        any_bind
+            .entry(b.agent_id.clone())
+            .or_insert_with(|| b.clone());
         if b.purpose == "office" {
             let replace = office_bind
                 .get(&b.agent_id)
@@ -1690,8 +2057,13 @@ async fn agents_list(State(st): State<SupervisorState>) -> Json<Value> {
 fn save_workspaces_cache(st: &SupervisorState, aid: &str, entry: Value) {
     let mut g = st.workspaces_cache.lock().unwrap();
     g.insert(aid.to_string(), entry);
-    let obj: serde_json::Map<String, Value> = g.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let file = st.layout.data_root.join("control").join("agent-workspaces.json");
+    let obj: serde_json::Map<String, Value> =
+        g.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let file = st
+        .layout
+        .data_root
+        .join("control")
+        .join("agent-workspaces.json");
     let _ = write_json_atomic(&file, &Value::Object(obj));
 }
 
@@ -1745,13 +2117,20 @@ async fn agent_workspaces_get(
         .unwrap_or_default();
     if host.trim().is_empty() {
         let bindings = st.store.load_bindings();
-        if let Some(b) = bindings.into_iter().find(|b| b.agent_id == aid && !b.host.trim().is_empty()) {
+        if let Some(b) = bindings
+            .into_iter()
+            .find(|b| b.agent_id == aid && !b.host.trim().is_empty())
+        {
             host = b.host;
         }
     }
 
     // 2. Try live pull from host plugin GET /console/workspaces
-    let host_clean = host.trim().trim_start_matches("http://").trim_start_matches("https://").trim_end_matches('/');
+    let host_clean = host
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
     if !host_clean.is_empty() {
         let url = format!("http://{host_clean}/console/workspaces");
         if let Ok(resp) = st
@@ -1825,7 +2204,9 @@ async fn agent_workspaces_get(
         .into_iter()
         .map(|(ws, mut list)| {
             list.sort_by(|a, b| {
-                b.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0)
+                b.get("updatedAt")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0)
                     .cmp(&a.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0))
             });
             let name = std::path::Path::new(&ws)
@@ -1833,7 +2214,11 @@ async fn agent_workspaces_get(
                 .and_then(|n| n.to_str())
                 .unwrap_or(&ws)
                 .to_string();
-            let max_ts = list.first().and_then(|x| x.get("updatedAt")).and_then(|v| v.as_i64()).unwrap_or(0);
+            let max_ts = list
+                .first()
+                .and_then(|x| x.get("updatedAt"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
             json!({
                 "path": ws,
                 "name": name,
@@ -1852,14 +2237,27 @@ async fn agent_workspaces_get(
 }
 
 async fn agents_upsert(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
-    let mut id = body.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut id = body
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if id.is_empty() {
-        if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(hn) = body
+            .get("hostName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             id = normalize_agent_id(hn);
         }
     }
     if id.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "id 必填" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "id 必填" })),
+        )
+            .into_response();
     }
     if !is_valid_agent_id(&id) {
         return (
@@ -1883,7 +2281,11 @@ async fn agents_upsert(State(st): State<SupervisorState>, Json(body): Json<Value
         body.get("wakeQueueDb").and_then(|v| v.as_str()),
     ) {
         Ok(agent) => Json(json!({ "ok": true, "agent": agent })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -1908,7 +2310,10 @@ async fn agents_delete(
     (code, Json(r)).into_response()
 }
 
-async fn sessions_list(State(st): State<SupervisorState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
+async fn sessions_list(
+    State(st): State<SupervisorState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<Value> {
     let all = st.store.load_sessions();
     let list: Vec<_> = match q.get("agentId") {
         Some(aid) => all.into_iter().filter(|s| &s.agent_id == aid).collect(),
@@ -1918,9 +2323,18 @@ async fn sessions_list(State(st): State<SupervisorState>, Query(q): Query<HashMa
 }
 
 async fn sessions_register(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
-    let mut agent_id = body.get("agentId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let mut agent_id = body
+        .get("agentId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if agent_id.is_empty() {
-        if let Some(hn) = body.get("hostName").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        if let Some(hn) = body
+            .get("hostName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
             agent_id = normalize_agent_id(hn);
         }
     }
@@ -1958,7 +2372,11 @@ async fn sessions_register(State(st): State<SupervisorState>, Json(body): Json<V
         body.get("host").and_then(|v| v.as_str()),
     ) {
         Ok(row) => Json(json!({ "ok": true, "session": row })).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -1968,7 +2386,11 @@ async fn bindings_list(State(st): State<SupervisorState>) -> Json<Value> {
 
 async fn bindings_set(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
     let Some(obj) = body.as_object() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "请求体必须是对象" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "请求体必须是对象" })),
+        )
+            .into_response();
     };
     let agent_id = obj.get("agentId").and_then(|v| v.as_str()).unwrap_or("");
     let purpose = obj.get("purpose").and_then(|v| v.as_str()).unwrap_or("");
@@ -2002,14 +2424,21 @@ async fn bindings_set(State(st): State<SupervisorState>, Json(body): Json<Value>
     let ws_patch = FieldPatch::from_json_field(obj, "workspace");
     let exp_ver = obj.get("expectedVersion").and_then(|v| v.as_i64());
 
-    match st.store.set_binding(agent_id, purpose, session_id, host_patch, ws_patch, exp_ver) {
+    match st
+        .store
+        .set_binding(agent_id, purpose, session_id, host_patch, ws_patch, exp_ver)
+    {
         Ok(Ok(binding)) => Json(json!({ "ok": true, "binding": binding })).into_response(),
         Ok(Err(current)) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "code": "version-conflict", "current": current })),
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -2047,7 +2476,11 @@ async fn bindings_clear(
             Json(json!({ "ok": false, "code": "version-conflict", "current": current })),
         )
             .into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -2081,7 +2514,10 @@ async fn lease_acquire(State(st): State<SupervisorState>, Json(body): Json<Value
     }
     let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("host");
     let pid = body.get("pid").and_then(|v| v.as_u64());
-    let host_name = body.get("hostName").and_then(|v| v.as_str()).map(String::from);
+    let host_name = body
+        .get("hostName")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     let ttl_ms = body.get("ttlMs").and_then(|v| v.as_i64());
     let entry = st.acquire_lease(id, kind, pid, host_name, ttl_ms);
     let (host_count, desktop_count, _) = st.prune_expired_leases();
