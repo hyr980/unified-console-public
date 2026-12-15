@@ -163,14 +163,38 @@ impl GmailSender {
         Ok(&self.token.as_ref().unwrap().0)
     }
 
+    #[allow(dead_code)]
     pub(super) async fn send(&mut self, seq: u64) -> Result<(), String> {
+        self.send_for(seq, "[Dot Office Wake]", "Dot").await
+    }
+
+    /// Send one sequence-only wake mail for a target.
+    ///
+    /// `subject_prefix` is e.g. `[Gemini Office Wake]`; `target_label` is the human label used in
+    /// the fixed body template (never contains message text).
+    pub(super) async fn send_for(
+        &mut self,
+        seq: u64,
+        subject_prefix: &str,
+        _target_id: &str,
+    ) -> Result<(), String> {
         let from = if self.cfg.from.is_empty() {
             String::new()
         } else {
             format!("From: {}\r\n", self.cfg.from)
         };
+        let subject = format!("{} #{}", subject_prefix.trim(), seq);
+        // Keep the historical Dot wording for Dot mails (existing tests/docs depend on it);
+        // other targets get a neutral wording. Neither contains any message text.
+        let body_label = if subject_prefix.trim() == "[Dot Office Wake]" {
+            "Dot office wake signal"
+        } else {
+            "Office wake signal"
+        };
+        let body_line =
+            format!("{body_label} #{seq}. Read details from unified console office.\r\n");
         let raw = URL_SAFE_NO_PAD.encode(format!(
-            "{from}To: {}\r\nSubject: [Dot Office Wake] #{seq}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDot office wake signal #{seq}. Read details from unified console office.\r\n",
+            "{from}To: {}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_line}",
             self.cfg.to
         ));
         let token = self.access_token().await?.to_owned();
@@ -308,6 +332,52 @@ mod tests {
         assert_eq!(sender.send(42).await, Ok(()));
         assert_eq!(tokens.load(Ordering::SeqCst), 2);
         assert_eq!(sends.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    /// 2026-12-15: multi-target subject prefix (Gemini) and neutral body wording.
+    #[tokio::test]
+    async fn send_for_uses_given_subject_prefix_and_no_message_body() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap = captured.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token":"fake","expires_in":3600})) }),
+            )
+            .route(
+                "/send",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        let decoded = String::from_utf8(
+                            URL_SAFE_NO_PAD.decode(body["raw"].as_str().unwrap()).unwrap(),
+                        )
+                        .unwrap();
+                        cap.lock().unwrap().push(decoded);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut sender = GmailSender::with_endpoints(
+            GmailConfig::parse(&cfg(), |_| None).unwrap(),
+            &format!("{base}/token"),
+            &format!("{base}/send"),
+        )
+        .unwrap();
+        sender.client = Client::builder().no_proxy().build().unwrap();
+        assert_eq!(sender.send_for(99, "[Gemini Office Wake]", "gemini").await, Ok(()));
+        let decoded = captured.lock().unwrap()[0].clone();
+        assert!(
+            decoded.contains("Subject: [Gemini Office Wake] #99\r\n"),
+            "gemini subject prefix: {decoded}"
+        );
+        assert!(!decoded.contains("[Dot Office Wake]"), "must not leak dot prefix: {decoded}");
+        assert!(decoded.contains("Office wake signal #99"));
+        assert!(decoded.ends_with("Read details from unified console office.\r\n"));
         server.abort();
     }
 

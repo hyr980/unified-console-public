@@ -1,10 +1,14 @@
-//! Dot persistent wake email queue (`dot-wake-queue.json`), matching `backend/office/dot-wake.js`.
+//! Persistent wake email queues (`dot-wake-queue.json`, matching legacy `backend/office/dot-wake.js`).
 //!   - Default disabled (`enabled = false`); controlled by `dot-wake-config.json` or `OFFICE_DOT_WAKE_ENABLED`.
-//!   - Only structured `to` containing `"dot"` or `"@all"` is enqueued (idempotent by `seq`).
-//!   - Excludes confirm-only (`task.ack`, `task.status` done), echo (`source == "dot"`),
+//!   - Only structured `to` containing the target id or `"@all"` is enqueued (idempotent by `(target, seq)`).
+//!   - Excludes confirm-only (`task.ack`, `task.status` done), echo (`source == target.id`),
 //!     and bili / memory / maintenance messages.
-//!   - Subject format: `[Dot Office Wake] #<seq>` (no raw message text).
+//!   - Subject format: `<subjectPrefix> #<seq>` (no raw message text). Default prefix `[Dot Office Wake]`.
 //!   - One background worker dispatches opted-in mail without waiting on Gmail in the message path.
+//!
+//! ⚠️ 2026-12-15: generalized from Dot-only to multi-target (`targets` list in dot-wake-config.json).
+//!    Backward compatible: a legacy config (no `targets`) yields a single target `dot` using the old
+//!    `to` address, and old queue items without a `target` field are read as target `dot`.
 
 mod gmail;
 
@@ -20,6 +24,15 @@ use std::time::Duration;
 
 pub const DOT_ID: &str = "dot";
 pub const MAX_SENT_HISTORY: usize = 500;
+pub const DEFAULT_SUBJECT_PREFIX_DOT: &str = "[Dot Office Wake]";
+
+/// One wake target from `dot-wake-config.json`'s optional `targets` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeTarget {
+    pub id: String,
+    pub to: String,
+    pub subject_prefix: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DotWakeClass {
@@ -66,7 +79,10 @@ fn is_excluded_source_or_type(msg: &Value) -> bool {
 }
 
 /// Pure classification matching `classifyDotWake` in `backend/office/dot-wake.js`.
-pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
+///
+/// 2026-12-15: generalized to any target id (`classify_dot_wake_for`). Keep the old
+/// `classify_dot_wake` wrapper for `dot` so existing callers/tests stay unchanged.
+pub fn classify_dot_wake_for(msg: &Value, target_id: &str) -> DotWakeClass {
     let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
     if seq == 0 {
         return DotWakeClass::Skip {
@@ -78,7 +94,7 @@ pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
             reason: "confirm-only",
         };
     }
-    if msg.get("source").and_then(|v| v.as_str()) == Some(DOT_ID) {
+    if msg.get("source").and_then(|v| v.as_str()) == Some(target_id) {
         return DotWakeClass::Skip { reason: "echo" };
     }
     if is_excluded_source_or_type(msg) {
@@ -88,14 +104,14 @@ pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
     }
     let Some(to) = msg.get("to").and_then(|v| v.as_array()) else {
         return DotWakeClass::Skip {
-            reason: "not-addressed-to-dot",
+            reason: "not-addressed-to-target",
         };
     };
-    let has_direct = to.iter().any(|x| x.as_str() == Some(DOT_ID));
+    let has_direct = to.iter().any(|x| x.as_str() == Some(target_id));
     let has_all = to.iter().any(|x| x.as_str() == Some("@all"));
     if !has_direct && !has_all {
         return DotWakeClass::Skip {
-            reason: "not-addressed-to-dot",
+            reason: "not-addressed-to-target",
         };
     }
     let kind = if has_all && !has_direct {
@@ -106,10 +122,19 @@ pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
     DotWakeClass::Wake { kind }
 }
 
+/// Backward-compatible wrapper: classify for the `dot` target.
+pub fn classify_dot_wake(msg: &Value) -> DotWakeClass {
+    classify_dot_wake_for(msg, DOT_ID)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DotWakeItem {
     pub seq: u64,
+    /// Target member id. 2026-12-15 (multi-target). Old queue files lack this field:
+    /// empty string is treated as `dot` (see `item_target`).
+    #[serde(default)]
+    pub target: String,
     #[serde(default)]
     pub msg_id: String,
     #[serde(default)]
@@ -128,6 +153,17 @@ pub struct DotWakeItem {
     pub sent_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gmail_message_id: String,
+}
+
+impl DotWakeItem {
+    /// Effective target id (legacy items without target are dot's).
+    pub fn target_id(&self) -> &str {
+        if self.target.is_empty() {
+            DOT_ID
+        } else {
+            &self.target
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -164,9 +200,91 @@ impl DotWakeQueue {
         }
     }
 
-    fn load_config(&self) -> (bool, Option<GmailConfig>) {
-        let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
-        let enabled = if let Ok(ev) = std::env::var("OFFICE_DOT_WAKE_ENABLED") {
+    /// Resolve the effective target list from config.
+    ///
+    /// - If `targets` is a non-empty array: each entry `{id, to, subjectPrefix?}`. Entries with
+    ///   empty id/to are skipped; duplicate ids keep the first.
+    /// - Otherwise: legacy single-target config ⇒ one target `dot` using `to` +
+    ///   `[Dot Office Wake]` prefix (so old dot-wake-config.json keeps working unchanged).
+    ///
+    /// Per-target GmailConfig: reused OAuth credentials (clientId/secret/refreshToken/from/proxy)
+    /// from the top level; `to` comes from the target entry (with optional per-target `from`
+    /// override, else top-level `from`).
+    fn load_targets(&self, cfg: &Value) -> Vec<(WakeTarget, Option<GmailConfig>)> {
+        let env = |key: &str| std::env::var(key).ok();
+        let mut out: Vec<(WakeTarget, Option<GmailConfig>)> = Vec::new();
+        if let Some(arr) = cfg.get("targets").and_then(|v| v.as_array()) {
+            for t in arr {
+                let id = t
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let to = t
+                    .get("to")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if id.is_empty() || to.is_empty() {
+                    continue;
+                }
+                if out.iter().any(|(x, _)| x.id == id) {
+                    continue;
+                }
+                let subject_prefix = t
+                    .get("subjectPrefix")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| default_subject_prefix(id));
+                // Build a per-target config view merging the shared OAuth credentials.
+                let mut merged = cfg.clone();
+                if let Some(obj) = merged.as_object_mut() {
+                    obj.insert("to".into(), json!(to));
+                    if let Some(from) = t.get("from").and_then(|v| v.as_str()) {
+                        obj.insert("from".into(), json!(from));
+                    }
+                }
+                let gmail = GmailConfig::parse(&merged, env);
+                out.push((
+                    WakeTarget {
+                        id: id.to_string(),
+                        to: to.to_string(),
+                        subject_prefix,
+                    },
+                    gmail,
+                ));
+            }
+            // If `targets` was present but yielded nothing usable, fall through to legacy detection
+            // only when there's also a legacy `to`.
+        }
+        if out.is_empty() {
+            // Legacy single-target config (no usable `targets`): keep the historical Dot behavior.
+            // `to` may be empty here — enqueue/classification never needed it (only GmailConfig
+            // parsing does, and that returns None when `to` is not a valid mailbox).
+            let legacy_to = cfg
+                .get("to")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gmail = GmailConfig::parse(cfg, env);
+            out.push((
+                WakeTarget {
+                    id: DOT_ID.to_string(),
+                    to: legacy_to,
+                    subject_prefix: DEFAULT_SUBJECT_PREFIX_DOT.to_string(),
+                },
+                gmail,
+            ));
+        }
+        out
+    }
+
+    /// Effective enabled flag: env OFFICE_DOT_WAKE_ENABLED overrides config `enabled`.
+    fn load_enabled(&self, cfg: &Value) -> bool {
+        if let Ok(ev) = std::env::var("OFFICE_DOT_WAKE_ENABLED") {
             matches!(
                 ev.trim().to_ascii_lowercase().as_str(),
                 "1" | "true" | "yes" | "on"
@@ -175,11 +293,21 @@ impl DotWakeQueue {
             cfg.get("enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
+        }
+    }
+
+    /// Legacy helper retained for tests: returns `(enabled, first/target config)`.
+    #[allow(dead_code)]
+    fn load_config(&self) -> (bool, Option<GmailConfig>) {
+        let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
+        let enabled = self.load_enabled(&cfg);
+        let targets = self.load_targets(&cfg);
+        // First target's GmailConfig (or parse legacy top-level view when no targets resolved).
+        let cfg_for_status = match targets.into_iter().next() {
+            Some((_, g)) => g,
+            None => GmailConfig::parse(&cfg, |key| std::env::var(key).ok()),
         };
-        (
-            enabled,
-            GmailConfig::parse(&cfg, |key| std::env::var(key).ok()),
-        )
+        (enabled, cfg_for_status)
     }
 
     fn save_locked(&self, list: &mut Vec<DotWakeItem>) -> std::io::Result<()> {
@@ -204,75 +332,125 @@ impl DotWakeQueue {
         Ok(())
     }
 
-    /// Synchronously enqueue a ledgered message for Dot wake (idempotent by `seq`).
-    /// Does not make network calls on the office message path.
+    /// Synchronously enqueue a ledgered message for every matching wake target
+    /// (idempotent by `(target, seq)`). Does not make network calls on the office message path.
+    ///
+    /// Returns a summary value: `{ "queued": true, "targets": [...], ... }` when at least one
+    /// target queued; otherwise the skip reason (kept backward-compatible for callers that only
+    /// log/inspect it).
     pub fn enqueue(&self, msg: &Value) -> Value {
-        let (enabled, _) = self.load_config();
+        let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
+        let enabled = self.load_enabled(&cfg);
         if !enabled {
             return json!({ "queued": false, "reason": "disabled" });
         }
         if !self.queue_readable {
             return json!({ "queued": false, "reason": "queue-read-failed" });
         }
-        let kind = match classify_dot_wake(msg) {
-            DotWakeClass::Wake { kind } => kind,
-            DotWakeClass::Skip { reason } => return json!({ "queued": false, "reason": reason }),
-        };
+        let targets = self.load_targets(&cfg);
+        if targets.is_empty() {
+            return json!({ "queued": false, "reason": "no-targets-configured" });
+        }
         let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
         let mut g = self.items.lock().unwrap();
-        if let Some(ex) = g.iter().find(|i| i.seq == seq) {
-            return json!({
-                "queued": false,
-                "duplicate": true,
-                "seq": seq,
-                "kind": ex.kind,
-                "reason": "duplicate-seq",
-            });
+        let mut queued_ids: Vec<String> = Vec::new();
+        let mut queued_kinds: Vec<(String, String)> = Vec::new();
+        let mut saw_wake = false;
+        let mut last_skip = "not-addressed-to-target";
+        for (t, _) in &targets {
+            let kind = match classify_dot_wake_for(msg, &t.id) {
+                DotWakeClass::Wake { kind } => kind,
+                DotWakeClass::Skip { reason } => {
+                    last_skip = reason;
+                    continue;
+                }
+            };
+            saw_wake = true;
+            if g.iter().any(|i| i.seq == seq && i.target_id() == t.id) {
+                continue; // duplicate for this target
+            }
+            let entry = DotWakeItem {
+                seq,
+                target: t.id.clone(),
+                msg_id: msg
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                source: msg
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                kind: kind.to_string(),
+                status: "pending".to_string(),
+                attempts: 0,
+                next_retry_at: 0,
+                last_error: String::new(),
+                created_at: Utc::now().to_rfc3339(),
+                sent_at: String::new(),
+                gmail_message_id: String::new(),
+            };
+            g.push(entry);
+            queued_ids.push(t.id.clone());
+            queued_kinds.push((t.id.clone(), kind.to_string()));
         }
-        let entry = DotWakeItem {
-            seq,
-            msg_id: msg
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            source: msg
-                .get("source")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string(),
-            kind: kind.to_string(),
-            status: "pending".to_string(),
-            attempts: 0,
-            next_retry_at: 0,
-            last_error: String::new(),
-            created_at: Utc::now().to_rfc3339(),
-            sent_at: String::new(),
-            gmail_message_id: String::new(),
-        };
-        g.push(entry);
+        if queued_ids.is_empty() {
+            if saw_wake {
+                // 已经给这些目标入过队了 → duplicate
+                return json!({
+                    "queued": false,
+                    "duplicate": true,
+                    "seq": seq,
+                    "reason": "duplicate-seq",
+                });
+            }
+            return json!({ "queued": false, "reason": last_skip });
+        }
         if self.save_locked(&mut g).is_err() {
-            g.pop();
+            // Roll back the entries we just pushed.
+            let n = queued_ids.len();
+            let len = g.len();
+            g.truncate(len - n);
             *self.last_error.lock().unwrap() = "queue-write-failed".into();
             return json!({ "queued": false, "reason": "queue-write-failed" });
         }
-        json!({ "queued": true, "seq": seq, "kind": kind })
+        json!({
+            "queued": true,
+            "seq": seq,
+            // Backward-compatible top-level "kind" (first queued target) for legacy callers/tests.
+            "kind": queued_kinds.first().map(|(_, k)| k.clone()).unwrap_or_default(),
+            "targets": queued_ids,
+            "kinds": queued_kinds.into_iter().map(|(t, k)| json!({"target": t, "kind": k})).collect::<Vec<_>>(),
+        })
     }
 
-    fn next_due(&self, now: i64) -> Option<u64> {
+    fn next_due(&self, now: i64) -> Option<(String, u64)> {
         self.items
             .lock()
             .unwrap()
             .iter()
             .find(|item| item.seq > 0 && item.status == "pending" && item.next_retry_at <= now)
-            .map(|item| item.seq)
+            .map(|item| (item.target_id().to_string(), item.seq))
     }
 
-    fn record_attempt(&self, seq: u64, now: i64, result: Result<(), String>) -> bool {
+    /// Legacy single-target lookup (dot) retained for tests.
+    #[allow(dead_code)]
+    fn next_due_seq(&self, now: i64) -> Option<u64> {
+        self.next_due(now).map(|(_, seq)| seq)
+    }
+
+    fn record_attempt(
+        &self,
+        target: &str,
+        seq: u64,
+        now: i64,
+        result: Result<(), String>,
+    ) -> bool {
         let mut items = self.items.lock().unwrap();
         if let Some(item) = items
             .iter_mut()
-            .find(|i| i.seq == seq && i.status == "pending")
+            .find(|i| i.seq == seq && i.target_id() == target && i.status == "pending")
         {
             let mut last_error = self.last_error.lock().unwrap();
             match result {
@@ -316,7 +494,9 @@ impl DotWakeQueue {
             }
             let mut ticker = tokio::time::interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            let mut sender: Option<GmailSender> = None;
+            // Per-target sender cache keyed by target id.
+            let mut senders: std::collections::HashMap<String, GmailSender> =
+                std::collections::HashMap::new();
             let mut persist_pending = false;
             loop {
                 ticker.tick().await;
@@ -331,48 +511,98 @@ impl DotWakeQueue {
                         error.clear();
                     }
                 }
-                let (enabled, cfg) = queue.load_config();
+                let cfg = read_json_value(&queue.config_path).unwrap_or_else(|| json!({}));
+                let enabled = queue.load_enabled(&cfg);
                 if !enabled {
-                    sender = None;
+                    senders.clear();
                     continue;
                 }
-                let Some(seq) = queue.next_due(Utc::now().timestamp_millis()) else {
+                let Some((target_id, seq)) = queue.next_due(Utc::now().timestamp_millis()) else {
                     continue;
                 };
-                let Some(cfg) = cfg else {
-                    sender = None;
+                let targets = queue.load_targets(&cfg);
+                let Some((t, gmail_cfg)) = targets.into_iter().find(|(t, _)| t.id == target_id)
+                else {
+                    // Target no longer configured (config hot-edited). Leave item pending.
+                    *queue.last_error.lock().unwrap() =
+                        format!("target-not-configured:{target_id}");
+                    continue;
+                };
+                let Some(gmail_cfg) = gmail_cfg else {
+                    senders.remove(&target_id);
                     *queue.last_error.lock().unwrap() = "gmail-missing-or-invalid-config".into();
                     continue;
                 };
-                let result = if sender.as_ref().is_some_and(|s| s.matches(&cfg)) {
-                    sender.as_mut().unwrap().send(seq).await
+                let subject_prefix = t.subject_prefix.clone();
+                let result = if senders
+                    .get(&target_id)
+                    .is_some_and(|s| s.matches(&gmail_cfg))
+                {
+                    senders
+                        .get_mut(&target_id)
+                        .unwrap()
+                        .send_for(seq, &subject_prefix, &target_id)
+                        .await
                 } else {
-                    match make_sender(cfg) {
-                        Ok(next) => sender.insert(next).send(seq).await,
+                    match make_sender(gmail_cfg) {
+                        Ok(mut next) => {
+                            let r = next.send_for(seq, &subject_prefix, &target_id).await;
+                            senders.insert(target_id.clone(), next);
+                            r
+                        }
                         Err(code) => {
-                            sender = None;
+                            senders.remove(&target_id);
                             Err(code)
                         }
                     }
                 };
-                persist_pending = !queue.record_attempt(seq, Utc::now().timestamp_millis(), result);
+                persist_pending =
+                    !queue.record_attempt(&target_id, seq, Utc::now().timestamp_millis(), result);
             }
         })
     }
 
     pub fn get_status(&self) -> Value {
-        let (enabled, cfg) = self.load_config();
+        let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
+        let enabled = self.load_enabled(&cfg);
+        let targets = self.load_targets(&cfg);
         let g = self.items.lock().unwrap();
         let pending_count = g.iter().filter(|i| i.status == "pending").count();
         let sent_count = g.iter().filter(|i| i.status == "sent").count();
+        let configured = targets.iter().any(|(_, g)| g.is_some());
+        let targets_json: Vec<Value> = targets
+            .iter()
+            .map(|(t, g)| {
+                json!({
+                    "id": t.id,
+                    "configured": g.is_some(),
+                    "subjectPrefix": t.subject_prefix,
+                })
+            })
+            .collect();
         json!({
             "enabled": enabled,
-            "configured": cfg.is_some(),
+            "configured": configured,
             "pendingCount": pending_count,
             "sentCount": sent_count,
             "lastError": self.last_error.lock().unwrap().clone(),
+            "targets": targets_json,
         })
     }
+}
+
+/// Default subject prefix for a target id: `dot` keeps the historical label; others get
+/// `[<CapitalizedId> Office Wake]` (e.g. gemini → `[Gemini Office Wake]`).
+pub fn default_subject_prefix(target_id: &str) -> String {
+    if target_id == DOT_ID {
+        return DEFAULT_SUBJECT_PREFIX_DOT.to_string();
+    }
+    let mut chars = target_id.chars();
+    let cap = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    format!("[{cap} Office Wake]")
 }
 
 #[cfg(test)]
@@ -393,15 +623,15 @@ mod tests {
         )
         .unwrap();
         let q = DotWakeQueue::new(dir.clone());
-        assert_eq!(q.next_due(100), Some(5));
-        assert!(q.record_attempt(5, 100, Err("gmail-http-429".into())));
+        assert_eq!(q.next_due_seq(100), Some(5));
+        assert!(q.record_attempt("dot", 5, 100, Err("gmail-http-429".into())));
         let q = DotWakeQueue::new(dir.clone());
-        assert_eq!(q.next_due(5099), None);
-        assert_eq!(q.next_due(5100), Some(5));
-        assert!(q.record_attempt(5, 5100, Ok(())));
+        assert_eq!(q.next_due_seq(5099), None);
+        assert_eq!(q.next_due_seq(5100), Some(5));
+        assert!(q.record_attempt("dot", 5, 5100, Ok(())));
         let q = DotWakeQueue::new(dir);
         assert_eq!(q.get_status()["sentCount"], 2);
-        assert_eq!(q.next_due(i64::MAX), None);
+        assert_eq!(q.next_due_seq(i64::MAX), None);
         assert_eq!(q.items.lock().unwrap()[0].gmail_message_id, "legacy");
     }
 
@@ -433,5 +663,70 @@ mod tests {
         assert_eq!(q.enqueue(&ack)["reason"], "confirm-only");
         let bili = json!({ "seq": 9, "id": "bili-9", "source": "system", "type": "chat.message", "to": ["dot"], "data": {} });
         assert_eq!(q.enqueue(&bili)["reason"], "excluded-source-or-type");
+    }
+
+    /// 2026-12-15: multi-target config enqueues by target and keeps targets isolated.
+    #[test]
+    fn multi_target_config_classifies_per_target() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_json_atomic(
+            &dir.join("dot-wake-config.json"),
+            &json!({
+                "enabled": true,
+                "oauth": { "clientId": "cid", "clientSecret": "sec", "refreshToken": "rt" },
+                "from": "sender@example.test",
+                "targets": [
+                    { "id": "dot", "to": "dot@example.test" },
+                    { "id": "gemini", "to": "boss@example.test", "subjectPrefix": "[Gemini Office Wake]" }
+                ]
+            }),
+        )
+        .unwrap();
+        let q = DotWakeQueue::new(dir.clone());
+
+        // To gemini only → only gemini queued
+        let m1 = json!({"seq": 21, "id": "m21", "source": "fish", "type": "chat.message", "to": ["gemini"], "data": {}});
+        let r1 = q.enqueue(&m1);
+        assert_eq!(r1["queued"], true, "{r1}");
+        assert_eq!(r1["targets"], json!(["gemini"]));
+        assert_eq!(r1["kind"], "direct");
+        let q2 = DotWakeQueue::new(dir.clone());
+        let items = q2.items.lock().unwrap().clone();
+        assert!(items.iter().any(|i| i.seq == 21 && i.target == "gemini"));
+        assert!(!items.iter().any(|i| i.seq == 21 && i.target_id() == "dot"));
+
+        // Same seq to dot only → dot queued separately (idempotency is per (target, seq))
+        let m2 = json!({"seq": 21, "id": "m21b", "source": "fish", "type": "chat.message", "to": ["dot"], "data": {}});
+        let r2 = q.enqueue(&m2);
+        assert_eq!(r2["queued"], true, "{r2}");
+        assert_eq!(r2["targets"], json!(["dot"]));
+
+        // @all → both queued
+        let m3 = json!({"seq": 22, "id": "m22", "source": "fish", "type": "chat.message", "to": ["@all"], "data": {}});
+        let r3 = q.enqueue(&m3);
+        assert_eq!(r3["queued"], true, "{r3}");
+        let mut ts: Vec<String> = serde_json::from_value(r3["targets"].clone()).unwrap();
+        ts.sort();
+        assert_eq!(ts, vec!["dot", "gemini"]);
+
+        // echo protection: source == gemini → gemini not queued
+        let m4 = json!({"seq": 23, "id": "m23", "source": "gemini", "type": "chat.message", "to": ["gemini"], "data": {}});
+        let r4 = q.enqueue(&m4);
+        assert_eq!(r4["queued"], false, "{r4}");
+
+        // legacy config (no targets) → only dot is ever queued; gemini message is skipped
+        let dir2 = TempDir::new().unwrap();
+        write_json_atomic(&dir2.path().join("dot-wake-config.json"), &json!({"enabled": true})).unwrap();
+        let qleg = DotWakeQueue::new(dir2.path().to_path_buf());
+        let rg = qleg.enqueue(&m1);
+        assert_eq!(rg["queued"], false, "legacy single-target config must not wake gemini: {rg}");
+    }
+
+    #[test]
+    fn subject_prefix_defaults() {
+        assert_eq!(default_subject_prefix("dot"), "[Dot Office Wake]");
+        assert_eq!(default_subject_prefix("gemini"), "[Gemini Office Wake]");
+        assert_eq!(default_subject_prefix("alice"), "[Alice Office Wake]");
     }
 }

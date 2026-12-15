@@ -10,7 +10,7 @@
 //! rewrites Bilibili `note`/`imUnread` fields).
 
 use crate::data::OfficeDataLayer;
-use crate::dot_wake::{DotWakeQueue, DOT_ID};
+use crate::dot_wake::DotWakeQueue;
 use chrono::DateTime;
 use console_shared::store::ControlStore;
 use console_shared::wake::{
@@ -309,9 +309,9 @@ pub async fn deliver_to_target(
     push_timeout_ms: u64,
     internal_token: &str,
 ) -> DeliverTargetOutcome {
-    if target_id == DOT_ID {
-        let _ = dot_wake.enqueue(msg);
-    }
+    // 2026-12-15: multi-target. Previously only `dot` enqueued; now every deliver_to_target
+    // attempt calls `enqueue`, which classifies per configured target (legacy config = dot only).
+    let _ = dot_wake.enqueue(msg);
 
     let store = ControlStore::new(&dl.control_data_root);
     let (host, _, _) = pick_host(dl, target_id);
