@@ -26,7 +26,7 @@ Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [Rea
 | 第一次用，想跑通一条办公室消息 | [第一次协作](docs/第一次协作.md) |
 | 想看安装包怎么用、插件怎么接 | [安装版使用说明](scripts/bundle/README-安装包.txt) · [随包宿主接入说明](host/安装包接入说明.md) |
 | 已经在用任意 stdio MCP 宿主（L1 零代码即连） | [通用与三宿主模板](docs/4.0接入候选/README.md) · [宿主接入](docs/host-and-remote.md) |
-| 想让远程 Dot 收消息或被邮件唤醒 | [Dot 接入与 Gmail 唤醒](docs/dot-remote-wake.md) |
+| 想让远程成员（Dot、Gemini）收办公室消息或被邮件唤醒 | [远程成员邮件唤醒配置](docs/remote-member-wake.md) |
 | 想给一种新宿主写插件 | [插件作者教程](docs/4.0插件标准包/新宿主接入指南.md) |
 
 已有旧版在用，先看[迁移与回退](docs/rust-integration.md)，不要让两版共写同一份数据。

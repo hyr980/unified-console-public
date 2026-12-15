@@ -12,6 +12,6 @@
 | 给任意新宿主写适配器（L1 → L2 → L3） | [新宿主接入指南](新宿主接入指南.md) |
 | 查接口字段、租约生命周期与回执口径 | [接入契约](接入契约.md) |
 | 在独立实例验证 | [验收清单](验收清单.md) |
-| 接 Dot 一类远程成员 | [Dot 接入与 Gmail 唤醒](../dot-remote-wake.md) |
+| 接 Dot、Gemini 这类远程成员 | [远程成员邮件唤醒配置](../remote-member-wake.md) |
 
 主动调用使用 `console-mcp.exe`（stdio），用 `tools/list` 与 `console_catalog` 发现能力。`tools/list` 默认返回瘦目录：常驻工具带完整 `inputSchema`，其余只给摘要与参数名，完整 schema 用 `tool_schema({name})` 按需查 —— 这套机制在服务端实现，宿主不需要自己的懒加载插件。消化 / 做梦这类维护任务不在 MCP 工具里，由宿主插件在独立的 `maintenance` 绑定会话中执行。HTTP 接口只用于受信的本机接入，不要把控制面、回调或内部凭据暴露到公网。

@@ -40,7 +40,7 @@
 - **状态回显**：`/api/state` 的 `dotWake` 原有 `enabled/configured/pendingCount/sentCount/lastError` 不变，新增 `targets: [{ id, configured, subjectPrefix }]`。
 - **桌面端保存设置不冲掉 `targets`**（`desktop/src-tauri/src/lib.rs` `write_dot_wake_config`）：设置页只提交旧 6 字段，写入前读取现有文件、保留 payload 里没有的字段（`targets` 等）。
 - 实测：`fish → gemini`（seq 1419）只入队 `gemini` 一条并 `sent`；`fish → dot`（seq 1420）只入队 `dot` 一条并 `sent`。
-- 相关文档：[docs/dot-remote-wake.md](docs/dot-remote-wake.md)（多目标示例与主题分类）、[05-宿主插件与远程接入](docs/设计文档/05-宿主插件与远程接入.md)。
+- 相关文档：[docs/remote-member-wake.md](docs/remote-member-wake.md)（远程成员邮件唤醒配置、多目标示例与主题分类）、[05-宿主插件与远程接入](docs/设计文档/05-宿主插件与远程接入.md)。
 
 ### 桌面端：办公室称呼字段修正
 
