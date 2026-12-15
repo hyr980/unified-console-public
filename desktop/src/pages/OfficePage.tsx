@@ -2323,7 +2323,7 @@ export function OfficePage({
                         <button
                           className="icon-btn"
                           style={{ width: 22, height: 22 }}
-                          title="配置 Dot 邮件唤醒"
+                          title="远程成员邮件唤醒"
                           onClick={onOpenDotWakeSettings}
                         >
                           <Settings size={12} />

@@ -515,7 +515,7 @@ export function SettingsPage({
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
             <Mail size={14} strokeWidth={1.8} color="var(--text-secondary)" />
-            <span id="uc-sw-dotwake" style={{ fontSize: 14, fontWeight: 600 }}>Dot 邮件唤醒</span>
+            <span id="uc-sw-dotwake" style={{ fontSize: 14, fontWeight: 600 }}>远程成员邮件唤醒</span>
             <span className={`status-dot ${draft.dotWake.enabled ? 'online' : ''}`} />
           </div>
           <button
