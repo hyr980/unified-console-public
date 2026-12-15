@@ -59,7 +59,7 @@ flowchart TB
         subgraph P_OFFICE["进程: console-office (:8787)"]
             OFFICE["办公室桥接 Axum HTTP<br/>/api/call /api/message /api/state /api/alive (SSE)<br/>15s 任务超时巡检 + 按目标并发防重占位"]
             DOT_W["DotWakeQueue 后台 Worker<br/>(dot_wake/gmail.rs, 1s 轮询)"]
-            OFFICE -->|"同步入队 (to 含 dot/@all)"| DOT_W
+            OFFICE -->|"同步入队 (按 targets 匹配 target.id/@all)"| DOT_W
         end
 
         subgraph P_MEM["进程: console-memory (:19391)"]
@@ -88,10 +88,10 @@ flowchart TB
     subgraph P_EXT["外部服务与远程成员"]
         direction TB
         GMAIL_API["Google OAuth2 + Gmail API<br/>(HTTPS send, 仅含 seq 门铃)"]
-        DOT_REMOTE["远程成员: Dot (云端)<br/>收件触发/定时补读"]
+        DOT_REMOTE["远程成员: Dot / Gemini 等 (云端)<br/>按主题前缀监听触发/定时补读"]
         BILI_UP["B 站 Web / IM API (HTTPS native-tls)"]
         DY_CLI["douyin-open-cli 外部子进程"]
-        GMAIL_API -.->|"门铃邮件 [Dot Office Wake] #seq"| DOT_REMOTE
+        GMAIL_API -.->|"门铃邮件 [前缀] #seq"| DOT_REMOTE
     end
 
     %% ==================== 6. 本地存储边界 ====================

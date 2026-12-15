@@ -3,7 +3,7 @@ sequenceDiagram
     participant Host as 宿主 / console-mcp
     participant UC as UC.exe (Tauri)
     participant Sup as console-supervisor (:19395)
-    participant Svc as office / memory / bili (/ douyin)
+    participant Svc as office / memory / git (/ bili / douyin)
     participant Disk as control/internal.token
 
     alt 宿主先启动
@@ -11,7 +11,7 @@ sequenceDiagram
         alt 控制面未运行
             Host->>Sup: spawn console-supervisor (CREATE_NO_WINDOW)
             Sup->>Disk: mint_internal_token() (O_EXCL 原子创建或复用)
-            Sup->>Svc: 并行 spawn office / memory / bili (注入固定 *_DATA_DIR 与 token)
+            Sup->>Svc: 并行 spawn office / memory / git (注入固定 *_DATA_DIR 与 token；bili/douyin 默认关闭)
             Sup->>Svc: 轮询 GET /health 校验 service 与 dataRoot (≤15s)
         end
         loop 每 15s

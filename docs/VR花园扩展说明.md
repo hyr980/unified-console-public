@@ -170,7 +170,6 @@ Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 Set-Location ../../../
 cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
 
-# 4. 编译桌面端开发版 UC.exe（必须带 custom-protocol，不打安装包）
-npm --prefix desktop run tauri:build
-Copy-Item desktop/src-tauri/target/release/uc-desktop.exe UC.exe -Force
+# 4. 编译桌面端开发版 UC.exe（自动同步到仓库根目录 UC.exe）
+npm run build:tauri
 ```

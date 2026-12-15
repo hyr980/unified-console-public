@@ -16,7 +16,7 @@ sequenceDiagram
 
     par 目标为 Codex (已登记 wakeQueueDb + session_id)
         Office->>Ctrl: 读 bindings.json & agents.json
-        Office->>CodexDB: SQLite INSERT INTO queued_items (仅 seq/eventId)
+        Office->>CodexDB: SQLite INSERT INTO queued_items (完整 nudge 文本 + eventId/msgId/seq/threadId，不含聊天正文)
         alt 直写失败
             Office->>Plugin: 回退 HTTP POST /console/wake (404/405 再退 /dsh-office/wake)
         end
@@ -24,9 +24,9 @@ sequenceDiagram
         Office->>Ctrl: pick_host() 比对 binding/成员卡/控制面时间戳
         Office->>Plugin: HTTP POST /console/wake (+x-console-internal, 8s 超时)
         Plugin-->>Office: { ok: true, sessionId }
-    and 目标为 Dot (to 含 "dot" 或 "@all")
+    and 目标为远程成员 (按 targets 匹配 target.id 或 "@all")
         Office->>DotW: dot_wake.enqueue(msg) 同步落盘 dot-wake-queue.json
-        Note right of DotW: 1s Worker 异步换 OAuth Token<br/>发 [Dot Office Wake] #seq<br/>失败退避 5s/15s/60s/300s
+        Note right of DotW: 1s Worker 异步换 OAuth Token<br/>发 [<subjectPrefix>] #seq (如 Dot / Gemini)<br/>按 (target, seq) 去重，失败退避 5s/15s/60s/300s
     end
 
     alt 某目标唤醒失败
