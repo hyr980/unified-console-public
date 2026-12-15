@@ -264,6 +264,8 @@ export interface DotWakeSettings {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
+  /** True when dot-wake-config.json defines multi-target `targets` (UI hint only, not persisted). */
+  hasTargets?: boolean;
 }
 
 // ── Git 板块（2026-12-09 重做：多仓库无限画布）──────────────────────────────

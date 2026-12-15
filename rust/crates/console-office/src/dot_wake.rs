@@ -231,13 +231,14 @@ impl DotWakeQueue {
                 if out.iter().any(|(x, _)| x.id == id) {
                     continue;
                 }
-                let subject_prefix = t
-                    .get("subjectPrefix")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| default_subject_prefix(id));
+                let clean_prefix = sanitize_subject_prefix(
+                    t.get("subjectPrefix").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+                let subject_prefix = if clean_prefix.is_empty() {
+                    default_subject_prefix(id)
+                } else {
+                    clean_prefix
+                };
                 // Build a per-target config view merging the shared OAuth credentials.
                 let mut merged = cfg.clone();
                 if let Some(obj) = merged.as_object_mut() {
@@ -523,14 +524,27 @@ impl DotWakeQueue {
                 let targets = queue.load_targets(&cfg);
                 let Some((t, gmail_cfg)) = targets.into_iter().find(|(t, _)| t.id == target_id)
                 else {
-                    // Target no longer configured (config hot-edited). Leave item pending.
-                    *queue.last_error.lock().unwrap() =
-                        format!("target-not-configured:{target_id}");
+                    // Target no longer configured (config hot-edited). Back off so healthy targets are not starved.
+                    if !queue.record_attempt(
+                        &target_id,
+                        seq,
+                        Utc::now().timestamp_millis(),
+                        Err(format!("target-not-configured:{target_id}")),
+                    ) {
+                        persist_pending = true;
+                    }
                     continue;
                 };
                 let Some(gmail_cfg) = gmail_cfg else {
                     senders.remove(&target_id);
-                    *queue.last_error.lock().unwrap() = "gmail-missing-or-invalid-config".into();
+                    if !queue.record_attempt(
+                        &target_id,
+                        seq,
+                        Utc::now().timestamp_millis(),
+                        Err("gmail-missing-or-invalid-config".into()),
+                    ) {
+                        persist_pending = true;
+                    }
                     continue;
                 };
                 let subject_prefix = t.subject_prefix.clone();
@@ -593,7 +607,17 @@ impl DotWakeQueue {
 
 /// Default subject prefix for a target id: `dot` keeps the historical label; others get
 /// `[<CapitalizedId> Office Wake]` (e.g. gemini → `[Gemini Office Wake]`).
-pub fn default_subject_prefix(target_id: &str) -> String {
+pub(super) fn sanitize_subject_prefix(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect()
+}
+
+fn default_subject_prefix(target_id: &str) -> String {
     if target_id == DOT_ID {
         return DEFAULT_SUBJECT_PREFIX_DOT.to_string();
     }
@@ -728,5 +752,41 @@ mod tests {
         assert_eq!(default_subject_prefix("dot"), "[Dot Office Wake]");
         assert_eq!(default_subject_prefix("gemini"), "[Gemini Office Wake]");
         assert_eq!(default_subject_prefix("alice"), "[Alice Office Wake]");
+    }
+
+    #[test]
+    fn subject_prefix_strips_control_chars_and_truncates() {
+        let dirty = format!("  [Test]\r\nBcc: evil@x.test\x00 {}  ", "a".repeat(100));
+        let clean = sanitize_subject_prefix(&dirty);
+        assert!(!clean.contains('\r') && !clean.contains('\n') && !clean.contains('\0'));
+        assert!(clean.chars().count() <= 80);
+    }
+
+    #[test]
+    fn head_of_line_failure_backs_off_so_healthy_target_can_send() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_json_atomic(
+            &dir.join("dot-wake-config.json"),
+            &json!({
+                "enabled": true,
+                "oauth": { "clientId": "cid", "clientSecret": "sec", "refreshToken": "rt" },
+                "from": "sender@example.test",
+                "targets": [
+                    { "id": "broken", "to": "broken@example.test" },
+                    { "id": "gemini", "to": "gemini@example.test" }
+                ]
+            }),
+        )
+        .unwrap();
+        let q = DotWakeQueue::new(dir);
+        q.enqueue(&json!({"seq": 30, "id": "m30", "source": "fish", "type": "chat.message", "to": ["broken"], "data": {}}));
+        q.enqueue(&json!({"seq": 31, "id": "m31", "source": "fish", "type": "chat.message", "to": ["gemini"], "data": {}}));
+
+        let now = 1_000_000;
+        assert_eq!(q.next_due(now), Some(("broken".to_string(), 30)));
+        assert!(q.record_attempt("broken", 30, now, Err("target-not-configured:broken".into())));
+        // Broken head is now backed off, so healthy target `gemini` is picked immediately.
+        assert_eq!(q.next_due(now + 100), Some(("gemini".to_string(), 31)));
     }
 }

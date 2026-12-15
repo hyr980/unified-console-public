@@ -1389,6 +1389,9 @@ export function OfficePage({
                       title="引用回复"
                       onClick={() => {
                         setQuoteMsg(m);
+                        if (!m.isBoss && m.source && m.source !== 'boss' && m.source !== 'system' && m.source !== 'user') {
+                          setRecipients([m.source]);
+                        }
                         // ⚠️ 2026-12-09：引用后把焦点送回输入框，
                         // 原先点了没反馈且焦点留在按钮上，用户得自己再点一次输入框才能打字。
                         window.requestAnimationFrame(() => composerRef.current?.focus());

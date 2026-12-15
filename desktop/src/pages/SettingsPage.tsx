@@ -555,23 +555,30 @@ export function SettingsPage({
           />
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-          <span>收件邮箱</span>
-          <input
-            className="mono"
-            value={draft.dotWake.to}
-            onChange={(e) => setDraft({ ...draft, dotWake: { ...draft.dotWake, to: e.target.value } })}
-            placeholder="dot-inbox@gmail.com"
-            style={{
-              width: 260,
-              padding: '6px 11px',
-              borderRadius: 'var(--radius-sm)',
-              background: 'var(--surface-input)',
-              border: '1px solid var(--border-glass)',
-              fontSize: 12.5,
-              textAlign: 'right',
-            }}
-          />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <span>收件邮箱</span>
+            <input
+              className="mono"
+              value={draft.dotWake.to}
+              onChange={(e) => setDraft({ ...draft, dotWake: { ...draft.dotWake, to: e.target.value } })}
+              placeholder="dot-inbox@gmail.com"
+              style={{
+                width: 260,
+                padding: '6px 11px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-input)',
+                border: '1px solid var(--border-glass)',
+                fontSize: 12.5,
+                textAlign: 'right',
+              }}
+            />
+          </div>
+          {draft.dotWake.hasTargets && (
+            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'right' }}>
+              当前已配置多目标唤醒（targets），实际收件地址由 targets 接管，修改此处不会同步到 targets。
+            </div>
+          )}
         </div>
 
         <button

@@ -47,10 +47,18 @@ pub fn near_neighbors(
     domain: &str,
     top_k: usize,
 ) -> Vec<Near> {
-    let qv = match crate::encoder::encode(data_root, models_root, text) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
+    let Ok(qv) = crate::encoder::encode(data_root, models_root, text) else {
+        return Vec::new();
     };
+    near_neighbors_with_vec(db, &qv, domain, top_k)
+}
+
+pub fn near_neighbors_with_vec(
+    db: &Connection,
+    qv: &[f32],
+    domain: &str,
+    top_k: usize,
+) -> Vec<Near> {
     let Ok(mut stmt) = db.prepare(
         "SELECT v.item_id, COALESCE(i.title,''), COALESCE(i.category,''), COALESCE(i.status,'active'), v.vec
          FROM vectors v JOIN items i ON i.id = v.item_id

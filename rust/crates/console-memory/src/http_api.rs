@@ -1529,24 +1529,29 @@ async fn handle_remember(
     let dry_run = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
     let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
+    // ── 向量判重（旧 Node lib/remember.mjs）───────────────────────────────
+    // 先在锁外完成向量编码，缩短持有 main_db/handover_db 锁的时间。
+    let models_root = models_root_of(&st);
+    let models_root_for_encode = models_root.clone();
+    let data_root_for_encode = st.paths.data_root.clone();
+    let text600: String = text.chars().take(600).collect();
+    let encoded_qv = tokio::task::spawn_blocking(move || {
+        crate::encoder::encode(&data_root_for_encode, &models_root_for_encode, &text600).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
     let db_guard = if domain == "handover" {
         st.handover_db.lock().unwrap()
     } else {
         st.main_db.lock().unwrap()
     };
 
-    // ── 向量判重（旧 Node lib/remember.mjs）───────────────────────────────
-    // 取本条自己的域做过滤；交接域不判重合并；显式给了 category 或 force 也不并。
-    let models_root = models_root_of(&st);
-    let text600: String = text.chars().take(600).collect();
-    let near: Vec<crate::remember::Near> = crate::remember::near_neighbors(
-        &db_guard,
-        &st.paths.data_root,
-        &models_root,
-        &text600,
-        &domain,
-        3,
-    );
+    let near: Vec<crate::remember::Near> = encoded_qv
+        .as_deref()
+        .map(|qv| crate::remember::near_neighbors_with_vec(&db_guard, qv, &domain, 3))
+        .unwrap_or_default();
     let top = near.first().cloned();
     let near_json = crate::remember::near_to_json(&near);
 

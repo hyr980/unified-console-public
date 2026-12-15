@@ -2336,7 +2336,6 @@ export function apply(ctx, rawConfig) {
         // 兼容旧写法 snake_case（历史后端）。2026-12-14 实撞：只读 n.task_id 导致
         // 任务书里 {{taskId}} 渲染成空串（/tasks//claim），且回执 notifyToken 传 null。
         const taskId = n.taskId || n.task_id || ''
-        const notifyToken = n.notifyToken || n.notify_token || null
         try {
           if (!taskId) throw new Error('notify-missing-taskId')
           const pr = await fetch(`${mb}/tasks/${encodeURIComponent(taskId)}/prompt`, {
@@ -2448,6 +2447,7 @@ export function apply(ctx, rawConfig) {
         //    ⇒ 失败也要记 attempts 和原因，让后端能判断"是不是该停手了"。
         // ⚠️ 并且要**带回 notify_token**：后端靠它认"这一笔是我领的"，
         //    对不上就说明被别人接手了（409），不能覆盖别人。
+        const notifyToken = n.notifyToken || n.notify_token || null
         maintDiag('receipt-sending', { id: n.id, ok, code, err })
         try {
           const receipt = await fetch(`${mb}/tasks/notify/${n.id}`, {

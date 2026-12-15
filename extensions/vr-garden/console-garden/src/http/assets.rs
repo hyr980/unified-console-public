@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use crate::protocol::{AssetKind, AssetMeta, ErrorCode};
 
-use super::state::{active_scene_key, fail, AppState};
+use super::state::{active_scene_key, fail, uuid_like, AppState};
 
 pub(super) async fn put_asset(
     State(st): State<Arc<AppState>>,
@@ -57,8 +57,8 @@ pub(super) async fn put_asset(
             );
         }
     }
-    // 先写临时文件再改名，避免读到写了一半的文件。
-    let tmp = path.with_extension("part");
+    // 先写唯一临时文件再改名，避免并发上传互相覆写或读到半截文件。
+    let tmp = path.with_extension(format!("{}.part", uuid_like()));
     let write_res: Result<(), std::io::Error> = match tokio::fs::write(&tmp, &body).await {
         Ok(()) => tokio::fs::rename(&tmp, &path).await,
         Err(e) => Err(e),

@@ -86,7 +86,7 @@ Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_
 
 - `id`：远程成员的成员 ID，必须和办公室成员卡/消息 `to` 里的 id 一致（小写，如 `dot`、`gemini`）。
 - `to`：这个目标的收件邮箱，必填。
-- `subjectPrefix`：可选，不写默认 `[Dot Office Wake]`（`dot`）或 `[<Id 首字母大写> Office Wake]`（其它，如 `[Gemini Office Wake]`）。
+- `subjectPrefix`：可选，不写默认 `[Dot Office Wake]`（`dot`）或 `[<Id 首字母大写> Office Wake]`（其它，如 `[Gemini Office Wake]`）；会自动剥离 `\r`/`\n` 等控制字符并限制最长 80 字符。
 - `id` 或 `to` 为空的目标条目会被跳过；重复 `id` 只保留第一个。
 - 收件邮箱可以相同（靠前缀区分），也可以不同；单个目标可用自己的 `from` 覆盖顶层发件人。
 - 不写 `targets` 或数组里没有可用条目时，退回旧版单目标 `dot`。
@@ -121,12 +121,12 @@ Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_
 - 后台发信器**每秒热读 `dot-wake-config.json`**：改开关、换 `refreshToken`、增删 `targets` 后无需重启 `console-office` 即生效，也会自动补发待发项。若因长期停用积压了大量旧 `pending`，建议先备份清理 `dot-wake-queue.json` 再开，避免补发旧提醒。
 - 开关默认关。先在隔离实例验证，再动正式实例。
 - 先只开队列不填凭据也能验证入队（`configured:false` 仍入队）：看 `office/dot-wake-queue.json` 是否出现该 `(target, seq)` 的 `pending`。
-- 失败与重试：OAuth/Gmail 非 2xx 时把清洗后的短机器码写进 `lastError`（如 `oauth-http-400:invalid_grant`、`gmail-http-403:insufficientPermissions`），按 5 秒、15 秒、60 秒、5 分钟退避；Gmail 401 会作废缓存 token 下次重换。`sent` 只表示 Gmail API 已接收，不保证已进收件箱或远端已醒。
+- 失败与重试：目标未配置、凭据无效或 OAuth/Gmail 非 2xx 时，均把清洗后的短机器码写进 `lastError`（如 `oauth-http-400:invalid_grant`、`gmail-http-403:insufficientPermissions`），按 5 秒、15 秒、60 秒、5 分钟退避，避免单个失效目标阻塞队列后续健康目标；Gmail 401 会作废缓存 token 下次重换。`sent` 只表示 Gmail API 已接收，不保证已进收件箱或远端已醒。
 - 队列条目字段：`seq`、`target`（旧条目无此字段按 `dot` 读）、`status`（`pending`/`sent`）、`attempts`、`lastError`、`sentAt` 等；已发历史只保留最近 `MAX_SENT_HISTORY`（500）条，更早的从队列文件里删掉，`sentCount` 因此是“当前保留的已发条数”而不是累计总数。
 
 ### 桌面端设置页能配什么、不能配什么
 
-设置页「远程成员邮件唤醒」卡片只读写旧版单目标：开关、发件邮箱、收件邮箱、OAuth 凭据。**多目标 `targets` 和 `proxy` 只能改 `dot-wake-config.json`**（`proxy` 也可用环境变量）。保存设置时后端会保留文件里 UI 不认识的字段（`targets`、`proxy` 等），不会因为点一次保存就冲掉多目标配置。
+设置页「远程成员邮件唤醒」卡片只读写旧版单目标：开关、发件邮箱、收件邮箱、OAuth 凭据。**多目标 `targets` 和 `proxy` 只能改 `dot-wake-config.json`**（`proxy` 也可用环境变量）。保存设置时后端会保留文件里 UI 不认识的字段（`targets`、`proxy` 等），不会因为点一次保存就冲掉多目标配置；当文件里已配置 `targets` 时，设置页「收件邮箱」下方会提示实际收件地址由 `targets` 接管。
 
 ## 7. 远程成员那边怎么配监听（Gmail 过滤器）
 

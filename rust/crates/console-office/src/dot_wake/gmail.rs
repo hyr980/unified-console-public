@@ -183,10 +183,11 @@ impl GmailSender {
         } else {
             format!("From: {}\r\n", self.cfg.from)
         };
-        let subject = format!("{} #{}", subject_prefix.trim(), seq);
+        let clean_prefix = super::sanitize_subject_prefix(subject_prefix);
+        let subject = format!("{clean_prefix} #{seq}");
         // Keep the historical Dot wording for Dot mails (existing tests/docs depend on it);
         // other targets get a neutral wording. Neither contains any message text.
-        let body_label = if subject_prefix.trim() == "[Dot Office Wake]" {
+        let body_label = if clean_prefix == "[Dot Office Wake]" {
             "Dot office wake signal"
         } else {
             "Office wake signal"

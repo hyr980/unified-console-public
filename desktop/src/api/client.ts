@@ -337,7 +337,7 @@ export async function readDotWakeConfig(): Promise<DotWakeSettings | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;
   try {
-    const raw = await invoke<Partial<DotWakeSettings>>('read_dot_wake_config');
+    const raw = await invoke<Partial<DotWakeSettings> & { targets?: unknown[] }>('read_dot_wake_config');
     return {
       enabled: Boolean(raw.enabled),
       from: raw.from ?? '',
@@ -345,6 +345,7 @@ export async function readDotWakeConfig(): Promise<DotWakeSettings | null> {
       clientId: raw.clientId ?? '',
       clientSecret: raw.clientSecret ?? '',
       refreshToken: raw.refreshToken ?? '',
+      hasTargets: Array.isArray(raw.targets) && raw.targets.length > 0,
     };
   } catch {
     return null;
@@ -355,7 +356,8 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
   const invoke = getTauriInvoke();
   if (!invoke) return false;
   try {
-    await invoke('write_dot_wake_config', { payload });
+    const { hasTargets: _omit, ...cleanPayload } = payload;
+    await invoke('write_dot_wake_config', { payload: cleanPayload });
     return true;
   } catch {
     return false;
