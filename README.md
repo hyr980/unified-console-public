@@ -19,7 +19,7 @@
 
 ## 快速开始
 
-Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入与可选抖音 CLI，之后可在设置页重开）。源码版可自行构建。0.1.1 Windows 安装包仍在验收，未公开发布；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)、[随包宿主接入说明](host/安装包接入说明.md)与[发版说明](docs/release-notes-0.1.1.md)，都与安装包共用源码。
+Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入与可选抖音 CLI，之后可在设置页重开）。源码版可自行构建。Windows 安装包已发布到 [GitHub Releases](https://github.com/hyr980/unified-console-public/releases)（当前 0.1.2，0.1.1 / 0.1.0 也可下载）；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)、[随包宿主接入说明](host/安装包接入说明.md)与[发版说明](docs/release-notes-0.1.2.md)，都与安装包共用源码。
 
 | 你想做什么 | 直接去这里 |
 | --- | --- |
