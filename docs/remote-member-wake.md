@@ -124,9 +124,9 @@ Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_
 - 失败与重试：目标未配置、凭据无效或 OAuth/Gmail 非 2xx 时，均把清洗后的短机器码写进 `lastError`（如 `oauth-http-400:invalid_grant`、`gmail-http-403:insufficientPermissions`），按 5 秒、15 秒、60 秒、5 分钟退避，避免单个失效目标阻塞队列后续健康目标；Gmail 401 会作废缓存 token 下次重换。`sent` 只表示 Gmail API 已接收，不保证已进收件箱或远端已醒。
 - 队列条目字段：`seq`、`target`（旧条目无此字段按 `dot` 读）、`status`（`pending`/`sent`）、`attempts`、`lastError`、`sentAt` 等；已发历史只保留最近 `MAX_SENT_HISTORY`（500）条，更早的从队列文件里删掉，`sentCount` 因此是“当前保留的已发条数”而不是累计总数。
 
-### 桌面端设置页能配什么、不能配什么
+### 桌面端设置页能配什么
 
-设置页「远程成员邮件唤醒」卡片只读写旧版单目标：开关、发件邮箱、收件邮箱、OAuth 凭据。**多目标 `targets` 和 `proxy` 只能改 `dot-wake-config.json`**（`proxy` 也可用环境变量）。保存设置时后端会保留文件里 UI 不认识的字段（`targets`、`proxy` 等），不会因为点一次保存就冲掉多目标配置；当文件里已配置 `targets` 时，设置页「收件邮箱」下方会提示实际收件地址由 `targets` 接管。
+设置页「远程成员邮件唤醒」卡片已支持完整读写：开关、发件邮箱、**多目标 `targets` 列表（增删成员，编辑成员 `id`、收件邮箱 `to`、可选主题前缀 `subjectPrefix`）**、OAuth 凭据（兼容顶层与 `oauth` 嵌套字段）以及可选 `proxy`。旧版仅含单目标 `to` 的配置打开时会自动映射为 `dot` 目标，保存时仍保留文件中其它未知字段（如单目标 `from` 覆盖）。
 
 ## 7. 远程成员那边怎么配监听（Gmail 过滤器）
 

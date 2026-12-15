@@ -2,6 +2,7 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
+  DotWakeTarget,
   ExtensionSummary,
   GitAttribution,
   GitBranchCheckoutResult,
@@ -337,15 +338,40 @@ export async function readDotWakeConfig(): Promise<DotWakeSettings | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;
   try {
-    const raw = await invoke<Partial<DotWakeSettings> & { targets?: unknown[] }>('read_dot_wake_config');
+    const raw = await invoke<
+      Omit<Partial<DotWakeSettings>, 'targets'> & {
+        oauth?: { clientId?: string; clientSecret?: string; refreshToken?: string };
+        targets?: Array<Partial<DotWakeTarget>>;
+      }
+    >('read_dot_wake_config');
+    const rawTargets = Array.isArray(raw.targets)
+      ? raw.targets
+          .filter((t): t is Partial<DotWakeTarget> => Boolean(t && typeof t === 'object'))
+          .map((t) => ({
+            id: typeof t.id === 'string' ? t.id : '',
+            to: typeof t.to === 'string' ? t.to : '',
+            ...(typeof t.subjectPrefix === 'string' && t.subjectPrefix.trim()
+              ? { subjectPrefix: t.subjectPrefix }
+              : {}),
+            ...(typeof t.from === 'string' && t.from.trim() ? { from: t.from } : {}),
+          }))
+      : [];
+    const legacyTo = typeof raw.to === 'string' ? raw.to.trim() : '';
+    const targets =
+      rawTargets.length > 0
+        ? rawTargets
+        : legacyTo
+          ? [{ id: 'dot', to: legacyTo, subjectPrefix: '[Dot Office Wake]' }]
+          : [];
     return {
       enabled: Boolean(raw.enabled),
       from: raw.from ?? '',
       to: raw.to ?? '',
-      clientId: raw.clientId ?? '',
-      clientSecret: raw.clientSecret ?? '',
-      refreshToken: raw.refreshToken ?? '',
-      hasTargets: Array.isArray(raw.targets) && raw.targets.length > 0,
+      clientId: raw.oauth?.clientId || raw.clientId || '',
+      clientSecret: raw.oauth?.clientSecret || raw.clientSecret || '',
+      refreshToken: raw.oauth?.refreshToken || raw.refreshToken || '',
+      targets,
+      proxy: typeof raw.proxy === 'string' ? raw.proxy : '',
     };
   } catch {
     return null;
@@ -356,7 +382,28 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
   const invoke = getTauriInvoke();
   if (!invoke) return false;
   try {
-    const { hasTargets: _omit, ...cleanPayload } = payload;
+    const cleanTargets = (payload.targets ?? [])
+      .map((t) => ({
+        id: t.id.trim().toLowerCase(),
+        to: t.to.trim(),
+        ...(t.subjectPrefix?.trim() ? { subjectPrefix: t.subjectPrefix.trim() } : {}),
+        ...(t.from?.trim() ? { from: t.from.trim() } : {}),
+      }))
+      .filter((t) => t.id.length > 0 || t.to.length > 0);
+    const compatTo =
+      cleanTargets.find((t) => t.id === 'dot' && t.to)?.to ||
+      cleanTargets.find((t) => t.to)?.to ||
+      payload.to.trim();
+    const cleanPayload = {
+      enabled: payload.enabled,
+      from: payload.from.trim(),
+      to: compatTo,
+      clientId: payload.clientId.trim(),
+      clientSecret: payload.clientSecret.trim(),
+      refreshToken: payload.refreshToken.trim(),
+      targets: cleanTargets,
+      ...(payload.proxy !== undefined ? { proxy: payload.proxy.trim() } : {}),
+    };
     await invoke('write_dot_wake_config', { payload: cleanPayload });
     return true;
   } catch {
@@ -4026,5 +4073,7 @@ export const INITIAL_SETTINGS: AppSettings = {
     clientId: '',
     clientSecret: '',
     refreshToken: '',
+    targets: [],
+    proxy: '',
   },
 };

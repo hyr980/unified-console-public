@@ -805,7 +805,7 @@ export function App() {
       if (!addr?.ok) failed.push('办公室称呼');
       if (!dbg?.ok) failed.push('调试模式');
       if (!reminder?.ok) failed.push('关闭提醒');
-      if (!dotWake) failed.push('Dot 唤醒时段');
+      if (!dotWake) failed.push('远程成员邮件唤醒');
       if (!winPrefs) failed.push('关闭最小化到托盘');
       if (failed.length > 0) return failed;
       setSettings(next);

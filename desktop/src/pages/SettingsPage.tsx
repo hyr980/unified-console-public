@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePresence } from '../hooks/usePresence';
-import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, ShieldAlert } from 'lucide-react';
+import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { openExternalPath, resolveWorkspacePaths } from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
 import {
@@ -555,28 +555,130 @@ export function SettingsPage({
           />
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-            <span>收件邮箱</span>
-            <input
-              className="mono"
-              value={draft.dotWake.to}
-              onChange={(e) => setDraft({ ...draft, dotWake: { ...draft.dotWake, to: e.target.value } })}
-              placeholder="dot-inbox@gmail.com"
+            <span style={{ fontSize: 13, fontWeight: 500 }}>唤醒目标（targets）</span>
+            <button
+              type="button"
+              onClick={() =>
+                setDraft({
+                  ...draft,
+                  dotWake: {
+                    ...draft.dotWake,
+                    targets: [
+                      ...(draft.dotWake.targets ?? []),
+                      { id: '', to: '', subjectPrefix: '' },
+                    ],
+                  },
+                })
+              }
               style={{
-                width: 260,
-                padding: '6px 11px',
-                borderRadius: 'var(--radius-sm)',
-                background: 'var(--surface-input)',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '4px 10px',
+                borderRadius: 'var(--radius-pill)',
+                fontSize: 12,
+                background: 'var(--surface-subtle)',
                 border: '1px solid var(--border-glass)',
-                fontSize: 12.5,
-                textAlign: 'right',
+                color: 'var(--text-primary)',
               }}
-            />
+            >
+              <Plus size={12} strokeWidth={2} />
+              <span>添加成员</span>
+            </button>
           </div>
-          {draft.dotWake.hasTargets && (
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', textAlign: 'right' }}>
-              当前已配置多目标唤醒（targets），实际收件地址由 targets 接管，修改此处不会同步到 targets。
+
+          {(draft.dotWake.targets ?? []).length === 0 ? (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--surface-subtle)',
+                border: '1px dashed var(--hairline)',
+                fontSize: 12,
+                color: 'var(--text-muted)',
+              }}
+            >
+              尚未添加唤醒目标，点击右上角「添加成员」配置远程成员（如 dot、gemini）。
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {(draft.dotWake.targets ?? []).map((target, idx) => {
+                const updateTarget = (patch: Partial<typeof target>) => {
+                  const nextTargets = [...(draft.dotWake.targets ?? [])];
+                  nextTargets[idx] = { ...target, ...patch };
+                  setDraft({ ...draft, dotWake: { ...draft.dotWake, targets: nextTargets } });
+                };
+                const removeTarget = () => {
+                  const nextTargets = (draft.dotWake.targets ?? []).filter((_, i) => i !== idx);
+                  setDraft({ ...draft, dotWake: { ...draft.dotWake, targets: nextTargets } });
+                };
+                return (
+                  <div
+                    key={idx}
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: '110px 1fr 180px 28px',
+                      gap: 8,
+                      alignItems: 'center',
+                    }}
+                  >
+                    <input
+                      className="mono"
+                      value={target.id}
+                      onChange={(e) => updateTarget({ id: e.target.value })}
+                      placeholder="成员 id (如 gemini)"
+                      aria-label={`目标 ${idx + 1} 成员 ID`}
+                      style={{
+                        padding: '6px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--surface-input)',
+                        border: '1px solid var(--border-glass)',
+                        fontSize: 12,
+                      }}
+                    />
+                    <input
+                      className="mono"
+                      value={target.to}
+                      onChange={(e) => updateTarget({ to: e.target.value })}
+                      placeholder="收件邮箱 (inbox@gmail.com)"
+                      aria-label={`目标 ${idx + 1} 收件邮箱`}
+                      style={{
+                        padding: '6px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--surface-input)',
+                        border: '1px solid var(--border-glass)',
+                        fontSize: 12,
+                      }}
+                    />
+                    <input
+                      className="mono"
+                      value={target.subjectPrefix ?? ''}
+                      onChange={(e) => updateTarget({ subjectPrefix: e.target.value })}
+                      placeholder="主题前缀 (可选)"
+                      aria-label={`目标 ${idx + 1} 主题前缀`}
+                      style={{
+                        padding: '6px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--surface-input)',
+                        border: '1px solid var(--border-glass)',
+                        fontSize: 12,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`删除目标 ${target.id || idx + 1}`}
+                      title="删除目标"
+                      onClick={removeTarget}
+                      style={{ width: 28, height: 28, color: 'var(--text-muted)' }}
+                    >
+                      <Trash2 size={13} strokeWidth={1.8} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -606,9 +708,10 @@ export function SettingsPage({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 2 }}>
             {(
               [
-                { key: 'clientId', label: 'Client ID', secret: false },
-                { key: 'clientSecret', label: 'Client Secret', secret: true },
-                { key: 'refreshToken', label: 'Refresh Token', secret: true },
+                { key: 'clientId', label: 'Client ID', secret: false, placeholder: 'OAuth Client ID' },
+                { key: 'clientSecret', label: 'Client Secret', secret: true, placeholder: '••••••••' },
+                { key: 'refreshToken', label: 'Refresh Token', secret: true, placeholder: '••••••••' },
+                { key: 'proxy', label: 'Proxy（可选）', secret: false, placeholder: 'http://127.0.0.1:7890' },
               ] as const
             ).map((f) => {
               const revealed = Boolean(revealedSecrets[f.key]);
@@ -619,11 +722,11 @@ export function SettingsPage({
                     <input
                       type={f.secret && !revealed ? 'password' : 'text'}
                       className="mono"
-                      value={draft.dotWake[f.key]}
+                      value={draft.dotWake[f.key] ?? ''}
                       onChange={(e) =>
                         setDraft({ ...draft, dotWake: { ...draft.dotWake, [f.key]: e.target.value } })
                       }
-                      placeholder={f.secret ? '••••••••' : 'OAuth Client ID'}
+                      placeholder={f.placeholder}
                       style={{
                         width: '100%',
                         padding: f.secret ? '6px 32px 6px 11px' : '6px 11px',

@@ -257,6 +257,13 @@ export interface LogEntry {
   meta?: Record<string, unknown>;
 }
 
+export interface DotWakeTarget {
+  id: string;
+  to: string;
+  subjectPrefix?: string;
+  from?: string;
+}
+
 export interface DotWakeSettings {
   enabled: boolean;
   from: string;
@@ -264,8 +271,8 @@ export interface DotWakeSettings {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
-  /** True when dot-wake-config.json defines multi-target `targets` (UI hint only, not persisted). */
-  hasTargets?: boolean;
+  targets: DotWakeTarget[];
+  proxy?: string;
 }
 
 // ── Git 板块（2026-12-09 重做：多仓库无限画布）──────────────────────────────
