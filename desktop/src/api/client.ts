@@ -825,6 +825,8 @@ export async function restartService(id: ServiceId): Promise<{ ok: boolean; erro
     const res = await requestBackend<{ ok?: boolean; error?: string }>('control', '/extensions/vr-garden/restart', {
       method: 'POST',
       timeoutMs: 20000,
+      // 2026-12-15 评审 M1：supervisor 的扩展启停/重启接口现在要求 x-console-internal 凭条。
+      withInternalToken: true,
     });
     return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
   }
@@ -1482,13 +1484,18 @@ export async function kickOfficeMember(memberId: string): Promise<{ ok: boolean;
 }
 
 export async function fetchOfficeAddress(): Promise<string | null> {
-  const res = await officeCall<{ address?: string }>('address', {}, 'boss');
-  const addr = res.data?.data?.address ?? res.data?.address;
+  // ⚠️ 2026-12-15 修：办公室 address 工具读写的是 `term` 字段（见 console-office bridge.rs
+  //    的 "address" 分支：args.get("term") / data.term）。原来这里读 `address`、
+  //    既读不到又存不进去 —— 设置页的称呼永远停在 INITIAL_SETTINGS 的「用户」。
+  const res = await officeCall<{ term?: string }>('address', {}, 'boss');
+  const addr = res.data?.data?.term ?? res.data?.term;
   return typeof addr === 'string' && addr.trim() ? addr.trim() : null;
 }
 
-export async function saveOfficeAddress(address: string): Promise<{ ok: boolean; error?: string }> {
-  const res = await officeCall('address', { address }, 'boss');
+export async function saveOfficeAddress(term: string): Promise<{ ok: boolean; error?: string }> {
+  // ⚠️ 2026-12-15 修：传 `term`（后端 address 工具只认这个键；传 address 会被当成
+  //    查询请求，不写盘）。
+  const res = await officeCall('address', { term }, 'boss');
   return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
 }
 

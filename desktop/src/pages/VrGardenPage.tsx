@@ -110,6 +110,10 @@ export function VrGardenPage({
   const autoConnectTriedRef = useRef(false);
   const serviceMenuRef = useRef<HTMLDivElement | null>(null);
   const liveGenRef = useRef(0);
+  // ⚠️ 2026-12-15 评审 L1：1.8s 固定间隔轮询，而单轮内部三个请求超时 3.5/3.5/4s；
+  //    后端瞬时变慢时多轮 refreshLive 并发叠加，后发先至会让状态抖动。
+  //    计数式在途守卫：非 force（轮询）在上一轮未结束时跳过；force（用户动作后）仍放行。
+  const liveInflightRef = useRef(0);
 
   const serviceRunning = Boolean(vrExtension?.running || vrService?.phase === 'ready');
   const serviceRunningRef = useRef(serviceRunning);
@@ -147,84 +151,91 @@ export function VrGardenPage({
 
   const refreshLive = useCallback(async (force = false) => {
     if (!force && !serviceRunningRef.current) return;
-    const gen = liveGenRef.current;
-    const [stRes, sbRes, evRes] = await Promise.all([
-      fetchGardenStatus(),
-      fetchSandboxState(),
-      fetchGardenEvents(lastEventSeqRef.current, 120),
-    ]);
-    // 停服/代际切换后的晚归回包一律丢弃，避免停服瞬间把旧沙盘重新写回画面
-    if (gen !== liveGenRef.current || (!force && !serviceRunningRef.current)) return;
+    // ⚠️ 2026-12-15 评审 L1：轮询防重入。非 force 且上一轮仍在途 ⇒ 跳过本轮（不叠加）。
+    if (!force && liveInflightRef.current > 0) return;
+    liveInflightRef.current += 1;
+    try {
+      const gen = liveGenRef.current;
+      const [stRes, sbRes, evRes] = await Promise.all([
+        fetchGardenStatus(),
+        fetchSandboxState(),
+        fetchGardenEvents(lastEventSeqRef.current, 120),
+      ]);
+      // 停服/代际切换后的晚归回包一律丢弃，避免停服瞬间把旧沙盘重新写回画面
+      if (gen !== liveGenRef.current || (!force && !serviceRunningRef.current)) return;
 
-    if (stRes.ok && stRes.data?.ok) {
-      setStatus(stRes.data);
-    }
-    if (sbRes.ok && sbRes.data?.ok) {
-      setSandbox(sbRes.data);
-      // 服务活着但还没有活跃花园实例时，自动创建本机 2D 沙盘实例
-      if (!sbRes.data.activeSceneRunId && !autoConnectTriedRef.current) {
-        autoConnectTriedRef.current = true;
-        const conn = await connectGardenScene({ position: { x: -2.0, y: 0, z: 14.0 }, yaw: 180 });
-        if (conn.ok && gen === liveGenRef.current) {
-          const sb2 = await fetchSandboxState();
-          if (sb2.ok && sb2.data?.ok && gen === liveGenRef.current) setSandbox(sb2.data);
-        }
+      if (stRes.ok && stRes.data?.ok) {
+        setStatus(stRes.data);
       }
-    }
-    if (evRes.ok && evRes.data?.ok && Array.isArray(evRes.data.events)) {
-      let incoming = evRes.data.events;
-      let nextSeq = evRes.data.nextSeq;
-      // 后端平滑重启后内存 GodView 的 seq 会从 1 重新起算：若 nextSeq 回退则自动归零重拉
-      if (typeof nextSeq === 'number' && nextSeq <= lastEventSeqRef.current && lastEventSeqRef.current > 0) {
-        lastEventSeqRef.current = 0;
-        setEvents([]);
-        setLastSeenSeq(0);
-        const reEv = await fetchGardenEvents(0, 120);
-        if (gen !== liveGenRef.current) return;
-        if (reEv.ok && reEv.data?.ok && Array.isArray(reEv.data.events)) {
-          incoming = reEv.data.events;
-          nextSeq = reEv.data.nextSeq;
-        }
-      }
-      if (incoming.length > 0) {
-        lastEventSeqRef.current = incoming[incoming.length - 1].seq;
-        setEvents((prev) => {
-          const seen = new Set(prev.map((e) => e.seq));
-          const merged = [...prev, ...incoming.filter((e) => !seen.has(e.seq))];
-          return merged.slice(-240);
-        });
-        // Extract new speech bubbles for 2D map (backend pushes speech under kind="routed")
-        const now = Date.now();
-        const newBubbles: SpeechBubbleVisual[] = [];
-        for (const ev of incoming) {
-          const k = ev.kind.toLowerCase();
-          const d = (ev.data ?? ev.detail ?? {}) as Record<string, unknown>;
-          const isRoutedSpeech =
-            k === 'routed' && typeof d.speakerId === 'string' && typeof d.text === 'string';
-          if (isRoutedSpeech || k.includes('speech') || k.includes('utter') || k.includes('reply')) {
-            const speakerId = String(d.speakerId ?? d.characterId ?? 'player');
-            const text =
-              typeof d.text === 'string' && d.text.trim()
-                ? d.text.trim()
-                : ev.summary.replace(/^[^：:]+[：:]\s*/, '');
-            if (text) newBubbles.push({ speakerId, text, atMs: now });
+      if (sbRes.ok && sbRes.data?.ok) {
+        setSandbox(sbRes.data);
+        // 服务活着但还没有活跃花园实例时，自动创建本机 2D 沙盘实例
+        if (!sbRes.data.activeSceneRunId && !autoConnectTriedRef.current) {
+          autoConnectTriedRef.current = true;
+          const conn = await connectGardenScene({ position: { x: -2.0, y: 0, z: 14.0 }, yaw: 180 });
+          if (conn.ok && gen === liveGenRef.current) {
+            const sb2 = await fetchSandboxState();
+            if (sb2.ok && sb2.data?.ok && gen === liveGenRef.current) setSandbox(sb2.data);
           }
         }
-        if (newBubbles.length > 0) {
-          setBubbles((prev) => {
-            const kept = prev.filter((b) => now - b.atMs < 5500);
-            const merged = [...kept];
-            for (const nb of newBubbles) {
-              // 避免玩家本机发送乐观气泡与后端 routed 事件重复堆叠
-              const dup = merged.some(
-                (m) => m.speakerId === nb.speakerId && m.text === nb.text && Math.abs(m.atMs - nb.atMs) < 3500,
-              );
-              if (!dup) merged.push(nb);
-            }
-            return merged.slice(-8);
+      }
+      if (evRes.ok && evRes.data?.ok && Array.isArray(evRes.data.events)) {
+        let incoming = evRes.data.events;
+        let nextSeq = evRes.data.nextSeq;
+        // 后端平滑重启后内存 GodView 的 seq 会从 1 重新起算：若 nextSeq 回退则自动归零重拉
+        if (typeof nextSeq === 'number' && nextSeq <= lastEventSeqRef.current && lastEventSeqRef.current > 0) {
+          lastEventSeqRef.current = 0;
+          setEvents([]);
+          setLastSeenSeq(0);
+          const reEv = await fetchGardenEvents(0, 120);
+          if (gen !== liveGenRef.current) return;
+          if (reEv.ok && reEv.data?.ok && Array.isArray(reEv.data.events)) {
+            incoming = reEv.data.events;
+            nextSeq = reEv.data.nextSeq;
+          }
+        }
+        if (incoming.length > 0) {
+          lastEventSeqRef.current = incoming[incoming.length - 1].seq;
+          setEvents((prev) => {
+            const seen = new Set(prev.map((e) => e.seq));
+            const merged = [...prev, ...incoming.filter((e) => !seen.has(e.seq))];
+            return merged.slice(-240);
           });
+          // Extract new speech bubbles for 2D map (backend pushes speech under kind="routed")
+          const now = Date.now();
+          const newBubbles: SpeechBubbleVisual[] = [];
+          for (const ev of incoming) {
+            const k = ev.kind.toLowerCase();
+            const d = (ev.data ?? ev.detail ?? {}) as Record<string, unknown>;
+            const isRoutedSpeech =
+              k === 'routed' && typeof d.speakerId === 'string' && typeof d.text === 'string';
+            if (isRoutedSpeech || k.includes('speech') || k.includes('utter') || k.includes('reply')) {
+              const speakerId = String(d.speakerId ?? d.characterId ?? 'player');
+              const text =
+                typeof d.text === 'string' && d.text.trim()
+                  ? d.text.trim()
+                  : ev.summary.replace(/^[^：:]+[：:]\s*/, '');
+              if (text) newBubbles.push({ speakerId, text, atMs: now });
+            }
+          }
+          if (newBubbles.length > 0) {
+            setBubbles((prev) => {
+              const kept = prev.filter((b) => now - b.atMs < 5500);
+              const merged = [...kept];
+              for (const nb of newBubbles) {
+                // 避免玩家本机发送乐观气泡与后端 routed 事件重复堆叠
+                const dup = merged.some(
+                  (m) => m.speakerId === nb.speakerId && m.text === nb.text && Math.abs(m.atMs - nb.atMs) < 3500,
+                );
+                if (!dup) merged.push(nb);
+              }
+              return merged.slice(-8);
+            });
+          }
         }
       }
+    } finally {
+      liveInflightRef.current = Math.max(0, liveInflightRef.current - 1);
     }
   }, []);
 

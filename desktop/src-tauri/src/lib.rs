@@ -1168,7 +1168,23 @@ fn write_dot_wake_config(
     let dir = PathBuf::from(&cfg.data_root).join("office");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("dot-wake-config.json");
-    let serialized = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    // ⚠️ 2026-12-15: the settings page only edits the legacy single-target fields
+    // (enabled/from/to/clientId/clientSecret/refreshToken). Multi-target `targets` (added for
+    // Gemini wake) and any other fields the UI doesn't know about MUST be preserved when the
+    // user saves settings — otherwise one save wipes the Gemini target config.
+    let mut merged = payload.clone();
+    if let Ok(existing_raw) = std::fs::read_to_string(&path) {
+        if let Ok(Value::Object(existing)) = serde_json::from_str::<Value>(&existing_raw) {
+            if let Some(obj) = merged.as_object_mut() {
+                for (k, v) in existing {
+                    if !obj.contains_key(&k) {
+                        obj.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+    let serialized = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
     std::fs::write(&path, serialized).map_err(|e| e.to_string())
 }
 

@@ -279,7 +279,7 @@ export async function controlGardenExtension(
   const res = await requestBackend<{ ok?: boolean; port?: number; error?: string }>(
     'control',
     `/extensions/${EXT_ID}/${action}`,
-    { method: 'POST', timeoutMs: 22000 },
+    { method: 'POST', timeoutMs: 22000, withInternalToken: true },
   );
   return {
     ok: res.ok && res.data?.ok !== false,
