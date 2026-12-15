@@ -160,7 +160,22 @@ Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_
 | 返回了 Access token，没返回 Refresh token | 确认用的是自己的客户端，离线访问（Offline）与 Consent Screen 已开，且已在 Step 2 点过 **Exchange authorization code for tokens**。 |
 | 一周左右突然发不了 / `oauth-http-400:invalid_grant` | 外部应用处于 Testing 状态时，`refresh_token` 约 7 天硬过期。先把应用切为 **In production（正式版）**，再走一次 Playground 换取新 `refreshToken` 写回 `dot-wake-config.json`（1 秒热生效，无需重启）。长期规则见 [Google 令牌过期说明](https://developers.google.com/identity/protocols/oauth2#expiration)。 |
 
-## 9. 安全边界
+## 9. 远程成员回连本地 MCP（网页版 Gemini 参考）
+
+> 这一节是通用接入方法（UC 仓库本身不含远端 MCP 桥实现）。网页版 Gemini（`gemini.google.com`）运行在云端，不能直接拉起本机 `stdio` 进程或直连 `127.0.0.1`，但支持接入**带 OAuth 鉴权的公网 HTTPS MCP 端点**。
+
+1. **本机搭 HTTP MCP 桥接网关**：在本机起一个 Streamable HTTP MCP 网关（如监听 `127.0.0.1:8788`），把需要给远程成员调用的能力（例如办公室读写、项目文件白名单读写、项目记忆检索，或下游 Unity / Blender 等本地 MCP）聚合为标准 HTTP MCP 接口。
+2. **OAuth 鉴权与最小权限隔离（公网暴露必做）**：
+   - 提供 OAuth 2.0 受保护资源元数据声明供远端握手发现，未认证 `POST` 一律返回 `401`；
+   - 仅放行已授权的特定 Google 客户端，其余客户端不显示且拒绝访问；
+   - 按工作区白名单限制可读写目录，排除 `.git`、`local/`、数据库、凭据、日志等敏感路径；默认不开放任意 shell 命令执行工具。
+3. **用 Tailscale Funnel 暴露公网 HTTPS**：通过 Tailscale Funnel 将公网 `https://<node-domain>/...` 反向代理到本机 `127.0.0.1:8788`，无需自购域名或手配证书即可满足网页版 Gemini 对公网 HTTPS 端点的要求。
+4. **在网页版 Gemini 绑定自定义应用**：打开 `gemini.google.com` 设置中的「已连接应用 / 自定义应用（Connected Apps / Custom Apps）」（需满足账号地区、语言与活动记录等前置条件），填入 Tailscale Funnel 的公网 HTTPS MCP 地址并完成 OAuth 授权。
+5. **验收与保活**：
+   - 确认公网访问受保护资源声明返回 `200`、未认证请求返回 `401`、带授权调用 `tools/list` 能正常列出工具；
+   - 本机重启或休眠后需保证网关进程与 Tailscale Funnel 在线（否则公网返回 `502`），可配合定时巡检或桌面启动脚本自动拉起。
+
+## 10. 安全边界
 
 - 邮件只送序号，不送正文；正文走独立授权的回读通道。
 - 不要把发件端凭据写进 Git、聊天、截图或公开模板。
