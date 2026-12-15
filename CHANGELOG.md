@@ -2,6 +2,50 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="unreleased-2026-12-15"></a>
+
+## 开发中（main）· 2026-12-15
+
+### 安全与稳定性：2026-12-14 代码审查 7 项修复
+
+- **H1 `scene_connect` 先绑定再写状态**（`extensions/vr-garden/console-garden/src/http/scene.rs`）：三条分支（重连重建 / 接管沙盘 / 新开实例）都改为**先** `auth.bind_exclusive`，绑定成功后才改 `snapshot.player`、`authority`、写库或 `scenes.insert`。被另一台设备占位时返回 403，不再篡改真实玩家坐标、切走空间权威或留下孤儿实例；新开实例写快照失败会 `unbind` 回滚刚绑定的令牌。
+- **H2 `bind_exclusive` 原子化**（`src/auth.rs`）：占位判断、换发令牌、写入 `sessions` 合并进同一把锁，消除两台 IP 并发握手都拿到合法 `vrToken` 的竞态。
+- **L2 `vrToken` 密码学随机**（`src/auth.rs`）：`new_token` 改为 `getrandom` 128-bit（`vr-` + 32 位十六进制），`Cargo.toml` 新增 `getrandom = "0.2"`；随机源失败时退回旧格式并记 `tracing::error!`。
+- **M1 扩展控制接口要求内部凭条**（`rust/crates/console-supervisor/src/server.rs`）：`POST /extensions/:id/{start,stop,restart}` 与 `/media/service` 共用 `require_internal_token`（`x-console-internal`，缺/错 403）。桌面端 `desktop/src/api/garden.ts` 的 `controlGardenExtension` 与 `desktop/src/api/client.ts` 的 `restartService('vr-garden')` 都改为带凭条。
+- **M2 `entry` 路径禁止逃逸**（`rust/crates/console-supervisor/src/extensions.rs`）：`resolve_entry_exe` 拒绝绝对路径、`..`、盘符前缀；命中候选后再用 `normalize_abs_path` 校验落在扩展目录内。合法子目录相对路径仍可用。
+- **M3 资源接口不在全局锁里做同步磁盘 IO**（`src/http/assets.rs`、`src/store.rs`）：新增 `get_asset_meta` / `record_asset`；`GET/PUT /v1/assets/:id` 改为短持 `store` 锁后异步 `tokio::fs` 读写（PUT 先写 `.part` 再 rename，登记失败清文件）。
+- **L1 轮询防重入**（`desktop/src/pages/VrGardenPage.tsx`）：`refreshLive` 加 `liveInflightRef` 计数守卫，非 `force` 在途时跳过；`force` 仍放行。
+- 回归测试：`console-garden` 的 `tests/lan_auth.rs` 新增 3 条（被拒不改玩家坐标/权威、被拒不留孤儿实例、并发 `bind_exclusive` 只成功一台）；`console-supervisor` 新增 `extension_control_endpoints_require_internal_token`、`resolve_entry_exe_rejects_escape_attempts`。旧实现下这些测试会红。
+
+### 办公室邮件唤醒：支持多目标（Dot / Gemini 共用发件 Gmail，主题分类隔离）
+
+- **配置**（`rust/crates/console-office/src/dot_wake.rs`、`dot_wake/gmail.rs`、`wake.rs`）：`office/dot-wake-config.json` 新增可选 `targets` 数组：
+  ```json
+  {
+    "enabled": true,
+    "oauth": { "clientId": "...", "clientSecret": "...", "refreshToken": "..." },
+    "from": "sender@example.test",
+    "targets": [
+      { "id": "dot",    "to": "inbox@example.test", "subjectPrefix": "[Dot Office Wake]" },
+      { "id": "gemini", "to": "inbox@example.test", "subjectPrefix": "[Gemini Office Wake]" }
+    ]
+  }
+  ```
+  不写 `targets` 时与旧版等价（单目标 `dot`，`to` 取顶层 `to`，前缀 `[Dot Office Wake]`）。发件 OAuth 凭据/`from`/`proxy` 顶层共用，可被单个目标覆盖 `from`。
+- **分类与去重**：`classify_dot_wake_for(msg, target_id)` 按目标匹配 `to` 含 `target.id` 或 `"@all"`，`source == target.id` 防回声，确认类 / `bili` / `memory` / `maint` 照旧排除。队列 `office/dot-wake-queue.json` 条目新增 `target` 字段，按 **`(target, seq)`** 去重；旧条目无 `target` 视为 `dot`。`wake.rs` 的 `deliver_to_target` 不再只对 `dot` 入队，统一交给 `dot_wake.enqueue` 按配置分类。
+- **发信格式（纯序号、不含聊天正文）**：
+  - `gemini`：Subject `[Gemini Office Wake] #<seq>`；Body `Office wake signal #<seq>. Read details from unified console office.`
+  - `dot`：Subject `[Dot Office Wake] #<seq>`；Body `Dot office wake signal #<seq>. Read details from unified console office.`（历史措辞保留）
+  - 正文均是单行 `text/plain; charset=utf-8`，只有序号；收件侧按主题前缀区分类别即可互不串台。
+- **状态回显**：`/api/state` 的 `dotWake` 原有 `enabled/configured/pendingCount/sentCount/lastError` 不变，新增 `targets: [{ id, configured, subjectPrefix }]`。
+- **桌面端保存设置不冲掉 `targets`**（`desktop/src-tauri/src/lib.rs` `write_dot_wake_config`）：设置页只提交旧 6 字段，写入前读取现有文件、保留 payload 里没有的字段（`targets` 等）。
+- 实测：`fish → gemini`（seq 1419）只入队 `gemini` 一条并 `sent`；`fish → dot`（seq 1420）只入队 `dot` 一条并 `sent`。
+- 相关文档：[docs/dot-remote-wake.md](docs/dot-remote-wake.md)（多目标示例与主题分类）、[05-宿主插件与远程接入](docs/设计文档/05-宿主插件与远程接入.md)。
+
+### 桌面端：办公室称呼字段修正
+
+- **`fetchOfficeAddress` / `saveOfficeAddress` 读写字段对齐后端**（`desktop/src/api/client.ts`）：办公室 `address` 工具的请求与返回都用 `term`，原前端读 `address`、传 `{ address }` —— 结果设置页「办公室称呼」永远读不到 `address.json`（一直显示默认「用户」），修改也存不进去。现改为读 `data.term`、传 `{ term }`。
+
 <a id="unreleased-2026-12-14"></a>
 
 ## 开发中（main）· 2026-12-13 ~ 2026-12-14

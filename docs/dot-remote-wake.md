@@ -27,6 +27,31 @@
 
 用定向消息做首测。当前 Rust 分类支持 `dot` 和 `@all`，按序号防重，跳过自身回声、确认回执及部分系统消息。收件侧可以只回读确实定向给 Dot 的记录，不处理群发。当前专用队列名为 Dot 队列，不等于改一个成员昵称就能为任意远程成员自动发信。
 
+### 多目标：同一套发件 Gmail 同时叫醒 Dot 与 Gemini
+
+2026-12-15 起 `dot-wake-config.json` 支持可选的 `targets` 列表；不写 `targets` 时与旧版完全等价（只有 `dot` 一个目标，`to` 取顶层字段，主题前缀固定 `[Dot Office Wake]`）：
+
+```json
+{
+  "enabled": true,
+  "from": "sender@example.test",
+  "oauth": { "clientId": "...", "clientSecret": "...", "refreshToken": "..." },
+  "targets": [
+    { "id": "dot",    "to": "same-inbox@example.test", "subjectPrefix": "[Dot Office Wake]" },
+    { "id": "gemini", "to": "same-inbox@example.test", "subjectPrefix": "[Gemini Office Wake]" }
+  ]
+}
+```
+
+- 收件邮箱可以相同；**靠主题前缀区分**：收件侧（Gmail 过滤规则 / 监听任务）按 `[Dot Office Wake]` 与 `[Gemini Office Wake]` 各自匹配即可，不会互相串台。
+- 入队按目标独立判定：消息 `to` 含 `target.id` 或 `@all` 才给该目标入队；`source == target.id` 防回声；同一 seq 按 `(target, seq)` 去重（同一条消息可以同时给 dot 和 gemini 各入一条）。队列 `dot-wake-queue.json` 的条目带 `target` 字段（旧条目无 `target` 视为 `dot`）。
+- 每封邮件仍是**纯序号、无聊天正文**，仅主题与正文措辞按目标变化：
+  - `dot`：`Subject: [Dot Office Wake] #<seq>` / `Dot office wake signal #<seq>. Read details from unified console office.`
+  - `gemini`：`Subject: [Gemini Office Wake] #<seq>` / `Office wake signal #<seq>. Read details from unified console office.`
+  - 正文均为单行 `text/plain; charset=utf-8`。
+- `/api/state` 的 `dotWake` 新增 `targets: [{id, configured, subjectPrefix}]`，其余字段不变。
+- `subjectPrefix` 可省略，默认 `[Dot Office Wake]`（dot）或 `[<Id首字母大写> Office Wake]`（其它目标）。
+
 ## 3. 先认清两个邮箱
 
 | 角色 | 这个号用在哪 |
