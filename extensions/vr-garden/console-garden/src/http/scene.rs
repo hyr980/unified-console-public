@@ -139,18 +139,23 @@ pub async fn scene_connect(
                 Err(e) => tracing::error!("读挂起指令失败：{e}"),
             }
             let cursor = store.counter(run_id, "command").unwrap_or(0);
-            scenes.insert(run_id.to_string(), rt);
-            drop(scenes);
-            drop(store);
+            // ⚠️ 2026-12-15 评审 H1 修：**先独占绑定，再写 scenes/store**。
+            //    原实现先把重建实例 insert 进 scenes，再 bind_exclusive；
+            //    绑定被拒时（占用者不是自己）这个实例已经留在内存里 —— 白造了孤儿实例。
             let vr_token = match lan_token_need {
                 None => None,
                 Some(ip) => match st.auth.bind_exclusive(ip, run_id, now_ms()) {
                     crate::auth::BindOutcome::Bound(t) => Some(t),
                     crate::auth::BindOutcome::OccupiedBy(holder) => {
-                        return occupied_response(run_id, holder, ip)
+                        drop(scenes);
+                        drop(store);
+                        return occupied_response(run_id, holder, ip);
                     }
                 },
             };
+            scenes.insert(run_id.to_string(), rt);
+            drop(scenes);
+            drop(store);
             // 进程重启后 VR 重新连上 ⇒ 权威切回 VR（快照里那批人还在原地）。
             if vr_token.is_some() {
                 set_authority(&st, run_id, crate::scene::SpatialAuthority::Vr);
@@ -177,6 +182,19 @@ pub async fn scene_connect(
     //    原样返回坐标与姿势（不清空不重置）。否则才新开空花园。
     if let Some(ip) = lan_token_need {
         if let Some(active_key) = pick_takeover_candidate(&scenes) {
+            // ⚠️ 2026-12-15 评审 H1 修：**先独占绑定，成功后才改 player/authority**。
+            //    原实现先改写活跃实例的 `snapshot.player` 与 `authority`、克隆快照，再
+            //    bind_exclusive；当已有头显占位、另一台局域网设备发起 connect 时，即便最终
+            //    返回 403，真实玩家坐标已被篡改、空间权威已被切走。绑定检查必须在任何
+            //    状态修改之前。
+            let vr_token = match st.auth.bind_exclusive(ip, &active_key, now_ms()) {
+                crate::auth::BindOutcome::Bound(t) => t,
+                crate::auth::BindOutcome::OccupiedBy(holder) => {
+                    drop(scenes);
+                    drop(store);
+                    return occupied_response(&active_key, holder, ip);
+                }
+            };
             // ⚠️ 顺序：**先**把玩家落点换成 VR 报的，**再**克隆快照回给调用方。
             //    反过来的话回包里给的是接管**前**的玩家位置，
             //    而 Unity 那边会以为自己站在旧点 —— 表现是"一进 VR 人就偏了几米"。
@@ -200,12 +218,6 @@ pub async fn scene_connect(
                 .unwrap_or_default();
             drop(scenes);
             drop(store);
-            let vr_token = match st.auth.bind_exclusive(ip, &active_key, now_ms()) {
-                crate::auth::BindOutcome::Bound(t) => t,
-                crate::auth::BindOutcome::OccupiedBy(holder) => {
-                    return occupied_response(&active_key, holder, ip)
-                }
-            };
             let present: Vec<String> = snapshot
                 .characters
                 .iter()
@@ -247,8 +259,28 @@ pub async fn scene_connect(
     let run_id = format!("garden-{}", uuid_like());
     let scene = SceneInstance::new(&run_id, player);
     let snapshot = scene.snapshot.clone();
+    // ⚠️ 2026-12-15 评审 H1 修：**先独占绑定，再写库、插内存**。
+    //    原实现先 save_snapshot 写库、scenes.insert、写上帝视角事件，最后才 bind_exclusive；
+    //    被拒时既不清内存也不回滚 SQLite，反复请求会留下大量孤儿实例。
+    let vr_token = match lan_token_need {
+        None => None,
+        Some(ip) => match st.auth.bind_exclusive(ip, &run_id, now_ms()) {
+            crate::auth::BindOutcome::Bound(t) => Some(t),
+            crate::auth::BindOutcome::OccupiedBy(holder) => {
+                drop(scenes);
+                drop(store);
+                return occupied_response(&run_id, holder, ip);
+            }
+        },
+    };
     if let Err(e) = store.save_snapshot(&run_id, &snapshot) {
         // 首建快照失败就别把实例塞进内存，免得后面一直拿空状态跑。
+        // 同时把刚刚绑定的令牌放掉——不能让一个没建成的新实例把某台 IP 的独占占住。
+        drop(scenes);
+        drop(store);
+        if let Some(ip) = lan_token_need {
+            st.auth.unbind(&ip);
+        }
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Internal,
@@ -268,15 +300,6 @@ pub async fn scene_connect(
         serde_json::json!({ "sceneRunId": run_id, "activeSlots": slots }),
     );
 
-    let vr_token = match lan_token_need {
-        None => None,
-        Some(ip) => match st.auth.bind_exclusive(ip, &run_id, now_ms()) {
-            crate::auth::BindOutcome::Bound(t) => Some(t),
-            crate::auth::BindOutcome::OccupiedBy(holder) => {
-                return occupied_response(&run_id, holder, ip)
-            }
-        },
-    };
     // 新开实例且是 VR 连的 ⇒ 权威就是 VR（沙盘那边还没人）。
     if vr_token.is_some() {
         set_authority(&st, &run_id, crate::scene::SpatialAuthority::Vr);

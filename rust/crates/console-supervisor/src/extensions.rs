@@ -559,7 +559,25 @@ pub fn resolve_entry_exe(dir: &Path, entry: &str) -> Result<PathBuf, String> {
     if entry.is_empty() {
         return Err("清单缺少 entry 字段，不知道该拉起哪个可执行文件".to_string());
     }
+    // ⚠️ 2026-12-15 评审 M2：`entry` 来自 extension.json，是不可信输入。
+    //    对 workspace 已做防逃逸（禁止 / \ : . 开头），但 `entry` 原先是直接
+    //    `dir.join(entry_path)`。若写成绝对路径或含 `..`，Path::join 会指向扩展目录之外
+    //    的任意可执行文件并被 spawn_extension 拉起。这里拒绝逃逸，命中候选后再用
+    //    normalize_abs_path 校验确实落在扩展目录内。
     let entry_path = Path::new(entry);
+    if entry_path.is_absolute() {
+        return Err(format!(
+            "清单 entry 不能写绝对路径：{entry}（必须是扩展目录内的相对路径）"
+        ));
+    }
+    if entry_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+    {
+        return Err(format!(
+            "清单 entry 不能含上级目录跳转（..）或根/盘符前缀：{entry}"
+        ));
+    }
     let stem = entry_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -580,8 +598,19 @@ pub fn resolve_entry_exe(dir: &Path, entry: &str) -> Result<PathBuf, String> {
         candidates.push(dir.join(&stem).join("target").join(profile).join(exe_name));
     }
 
+    // ⚠️ 2026-12-15 评审 M2：命中候选后还要再核一次真的落在 dir 内。
+    //    （前面已拒绝绝对路径/..，这里兜底符号链接或其它路径形态造成的逃逸。）
+    let dir_norm = normalize_abs_path(dir);
     for c in &candidates {
         if c.is_file() {
+            let c_norm = normalize_abs_path(c);
+            if !c_norm.starts_with(&dir_norm) {
+                return Err(format!(
+                    "扩展入口 {} 不在扩展目录 {} 内，拒绝拉起",
+                    c_norm.display(),
+                    dir_norm.display()
+                ));
+            }
             return Ok(c.clone());
         }
     }
@@ -1431,6 +1460,58 @@ mod tests {
         // 分发形态（扩展根下的 entry）压过一切
         std::fs::write(ext.join(entry), b"x").unwrap();
         assert_eq!(resolve_entry_exe(&ext, entry).unwrap(), ext.join(entry));
+    }
+
+    /// **M2（2026-12-15 评审）**：`entry` 是不可信输入，不得用绝对路径或 `..` 逃出扩展目录。
+    ///
+    /// 旧实现直接 `dir.join(entry_path)`：写 `..\\..\\Windows\\System32\\calc.exe`
+    /// 或绝对路径就会指向目录外任意可执行文件并被 spawn。改回旧实现本测试必红。
+    #[test]
+    fn resolve_entry_exe_rejects_escape_attempts() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("extensions");
+        let ext = root.join("vr-garden");
+        std::fs::create_dir_all(&ext).unwrap();
+
+        // 在扩展目录之外真放一个「可执行文件」，证明逃逸路径确实存在
+        let outside = tmp.path().join("evil.exe");
+        std::fs::write(&outside, b"x").unwrap();
+
+        let win_esc = if cfg!(windows) {
+            "..\\..\\evil.exe"
+        } else {
+            "../../evil.exe"
+        };
+        for bad in [
+            win_esc,
+            "../../evil.exe",
+            "..\\evil.exe",
+            &outside.to_string_lossy().to_string() as &str,
+        ] {
+            let err = resolve_entry_exe(&ext, bad)
+                .expect_err(&format!("entry={bad:?} 是逃逸路径，必须被拒绝"));
+            assert!(
+                err.contains("entry") || err.contains("扩展目录") || err.contains("绝对路径"),
+                "报错要能看懂：{err}"
+            );
+        }
+
+        // 正例：目录内正常的相对 entry 仍能找到（不能把合法路径也拦了）
+        let good = if cfg!(windows) {
+            "console-garden.exe"
+        } else {
+            "console-garden"
+        };
+        std::fs::write(ext.join(good), b"x").unwrap();
+        assert_eq!(resolve_entry_exe(&ext, good).unwrap(), ext.join(good));
+
+        // 带子目录但不出界的相对 entry 仍允许
+        let sub = ext.join("bin");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_exe = if cfg!(windows) { "tool.exe" } else { "tool" };
+        std::fs::write(sub.join(sub_exe), b"x").unwrap();
+        let sub_rel = if cfg!(windows) { "bin\\tool.exe" } else { "bin/tool.exe" };
+        assert_eq!(resolve_entry_exe(&ext, sub_rel).unwrap(), sub.join(sub_exe));
     }
 
     #[test]

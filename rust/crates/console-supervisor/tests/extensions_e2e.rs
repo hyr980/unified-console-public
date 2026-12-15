@@ -185,12 +185,14 @@ async fn no_extensions_dir_scans_empty_and_starts_nothing() {
     // 对不存在的扩展点启动 ⇒ 404，且**不许**因此拉起任何东西
     let r = c
         .post(format!("{base}/extensions/ghost/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
     let r = c
         .post(format!("{base}/extensions/ghost/stop"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -315,6 +317,7 @@ async fn manual_start_reaches_healthz_then_stop_releases_port() {
     // --- 启动 ---
     let r = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -368,6 +371,7 @@ async fn manual_start_reaches_healthz_then_stop_releases_port() {
     // 重复启动要幂等，不能拉第二个进程
     let again: Value = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap()
@@ -379,6 +383,7 @@ async fn manual_start_reaches_healthz_then_stop_releases_port() {
     // --- 停止 ---
     let r = c
         .post(format!("{base}/extensions/vr-garden/stop"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -430,6 +435,7 @@ async fn manual_start_reaches_healthz_then_stop_releases_port() {
     // 幂等：再停一次也 200，但 stopped=false
     let stop2: Value = c
         .post(format!("{base}/extensions/vr-garden/stop"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap()
@@ -442,6 +448,7 @@ async fn manual_start_reaches_healthz_then_stop_releases_port() {
     // 停完还能再启动（证明端口/句柄都真的清干净了）
     let restart = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -499,6 +506,7 @@ async fn auto_falls_back_to_free_port_when_default_port_is_taken() {
     //    `EXT_PORT_FALLBACK_RANGE` 那段注释。
     let r = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -541,6 +549,7 @@ async fn auto_falls_back_to_free_port_when_default_port_is_taken() {
     // 停止后释放的是**实际**那个端口
     let stop: Value = c
         .post(format!("{base}/extensions/vr-garden/stop"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap()
@@ -587,6 +596,7 @@ async fn explicit_garden_port_in_use_is_still_rejected() {
 
     let r = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -697,6 +707,7 @@ async fn missing_entry_exe_reports_search_paths_and_cleans_up() {
 
     let r = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -785,6 +796,7 @@ async fn restart_returns_same_shape_as_start() {
 
     let start: Value = c
         .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap()
@@ -796,6 +808,7 @@ async fn restart_returns_same_shape_as_start() {
 
     let r = c
         .post(format!("{base}/extensions/vr-garden/restart"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -864,6 +877,7 @@ async fn restart_on_stopped_extension_behaves_like_start() {
     // 没在跑也能重启（等价于启动）—— 前端「重启」按钮不该在停止状态下变成死键
     let r = c
         .post(format!("{base}/extensions/vr-garden/restart"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -906,6 +920,7 @@ async fn restart_of_unknown_extension_is_404() {
 
     let r = c
         .post(format!("{base}/extensions/ghost/restart"))
+        .header("x-console-internal", state.internal_token.clone())
         .send()
         .await
         .unwrap();
@@ -1288,3 +1303,76 @@ Active Connections
         None
     );
 }
+
+// ===========================================================================
+// 8. 2026-12-15 评审 M1：扩展启停/重启接口必须校验 x-console-internal
+// ===========================================================================
+
+/// **没带内部凭条（或带错的）调用 `/extensions/:id/start|stop|restart` 必须 403。**
+///
+/// 旧实现这三条路完全没鉴权：任何本机进程或本地页面都能启动监听 0.0.0.0 的子进程
+/// 或强杀进程树。改回「无鉴权」本测试必红。
+#[tokio::test]
+async fn extension_control_endpoints_require_internal_token() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("extensions");
+    let ext = root.join("vr-garden");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(ext.join("extension.json"), CONTRACT_JSON).unwrap();
+
+    let (base, state) = spawn_supervisor(&tmp, vec![root.clone()]).await;
+    let c = client();
+
+    // ① 无凭条：三条路全部 403
+    for id in ["vr-garden", "ghost"] {
+        for action in ["start", "stop", "restart"] {
+            let r = c
+                .post(format!("{base}/extensions/{id}/{action}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                403,
+                "无凭条调 /extensions/{id}/{action} 必须 403"
+            );
+        }
+    }
+
+    // ② 错凭条：403
+    for action in ["start", "stop", "restart"] {
+        let r = c
+            .post(format!("{base}/extensions/vr-garden/{action}"))
+            .header("x-console-internal", "not-the-right-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            403,
+            "错凭条调 /extensions/vr-garden/{action} 必须 403"
+        );
+    }
+
+    // ③ 带正确凭条：鉴权通过，进入正常业务（未知扩展仍 404；安装但缺 exe 仍 503）
+    let r = c
+        .post(format!("{base}/extensions/ghost/restart"))
+        .header("x-console-internal", state.internal_token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "带正确凭条后应进入业务 404");
+
+    let r = c
+        .post(format!("{base}/extensions/vr-garden/start"))
+        .header("x-console-internal", state.internal_token.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        503,
+        "带正确凭条后应进入业务层（缺 exe ⇒ 503），而不是被 403 挡掉"
+    );
+}
+

@@ -1652,21 +1652,36 @@ async fn ensure(State(st): State<SupervisorState>) -> Json<Value> {
     Json(st.ensure_running().await)
 }
 
-async fn set_media_service(
-    State(st): State<SupervisorState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
+/// 校验 `x-console-internal` 内部凭条。与 `set_media_service` 同一守则：
+/// 凭条为空或不等 ⇒ 403。**新加的写接口必须走这里**。
+///
+/// ⚠️ 2026-12-15 评审 M1：`POST /extensions/:id/start|stop|restart` 之前没有任何鉴权。
+///    `start` 可按 switches.json 启动监听 `0.0.0.0` 的子进程，`stop` 会做进程树强杀
+///    （taskkill /T）—— 本机任何未授权进程或本地页面都能直接操纵扩展生命周期。
+fn require_internal_token(st: &SupervisorState, headers: &HeaderMap) -> Option<Response> {
     let supplied = headers
         .get("x-console-internal")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if st.internal_token.is_empty() || !constant_time_eq(&st.internal_token, supplied) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "需要本机授权" })),
-        )
-            .into_response();
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "需要本机授权" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+async fn set_media_service(
+    State(st): State<SupervisorState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(resp) = require_internal_token(&st, &headers) {
+        return resp;
     }
     let name = body.get("service").and_then(Value::as_str).unwrap_or("");
     let Some(enabled) = body
@@ -1758,8 +1773,12 @@ async fn extensions_list(State(st): State<SupervisorState>) -> Json<Value> {
 /// `POST /extensions/:id/start` —— 手动拉起。成功 200，失败带 `code` 便于前端分支。
 async fn extensions_start(
     State(st): State<SupervisorState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(resp) = require_internal_token(&st, &headers) {
+        return resp;
+    }
     match st.start_extension(&id).await {
         Ok(body) => Json(body).into_response(),
         Err((code, body)) => (code, Json(body)).into_response(),
@@ -1772,8 +1791,12 @@ async fn extensions_start(
 ///    前端「点停止」不该因为「已经停了」而弹红框。
 async fn extensions_stop(
     State(st): State<SupervisorState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(resp) = require_internal_token(&st, &headers) {
+        return resp;
+    }
     {
         // 先确认这个 id 至少是我们登记过的（否则 404 比静默 200 更有用）。
         let mut reg = st.extensions.lock().unwrap();
@@ -1809,8 +1832,12 @@ async fn extensions_stop(
 /// 未安装 ⇒ 404（与 start 同一套 `code`，前端可直接复用错误分支）。
 async fn extensions_restart(
     State(st): State<SupervisorState>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    if let Some(resp) = require_internal_token(&st, &headers) {
+        return resp;
+    }
     match st.restart_extension(&id).await {
         Ok(body) => Json(body).into_response(),
         Err((code, body)) => (code, Json(body)).into_response(),

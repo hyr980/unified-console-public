@@ -150,14 +150,26 @@ impl LanAuth {
         scene_run_id: impl Into<String>,
         now_ms: u64,
     ) -> BindOutcome {
-        {
-            let map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((holder, _)) = map.iter().find(|(k, _)| **k != ip) {
-                return BindOutcome::OccupiedBy(*holder);
-            }
+        // ⚠️ 2026-12-15 评审 H2 修：占位判断、换发与写入必须在**同一把锁**里原子完成。
+        //    原实现先在块内拿锁检查「有没有别的 IP」，drop 锁后再调 self.bind() 重新拿锁写入；
+        //    两个不同局域网 IP 并发握手时，双方都能在对方写入前通过检查，于是两台设备同时
+        //    拿到合法 vrToken，打破「单台 VR 独占」的不变量，也破坏 holder()/release() 的单键假设。
+        let scene_run_id = scene_run_id.into();
+        let mut map = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((holder, _)) = map.iter().find(|(k, _)| **k != ip) {
+            return BindOutcome::OccupiedBy(*holder);
         }
         // 同一 IP 重连 / 首次绑定，都走换发。
-        BindOutcome::Bound(self.bind(ip, scene_run_id, now_ms))
+        let token = self.new_token(ip);
+        map.insert(
+            ip,
+            VrSession {
+                token: token.clone(),
+                bound_at_ms: now_ms,
+                scene_run_id,
+            },
+        );
+        BindOutcome::Bound(token)
     }
 
     /// 释放绑定。返回原本绑着的 IP（没有就 `None`）。
@@ -244,21 +256,35 @@ impl LanAuth {
 
     /// 生一个新令牌。
     ///
-    /// 形状：`vr-<纳秒>-<序号>`。**不追求密码学强度**，因为它不是唯一一道防线
-    /// （还绑了 IP），而且这玩意儿会出现在日志和 Unity 的 PlayerPrefs 里。
-    /// 但它必须**不可猜**：只靠序号的话按顺序试就能进。
-    fn new_token(&self, ip: IpAddr) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let n = self.seq.fetch_add(1, Ordering::Relaxed);
-        // 混进 IP 的字节，让同一纳秒内的两台机器也不会撞。
-        let ipmix = match ip {
-            IpAddr::V4(v4) => u32::from(v4) as u128,
-            IpAddr::V6(v6) => v6.segments().iter().map(|s| *s as u128).sum::<u128>(),
-        };
-        format!("vr-{:x}{:x}-{n}", nanos, ipmix)
+    /// 形状：`vr-<32位十六进制>`，由 **128-bit 密码学随机源**（`getrandom`，操作系统 CSPRNG）生成。
+    ///
+    /// ⚠️ 2026-12-15 评审 L2 修：原实现是 `vr-{nanos:x}{ipmix:x}-{n}`（时间戳 + IP 混合 +
+    ///    自增序号），不是密码学随机源；同一出口或可推测连接时间窗口下可预测性偏高。
+    ///    令牌虽然还绑源 IP，但既然要不可猜就该用真随机源。
+    fn new_token(&self, _ip: IpAddr) -> String {
+        let mut bytes = [0u8; 16];
+        // getrandom 是 OS 提供的密码学随机源；失败时退回时间+序号混合（保持"不空串"的不变量，
+        // 但不能把失败当成正常路径静默产出可预测令牌——所以失败分支加显式告警）。
+        if getrandom::getrandom(&mut bytes).is_err() {
+            tracing::error!("getrandom 失败，退回非密码学随机源生成 vrToken");
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let n = self.seq.fetch_add(1, Ordering::Relaxed);
+            let ipmix: u128 = match _ip {
+                IpAddr::V4(v4) => u32::from(v4) as u128,
+                IpAddr::V6(v6) => v6.segments().iter().map(|s| *s as u128).sum::<u128>(),
+            };
+            return format!("vr-{nanos:x}{ipmix:x}-{n}");
+        }
+        let mut s = String::with_capacity(3 + 32);
+        s.push_str("vr-");
+        for b in bytes.iter() {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
     }
 }
 

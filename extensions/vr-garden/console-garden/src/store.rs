@@ -1403,6 +1403,10 @@ impl Store {
     }
 
     /// 写资源字节并登记元数据。**先写文件再登记**。
+    ///
+    /// ⚠️ 2026-12-15 评审 M3：同步版保留给既有调用方（tools.rs、单元测试）。
+    ///    HTTP 上传/下载走 [`Self::record_asset`] + [`Self::get_asset_meta`] 拆开的异步路径，
+    ///    不在持 `st.store` 全局锁时做同步磁盘 IO。
     pub fn put_asset(&self, meta: &AssetMeta, bytes: &[u8]) -> Result<PathBuf> {
         let path = self.asset_path(&meta.asset_id, meta.kind);
         if let Some(dir) = path.parent() {
@@ -1412,7 +1416,14 @@ impl Store {
         let tmp = path.with_extension("part");
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, &path)?;
+        self.record_asset(meta)?;
+        Ok(path)
+    }
 
+    /// 只写元数据行（不碰磁盘文件）。给异步资源接口在锁内短调。
+    ///
+    /// ⚠️ 2026-12-15 评审 M3 拆分：文件 IO 归调用方在锁外做，这里只登记 DB 行。
+    pub fn record_asset(&self, meta: &AssetMeta) -> Result<()> {
         let allowed = serde_json::to_string(&meta.allowed_characters)
             .map_err(|e| StoreError::Corrupt(format!("allowed 序列化失败：{e}")))?;
         self.conn.execute(
@@ -1429,12 +1440,13 @@ impl Store {
                 meta.created_at
             ],
         )?;
-        Ok(path)
+        Ok(())
     }
 
-    /// 读资源。`reader` 为空表示不校验权限（内部调用）；
-    /// 有值时必须是归属实例内的角色且在白名单里（白名单为空即公开）。
-    pub fn get_asset(&self, asset_id: &str, reader: Option<&str>) -> Result<(AssetMeta, Vec<u8>)> {
+    /// 只查资源元数据并做白名单校验（不读磁盘文件）。
+    ///
+    /// ⚠️ 2026-12-15 评审 M3 拆分：HTTP 读资源时先短持锁查这里，释放锁后再异步读文件。
+    pub fn get_asset_meta(&self, asset_id: &str, reader: Option<&str>) -> Result<AssetMeta> {
         let meta = self
             .conn
             .query_row(
@@ -1466,7 +1478,13 @@ impl Store {
                 return Err(StoreError::AssetNotFound(asset_id.to_string()));
             }
         }
+        Ok(meta)
+    }
 
+    /// 读资源。`reader` 为空表示不校验权限（内部调用）；
+    /// 有值时必须是归属实例内的角色且在白名单里（白名单为空即公开）。
+    pub fn get_asset(&self, asset_id: &str, reader: Option<&str>) -> Result<(AssetMeta, Vec<u8>)> {
+        let meta = self.get_asset_meta(asset_id, reader)?;
         let path = self.asset_path(&meta.asset_id, meta.kind);
         let bytes = std::fs::read(&path)?;
         Ok((meta, bytes))

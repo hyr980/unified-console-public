@@ -398,3 +398,182 @@ fn with_token(mut req: Request<Body>, token: &str) -> Request<Body> {
 fn _unused_get_with_token(path: &str, token: &str) -> Request<Body> {
     get_with_token(path, token)
 }
+
+// ===========================================================================
+// 2026-12-15 评审 H1/H2 回归（scene_connect 先写后校验 + bind_exclusive TOCTOU）
+// ===========================================================================
+
+/// **H1**：已有 VR 占位时，另一台局域网设备调用 connect 返回 403 后，
+/// 活跃实例的玩家坐标、空间权威、实例数都保持不变；被拒的新设备不能篡改状态。
+#[tokio::test]
+async fn rejected_lan_connect_leaves_active_scene_untouched() {
+    let (st, _d) = state();
+
+    // 本机沙盘开一场，摆一个在场角色 → 之后 VR 会被接管到它
+    let (code, v) = call_from(&st, post("/v1/scene/connect", json!({})), loopback()).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let sandbox_run = v["sceneRunId"].as_str().unwrap().to_string();
+    let (code, _) = call_from(
+        &st,
+        post(
+            "/v1/debug/presence",
+            json!({
+                "sceneRunId": sandbox_run,
+                "characterId": "near",
+                "present": true,
+                "position": [3.0, -2.0]
+            }),
+        ),
+        loopback(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "沙盘摆人失败");
+
+    // VR A（第一台局域网）不传 sceneRunId 连接 → 接管沙盘实例，落点 (1,0,2)
+    let (code, v) = call_from(
+        &st,
+        post(
+            "/v1/scene/connect",
+            json!({ "player": { "position": { "x": 1.0, "y": 0.0, "z": 2.0 }, "yaw": 90.0 } }),
+        ),
+        lan(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "第一台应能接管：{v}");
+
+    // 记录此刻状态：权威应为 vr、玩家坐标 (1,0,2)、实例数 1
+    let (_, status) = call_from(&st, get("/v1/status"), loopback()).await;
+    let scenes_before = status["scenes"].as_array().unwrap().len();
+    let scene_before = status["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sceneRunId"] == sandbox_run.as_str())
+        .cloned()
+        .expect("实例还在");
+    let authority_before = scene_before["spatialAuthority"].clone();
+    assert_eq!(authority_before, json!("vr"), "接管后权威应为 vr");
+
+    // VR B（另一台局域网 IP）也来 connect，带一个恶意落点 (99,88) → 必须 403
+    let (code, v) = call_from(
+        &st,
+        post(
+            "/v1/scene/connect",
+            json!({ "player": { "position": { "x": 99.0, "y": 0.0, "z": 88.0 }, "yaw": 180.0 } }),
+        ),
+        other_lan(),
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::FORBIDDEN,
+        "占位期间第二台局域网必须 403：{v}"
+    );
+
+    // 被拒之后状态必须原样不变（H1 的核心断言）
+    let (_, status2) = call_from(&st, get("/v1/status"), loopback()).await;
+    let scenes_after = status2["scenes"].as_array().unwrap().len();
+    assert_eq!(scenes_after, scenes_before, "被拒不应多出或减少实例");
+    let scene_after = status2["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["sceneRunId"] == sandbox_run.as_str())
+        .cloned()
+        .expect("原实例还在");
+    assert_eq!(
+        scene_after["spatialAuthority"], authority_before,
+        "被拒不能把空间权威切走"
+    );
+
+    // 玩家落点：通过本机读沙盘快照核验（被拒的 (99,88) 绝不能写进去）
+    let (_, sb) = call_from(&st, get("/v1/sandbox/state"), loopback()).await;
+    let s2 = sb.to_string();
+    assert!(
+        !s2.contains("99.0") && !s2.contains("\"x\":99"),
+        "被拒设备的玩家坐标不得被写入：{s2}"
+    );
+}
+
+/// **H1**：已有 VR 占位后，另一台局域网 connect 被拒不得产生孤儿实例（不加 scenes.len）。
+#[tokio::test]
+async fn rejected_second_device_creates_no_orphan_scene() {
+    let (st, _d) = state();
+
+    // A 首次 connect（无沙盘在场角色）→ 新开一个实例
+    let (code, v) = call_from(&st, post("/v1/scene/connect", json!({})), lan()).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let run_a = v["sceneRunId"].as_str().unwrap().to_string();
+
+    let (_, status) = call_from(&st, get("/v1/status"), loopback()).await;
+    let n_before = status["scenes"].as_array().unwrap().len();
+    assert_eq!(n_before, 1, "A 连接后应恰有 1 个实例");
+
+    // B 连接 → 403
+    let (code, _) = call_from(&st, post("/v1/scene/connect", json!({})), other_lan()).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+
+    // 实例数不变、A 的实例仍在
+    let (_, status2) = call_from(&st, get("/v1/status"), loopback()).await;
+    assert_eq!(
+        status2["scenes"].as_array().unwrap().len(),
+        n_before,
+        "被拒的新设备不得留下孤儿实例"
+    );
+    assert!(
+        status2["scenes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sceneRunId"] == run_a.as_str()),
+        "A 的实例必须还在"
+    );
+}
+
+/// **H2**：两台不同局域网 IP 并发调用 `bind_exclusive`，只允许其中一台成功。
+///
+/// 旧实现是先检查（放锁）再 bind（重新加锁），并发下两台都能通过检查。
+/// 用多线程同时起跑放大竞态窗口：若回退到旧实现，这个测试会偶发（甚至稳定）双成功。
+#[test]
+fn concurrent_bind_exclusive_allows_only_one_device() {
+    use console_garden::auth::{BindOutcome, LanAuth};
+    use std::net::IpAddr;
+    use std::sync::{Arc, Barrier};
+
+    for round in 0..50 {
+        let auth = Arc::new(LanAuth::new());
+        let barrier = Arc::new(Barrier::new(2));
+        let ip_a: IpAddr = "192.168.1.50".parse().unwrap();
+        let ip_b: IpAddr = "192.168.1.51".parse().unwrap();
+
+        let mut handles = Vec::new();
+        for (i, ip) in [ip_a, ip_b].into_iter().enumerate() {
+            let auth = auth.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                auth.bind_exclusive(ip, format!("garden-{i}"), 1000 + i as u64)
+            }));
+        }
+        let results: Vec<BindOutcome> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let bound = results
+            .iter()
+            .filter(|r| matches!(r, BindOutcome::Bound(_)))
+            .count();
+        let occupied = results
+            .iter()
+            .filter(|r| matches!(r, BindOutcome::OccupiedBy(_)))
+            .count();
+        assert_eq!(
+            bound, 1,
+            "round {round}: 并发 bind_exclusive 只能成功一台，实际 {results:?}"
+        );
+        assert_eq!(occupied, 1, "round {round}: 另一台应被 OccupiedBy");
+        assert_eq!(
+            auth.bound_count(),
+            1,
+            "round {round}: 最终只能有一台持有令牌"
+        );
+    }
+}
+

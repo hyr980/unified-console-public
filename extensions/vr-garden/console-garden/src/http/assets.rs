@@ -26,9 +26,13 @@ pub(super) async fn put_asset(
         .and_then(parse_asset_kind_header)
         .unwrap_or(AssetKind::Audio);
 
-    let scenes = st.scenes.lock().expect("scenes 锁");
-    let scene_run_id = active_scene_key(&scenes).unwrap_or_else(|| "service".to_string());
-    drop(scenes);
+    // ⚠️ 2026-12-15 评审 M3 修：注意把 MutexGuard 包在块作用域里（而不是函数级 let + drop）。
+    //    async fn 里函数级的 `let scenes = lock(); drop(scenes);` 跨越后续 await 时，
+    //    编译器仍判定 future 不是 Send（axum Handler 约束不满足），必须块作用域自然结束。
+    let scene_run_id = {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        active_scene_key(&scenes).unwrap_or_else(|| "service".to_string())
+    };
 
     let meta = AssetMeta {
         asset_id: asset_id.clone(),
@@ -38,14 +42,51 @@ pub(super) async fn put_asset(
         allowed_characters: vec![],
         created_at: crate::protocol::now_rfc3339(),
     };
-    let store = st.store.lock().expect("store 锁");
-    match store.put_asset(&meta, &body) {
-        Ok(_) => json_ok(&asset_id),
-        Err(e) => fail(
+    // ⚠️ 2026-12-15 评审 M3 修：不在持 `st.store` 全局锁时做同步磁盘 IO。
+    //    先短持锁拿路径，释放锁后异步写文件，再短持锁登记元数据。
+    let path = {
+        let store = st.store.lock().expect("store 锁");
+        store.asset_path(&meta.asset_id, meta.kind)
+    };
+    if let Some(dir) = path.parent() {
+        if let Err(e) = tokio::fs::create_dir_all(dir).await {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("资源落盘失败：{e}"),
+            );
+        }
+    }
+    // 先写临时文件再改名，避免读到写了一半的文件。
+    let tmp = path.with_extension("part");
+    let write_res: Result<(), std::io::Error> = match tokio::fs::write(&tmp, &body).await {
+        Ok(()) => tokio::fs::rename(&tmp, &path).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = write_res {
+        // 写失败时尽力清掉临时文件。
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Internal,
             format!("资源落盘失败：{e}"),
-        ),
+        );
+    }
+    let record_err: Option<String> = {
+        let store = st.store.lock().expect("store 锁");
+        store.record_asset(&meta).err().map(|e| e.to_string())
+    };
+    match record_err {
+        None => json_ok(&asset_id),
+        Some(e) => {
+            // 元数据登记失败时清掉刚落盘的文件，保持「库里没有就盘上也没有」。
+            let _ = tokio::fs::remove_file(&path).await;
+            fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("资源落盘失败：{e}"),
+            )
+        }
     }
 }
 
@@ -60,16 +101,34 @@ pub(super) async fn get_asset(
 ) -> Response {
     // `as` 参数是读取者身份；资源有白名单时按它校验。
     let reader = q.get("as").map(|s| s.as_str());
-    let store = st.store.lock().expect("store 锁");
-    match store.get_asset(&asset_id, reader) {
-        Ok((meta, bytes)) => {
-            let ct = match meta.kind {
-                AssetKind::Image => "image/png",
-                AssetKind::Audio | AssetKind::Speech => "audio/wav",
-                _ => "application/octet-stream",
-            };
-            ([(header::CONTENT_TYPE, ct)], bytes).into_response()
+    // ⚠️ 2026-12-15 评审 M3 修：查完元数据即释放 `st.store` 锁，再用 tokio::fs 异步读文件；
+    //    原实现持全局 store 锁同步 read，会阻塞 Tokio worker 与所有并发访问 store 的路径。
+    let meta_and_path = {
+        let store = st.store.lock().expect("store 锁");
+        match store.get_asset_meta(&asset_id, reader) {
+            Ok(meta) => {
+                let path = store.asset_path(&meta.asset_id, meta.kind);
+                Ok((meta, path))
+            }
+            Err(e) => Err(e),
         }
+    };
+    match meta_and_path {
+        Ok((meta, path)) => match tokio::fs::read(&path).await {
+            Ok(bytes) => {
+                let ct = match meta.kind {
+                    AssetKind::Image => "image/png",
+                    AssetKind::Audio | AssetKind::Speech => "audio/wav",
+                    _ => "application/octet-stream",
+                };
+                ([(header::CONTENT_TYPE, ct)], bytes).into_response()
+            }
+            Err(e) => fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("读资源失败：{e}"),
+            ),
+        },
         Err(crate::store::StoreError::AssetNotFound(id)) => fail(
             StatusCode::NOT_FOUND,
             ErrorCode::AssetDenied,
