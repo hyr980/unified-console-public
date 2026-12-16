@@ -1459,6 +1459,51 @@ async fn handle_list(
     (status, Json(body)).into_response()
 }
 
+/// 2026-12-17 L2：在**数据库锁外**完成一次「重算旧条目向量」的昂贵部分。
+///
+/// 调用方在锁内用 `backfill::prepare_embed_static_item` 读出 `(index_text, text_hash)` 后立刻 `drop` 锁，
+/// 把 plan 交给本函数：`spawn_blocking` 里跑 ONNX 编码（锁外，不堵别的读写），
+/// 再短暂拿一次 `main_db` 锁用 `backfill::store_prepared_embed` 写回。
+/// `store_prepared_embed` 会重新核对当前文本指纹：**编码期间条目若又被别人改了，就放弃写入**
+/// （不把旧文本的向量贴到新文本上，也不覆盖别人刚写的新向量）。
+///
+/// 只用于 `domain == "memory"` 的条目（handover 等其它域不写向量；见 `prepare_embed_static_item` 的四层边界）。
+async fn finish_embed_outside_lock(
+    st: &MemoryState,
+    item_id: i64,
+    plan: Option<(String, String)>,
+) {
+    let Some((text, hash)) = plan else { return };
+    let data_root = st.paths.data_root.clone();
+    let models_root = models_root_of(st);
+    let vec = tokio::task::spawn_blocking(move || {
+        crate::backfill::encode_prepared_for_embed(&data_root, &models_root, &text)
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(vec) = vec else { return };
+    let main = st.main_db.clone();
+    let _ = crate::backfill::store_prepared_embed(&main.lock().unwrap(), item_id, &vec, &hash);
+}
+
+/// 2026-12-17 L2：「更新旧条目后重算向量」改为**后台补齐**，调用方不 await。
+///
+/// 为什么用 spawn 而不是在请求里 await：`main_db`/`handover_db` 是 `std::sync::Mutex`，
+/// 它的 guard 不是 Send，不能跨 await 持有（axum Handler 的 future 必须 Send）；
+/// 而且重算本来就不该让写请求等一次 ONNX 推理。这里在**已经释放数据库锁之后**把
+/// `encode_prepared_for_embed`（spawn_blocking，锁外）+ `store_prepared_embed`（短锁，
+/// 文本指纹一致才写）丢给后台任务，请求立即返回。并发下若期间又被别人改了，
+/// 指纹核对会让这次旧向量自行放弃，不覆盖新向量。
+fn spawn_embed_outside_lock(st: MemoryState, item_id: i64, plan: Option<(String, String)>) {
+    if plan.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        finish_embed_outside_lock(&st, item_id, plan).await;
+    });
+}
+
 async fn handle_remember(
     State(st): State<MemoryState>,
     headers: HeaderMap,
@@ -1531,16 +1576,24 @@ async fn handle_remember(
 
     // ── 向量判重（旧 Node lib/remember.mjs）───────────────────────────────
     // 先在锁外完成向量编码，缩短持有 main_db/handover_db 锁的时间。
+    // ⚠️ 2026-12-17 L2：handover 域**不参与**语义判重/近邻（choose_category 里交接按工作区定类目，
+    //    不跟近邻；MERGE 也只在 memory 域发生），所以 handover 根本不需要编码和近邻扫描 ——
+    //    之前无条件编一次（真 ONNX 推理）再扫库，纯白烧 CPU。现在只在 memory 域才编。
     let models_root = models_root_of(&st);
+    let need_semantic_dedupe = domain != "handover";
     let models_root_for_encode = models_root.clone();
     let data_root_for_encode = st.paths.data_root.clone();
     let text600: String = text.chars().take(600).collect();
-    let encoded_qv = tokio::task::spawn_blocking(move || {
-        crate::encoder::encode(&data_root_for_encode, &models_root_for_encode, &text600).ok()
-    })
-    .await
-    .ok()
-    .flatten();
+    let encoded_qv = if need_semantic_dedupe {
+        tokio::task::spawn_blocking(move || {
+            crate::encoder::encode(&data_root_for_encode, &models_root_for_encode, &text600).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
 
     let db_guard = if domain == "handover" {
         st.handover_db.lock().unwrap()
@@ -1548,10 +1601,14 @@ async fn handle_remember(
         st.main_db.lock().unwrap()
     };
 
-    let near: Vec<crate::remember::Near> = encoded_qv
-        .as_deref()
-        .map(|qv| crate::remember::near_neighbors_with_vec(&db_guard, qv, &domain, 3))
-        .unwrap_or_default();
+    let near: Vec<crate::remember::Near> = if need_semantic_dedupe {
+        encoded_qv
+            .as_deref()
+            .map(|qv| crate::remember::near_neighbors_with_vec(&db_guard, qv, &domain, 3))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let top = near.first().cloned();
     let near_json = crate::remember::near_to_json(&near);
 
@@ -1595,7 +1652,6 @@ async fn handle_remember(
                         params![new_body, new_ver, now_ms, t.id, cur_ver],
                     );
                     if changed == Ok(1) {
-                        let _ = crate::backfill::try_embed_static_item(&db_guard, t.id, &st.paths.data_root, &models_root);
                         let _ = crate::tasks::sweep_dream_pending(&db_guard);
                         crate::audit::audit_write(
                             &db_guard,
@@ -1632,6 +1688,10 @@ async fn handle_remember(
                                 "who": "agent",
                             }),
                         );
+                        // 2026-12-17 L2：把「重算向量」的耗时编码移出数据库锁（见函数末尾注释）。
+                        let embed_plan = crate::backfill::prepare_embed_static_item(&db_guard, t.id);
+                        drop(db_guard);
+                        spawn_embed_outside_lock(st.clone(), t.id, embed_plan);
                         return Json(json!({
                             "ok": true,
                             "mode": "merged",
@@ -1793,13 +1853,20 @@ async fn handle_remember(
                 }
                 Ok(_) => {
                     if domain == "memory" {
-                        let _ = crate::backfill::try_embed_static_item(&db_guard, cur_id, &st.paths.data_root, &models_root);
                         let _ = crate::tasks::sweep_dream_pending(&db_guard);
                     }
                     crate::lifecycle::log_activity(&db_guard, "save", json!({
                         "id": cur_id, "title": title.chars().take(40).collect::<String>(),
                         "category": category, "created": false, "attachments": 0, "who": "agent",
                     }));
+                    // 2026-12-17 L2：重算向量移出数据库锁（只在 memory 域；见函数末尾 finish_embed_outside_lock）。
+                    let embed_plan = if domain == "memory" {
+                        crate::backfill::prepare_embed_static_item(&db_guard, cur_id)
+                    } else {
+                        None
+                    };
+                    drop(db_guard);
+                    spawn_embed_outside_lock(st.clone(), cur_id, embed_plan);
                     return Json(json!({
                         "ok": true, "mode": "updated", "action": "update", "id": cur_id,
                         "title": title, "category": category, "domain": domain,
@@ -1917,9 +1984,12 @@ async fn handle_remember(
                     params![next_seq, category, "交接域兜底类目，首次写入时自动建", now],
                 );
             }
-            if domain == "memory" {
-                let _ = crate::backfill::try_embed_static_item(&db_guard, id, &st.paths.data_root, &models_root);
-            }
+            // 2026-12-17 L2：重算向量移出数据库锁（只在 memory 域；见 finish_embed_outside_lock）。
+            let embed_plan = if domain == "memory" {
+                crate::backfill::prepare_embed_static_item(&db_guard, id)
+            } else {
+                None
+            };
             // 变更审计 create（旧 saveItem：fields=['create']）
             crate::audit::audit_write(
                 &db_guard,
@@ -1966,6 +2036,8 @@ async fn handle_remember(
             if domain == "handover" {
                 resp["table"] = json!("items@handover.db(handover)");
             }
+            drop(db_guard);
+            spawn_embed_outside_lock(st.clone(), id, embed_plan);
             Json(resp).into_response()
         }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
@@ -2215,12 +2287,17 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
             .into_response();
     }
     if in_main {
-        let models_root = models_root_of(&st);
-        let _ = crate::backfill::try_embed_static_item(&db, id, &st.paths.data_root, &models_root);
         // 正文改了（version+1）⇒ 该条在 dream_pending 的旧待办立刻失效，顺手清掉，
         // 不用等下一次做梦 apply 或每小时一次的调度 tick。
         let _ = crate::tasks::sweep_dream_pending(&db);
     }
+    // 2026-12-17 L2：重算向量是耗时 ONNX 编码，不能持有 main_db 锁做（会堵住其它所有读写）。
+    // 这里只做锁内的轻量准备（读该条最新文本 + 文本指纹），编码与写回交给锁外的 finish_embed_outside_lock。
+    let embed_plan = if in_main {
+        crate::backfill::prepare_embed_static_item(&db, id)
+    } else {
+        None
+    };
     let by_actor = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
     // 变更审计（旧 editItem：status-only 记 'status'，其余记 'update'）
     let audit_action = if changed.len() == 1 && changed[0].starts_with("status→") {
@@ -2247,6 +2324,9 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         "note": body.get("note").and_then(|v| v.as_str()).map(|s| s.chars().take(200).collect::<String>()),
         "who": body.get("by").and_then(|v| v.as_str()).unwrap_or("agent"),
     }));
+    // 锁内的事全做完 ⇒ 释放 main_db 锁，再在锁外编码并写回向量（指纹仍一致才写）。
+    drop(db);
+    spawn_embed_outside_lock(st.clone(), id, embed_plan);
     Json(json!({
         "ok": true,
         "id": id,

@@ -2,7 +2,6 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
-  DotWakeTarget,
   ExtensionSummary,
   GitAttribution,
   GitBranchCheckoutResult,
@@ -52,6 +51,8 @@ import type {
   ServiceId,
   ServiceStatusItem,
 } from './types';
+import { cleanDotWakeTargets, compatDotWakeTo, normalizeDotWakeRead } from './dotWakeTargets.ts';
+import type { RawDotWakeConfig } from './dotWakeTargets.ts';
 
 // ── Tauri IPC helpers ────────────────────────────────────────────────────────
 
@@ -338,41 +339,9 @@ export async function readDotWakeConfig(): Promise<DotWakeSettings | null> {
   const invoke = getTauriInvoke();
   if (!invoke) return null;
   try {
-    const raw = await invoke<
-      Omit<Partial<DotWakeSettings>, 'targets'> & {
-        oauth?: { clientId?: string; clientSecret?: string; refreshToken?: string };
-        targets?: Array<Partial<DotWakeTarget>>;
-      }
-    >('read_dot_wake_config');
-    const rawTargets = Array.isArray(raw.targets)
-      ? raw.targets
-          .filter((t): t is Partial<DotWakeTarget> => Boolean(t && typeof t === 'object'))
-          .map((t) => ({
-            id: typeof t.id === 'string' ? t.id : '',
-            to: typeof t.to === 'string' ? t.to : '',
-            ...(typeof t.subjectPrefix === 'string' && t.subjectPrefix.trim()
-              ? { subjectPrefix: t.subjectPrefix }
-              : {}),
-            ...(typeof t.from === 'string' && t.from.trim() ? { from: t.from } : {}),
-          }))
-      : [];
-    const legacyTo = typeof raw.to === 'string' ? raw.to.trim() : '';
-    const targets =
-      rawTargets.length > 0
-        ? rawTargets
-        : legacyTo
-          ? [{ id: 'dot', to: legacyTo, subjectPrefix: '[Dot Office Wake]' }]
-          : [];
-    return {
-      enabled: Boolean(raw.enabled),
-      from: raw.from ?? '',
-      to: raw.to ?? '',
-      clientId: raw.oauth?.clientId || raw.clientId || '',
-      clientSecret: raw.oauth?.clientSecret || raw.clientSecret || '',
-      refreshToken: raw.oauth?.refreshToken || raw.refreshToken || '',
-      targets,
-      proxy: typeof raw.proxy === 'string' ? raw.proxy : '',
-    };
+    const raw = await invoke<RawDotWakeConfig>('read_dot_wake_config');
+    // 解析规则（含 M1：targets 字段存在时不得用旧 to 复活已删目标）在 dotWakeTargets.ts 一处，可单测。
+    return normalizeDotWakeRead(raw) as DotWakeSettings;
   } catch {
     return null;
   }
@@ -382,22 +351,13 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
   const invoke = getTauriInvoke();
   if (!invoke) return false;
   try {
-    const cleanTargets = (payload.targets ?? [])
-      .map((t) => ({
-        id: t.id.trim().toLowerCase(),
-        to: t.to.trim(),
-        ...(t.subjectPrefix?.trim() ? { subjectPrefix: t.subjectPrefix.trim() } : {}),
-        ...(t.from?.trim() ? { from: t.from.trim() } : {}),
-      }))
-      .filter((t) => t.id.length > 0 || t.to.length > 0);
-    const compatTo =
-      cleanTargets.find((t) => t.id === 'dot' && t.to)?.to ||
-      cleanTargets.find((t) => t.to)?.to ||
-      payload.to.trim();
+    // ⚠️ 2026-12-17 L1/M1：目标归一化/过滤规则统一在 dotWakeTargets.ts 一处（与 UI 校验共用）。
+    const cleanTargets = cleanDotWakeTargets(payload.targets);
     const cleanPayload = {
       enabled: payload.enabled,
       from: payload.from.trim(),
-      to: compatTo,
+      // M1：兼容旧顶层 `to` 只在有实际目标时写，删光目标时为空串，绝不回退旧 payload.to。
+      to: compatDotWakeTo(cleanTargets),
       clientId: payload.clientId.trim(),
       clientSecret: payload.clientSecret.trim(),
       refreshToken: payload.refreshToken.trim(),
@@ -405,6 +365,9 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
       ...(payload.proxy !== undefined ? { proxy: payload.proxy.trim() } : {}),
     };
     await invoke('write_dot_wake_config', { payload: cleanPayload });
+    // 写成功后的界面状态与磁盘一致：把旧顶层 to 与目标列表一起回写进调用方持有的对象。
+    payload.to = cleanPayload.to;
+    payload.targets = cleanTargets as DotWakeSettings['targets'];
     return true;
   } catch {
     return false;
@@ -1133,7 +1096,19 @@ export async function fetchOfficeMessages(
   };
 }
 
-export async function fetchOfficeMembers(): Promise<{ live: boolean; members: OfficeMember[] }> {
+export async function fetchOfficeMembers(): Promise<{
+  live: boolean;
+  members: OfficeMember[];
+  /** 控制面 /overview agents 原始证据（hosts / sessions / officeBinding），供成员卡按唤醒方式分组 */
+  agentEvidence: Array<{
+    id: string;
+    hosts?: unknown;
+    sessions?: number;
+    officeBinding?: { sessionId?: string | null; purpose?: string } | null;
+  }>;
+  /** office /api/members 报告在线（online/alive）的成员 id（已小写规范化） */
+  officeOnlineIds: string[];
+}> {
   const [memRes, ovRes] = await Promise.all([
     requestBackend<{
       ok?: boolean;
@@ -1167,13 +1142,15 @@ export async function fetchOfficeMembers(): Promise<{ live: boolean; members: Of
         id: string;
         displayName?: string;
         nick?: string;
+        hosts?: unknown;
+        sessions?: number;
         officeBinding?: { sessionId?: string } | null;
       }>;
     }>('control', '/overview', { timeoutMs: 3000 }),
   ]);
 
   if (!memRes.ok && !ovRes.ok) {
-    return { live: false, members: [] };
+    return { live: false, members: [], agentEvidence: [], officeOnlineIds: [] };
   }
 
   const bindings = new Map<string, string>();
@@ -1256,7 +1233,22 @@ export async function fetchOfficeMembers(): Promise<{ live: boolean; members: Of
 
   // Sort online members first, then keep stable order
   result.sort((a, b) => Number(b.online) - Number(a.online));
-  return { live: true, members: result };
+
+  // 原始证据透传给调用方（唤醒方式分组只认这些运行时字段，不硬编码成员名）
+  const agentEvidence = ovRes.ok && Array.isArray(ovRes.data?.agents)
+    ? ovRes.data.agents
+        .filter((a) => a && typeof a.id === 'string' && a.id)
+        .map((a) => ({
+          id: a.id,
+          hosts: a.hosts,
+          sessions: typeof a.sessions === 'number' ? a.sessions : 0,
+          officeBinding: a.officeBinding ?? null,
+        }))
+    : [];
+  const officeOnlineIds: string[] = [];
+  for (const [id, info] of rawMap) if (info.online) officeOnlineIds.push(id.toLowerCase());
+
+  return { live: true, members: result, agentEvidence, officeOnlineIds };
 }
 
 export async function fetchMemberEmotion(agentId: string): Promise<OfficeMember['mood'] | null> {

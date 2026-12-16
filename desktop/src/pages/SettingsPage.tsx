@@ -9,6 +9,7 @@ import {
   type AudioReactiveConfig,
 } from '../styles/audioReactive';
 import type { AppSettings } from '../api/types';
+import { validateDotWakeTargets } from '../api/dotWakeTargets.ts';
 
 const PORT_FIELDS = [
   { id: 'control', label: '控制面' },
@@ -178,6 +179,13 @@ export function SettingsPage({
   }, [portTexts]);
   const hasPortError = Object.keys(portErrors).length > 0;
 
+  // ⚠️ 2026-12-17 L1：远程成员邮件唤醒的 targets 行内校验（纯规则在 api/dotWakeTargets.ts，和保存共用一份）。
+  const targetErrors = useMemo(
+    () => validateDotWakeTargets(draft.dotWake.targets),
+    [draft.dotWake.targets],
+  );
+  const hasTargetError = Object.keys(targetErrors).length > 0;
+
   // 只更新显示文本；只有合法数字才写回 draft.ports（保持数字类型），
   // 所以清空输入框不会把 dirty 弄脏，也不会把框里的内容变成 0。
   function handlePortTextChange(id: PortId, raw: string) {
@@ -223,7 +231,7 @@ export function SettingsPage({
 
   /** 保存按钮入口：数据根目录变了先确认，其余直接存。 */
   function handleSaveClick() {
-    if (saving || hasPortError) return;
+    if (saving || hasPortError || hasTargetError) return;
     if (draft.dataRoot.trim() !== settings.dataRoot.trim()) {
       setConfirmDataRoot(draft);
       return;
@@ -614,9 +622,10 @@ export function SettingsPage({
                   const nextTargets = (draft.dotWake.targets ?? []).filter((_, i) => i !== idx);
                   setDraft({ ...draft, dotWake: { ...draft.dotWake, targets: nextTargets } });
                 };
+                const rowError = targetErrors[idx];
                 return (
+                  <div key={idx} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <div
-                    key={idx}
                     style={{
                       display: 'grid',
                       gridTemplateColumns: '110px 1fr 180px 28px',
@@ -630,11 +639,12 @@ export function SettingsPage({
                       onChange={(e) => updateTarget({ id: e.target.value })}
                       placeholder="成员 id (如 gemini)"
                       aria-label={`目标 ${idx + 1} 成员 ID`}
+                      aria-invalid={rowError ? true : undefined}
                       style={{
                         padding: '6px 9px',
                         borderRadius: 'var(--radius-sm)',
                         background: 'var(--surface-input)',
-                        border: '1px solid var(--border-glass)',
+                        border: `1px solid ${rowError ? 'var(--accent-red, #e5484d)' : 'var(--border-glass)'}`,
                         fontSize: 12,
                       }}
                     />
@@ -644,11 +654,12 @@ export function SettingsPage({
                       onChange={(e) => updateTarget({ to: e.target.value })}
                       placeholder="收件邮箱 (inbox@gmail.com)"
                       aria-label={`目标 ${idx + 1} 收件邮箱`}
+                      aria-invalid={rowError ? true : undefined}
                       style={{
                         padding: '6px 9px',
                         borderRadius: 'var(--radius-sm)',
                         background: 'var(--surface-input)',
-                        border: '1px solid var(--border-glass)',
+                        border: `1px solid ${rowError ? 'var(--accent-red, #e5484d)' : 'var(--border-glass)'}`,
                         fontSize: 12,
                       }}
                     />
@@ -676,6 +687,15 @@ export function SettingsPage({
                     >
                       <Trash2 size={13} strokeWidth={1.8} />
                     </button>
+                  </div>
+                  {rowError && (
+                    <div
+                      role="alert"
+                      style={{ fontSize: 11.5, color: 'var(--accent-red, #e5484d)', paddingLeft: 2 }}
+                    >
+                      {rowError}
+                    </div>
+                  )}
                   </div>
                 );
               })}
@@ -912,7 +932,7 @@ export function SettingsPage({
             type="button"
             className="primary-btn"
             // ⚠️ 2026-12-09：端口有错时禁用保存，否则校验形同虚设
-            disabled={saving || hasPortError}
+            disabled={saving || hasPortError || hasTargetError}
             aria-busy={saving}
             onClick={handleSaveClick}
           >

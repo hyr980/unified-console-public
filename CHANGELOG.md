@@ -2,6 +2,47 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="unreleased-2026-12-16"></a>
+
+## 开发中（main）· 2026-12-16
+
+### VR 花园接入 Unity 前：UC 侧四项改造（三端统一懒加载 / 花园协议 v2 / 双路分发与降级 / 成员模型映射）
+
+- **console-mcp 三端统一真懒加载**（`rust/crates/console-mcp/src/{tools,server,garden}.rs`）：
+  - `tools/list` 只保留极简常驻完整 schema 表——普通工作区 10 个（`console_status` / `console_whoami` / `console_register_session` / `console_bind_session` / `memory_search` / `memory_get` / `memory_write` / `memory_call` / `office_call` / `console_tools`），正式花园工作区 `extensions/vr-garden/workspace` 9 个（`garden_presence` / `garden_read` / `garden_write` / `garden_pool_write` / `console_whoami` / `console_bind_session` / `memory_search` / `memory_get` / `console_tools`）。
+  - 低频工具（`bili_call`/`bili_ops`/`douyin_call`/`douyin_ops`/`git_call`/`git_ops`/`office_tools`/`now`/`tool_schema`/`console_catalog`/非花园工作区的 `garden_*`）全部移出 `tools/list`，统一经新入口 `console_tools({action:"list"|"schema"|"call", name?, args?})` 查询与调用；`tools/call` 旧工具名直调与 `tool_schema` 别名保持兼容。
+  - 测试工作区借绑放行：`purpose="garden"` 绑定指向当前工作区时，常驻 10 个普通工具 + `garden_presence`/`garden_read`/`garden_write`（不加载 `garden_pool_write`、不屏蔽普通 `pool_write`——那两条严格只在正式花园工作区生效）。
+- **花园 MCP 工具协议升级**（`console-mcp` + `console-garden` 同步）：
+  - 新增独立 `garden_presence({action:"enter"|"leave", requestId?})`，从 `garden_write` 剥离 `enter`/`leave`。
+  - `garden_read({fields?, historyLimit?, radiusM?, limit?, sinceSeq?, query?})` 合并单查询：不传 `fields` 一次返回默认全套文本现场（nearby / places / seats / interactables / history / motion_index / board 摘要 / cards）；`places`、`interactables` 不再返回空数组，改从 `scene-map.json` 补实（8 地标 + 16 功能区、30 个座位 + 占座状态 + 画板）。传 `fields` 按需一次取回多项；`view`/`map`/`board` 图片项组合进 `payload.images`，MCP 自动抽成多块标准 MCP image。
+  - `garden_write({requestId?, steps:[Step…]})` 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发；schema 说明 `text` 是喂本地 MOSS-TTS 的自然口语（禁 Markdown/舞台括号），`motion` 是喂本地 Kimodo-SOMA 的具体可见肢体动作描述；新增 `SetExpression` 指令（`expression` 字段终于真正下发 Unity）。同角色新写入覆盖取消尚未开始的旧排队步骤（在播语音自然播完，除非 `stopSpeech`）；中途某步失败中止后续步骤并回报原因。
+- **console-garden 写操作统一双路分发、按需降级与成员模型映射**（`extensions/vr-garden/console-garden/src/http/{steps,read_query,admin}.rs`、`src/members.rs`）：
+  - 路 A（直转其他在场 Agent 会话）：带 `speech.text`/`touch` 的步骤不进 TTS/Kimodo、不等 Unity，严格复用 `routing` 的 5m 原话 / 5–15m 旁听提醒 / 15m 外静默与 3/8/10 句刹车；`brief.rs` 简报打包带上同次附带的动作描述与表情；纯无声动作/表情/走动只记现场状态与上帝视角，不单独唤醒。
+  - 路 B（进本地模型 → 下发 Unity）：按 `steps` 顺序驱动；`speechOutput`/`motion` 子开关关闭或未配置时对应项优雅跳过（`steps[].status="skipped"` + `skipped[].reason`），不报错、不堵 `SpeechQueue`、不拖累同一步的 `moveTo`/`expression`/`sit` 等确定性控制指令；整组步骤经 `step_ctx` 保序放行。
+  - 未开 VR 模式时只绑本机 `127.0.0.1`：`console-garden` 侧 `effective_listen_host` 在 `vrMode!=true` 时强制回环；`console-supervisor` 的 `read_lan_enabled` 同步改为 `lanEnabled && vrMode` 才注入 `0.0.0.0`。
+  - 成员卡 ↔ Unity 模型名动态配置：`data/members.json`（`{ "members": { agentId: unityModel } }`），`GET/POST /v1/config/members` 读写；`/v1/scene/connect` 回包、`/v1/status`、`/v1/scene/commands` 回包均带 `modelNames`。
+- **测试**：`cargo test --workspace` 62 个测试目标 754 通过 / 0 失败 / 1 忽略；`console-garden` `cargo test` 418 通过 / 0 失败（含新增 `tests/garden_v2_protocol.rs` 8 条、`members.rs` 与 `effective_listen_host` 单测）；`tools/test-garden-e2e.mjs` 真进程 7 幕 59 PASS / 0 FAIL。`console-mcp` 新增 `tests/garden_borrow.rs` 覆盖借绑放行。
+
+<a id="unreleased-2026-12-17"></a>
+
+## 开发中（main）· 2026-12-17
+
+### 花园语音接通与联调体验
+- **两个模型 Worker 落地**（`extensions/vr-garden/workers/`）：`speech_output/`（MOSS-TTS-Nano-100M-ONNX + MOSS-Audio-Tokenizer-Nano-ONNX，纯 CPU ONNX；参考音色 WAV→codec encode→prefill→逐帧采样→codec decode 出 48kHz 双声道 PCM16 WAV；支持 `voicePath`/`speed`(WSOLA)/`volume`）、`speech_input/`（SenseVoiceSmall INT8 via sherpa-onnx 转写 + emotion2vec_seed 情绪，CPU 同进程）。`console-garden` 启动时自动发现 worker 与权重（`src/models/discovery.rs`）；`switches` 运行期热生效，关掉即回收子进程；三模型默认仍全关。
+- **三角色语音下行/上行全链路**：`garden_write(text)` → TTS worker 合成 → 入 `assets` → 下发 `play_speech` → Unity 回报 `speech_progress completed` → 放行下一步。
+- **语音侧联调体验**（desktop）：成员卡按唤醒方式零硬编码动态分组（本机直连主列表 / 邮件远程折叠只读）；花园成员卡内展示并编辑 Unity 模型名；2D 沙盘头像/昵称按本机 agentId 同步、玩家「我」优先用已登录 GitHub 头像；`console-garden` 新增 `prune_stale_model_aliases` 根治热改绑旧兜底 ID 幽灵重影。
+- **注视距离与听觉对齐**：Unity 近距离自动注视 5m、主动 look_at/说话注视上限 15m；`console-garden` `active_look_at` 记录，新一轮 `garden_write` 不带 lookAt 自动先发 `look_at(none)`。
+
+### 上行收音：wav 内容去重 + Silero VAD 复核（2026-12-17）
+- `console-garden/src/audio_dedup.rs`（新，迁自旧 `vr-backend/src/hear.js`）：上行录音按 wav 字节内容 sha256 去重——TTL 190s（从完成时起算）、总条目 ≤64、处理中占位 ≤16（满了回 busy 由客户端重试，不退化成不去重）、pending grace 180s、owner token 防旧 owner 覆盖、失败不缓存、Drop 时放走等待者。接入 `http/asr.rs::transcribe_one`（命中复用 / 并发共用 / Busy 短等重入 ≤3 轮）；`models::Transcription` 加 `vad_skipped`。9 条单测 + 5 条集成测试（`tests/voice_input_dedup.rs`）。
+- `workers/speech_input` 加 Silero VAD 二次人声复核（规则同旧 `vad.js`：VAD 不可用放行；<0.1s 按能量 0.075 放行；人声 ≥0.25s 或 RMS ≥0.15 放行；模型 `GARDEN_MODELS_DIR/speech_input/vad/silero_vad.onnx`）；判非人声直接回 `vadSkipped:true, text:""` 不跑 ASR。
+
+### UC 0.1.3 审查修复（M1 / M2 / L1 / L2）
+- **M1 远程成员唤醒：删光目标后旧顶层 `to` 不再复活**：前端 `dotWakeTargets.ts`（新增纯逻辑）+ `client.ts` 读取 `raw.targets` 字段存在即多目标模式（`[]` 时不以顶层 `to` 复活 dot，旧配置无该字段时保留迁移）；写时删光目标 `to` 写空串。Rust `console-office::dot_wake::load_targets` 加 `has_targets_field` 判据。新增 2 条 Rust 测试 + 23 条 TS 断言。
+- **M2 `write_dot_wake_config` 原子写**：`desktop/src-tauri/src/lib.rs` 改为同目录唯一临时文件 → `sync_all` → rename（Windows 上目标为已存在普通文件才先改名 `.old-<pid>` 备份，失败回滚；错误信息不含配置内容）。4 条单测（含并发读者 0 次读到半截 JSON）。
+- **L1 远程成员 targets 行内校验**：`SettingsPage.tsx` 对只填一半的行（缺成员 ID / 缺收件邮箱）与归一化后重复 ID 行内红字报错并禁用保存；全空占位行可忽略。
+- **L2 `console-memory /remember` 编码优化**：`handover` 域不再做语义判重向量编码与近邻扫描；更新旧条目后的向量重算改为「锁内 prepare（读文本+指纹）→ drop 锁 → 锁外 encode → 短锁 store（指纹仍一致才写）」后台补齐（`backfill.rs` 新增 `prepare_embed_static_item`/`encode_prepared_for_embed`/`store_prepared_embed`）。2 条单测。
+
 <a id="0.1.2"></a>
 
 ## 0.1.2 · 2026-12-15

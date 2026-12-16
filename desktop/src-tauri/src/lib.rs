@@ -448,6 +448,122 @@ fn invalidate_probe_cache_on_send_error(
     }
 }
 
+/// 2026-12-17 M2：`write_dot_wake_config_to_dir` 的原子写与语义单测。
+#[cfg(test)]
+mod dot_wake_atomic_tests {
+    use super::*;
+
+    fn tmpdir() -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "uc-dotwake-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn writes_into_office_subdir_and_preserves_unknown_fields_and_oauth_sync() {
+        let dir = tmpdir();
+        // 先写一份带未知字段与 oauth 的旧配置
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("dot-wake-config.json"),
+            r#"{"customField":"keep-me","oauth":{"clientId":"old","clientSecret":"old-sec","refreshToken":"old-rt","extra":"x"}}"#,
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "enabled": true, "from": "a@b.test", "to": "",
+            "clientId": "new-id", "clientSecret": "new-sec", "refreshToken": "new-rt",
+            "targets": []
+        });
+        write_dot_wake_config_to_dir(&dir, payload).unwrap();
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("dot-wake-config.json")).unwrap()).unwrap();
+        assert_eq!(written["customField"], "keep-me", "未知字段必须保留");
+        assert_eq!(written["oauth"]["clientId"], "new-id");
+        assert_eq!(written["oauth"]["clientSecret"], "new-sec");
+        assert_eq!(written["oauth"]["refreshToken"], "new-rt");
+        assert_eq!(written["oauth"]["extra"], "x", "oauth 里既有未知键也要保留");
+        assert_eq!(written["targets"], serde_json::json!([]));
+        assert_eq!(written["to"], "");
+        // 测试临时文件不留残余
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".tmp-") || n.contains(".old-")).collect();
+        assert!(leftovers.is_empty(), "不应留下临时/备份文件：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_writes_replace_atomically_without_leaving_temp_files() {
+        let dir = tmpdir();
+        for i in 0..20 {
+            let payload = serde_json::json!({"enabled": true, "targets": [{"id": "dot", "to": format!("t{i}@x.test")}], "to": format!("t{i}@x.test")});
+            write_dot_wake_config_to_dir(&dir, payload).unwrap();
+            let raw = std::fs::read_to_string(dir.join("dot-wake-config.json")).unwrap();
+            let v: Value = serde_json::from_str(&raw).expect("每次写入后文件必须是完整合法 JSON");
+            assert_eq!(v["targets"][0]["to"], format!("t{i}@x.test"));
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n != "dot-wake-config.json").collect();
+        assert!(leftovers.is_empty(), "反复写后只应剩主文件，实际：{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_reader_never_sees_partial_json_while_writer_is_replacing() {
+        // 模拟 console-office（每秒热读）与设置页保存并发：读者反复读该文件，任意时刻读到的
+        // 必须要么是完整合法 JSON，要么（替换瞬间）文件不存在——绝不能是半截非法 JSON。
+        let dir = tmpdir();
+        write_dot_wake_config_to_dir(&dir, serde_json::json!({"enabled": true, "targets": [{"id":"dot","to":"seed@example.test"}]})).unwrap();
+        let path = dir.join("dot-wake-config.json");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let p2 = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut bad = 0usize;
+            let mut reads = 0usize;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                match std::fs::read_to_string(&p2) {
+                    Ok(s) => {
+                        reads += 1;
+                        if serde_json::from_str::<Value>(&s).is_err() {
+                            bad += 1;
+                        }
+                    }
+                    Err(_) => { /* 替换窗口瞬时不存在可接受；关键是不能读到半截 JSON */ }
+                }
+            }
+            (reads, bad)
+        });
+        for i in 0..120 {
+            let payload = serde_json::json!({
+                "enabled": true,
+                "targets": [{"id":"dot","to":format!("t{i}@example.test")}],
+                "to": format!("t{i}@example.test")
+            });
+            write_dot_wake_config_to_dir(&dir, payload).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (reads, bad) = reader.join().unwrap();
+        assert!(reads > 0, "读者应至少成功读到若干次");
+        assert_eq!(bad, 0, "并发替换期间读到过 {bad} 次半截/非法 JSON（原子写失效）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn error_messages_do_not_leak_config_content() {
+        // 写入失败路径（目标是目录）：错误信息应只含原因，不应把 payload 或文件内容带出来
+        let dir = tmpdir();
+        std::fs::create_dir_all(dir.join("dot-wake-config.json")).unwrap(); // 让目标是目录 ⇒ 必失败
+        let payload = serde_json::json!({"enabled": true, "clientSecret": "SUPER-SECRET-VALUE"});
+        let err = write_dot_wake_config_to_dir(&dir, payload).unwrap_err();
+        assert!(!err.contains("SUPER-SECRET-VALUE"), "错误信息不得泄露配置内容：{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[cfg(test)]
 mod supervisor_identity_tests {
     use super::*;
@@ -1166,7 +1282,18 @@ fn write_dot_wake_config(
 ) -> Result<(), String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let dir = PathBuf::from(&cfg.data_root).join("office");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_dot_wake_config_to_dir(&dir, payload)
+}
+
+/// `write_dot_wake_config` 的落盘实现（拆出来便于单测，不依赖 Tauri State）。
+///
+/// 2026-12-17 M2：原来是 `std::fs::write` 直接截断覆写。console-office 的 dot_wake 后台
+/// 每秒热读 `dot-wake-config.json`，Windows 上撞到半截写入会 JSON 解析失败 ⇒ `load_targets`
+/// 得空 ⇒ 邮件唤醒静默停掉；异常中断还可能写坏含 OAuth 凭据的文件。
+/// 改为**同目录唯一临时文件 + rename** 的原子替换（对齐 console-shared::store::write_json_atomic
+/// 的 Windows 安全做法），任何时刻磁盘上都有一份完整 JSON。
+fn write_dot_wake_config_to_dir(dir: &Path, payload: Value) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join("dot-wake-config.json");
     // Preserve unknown fields from existing config (e.g. custom fields), while keeping
     // `oauth` synchronized if the file already stores OAuth credentials under `oauth`.
@@ -1190,7 +1317,70 @@ fn write_dot_wake_config(
         }
     }
     let serialized = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serialized).map_err(|e| e.to_string())
+    write_text_atomic(&path, &serialized)
+}
+
+/// 原子写文本文件（M2）：同目录唯一临时文件 → 写满并 `sync_all` → rename 到位。
+///
+/// Windows 上 `rename` 到**已存在**目标会失败，所以在 Windows 上先 rename 成同目录 `.old-<pid>`
+/// 备份，再把临时文件 rename 到位，最后删备份；第二步失败就把旧文件放回，任何时刻都有一份完整文件。
+/// 失败时清掉临时文件；错误信息只含路径/系统错误，**不含文件内容**（不能把配置里的凭据输出出去）。
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("目标没有父目录：{}", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("建目录失败：{e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dot-wake-config.json");
+    // 唯一临时文件名：pid + 纳秒时间戳，同目录保证 rename 不跨卷
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
+        if let Err(e) = f.write_all(content.as_bytes()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写临时文件失败：{e}"));
+        }
+        let _ = f.sync_all();
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 仅 Windows 需要「旧文件先挪走」的回退；非 Windows 的 rename 是原子替换
+            #[cfg(windows)]
+            {
+                // ⚠️ 只有目标是**已存在的普通文件**时才需要「旧文件挪走再放新文件」；
+                //    若目标是个目录（异常布局）绝不能把它 rename 成备份——那会把目录挪走。
+                if path.is_file() {
+                    let bak = parent.join(format!(".{name}.old-{}", std::process::id()));
+                    let _ = std::fs::remove_file(&bak);
+                    if std::fs::rename(path, &bak).is_ok() {
+                        match std::fs::rename(&tmp, path) {
+                            Ok(()) => {
+                                let _ = std::fs::remove_file(&bak);
+                                return Ok(());
+                            }
+                            Err(e2) => {
+                                // 新文件没放上去 ⇒ 把旧文件放回
+                                let _ = std::fs::rename(&bak, path);
+                                let _ = std::fs::remove_file(&tmp);
+                                return Err(format!("替换配置文件失败：{e2}"));
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("替换配置文件失败：{e}"))
+        }
+    }
 }
 
 #[tauri::command]

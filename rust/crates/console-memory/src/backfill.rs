@@ -205,6 +205,93 @@ pub fn try_embed_static_item(
     put_vector(db, item_id, &vec, Some(&hash)).is_ok()
 }
 
+/// 2026-12-17 L2：把「嵌入」拆成三段，让更新旧条目的调用方能把**耗时编码移出数据库锁**，
+/// 同时用文本指纹保证并发一致性：
+///
+/// 1. `prepare_embed_static_item(db, id)`（锁内、只读一行）→ `Some((text, hash))`；不满足静态层四层边界/空文本 → `None`。
+/// 2. `encode_prepared_for_embed(data_root, models_root, &text)`（**锁外**，纯计算，可放进 `spawn_blocking`）→ `Option<Vec<f32>>`。
+/// 3. `store_prepared_embed(db, id, &vec, &hash)`（锁内、写向量）→ 先重新读该条当前文本算指纹，
+///    **只有仍等于这次编码用的 hash 才写入**。如果编码期间条目又被别人改了（version 变了/正文变了），
+///    这次向量是旧文本的 ⇒ 放弃写入（不覆盖新向量；也不把旧向量贴到新文本上）。
+///    调用方若想补回正确向量，可再调一次 `try_embed_static_item`（此时会重新读最新文本编码）。
+pub fn prepare_embed_static_item(db: &Connection, item_id: i64) -> Option<(String, String)> {
+    let row = db.query_row(
+        "SELECT COALESCE(title,''), COALESCE(body,''), COALESCE(summary,''), COALESCE(aliases,''),
+                COALESCE(status,'active'), COALESCE(domain,'memory'),
+                COALESCE(inject_kind,'none'), COALESCE(origin,'')
+         FROM items WHERE id = ?",
+        [item_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+            ))
+        },
+    );
+    let Ok((title, body, summary, aliases_raw, status, domain, inject_kind, origin)) = row else {
+        return None;
+    };
+    if status != "active" || domain != "memory" || inject_kind == "always" || origin == "pool" {
+        return None;
+    }
+    let text = build_item_index_text(&title, &body, &summary, &aliases_raw);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let hash = hash_index_text(&text);
+    Some((text, hash))
+}
+
+/// 锁外编码（`prepare_embed_static_item` 拿到的文本）。缺模型/未开 onnx 特性/推理失败 → `None`。
+pub fn encode_prepared_for_embed(
+    data_root: &std::path::Path,
+    models_root: &std::path::Path,
+    text: &str,
+) -> Option<Vec<f32>> {
+    crate::encoder::encode(data_root, models_root, text).ok()
+}
+
+/// 锁内写向量：仅当该条当前文本指纹仍等于本次编码用的 `hash` 才写（并发改过就放弃，不覆盖新向量）。
+pub fn store_prepared_embed(
+    db: &Connection,
+    item_id: i64,
+    vec: &[f32],
+    hash: &str,
+) -> bool {
+    let Some((_, current_hash)) = prepare_embed_static_item(db, item_id) else {
+        return false;
+    };
+    if current_hash != hash {
+        // 编码期间正文/标题/摘要变了 ⇒ 这次向量对应的是旧文本，丢弃。
+        return false;
+    }
+    put_vector(db, item_id, vec, Some(hash)).is_ok()
+}
+
+/// 一次「读-编码-写」全流程但**不在函数内持锁**的版本（给能自己管锁的调用方用）：
+/// `encode_prepared_for_embed` + `store_prepared_embed`。`try_embed_static_item` 保留为原样
+/// （持锁版，兼容其它仍在锁内调用的位置）。
+pub fn try_embed_static_item_unlocked(
+    main_db: &std::sync::Mutex<Connection>,
+    item_id: i64,
+    data_root: &std::path::Path,
+    models_root: &std::path::Path,
+) -> bool {
+    let Some((text, hash)) = prepare_embed_static_item(&main_db.lock().unwrap(), item_id) else {
+        return false;
+    };
+    let Some(vec) = encode_prepared_for_embed(data_root, models_root, &text) else {
+        return false;
+    };
+    store_prepared_embed(&main_db.lock().unwrap(), item_id, &vec, &hash)
+}
+
 // ───────────────────────── 参数与回填 ─────────────────────────
 
 /// `/embed/backfill` 的入参（从 body 来；GET 时全默认）
@@ -720,5 +807,45 @@ mod tests {
         }
         let pool_cnt: i64 = db.query_row("SELECT COUNT(*) FROM vectors WHERE item_id IN (1,2,3,4)", [], |r| r.get(0)).unwrap();
         assert_eq!(pool_cnt, 0);
+    }
+
+    /// 2026-12-17 L2：拆分后的「锁外编码 + 指纹核对写回」三段。
+    /// 关键断言：编码用的是旧文本 ⇒ 期间条目被改了 ⇒ store_prepared_embed 必须拒绝写回，
+    /// 不能把旧文本的向量贴到新文本上，也不覆盖别人写入的新向量。
+    #[test]
+    fn prepared_embed_discards_stale_vector_when_text_changed_meanwhile() {
+        let db = memdb();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain) VALUES (9,'旧标题','旧正文内容足够长','[]','memory')", []).unwrap();
+        // ① 锁内准备（旧文本指纹）
+        let (text, stale_hash) = prepare_embed_static_item(&db, 9).expect("应能准备静态层向量");
+        assert!(text.contains("旧正文"));
+        // ② 模拟编码期间别人改了这条（新版本）
+        db.execute("UPDATE items SET body='新正文内容足够长' WHERE id=9", []).unwrap();
+        // ③ 旧编码回来写：指纹不一致 ⇒ 拒绝
+        let wrote = store_prepared_embed(&db, 9, &[0.25f32, 0.75f32], &stale_hash);
+        assert!(!wrote, "旧文本指纹必须被拒绝，不能把旧向量贴到新正文上");
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM vectors WHERE item_id=9", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "拒绝写回时 vectors 不该出现这条");
+        // ④ 重新准备（新文本）后用新指纹写 ⇒ 成功
+        let (_, fresh_hash) = prepare_embed_static_item(&db, 9).expect("新文本仍可准备");
+        assert_ne!(fresh_hash, stale_hash, "正文变了指纹必须变");
+        assert!(store_prepared_embed(&db, 9, &[0.25f32, 0.75f32], &fresh_hash), "新指纹应能写回");
+        let n2: i64 = db.query_row("SELECT COUNT(*) FROM vectors WHERE item_id=9", [], |r| r.get(0)).unwrap();
+        assert_eq!(n2, 1);
+    }
+
+    /// 2026-12-17 L2：handover / 池子 / 永久层 / 归档 在 prepare 阶段就被四层边界挡掉（不进向量，也不编码）。
+    #[test]
+    fn prepared_embed_respects_layer_boundaries() {
+        let db = memdb();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,origin) VALUES (11,'池子','正文','[]','memory','pool')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,inject_kind) VALUES (12,'永久','正文','[]','memory','always')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain) VALUES (13,'交接','正文','[]','handover')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain,status) VALUES (14,'归档','正文','[]','memory','archived')", []).unwrap();
+        db.execute("INSERT INTO items (id,title,body,aliases,domain) VALUES (15,'静态记忆','正文','[]','memory')", []).unwrap();
+        for id in [11, 12, 13, 14] {
+            assert!(prepare_embed_static_item(&db, id).is_none(), "id={id} 不该进向量（四层边界）");
+        }
+        assert!(prepare_embed_static_item(&db, 15).is_some(), "静态层应可准备向量");
     }
 }

@@ -213,6 +213,11 @@ impl DotWakeQueue {
     fn load_targets(&self, cfg: &Value) -> Vec<(WakeTarget, Option<GmailConfig>)> {
         let env = |key: &str| std::env::var(key).ok();
         let mut out: Vec<(WakeTarget, Option<GmailConfig>)> = Vec::new();
+        // ⚠️ 2026-12-17 M1：`targets` **字段存在**（哪怕清空成 []）＝新多目标配置，以它为准。
+        //   以前数组为空会掉进下面的 legacy 分支读顶层 `to` ⇒ 设置页删光目标后旧 `to`（兼容镜像）
+        //   仍被当 legacy dot 目标继续发信（已删目标复活）。只有真正没有 `targets` 字段的旧配置
+        //   才走 legacy 单目标迁移。
+        let has_targets_field = cfg.get("targets").map(|v| v.is_array()).unwrap_or(false);
         if let Some(arr) = cfg.get("targets").and_then(|v| v.as_array()) {
             for t in arr {
                 let id = t
@@ -257,11 +262,9 @@ impl DotWakeQueue {
                     gmail,
                 ));
             }
-            // If `targets` was present but yielded nothing usable, fall through to legacy detection
-            // only when there's also a legacy `to`.
         }
-        if out.is_empty() {
-            // Legacy single-target config (no usable `targets`): keep the historical Dot behavior.
+        if out.is_empty() && !has_targets_field {
+            // Legacy single-target config (no `targets` field at all): keep the historical Dot behavior.
             // `to` may be empty here — enqueue/classification never needed it (only GmailConfig
             // parsing does, and that returns None when `to` is not a valid mailbox).
             let legacy_to = cfg
@@ -745,6 +748,61 @@ mod tests {
         let qleg = DotWakeQueue::new(dir2.path().to_path_buf());
         let rg = qleg.enqueue(&m1);
         assert_eq!(rg["queued"], false, "legacy single-target config must not wake gemini: {rg}");
+    }
+
+    /// 2026-12-17 M1：targets 字段存在但为空 ⇒ 多目标模式下的「没有目标」，绝不回落到 legacy 顶层 to。
+    /// 否则设置页删光目标后旧 `to` 仍会把 dot 唤醒（已删目标复活）。
+    #[test]
+    fn empty_targets_list_does_not_fall_back_to_legacy_to() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        // 新多目标配置：targets=[] 且残留旧顶层 to（模拟旧版前端写入的兼容镜像）
+        write_json_atomic(
+            &dir.join("dot-wake-config.json"),
+            &json!({
+                "enabled": true,
+                "from": "sender@example.test",
+                "to": "legacy-dot@example.test",
+                "targets": []
+            }),
+        )
+        .unwrap();
+        let q = DotWakeQueue::new(dir.clone());
+        let m = json!({"seq": 40, "id": "m40", "source": "fish", "type": "chat.message", "to": ["dot"], "data": {}});
+        let r = q.enqueue(&m);
+        assert_eq!(r["queued"], false, "targets=[] ⇒ 没有任何目标，旧顶层 to 不得复活 dot：{r}");
+        assert_eq!(r["reason"], "no-targets-configured", "{r}");
+        // 只有真正旧配置（没有 targets 字段）才走 legacy 迁移：顶层 to 能唤醒 dot
+        let dir2 = TempDir::new().unwrap();
+        write_json_atomic(
+            &dir2.path().join("dot-wake-config.json"),
+            &json!({ "enabled": true, "from": "sender@example.test", "to": "legacy-dot@example.test" }),
+        )
+        .unwrap();
+        let q2 = DotWakeQueue::new(dir2.path().to_path_buf());
+        let r2 = q2.enqueue(&m);
+        assert_eq!(r2["queued"], true, "无 targets 字段的旧配置仍应迁移为 dot 单目标：{r2}");
+        assert_eq!(r2["targets"], json!(["dot"]));
+    }
+
+    /// 2026-12-17 M1：targets 里只有半残行（缺 id 或邮箱）⇒ 等同无可用目标，同样不回落顶层 to。
+    #[test]
+    fn incomplete_targets_only_do_not_fall_back_to_legacy_to() {
+        let tmp = TempDir::new().unwrap();
+        write_json_atomic(
+            &tmp.path().join("dot-wake-config.json"),
+            &json!({
+                "enabled": true,
+                "to": "legacy-dot@example.test",
+                "targets": [{ "id": "gemini", "to": "" }, { "id": "", "to": "x@example.test" }]
+            }),
+        )
+        .unwrap();
+        let q = DotWakeQueue::new(tmp.path().to_path_buf());
+        let m = json!({"seq": 41, "id": "m41", "source": "fish", "type": "chat.message", "to": ["dot"], "data": {}});
+        let r = q.enqueue(&m);
+        assert_eq!(r["queued"], false, "targets 存在但无有效条目时不得回落 legacy to：{r}");
+        assert_eq!(r["reason"], "no-targets-configured", "{r}");
     }
 
     #[test]
