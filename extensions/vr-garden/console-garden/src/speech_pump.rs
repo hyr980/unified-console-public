@@ -31,6 +31,8 @@ pub struct PumpOutcome {
 #[derive(Debug, Clone)]
 pub struct SynthesisJob {
     pub reply_id: String,
+    /// 说话的角色 id（2026-12-17 加）：解析角色专属音色路径与语速/音量要用。
+    pub character_id: String,
     pub text: String,
     pub voice_id: Option<String>,
 }
@@ -80,6 +82,7 @@ impl Pump<'_> {
         if let Some(reply) = queue.take_for_synthesis() {
             out.to_synthesize.push(SynthesisJob {
                 reply_id: reply.reply_id.clone(),
+                character_id: reply.character_id.clone(),
                 text: reply.text.clone(),
                 voice_id: reply.voice_id.clone(),
             });

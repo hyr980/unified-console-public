@@ -79,6 +79,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 # 2026-12-15 评审 L2：vrToken 要用密码学随机源（操作系统 CSPRNG）。
 # 0.2.17 已是本包间接依赖（ahash / tempfile），不新拉网络包。
 getrandom = "0.2"
+# 2026-12-17：上行录音按 wav 字节内容 sha256 去重（迁自旧 vr-backend/hear.js）。
+sha2 = "0.11"
 
 [dev-dependencies]
 tempfile = "3"

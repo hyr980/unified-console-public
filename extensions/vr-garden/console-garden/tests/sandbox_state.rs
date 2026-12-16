@@ -347,3 +347,86 @@ async fn sandbox_enter_spawns_character_and_card_fingerprint_rejects_mismatch() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 2026-12-16：2D 沙盘首次进场的默认落点必须与 Unity「南广场黑门前石板区品字形 3 点」1:1 对齐。
+/// 前 3 位按到场顺序各取一点（左中 / 中偏下 / 右中），yaw=180（面向花园内部）；
+/// 第 4 位起回退半径散开兜底，不叠在三点上。
+#[tokio::test]
+async fn sandbox_enter_default_spawn_matches_south_plaza_tri_points() {
+    let dir = temp_dir("spawn-tri");
+    let st = test_state(&dir, Limits::default());
+    let ids = ["fish", "cat", "gpt", "beta"];
+    for id in ids {
+        st.control
+            .set_binding(
+                id,
+                "garden",
+                &format!("sess-{id}"),
+                console_shared::store::FieldPatch::Set(String::new()),
+                console_shared::store::FieldPatch::Set(st.workspace_path.clone()),
+                None,
+            )
+            .expect("写绑定")
+            .expect("无版本冲突");
+    }
+    let app = router(st);
+    let loopback: SocketAddr = "127.0.0.1:50001".parse().unwrap();
+
+    let (status, _) = call_json(
+        &app,
+        "POST",
+        "/v1/scene/connect",
+        Some(json!({ "player": { "position": { "x": 0.0, "y": 0.0, "z": 0.0 }, "yaw": 0.0 } })),
+        loopback,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (i, id) in ids.iter().enumerate() {
+        let (status, _) = call_json(
+            &app,
+            "POST",
+            "/v1/write",
+            Some(json!({
+                "characterId": id,
+                "requestId": format!("spawn-{i}"),
+                "interaction": { "op": "enter" }
+            })),
+            loopback,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "enter {id} 应成功");
+    }
+
+    let (status, snap) = call_json(&app, "GET", "/v1/sandbox/state", None, loopback).await;
+    assert_eq!(status, StatusCode::OK);
+    let chars = snap["snapshot"]["characters"].as_array().unwrap();
+    let find = |id: &str| -> (f64, f64, f64) {
+        let c = chars.iter().find(|c| c["characterId"] == id).expect("应在场");
+        (
+            c["transform"]["position"]["x"].as_f64().unwrap(),
+            c["transform"]["position"]["z"].as_f64().unwrap(),
+            c["transform"]["yaw"].as_f64().unwrap(),
+        )
+    };
+    // 前 3 位（按到场顺序）恰好是品字形三点，yaw=180
+    let expect = [("fish", -3.40, 15.60), ("cat", -2.00, 14.30), ("gpt", -0.60, 15.60)];
+    for (id, x, z) in expect {
+        let (gx, gz, gyaw) = find(id);
+        assert!((gx - x).abs() < 1e-6 && (gz - z).abs() < 1e-6, "{id} 应落品字点 ({x},{z})，实际 ({gx},{gz})");
+        assert!((gyaw - 180.0).abs() < 1e-6, "{id} 应面向花园内部 yaw=180，实际 {gyaw}");
+    }
+    // 三点两两间距 ≥ 1.2m
+    for (a, b) in [(expect[0], expect[1]), (expect[1], expect[2]), (expect[0], expect[2])] {
+        let d = ((a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt();
+        assert!(d >= 1.2, "{} 与 {} 间距 {d} 应 ≥ 1.2m", a.0, b.0);
+    }
+    // 第 4 位回退兜底：不在三点上且与三点都保持距离
+    let (bx, bz, _) = find("beta");
+    for (id, x, z) in expect {
+        let d = ((bx - x).powi(2) + (bz - z).powi(2)).sqrt();
+        assert!(d >= 0.9, "beta 兜底落点 ({bx},{bz}) 不应贴着 {id} 的品字点 ({x},{z}) d={d}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

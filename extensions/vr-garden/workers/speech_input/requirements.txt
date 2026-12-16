@@ -1,0 +1,9 @@
+# speech_input worker 依赖（SenseVoiceSmall INT8 via sherpa-onnx + emotion2vec_seed via torch CPU）
+# 安装到扩展自带 venv：workers/.venv（见 ../README.md）
+# 基准环境：Windows + Python 3.14.7（cp314 轮子实测可用）
+numpy>=1.24          # 数组运算
+soundfile>=0.12      # 读录音 WAV
+sherpa-onnx>=1.10    # SenseVoiceSmall INT8 离线识别（实测 2.0.4 cp314 wheel 可用）
+sentencepiece>=0.1.99  # sherpa-onnx / emotion2vec 文本侧可能用到（本机 0.2.3 实测已装）
+torch>=2.0           # emotion2vec_seed 的 .pt 权重前向（仅 CPU；本机系统 Python 已带 2.15.0+cpu）
+pyyaml>=6.0          # 读 emotion2vec_seed/config.yaml

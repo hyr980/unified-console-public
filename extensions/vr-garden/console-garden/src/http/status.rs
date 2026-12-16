@@ -86,8 +86,25 @@ pub async fn set_switches(
         );
     }
     let mut store = st.switch_store();
+    let old_switches = store.get();
     match store.patch(&patch) {
         Ok(next) => {
+            // 2026-12-17：运行期开关热生效——把「关掉」的角色立刻通知适配器回收子进程，
+            // 「打开」的角色把监管表从 Disabled 恢复为可拉起。
+            // 必须在 patch 成功后逐个比对旧值（只看哪些角色真的翻转了）。
+            if let Some(adapter) = st.adapter.as_ref() {
+                for role in crate::models::ModelRole::all() {
+                    let was = old_switches.model_enabled(role);
+                    let now = next.model_enabled(role);
+                    if was != now {
+                        adapter.set_role_enabled(role, now);
+                        tracing::info!(
+                            "开关 {}: {} → {}（适配器已同步）",
+                            role.as_str(), was, now
+                        );
+                    }
+                }
+            }
             let mut body = serde_json::json!({
                 "ok": true,
                 "switches": next,
@@ -98,6 +115,14 @@ pub async fn set_switches(
                 body["locked"] = serde_json::json!(["hearingRouting"]);
                 body["note"] =
                     serde_json::json!("vrMode 开启期间 hearingRouting 强制为 true，不可关闭");
+            }
+            // 2026-12-16（任务 3.2）：未开 VR 模式时**不开放局域网端口**（只绑 127.0.0.1）。
+            // 局域网监听是启动期绑定：改开关只落偏好，须由控制面平滑重启后生效；
+            // vrMode=false 时即使 lanEnabled=true 也只会绑回环，这里如实告知。
+            if next.lan_enabled && !next.vr_mode {
+                body["lanNote"] = serde_json::json!(
+                    "vrMode 关闭期间不开放局域网端口：即使 lanEnabled=true，重启后也只绑本机 127.0.0.1；需要局域网连接请先开启 vrMode 再平滑重启。"
+                );
             }
             Json(body).into_response()
         }
@@ -286,6 +311,8 @@ pub async fn get_status(State(st): State<Arc<AppState>>) -> Response {
                 "spatialAuthority": rt.scene.authority.as_str(),
                 // 三态（阶段 B）：present / calling。已跑过惰性超时，不会有僵尸。
                 "presence": presence,
+                // 2026-12-16：各角色当前主动注视记录（角色 id → 目标；用于排障/测试）。
+                "activeLookAt": rt.active_look_at,
             }));
         }
         let key = super::state::active_scene_key(&scenes);
@@ -309,6 +336,34 @@ pub async fn get_status(State(st): State<Arc<AppState>>) -> Response {
         })
         .collect();
 
+    // 有序步骤序列状态（2026-12-16）：按角色列当前这一轮的进度/中止原因（先算出来，不进 json! 宏）。
+    let step_sequences: serde_json::Value = {
+        let ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
+        let mut m = serde_json::Map::new();
+        for ((rid, ch), ctx) in ctxs.iter() {
+            if let Some(active) = active_scene.as_ref() {
+                if rid != active {
+                    continue;
+                }
+            }
+            m.insert(
+                ch.clone(),
+                serde_json::json!({
+                    "requestId": ctx.request_id,
+                    "totalSteps": ctx.total_steps,
+                    "startedThrough": ctx.started_through,
+                    "remaining": ctx.remaining.len(),
+                    "inflight": ctx.inflight.len(),
+                    "aborted": ctx.aborted,
+                    "abortReason": ctx.abort_reason,
+                    "outcomes": ctx.outcomes,
+                }),
+            );
+        }
+        serde_json::Value::Object(m)
+    };
+    let model_names = st.members.lock().unwrap_or_else(|p| p.into_inner()).all();
+
     Json(serde_json::json!({
         "ok": true,
         "service": "console-garden",
@@ -328,13 +383,19 @@ pub async fn get_status(State(st): State<Arc<AppState>>) -> Response {
             "bindingsFile": st.control.bindings_file().to_string_lossy(),
             "internalTokenPresent": !st.internal_token.trim().is_empty(),
         },
+        // 成员卡 ↔ Unity 模型名（2026-12-16）：agentId → 场景模型名，动态配置。
+        "modelNames": model_names,
+        // 有序步骤序列状态（2026-12-16）：按角色列当前这一轮的进度/中止原因。
+        "stepSequences": step_sequences,
         // 局域网鉴权现状（阶段 B）：让排障能一眼看到"有几个人握手过"。
         // ⚠️ 不回令牌本身：状态接口是高频轮询的，令牌不该出现在任何日志/截图里。
         "lan": {
             "enabled": switches.lan_enabled,
             "boundClients": st.auth.bound_count(),
-            "listenHint": if switches.lan_enabled {
-                "supervisor 会用 GARDEN_LISTEN_HOST=0.0.0.0 拉起，局域网需先握手取 vrToken"
+            "listenHint": if switches.vr_mode && switches.lan_enabled {
+                "VR 模式已开且 lanEnabled=true：supervisor 会用 GARDEN_LISTEN_HOST=0.0.0.0 拉起，局域网需先握手取 vrToken"
+            } else if switches.lan_enabled && !switches.vr_mode {
+                "vrMode 关闭时即使 lanEnabled=true 也只绑本机 127.0.0.1（需先开启 VR 模式并重启才开放局域网）"
             } else {
                 "仅本机回环"
             },

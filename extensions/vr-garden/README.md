@@ -12,7 +12,7 @@
 | `scene-map.json` | 从 Unity 场景提取的 1:1 真实花园几何（48 点可行走边界、16 个旋转建筑区、30 个座位等）；可在 `data/scene-map.json` 覆写 |
 | `console-garden.exe` | 后端可执行文件（由 `console-garden/` 编译后拷至此目录） |
 | `console-garden/` | 独立 Rust Cargo 包（不属于 `rust/Cargo.toml` workspace） |
-| `workers/` | 三个模型子进程入口占位（默认全关，详见 [`workers/README.md`](workers/README.md)） |
+| `workers/` | 模型子进程入口（`speech_output/` 与 `speech_input/` 已接通、`motion/` 仍占位；默认全关，热开关即时生效，详见 [`workers/README.md`](workers/README.md)） |
 | `models/` | 模型权重目录（不进 Git、不随包分发，需自行放入 `speech_input/`、`speech_output/`、`motion/`） |
 | `data/` | 运行期数据（`garden.db`、`switches.json`、`voices.json`、`voices/{builtin,custom}/`），首次启动自动创建 |
 | `workspace/` | 花园长会话共用工作目录，首次启动自动创建 |

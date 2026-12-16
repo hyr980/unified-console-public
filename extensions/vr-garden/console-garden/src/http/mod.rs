@@ -30,8 +30,11 @@ pub mod asr;
 pub mod assets;
 pub mod call;
 pub mod debug;
+pub mod admin;
+pub mod read_query;
 pub mod scene;
 pub mod state;
+pub mod steps;
 pub mod status;
 pub mod tools;
 

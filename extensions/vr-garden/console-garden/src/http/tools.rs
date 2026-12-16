@@ -44,6 +44,40 @@ pub(super) async fn tool_read(
     let seq = rt.scene.snapshot.scene_seq;
 
     let payload = match req.query {
+        // ── 合并单查询（2026-12-16）────────────────────────────────────
+        crate::protocol::ReadQuery::Query {
+            fields,
+            radius_m,
+            limit,
+            history_limit,
+            since_seq,
+            query,
+        } => {
+            let args = super::read_query::QueryArgs {
+                fields,
+                radius_m,
+                limit,
+                history_limit,
+                since_seq,
+                query,
+            };
+            match super::read_query::run_query(&st, &mut scenes, &mut store, &run_id, &req.character_id, &args) {
+                Ok(resp) => return Json(resp).into_response(),
+                Err(msg) => {
+                    let status = if msg.contains("不认识") || msg.contains("不能是空数组") {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    let code = if status == StatusCode::BAD_REQUEST {
+                        ErrorCode::BadRequest
+                    } else {
+                        ErrorCode::Internal
+                    };
+                    return fail(status, code, msg);
+                }
+            }
+        }
         crate::protocol::ReadQuery::Nearby { radius_m } => {
             let player = rt.scene.player_position();
             let people = rt
@@ -107,8 +141,62 @@ pub(super) async fn tool_read(
                 .collect();
             ReadPayload::History { entries }
         }
-        crate::protocol::ReadQuery::Places { .. } => ReadPayload::Places { places: vec![] },
-        crate::protocol::ReadQuery::Interactables => ReadPayload::Interactables { points: vec![] },
+        // 旧口径的 places / interactables：2026-12-16 起从 scene-map 补实（不再返回空数组）。
+        // 新协议统一走 ReadQuery::Query；旧调用仍兼容。
+        crate::protocol::ReadQuery::Places { limit } => {
+            let map = crate::map_render::load_scene_map(&st.data_dir);
+            let mut places: Vec<crate::protocol::Place> = Vec::new();
+            for l in &map.landmarks {
+                places.push(crate::protocol::Place {
+                    place_id: format!("landmark:{}", l.name),
+                    name: l.name.clone(),
+                    position: l.position,
+                });
+            }
+            for z in &map.zones {
+                places.push(crate::protocol::Place {
+                    place_id: format!("zone:{}", z.id),
+                    name: z.name.clone(),
+                    position: crate::protocol::Vec3::new(
+                        (z.rect.min_x + z.rect.max_x) / 2.0,
+                        0.0,
+                        (z.rect.min_z + z.rect.max_z) / 2.0,
+                    ),
+                });
+            }
+            if let Some(l) = limit {
+                places.truncate(l as usize);
+            }
+            ReadPayload::Places { places }
+        }
+        crate::protocol::ReadQuery::Interactables => {
+            let map = crate::map_render::load_scene_map(&st.data_dir);
+            let occ: std::collections::HashMap<String, String> =
+                store.all_seats(&run_id).unwrap_or_default().into_iter().collect();
+            let mut points: Vec<crate::protocol::Interactable> = map
+                .seats
+                .iter()
+                .map(|s| crate::protocol::Interactable {
+                    point_id: s.seat_id.clone(),
+                    name: s.name.clone().unwrap_or_else(|| s.seat_id.clone()),
+                    position: s.position,
+                    occupied_by: occ.get(&s.seat_id).cloned().filter(|o| !o.is_empty()),
+                })
+                .collect();
+            if let Some(b) = map.board {
+                points.push(crate::protocol::Interactable {
+                    point_id: "board".to_string(),
+                    name: "共享画板".to_string(),
+                    position: crate::protocol::Vec3::new(
+                        (b.min_x + b.max_x) / 2.0,
+                        0.0,
+                        (b.min_z + b.max_z) / 2.0,
+                    ),
+                    occupied_by: None,
+                });
+            }
+            ReadPayload::Interactables { points }
+        }
         crate::protocol::ReadQuery::MotionIndex { query } => {
             let tags = query.map(|q| vec![q]).unwrap_or_default();
             let entries = store.find_motions(&tags, None, 10).unwrap_or_default();
@@ -273,6 +361,18 @@ pub(super) async fn tool_write(
     State(st): State<Arc<AppState>>,
     Json(req): Json<WriteRequest>,
 ) -> Response {
+    write_core(st, req).await
+}
+
+/// `/v1/write` 的核心实现（2026-12-16 拆出，供 `steps` 序列编排逐步骤复用）。
+///
+/// · `req.steps` 非空 ⇒ 交给 [`super::steps::start_steps_write`]（新协议：有序步骤序列、
+///   双路分发、按需降级）；
+/// · `req.steps` 为空 ⇒ 走本函数余下的旧扁平单步路径（向后兼容，行为不变）。
+pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response {
+    if !req.steps.is_empty() {
+        return super::steps::start_steps_write(st, req).await;
+    }
     // 整段持锁逻辑包在一个块里。
     //
     // 为什么用块而不是在末尾 drop()：`std::sync::MutexGuard` 不是 `Send`，
@@ -343,6 +443,48 @@ pub(super) async fn tool_write(
         // 受理了但要在锁外派给模型的动作作业。
         let mut motion_to_generate: Vec<(crate::motion::MotionJob, Vec<String>)> = Vec::new();
 
+        // 2026-12-16：旧扁平路径（steps 为空）同样守「新一轮未带 lookAt 自动停掉旧注视」的规矩。
+        // ⚠️ `garden_presence(enter/leave)` 也走这条旧路径（只有 interaction、steps 为空）；
+        //    它只是进场/退场，不算「执行了一批行为」，不能因为一次 enter 就把正在看的注视关掉。
+        //    纯进/退场请求不做自动清除；离场本身另在下面清记录。
+        let is_presence_only = matches!(
+            req.interaction,
+            Some(crate::protocol::InteractionIntent::Enter)
+                | Some(crate::protocol::InteractionIntent::Leave)
+        ) && req.speech.is_none()
+            && req.motion.is_none()
+            && req.expression.is_none()
+            && req.move_to.is_none()
+            && req.follow.is_none()
+            && req.look_at.is_none()
+            && req.stop_speech.is_none()
+            && req.board.is_none()
+            && req.card_action.is_none()
+            && req.steps.is_empty();
+        let round_look_at = req
+            .look_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        let had_active_look = scenes
+            .get(&run_id)
+            .map(|rt| rt.active_look_at.contains_key(&req.character_id))
+            .unwrap_or(false);
+        let mut auto_cleared_look_at = false;
+        if !is_presence_only && round_look_at.is_none() && had_active_look {
+            let id = next_command_id(&mut store, &run_id);
+            commands.push((
+                id,
+                None,
+                CommandBody::LookAt {
+                    character_id: req.character_id.clone(),
+                    target: "none".to_string(),
+                },
+            ));
+            auto_cleared_look_at = true;
+        }
+
         // 预先占座（唯一有全局副作用的检查，放前面做）
         if let Some(InteractionIntent::Sit { seat_id }) = &req.interaction {
             match store.try_occupy_seat(&run_id, seat_id, &req.character_id) {
@@ -376,7 +518,10 @@ pub(super) async fn tool_write(
 
         let reply_id = format!("{}::{}", req.character_id, req.request_id);
 
-        // 语音
+        // 语音。旧扁平路径保持「无条件入队」的原语义：开关关着/未配置时由
+        // `fill_response_with_synthesis` 里的闸门判断优雅跳过（停在队列、不标失败、不拉起 worker）。
+        // （2026-12-17：曾在写入口加了 tts 门控，但那会破坏既有单测
+        //  `without_tts_speech_waits_rather_than_pretending` 期望的「停在 Synthesizing」语义，故回退。）
         if let Some(SpeechIntent { text, to, voice_id }) = req.speech.clone() {
             // 容量要在**落库之前**问：队列满了就该回 busy，
             // 不能先入库再发现入不了队——那会留下永远不会被播的发言。
@@ -448,7 +593,7 @@ pub(super) async fn tool_write(
                 what: ActionKind::Follow,
             });
         }
-        if let Some(target) = req.look_at {
+        if let Some(target) = req.look_at.clone() {
             let id = next_command_id(&mut store, &run_id);
             commands.push((
                 id.clone(),
@@ -461,6 +606,23 @@ pub(super) async fn tool_write(
             accepted.push(AcceptedAction {
                 request_id: id,
                 what: ActionKind::LookAt,
+            });
+        }
+
+        if let Some(expression) = req.expression.clone() {
+            // 2026-12-16：旧扁平路径里的 expression 以前只进指纹、从不下发；现补成命令。
+            let id = next_command_id(&mut store, &run_id);
+            commands.push((
+                id.clone(),
+                Some(reply_id.clone()),
+                CommandBody::SetExpression {
+                    character_id: req.character_id.clone(),
+                    expression,
+                },
+            ));
+            accepted.push(AcceptedAction {
+                request_id: id,
+                what: ActionKind::Expression,
             });
         }
 
@@ -818,6 +980,7 @@ pub(super) async fn tool_write(
         let response = WriteResponse {
             reply_id: reply_id.clone(),
             accepted,
+            steps: Vec::new(),
         };
         let response_json = match serde_json::to_string(&response) {
             Ok(j) => j,
@@ -898,6 +1061,17 @@ pub(super) async fn tool_write(
             rt.append_command(cmd);
         }
 
+        // 2026-12-16：记录/更新该角色主动注视状态（旧扁平路径同样规矩）。
+        if let Some(t) = round_look_at.as_deref() {
+            if t.eq_ignore_ascii_case("none") {
+                rt.active_look_at.remove(&req.character_id);
+            } else {
+                rt.active_look_at.insert(req.character_id.clone(), t.to_string());
+            }
+        } else if auto_cleared_look_at {
+            rt.active_look_at.remove(&req.character_id);
+        }
+
         // ⚠️ 2026-12-14 修复（猫猫二审 P1-5）：`clear_calling` 原来**全局零调用**。
         //    AI 响应呼叫调 `enter=true` 之后，`calling` 标记会一直留到 30 秒超时，
         //    期间 `/v1/status` 和地图都把这个人画成"呼叫中"——
@@ -925,6 +1099,8 @@ pub(super) async fn tool_write(
                 if let Err(e) = store.release_all_seats_of(&run_id, &req.character_id) {
                     tracing::warn!("{} 离场释放座位失败：{e}", req.character_id);
                 }
+                // 2026-12-16：离场清掉主动注视记录。
+                rt.active_look_at.remove(&req.character_id);
             }
 
             // ⚠️ 同一处修复的另一半（猫猫二审 P1-5 后半句）：
@@ -950,14 +1126,13 @@ pub(super) async fn tool_write(
                 {
                     // 2D 沙盘首次响应呼叫进场：自动在入口安全点落位，保证画布渲染、
                     // 听觉路由 listeners() 与后续 moveTo/Sit 都能找到该角色。
-                    let idx = rt.scene.snapshot.characters.len();
-                    let spawn_pts: [(f64, f64); 4] = [
-                        (-1.5, 9.5),
-                        (1.8, 9.5),
-                        (0.0, 6.2),
-                        (-4.2, 7.5),
-                    ];
-                    let (sx, sz) = spawn_pts[idx % spawn_pts.len()];
+                    // 2026-12-16：默认首次进场落点对齐 Unity「南广场黑门前方形石板区品字形 3 点」
+                    // （Unity GardenCharacterPresence.defaultSpawnPoints 同源同坐标：左中、中偏下、右中），
+                    // 朝向 yaw=180（从南广场门面向花园内部），沙盘与 VR 模式进场位置 1:1 一致。
+                    // 第 4 位起回退到与 Unity SampleCandidate 相同的半径散开兜底（中心 (0,18) 黄金角环绕）。
+                    let (sx, sz, syaw) = crate::http::tools::pick_sandbox_spawn_point(
+                        &rt.scene.snapshot.characters,
+                    );
                     rt.scene
                         .snapshot
                         .characters
@@ -966,7 +1141,7 @@ pub(super) async fn tool_write(
                             present: true,
                             transform: crate::protocol::Transform {
                                 position: crate::protocol::Vec3::new(sx, 0.0, sz),
-                                yaw: 0.0,
+                                yaw: syaw,
                             },
                             posture: Posture::Standing,
                             seat_id: None,
@@ -1153,6 +1328,8 @@ pub(super) async fn tool_write(
                 emotion: None,
                 origin,
                 listeners: None,
+                action: None,
+                expression: None,
             },
         )
         .await;
@@ -1228,6 +1405,65 @@ pub(super) async fn tool_write(
 
     let response = fill_response_with_synthesis(st, run_id, response, jobs).await;
     Json(response).into_response()
+}
+
+/// 2026-12-16：2D 沙盘默认首次进场落点（与 Unity `GardenCharacterPresence.defaultSpawnPoints` 1:1 对齐）。
+///
+/// 老大指定的「南广场黑门前方形石板区」品字形 3 点（Unity 场景实测 Path_MainAxis_01..04 石板区、
+/// NavMesh 采样精确命中 y=0，两两间距 1.91 / 1.91 / 2.80 m ≥ 1.2m，全部在可行走区域）：
+///   · 0 左中 (-3.40, 15.60)   · 1 中偏下 (-2.00, 14.30)   · 2 右中 (-0.60, 15.60)
+/// 朝向 yaw = 180（从南广场门面向花园内部）。
+/// 前 3 位按到场顺序取品字点；第 4 位起回退半径散开兜底（中心 (0,18)，黄金角环绕，间距 ≥ 1.0m）。
+pub(crate) const SANDBOX_SPAWN_POINTS: [(f64, f64, f64); 3] = [
+    (-3.40, 15.60, 180.0),
+    (-2.00, 14.30, 180.0),
+    (-0.60, 15.60, 180.0),
+];
+
+/// 给新进场的沙盘角色选一个默认首次进场落点 → (x, z, yaw)。
+/// `existing` 是当前 snapshot.characters（含已在场的角色）。
+pub(crate) fn pick_sandbox_spawn_point(
+    existing: &[crate::protocol::CharacterState],
+) -> (f64, f64, f64) {
+    let too_close = |x: f64, z: f64, min_dist: f64| -> bool {
+        existing.iter().any(|c| {
+            let p = &c.transform.position;
+            let dx = p.x - x;
+            let dz = p.z - z;
+            (dx * dx + dz * dz).sqrt() < min_dist
+        })
+    };
+    // 1) 品字 3 个固定落点（前 3 位到场，间距要求 1.0m 与 Unity minSpawnSpacing 一致）
+    for (x, z, yaw) in SANDBOX_SPAWN_POINTS {
+        if !too_close(x, z, 1.0) {
+            return (x, z, yaw);
+        }
+    }
+    // 2) 第 4 位起 / 固定点被占满：半径散开兜底。
+    // 与 Unity GardenCharacterPresence.SampleCandidate 完全同公式：
+    //   index 0 -> 中心 (0,18)；index>=1 -> 黄金角 (index-1)*137.5°，半径 spawnRadius * Lerp(0.5,1,(index%3)/2)
+    //   Unity 的 spawnRadius = 2.5，minSpawnSpacing = 1.0。
+    let center = (0.0_f64, 18.0_f64);
+    let spawn_radius = 2.5_f64;
+    for index in 0..12usize {
+        let (x, z) = if index == 0 {
+            center
+        } else {
+            let angle = (index as f64 - 1.0) * 137.5_f64.to_radians();
+            let t = (index % 3) as f64 / 2.0; // 0.0 / 0.5 / 1.0
+            let radius = spawn_radius * (0.5 + (1.0 - 0.5) * t);
+            (
+                center.0 + angle.cos() * radius,
+                center.1 + angle.sin() * radius,
+            )
+        };
+        if !too_close(x, z, 1.0) {
+            return (x, z, 180.0);
+        }
+    }
+    // 极端情况（全满）：仍返回第一个固定点避免落空。
+    let p = SANDBOX_SPAWN_POINTS[0];
+    (p.0, p.1, p.2)
 }
 
 /// 把动作作业派给模型子进程。
@@ -1355,7 +1591,7 @@ fn mark_motion_failed(st: &Arc<AppState>, run_id: &str, request_id: &str, reason
 ///
 /// 没有模型适配器时**什么都不做**：发言会停在 `Synthesizing`，
 /// 不会假装合成成功，也不会下发一条没有音频的播放指令。
-async fn fill_response_with_synthesis(
+pub(super) async fn fill_response_with_synthesis(
     st: Arc<AppState>,
     run_id: String,
     response: WriteResponse,
@@ -1372,7 +1608,27 @@ async fn fill_response_with_synthesis(
         return response;
     };
     for job in jobs {
-        match adapter.synthesize(&job.text, job.voice_id.as_deref()).await {
+        // 2026-12-17：按说话角色解析音色（VoiceStore 的 resolved 路径 + speed + volume），
+        // 一起交给 speech_output worker；以前只传一个 voiceId，worker 拿不到参考音色文件。
+        let voice_spec = {
+            let voices = st.voices.lock().unwrap_or_else(|p| p.into_inner());
+            let resolved = voices.resolve(&job.character_id);
+            crate::models::VoiceSpec {
+                voice_id: if resolved.voice_id.is_empty() {
+                    job.voice_id.clone()
+                } else {
+                    Some(resolved.voice_id.clone())
+                },
+                voice_path: if resolved.path.is_empty() {
+                    None
+                } else {
+                    Some(resolved.path.clone())
+                },
+                speed: resolved.speed,
+                volume: resolved.volume,
+            }
+        };
+        match adapter.synthesize_with_voice(&job.text, &voice_spec).await {
             crate::models::JobOutcome::Ok(syn) => {
                 let mut scenes = st.scenes.lock().expect("scenes 锁");
                 let mut store = st.store.lock().expect("store 锁");
@@ -1410,6 +1666,18 @@ async fn fill_response_with_synthesis(
                 rt.pump_speech(&run_id, &mut store);
             }
             other => {
+                // 2026-12-17：若是「开关刚被关掉 / 模块已停用」（闸门拒绝），
+                // 这不是合成失败，属于优雅跳过：把发言留在队列里等重新打开，
+                // 不标失败、不刷错误日志。
+                if crate::models::subprocess::failure_kind(&other)
+                    == Some(crate::models::subprocess::FailureKind::Disabled)
+                {
+                    tracing::info!(
+                        "发言 {} 未合成：speechOutput 开关已关闭（优雅跳过，保留在队列）",
+                        job.reply_id
+                    );
+                    continue;
+                }
                 tracing::warn!(
                     "发言 {} 合成失败（{:?}），本条标记失败",
                     job.reply_id,
@@ -1429,7 +1697,7 @@ async fn fill_response_with_synthesis(
 }
 
 /// 取下一个指令 ID。走持久化计数器，重启后不复用。
-fn next_command_id(store: &mut crate::store::Store, run_id: &str) -> String {
+pub(super) fn next_command_id(store: &mut crate::store::Store, run_id: &str) -> String {
     match store.next_counter(run_id, "command") {
         Ok(n) => format!("cmd-{n}"),
         Err(e) => {
@@ -1455,7 +1723,7 @@ fn next_command_id(store: &mut crate::store::Store, run_id: &str) -> String {
 ///
 /// 顺序固定：先把各字段按固定顺序拼成规范串再哈希，
 /// 避免「同内容不同字段顺序」被误判成不同请求。
-fn write_fingerprint(req: &WriteRequest) -> String {
+pub(super) fn write_fingerprint(req: &WriteRequest) -> String {
     let mut h: u64 = 1469598103934665603;
     let mut feed = |s: &str| {
         for b in s.as_bytes() {
@@ -1469,6 +1737,14 @@ fn write_fingerprint(req: &WriteRequest) -> String {
 
     feed(&req.character_id);
     feed(&req.request_id);
+
+    // 2026-12-16：steps 形态的指纹把整组步骤的规范 JSON 也喂进去（含顺序）。
+    if !req.steps.is_empty() {
+        feed("steps");
+        if let Ok(js) = serde_json::to_string(&req.steps) {
+            feed(&js);
+        }
+    }
 
     if let Some(s) = &req.speech {
         feed("speech");
@@ -1706,6 +1982,9 @@ mod tests {
         WriteRequest {
             character_id: "fish".into(),
             request_id: "r1".into(),
+            reply_id: None,
+            steps: Vec::new(),
+            relay_to_agents: None,
             speech: None,
             motion: None,
             expression: None,

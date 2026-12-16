@@ -346,6 +346,85 @@ async fn vr_does_not_take_over_an_empty_sandbox_scene() {
     );
 }
 
+/// **本机回环 Unity 不传 sceneRunId 连接时，也接管已有在场角色的沙盘实例。**
+///
+/// 2026-12-16：之前只有局域网 VR 走接管分支，本机回环「连接 UC」会新开一个空实例，
+/// 沙盘里已经 enter 的角色在新实例里全都不在场。
+#[tokio::test]
+async fn loopback_connect_takes_over_active_sandbox_scene_with_present_characters() {
+    let (st, _d) = state();
+    // 本机沙盘开场，摆两个人。
+    let (code, v) = call_from(&st, post("/v1/scene/connect", json!({})), loopback()).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["resumed"], false, "第一次是新开：{v}");
+    let sandbox_run = v["sceneRunId"].as_str().unwrap().to_string();
+    presence_in(&st, &sandbox_run, "fish", 3.0, -2.0, 1.0, 2.0).await;
+    presence_in(&st, &sandbox_run, "cat", -8.0, 6.0, 1.0, 2.0).await;
+
+    // 本机回环 Unity 点「连接 UC」：不带 sceneRunId、不带 player。
+    let (code, v) = call_from(&st, post("/v1/scene/connect", json!({})), loopback()).await;
+    assert_eq!(code, StatusCode::OK, "回环该能接管：{v}");
+    assert_eq!(
+        v["sceneRunId"].as_str().unwrap(),
+        sandbox_run,
+        "必须复用同一个实例，不是新开：{v}"
+    );
+    assert_eq!(v["resumed"], true, "接管语义上是 resumed：{v}");
+    assert!(v.get("vrToken").is_none(), "本机不发令牌：{v}");
+    let chars = v["snapshot"]["characters"].as_array().unwrap();
+    let ids: Vec<&str> = chars.iter().filter_map(|c| c["characterId"].as_str()).collect();
+    assert!(
+        ids.contains(&"fish") && ids.contains(&"cat"),
+        "原在场角色必须还在：{ids:?}"
+    );
+    // 未显式带 player 时，不能把沙盘里原有玩家落点拽回原点。
+    let px = v["snapshot"]["player"]["position"]["x"].as_f64().unwrap();
+    assert!((px - 1.0).abs() < 1e-9, "未带 player 时应保留沙盘玩家位置：{px}");
+
+    // 空间权威保持 sandbox：回环是操作者自己，2D 沙盘仍能继续写坐标。
+    let (_, s) = call_from(&st, get("/v1/status"), loopback()).await;
+    let scene = s["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["sceneRunId"] == sandbox_run.as_str())
+        .unwrap();
+    assert_eq!(
+        scene["spatialAuthority"], "sandbox",
+        "回环接管不该切到 VR 权威：{s}"
+    );
+    let (code, v) = call_from(
+        &st,
+        post(
+            "/v1/debug/presence",
+            json!({
+                "characterId": "fish",
+                "present": true,
+                "position": [9.0, 9.0],
+                "playerPosition": [1.0, 2.0],
+            }),
+        ),
+        loopback(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "权威仍是 sandbox，沙盘该能继续写坐标：{v}");
+
+    // 显式带了 player 时按新落点更新；再次 connect 仍复用同一实例。
+    let (code, v2) = call_from(
+        &st,
+        post(
+            "/v1/scene/connect",
+            json!({ "player": { "position": { "x": 5.0, "y": 0.0, "z": 6.0 }, "yaw": 90.0 } }),
+        ),
+        loopback(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v2}");
+    assert_eq!(v2["sceneRunId"].as_str().unwrap(), sandbox_run, "再次连接不新开：{v2}");
+    let px2 = v2["snapshot"]["player"]["position"]["x"].as_f64().unwrap();
+    assert!((px2 - 5.0).abs() < 1e-9, "显式 player 应更新落点：{px2}");
+}
+
 /// **权威是 vr 时，本机写坐标被 409 拒，但发话仍然可用。**
 ///
 /// 这条同时守住"位置单一权威"和"备用文字发话不能被砍掉"两件事。

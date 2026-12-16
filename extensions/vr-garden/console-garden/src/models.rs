@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+pub mod discovery;
 pub mod subprocess;
 
 use crate::protocol::{ErrorCode, VoiceEmotion};
@@ -116,6 +117,15 @@ impl ModelConfig {
             ModelRole::SpeechOutput => &self.speech_output,
             ModelRole::Motion => &self.motion,
             ModelRole::SpeechInput => &self.speech_input,
+        }
+    }
+
+    /// 可变访问（自动发现回填 WorkerConfig 用）。
+    pub fn get_mut(&mut self, role: ModelRole) -> &mut WorkerConfig {
+        match role {
+            ModelRole::SpeechOutput => &mut self.speech_output,
+            ModelRole::Motion => &mut self.motion,
+            ModelRole::SpeechInput => &mut self.speech_input,
         }
     }
 }
@@ -270,6 +280,20 @@ impl Supervisor {
         self.inflight.retain(|_, j| j.role != role);
     }
 
+    /// 重新启用某个模块（热开关把它从 Disabled 拉回 Stopped）。
+    ///
+    /// 2026-12-17 加：运行期开关热生效后，关掉的模块要能再次打开。
+    /// 关掉时如果之前是 `GivenUp`，重新打开也给一次新的机会——清掉连续失败计数，
+    /// 否则用户关开一次开关仍然永远起不来，没有任何提示。
+    pub fn enable(&mut self, role: ModelRole) {
+        let is_disabled = matches!(self.health(role), Health::Disabled);
+        let is_given_up = matches!(self.health(role), Health::GivenUp { .. });
+        if is_disabled || is_given_up {
+            self.health.insert(role, Health::Stopped);
+            self.consecutive_failures.insert(role, 0);
+        }
+    }
+
     /// 登记一个在飞请求。
     pub fn begin_job(
         &mut self,
@@ -340,6 +364,10 @@ pub struct Transcription {
     pub emotion: Option<VoiceEmotion>,
     /// 转写耗时（毫秒），联调看延迟用。
     pub elapsed_ms: u64,
+    /// 2026-12-17：worker 的 Silero VAD 复核判定「不是人声」而跳过转写时为 true。
+    /// 此时 `text` 为空、`emotion` 为空。它和「识别为空」在投递上等价（都不投递），
+    /// 只用于日志/去重结果区分原因。
+    pub vad_skipped: bool,
 }
 
 /// 语音合成落地的结果。
@@ -369,6 +397,34 @@ pub struct GeneratedMotion {
     pub elapsed_ms: u64,
 }
 
+/// 一次语音合成用的声音参数（2026-12-17 加）。
+///
+/// 以前 `ModelAdapter::synthesize` 只带一个 `voice_id: Option<&str>`，而真正要
+/// 让 worker 合成出角色专属声音，需要的是 `VoiceStore::resolve` 解析后的
+/// 参考音色文件路径，外加语速与音量。这个结构体就是把那三样一起带过去。
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceSpec {
+    /// 音色标识（仅用于日志与 worker 诊断，可空）。
+    pub voice_id: Option<String>,
+    /// 解析后的参考音色 WAV 绝对路径（空串/None 表示没有音色文件，让 worker 用默认声线）。
+    pub voice_path: Option<String>,
+    /// 语速：1.0 原速，>1 更快。VoiceStore 已夹在 0.5..=2.0。
+    pub speed: f64,
+    /// 音量：0..=1。VoiceStore 已夹好。
+    pub volume: f64,
+}
+
+impl Default for VoiceSpec {
+    fn default() -> Self {
+        Self {
+            voice_id: None,
+            voice_path: None,
+            speed: 1.0,
+            volume: 1.0,
+        }
+    }
+}
+
 /// 模型适配器统一接口。
 ///
 /// 真实实现拉起子进程；测试实现直接返回预设值。
@@ -387,6 +443,25 @@ pub trait ModelAdapter: Send + Sync {
         text: &'a str,
         voice_id: Option<&'a str>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>;
+
+    /// 带完整声音参数的语音合成（参考音色路径 + 语速 + 音量）。
+    ///
+    /// 默认实现退回只传 `voice_id` 的旧路径，给测试用假适配器留兼容；
+    /// `SubprocessAdapter` 会覆盖它，把 `voicePath` / `speed` / `volume` 放进请求头。
+    fn synthesize_with_voice<'a>(
+        &'a self,
+        text: &'a str,
+        voice: &'a VoiceSpec,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>
+    {
+        self.synthesize(text, voice.voice_id.as_deref())
+    }
+
+    /// 开关切换通知（2026-12-17 加）：运行期关闭某模块时立即释放子进程通道。
+    ///
+    /// 默认空实现，测试假适配器无需关心。`SubprocessAdapter` 收到 `false` 会丢掉
+    /// 通道（析构杀子进程）并把监管表转 `Disabled`，收到 `true` 则把它恢复为可拉起。
+    fn set_role_enabled(&self, _role: ModelRole, _enabled: bool) {}
 
     /// 生成一个动作包。
     ///

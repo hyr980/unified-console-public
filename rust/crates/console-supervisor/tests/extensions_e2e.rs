@@ -1130,8 +1130,27 @@ async fn lan_enabled_is_read_from_switches_json() {
         "没有 switches.json 时必须是 false：{without}"
     );
 
-    // 2) 写 true ⇒ 立刻反映出来
+    // 2) 2026-12-16（任务 3.2）：vrMode 未开时只绑回环 —— lanEnabled=true 但 vrMode 缺省/false
+    //    ⇒ 实际不开放局域网，回显 lanEnabled=false
     std::fs::write(data.join("switches.json"), r#"{"lanEnabled": true}"#).unwrap();
+    let lan_only: Value = c
+        .get(format!("{base}/extensions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        lan_only["extensions"][0]["lanEnabled"], false,
+        "vrMode 未开时 lanEnabled=true 也不开放局域网：{lan_only}"
+    );
+    //    只有 vrMode=true + lanEnabled=true 才开放局域网
+    std::fs::write(
+        data.join("switches.json"),
+        r#"{"lanEnabled": true, "vrMode": true}"#,
+    )
+    .unwrap();
     let with_true: Value = c
         .get(format!("{base}/extensions"))
         .send()
@@ -1142,7 +1161,7 @@ async fn lan_enabled_is_read_from_switches_json() {
         .unwrap();
     assert_eq!(
         with_true["extensions"][0]["lanEnabled"], true,
-        "switches.json 里 lanEnabled=true 要如实回显：{with_true}"
+        "vrMode=true 且 lanEnabled=true 才开放：{with_true}"
     );
 
     // 3) 写坏 JSON ⇒ 按 false，不报错、不 panic

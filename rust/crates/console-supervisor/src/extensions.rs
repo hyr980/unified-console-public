@@ -1219,17 +1219,34 @@ pub const LAN_ENABLED_KEY: &str = "lanEnabled";
 /// ⚠️ 只读 `<data>/switches.json`，不在扫描阶段建目录 ——
 ///    与「扫描绝不产生副作用」那条铁律一致。
 pub fn read_lan_enabled(dirs: &ExtensionDirs) -> bool {
-    let path = dirs.data.join(EXT_SWITCHES_FILE);
+    read_lan_effective_from_dir(&dirs.data)
+}
+
+/// 从 `<data_dir>/switches.json` 判「实际是否允许局域网监听」（2026-12-16）。
+///
+/// ⚠️ 任务 3.2：**未开 VR 模式（`vrMode != true`）时保持不对外开放局域网端口**——
+///    即使 `lanEnabled=true`，也只注入 `127.0.0.1`。开关文件里带 `vrMode: false`
+///    也必须照此；`vrMode: true` 时才看 `lanEnabled`。缺文件/坏文件/类型不对 ⇒ false。
+///
+/// 消费点：[`spawn_extension`] 的 `GARDEN_LISTEN_HOST` 注入，以及 `/extensions`、
+/// `/status` 的 `lanEnabled` 回显（回显 = 实际是否会开放局域网）。
+pub fn read_lan_effective_from_dir(data: &Path) -> bool {
+    let path = data.join(EXT_SWITCHES_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
         return false;
     };
-    value
+    let lan = value
         .get(LAN_ENABLED_KEY)
         .and_then(Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let vr_mode = value
+        .get("vrMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    lan && vr_mode
 }
 
 // ---------------------------------------------------------------------------

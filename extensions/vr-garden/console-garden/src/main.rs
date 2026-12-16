@@ -51,7 +51,24 @@ async fn main() -> std::process::ExitCode {
             }
         }
     };
-    let cfg = Config::resolve(file_cfg, &ext_root);
+    let mut cfg = Config::resolve(file_cfg, &ext_root);
+
+    // ①b 自动发现 worker 入口 + 权重 + Python 运行时（2026-12-17）。
+    //    手写 program 优先；这里只补 program 为空的角色。发现成功只代表「配置就绪」，
+    //    运行时开关默认仍是三个模型全关（见下面 has_role / 闸门），关着绝不拉起。
+    let discovery_notes = models::discovery::discover_workers(&mut cfg.models, &cfg.workers_dir, &cfg.models_dir);
+    for n in &discovery_notes {
+        if n.ready {
+            tracing::info!(
+                "模型 {}：{}（python={}，入口={}）",
+                n.role.as_str(), n.reason,
+                n.python.as_deref().unwrap_or("-"),
+                n.entry.as_deref().unwrap_or("-")
+            );
+        } else {
+            tracing::warn!("模型 {} 未就绪：{}", n.role.as_str(), n.reason);
+        }
+    }
 
     // ② 目录：数据与工作区必须存在，否则第一次跑就到处 ENOENT。
     for d in [&cfg.data_dir, &cfg.workspace_dir] {
@@ -70,21 +87,23 @@ async fn main() -> std::process::ExitCode {
         }
     };
 
-    // ④ 四个开关：从 GARDEN_DATA_DIR 读，缺省「3 关 1 开」。
-    let switches = SwitchStore::open(&cfg.data_dir);
-    let sw = switches.get();
+    // ④ 八个开关：从 GARDEN_DATA_DIR 读，缺省「三模型关、并发开」。
+    //    等值包在 Arc<Mutex<..>> 里，既给 AppState 用，也给 SubprocessAdapter 的
+    //    运行期闸门共享（热开关靠它即时生效）。
+    let switches = Arc::new(Mutex::new(SwitchStore::open(&cfg.data_dir)));
+    let sw = switches.lock().unwrap_or_else(|p| p.into_inner()).get();
 
-    // ⑤ 只把「配置了 program **且** 开关开着」的模块算进可用角色。
+    // ⑤ 只把「配置层启用且配了 program」的模块算进 configured_roles。
     //
-    //    ⚠️ 这是「关着就绝不拉起对应 worker」的唯一收口点。
-    //    `configured_roles` 是 `AppState::has_role` 的一半判据；
-    //    这里不放进来的角色，下游 `require_adapter` / `dispatch_motion`
-    //    会直接回「未接通」，压根不会走到 spawner。
+    //    ⚠️ 这里**不再**看运行期开关（2026-12-17 改）。configured_roles 的语义是
+    //    「配置就绪」——`/v1/status` 的 `models[].configured` 要如实反映自动发现结果，
+    //    不能因为开关默认关着就报 false。真正「现在能不能用」由 `has_role` / `require_adapter`
+    //    在每次调用时读实时开关判定；`SubprocessAdapter` 还有一道闸门兜底。
     let configured_roles: Vec<models::ModelRole> = models::ModelRole::all()
         .into_iter()
         .filter(|r| {
             let w = cfg.models.get(*r);
-            w.enabled && w.program.is_some() && switches.model_enabled(*r)
+            w.enabled && w.program.is_some()
         })
         .collect();
 
@@ -94,18 +113,27 @@ async fn main() -> std::process::ExitCode {
              转写/合成/动作会明确回报未接通，不会伪造结果"
         );
     } else {
-        tracing::info!("可用模型模块：{:?}", configured_roles);
+        tracing::info!("已配置的模型模块：{:?}（运行期开关默认仍全关，需打开才拉起）", configured_roles);
     }
 
     // ⑥ 适配器。**即使一个模块都没配也建一个**：
     //    它内部会按角色回可诊断的错误（「未接通」/「已停用」），
     //    比自己判空后回一条笼统的 503 更有用。
-    let adapter: Option<http::SharedAdapter> = Some(std::sync::Arc::new(
+    //    闸门：每次请求都实时读开关——关着立刻 Disabled，绝不拉起。
+    let gate_switches = switches.clone();
+    let gate: Arc<dyn Fn(models::ModelRole) -> bool + Send + Sync> = Arc::new(move |role| {
+        gate_switches
+            .lock()
+            .map(|g| g.model_enabled(role))
+            .unwrap_or(false)
+    });
+    let adapter: Option<http::SharedAdapter> = Some(Arc::new(
         models::subprocess::SubprocessAdapter::new(
             cfg.models.clone(),
             cfg.limits.max_restarts,
             std::time::Duration::from_millis(cfg.limits.model_timeout_ms),
-        ),
+        )
+        .with_gate(gate),
     ));
 
     // ⑦ 控制面：`bindings.json` 的读取入口 + 内部凭条。
@@ -127,16 +155,22 @@ async fn main() -> std::process::ExitCode {
         dialogues: Mutex::new(Default::default()),
         adapter,
         configured_roles,
-        switches: Mutex::new(switches),
+        switches,
         control,
         internal_token,
         workspace_path: workspace_path.clone(),
         god: console_garden::god_view::GodView::new(cfg.limits.god_view_capacity),
-        http: reqwest::Client::new(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build console-garden http client"),
         auth: console_garden::auth::LanAuth::new(),
         voices: Mutex::new(console_garden::voices::VoiceStore::open(&cfg.data_dir)),
         cards: Mutex::new(Default::default()),
         data_dir: cfg.data_dir.clone(),
+        members: Mutex::new(console_garden::members::MemberStore::open(&cfg.data_dir)),
+        step_ctx: Mutex::new(Default::default()),
+        audio_dedup: Arc::new(console_garden::audio_dedup::AudioDedup::new()),
     });
 
     tracing::info!(

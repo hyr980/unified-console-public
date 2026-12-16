@@ -1,0 +1,482 @@
+"""MOSS-TTS-Nano-100M-ONNX + MOSS-Audio-Tokenizer-Nano-ONNX 纯 CPU 推理引擎。
+
+改编自 OpenMOSS/MOSS-TTS-Nano（Apache-2.0）的 ort_cpu_runtime.py / onnx_tts_runtime.py：
+  https://github.com/OpenMOSS/MOSS-TTS-Nano
+只保留「参考音色克隆 + fixed 采样帧」这一条推理路径：
+  1. 参考音色 WAV → audio_tokenizer_encode → 参考音频 codes（约 12.5 帧/秒）
+  2. 文本 → SentencePiece(tokenizer.model) → 与参考 codes 拼成 17 宽的行序列 → prefill
+  3. 每帧：local_fixed_sampled_frame 采样 16 个 codebook token → decode_step 推进 KV cache
+  4. 全部帧 → audio_tokenizer_decode_full → 48 kHz 双声道波形
+  5. 语速(speed) 用 WSOLA 时间伸缩；音量(volume) 线性增益；输出 PCM16 WAV
+
+不依赖 torch / torchaudio / WeTextProcessing：只用 numpy、onnxruntime、sentencepiece、soundfile。
+重采样用线性插值（参考音色 24kHz→48kHz），对音色编码足够。
+拼法完全沿用上游实现（build_voice_clone_request_rows / generate_audio_frames / 等）。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import time
+import wave
+
+import numpy as np
+import onnxruntime as ort
+
+try:
+    import sentencepiece as spm
+except Exception:  # pragma: no cover
+    spm = None
+
+try:
+    import soundfile as sf
+except Exception:  # pragma: no cover
+    sf = None
+
+# ── 与上游一致的常量 ──────────────────────────────────────────────────────
+SAMPLE_RATE = 48000
+CHANNELS = 2
+RAISE_ON_BAD_EOS = False
+
+
+def _linear_resample(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    if src_sr == dst_sr or x.size == 0:
+        return x.astype(np.float32, copy=False)
+    n_dst = int(round(x.shape[0] * dst_sr / float(src_sr)))
+    if n_dst <= 0:
+        return np.zeros((0,), dtype=np.float32)
+    # 以源采样点为锚做线性插值；整数倍（24k→48k）时天然退化为复制插值
+    src_idx = np.linspace(0.0, x.shape[0] - 1, num=n_dst, dtype=np.float64)
+    return np.interp(src_idx, np.arange(x.shape[0], dtype=np.float64), x.astype(np.float64)).astype(np.float32)
+
+
+def load_wav_for_codec(path: str, target_sr: int = SAMPLE_RATE, target_channels: int = CHANNELS):
+    """读参考音色 WAV → (2, N) float32 立体声、48kHz。支持 8/16/24/32-bit PCM 与 float。"""
+    if sf is not None:
+        data, sr = sf.read(path, dtype="float32", always_2d=True)
+    else:
+        with wave.open(path, "rb") as w:
+            ch = w.getnchannels(); sw = w.getsampwidth(); sr = w.getframerate(); raw = w.readframes(w.getnframes())
+        if sw != 2:
+            raise ValueError(f"soundfile 不可用且 WAV 不是 16-bit PCM：{path}")
+        data = np.frombuffer(raw, dtype="<i2").astype(np.float32).reshape(-1, ch) / 32768.0
+    # data: (frames, ch)
+    if data.shape[1] != target_channels:
+        if data.shape[1] == 1 and target_channels > 1:
+            data = np.repeat(data, target_channels, axis=1)
+        elif data.shape[1] > 1 and target_channels == 1:
+            data = data.mean(axis=1, keepdims=True)
+        else:
+            raise ValueError(f"不支持的声道数转换：{data.shape[1]} -> {target_channels}")
+    if sr != target_sr:
+        chans = [_linear_resample(data[:, c], sr, target_sr) for c in range(data.shape[1])]
+        data = np.stack(chans, axis=1)
+    return np.ascontiguousarray(data.T.astype(np.float32))  # (ch, N)
+
+
+def _wsola_time_stretch(x: np.ndarray, speed: float, sr: int) -> np.ndarray:
+    """WSOLA 时间伸缩（变速不变调）。
+
+    speed > 1 语速变快（时长变短）；speed < 1 变慢（时长变长）。
+    x: (N, C) float32；返回 (N', C) float32。
+    """
+    if abs(speed - 1.0) < 1e-4 or x.size == 0:
+        return x
+    speed = float(np.clip(speed, 0.5, 2.0))
+    n_in = x.shape[0]
+    win_len = int(sr * 0.040)
+    hop = int(sr * 0.020)
+    if win_len < 8 or n_in < win_len * 2:
+        n_out = max(1, int(round(n_in / speed)))
+        idx = np.linspace(0, n_in - 1, num=n_out, dtype=np.float64)
+        out = np.empty((n_out, x.shape[1]), dtype=np.float32)
+        for c in range(x.shape[1]):
+            out[:, c] = np.interp(idx, np.arange(n_in, dtype=np.float64), x[:, c]).astype(np.float32)
+        return out
+    win = np.hanning(win_len).astype(np.float32)[:, None]
+    out_len = int(math.ceil(n_in / speed)) + win_len * 2
+    out = np.zeros((out_len, x.shape[1]), dtype=np.float32)
+    cov = np.zeros(out_len, dtype=np.float32)
+    in_positions = [0.0]
+    while in_positions[-1] + win_len < n_in:
+        in_positions.append(in_positions[-1] + hop * speed)
+    prev_tail = None
+    out_pos = 0
+    search = hop // 2
+    for pos in in_positions:
+        base = int(round(pos))
+        if base + win_len > n_in:
+            base = n_in - win_len
+        if prev_tail is not None and base - search >= 0 and base + win_len + search <= n_in:
+            ref = prev_tail[:, 0]
+            best, best_d = base, None
+            for off in range(-search, search + 1, 8):
+                seg = x[base + off: base + off + hop, 0]
+                d = float(np.dot(seg, ref))
+                if best_d is None or d > best_d:
+                    best_d, best = d, base + off
+            base = best
+        seg = x[base: base + win_len]
+        if out_pos + win_len > out.shape[0]:
+            na = out_pos + win_len - out.shape[0]
+            out = np.concatenate([out, np.zeros((na, x.shape[1]), dtype=np.float32)])
+            cov = np.concatenate([cov, np.zeros(na, dtype=np.float32)])
+        out[out_pos: out_pos + win_len] += seg * win
+        cov[out_pos: out_pos + win_len] += win[:, 0] ** 2
+        prev_tail = x[base: base + hop]
+        out_pos += hop
+    cov = np.maximum(cov[: out_pos + win_len], 1e-4)[:, None]
+    out = out[: out_pos + win_len] / cov
+    target_len = max(1, int(round(n_in / speed)))
+    return out[:target_len].astype(np.float32)
+
+
+class MossTtsEngine:
+    """一台常驻的 MOSS-TTS ONNX 推理引擎（CPU）。线程数固定，无 GPU 依赖。"""
+
+    def __init__(self, tts_dir: str, codec_dir: str, threads: int = 4, log=None):
+        self.tts_dir = os.path.abspath(tts_dir)
+        self.codec_dir = os.path.abspath(codec_dir)
+        self.threads = max(1, int(threads))
+        self.log = log or (lambda *_a, **_k: None)
+        with open(os.path.join(self.tts_dir, "browser_poc_manifest.json"), "r", encoding="utf-8") as f:
+            self.manifest = json.load(f)
+        with open(os.path.join(self.tts_dir, "tts_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
+            self.tts_meta = json.load(f)
+        with open(os.path.join(self.codec_dir, "codec_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
+            self.codec_meta = json.load(f)
+        self.cfg = self.manifest["tts_config"]
+        self.defaults = dict(self.manifest["generation_defaults"])
+        self.rng = np.random.default_rng(1234)
+        self._sessions = {}
+        self._load_sessions()
+        self._tokenizer = None
+        if spm is not None:
+            tok_path = os.path.join(self.tts_dir, self.manifest["model_files"].get("tokenizer_model", "tokenizer.model"))
+            if os.path.isfile(tok_path):
+                self._tokenizer = spm.SentencePieceProcessor(model_file=tok_path)
+
+    # ── 加载 ────────────────────────────────────────────────────────────
+    def _session(self, path: str):
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = self.threads
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.log_severity_level = 3
+        return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+
+    def _load_sessions(self):
+        files = self.tts_meta["files"]
+        t = lambda name: os.path.join(self.tts_dir, files[name])
+        c = self.codec_meta["files"]
+        cc = lambda name: os.path.join(self.codec_dir, c[name])
+        t0 = time.time()
+        self._sessions["prefill"] = self._session(t("prefill"))
+        self._sessions["decode"] = self._session(t("decode_step"))
+        self._sessions["local_fixed_sampled_frame"] = self._session(t("local_fixed_sampled_frame"))
+        self._sessions["codec_encode"] = self._session(cc("encode"))
+        self._sessions["codec_decode"] = self._session(cc("decode_full"))
+        self.log(f"MOSS ONNX sessions loaded in {time.time() - t0:.2f}s (threads={self.threads})")
+
+    # ── 文本 ────────────────────────────────────────────────────────────
+    def encode_text(self, text: str):
+        if self._tokenizer is None:
+            raise RuntimeError("sentencepiece 不可用或 tokenizer.model 缺失，无法编码文本")
+        return [int(t) for t in self._tokenizer.encode(str(text or ""), out_type=int)]
+
+    def count_text_tokens(self, text: str) -> int:
+        try:
+            return len(self.encode_text(text))
+        except Exception:
+            return len(text)
+
+    @staticmethod
+    def _contains_cjk(s: str) -> bool:
+        return any(("\u4e00" <= ch <= "\u9fff") or ("\u3040" <= ch <= "\u30ff") or ("\uac00" <= ch <= "\ud7af") for ch in s)
+
+    def _prepare_text(self, text: str) -> str:
+        t = " ".join(str(text or "").split()).strip()
+        if not t:
+            raise ValueError("text 为空")
+        if self._contains_cjk(t):
+            if t[-1] not in ".!?。！？；;":
+                t += "。"
+            return t
+        if t[:1].islower():
+            t = t[:1].upper() + t[1:]
+        if t[-1].isalnum():
+            t += "."
+        return t
+
+    def split_text(self, text: str, max_tokens: int = 75):
+        """按 token 预算切句；优先在句末/逗号/空格处断开。"""
+        t = str(text or "").strip()
+        if not t:
+            return []
+        if self.count_text_tokens(t) <= max_tokens:
+            return [t]
+        pref = set("，,、；;：:。！？!?；; ") | set(".!?")
+        out, rest = [], t
+        while rest:
+            if self.count_text_tokens(rest) <= max_tokens:
+                out.append(rest)
+                break
+            lo, hi, best = 1, len(rest), 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if self.count_text_tokens(rest[:mid].strip()) <= max_tokens:
+                    best = mid; lo = mid + 1
+                else:
+                    hi = mid - 1
+            cut = best
+            scan_min = max(-1, best - 25)
+            for si in range(best - 1, scan_min, -1):
+                if rest[si] in pref:
+                    cut = si + 1
+                    break
+            piece = rest[:cut].strip() or rest[:best].strip()
+            cut = max(1, cut if rest[:cut].strip() else best)
+            out.append(piece)
+            rest = rest[cut:].strip()
+        return out
+
+    # ── 参考音色编码 ─────────────────────────────────────────────────────
+    def encode_reference(self, wav_path: str):
+        """参考音色 WAV → [[16 codes], ...]（48kHz 2ch → encode.onnx）。"""
+        waveform = load_wav_for_codec(wav_path)  # (2, N)
+        n = int(waveform.shape[1])
+        feeds = {"waveform": waveform[None, :, :], "input_lengths": np.asarray([n], dtype=np.int32)}
+        outs = self._sessions["codec_encode"].run(None, feeds)
+        names = [o.name for o in self._sessions["codec_encode"].get_outputs()]
+        named = dict(zip(names, outs))
+        codes = np.asarray(named["audio_codes"], dtype=np.int32)
+        clen = int(np.asarray(named["audio_code_lengths"]).reshape(-1)[0])
+        nq = int(self.codec_meta["codec_config"]["num_quantizers"])
+        return [[int(codes[0, f, q]) for q in range(nq)] for f in range(clen)]
+
+    def builtin_voice_codes(self, index: int = 0):
+        voices = self.manifest.get("builtin_voices") or []
+        if not voices:
+            return None, ""
+        v = voices[index % len(voices)]
+        return [list(r) for r in v["prompt_audio_codes"]], str(v.get("voice", ""))
+
+    # ── 行构造（与上游 build_voice_clone_request_rows 一致）──────────────
+    def _text_rows(self, ids):
+        w = int(self.cfg["n_vq"]) + 1
+        pad = int(self.cfg["audio_pad_token_id"])
+        rows = []
+        for tid in ids:
+            r = [pad] * w
+            r[0] = int(tid)
+            rows.append(r)
+        return rows
+
+    def _audio_prefix_rows(self, codes, slot=None):
+        w = int(self.cfg["n_vq"]) + 1
+        pad = int(self.cfg["audio_pad_token_id"])
+        slot = int(self.cfg["audio_user_slot_token_id"] if slot is None else slot)
+        rows = []
+        for cr in codes:
+            r = [pad] * w
+            r[0] = slot
+            for i in range(min(len(cr), int(self.cfg["n_vq"]))):
+                r[i + 1] = int(cr[i])
+            rows.append(r)
+        return rows
+
+    def _build_rows(self, prompt_codes, text_ids):
+        pt = self.manifest["prompt_templates"]
+        prefix = [*pt["user_prompt_prefix_token_ids"], int(self.cfg["audio_start_token_id"])]
+        suffix = [
+            int(self.cfg["audio_end_token_id"]),
+            *pt["user_prompt_after_reference_token_ids"],
+            *text_ids,
+            *pt["assistant_prompt_prefix_token_ids"],
+            int(self.cfg["audio_start_token_id"]),
+        ]
+        rows = [*self._text_rows(prefix), *self._audio_prefix_rows(prompt_codes), *self._text_rows(suffix)]
+        ids = np.asarray([rows], dtype=np.int32)
+        mask = np.ones((1, len(rows)), dtype=np.int32)
+        return ids, mask
+
+    # ── 帧生成 ───────────────────────────────────────────────────────────
+    def _sampled_frame(self, global_hidden, prev_sets):
+        size = int(self.tts_meta["model_config"]["audio_codebook_sizes"][0])
+        n_vq = int(self.cfg["n_vq"])
+        seen = np.zeros((1, n_vq, size), dtype=np.int32)
+        for ch, toks in enumerate(prev_sets):
+            for tid in toks:
+                if 0 <= tid < size:
+                    seen[0, ch, tid] = 1
+        au = np.asarray([[min(0.99999994, max(0.0, float(self.rng.random()))) for _ in range(n_vq)]], dtype=np.float32)
+        ar = np.asarray([min(0.99999994, max(0.0, float(self.rng.random())))], dtype=np.float32)
+        outs = self._sessions["local_fixed_sampled_frame"].run(
+            None,
+            {"global_hidden": global_hidden.astype(np.float32, copy=False), "repetition_seen_mask": seen,
+             "assistant_random_u": ar, "audio_random_u": au},
+        )
+        names = [o.name for o in self._sessions["local_fixed_sampled_frame"].get_outputs()]
+        named = dict(zip(names, outs))
+        frame = np.asarray(named["frame_token_ids"]).reshape(-1).astype(np.int32).tolist()
+        cont = bool(int(np.asarray(named["should_continue"]).reshape(-1)[0]))
+        return cont, [int(x) for x in frame]
+
+    def generate_frames(self, prompt_codes, text_ids, max_new_frames=None, seed=None, on_progress=None):
+        """prefill + 逐帧 fixed 采样 + decode_step 推进 KV cache。"""
+        if seed is not None:
+            self.rng = np.random.default_rng(int(seed))
+        d = self.defaults
+        max_frames = int(max_new_frames or d.get("max_new_frames") or 375)
+        ids, mask = self._build_rows(prompt_codes, text_ids)
+        prefill_out = self._sessions["prefill"].run(None, {"input_ids": ids, "attention_mask": mask})
+        pnames = [o.name for o in self._sessions["prefill"].get_outputs()]
+        pre = dict(zip(pnames, prefill_out))
+        global_hidden = pre["global_hidden"][:, -1, :].astype(np.float32, copy=False)
+        past_len = int(mask.sum())
+        past = {n.replace("present_", "past_"): pre[n] for n in self.tts_meta["onnx"]["prefill_output_names"][1:]}
+        frames = []
+        prev_sets = [set() for _ in range(int(self.cfg["n_vq"]))]
+        next_row = np.full((1, 1, int(self.cfg["n_vq"]) + 1), int(self.cfg["audio_pad_token_id"]), dtype=np.int32)
+        next_row[0, 0, 0] = int(self.cfg["audio_assistant_slot_token_id"])
+        decode_input_names = list(self.tts_meta["onnx"]["decode_input_names"][2:])
+        decode_out_names = list(self.tts_meta["onnx"]["decode_output_names"][1:])
+        for step in range(max_frames):
+            cont, frame = self._sampled_frame(global_hidden, prev_sets)
+            if not cont:
+                break
+            for ch, tok in enumerate(frame):
+                prev_sets[ch].add(tok)
+            frames.append(frame)
+            for i, tok in enumerate(frame):
+                next_row[0, 0, i + 1] = int(tok)
+            feeds = {"input_ids": next_row, "past_valid_lengths": np.asarray([past_len], dtype=np.int32)}
+            for n in decode_input_names:
+                feeds[n] = past[n]
+            dout = self._sessions["decode"].run(None, feeds)
+            dnames = [o.name for o in self._sessions["decode"].get_outputs()]
+            dn = dict(zip(dnames, dout))
+            global_hidden = dn["global_hidden"][:, -1, :].astype(np.float32, copy=False)
+            past_len += 1
+            past = {n.replace("present_", "past_"): dn[n] for n in decode_out_names}
+            if on_progress is not None and (step + 1) % 25 == 0:
+                on_progress(step + 1, max_frames)
+        return frames
+
+    # ── 解码 ─────────────────────────────────────────────────────────────
+    def decode_frames(self, frames):
+        """[[16 codes], ...] → (samples, 2) float32 波形（48k）。"""
+        if not frames:
+            return np.zeros((0, CHANNELS), dtype=np.float32)
+        arr = np.asarray([frames], dtype=np.int32)
+        n = len(frames)
+        outs = self._sessions["codec_decode"].run(None, {"audio_codes": arr, "audio_code_lengths": np.asarray([n], dtype=np.int32)})
+        names = [o.name for o in self._sessions["codec_decode"].get_outputs()]
+        named = dict(zip(names, outs))
+        alen = int(np.asarray(named["audio_lengths"]).reshape(-1)[0])
+        audio = np.asarray(named["audio"], dtype=np.float32)
+        # audio: (1, ch, len)
+        audio = audio[0, :, :alen]
+        return np.ascontiguousarray(audio.T)  # (alen, ch)
+
+    # ── 高层合成 ─────────────────────────────────────────────────────────
+    def synthesize(self, text: str, voice_path: str | None = None, speed: float = 1.0, volume: float = 1.0,
+                   max_new_frames: int | None = None, seed: int | None = None):
+        """返回 dict: wav_bytes, duration_ms, sample_rate, channels, voice(信息), frames, elapsedMs。"""
+        t0 = time.time()
+        voice_info = {"path": voice_path or "", "fallback": False, "reason": "", "voiceId": ""}
+        prompt_codes = None
+        if voice_path:
+            try:
+                p = os.path.abspath(voice_path)
+                if not os.path.isfile(p):
+                    raise FileNotFoundError(f"音色文件不存在：{p}")
+                prompt_codes = self.encode_reference(p)
+                if not prompt_codes:
+                    raise ValueError("参考音色编码为空")
+                voice_info["path"] = p
+            except Exception as e:
+                voice_info["fallback"] = True
+                voice_info["reason"] = f"参考音色不可用（{e}），回退到模型默认内置声线"
+                self.log(voice_info["reason"])
+        if prompt_codes is None:
+            codes, name = self.builtin_voice_codes(0)
+            if codes is None:
+                raise RuntimeError("没有可用的参考音色，且模型 manifest 没有内置声线")
+            prompt_codes = codes
+            if not voice_info["fallback"]:
+                voice_info["fallback"] = True
+                voice_info["reason"] = "未提供参考音色，使用模型默认内置声线"
+                self.log(voice_info["reason"])
+            voice_info["voiceId"] = name
+        prepared = self._prepare_text(text)
+        chunks = self.split_text(prepared, max_tokens=75)
+        all_wav = []
+        total_frames = 0
+        for ci, chunk in enumerate(chunks):
+            ids = self.encode_text(chunk)
+            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None)
+            total_frames += len(frames)
+            audio = self.decode_frames(frames)
+            if audio.shape[0] == 0:
+                continue
+            # 截掉明显的开头静音（能量非常低的帧）
+            audio = self._trim_head_silence(audio)
+            all_wav.append(audio)
+            if ci < len(chunks) - 1:
+                gap = int(SAMPLE_RATE * 0.12)
+                all_wav.append(np.zeros((gap, CHANNELS), dtype=np.float32))
+        if not all_wav:
+            raise RuntimeError("模型没有生成任何音频帧（可能是文本无法合成）")
+        wavef = np.concatenate(all_wav, axis=0).astype(np.float32)
+        # 音量（夹 0..2 更安全；Rust 侧本来 clamp 0..1）
+        vol = float(np.clip(volume if volume is not None else 1.0, 0.0, 1.0))
+        if vol != 1.0:
+            wavef = wavef * vol
+        # 语速
+        sp = float(np.clip(speed if speed is not None else 1.0, 0.5, 2.0))
+        wavef = _wsola_time_stretch(wavef, sp, SAMPLE_RATE)
+        # 防止削波：峰值超过 0.98 时整体归一化（只降不升）
+        peak = float(np.max(np.abs(wavef))) if wavef.size else 0.0
+        if peak > 0.98:
+            wavef = wavef * (0.98 / peak)
+        pcm = np.round(wavef * 32767.0).astype("<i2")
+        wav_bytes = _encode_wav_pcm16(pcm, SAMPLE_RATE, CHANNELS)
+        dur_ms = int(round(wavef.shape[0] / SAMPLE_RATE * 1000.0))
+        return {
+            "wav": wav_bytes,
+            "durationMs": dur_ms,
+            "sampleRate": SAMPLE_RATE,
+            "channels": CHANNELS,
+            "frames": total_frames,
+            "voice": voice_info,
+            "elapsedMs": int(round((time.time() - t0) * 1000)),
+        }
+
+    @staticmethod
+    def _trim_head_silence(audio: np.ndarray, thresh: float = 0.003, keep_s: float = 0.05) -> np.ndarray:
+        """只裁开头长静音（保留 keep_s），不动结尾（结尾的尾音/停顿是自然的）。"""
+        if audio.shape[0] == 0:
+            return audio
+        mono = np.abs(audio).mean(axis=1)
+        above = np.where(mono > thresh)[0]
+        if above.size == 0:
+            return audio
+        start = max(0, int(above[0] - keep_s * SAMPLE_RATE))
+        if start <= int(0.02 * SAMPLE_RATE):
+            return audio
+        return audio[start:]
+
+
+def _encode_wav_pcm16(pcm: np.ndarray, sr: int, channels: int) -> bytes:
+    """手工拼 RIFF/WAVE PCM16（不依赖 wave 模块的通道参数写法，跨平台稳定）。"""
+    data = pcm.astype("<i2").tobytes()
+    block_align = channels * 2
+    byte_rate = sr * block_align
+    hdr = b"RIFF" + (36 + len(data)).to_bytes(4, "little") + b"WAVE"
+    hdr += b"fmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little") + channels.to_bytes(2, "little")
+    hdr += sr.to_bytes(4, "little") + byte_rate.to_bytes(4, "little") + block_align.to_bytes(2, "little") + (16).to_bytes(2, "little")
+    hdr += b"data" + len(data).to_bytes(4, "little")
+    return hdr + data

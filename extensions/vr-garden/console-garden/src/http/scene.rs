@@ -110,17 +110,29 @@ pub async fn scene_connect(
                 cursor,
                 pending_command_ids: pending_ids,
                 vr_token,
+                model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
             })
             .into_response();
         }
 
         // 进程重启过：从持久化重建，指令和游标都从库里捞。
-        if let Some(snap) = store.load_snapshot(run_id).unwrap_or(None) {
+        if let Some(mut snap) = store.load_snapshot(run_id).unwrap_or(None) {
             let mut rt = SceneRuntime::new(
                 SceneInstance::from_snapshot(run_id, snap.clone()),
                 st.limits.speech_queue,
                 slots,
             );
+            // 2026-12-16：旧存档里可能还留着热改绑前的兜底模型名（新版本才会清理），
+            // 重启恢复时按当前映射立即再清一遍，保证沙盘不因为重启短暂复活幽灵。
+            let restore_models = st.members.lock().unwrap_or_else(|p| p.into_inner()).all();
+            let pruned = rt.scene.prune_stale_model_aliases(&restore_models, true);
+            if !pruned.is_empty() {
+                snap = rt.scene.snapshot.clone();
+                if let Err(e) = store.save_snapshot(run_id, &snap) {
+                    tracing::warn!("重启恢复清理旧别名后回写快照失败：{e}");
+                }
+                tracing::info!("重启恢复实例 {run_id}：清理旧兜底模型名残留 {}", pruned.join(", "));
+            }
             let mut pending_ids = Vec::new();
             match store.pending_commands(run_id) {
                 Ok(pending) => {
@@ -167,21 +179,29 @@ pub async fn scene_connect(
                 cursor,
                 pending_command_ids: pending_ids,
                 vr_token,
+                model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
             })
             .into_response();
         }
     }
 
-    // ── ② 没给 sceneRunId：局域网 VR 首次连入 ⇒ 尝试**无缝接管** ──────
+    // ── ② 没给 sceneRunId：尝试**无缝接管**已有含在场角色的沙盘实例 ──
     //
     // ⚠️ 2026-12-14 修复（猫猫二审 P0-2）：原来这里无条件 `SceneInstance::new`
     //    新建一个空实例，把 2D 沙盘里已经进场的角色丢在旧实例里。
     //    表现是：在沙盘里摆好三个人、戴上头显一进 —— 全没了，像被清了场。
     //
-    //    现在的规则：局域网 VR 且**已有活跃实例里有在场角色** ⇒ 接管它，
+    //    现在的规则：已有活跃实例里**有在场角色** ⇒ 接管它，
     //    原样返回坐标与姿势（不清空不重置）。否则才新开空花园。
-    if let Some(ip) = lan_token_need {
-        if let Some(active_key) = pick_takeover_candidate(&scenes) {
+    //
+    // 2026-12-16：本机回环 Unity（「连接 UC」/调试联调）同样支持接管。
+    //    改之前只有局域网 VR 走这条分支，回环不带 sceneRunId 会新开空实例，
+    //    沙盘里已经 enter 的角色到了新实例全都不在场。回环是操作者自己，
+    //    **不占令牌、不切空间权威**（2D 沙盘仍可操作），也只有在请求里显式
+    //    给了 player 落点时才更新，避免把沙盘里玩家拽回原点。
+    if let Some(active_key) = pick_takeover_candidate(&scenes) {
+        if let Some(ip) = lan_token_need {
+            // —— 局域网 VR：按独占绑定流程接管（原逻辑不变）——
             // ⚠️ 2026-12-15 评审 H1 修：**先独占绑定，成功后才改 player/authority**。
             //    原实现先改写活跃实例的 `snapshot.player` 与 `authority`、克隆快照，再
             //    bind_exclusive；当已有头显占位、另一台局域网设备发起 connect 时，即便最终
@@ -250,9 +270,72 @@ pub async fn scene_connect(
                 cursor,
                 pending_command_ids: pending_ids,
                 vr_token: Some(vr_token),
+                model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
             })
             .into_response();
         }
+
+        // —— 本机回环：复用同一实例，不占令牌、不切空间权威 ——
+        // 玩家落点只在显式携带时更新；未带时保留沙盘里现有的玩家位置。
+        if req.player.is_some() {
+            if let Some(rt) = scenes.get_mut(&active_key) {
+                rt.scene.snapshot.player = player;
+            }
+        }
+        let snapshot = scenes
+            .get(&active_key)
+            .map(|rt| rt.scene.snapshot.clone())
+            .unwrap_or(crate::protocol::SceneSnapshot {
+                scene_seq: 0,
+                player,
+                characters: Vec::new(),
+            });
+        let cursor = store.counter(&active_key, "command").unwrap_or(0);
+        let pending_ids: Vec<String> = scenes
+            .get(&active_key)
+            .map(|rt| rt.pending_commands.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        let authority_now = scenes
+            .get(&active_key)
+            .map(|rt| rt.scene.authority.as_str().to_string())
+            .unwrap_or_else(|| "sandbox".to_string());
+        drop(scenes);
+        drop(store);
+        let present: Vec<String> = snapshot
+            .characters
+            .iter()
+            .filter(|c| c.present)
+            .map(|c| c.character_id.clone())
+            .collect();
+        st.god.push(
+            "presence",
+            format!(
+                "本机 Unity 接管沙盘实例 {active_key}（保留 {} 名在场角色：{}）",
+                present.len(),
+                present.join("、")
+            ),
+            serde_json::json!({
+                "sceneRunId": active_key,
+                "takeover": true,
+                "present": present,
+                "authority": authority_now,
+                "loopback": true,
+            }),
+        );
+        tracing::info!(
+            "本机回环无缝接管实例 {active_key}：{} 名在场角色原样保留（权威保持 {authority_now}）",
+            present.len()
+        );
+        return Json(SceneConnectResponse {
+            scene_run_id: active_key,
+            resumed: true,
+            snapshot,
+            cursor,
+            pending_command_ids: pending_ids,
+            vr_token: None,
+            model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+        })
+        .into_response();
     }
 
     // ── ③ 真的新开一个实例 ────────────────────────────────────────────
@@ -311,6 +394,7 @@ pub async fn scene_connect(
         cursor: 0,
         pending_command_ids: vec![],
         vr_token,
+        model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
     })
     .into_response()
 }
@@ -426,6 +510,8 @@ pub async fn scene_disconnect(
                 rt.scene.authority = crate::scene::SpatialAuthority::Sandbox;
                 switched.push(rt.scene.scene_run_id.clone());
             }
+            // 2026-12-16：断开即视为结束这一场，清掉所有角色的主动注视记录。
+            rt.active_look_at.clear();
         }
     }
     st.god.push(
@@ -453,6 +539,9 @@ pub async fn scene_events(
     State(st): State<Arc<AppState>>,
     Json(batch): Json<SceneEventBatch>,
 ) -> Response {
+    // 进入成员模型映射快照：必须在锁 `scenes`/`store` 之前单独取（`members` 锁不嵌套）。
+    // State 事件里据此清理热改绑遗留的旧兜底模型名别名（幽灵重影）。
+    let model_names = st.members.lock().unwrap_or_else(|p| p.into_inner()).all();
     // ── 第 1 段：持锁，整批落库 + 应用状态 + 挑出待转写 ──────────────
     let (accepted, duplicates, scene_seq, queued) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
@@ -497,6 +586,17 @@ pub async fn scene_events(
                         characters,
                     } => {
                         if shadow.apply_state(*scene_seq, *player, characters.clone()) {
+                            // 2026-12-16：Unity 热改绑后上报新 agentId，旧兜底模型名
+                            // （如 gemini/deepseek/chatgpt）会因合并语义永久留在快照里。
+                            // 按当前 members 映射清掉与新 agentId 并存的旧别名，同时清 present。
+                            let pruned = shadow.prune_stale_model_aliases(&model_names, true);
+                            if !pruned.is_empty() {
+                                tracing::info!(
+                                    "实例 {} 清理旧兜底模型名残留：{}",
+                                    batch.scene_run_id,
+                                    pruned.join(", ")
+                                );
+                            }
                             Some(shadow.snapshot.clone())
                         } else {
                             None
@@ -599,6 +699,31 @@ pub async fn scene_events(
                 continue;
             }
             if let Some(snap) = snap {
+                let mut snap = snap;
+                // 2026-12-16：落库/发布的快照已在影子上清理旧兜底别名；这里同步把
+                // 活实例的 `present`（来自 Presence 事件）与 `calling` 里的旧别名清掉，
+                // 否则 /v1/sandbox/state 的 presence 列表仍会出现幽灵 id。
+                if matches!(ev.body, SceneEventBody::State { .. }) {
+                    let pruned = rt.scene.prune_stale_model_aliases(&model_names, true);
+                    if !pruned.is_empty() {
+                        for id in &pruned {
+                            rt.calling.remove(id);
+                            if let Err(e) = store.release_all_seats_of(&batch.scene_run_id, id) {
+                                tracing::warn!("清理旧别名 {id} 时释放座位失败：{e}");
+                            }
+                        }
+                        // 活实例的 present 可能刚被清理：把最新 present 态写回快照字符，
+                        // 避免快照里还标着 present=true 而已被移出 present 名单。
+                        for c in snap.characters.iter_mut() {
+                            if let Some(p) = rt.scene.present.get(&c.character_id) {
+                                c.present = *p;
+                            }
+                        }
+                        if let Err(e) = store.save_snapshot(&batch.scene_run_id, &snap) {
+                            tracing::warn!("清理旧别名后回写快照失败（内存中生效）：{e}");
+                        }
+                    }
+                }
                 rt.scene.snapshot = snap;
             }
             match ev.body.clone() {
@@ -628,6 +753,9 @@ pub async fn scene_events(
     // ── 第 2 段：持锁处理非录音事件；录音攒起来 ──────────────────────
     let mut utterances: Vec<PendingUtterance> = Vec::new();
     let mut to_notify: Vec<(String, String)> = Vec::new(); // (角色, 简报正文)
+    // 2026-12-16：steps 序列需要知道指令/语音终态（锁外再放行下一步）。
+    let mut step_cmd_terminal: Vec<(String, CommandStatus, Option<String>)> = Vec::new();
+    let mut step_speech_terminal: Vec<String> = Vec::new();
     {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         // 只有第 2 段那个块需要 `store` 可变（要短借给 `pump_speech`）；
@@ -644,13 +772,38 @@ pub async fn scene_events(
             match item {
                 AfterCommit::Utterance(p) => utterances.push(p),
                 AfterCommit::Immediate(body) => {
-                    handle_immediate(rt, &store, &batch.scene_run_id, body, &mut to_notify);
+                    handle_immediate(
+                        rt,
+                        &store,
+                        &batch.scene_run_id,
+                        body,
+                        &mut to_notify,
+                        &mut step_cmd_terminal,
+                        &mut step_speech_terminal,
+                    );
                 }
             }
         }
         // 这一批可能有指令结果回来（播放结束），队列要跟着往前推一步。
         let mut store = store;
         let _ = rt.pump_speech(&batch.scene_run_id, &mut store);
+    }
+
+    // ── 第 2.2 段（2026-12-16）：steps 序列的终态放行 / 失败中止（锁外） ──
+    for (cmd_id, status, detail) in step_cmd_terminal {
+        if status.is_terminal() {
+            crate::http::steps::on_command_terminal(
+                &st,
+                &batch.scene_run_id,
+                &cmd_id,
+                status,
+                detail.as_deref(),
+            )
+            .await;
+        }
+    }
+    for reply_id in step_speech_terminal {
+        crate::http::steps::on_speech_terminal(&st, &batch.scene_run_id, &reply_id).await;
     }
 
     // ── 第 2.5 段：锁外把「有人进场/被碰了」这类轻通知推出去 ──────────
@@ -710,6 +863,8 @@ pub async fn scene_events(
                 emotion: None,
                 origin: p.origin,
                 listeners: Some(p.listeners.clone()),
+                action: None,
+                expression: None,
             },
         )
         .await;
@@ -735,12 +890,15 @@ pub async fn scene_events(
 ///
 /// `to_notify` 收集「要推出去的轻通知」，由调用方在**锁外**真发。
 /// 这里只算正文，不做 IO——持锁发 HTTP 会堵死整个服务。
+#[allow(clippy::too_many_arguments)]
 fn handle_immediate(
     rt: &mut SceneRuntime,
     store: &crate::store::Store,
     scene_run_id: &str,
     body: SceneEventBody,
     to_notify: &mut Vec<(String, String)>,
+    step_cmd_terminal: &mut Vec<(String, CommandStatus, Option<String>)>,
+    step_speech_terminal: &mut Vec<String>,
 ) {
     match body {
         SceneEventBody::State { .. } | SceneEventBody::Utterance { .. } => {}
@@ -758,6 +916,8 @@ fn handle_immediate(
         } => {
             // 离场前的收尾先做（要在改 present 之前读座位/播放状态）。
             if !present {
+                // 2026-12-16：离场清掉该角色的主动注视记录。
+                rt.active_look_at.remove(&character_id);
                 // 离场：取消还在播的发言，别让语音追着已离场的角色播。
                 if let Some(playing) = rt.speech.playing().map(|r| r.reply_id.clone()) {
                     rt.speech.cancel(&playing);
@@ -832,6 +992,8 @@ fn handle_immediate(
                 match status {
                     CommandStatus::Done => {
                         rt.speech.finish_playback(reply_id);
+                        // 2026-12-16：steps 序列里 TTS 发言播完 → 放行下一步。
+                        step_speech_terminal.push(reply_id.clone());
                     }
                     CommandStatus::Cancelled | CommandStatus::Expired => {
                         rt.speech.cancel(reply_id);
@@ -846,6 +1008,7 @@ fn handle_immediate(
             // 终态才移除；Accepted/Started 还得留着供重连回放。
             if status.is_terminal() {
                 rt.remove_command(&request_id);
+                step_cmd_terminal.push((request_id.clone(), status, detail.clone()));
             }
 
             if status == CommandStatus::Failed {
@@ -866,6 +1029,7 @@ fn handle_immediate(
             }
             crate::protocol::SpeechPlaybackState::Completed => {
                 rt.speech.finish_playback(&reply_id);
+                step_speech_terminal.push(reply_id.clone());
             }
             crate::protocol::SpeechPlaybackState::Interrupted => {
                 tracing::info!("{reply_id} 在第 {chunk_index} 段被打断，后续段不再补播");
@@ -955,7 +1119,7 @@ pub async fn scene_commands(
         if rt.pending_commands.iter().any(|c| command_seq(c) > after) || st.limits.long_poll_ms == 0
         {
             let store = st.store.lock().expect("store 锁");
-            return commands_response(&scenes, &store, &run_id, after);
+            return commands_response(&scenes, &store, &run_id, after, &model_names_now(&st));
         }
         // 队列空：把唤醒器克隆出来，锁在这一行结束时释放。
         rt.command_notify.clone()
@@ -981,7 +1145,7 @@ pub async fn scene_commands(
             if let Some(rt) = scenes.get(&run_id) {
                 if rt.pending_commands.iter().any(|c| command_seq(c) > after) {
                     let store = st.store.lock().expect("store 锁");
-                    return commands_response(&scenes, &store, &run_id, after);
+                    return commands_response(&scenes, &store, &run_id, after, &model_names_now(&st));
                 }
             }
         }
@@ -996,7 +1160,12 @@ pub async fn scene_commands(
 
     let scenes = st.scenes.lock().expect("scenes 锁");
     let store = st.store.lock().expect("store 锁");
-    commands_response(&scenes, &store, &run_id, after)
+    commands_response(&scenes, &store, &run_id, after, &model_names_now(&st))
+}
+
+/// 当前成员卡 ↔ Unity 模型名映射（读一次）。
+fn model_names_now(st: &Arc<AppState>) -> std::collections::BTreeMap<String, String> {
+    st.members.lock().unwrap_or_else(|p| p.into_inner()).all()
 }
 
 /// 统一组装指令回包。找不到实例时回 404。
@@ -1005,6 +1174,7 @@ fn commands_response(
     store: &crate::store::Store,
     run_id: &str,
     after: u64,
+    model_names: &std::collections::BTreeMap<String, String>,
 ) -> Response {
     let Some(rt) = scenes.get(run_id) else {
         return fail(
@@ -1024,7 +1194,13 @@ fn commands_response(
         .map(command_seq)
         .max()
         .unwrap_or_else(|| store.counter(run_id, "command").unwrap_or(0));
-    Json(serde_json::json!({ "commands": cmds, "cursor": cursor })).into_response()
+    Json(serde_json::json!({
+        "commands": cmds,
+        "cursor": cursor,
+        // 2026-12-16：指令里的 characterId 是 agentId；Unity 用 modelNames 翻成场景模型名。
+        "modelNames": model_names,
+    }))
+    .into_response()
 }
 
 /// 从 `cmd-N` 里取出序号 N。取不到返回 0（等价于「从头开始」）。

@@ -54,6 +54,10 @@ pub struct HeardBrief {
     pub emotion: Option<String>,
     /// 同一条发言里 5 米内的其他说话人（含自己以外的）。
     pub nearby_speakers: Vec<String>,
+    /// 说话人同次附带的动作描述（2026-12-16：路 A 直转会话时要把动作一起打包）。
+    pub action: Option<String>,
+    /// 说话人同次的表情（2026-12-16）。
+    pub expression: Option<String>,
 }
 
 impl HeardBrief {
@@ -92,6 +96,17 @@ pub fn render_heard(b: &HeardBrief, time_hms: &str) -> String {
         who = format!("{who}（{}）", facts.join("，"));
     }
     lines.push(format!("{who}说：「{}」", b.text.trim()));
+    // 同次附带的动作/表情（2026-12-16）：紧跟原话后面，一行之内写清；没有就不写。
+    if b.action.is_some() || b.expression.is_some() {
+        let mut bits: Vec<String> = Vec::new();
+        if let Some(a) = b.action.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            bits.push(format!("动作：{a}"));
+        }
+        if let Some(e) = b.expression.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            bits.push(format!("表情：{e}"));
+        }
+        lines.push(format!("（同时{}）", bits.join("；")));
+    }
 
     // 第三行：5 米内还在说话的人。空着就不写（别留一行「无」，那只是噪声）。
     if !b.nearby_speakers.is_empty() {
@@ -206,6 +221,8 @@ mod tests {
             self_posture: Some(Posture::Standing),
             emotion: Some("好奇".into()),
             nearby_speakers: vec!["玩家".into(), "fish".into()],
+            action: None,
+            expression: None,
         }
     }
 

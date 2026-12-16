@@ -58,8 +58,8 @@ pub struct AppState {
     /// 但三个模块可能一个都没配 program。那种情况下「有适配器」
     /// 不等于「动作能力可用」——照 accepted 回就变成假成功了。
     pub configured_roles: Vec<crate::models::ModelRole>,
-    /// 四个运行时开关（3 模型 + 并发模式）。
-    pub switches: Mutex<SwitchStore>,
+    /// 八个运行时开关（2026-12-17 改：包进 Arc 以便与 SubprocessAdapter 的闸门共享）。
+    pub switches: Arc<Mutex<SwitchStore>>,
     /// UC 控制面：`bindings.json` 的读取入口。
     pub control: console_shared::store::ControlStore,
     /// 内部凭条（唤醒要用）。
@@ -95,6 +95,14 @@ pub struct AppState {
     ///    这类"绕过状态读全局"最坏的地方是**测试之间互相污染**：A 用例写了
     ///    scene-map.json，B 用例读到它，而 B 什么都没做。
     pub data_dir: std::path::PathBuf,
+    /// 成员卡 ↔ Unity 模型名 的动态绑定（`members.json`，2026-12-16）。
+    pub members: Mutex<crate::members::MemberStore>,
+    /// 每个角色的「步骤序列」待执行上下文（2026-12-16：steps 保序、遇错中止、新写覆盖）。
+    /// key = `(scene_run_id, character_id)`。
+    pub step_ctx: Mutex<HashMap<(String, String), crate::http::steps::CharStepCtx>>,
+    /// 上行录音（wav 字节）的内容去重（2026-12-17：从旧 vr-backend/hear.js 迁来）。
+    /// 跨重试、跨场景共享：同一份音频在窗口内重复到达直接复用第一次结果。
+    pub audio_dedup: Arc<crate::audio_dedup::AudioDedup>,
 }
 
 impl AppState {
@@ -206,6 +214,16 @@ pub struct SceneRuntime {
     ///    不靠后台定时器 —— 定时器在进程被挂起后会补跑一串，惰性不会。
     ///    详见 [`crate::http::call`] 的模块注释。
     pub calling: HashMap<String, crate::http::call::CallingEntry>,
+    /// 角色当前的「主动注视」目标（2026-12-16）。
+    ///
+    /// 键是角色 id（agentId），值是最近一次 `garden_write` 里主动 `lookAt` 的
+    /// 非空目标（`"none"` 视为已取消、不留在表里）。
+    /// 规矩：角色收到新一轮 `garden_write` 时，如果这一轮**没有带任何 lookAt**，
+    /// 而这里记着它正处于主动注视状态 ⇒ 自动先下发一条 `look_at { target: "none" }`
+    /// 停掉旧注视（「下一批行为工具调用之后就停止看向，除非再加一次看向字段」）。
+    /// 带 lookAt 的轮次直接把目标覆盖成新的；角色离场/断开时清掉记录。
+    /// 仅内存态：与 calling 一样是运行期控制状态，进程重启后由下一次写入重建。
+    pub active_look_at: HashMap<String, String>,
 }
 
 impl SceneRuntime {
@@ -219,6 +237,7 @@ impl SceneRuntime {
             brake: crate::brake::SpeechBrake::new(),
             active_slots,
             calling: HashMap::new(),
+            active_look_at: HashMap::new(),
         }
     }
 
@@ -382,7 +401,7 @@ pub async fn serve(state: Arc<AppState>, listen: &str) -> std::io::Result<()> {
     .await
 }
 
-use super::{assets, call, debug, scene, status, tools};
+use super::{admin, assets, call, debug, scene, status, tools};
 
 /// 组装路由。测试可直接用它起内存服务。
 ///
@@ -445,6 +464,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/config/voices",
             get(status::get_voices).post(status::set_voices),
+        )
+        .route(
+            "/v1/config/members",
+            get(admin::get_members).post(admin::set_members),
         )
         .route("/v1/status", get(status::get_status))
         .route("/v1/sandbox/state", get(status::get_sandbox_state))
@@ -561,16 +584,22 @@ pub fn test_state_with(
             Vec::new()
         },
         adapter,
-        switches: Mutex::new(SwitchStore::open(dir)),
+        switches: Arc::new(Mutex::new(SwitchStore::open(dir))),
         control: console_shared::store::ControlStore::new(dir),
         internal_token: "test-token".to_string(),
         workspace_path: dir.join("workspace").to_string_lossy().to_string(),
         god: crate::god_view::GodView::new(god_capacity),
-        http: reqwest::Client::new(),
+        http: reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build console-garden test http client"),
         auth: crate::auth::LanAuth::new(),
         voices: Mutex::new(crate::voices::VoiceStore::open(dir)),
         cards: Mutex::new(HashMap::new()),
         data_dir: dir.to_path_buf(),
+        members: Mutex::new(crate::members::MemberStore::open(dir)),
+        step_ctx: Mutex::new(HashMap::new()),
+        audio_dedup: Arc::new(crate::audio_dedup::AudioDedup::new()),
     })
 }
 

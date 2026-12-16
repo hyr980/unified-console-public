@@ -25,6 +25,13 @@ workers_dir = "workers"          # 3 个 Python worker 所在目录
 # ── 模型子进程 ──────────────────────────────────────────────────────────
 # program 为空表示这个模块不启用；enabled = false 会把它标成 Disabled。
 #
+# 2026-12-17：`speechOutput` / `speechInput` 支持自动发现——启动时若发现
+#   workers/<role>/worker.py + 对应模型权重 + Python 运行时（GARDEN_PYTHON →
+#   workers/.venv → PATH 的 python）三项都在位，会自动补齐 program/args/cwd 并
+#   置配置层 enabled=true（`/v1/status` 的 models[].configured 如实为 true）。
+#   手写的 program 优先于自动发现。运行时开关（data/switches.json）默认仍全关，
+#   关着绝不拉起子进程；开关切换无需重启、即时生效（关 ⇒ 立刻回收 worker 进程）。
+#
 # ⚠️ 缺省值就是 **enabled = false**（原 pc-console 是 true）。
 #    「3 个重型模型子进程默认全部关」是这个扩展的红线，写漏一个 enabled
 #    不等于「开了」。而且运行时还有一道 settings::Switches，两层都关才真不拉起。

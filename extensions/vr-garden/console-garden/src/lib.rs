@@ -32,6 +32,7 @@
 //!   扁平读写端点 **保留**（供 console-mcp 的 `garden_read` / `garden_write`）。
 //! - 四个运行时开关可查可切可持久化（见 [`settings`]）。
 
+pub mod audio_dedup;
 pub mod auth;
 pub mod brake;
 pub mod brief;
@@ -39,6 +40,7 @@ pub mod cards;
 pub mod god_view;
 pub mod http;
 pub mod map_render;
+pub mod members;
 pub mod models;
 pub mod motion;
 pub mod protocol;
@@ -168,12 +170,17 @@ impl Config {
         let console_data_root = env_path("CONSOLE_DATA_ROOT")
             .unwrap_or_else(|| guess_console_data_root(extension_root));
 
+        // 2026-12-16（任务 3.2）：**未开 VR 模式时只绑本机 127.0.0.1**。
+        // 即便 GARDEN_LISTEN_HOST=0.0.0.0（例如上一次开过 VR 留下的环境变量），
+        // 只要 `data/switches.json` 里 vrMode 不是 true，就强制回环，不对外开局域网端口。
+        let listen_host = effective_listen_host(&env_listen_host(), &data_dir);
+
         // ⚠️ 先把子进程配置算出来：`into_model_config` 要借用这两个目录，
         //    而它们在下面的结构体字面量里已经被移进字段了。
         let models = f.models.into_model_config(&workers_dir, &models_dir);
 
         Self {
-            listen: format!("{}:{port}", env_listen_host()),
+            listen: format!("{}:{port}", listen_host),
             data_dir,
             workspace_dir,
             models_dir,
@@ -382,6 +389,37 @@ impl FileModelConfig {
     }
 }
 
+/// 实际监听主机：请求了 `0.0.0.0` 但 vrMode 未开 ⇒ 强制回环（2026-12-16，任务 3.2）。
+///
+/// 规则：
+///   · raw_host != "0.0.0.0" ⇒ 原样（只可能 127.0.0.1 或非法值已被 env_listen_host 收成回环）；
+///   · raw_host == "0.0.0.0" 且 `switches.json` 的 `vrMode == true` ⇒ "0.0.0.0"（允许局域网）；
+///   · 否则 ⇒ 127.0.0.1（不开放局域网端口）。
+pub fn effective_listen_host(raw_host: &str, data_dir: &Path) -> String {
+    if raw_host == "0.0.0.0" && !switches_vr_mode_in(data_dir) {
+        tracing::warn!(
+            "GARDEN_LISTEN_HOST=0.0.0.0 但 vrMode 未开启：按开关只绑本机 {BIND_HOST}（不开放局域网）"
+        );
+        BIND_HOST.to_string()
+    } else if raw_host == "0.0.0.0" {
+        "0.0.0.0".to_string()
+    } else {
+        BIND_HOST.to_string()
+    }
+}
+
+/// 读 `<data_dir>/switches.json` 的 `vrMode`（读不到/坏文件按 false = 只回环）。
+///
+/// 2026-12-16：与 [`Config::resolve`] 的监听地址判定配套，供单测直接验证。
+pub fn switches_vr_mode_in(data_dir: &Path) -> bool {
+    let path = data_dir.join("switches.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("vrMode").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
 /// 找扩展根目录：从 exe 往上找带 `extension.json` 的那一层。
 ///
 /// 三种常见位置都要能认（蓝图 §二 的目录布局 + 开发态）：
@@ -486,6 +524,27 @@ pub fn load_file_config(path: &Path) -> Result<Option<FileConfig>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 任务 3.2（2026-12-16）：未开 VR 模式时，即使要求 0.0.0.0 也只能绑回环；
+    /// vrMode=true 时才允许局域网监听；普通回环原样。
+    #[test]
+    fn effective_listen_host_requires_vr_mode_for_lan() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        // 没有 switches.json ⇒ 只回环
+        assert_eq!(effective_listen_host("0.0.0.0", dir), "127.0.0.1");
+        // vrMode=false ⇒ 只回环
+        std::fs::write(dir.join("switches.json"), r#"{"lanEnabled":true,"vrMode":false}"#).unwrap();
+        assert_eq!(effective_listen_host("0.0.0.0", dir), "127.0.0.1");
+        // vrMode=true ⇒ 允许 0.0.0.0
+        std::fs::write(dir.join("switches.json"), r#"{"lanEnabled":true,"vrMode":true}"#).unwrap();
+        assert_eq!(effective_listen_host("0.0.0.0", dir), "0.0.0.0");
+        // 任何时候给 127.0.0.1 都只是回环
+        assert_eq!(effective_listen_host("127.0.0.1", dir), "127.0.0.1");
+        // 坏文件按 vrMode=false
+        std::fs::write(dir.join("switches.json"), "{ bad").unwrap();
+        assert_eq!(effective_listen_host("0.0.0.0", dir), "127.0.0.1");
+    }
 
     /// 示例配置必须能解析，且每个 `[limits]` 字段都真的落到对应字段上。
     ///

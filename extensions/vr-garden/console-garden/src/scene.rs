@@ -145,6 +145,11 @@ impl SceneInstance {
     /// 把一批位置采样折进快照。`scene_seq` 更小的快照视为过期，丢弃。
     ///
     /// 位置更新只保留最新：这里直接覆盖，不产生事件队列。
+    ///
+    /// 合并语义保留：Unity 未必每次都带全角色；沙盘调试接口（debug_presence / enter）
+    /// 放入的角色也可能不在 Unity 的 State 列表里，不能因为一次少报就被抹掉。
+    /// 热改绑留下的旧兜底 ID 幽灵由 [`Self::prune_stale_model_aliases`] 按当前
+    /// `modelNames` 映射精确清理，不在这里粗暴整表替换。
     pub fn apply_state(
         &mut self,
         seq: u64,
@@ -171,6 +176,61 @@ impl SceneInstance {
             .characters
             .sort_by(|a, b| a.character_id.cmp(&b.character_id));
         true
+    }
+
+    /// 清理热改绑留下的旧兜底 ID 幽灵（零硬编码成员名/模型名，完全由 `modelNames` 推导）。
+    ///
+    /// 判据：某 id 不是映射里的任何 agentId 键，却是某个 agentId 的 Unity 模型名值
+    /// （即 Unity 早期兜底上报用的模型名）；当它对应的规范 agentId 也已经出现在快照里
+    /// （`require_canonical_present=true`）或调用方是「映射刚更新」而直接清理时，它就是
+    /// 旧身份的残留，应从 `snapshot.characters` 与 `present` 中一并移除。
+    ///
+    /// 不做整表替换：不属于任何映射值的调试角色、玩家等原样保留。
+    /// 返回被移除的旧 id（去重、升序）。幂等：没有可清理项时返回空、不改状态。
+    pub fn prune_stale_model_aliases(
+        &mut self,
+        model_names: &std::collections::BTreeMap<String, String>,
+        require_canonical_present: bool,
+    ) -> Vec<String> {
+        if model_names.is_empty() {
+            return Vec::new();
+        }
+        let snapshot_ids: std::collections::HashSet<String> = self
+            .snapshot
+            .characters
+            .iter()
+            .map(|c| c.character_id.clone())
+            .collect();
+        let mut stale: Vec<String> = Vec::new();
+        for (agent_id, unity_model) in model_names {
+            let alias = unity_model.as_str();
+            if alias.is_empty() || alias == agent_id {
+                continue;
+            }
+            // 某个模型值本身也是另一个成员 agentId 时，它是合法身份，不能当幽灵删掉。
+            if model_names.contains_key(alias) {
+                continue;
+            }
+            if require_canonical_present && !snapshot_ids.contains(agent_id) {
+                continue;
+            }
+            let in_snapshot = snapshot_ids.contains(alias);
+            let in_present = self.present.contains_key(alias);
+            if (in_snapshot || in_present) && !stale.iter().any(|s| s == alias) {
+                stale.push(alias.to_string());
+            }
+        }
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        self.snapshot
+            .characters
+            .retain(|c| !stale.iter().any(|s| s == &c.character_id));
+        for id in &stale {
+            self.present.remove(id);
+        }
+        stale.sort();
+        stale
     }
 
     /// 更新角色在场状态。**只由 Unity 的 presence 结果调用**，不允许调用方直接声明。
@@ -293,5 +353,93 @@ mod tests {
         s.apply_state(2, t(0.0, 0.0), vec![ch("fish", 5.0, 0.0, None)]);
         assert_eq!(s.snapshot.characters.len(), 2, "没上报的角色应保留");
         assert!((s.character("fish").unwrap().transform.position.x - 5.0).abs() < 1e-9);
+    }
+
+    fn mapping(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn hot_rebind_ghost_aliases_are_pruned_when_canonical_present() {
+        // 现场：先兜底上报旧模型名，热改绑后又上报规范 agentId ⇒ 两套并存。
+        let mut s = SceneInstance::new("g", t(0.0, 0.0));
+        s.apply_state(
+            1,
+            t(0.0, 0.0),
+            vec![ch("gemini", 1.0, 0.0, None), ch("deepseek", 2.0, 0.0, None)],
+        );
+        for id in ["gemini", "deepseek"] {
+            s.set_present(id, true);
+        }
+        // 映射写入后、规范 id 尚未上报前：prune(false) 直接清掉旧兜底名（映射值不再对应任何 agentId）
+        let m = mapping(&[("fish", "deepseek"), ("antigravity", "gemini")]);
+        let removed = s.prune_stale_model_aliases(&m, false);
+        assert_eq!(removed, vec!["deepseek".to_string(), "gemini".to_string()]);
+        assert!(s.snapshot.characters.is_empty());
+        assert!(!s.present.contains_key("gemini") && !s.present.contains_key("deepseek"));
+
+        // 再来一轮：新旧同时存在（例如没赶上映射更新瞬间），require_canonical_present=true 也能清
+        s.apply_state(
+            2,
+            t(0.0, 0.0),
+            vec![
+                ch("antigravity", 1.0, 0.0, None),
+                ch("gemini", 1.0, 0.0, None),
+                ch("fish", 2.0, 0.0, None),
+                ch("deepseek", 2.0, 0.0, None),
+            ],
+        );
+        s.set_present("gemini", true);
+        s.set_present("deepseek", true);
+        let removed = s.prune_stale_model_aliases(&m, true);
+        assert_eq!(removed, vec!["deepseek".to_string(), "gemini".to_string()]);
+        let ids: Vec<&str> = s
+            .snapshot
+            .characters
+            .iter()
+            .map(|c| c.character_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["antigravity", "fish"], "规范 id 必须保留、旧名清零");
+        assert!(!s.present.contains_key("gemini"));
+    }
+
+    #[test]
+    fn prune_keeps_debug_and_unmapped_characters() {
+        // 不属于任何映射值的调试角色 / 普通角色不能被误删。
+        let mut s = SceneInstance::new("g", t(0.0, 0.0));
+        s.apply_state(
+            1,
+            t(0.0, 0.0),
+            vec![ch("debug-helper", 1.0, 0.0, None), ch("gemini", 2.0, 0.0, None)],
+        );
+        s.set_present("debug-helper", true);
+        let m = mapping(&[("antigravity", "gemini")]);
+        // 规范 id antigravity 不在快照里时，保留 gemini（旧角色仍可能是当前唯一上报身份）
+        let removed = s.prune_stale_model_aliases(&m, true);
+        assert!(removed.is_empty(), "规范 id 未出现时不应清掉当前在用的上报 id");
+        assert_eq!(s.snapshot.characters.len(), 2);
+        // 映射刚改时（prune(false)）才直接清
+        let removed = s.prune_stale_model_aliases(&m, false);
+        assert_eq!(removed, vec!["gemini".to_string()]);
+        assert!(s.character("debug-helper").is_some(), "调试角色必须留着");
+    }
+
+    #[test]
+    fn prune_skips_alias_that_is_also_a_canonical_agent_id() {
+        let mut s = SceneInstance::new("g", t(0.0, 0.0));
+        s.apply_state(1, t(0.0, 0.0), vec![ch("codex", 1.0, 0.0, None)]);
+        // 模型值 codex 同时是另一个成员规范 id：属于合法身份，不能当幽灵清掉
+        let m = mapping(&[("fish", "codex"), ("codex", "chatgpt")]);
+        let removed = s.prune_stale_model_aliases(&m, false);
+        assert!(removed.is_empty());
+        assert!(s.character("codex").is_some());
+    }
+
+    #[test]
+    fn prune_noop_on_empty_mapping() {
+        let mut s = SceneInstance::new("g", t(0.0, 0.0));
+        s.apply_state(1, t(0.0, 0.0), vec![ch("gemini", 1.0, 0.0, None)]);
+        assert!(s.prune_stale_model_aliases(&std::collections::BTreeMap::new(), false).is_empty());
+        assert_eq!(s.snapshot.characters.len(), 1, "映射为空时不能清任何角色");
     }
 }

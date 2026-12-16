@@ -56,6 +56,9 @@ pub struct PresenceRequest {
     /// 指定实例；不给就用最活跃的那个。
     #[serde(default)]
     pub scene_run_id: Option<String>,
+    /// 2026-12-16：可选朝向（度，绕 Y）。桌面端「放置成员」用默认落点时一并带上品字点的 180°（面向园内）。
+    #[serde(default)]
+    pub yaw: Option<f64>,
 }
 
 /// `POST /v1/debug/presence` 的回包。
@@ -155,6 +158,9 @@ pub async fn debug_presence(
             {
                 Some(c) => {
                     c.transform.position = Vec3::new(x, 0.0, z);
+                    if let Some(yaw) = req.yaw {
+                        c.transform.yaw = yaw;
+                    }
                     c.posture = posture;
                     c.present = req.present;
                 }
@@ -163,7 +169,7 @@ pub async fn debug_presence(
                     present: req.present,
                     transform: crate::protocol::Transform {
                         position: Vec3::new(x, 0.0, z),
-                        yaw: 0.0,
+                        yaw: req.yaw.unwrap_or(0.0),
                     },
                     posture,
                     seat_id: None,
@@ -198,6 +204,8 @@ pub async fn debug_presence(
         // 真正改在场标记（`set_present` 只管这个，坐标已经摆好）。
         rt.scene.set_present(&req.character_id, req.present);
         if !req.present {
+            // 2026-12-16：调试请出/离场同样清掉该角色的主动注视记录。
+            rt.active_look_at.remove(&req.character_id);
             // 离场/请出时同步释放该角色在库里占用的椅子，避免座位永久被锁。
             if let Err(e) = store.release_all_seats_of(&run_id, &req.character_id) {
                 tracing::warn!("调试离场释放 {} 座位失败：{e}", req.character_id);
@@ -380,6 +388,8 @@ pub async fn debug_player_speech(
             emotion: None,
             origin,
             listeners: req.listeners,
+            action: None,
+            expression: None,
         },
     )
     .await;

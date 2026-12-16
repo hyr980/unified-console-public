@@ -88,14 +88,20 @@ async function waitPort(port, wantOpen, timeoutMs = 20000) {
   return false
 }
 
+// 2026-12-15 起 supervisor 的 /extensions/:id/start|stop 等管理面要本机内部凭条；
+// 隔离数据根里真实签发的那个由 run() 里设置。
+let internalTokenForHttp = ''
+
 async function httpJson(url, { method = 'GET', body, timeoutMs = 8000 } = {}) {
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
+    const headers = body === undefined ? {} : { 'content-type': 'application/json' }
+    if (internalTokenForHttp) headers['x-console-internal'] = internalTokenForHttp
     const r = await fetch(url, {
       method,
       signal: ctrl.signal,
-      headers: body === undefined ? {} : { 'content-type': 'application/json' },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     const text = await r.text()
@@ -342,6 +348,9 @@ async function main() {
     })
     const supReady = await sup.done
     ok('supervisor 起得来', supReady.ok, supReady.err.slice(-400))
+    // 隔离数据根里真实签发的内部凭条（supervisor 管理面要它；MCP/花园也用同一个）。
+    internalTokenForHttp = readInternalToken(dataRoot)
+    ok('读到隔离数据根的内部凭条', internalTokenForHttp.length > 0, { len: internalTokenForHttp.length })
 
     const extList = await httpJson(`http://127.0.0.1:${controlPort}/extensions`)
     const ext = (extList.json?.extensions || []).find((e) => e.id === 'vr-garden')
@@ -359,10 +368,18 @@ async function main() {
       await mcp.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'b4', version: '1' } })
       const list = await mcp.request('tools/list', {})
       const names = (list.result?.tools || []).map((t) => t.name)
-      ok('已安装时露出 garden_read', names.includes('garden_read'))
-      ok('已安装时露出 garden_write', names.includes('garden_write'))
+      // 2026-12-16（任务 1）：普通工作区 tools/list 只留极简常驻 10 个；已装扩展的花园工具
+      // 不再常驻（仅在花园工作区/借绑工作区常驻），改由 console_tools(action=list) 发现。
+      ok('普通工作区 tools/list 只剩常驻 10 个（无 garden_*）',
+        names.length === 10 && !names.some((n) => n.startsWith('garden_')),
+        names)
+      ok('统一入口 console_tools 常驻', names.includes('console_tools'))
+      const ctList = await mcp.callTool('console_tools', { action: 'list', name: 'garden_read' })
+      const ctTools = ctList.result?.structuredContent?.tools || []
+      ok('console_tools(list) 目录里有隐藏的 garden_read（非驻留）',
+        ctTools.some((t2) => t2.name === 'garden_read' && t2.resident === false), ctTools)
 
-      const r = await mcp.callTool('garden_read', { view: 'nearby' })
+      const r = await mcp.callTool('garden_read', { fields: ['nearby'] })
       const text = JSON.stringify(r)
       ok('未启动时调用 garden_read 返友好提示（不是生硬连接错误）',
         /开启|未启动|没启动/.test(text) && !/ECONNREFUSED|refused/i.test(text),
@@ -390,7 +407,7 @@ async function main() {
         ...baseEnv, CONSOLE_AGENT_ID: 'fish',
       }, 'mcp-discover')
       await mcp.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'b4', version: '1' } })
-      const r = await mcp.callTool('garden_read', { view: 'nearby' })
+      const r = await mcp.callTool('garden_read', { fields: ['nearby'] })
       const text = JSON.stringify(r)
       // ⚠️⚠️ 判据要分层（2026-12-14 实测，我改了三版才对）：
       //    这个时刻花园**进程已起、但还没有实例**，花园自己回的是业务的
@@ -545,7 +562,7 @@ async function main() {
       }, 'mcp-write')
       await mcp.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'b4', version: '1' } })
 
-      const w = await mcp.callTool('garden_write', { text: '我来了，这朵花真好看' })
+      const w = await mcp.callTool('garden_write', { steps: [{ text: '我来了，这朵花真好看' }] })
       ok('真 MCP garden_write 发言成功', w.result !== undefined && !w.error, JSON.stringify(w).slice(0, 400))
 
       // ⚠️ 断言要点（2026-12-14 实测）：`garden_write` 的发言进的是**发言队列**，
@@ -569,7 +586,7 @@ async function main() {
       //    history 里读到"——那本来就是错的语义，读不到是设计如此。
       //    真正该验的是：① 接口可用；② 玩家说话那条 routed 事件确实进了
       //    被听见角色的 history（这才是"它能回忆起听到过什么"）。
-      const hist = await mcp.callTool('garden_read', { view: 'history', limit: 20 })
+      const hist = await mcp.callTool('garden_read', { fields: ['history'], historyLimit: 20 })
       ok('history 接口可用（返回结构正常）',
         hist.result !== undefined && !hist.error,
         JSON.stringify(hist).slice(0, 400))
@@ -602,7 +619,7 @@ async function main() {
       const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
       const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#abc"/></svg>'
       const w = await mcp.callTool('garden_write', {
-        board: { svg: SVG, summary: '画了一个蓝色方块', image: { data: PNG, mimeType: 'image/png' } },
+        steps: [{ board: { svg: SVG, summary: '画了一个蓝色方块', image: { data: PNG, mimeType: 'image/png' } } }],
       })
       console.log(`          garden_write(board) 回包：${JSON.stringify(w).slice(0, 700)}`)
       ok('garden_write 写画板成功', w.result !== undefined && !w.error, JSON.stringify(w).slice(0, 600))
@@ -623,7 +640,7 @@ async function main() {
         console.log(`          ⚠️ 活跃实例已漂移：期望 ${runId}，实际 ${stDiag.json?.sceneRunId}`)
       }
 
-      const r = await mcp.callTool('garden_read', { view: 'board' })
+      const r = await mcp.callTool('garden_read', { fields: ['board'] })
       const content = r.result?.content || []
       const textBlock = content.find((c) => c.type === 'text')
       const imageBlock = content.find((c) => c.type === 'image')

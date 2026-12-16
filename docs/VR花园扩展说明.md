@@ -131,14 +131,35 @@ extensions/vr-garden/
 
 ## 4. MCP 工具接入（`console-mcp`）
 
-实现在 `rust/crates/console-mcp/src/garden.rs`、`tools.rs`、`server.rs`：
+实现在 `rust/crates/console-mcp/src/garden.rs`、`tools.rs`、`server.rs`（2026-12-16 起为三端统一懒加载的真懒加载形态）：
 
 - **条件加载**：以 1 秒 TTL 探测 `extensions/vr-garden/extension.json`；未安装时完全隐藏，直接调用返回 `-32602`。
-- **工具列表**：
-  - `garden_read`：扁平参数 `view`（`nearby` / `places` / `interactables` / `history` / `motion_index` / `view` / `board` / `map` / `cards`）+ 可选 `radiusM` / `limit` / `sinceSeq` / `query`；回包含图时自动抽取为标准 MCP `image` 块。
-  - `garden_write`：扁平打包提交 `requestId` / `text` / `to` / `voiceId` / `motion` / `expression` / `moveTo` / `follow` / `lookAt` / `sit` / `stand` / `touch` / `enter` / `leave` / `stopSpeech` / `board` / `cardAction`；`characterId` 由 MCP 按当前身份自动填充。
+- **`tools/list` 只列极简常驻表（完整 schema，不再 slim 折叠）**：
+  - 普通工作区 10 个：`console_status`、`console_whoami`、`console_register_session`、`console_bind_session`、`memory_search`、`memory_get`、`memory_write`、`memory_call`、`office_call`、`console_tools`。
+  - 正式花园工作区（`extensions/vr-garden/workspace`）9 个：`garden_presence`、`garden_read`、`garden_write`、`garden_pool_write`、`console_whoami`、`console_bind_session`、`memory_search`、`memory_get`、`console_tools`。
+  - 测试工作区借绑放行：`purpose="garden"` 绑定指向当前工作区时，常驻 10 个普通工具 + `garden_presence`/`garden_read`/`garden_write`（**不**加载 `garden_pool_write`，也**不**屏蔽普通 `pool_write`）。
+- **统一懒加载入口 `console_tools({action:"list"|"schema"|"call", name?, args?})`**：列出全部可调用工具（含隐藏低频工具 `bili_*`/`douyin_*`/`git_*`/`office_tools`/`now`/`tool_schema`/`console_catalog` 与非花园工作区的 `garden_*`）、查完整 schema、按 `name+args` 调用（等价于 `tools/call`，保留图片块）。旧工具名直调与 `tool_schema` 别名保持兼容。
+- **花园工具协议（v2）**：
+  - `garden_presence({action:"enter"|"leave", requestId?})`：进/退场独立工具（从 `garden_write` 剥离）；花园侧仍是 `WriteRequest.interaction = {op:"enter"|"leave"}`。
+  - `garden_read({fields?: string[], historyLimit?, radiusM?, limit?, sinceSeq?, query?})`：**合并单查询**（花园 `ReadQuery::Query { kind:"query", … }`）。
+    - 不传 `fields`：一次返回默认全套**文本**现场——`nearby`（自己与在场的人：位置/朝向/姿态/距离）、`places`（`scene-map.json` 的 8 地标 + 16 功能区，不再空数组）、`seats`（30 个座位及占座状态）、`interactables`（座位 + 画板，不再空数组）、`history`（本角色可感知，默认 10 条）、`motion_index`、`board` 摘要、`cards`。
+    - 传 `fields`：按需一次取回指定项（可多项）。`view`/`map`/`board` 的图放进 `payload.images.{view,map,board}`，MCP 自动抽成多块标准 `image` content；`payload.pending` 带地图摘要/取景指令 ID 等异步说明。
+  - `garden_write({requestId?, steps:[Step…]})`：**有序步骤数组**（`WriteRequest.steps: Vec<WriteStep>`，旧扁平单步写法仍由后端兼容，但 MCP 只发 `steps` 形态）。
+    - 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。Step 字段：`text`/`to`/`voiceId`、`motion`、`expression`、`moveTo`、`follow`、`lookAt`、`sit`/`stand`/`touch`、`stopSpeech`、`board`、`cardAction`。
+    - `text` 是直接喂本地 **MOSS-TTS** 的自然口语（不要 Markdown/舞台括号）；`motion` 是直接喂本地 **Kimodo-SOMA** 的具体可见肢体动作描述。
+    - MCP 为每步填 `requestId`（第一步=顶层 `requestId`，其余带 `::stepN` 后缀）与 `replyId`（`<agentId>::<requestId>`）。
+    - 回执 `WriteResponse.steps[]`：`{stepIndex, requestId, status: accepted|skipped|queued|failed|cancelled, skipped:[{item,reason}], accepted:[…], routedTo:[…], reason?}`。
+    - 中断语义：同角色新 `garden_write` 覆盖取消该角色尚未开始的旧排队步骤；正在播的语音除非显式 `stopSpeech` 否则自然播完；中途某步失败则中止后续步骤并回报原因（后续步骤 `status="cancelled"` + `reason`）。
   - `garden_pool_write`：仅在已装扩展且当前工作区匹配花园专用工作区时加载（同时屏蔽普通 `pool_write`），写入竞争档时自动注入 `sourceSpace: "vr-garden"`。
 - **花园会话换会话**：调用 `console_switch_session({ purpose: "garden", workspace: "<花园工作区>" })` 只替换 `garden` 绑定，不影响 `office` 绑定。
+
+### 4.1 写操作双路分发与按需降级（`console-garden`）
+
+- **路 A（直转其他在场 Agent 会话）**：步骤带 `speech` 或 `touch` 时触发；不进 TTS/Kimodo、不等 Unity 回传；严格沿用现行听觉距离路由（5m 原话 / 5–15m 旁听提醒 / 15m 外静默）与 3/8/10 句刹车，只在触发原话/触碰时唤醒对方；`brief.rs` 的简报里打包带上同次附带的动作描述与表情；纯无声动作/表情/走动只记现场状态与上帝视角（`act` 事件），不单独唤醒。
+- **路 B（进本地模型 → 下发 Unity）**：按 `steps` 顺序生成并下发；`speechOutput`/`motion` 子开关关闭或未配置时对应项优雅跳过（不报错、不堵 `SpeechQueue`、不拖累同一步其他确定性控制指令），回执里如实标注 `skipped[].reason`；`expression` 经 `CommandBody::SetExpression` 下发。
+- **保序放行**：`step_ctx: HashMap<(sceneRunId, characterId), CharStepCtx>` 记录每步发出的指令/发言/动作令牌；Unity `CommandResult`（经 `/v1/scene/events`）或 `speech_progress completed` 到终态后锁外放行下一批；状态可在 `GET /v1/status` 的 `stepSequences` 查看。
+- **局域网监听门控**：未开 VR 模式（`vrMode!=true`）时 `console-garden` 强制只绑本机 `127.0.0.1`；`console-supervisor` 的 `read_lan_enabled` 同步改为 `lanEnabled && vrMode` 才注入 `0.0.0.0`。
+- **成员卡 ↔ Unity 模型名**：`data/members.json`（`{ "members": { agentId: unityModel } }`，如 `fish→deepseek`、`codex→chatgpt`、`antigravity→gemini`，零硬编码）；`GET/POST /v1/config/members`（整体 `members` 替换或 `patch` 局部，空串=删除）；`/v1/scene/connect` 回包、`/v1/status`、`/v1/scene/commands` 回包均带 `modelNames`。
 
 ---
 

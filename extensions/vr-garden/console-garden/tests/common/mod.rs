@@ -379,6 +379,7 @@ impl ModelAdapter for FakeAdapter {
                 text: self.text.clone(),
                 emotion: None,
                 elapsed_ms: self.delay_ms,
+                vad_skipped: false,
             })
         })
     }

@@ -270,6 +270,11 @@ pub struct SceneConnectResponse {
     ///    拷过来的，不能因为「这台机器重连过」就一直有效。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vr_token: Option<String>,
+    /// 成员卡 ↔ Unity 模型名 映射（`agentId -> unityModel`，2026-12-16 加）。
+    /// 来自 `members.json` 动态配置；未配置时为空对象。Unity 据此把指令里的
+    /// `characterId`（agentId）翻成场景里的模型名。
+    #[serde(default)]
+    pub model_names: std::collections::BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +593,11 @@ pub enum CommandBody {
         character_id: String,
         purpose: String,
     },
+    /// 切表情（2026-12-16 加：steps 里的 `expression` 字段终于下发给 Unity）。
+    SetExpression {
+        character_id: String,
+        expression: String,
+    },
 }
 
 /// 一段音频。同一 reply 的段按 chunk_index 排序播放。
@@ -790,6 +800,25 @@ pub enum ReadQuery {
     ///    （`GARDEN_DATA_DIR/scene-map.json`，缺失时用内置默认花园）决定。
     ///    让调用方传视窗等于把「图怎么画」的责任推给模型。
     Map,
+    /// **合并单查询**（2026-12-16 加）：一次取回多项现场。
+    ///
+    /// `fields` 为空/缺省 ⇒ 默认全套文本现场（nearby/places/seats/interactables/
+    /// history/motion_index/board 摘要/cards）。传了 `fields` ⇒ 按需返回指定项，
+    /// 图片项 `view`/`map`/`board` 放数组里即可（花园据此生成组合图）。
+    Query {
+        #[serde(default)]
+        fields: Option<Vec<String>>,
+        #[serde(default)]
+        radius_m: Option<f64>,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        history_limit: Option<u32>,
+        #[serde(default)]
+        since_seq: Option<u64>,
+        #[serde(default)]
+        query: Option<String>,
+    },
     /// 看**斗地主牌桌上发生了什么**（阶段 B，2026-12-14 加）。
     ///
     /// ⚠️ 与 `History` 的区别：`History` 是本角色「感知到的事件」，
@@ -870,6 +899,42 @@ pub enum ReadPayload {
     },
     /// 斗地主牌桌状态（阶段 B，2026-12-14 加）。
     Cards(CardTableView),
+    /// **合并单查询**的结果（2026-12-16 加）。
+    ///
+    /// `images` 是「按项命名的组合图」：`{ "view": {data,mimeType}, "map": {...}, "board": {...} }`，
+    /// MCP 侧 `extract_image_blocks` 会把它抽成多块标准 MCP image；
+    /// 文本各段是兄弟字段，缺省的项不出现（或为空）。
+    Query(QueryPayload),
+}
+
+/// 合并单查询的正文（`ReadPayload::Query` 的载荷）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryPayload {
+    /// 本次实际返回的项名（按请求顺序）。
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nearby: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub places: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seats: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactables: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<serde_json::Value>,
+    #[serde(default, rename = "motion_index", skip_serializing_if = "Option::is_none")]
+    pub motion_index: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cards: Option<serde_json::Value>,
+    /// 按项命名的组合图：`{ "view"|"map"|"board": { data, mimeType } }`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<serde_json::Value>,
+    /// 取景/后续步骤等异步说明（如 view 已下发 CaptureFrame）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<serde_json::Value>,
 }
 
 /// 地图的世界边界与网格步长。与 `map_render` 的取景同源。
@@ -928,6 +993,55 @@ pub struct Interactable {
     pub occupied_by: Option<String>,
 }
 
+/// `garden_write` 的一个步骤（`steps` 数组元素，2026-12-16 加）。
+///
+/// 跨步按数组顺序在 VR 中依次执行；同一步内多字段并发执行。
+/// 字段与旧扁平 `WriteRequest` 一一对应（去掉 characterId）；
+/// `requestId` 由 MCP 填：第一步=顶层 requestId，其余带 `::stepN` 后缀。
+/// 进/退场不在这里（独立工具 `garden_presence`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteStep {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub speech: Option<SpeechIntent>,
+    #[serde(default)]
+    pub motion: Option<MotionIntent>,
+    #[serde(default)]
+    pub expression: Option<String>,
+    #[serde(default)]
+    pub move_to: Option<Vec3>,
+    #[serde(default)]
+    pub follow: Option<bool>,
+    #[serde(default)]
+    pub look_at: Option<String>,
+    #[serde(default)]
+    pub interaction: Option<InteractionIntent>,
+    #[serde(default)]
+    pub stop_speech: Option<StopSpeechIntent>,
+    #[serde(default)]
+    pub board: Option<BoardIntent>,
+    #[serde(default)]
+    pub card_action: Option<CardActionIntent>,
+}
+
+impl WriteStep {
+    /// 这一步是否带了任何动作字段。
+    pub fn has_action(&self) -> bool {
+        self.speech.is_some()
+            || self.motion.is_some()
+            || self.expression.is_some()
+            || self.move_to.is_some()
+            || self.follow.is_some()
+            || self.look_at.is_some()
+            || self.interaction.is_some()
+            || self.stop_speech.is_some()
+            || self.board.is_some()
+            || self.card_action.is_some()
+    }
+}
+
 /// 「写」的提交。同一次回复可带语音和动作，PC 分配同一个 replyId 分别执行。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -935,6 +1049,17 @@ pub struct WriteRequest {
     pub character_id: String,
     /// 调用方自带的请求 ID，用于去重。重试沿用同一个。
     pub request_id: String,
+    /// 顶层回复 ID（`steps` 形态由 MCP 给：`<characterId>::<requestId>`）。缺省按旧口径拼。
+    #[serde(default)]
+    pub reply_id: Option<String>,
+    /// `steps` 有序数组（2026-12-16）。非空时走步骤序列路径；空时走旧扁平单步路径（向后兼容）。
+    #[serde(default)]
+    pub steps: Vec<WriteStep>,
+    /// 是否开启「路 A」：把 `speech.text` 先按听觉路由直转给其他在场 Agent 会话
+    /// （VR 模式下的默认行为；缺省 `true` 时由服务端按当前开关 `hearingRouting` 决定）。
+    /// 显式 `false` 则关闭路 A（只进模型 → Unity）。
+    #[serde(default)]
+    pub relay_to_agents: Option<bool>,
     #[serde(default)]
     pub speech: Option<SpeechIntent>,
     #[serde(default)]
@@ -1039,6 +1164,60 @@ pub enum InteractionIntent {
 pub struct WriteResponse {
     pub reply_id: String,
     pub accepted: Vec<AcceptedAction>,
+    /// 步骤序列的结果（`steps` 形态才有；旧扁平形态为空且不序列化）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepOutcome>,
+}
+
+/// 一个步骤的受理结果。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOutcome {
+    pub step_index: usize,
+    /// 该步的请求键（第一步=顶层 requestId，其余带 `::stepN`）。
+    pub request_id: String,
+    /// `accepted`=已受理/已下发；`skipped`=因模型子开关关闭或未配置而优雅跳过；
+    /// `failed`=失败（其后的步骤不再受理）；`cancelled`=被同角色新写入覆盖取消。
+    pub status: String,
+    /// 被跳过的项与原因（如 `[{"item":"motion","reason":"motion 开关关闭"}]`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<StepSkip>,
+    /// 已受理的动作请求 ID（指令 ID 或 replyId 片段）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<AcceptedAction>,
+    /// 路 A：这句话按听觉路由直接送达了哪些在场 Agent（会话直转，不进模型）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routed_to: Vec<String>,
+    /// `status=failed/cancelled` 时的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 某一步里被跳过的一项及原因。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StepSkip {
+    pub item: String,
+    pub reason: String,
+}
+
+/// 旧扁平 `WriteRequest` 转成单步 `WriteStep`（兼容路径用）。
+impl From<&WriteRequest> for WriteStep {
+    fn from(r: &WriteRequest) -> Self {
+        WriteStep {
+            request_id: Some(r.request_id.clone()),
+            speech: r.speech.clone(),
+            motion: r.motion.clone(),
+            expression: r.expression.clone(),
+            move_to: r.move_to,
+            follow: r.follow,
+            look_at: r.look_at.clone(),
+            interaction: r.interaction.clone(),
+            stop_speech: r.stop_speech.clone(),
+            board: r.board.clone(),
+            card_action: r.card_action.clone(),
+        }
+    }
 }
 
 /// 已受理的一项动作。

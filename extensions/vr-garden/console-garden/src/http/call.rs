@@ -329,7 +329,7 @@ fn call_brief(character_id: &str, reason: Option<&str>, run_id: &str) -> String 
         "【VR花园·呼叫】玩家在花园里叫 {character_id}。\n\
          理由：{why}\n\
          场景：{run_id}。\n\
-         想进去就调 garden_write(characterId=\"{character_id}\", enter=true)；\
+         想进去就调 garden_presence(action=\"enter\")；\
          暂时不去就什么都不用做，30 秒后这次呼叫会自动失效，不会重复叫你。"
     )
 }
@@ -485,7 +485,14 @@ mod tests {
         let b = call_brief("fish", Some("想一起看花"), "garden-9");
         assert!(b.contains("fish"), "要点名是谁：{b}");
         assert!(b.contains("garden-9"), "要给出场景 ID：{b}");
-        assert!(b.contains("enter=true"), "要说清怎么应：{b}");
+        assert!(
+            b.contains("garden_presence(action=\"enter\")"),
+            "要说清用新版独立工具怎么应：{b}"
+        );
+        assert!(
+            !b.contains("garden_write") && !b.contains("enter=true"),
+            "不能再引导 AI 用已停用的旧写法：{b}"
+        );
         assert!(b.contains("想一起看花"), "要把理由带上：{b}");
         // 还要说明超时不会重复叫，否则 AI 会以为"不马上回应就会一直响"
         assert!(b.contains("30 秒"), "要说明超时语义：{b}");

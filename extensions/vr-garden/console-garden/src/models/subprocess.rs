@@ -65,7 +65,7 @@ use crate::protocol::VoiceEmotion;
 
 use super::{
     GeneratedMotion, Health, JobOutcome, ModelAdapter, ModelConfig, ModelRole, Supervisor,
-    Synthesis, SynthesizedChunk, Transcription,
+    Synthesis, SynthesizedChunk, Transcription, VoiceSpec,
 };
 pub use channel::{ChannelError, ChannelSpawner, Frame, RequestFuture, SpawnError, WorkerChannel};
 pub use framing::FrameError;
@@ -236,6 +236,13 @@ pub struct SubprocessAdapter {
     timeout_streak: Mutex<HashMap<ModelRole, u32>>,
     /// 作业号计数器，进程内唯一。
     job_counter: AtomicU64,
+    /// 运行期开关闸门（2026-12-17 加）：每次请求/拉起前问一句「这个角色现在被允许吗」。
+    ///
+    /// `None` 表示不设闸，只看配置层 `WorkerConfig.enabled`（单元测试用）。
+    /// 生产由 `main.rs` 注入一个读 `Arc<Mutex<SwitchStore>>` 的闭包——
+    /// 这样开关一关，下一次调用立刻返回 `Disabled` 并丢掉通道（析构杀子进程），
+    /// 不需要重启 console-garden。`set_role_enabled` 负责「关的即刻」回收。
+    gate: Option<Arc<dyn Fn(ModelRole) -> bool + Send + Sync>>,
 }
 
 impl SubprocessAdapter {
@@ -247,6 +254,14 @@ impl SubprocessAdapter {
             default_timeout,
             Arc::new(process::ProcessSpawner),
         )
+    }
+
+    /// 注入运行期闸门（读实时开关）。见 [`Self::gate`]。
+    pub fn with_gate(self, gate: Arc<dyn Fn(ModelRole) -> bool + Send + Sync>) -> Self {
+        Self {
+            gate: Some(gate),
+            ..self
+        }
     }
 
     /// 注入通道工厂。测试用它塞假通道，生产用 [`Self::new`]。
@@ -265,6 +280,7 @@ impl SubprocessAdapter {
             channels: Mutex::new(HashMap::new()),
             timeout_streak: Mutex::new(HashMap::new()),
             job_counter: AtomicU64::new(0),
+            gate: None,
         }
     }
 
@@ -352,6 +368,33 @@ impl SubprocessAdapter {
         }
     }
 
+    /// 运行期闸门检查（2026-12-17 加）。
+    ///
+    /// 闸门说「关」：若还有活通道立刻摘掉（析构杀子进程），监管表转 `Disabled`，
+    /// 返回 `true` 表示已停用（调用方应回 `Disabled` 错）。
+    /// 闸门说「开」：若监管表还停在 `Disabled`/`GivenUp`（之前被关过或曾放弃），
+    /// 恢复为 `Stopped` 并清失败计数，让这次请求可以重新拉起。
+    fn gate_blocks(&self, role: ModelRole) -> bool {
+        let Some(gate) = &self.gate else {
+            return false;
+        };
+        if !gate(role) {
+            // 先摘通道再动监管表，保持 channels → supervisor 锁序。
+            lock(&self.channels).remove(&role);
+            lock(&self.supervisor).disable(role);
+            return true;
+        }
+        // 开关开着：把曾经 Disabled/GivenUp 的角色恢复为可拉起（不动 Ready/Starting）。
+        let cfg = self.cfg.get(role);
+        if cfg.program.is_some() && cfg.enabled {
+            let mut sup = lock(&self.supervisor);
+            if matches!(sup.health(role), Health::Disabled | Health::GivenUp { .. }) {
+                sup.enable(role);
+            }
+        }
+        false
+    }
+
     /// 把一条通道标记为不可用：摘掉，让它的析构去杀进程。
     fn drop_channel(&self, role: ModelRole) {
         lock(&self.channels).remove(&role);
@@ -369,6 +412,12 @@ impl SubprocessAdapter {
     ) -> (Result<Frame, ExchangeError>, u64) {
         let started = Instant::now();
         let elapsed_ms = || started.elapsed().as_millis() as u64;
+
+        // 2026-12-17：运行期开关闸门先过一道。开关关着立刻回 Disabled（并回收通道），
+        // 不会走到下面的拉起逻辑 —— 「关着绝不拉起」在适配器这一层也成立。
+        if self.gate_blocks(role) {
+            return (Err(ExchangeError::Fault(Fault::Disabled)), elapsed_ms());
+        }
 
         // 先过监管表：关掉的、放弃的模块当场回错，不去拉起进程。
         let deadline = {
@@ -451,7 +500,48 @@ impl SubprocessAdapter {
     }
 }
 
+impl SubprocessAdapter {
+    /// 构造带完整声音参数的 synthesize 请求头（`voicePath` / `speed` / `volume` / `voiceId`）。
+    fn build_synthesize_header(job_id: String, text: &str, voice: &super::VoiceSpec) -> Value {
+        let mut header = json!({
+            "v": PROTOCOL_VERSION,
+            "jobId": job_id,
+            "op": "synthesize",
+            "text": text,
+            "speed": voice.speed,
+            "volume": voice.volume,
+        });
+        if let Some(id) = voice.voice_id.as_deref() {
+            if !id.is_empty() {
+                header["voiceId"] = Value::from(id);
+            }
+        }
+        if let Some(p) = voice.voice_path.as_deref() {
+            if !p.is_empty() {
+                header["voicePath"] = Value::from(p);
+            }
+        }
+        header
+    }
+}
+
 impl ModelAdapter for SubprocessAdapter {
+    /// 2026-12-17：开关热切换时由 `POST /v1/config/switches` 调用。
+    /// 关 ⇒ 立刻丢通道（析构杀子进程）并把监管表转 `Disabled`。
+    /// 开 ⇒ 若配置层允许，把 `Disabled`/`GivenUp` 恢复为 `Stopped`。
+    fn set_role_enabled(&self, role: ModelRole, enabled: bool) {
+        if !enabled {
+            lock(&self.channels).remove(&role);
+            lock(&self.supervisor).disable(role);
+            lock(&self.timeout_streak).remove(&role);
+        } else {
+            let cfg = self.cfg.get(role);
+            if cfg.program.is_some() && cfg.enabled {
+                lock(&self.supervisor).enable(role);
+            }
+        }
+    }
+
     fn transcribe<'a>(
         &'a self,
         wav: &'a [u8],
@@ -510,6 +600,27 @@ impl ModelAdapter for SubprocessAdapter {
         })
     }
 
+    /// 带完整声音参数的合成：把 `voicePath`、`speed`、`volume` 与 `voiceId` 一起放进请求头。
+    fn synthesize_with_voice<'a>(
+        &'a self,
+        text: &'a str,
+        voice: &'a VoiceSpec,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let role = ModelRole::SpeechOutput;
+            if text.trim().is_empty() {
+                return Fault::InvalidInput {
+                    detail: "合成文本为空".to_string(),
+                }
+                .into_outcome();
+            }
+            let job_id = self.next_job_id(role);
+            let header = Self::build_synthesize_header(job_id.clone(), text, voice);
+            let (result, elapsed_ms) = self.exchange(role, &job_id, header, Vec::new()).await;
+            finish_synthesis(result, elapsed_ms)
+        })
+    }
     /// 生成一个动作包。
     ///
     /// 请求头带 `op: "generate_motion"`、动作词提示词和起始姿势；
@@ -750,10 +861,14 @@ fn parse_transcription(frame: Frame, measured_ms: u64) -> Result<Transcription, 
         }
     };
 
+    // 2026-12-17：worker 的 Silero VAD 复核判定「不是人声」时会回 vadSkipped=true + text=""。
+    let vad_skipped = frame.header.get("vadSkipped").and_then(Value::as_bool).unwrap_or(false);
+
     Ok(Transcription {
         text,
         emotion,
         elapsed_ms: measured_ms,
+        vad_skipped,
     })
 }
 
@@ -1553,5 +1668,134 @@ mod tests {
     fn successful_outcome_has_no_failure_kind() {
         let outcome: JobOutcome<u8> = JobOutcome::Ok(1);
         assert_eq!(failure_kind(&outcome), None);
+    }
+
+    // ── 2026-12-17：热开关闸门 / 语音参数透传 ────────────────────────────
+
+    /// 能记录请求头的假通道（测 synthesize_with_voice 到底发了什么）。
+    struct RecordingChannel {
+        sent: Arc<Mutex<Vec<Value>>>,
+        reply: Frame,
+    }
+
+    impl WorkerChannel for RecordingChannel {
+        fn request<'a>(&'a self, _job_id: &'a str, frame: Frame) -> RequestFuture<'a> {
+            self.sent.lock().unwrap().push(frame.header.clone());
+            let reply = self.reply.clone();
+            Box::pin(async move { Ok(reply) })
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn diagnostics(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// 用可变开关驱动的闸门 + 记录式通道装配一个适配器（拉起的计数用原子）。
+    fn gated_adapter(
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        sent: Arc<Mutex<Vec<Value>>>,
+        spawn_calls: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> SubprocessAdapter {
+        let reply = Frame::with_payload(
+            json!({"ok": true, "chunks": [{"offset": 0, "len": 3, "durationMs": 120}]}),
+            vec![1, 2, 3],
+        );
+        let spawner = ScriptedSpawner::new(move |_| {
+            spawn_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(RecordingChannel {
+                sent: sent.clone(),
+                reply: reply.clone(),
+            }) as Arc<dyn WorkerChannel>)
+        });
+        let gate_flag = enabled.clone();
+        let adapter = SubprocessAdapter::with_spawner(
+            cfg_all(0),
+            3,
+            Duration::from_secs(5),
+            spawner,
+        );
+        adapter.with_gate(Arc::new(move |_role| gate_flag.load(Ordering::SeqCst)))
+    }
+
+    #[tokio::test]
+    async fn hot_switch_gate_blocks_when_off_and_allows_when_on() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = gated_adapter(enabled.clone(), sent.clone(), spawns.clone());
+
+        // 闸门关：不拉起、返回 Disabled 类错误
+        let out = adapter.synthesize("关着不动", None).await;
+        assert_eq!(spawns.load(Ordering::SeqCst), 0, "关着绝不拉起子进程");
+        assert_eq!(failure_kind(&out), Some(FailureKind::Disabled), "实得 {out:?}");
+
+        // 热打开（不重建适配器）：同一实例立刻能拉起并成功
+        enabled.store(true, Ordering::SeqCst);
+        let out = adapter.synthesize("开了就能用", None).await;
+        assert!(matches!(out, JobOutcome::Ok(_)), "开闸后应成功，实得 {out:?}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 再关：第二次调用被闸门挡住且不再拉起（通道被丢、进程由析构回收）
+        enabled.store(false, Ordering::SeqCst);
+        let out = adapter.synthesize("又关了", None).await;
+        assert_eq!(failure_kind(&out), Some(FailureKind::Disabled));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "关了之后不该再次拉起");
+        assert_eq!(sent.lock().unwrap().len(), 1, "关着时请求没发出去");
+    }
+
+    #[tokio::test]
+    async fn set_role_enabled_closes_channel_immediately() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = gated_adapter(enabled.clone(), sent.clone(), spawns.clone());
+
+        // 先起一次通道
+        let out = adapter.synthesize("第一句", None).await;
+        assert!(matches!(out, JobOutcome::Ok(_)));
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // 开关切换通知（false）：通道被丢，监管表 Disabled；哪怕闸门还开着（旧值）也不该复用旧通道
+        adapter.set_role_enabled(ModelRole::SpeechOutput, false);
+        assert_eq!(adapter.health(ModelRole::SpeechOutput), Health::Disabled);
+        enabled.store(false, Ordering::SeqCst);
+
+        // 再打开：恢复可拉起（同一实例重新拉起一条新通道）
+        adapter.set_role_enabled(ModelRole::SpeechOutput, true);
+        enabled.store(true, Ordering::SeqCst);
+        let out = adapter.synthesize("第二句", None).await;
+        assert!(matches!(out, JobOutcome::Ok(_)), "实得 {out:?}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "关掉通道后应重新拉起");
+    }
+
+    #[tokio::test]
+    async fn synthesize_with_voice_sends_voice_path_speed_volume_in_header() {
+        let enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapter = gated_adapter(enabled.clone(), sent.clone(), spawns.clone());
+
+        let spec = VoiceSpec {
+            voice_id: Some("deepseek".into()),
+            voice_path: Some("D:/garden/data/voices/builtin/deepseek.wav".into()),
+            speed: 1.25,
+            volume: 0.8,
+        };
+        let out = adapter.synthesize_with_voice("你好", &spec).await;
+        assert!(matches!(out, JobOutcome::Ok(_)), "实得 {out:?}");
+        let headers = sent.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        let h = &headers[0];
+        assert_eq!(h["op"], json!("synthesize"));
+        assert_eq!(h["text"], json!("你好"));
+        assert_eq!(h["voiceId"], json!("deepseek"));
+        assert_eq!(
+            h["voicePath"],
+            json!("D:/garden/data/voices/builtin/deepseek.wav")
+        );
+        assert_eq!(h["speed"], json!(1.25));
+        assert_eq!(h["volume"], json!(0.8));
     }
 }

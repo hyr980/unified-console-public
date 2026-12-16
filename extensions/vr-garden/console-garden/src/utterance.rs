@@ -47,6 +47,11 @@ pub struct UtteranceInput {
     pub origin: Vec3,
     /// 当时的听众采样。空则用现场快照现取。
     pub listeners: Option<Vec<CharacterSample>>,
+    /// 同次附带的动作描述（2026-12-16：路 A 直转会话时一并打包进简报与历史。
+    /// 玩家说话时恒为 None）。
+    pub action: Option<String>,
+    /// 同次附带的表情（2026-12-16）。
+    pub expression: Option<String>,
 }
 
 impl UtteranceInput {
@@ -156,7 +161,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             input.speaker_label(),
             &input.text,
             input.emotion.clone(),
-            None,
+            input.action.clone(),
             &input.origin,
             &listeners,
             None,
@@ -221,6 +226,8 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                             self_posture,
                             emotion: input.emotion.as_ref().map(|e| e.label.clone()),
                             nearby_speakers: nearby,
+                            action: input.action.clone(),
+                            expression: input.expression.clone(),
                         },
                         &time_hms,
                     );
@@ -231,7 +238,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                         speaker_name: speaker_name.clone(),
                         text,
                         emotion: input.emotion.clone(),
-                        action: None,
+                        action: input.action.clone(),
                         addressed: false,
                     }) {
                         history.push((to.clone(), ev));
@@ -485,6 +492,8 @@ mod tests {
             emotion: None,
             origin: Vec3::new(0.0, 0.0, 0.0),
             listeners: None,
+            action: None,
+            expression: None,
         };
         assert_eq!(u.speaker_label(), "玩家");
         assert!(!u.is_ai());

@@ -1,7 +1,9 @@
 //! 待转写的录音，以及一次性转写入口。
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::audio_dedup::{ClaimOrWait, DedupOutcome};
 use crate::protocol::{CharacterSample, Vec3};
 
 use super::state::AppState;
@@ -27,16 +29,25 @@ impl PendingUtterance {
     }
 }
 
+/// 把去重结果转成可投递正文（空白不算正文）。
+fn deliverable_text(outcome: &DedupOutcome) -> Option<String> {
+    outcome.deliverable().map(|s| s.to_string())
+}
+
 /// 转写一段录音。
 ///
 /// 返回 `None` 表示**这段不能投递**，原因已经记进日志：
 /// - 录音读不到
-/// - 转写为空
+/// - 转写为空 / VAD 判定不是人声
 /// - 转写失败
 /// - 模型未接通
 ///
 /// 关键纪律：拿不到真正文就不投递。绝不拿「（待转写）」之类的占位符
 /// 当正文路由出去——那会让角色对着占位符接话。
+///
+/// 2026-12-17 加：**按 wav 字节内容 sha256 去重**（迁移自旧 vr-backend/hear.js 的 DEDUP_*）。
+/// 同一份音频在窗口内重复到达（Unity 上传重试 / 重复上报）只转写一次、只投递一次；
+/// 处理中的并发重复等同一份结果；失败不缓存，允许重试。
 pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<String> {
     let wav = {
         let store = st.store.lock().expect("store 锁");
@@ -57,6 +68,7 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
     //    所以默认部署下每一段录音都会走到这里并记一条 warn，
     //    然后**不投递**。这是正确行为：没转写就没有正文，
     //    拿占位符去路由会让角色对着「（待转写）」接话。
+    //    未接通不算「处理完了」，不进去重缓存：开关打开后同一段重来应能正常转写。
     let adapter = match st.require_adapter(crate::models::ModelRole::SpeechInput, "语音转写") {
         Ok(a) => a.clone(),
         Err(_resp) => {
@@ -68,13 +80,101 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
         }
     };
 
+    // 内容去重：重入最多 3 轮（对齐旧 hear.js 的 MAX_REENTRY）。
+    // 共用处理失败 / 占位超时后回到循环重新查/占位，不各自再跑一遍。
+    const MAX_REENTRY: usize = 3;
+    let mut last_reason = String::new();
+    for _ in 0..MAX_REENTRY {
+        match st.audio_dedup.claim(&wav) {
+            ClaimOrWait::Hit(outcome) => {
+                tracing::info!(
+                    "发言 {} 去重命中（同一段 wav 内容在窗口内已处理过），直接复用上次结果，不重复转写/唤醒",
+                    p.event_id
+                );
+                if outcome.vad_skipped {
+                    tracing::info!("发言 {} 上次处理结论：VAD 判定不是人声，未投递", p.event_id);
+                }
+                return deliverable_text(&outcome);
+            }
+            ClaimOrWait::Wait(rx) => {
+                tracing::info!("发言 {} 与在途转写是同一段 wav 内容，等待共用结果", p.event_id);
+                match rx.await {
+                    Ok(Ok(outcome)) => return deliverable_text(&outcome),
+                    Ok(Err(e)) => {
+                        last_reason = e;
+                        continue;
+                    }
+                    Err(_) => {
+                        last_reason = "共用处理的请求被取消".to_string();
+                        continue;
+                    }
+                }
+            }
+            ClaimOrWait::Busy => {
+                last_reason = "处理中占位已满".to_string();
+                // 旧实现回 503 让 Unity 重试；这里事件已落库受理，客户端不会重发，
+                // 所以短等一下占位释放再重入，尽量不把话丢掉。
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                continue;
+            }
+            ClaimOrWait::Claim(claim) => {
+                if !claim.is_owner() {
+                    last_reason = "占位刚拿到就被顶替".to_string();
+                    continue;
+                }
+                match adapter.transcribe(&wav).await {
+                    crate::models::JobOutcome::Ok(t) => {
+                        let text = t.text.trim().to_string();
+                        let outcome = if text.is_empty() {
+                            if t.vad_skipped {
+                                tracing::info!("发言 {} 被 worker 的 Silero VAD 判为非人声，跳过转写、不投递（缓存该结论）", p.event_id);
+                                DedupOutcome::vad_rejected()
+                            } else {
+                                tracing::info!("发言 {} 转写为空，不投递、缓存该结论", p.event_id);
+                                DedupOutcome::silent()
+                            }
+                        } else {
+                            DedupOutcome::text(text)
+                        };
+                        if !claim.finish(outcome.clone()) {
+                            // 占位已易主（grace 作废或被新请求顶替）：本次结果丢弃，不投递。
+                            tracing::warn!(
+                                "发言 {} 的转写占位已易主，丢弃本次结果（不投递、不覆盖新条目）",
+                                p.event_id
+                            );
+                            return None;
+                        }
+                        return deliverable_text(&outcome);
+                    }
+                    other => {
+                        tracing::warn!(
+                            "发言 {} 转写失败（{:?}），本段不投递（失败不缓存，允许重试）",
+                            p.event_id,
+                            other.error_code()
+                        );
+                        // fail 只认自己的 token：占位已易主时绝不动新 owner 的条目。
+                        let _ = claim.fail(format!("转写失败（{:?}）", other.error_code()));
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    // 重入耗尽（多半是占位一直满 / 共用方连续失败）：宁可跑一遍也别丢这句话。
+    // 这一遍不去重、不缓存结果，并记 warn 便于排查。
+    tracing::warn!(
+        "发言 {} 去重占位未拿到（{last_reason}），本次直接转写不缓存结果",
+        p.event_id
+    );
     match adapter.transcribe(&wav).await {
         crate::models::JobOutcome::Ok(t) => {
-            if t.text.trim().is_empty() {
+            let text = t.text.trim().to_string();
+            if text.is_empty() {
                 tracing::info!("发言 {} 转写为空，不投递", p.event_id);
                 None
             } else {
-                Some(t.text)
+                Some(text)
             }
         }
         other => {
