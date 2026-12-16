@@ -33,8 +33,16 @@ interface GardenRightColumnProps {
   vrCollapsed: boolean;
   onToggleVrCollapse: () => void;
   members: OfficeMember[];
+  /** 本机直连成员：主列表 + 可呼叫/入场/编辑 Unity 模型名 */
+  localMembers: OfficeMember[];
+  /** 邮件/远程唤醒成员：折叠次级分组，只读展示，不开放呼叫/放入 */
+  remoteWakeMembers: OfficeMember[];
+  /** 当前 agentId → Unity 模型名映射（来自 /v1/config/members） */
+  modelNames: Record<string, string>;
   selectedMemberId: string | null;
   onSelectMember: (id: string | null) => void;
+  /** 保存某成员的 Unity 模型名；空串=解除绑定。成功后由父层刷新状态。 */
+  onSaveModelName: (memberId: string, unityModel: string) => Promise<void>;
   presence: GardenPresenceEntry[];
   characters: GardenCharacterSnapshot[];
   seatOccupants: Record<string, string>;
@@ -61,8 +69,12 @@ export function GardenRightColumn({
   vrCollapsed,
   onToggleVrCollapse,
   members,
+  localMembers,
+  remoteWakeMembers,
+  modelNames,
   selectedMemberId,
   onSelectMember,
+  onSaveModelName,
   presence,
   characters,
   seatOccupants,
@@ -92,6 +104,11 @@ export function GardenRightColumn({
   });
   const [savingVoice, setSavingVoice] = useState(false);
   const [copiedLan, setCopiedLan] = useState(false);
+  // 邮件远程唤醒折叠组（默认收起，不混入实时入场主列表）
+  const [remoteGroupOpen, setRemoteGroupOpen] = useState(false);
+  // Unity 模型名编辑草稿：selectedMemberId 变化或映射刷新时同步
+  const [modelDraft, setModelDraft] = useState('');
+  const [savingModel, setSavingModel] = useState(false);
 
   // 两张卡片各自独立进退场动效
   const topCardPresence = usePresence(!topCollapsed, 175);
@@ -117,6 +134,22 @@ export function GardenRightColumn({
   const drawerMember = selectedMember ?? lastMemberRef.current;
 
   const activeDetailId = drawerMember?.id ?? null;
+  const drawerIsRemote = Boolean(
+    drawerMember && remoteWakeMembers.some((m) => m.id === drawerMember.id),
+  );
+  const drawerUnityModel = activeDetailId ? modelNames[activeDetailId] ?? '' : '';
+  // 切换选中成员或映射刷新时，把编辑框草稿同步到当前映射
+  useEffect(() => {
+    setModelDraft(drawerUnityModel);
+  }, [activeDetailId, drawerUnityModel]);
+
+  // 保存前清掉首尾空白，与后端 sanitize 口径一致；空串=解除该成员绑定
+  const submitModelName = () => {
+    if (savingModel || !drawerMember) return;
+    const cleaned = modelDraft.trim();
+    setSavingModel(true);
+    void onSaveModelName(drawerMember.id, cleaned).finally(() => setSavingModel(false));
+  };
 
   const selectedCharSnap = useMemo(
     () => characters.find((c) => c.characterId === activeDetailId) ?? null,
@@ -215,7 +248,7 @@ export function GardenRightColumn({
               {tab === 'members' ? (
                 <>
                   <SidebarMemberList
-                    members={members}
+                    members={localMembers}
                     selectedId={selectedMemberId}
                     onSelect={(id) => {
                       onSelectMember(id);
@@ -235,9 +268,58 @@ export function GardenRightColumn({
                     }}
                   />
 
+                  {localMembers.length === 0 && remoteWakeMembers.length > 0 && (
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '10px 4px' }}>
+                      暂无本机直连成员
+                    </div>
+                  )}
+
                   {members.length === 0 && (
                     <div style={{ fontSize: 12, color: 'var(--text-muted)', padding: '12px 4px' }}>
                       暂无已登记成员
+                    </div>
+                  )}
+
+                  {/* 邮件/远程唤醒成员：折叠次级分组，只读查看，不混入实时入场主列表 */}
+                  {remoteWakeMembers.length > 0 && (
+                    <div className="vg-remote-group">
+                      <button
+                        type="button"
+                        className="vg-remote-group-head"
+                        aria-expanded={remoteGroupOpen}
+                        onClick={() => setRemoteGroupOpen((v) => !v)}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <ChevronRight
+                            size={13}
+                            className="vg-chevron-right"
+                            data-open={remoteGroupOpen || undefined}
+                          />
+                          <span>邮件远程唤醒</span>
+                          <span className="vg-remote-badge">{remoteWakeMembers.length}</span>
+                        </span>
+                        <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>仅邮件唤醒</span>
+                      </button>
+                      <div className="accordion-grid" data-open={remoteGroupOpen}>
+                        <div className="accordion-inner">
+                          <div className="vg-remote-note">
+                            由邮件唤醒，没有本机直连会话，不支持实时呼叫/入场。
+                          </div>
+                          <SidebarMemberList
+                            members={remoteWakeMembers}
+                            selectedId={selectedMemberId}
+                            onSelect={(id) => {
+                              onSelectMember(id);
+                              if (!id) setVoiceOpen(false);
+                            }}
+                            renderTrailing={() => (
+                              <span className="vg-remote-tag" title="邮件远程唤醒">
+                                邮件
+                              </span>
+                            )}
+                          />
+                        </div>
+                      </div>
                     </div>
                   )}
 
@@ -268,69 +350,131 @@ export function GardenRightColumn({
                             {selectedSeat && <span className="mono">{selectedSeat}</span>}
                           </div>
 
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            {presenceMap.get(drawerMember.id) === 'present' ? (
+                          {drawerIsRemote ? (
+                            <div className="vg-remote-readonly">
+                              <span className="vg-remote-tag">邮件远程唤醒</span>
+                              <span>没有本机直连会话；仅通过邮件唤醒，不参与花园呼叫 / 入场，也不能绑定本机 Unity 模型。</span>
+                            </div>
+                          ) : (
+                            <>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                {presenceMap.get(drawerMember.id) === 'present' ? (
+                                  <button
+                                    type="button"
+                                    className="ghost-btn danger"
+                                    style={{ flex: 1, padding: '5px 8px', fontSize: 12 }}
+                                    disabled={!serviceRunning}
+                                    onClick={() => void onRemoveMember(drawerMember.id)}
+                                  >
+                                    请出
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="primary-btn"
+                                      style={{ flex: 1, padding: '5px 8px', fontSize: 12 }}
+                                      disabled={!serviceRunning || presenceMap.get(drawerMember.id) === 'calling'}
+                                      onClick={() => void onCallMember(drawerMember.id)}
+                                    >
+                                      {presenceMap.get(drawerMember.id) === 'calling' ? '呼叫中…' : '呼叫进场'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ghost-btn"
+                                      style={{ padding: '5px 9px', fontSize: 12 }}
+                                      disabled={!serviceRunning}
+                                      title="直接放入 2D 沙盘测试"
+                                      onClick={() => void onSpawnMember(drawerMember.id)}
+                                    >
+                                      放置
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+
+                              {/* Unity 模型名：成员卡 agentId → Unity 模型名映射的展示与编辑（/v1/config/members） */}
+                              <div className="vg-model-binding">
+                                <div className="vg-model-binding-title">
+                                  <span>Unity 模型名</span>
+                                  <span className="vg-model-binding-current mono" title={drawerUnityModel || '未绑定'}>
+                                    {drawerMember.id} → {drawerUnityModel || '未绑定'}
+                                  </span>
+                                </div>
+                                <div className="vg-model-binding-row">
+                                  <input
+                                    type="text"
+                                    className="vg-model-binding-input"
+                                    value={modelDraft}
+                                    placeholder="例如模型名，留空=解除绑定"
+                                    aria-label="Unity 模型名"
+                                    spellCheck={false}
+                                    onChange={(e) => setModelDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') submitModelName();
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="primary-btn"
+                                    style={{ padding: '5px 9px', fontSize: 12 }}
+                                    disabled={!serviceRunning || savingModel}
+                                    onClick={submitModelName}
+                                  >
+                                    {savingModel ? '保存中…' : '保存'}
+                                  </button>
+                                </div>
+                                <div className="vg-model-binding-actions">
+                                  <button
+                                    type="button"
+                                    className="ghost-btn danger"
+                                    style={{ padding: '4px 8px', fontSize: 11.5 }}
+                                    disabled={!serviceRunning || savingModel || !drawerUnityModel}
+                                    title="清空并解除该成员的 Unity 模型绑定"
+                                    onClick={() => {
+                                      if (savingModel) return;
+                                      setModelDraft('');
+                                      setSavingModel(true);
+                                      void onSaveModelName(drawerMember.id, '').finally(() => setSavingModel(false));
+                                    }}
+                                  >
+                                    清空解绑
+                                  </button>
+                                  <span className="vg-model-binding-hint">保存后立即热同步 Unity，无需重启花园</span>
+                                </div>
+                              </div>
+                            </>
+                          )}
+
+                          {!drawerIsRemote && (
+                            <>
+                              {/* 内嵌手风琴 音色子菜单 */}
                               <button
                                 type="button"
-                                className="ghost-btn danger"
-                                style={{ flex: 1, padding: '5px 8px', fontSize: 12 }}
-                                disabled={!serviceRunning}
-                                onClick={() => void onRemoveMember(drawerMember.id)}
+                                className="ghost-btn"
+                                style={{
+                                  width: '100%',
+                                  justifyContent: 'space-between',
+                                  padding: '6px 9px',
+                                  fontSize: 12,
+                                }}
+                                aria-expanded={voiceOpen}
+                                onClick={() => setVoiceOpen((v) => !v)}
                               >
-                                请出
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                                  <Volume2 size={13} />
+                                  <span>音色</span>
+                                </span>
+                                <ChevronRight
+                                  size={13}
+                                  className="vg-chevron-right"
+                                  data-open={voiceOpen || undefined}
+                                />
                               </button>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  className="primary-btn"
-                                  style={{ flex: 1, padding: '5px 8px', fontSize: 12 }}
-                                  disabled={!serviceRunning || presenceMap.get(drawerMember.id) === 'calling'}
-                                  onClick={() => void onCallMember(drawerMember.id)}
-                                >
-                                  {presenceMap.get(drawerMember.id) === 'calling' ? '呼叫中…' : '呼叫进场'}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="ghost-btn"
-                                  style={{ padding: '5px 9px', fontSize: 12 }}
-                                  disabled={!serviceRunning}
-                                  title="直接放入 2D 沙盘测试"
-                                  onClick={() => void onSpawnMember(drawerMember.id)}
-                                >
-                                  放置
-                                </button>
-                              </>
-                            )}
-                          </div>
 
-                          {/* 内嵌手风琴 音色子菜单 */}
-                          <button
-                            type="button"
-                            className="ghost-btn"
-                            style={{
-                              width: '100%',
-                              justifyContent: 'space-between',
-                              padding: '6px 9px',
-                              fontSize: 12,
-                            }}
-                            aria-expanded={voiceOpen}
-                            onClick={() => setVoiceOpen((v) => !v)}
-                          >
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                              <Volume2 size={13} />
-                              <span>音色</span>
-                            </span>
-                            <ChevronRight
-                              size={13}
-                              className="vg-chevron-right"
-                              data-open={voiceOpen || undefined}
-                            />
-                          </button>
-
-                          <div className="accordion-grid" data-open={voiceOpen}>
-                            <div className="accordion-inner">
-                              <div className="vg-voice-sub">
+                              <div className="accordion-grid" data-open={voiceOpen}>
+                                <div className="accordion-inner">
+                                  <div className="vg-voice-sub">
                                 <div className="segmented" style={{ width: '100%', justifyContent: 'space-between' }}>
                                   <button
                                     type="button"
@@ -429,6 +573,8 @@ export function GardenRightColumn({
                               </div>
                             </div>
                           </div>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>

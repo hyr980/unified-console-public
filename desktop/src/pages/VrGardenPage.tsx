@@ -17,10 +17,12 @@ import {
   disconnectGardenScene,
   fetchExtensionDetail,
   fetchGardenEvents,
+  fetchGardenMembers,
   fetchGardenStatus,
   fetchGardenVoices,
   fetchSandboxState,
   patchGardenSwitches,
+  saveGardenMembers,
   saveGardenVoice,
   sendGardenPlayerSpeech,
   updateSandboxPresence,
@@ -33,7 +35,7 @@ import {
   type SandboxStateResponse,
   type VoiceConfig,
 } from '../api/garden';
-import type { ExtensionSummary, OfficeMember, ServiceStatusItem } from '../api/types';
+import type { ExtensionSummary, GitHubStatus, OfficeMember, ServiceStatusItem } from '../api/types';
 import { usePresence } from '../hooks/usePresence';
 import { GardenCanvas2D, type SpeechBubbleVisual } from '../components/garden/GardenCanvas2D';
 import { GardenCardTable } from '../components/garden/GardenCardTable';
@@ -44,6 +46,11 @@ import {
   GardenWorkspaceModal,
 } from '../components/garden/GardenModals';
 import { GardenRightColumn } from '../components/garden/GardenRightColumn';
+import {
+  buildWakeEvidenceMap,
+  dotWakeTargetIdSet,
+  groupMembersByWakeMode,
+} from '../components/garden/gardenMemberGroups';
 import '../components/garden/gardenStyles.css';
 
 interface VrGardenPageProps {
@@ -53,6 +60,20 @@ interface VrGardenPageProps {
   resolvedTheme: 'dark' | 'light';
   vrService?: ServiceStatusItem;
   vrExtension?: ExtensionSummary;
+  /** 邮件/远程唤醒（dot-wake）目标清单：只用于判定「哪些成员属于远程唤醒分组」，零硬编码 */
+  dotWakeTargets?: Array<{ id?: string }>;
+  /** 控制面 /overview agents 的 hosts/sessions/officeBinding 证据 + office 在线 id */
+  memberWakeEvidence?: {
+    agents: Array<{
+      id: string;
+      hosts?: unknown;
+      sessions?: number;
+      officeBinding?: { sessionId?: string | null; purpose?: string } | null;
+    }>;
+    officeOnlineIds: string[];
+  };
+  /** UC 当前 GitHub 登录态：画布玩家标记优先用其账号头像，未登录/失败回退蓝底「我」 */
+  ghStatus?: GitHubStatus | null;
   onRefreshServices: () => Promise<void>;
   onNotify: (msg: string) => void;
 }
@@ -71,6 +92,9 @@ export function VrGardenPage({
   resolvedTheme,
   vrService,
   vrExtension,
+  dotWakeTargets,
+  memberWakeEvidence,
+  ghStatus,
   onRefreshServices,
   onNotify,
 }: VrGardenPageProps) {
@@ -83,6 +107,8 @@ export function VrGardenPage({
   const [status, setStatus] = useState<GardenStatusResponse | null>(null);
   const [sandbox, setSandbox] = useState<SandboxStateResponse | null>(null);
   const [voices, setVoices] = useState<GardenVoicesResponse | null>(null);
+  // 成员卡 agentId → Unity 模型名映射（/v1/config/members）；保存后立即刷新并热同步 Unity
+  const [modelNames, setModelNames] = useState<Record<string, string>>({});
   const [events, setEvents] = useState<GodEventItem[]>([]);
   const [lastSeenSeq, setLastSeenSeq] = useState(0);
   const [bubbles, setBubbles] = useState<SpeechBubbleVisual[]>([]);
@@ -127,6 +153,43 @@ export function VrGardenPage({
     return map;
   }, [members]);
 
+  // 按唤醒方式动态分组（零硬编码成员名）：
+  //   本机直连成员进主列表；命中 dot-wake 且无任何本机直连证据的进「邮件远程唤醒」折叠组。
+  const wakeEvidences = useMemo(
+    () =>
+      buildWakeEvidenceMap(
+        memberWakeEvidence?.agents ?? [],
+        memberWakeEvidence?.officeOnlineIds ?? [],
+        dotWakeTargetIdSet(dotWakeTargets ?? []),
+      ),
+    [memberWakeEvidence, dotWakeTargets],
+  );
+  const { localMembers, remoteWakeMembers } = useMemo(
+    () => groupMembersByWakeMode(members, wakeEvidences),
+    [members, wakeEvidences],
+  );
+  const localMemberIds = useMemo(() => new Set(localMembers.map((m) => m.id)), [localMembers]);
+  const isRemoteWakeMember = useCallback(
+    (id: string) => remoteWakeMembers.some((m) => m.id === id),
+    [remoteWakeMembers],
+  );
+
+  // 2D 沙盘玩家标记：优先用当前 GitHub 账号头像；未登录 / 加载失败回退蓝底「我」
+  const playerAvatarUrl = useMemo(() => {
+    if (ghStatus?.loggedIn && ghStatus.login) {
+      return `https://github.com/${encodeURIComponent(ghStatus.login)}.png?size=96`;
+    }
+    return null;
+  }, [ghStatus?.loggedIn, ghStatus?.login]);
+
+  // 成员卡模型名初始/轮询读取（GET /v1/config/members，独立于 status，防止老版本 status 缺字段）
+  const refreshGardenMembers = useCallback(async () => {
+    const res = await fetchGardenMembers();
+    if (res.ok && res.data?.ok && res.data.members) {
+      setModelNames(res.data.members);
+    }
+  }, []);
+
   // Close top service dropdown on outside click
   useEffect(() => {
     if (!serviceMenuOpen) return;
@@ -166,6 +229,10 @@ export function VrGardenPage({
 
       if (stRes.ok && stRes.data?.ok) {
         setStatus(stRes.data);
+        // 优先用 status 里的 modelNames（老服务没这字段则不动，保留 /v1/config/members 读到的）
+        if (stRes.data.modelNames && typeof stRes.data.modelNames === 'object') {
+          setModelNames(stRes.data.modelNames);
+        }
       }
       if (sbRes.ok && sbRes.data?.ok) {
         setSandbox(sbRes.data);
@@ -259,9 +326,10 @@ export function VrGardenPage({
     }
     void refreshLive();
     void refreshVoices();
+    void refreshGardenMembers();
     const id = window.setInterval(() => void refreshLive(), 1800);
     return () => window.clearInterval(id);
-  }, [serviceRunning, refreshLive, refreshVoices]);
+  }, [serviceRunning, refreshLive, refreshVoices, refreshGardenMembers]);
 
   const playerSeatedSeatId = useMemo(() => {
     const occ = sandbox?.seatOccupants ?? {};
@@ -309,6 +377,7 @@ export function VrGardenPage({
           autoConnectTriedRef.current = false;
           await refreshLive(true);
           await refreshVoices();
+          await refreshGardenMembers();
         }
       } else {
         onNotify(`${label}失败：${res.error || '未知错误'}`);
@@ -353,6 +422,11 @@ export function VrGardenPage({
   }
 
   async function handleCallMember(memberId: string) {
+    // 邮件/远程唤醒成员没有本机直连花园会话，不允许误呼叫入园（避免把远程模型错配成本机角色）
+    if (!localMemberIds.has(memberId)) {
+      onNotify(isRemoteWakeMember(memberId) ? '邮件远程唤醒成员不支持呼叫进场' : '成员信息尚未就绪，请稍后再试');
+      return;
+    }
     const res = await callGardenMember(memberId, sandbox?.activeSceneRunId ?? undefined);
     if (res.ok && res.data) {
       onNotify(res.data.woken ? `已呼叫 ${memberNames[memberId] || memberId}` : res.data.detail);
@@ -363,18 +437,32 @@ export function VrGardenPage({
   }
 
   async function handleSpawnMember(memberId: string) {
-    const idx = Math.max(0, members.findIndex((m) => m.id === memberId));
-    const spawnPts: Array<[number, number]> = [
-      [-1.5, 9.5],
-      [1.8, 9.5],
-      [0.0, 6.2],
-      [-4.2, 7.5],
+    if (!localMemberIds.has(memberId)) {
+      onNotify(isRemoteWakeMember(memberId) ? '邮件远程唤醒成员不能直接放入沙盘' : '成员信息尚未就绪，请稍后再试');
+      return;
+    }
+    const idx = Math.max(0, localMembers.findIndex((m) => m.id === memberId));
+    // 2026-12-16：默认落点对齐 Unity「南广场黑门前方形石板区品字形 3 点」（左中 / 中偏下 / 右中），
+    // 朝向 yaw=180 面向花园内部；与 console-garden 沙盘 enter 的默认安全点、Unity defaultSpawnPoints 同源。
+    // 第 4 位起回退旧的半径散开兜底。
+    const spawnPts: Array<[number, number, number]> = [
+      [-3.4, 15.6, 180],
+      [-2.0, 14.3, 180],
+      [-0.6, 15.6, 180],
     ];
-    const pos = spawnPts[idx % spawnPts.length];
+    const fallbackPts: Array<[number, number, number]> = [
+      [-1.5, 9.5, 0],
+      [1.8, 9.5, 0],
+      [0.0, 6.2, 0],
+      [-4.2, 7.5, 0],
+    ];
+    const slot = idx < spawnPts.length ? spawnPts[idx] : fallbackPts[(idx - spawnPts.length) % fallbackPts.length];
+    const pos: [number, number] = [slot[0], slot[1]];
     const res = await updateSandboxPresence({
       characterId: memberId,
       present: true,
       position: pos,
+      yaw: slot[2],
       sceneRunId: sandbox?.activeSceneRunId ?? undefined,
     });
     if (res.ok) {
@@ -386,6 +474,10 @@ export function VrGardenPage({
   }
 
   async function handleRemoveMember(memberId: string) {
+    if (!localMemberIds.has(memberId)) {
+      onNotify(isRemoteWakeMember(memberId) ? '邮件远程唤醒成员不在实时花园中' : '成员信息尚未就绪，请稍后再试');
+      return;
+    }
     const res = await updateSandboxPresence({
       characterId: memberId,
       present: false,
@@ -396,6 +488,35 @@ export function VrGardenPage({
       await refreshLive();
     } else {
       onNotify(`请出失败：${res.error || '未知错误'}`);
+    }
+  }
+
+  /**
+   * 保存成员卡 ↔ Unity 模型名（POST /v1/config/members）。
+   * 空串=解除绑定。只对「本机直连」成员开放（远程唤醒成员没有本机 Unity 模型可绑）。
+   * 保存后立刻刷新 status/sandbox（后端同时清理旧兜底别名），并重新拉映射确认落盘结果。
+   */
+  async function handleSaveModelName(memberId: string, unityModel: string) {
+    if (!localMemberIds.has(memberId)) {
+      onNotify('邮件远程唤醒成员不参与本机 Unity 模型绑定');
+      return;
+    }
+    const cleaned = unityModel.trim();
+    const res = await saveGardenMembers({ patch: { [memberId]: cleaned } });
+    if (res.ok && res.data?.ok) {
+      setModelNames(res.data.members ?? {});
+      onNotify(
+        cleaned
+          ? `已保存 ${memberNames[memberId] || memberId} → ${cleaned}`
+          : `已解除 ${memberNames[memberId] || memberId} 的 Unity 模型绑定`,
+      );
+      // 后端保存时已清理旧兜底别名，立刻刷新状态让沙盘/详情同步到最新
+      await refreshLive(true);
+      await refreshGardenMembers();
+    } else {
+      onNotify(`保存 Unity 模型名失败：${res.error || res.data?.error || '未知错误'}`);
+      // 失败时回读真实映射，让编辑框草稿恢复服务端事实（如清空解绑失败不能显示成已空）
+      await refreshGardenMembers();
     }
   }
 
@@ -423,6 +544,8 @@ export function VrGardenPage({
 
   async function handleDragCharacter(characterId: string, x: number, z: number) {
     if (!serviceRunning) return;
+    // 邮件远程唤醒成员不在实时花园主列表里，不允许透过沙盘拖拽把它塞进角色表
+    if (!localMemberIds.has(characterId)) return;
     const res = await updateSandboxPresence({
       characterId,
       present: true,
@@ -591,7 +714,8 @@ export function VrGardenPage({
           characters={sandbox?.snapshot?.characters ?? []}
           presence={sandbox?.presence ?? []}
           seatOccupants={sandbox?.seatOccupants ?? {}}
-          members={members}
+          members={localMembers}
+          playerAvatarUrl={playerAvatarUrl}
           selectedMemberId={selectedMemberId}
           hearingRouting={Boolean(status?.switches?.hearingRouting || status?.switches?.vrMode)}
           spatialAuthority={sandbox?.spatialAuthority ?? null}
@@ -816,8 +940,12 @@ export function VrGardenPage({
         vrCollapsed={rightVrCollapsed}
         onToggleVrCollapse={() => setRightVrCollapsed((v) => !v)}
         members={members}
+        localMembers={localMembers}
+        remoteWakeMembers={remoteWakeMembers}
+        modelNames={modelNames}
         selectedMemberId={selectedMemberId}
         onSelectMember={setSelectedMemberId}
+        onSaveModelName={handleSaveModelName}
         presence={sandbox?.presence ?? []}
         characters={sandbox?.snapshot?.characters ?? []}
         seatOccupants={sandbox?.seatOccupants ?? {}}

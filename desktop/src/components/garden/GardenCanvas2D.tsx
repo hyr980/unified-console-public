@@ -21,7 +21,10 @@ interface GardenCanvas2DProps {
   characters: GardenCharacterSnapshot[];
   presence: GardenPresenceEntry[];
   seatOccupants: Record<string, string>;
+  /** 本机直连成员（已由父层按唤醒方式过滤）：角色头像/昵称只在此范围内按 characterId 精准匹配 */
   members: OfficeMember[];
+  /** 当前 UC GitHub 账号头像 URL；空/加载失败时玩家标记回退蓝底「我」 */
+  playerAvatarUrl?: string | null;
   selectedMemberId: string | null;
   hearingRouting: boolean;
   spatialAuthority: 'sandbox' | 'vr' | null;
@@ -119,6 +122,7 @@ export function GardenCanvas2D({
   presence,
   seatOccupants,
   members,
+  playerAvatarUrl = null,
   selectedMemberId,
   hearingRouting,
   spatialAuthority,
@@ -164,15 +168,49 @@ export function GardenCanvas2D({
   }, [resetViewSignal, onZoomChange]);
 
   useEffect(() => {
+    // 严格按成员 id（= agentId）管理头像：members 已由父层过滤为「本机直连成员」，
+    // 远程成员（可能同名/同模型名）不会进入这里，避免错配到小猫猫头像。
+    const liveIds = new Set(members.map((m) => m.id));
+    for (const id of Array.from(avatarImagesRef.current.keys())) {
+      if (!liveIds.has(id)) avatarImagesRef.current.delete(id);
+    }
     for (const m of members) {
-      if (!m.avatarUrl) continue;
+      if (!m.avatarUrl) {
+        avatarImagesRef.current.delete(m.id);
+        continue;
+      }
       const existing = avatarImagesRef.current.get(m.id);
       if (existing && existing.src === m.avatarUrl) continue;
       const img = new Image();
+      img.decoding = 'async';
       img.src = m.avatarUrl;
       avatarImagesRef.current.set(m.id, img);
     }
   }, [members]);
+
+  // 玩家 GitHub 头像：独立 Image 对象 + 成功/失败标记；加载失败或未登录时回退蓝底「我」。
+  // 画布只做 drawImage，不读回像素，所以跨域头像不需要 CORS 也能绘制。
+  const playerAvatarImgRef = useRef<{ url: string; img: HTMLImageElement; ok: boolean } | null>(null);
+  useEffect(() => {
+    const url = playerAvatarUrl;
+    if (!url) {
+      playerAvatarImgRef.current = null;
+      return;
+    }
+    if (playerAvatarImgRef.current?.url === url) return;
+    const img = new Image();
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    const entry = { url, img, ok: false };
+    img.onload = () => {
+      entry.ok = img.naturalWidth > 0;
+    };
+    img.onerror = () => {
+      entry.ok = false;
+    };
+    img.src = url;
+    playerAvatarImgRef.current = entry;
+  }, [playerAvatarUrl]);
 
   const propsRef = useRef({
     interactive,
@@ -181,6 +219,7 @@ export function GardenCanvas2D({
     presence,
     seatOccupants,
     members,
+    playerAvatarUrl,
     selectedMemberId,
     hearingRouting,
     spatialAuthority,
@@ -200,6 +239,7 @@ export function GardenCanvas2D({
     presence,
     seatOccupants,
     members,
+    playerAvatarUrl,
     selectedMemberId,
     hearingRouting,
     spatialAuthority,
@@ -946,7 +986,9 @@ export function GardenCanvas2D({
             const isSel = cur.selectedMemberId === ch.characterId;
             const isHov = hoverRef.current?.kind === 'char' && hoverRef.current.id === ch.characterId;
             const mem = memberMap.get(ch.characterId);
-            const label = mem?.short || ch.characterId.slice(0, 1).toUpperCase();
+            // 头像圆里的兜底首字严格来自同一成员卡（本机直连成员集合），绝不拿远程同名成员顶替
+            const label = mem?.short || mem?.name?.slice(0, 1) || ch.characterId.slice(0, 1).toUpperCase();
+            const displayName = mem?.name || ch.characterId;
             const rad = isSel || isHov ? 15.5 : 13.5;
 
             if (state === 'calling') {
@@ -1003,7 +1045,7 @@ export function GardenCanvas2D({
             ctx.textAlign = 'center';
             ctx.textBaseline = 'alphabetic';
             ctx.fillStyle = dark ? 'rgba(255,255,255,0.88)' : 'rgba(15,23,42,0.88)';
-            ctx.fillText(mem?.name || ch.characterId, sx, sy + rad + 13);
+            ctx.fillText(displayName, sx, sy + rad + 13);
           }
 
           // 13. Player marker with soft breathing halo
@@ -1013,26 +1055,43 @@ export function GardenCanvas2D({
           ctx.fillStyle = 'rgba(96, 165, 250, 0.16)';
           ctx.fill();
 
+          // 玩家头像优先用当前 GitHub 账号头像；未登录 / 尚未加载好 / 加载失败 → 回退蓝底「我」
+          const pEntry = playerAvatarImgRef.current;
+          const pUrl = cur.playerAvatarUrl ?? null;
+          const pImg = pEntry && pUrl && pEntry.url === pUrl ? pEntry.img : null;
+          const pImgReady = Boolean(pImg && pImg.complete && pImg.naturalWidth > 0);
+          const playerRad = 14;
+
           ctx.save();
-          ctx.shadowColor = 'rgba(59, 130, 246, 0.45)';
+          ctx.shadowColor = pImgReady ? 'rgba(59, 130, 246, 0.5)' : 'rgba(59, 130, 246, 0.45)';
           ctx.shadowBlur = 12;
           ctx.beginPath();
-          ctx.arc(px, py, 14, 0, Math.PI * 2);
-          ctx.fillStyle = dark ? '#1d4ed8' : '#2563eb';
+          ctx.arc(px, py, playerRad, 0, Math.PI * 2);
+          ctx.fillStyle = pImgReady ? (dark ? '#161b22' : '#ffffff') : dark ? '#1d4ed8' : '#2563eb';
           ctx.fill();
           ctx.restore();
 
+          if (pImgReady && pImg) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(px, py, playerRad, 0, Math.PI * 2);
+            ctx.closePath();
+            ctx.clip();
+            ctx.drawImage(pImg, px - playerRad, py - playerRad, playerRad * 2, playerRad * 2);
+            ctx.restore();
+          } else {
+            ctx.font = '700 11.5px system-ui, sans-serif';
+            ctx.fillStyle = '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText('我', px, py + 0.5);
+          }
+
           ctx.beginPath();
-          ctx.arc(px, py, 14, 0, Math.PI * 2);
+          ctx.arc(px, py, playerRad, 0, Math.PI * 2);
           ctx.strokeStyle = '#bfdbfe';
           ctx.lineWidth = 2;
           ctx.stroke();
-
-          ctx.font = '700 11.5px system-ui, sans-serif';
-          ctx.fillStyle = '#ffffff';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText('我', px, py + 0.5);
 
           // 14. Floating speech bubbles
           const now = Date.now();

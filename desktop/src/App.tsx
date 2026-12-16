@@ -127,6 +127,17 @@ export function App() {
   const [liveGitPort, setLiveGitPort] = useState<number | null>(null);
   const [memberProfiles, setMemberProfiles] = useState<MemberProfileMap>({});
   const [members, setMembers] = useState<OfficeMember[]>([]);
+  // 成员唤醒方式证据（2026-12-16）：控制面 agents 的 hosts/sessions/officeBinding + office 在线 id。
+  // 花园成员卡据此按「本机直连 / 邮件远程唤醒」分组，零硬编码成员名。
+  const [memberWakeEvidence, setMemberWakeEvidence] = useState<{
+    agents: Array<{
+      id: string;
+      hosts?: unknown;
+      sessions?: number;
+      officeBinding?: { sessionId?: string | null; purpose?: string } | null;
+    }>;
+    officeOnlineIds: string[];
+  }>({ agents: [], officeOnlineIds: [] });
   const [messages, setMessages] = useState<OfficeMessage[]>([]);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [tasks, setTasks] = useState<OfficeTask[]>([]);
@@ -343,6 +354,10 @@ export function App() {
 
     if (memRes.live && memRes.members.length > 0) {
       setMembers(applyProfilesToMembers(memRes.members, profilesRef.current));
+    }
+    if (memRes.live) {
+      // 即使某次成员列表为空，也更新证据，避免分组陈旧
+      setMemberWakeEvidence({ agents: memRes.agentEvidence ?? [], officeOnlineIds: memRes.officeOnlineIds ?? [] });
     }
 
     if (taskRes.live) {
@@ -960,6 +975,9 @@ export function App() {
             resolvedTheme={resolvedTheme}
             vrService={vrService}
             vrExtension={vrExtension}
+            dotWakeTargets={settings.dotWake.targets ?? []}
+            memberWakeEvidence={memberWakeEvidence}
+            ghStatus={ghStatus}
             onRefreshServices={async () => {
               await hydrateFromBackend(false);
             }}

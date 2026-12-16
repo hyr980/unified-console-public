@@ -80,6 +80,16 @@ export interface GardenStatusResponse {
   activeSceneRunId: string | null;
   godView: { buffered: number; nextSeq: number };
   lan: { enabled: boolean; boundClients: number; listenHint: string };
+  /** 成员卡 agentId → Unity 模型名映射（后端 members.json，零硬编码；缺省为空对象） */
+  modelNames?: Record<string, string>;
+}
+
+/** GET/POST /v1/config/members 回包：成员卡 agentId → Unity 模型名动态映射。 */
+export interface GardenMembersConfigResponse {
+  ok: boolean;
+  members: Record<string, string>;
+  file?: string;
+  error?: string;
 }
 
 export interface GardenVec3 {
@@ -308,6 +318,26 @@ export async function fetchGardenVoices() {
   return requestExtension<GardenVoicesResponse>(EXT_ID, '/v1/config/voices', { timeoutMs: 4000 });
 }
 
+/** 读取成员卡 ↔ Unity 模型名动态映射（GET /v1/config/members）。 */
+export async function fetchGardenMembers() {
+  return requestExtension<GardenMembersConfigResponse>(EXT_ID, '/v1/config/members', { timeoutMs: 4000 });
+}
+
+/**
+ * 写入成员卡 ↔ Unity 模型名动态映射（POST /v1/config/members）。
+ * 传 patch 做局部更新（空串=解除该成员的绑定）；传 members 做整体替换。
+ */
+export async function saveGardenMembers(body: {
+  members?: Record<string, string>;
+  patch?: Record<string, string>;
+}) {
+  return requestExtension<GardenMembersConfigResponse>(EXT_ID, '/v1/config/members', {
+    method: 'POST',
+    body,
+    timeoutMs: 5000,
+  });
+}
+
 export async function saveGardenVoice(characterId: string, config: VoiceConfig) {
   return requestExtension<{
     ok: boolean;
@@ -366,6 +396,8 @@ export async function updateSandboxPresence(req: {
   characterId: string;
   present: boolean;
   position?: [number, number];
+  /** 2026-12-16：可选朝向（度，绕 Y）；默认品字落点带 180（面向园内）。 */
+  yaw?: number;
   playerPosition?: [number, number];
   posture?: 'standing' | 'sitting' | 'walking';
   sceneRunId?: string;
