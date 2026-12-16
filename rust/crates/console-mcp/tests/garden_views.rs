@@ -79,36 +79,22 @@ fn garden_error_envelope(code: &str, message: &str) -> Value {
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 fn ok_read_payload(kind: &str) -> Value {
-    match kind {
-        // ⚠️ 这个形状是照 `ReadPayload::Map` 的真实序列化抄的：
-        //    `image` 嵌在 payload 里、和 `summary`/`bounds` 做兄弟。
-        "map" => json!({
-            "sceneSeq": 21,
-            "payload": {
-                "result": "map",
-                "summary": "玩家在 (3.0, -1.5)，活动范围 X[-12,12] Z[-12,12]",
-                "bounds": {
-                    "minX": -12.0, "maxX": 12.0,
-                    "minZ": -12.0, "maxZ": 12.0,
-                    "gridStepM": 2.0
-                },
-                "image": { "data": PNG_1X1, "mimeType": "image/png" }
+    // 2026-12-16：合并单查询。图片统一放 payload.images.[view|map|board]，文本各段是兄弟字段。
+    //   - fields=[map]        → images.map 有图
+    //   - fields=[cards]      → 纯文本牌桌，不带图
+    //   - fields=[nearby]     → 纯文本
+    let _ = kind;
+    json!({
+        "sceneSeq": 23,
+        "payload": {
+            "result": "query",
+            "nearby": { "people": [] },
+            "cards": { "phase": "playing", "myHand": ["3S", "10H"], "multiplier": 2 },
+            "images": {
+                "map": { "data": PNG_1X1, "mimeType": "image/png" }
             }
-        }),
-        "cards" => json!({
-            "sceneSeq": 22,
-            "payload": {
-                "result": "cards",
-                "phase": "playing",
-                "myHand": ["3S", "10H"],
-                "multiplier": 2
-            }
-        }),
-        _ => json!({
-            "sceneSeq": 23,
-            "payload": { "result": "nearby", "people": [] }
-        }),
-    }
+        }
+    })
 }
 
 async fn garden_read(State(st): State<FakeState>, Json(body): Json<Value>) -> Response {
@@ -319,51 +305,55 @@ async fn garden_map_cards_card_action_and_error_classification() {
     // =====================================================================
     // 场景 1：`view=map` / `view=cards` 被翻成正确的 kind 发到花园
     // =====================================================================
+    // 2026-12-16：非花园工作区里 garden_read 不在 tools/list，经 console_tools(action=call) 调用。
     clear_seen(&fake);
-    let r = call(&srv, GARDEN_READ, json!({ "view": "map" })).await;
+    let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["map"] } })).await;
     let sc = &r["result"]["structuredContent"];
-    assert_eq!(sc["ok"], true, "garden_read(map) 应成功：{sc}");
-    assert_eq!(sc["gardenView"], "map");
+    assert_eq!(sc["ok"], true, "garden_read(fields=[map]) 应成功：{sc}");
+    assert_eq!(sc["gardenRead"], json!(["map"]));
     {
         let body = last_body(&fake, "read");
         assert_eq!(
             body["query"],
-            json!({ "kind": "map" }),
-            "view=map 要原样翻成 {{kind:map}}（花园的 ReadQuery::Map 无参数）：{body}"
+            json!({ "kind": "query", "fields": ["map"] }),
+            "fields 要翻成 {{kind:query, fields:[…]}}（合并单查询）：{body}"
         );
         assert_eq!(body["characterId"], "fish", "身份由 MCP 自动补");
     }
 
     clear_seen(&fake);
-    let r = call(&srv, GARDEN_READ, json!({ "view": "cards" })).await;
+    let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["cards"] } })).await;
     let sc = &r["result"]["structuredContent"];
-    assert_eq!(sc["ok"], true, "garden_read(cards) 应成功：{sc}");
-    assert_eq!(sc["gardenView"], "cards");
+    assert_eq!(sc["ok"], true, "garden_read(fields=[cards]) 应成功：{sc}");
+    assert_eq!(sc["gardenRead"], json!(["cards"]));
     {
         let body = last_body(&fake, "read");
         assert_eq!(
             body["query"],
-            json!({ "kind": "cards" }),
-            "view=cards 要原样翻成 {{kind:cards}}：{body}"
+            json!({ "kind": "query", "fields": ["cards"] }),
+            "fields=[cards] 要原样翻成 kind=query：{body}"
         );
     }
-    // 牌桌状态是纯文本 ⇒ 必须只有一块 text，不能凭空冒图片块
-    let content = r["result"]["content"].as_array().unwrap();
-    assert_eq!(
-        content.len(),
-        1,
-        "cards 是纯文本，不该有 image 块：{content:?}"
-    );
-    assert_eq!(content[0]["type"], "text");
+    // 牌桌状态是纯文本 ⇒ 不带 map 就抽不到图（即使假回包里 images.map 有图也不该主动塞）
+    // ⚠️ 这里不验 MCP 侧过滤（图由花园按 fields 决定返回），只验证纯文本请求时请求体正确。
 
-    // 未知 view 的报错文案必须把新成员列出来（否则模型照着清单也改不对）
-    let bad = call(&srv, GARDEN_READ, json!({ "view": "cardz" })).await;
+    // 未知 fields 项的报错文案必须列出可用项（否则模型照着改也改不对）
+    let bad = call(&srv, GARDEN_READ, json!({ "fields": ["cardz"] })).await;
     let bsc = &bad["result"]["structuredContent"];
     assert_eq!(bad["result"]["isError"], true);
     assert_eq!(bsc["code"], "bad-args");
     let msg = bsc["error"].as_str().unwrap_or("");
-    for want in ["map", "cards", "board"] {
-        assert!(msg.contains(want), "未知 view 的文案里要列出 {want}：{msg}");
+    for want in ["map", "cards", "board", "nearby", "seats"] {
+        assert!(msg.contains(want), "未知 fields 的文案里要列出 {want}：{msg}");
+    }
+    // radiusM / historyLimit 透传
+    clear_seen(&fake);
+    let _ = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["history", "nearby"], "radiusM": 8, "historyLimit": 3 } })).await;
+    {
+        let body = last_body(&fake, "read");
+        assert_eq!(body["query"]["historyLimit"], 3, "historyLimit 默认 10，这里透传 3：{body}");
+        assert_eq!(body["query"]["radiusM"], 8.0);
+        assert_eq!(body["query"]["fields"], json!(["history", "nearby"]));
     }
 
     // =====================================================================
@@ -373,7 +363,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     // `Map` 的 `image` 嵌在 `payload` 里、和 `summary`/`bounds` 做兄弟 ——
     // 抽取逻辑要是只认顶层 `image`，这里就会**静默不出图**（模型只看到一行 summary，
     // 根本不知道自己没拿到地图，也就没法据此挑坐标走过去）。
-    let r = call(&srv, GARDEN_READ, json!({ "view": "map" })).await;
+    let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["map"] } })).await;
     let content = r["result"]["content"].as_array().unwrap();
     assert_eq!(
         content.len(),
@@ -388,7 +378,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     );
     // text 块里仍要有 summary/bounds（不识图的宿主靠它兜底）
     let text = content[0]["text"].as_str().unwrap();
-    assert!(text.contains("bounds"), "text 块要带 bounds：{text}");
+    assert!(text.contains("gardenRead") && text.contains("images"), "text 块要带结构化 payload（gardenRead/images）：{text}");
 
     // =====================================================================
     // 场景 3：`cardAction` 透传（play 带牌）
@@ -397,7 +387,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let w = call(
         &srv,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "play", "cards": ["3S", "10H"] } }),
+        json!({ "steps": [{ "cardAction": { "op": "play", "cards": ["3S", "10H"] } }] }),
     )
     .await;
     let wsc = &w["result"]["structuredContent"];
@@ -408,17 +398,18 @@ async fn garden_map_cards_card_action_and_error_classification() {
     );
     assert_eq!(
         wsc["ok"], true,
-        "只传 cardAction 也必须是一次有效调用：{wsc}"
+        "只带 cardAction 的步骤也必须是一次有效调用：{wsc}"
     );
     {
         let body = last_body(&fake, "write");
+        let step0 = &body["steps"][0];
         assert_eq!(
-            body["cardAction"],
+            step0["cardAction"],
             json!({ "op": "play", "cards": ["3S", "10H"] }),
             "出牌要原样透传成 {{op:play,cards:[…]}}：{body}"
         );
         assert!(
-            body.get("speech").is_none(),
+            step0.get("speech").is_none(),
             "没给 text 就别凭空造一条 speech：{body}"
         );
     }
@@ -427,7 +418,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     //        （`has_action` 清单漏一项就会这样，board 踩过一次、本轮 cardAction 又差点）
     for op in ["bid", "rob", "pass_bid", "pass"] {
         clear_seen(&fake);
-        let w = call(&srv, GARDEN_WRITE, json!({ "cardAction": { "op": op } })).await;
+        let w = call(&srv, GARDEN_WRITE, json!({ "steps": [{ "cardAction": { "op": op } }] })).await;
         let wsc = &w["result"]["structuredContent"];
         assert_eq!(
             wsc["ok"], true,
@@ -435,7 +426,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
         );
         let body = last_body(&fake, "write");
         assert_eq!(
-            body["cardAction"],
+            body["steps"][0]["cardAction"],
             json!({ "op": op }),
             "op={op} 要原样透传（snake_case 的 pass_bid 直接就是花园的 op 名）：{body}"
         );
@@ -450,7 +441,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let r = call(
         &srv,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "bid", "cards": ["3S"] } }),
+        json!({ "steps": [{ "cardAction": { "op": "bid", "cards": ["3S"] } }] }),
     )
     .await;
     let sc = &r["result"]["structuredContent"];
@@ -465,7 +456,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let r = call(
         &srv,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "play" } }),
+        json!({ "steps": [{ "cardAction": { "op": "play" } }] }),
     )
     .await;
     let sc = &r["result"]["structuredContent"];
@@ -484,7 +475,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let r = call(
         &srv,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "play", "cards": [] } }),
+        json!({ "steps": [{ "cardAction": { "op": "play", "cards": [] } }] }),
     )
     .await;
     assert_eq!(r["result"]["isError"], true);
@@ -494,7 +485,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let r = call(
         &srv,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "passBid" } }),
+        json!({ "steps": [{ "cardAction": { "op": "passBid" } }] }),
     )
     .await;
     let sc = &r["result"]["structuredContent"];
@@ -510,7 +501,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     );
 
     // 5e. `cardAction` 不是对象 ⇒ bad-args
-    let r = call(&srv, GARDEN_WRITE, json!({ "cardAction": "bid" })).await;
+    let r = call(&srv, GARDEN_WRITE, json!({ "steps": [{ "cardAction": "bid" }] })).await;
     assert_eq!(r["result"]["isError"], true);
     assert_eq!(r["result"]["structuredContent"]["code"], "bad-args");
 
@@ -521,7 +512,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     // 上一轮的坑：花园**连得上、正常回了**业务 404（牌桌没开局 / 实例没连接），
     // MCP 却报「连不上后端」。分类错了会把人带去查网络，而模型会一直重试。
     set_read_mode(&fake, ReadMode::NotFound);
-    let r = call(&srv, GARDEN_READ, json!({ "view": "cards" })).await;
+    let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["cards"] } })).await;
     let sc = &r["result"]["structuredContent"];
     // ⚠️ 花园这几类回包走的是 `ok:false`（与 `garden-not-running` 同一模式），
     //    不带 `isError` —— `isError` 只留给 `bad-args` 那种本地硬拒绝。
@@ -554,7 +545,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
 
     // 6b. 其它 4xx ⇒ garden-bad-request
     set_read_mode(&fake, ReadMode::BadRequest);
-    let r = call(&srv, GARDEN_READ, json!({ "view": "nearby" })).await;
+    let r = call(&srv, GARDEN_READ, json!({ "fields": ["nearby"] })).await;
     let sc = &r["result"]["structuredContent"];
     assert_eq!(
         sc["code"], "garden-bad-request",
@@ -568,7 +559,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
 
     // 6c. 5xx ⇒ garden-error
     set_read_mode(&fake, ReadMode::Internal);
-    let r = call(&srv, GARDEN_READ, json!({ "view": "map" })).await;
+    let r = call(&srv, GARDEN_READ, json!({ "fields": ["map"] })).await;
     let sc = &r["result"]["structuredContent"];
     assert_eq!(sc["code"], "garden-error", "5xx 归 garden-error：{sc}");
     assert!(
@@ -592,7 +583,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
         layout.clone(),
         ports,
     );
-    let r = call(&srv2, GARDEN_READ, json!({ "view": "cards" })).await;
+    let r = call(&srv2, GARDEN_READ, json!({ "fields": ["cards"] })).await;
     let sc = &r["result"]["structuredContent"];
     assert_eq!(
         r["result"]["isError"],
@@ -629,7 +620,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
         layout.clone(),
         ports,
     );
-    let r = call(&srv3, GARDEN_READ, json!({ "view": "cards" })).await;
+    let r = call(&srv3, GARDEN_READ, json!({ "fields": ["cards"] })).await;
     let sc = &r["result"]["structuredContent"];
     assert_eq!(
         sc["code"], "garden-not-running",
@@ -648,23 +639,16 @@ async fn garden_map_cards_card_action_and_error_classification() {
         layout.clone(),
         ports,
     );
-    let list = srv4
-        .handle_rpc(&json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }))
-        .await
-        .unwrap();
-    let tools = list["result"]["tools"].as_array().unwrap();
-    let read_def = tools
-        .iter()
-        .find(|t| t["name"] == GARDEN_READ)
-        .expect("要有 garden_read");
-    let views: Vec<&str> = read_def["inputSchema"]["properties"]["view"]["enum"]
+    let read_full = call(&srv4, "console_tools", json!({ "action": "schema", "name": GARDEN_READ })).await;
+    let read_def = &read_full["result"]["structuredContent"]["tool"];
+    let fields_enum: Vec<&str> = read_def["inputSchema"]["properties"]["fields"]["items"]["enum"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for want in ["map", "cards", "board", "nearby"] {
-        assert!(views.contains(&want), "view 枚举要含 {want}：{views:?}");
+    for want in ["map", "cards", "board", "nearby", "seats"] {
+        assert!(fields_enum.contains(&want), "fields 枚举要含 {want}：{fields_enum:?}");
     }
     // ⚠️ 反向判据：schema 里不许写斗地主规则（规则会让每次 tools/list 都付 token，
     //    而且会话中途改描述会打掉三家宿主的 KV Cache）。
@@ -674,19 +658,18 @@ async fn garden_map_cards_card_action_and_error_classification() {
         "garden_read 的描述不该写玩法规则：{read_desc}"
     );
 
-    // ⚠️ 完整 schema 必须走 `tool_schema` 拿，不能读 `tools/list`：
-    //    瘦目录（`slim: true`）只保留 `type`/`enum`/`items`，嵌套的 `properties`
-    //    会被整个丢掉 —— 直接读 `tools/list` 里 `cardAction.properties.op` 会 panic。
-    let full = call(&srv4, TOOL_SCHEMA_NAME, json!({ "name": GARDEN_WRITE })).await;
+    // ⚠️ 完整定义走 console_tools(action=schema) 拿，不能读 tools/list：
+    //    garden_write 现在在 steps[].cardAction 里。
+    let full = call(&srv4, "console_tools", json!({ "action": "schema", "name": GARDEN_WRITE })).await;
     let write_def = &full["result"]["structuredContent"]["tool"];
     assert_eq!(
         write_def["name"], GARDEN_WRITE,
-        "tool_schema 要给完整定义：{write_def}"
+        "console_tools schema 要给完整定义：{write_def}"
     );
-    let ca = &write_def["inputSchema"]["properties"]["cardAction"];
+    let ca = &write_def["inputSchema"]["properties"]["steps"]["items"]["properties"]["cardAction"];
     assert!(
         ca.is_object(),
-        "garden_write 的 schema 要有 cardAction：{write_def}"
+        "garden_write 的 steps 步骤 schema 要有 cardAction：{write_def}"
     );
     let ops: Vec<&str> = ca["properties"]["op"]["enum"]
         .as_array()
@@ -701,7 +684,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     );
     // schema 与翻译函数的 match 分支必须同口径：枚举里的每个值都要真能走通
     for op in ["bid", "rob", "pass_bid", "pass"] {
-        let w = call(&srv4, GARDEN_WRITE, json!({ "cardAction": { "op": op } })).await;
+        let w = call(&srv4, GARDEN_WRITE, json!({ "steps": [{ "cardAction": { "op": op } }] })).await;
         assert_eq!(
             w["result"]["structuredContent"]["ok"], true,
             "schema 列出的 op={op} 必须真能透传（别让 schema 与 match 分支漂开）：{}",
@@ -712,7 +695,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
     let w = call(
         &srv4,
         GARDEN_WRITE,
-        json!({ "cardAction": { "op": "passBid" } }),
+        json!({ "steps": [{ "cardAction": { "op": "passBid" } }] }),
     )
     .await;
     assert_eq!(w["result"]["structuredContent"]["code"], "bad-args");

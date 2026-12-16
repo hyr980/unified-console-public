@@ -1,9 +1,10 @@
 use crate::garden::{self, GardenCtx, ImageBlock};
 use crate::tools::{
     catalog_response_with_garden, find_bili_op, find_douyin_op, find_git_op,
-    full_tool_def_with_garden, is_known_tool_gated, sniff_image_ext, tools_list_response_with_garden,
-    BILI_OPS, CATALOG_MEMORY_NAMES, DOUYIN_OPS, GARDEN_POOL_WRITE, GARDEN_READ, GARDEN_WRITE, GIT_OPS,
-    PROTOCOL_VERSION, RESIDENT_TOOLS, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
+    is_known_tool_gated, is_resident_for, resident_names_for, sniff_image_ext,
+    tools_list_response_with_garden, BILI_OPS, CATALOG_MEMORY_NAMES,
+    CONSOLE_TOOLS, DOUYIN_OPS, GARDEN_POOL_WRITE, GARDEN_PRESENCE, GARDEN_READ, GARDEN_READ_FIELDS,
+    GARDEN_WRITE, GIT_OPS, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
     VISIBLE_CORE_ORDER,
 };
 use base64::Engine;
@@ -293,86 +294,103 @@ fn port_listening(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
-/// 把 `garden_read` 的扁平参数翻译成花园的 `ReadQuery` 枚举（带 `kind` 标签）。
+/// 把 `garden_read` 的参数翻译成花园 `/v1/read` 的请求体（**2026-12-16 合并单查询**）。
 ///
-/// ⚠️ 字段名是**跨仓契约**（`console-garden/src/protocol.rs`）：`kind` 用 snake_case、
-///    枚举内部的字段用 camelCase（`radiusM` / `sinceSeq`）。改这里必须同时改那边。
-fn garden_read_query(view: &str, args: &Value) -> Result<Value, ToolErr> {
-    let num = |k: &str| args.get(k).and_then(Value::as_u64);
-    let query = match view {
-        "nearby" => {
-            let radius = args
-                .get("radiusM")
-                .and_then(Value::as_f64)
-                .filter(|r| r.is_finite() && *r > 0.0)
-                .unwrap_or(15.0);
-            json!({ "kind": "nearby", "radiusM": radius })
-        }
-        "places" => match num("limit") {
-            Some(l) => json!({ "kind": "places", "limit": l }),
-            None => json!({ "kind": "places" }),
-        },
-        "interactables" => json!({ "kind": "interactables" }),
-        "history" => {
-            let mut q = json!({ "kind": "history" });
-            if let Some(s) = num("sinceSeq") {
-                q["sinceSeq"] = json!(s);
+/// 协议（跨仓契约，见 `console-garden/src/protocol.rs` 的 `ReadRequest` / `ReadQuery`）：
+///   `POST /v1/read { characterId, query: { kind: "query", fields?: [...], radiusM?,
+///   limit?, historyLimit?, sinceSeq?, query? } }`
+///   · 不传 `fields`（或空数组）：花园一次返回默认全套**文本**现场；
+///   · 传 `fields`：按需返回指定项（可多项，一次全带回；图片项 `view`/`map`/`board`
+///     放数组里即可，花园会回一张组合图，MCP 自动抽成 image 块）。
+///
+/// 旧口径（`{kind:"nearby"}` 等逐项查询）在花园侧仍保留兼容分发，但 MCP 不再发它。
+fn garden_read_body(agent_id: &str, args: &Value) -> Result<Value, ToolErr> {
+    let mut query = serde_json::Map::new();
+    query.insert("kind".into(), json!("query"));
+    if let Some(fields) = args.get("fields").filter(|v| !v.is_null()) {
+        let Some(arr) = fields.as_array() else {
+            return Err(ToolErr::hard(
+                "bad-args",
+                "fields 要给字符串数组，如 [\"nearby\",\"seats\",\"map\"]",
+            ));
+        };
+        let mut out: Vec<String> = Vec::new();
+        for f in arr {
+            let Some(s) = f.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(ToolErr::hard("bad-args", "fields 里每一项都要是非空字符串"));
+            };
+            let s = s.to_ascii_lowercase();
+            if !GARDEN_READ_FIELDS.contains(&s.as_str()) {
+                return Err(ToolErr::hard(
+                    "bad-args",
+                    format!(
+                        "不认识的 fields 项：{s}（可用：{}）",
+                        GARDEN_READ_FIELDS.join(" / ")
+                    ),
+                ));
             }
-            if let Some(l) = num("limit") {
-                q["limit"] = json!(l);
+            if !out.contains(&s) {
+                out.push(s);
             }
-            q
         }
-        "motion_index" => match args.get("query").and_then(Value::as_str).map(str::trim) {
-            Some(q) if !q.is_empty() => json!({ "kind": "motion_index", "query": q }),
-            _ => json!({ "kind": "motion_index" }),
-        },
-        // 取景：真要下发一条 CaptureFrame 给 Unity（花园那边建指令），
-        // 当轮往往还拿不到图，回 `frame_pending` —— MCP 照原样透传。
-        "view" => json!({ "kind": "other_view" }),
-        // 画板：**直接转发**（2026-12-14，块 4 补齐）。
-        //
-        // ⚠️ 这里原来是 `return Err(garden-unsupported)` —— 因为当时花园侧
-        //    `ReadQuery` 确实没有 `board` 这一支，如实报错比偷偷退化成 other_view 好
-        //    （退化会让模型以为在看画板、其实看的是自己的视角）。
-        //    现在花园侧补上了 `ReadQuery::Board`（`console-garden/src/protocol.rs`），
-        //    这一支就改成真转发。
-        //
-        // ⚠️ 仍然**不退化**：如果对面是老版本花园（不认识 `kind: "board"`），
-        //    它自己会回 400/err，MCP 原样带出去 —— 比 MCP 这边猜要准。
-        "board" => json!({ "kind": "board" }),
-        // 地图：**故意无参数**。坐标范围、缩放、网格步长都由花园的场景清单
-        // （`GARDEN_DATA_DIR/scene-map.json`，缺失时用内置默认花园）决定 ——
-        // 让调用方传视窗等于把「图怎么画」的责任推给模型，多一个会编错的字段。
-        //
-        // ⚠️⚠️ 这一支的 payload 是 `{ result:"map", summary, bounds, image:{data,mimeType} }`：
-        //    图和 `summary` / `bounds` 是**兄弟字段**，不像 `board` 那样自成一块。
-        //    `garden::extract_image_blocks` 靠 `payload.image` 命中（它按 key 白名单抽、
-        //    不做递归遍历，见 garden.rs 的 `collect_from` 第 2 步）。
-        //    两边任何一边改了形状，`map` 就会**静默不出图** —— 模型只看到一段文字，
-        //    根本不知道自己没拿到地图，也就没法据此挑坐标走过去。
-        //    `garden.rs` 里 `garden_image_contract_map_payload_yields_one_image_block`
-        //    就是钉这个形状的守门测试。
-        "map" => json!({ "kind": "map" }),
-        // 牌桌：同样无参数。手牌按 `characterId` 隔离（只有自己的手牌 + 各家剩几张），
-        // 花园自己认人，MCP 这边多传一个筛选项就是给「看到别人手牌」开口子。
-        "cards" => json!({ "kind": "cards" }),
+        if out.is_empty() {
+            return Err(ToolErr::hard(
+                "bad-args",
+                "fields 不能是空数组；要默认全套请不传 fields",
+            ));
+        }
+        query.insert("fields".into(), json!(out));
+    }
+    if let Some(r) = args
+        .get("radiusM")
+        .and_then(Value::as_f64)
+        .filter(|r| r.is_finite() && *r > 0.0)
+    {
+        query.insert("radiusM".into(), json!(r));
+    }
+    if let Some(l) = args.get("limit").and_then(Value::as_u64) {
+        query.insert("limit".into(), json!(l));
+    }
+    if let Some(h) = args.get("historyLimit").and_then(Value::as_u64) {
+        query.insert("historyLimit".into(), json!(h));
+    } else if let Some(l) = args.get("limit").and_then(Value::as_u64) {
+        // historyLimit 未给时用通用 limit 兜底历史条数。
+        query.insert("historyLimit".into(), json!(l));
+    }
+    if let Some(s) = args.get("sinceSeq").and_then(Value::as_u64) {
+        query.insert("sinceSeq".into(), json!(s));
+    }
+    if let Some(q) = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        query.insert("query".into(), json!(q));
+    }
+    Ok(json!({ "characterId": agent_id, "query": Value::Object(query) }))
+}
+
+/// 把 `garden_presence({action:"enter"|"leave", requestId?})` 翻成写请求。
+///
+/// 花园侧进/退场仍是 `WriteRequest.interaction = {op:"enter"|"leave"}`；
+/// MCP 层只做动作映射与形状校验（进/退场已从 `garden_write` 剥离为独立工具）。
+fn garden_presence_request(agent_id: &str, args: &Value) -> Result<(Value, String), ToolErr> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let op = match action {
+        "enter" => "enter",
+        "leave" => "leave",
         other => {
             return Err(ToolErr::hard(
                 "bad-args",
-                format!("不认识的 view：{other}（可用：nearby / places / interactables / history / motion_index / view / board / map / cards）"),
+                format!("garden_presence 的 action 只能是 enter 或 leave（收到：{other:?}）"),
             ))
         }
     };
-    Ok(query)
-}
-
-/// 把 `garden_write` 的扁平参数翻译成花园的 `WriteRequest`。
-///
-/// 返回 `(请求体, requestId)`。`requestId` 一定非空 —— 不传就现生成一个
-/// 并回显，这样"失败了想重试"的那一轮手里也有 ID 可用（花园按
-/// `(场景, 调用方, requestId)` 去重，重试必须沿用同一个）。
-fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String), ToolErr> {
     let request_id = args
         .get("requestId")
         .and_then(Value::as_str)
@@ -380,39 +398,60 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| {
-            use rand::Rng;
             let rnd: u32 = rand::thread_rng().gen();
             format!("mcp-{}-{rnd:08x}", chrono::Utc::now().timestamp_millis())
         });
+    Ok((
+        json!({ "characterId": agent_id, "requestId": request_id, "interaction": { "op": op } }),
+        request_id,
+    ))
+}
 
-    let mut body = json!({
-        "characterId": agent_id,
-        "requestId": request_id,
-    });
+/// 把 `garden_write` 的一个**步骤对象**翻译成花园的 `WriteStep`。
+///
+/// `step_request_id` 是这一步的指令键：第一步沿用调用方的 `requestId`，
+/// 后续步骤带 `::stepN` 后缀，保证同一次调用里各步的指令互不串号。
+fn garden_write_step(
+    step: &Value,
+    step_index: usize,
+    step_request_id: &str,
+    base_reply_id: &str,
+) -> Result<Value, ToolErr> {
+    let Some(obj) = step.as_object() else {
+        return Err(ToolErr::hard(
+            "bad-args",
+            "steps 里每一步都必须是对象（如 {\"text\":\"…\",\"motion\":\"…\"}）",
+        ));
+    };
+    let str_of = |k: &str| {
+        obj.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
 
-    if let Some(text) = args
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let mut body = serde_json::Map::new();
+    body.insert("requestId".into(), json!(step_request_id));
+    body.insert("replyId".into(), json!(base_reply_id));
+    body.insert("stepIndex".into(), json!(step_index));
+
+    if let Some(text) = str_of("text") {
         let mut speech = json!({ "text": text });
-        if let Some(to) = args.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(to) = str_of("to") {
             speech["to"] = json!(to);
         }
-        if let Some(v) = args.get("voiceId").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(v) = str_of("voiceId") {
             speech["voiceId"] = json!(v);
         }
-        body["speech"] = speech;
+        body.insert("speech".into(), speech);
     }
-    if let Some(p) = args.get("motion").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        body["motion"] = json!({ "prompt": p });
+    if let Some(p) = str_of("motion") {
+        body.insert("motion".into(), json!({ "prompt": p }));
     }
-    if let Some(e) = args.get("expression").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        body["expression"] = json!(e);
+    if let Some(e) = str_of("expression") {
+        body.insert("expression".into(), json!(e));
     }
-    if let Some(m) = args.get("moveTo") {
-        // 只接受完整三个分量：花园那边是 `Vec3`，缺一个字段整条请求都反序列化不了。
+    if let Some(m) = obj.get("moveTo") {
         let (x, y, z) = (
             m.get("x").and_then(Value::as_f64),
             m.get("y").and_then(Value::as_f64),
@@ -420,7 +459,7 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         );
         match (x, y, z) {
             (Some(x), Some(y), Some(z)) if x.is_finite() && y.is_finite() && z.is_finite() => {
-                body["moveTo"] = json!({ "x": x, "y": y, "z": z });
+                body.insert("moveTo".into(), json!({ "x": x, "y": y, "z": z }));
             }
             _ => {
                 return Err(ToolErr::hard(
@@ -430,71 +469,60 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
             }
         }
     }
-    if let Some(f) = args.get("follow").and_then(Value::as_bool) {
-        body["follow"] = json!(f);
+    if let Some(f) = obj.get("follow").and_then(Value::as_bool) {
+        body.insert("follow".into(), json!(f));
     }
-    if let Some(t) = args.get("lookAt").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        body["lookAt"] = json!(t);
+    if let Some(t) = str_of("lookAt") {
+        body.insert("lookAt".into(), json!(t));
     }
 
-    // 交互是**带标签的枚举**：`{op:"sit", seatId}` / `{op:"stand"}` …
-    // ⚠️ 一次只能表达一个交互（花园那边 `interaction` 是单值）。
-    //    多个一起传时按"最具体的优先"取一个，并在结果里说明取了哪个 ——
-    //    静默丢一个会让模型以为自己安排了两件事。
+    // 交互是带标签的枚举：一次只能表达一个交互，按最具体的优先取一个。
+    // 进/退场已移到独立工具 garden_presence，这里不再接受 enter/leave。
     let mut interaction: Option<Value> = None;
-    if let Some(seat) = args.get("sit").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(seat) = str_of("sit") {
         interaction = Some(json!({ "op": "sit", "seatId": seat }));
-    } else if args.get("stand").and_then(Value::as_bool) == Some(true) {
+    } else if obj.get("stand").and_then(Value::as_bool) == Some(true) {
         interaction = Some(json!({ "op": "stand" }));
-    } else if let Some(t) = args.get("touch").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+    } else if let Some(t) = str_of("touch") {
         interaction = Some(json!({ "op": "touch", "target": t }));
-    } else if args.get("enter").and_then(Value::as_bool) == Some(true) {
-        interaction = Some(json!({ "op": "enter" }));
-    } else if args.get("leave").and_then(Value::as_bool) == Some(true) {
-        interaction = Some(json!({ "op": "leave" }));
     }
     if let Some(i) = interaction {
-        body["interaction"] = i;
+        body.insert("interaction".into(), i);
     }
 
-    if let Some(stop) = args.get("stopSpeech").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        // `"current"` 是个好用的口语说法，翻译成"不指定 replyId"（花园的语义就是
-        // 停这个角色当前在播的那条），别让它变成一个真的叫 current 的 replyId。
-        body["stopSpeech"] = if stop.eq_ignore_ascii_case("current") {
-            json!({})
-        } else {
-            json!({ "replyId": stop })
-        };
+    if let Some(stop) = str_of("stopSpeech") {
+        // `"current"` 翻译成「不指定 replyId」= 停这个角色当前在播的那条。
+        body.insert(
+            "stopSpeech".into(),
+            if stop.eq_ignore_ascii_case("current") {
+                json!({})
+            } else {
+                json!({ "replyId": stop })
+            },
+        );
     }
 
-    // 画板（2026-12-14，块 4 补齐）。
-    //
-    // ⚠️⚠️ 这个分支原来**根本不存在** —— `garden_write` 的 schema 里没有 board 字段，
-    //    翻译函数也不认它。后果是：调用方传了 `board`，MCP 这边静默丢掉，
-    //    花园那边收到的是一个"除 characterId/requestId 之外什么都没带"的写请求，
-    //    回 `bad_request("没有任何可执行的动作")`。
-    //    更迷惑的是**有些情况下它不报错**（如果同时带了 text 之类），
-    //    于是"画板写进去了"这个错觉能一直持续到读的时候才发现是空的。
-    //    实测就是靠块 4 的端到端联调抓出来的：直接问花园，板子一直是空态。
-    //
-    // 形状对齐花园的 `BoardIntent`：`{ svg, summary?, image?: {data, mimeType} }`。
-    if let Some(b) = args.get("board") {
+    // 画板：形状对齐 `BoardIntent { svg, summary?, image?: {data, mimeType} }`。
+    if let Some(b) = obj.get("board") {
         if b.is_object() {
             let svg = b.get("svg").and_then(Value::as_str).unwrap_or("");
             let mut board = json!({ "svg": svg });
-            if let Some(s) = b.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(s) = b
+                .get("summary")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 board["summary"] = json!(s);
             }
             if let Some(img) = b.get("image") {
                 if img.is_object() {
-                    // data 与 mimeType 必须成对；只给一半就交给花园去拒（它那边有明确 400），
-                    // 这里不替它猜，也不静默丢掉其中一半。
                     let data = img.get("data").and_then(Value::as_str).unwrap_or("");
                     let mime = img.get("mimeType").and_then(Value::as_str).unwrap_or("");
                     board["image"] = json!({ "data": data, "mimeType": mime });
                 }
             }
-            body["board"] = board;
+            body.insert("board".into(), board);
         } else {
             return Err(ToolErr::hard(
                 "bad-args",
@@ -503,25 +531,15 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         }
     }
 
-    // 牌桌动作（阶段 B，2026-12-14）。
-    //
-    // ⚠️ 花园侧 `WriteRequest.card_action` 是 internally-tagged 枚举
-    //    （`{"op":"play","cards":[...]}`）。MCP 这边**只做一层形状校验，不改 op 名**：
-    //    入参就用花园那套 snake_case（`pass_bid`），跟对面逐字一致。
-    //    少一层 `passBid ↔ pass_bid` 转换，就少一处会漂的地方 ——
-    //    这种转换漂了不会报错，只会让「不抢地主」变成花园不认识的 op。
-    //
-    // ⚠️⚠️ 反过来，**给了牌却没在出牌**（`bid` / `rob` / `pass_bid` / `pass` 带 cards）
-    //    必须报错，不能静默忽略：牌局是最不能容忍「看起来成功了其实没执行」的场景，
-    //    静默忽略会让模型以为自己叫了地主还把牌摆上了桌，实际花园只记住了叫地主。
-    if let Some(ca) = args.get("cardAction").filter(|v| !v.is_null()) {
-        let Some(obj) = ca.as_object() else {
+    // 牌桌动作：`op` 与花园 `CardActionIntent` 的 snake_case 逐字一致（pass_bid），不改名。
+    if let Some(ca) = obj.get("cardAction").filter(|v| !v.is_null()) {
+        let Some(c) = ca.as_object() else {
             return Err(ToolErr::hard(
                 "bad-args",
                 "cardAction 要给对象：{ op: \"bid\"|\"rob\"|\"pass_bid\"|\"play\"|\"pass\", cards?: [\"3S\",…] }",
             ));
         };
-        let op = obj
+        let op = c
             .get("op")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -532,19 +550,16 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
                     "cardAction 缺 op：可用 bid（叫地主）/ rob（抢地主）/ pass_bid（不叫不抢）/ play（出牌，要带 cards）/ pass（不出）",
                 )
             })?;
-        // `cards` 只在 key 存在且不是 null 时算「带了」——显式 `cards: null` 等于没给。
-        let cards_given = obj.get("cards").filter(|v| !v.is_null());
+        let cards_given = c.get("cards").filter(|v| !v.is_null());
         match op {
             "bid" | "rob" | "pass_bid" | "pass" => {
                 if cards_given.is_some() {
                     return Err(ToolErr::hard(
                         "bad-args",
-                        format!(
-                            "cardAction.op={op} 不该带 cards（只有 play 才出牌）：给的牌会被当成打出去了，花园其实只会当作 {op}。要么改成 op=play，要么把 cards 去掉"
-                        ),
+                        format!("cardAction.op={op} 不该带 cards（只有 play 才出牌）。要么改成 op=play，要么把 cards 去掉"),
                     ));
                 }
-                body["cardAction"] = json!({ "op": op });
+                body.insert("cardAction".into(), json!({ "op": op }));
             }
             "play" => {
                 let cards: Vec<String> = match cards_given.and_then(Value::as_array) {
@@ -558,19 +573,17 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
                     None => {
                         return Err(ToolErr::hard(
                             "bad-args",
-                            "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(cards)",
+                            "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(fields:[cards])",
                         ))
                     }
                 };
-                // 空数组 / 全是空白串 / 混进非字符串 —— 都算没给牌。
-                // 空手牌出牌会让花园判「非法牌型」，与其白跑一趟不如这里说清。
                 if cards.is_empty() {
                     return Err(ToolErr::hard(
                         "bad-args",
-                        "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(cards)",
+                        "出牌要给 cards 数组，例如 [\"3S\",\"10H\"]，牌面码见 garden_read(fields:[cards])",
                     ));
                 }
-                body["cardAction"] = json!({ "op": "play", "cards": cards });
+                body.insert("cardAction".into(), json!({ "op": "play", "cards": cards }));
             }
             other => {
                 return Err(ToolErr::hard(
@@ -581,30 +594,109 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         }
     }
 
-    // 至少要有一件事可做。空请求会被花园回 `bad_request("没有任何可执行的动作")`，
-    // 与其让它往返一趟，不如在这里就说清楚。
-    //
-    // ⚠️⚠️ 2026-12-14（块 4 端到端抓到）：这个清单里**必须有 "board"**。
-    //    上面虽然加了 board 的翻译分支，但这里没同步 ⇒ 只传 board 的请求会被判成
-    //    "没有任何可执行的动作"直接拒掉，**根本到不了花园**。
-    //    而调用方看到的错误信息里还列了一串"该给什么"，偏偏没有 board ——
-    //    照着改也改不对。实测就是靠块 4 联调抓出来的：
-    //    garden_write(board) 回 bad-args，板上一直是空的。
-    //
-    // ⚠️⚠️ 同一个坑 2026-12-14 又踩了一遍（牌桌）：加 `cardAction` 翻译分支时这里没同步，
-    //    于是「只喊地主不出声」的请求在 MCP 就被判成空请求拒掉，花园根本没收到。
-    //    这种漏法的共同点是**翻译分支加了、判据清单没加**，它不会报编译错、
-    //    测试不覆盖就看不见。加任何新的写字段，**先来改这一行**。
-    let has_action = ["speech", "motion", "expression", "moveTo", "follow", "lookAt", "interaction", "stopSpeech", "board", "cardAction"]
-        .iter()
-        .any(|k| body.get(*k).is_some());
+    // 与旧口径同一条纪律：翻译分支加了、判据清单也要加，否则只传该项会被判成空步骤。
+    let has_action = [
+        "speech",
+        "motion",
+        "expression",
+        "moveTo",
+        "follow",
+        "lookAt",
+        "interaction",
+        "stopSpeech",
+        "board",
+        "cardAction",
+    ]
+    .iter()
+    .any(|k| body.get(*k).is_some());
     if !has_action {
         return Err(ToolErr::hard(
             "bad-args",
-            "没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch|enter|leave / stopSpeech / board / cardAction 之一",
+            format!("步骤 {step_index} 没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch / stopSpeech / board / cardAction 之一（进/退场请用 garden_presence）"),
         ));
     }
+    Ok(Value::Object(body))
+}
 
+/// 把 `garden_write({steps:[Step…]})` 翻译成花园的 `WriteRequest`（**2026-12-16，steps 有序数组**）。
+///
+/// 返回 `(请求体, requestId)`：
+///   `{ characterId, requestId, replyId, steps: [ WriteStep… ] }`
+/// 跨步顺序即数组顺序；`steps[i].requestId` 第一步等于顶层 requestId，其余带
+/// `::stepN` 后缀（花园用它做指令键）。`steps` 必须是非空数组——旧扁平写法不再接受，
+/// 报错文案会直接给出正确形状与示例。
+fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String), ToolErr> {
+    let request_id = args
+        .get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            use rand::Rng;
+            let rnd: u32 = rand::thread_rng().gen();
+            format!("mcp-{}-{rnd:08x}", chrono::Utc::now().timestamp_millis())
+        });
+    let base_reply_id = format!("{agent_id}::{request_id}");
+
+    let Some(steps) = args.get("steps").and_then(Value::as_array) else {
+        return Err(ToolErr::hard(
+            "bad-args",
+            "garden_write 现在要传 steps: 有序数组，例如 {\"steps\":[{\"text\":\"你好\"},{\"motion\":\"挥手\"}]}。旧扁平写法（text / motion 直接放顶层、enter/leave）已停用：进/退场请用 garden_presence({action:\"enter\"|\"leave\"})。",
+        ));
+    };
+    if steps.is_empty() {
+        return Err(ToolErr::hard(
+            "bad-args",
+            "steps 不能为空数组：至少一步，如 [{\"text\":\"你好\"}]",
+        ));
+    }
+    if steps.len() > 64 {
+        return Err(ToolErr::hard(
+            "bad-args",
+            format!("steps 太多了（{} 步，上限 64）", steps.len()),
+        ));
+    }
+    // 兼容提示：旧扁平字段若混在顶层，明确告知已停用，而不是静默忽略。
+    for legacy in [
+        "text",
+        "motion",
+        "expression",
+        "moveTo",
+        "follow",
+        "lookAt",
+        "sit",
+        "stand",
+        "touch",
+        "enter",
+        "leave",
+        "stopSpeech",
+        "board",
+        "cardAction",
+    ] {
+        if args.get(legacy).is_some() {
+            return Err(ToolErr::hard(
+                "bad-args",
+                format!("garden_write 不再接受顶层字段 {legacy}：请把它放进 steps 数组的步骤对象里（如 {{\"steps\":[{{\"text\":\"你好\"}}]}}）。enter/leave 已改为独立工具 garden_presence。"),
+            ));
+        }
+    }
+
+    let mut out_steps: Vec<Value> = Vec::with_capacity(steps.len());
+    for (i, s) in steps.iter().enumerate() {
+        let step_request_id = if i == 0 {
+            request_id.clone()
+        } else {
+            format!("{request_id}::step{i}")
+        };
+        out_steps.push(garden_write_step(s, i, &step_request_id, &base_reply_id)?);
+    }
+    let body = json!({
+        "characterId": agent_id,
+        "requestId": request_id,
+        "replyId": base_reply_id,
+        "steps": out_steps,
+    });
     Ok((body, request_id))
 }
 
@@ -773,7 +865,42 @@ impl McpServer {
         }
     }
 
-    /// `garden_read` 的实现：扁平参数 → 花园 `ReadRequest`。
+    /// 借绑放行用的轻量查询（**只读**控制面 `/bindings`，不写）。
+    ///
+    /// 判据（任务 1 第 4 条）：本 `agentId` 有 `purpose="garden"` 的绑定，且其
+    /// `workspace` 规范化后等于当前工作区（`CONSOLE_WORKSPACE`→cwd）。
+    /// 控制面不可达 ⇒ false（借绑是低频测试路径，不做缓存）。
+    async fn garden_binding_targets_current_workspace(&self) -> bool {
+        if self.agent_id.is_empty() {
+            return false;
+        }
+        let cur = crate::garden::normalize_ws(&crate::garden::current_workspace());
+        if cur.is_empty() {
+            return false;
+        }
+        let Ok(v) = self
+            .http_call(&self.control_base(), "/bindings", "GET", None, &[], 2_000)
+            .await
+        else {
+            return false;
+        };
+        let Some(arr) = v.get("bindings").and_then(Value::as_array) else {
+            return false;
+        };
+        arr.iter().any(|b| {
+            b.get("agentId").and_then(Value::as_str) == Some(self.agent_id.as_str())
+                && b.get("purpose").and_then(Value::as_str) == Some("garden")
+                && b.get("workspace")
+                    .and_then(Value::as_str)
+                    .map(|w| {
+                        let w = crate::garden::normalize_ws(w);
+                        !w.is_empty() && w == cur
+                    })
+                    .unwrap_or(false)
+        })
+    }
+
+    /// `garden_read` 的实现：参数 → 花园 `/v1/read`（合并单查询，2026-12-16）。
     async fn garden_read_call(&self, args: &Value) -> Result<VisibleResult, ToolErr> {
         if self.agent_id.is_empty() {
             return Ok(VisibleResult::json(json!({
@@ -782,31 +909,32 @@ impl McpServer {
                 "error": "本进程没有配置 CONSOLE_AGENT_ID，不知道是哪个角色在花园里读",
             })));
         }
-        let view = args
-            .get("view")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("nearby");
-        let query = garden_read_query(view, args)?;
+        let body = garden_read_body(&self.agent_id, args)?;
+        // 回显读取意图（fields 列表；不传=default）。旧口径的 gardenView 保留给只读一个字段的场景。
+        let fields: Vec<String> = args
+            .get("fields")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
 
         let ep = self.garden_endpoint().await;
         let Some(port) = ep.port else {
             return Ok(unstarted_hint());
         };
-        let body = json!({ "characterId": self.agent_id, "query": query });
         match self
-            .http_call(&garden_base(port), "/v1/read", "POST", Some(body), &[], 15_000)
+            .http_call(&garden_base(port), "/v1/read", "POST", Some(body), &[], 30_000)
             .await
         {
             Ok(v) => {
-                // ⚠️ 先抽图片，再动 `v`：`extract_image_blocks` 要在原始回包上认字段，
-                //    而下面往同一个对象里插 `ok` / `gardenView` 是给模型看的补充说明。
+                // 先抽图片，再动 `v`：`extract_image_blocks` 要在原始回包上认字段。
                 let images = garden::extract_image_blocks(&v);
                 let mut out = v;
                 if let Some(o) = out.as_object_mut() {
                     o.insert("ok".into(), json!(true));
-                    o.insert("gardenView".into(), json!(view));
+                    o.insert("gardenRead".into(), json!(fields));
+                    if fields.len() == 1 {
+                        o.insert("gardenView".into(), json!(fields[0]));
+                    }
                 }
                 Ok(VisibleResult::json_with_images(out, images))
             }
@@ -814,11 +942,7 @@ impl McpServer {
         }
     }
 
-    /// `garden_write` 的实现：扁平参数 → 花园 `WriteRequest`。
-    ///
-    /// 花园的 `WriteRequest` 是**带标签的枚举**（`interaction: {op:"sit", seatId}`）。
-    /// MCP 这边收的是扁平参数（`sit: "seat-1"`），在这里翻译成那边要的形状 ——
-    /// 翻译只做一次，别让模型每次自己拼枚举（拼错一次就是一轮白跑）。
+    /// `garden_write` 的实现：steps 有序数组 → 花园 `/v1/write`（2026-12-16）。
     async fn garden_write_call(&self, args: &Value) -> Result<VisibleResult, ToolErr> {
         if self.agent_id.is_empty() {
             return Ok(VisibleResult::json(json!({
@@ -834,7 +958,7 @@ impl McpServer {
             return Ok(unstarted_hint());
         };
         match self
-            .http_call(&garden_base(port), "/v1/write", "POST", Some(body), &[], 15_000)
+            .http_call(&garden_base(port), "/v1/write", "POST", Some(body), &[], 30_000)
             .await
         {
             Ok(mut v) => {
@@ -846,6 +970,38 @@ impl McpServer {
                 Ok(VisibleResult::json(v))
             }
             Err(e) => Ok(garden_transport_error(&ep, port, e, "garden_write")),
+        }
+    }
+
+    /// `garden_presence` 的实现：`{action:"enter"|"leave"}` → 花园写请求的
+    /// `interaction: {op:"enter"|"leave"}`（独立工具，2026-12-16）。
+    async fn garden_presence_call(&self, args: &Value) -> Result<VisibleResult, ToolErr> {
+        if self.agent_id.is_empty() {
+            return Ok(VisibleResult::json(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，不知道是哪个角色在花园里进场/离场",
+            })));
+        }
+        let (body, request_id) = garden_presence_request(&self.agent_id, args)?;
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("").to_string();
+        let ep = self.garden_endpoint().await;
+        let Some(port) = ep.port else {
+            return Ok(unstarted_hint());
+        };
+        match self
+            .http_call(&garden_base(port), "/v1/write", "POST", Some(body), &[], 15_000)
+            .await
+        {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("ok".into(), json!(true));
+                    o.insert("requestId".into(), json!(request_id));
+                    o.insert("presence".into(), json!(action));
+                }
+                Ok(VisibleResult::json(v))
+            }
+            Err(e) => Ok(garden_transport_error(&ep, port, e, "garden_presence")),
         }
     }
 
@@ -1195,6 +1351,11 @@ impl McpServer {
                 }
             }
         }
+        // 测试工作区借绑放行：只在「未在正式花园工作区」时才去问控制面，
+        // 不为正常路径增加一次 HTTP。
+        if ctx.installed && !ctx.in_garden_workspace() && !ctx.garden_bound {
+            ctx.garden_bound = self.garden_binding_targets_current_workspace().await;
+        }
         ctx
     }
 
@@ -1245,9 +1406,16 @@ impl McpServer {
         args: &Value,
         gctx: &GardenCtx,
     ) -> Result<VisibleResult, ToolErr> {
-        // ── VR 花园（块 3）─────────────────────────────────────────────────
-        // 这三条先过一道开关判断，避免未装 DLC 时被任何路径调到。
-        if name == GARDEN_READ || name == GARDEN_WRITE || name == GARDEN_POOL_WRITE {
+        // ── 统一懒加载入口（任务 1，2026-12-16）────────────────────────────
+        // 放在最前：console_tools 的 action=call 要能转发到任意工具（包括带图的
+        // 花园读），所以必须在 VisibleResult 这一层分发，图片块才不会丢。
+        if name == CONSOLE_TOOLS {
+            return self.console_tools_call(args, gctx).await;
+        }
+
+        // ── VR 花园 ────────────────────────────────────────────────────────
+        // 先过一道开关判断，避免未装 DLC 时被任何路径调到。
+        if name == GARDEN_READ || name == GARDEN_WRITE || name == GARDEN_PRESENCE || name == GARDEN_POOL_WRITE {
             if !gctx.installed {
                 return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}")));
             }
@@ -1255,6 +1423,7 @@ impl McpServer {
                 // ⚠️ 双重保险：`is_known_tool_gated` 已经拦过一道，这里再拦一次。
                 //    原因是 `dispatch_tool` 是 pub 的，别的地方可能直接按名字调进来
                 //    （测试、未来的内部调用），只靠入口那一道不够。
+                //    ⚠️ 借绑放行**不**放开这条：它严格只在正式花园工作区生效。
                 if !gctx.in_garden_workspace() {
                     return Ok(VisibleResult::json(json!({
                         "ok": false,
@@ -1264,15 +1433,122 @@ impl McpServer {
                 }
                 return Ok(VisibleResult::json(self.garden_pool_write_call(args).await?));
             }
-            return if name == GARDEN_READ {
-                self.garden_read_call(args).await
-            } else {
-                self.garden_write_call(args).await
+            return match name {
+                GARDEN_READ => self.garden_read_call(args).await,
+                GARDEN_WRITE => self.garden_write_call(args).await,
+                _ => self.garden_presence_call(args).await,
             };
         }
 
         let value = self.dispatch_core_tool(name, args, gctx).await?;
         Ok(VisibleResult::json(value))
+    }
+
+    /// `console_tools({action:"list"|"schema"|"call", name?, args?})` 的实现（任务 1）。
+    ///
+    /// 三端统一入口：`list` 列全部可调用工具（含隐藏的）与是否常驻；`schema`
+    /// 查完整定义；`call` 按 name+args 调任意工具（保留图片块，与旧名直调等价）。
+    async fn console_tools_call(
+        &self,
+        args: &Value,
+        gctx: &GardenCtx,
+    ) -> Result<VisibleResult, ToolErr> {
+        let action = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        match action {
+            "list" => {
+                let mut entries = crate::tools::catalog_entries_with_garden(
+                    &self.agent_id,
+                    &self.layout.data_root,
+                    gctx,
+                );
+                if let Some(want) = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    entries.retain(|e| e.get("name").and_then(Value::as_str) == Some(want));
+                    if entries.is_empty() {
+                        return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{want}")));
+                    }
+                }
+                if let Some(kind) = args.get("kind").and_then(Value::as_str).map(str::trim) {
+                    if kind == "resident" || kind == "hidden" {
+                        let want_resident = kind == "resident";
+                        entries.retain(|e| {
+                            (e.get("resident").and_then(Value::as_bool) == Some(true)) == want_resident
+                        });
+                    }
+                }
+                let resident: Vec<&str> = resident_names_for(gctx);
+                Ok(VisibleResult::json(json!({
+                    "ok": true,
+                    "count": entries.len(),
+                    "resident": resident,
+                    "tools": entries,
+                    "hint": "常驻工具直接调；其余先用 console_tools({action:\"schema\", name:\"…\"}) 看完整参数，再用 console_tools({action:\"call\", name:\"…\", args:{…}}) 调用（旧名直接 tools/call 也兼容）。",
+                })))
+            }
+            "schema" => {
+                let want = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if want.is_empty() {
+                    return Err(ToolErr::hard(
+                        "bad-args",
+                        "console_tools(action=\"schema\") 必须给 name（工具名）",
+                    ));
+                }
+                let Some(def) = crate::tools::full_tool_def_with_garden(
+                    &self.agent_id,
+                    &self.layout.data_root,
+                    gctx,
+                    want,
+                ) else {
+                    return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{want}")));
+                };
+                Ok(VisibleResult::json(json!({
+                    "ok": true,
+                    "name": want,
+                    "resident": is_resident_for(want, gctx),
+                    "tool": def,
+                })))
+            }
+            "call" => {
+                let target = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if target.is_empty() {
+                    return Err(ToolErr::hard(
+                        "bad-args",
+                        "console_tools(action=\"call\") 必须给 name（要调用的工具名）",
+                    ));
+                }
+                if target == CONSOLE_TOOLS {
+                    return Err(ToolErr::hard("bad-args", "console_tools 不能调用自己"));
+                }
+                if !is_known_tool_gated(target, gctx) {
+                    return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{target}")));
+                }
+                let inner = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !inner.is_object() {
+                    return Err(ToolErr::hard("bad-args", "console_tools 的 args 要是一个对象（该工具的参数）"));
+                }
+                Box::pin(self.dispatch_tool_result(target, &inner, gctx)).await
+            }
+            other => Err(ToolErr::hard(
+                "bad-args",
+                format!("console_tools 的 action 只能是 list / schema / call（收到：{other:?}）"),
+            )),
+        }
     }
 
     async fn dispatch_core_tool(
@@ -2075,36 +2351,38 @@ impl McpServer {
                     .map_err(|(code, msg)| ToolErr::hard(&code, msg))
             }
             TOOL_SCHEMA_NAME => {
-                // ⚠️ 2026-12-09：瘦目录的配套查询。tools/list 只给摘要，完整 schema 在这里按需取。
+                // 兼容别名（2026-12-16 起被 console_tools(action="schema") 取代，
+                // 不再常驻于 tools/list；旧调用仍可按名字直调）。
                 let want = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if want.is_empty() {
-                    // 不传名字：列出全部工具名 + 是否驻留，方便模型知道有什么
-                    let names: Vec<Value> =
-                        tools_list_response_with_garden(&self.agent_id, &self.layout.data_root, gctx)
-                            .iter()
-                            .map(|t| {
-                                let n = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                json!({
-                                    "name": n,
-                                    "resident": RESIDENT_TOOLS.contains(&n),
-                                })
-                            })
-                            .collect();
+                    let names: Vec<Value> = crate::tools::catalog_entries_with_garden(
+                        &self.agent_id,
+                        &self.layout.data_root,
+                        gctx,
+                    )
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "name": e.get("name").cloned().unwrap_or(Value::Null),
+                            "resident": e.get("resident").cloned().unwrap_or(Value::Bool(false)),
+                        })
+                    })
+                    .collect();
                     return Ok(json!({
                         "ok": true,
                         "tools": names,
-                        "note": "resident=true 的工具在 tools/list 里就带完整 schema；其余的用 tool_schema({name}) 查。",
+                        "note": "resident=true 的工具直接出现在 tools/list 里（带完整 schema）；其余的用 console_tools({action:\"schema\", name}) 查。",
                     }));
                 }
                 let Some(def) =
-                    full_tool_def_with_garden(&self.agent_id, &self.layout.data_root, gctx, want)
+                    crate::tools::full_tool_def_with_garden(&self.agent_id, &self.layout.data_root, gctx, want)
                 else {
                     return Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{want}")));
                 };
                 Ok(json!({
                     "ok": true,
                     "name": want,
-                    "resident": RESIDENT_TOOLS.contains(&want),
+                    "resident": is_resident_for(want, gctx),
                     "tool": def,
                 }))
             }

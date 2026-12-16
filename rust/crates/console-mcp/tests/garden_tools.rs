@@ -45,36 +45,34 @@ async fn supervisor_extensions(State(reply): State<SupervisorReply>) -> Json<Val
 /// 用来验 MCP 会不会把它变成 `image` content block。
 async fn garden_read(State(seen): State<SeenBodies>, Json(body): Json<Value>) -> Json<Value> {
     seen.lock().unwrap().push(("read", body.clone()));
-    let kind = body
+    // 2026-12-16：合并单查询，图片项由 fields 决定；回包里带 image 时 MCP 应抽成 image 块。
+    let wants_image = body
         .get("query")
-        .and_then(|q| q.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if kind == "other_view" {
-        // 一段最小的合法 JPEG 头 + 填充：够 `sniff_image_ext` 认出 .jpg。
+        .and_then(|q| q.get("fields"))
+        .and_then(|f| f.as_array())
+        .map(|a| a.iter().any(|v| v == "view" || v == "map" || v == "board"))
+        .unwrap_or(false);
+    if wants_image {
         let jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
         let b64 = base64_encode(jpeg);
         return Json(json!({
             "sceneSeq": 7,
             "payload": {
-                "result": "frame_pending",
-                "requestId": "frame-1",
-                "commandId": "cmd-9",
-                // 花园侧将来真把帧塞进来时大概长这样，MCP 要能认出来。
-                "image": { "base64": b64, "mimeType": "image/jpeg" }
+                "result": "query",
+                "images": { "data": b64, "mimeType": "image/jpeg" }
             }
         }));
     }
     Json(json!({
         "sceneSeq": 3,
         "payload": {
-            "result": "nearby",
-            "people": [{
+            "result": "query",
+            "nearby": { "people": [{
                 "characterId": "codex",
                 "name": "GPT",
                 "distanceM": 2.5,
                 "posture": "standing"
-            }]
+            }] }
         }
     }))
 }
@@ -201,22 +199,26 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
     std::env::set_var("CONSOLE_WORKSPACE", &office_ws);
 
     // =====================================================================
-    // 场景 1：**未安装** ⇒ 零痕迹
+    // 场景 1：**未安装** ⇒ 零痕迹（2026-12-16：tools/list 只剩常驻 10 个）
     // =====================================================================
     {
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
         let names = tool_names(&srv).await;
-        for banned in [GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE] {
+        assert_eq!(names, console_mcp::tools::ORDINARY_RESIDENT.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "未安装时 tools/list 就是普通常驻 10 个：{names:?}");
+        for banned in [GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE, "garden_presence"] {
             assert!(
                 !names.contains(&banned.to_string()),
                 "未安装时 {banned} 不该出现在 tools/list：{names:?}"
             );
         }
-        // 原来的工具表结构没变：tool_schema 仍是最后一个
-        assert_eq!(names.last().map(String::as_str), Some(TOOL_SCHEMA_NAME));
+        // 统一入口里才有目录
+        let cat = call(&srv, "console_tools", json!({ "action": "list" })).await;
+        let arr = cat["result"]["structuredContent"]["tools"].as_array().unwrap();
+        assert!(arr.iter().all(|e| !e["name"].as_str().unwrap_or("").starts_with("garden_")), "未安装时目录里也不能有花园工具");
 
         // 调用花园工具 ⇒ 像任何不存在的工具一样报 -32602（不是后端错误）
-        let r = call(&srv, GARDEN_READ, json!({ "view": "nearby" })).await;
+        let r = call(&srv, GARDEN_READ, json!({ "fields": ["nearby"] })).await;
         assert_eq!(r["error"]["code"], -32602, "未安装时调用花园工具应回 unknown tool");
 
         // console_catalog 不该出现 garden 域
@@ -264,12 +266,20 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
     {
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
         let names = tool_names(&srv).await;
-        assert!(names.contains(&GARDEN_READ.to_string()), "已安装应暴露 garden_read：{names:?}");
-        assert!(names.contains(&GARDEN_WRITE.to_string()), "已安装应暴露 garden_write：{names:?}");
-        assert!(
-            !names.contains(&GARDEN_POOL_WRITE.to_string()),
-            "不在花园工作区时不该加载 garden_pool_write：{names:?}"
-        );
+        // 2026-12-16：非花园工作区 tools/list 只留普通常驻 10 个，不含任何 garden_*
+        assert_eq!(names.len(), 10, "非花园工作区 tools/list 应为 10 个常驻：{names:?}");
+        for banned in [GARDEN_READ, GARDEN_WRITE, "garden_presence", GARDEN_POOL_WRITE] {
+            assert!(!names.contains(&banned.to_string()), "非花园工作区不该常驻 {banned}：{names:?}");
+        }
+        // 但仍是已安装：console_tools(action=list) 目录里有花园工具（隐藏、可按名调用）
+        let ct = call(&srv, "console_tools", json!({ "action": "list", "name": "garden_read" })).await;
+        let ct_tools = ct["result"]["structuredContent"]["tools"].as_array().unwrap();
+        assert_eq!(ct_tools.len(), 1, "目录里应有隐藏的 garden_read：{ct}");
+        assert_eq!(ct_tools[0]["resident"], false, "非花园工作区 garden_read 不是常驻");
+        // schema 可查（console_tools action=schema）
+        let sch = call(&srv, "console_tools", json!({ "action": "schema", "name": "garden_write" })).await;
+        assert_eq!(sch["result"]["structuredContent"]["ok"], true, "{sch}");
+        assert!(sch["result"]["structuredContent"]["tool"]["inputSchema"]["properties"]["steps"].is_object());
         // console_catalog 的 garden 域此时存在
         let cat = call(&srv, "console_catalog", json!({ "group": "garden" })).await;
         assert_eq!(cat["result"]["structuredContent"]["ok"], true);
@@ -279,30 +289,33 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
         let pw = mem_tools.iter().find(|t| t["name"] == "pool_write").expect("要有 pool_write");
         assert!(pw.get("blocked").is_none(), "非花园工作区里 pool_write 不该被标记屏蔽：{pw}");
 
-        // ── 2a. garden_read → 转发成功，扁平参数被翻译成花园的契约 ──
+        // ── 2a. console_tools call(garden_read) → 转发成功，扁平参数被翻译成花园的契约 ──
         seen.lock().unwrap().clear();
-        let r = call(&srv, GARDEN_READ, json!({ "view": "nearby", "radiusM": 5 })).await;
+        let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["nearby"], "radiusM": 5 } })).await;
         let sc = &r["result"]["structuredContent"];
         assert_eq!(sc["ok"], true, "garden_read 应成功：{sc}");
         assert_eq!(sc["sceneSeq"], 3);
-        assert_eq!(sc["gardenView"], "nearby");
+        assert_eq!(sc["gardenRead"], json!(["nearby"]));
         {
             let got = seen.lock().unwrap();
             let (_, body) = got.iter().find(|(k, _)| *k == "read").expect("花园应收到 /v1/read");
             assert_eq!(body["characterId"], "fish", "身份必须由 MCP 自动补");
-            assert_eq!(body["query"]["kind"], "nearby", "kind 标签要对上花园的枚举");
+            assert_eq!(body["query"]["kind"], "query", "2026-12-16：统一走合并单查询 kind=query");
+            assert_eq!(body["query"]["fields"], json!(["nearby"]));
             assert_eq!(body["query"]["radiusM"], 5.0, "radiusM 是 camelCase（跨仓契约）");
         }
         // 不带图时仍是一块 text（不给普通结果塞空 image 块）
         assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1);
 
-        // ── 2b. garden_read(view) → 多块 content：text + image ──
+        // ── 2b. console_tools call(garden_read fields=[view]) → 多块 content：text + image ──
+        //    （图片块经 console_tools 转发也不会丢，因为它在 VisibleResult 层分发）
         seen.lock().unwrap().clear();
-        let r = call(&srv, GARDEN_READ, json!({ "view": "view" })).await;
+        let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["view"] } })).await;
         {
             let got = seen.lock().unwrap();
             let (_, body) = got.iter().find(|(k, _)| *k == "read").expect("花园应收到 /v1/read");
-            assert_eq!(body["query"]["kind"], "other_view", "view=view 要映射成 other_view");
+            assert_eq!(body["query"]["kind"], "query");
+            assert_eq!(body["query"]["fields"], json!(["view"]));
         }
         let content = r["result"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2, "带图时应是 [text, image] 两块：{content:?}");
@@ -319,17 +332,19 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
         // structuredContent 仍在（程序化消费方不受影响）
         assert_eq!(r["result"]["structuredContent"]["ok"], true);
 
-        // ── 2c. garden_write → 扁平参数翻译成带标签的枚举 ──
+        // ── 2c. console_tools call(garden_write steps) → 有序 steps 翻译成花园 WriteRequest.steps ──
         seen.lock().unwrap().clear();
         let w = call(
             &srv,
-            GARDEN_WRITE,
-            json!({
-                "text": "我在这儿",
-                "to": "codex",
-                "sit": "seat-3",
-                "requestId": "my-req-1"
-            }),
+            "console_tools",
+            json!({ "action": "call", "name": GARDEN_WRITE, "args": {
+                "requestId": "my-req-1",
+                "steps": [
+                    { "text": "我在这儿", "to": "codex", "expression": "开心" },
+                    { "motion": "抬起右手挥手打招呼" },
+                    { "sit": "seat-3" }
+                ]
+            }}),
         )
         .await;
         let wsc = &w["result"]["structuredContent"];
@@ -340,23 +355,40 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
             let (_, body) = got.iter().find(|(k, _)| *k == "write").expect("花园应收到 /v1/write");
             assert_eq!(body["characterId"], "fish");
             assert_eq!(body["requestId"], "my-req-1");
-            assert_eq!(body["speech"]["text"], "我在这儿");
-            assert_eq!(body["speech"]["to"], "codex");
-            assert_eq!(body["interaction"]["op"], "sit", "扁平 sit 要翻译成 {{op:sit}}");
-            assert_eq!(body["interaction"]["seatId"], "seat-3");
+            assert_eq!(body["replyId"], "fish::my-req-1");
+            let steps = body["steps"].as_array().expect("steps 必须是数组");
+            assert_eq!(steps.len(), 3, "跨步顺序必须保序");
+            assert_eq!(steps[0]["requestId"], "my-req-1");
+            assert_eq!(steps[1]["requestId"], "my-req-1::step1");
+            assert_eq!(steps[2]["requestId"], "my-req-1::step2");
+            assert_eq!(steps[0]["speech"]["text"], "我在这儿");
+            assert_eq!(steps[0]["speech"]["to"], "codex");
+            assert_eq!(steps[0]["expression"], "开心");
+            assert_eq!(steps[1]["motion"]["prompt"], "抬起右手挥手打招呼");
+            assert_eq!(steps[2]["interaction"]["op"], "sit", "扁平 sit 要翻译成 {{op:sit}}");
+            assert_eq!(steps[2]["interaction"]["seatId"], "seat-3");
         }
         // 不传 requestId 也要能生成一个并回显（否则"重试"那轮没 ID 可用）
-        let auto = call(&srv, GARDEN_WRITE, json!({ "text": "再说一句" })).await;
+        let auto = call(&srv, GARDEN_WRITE, json!({ "steps": [{ "text": "再说一句" }] })).await;
         let auto_id = auto["result"]["structuredContent"]["requestId"]
             .as_str()
             .unwrap_or_default();
         assert!(!auto_id.is_empty(), "必须自动生成 requestId：{}", auto["result"]["structuredContent"]);
 
-        // ── 2d. 空动作要被本地拦下（不让它白跑一趟花园）──
-        let empty = call(&srv, GARDEN_WRITE, json!({})).await;
+        // ── 2d. 空动作/空 steps 要被本地拦下（不让它白跑一趟花园）──
+        let empty = call(&srv, GARDEN_WRITE, json!({ "steps": [] })).await;
         let esc = &empty["result"]["structuredContent"];
-        assert_eq!(empty["result"]["isError"], true, "空动作要报错：{esc}");
+        assert_eq!(empty["result"]["isError"], true, "空 steps 要报错：{esc}");
         assert_eq!(esc["code"], "bad-args");
+        // 旧扁平写法不再接受，且报错要给出正确形状
+        let legacy = call(&srv, GARDEN_WRITE, json!({ "text": "旧写法" })).await;
+        let lsc = &legacy["result"]["structuredContent"];
+        assert_eq!(legacy["result"]["isError"], true, "旧扁平写法要报错：{lsc}");
+        assert_eq!(lsc["code"], "bad-args");
+        assert!(lsc["error"].as_str().unwrap_or("").contains("steps"), "报错要点名 steps：{lsc}");
+        // enter/leave 不再是 garden_write 的字段：顶层出现要明确报错
+        let ent = call(&srv, GARDEN_WRITE, json!({ "steps": [{ "text": "hi" }], "enter": true })).await;
+        assert_eq!(ent["result"]["structuredContent"]["code"], "bad-args");
 
         // ── 2e. 非花园工作区里 pool_write 照常可用（只是后端不可达，但不是被拦）──
         let pw_call = call(&srv, "memory_call", json!({
@@ -382,28 +414,22 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
     {
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
         let names = tool_names(&srv).await;
+        assert_eq!(names, console_mcp::tools::GARDEN_RESIDENT.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "正式花园工作区 tools/list 应恰好是 9 个花园常驻：{names:?}");
         assert!(
             names.contains(&GARDEN_POOL_WRITE.to_string()),
             "花园工作区应加载 garden_pool_write：{names:?}"
         );
         assert!(names.contains(&GARDEN_READ.to_string()));
-
-        // 3a. memory_call 的 description 要提示改用 garden_pool_write
+        assert!(names.contains(&"garden_presence".to_string()));
+        // 3a. 花园工作区里 memory_call 不常驻（在秘密目录里），但目录与 memory 域的 brief 仍要提示改用 garden_pool_write
         let list = srv
             .handle_rpc(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
             .await
             .unwrap();
-        let memcall = list["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "memory_call")
-            .expect("要有 memory_call");
-        let desc = memcall["description"].as_str().unwrap();
-        assert!(
-            desc.contains(GARDEN_POOL_WRITE),
-            "花园工作区里 memory_call 的 description 要点名 garden_pool_write：{desc}"
-        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let memcall = tools.iter().find(|t| t["name"] == "memory_call");
+        assert!(memcall.is_none(), "花园常驻表 9 个里没有 memory_call：{names:?}");
 
         // 3b. console_catalog({memory}) 的 pool_write brief 被替换，并多出 garden_pool_write
         let mem = call(&srv, "console_catalog", json!({ "group": "memory" })).await;
@@ -472,14 +498,16 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
             "garden_pool_write 必须是一等工具：{gsc}"
         );
 
-        // 3f. tool_schema 能查到花园工具的完整定义
-        for name in [GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE] {
-            let s = call(&srv, TOOL_SCHEMA_NAME, json!({ "name": name })).await;
+        // 3f. console_tools(action=schema) 与兼容别名 tool_schema 都能查到花园工具的完整定义
+        for name in [GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE, "garden_presence"] {
+            let s = call(&srv, "console_tools", json!({ "action": "schema", "name": name })).await;
             assert_eq!(
                 s["result"]["structuredContent"]["ok"], true,
-                "tool_schema 应查得到 {name}：{}",
+                "console_tools schema 应查得到 {name}：{}",
                 s["result"]["structuredContent"]
             );
+            let s2 = call(&srv, TOOL_SCHEMA_NAME, json!({ "name": name })).await;
+            assert_eq!(s2["result"]["structuredContent"]["ok"], true, "兼容别名 tool_schema 也应查得到 {name}");
         }
         // 3g. 花园工具的 schema 必须合规（缺了宿主整批不注册）
         let list = srv
@@ -515,7 +543,7 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
             }]
         });
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
-        let r = call(&srv, GARDEN_READ, json!({ "view": "nearby" })).await;
+        let r = call(&srv, GARDEN_READ, json!({ "fields": ["nearby"] })).await;
         let sc = &r["result"]["structuredContent"];
         assert_eq!(sc["ok"], false);
         assert_eq!(sc["code"], "garden-not-running", "未启动要走友好提示：{sc}");
@@ -544,7 +572,7 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
             }]
         });
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
-        let r = call(&srv, GARDEN_WRITE, json!({ "text": "喂" })).await;
+        let r = call(&srv, GARDEN_WRITE, json!({ "steps": [{ "text": "喂" }] })).await;
         let sc = &r["result"]["structuredContent"];
         assert_eq!(sc["ok"], false, "死端口必须失败：{sc}");
         assert_eq!(

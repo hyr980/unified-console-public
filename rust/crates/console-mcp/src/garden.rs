@@ -185,6 +185,13 @@ pub struct GardenCtx {
     /// 判定会被 `tools/list`、`console_catalog`、dispatch 多处调用，
     /// 每次重读一遍既浪费又可能出现「同一个请求里前后判定不一致」。
     pub current_workspace: String,
+    /// 是否「借绑放行」：已装扩展，且本 agent 有 `purpose="garden"` 绑定指向当前工作区
+    /// （测试工作区用，见任务 1 第 4 条）。由 `McpServer::garden_ctx` 在扫盘后补上。
+    ///
+    /// ⚠️ 与 `in_garden_workspace()` 的区别：借绑只放行 `garden_presence/read/write`
+    ///    常驻，**不**替换 `pool_write` 为 `garden_pool_write`（那条严格只在正式
+    ///    花园工作区 `extensions/vr-garden/workspace` 生效）。
+    pub garden_bound: bool,
     /// 这次扫描用的扫描根（排障用：「我放了目录为什么没显示」）。
     pub roots: Vec<PathBuf>,
 }
@@ -197,6 +204,7 @@ impl GardenCtx {
             ext_dir: None,
             workspace: None,
             current_workspace: current_workspace(),
+            garden_bound: false,
             roots: Vec::new(),
         }
     }
@@ -211,6 +219,7 @@ impl GardenCtx {
             ext_dir: Some(ext_dir),
             workspace: Some(workspace),
             current_workspace: marker_workspace.into(),
+            garden_bound: false,
             roots: Vec::new(),
         }
     }
@@ -324,6 +333,7 @@ pub fn scan_roots(roots: &[PathBuf]) -> GardenCtx {
                 workspace: Some(dir.join(workspace_rel)),
                 ext_dir: Some(dir),
                 current_workspace: current,
+                garden_bound: false,
                 roots: roots.to_vec(),
             };
         }
@@ -333,6 +343,7 @@ pub fn scan_roots(roots: &[PathBuf]) -> GardenCtx {
         ext_dir: None,
         workspace: None,
         current_workspace: current,
+        garden_bound: false,
         roots: roots.to_vec(),
     }
 }
@@ -487,15 +498,34 @@ fn collect_from(node: &Value, out: &mut Vec<ImageBlock>) {
         }
     }
 
-    // 3) `images: [...]`
-    if let Some(arr) = map.get("images").and_then(Value::as_array) {
-        for item in arr {
-            match item {
-                Value::String(s) => push_b64(s, None, out),
-                Value::Object(o) => push_object(o, out),
-                _ => {}
+    // 2.5) 合并单查询（2026-12-16）回包里的组合图：`images` 可能是数组，
+    //      也可能是 `{ "view": {data,mimeType}, "map": {…}, "board": {…} }` 这样的命名对象。
+    match map.get("images") {
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                match item {
+                    Value::String(s) => push_b64(s, None, out),
+                    Value::Object(o) => push_object(o, out),
+                    _ => {}
+                }
             }
         }
+        Some(Value::Object(named)) => {
+            // 单图对象（带 data/base64/b64/content）还是「按名字命名的多图」？
+            let is_single = named.get("data").or_else(|| named.get("base64")).is_some();
+            if is_single {
+                push_object(named, out);
+            } else {
+                for (_, item) in named {
+                    match item {
+                        Value::String(s) => push_b64(s, None, out),
+                        Value::Object(o) => push_object(o, out),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

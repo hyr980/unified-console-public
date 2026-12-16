@@ -1,7 +1,7 @@
 use console_bili::http_api::{build_router as build_bili, BiliState};
 use console_douyin::http_api::{build_router as build_douyin, DouyinState};
 use console_mcp::server::McpServer;
-use console_mcp::tools::{RESIDENT_TOOLS, TOOL_SCHEMA_NAME, VISIBLE_CORE_ORDER};
+use console_mcp::tools::{ORDINARY_RESIDENT, VISIBLE_CORE_ORDER};
 use console_memory::db::MemoryPaths;
 use console_memory::http_api::{build_router as build_memory, MemoryState};
 use console_office::bridge::OfficeBridge;
@@ -81,49 +81,33 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
 
     let mcp_fish = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
 
-    // 1. 瘦目录：前 N 个名字与顺序不变（保持稳定），末尾多一个 tool_schema。
-    //    ⚠️ 2026-12-09 改判据：原先断言「必须恰好那 16 个」是 Node 时代的 prompt-cache 契约；
-    //    现在 UC 自己出瘦目录（不依赖宿主插件），tool_schema 是瘦目录的配套查询工具。
-    //    N = VISIBLE_CORE_ORDER.len()（随板块增加而变：加了 git_call / git_ops 后是 18）。
+    // 1. 任务 1（2026-12-16）：三端统一真懒加载——tools/list 只列 10 个常驻工具（完整 schema）。
     let list1 = mcp_fish.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
     let tools1 = list1["result"]["tools"].as_array().unwrap();
     let names1: Vec<&str> = tools1.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(&names1[..VISIBLE_CORE_ORDER.len()], VISIBLE_CORE_ORDER, "常驻工具的顺序变了");
-    assert_eq!(names1[VISIBLE_CORE_ORDER.len()], TOOL_SCHEMA_NAME, "tool_schema 应该在最后一个");
-    assert_eq!(names1.len(), VISIBLE_CORE_ORDER.len() + 1, "tools/list 只应多出 tool_schema 一个");
-    // Git 板块的两个入口在（第一版只读）
-    assert!(names1.contains(&"git_call"), "缺 git_call");
-    assert!(names1.contains(&"git_ops"), "缺 git_ops");
-
-    // 1b. **协议合规**：每一项都必须有合法 inputSchema（缺了宿主整批不注册，2026-12-09 回归）。
-    //     驻留工具的参数带 description；非驻留的 schema 合法但参数只有 name/type。
+    assert_eq!(names1, ORDINARY_RESIDENT, "普通工作区常驻表应是这 10 个（顺序稳定）");
+    assert_eq!(names1.len(), 10);
+    for banned in ["bili_call", "bili_ops", "douyin_call", "douyin_ops", "git_call", "git_ops", "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write", "garden_presence"] {
+        assert!(!names1.contains(&banned), "{banned} 不该再出现在 tools/list：{names1:?}");
+    }
+    // 常驻工具全部带完整 schema（不再 slim）
     for t in tools1 {
         let name = t["name"].as_str().unwrap();
-        assert_eq!(
-            t["inputSchema"]["type"], "object",
-            "{name} 的 inputSchema.type 必须是 object（缺了宿主整批不注册）"
-        );
+        assert_eq!(t["inputSchema"]["type"], "object", "{name} 的 inputSchema.type 必须是 object");
         assert!(t["inputSchema"]["properties"].is_object(), "{name} 缺 properties");
         assert!(t["inputSchema"]["required"].is_array(), "{name} 缺 required");
-        assert!(t["description"].is_string(), "{name} 缺 description");
+        assert!(t["description"].as_str().map(|s| !s.is_empty()).unwrap_or(false), "{name} 缺 description");
+        assert!(t.get("slim").is_none(), "常驻工具 {name} 不该标 slim");
         let props = t["inputSchema"]["properties"].as_object().unwrap();
-        if RESIDENT_TOOLS.contains(&name) {
-            assert!(
-                props.is_empty() || props.values().any(|p| p["description"].is_string()),
-                "驻留工具 {name} 应带完整参数说明"
-            );
-        } else {
-            for (k, p) in props {
-                assert!(
-                    p["description"].is_null(),
-                    "非驻留工具 {name} 的参数 {k} 不该带 description"
-                );
-            }
-            assert_eq!(t["slim"], true, "{name} 应标记 slim");
-        }
+        assert!(
+            props.is_empty() || props.values().any(|p| p["description"].is_string()),
+            "常驻工具 {name} 应带完整参数说明"
+        );
     }
+    // 旧 VISIBLE_CORE_ORDER 表仍在（供 console_catalog 等兼容用），但不再是 tools/list 的全集
+    assert!(VISIBLE_CORE_ORDER.contains(&"bili_call"));
 
-    // 1c. tool_schema 能按需查到非驻留工具的完整 schema（瘦目录没把信息弄丢）。
+    // 1a. tool_schema 兼容别名：旧名直调仍能查到隐藏工具的完整 schema。
     let sch = mcp_fish
         .handle_rpc(&json!({
             "jsonrpc": "2.0", "id": 11, "method": "tools/call",
@@ -135,29 +119,75 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(sch_sc["ok"], true);
     assert_eq!(sch_sc["resident"], false);
     assert_eq!(sch_sc["tool"]["name"], "bili_call");
-    assert!(sch_sc["tool"]["inputSchema"]["properties"]["op"].is_object(), "bili_call 的 op 参数没查到");
+    assert!(sch_sc["tool"]["inputSchema"]["properties"]["op"].is_object());
 
-    // 1d. tool_schema 不传 name 时列出全部工具名 + 是否驻留。
-    let all = mcp_fish
+    // 1b. console_tools 统一入口：list / schema / call
+    let ct_list = mcp_fish
         .handle_rpc(&json!({
             "jsonrpc": "2.0", "id": 12, "method": "tools/call",
-            "params": { "name": "tool_schema", "arguments": {} }
+            "params": { "name": "console_tools", "arguments": { "action": "list" } }
         }))
         .await
         .unwrap();
-    let all_sc = &all["result"]["structuredContent"];
-    assert!(all_sc["tools"].as_array().unwrap().iter().any(|t| t["name"] == "tool_schema" && t["resident"] == true));
+    let ctl = &ct_list["result"]["structuredContent"];
+    assert_eq!(ctl["ok"], true);
+    let arr = ctl["tools"].as_array().unwrap();
+    assert!(arr.len() >= 20, "目录应列出全部可调用工具（含隐藏的）：{}", arr.len());
+    assert!(arr.iter().any(|e| e["name"] == "bili_call" && e["resident"] == false));
+    assert!(arr.iter().any(|e| e["name"] == "console_status" && e["resident"] == true));
+    assert!(arr.iter().any(|e| e["name"] == "console_tools" && e["resident"] == true));
 
-    // 1e. 查不存在的工具要报错，不能假装有。
-    let miss = mcp_fish
+    let ct_schema = mcp_fish
         .handle_rpc(&json!({
             "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-            "params": { "name": "tool_schema", "arguments": { "name": "no_such_tool" } }
+            "params": { "name": "console_tools", "arguments": { "action": "schema", "name": "douyin_call" } }
+        }))
+        .await
+        .unwrap();
+    let cts = &ct_schema["result"]["structuredContent"];
+    assert_eq!(cts["ok"], true);
+    assert_eq!(cts["tool"]["name"], "douyin_call");
+    assert!(cts["tool"]["inputSchema"]["properties"]["op"].is_object());
+
+    let ct_call = mcp_fish
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": { "name": "console_tools", "arguments": { "action": "call", "name": "now", "args": {} } }
+        }))
+        .await
+        .unwrap();
+    let ctc = &ct_call["result"]["structuredContent"];
+    assert_eq!(ctc["ok"], true);
+    assert!(ctc["iso"].is_string(), "console_tools call 应转发到 now：{ctc}");
+
+    // 1c. 未知工具/未知 action 要报错，不能假装有。
+    let miss = mcp_fish
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": { "name": "console_tools", "arguments": { "action": "schema", "name": "no_such_tool" } }
         }))
         .await
         .unwrap();
     assert_eq!(miss["result"]["structuredContent"]["ok"], false);
     assert_eq!(miss["result"]["structuredContent"]["code"], "unknown-tool");
+    let badact = mcp_fish
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+            "params": { "name": "console_tools", "arguments": { "action": "explode" } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(badact["result"]["structuredContent"]["code"], "bad-args");
+    // 旧的 tool_schema（不传 name）兼容：仍返回工具清单
+    let all = mcp_fish
+        .handle_rpc(&json!({
+            "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+            "params": { "name": "tool_schema", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    let all_sc = &all["result"]["structuredContent"];
+    assert!(all_sc["tools"].as_array().unwrap().iter().any(|t| t["name"] == "console_status" && t["resident"] == true));
 
     // 2. Unknown tool returns JSON-RPC error -32602 (matching control/mcp.mjs:2047)
     let unk = mcp_fish

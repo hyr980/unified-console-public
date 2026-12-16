@@ -64,6 +64,7 @@ pub fn is_known_tool(name: &str) -> bool {
         || CATALOG_CONSOLE_NAMES.contains(&name)
         || CATALOG_OFFICE_NAMES.contains(&name)
         || name == TOOL_SCHEMA_NAME
+        || name == CONSOLE_TOOLS
 }
 
 /// ⚠️ 2026-12-09 新增：瘦目录机制。
@@ -83,108 +84,70 @@ pub fn is_known_tool(name: &str) -> bool {
 /// 加常驻工具不会再「破缓存头」—— 顺序仍然保持稳定，但不再是不可变契约。
 pub const TOOL_SCHEMA_NAME: &str = "tool_schema";
 
-/// `tools/list` 里直接带完整 schema 的工具（不折叠）。
+/// 统一懒加载入口的工具名（任务 1，2026-12-16）。
+pub const CONSOLE_TOOLS: &str = "console_tools";
+
+/// 普通工作区的常驻表（10 个，完整 schema，顺序稳定）。
 ///
-/// 判据（老大 2026-12-09 定）：**常用的**、以及**拿来检索工具的工具**不折叠。
-/// 其余（bili/douyin 那套低频 op 入口等）只给一句话，参数细节走 `tool_schema`。
-///
-/// 保持完整 schema 的代价是每轮多占一点上下文；收益是省掉一次往返。
-/// 这几个都是每轮真会调的，所以划算。
-pub const RESIDENT_TOOLS: &[&str] = &[
-    // 开场必调的一对
+/// 低频工具（bili_* / douyin_* / git_* / office_tools / now / tool_schema /
+/// console_catalog / 非花园工作区的 garden_*）都不再出现在 `tools/list`，
+/// 统一经 [`CONSOLE_TOOLS`] 的 `action=list|schema|call` 发现并调用。
+pub const ORDINARY_RESIDENT: &[&str] = &[
     "console_status",
     "console_whoami",
-    // 记忆库主路径
+    "console_register_session",
+    "console_bind_session",
     "memory_search",
     "memory_get",
     "memory_write",
     "memory_call",
-    // 办公室主路径
     "office_call",
-    // 检索工具的工具：查目录 / 查 schema / 查 op 清单 / 读时间
-    "console_catalog",
-    "tool_schema",
-    "office_tools",
-    "bili_ops",
-    "douyin_ops",
-    "now",
+    CONSOLE_TOOLS,
 ];
 
-/// `tools/list` 里给非驻留工具的一句话摘要。
-///
-/// 只取到第一个**句号**为止；分号不算句末 —— 原先把分号也当结束符，
-/// `bili_call` 的摘要会停在「…清单见 bili_ops；」这种半句上，读起来像被截断。
-/// 宁可多留半句，也不要给一句说一半的话。
+/// 正式花园工作区（`extensions/vr-garden/workspace`）的常驻表（9 个，完整 schema）。
+pub const GARDEN_RESIDENT: &[&str] = &[
+    "garden_presence",
+    "garden_read",
+    "garden_write",
+    "garden_pool_write",
+    "console_whoami",
+    "console_bind_session",
+    "memory_search",
+    "memory_get",
+    CONSOLE_TOOLS,
+];
+
+/// 测试工作区借绑（`purpose="garden"` 绑定指向当前工作区）时额外常驻的花园工具。
+/// 注意：借绑**不**屏蔽普通 `pool_write`，也**不**加载 `garden_pool_write`——
+/// 那两项只在正式花园工作区生效，避免影响开发工作区写记忆。
+pub const GARDEN_BORROWED_EXTRA: &[&str] = &["garden_presence", "garden_read", "garden_write"];
+
+/// 当前花园上下文下的常驻工具名（按展示顺序）。
+pub fn resident_names_for(garden: &GardenCtx) -> Vec<&'static str> {
+    if garden.in_garden_workspace() {
+        return GARDEN_RESIDENT.to_vec();
+    }
+    if garden.installed && garden.garden_bound {
+        let mut v = ORDINARY_RESIDENT.to_vec();
+        v.extend_from_slice(GARDEN_BORROWED_EXTRA);
+        return v;
+    }
+    ORDINARY_RESIDENT.to_vec()
+}
+
+/// 某工具名在当前花园上下文下是否常驻（带完整 schema 出现在 `tools/list`）。
+pub fn is_resident_for(name: &str, garden: &GardenCtx) -> bool {
+    resident_names_for(garden).contains(&name)
+}
+
+/// 工具描述的一句话摘要（到第一个句号为止），供 `console_tools(action="list")` 目录用。
 fn brief_of(desc: &str) -> String {
     let end = desc
         .find('。')
         .map(|i| i + '。'.len_utf8())
         .unwrap_or(desc.len());
     desc[..end].trim().to_string()
-}
-
-/// 把一个工具定义压成目录级：保留 name、一句话、参数名与必填项。
-///
-/// ⚠️ 2026-12-09 修（Dot 查出的回归）：`inputSchema` **必须给**，不能省。
-/// MCP 协议要求 `tools/list` 每一项都有合法 `inputSchema`，DSH 会先校验整份工具表，
-/// 一条不合格就**整批不注册** —— 我第一版让 4 个非驻留工具不带 schema，
-/// 结果 UC 全部工具在宿主里消失了（`mcp__unified-console-v4__*` 一个都没有）。
-/// 「手喂 JSON 有回复」只证明 stdio 通，不证明工具表合规。
-///
-/// 所以瘦的只是**内容**不是**结构**：schema 仍然合法（`type: object`），
-/// 但每个参数只留名字和类型，不带 description 长文；完整说明走 `tool_schema({name})`。
-fn slim_tool(def: &Value) -> Value {
-    let name = def.get("name").cloned().unwrap_or(Value::Null);
-    let desc = def.get("description").and_then(|v| v.as_str()).unwrap_or("");
-    let schema = def.get("inputSchema");
-    let required: Vec<Value> = schema
-        .and_then(|s| s.get("required"))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    // 每个参数只留 name + type（外加 enum 这类取值约束），不带 description。
-    // 这样模型能照着调，但看不到长篇说明 —— 说明在 tool_schema 里。
-    let mut props = serde_json::Map::new();
-    if let Some(src) = schema.and_then(|s| s.get("properties")).and_then(|v| v.as_object()) {
-        for (k, v) in src {
-            let mut slim = serde_json::Map::new();
-            for key in ["type", "enum", "items"] {
-                if let Some(val) = v.get(key) {
-                    slim.insert(key.to_string(), val.clone());
-                }
-            }
-            if slim.is_empty() {
-                slim.insert("type".to_string(), json!("string"));
-            }
-            props.insert(k.clone(), Value::Object(slim));
-        }
-    }
-
-    // 先把参数名列出来（props 下面还要用，不能在 json! 里被 move）
-    let param_names: Vec<Value> = props.keys().map(|k| Value::String(k.clone())).collect();
-    let brief = brief_of(desc);
-
-    // ⚠️ 字段别重复：description / brief / schemaOnDemand 三处都在写同一句摘要和同一个工具名，
-    // 瘦目录因此比完整目录还大（实测 7011 > 6436）。协议只要求 name + description + inputSchema，
-    // 摘要已经在 description 里，`params` 也跟 properties 的键重复 —— 只留必要字段。
-    json!({
-        "name": name,
-        "description": format!(
-            "{}（完整参数说明：{}({{name:\"{}\"}})）",
-            brief,
-            TOOL_SCHEMA_NAME,
-            name.as_str().unwrap_or("")
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": Value::Object(props),
-            "required": required,
-        },
-        // 供程序化判断「这个工具的详情在别处」，模型读 description 就够了
-        "slim": true,
-        "params": param_names,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +158,8 @@ fn slim_tool(def: &Value) -> Value {
 pub const GARDEN_READ: &str = "garden_read";
 /// 写花园的工具名。
 pub const GARDEN_WRITE: &str = "garden_write";
+/// 进/退场独立工具（2026-12-16 从 `garden_write` 剥离）。
+pub const GARDEN_PRESENCE: &str = "garden_presence";
 /// 花园工作区专用收尾工具名。
 ///
 /// ⚠️ 这个名字是**跨仓契约**：`host/plugin/lib/reminder.js` 的
@@ -203,131 +168,143 @@ pub const GARDEN_WRITE: &str = "garden_write";
 /// 改名字必须同时改那两处，否则提醒会指向一个不存在的工具。
 pub const GARDEN_POOL_WRITE: &str = "garden_pool_write";
 
-/// 三个花园工具（`tools/list` 里是否出现由 [`GardenCtx`] 决定）。
-pub const GARDEN_TOOL_NAMES: &[&str] = &[GARDEN_READ, GARDEN_WRITE, GARDEN_POOL_WRITE];
+/// 四个花园工具（`tools/list` 里是否出现由 [`GardenCtx`] 决定）。
+pub const GARDEN_TOOL_NAMES: &[&str] = &[GARDEN_READ, GARDEN_WRITE, GARDEN_PRESENCE, GARDEN_POOL_WRITE];
 
-/// 花园工具定义（`garden_read`）。
+/// `garden_read` 的 `fields` 可选项。顺序即展示顺序。
+pub const GARDEN_READ_FIELDS: &[&str] = &[
+    "nearby", "places", "seats", "interactables", "history", "motion_index", "view", "board", "map", "cards",
+];
+
+/// 花园工具定义（`garden_read`，2026-12-16 改为合并单查询）。
 ///
-/// 参数按 `extensions/vr-garden/console-garden/src/http/tools.rs` 的**扁平契约**给：
-/// 花园那边收的是 `ReadRequest { characterId, query }`，其中 `query` 是个带
-/// `kind` 标签的枚举。这里把它拍平成一层 —— Agent 只填 `view` 和几个可选参数，
-/// `characterId` 由 MCP 用 `agent_id` 自动补，`kind` 由 `view` 映射过去。
-///
-/// 为什么要"扁平"：模型每次调用都要现编 JSON，多一层嵌套就多一处编错。
-/// 蓝图 §三.4 与三方拓扑 §4.1 都写了「插件自动补全机器字段」这条。
+/// 不传 `fields`：花园一次性返回默认全套文本现场（nearby / places / seats /
+/// interactables / history / motion_index / board 摘要 / cards）。
+/// 传 `fields`：按需一次取回指定的一项或多项（图片类 `view`/`map`/`board` 放数组里即可）。
 fn garden_read_def() -> Value {
     json!({
         "name": GARDEN_READ,
-        "description": "读 VR 花园现场（附近的人 / 历史 / 动作索引 / 当前视角截图 / 画板 / 地图 / 牌桌）。view=view、board、map 时可能会当轮直接返回图片内容块。",
+        "description": "读 VR 花园现场。不传 fields 一次返回默认全套文本现场（自己与在场的人、建筑地点与 30 个座位及占座、近期历史、动作索引、画板摘要、牌桌）；传 fields 按需取指定项，一次调用全带回（view/map/board 可能当轮返回图片内容块）。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "view": {
-                    "type": "string",
-                    "enum": ["nearby", "places", "interactables", "history", "motion_index", "view", "board", "map", "cards"],
-                    // ⚠️ 这里**只写一句人话**，不写玩法规则。理由两条：
-                    //    ① 会话中途改工具描述会让三家宿主的 KV Cache 整段失效；
-                    //    ② 规则写在 schema 里，每次 `tools/list` 都要为它付 token。
-                    //    牌桌怎么打、牌面码长什么样，属于花园自己该讲的事，MCP 只报"有什么可读"。
-                    "description": "读什么：nearby=附近的人（默认）；places=已知地点；interactables=交互点；history=我能感知到的历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；cards 看牌桌状态；map 看俯视网格图（可能回图）"
+                "fields": {
+                    "type": "array",
+                    "items": { "type": "string", "enum": ["nearby", "places", "seats", "interactables", "history", "motion_index", "view", "board", "map", "cards"] },
+                    "description": "可选：要读的项（可多项，一次全带回）。nearby=自己与在场的人（位置/朝向/姿态/距离）；places=建筑地点（来自 scene-map）；seats=30 个座位及占座状态；interactables=可交互点（座位等）；history=我能感知到的近期历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；map=俯视网格图（可能回图）；cards=牌桌状态。不传=默认全套文本现场。"
                 },
-                "radiusM": { "type": "number", "description": "view=nearby 时的半径（米），默认 15" },
-                "limit": { "type": "number", "description": "view=history/places/motion_index 时的条数上限" },
-                "sinceSeq": { "type": "number", "description": "view=history 时只要这个序号之后的" },
-                "query": { "type": "string", "description": "view=motion_index 的动作词过滤" }
+                "radiusM": { "type": "number", "description": "nearby 的半径（米），默认 30（想只看近处可传 15）" },
+                "limit": { "type": "number", "description": "history/places/motion_index 的条数上限；historyLimit 未给时也作历史条数" },
+                "historyLimit": { "type": "number", "description": "history 的条数，默认 10" },
+                "sinceSeq": { "type": "number", "description": "history 时只要这个序号之后的" },
+                "query": { "type": "string", "description": "motion_index 的动作词过滤" }
             },
             "required": []
         }
     })
 }
 
-/// 花园工具定义（`garden_write`）。
+/// 花园工具定义（`garden_presence`，2026-12-16 新增）。
+fn garden_presence_def() -> Value {
+    json!({
+        "name": GARDEN_PRESENCE,
+        "description": "VR 花园进/退场（独立工具）。enter 要求该角色有 purpose=garden 的会话绑定；不等同于说话或动作，只改在场状态。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["enter", "leave"], "description": "enter=进场；leave=退场" },
+                "requestId": { "type": "string", "description": "可选幂等键；重试请沿用同一个" }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+/// `garden_write` 的单个步骤定义（`steps` 数组的元素）。
 ///
-/// 同样是扁平契约：一次调用把这一轮想做的**所有**事打包提交（说 + 动 + 表情 +
-/// 移动 + 交互），花园那边分配同一个 `replyId` 分轨执行，毫秒级返回 `accepted`。
+/// 同一步内给多个字段＝并发执行；跨步按数组顺序在 VR 里依次执行。
+/// 新一次同角色 `garden_write` 会覆盖取消该角色尚未开始的旧排队步骤。
+fn garden_step_properties() -> Value {
+    json!({
+        "text": { "type": "string", "description": "要说的话：直接喂给本地 MOSS-TTS 的自然口语。不要写 Markdown、列表或括号舞台说明。" },
+        "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
+        "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
+        "motion": { "type": "string", "description": "动作描述：直接喂给本地 Kimodo-SOMA 的具体可见肢体动作（如「抬起右手挥手打招呼」）。花园先查动作索引，没有才生成" },
+        "expression": {
+            "type": "string",
+            "description": "表情名（只能填枚举里的值）。可选：happy 开心 / angry 生气 / sad 难过 / surprised 惊讶 / relaxed 放松 / wink_left 左眼眨 / wink_right 右眼眨 / 白眼 / 发呆 / 嫌弃 / 得意 / 疑惑 / 无语 / reset。reset 复位表情（清除当前表情）；自然眨眼由 Unity 自动驱动，无需也不要手动填 blink。",
+            "enum": [
+                "happy", "angry", "sad", "surprised", "relaxed",
+                "wink_left", "wink_right",
+                "白眼", "发呆", "嫌弃", "得意", "疑惑", "无语",
+                "reset"
+            ]
+        },
+        "moveTo": {
+            "type": "object",
+            "description": "走到某个坐标 {x,y,z}",
+            "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" } }
+        },
+        "follow": { "type": "boolean", "description": "true=跟随玩家，false=停止跟随" },
+        "lookAt": { "type": "string", "description": "看向某个角色 id 或点名物" },
+        "sit": { "type": "string", "description": "坐到某个座位 id" },
+        "stand": { "type": "boolean", "description": "true=站起来" },
+        "touch": { "type": "string", "description": "碰某个角色 id（会唤醒对方）" },
+        "stopSpeech": { "type": "string", "description": "停播：填要停的 replyId，或填 \"current\" 停当前在播的那条" },
+        "board": {
+            "type": "object",
+            "description": "画板写入（整块覆盖，不是增量）。只想更新矢量就把 image 留空 —— 那时旧图会被清掉，避免图和 svg 对不上。",
+            "properties": {
+                "svg": { "type": "string", "description": "画板矢量源码（正本，可编辑）" },
+                "summary": { "type": "string", "description": "一句话说明画着什么；不填由后端按 svg 长度给默认描述" },
+                "image": {
+                    "type": "object",
+                    "description": "预览位图（可选，必须 data 与 mimeType 成对）",
+                    "properties": {
+                        "data": { "type": "string", "description": "base64（不含 data: 前缀）" },
+                        "mimeType": { "type": "string", "description": "如 image/png、image/jpeg" }
+                    },
+                    "required": ["data", "mimeType"]
+                }
+            },
+            "required": ["svg"]
+        },
+        "cardAction": {
+            "type": "object",
+            "description": "牌桌动作：只传这一项也能成一次有效调用。动之前先 garden_read(fields:[cards]) 确认轮到自己、手上有哪些牌。",
+            "properties": {
+                "op": { "type": "string", "enum": ["bid", "rob", "pass_bid", "play", "pass"], "description": "bid=叫地主；rob=抢地主；pass_bid=不叫/不抢；play=出牌（要带 cards）；pass=不出" },
+                "cards": { "type": "array", "items": { "type": "string" }, "description": "只在 op=play 时给，例如 [\"3S\",\"10H\"]；其它 op 带它会被拒" }
+            },
+            "required": ["op"]
+        }
+    })
+}
+
+/// 花园工具定义（`garden_write`，2026-12-16 改为 steps 有序数组）。
 ///
-/// ⚠️ `requestId` 的用法必须写清：花园按 `(场景, 调用方, requestId)` 去重，
-/// **重试要沿用同一个 ID**（换了就是两条指令，Unity 会把同一个动作演两遍）。
-/// 不传则由 MCP 生成一个带时间戳与随机数的 ID 并回显在结果里，
-/// 这样"失败重试"这一轮也有 ID 可用。
+/// 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。
+/// 同角色新 `garden_write` 覆盖取消该角色尚未开始的旧排队步骤；正在播的语音
+/// 除非显式 `stopSpeech` 否则自然播完。中途某一步失败则中止后续步骤并回报。
 fn garden_write_def() -> Value {
+    let step = json!({
+        "type": "object",
+        "properties": garden_step_properties()
+    });
     json!({
         "name": GARDEN_WRITE,
-        "description": "在 VR 花园里行动一次（说话 / 动作 / 表情 / 移动 / 坐下站起触碰进出场 / 打牌），可一次打包多件；身份由 MCP 自动补。",
+        "description": "在 VR 花园里行动。传 steps 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行；text 是直接喂给本地 MOSS-TTS 的自然口语（不要 Markdown 或舞台括号），motion 是直接喂给本地 Kimodo-SOMA 的具体可见肢体动作描述。新调用会覆盖取消自己尚未开始的旧排队步骤（在播的语音自然播完，除非 stopSpeech）；中途某步失败则中止后续步骤并回报原因。进/退场请用 garden_presence。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "requestId": { "type": "string", "description": "可选幂等键。重试请沿用同一个（换了会重复执行）；不传由 MCP 生成并在结果里回显" },
-                "text": { "type": "string", "description": "要说的话（走语音合成）" },
-                "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
-                "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
-                "motion": { "type": "string", "description": "动作提示词（如「挥手」）。花园先查动作索引，没有才生成" },
-                "expression": { "type": "string", "description": "表情名" },
-                "moveTo": {
-                    "type": "object",
-                    "description": "走到某个坐标 {x,y,z}",
-                    "properties": {
-                        "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" }
-                    }
-                },
-                "follow": { "type": "boolean", "description": "true=跟随玩家，false=停止跟随" },
-                "lookAt": { "type": "string", "description": "看向某个角色 id 或点名物" },
-                "sit": { "type": "string", "description": "坐到某个座位 id" },
-                "stand": { "type": "boolean", "description": "true=站起来" },
-                "touch": { "type": "string", "description": "碰某个角色 id" },
-                "enter": { "type": "boolean", "description": "true=进场（要求该角色有 purpose=garden 的会话绑定）" },
-                "leave": { "type": "boolean", "description": "true=离场" },
-                "stopSpeech": { "type": "string", "description": "停播：填要停的 replyId，或填 \"current\" 停当前在播的那条" },
-                // ⚠️ 2026-12-14（块 4）：画板写入参数。
-                //    不加这一项的话调用方**根本不知道能传**，而 MCP 侧原来也确实没实现它 ——
-                //    两边任何一个缺了，`garden_read(board)` 就永远读到空板。
-                "board": {
-                    "type": "object",
-                    "description": "画板写入（整块覆盖，不是增量）。只想更新矢量就把 image 留空 —— 那时旧图会被清掉，避免图和 svg 对不上。",
-                    "properties": {
-                        "svg": { "type": "string", "description": "画板矢量源码（正本，可编辑）" },
-                        "summary": { "type": "string", "description": "一句话说明画着什么；不填由后端按 svg 长度给默认描述" },
-                        "image": {
-                            "type": "object",
-                            "description": "预览位图（可选，必须 data 与 mimeType 成对）",
-                            "properties": {
-                                "data": { "type": "string", "description": "base64（不含 data: 前缀）" },
-                                "mimeType": { "type": "string", "description": "如 image/png、image/jpeg" }
-                            },
-                            "required": ["data", "mimeType"]
-                        }
-                    },
-                    "required": ["svg"]
-                },
-                // ⚠️ 2026-12-14（阶段 B）：牌桌动作。
-                //
-                // `op` 的值**故意用 snake_case 的 `pass_bid`**，与花园 `CardActionIntent`
-                // 的 serde 口径逐字一致 —— MCP 这边只校验、不改名。少一层
-                // `passBid ↔ pass_bid` 转换就少一处会漂的地方（那种漂不报错，
-                // 只会让「不抢地主」变成花园不认识的 op）。
-                //
-                // 描述只写形状 + "先读状态确认轮到自己"，**不写斗地主规则**：
-                // 规则进 schema 会让每次 `tools/list` 都为它付 token，
-                // 而且会话中途改描述会把三家宿主的 KV Cache 全打掉。
-                "cardAction": {
-                    "type": "object",
-                    "description": "牌桌动作：**只传这一项也能成一次有效调用**。动之前先 garden_read(cards) 确认轮到自己、手上有哪些牌。",
-                    "properties": {
-                        "op": {
-                            "type": "string",
-                            "enum": ["bid", "rob", "pass_bid", "play", "pass"],
-                            "description": "bid=叫地主；rob=抢地主；pass_bid=不叫/不抢；play=出牌（要带 cards）；pass=不出"
-                        },
-                        "cards": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "只在 op=play 时给，例如 [\"3S\",\"10H\"]；其它 op 带它会被拒（静默忽略会让你以为牌打出去了）"
-                        }
-                    },
-                    "required": ["op"]
+                "steps": {
+                    "type": "array",
+                    "description": "有序步骤列表，至少一步。每个元素是一个 step 对象，字段同下。",
+                    "items": step
                 }
             },
-            "required": []
+            "required": ["steps"]
         }
     })
 }
@@ -365,16 +342,46 @@ pub fn full_tool_def(agent_id: &str, data_root: &Path, name: &str) -> Option<Val
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
 }
 
-/// 花园上下文下的完整工具定义查询（`tool_schema` 走这条）。
+/// 花园上下文下的完整工具定义查询（`console_tools(action="schema")` 走这条）。
+///
+/// 查得到：全部可见工具（含隐藏的低频工具）+ 花园工具 + `tool_schema`（别名）+
+/// `console_tools` 自己；查不到 ⇒ `None`（调用方按 unknown-tool 处理）。
 pub fn full_tool_def_with_garden(
     agent_id: &str,
     data_root: &Path,
     garden: &GardenCtx,
     name: &str,
 ) -> Option<Value> {
+    if name == CONSOLE_TOOLS {
+        return Some(console_tools_def());
+    }
+    if name == TOOL_SCHEMA_NAME {
+        return Some(tool_schema_alias_def());
+    }
+    if name == GARDEN_POOL_WRITE && !garden.in_garden_workspace() {
+        return None;
+    }
+    if name == GARDEN_READ || name == GARDEN_WRITE || name == GARDEN_PRESENCE {
+        if !garden.installed {
+            return None;
+        }
+    }
     visible_tools_with_garden(agent_id, data_root, garden)
         .into_iter()
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// `tool_schema` 的等价定义（只作兼容别名，由 `console_tools(action="schema")` 取代）。
+fn tool_schema_alias_def() -> Value {
+    json!({
+        "name": TOOL_SCHEMA_NAME,
+        "description": "【兼容别名】等价于 console_tools({action:\"schema\", name})：查某个工具的完整参数 schema。",
+        "inputSchema": {
+            "type": "object",
+            "properties": { "name": { "type": "string", "description": "工具名" } },
+            "required": []
+        }
+    })
 }
 
 /// 花园上下文下的 `is_known_tool`。
@@ -390,7 +397,7 @@ pub fn is_known_tool_gated(name: &str, garden: &GardenCtx) -> bool {
     if !garden.installed {
         return false;
     }
-    if name == GARDEN_READ || name == GARDEN_WRITE {
+    if name == GARDEN_READ || name == GARDEN_WRITE || name == GARDEN_PRESENCE {
         return true;
     }
     // ⚠️ `garden_pool_write` 只在「已装 + 在花园工作区」时才是一等工具。
@@ -405,39 +412,55 @@ pub fn tools_list_response(agent_id: &str, data_root: &Path) -> Vec<Value> {
     tools_list_response_with_garden(agent_id, data_root, &GardenCtx::absent())
 }
 
-/// 花园上下文下的 `tools/list`。
+/// 2026-12-16（任务 1）：真懒加载的 `tools/list`。
+///
+/// 只列出 [`resident_names_for`] 的常驻工具，且全部给**完整 schema**（不再 slim）。
+/// 其余工具（bili_* / douyin_* / git_* / office_tools / now / tool_schema /
+/// console_catalog / 非花园工作区的 garden_*）不再出现在 `tools/list`，
+/// 改由统一入口 [`CONSOLE_TOOLS`] 的 `action=list|schema|call` 查询与调用。
 pub fn tools_list_response_with_garden(
     agent_id: &str,
     data_root: &Path,
     garden: &GardenCtx,
 ) -> Vec<Value> {
+    let visible = visible_tools_with_garden(agent_id, data_root, garden);
     let mut out: Vec<Value> = Vec::new();
-    for def in visible_tools_with_garden(agent_id, data_root, garden) {
-        let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        if RESIDENT_TOOLS.contains(&name) {
-            out.push(def);
-        } else {
-            out.push(slim_tool(&def));
+    for name in resident_names_for(garden) {
+        if name == CONSOLE_TOOLS {
+            out.push(console_tools_def());
+            continue;
+        }
+        if let Some(def) = visible
+            .iter()
+            .find(|d| d.get("name").and_then(|v| v.as_str()) == Some(name))
+        {
+            out.push(def.clone());
         }
     }
-    // 瘦目录自带的那个查询工具本身也列出来，否则模型不知道有它
-    if !out
-        .iter()
-        .any(|t| t.get("name").and_then(|v| v.as_str()) == Some(TOOL_SCHEMA_NAME))
-    {
-        out.push(json!({
-            "name": TOOL_SCHEMA_NAME,
-            "description": "查某个工具的完整参数 schema（tools/list 默认只给一句话摘要）。按 name 查；不传 name 则列出全部工具名。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "工具名，如 bili_call / douyin_call / console_bind_session" }
-                },
-                "required": []
-            }
-        }));
-    }
     out
+}
+
+/// 统一懒加载入口 `console_tools` 的定义。
+///
+/// 三端（DSH / Codex / Antigravity）统一经它查询并调用未常驻的工具：
+///   · `action:"list"`（不传 name）：列出全部可调用工具（含隐藏的）与是否常驻；
+///     传 name：只列匹配项；
+///   · `action:"schema", name:"…"`：取完整工具定义（含 inputSchema）；
+///   · `action:"call", name:"…", args:{…}`：调用该工具（等价于直接 `tools/call` 旧名）。
+pub fn console_tools_def() -> Value {
+    json!({
+        "name": CONSOLE_TOOLS,
+        "description": "统一懒加载入口：查询并调用全部控制台/记忆/办公室/B站/抖音/Git/花园工具（含未常驻的低频工具）。action=list 列工具目录，action=schema 查某个工具的完整参数定义，action=call 按 name+args 调用它。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "schema", "call"], "description": "list=列工具目录（可带 name 过滤）；schema=查完整定义（要 name）；call=调用（要 name，args 可选）" },
+                "name": { "type": "string", "description": "工具名，如 bili_call / douyin_call / git_call / now / office_tools / garden_read / console_register_session" },
+                "args": { "type": "object", "description": "action=call 时要传给该工具的参数对象" }
+            },
+            "required": ["action"]
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -627,6 +650,7 @@ pub fn visible_tools_with_garden(
     if garden.installed {
         list.push(garden_read_def());
         list.push(garden_write_def());
+        list.push(garden_presence_def());
         if garden.in_garden_workspace() {
             list.push(garden_pool_write_def());
         }
@@ -873,6 +897,47 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
     ]
 }
 
+/// 工具目录条目（按名字排序，供 `console_tools(action="list")` 使用）。
+///
+/// 这一份**包含全部**（常驻 + 隐藏）可见工具：旧 `tools/list` 的全部 + 花园工具
+/// + `console_tools` + 兼容别名 `tool_schema` + `console_catalog`。
+pub fn catalog_entries_with_garden(
+    agent_id: &str,
+    data_root: &Path,
+    garden: &GardenCtx,
+) -> Vec<Value> {
+    let mut all = visible_tools_with_garden(agent_id, data_root, garden);
+    all.push(console_tools_def());
+    all.push(tool_schema_alias_def());
+    let mut out: Vec<Value> = all
+        .iter()
+        .map(|def| {
+            let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let desc = def.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let params: Vec<&str> = def
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            json!({
+                "name": name,
+                "what": brief_of(desc),
+                "params": params,
+                "resident": is_resident_for(name, garden),
+                "hasImages": desc.contains("图片") || desc.contains("回图"),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    out
+}
+
 /// `console_catalog` 的 `group` 枚举值。未装花园时与改动前**逐字一致**。
 fn catalog_groups(garden: &GardenCtx) -> Vec<&'static str> {
     let mut g = vec!["console", "memory", "office", "bili", "douyin", "git"];
@@ -1103,131 +1168,140 @@ pub fn sniff_image_ext(buf: &[u8]) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Git 板块的声明必须跟后端契约一致（#4777①③ / dot #1360）。
-    ///
-    /// 判据：push 明确写出「预览必做」和四个 expect* 字段；merge_into_commit 带 targetBranch。
-    /// 少任何一条，Agent 照说明调用就会被后端以 need-preview / ambiguous-target 拒。
-    #[test]
-    fn git_ops_declares_preview_binding_and_target_branch() {
-        let push = GIT_OPS.iter().find(|o| o.op == "push").expect("要有 push");
-        assert!(
-            push.what.contains("need-preview"),
-            "说明里要提缺基线的错误码：{}",
-            push.what
-        );
-        assert!(
-            push.what.contains("stale-preview"),
-            "说明里要提过期错误码：{}",
-            push.what
-        );
-        for field in ["expectHead", "expectBranch", "expectRemote", "expectTarget"] {
-            assert!(push.args.contains(field), "args 少了 {field}：{}", push.args);
-        }
-        assert!(
-            push.what.contains("必做"),
-            "要写清预览不是可选项：{}",
-            push.what
-        );
-
-        let merge = GIT_OPS
-            .iter()
-            .find(|o| o.op == "merge_into_commit")
-            .expect("要有 merge_into_commit");
-        assert!(
-            merge.args.contains("targetBranch"),
-            "args 少了 targetBranch：{}",
-            merge.args
-        );
-        assert!(
-            merge.what.contains("ambiguous-target"),
-            "说明里要提多分支歧义的错误码：{}",
-            merge.what
-        );
-    }
-
     fn root() -> std::path::PathBuf {
         std::path::PathBuf::from(".")
     }
 
-    /// 驻留表里的名字必须都是真实存在的工具，否则 tools/list 会「以为常驻其实没有」。
-    /// （反过来不要求：可以有不驻留的真实工具。）
-    #[test]
-    fn resident_tools_all_exist() {
-        for name in RESIDENT_TOOLS {
-            if *name == TOOL_SCHEMA_NAME {
-                continue; // 它不在 visible_tools 里，是 tools_list_response 补的
-            }
-            assert!(
-                full_tool_def("fish", &root(), name).is_some(),
-                "RESIDENT_TOOLS 里的 {name} 在 visible_tools 里不存在"
-            );
-        }
+    fn names_of(list: &[Value]) -> Vec<String> {
+        list.iter()
+            .map(|t| t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            .collect()
     }
 
-    /// 瘦目录不能丢必填参数名 —— 丢了模型就不知道该先查 schema。
-    /// 只查非驻留工具（驻留的带完整 inputSchema，`required` 在 schema 里，不在顶层）。
-    #[test]
-    fn slim_tools_keep_required_params() {
-        let slim = tools_list_response("fish", &root());
-        let full = visible_tools("fish", &root());
-        let mut checked = 0;
-        for def in &full {
-            let name = def.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if RESIDENT_TOOLS.contains(&name) {
-                continue;
-            }
-            let Some(s) = slim
-                .iter()
-                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
-            else {
-                panic!("瘦目录漏了工具 {name}");
-            };
-            let want: Vec<&str> = def
-                .get("inputSchema")
-                .and_then(|s| s.get("required"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            let got: Vec<&str> = s
-                .get("inputSchema")
-                .and_then(|sc| sc.get("required"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            assert_eq!(want, got, "{name} 的必填参数在瘦目录里对不上");
-            checked += 1;
-        }
-        // 判据：确实有非驻留工具被检查到，否则这条测试等于没跑
-        assert!(checked > 0, "没有任何非驻留工具被检查，这条测试形同虚设");
+    fn installed_ctx(current: &str, bound: bool) -> GardenCtx {
+        let mut c = GardenCtx::for_tests(
+            std::path::PathBuf::from(r"D:\UC\extensions\vr-garden"),
+            std::path::PathBuf::from(r"D:\UC\extensions\vr-garden\workspace"),
+            current.to_string(),
+        );
+        c.garden_bound = bound;
+        c
     }
 
-    /// **协议合规（2026-12-09 回归的护栏）**：每一项都必须有合法的 `inputSchema`。
-    ///
-    /// 缺了这一条，DSH 校验整份工具表时一条不合格就**整批不注册**，
-    /// UC 全部工具在宿主里消失，而手喂 JSON 仍然有回复（stdio 是通的）—— 极难定位。
+    /// Git 板块的声明必须跟后端契约一致（#4777①③ / dot #1360）。
     #[test]
-    fn every_tool_has_valid_input_schema() {
+    fn git_ops_declares_preview_binding_and_target_branch() {
+        let push = GIT_OPS.iter().find(|o| o.op == "push").expect("要有 push");
+        assert!(push.what.contains("need-preview"), "说明里要提缺基线的错误码：{}", push.what);
+        assert!(push.what.contains("stale-preview"), "说明里要提过期错误码：{}", push.what);
+        for field in ["expectHead", "expectBranch", "expectRemote", "expectTarget"] {
+            assert!(push.args.contains(field), "args 少了 {field}：{}", push.args);
+        }
+        assert!(push.what.contains("必做"), "要写清预览不是可选项：{}", push.what);
+        let merge = GIT_OPS
+            .iter()
+            .find(|o| o.op == "merge_into_commit")
+            .expect("要有 merge_into_commit");
+        assert!(merge.args.contains("targetBranch"), "args 少了 targetBranch：{}", merge.args);
+        assert!(merge.what.contains("ambiguous-target"), "说明里要提多分支歧义的错误码：{}", merge.what);
+    }
+
+    /// 任务 1 判据：普通工作区常驻表恰好 10 个、顺序稳定。
+    #[test]
+    fn ordinary_resident_table_is_the_exact_ten() {
+        assert_eq!(
+            ORDINARY_RESIDENT,
+            &[
+                "console_status",
+                "console_whoami",
+                "console_register_session",
+                "console_bind_session",
+                "memory_search",
+                "memory_get",
+                "memory_write",
+                "memory_call",
+                "office_call",
+                "console_tools",
+            ]
+        );
+        let absent = GardenCtx::absent();
         let list = tools_list_response("fish", &root());
-        assert!(!list.is_empty(), "tools/list 不能为空");
+        assert_eq!(names_of(&list), ORDINARY_RESIDENT.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(resident_names_for(&absent).len(), 10);
+    }
+
+    /// 正式花园工作区常驻表恰好 9 个。
+    #[test]
+    fn garden_resident_table_is_the_exact_nine() {
+        assert_eq!(
+            GARDEN_RESIDENT,
+            &[
+                "garden_presence",
+                "garden_read",
+                "garden_write",
+                "garden_pool_write",
+                "console_whoami",
+                "console_bind_session",
+                "memory_search",
+                "memory_get",
+                "console_tools",
+            ]
+        );
+        let ctx = installed_ctx(r"D:\UC\extensions\vr-garden\workspace", false);
+        assert!(ctx.in_garden_workspace());
+        let list = tools_list_response_with_garden("fish", &root(), &ctx);
+        assert_eq!(names_of(&list), GARDEN_RESIDENT.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    }
+
+    /// 任务 1 判据：低频工具必须**彻底**移出 tools/list（不只是 slim）。
+    #[test]
+    fn low_frequency_tools_are_gone_from_tools_list() {
+        let list = tools_list_response("fish", &root());
+        let names = names_of(&list);
+        for banned in [
+            "bili_call", "bili_ops", "douyin_call", "douyin_ops", "git_call", "git_ops",
+            "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write",
+            "garden_presence", "garden_pool_write",
+        ] {
+            assert!(!names.contains(&banned.to_string()), "{banned} 不该出现在 tools/list：{names:?}");
+        }
+        // 但它们仍然是可调用、可查 schema 的（隐藏 ≠ 删掉）
+        for hidden in ["bili_call", "douyin_ops", "git_call", "office_tools", "now"] {
+            let def = full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), hidden);
+            assert!(def.is_some(), "隐藏工具 {hidden} 应仍可按名调用/查 schema");
+        }
+    }
+
+    /// 常驻工具全部带**完整** schema（参数带 description），不再有 slim 条目。
+    #[test]
+    fn resident_tools_carry_full_schema_not_slim() {
+        let list = tools_list_response("fish", &root());
+        for t in &list {
+            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(t.get("slim").is_none(), "常驻工具 {name} 不该标 slim");
+            let props = t
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("{name} 缺 properties"));
+            let has_desc = props
+                .values()
+                .any(|p| p.get("description").and_then(|v| v.as_str()).is_some());
+            assert!(has_desc || props.is_empty(), "常驻工具 {name} 应带完整参数说明");
+        }
+    }
+
+    /// 协议合规：tools/list 每一项都必须有合法 inputSchema（缺了宿主整批不注册）。
+    #[test]
+    fn every_listed_tool_has_valid_input_schema() {
+        let list = tools_list_response("fish", &root());
+        assert_eq!(list.len(), 10);
         for t in &list {
             let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("<无 name>");
-            let schema = t
-                .get("inputSchema")
-                .unwrap_or_else(|| panic!("{name} 缺 inputSchema —— MCP 协议必填，缺了宿主整批不注册"));
-            assert_eq!(
-                schema.get("type").and_then(|v| v.as_str()),
-                Some("object"),
-                "{name} 的 inputSchema.type 必须是 object"
-            );
-            assert!(
-                schema.get("properties").map(|v| v.is_object()).unwrap_or(false),
-                "{name} 的 inputSchema.properties 必须是对象"
-            );
-            assert!(
-                schema.get("required").map(|v| v.is_array()).unwrap_or(false),
-                "{name} 的 inputSchema.required 必须是数组"
-            );
-            // description 也不能缺，宿主要拿它当工具说明
+            let schema = t.get("inputSchema").unwrap_or_else(|| panic!("{name} 缺 inputSchema"));
+            assert_eq!(schema.get("type").and_then(|v| v.as_str()), Some("object"), "{name} 的 type 要是 object");
+            assert!(schema.get("properties").map(|v| v.is_object()).unwrap_or(false), "{name} 缺 properties 对象");
+            assert!(schema.get("required").map(|v| v.is_array()).unwrap_or(false), "{name} 缺 required 数组");
             assert!(
                 t.get("description").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
                 "{name} 缺 description"
@@ -1235,71 +1309,154 @@ mod tests {
         }
     }
 
-    /// 驻留工具带完整 schema（参数带 description）；非驻留的 schema 合法但参数没有 description。
+    /// console_tools：action 枚举 list/schema/call，name/args 可选。
     #[test]
-    fn resident_full_others_slim() {
+    fn console_tools_entry_schema() {
         let list = tools_list_response("fish", &root());
-        for t in &list {
-            let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let props = t
-                .get("inputSchema")
-                .and_then(|s| s.get("properties"))
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            if RESIDENT_TOOLS.contains(&name) {
-                // 驻留：至少有一个参数带 description（完整定义）
-                let has_desc = props
-                    .values()
-                    .any(|p| p.get("description").and_then(|v| v.as_str()).is_some());
-                assert!(has_desc || props.is_empty(), "驻留工具 {name} 应带完整参数说明");
-            } else {
-                // 非驻留：schema 合法，但参数不该带 description（那才是省下来的部分）
-                for (k, p) in &props {
-                    assert!(
-                        p.get("description").is_none(),
-                        "非驻留工具 {name} 的参数 {k} 不该带 description（详情走 tool_schema）"
-                    );
-                }
-                assert_eq!(t.get("slim").and_then(|v| v.as_bool()), Some(true), "{name} 应标记 slim");
-            }
+        let ct = list.iter().find(|t| t["name"] == CONSOLE_TOOLS).expect("tools/list 必须带 console_tools");
+        let action = &ct["inputSchema"]["properties"]["action"];
+        let en: Vec<&str> = action["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(en, vec!["list", "schema", "call"]);
+        assert!(ct["inputSchema"]["properties"]["name"].is_object());
+        assert!(ct["inputSchema"]["properties"]["args"].is_object());
+        assert_eq!(ct["inputSchema"]["required"], json!(["action"]));
+        assert!(ct["inputSchema"]["properties"]["action"]["description"].is_string(), "常驻工具参数要带说明");
+    }
+
+    /// 测试工作区借绑：已装 + garden_bound ⇒ 10 个普通常驻 + garden_presence/read/write；
+    /// **不**含 garden_pool_write，`in_garden_workspace()` 仍为 false（不屏蔽 pool_write）。
+    #[test]
+    fn borrowed_garden_binding_exposes_garden_tools_without_blocking_pool_write() {
+        let ctx = installed_ctx(r"D:\unity\unity项目\vr-aichat", true);
+        assert!(ctx.installed);
+        assert!(ctx.garden_bound);
+        assert!(!ctx.in_garden_workspace(), "借绑不是正式花园工作区");
+        let list = tools_list_response_with_garden("fish", &root(), &ctx);
+        let names = names_of(&list);
+        for want in ["garden_presence", "garden_read", "garden_write"] {
+            assert!(names.contains(&want.to_string()), "借绑应常驻 {want}：{names:?}");
         }
+        assert!(!names.contains(&GARDEN_POOL_WRITE.to_string()), "借绑不该加载 garden_pool_write");
+        for want in ORDINARY_RESIDENT {
+            assert!(names.contains(&want.to_string()), "借绑仍应保留普通常驻 {want}：{names:?}");
+        }
+        assert_eq!(names.len(), ORDINARY_RESIDENT.len() + GARDEN_BORROWED_EXTRA.len());
+        // 未安装时即便 garden_bound=true 也不能放行
+        let mut not_installed = ctx.clone();
+        not_installed.installed = false;
+        assert_eq!(resident_names_for(&not_installed), ORDINARY_RESIDENT.to_vec());
+        // memory_call 描述里不能出现「pool_write 已屏蔽」
+        let mc = list.iter().find(|t| t["name"] == "memory_call").unwrap();
+        assert!(!mc["description"].as_str().unwrap().contains("已屏蔽"));
     }
 
-    /// 瘦目录必须自带 tool_schema，且它自己在驻留表里（不然模型不知道有这东西）。
+    /// 非花园工作区（办公室）即使已安装也不暴露任何花园工具。
     #[test]
-    fn tools_list_contains_schema_lookup() {
-        let list = tools_list_response("fish", &root());
-        let found = list
-            .iter()
-            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(TOOL_SCHEMA_NAME));
-        assert!(found.is_some(), "tools/list 里没有 tool_schema");
-        assert!(RESIDENT_TOOLS.contains(&TOOL_SCHEMA_NAME));
+    fn ordinary_workspace_hides_all_garden_tools_even_when_installed() {
+        let ctx = installed_ctx(r"D:\unified-console-public", false);
+        assert!(ctx.installed);
+        let list = tools_list_response_with_garden("fish", &root(), &ctx);
+        let names = names_of(&list);
+        for g in ["garden_presence", "garden_read", "garden_write", "garden_pool_write"] {
+            assert!(!names.contains(&g.to_string()), "普通工作区不该见 {g}");
+        }
+        assert_eq!(names.len(), 10);
     }
 
-    /// 体积判据：瘦目录必须明显小于完整目录（否则这套机制没有意义）。
+    /// 目录查询（console_tools action=list）包含全部工具（含隐藏），且标注是否常驻。
     #[test]
-    fn slim_is_smaller_than_full() {
-        let slim = serde_json::to_string(&tools_list_response("fish", &root())).unwrap();
-        let full = serde_json::to_string(&visible_tools("fish", &root())).unwrap();
-        assert!(
-            slim.len() < full.len(),
-            "瘦目录 {} 字节不比完整目录 {} 字节小",
-            slim.len(),
-            full.len()
+    fn catalog_entries_include_hidden_and_resident() {
+        let absent = GardenCtx::absent();
+        let entries = catalog_entries_with_garden("fish", &root(), &absent);
+        let find = |n: &str| entries.iter().find(|e| e["name"] == n).cloned();
+        let bili = find("bili_call").expect("目录要有 bili_call");
+        assert_eq!(bili["resident"], false);
+        assert!(bili["params"].as_array().unwrap().iter().any(|p| p == "op"));
+        let ct = find(CONSOLE_TOOLS).expect("目录要有 console_tools");
+        assert_eq!(ct["resident"], true);
+        let catalog = find("console_catalog").expect("目录要有 console_catalog");
+        assert_eq!(catalog["resident"], false);
+        // 未装花园时目录里没有花园工具
+        assert!(find("garden_read").is_none());
+        // 已装 + 借绑：花园三件套在目录里且标常驻
+        let bound = installed_ctx(r"D:\unity\unity项目\vr-aichat", true);
+        let entries2 = catalog_entries_with_garden("fish", &root(), &bound);
+        let g = entries2.iter().find(|e| e["name"] == "garden_presence").expect("目录要有 garden_presence");
+        assert_eq!(g["resident"], true);
+        assert!(entries2.iter().all(|e| e["name"] != GARDEN_POOL_WRITE), "借绑目录不含 garden_pool_write");
+    }
+
+    /// 花园工具完整定义（console_tools action=schema）可查，且 schema 合规。
+    #[test]
+    fn garden_full_defs_are_queryable_and_valid() {
+        let ctx = installed_ctx(r"D:\UC\extensions\vr-garden\workspace", false);
+        for name in [GARDEN_READ, GARDEN_WRITE, GARDEN_PRESENCE, GARDEN_POOL_WRITE] {
+            let def = full_tool_def_with_garden("fish", &root(), &ctx, name)
+                .unwrap_or_else(|| panic!("查不到 {name} 的完整定义"));
+            let schema = &def["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert!(schema["properties"].is_object());
+            assert!(schema["required"].is_array());
+        }
+        // garden_pool_write 只在正式花园工作区可查
+        let office = installed_ctx(r"D:\unified-console-public", false);
+        assert!(full_tool_def_with_garden("fish", &root(), &office, GARDEN_POOL_WRITE).is_none());
+        // 未装扩展时花园工具查不到
+        assert!(full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), GARDEN_PRESENCE).is_none());
+    }
+
+    /// 新 schema 的硬要求：garden_read 有 fields/historyLimit；
+    /// garden_write 有 steps 有序数组且描述点名 MOSS-TTS 与 Kimodo-SOMA；
+    /// garden_presence 有 enter/leave；garden_write 不再有 enter/leave。
+    #[test]
+    fn garden_protocol_schema_upgrades() {
+        let ctx = installed_ctx(r"D:\UC\extensions\vr-garden\workspace", false);
+        let read = full_tool_def_with_garden("fish", &root(), &ctx, GARDEN_READ).unwrap();
+        let rp = &read["inputSchema"]["properties"];
+        assert!(rp["fields"].is_object(), "garden_read 要有 fields");
+        assert!(rp["historyLimit"].is_object(), "garden_read 要有 historyLimit");
+        assert!(rp["view"].is_null(), "旧 view 参数应移除");
+
+        let write = full_tool_def_with_garden("fish", &root(), &ctx, GARDEN_WRITE).unwrap();
+        let wp = &write["inputSchema"]["properties"];
+        assert!(wp["steps"]["type"] == "array", "garden_write 要有 steps 数组");
+        assert_eq!(write["inputSchema"]["required"], json!(["steps"]));
+        assert!(wp["enter"].is_null() && wp["leave"].is_null(), "enter/leave 已从 garden_write 剥离");
+        assert!(wp["text"].is_null(), "旧扁平 text 应移除");
+        let step_props = &wp["steps"]["items"]["properties"];
+        for k in ["text", "to", "voiceId", "motion", "expression", "moveTo", "follow", "lookAt", "sit", "stand", "touch", "stopSpeech", "board", "cardAction"] {
+            assert!(step_props[k].is_object(), "step 缺字段 {k}");
+        }
+        let desc = write["description"].as_str().unwrap();
+        assert!(desc.contains("MOSS-TTS"), "描述要点名 MOSS-TTS：{desc}");
+        assert!(desc.contains("Kimodo-SOMA"), "描述要点名 Kimodo-SOMA：{desc}");
+        assert!(desc.contains("有序") || desc.contains("依次"), "描述要说明 steps 保序：{desc}");
+        let td = step_props["text"]["description"].as_str().unwrap();
+        assert!(td.contains("MOSS-TTS") && (td.contains("Markdown") || td.contains("舞台")), "text 说明：{td}");
+        let md = step_props["motion"]["description"].as_str().unwrap();
+        assert!(md.contains("Kimodo-SOMA"), "motion 说明：{md}");
+
+        // 2026-12-16：steps[].expression 必须给出明确的可用值 enum（不含自动眨眼 blink），
+        // 并在说明里写明 reset 复位表情、自然眨眼由 Unity 自动驱动无需手动填。
+        let expr = &step_props["expression"];
+        let expr_enum: Vec<&str> = expr["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(
+            expr_enum,
+            vec![
+                "happy", "angry", "sad", "surprised", "relaxed", "wink_left", "wink_right",
+                "白眼", "发呆", "嫌弃", "得意", "疑惑", "无语", "reset"
+            ],
+            "expression enum 必须与约定清单一致"
         );
-    }
+        assert!(!expr_enum.contains(&"blink"), "blink 不应出现在枚举里（自然眨眼由 Unity 自动驱动）");
+        let ed = expr["description"].as_str().unwrap();
+        assert!(ed.contains("reset") && ed.contains("复位"), "expression 说明要写明 reset 复位表情：{ed}");
+        assert!(ed.contains("自动") && ed.contains("眨眼"), "expression 说明要写明自然眨眼由 Unity 自动驱动：{ed}");
 
-    /// 非驻留工具的完整 schema 必须查得到。
-    #[test]
-    fn full_def_available_for_slim_tools() {
-        for name in ["bili_call", "douyin_call", "console_register_session", "console_bind_session"] {
-            let def = full_tool_def("fish", &root(), name);
-            assert!(def.is_some(), "tool_schema 查不到 {name}");
-            assert!(
-                def.unwrap().get("inputSchema").is_some(),
-                "{name} 的完整定义缺 inputSchema"
-            );
-        }
+        let pres = full_tool_def_with_garden("fish", &root(), &ctx, GARDEN_PRESENCE).unwrap();
+        let pp = &pres["inputSchema"]["properties"];
+        let en: Vec<&str> = pp["action"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(en, vec!["enter", "leave"]);
+        assert_eq!(pres["inputSchema"]["required"], json!(["action"]));
     }
 }
