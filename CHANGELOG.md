@@ -6,6 +6,28 @@
 
 ## 开发中（main）· 2026-12-18
 
+### 2026-12-18 历史文档归档 + 宿主插件纯结构拆分（gemini 工作区改动，fish 验证后提交）
+
+来源：gemini 按老大安排完成的两件清理/重构，fish 复核、修正并跑回归后提交。
+
+- **`docs/` 历史文档归档（实际归档 19 份；5 份仍有引用留在原位）**：gemini 原工单称「24 份无引用、零断链」，复核发现其中 5 份仍被活跃文档或代码引用，不能动：
+  - `docs/Git板块设计说明.md`（`console-git/src/git.rs`、`lib.rs`、`console-mcp/src/tools.rs` 三处 Rust 注释引用）
+  - `docs/emotion-v3-migration.md`（`CHANGELOG.md:350` 的 Markdown 链接）
+  - `docs/rust-local-layout.md`（**`console-shared/src/env.rs::walk_up_for_root` 用它当仓库根存在性判据** `cur.join("docs").join("rust-local-layout.md").exists()`，移走会让源码 checkout 的 `try_find_repo_root` 退回 `package.json + rust/Cargo.toml` 那半句；另有 `rust/README.md` 与多份注释引用）
+  - `docs/rust-review/验收说明.md`（`docs/rust-integration.md:15` 的链接）
+  - `docs/便携验收包.md`（`docs/内置Git与gh.md:100` 的链接）
+  - 处理：这 5 份已 `git checkout HEAD --` 恢复原位（内容与 HEAD 逐字节一致）；其余 19 份用 `git mv` 进 `docs/archive/`（其中 3 份 Rust 复审文档进了 `docs/archive/rust-review/`，`验收说明.md` 留在原 `docs/rust-review/`）。
+  - 归档后又发现一个工单没提的问题：文档变深一层后，归档文件里原有的相对链接（`deploy.md`、`rust-integration.md`、`../NOTICE.md`、`../shared/ensure.mjs` 等）指向了错误位置。已逐个改写为 `../xxx` / `../../xxx`（`一屏看全与日志流.md`、`前端联调交接.md`、`情绪按-agent-隔离.md`、`接口示例-第一批.md`、`本轮后端改动.md`、`架构与验收说明.md`、`永久层版本与预算.md` 共 7 份），并补进 `docs/archive/README.md` 的「归档时改过链接的文档」「没有归档的 5 份」两节。
+  - 复核结果：全仓 Markdown 相对链接检查，除了 `rust/crates/console-memory/src/resident.rs` 里那条不是 Markdown 的 `\d{1,2}` 误报外，0 断链；归档目录内 0 断链无误报；`docs/archive/` 下 19 份历史文档 + 1 份 README，外部引用扫描对剩余归档文件名零命中。
+- **`host/plugin/lib/index.js` 纯结构拆分（零行为变更）**：gemini 将原文件 3,302 行降到 2,313 行（`-1042/+53`），拆为 4 个工厂模块并保持 `index.js` 导出的公开形状不变：
+  - `inject-section.mjs`（`createInjectSection`，230 行）：永久层记忆注入段、冻结/落盘快照、单飞去重、`system-prompt/assemble` 兜底；
+  - `emotion-mood.mjs`（`createEmotionMood`，354 行）：情绪注入段 `console-mood` + 情绪轮次上报；
+  - `reminder-runtime.mjs`（`createReminderRuntime`，387 行）：自动收尾提醒运行时 + 5 分钟空闲自动收尾扫描；
+  - `tools.mjs`（`createToolsRegistrar`，150 行）：宿主侧注册的 `console_status` / `console_ensure` / `console_bind_current`。
+  - `handleWake`、`switchSession`/`doSwitchSession`、`maintDiag`、`withDeadline` 留在 `index.js`；`tools/test-wake-purpose.mjs` 未改直接通过。
+  - 验证：5 个文件 `node --check` 全过；`node host/plugin/lib/mood-store.test.mjs` 10/10、`node tools/test-host-identity-proof.mjs` 15/15、`node tools/test-wake-purpose.mjs` 78/78；`import('./host/plugin/lib/index.js')` 实测导出仍是 `apply,createMoodStore,inject,name,renderMoodText,resolveHostIdentity,sessionIdOf` 七个；`index.js` 里对旧导入名（`REMINDER_DEFAULTS`/`settleRound`/`renderMoodInjection`/`OPENING_FALLBACK` 等）的残留引用为零。
+  - **未验证**：没有重启 DSH 宿主（新插件文件要宿主重载/重启后才被真正加载）；拆分只做了语法与上述三套测试 + 导出形状检查，未在真实宿主里跑完整对话轮。
+
 ### 2026-12-18 加餐代码审查 #1551 修复（UC-P-H1 / UC-M1 / UC-M2 / UC-P-M1 / UC-P-L1；UC-L1~L3 评估）
 
 来源：gemini（猫猫）12-18 第二轮本地代码审查（审查基线 `main 714d355`，办公室 #1551）。逐项复核后全部成立并已修：
