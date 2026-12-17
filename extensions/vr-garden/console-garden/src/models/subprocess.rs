@@ -1020,9 +1020,21 @@ fn parse_synthesis(frame: Frame, measured_ms: u64) -> Result<Synthesis, Fault> {
         });
     }
 
+    let voice_info = frame
+        .header
+        .get("voice")
+        .map(|v| super::SynthesisVoiceInfo {
+            path: v.get("path").and_then(Value::as_str).unwrap_or("").to_string(),
+            fallback: v.get("fallback").and_then(Value::as_bool).unwrap_or(false),
+            reason: v.get("reason").and_then(Value::as_str).unwrap_or("").to_string(),
+            voice_id: v.get("voiceId").and_then(Value::as_str).unwrap_or("").to_string(),
+        })
+        .unwrap_or_default();
+
     Ok(Synthesis {
         chunks,
         elapsed_ms: measured_ms,
+        voice_info,
     })
 }
 

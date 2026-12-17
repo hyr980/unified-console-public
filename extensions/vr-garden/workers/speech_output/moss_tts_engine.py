@@ -190,6 +190,7 @@ class MossTtsEngine:
         self.defaults = dict(self.manifest["generation_defaults"])
         self.rng = np.random.default_rng(1234)
         self._sessions = {}
+        self._ref_cache = {}
         self._load_sessions()
         self._tokenizer = None
         if spm is not None:
@@ -290,7 +291,19 @@ class MossTtsEngine:
 
     # ── 参考音色编码 ─────────────────────────────────────────────────────
     def encode_reference(self, wav_path: str):
-        """参考音色 WAV → [[16 codes], ...]（48kHz 2ch → encode.onnx）。"""
+        """参考音色 WAV → [[16 codes], ...]（48kHz 2ch → encode.onnx）。
+
+        2026-12-17 联调优化：按「路径 + mtime + 大小」缓存已校验的参考音色编码，
+        同一份音色不再每次请求都重跑 encode.onnx（多人同时说话时省去冷/热重复开销）。
+        """
+        try:
+            st = os.stat(wav_path)
+            key = (os.path.abspath(wav_path), int(st.st_mtime_ns), int(st.st_size))
+            cached = self._ref_cache.get(key)
+            if cached is not None:
+                return cached
+        except Exception:
+            key = None
         waveform = load_wav_for_codec(wav_path)  # (2, N)
         n = int(waveform.shape[1])
         feeds = {"waveform": waveform[None, :, :], "input_lengths": np.asarray([n], dtype=np.int32)}
@@ -300,7 +313,13 @@ class MossTtsEngine:
         codes = np.asarray(named["audio_codes"], dtype=np.int32)
         clen = int(np.asarray(named["audio_code_lengths"]).reshape(-1)[0])
         nq = int(self.codec_meta["codec_config"]["num_quantizers"])
-        return [[int(codes[0, f, q]) for q in range(nq)] for f in range(clen)]
+        rows = [[int(codes[0, f, q]) for q in range(nq)] for f in range(clen)]
+        if rows and key is not None:
+            # 缓存上限 8 条（音色目录通常 3~6 份）
+            if len(self._ref_cache) >= 8:
+                self._ref_cache.pop(next(iter(self._ref_cache)))
+            self._ref_cache[key] = rows
+        return rows
 
     def builtin_voice_codes(self, index: int = 0):
         voices = self.manifest.get("builtin_voices") or []
@@ -432,6 +451,42 @@ class MossTtsEngine:
                    max_new_frames: int | None = None, seed: int | None = None):
         """返回 dict: wav_bytes, duration_ms, sample_rate, channels, voice(信息), frames, elapsedMs。"""
         t0 = time.time()
+        voice, prompt_codes = self._resolve_voice(voice_path)
+        prepared = self._prepare_text(text)
+        chunks = self.split_text(prepared, max_tokens=75)
+        all_wav = []
+        total_frames = 0
+        for ci, chunk in enumerate(chunks):
+            ids = self.encode_text(chunk)
+            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None)
+            total_frames += len(frames)
+            audio = self.decode_frames(frames)
+            if audio.shape[0] == 0:
+                continue
+            # 截掉明显的开头静音（能量非常低的帧）
+            audio = self._trim_head_silence(audio)
+            all_wav.append(audio)
+            if ci < len(chunks) - 1:
+                gap = int(SAMPLE_RATE * 0.12)
+                all_wav.append(np.zeros((gap, CHANNELS), dtype=np.float32))
+        if not all_wav:
+            raise RuntimeError("模型没有生成任何音频帧（可能是文本无法合成）")
+        wavef = np.concatenate(all_wav, axis=0).astype(np.float32)
+        wavef = self._postprocess(wavef, speed, volume)
+        wav_bytes = self._encode_wav(wavef)
+        dur_ms = int(round(wavef.shape[0] / SAMPLE_RATE * 1000.0))
+        return {
+            "wav": wav_bytes,
+            "durationMs": dur_ms,
+            "sampleRate": SAMPLE_RATE,
+            "channels": CHANNELS,
+            "frames": total_frames,
+            "voice": voice,
+            "elapsedMs": int(round((time.time() - t0) * 1000)),
+        }
+
+    def _resolve_voice(self, voice_path: str | None):
+        """音色解析（参考音色编码 缓存命中 / 回退内置声线）。"""
         voice_info = {"path": voice_path or "", "fallback": False, "reason": "", "voiceId": ""}
         prompt_codes = None
         if voice_path:
@@ -457,49 +512,83 @@ class MossTtsEngine:
                 voice_info["reason"] = "未提供参考音色，使用模型默认内置声线"
                 self.log(voice_info["reason"])
             voice_info["voiceId"] = name
-        prepared = self._prepare_text(text)
-        chunks = self.split_text(prepared, max_tokens=75)
-        all_wav = []
-        total_frames = 0
-        for ci, chunk in enumerate(chunks):
-            ids = self.encode_text(chunk)
-            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None)
-            total_frames += len(frames)
-            audio = self.decode_frames(frames)
-            if audio.shape[0] == 0:
-                continue
-            # 截掉明显的开头静音（能量非常低的帧）
-            audio = self._trim_head_silence(audio)
-            all_wav.append(audio)
-            if ci < len(chunks) - 1:
-                gap = int(SAMPLE_RATE * 0.12)
-                all_wav.append(np.zeros((gap, CHANNELS), dtype=np.float32))
-        if not all_wav:
-            raise RuntimeError("模型没有生成任何音频帧（可能是文本无法合成）")
-        wavef = np.concatenate(all_wav, axis=0).astype(np.float32)
-        # 音量（夹 0..2 更安全；Rust 侧本来 clamp 0..1）
+        return voice_info, prompt_codes
+
+    @staticmethod
+    def _postprocess(wavef: np.ndarray, speed: float, volume: float) -> np.ndarray:
+        """音量→语速→防削波（对单段或整段都一样）。"""
         vol = float(np.clip(volume if volume is not None else 1.0, 0.0, 1.0))
         if vol != 1.0:
             wavef = wavef * vol
-        # 语速
         sp = float(np.clip(speed if speed is not None else 1.0, 0.5, 2.0))
         wavef = _wsola_time_stretch(wavef, sp, SAMPLE_RATE)
-        # 防止削波：峰值超过 0.98 时整体归一化（只降不升）
         peak = float(np.max(np.abs(wavef))) if wavef.size else 0.0
         if peak > 0.98:
             wavef = wavef * (0.98 / peak)
+        return wavef.astype(np.float32)
+
+    @staticmethod
+    def _encode_wav(wavef: np.ndarray) -> bytes:
         pcm = np.round(wavef * 32767.0).astype("<i2")
-        wav_bytes = _encode_wav_pcm16(pcm, SAMPLE_RATE, CHANNELS)
-        dur_ms = int(round(wavef.shape[0] / SAMPLE_RATE * 1000.0))
-        return {
-            "wav": wav_bytes,
-            "durationMs": dur_ms,
-            "sampleRate": SAMPLE_RATE,
-            "channels": CHANNELS,
-            "frames": total_frames,
-            "voice": voice_info,
-            "elapsedMs": int(round((time.time() - t0) * 1000)),
-        }
+        return _encode_wav_pcm16(pcm, SAMPLE_RATE, CHANNELS)
+
+    def iter_sentences(self, text: str, voice_path: str | None = None, speed: float = 1.0,
+                       volume: float = 1.0, max_new_frames: int | None = None, seed: int | None = None):
+        """2026-12-17 联调退修（猫猫 #1502 第 4 条）：分句流式合成。
+
+        先按自然句末（。！？；.!?; 与换行）切成「自然短句」，逐句合成并 yield：
+            {"index": i, "text": 本句文本, "wav": 本句 WAV 字节, "durationMs": 本句毫秒,
+             "sampleRate", "channels", "frames": 本句帧数, "voice": {...}, "isLast": bool,
+             "elapsedMs": 自开始到本句完成}
+        第一句一合成完就产出 → 调用方可先播第一句，余句后台继续生成。
+        整段很长且单句 token 超限时，该句内部再按 split_text 切子块拼成一个句子音频（仍作为同一句产出）。
+        """
+        import re as _re
+        t0 = time.time()
+        voice, prompt_codes = self._resolve_voice(voice_path)
+        prepared = self._prepare_text(text)
+        # 自然短句切分：保留句末标点
+        parts = [p.strip() for p in _re.split(r"(?<=[。！？；!?;])|\n+", prepared) if p and p.strip()]
+        if not parts:
+            parts = [prepared]
+        # 单句过长（> 75 token）再按子块合成，但拼回同一 chunk 输出
+        sentences = []
+        for p in parts:
+            sub = self.split_text(p, max_tokens=75)
+            sentences.append((p, sub))
+        total_frames = 0
+        for si, (whole, sub) in enumerate(sentences):
+            all_wav = []
+            for k, chunk in enumerate(sub):
+                ids = self.encode_text(chunk)
+                frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if (si == 0 and k == 0) else None)
+                total_frames += len(frames)
+                audio = self.decode_frames(frames)
+                if audio.shape[0] == 0:
+                    continue
+                audio = self._trim_head_silence(audio)
+                all_wav.append(audio)
+                if k < len(sub) - 1:
+                    gap = int(SAMPLE_RATE * 0.12)
+                    all_wav.append(np.zeros((gap, CHANNELS), dtype=np.float32))
+            if not all_wav:
+                continue
+            wavef = np.concatenate(all_wav, axis=0).astype(np.float32)
+            wavef = self._postprocess(wavef, speed, volume)
+            wav_bytes = self._encode_wav(wavef)
+            dur_ms = int(round(wavef.shape[0] / SAMPLE_RATE * 1000.0))
+            yield {
+                "index": si,
+                "text": whole,
+                "wav": wav_bytes,
+                "durationMs": dur_ms,
+                "sampleRate": SAMPLE_RATE,
+                "channels": CHANNELS,
+                "frames": total_frames,
+                "voice": voice,
+                "isLast": si == len(sentences) - 1,
+                "elapsedMs": int(round((time.time() - t0) * 1000)),
+            }
 
     @staticmethod
     def _trim_head_silence(audio: np.ndarray, thresh: float = 0.003, keep_s: float = 0.05) -> np.ndarray:

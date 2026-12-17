@@ -252,128 +252,250 @@ async function testAntigravity() {
 // 二、Codex 宿主
 // ═══════════════════════════════════════════════════════════════
 async function testCodex() {
-  console.log('\n[2] Codex 宿主（host/codex/lib/wake-endpoint.mjs）')
+  console.log('\n[2] Codex 宿主（host/codex/lib/wake-endpoint.mjs）— 新路由：先问 app-server 转发器')
   const { startWakeServer } = await importRepo('host/codex/lib/wake-endpoint.mjs')
+  const { startAppServerProxy } = await importRepo('host/codex/app-server-proxy.mjs')
+  const { spawn } = await import('node:child_process')
+  const { DatabaseSync } = await import('node:sqlite')
 
+  // ── 一个能被本测试直接通过 stdio 控制的假 app-server（模拟桌面端与它对话） ──
+  const fakeSrc = String.raw`
+import { createInterface } from 'node:readline'
+const rl = createInterface({ input: process.stdin })
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\n')
+const turns = new Map()
+let n = 0
+rl.on('line', (l) => {
+  let m; try { m = JSON.parse(l) } catch { return }
+  if (m.__fake === 'finish') { const t = turns.get(m.threadId); if (t) { turns.delete(m.threadId); send({ method: 'turn/completed', params: { threadId: m.threadId, turn: { id: t, items: [], status: 'completed' } } }) } return }
+  if (m.method === 'initialize' && m.id !== undefined) { send({ id: m.id, result: { userAgent: 'fake/0' } }); return }
+  if (m.method === 'initialized') return
+  if (m.method === 'thread/start' && m.id !== undefined) { const id = m.params?.threadId || ('t-' + Math.random().toString(36).slice(2, 8)); send({ method: 'thread/started', params: { thread: { id, status: { type: 'idle' }, turns: [] } } }); send({ id: m.id, result: { thread: { id } } }); return }
+  if (m.method === 'turn/start' && m.id !== undefined) {
+    const t = 'turn-' + (++n); turns.set(m.params.threadId, t)
+    send({ id: m.id, result: { turn: { id: t, items: [], status: 'inProgress' } } })
+    send({ method: 'turn/started', params: { threadId: m.params.threadId, turn: { id: t, items: [], status: 'inProgress' } } })
+    return
+  }
+  if (m.method === 'turn/steer') {
+    const p = m.params || {}; const cur = turns.get(p.threadId)
+    if (!cur || cur !== p.expectedTurnId) { send({ id: m.id, error: { code: -32600, message: 'expected active turn id ' + cur } }); return }
+    send({ id: m.id, result: { turnId: cur } })
+    send({ method: 'fake/steerAccepted', params: { threadId: p.threadId, turnId: cur, clientUserMessageId: p.clientUserMessageId || null, text: p.input[0].text } })
+    return
+  }
+  if (m.id !== undefined && typeof m.method === 'string') send({ id: m.id, result: { ok: true } })
+})
+rl.on('close', () => process.exit(0))
+`
+  const fakeDir = tmpdir('cd-fake')
+  const fakePath = path.join(fakeDir, 'fake-app-server.mjs')
+  fs.writeFileSync(fakePath, fakeSrc, 'utf8')
+
+  // ── 公共环境：假控制面(bindings) + 空队列库 + 转发器 ──
   const bindings = [
     { agentId: 'codex', purpose: 'office', sessionId: 'cd-office-thread', version: 2 },
     { agentId: 'codex', purpose: 'garden', sessionId: 'cd-garden-thread', version: 4 },
   ]
   const cp = await startFakeControlPlane(bindings)
-  const dir = tmpdir('cd')
-  // 造一个空队列库，让直写有落点
-  const dbPath = path.join(dir, 'queue_1.sqlite')
-  const { DatabaseSync } = await import('node:sqlite')
-  {
-    const db = new DatabaseSync(dbPath)
-    db.exec(`CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL,
-             queue_order INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
-             CREATE UNIQUE INDEX queued_items_thread_order_idx ON queued_items(thread_id, queue_order);`)
-    db.close()
-  }
 
-  const started = await startWakeServer({
-    agentId: 'codex',
-    consoleUrl: `http://127.0.0.1:${cp.port}`,
-    dataRoot: dir,
-    callbackPort: 0,
-    callbackHost: '127.0.0.1',
-    stateDir: dir,
-    codexHome: dir,
-    verifyWaitMs: 150,       // 没有桌面端消费，短窗口后如实回 queued
-    queueDb: dbPath,
-    historyDb: path.join(dir, 'thread_history_1.sqlite'),
-    claimed: new Set(),
-  })
-  if (!started.hostPort) {
-    ok('Codex 端点起得来', false, 'hostPort 为空')
-    await cp.close()
-    return
-  }
-  const port = Number(started.hostPort.split(':')[1])
-
-  const gardenText = '花园简报：他走到你面前停住了，等你开口。'
-  const rG = await postJson(port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden', purpose: 'garden', text: gardenText })
-  ok('garden 唤进入口被接受', Boolean(rG.json), rG.json)
-
-  const db = new DatabaseSync(dbPath, { readOnly: true })
-  const rows = db.prepare('SELECT thread_id, payload_json FROM queued_items ORDER BY queue_order').all()
-  db.close()
-  const gardenRow = rows.find((r) => r.thread_id === 'cd-garden-thread')
-  ok('garden 唤写进了 garden thread', Boolean(gardenRow), rows.map((r) => r.thread_id))
-  if (gardenRow) {
-    const payload = JSON.parse(gardenRow.payload_json)
-    const text = payload?.UserInput?.content?.[0]?.text || ''
-    ok('garden 正文原样落库（不套模板）', text === gardenText, { got: text })
-    ok('garden 正文不含办公室寻址话术', !text.includes('office_call'), text)
-  }
-
-  // 旧调用（不传 purpose）必须落 office thread
-  await postJson(port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-office' })
-  const db2 = new DatabaseSync(dbPath, { readOnly: true })
-  const rows2 = db2.prepare('SELECT thread_id, payload_json FROM queued_items ORDER BY queue_order').all()
-  db2.close()
-  const officeRow = rows2.find((r) => r.thread_id === 'cd-office-thread')
-  ok('旧调用（不传 purpose）落 office thread', Boolean(officeRow), rows2.map((r) => r.thread_id))
-  if (officeRow) {
-    const text = JSON.parse(officeRow.payload_json)?.UserInput?.content?.[0]?.text || ''
-    ok('office 那条仍是原办公室话术', text.includes('office_call') && text.includes('threadId=cd-office-thread'), text)
-  }
-
-  await started.close()
-  await cp.close()
-
-  // ── 猫猫审查第 2 条的实测：garden 直塞带 eventId 时不许空等、不许误报失败 ──
-  //
-  // 为什么单独起一个实例：要把 `verifyWaitMs` 放到 **6000ms** 才能看出"有没有空等"。
-  // 上一条实例是 150ms，空等被打包成"很快就返回失败"，看不出时间也看不出根因。
-  //
-  // 判据（两条都要）：
-  //   ① 返回 `ok:true` —— 已经排进队列的事实必须先于"我核不了"传达给上层；
-  //      回 ok:false 会让 console-shared 的 deliver_wake 判成 Silent，办公室会重推。
-  //   ② 耗时远小于 verifyWaitMs —— 证明没有拿着正文里不存在的 eventId 盲搜整个窗口。
-  {
-    const dir2 = tmpdir('cd2')
-    const dbPath2 = path.join(dir2, 'queue_1.sqlite')
+  async function makeEnv(tag, { verifyWaitMs = 150 } = {}) {
+    const dir = tmpdir('cd-' + tag)
+    const dbPath = path.join(dir, 'queue_1.sqlite')
     {
-      const db = new DatabaseSync(dbPath2)
+      const db = new DatabaseSync(dbPath)
       db.exec(`CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, payload_json TEXT NOT NULL,
                queue_order INTEGER NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);
                CREATE UNIQUE INDEX queued_items_thread_order_idx ON queued_items(thread_id, queue_order);`)
       db.close()
     }
-    const cp2 = await startFakeControlPlane(bindings)
-    const started2 = await startWakeServer({
-      agentId: 'codex',
-      consoleUrl: `http://127.0.0.1:${cp2.port}`,
-      dataRoot: dir2,
-      callbackPort: 0,
-      callbackHost: '127.0.0.1',
-      stateDir: dir2,
-      codexHome: dir2,
-      verifyWaitMs: 6000,            // ← 关键：大窗口，空等一定被抓出来
-      queueDb: dbPath2,
-      historyDb: path.join(dir2, 'thread_history_1.sqlite'),
-      claimed: new Set(),
+    // 造一个真实形状的会话历史库（thread_history_1.sqlite）：空闲唤醒写进队列后，
+    // 真桌面会消费它并把一条 userMessage 落进 thread_items（正文含 eventId）。
+    // 这里的「假桌面」在下面用 ackHistory() 手动模拟这件落库动作。
+    const historyDb = path.join(dir, 'thread_history_1.sqlite')
+    {
+      const db = new DatabaseSync(historyDb)
+      db.exec(`CREATE TABLE thread_turns (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL, status TEXT NOT NULL,
+                 error_json TEXT, started_at INTEGER, completed_at INTEGER, duration_ms INTEGER, first_user_item_id TEXT, final_agent_item_id TEXT,
+                 rollout_byte_offset INTEGER, rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, root_turn_id TEXT, client_turn_id TEXT,
+                 PRIMARY KEY (thread_id, turn_id));
+               CREATE TABLE thread_items (thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL, item_json TEXT NOT NULL, item_type TEXT NOT NULL DEFAULT '', updated_at_ordinal INTEGER NOT NULL DEFAULT 0,
+                 started_at_ms INTEGER, completed_at_ms INTEGER, PRIMARY KEY (thread_id, turn_id, item_id));`)
+      db.close()
+    }
+    const input = new (await import('node:stream')).PassThrough()
+    const output = new (await import('node:stream')).PassThrough()
+    const proxy = await startAppServerProxy({ real: process.execPath, forward: [fakePath], stateDir: dir, input, output })
+    // 测试充当「桌面客户端」：发 initialize / thread 握手（与真桌面一样的 JSON-RPC 行）
+    let cid = 0
+    const pReq = (method, params) => { const id = ++cid; input.write(JSON.stringify({ id, method, params }) + '\n'); return id }
+    const pNote = (method, params) => input.write(JSON.stringify({ method, params }) + '\n')
+    pReq('initialize', { clientInfo: { name: 'pw-harness', version: '1' } }); pNote('initialized')
+    const started = await startWakeServer({
+      agentId: 'codex', consoleUrl: `http://127.0.0.1:${cp.port}`, dataRoot: dir,
+      callbackPort: 0, callbackHost: '127.0.0.1', stateDir: dir, codexHome: dir,
+      verifyWaitMs, queueDb: dbPath, historyDb: historyDb,
+      claimed: new Set(), proxyStatusTimeoutMs: 600, steerTimeoutMs: 2000, enableSteerDirect: true,
     })
-    const port2 = Number(started2.hostPort.split(':')[1])
+    const port = Number(started.hostPort.split(':')[1])
+    return { dir, dbPath, historyDb, proxy, input, pReq, pNote, started, port }
+  }
+  /** 模拟真桌面消费空闲队列后把 userMessage 落进 thread_items（正文含 eventId 以便核实）。 */
+  const ackHistory = (historyDb, threadId, turnId, itemId, text) => {
+    const db = new DatabaseSync(historyDb)
+    const now = Date.now()
+    db.prepare('INSERT OR REPLACE INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) VALUES (?,?,?,?,?,?)')
+      .run(threadId, turnId, 1, 'completed', now, now)
+    db.prepare('INSERT OR REPLACE INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type) VALUES (?,?,?,?,?,?,?)')
+      .run(threadId, turnId, itemId, Date.now() % 100000, now, JSON.stringify({ type: 'userMessage', id: itemId, content: [{ type: 'text', text }] }), 'userMessage')
+    db.close()
+  }
+  const queuedThreads = (dbPath) => { const db = new DatabaseSync(dbPath, { readOnly: true }); const rows = db.prepare('SELECT thread_id, payload_json FROM queued_items ORDER BY queue_order').all(); db.close(); return rows }
+  const getJson = (port, pathname) => new Promise((resolve) => {
+    import('node:http').then(({ default: http }) => {
+      const req = http.request({ host: '127.0.0.1', port, path: pathname, method: 'GET' }, (res) => {
+        const chunks = []; res.on('data', (c) => chunks.push(c)); res.on('end', () => { let j = null; try { j = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch {} resolve({ status: res.statusCode, json: j }) })
+      })
+      req.on('error', () => resolve({ status: 0, json: null })); req.end()
+    })
+  })
+
+  // ══ 场景 A：转发器没起（无代理）══════════════════════════════════════════════
+  {
+    const dir = tmpdir('cd-noproxy')
+    const started = await startWakeServer({
+      agentId: 'codex', consoleUrl: `http://127.0.0.1:${cp.port}`, dataRoot: dir,
+      callbackPort: 0, callbackHost: '127.0.0.1', stateDir: dir, codexHome: dir,
+      verifyWaitMs: 150, claimed: new Set(), proxyStatusTimeoutMs: 300,
+    })
+    const port = Number(started.hostPort.split(':')[1])
+    const st = await getJson(port, '/console/status')
+    ok('无转发器时 /console/status：gardenSteerSupported=false、activeTurn=null、deliveryCapability=queue-only',
+      Boolean(st.json && st.json.state && st.json.state.gardenSteerSupported === false && st.json.state.activeTurn === null && st.json.state.deliveryCapability === 'queue-only' && st.json.state.officeSteerSupported === false), st.json && st.json.state)
+    const r = await postJson(port, '/console/wake', { agentId: 'codex', eventId: 'ev-noproxy', purpose: 'garden', text: '花园简报：没转发器时的一条。' })
+    ok('无转发器时 /console/wake 如实 ok:false（不猜空闲、不写队列）', Boolean(r.json && r.json.ok === false && r.json.code === 'no-proxy' && r.json.stateKnown === false), r.json)
+    ok('回执写明不写队列、不猜空闲', /不写队列/.test(String(r.json && r.json.error || '')), r.json && r.json.error)
+    await started.close()
+  }
+
+  // ══ 场景 B：有转发器 —— 空闲 / 忙时同轮 steer / 错轮 / 去重 / 并发 inflight ══
+  const env = await makeEnv('main', { verifyWaitMs: 1200 })
+  {
+    const st = await getJson(env.port, '/console/status')
+    ok('有转发器时 /console/status：gardenSteerSupported=true、activeTurn=false（空闲）',
+      Boolean(st.json && st.json.state && st.json.state.gardenSteerSupported === true && st.json.state.activeTurn === false), st.json && st.json.state)
+
+    // ── 空闲：garden 花园直塞仍走队列启动，正文原样 ──
+    //     真桌面空闲时会在几秒内消费队列并把 userMessage 落进 thread_history（正文含 eventId）⇒ 这里用 ackHistory 模拟。
+    const gardenText = '花园简报：他走到你面前停住了，等你开口。'
+    // 注意：garden 直塞正文按设计不带 eventId，④ 无法在历史里核实 → 不等窗口，直接回 queued（带 deliveryMode）。
+    const rG = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden', purpose: 'garden', text: gardenText })
+    ok('空闲时 garden 唤醒 ok:true', Boolean(rG.json && rG.json.ok === true), rG.json)
+    ok('空闲 garden 回执带 deliveryMode=idle-queue-start + delivered:true（已确认写入空闲队列）', Boolean(rG.json && rG.json.deliveryMode === 'idle-queue-start' && rG.json.delivered === true), rG.json)
+    const rows = queuedThreads(env.dbPath)
+    const gardenRow = rows.find((r) => r.thread_id === 'cd-garden-thread')
+    ok('空闲时真的写进 garden thread 的队列', Boolean(gardenRow), rows.map((r) => r.thread_id))
+    if (gardenRow) {
+      const text = JSON.parse(gardenRow.payload_json)?.UserInput?.content?.[0]?.text || ''
+      ok('garden 正文原样落库（不套模板）', text === gardenText, { got: text })
+      ok('garden 正文不含办公室寻址话术', !text.includes('office_call'), text)
+    }
+    // 旧调用（不传 purpose）必须落 office thread；office 正文含 eventId ⇒ 走「等历史核实」，这里模拟桌面落库
+    const officeP = postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-office' })
+    // 稍后队列里出现这条 office 通知后，模拟桌面消费并落历史
+    ;(async () => {
+      for (let i = 0; i < 40; i++) {
+        const r = queuedThreads(env.dbPath).find((x) => x.thread_id === 'cd-office-thread')
+        if (r) { ackHistory(env.historyDb, 'cd-office-thread', 'turn-hist-office', 'item-hist-office', JSON.parse(r.payload_json).UserInput.content[0].text); return }
+        await new Promise((rr) => setTimeout(rr, 40))
+      }
+    })()
+    const rO = await officeP
+    ok('旧调用（不传 purpose）空闲时 ok:true 且 delivered:true', Boolean(rO.json && rO.json.ok === true && rO.json.delivered === true), rO.json)
+    ok('office 空闲回执带 deliveryMode=idle-queue-start（新增的通用字段）', Boolean(rO.json && rO.json.deliveryMode === 'idle-queue-start'), rO.json)
+    const rows2 = queuedThreads(env.dbPath)
+    const officeRow = rows2.find((r) => r.thread_id === 'cd-office-thread')
+    ok('旧调用（不传 purpose）落 office thread', Boolean(officeRow), rows2.map((r) => r.thread_id))
+    if (officeRow) {
+      const text = JSON.parse(officeRow.payload_json)?.UserInput?.content?.[0]?.text || ''
+      ok('office 那条仍是原办公室话术（含 office_call 与 threadId=cd-office-thread）', text.includes('office_call') && text.includes('threadId=cd-office-thread'), text)
+    }
+
+    // ── 进入忙时：模拟桌面在 garden 会话发起一轮 ──
+    env.pReq('turn/start', { threadId: 'cd-garden-thread', input: [{ type: 'text', text: '长任务' }] })
+    await new Promise((r) => setTimeout(r, 120))
+    const stBusy = await getJson(env.port, '/console/status')
+    ok('忙时 /console/status：activeTurn=true 且带 activeTurnId=turn-1', Boolean(stBusy.json && stBusy.json.state && stBusy.json.state.activeTurn === true && stBusy.json.state.appServerProxy && stBusy.json.state.appServerProxy.activeTurnId === 'turn-1'), stBusy.json && stBusy.json.state)
+
+    // 忙时 garden：同轮 steer（成功）
+    const rowsBefore = queuedThreads(env.dbPath).length
+    const rS = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden-busy', purpose: 'garden', text: '忙时插话：先看我这边。' })
+    ok('忙时 garden 同轮插话成功 ok:true + deliveryMode=steer', Boolean(rS.json && rS.json.ok === true && rS.json.deliveryMode === 'steer' && rS.json.deliveredConfirmed === true), rS.json)
+    ok('忙时 steer 回执带 turnId / expectedTurnId（同轮）', Boolean(rS.json && rS.json.turnId === 'turn-1' && rS.json.expectedTurnId === 'turn-1' && rS.json.stage === 'steered'), rS.json)
+    ok('忙时插话不写队列（队列行数不变）', queuedThreads(env.dbPath).length === rowsBefore, { before: rowsBefore, after: queuedThreads(env.dbPath).length })
+    // 忙时 office：office 绑定的是另一个会话（cd-office-thread）——它自己没活跃轮时仍走空闲队列；
+    // 这里让桌面也在 office 会话开一轮，验证 office 入口同样走同轮 steer。
+    env.pReq('turn/start', { threadId: 'cd-office-thread', input: [{ type: 'text', text: '办公室长任务' }] })
+    await new Promise((r) => setTimeout(r, 100))
+    const rowsBeforeO = queuedThreads(env.dbPath).length
+    const rOB = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-office-busy' })
+    ok('忙时 office 也走同轮 steer（ok:true + deliveryMode=steer）', Boolean(rOB.json && rOB.json.ok === true && rOB.json.deliveryMode === 'steer' && rOB.json.stage === 'steered'), rOB.json)
+    ok('忙时 office steer 的 turnId 是 office 会话自己的活跃轮', Boolean(rOB.json && rOB.json.turnId === 'turn-2' && rOB.json.expectedTurnId === 'turn-2'), rOB.json)
+    ok('忙时 office 也不写队列', queuedThreads(env.dbPath).length === rowsBeforeO)
+
+    // 重复事件（已成功）：回 ok:true + duplicate + 原模式 steer，不再打一次 steer
+    const rDup = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden-busy', purpose: 'garden', text: '忙时插话：先看我这边。' })
+    ok('已成功事件重推 → ok:true duplicate 且 deliveryMode 仍是 steer', Boolean(rDup.json && rDup.json.ok === true && rDup.json.duplicate === true && rDup.json.deliveryMode === 'steer'), rDup.json)
+
+    // ── 并发同 eventId：第二个应在第一个在途时被挡（ok:false inflight），不能两个都报成功 ──
+    // 用另一个 eventId 同时打两次，均为 garden 忙时消息
+    const [c1, c2] = await Promise.all([
+      postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-conc', purpose: 'garden', text: '并发一' }),
+      postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-conc', purpose: 'garden', text: '并发二' }),
+    ])
+    const oks = [c1.json, c2.json].filter((j) => j && j.ok === true).length
+    const inflight = [c1.json, c2.json].some((j) => j && j.ok === false && j.code === 'inflight')
+    ok('同 eventId 并发：只有一个成功、另一个如实 ok:false inflight（不会两个都报 ok:true）', oks === 1 && inflight, { c1: c1.json, c2: c2.json })
+
+    // ── 错轮 / 状态转换中 ── 这里用中间层：直接给 /console/steer-direct 一个错的 expectedTurnId
+    const rWrong = await postJson(env.port, '/console/steer-direct', { agentId: 'codex', purpose: 'garden', expectedTurnId: 'turn-WRONG', text: '错轮插话' })
+    ok('错 expectedTurnId → ok:false code=turn-mismatch（不写队列不补发）', Boolean(rWrong.json && rWrong.json.ok === false && rWrong.json.code === 'turn-mismatch'), rWrong.json)
+
+    // ── 结束本轮 → 回到空闲；同一 eventId 迟到重推不会 steered、而是按已确认去重 ──
+    env.pNote('__fake', undefined)
+    env.input.write(JSON.stringify({ __fake: 'finish', threadId: 'cd-garden-thread' }) + '\n')
+    await new Promise((r) => setTimeout(r, 120))
+    const stIdle = await getJson(env.port, '/console/status')
+    ok('turn/completed 后 /console/status activeTurn=false', Boolean(stIdle.json && stIdle.json.state && stIdle.json.state.activeTurn === false), stIdle.json && stIdle.json.state)
+    // 已结束的轮再插话（错轮场景的一种）→ 拒绝
+    const rLate = await postJson(env.port, '/console/steer-direct', { agentId: 'codex', purpose: 'garden', expectedTurnId: 'turn-1', text: '结束后还想插话' })
+    ok('轮已结束再 steer-direct → ok:false code=no-active-turn', Boolean(rLate.json && rLate.json.ok === false && rLate.json.code === 'no-active-turn'), rLate.json)
+    // 已确认过的事件重推：仍回 duplicate（ok:true），不会因为空闲了而改走写队列（重复投递）
+    const rowsBeforeDup = queuedThreads(env.dbPath).length
+    const rDup2 = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden-busy', purpose: 'garden', text: '忙时插话：先看我这边。' })
+    ok('空闲后重推已确认事件 → 仍 duplicate=steer，不重复写队列', Boolean(rDup2.json && rDup2.json.ok === true && rDup2.json.duplicate === true && rDup2.json.deliveryMode === 'steer') && queuedThreads(env.dbPath).length === rowsBeforeDup, rDup2.json)
+
+    // ── 空闲后新一轮：garden 再次走队列 ──
+    const rIdle2 = await postJson(env.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden-idle2', purpose: 'garden', text: '空闲后的新一条。' })
+    ok('回到空闲后的新事件走空闲队列（idle-queue-start）', Boolean(rIdle2.json && rIdle2.json.ok === true && rIdle2.json.deliveryMode === 'idle-queue-start'), rIdle2.json)
+  }
+  await env.started.close(); await env.proxy.close()
+
+  // ══ 场景 C：garden 直塞带 eventId 正文不含它时不空等、不误报（沿用旧的猫猫审查判据） ══
+  {
+    const env2 = await makeEnv('nover', { verifyWaitMs: 6000 })
     const t0 = Date.now()
-    const r = await postJson(port2, '/console/wake', {
-      // ⚠️ 带 eventId，但正文里不含它 —— 这正是控制面推 garden 时的真实形状
-      agentId: 'codex', eventId: 'cd-ev-garden-has-id', purpose: 'garden',
-      text: '花园简报：有人在你左边坐下了。',
-    })
+    const r = await postJson(env2.port, '/console/wake', { agentId: 'codex', eventId: 'cd-ev-garden-has-id', purpose: 'garden', text: '花园简报：有人在你左边坐下了。' })
     const costMs = Date.now() - t0
     ok('garden 直塞带 eventId 时不空等核实窗口（<1.5s）', costMs < 1500, { costMs, verifyWaitMs: 6000 })
-    ok('garden 直塞带 eventId 时如实回 ok:true（不误报失败）',
-      Boolean(r.json && r.json.ok === true), r.json)
-    ok('garden 直塞回执里说明无法核实（不是假装已投递到会话）',
-      Boolean(r.json && r.json.note && String(r.json.note).includes('eventId')), r.json && r.json.note)
-    await started2.close()
-    await cp2.close()
+    ok('garden 直塞带 eventId 时如实回 ok:true', Boolean(r.json && r.json.ok === true), r.json)
+    ok('garden 回执带 idle-queue-start + delivered:true 与无法核实的 note', Boolean(r.json && r.json.deliveryMode === 'idle-queue-start' && r.json.delivered === true && r.json.note && String(r.json.note).includes('eventId')), r.json && { note: r.json.note, mode: r.json.deliveryMode })
+    await env2.started.close(); await env2.proxy.close()
   }
-}
 
+  await cp.close()
+}
 // ═══════════════════════════════════════════════════════════════
 // 三、DSH 宿主（Cordis 插件，无法独立起端点 → 静态核对接线）
 // ═══════════════════════════════════════════════════════════════

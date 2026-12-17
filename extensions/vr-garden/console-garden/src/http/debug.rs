@@ -312,6 +312,18 @@ pub struct PlayerSpeechRequest {
     /// 指定实例；不给就用最活跃的。
     #[serde(default)]
     pub scene_run_id: Option<String>,
+    /// 2026-12-17：AI 定向 @ 的目标（模拟「对某人说」）。缺省=None 普通发言。
+    #[serde(default)]
+    pub direct_to: Option<String>,
+    /// 2026-12-17：原始录音 ID（去重键用；重试沿用它可验证去重）。
+    #[serde(default)]
+    pub origin_event_id: Option<String>,
+    /// 2026-12-17：玩家稳定注视的可见角色（未点名时优先给注视对象）。
+    #[serde(default)]
+    pub gaze: Option<String>,
+    /// 2026-12-17：近期对话对象（未点名时沿用）。
+    #[serde(default)]
+    pub recent: Option<String>,
 }
 
 /// 模拟一段发言：走**完整**的路由→刹车→简报→唤醒链路。
@@ -394,6 +406,10 @@ pub async fn debug_player_speech(
             listeners: req.listeners,
             action: None,
             expression: None,
+            origin_event_id: req.origin_event_id.clone(),
+            direct_to: if speaker_id == "player" { None } else { req.direct_to.clone() },
+            gaze: req.gaze.clone(),
+            recent: req.recent.clone(),
         },
     )
     .await;
@@ -405,16 +421,85 @@ pub async fn debug_player_speech(
         "text": req.text,
         "origin": { "x": origin.x, "y": origin.y, "z": origin.z },
         "heard": summary.heard,
+        "targets": summary.targets,
+        "historyOnly": summary.history_only,
+        "deduped": summary.deduped,
         "nudged": summary.nudged,
         "brakeBlocked": summary.brake_blocked,
         "unreached": summary.unreached,
         "hint": summary.hint,
         "brakeReason": summary.brake_reason,
+        "routeReason": summary.route_reason,
+        "allExecute": summary.all_execute,
         "wokeCount": summary.woke_count(),
         "wakes": summary.wakes.iter().map(|(t, r)| r.to_json(t)).collect::<Vec<_>>(),
         "silent": summary.silent(),
     }))
     .into_response()
+}
+
+/// `GET /v1/debug/timeline?afterMs=N&limit=M` —— 全链路耗时时间线（2026-12-17）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineQuery {
+    #[serde(default)]
+    pub after_ms: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+pub async fn debug_timeline(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<TimelineQuery>,
+) -> Response {
+    let entries = st.ops.timeline.since(q.after_ms.unwrap_or(0), q.limit.unwrap_or(200).min(1000));
+    Json(serde_json::json!({ "ok": true, "entries": entries })).into_response()
+}
+
+/// `POST /v1/debug/link-opt` —— 运行期调联调优化开关（独立、可逐项回退；不落盘）。
+pub async fn debug_set_link_opt(
+    State(st): State<Arc<AppState>>,
+    Json(patch): Json<serde_json::Value>,
+) -> Response {
+    let mut cur = st.ops.opt.lock().unwrap_or_else(|p| p.into_inner());
+    let mut obj = serde_json::to_value(&*cur).unwrap_or(serde_json::json!({}));
+    if let Some(p) = patch.as_object() {
+        if let Some(map) = obj.as_object_mut() {
+            for (k, v) in p {
+                // 接受 camelCase（对外名）也接受 snake_case（Rust 字段名）：统一转成 serde 的 camelCase。
+                let key = to_camel(k);
+                map.insert(key, v.clone());
+            }
+        }
+    }
+    match serde_json::from_value::<crate::ops::LinkOpt>(obj) {
+        Ok(next) => {
+            *cur = next.clone();
+            Json(serde_json::json!({ "ok": true, "linkOpt": next })).into_response()
+        }
+        Err(e) => bad_request(format!("linkOpt 更新失败：{e}")),
+    }
+}
+
+/// 把 snake_case / camelCase 键统一成 lowerCamelCase。
+fn to_camel(k: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for (i, ch) in k.chars().enumerate() {
+        if ch == '_' {
+            upper = true;
+            continue;
+        }
+        if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else if i == 0 {
+            out.extend(ch.to_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// `GET /v1/debug/events?after=N&limit=M`

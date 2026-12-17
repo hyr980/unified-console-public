@@ -453,6 +453,9 @@ pub enum SceneEventBody {
         origin: Vec3,
         /// 收听范围内的角色位置快照，供 PC 按当时现场路由。
         listeners: Vec<CharacterSample>,
+        /// 2026-12-17：玩家说话时稳定注视的可见角色 id（5m 内；旧端不传为 None，未点名时供本地地址解析优先选它）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gaze_target: Option<String>,
     },
     /// 玩家触碰了角色。
     Touch { character_id: String },

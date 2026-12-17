@@ -376,6 +376,33 @@ pub struct Synthesis {
     /// 分段音频的字节与时长。
     pub chunks: Vec<SynthesizedChunk>,
     pub elapsed_ms: u64,
+    /// 2026-12-17 联调优化：worker 回报的实际音色信息（是否回退、参考文件、实际 voiceId）。
+    /// 旧假适配器不填时为空串/false，不视为失败。
+    pub voice_info: SynthesisVoiceInfo,
+}
+
+/// worker 侧 `voice` 字段的可诊断摘要（给日志/时间线用，不含正文）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SynthesisVoiceInfo {
+    /// 参考音色文件路径（worker 解析后的绝对路径；空=没给/内置声线）。
+    pub path: String,
+    /// 是否回退到了模型内置声线（或默认声线）。
+    pub fallback: bool,
+    /// 回退/提示原因（人话）。
+    pub reason: String,
+    /// 实际声线标识。
+    pub voice_id: String,
+}
+
+impl SynthesisVoiceInfo {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "path": self.path,
+            "fallback": self.fallback,
+            "reason": self.reason,
+            "voiceId": self.voice_id,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

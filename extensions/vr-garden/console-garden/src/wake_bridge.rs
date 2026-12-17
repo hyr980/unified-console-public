@@ -36,6 +36,104 @@ use console_shared::store::ControlStore;
 use console_shared::wake::{deliver_wake, DeliveryOutcome, WakeDelivery};
 use serde_json::{json, Value};
 
+/// 2026-12-17 联调优化：宿主忙闲/插话能力判定（Codex #1498）。
+///
+/// 花园入口在真正写宿主队列前先问一句 `GET <host>/console/status`：
+/// - 宿主上报 `gardenSteerSupported: true`（DSH `sessionController.prompt(mode:"steer")`、
+///   Codex 经 app-server 转发器的原生 `turn/steer`…）且 **`activeTurn: false`（空闲）**
+///   ⇒ `Free`：空闲照常走空闲唤醒（DSH steer 空闲即开新轮 / Codex 空闲队列启动）；
+/// - `gardenSteerSupported: true` 且 **`activeTurn: true`（忙）** ⇒ `SteerCapable`：忙时走 steer 插当前轮；
+/// - `gardenSteerSupported: true` 但 `activeTurn` 未知（null/缺字段）⇒ `Unknown`（不能断定空闲）；
+/// - 宿主上报 `gardenSteerSupported: false` 且 `activeTurn: true`（忙）⇒ `SameTurnHook`（仅显式声明
+///   `gardenSameTurnHook: true` 时）或 `BusyNoSteer`：不写队列，明确回未投递；
+/// - 宿主没上报这些字段 / 问不到状态 ⇒ `Unknown`：不写队列，明确回未投递（禁止事后补发）。
+///
+/// ⚠️ 2026-12-18（#1535）改了这里的分派：原来 `(Some(true), _) => SteerCapable` 把
+///   「支持插话」不管忙闲一律算忙（`busy_now=true`）。Codex 走转发器后空闲时也会报
+///   `gardenSteerSupported:true` + `activeTurn:false`，这时它回的是空闲通道
+///   `idle-queue-start`，旧分派会把这次合法投递误判成「忙转闲竞态」拦掉。
+///   现在：支持插话 + 空闲 → `Free`；支持插话 + 忙 → `SteerCapable`；支持插话 + 状态不明 → `Unknown`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusyGate {
+    Free,
+    /// 宿主原生 steer（DSH `sessionController.prompt(mode:"steer")` / Codex 转发器 `turn/steer`），
+    /// **当前确实有一轮在跑**：忙时插当前轮。
+    SteerCapable,
+    /// 2026-12-17 花园忙时插话（Codex #1518）：宿主支持「同轮 Hook 注入」（antigravity：PostInvocation
+    /// `injectSteps`+`force_continue`）。忙时只允许该轮 PostInvocation 领取并在当前轮注入，不跨轮不排队。
+    SameTurnHook,
+    BusyNoSteer { reason: String },
+    Unknown { reason: String },
+}
+
+/// 问宿主忙闲与插话能力（只读 GET，不写任何状态）。
+pub async fn garden_busy_gate(
+    client: &reqwest::Client,
+    _store: &ControlStore,
+    target_id: &str,
+    internal_token: &str,
+    _session_id: &str,
+    host: &str,
+) -> BusyGate {
+    if host.trim().is_empty() {
+        return BusyGate::Unknown {
+            reason: format!("{target_id} 的 garden 绑定没有 host 门牌号，无法确认忙闲/插话能力"),
+        };
+    }
+    let base = if host.starts_with("http://") || host.starts_with("https://") {
+        host.trim_end_matches('/').to_string()
+    } else {
+        format!("http://{}", host.trim())
+    };
+    let url = format!("{base}/console/status");
+    let resp = client
+        .get(&url)
+        .header("x-console-internal", internal_token)
+        .timeout(std::time::Duration::from_millis(1500))
+        .send()
+        .await;
+    let Ok(resp) = resp else {
+        return BusyGate::Unknown { reason: format!("问 {url} 失败（宿主状态不可达）") };
+    };
+    if !resp.status().is_success() {
+        return BusyGate::Unknown { reason: format!("{url} HTTP {}", resp.status().as_u16()) };
+    }
+    let v: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(e) => return BusyGate::Unknown { reason: format!("{url} 返回不是 JSON：{e}") },
+    };
+    let pick = |keys: &[&str]| -> Option<bool> {
+        for root in [&v, v.get("state").unwrap_or(&v)] {
+            for k in keys {
+                if let Some(b) = root.get(*k).and_then(|x| x.as_bool()) {
+                    return Some(b);
+                }
+            }
+        }
+        None
+    };
+    let steer = pick(&["gardenSteerSupported", "gardenSteer"]);
+    let active = pick(&["activeTurn", "busy"]);
+    // 2026-12-17 花园忙时插话（Codex #1518）：同轮 Hook 注入能力（antigravity PostInvocation）。
+    // 只有宿主显式上报 true 才认；缺省 false/缺字段都不放行。
+    let same_turn_hook = pick(&["gardenSameTurnHook", "gardenSameTurnInjection"]).unwrap_or(false);
+    match (steer, active) {
+        // 2026-12-18（#1535）：支持插话 ≠ 正在忙。空闲时宿主走空闲通道（DSH steer 空闲即开新轮 /
+        // Codex 空闲队列 idle-queue-start），必须归 Free；只有 activeTurn:true 才是忙时同轮插话。
+        (Some(true), Some(false)) => BusyGate::Free,
+        (Some(true), Some(true)) => BusyGate::SteerCapable,
+        (Some(true), None) => BusyGate::Unknown {
+            reason: format!("{target_id} 支持插话但忙闲状态不明（activeTurn 未上报）"),
+        },
+        (Some(false), Some(false)) => BusyGate::Free,
+        (Some(false), Some(true)) if same_turn_hook => BusyGate::SameTurnHook,
+        (Some(false), Some(true)) => BusyGate::BusyNoSteer {
+            reason: format!("{target_id} 宿主正在一轮对话中且不支持插话（gardenSteerSupported=false）"),
+        },
+        _ => BusyGate::Unknown { reason: format!("{target_id} 宿主状态未上报 gardenSteerSupported/activeTurn") },
+    }
+}
+
 /// 投递一次花园唤醒的结果。
 ///
 /// 刻意区分 `Woke` / `Silent` 两种，并把**为什么没送成**带出来。
@@ -47,6 +145,10 @@ pub enum WakeReport {
     Woke {
         via: &'static str,
         session_id: Option<String>,
+        /// 2026-12-17（codex #1523）：投递是否已被宿主确认进入会话（steer / same-turn-hook / nudge-new-turn 已确认）。
+        /// `false` = 仅写入（如 Codex DirectQueue 直写 queued_items / idle-queue-start）：**不能证明宿主已启动这一轮**，
+        /// 外界不得把它当「已插话成功」或据此重投。旧调用方构造时默认按其语境取 true（已有测试）。
+        delivery_confirmed: bool,
     },
     /// 没推成。`reason` 是可诊断的人话。
     Silent { reason: String },
@@ -57,12 +159,18 @@ impl WakeReport {
         matches!(self, WakeReport::Woke { .. })
     }
 
+    /// 是否被宿主确认进入会话（仅写入未确认的返回 false）。
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, WakeReport::Woke { delivery_confirmed: true, .. })
+    }
+
     /// 回执形状（写进 `/v1/debug/events` 与 `/v1/status` 的 `lastWakes`）。
     pub fn to_json(&self, target: &str) -> Value {
         match self {
-            WakeReport::Woke { via, session_id } => json!({
+            WakeReport::Woke { via, session_id, delivery_confirmed } => json!({
                 "target": target,
                 "woke": true,
+                "confirmed": delivery_confirmed,
                 "via": via,
                 "sessionId": session_id,
                 "purpose": GARDEN_PURPOSE,
@@ -70,6 +178,7 @@ impl WakeReport {
             WakeReport::Silent { reason } => json!({
                 "target": target,
                 "woke": false,
+                "confirmed": false,
                 "reason": reason,
                 "purpose": GARDEN_PURPOSE,
             }),
@@ -99,6 +208,12 @@ pub struct GardenWake<'a> {
     pub seq: Option<u64>,
     /// 推送超时（毫秒）。
     pub push_timeout_ms: u64,
+    /// 2026-12-17 联调优化（Codex #1498）：宿主是否允许把唤醒送到「忙会话」。
+    /// - `false`（默认，旧调用方友好）：不做忙态分流，保持原行为；
+    /// - `true`：先问宿主忙闲（`garden_can_steer`）。宿主明确支持插话（DSH steer）才投；
+    ///   不支持或状态不明 → 直接 `Silent{reason:"busy-no-steer:"...}`（**不写队列、禁止事后补发**）。
+    ///   空闲时照常投递（DSH steer 空闲也立即启动新轮；Codex/antigravity 空闲走原通道）。
+    pub require_steer_when_busy: bool,
 }
 
 impl GardenWake<'_> {
@@ -128,6 +243,29 @@ pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -
             ),
         };
     };
+
+    // ①.5 2026-12-17 联调优化：忙时插话分流（Codex #1498 要求）。
+    //  花园入口在写队列前按能力分流：宿主忙且不支持插话/状态不明 → 明确回未投递（不写队列、保留历史、禁止事后补发）。
+    //  仅当 require_steer_when_busy=true 时启用；旧调用方默认 false 走原行为。
+    //  codex #1521②：保留忙闲判定结果，忙时不得接受 nudge-new-turn（空闲 nudge 只用于空闲时一次启动）。
+    //  ⚠️ 2026-12-18（#1535）：`busy_now` 现在只在宿主**确实忙**（SteerCapable/SameTurnHook）时为 true；
+    //     支持插话但空闲（Free）不再算忙 —— 否则 Codex 空闲队列回执 idle-queue-start 会被误判成忙转闲竞态。
+    let mut busy_now = false;
+    if w.require_steer_when_busy {
+        match crate::wake_bridge::garden_busy_gate(client, w.store, w.target_id, w.internal_token,
+                     &binding.session_id, &binding.host).await {
+            BusyGate::Free => {}
+            // 2026-12-17（codex #1523）：忙时只接受同轮插话（steer / same-turn-hook）；收到空闲路径回执不算成功。
+            BusyGate::SteerCapable => { busy_now = true; }
+            BusyGate::SameTurnHook => { busy_now = true; }
+            BusyGate::BusyNoSteer { reason } => {
+                return WakeReport::Silent { reason: format!("busy-no-steer：{reason}") };
+            }
+            BusyGate::Unknown { reason } => {
+                return WakeReport::Silent { reason: format!("busy-state-unknown：{reason}") };
+            }
+        }
+    }
 
     // ② 凭条为空就别推了。收端是**照真实规则拒**的（缺头 401），
     //    推过去只会让日志里多一条 401，看不出根因。
@@ -167,6 +305,32 @@ pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -
             delivered,
             fell_back_from,
         } => {
+            // 2026-12-17 花园忙时插话（Codex #1518）：回执不能仅凭请求参数判成功——要求宿主回执里
+            // 明确给出「非同队列」的投递模式：steer（DSH 原生插话）/ same-turn-hook（antigravity 同轮 Hook）/
+            // nudge-new-turn（空闲 nudge 起新轮）。若宿主只是排队（queue / 缺字段），花园按未投递如实回 Silent。
+            let delivery_mode = delivered
+                .get("deliveryMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let acceptable = matches!(delivery_mode, "steer" | "same-turn-hook" | "nudge-new-turn" | "idle-queue-start");
+            if w.require_steer_when_busy && !acceptable {
+                return WakeReport::Silent {
+                    reason: format!(
+                        "delivery-mode-not-same-turn：宿主回执 deliveryMode={:?}（只接受 steer / same-turn-hook / nudge-new-turn / idle-queue-start，拒绝排队）",
+                        delivery_mode
+                    ),
+                };
+            }
+            // codex #1521②：保留忙闲判定——忙时只接受 steer / same-turn-hook；收到空闲路径回执
+            // （nudge-new-turn 或 idle-queue-start）说明是忙转闲竞态，不能当插话成功，按未投递处理、不补发。
+            if w.require_steer_when_busy && busy_now && !matches!(delivery_mode, "steer" | "same-turn-hook") {
+                return WakeReport::Silent {
+                    reason: format!(
+                        "delivery-mode-busy-mismatch：忙时回执却是空闲路径 deliveryMode={:?}（忙转闲竞态），按未投递处理，不补发",
+                        delivery_mode
+                    ),
+                };
+            }
             // 直写那步失败过、靠 HTTP 退回才成功时，必须留痕。
             // 不然「为什么这次慢了 3 秒」事后无从查。
             if let Some((code, err)) = fell_back_from {
@@ -179,9 +343,15 @@ pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -
                 .get("sessionId")
                 .and_then(|v| v.as_str())
                 .map(String::from);
+            // codex #1523：idle-queue-start 是「空闲时一次启动」通道，不能证明宿主已启动这一轮 ⇒ 标未确认；
+            // steer / same-turn-hook / nudge-new-turn 是宿主确认进会话的回执（或同轮注入）⇒ 已确认。
+            // （Codex 经转发器空闲投递成功时回 idle-queue-start + delivered:true：算 Woke，confirmed 仍为 false，
+            //   因为「已写进空闲会话的队列」不等于「已开始新一轮」。）
+            let delivery_confirmed = matches!(delivery_mode, "steer" | "same-turn-hook" | "nudge-new-turn");
             WakeReport::Woke {
                 via: via.as_str(),
                 session_id,
+                delivery_confirmed,
             }
         }
         DeliveryOutcome::Silent { silent } => {
@@ -226,6 +396,7 @@ mod tests {
                 msg_id: "m1",
                 seq: Some(1),
                 push_timeout_ms: 1000,
+                require_steer_when_busy: false,
             },
         )
         .await;
@@ -268,6 +439,7 @@ mod tests {
                 msg_id: "m1",
                 seq: None,
                 push_timeout_ms: 200,
+                require_steer_when_busy: false,
             },
         )
         .await;
@@ -306,6 +478,7 @@ mod tests {
                 msg_id: "m1",
                 seq: None,
                 push_timeout_ms: 200,
+                require_steer_when_busy: false,
             },
         )
         .await;

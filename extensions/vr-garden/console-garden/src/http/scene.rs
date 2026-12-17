@@ -735,6 +735,7 @@ pub async fn scene_events(
                     audio_asset_id,
                     origin,
                     listeners,
+                    gaze_target,
                     ..
                 } => queued.push(AfterCommit::Utterance(PendingUtterance {
                     scene_run_id: batch.scene_run_id.clone(),
@@ -743,6 +744,8 @@ pub async fn scene_events(
                     audio_asset_id,
                     origin,
                     listeners,
+                    // 2026-12-17：玩家稳定注视的可见角色（5m 内）随事件带上，供未点名时优先选它。
+                    gaze_target,
                 })),
                 other => queued.push(AfterCommit::Immediate(other)),
             }
@@ -758,7 +761,7 @@ pub async fn scene_events(
     // 2026-12-16：steps 序列需要知道指令/语音终态（锁外再放行下一步）。
     let mut step_cmd_terminal: Vec<(String, CommandStatus, Option<String>)> = Vec::new();
     let mut step_speech_terminal: Vec<String> = Vec::new();
-    {
+    let pump_jobs: Vec<crate::speech_pump::SynthesisJob> = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         // 只有第 2 段那个块需要 `store` 可变（要短借给 `pump_speech`）；
         // 这里只读，所以不加 mut（加了会有 unused_mut 警告）。
@@ -788,7 +791,23 @@ pub async fn scene_events(
         }
         // 这一批可能有指令结果回来（播放结束），队列要跟着往前推一步。
         let mut store = store;
-        let _ = rt.pump_speech(&batch.scene_run_id, &mut store);
+        let (_dispatched, pump_jobs) = rt.pump_speech(&batch.scene_run_id, &mut store);
+        pump_jobs
+    };
+    // 2026-12-17 二轮退修（分句首播）：事件路径里 pump_speech 挑出的待合成任务必须真的派发去合成，
+    // 否则第一句播完后余句停在 Synthesizing 永远不会出声（旧单句流程走不到这里，多句才暴露）。
+    if !pump_jobs.is_empty() {
+        let _ = super::tools::fill_response_with_synthesis(
+            st.clone(),
+            batch.scene_run_id.clone(),
+            crate::protocol::WriteResponse {
+                reply_id: String::new(),
+                accepted: Vec::new(),
+                steps: Vec::new(),
+            },
+            pump_jobs,
+        )
+        .await;
     }
 
     // 2026-12-17：Unity 上报的 State 事件可能改变在场角色集合 ⇒ 重算槽位并同步给适配器
@@ -829,6 +848,7 @@ pub async fn scene_events(
                 msg_id: &uuid_like(),
                 seq: None,
                 push_timeout_ms: 8_000,
+                require_steer_when_busy: false,
             },
         )
         .await;
@@ -872,6 +892,13 @@ pub async fn scene_events(
                 listeners: Some(p.listeners.clone()),
                 action: None,
                 expression: None,
+                // 2026-12-17 联调优化：去重键用原始录音 ID（audioAssetId）；重试同一段录音沿用同一键。
+                origin_event_id: Some(p.audio_asset_id.clone()),
+                direct_to: None,
+                // 2026-12-17 退修：Unity 上报的玩家稳定注视目标（真实语音链带上）；旧端不传为 None。
+                gaze: p.gaze_target.clone(),
+                // recent 由 utterance 按场景（SceneRuntime.recent_partner）维护，不再在此写死 None。
+                recent: None,
             },
         )
         .await;
@@ -879,7 +906,11 @@ pub async fn scene_events(
             "eventId": p.event_id,
             "wokeCount": summary.woke_count(),
             "heard": summary.heard,
+            "targets": summary.targets,
+            "historyOnly": summary.history_only,
             "nudged": summary.nudged,
+            "deduped": summary.deduped,
+            "routeReason": summary.route_reason,
             "silent": summary.silent(),
         }));
     }

@@ -16,6 +16,15 @@ use std::collections::VecDeque;
 
 use crate::protocol::{AudioChunk, Reply, ReplyState};
 
+/// 拆出分句 reply_id 的 `(base, 序号)`：`……::s{n}` 且 n 全是数字。不是分句返回 None。
+pub fn split_sentence_suffix(reply_id: &str) -> Option<(&str, u32)> {
+    let (base, tail) = reply_id.rsplit_once("::s")?;
+    if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((base, tail.parse::<u32>().ok()?))
+}
+
 /// 队列操作结果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum QueueError {
@@ -108,19 +117,71 @@ impl SpeechQueue {
         self.pending() >= self.capacity
     }
 
+    /// 2026-12-17 二轮退修（猫猫 #1506 第3项）：分句首播。把一句回复的文本按自然句末（。！？；!?; 换行）
+    /// 切成若干句子；调用方为每句建一条独立 Reply（`<replyId>::s0`, `::s1`…），按序入队即可
+    /// 「先合成好的先播」：第 1 句合成完就 Ready→Playing，余句仍在后台 Synthesizing。
+    /// 单句不拆；空串返回空表。
+    pub fn split_sentences(text: &str) -> Vec<String> {
+        let t = text.trim();
+        if t.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for ch in t.chars() {
+            cur.push(ch);
+            let end = matches!(ch, '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n');
+            if end {
+                let piece = cur.trim().to_string();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                cur.clear();
+            }
+        }
+        let tail = cur.trim().to_string();
+        if !tail.is_empty() {
+            out.push(tail);
+        }
+        if out.is_empty() {
+            vec![t.to_string()]
+        } else {
+            out
+        }
+    }
+
     /// 取队首待合成的发言，把它推进到 `Synthesizing`。
     ///
-    /// 已暂缓（`held`）的不会被取走——暂缓意味着等角色自己决定要不要补说。
+    /// 2026-12-17 二轮退修（分句首播）：同一组句子 `<base>::s0, ::s1, …` **严格按序合成**——
+    /// 只有前序分句已经合成完（`Ready` 及之后/终态）才取下一个；否则跳过它去找别的组。
+    /// 不同组（不同角色/不同发言）仍然各取各的，保持并发。
     pub fn take_for_synthesis(&mut self) -> Option<Reply> {
-        let id = self
-            .order
-            .iter()
-            .find(|id| {
-                self.replies
-                    .get(*id)
-                    .is_some_and(|r| r.state == ReplyState::Queued)
-            })
-            .cloned()?;
+        let id = self.order.iter().find_map(|id| {
+            let r = self.replies.get(id)?;
+            if r.state != ReplyState::Queued {
+                return None;
+            }
+            if let Some((base, n)) = split_sentence_suffix(&r.reply_id) {
+                for j in 0..n {
+                    let prev = format!("{base}::s{j}");
+                    if let Some(p) = self.replies.get(&prev) {
+                        let done = matches!(
+                            p.state,
+                            ReplyState::Ready
+                                | ReplyState::Playing
+                                | ReplyState::Completed
+                                | ReplyState::Cancelled
+                                | ReplyState::Failed
+                                | ReplyState::Held
+                        );
+                        if !done {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(id.clone())
+        })?;
         let r = self.replies.get_mut(&id)?;
         r.state = ReplyState::Synthesizing;
         Some(r.clone())

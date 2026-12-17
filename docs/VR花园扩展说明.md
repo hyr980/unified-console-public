@@ -126,6 +126,33 @@ extensions/vr-garden/
 | `POST /v1/debug/presence` | LoopbackOnly | 本机沙盘放置/拖拽/请出角色 |
 | `POST /v1/debug/player-speech` | LoopbackOnly | 本机文字发言，走完整听觉路由与唤醒链 |
 | `GET /v1/debug/events` | LoopbackOnly | 上帝视角事件流（`{ seq, time, kind, summary, data }`） |
+| `GET /v1/debug/timeline?afterMs=&limit=` | LoopbackOnly | 全链路耗时时间线（内存环形缓冲 4000 条，不存音频；`timelineTrace` 开时记录 route/wake/tts 等阶段） |
+| `POST /v1/debug/link-opt` | LoopbackOnly | 运行期调整联调优化开关（接受 snake_case / camelCase，不落盘；持久化写 `data/link_opt.json`） |
+
+### 3.5 联调优化运行开关（`LinkOpt`，2026-12-17 实施版）
+
+`console-garden/src/ops.rs`：`LinkOpt` 读写 `<data_dir>/link_opt.json`（缺省=新行为开启；某项写 `false` 回退旧行为），挂在 `AppState.ops`；`main.rs` 对生产显式打开 `steerBusy=true`（测试/旧调用方默认 `false` 保持旧行为）。`POST /v1/debug/link-opt` 可运行期逐项切换并立即返回完整快照。
+
+| 字段 | 默认 | 作用 |
+| --- | --- | --- |
+| `playerOnlyWake` | `true` | 只有玩家真实语音触发听觉唤醒；AI 普通发言只写旁听历史 + 刹车计数 |
+| `silentPresence` | `true` | 进退场事件只记历史，不推送会话 |
+| `silentMidNudge` | `true` | 5–15m 旁听提醒只计数，不推送会话 |
+| `nearbyRealOnly` | `true` | 简报「5m 内正在说话」只列说话人 + 真实在播音者，按听者位置算 XZ 距离（`brief.rs::nearby_speakers_for_listener`） |
+| `asyncTtsAck` | `true` | 文本写入回执异步返回，合成/落盘/下发在后台进行，失败可查 `/v1/status` |
+| `wakeDedupe` | `true` | 投递前按「场景#原始发言 ID（audioAssetId/eventId）#目标」原子占位去重；失败释放允许重试；同文不同录音不丢 |
+| `timelineTrace` | `true` | 记录 `/v1/debug/timeline` 耗时条目 |
+| `steerBusy` | 生产 `true` | 花园唤醒必须同轮插话，禁止排队降级（`wake_bridge::deliver_garden_brief.require_steer_when_busy`） |
+| `addressedRouting` | `true` | 玩家点名/群呼/未点名默认应答人的本地规则路由（`src/address.rs`：昵称与群体词、转述/数量词/否定/自我纠正过滤；点名优先于视线；群体词+祈使动作→全员执行，群体词+问句/只要一个→一人回答；只在 5m 内可听者里选） |
+
+补充实现位置：
+
+- **唤醒分流**（`src/utterance.rs`，去重/首答）：未点名时按「玩家稳定注视对象（`gaze`）→ 近期对话对象（`SceneRuntime.recent_partner`，TTL 60s）→ 最近空闲一人」选应答者；其余可听者只写旁听历史（`historyOnly`）。AI 定向 @（`speech.to`）只直转该目标一次并计入 3/8/10 句刹车；玩家群呼动作按 `address.rs` 选全员。玩家 `gaze_target` 来自 Unity `utterance.gazeTarget`，旧端不传为 None。
+- **分句首播与整组停播**（`src/speech.rs`、`http/tools.rs`、`http/steps.rs`、`http/scene.rs`）：`SpeechQueue::split_sentences` 按自然句末（`。！？；!?;` 换行）拆句，多句回复写成多条 Reply（`<base>::s0、::s1…`，单句保持原名）；`take_for_synthesis` 同组严格按序（前序未 Ready 不取下一句），不同组并发；`synthesize_one_job`/`pump_speech` 的后续 jobs 真正派发而不是丢弃；`steps.rs` 的组令牌 `<base>::speech{i}` 等整组分句全部到终态才放行下一步；`stop_speech` 用 `split_sentence_suffix` 拆后缀并整组取消。
+- **时序与语音细节**：`moss_tts_engine.encode_reference` 按路径 + mtime + size 缓存参考音色编码；worker 回报 `voice` 摘要（是否回退内置声线、参考文件、实际 voiceId，回退时显式告警 `voice_fallback`）；`timeline` 只存时间与元数据。
+- **忙时门 `wake_bridge.rs::garden_busy_gate`**：花园唤醒前带内部凭条 `GET <host>/console/status` 读 `gardenSteerSupported`、`activeTurn`、`gardenSameTurnHook`。分派：`(支持插话, 空闲)→Free`（修复旧版把支持插话的空闲宿主误当忙）；`(支持插话, 忙)→SteerCapable`；`(支持插话, 状态未知)→Unknown`；`(不支持, 空闲)→Free`；`(不支持, 忙)` 仅 `gardenSameTurnHook=true` 时 `SameTurnHook`，否则 `BusyNoSteer`；缺字段/不可达 `Unknown`。后两者直接回 `Silent{busy-no-steer|busy-state-unknown}`，**不写队列、不回落直写**。
+- **回执校验**：`WakeReport::Woke` 增 `delivery_confirmed`（`to_json` 的 `confirmed`；仅 `steer`/`same-turn-hook`/`nudge-new-turn` 为真，`idle-queue-start` 仅表示已写进空闲队列不算已启动）；打开 `require_steer_when_busy` 时只接受回执 `deliveryMode ∈ {steer, same-turn-hook, nudge-new-turn, idle-queue-start}`，否则 `delivery-mode-not-same-turn`；若本端判定忙却收到空闲路径回执（`nudge-new-turn`/`idle-queue-start`）按 `delivery-mode-busy-mismatch` 未投递处理，不补发。
+- **调试入口扩展**：`POST /v1/debug/player-speech` 新增可选 `directTo`（AI 定向 @）、`originEventId`（复用同一原始录音 ID 验去重）、`gaze`、`recent`，回执带 `targets`/`historyOnly`/`deduped`/`routeReason`/`allExecute`。
 
 ---
 

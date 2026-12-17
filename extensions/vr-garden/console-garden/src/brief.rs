@@ -156,9 +156,54 @@ pub fn render_woke(to_character_id: &str, text: &str, time_hms: &str) -> String 
     ))
 }
 
+/// 构造「5米内正在说话」名单（联调优化 2026-12-17，按听者位置与真实播放状态）。
+///
+/// - 距离按**听者**位置算（`self_position` 到各说话人位置 ≤ 5m），而不是从发言点算；
+/// - 只列**真实在说话的人**：本次发言的说话人（`speaker_name` 非空时），以及采样里
+///   `speaking == true` 的角色（Unity 播音中/正在说话）。旁听者、静默的人不计入；
+/// - 永远排除听者自己；结果去重保序。
+pub fn nearby_speakers_for_listener(
+    speaker_name: &str,
+    speaker_pos: Option<&Vec3>,
+    active_speakers: &[(String, Vec3)], // 其他真实在说话的角色（角色ID/显示名，位置）
+    self_position: Option<&Vec3>,
+) -> Vec<String> {
+    let Some(listener) = self_position else {
+        // 没有听者位置就无从按听者距离算，宁可省略也不拿发言点乱列。
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut candidates: Vec<(&str, Option<&Vec3>)> = Vec::new();
+    if speaker_pos.is_some() || !speaker_name.trim().is_empty() {
+        candidates.push((speaker_name, speaker_pos));
+    }
+    for (name, pos) in active_speakers {
+        candidates.push((name.as_str(), Some(pos)));
+    }
+    for (name, pos) in candidates {
+        if name.trim().is_empty() || out.iter().any(|x| x == name) {
+            continue;
+        }
+        match pos {
+            Some(p) => {
+                if p.horizontal_distance(listener) <= crate::protocol::HEARING_NEAR_M {
+                    out.push(name.to_string());
+                }
+            }
+            None => {
+                // 兼容老调用：没有发言点时仍按旧口径列入（但按听者距离无法算）。
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// 从现场采样里挑出「离发言点 5 米内、且不是收件人自己」的说话人名单。
 ///
 /// 判据用 [`crate::protocol::HEARING_NEAR_M`]，跟听觉路由同一个常量。
+/// ⚠️ 旧实现（`nearby_real_only=false` 回退路径）把采样里**全部**角色都当"正在说话"，
+///    且按发言点到收件人的距离算，实测会让 5m 内每个人都被列为正在说话。
 pub fn nearby_speakers(
     listeners: &[CharacterSample],
     origin: &Vec3,

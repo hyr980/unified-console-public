@@ -218,7 +218,11 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
     assert!(st_raw.get("delivered").and_then(|v| v.get("fish:m-retry-1")).is_some());
     assert!(st_raw.get("delivered").and_then(|v| v.get("fish:legacy-already-sent")).is_some());
 
-    // 5. Real Codex `queued_items` schema -> direct-queue succeeds with 0-based queue_order & UserInput JSON!
+    // 5. 2026-12-18（#1534/#1535）：Codex 登记了 wakeQueueDb 也不再绕开插件直写——必须走插件判定。
+    //    旧断言是「direct-queue 成功、绕开 HTTP、排队库多一行、queue_order 0 起」；新契约：
+    //    · 插件照常收到 /dsh-office/wake（purpose=office、正文带 eventId/threadId 的寻址话术）
+    //    · 排队库 good_qdb 一行都不多（不直写）
+    //    · 回执 via=plugin-http；插件回的 ok:true 才记 delivered
     let good_qdb = tmp.path().join("good_queue.sqlite");
     {
         let c = Connection::open(&good_qdb).unwrap();
@@ -238,6 +242,7 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
     store
         .upsert_agent("codex", Some("Codex"), None, Some(&plugin_host), None, None, None, Some(&good_qdb.to_string_lossy()))
         .unwrap();
+    let hits_before = hits.lock().unwrap().len();
     let r_direct: Value = client
         .post(format!("{base}/api/message"))
         .header("x-console-internal", &token)
@@ -253,24 +258,35 @@ async fn office_auth_codex_queued_items_legacy_state_reassign_and_dot_wake() {
             }
         }))
         .send().await.unwrap().json().await.unwrap();
-    assert_eq!(r_direct["data"]["delivered"][0]["via"], "direct-queue");
-    assert_eq!(hits.lock().unwrap().len(), 2, "direct-queue should bypass HTTP plugin");
-
-    // Inspect written row in queued_items
+    assert_eq!(
+        r_direct["data"]["delivered"][0]["via"], "plugin-http",
+        "登记 wakeQueueDb 后也必须走插件判定，不得再 direct-queue 绕开：{r_direct}"
+    );
+    assert_eq!(
+        r_direct["data"]["delivered"][0]["targetId"], "codex",
+        "必须是 codex 被叫醒：{r_direct}"
+    );
+    let hits_after = hits.lock().unwrap().len();
+    assert_eq!(hits_after, hits_before + 1, "插件应收到这一次推送（不再被 direct-queue 绕开）");
+    // 插件收到的请求体：purpose=office、正文仍是办公室寻址话术（含 eventId 与 threadId）
+    {
+        let h = hits.lock().unwrap();
+        let body = h.last().unwrap();
+        assert_eq!(body["purpose"], "office", "办公室唤醒缺省 purpose 仍为 office：{body}");
+        let txt = body["text"].as_str().unwrap_or("");
+        assert!(txt.contains("office_call"), "办公室话术应仍要求 office_call 读正文：{txt}");
+        assert!(txt.contains("eventId=fish:m-direct-1"), "正文应带 eventId：{txt}");
+        // 办公室 HTTP 正文一直是 build_wake_text（不带 threadId）；会话由 sessionId 字段指明，
+        // 空闲时由 Codex 插件自己拼成带 threadId= 的队列寻址话术。
+        assert_eq!(body["sessionId"], "sess-codex-1", "请求体 sessionId 应指向办公室绑定会话：{body}");
+        assert_eq!(body["msgId"], "m-direct-1");
+        assert_eq!(body["eventId"], "fish:m-direct-1");
+    }
+    // 负判据：直写队列库必须原封不动（0 行）
     {
         let c = Connection::open(&good_qdb).unwrap();
-        let (tid, pjson, qord): (String, String, i64) = c
-            .query_row("SELECT thread_id, payload_json, queue_order FROM queued_items LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .unwrap();
-        assert_eq!(tid, "sess-codex-1");
-        assert_eq!(qord, 0, "queue_order must be 0-based matching Node.js bridge.js");
-        let pv: Value = serde_json::from_str(&pjson).unwrap();
-        let txt = pv["UserInput"]["content"][0]["text"].as_str().unwrap();
-        assert!(txt.contains("eventId=fish:m-direct-1"));
-        assert!(txt.contains("threadId=sess-codex-1"));
-        assert!(pv["UserInput"]["client_id"].as_str().unwrap().len() >= 32);
+        let n: i64 = c.query_row("SELECT COUNT(*) FROM queued_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 0, "有 wakeQueueDb 也不得绕开插件直写 queued_items（应 0 行，实际 {n}）");
     }
 
     // 6. Task reassign appends a `task.assign` message & wakes new executor!

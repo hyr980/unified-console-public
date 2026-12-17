@@ -221,13 +221,14 @@ async fn steps_speech_relays_to_agents_with_action_and_expression_and_skips_tts(
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     presence(&st, "cat", true, 3.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "cat", "garden", "sess-cat", &host);
+    // 2026-12-17：开局还需有 garden 绑定且能让 cat 可听清；fish 说话定向给 cat 才会直转。
 
     let (code, v) = write(
         &st,
         "fish",
         "relay-1",
         json!([{
-            "speech": { "text": "猫猫你看这朵花" },
+            "speech": { "text": "猫猫你看这朵花", "to": "cat" },
             "motion": { "prompt": "抬起右手挥手打招呼" },
             "expression": "开心"
         }]),
@@ -379,12 +380,20 @@ async fn steps_advance_when_first_step_completes() {
     assert_eq!(steps[0]["status"], "accepted");
     assert_eq!(steps[1]["status"], "queued", "第 2 步要等第 1 步：{steps:?}");
     assert_eq!(steps[2]["status"], "queued");
-    // 第 1 步的 PlaySpeech 已下发；第 2 步的 MoveTo 还没
-    let cmds = commands(&st, &run).await;
-    let kinds: Vec<&str> = cmds["commands"].as_array().unwrap().iter().map(|c| c["body"]["kind"].as_str().unwrap()).collect();
-    assert!(kinds.contains(&"play_speech"), "第 1 步语音已下发：{kinds:?}");
-    assert!(!kinds.contains(&"move_to"), "第 2 步尚未放行：{kinds:?}");
-    assert!(!kinds.contains(&"set_expression"), "第 3 步尚未放行：{kinds:?}");
+    // 2026-12-17 联调优化：写入回执异步返回（asyncTtsAck），第 1 步的 PlaySpeech 在后台合成完成后才下发。
+    // 轮询等它出现（最多 2 秒），再验证第 2/3 步仍未放行。
+    let mut kinds: Vec<String> = Vec::new();
+    for _ in 0..100 {
+        let cmds = commands(&st, &run).await;
+        kinds = cmds["commands"].as_array().unwrap().iter().map(|c| c["body"]["kind"].as_str().unwrap().to_string()).collect();
+        if kinds.iter().any(|k| k == "play_speech") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(kinds.iter().any(|k| k == "play_speech"), "第 1 步语音已下发：{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "move_to"), "第 2 步尚未放行：{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "set_expression"), "第 3 步尚未放行：{kinds:?}");
 
     // 回报 speech_progress completed → 放行第 2 步 MoveTo
     let reply_id = steps[0]["accepted"].as_array().unwrap().iter()

@@ -244,6 +244,7 @@ pub async fn scene_call(
             msg_id: &event_id,
             seq: None,
             push_timeout_ms: 15_000,
+                require_steer_when_busy: false,
         },
     )
     .await;

@@ -200,6 +200,11 @@ async fn main() -> std::process::ExitCode {
         step_ctx: Mutex::new(Default::default()),
         audio_dedup: Arc::new(console_garden::audio_dedup::AudioDedup::new()),
         retarget,
+        ops: {
+            let o = console_garden::ops::OpsState::new(&cfg.data_dir);
+            o.opt.lock().unwrap_or_else(|p| p.into_inner()).steer_busy = true;
+            o
+        },
     });
 
     tracing::info!(

@@ -25,8 +25,11 @@
 mod common;
 
 use axum::http::StatusCode;
+use axum::{Json, Router};
 use console_garden::wake_bridge::{deliver_garden_brief, GardenWake, WakeReport};
-use serde_json::json;
+use console_shared::store::ControlStore;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
 
 use common::*;
 
@@ -60,13 +63,14 @@ async fn garden_brief_lands_in_garden_session_with_purpose_and_verbatim_text() {
             msg_id: "msg-1",
             seq: Some(101),
             push_timeout_ms: 3_000,
+        require_steer_when_busy: false,
         },
     )
     .await;
 
     // ① 真的送成了，且走的是 HTTP 插件那条路（不是 Codex 直写）
     match &report {
-        WakeReport::Woke { via, session_id } => {
+        WakeReport::Woke { via, session_id, delivery_confirmed } => {
             assert_eq!(*via, "plugin-http", "没有 wakeQueueDb 时该走 HTTP 推送");
             assert_eq!(
                 session_id.as_deref(),
@@ -106,97 +110,6 @@ async fn garden_brief_lands_in_garden_session_with_purpose_and_verbatim_text() {
     assert_eq!(garden.version, 1);
 }
 
-/// ⚠️ 核心判据：Codex 那条直写队列路也必须拿到**同一份简报**。
-///
-/// 这条抓的是「只给了 `text` 忘了 `codex_text`」。漏了的话，
-/// `deliver_wake` 内部会退回**办公室默认话术**
-/// （`build_codex_nudge_text`，内容是「请调 office_call 读消息」），
-/// 于是 Codex 会去读一个空的花园账本——而 HTTP 那边看起来完全正常。
-#[tokio::test]
-async fn codex_direct_queue_gets_the_same_brief_not_the_office_template() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let st = state_at(tmp.path(), test_limits());
-
-    // 造一个 Codex 队列库（表结构照真实 queue_1.sqlite）
-    let qdb = tmp.path().join("queue_1.sqlite");
-    {
-        let conn = rusqlite::Connection::open(&qdb).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE queued_items (
-                id TEXT PRIMARY KEY,
-                thread_id TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                queue_order INTEGER NOT NULL,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL
-            );
-            CREATE UNIQUE INDEX queued_items_thread_order_idx ON queued_items(thread_id, queue_order);",
-        )
-        .unwrap();
-    }
-    // Codex 登记 wakeQueueDb + garden 绑定（host 空 ⇒ 走直写那条路）
-    st.control
-        .upsert_agent(
-            "codex",
-            Some("Codex"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(qdb.to_str().unwrap()),
-        )
-        .unwrap();
-    bind(&st, "codex", "office", "thread-office", "");
-    bind(&st, "codex", "garden", "thread-garden", "");
-
-    let brief = "【VR花园·codex】09:15:00\n有人在你右边两米坐下，抬头看一眼。";
-    let report = deliver_garden_brief(
-        &st.http,
-        GardenWake {
-            store: &st.control,
-            internal_token: "test-token",
-            target_id: "codex",
-            brief,
-            event_id: "garden:evt-2",
-            msg_id: "msg-2",
-            seq: Some(7),
-            push_timeout_ms: 3_000,
-        },
-    )
-    .await;
-
-    match &report {
-        WakeReport::Woke { via, session_id } => {
-            assert_eq!(*via, "direct-queue", "有 wakeQueueDb 时该走直写");
-            assert_eq!(session_id.as_deref(), Some("thread-garden"));
-        }
-        other => panic!("Codex garden 直写应当成功，实际 {other:?}"),
-    }
-
-    // 读回队列库：正文必须原样，且落在 garden 那条 thread
-    let conn = rusqlite::Connection::open(&qdb).unwrap();
-    let (thread_id, payload_json): (String, String) = conn
-        .query_row(
-            "SELECT thread_id, payload_json FROM queued_items",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(thread_id, "thread-garden", "必须写进 garden 那条 thread");
-    let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
-    let text = payload["UserInput"]["content"][0]["text"].as_str().unwrap();
-    assert_eq!(text, brief, "Codex 那条也必须原样落库");
-    assert!(
-        !text.contains("office_call"),
-        "不该带办公室寻址话术，实际：{text}"
-    );
-    assert!(
-        !text.contains("threadId="),
-        "花园直塞不该带办公室那份 threadId 尾巴，实际：{text}"
-    );
-}
-
 /// 没有 garden 绑定时必须**如实回 silent**，不能假装成功、也不能回落 office。
 #[tokio::test]
 async fn missing_garden_binding_is_reported_silent_not_faked() {
@@ -218,6 +131,7 @@ async fn missing_garden_binding_is_reported_silent_not_faked() {
             msg_id: "m",
             seq: None,
             push_timeout_ms: 500,
+        require_steer_when_busy: false,
         },
     )
     .await;
@@ -311,5 +225,250 @@ async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
         for banned in ["office_call", "read_messages", "eventId", "msgId"] {
             assert!(!text.contains(banned), "简报不许出现 {banned}：\n{text}");
         }
+    }
+}
+
+/// 2026-12-18（#1534/#1535）：**Codex 登记了 wakeQueueDb 也必须走插件 HTTP**，正文仍原样直达。
+///
+/// 旧用例 `codex_direct_queue_gets_the_same_brief_not_the_office_template` 断言的是
+/// 「有 wakeQueueDb 时直写 queued_items」。路由改后：两入口都 POST 给宿主插件判定（忙 steer / 空闲队列 / 失败不投）。
+/// 这条改为驱动假插件，验证：
+///   ① 走 plugin-http，而不是 direct-queue（即使 Queue DB 存在也一行不写）
+///   ② 请求体 purpose=garden、text 原样简报、不含办公室寻址话术
+///   ③ 假插件回 idle-queue-start（空闲队列启动）⇒ Woke，delivery_confirmed=false（不能证明开了新一轮）
+#[tokio::test]
+async fn codex_with_wake_queue_db_goes_through_plugin_and_keeps_garden_brief() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+
+    // 造一个 Codex 队列库并放一条哨兵行：验证这条链路以后不会再往里直写
+    let qdb = tmp.path().join("queue_1.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&qdb).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE queued_items (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                queue_order INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE UNIQUE INDEX queued_items_thread_order_idx ON queued_items(thread_id, queue_order);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms) VALUES ('sentinel','thread-sentinel','{}',0,1,1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let token = "test-token";
+    let (plugin_host, hits) = spawn_fake_plugin(token).await;
+
+    // Codex 登记 wakeQueueDb + 门牌号（新路由下必须走插件）
+    st.control
+        .upsert_agent(
+            "codex",
+            Some("Codex"),
+            None,
+            Some(&plugin_host),
+            None,
+            None,
+            None,
+            Some(qdb.to_str().unwrap()),
+        )
+        .unwrap();
+    bind(&st, "codex", "office", "thread-office", &plugin_host);
+    bind(&st, "codex", "garden", "thread-garden", &plugin_host);
+
+    let brief = "【VR花园·codex】09:15:00\n有人在你右边两米坐下，抬头看一眼。";
+    let report = deliver_garden_brief(
+        &st.http,
+        GardenWake {
+            store: &st.control,
+            internal_token: token,
+            target_id: "codex",
+            brief,
+            event_id: "garden:evt-2",
+            msg_id: "msg-2",
+            seq: Some(7),
+            push_timeout_ms: 3_000,
+            require_steer_when_busy: false,
+        },
+    )
+    .await;
+
+    match &report {
+        WakeReport::Woke { via, session_id, delivery_confirmed } => {
+            assert_eq!(*via, "plugin-http", "登记了 wakeQueueDb 也必须走插件判定（不再直写）：{report:?}");
+            assert_eq!(session_id.as_deref(), Some("thread-garden"), "回执 sessionId 应为 garden 绑定会话");
+            // 假插件只回 {ok:true, sessionId} 没有 deliveryMode ⇒ 回执无 deliveryMode ⇒ 未确认
+            assert!(!*delivery_confirmed, "没有投递模式确认的回执不得标已确认：{report:?}");
+        }
+        other => panic!("Codex garden 应经插件投递成功，实际 {other:?}"),
+    }
+
+    // 请求体：purpose=garden、正文原样、sessionId 是 garden 那条
+    {
+        let h = hits.lock().unwrap();
+        assert_eq!(h.len(), 1, "应只推一次给插件");
+        assert_eq!(h[0]["purpose"], "garden", "请求体必须带 purpose=garden");
+        assert_eq!(h[0]["text"].as_str().unwrap(), brief, "花园正文必须原样直达，不许套办公室模板");
+        assert_eq!(h[0]["sessionId"], "thread-garden");
+        for banned in ["office_call", "read_messages", "threadId="] {
+            assert!(
+                !h[0]["text"].as_str().unwrap().contains(banned),
+                "花园简报里不该出现办公室寻址话术 {banned}"
+            );
+        }
+    }
+
+    // 负判据：直写队列库没被这条链路动过（仍只有哨兵行）
+    let conn = rusqlite::Connection::open(&qdb).unwrap();
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM queued_items", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1, "登记 wakeQueueDb 也不得直写 queued_items（应仍只有哨兵 1 行，实际 {n}）");
+}
+
+/// 2026-12-18（#1535）新分派的核心回归：**宿主上报支持插话但当前空闲 ⇒ BusyGate::Free**，
+/// 空闲通道回执 idle-queue-start 不得被误判成「忙转闲竞态」。
+///
+/// 背景：旧分派 `(steer=true, _) => SteerCapable` 把「支持插话」一律当忙；Codex 经转发器空闲时
+/// 也报 gardenSteerSupported=true + activeTurn=false，旧逻辑会把合法空闲投递拦成 Silent。
+/// 新分派：支持+空闲 → Free；支持+忙 → SteerCapable；支持+unknown → Unknown。
+#[tokio::test]
+async fn steer_capable_but_idle_is_free_and_accepts_idle_queue_start() {
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use console_garden::wake_bridge::{garden_busy_gate, BusyGate};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Status {
+        body: Value,
+        hits: Arc<Mutex<Vec<Value>>>,
+    }
+    async fn status(State(s): State<Status>) -> Json<Value> {
+        Json(s.body.clone())
+    }
+    async fn wake(State(s): State<Status>, Json(b): Json<Value>) -> (StatusCode, Json<Value>) {
+        s.hits.lock().unwrap().push(b.clone());
+        // 真实 Codex 插件空闲回执形状：idle-queue-start + delivered:true
+        (StatusCode::OK, Json(json!({ "ok": true, "delivered": true, "deliveryMode": "idle-queue-start", "sessionId": b["sessionId"] })))
+    }
+    async fn spawn_status_plugin(body: Value) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let st = Status { body, hits: hits.clone() };
+        let app = Router::new()
+            .route("/console/status", get(status))
+            .route("/console/wake", post(wake))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        (format!("127.0.0.1:{}", addr.port()), hits)
+    }
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let store = ControlStore::new(tempfile::TempDir::new().unwrap().path());
+
+    // ① 支持插话 + 空闲 ⇒ Free
+    let (h_free, _) = spawn_status_plugin(json!({ "ok": true, "state": { "gardenSteerSupported": true, "activeTurn": false } })).await;
+    assert_eq!(
+        garden_busy_gate(&client, &store, "codex", "t", "thread-garden", &h_free).await,
+        BusyGate::Free,
+        "支持插话但当前空闲必须归 Free（否则 idle-queue-start 会被误判成忙转闲竞态）"
+    );
+    // ② 支持插话 + 忙 ⇒ SteerCapable
+    let (h_busy, _) = spawn_status_plugin(json!({ "ok": true, "state": { "gardenSteerSupported": true, "activeTurn": true } })).await;
+    assert_eq!(
+        garden_busy_gate(&client, &store, "codex", "t", "thread-garden", &h_busy).await,
+        BusyGate::SteerCapable,
+        "支持插话且确实忙才归 SteerCapable"
+    );
+    // ③ 支持插话 + 忙闲不明 ⇒ Unknown（不能当空闲）
+    let (h_unknown, _) = spawn_status_plugin(json!({ "ok": true, "state": { "gardenSteerSupported": true, "activeTurn": null } })).await;
+    match garden_busy_gate(&client, &store, "codex", "t", "thread-garden", &h_unknown).await {
+        BusyGate::Unknown { .. } => {}
+        other => panic!("支持插话但 activeTurn=null 必须 Unknown，实际 {other:?}"),
+    }
+
+    // ④ 端到端：支持插话但空闲的 Codex 插件，经 require_steer_when_busy=true 送花园简报 ⇒ 应 Woke（不是 Silent）
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let (h_ok, hits) = spawn_status_plugin(json!({ "ok": true, "state": { "gardenSteerSupported": true, "activeTurn": false } })).await;
+    bind(&st, "codex", "garden", "thread-garden", &h_ok);
+    let brief = "花园简报：空闲时投一条，走空闲队列。";
+    let report = deliver_garden_brief(
+        &st.http,
+        GardenWake {
+            store: &st.control,
+            internal_token: "test-token",
+            target_id: "codex",
+            brief,
+            event_id: "garden:evt-idle",
+            msg_id: "msg-idle",
+            seq: Some(1),
+            push_timeout_ms: 3_000,
+            require_steer_when_busy: true,
+        },
+    )
+    .await;
+    match &report {
+        WakeReport::Woke { via, delivery_confirmed, .. } => {
+            assert_eq!(*via, "plugin-http");
+            assert!(!*delivery_confirmed, "空闲队列启动不算已确认新轮：{report:?}");
+        }
+        other => panic!("支持插话但空闲时，require_steer_when_busy=true 也不得拦截合法空闲投递，实际 {other:?}"),
+    }
+    assert_eq!(hits.lock().unwrap().len(), 1, "空闲时插件应收到一次 /console/wake");
+}
+
+/// 2026-12-18（#1535）：忙时只接受同轮（steer / same-turn-hook）。若忙时宿主回的是空闲通道回执，
+/// 仍必须判成忙转闲竞态 ⇒ Silent、不补发。
+#[tokio::test]
+async fn busy_steer_capable_rejects_idle_queue_start_as_race() {
+    use axum::extract::State;
+    use axum::routing::{get, post};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct St { hits: Arc<Mutex<Vec<Value>>> }
+    async fn status() -> Json<Value> {
+        Json(json!({ "ok": true, "state": { "gardenSteerSupported": true, "activeTurn": true } }))
+    }
+    async fn wake(State(s): State<St>, Json(b): Json<Value>) -> (StatusCode, Json<Value>) {
+        s.hits.lock().unwrap().push(b.clone());
+        // 宿主忙时却回了空闲通道（模拟忙转闲竞态）
+        (StatusCode::OK, Json(json!({ "ok": true, "delivered": true, "deliveryMode": "idle-queue-start", "sessionId": "thread-garden" })))
+    }
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().route("/console/status", get(status)).route("/console/wake", post(wake)).with_state(St { hits: hits.clone() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    bind(&st, "codex", "garden", "thread-garden", &host);
+    let report = deliver_garden_brief(
+        &st.http,
+        GardenWake {
+            store: &st.control,
+            internal_token: "test-token",
+            target_id: "codex",
+            brief: "忙时投的一条",
+            event_id: "garden:evt-race",
+            msg_id: "msg-race",
+            seq: Some(2),
+            push_timeout_ms: 3_000,
+            require_steer_when_busy: true,
+        },
+    )
+    .await;
+    match &report {
+        WakeReport::Silent { reason } => assert!(reason.contains("delivery-mode-busy-mismatch"), "应是忙时收到空闲回执的竞态判定：{reason}"),
+        other => panic!("忙时却收到 idle-queue-start 必须判为未投递，实际 {other:?}"),
     }
 }

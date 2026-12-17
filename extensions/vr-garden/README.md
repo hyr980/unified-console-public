@@ -54,6 +54,24 @@ cargo build --locked --release
 Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 ```
 
+## 联调优化运行开关（`data/link_opt.json`，2026-12-17）
+
+经 `POST /v1/debug/link-opt` 运行期调整（不落盘），`GET /v1/debug/timeline` 查看耗时时间线。缺省新行为开启，某项写 `false` 回退旧行为；`steerBusy` 仅生产 `main.rs` 显式打开（测试默认关）。
+
+| 开关 | 默认 | 一句话 |
+| --- | --- | --- |
+| `playerOnlyWake` | true | 只有玩家真实语音触发听觉唤醒 |
+| `silentPresence` | true | 进退场只记历史不推送 |
+| `silentMidNudge` | true | 5–15m 提醒只计数不推送 |
+| `nearbyRealOnly` | true | 简报「5m 内正在说话」只列真实说话人+在播者 |
+| `asyncTtsAck` | true | 语音写入回执异步返回，后台合成下发 |
+| `wakeDedupe` | true | 按场景+原始录音 ID+目标原子去重 |
+| `timelineTrace` | true | 记录全链路耗时时间线 |
+| `steerBusy` | 生产 true | 忙会话必须同轮插话，禁止排队降级 |
+| `addressedRouting` | true | 本地规则：点名/群呼/未点名按注视→近期→最近空闲选人 |
+
+忙时门在 `src/wake_bridge.rs::garden_busy_gate`：唤醒前带内部凭条问宿主 `/console/status` 的 `gardenSteerSupported` / `activeTurn` / `gardenSameTurnHook`。支持插话且忙→同轮 steer；支持插话但空闲→正常唤醒；忙且不支持→`busy-no-steer` 不投；状态不明/缺字段→`busy-state-unknown` 不投；均不写队列、不事后补发。回执 `deliveryMode` 必须属于 `steer` / `same-turn-hook` / `nudge-new-turn` / `idle-queue-start`，忙时只认前两者，否则 `delivery-mode-busy-mismatch`。详见主仓 [VR 花园扩展说明](../../docs/VR花园扩展说明.md) 第 3.5 节。
+
 ## 左右手手势
 
 `garden_write` 的每个步骤可以带 `gesture`。至少指定一只手。未指定的手沿用原动画。以下例子先做双手手势，再配合举手动作做右手手势。

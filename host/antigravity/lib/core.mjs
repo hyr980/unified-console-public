@@ -700,6 +700,19 @@ function recoverExpiredEmitsInState(st, nowMs = Date.now()) {
   let changed = false
   for (const item of st.items) {
     if (item.stage === 'hook_emitted' && item.emitLeaseUntil && nowMs > Number(item.emitLeaseUntil)) {
+      // 2026-12-17 花园忙时插话（Codex #1518）：花园条目超时/未确认一律失效，**不回退 queued**，
+      // 否则下一轮 PreInvocation / Stop / 空闲 nudge 会把它当新通知重放（跨轮消费）。
+      if (String(item.purpose || 'office') === 'garden') {
+        item.stage = 'expired'
+        item.expiredAt = new Date(nowMs).toISOString()
+        item.expiredWhy = 'hook-emit-lease-expired'
+        changed = true
+        if (item.eventId) {
+          const s = st.seen.find((x) => sameSeenAsItem(x, item))
+          if (s) s.stage = 'expired'
+        }
+        continue
+      }
       item.stage = 'queued'
       item.lastError = 'hook-emit-lease-expired'
       item.recoveredAt = new Date(nowMs).toISOString()
@@ -716,6 +729,60 @@ function recoverExpiredEmitsInState(st, nowMs = Date.now()) {
 function hashPromptInput(text) {
   if (text === undefined || text === null) return null
   return createHash('sha256').update(String(text)).digest('hex').slice(0, 16)
+}
+
+function hashPromptText(text) {
+  // 与 hashPromptInput 同算法，但只用于「nudge 文本 / 当前轮 lastUserInput」比对；空串返回 null。
+  const s = String(text == null ? '' : text).trim()
+  if (!s) return null
+  return createHash('sha256').update(s).digest('hex').slice(0, 16)
+}
+
+/**
+ * 2026-12-17 花园忙时插话（Codex #1518 方案，codex #1521 收紧）：花园条目领取资格。
+ *
+ * 轮次标识：`turns.json` 的 `turnEpoch` 生命周期代号，每次 PreInvocation（每轮 invocation）自增 1。
+ * - sameTurnOnly=true（入队时该会话正在一轮里）：**只允许同一轮的 PostInvocation 领取**；
+ *   要求 turns.json 当前 turnEpoch === 入队时 turnProof.turnEpoch，invocationNum 一致，lastUserInput 摘要一致。
+ *   换轮（epoch 变）⇒ 终态 expired（旧通知不得被次轮领取，即便两轮输入文本完全相同）。
+ *   PreInvocation / Stop / SessionStart / PostToolUse 一律不领（非终态保持）。
+ * - 空闲入队（sameTurnOnly 不为 true）：只允许本插件 nudge 起的那一轮 PreInvocation 领取——
+ *   要求 turnEpoch === nudgeEpoch + 1 且 lastUserInput 摘要 === nudgedInputHash；否则 expired。
+ * - office 等其他用途：原行为不变（返回 true）。
+ */
+function gardenClaimAllowed(item, { hookEvent, inputHash, lastUserInput, turnsRow }) {
+  if (String(item.purpose || 'office') !== 'garden') return true
+  const curRow = turnsRow || null
+  const curEpoch = curRow ? Number(curRow.turnEpoch) || 0 : 0
+  if (item.sameTurnOnly === true) {
+    const proof = item.turnProof || {}
+    if (hookEvent !== 'PostInvocation') return { ok: false, terminal: false }
+    // 换轮即失效：生命周期代号不符（含连续两轮同文）
+    if (Number(proof.turnEpoch) !== curEpoch) return { ok: false, terminal: true, why: 'garden-turn-changed' }
+    if (curRow && proof.invocationNum != null && curRow.invocationNum != null && Number(curRow.invocationNum) !== Number(proof.invocationNum)) {
+      return { ok: false, terminal: true, why: 'garden-invocation-changed' }
+    }
+    const cur = hashPromptText(lastUserInput)
+    if (!proof.inputHash || !cur || proof.inputHash !== cur) return { ok: false, terminal: false }
+    return { ok: true }
+  }
+  if (hookEvent !== 'PreInvocation') return { ok: false, terminal: false }
+  const cur = hashPromptText(lastUserInput)
+  const nudgeEpochOk = item.nudgeEpoch != null ? Number(item.nudgeEpoch) + 1 === curEpoch : false
+  if (item.nudgedInputHash && cur && item.nudgedInputHash === cur && nudgeEpochOk) return { ok: true }
+  // 这一轮 PreInvocation 不是 nudge 起的（用户自己开的轮，或已换轮）⇒ 花园旧通知失效，不补发
+  return { ok: false, terminal: true, why: 'garden-nudge-turn-mismatch' }
+}
+
+/**
+ * 2026-12-17（codex #1523）：这次 wake 是否允许走「空闲 nudge 起新轮」。
+ * 忙时入队的 garden 条目（sameTurnOnly）**永不允许** nudge——哪怕等待窗口过后会话变闲，
+ * 否则就是忙转闲竞态下的跨轮补发。导出成纯函数以便隔离断言「忙转闲零 nudge」。
+ */
+export function canNudgeForWake(purpose, item, activeTurnNow) {
+  if (activeTurnNow === true) return false
+  if (String(purpose || 'office') === 'garden' && item && item.sameTurnOnly === true) return false
+  return true
 }
 
 function readTranscriptSize(transcriptPath) {
@@ -901,6 +968,18 @@ export async function confirmHookDelivery(cfg, sessionId, {
           }
         }
       } else if (action === 'recover') {
+        // 2026-12-17 花园忙时插话（Codex #1518）：花园条目未确认即失效，不回退 queued（防跨轮重放）。
+        if (String(item.purpose || 'office') === 'garden') {
+          item.stage = 'expired'
+          item.expiredAt = nowIso
+          item.expiredWhy = `unconfirmed-at-${hookEvent}:${terminationReason || 'reset'}`
+          changed = true
+          if (item.eventId) {
+            const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+            if (s) s.stage = 'expired'
+          }
+          continue
+        }
         item.stage = 'queued'
         item.recoveredAt = nowIso
         item.lastError = `unconfirmed-at-${hookEvent}:${terminationReason || 'reset'}`
@@ -1087,6 +1166,28 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
         if (item.eventId) {
           const s = st.seen.find((x) => sameSeenAsItem(x, item))
           if (s) s.stage = 'superseded_by_rebind'
+        }
+        continue
+      }
+      // 2026-12-17 花园忙时插话（Codex #1518）：花园条目只在「同一轮」有资格领取。
+      // 轮次标识取 turns.json 当前行的 turnEpoch（每次 PreInvocation 自增，换轮即变）。
+      const curRow = (() => {
+        try {
+          const t = readJson(statePaths(cfg).turnsFile, defaultTurnsState())
+          return t && t.sessions ? t.sessions[sessionId] || null : null
+        } catch { return null }
+      })()
+      const verdict = gardenClaimAllowed(item, { hookEvent: hookEvent || 'unknown', inputHash, lastUserInput, turnsRow: curRow })
+      if (verdict.ok === false) {
+        if (verdict.terminal) {
+          item.stage = 'expired'
+          item.expiredAt = nowIso
+          item.expiredWhy = verdict.why || 'garden-cross-turn'
+          changed = true
+          if (item.eventId) {
+            const s = st.seen.find((x) => sameSeenAsItem(x, item))
+            if (s) s.stage = 'expired'
+          }
         }
         continue
       }
@@ -1333,6 +1434,24 @@ export function createCallbackHandler(cfg, runtime = {}) {
         const directText = purpose === 'garden' && String(body.text || '').trim() !== ''
           ? String(body.text)
           : ''
+        // 2026-12-17 花园忙时插话（Codex #1518）：
+        // 花园条目入队时若该会话正在一轮里 ⇒ 标记 sameTurnOnly + 记下当前轮证据（invocationNum / lastUserInput 摘要），
+        // 之后只有**同一轮的 PostInvocation** 有资格领取；空闲入队则由 nudge 起新轮、PreInvocation 凭 nudgedInputHash 领取。
+        let sameTurnOnly = false
+        let turnProof = null
+        if (purpose === 'garden' && isSessionActiveTurn(cfg, binding.sessionId)) {
+          sameTurnOnly = true
+          try {
+            const t = readJson(statePaths(cfg).turnsFile, defaultTurnsState())
+            const row = t && t.sessions ? t.sessions[binding.sessionId] : null
+            turnProof = {
+              invocationNum: Number(row && row.invocationNum) || 0,
+              turnEpoch: Number(row && row.turnEpoch) || 0,
+              inputHash: hashPromptText(row && row.lastUserInput),
+              at: new Date().toISOString(),
+            }
+          } catch { turnProof = { invocationNum: 0, turnEpoch: 0, inputHash: null, at: new Date().toISOString() } }
+        }
         const item = {
           id: eventId || `ev-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           eventId,
@@ -1345,6 +1464,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
           reason: body.reason ? String(body.reason) : null,
           // ⚠️ 只在有值时才挂上去：office 的 item 上连这个键都不出现（落盘形状不变）
           ...(directText ? { directText } : {}),
+          ...(sameTurnOnly ? { sameTurnOnly: true, turnProof } : {}),
           stage: 'queued',
           attempts: 0,
           receivedAt: new Date().toISOString(),
@@ -1444,6 +1564,9 @@ export function createCallbackHandler(cfg, runtime = {}) {
               delivered: true,
               stage: found.stage,
               deliveryCapability: 'queue-and-poll-only',
+              // 2026-12-17 花园忙时插话：花园条目由当前轮 PostInvocation（injectSteps+force_continue）领取并确认，
+              // 回执如实标 same-turn-hook（Rust 侧据此区分「插当前轮」与「排队」）。
+              ...(purpose === 'garden' ? { deliveryMode: 'same-turn-hook' } : {}),
               sessionId: binding.sessionId,
               bindingVersion: binding.version,
               eventId,
@@ -1466,12 +1589,44 @@ export function createCallbackHandler(cfg, runtime = {}) {
       //
       // ⚠️ 投递正文只放寻址提示，不含办公室消息正文（接入契约：正文走统一 MCP 读）。
       let nudgeResult = null
-      if (cfg.nudgeEnabled && !isSessionActiveTurn(cfg, binding.sessionId)) {
+      // 2026-12-17（codex #1523）：忙转闲竞态防线——凡入队时判定为忙的 garden 条目（sameTurnOnly），
+      // 等待窗口过后即便 isSessionActiveTurn 变 false 也**绝不**进入 nudge 分支：
+      // 忙时的通知只准当前轮 PostInvocation 注入，不允许“等一会儿变闲了再叫醒起新轮”（那也是事后补发/跨轮）。
+      // 判定收口在纯函数 canNudgeForWake（可单测断言零 nudge）。
+      const canNudgeThisItem = (() => {
+        if (purpose === 'garden' && queueResult.item && queueResult.item.sameTurnOnly === true) return false
+        return canNudgeForWake(purpose, queueResult.item, isSessionActiveTurn(cfg, binding.sessionId))
+      })()
+      if (cfg.nudgeEnabled && canNudgeThisItem) {
         // 总预算必须严格小于办公室的 pushTimeoutMs（8000ms），避免两段串行相加把办公室等超时
         const wakeBudgetMs = Math.min(Number(cfg.nudgeWaitMs) || 5500, 5500)
         const wakeDeadline = Date.now() + wakeBudgetMs
         const nudgeTimeoutMs = Math.min(3500, Math.max(1000, wakeBudgetMs - 1500))
         const text = buildNudgeText(binding.sessionId, queueResult.item)
+        // 2026-12-17 花园忙时插话（Codex #1518）：花园空闲条目要在 nudge 起的那一轮 PreInvocation 领取——
+        // 先把 nudge 正文摘要记到条目上，PreInvocation 的 lastUserInput 对得上才允许领。
+        if (purpose === 'garden') {
+          const hash = hashPromptText(text)
+          // nudge 起的是「下一轮」：记下当前 turnEpoch，PreInvocation 自增后应恰为 nudgeEpoch+1。
+          let nudgeEpoch = 0
+          try {
+            const t0 = readJson(statePaths(cfg).turnsFile, defaultTurnsState())
+            const r0 = t0 && t0.sessions ? t0.sessions[binding.sessionId] : null
+            nudgeEpoch = Number(r0 && r0.turnEpoch) || 0
+          } catch { nudgeEpoch = 0 }
+          try {
+            await withFileLock(wakeQueueFile, () => {
+              const st2 = readJson(wakeQueueFile, defaultWakeState())
+              const it2 = st2.items.find((x) => x.id === queueResult.item.id)
+              if (it2 && it2.stage === 'queued') {
+                it2.nudgedInputHash = hash
+                it2.nudgeEpoch = nudgeEpoch
+                it2.nudgedAt = new Date().toISOString()
+                writeJsonAtomic(wakeQueueFile, st2)
+              }
+            })
+          } catch { /* 记不上摘要只是让 PreInvocation 领不到，不阻断 nudge */ }
+        }
         nudgeResult = await nudgeSession(cfg, binding.sessionId, text, { timeoutMs: nudgeTimeoutMs })
         stats.lastNudge = {
           at: new Date().toISOString(),
@@ -1497,6 +1652,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
                 delivered: true,
                 stage: found.stage,
                 deliveryCapability: 'agentapi-nudge',
+                ...(purpose === 'garden' ? { deliveryMode: 'nudge-new-turn' } : {}),
                 sessionId: binding.sessionId,
                 bindingVersion: binding.version,
                 eventId,
@@ -1608,6 +1764,17 @@ export function createCallbackHandler(cfg, runtime = {}) {
         return jsonRes(res, 200, { ok: true, service: 'antigravity-console-host', startedAt, state: baseState })
       }
       const q = await listQueueState(cfg)
+      // 2026-12-17 联调优化（Codex #1498）：花园入口忙态门用。本宿主无当前轮插话通道，只有本地队列+钩子领取，
+      // 所以 gardenSteerSupported=false；activeTurn 用现有 isSessionActiveTurn 判定（拿当前绑定会话）。
+      // 猫猫首轮审查：观察失败/查不到绑定不得兜底成 false（空闲）——返回 null 让 BusyGate 判 Unknown 拦截。
+      let activeTurn = null
+      try {
+        const bind = await resolveBinding(cfg, 'garden')
+        if (bind && bind.ok && bind.binding) {
+          const sid = bind.binding.sessionId || ''
+          if (sid) activeTurn = isSessionActiveTurn(cfg, sid)
+        }
+      } catch { activeTurn = null }
       return jsonRes(res, 200, {
         ok: true,
         service: 'antigravity-console-host',
@@ -1618,6 +1785,11 @@ export function createCallbackHandler(cfg, runtime = {}) {
           emittedCount: q.emitted.length,
           receivedCount: q.received.length,
           ackedCount: q.acked.length,
+          gardenSteerSupported: false,
+          // 2026-12-17 花园忙时插话（Codex #1518）：PostInvocation 同轮 Hook 注入（injectSteps+force_continue）。
+          // 默认 false（先验证再开放）；只有配置显式打开才报 true，Rust 侧据此放行忙时投递（same-turn-hook）。
+          gardenSameTurnHook: cfg.gardenSameTurnHook === true,
+          activeTurn,
           ...stats,
         },
       })

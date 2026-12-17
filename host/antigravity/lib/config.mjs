@@ -51,6 +51,8 @@ export const DEFAULTS = {
   lsExe: '',
   daemonDir: '',
   nudgeEnabled: true,
+  // 2026-12-17 花园忙时插话（Codex #1518）：PostInvocation 同轮注入默认关（先验证再开放）。
+  gardenSameTurnHook: false,
   nudgeWaitMs: 8000,
   // 每轮自动收尾提醒（纯规则 B 方案：按干活轮数/冷却/工具门槛触发，不额外调模型）
   wrapupEnabled: true,
@@ -189,6 +191,9 @@ export function loadConfig(overrides = {}, env = process.env) {
     daemonDir: String(env.CONSOLE_ANTIGRAVITY_DAEMON_DIR ?? merged.daemonDir ?? DEFAULTS.daemonDir),
     nudgeEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_NUDGE, boolOr(merged.nudgeEnabled, DEFAULTS.nudgeEnabled)),
     nudgeWaitMs: intOr(env.CONSOLE_ANTIGRAVITY_NUDGE_WAIT_MS, intOr(merged.nudgeWaitMs, DEFAULTS.nudgeWaitMs)),
+    // 2026-12-17 花园忙时插话（Codex #1518）：PostInvocation 同轮注入（injectSteps + force_continue）能力开关。
+    // 默认关=未开放（先验证再开放）；真机验证通过后由配置/环境变量显式打开，/console/status 才报 gardenSameTurnHook:true。
+    gardenSameTurnHook: boolOr(env.CONSOLE_ANTIGRAVITY_GARDEN_SAME_TURN, boolOr(merged.gardenSameTurnHook, DEFAULTS.gardenSameTurnHook)),
     wrapupEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP, boolOr(merged.wrapupEnabled, DEFAULTS.wrapupEnabled)),
     wrapupEvery: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_EVERY, intOr(merged.wrapupEvery, DEFAULTS.wrapupEvery)),
     wrapupCooldownMin: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_COOLDOWN_MIN, intOr(merged.wrapupCooldownMin, DEFAULTS.wrapupCooldownMin)),

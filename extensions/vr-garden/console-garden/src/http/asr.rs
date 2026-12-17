@@ -16,6 +16,8 @@ pub struct PendingUtterance {
     pub audio_asset_id: String,
     pub origin: Vec3,
     pub listeners: Vec<CharacterSample>,
+    /// 2026-12-17：玩家稳定注视的可见角色 id（事件带来；旧端 None）。
+    pub gaze_target: Option<String>,
 }
 
 impl PendingUtterance {

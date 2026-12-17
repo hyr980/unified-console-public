@@ -41,20 +41,33 @@ async fn arena_ai_only(st: &std::sync::Arc<console_garden::http::AppState>) -> S
     run
 }
 
-/// 让某个 AI 说一句（走同一个调试入口，靠 `speakerId` 区分）。
+/// 让某个 AI 对某个目标定向说一句（走同一个调试入口，靠 `speakerId`+`directTo` 表达定向 @）。
+///
+/// 2026-12-17 联调优化后：AI 普通发言只记旁听历史、不唤醒也不占刹车计数；
+/// 只有**定向 @**（`directTo`）才直转目标一次并计入 3/8/10 共享刹车。
 async fn ai_says(
     st: &std::sync::Arc<console_garden::http::AppState>,
     who: &str,
     text: &str,
     at: (f64, f64),
 ) -> serde_json::Value {
+    ai_says_to(st, who, text, at, if who == "fish" { "cat" } else { "fish" }).await
+}
+
+async fn ai_says_to(
+    st: &std::sync::Arc<console_garden::http::AppState>,
+    who: &str,
+    text: &str,
+    at: (f64, f64),
+    to: &str,
+) -> serde_json::Value {
     let (status, v) = post_json(
         st,
         "/v1/debug/player-speech",
-        json!({ "speakerId": who, "text": text, "position": [at.0, at.1] }),
+        json!({ "speakerId": who, "text": text, "position": [at.0, at.1], "directTo": to }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "AI 发言失败：{v}");
+    assert_eq!(status, StatusCode::OK, "AI 定向发言失败：{v}");
     v
 }
 

@@ -11,12 +11,8 @@
  *          而且 `lastSeenAt` 只在 `open_account` 被手动调过才会动。
  *    症状：`console_list_agents` 里 codex 的 model 是 `""`，看着像"它没有模型"。
  *
- * ⭐ 为什么是"启动器"而不是"守护进程"（用户定过「不要中间有一个进程」）：
- *    这一层是 MCP 进程的**父壳**，`process.stdin` 直接接给子进程 ——
- *    它**不监听端口、不常驻后台、不做任何转发判断**，MCP 一退它就退。
- *    唤醒那条路**完全不经过它**（办公室直写 `queue_1.sqlite`）。
- *    ⚠️ 别把它和 `wake-daemon.mjs` 搞混：那个是监听 19393 的常驻进程，
- *       已被"直写队列"取代，**不要再拉起来**。
+ * MCP 启动时异步接入本机回调。仅有活动代理时监听，随 MCP 退出。
+ * 不启动旧守护的空闲收尾扫描，注册失败不阻断工具调用。
  *
  * 怎么报到的判据：控制面 `/agents` 的 POST 是幂等的（`upsertAgent`），
  *    每次宿主拉起 MCP 都刷一次 —— 模型换了、改名了，下次开机自然就对了。
@@ -30,6 +26,8 @@ import { loadConfig } from './lib/codex-config.mjs'
 import { queueDbPath } from './lib/codex-queue.mjs'
 import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
+import { attachDesktopWake } from './lib/desktop-wake.mjs'
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
 
@@ -40,8 +38,7 @@ const cfg = loadConfig()
  *
  * ⚠️ 失败**不许拦住 MCP 启动**：控制面可能还没起来（两边并行启动），
  *    那种时候工具照样要能用 —— 报到只是元数据，不是干活的凭据。
- * ⚠️ 不报 `host`：Codex 桌面端不监听端口（见 `host/codex/README.md`），
- *    这一格报上去只会让办公室以为能 HTTP 推给它。
+ * 监听成功后由 desktop-wake 单独登记 host。
  * ⚠️ 不报 `hostName`：那是"证明我在这个宿主里"的凭据，取自宿主进程名；
  *    本进程是独立 node，不知道宿主叫什么，自填等于自己给自己作证（`mcp.mjs` 头注释同理）。
  */
@@ -112,10 +109,12 @@ const child = spawn(mcpBin, [], {
 process.stdin.pipe(child.stdin)
 child.stdout.pipe(process.stdout)
 
+let detachWake
 let shuttingDown = false
 function shutdown(code = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  void detachWake?.()
   try { child.stdin.end() } catch { /* ignore */ }
   try { child.kill() } catch { /* ignore */ }
   process.exit(code)
@@ -133,7 +132,10 @@ child.stdin.on('error', (error) => {
     shutdown(1)
   }
 })
-child.on('spawn', () => { void reportIdentity() })
+child.on('spawn', () => {
+  void reportIdentity()
+  detachWake = attachDesktopWake(cfg)
+})
 child.on('exit', (code) => shutdown(code ?? 0))
 for (const sig of ['SIGINT', 'SIGTERM']) {
   process.on(sig, () => shutdown(0))

@@ -162,7 +162,7 @@ async fn mid_band_gets_only_a_nudge_and_never_the_transcript() {
     }
     assert!(hits.lock().unwrap().is_empty(), "4 句之内一条唤醒都不该有");
 
-    // 第 5 句：触发一次提醒
+    // 第 5 句：触发一次提醒（2026-12-17 联调优化：5–15 米旁听提醒默认静默，只计数/记历史不推会话）
     let (status, v5) = post_json(
         &st,
         "/v1/debug/player-speech",
@@ -170,15 +170,37 @@ async fn mid_band_gets_only_a_nudge_and_never_the_transcript() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v5["nudged"], json!(["mid"]), "第 5 句该提醒：{v5}");
+    assert_eq!(v5["nudged"], json!([]), "默认静默：不推会话：{v5}");
+    assert!(
+        hits.lock().unwrap().is_empty(),
+        "默认静默：一条提醒唤醒都不该有"
+    );
+    assert_eq!(v5["heard"], json!([]), "10 米仍不给原话");
 
-    // 提醒正文里**不许出现原话**
+    // 打开旧行为开关（可回退）：第 5 句推一次纯提醒，正文里**不许出现原话**。
+    let st_old = state_at_with_routing(tmp.path());
+    let (host_old, hits_old) = spawn_fake_plugin("test-token").await;
+    let _run_old = connect(&st_old).await;
+    presence(&st_old, "mid", true, 10.0, 0.0, (0.0, 0.0)).await;
+    bind(&st_old, "mid", "garden", "sess-mid", &host_old);
+    let _ = post_json(&st_old, "/v1/debug/link-opt", json!({ "silentMidNudge": false })).await;
+    let mut last = serde_json::json!(null);
+    for i in 1..=5 {
+        last = post_json(
+            &st_old,
+            "/v1/debug/player-speech",
+            json!({ "text": format!("旧行为第{i}句"), "position": [0.0, 0.0], "originEventId": format!("old-{i}") }),
+        )
+        .await
+        .1;
+    }
+    assert_eq!(last["nudged"], json!(["mid"]), "旧行为下第 5 句该提醒：{last}");
     {
-        let h = hits.lock().unwrap();
+        let h = hits_old.lock().unwrap();
         assert_eq!(h.len(), 1, "提醒只该发一次");
         let text = h[0]["text"].as_str().unwrap();
         assert!(
-            !text.contains("秘密内容第五句"),
+            !text.contains("旧行为第5句"),
             "5–15 米不给原话，实际：\n{text}"
         );
         assert!(
@@ -222,33 +244,57 @@ async fn beyond_fifteen_metres_gets_nothing() {
     );
 }
 
-/// **正好 15 米**仍是旁听档（边界包含）。
+/// **正好 15 米**仍是旁听档（边界包含）：默认静默只计数；回退旧开关时第 5 句推一次提醒。
 #[tokio::test]
 async fn exactly_fifteen_metres_is_still_the_nudge_band() {
     let tmp = tempfile::TempDir::new().unwrap();
     let st = state_at_with_routing(tmp.path());
-    let (host, _hits) = spawn_fake_plugin("test-token").await;
+    let (host, hits) = spawn_fake_plugin("test-token").await;
     let _run = connect(&st).await;
     presence(&st, "edge", true, 15.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "edge", "garden", "sess-edge", &host);
 
-    // 说满 5 句，第 5 句该提醒（正好 15 米仍是旁听）
+    // 默认静默：说满 5 句也不推会话、不给原话
     let mut last = json!(null);
     for i in 1..=5 {
         last = post_json(
             &st,
             "/v1/debug/player-speech",
-            json!({ "text": format!("第{i}句"), "position": [0.0, 0.0] }),
+            json!({ "text": format!("第{i}句"), "position": [0.0, 0.0], "originEventId": format!("edge-{i}") }),
+        )
+        .await
+        .1;
+        assert_eq!(last["heard"], json!([]), "15 米不该给原话");
+    }
+    assert_eq!(last["nudged"], json!([]), "默认静默：不推提醒：{last}");
+    assert!(hits.lock().unwrap().is_empty(), "默认静默：一条唤醒都不该有");
+
+    // 回退旧开关（用新实例，避免前 5 句已触发过一次提醒的窗口计数）：正好 15 米第 5 句提醒仍按旁听档，不给原话
+    let st_old = state_at_with_routing(tmp.path());
+    let (host_old, hits_old) = spawn_fake_plugin("test-token").await;
+    let _run_old = connect(&st_old).await;
+    presence(&st_old, "edge", true, 15.0, 0.0, (0.0, 0.0)).await;
+    bind(&st_old, "edge", "garden", "sess-edge", &host_old);
+    let (opt_code, optv) = post_json(&st_old, "/v1/debug/link-opt", json!({ "silentMidNudge": false })).await;
+    assert_eq!(opt_code, StatusCode::OK, "link-opt 应成功：{optv}");
+    assert_eq!(optv["linkOpt"]["silentMidNudge"], json!(false), "回退开关应已生效：{optv}");
+    let mut last2 = json!(null);
+    for i in 1..=5 {
+        last2 = post_json(
+            &st_old,
+            "/v1/debug/player-speech",
+            json!({ "text": format!("旧第{i}句"), "position": [0.0, 0.0], "originEventId": format!("edge-old-{i}") }),
         )
         .await
         .1;
     }
     assert_eq!(
-        last["nudged"],
+        last2["nudged"],
         json!(["edge"]),
-        "正好 15 米该能收到提醒：{last}"
+        "正好 15 米该能收到提醒：{last2}"
     );
-    assert_eq!(last["heard"], json!([]), "但仍不给原话");
+    assert_eq!(last2["heard"], json!([]), "但仍不给原话");
+    assert_eq!(hits_old.lock().unwrap().len(), 1, "旧行为只推一条提醒");
 }
 
 /// 高度差不影响听觉（只看水平距离 xz）。
@@ -275,9 +321,11 @@ async fn height_does_not_matter() {
     assert_eq!(hits.lock().unwrap().len(), 1);
 }
 
-/// 说话人自己**不该**收到自己的发言。
+/// 说话人自己**不该**收到自己的发言；普通 AI 发言只写旁听历史、不唤醒其他 AI。
 ///
-/// 不剔的话 AI 一开口就「听见自己」，两轮之内自己跟自己聊起来。
+/// 不剔自己的话 AI 一开口就「听见自己」，两轮之内自己跟自己聊起来。
+/// 2026-12-17 联调优化：AI 普通发言（无 `directTo`）**不唤醒**其他 AI，只按可听范围写旁听历史；
+/// 只有定向 @（`directTo`）才直转目标一次。
 #[tokio::test]
 async fn speaker_does_not_hear_itself() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -289,17 +337,36 @@ async fn speaker_does_not_hear_itself() {
     bind(&st, "fish", "garden", "sess-fish", &host);
     bind(&st, "cat", "garden", "sess-cat", &host);
 
-    let v = post_json(
+    // ① 普通 AI 发言（无定向）：不唤醒任何人，只记旁听历史
+    let (_, v) = post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "speakerId": "fish", "text": "我说一句", "position": [2.0, 0.0] }),
+        json!({ "speakerId": "fish", "text": "大家看这朵花", "position": [2.0, 0.0], "originEventId": "ai-plain-1" }),
     )
-    .await
-    .1;
-    assert_eq!(v["heard"], json!(["cat"]), "只该到 cat：{v}");
+    .await;
+    assert_eq!(v["heard"], json!(["cat"]), "可听范围：只有 cat 在 fish 没剔自己之前：{v}");
+    assert_eq!(v["wokeCount"], 0, "普通 AI 发言不唤醒其他 AI：{v}");
+    assert_eq!(v["historyOnly"], json!(["cat"]), "cat 只记旁听历史：{v}");
+    assert!(hits.lock().unwrap().is_empty(), "普通 AI 发言一条唤醒都不该有");
+
+    // ② 定向 @ cat：只直转 cat 一次
+    let (_, v2) = post_json(
+        &st,
+        "/v1/debug/player-speech",
+        json!({ "speakerId": "fish", "text": "猫猫你看这个", "position": [2.0, 0.0], "directTo": "cat", "originEventId": "ai-direct-1" }),
+    )
+    .await;
+    assert_eq!(v2["wokeCount"], 1, "定向 @ 只直转目标一次：{v2}");
     let h = hits.lock().unwrap();
     assert_eq!(h.len(), 1);
-    assert_eq!(h[0]["sessionId"], "sess-cat", "不该投给 fish 自己");
+    assert_eq!(h[0]["sessionId"], "sess-cat", "定向 @ 只投给 cat，不投给 fish 自己");
+    let text = h[0]["text"].as_str().unwrap();
+    assert!(text.contains("猫猫你看这个"), "定向 @ 简报带原话：\n{text}");
+    assert!(
+        text.contains("5米内正在说话：fish"),
+        "5米内正在说话只列真实说话人 fish（听者 cat 被排除、未插话者不列）：\n{text}"
+    );
+    assert!(!text.contains("fish、cat"), "不该把听者自己列进正在说话名单：\n{text}");
 }
 
 /// 没绑 garden 会话的角色：路由算它听到了，但投递要如实记 silent。

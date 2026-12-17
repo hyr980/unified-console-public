@@ -219,6 +219,7 @@ mod tests {
                 WakeReport::Woke {
                     via: "plugin-http",
                     session_id: Some("s1".into()),
+                    delivery_confirmed: true,
                 },
             ),
             (

@@ -417,6 +417,7 @@ impl ModelAdapter for FakeAdapter {
                     duration_ms: 100,
                 }],
                 elapsed_ms: 1,
+                voice_info: Default::default(),
             })
         })
     }

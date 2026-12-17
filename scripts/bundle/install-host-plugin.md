@@ -65,7 +65,11 @@ host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 tools\install-host-plugin.cmd --dry-run            只打印要做什么，一个字节都不写
 tools\install-host-plugin.cmd --host=dsh           只装 DSH（可选 codex / antigravity）
 tools\install-host-plugin.cmd --uninstall          撤掉装进去的东西
+tools\Codex-UC-Install.cmd                         Codex 一键装 MCP+钩子+桌面原生插话代理（等价 --host=codex --native-steer）
+tools\Codex-UC-Remove.cmd                          Codex 一键撤销（等价 --host=codex --native-steer --uninstall）
 ```
+
+`--host=codex --native-steer` 只支持当前 Windows 用户的 Codex 桌面版（Store 包；拒绝临时 `--codex-home`）：它把 `uc-codex-proxy-launcher.exe`（`UC_DESKTOP` 模式）、`app-server-proxy.mjs`、`node.txt` 版本化放到 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\<哈希>\`，先跑一遍隔离冒烟，再把用户级 `CODEX_CLI_PATH` 指向启动器，并在桌面放一个「Codex 无代理启动」快捷方式。若已有其他 `CODEX_CLI_PATH` 覆盖，安装中止并保留原值。**完全退出 Codex 再重开**才生效；只撤代理可运行该目录 `desktop-proxy.ps1 -Action Remove`。
 
 `--uninstall` 在 **Codex** 上不会替你去改配置，只打印要手删哪几段——那是你自己的
 配置文件，脚本不擅自删。

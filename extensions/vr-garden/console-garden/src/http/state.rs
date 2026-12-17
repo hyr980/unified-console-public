@@ -106,9 +106,15 @@ pub struct AppState {
     /// 动作重定向规格（每角色一份：jointMap / sourceRest / targetRest / basis）。
     /// 空表 = 没有任何角色可重定向，动作生成成功后要明确失败，不能把 BVH 源包当目标轨道下发。
     pub retarget: crate::retarget::RetargetConfig,
+    /// 联调优化运行态：独立开关 + 唤醒去重表 + 耗时时间线（2026-12-17）。
+    pub ops: crate::ops::OpsState,
 }
 
 impl AppState {
+    /// 联调优化开关快照（每项独立、缺省新行为开启）。
+    pub fn link_opt(&self) -> crate::ops::LinkOpt {
+        self.ops.opt_now()
+    }
     /// 某个模型角色是否**既配了 program、开关又开着**。
     ///
     /// ⚠️ 两个判据都要过，缺一个就是假成功：
@@ -249,6 +255,9 @@ pub struct SceneRuntime {
     /// 带 lookAt 的轮次直接把目标覆盖成新的；角色离场/断开时清掉记录。
     /// 仅内存态：与 calling 一样是运行期控制状态，进程重启后由下一次写入重建。
     pub active_look_at: HashMap<String, String>,
+    /// 2026-12-17 联调退修：本场景「近期对话对象」（角色 id, 记录时刻 ms）。
+    /// 未点名时在注视对象之后、最近空闲之前沿用；超过 TTL 视为过期。由 `utterance` 在玩家发言时维护。
+    pub recent_partner: Option<(String, u64)>,
 }
 
 impl SceneRuntime {
@@ -263,6 +272,7 @@ impl SceneRuntime {
             active_slots,
             calling: HashMap::new(),
             active_look_at: HashMap::new(),
+            recent_partner: None,
         }
     }
 
@@ -499,6 +509,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/debug/presence", post(debug::debug_presence))
         .route("/v1/debug/player-speech", post(debug::debug_player_speech))
         .route("/v1/debug/events", get(debug::debug_events))
+        .route("/v1/debug/timeline", get(debug::debug_timeline))
+        .route("/v1/debug/link-opt", post(debug::debug_set_link_opt))
         .route("/healthz", get(status::healthz))
         // ⚠️ 鉴权中间件必须**最后**加：`middleware::from_fn_with_state` 作用在
         //    已经组装好的整个 Router 上，加在某个 route 中间只覆盖那一条。
@@ -627,6 +639,7 @@ pub fn test_state_with(
         audio_dedup: Arc::new(crate::audio_dedup::AudioDedup::new()),
         // 测试默认不加载真实规格：需要重定向链路的测试用 test_state_with_retarget。
         retarget: crate::retarget::RetargetConfig::default(),
+        ops: crate::ops::OpsState::new(dir),
     })
 }
 

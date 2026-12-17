@@ -14,11 +14,19 @@
 //! ⚠️ 这里**不做**唤醒目标决策（去重／回声保护／@all 展开）——那是办公室的策略层
 //!    （`plan_wake`），花园没有「一条消息叫醒多个目标」的语义。混进来会让两边都难测。
 //!
-//! ## 两条投递路（都没变，只是搬了家）
+//! ## 2026-12-18（#1534/#1535）路由调整：**不再按 `wakeQueueDb` 绕开插件直写队列**
 //!
-//! 1. **Codex 直写队列库**：它自己的桌面端会消费 `queued_items`。这条路依赖 Codex
-//!    的内部格式，所以失败必须能退回 HTTP 推送（不在这里重试，直接往下走）。
-//! 2. **HTTP 插件推送**：`POST /console/wake`，等 `{ok:true}`。先标准路径再兼容旧路径。
+//! 旧逻辑：agent 登记过 `wakeQueueDb` 就直写 `queued_items` 返回 `direct-queue`，
+//! 压根不问宿主忙不忙 ⇒ 会话正在跑时插话也只会排队，且无从判断该不该插话。
+//! 现在 **办公室与花园统一只走 HTTP 插件判定**（`POST <host>/console/wake`），
+//! 由宿主 Codex 插件（`host/codex/lib/wake-endpoint.mjs`）向 app-server 转发器问忙闲后决定：
+//!   · 忙 → 原生 `turn/steer` 插当前轮，回执带 `deliveryMode=steer`（成功才是 Woke）；
+//!   · 空闲 → 原桌面队列唤醒（office 原话术 / garden 原正文），回执带 `deliveryMode=idle-queue-start`；
+//!   · 未知/超时/被拒/失败 → HTTP 非 ok 或 `ok:false` → 这里如实回 `Silent`，
+//!     **绝不回落直写队列**（否则又变成事后排队补发）。
+//!
+//! 宿主门牌号 `host` 来自绑定的 `host` 字段（`wakeQueueDb` 不再参与路由）。
+//! `queue_direct_to_codex` 等函数暂时保留给旧测试/诊断引用，但 `deliver_wake` 不再调用它们。
 //!
 //! ⚠️⚠️ 凭条（`x-console-internal`）**必须**带。2026-12-07 真故障：漏了这个头，
 //!    收端 `host/antigravity/lib/core.mjs` 的全局闸门直接 401，消息入账成功、
@@ -131,41 +139,13 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
         .filter(|s| !s.is_empty());
     let session_id = binding_session.or_else(|| d.session_id.map(String::from));
 
-    // ② Codex 直写队列（仅当它登记过 wakeQueueDb 且有会话）
-    let wake_queue_db = d
-        .store
-        .get_agent(target_id)
-        .map(|a| a.wake_queue_db)
-        .filter(|s| !s.is_empty());
+    // ② 2026-12-18（#1534/#1535）：**不再**因 `wakeQueueDb` 直写 `queued_items` 绕开插件。
+    //    办公室与花园统一只走下面的 HTTP 插件判定：插件负责问转发器忙闲、忙时同轮 steer、空闲才写队列。
+    //    （直写绕开插件会让忙时插话无从判定、失败也会被误当投变成事后排队。）
+    let _ = d.codex_text.as_deref(); // 保留字段（调用方仍在传），路由已不使用
+    let direct_error: Option<(String, String)> = None;
 
-    let mut direct_error: Option<(String, String)> = None;
-    if let (Some(qdb), Some(sid)) = (wake_queue_db, session_id.as_deref()) {
-        let nudge = match d.codex_text.as_deref() {
-            // 自定义正文（花园直塞）⇒ 原样投，不套办公室模板
-            Some(t) if !t.trim().is_empty() => t.to_string(),
-            _ => build_codex_nudge_text(sid, d.event_id, d.msg_id, d.seq),
-        };
-        match queue_direct_to_codex(&qdb, sid, &nudge) {
-            Ok((queue_id, queue_order)) => {
-                return DeliveryOutcome::Woke {
-                    via: DeliveryVia::DirectQueue,
-                    delivered: json!({
-                        "targetId": target_id,
-                        "sessionId": sid,
-                        "purpose": purpose,
-                        "wake": true,
-                        "via": DeliveryVia::DirectQueue.as_str(),
-                        "queueId": queue_id,
-                        "queueOrder": queue_order,
-                    }),
-                    fell_back_from: None,
-                };
-            }
-            Err((code, err)) => direct_error = Some((code, err)),
-        }
-    }
-
-    // ③ HTTP 推送（直写失败也走这里，不放弃）
+    // ③ HTTP 推送：没门牌号就如实 silent（消息在账本里，等它自己来读）
     if d.host.trim().is_empty() {
         return DeliveryOutcome::Silent {
             silent: silent_json(
@@ -233,15 +213,26 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
                     .and_then(|v| v.as_str())
                     .map(String::from)
                     .or(session_id);
+                // 2026-12-17 联调优化：宿主回执里带 deliveryMode=steer 表示插话进当前轮（忙时不排队）。
+                // 只有 garden 用途需要如实区分；office 等旧回执没有该字段，保持原样。
+                let delivery_mode = body
+                    .get("deliveryMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut delivered = json!({
+                    "targetId": target_id,
+                    "sessionId": who,
+                    "purpose": purpose,
+                    "wake": true,
+                    "via": DeliveryVia::PluginHttp.as_str(),
+                });
+                if !delivery_mode.is_empty() {
+                    delivered["deliveryMode"] = json!(delivery_mode);
+                }
                 DeliveryOutcome::Woke {
                     via: DeliveryVia::PluginHttp,
-                    delivered: json!({
-                        "targetId": target_id,
-                        "sessionId": who,
-                        "purpose": purpose,
-                        "wake": true,
-                        "via": DeliveryVia::PluginHttp.as_str(),
-                    }),
+                    delivered,
                     fell_back_from: direct_error.clone(),
                 }
             } else {

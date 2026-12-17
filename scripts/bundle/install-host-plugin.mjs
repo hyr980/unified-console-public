@@ -50,7 +50,8 @@ import { randomUUID } from 'node:crypto'
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url))
 // 脚本放在 <安装目录>\tools\ 下，所以安装根是上一级
-const INSTALL_ROOT = resolve(SCRIPT_DIR, '..')
+const INSTALL_ROOT = existsSync(join(SCRIPT_DIR, '..', 'host'))
+  ? resolve(SCRIPT_DIR, '..') : resolve(SCRIPT_DIR, '../..')
 const HOST_ROOT = join(INSTALL_ROOT, 'host')
 
 // 写进各宿主配置的标记。撤销时靠它精确定位，避免误删用户的其它条目。
@@ -731,11 +732,29 @@ function main() {
   }
 
   let changed = 0
+  if (argv.includes('--native-steer') && (process.platform !== 'win32' || wantHost !== 'codex' || override('codex-home'))) {
+    abort('原生插话只支持当前 Windows 用户的 Codex Desktop，不支持临时 --codex-home')
+  }
   log(`== ${wantHost} ==`)
   if (wantHost === 'dsh') changed = uninstall ? uninstallDsh(homes.dsh) : installDsh(homes.dsh)
   else if (wantHost === 'codex') changed = uninstall ? uninstallCodex(homes.codex) : installCodex(homes.codex)
   else changed = uninstall ? uninstallAntigravity(homes.antigravity) : installAntigravity(homes.antigravity)
 
+  if (wantHost === 'codex' && argv.includes('--native-steer')) {
+    log(uninstall ? '撤销 UC 管理的用户级 CODEX_CLI_PATH' : '安装原生插话并设置用户级 CODEX_CLI_PATH，保留无代理入口')
+    if (!dryRun) {
+      try {
+        execFileSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+          ['-NoProfile', '-File', join(HOST_ROOT, 'codex/desktop-proxy.ps1'),
+           '-Action', uninstall ? 'Remove' : 'Install', '-NodePath', process.execPath], { stdio: 'inherit' })
+      } catch {
+        console.error('MCP 与钩子已处理，桌面代理步骤失败。请检查上面的错误并重试。')
+        process.exitCode = 1
+        return
+      }
+    }
+    changed++
+  }
   log('')
   if (changed === 0) log('没有需要改动的地方。')
   else log(`${uninstall ? '卸载' : '安装'}完成，共处理 ${changed} 处。重启 ${wantHost} 后生效。`)

@@ -1012,7 +1012,7 @@ async fn proximity_routing_uses_real_transcript() {
 
     let d = &body["delivery"][0];
     assert_eq!(d["heard"], json!(["near"]), "2 米该听到：{body}");
-    assert_eq!(d["wokeCount"], 1, "只该有 near 一条唤醒：{body}");
+    assert_eq!(d["wokeCount"], 1, "未点名：只该由最近的一人先答（near）：{body}");
 
     // 真推出去的正文里必须是**真转写**，不是占位符
     {
@@ -1085,12 +1085,36 @@ async fn mid_distance_nudge_fires_once_at_fifth_utterance() {
             .map(|a| a.len())
             .unwrap_or(0);
     }
-    assert_eq!(nudged_total, 1, "第 5 次才提醒，全程只提醒一次");
-
-    // 真推出去的正文必须是提醒话术，且**不含原话**
+    // 2026-12-17 联调优化：5–15 米旁听提醒默认静默（`silentMidNudge=true`）——
+    // 只计数/记历史，不推会话；nudged 恒 0，hits 为空，但计数仍累计到 5 触发过提醒逻辑。
+    assert_eq!(nudged_total, 0, "默认静默：旁听提醒不进会话");
     let h = hits.lock().unwrap();
-    assert_eq!(h.len(), 1, "只该推一条提醒");
-    let text = h[0]["text"].as_str().unwrap();
+    assert!(h.is_empty(), "默认静默时一条提醒唤醒都不该有，实际 {} 条", h.len());
+    drop(h);
+
+    // 打开旧行为开关（可回退验证）：第 5 次才提醒，且只提醒一次，不给原话。
+    let (st2, _d2) = state_with(Some(FakeAdapter::ok("说点什么")));
+    common::set_hearing_routing(&st2, true);
+    let (plugin2, hits2) = common::spawn_fake_plugin("test-token").await;
+    let _run2 = common::connect(&st2).await;
+    let (_, optv) = post_json(&st2, "/v1/debug/link-opt", json!({ "silentMidNudge": false })).await;
+    assert_eq!(optv["linkOpt"]["silentMidNudge"], json!(false), "回退开关应已生效：{optv}");
+    common::bind(&st2, "mid", "garden", "s-mid", &plugin2);
+    common::presence(&st2, "mid", true, 10.0, 0.0, (0.0, 0.0)).await;
+    let mut nudged_total2 = 0usize;
+    for i in 0..5 {
+        let (_, v) = post_json(
+            &st2,
+            "/v1/debug/player-speech",
+            json!({ "text": "说点什么", "position": [0.0, 0.0], "originEventId": format!("orig-{i}") }),
+        )
+        .await;
+        nudged_total2 += v["nudged"].as_array().map(|a| a.len()).unwrap_or(0);
+    }
+    assert_eq!(nudged_total2, 1, "旧行为：第 5 次才提醒，全程只提醒一次");
+    let h2 = hits2.lock().unwrap();
+    assert_eq!(h2.len(), 1, "只该推一条提醒");
+    let text = h2[0]["text"].as_str().unwrap();
     assert!(text.contains("听不清具体内容"), "该是提醒话术：\n{text}");
     assert!(!text.contains("说点什么"), "5–15 米不给原话：\n{text}");
 }

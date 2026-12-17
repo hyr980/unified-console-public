@@ -546,17 +546,38 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 }
             }
             let order = new_replies.len() as u64;
-            new_replies.push(Reply {
-                reply_id: format!("{reply_id}::speech"),
-                character_id: req.character_id.clone(),
-                text,
-                voice_id,
-                to,
-                state: ReplyState::Queued,
-                chunks: vec![],
-                order,
-                created_at: crate::protocol::now_rfc3339(),
-            });
+            let reply_id_full = format!("{reply_id}::speech");
+            // 2026-12-17 二轮退修（分句首播）：文本按自然句末拆成多句，各成一条 Reply 按序入队；
+            // 第 1 句先合成先播，余句后台继续合成（speech_pump 逐条 take_for_synthesis）。
+            // 单句不拆（与旧行为一致，replyId 仍是 `…::speech`）；多句时才加 `::s{n}` 后缀。
+            let sentences = crate::speech::SpeechQueue::split_sentences(&text);
+            if sentences.len() <= 1 {
+                new_replies.push(Reply {
+                    reply_id: reply_id_full.clone(),
+                    character_id: req.character_id.clone(),
+                    text,
+                    voice_id,
+                    to,
+                    state: ReplyState::Queued,
+                    chunks: vec![],
+                    order,
+                    created_at: crate::protocol::now_rfc3339(),
+                });
+            } else {
+                for (si, sentence) in sentences.into_iter().enumerate() {
+                    new_replies.push(Reply {
+                        reply_id: format!("{reply_id_full}::s{si}"),
+                        character_id: req.character_id.clone(),
+                        text: sentence,
+                        voice_id: voice_id.clone(),
+                        to: to.clone(),
+                        state: ReplyState::Queued,
+                        chunks: vec![],
+                        order: order + si as u64,
+                        created_at: crate::protocol::now_rfc3339(),
+                    });
+                }
+            }
             accepted.push(AcceptedAction {
                 request_id: format!("{reply_id}::speech"),
                 what: ActionKind::Speech,
@@ -820,12 +841,48 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
             };
             match target {
                 Some(reply_id) => {
-                    let cancelled = scenes
-                        .get_mut(&run_id)
-                        .expect("刚取过 key")
-                        .speech
-                        .cancel(&reply_id);
-                    if cancelled.is_none() {
+                    // 2026-12-17 二轮退修（分句首播）：一条发言被拆成多个分句 Reply（`<base>::s0, ::s1…`）。
+                    // 停播要**整组一起取消**：停 s1 时后面 s2 也不能再播（否则「停」只停了当前句，下一句继续冒出来）。
+                    // 若给定的就是组令牌/前缀（如 `…::speech` 或 `…::speech0`），找它的全部分句逐个 cancel。
+                    let mut cancelled_any = false;
+                    {
+                        let rt_mut = scenes.get_mut(&run_id).expect("刚取过 key");
+                        let to_cancel: Vec<String> = if rt_mut.speech.get(&reply_id).is_some() {
+                            vec![reply_id.clone()]
+                        } else {
+                            // 也可能是组前缀（不含 `::s{n}` 后缀）：找队内同前缀的所有分句
+                            let mut v = Vec::new();
+                            for n in 0..64u32 {
+                                let cand = format!("{reply_id}::s{n}");
+                                if rt_mut.speech.get(&cand).is_some() {
+                                    v.push(cand);
+                                }
+                            }
+                            v
+                        };
+                        for rid in &to_cancel {
+                            // 注意用 `split_sentence_suffix`（从右侧拆 `::s{n}`），不能 `split("::s")`：
+                            // 请求 ID 里本身可能有 `::s`（例如 `fish::sents-2::speech::s0`）。
+                            let base: String = match crate::speech::split_sentence_suffix(rid) {
+                                Some((b, _)) => b.to_string(),
+                                None => rid.clone(),
+                            };
+                            let group: Vec<String> = if base != *rid {
+                                (0..64u32)
+                                    .map(|n| format!("{base}::s{n}"))
+                                    .filter(|c| rt_mut.speech.get(c).is_some())
+                                    .collect()
+                            } else {
+                                vec![rid.clone()]
+                            };
+                            for g in &group {
+                                if rt_mut.speech.cancel(g).is_some() {
+                                    cancelled_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if !cancelled_any {
                         // 已经播完 / 已取消的再停一次：不是错误，但要如实说明。
                         tracing::info!("停播请求指向的发言 {reply_id} 已不在队列里");
                     }
@@ -1345,6 +1402,10 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 listeners: None,
                 action: None,
                 expression: None,
+                origin_event_id: Some(format!("write-speech-{}", uuid_like())),
+                direct_to: None,
+                gaze: None,
+                recent: None,
             },
         )
         .await;
@@ -1401,6 +1462,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 msg_id: &uuid_like(),
                 seq: None,
                 push_timeout_ms: 8_000,
+                require_steer_when_busy: false,
             },
         )
         .await;
@@ -1754,7 +1816,30 @@ pub(super) async fn fill_response_with_synthesis(
         }
     }
 
-    // 并发生成：每条 job 一个任务，各走自己的车道；全部收尾后返回。
+    // 2026-12-17 联调优化（`asyncTtsAck`）：写入回执**异步返回**——合成与落盘在后台任务里做，
+    // 不阻塞工具调用；失败仍走 `fail_synthesis` + 暂停推进（状态可查 `/v1/status` 的 reply/speechQueue）。
+    // `asyncTtsAck=false` 回退旧行为（等全部合成完再返回）。
+    if st.link_opt().async_tts_ack {
+        for (job, lane) in planned {
+            let st_job = st.clone();
+            let run_id_job = run_id.clone();
+            let adapter_job = adapter.clone();
+            let reply_id = job.reply_id.clone();
+            let character_id = job.character_id.clone();
+            st.ops.timeline.push(
+                "tts_dispatch",
+                &reply_id,
+                &character_id,
+                serde_json::json!({ "lane": lane, "asyncAck": true, "textChars": job.text.chars().count() }),
+            );
+            tokio::spawn(async move {
+                synthesize_one_job(st_job, run_id_job, adapter_job, job, lane).await;
+            });
+        }
+        return response;
+    }
+
+    // 旧行为：并发生成，每条 job 一个任务，各走自己的车道；全部收尾后返回。
     let mut handles = Vec::with_capacity(planned.len());
     for (job, lane) in planned {
         let st_job = st.clone();
@@ -1771,8 +1856,29 @@ pub(super) async fn fill_response_with_synthesis(
     response
 }
 
+/// 时间线是否开启（`timeline_trace`）。
+fn trace_on_for(st: &AppState) -> bool {
+    st.link_opt().timeline_trace
+}
+
 /// 单条发言的合成 + 回填（并发任务体）。逻辑与原串行版一致，只多了 lane 参数。
-async fn synthesize_one_job(
+///
+/// 2026-12-17 二轮退修（分句首播）：改成返回 boxed future（而非 `async fn`）——
+/// 它完成后要把同组下一句交给 `fill_response_with_synthesis` 再 `spawn` 回自己，
+/// 若用 `async fn` 的 opaque 返回类型，rustc 计算类型时会报 E0391 cycle。
+fn synthesize_one_job(
+    st: Arc<AppState>,
+    run_id: String,
+    adapter: super::state::SharedAdapter,
+    job: crate::speech_pump::SynthesisJob,
+    lane: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(async move {
+    synthesize_one_job_inner(st, run_id, adapter, job, lane).await;
+    })
+}
+
+async fn synthesize_one_job_inner(
     st: Arc<AppState>,
     run_id: String,
     adapter: super::state::SharedAdapter,
@@ -1799,11 +1905,49 @@ async fn synthesize_one_job(
             volume: resolved.volume,
         }
     };
+    if trace_on_for(&st) {
+        st.ops.timeline.push(
+            "tts_start",
+            &job.reply_id,
+            &job.character_id,
+            serde_json::json!({ "lane": lane, "voiceId": voice_spec.voice_id, "speed": voice_spec.speed }),
+        );
+    }
     match adapter
         .synthesize_with_voice_on(lane, &job.text, &voice_spec)
         .await
     {
         crate::models::JobOutcome::Ok(syn) => {
+            // 2026-12-17 联调优化：记录实际参考音色指纹（路径+回退原因），回退时显式告警（不回退失败）。
+            let vi = syn.voice_info.clone();
+            let wav_len: usize = syn.chunks.iter().map(|c| c.bytes.len()).sum();
+            let dur_ms: u64 = syn.chunks.iter().map(|c| c.duration_ms).sum();
+            if vi.fallback {
+                tracing::warn!(
+                    "TTS 音色回退：角色 {} reply {} 用了默认声线（原因：{}）；请求 voicePath={:?}",
+                    job.character_id, job.reply_id, vi.reason, voice_spec.voice_path
+                );
+                st.god.push(
+                    "voice_fallback",
+                    format!("{} 的语音回退了默认声线：{}", job.character_id, vi.reason),
+                    serde_json::json!({ "replyId": job.reply_id, "requested": voice_spec.voice_path, "voice": vi.to_json() }),
+                );
+            }
+            if trace_on_for(&st) {
+                st.ops.timeline.push(
+                    "tts_ready",
+                    &job.reply_id,
+                    &job.character_id,
+                    serde_json::json!({
+                        "lane": lane,
+                        "elapsedMs": syn.elapsed_ms,
+                        "measuredMs": 0,
+                        "wavBytes": wav_len,
+                        "durationMs": dur_ms,
+                        "voice": vi.to_json(),
+                    }),
+                );
+            }
             let mut scenes = st.scenes.lock().expect("scenes 锁");
             let mut store = st.store.lock().expect("store 锁");
             let Some(rt) = scenes.get_mut(&run_id) else {
@@ -1837,7 +1981,35 @@ async fn synthesize_one_job(
                 tracing::info!("发言 {} 已被取消，合成结果丢弃", job.reply_id);
                 return;
             }
-            rt.pump_speech(&run_id, &mut store);
+            // 2026-12-17 二轮退修（分句首播）：pump 挑出的后续待合成任务要真的派发去合成，
+            // 否则同一组的分句（s1/s2…）会停在 Synthesizing 没人管（分句流式必须）。
+            let (_dispatched, follow_jobs) = rt.pump_speech(&run_id, &mut store);
+            let finish_meta = (syn.chunks.len(), syn.elapsed_ms);
+            drop(store);
+            drop(scenes);
+            if !follow_jobs.is_empty() {
+                let st2 = st.clone();
+                let run2 = run_id.clone();
+                let empty = crate::protocol::WriteResponse {
+                    reply_id: String::new(),
+                    accepted: Vec::new(),
+                    steps: Vec::new(),
+                };
+                // 类型擦除掉递归（synthesize_one_job → fill_response_with_synthesis → spawn → synthesize_one_job），
+                // 否则 rustc 计算 opaque type 时报告 cycle。
+                let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+                    let _ = fill_response_with_synthesis(st2, run2, empty, follow_jobs).await;
+                });
+                tokio::spawn(fut);
+            }
+            if trace_on_for(&st) {
+                st.ops.timeline.push(
+                    "tts_finish",
+                    &job.reply_id,
+                    &job.character_id,
+                    serde_json::json!({ "lane": lane, "chunks": finish_meta.0, "elapsedMs": finish_meta.1 }),
+                );
+            }
         }
         other => {
             // 2026-12-17：若是「开关刚被关掉 / 模块已停用」（闸门拒绝），
@@ -1857,11 +2029,25 @@ async fn synthesize_one_job(
                 job.reply_id,
                 other.error_code()
             );
-            let mut scenes = st.scenes.lock().expect("scenes 锁");
-            let mut store = st.store.lock().expect("store 锁");
-            if let Some(rt) = scenes.get_mut(&run_id) {
+            let follow_jobs: Vec<crate::speech_pump::SynthesisJob>;
+            {
+                let mut scenes = st.scenes.lock().expect("scenes 锁");
+                let mut store = st.store.lock().expect("store 锁");
+                let Some(rt) = scenes.get_mut(&run_id) else {
+                    return;
+                };
                 rt.speech.fail_synthesis(&job.reply_id, "合成失败");
-                rt.pump_speech(&run_id, &mut store);
+                let (_d, jobs) = rt.pump_speech(&run_id, &mut store);
+                follow_jobs = jobs;
+            }
+            // 失败也要把下一句（或下一位）派发出去，队列不能停摆。
+            if !follow_jobs.is_empty() {
+                let empty = crate::protocol::WriteResponse {
+                    reply_id: String::new(),
+                    accepted: Vec::new(),
+                    steps: Vec::new(),
+                };
+                let _ = fill_response_with_synthesis(st.clone(), run_id.clone(), empty, follow_jobs).await;
             }
         }
     }
@@ -2134,6 +2320,7 @@ pub(super) async fn wake_card_turn(st: Arc<AppState>, run_id: &str, target: &str
             msg_id: &event_id,
             seq: None,
             push_timeout_ms: 10_000,
+                require_steer_when_busy: false,
         },
     )
     .await;

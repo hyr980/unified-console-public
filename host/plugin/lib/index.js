@@ -2519,7 +2519,7 @@ export function apply(ctx, rawConfig) {
     const sc = ctx.get('sessionController')
     if (!sc || typeof sc.prompt !== 'function') {
       warn('拿不到 sessionController，叫不醒')
-      return { ok: false, reason: 'no-session-controller' }
+      return { ok: false, reason: 'no-session-controller', deliveryMode: '' }
     }
     // ⚠️ 2026-12-13：`opts.purpose` 现在真的会带值（office / garden / maintenance），
     //    同一个 agent 会同时存在多条绑定 ⇒ 必须按 purpose 各找各的，绝不能串线。
@@ -2527,27 +2527,38 @@ export function apply(ctx, rawConfig) {
     const target = await resolveTarget(opts.purpose)
     if (!target) {
       warn('没有有效绑定 ⇒ 没人可叫；事件在账本里，等绑定后自己来读')
-      return { ok: false, reason: 'no-binding' }
+      return { ok: false, reason: 'no-binding', deliveryMode: '' }
     }
     // 推来的请求带了"它以为的"目标/版本 ⇒ **对一下**：对不上说明中途改过绑，
     // 这次照样投**当前**绑定（旧目标保持安静），并在日志里留一行差异。
     if (opts.expectSessionId && opts.expectSessionId !== target.sessionId) {
       warn(`请求指向 ${opts.expectSessionId}，当前绑定已是 ${target.sessionId}（改绑途中，按最新绑定投递）`)
     }
+    // ⭐ 2026-12-17 联调优化（硬要求）：花园唤醒（purpose='garden'）**必须插话进当前轮，禁止排队**：
+    //    DSH 的 sessionController.prompt 支持 mode:'steer'（agent.steer → inbox.next-step，下一次
+    //    pre-step 就被当前轮认领；空闲时同样立即开始新一轮）。office / maintenance 保持
+    //    mode:'queue' 原样不动（办公室通路保持原样）。
+    //    若宿主/控制器不认 steer（抛错或明确拒绝），回执写清 deliveryMode 与原因，由服务侧如实报阻塞。
+    const mode = opts.purpose === 'garden' ? 'steer' : 'queue'
     try {
-      await sc.prompt({
+      const r = await sc.prompt({
         requestId: `console-wake-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
         sessionId: target.sessionId,
-        mode: 'queue',
+        mode,
         content: [{ type: 'text', text: String(why) }],
         clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, AbortSignal.timeout(15000))
+      // 2026-12-17 花园忙时插话（Codex #1518）：回执不能仅凭请求参数判成功——控制器明确拒收（accepted===false）
+      // 时如实回 ok:false（服务侧按未投递记，不冒充已插话）。
+      if (r && r.accepted === false) {
+        return { ok: false, sessionId: target.sessionId, version: target.version, deliveryMode: mode, accepted: false, reason: `wake-rejected: 控制器拒收 mode=${mode}` }
+      }
       st.wakes += 1
-      st.lastWake = { sessionId: target.sessionId, version: target.version, at: new Date().toISOString() }
-      return { ok: true, sessionId: target.sessionId, version: target.version }
+      st.lastWake = { sessionId: target.sessionId, version: target.version, at: new Date().toISOString(), mode }
+      return { ok: true, sessionId: target.sessionId, version: target.version, deliveryMode: mode, accepted: r?.accepted !== false }
     } catch (e) {
       warn('叫醒失败：', String((e && e.message) || e))
-      return { ok: false, reason: `wake-error: ${String((e && e.message) || e)}` }
+      return { ok: false, reason: `wake-error: ${String((e && e.message) || e)}`, deliveryMode: mode, errorCode: e?.code || null }
     }
   }
 
@@ -2729,7 +2740,7 @@ export function apply(ctx, rawConfig) {
         // ⭐ 2026-12-13：`body.purpose` 由 `handleWake` 自己读（`garden` 走直塞、缺省 office），
         //    这里**原样透传整个 body**，不在这儿再解一次 purpose —— 解两处迟早会漂。
         const r = await handleWake(body)
-        return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, duplicate: r.duplicate, error: r.ok ? undefined : r.reason })
+        return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, duplicate: r.duplicate, deliveryMode: r.deliveryMode || '', error: r.ok ? undefined : r.reason })
       }
       case '/console/steer':
       case '/dsh-office/interrupt': {
@@ -2843,6 +2854,36 @@ export function apply(ctx, rawConfig) {
     }
   })
 
+  /** 当前绑定会话是否有对话在跑（DSH agent status；拿不到返回 null：调用方按未知拦截，不兜底成空闲）。 */
+  function dshActiveTurn() {
+    try {
+      if (!(st.turnRunning instanceof Map)) return null
+      const sid = st.sessionId || ''
+      // 宿主广播里 agent/status 的键是 agent.id（= session id）；api-session/status 的键是 sessionId。
+      // 两种口径都可能是「当前活动会话」：优先查 st.sessionId，再兜底 cfg.agentId 对应的键，都没有则按未知。
+      if (sid && st.turnRunning.has(sid)) return st.turnRunning.get(sid) === true ? true : false
+      if (cfg.agentId && st.turnRunning.has(cfg.agentId)) return st.turnRunning.get(cfg.agentId) === true ? true : false
+      // 有且仅有一条运行态记录时，若它正是绑定会话（或无绑定信息）则用它；否则无法判断。
+      if (sid && st.turnRunning.size > 0 && !st.turnRunning.has(sid)) return null
+      return null
+    } catch { return null }
+  }
+
+  // 2026-12-17：把宿主广播的运行状态缓存下来（只读观察，不影响会话）。
+  try {
+    if (!(st.turnRunning instanceof Map)) st.turnRunning = new Map()
+    ctx.on('api-session/status', (sessionId, running) => {
+      try { st.turnRunning.set(String(sessionId), running === true) } catch { /* ignore */ }
+    })
+    ctx.on('agent/status', (payload) => {
+      try {
+        const id = payload && payload.agent ? payload.agent.id : (payload && payload.agentId)
+        const status = payload && payload.status
+        if (id) st.turnRunning.set(String(id), status === 'running')
+      } catch { /* ignore */ }
+    })
+  } catch { /* 老宿主没有该事件：dshActiveTurn 按空闲，steer 仍安全 */ }
+
   function snapshot() {
     return {
       agentId: cfg.agentId,
@@ -2858,6 +2899,10 @@ export function apply(ctx, rawConfig) {
       sessionId: st.sessionId,
       wakes: st.wakes,
       steers: st.steers,
+      // 2026-12-17 联调优化：花园唤醒忙时插话能力 + 当前是否有对话在跑（给 console-garden 的忙态门用）。
+      // DSH sessionController.prompt(mode:'steer') 支持插当前轮 → gardenSteerSupported=true。
+      gardenSteerSupported: true,
+      activeTurn: dshActiveTurn(),
       /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
       lastWake: st.lastWake || null,
       /**

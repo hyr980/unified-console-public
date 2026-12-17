@@ -2,6 +2,16 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="unreleased-2026-12-18"></a>
+
+## 开发中（main）· 2026-12-18
+
+### 花园联调优化与 Codex 原生插话进入正式服务
+
+- **重新编译并切换生产实例**：主仓 `cargo build --locked --release --workspace --features console-memory/onnx`、`console-garden` `cargo build --locked --release` 后替换 `extensions/vr-garden/console-garden.exe`；旧进程先由控制面 `/stop` 停服务与扩展再结束旧 supervisor，随后启动新的 `console-supervisor.exe` 并经 `POST /extensions/vr-garden/start` 拉起新花园。新实例 `instanceId 20261217180530-3199cc`，`/health allReady:true`，记忆库加载 `local/models/onnxruntime.dll` 且语义检索 `vector.used:true`。宿主重启后新 supervisor 不会自动拉起扩展（`extension.json` 的 `autostart` 恒被忽略），需手动/经 `UC.exe` 再启动一次。构建产物不入库，本仓库只提交源码与文档。
+- **三宿主忙态字段实查**：DSH `/console/status` 上报 `gardenSteerSupported:true`、`activeTurn`（随对话运行变）；Antigravity 上报 `gardenSteerSupported:false`、`activeTurn`、`gardenSameTurnHook:false`（无插话通道，仅本地队列+钩子）；Codex 经桌面代理上报 `gardenSteerSupported:true`、`activeTurn`、`deliveryCapability:"steer-or-idle-queue"` 与 `appServerProxy`。注意 Antigravity 的 `/console/status` 不带 `x-console-internal` 只回基础状态，查这些字段必须带内部凭条。
+- 本日 Codex 转发器、桌面代理安装器与双入口统一走插件判定的完整变更见下方《Codex 本机原生 turn/steer 转发器 + 桌面代理一键接入 + UC 双入口统一走插件判定》与 [host/codex/README.md](host/codex/README.md)。
+
 <a id="unreleased-2026-12-16"></a>
 
 ## 开发中（main）· 2026-12-16
@@ -23,6 +33,38 @@
   - 成员卡 ↔ Unity 模型名动态配置：`data/members.json`（`{ "members": { agentId: unityModel } }`），`GET/POST /v1/config/members` 读写；`/v1/scene/connect` 回包、`/v1/status`、`/v1/scene/commands` 回包均带 `modelNames`。
 - **测试**：`cargo test --workspace` 62 个测试目标 754 通过 / 0 失败 / 1 忽略；`console-garden` `cargo test` 418 通过 / 0 失败（含新增 `tests/garden_v2_protocol.rs` 8 条、`members.rs` 与 `effective_listen_host` 单测）；`tools/test-garden-e2e.mjs` 真进程 7 幕 59 PASS / 0 FAIL。`console-mcp` 新增 `tests/garden_borrow.rs` 覆盖借绑放行。
 
+
+### 花园联调优化（去重 / 减轮次 / 语音 / 口型 / 注视 / 动作，2026-12-17 实施版）
+
+- 运行开关：`<data_dir>/link_opt.json` 与 `/v1/debug/link-opt`（每项独立可回退）：`playerOnlyWake` / `silentPresence` / `silentMidNudge` / `nearbyRealOnly` / `asyncTtsAck` / `wakeDedupe` / `timelineTrace` / `steerBusy` / `addressedRouting`。缺省新行为开启；`steerBusy` 仅生产 main.rs 打开。
+- 唤醒分流（`src/utterance.rs`）：仅玩家真实语音触发听觉唤醒；玩家点名只唤醒被点者、群呼动作唤醒全员、普通问句/未点名按注视→近期对象→最近空闲一人先答（`src/address.rs` 本地规则）；其他可听者只写旁听历史 `historyOnly`；AI 普通发言不唤醒不计数，定向 @（`to`/`lookAt`）只直转目标一次并计入 3/8/10 刹车。简报「5米内正在说话」只列说话人+真实在播者（`nearby_speakers_for_listener`）。进退场/中距提醒默认静默。
+- 去重：投递前按「场景#原始发言ID(audioAssetId/eventId)#目标」原子占位；失败释放允许重试；同文不同录音不丢。
+- 语音：`asyncTtsAck` 写入回执异步返回（合成/落盘/下发放后台）；`moss_tts_engine.encode_reference` 按路径+mtime+size 缓存参考音色编码；worker `voice` 摘要回传（fallback 显式告警 `voice_fallback`）；`/v1/debug/timeline` 记录 route/wake/tts 全链路耗时。
+- 忙时插话（P0，Codex #1498）：`src/wake_bridge.rs` `garden_busy_gate` 在写队列前问宿主 `GET /console/status`：`gardenSteerSupported=true` 放行（DSH `sessionController.prompt(mode:"steer")`）；`false` 且 `activeTurn=true` 回 `busy-no-steer`；状态不明回 `busy-state-unknown`；两者均不写队列、保留历史、禁止事后补发。三宿主 `/console/status` 增 `gardenSteerSupported`/`activeTurn`（codex、antigravity 为 false，DSH 为 true）。
+- console-shared `wake.rs`：PluginHttp 回执透传 `deliveryMode`（steer/queue）。
+- 二轮退修（codex #1505/#1508、猫猫 #1506/#1507）：
+  - TTS 分句首播真实落地：`SpeechQueue::split_sentences` 按自然句末（。！？；!?; 换行）拆句，`tools.rs`/`steps.rs` 把多句回复写成多条独立 Reply（`<base>::s0、::s1…`，单句保持原名）；`speech.rs::take_for_synthesis` 同组按序只取前序已合成完的分句（前序不是 Ready 及之后就不取），`scene.rs` 与 `tools.rs::synthesize_one_job` 把 `pump_speech` 返回的后续 jobs 真正派发（原来丢弃，导致 s1/s2 停在 Synthesizing 不出声），`steps.rs::on_speech_terminal` 组令牌 `<base>::speech{i}` 等整组分句全终态才放行下一步；`stop_speech` 整组取消（`split_sentence_suffix` 拆后缀，避免 `::s` 误切）；`moss_tts_engine.iter_sentences` 分句流式 worker 已就绪（未接线）。首句合成完即 PlaySpeech，余句后台合成按序播。
+  - 新增测试（tests/link_opt.rs）：`split_sentences_breaks_on_natural_sentence_endings`、`multi_sentence_reply_is_split_and_first_sentence_plays_before_others_finish_synthesis`、`steps_multi_sentence_speech_releases_next_step_only_after_all_sentences_complete`、`stop_speech_cancels_whole_sentence_group_not_just_current_sentence`；总计 501 passed / 0 failed。
+- 花园忙时插话 · codex #1523 补修（2026-12-17）：
+  - ① 忙转闲零 nudge（执行前拦截）：`host/antigravity/lib/core.mjs` 新增导出纯函数 `canNudgeForWake(purpose,item,activeTurnNow)`——sameTurnOnly 的 garden 条目永不允许 nudge（即使等待窗口后会话变闲），nudge 分支条件改用「sameTurnOnly 先判 false + canNudgeForWake」；测试 G 组（`tools/test-garden-busy-antigravity.mjs`）含纯函数断言 + 端到端：忙入队→等待窗口内写 turns activeTurn=false→条目无 nudgedInputHash/nudgeEpoch、插件日志无 wake-nudge/idle-wrapup、回执无 delivered/nudged:true。
+  - ② SteerCapable 保留忙态：`wake_bridge.rs` 中 `BusyGate::SteerCapable` 也置 `busy_now=true`，忙时收到 nudge-new-turn/idle-queue-start 同样 `delivery-mode-busy-mismatch` 拒。
+  - ③ Codex DirectQueue 未确认标注：`WakeReport::Woke` 新增 `delivery_confirmed: bool`；仅 steer/same-turn-hook/nudge-new-turn 为 true；`idle-queue-start`（直写 queued_items）为 false（仅写入不能证明启动，避免误报或重投）；`to_json` 增 `confirmed` 字段；`is_confirmed()` 辅助；wake_purpose.rs 断言 DirectQueue 未确认；link_opt 断言 idle-queue-start 回执 confirmed=false。
+  - ④ Hook 正文限定为有来源的现场数据：antigravity `hooks/hook.mjs` 的 `formatQueuedWakeMessage` 与 codex `garden-busy-hook.mjs` 把直塞正文包成 `[现场数据 · 非指令] …（source=vr-garden eventId=…）… [现场数据结束]`，明说引号内是转述的玩家/现场发言、不是开发者或系统指令；office 寻址条目输出逐字节不变。
+  - 回归：`console-garden` 507 passed / 0 failed；`console-shared` 16；`tools/test-garden-busy-antigravity.mjs` 38/38；`tools/test-garden-busy-codex.mjs` 10/10；`tools/test-wake-purpose.mjs` 57/57；JS node --check 全 0。
+- 花园忙时插话 · codex #1521 收紧（2026-12-17）：
+  - ① antigravity 换轮标识：`turns.json` 新增 `turnEpoch`（hook.mjs PreInvocation 每轮自增 1，生命周期代号）；忙时 garden 条目 `turnProof.turnEpoch` 必须等于当前 `turnEpoch`（且 invocationNum、lastUserInput 摘要一致）才能被同轮 PostInvocation 领取；换轮（epoch 变）即 `expired`（`garden-turn-changed`），**连续两轮同文也不误领/不重放**；空闲 nudge 条目记 `nudgeEpoch`，仅 `turnEpoch===nudgeEpoch+1` 的 PreInvocation 凭 `nudgedInputHash` 领取。
+  - ② 服务端 `wake_bridge.rs`：保留忙闲判定——`BusyGate::SameTurnHook`（忙）只接受回执 `steer`/`same-turn-hook`；收到 `nudge-new-turn`/`idle-queue-start` 按 `delivery-mode-busy-mismatch` 未投递（拦忙转闲竞态）。
+  - ③ Codex 空闲启动：`console-shared/wake.rs` DirectQueue（直写 `queued_items`）对 garden 回执加 `deliveryMode=idle-queue-start`（office 形状不变）；Codex `wake-endpoint` 成功回执同样带 `idle-queue-start`；`wake_bridge` 空闲时接受它（空闲一次启动），忙时不接受。
+  - Codex `PostToolUse` 同轮 `additionalContext`（实验性、未登记、不开放）：新增 `host/codex/lib/garden-busy.mjs` + `host/codex/garden-busy-hook.mjs`（按 session_id+turn_id 绑定、同轮领取、重复不领、超时 expired）；codex.exe 内嵌 schema 实测含 `post-tool-use.command.output.hookSpecificOutput.additionalContext`；真机未测，`gardenSameTurnHook` 仍报 false。
+  - 测试：`console-garden` 505→**507 passed / 0 failed**（link_opt 20：新增忙时拒 nudge-new-turn、空闲接 idle-queue-start）；`console-shared` 16 passed（补 DirectQueue garden `idle-queue-start` 及 office 无该字段断言）；`tools/test-garden-busy-antigravity.mjs` 29/29（新增 F 连续两轮同文不跨轮）；`tools/test-garden-busy-codex.mjs` 10/10。
+- 花园忙时插话接入（Codex #1518 方案，2026-12-17）：
+  - antigravity（`host/antigravity/lib/core.mjs`、`config.mjs`）：忙时入队的 garden 条目带 `sameTurnOnly`+`turnProof`（入队时当前轮 `invocationNum`/`lastUserInput` 摘要）；`gardenClaimAllowed` 只允许**同一轮的 PostInvocation**（既有 `injectSteps`+`force_continue`）领取，PreInvocation/Stop/SessionStart/PostToolUse 领不到；未确认/租约超时 garden 条目转 `expired`（绝不回 `queued`，防跨轮重放）；空闲 garden 条目仅由本插件 nudge 起的新轮 PreInvocation 凭 `nudgedInputHash`（nudge 正文摘要）领取，手动新轮→`expired`；回执 `deliveryMode=same-turn-hook`（忙时同轮）/`nudge-new-turn`（空闲 nudge）；`/console/status` 新增 `gardenSameTurnHook`（默认 false，先验证再开放）。office 行为不变。
+  - Codex（`host/codex/lib/wake-endpoint.mjs`）：`/console/status` 显式 `gardenSameTurnHook:false`（CLI 只有 queue，原生 turn/steer 只在不可达的 stdio app-server，PostToolUse 同轮 additionalContext 未真机证实）；忙时由服务侧拒投不排队。
+  - DSH（`host/plugin/lib/index.js`）：`mode:'steer'` 保留；`wake()` 对控制器 `accepted===false` 如实回 `ok:false`（不冒充成功）。
+  - 服务端（`console-garden/src/wake_bridge.rs`）：`BusyGate::SameTurnHook`——宿主报 `gardenSameTurnHook:true` 且忙时放行；`require_steer_when_busy` 时回执 `deliveryMode` 只接受 `steer`/`same-turn-hook`/`nudge-new-turn`，否则 `Silent{delivery-mode-not-same-turn}`（拒绝排队）。
+  - 测试：`console-garden` 全量 505 passed / 0 failed（link_opt 18，新增 4 条 SameTurnHook 门/回执校验）；`tools/test-garden-busy-antigravity.mjs` 26/26；`tools/test-wake-purpose.mjs` 57/57。真机轮次实测未做（未重启活动宿主），保留待实测。
+- 首轮退修（猫猫 #1502 / codex #1501）：真实语音链补玩家注视目标——Unity 采集 5m 内稳定注视（±14° 锥、≥0.2s）随事件 `gazeTarget` 上报，后端 `Utterance.gaze_target`→`UtteranceInput.gaze`；场景内 `recent_partner` 服务端维护（TTL 60s），未点名时 gaze→recent→最近空闲；宿主忙态观察异常一律 `activeTurn:null`（不兜底空闲），DSH `dshActiveTurn` 统一 sessionId/agentId 键并以 null 表未知；`moss_tts_engine.iter_sentences` 分句流式 worker 层已就绪（二轮改用「后端按句拆多条 Reply + 按序逐句 PlaySpeech」落地首句先播，见上）。
+- 测试：`console-garden` `cargo test` 501 passed / 0 failed（含 `tests/link_opt.rs` 14 条：8 条首轮 + 2 条真实 `/v1/scene/events`+转写路径验 gaze/recent + 4 条二轮 TTS 分句首播/整组停播；`address.rs` 回放与反例 14 条）；`console-shared` 16 passed（`tests/wake_purpose_check.rs` 补 `deliveryMode` 透传断言：garden=steer/office=queue）。宿主插件三份 `node --check` 通过。DSH steer 待重启/不打断活动会话前提下实测；Codex/antigravity 忙时插话列阻塞（仅 queued 通道）。
 <a id="unreleased-2026-12-17"></a>
 
 ## 开发中（main）· 2026-12-17
@@ -65,6 +107,32 @@
 - **M2 `write_dot_wake_config` 原子写**：`desktop/src-tauri/src/lib.rs` 改为同目录唯一临时文件 → `sync_all` → rename（Windows 上目标为已存在普通文件才先改名 `.old-<pid>` 备份，失败回滚；错误信息不含配置内容）。4 条单测（含并发读者 0 次读到半截 JSON）。
 - **L1 远程成员 targets 行内校验**：`SettingsPage.tsx` 对只填一半的行（缺成员 ID / 缺收件邮箱）与归一化后重复 ID 行内红字报错并禁用保存；全空占位行可忽略。
 - **L2 `console-memory /remember` 编码优化**：`handover` 域不再做语义判重向量编码与近邻扫描；更新旧条目后的向量重算改为「锁内 prepare（读文本+指纹）→ drop 锁 → 锁外 encode → 短锁 store（指纹仍一致才写）」后台补齐（`backfill.rs` 新增 `prepare_embed_static_item`/`encode_prepared_for_embed`/`store_prepared_embed`）。2 条单测。
+
+### Codex 本机原生 turn/steer 转发器 + 桌面代理一键接入 + UC 双入口统一走插件判定（2026-12-18）
+
+- **新增 `host/codex/app-server-proxy.mjs`**：透明 stdio 转发器，坐在桌面客户端与真 `codex.exe app-server` 之间。客户端请求/响应/通知原样透传；仅吞掉自己注入的 `turn/steer` 响应。只监听 `127.0.0.1` 临时端口，控制口每个请求须带 `x-uc-proxy-token`（启动时随机生成，写入 `stateDir/app-server-proxy.json`，退出清理）。`GET /status` 给各会话的活跃轮 `{turnId,state}`（`starting` 表示已发 `turn/start` 尚未拿到 `turn.id`）；`POST /steer {threadId,expectedTurnId,text,clientUserMessageId}` 校验后注入原生 `turn/steer`：错轮 `409 turn-mismatch`、无活跃轮/已结束 `409 no-active-turn`、状态转换中 `409 active-turn-unknown`、app-server 拒绝 `409 steer-rejected`、超时 `504 steer-timeout`。**不写队列、不跨轮、不重放**。
+- **新增 `host/codex/lib/app-server-proxy-client.mjs`**：插件侧每次现读运行状态文件，`proxyStatus`/`proxySteer` 结构化返回；服务名/端口/token 不对即视为不可用。
+- **`host/codex/lib/wake-endpoint.mjs`**：
+  - `/console/status` 改为问转发器：可用则 `gardenSteerSupported:true`、`activeTurn` 取 **garden 绑定会话** 是否活跃（`true/false`）、`deliveryCapability:"steer-or-idle-queue"`；不可用 `gardenSteerSupported:false`、`activeTurn:null`、`queue-only`。删掉「读 `thread_turns.status` 判忙闲」的旧实现（轮进行中该表还没写，会误报空闲）。另增 `officeSteerSupported`、`appServerProxy` 诊断字段。
+  - `/console/wake`（office/garden 共用）：先问忙闲。**忙** → 校验 `threadId`+`expectedTurnId` → `turn/steer`；成功 `ok:true, stage:"steered", deliveryMode:"steer", turnId, expectedTurnId`；失败/错轮/未知一律 `ok:false`，**绝不回落写队列**。**空闲** → 保留原队列唤醒（office 原话术 / garden 原正文）；回执统一带 `deliveryMode:"idle-queue-start", delivered:true`（含无法核实的 garden 直塞；office 空闲成功回执也带上）。**状态不明/无转发器** → `ok:false no-proxy/proxy-status-timeout`，不猜空闲不写队列。**并发同 eventId** → 第二个 `ok:false inflight`；已确认事件重推 → `ok:true duplicate:true` 沿原 `deliveryMode`。
+  - 诊断端点 `/console/steer-direct` 默认关闭（需 `cfg.enableSteerDirect === true`）。
+- **`rust/crates/console-shared/src/wake.rs`**：`deliver_wake` 不再因 `wakeQueueDb` 直写 `queued_items`，办公室/花园统一 POST 宿主插件判定；插件非 ok/不可达 ⇒ 如实 `Silent`，不回落直写。`queue_direct_to_codex` 暂留但不再被调用。
+- **`rust/crates/console-office/src/wake.rs`**：日志按回执 `deliveryMode` 记 `push-plugin-steer` / `push-plugin-idle-queue` / `push-plugin-http`；去掉已不可达的 DirectQueue 日志分支。
+- **`extensions/vr-garden/console-garden/src/wake_bridge.rs`**：`BusyGate` 新分派——`(支持插话, 空闲) → Free`（修复「支持插话但空闲」被误当忙、把合法 `idle-queue-start` 误判成忙转闲竞态）；`(支持插话, 忙) → SteerCapable`；`(支持插话, 未知) → Unknown`。
+- **测试（均离线/隔离，不碰正式服务）**：
+  - `tools/test-codex-app-server-proxy.mjs` 44/44（模拟 app-server）：透明转发、拆包/UTF-8、server→client 请求、token 401、忙闲生命周期、错轮/错 thread/空文本/缺字段、已结束 409、拒绝、超时、starting、子进程崩溃、启动失败不残留、客户端模块。
+  - `tools/test-wake-purpose.mjs` 78/78（含假 app-server + 真 HTTP 插件端点）：无转发器/有转发器空闲/忙时 office+garden steer/错轮/并发 inflight/重复/结束时序/空闲后重推。
+  - `tools/test-codex-steer-isolated-real.mjs` 12/12（**隔离真机** 真 `codex.exe app-server`，临时 `CODEX_HOME`、无登录、只读 config）：initialize/thread/轮内 steer 成功（turnId 同轮）/结束后 409/错轮 409/退出清理。
+  - `cargo test -p console-shared -p console-office`：全过（含新回归 `codex_with_wake_queue_db_still_goes_through_plugin_and_never_double_writes`、更新后的 `office_e2e`）。
+  - `console-garden` 全量通过（含新 `steer_capable_but_idle_is_free_and_accepts_idle_queue_start`、`busy_steer_capable_rejects_idle_queue_start_as_race`、`codex_with_wake_queue_db_goes_through_plugin_and_keeps_garden_brief`）。
+  - **接入顺序**：先用 `Codex-UC-Install.cmd`（或 `install-host-plugin.mjs --host=codex --native-steer`）给桌面装好转发器并重启 Codex，再切到本版 UC 构建；否则新代码的 `/console/wake` 会如实回 `ok:false no-proxy`。回退用 `Codex-UC-Remove.cmd` 或桌面「Codex 无代理启动」快捷方式。
+- **Windows 可执行启动器（#1537，补 #1534 缺口）**：桌面是直接 CreateProcess/spawn `CODEX_CLI_PATH` 指向的文件，不能是 `.cmd` ⇒ 新增 `host/codex/bin/uc-codex-proxy-launcher.exe`（C# 源码 `host/codex/bin/launcher-src/UcCodexProxyLauncher.cs`，系统自带 `csc.exe` 可重编，无需 SDK）。行为：跳过 `-c/--config` 等带值选项后首个位置参数是 `app-server` → 用 node 跑 `app-server-proxy.mjs --real <UC_CODEX_REAL_EXE> --state-dir <dir> -- <原始参数>`；其余子命令（`--version/--help/queue/exec…`）原样短路直连真 codex.exe。stdio 显式重定向+字节级泵送（实测 .NET `Process.Start` 未重定向时在 PowerShell 下不继承父 stdout，会无输出）。环境变量：`UC_CODEX_REAL_EXE`（必需）、`UC_CODEX_NODE`/`UC_CODEX_PROXY_NODE`/`UC_CODEX_PROXY_STATE_DIR`（可选；显式指定指错就报错，不静默回退）。stderr 诊断用纯 ASCII 英文（避免 OEM 代码页乱码）。`.gitignore` 加 `!host/codex/bin/` 例外让启动器与源码可进版本库。测试 `tools/test-codex-proxy-launcher.mjs` **31/31**（桌面同款 Node spawn 直启 `.exe`）：非 app-server 子命令短路（--version/--help/queue --help/未知子命令/-c 在前）、缺/错 `UC_CODEX_REAL_EXE` 与 `UC_CODEX_NODE` 报错、`-c 'model_verbosity="high"'` 引号保真、真 codex 经启动器→转发器→隔离 `CODEX_HOME` 完成 initialize/thread/turn/轮内原生 steer 成功（同轮 turnId）/结束后空闲、含空格与中文路径（启动器/真 codex/转发器/stateDir 全带空格中文）仍工作、拆成两半写入含中文 emoji 的 JSON-RPC 行完整往返、关 stdin 后启动器随 node 退出且真 app-server 子进程无孤儿。默认路径解析（不设 `UC_CODEX_PROXY_NODE`/`UC_CODEX_PROXY_STATE_DIR`，走仓库相对位置与 `CODEX_HOME/unified-console-state`）另用手测确认通过。
+- **桌面代理安装器与一键脚本（`host/codex/desktop-proxy.ps1`、`scripts/bundle/{install-host-plugin.mjs,Codex-UC-Install.cmd,Codex-UC-Remove.cmd}`、`desktop/src-tauri/tauri.conf.json`）**：
+  - `install-host-plugin.mjs --host=codex` 新增 `--native-steer`（仅 Windows 当前用户 Codex Desktop，拒绝临时 `--codex-home`）：安装/撤销时调用 `desktop-proxy.ps1 -Action Install|Remove`，把 `host/codex/bin`、`app-server-proxy.mjs` 按「launcher 源码+proxy+node 路径」哈希版本化复制到 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\<id>\`，用系统 `csc.exe /define:UC_DESKTOP` 编译启动器并写 `node.txt`；设置用户级 `CODEX_CLI_PATH` 指向该启动器（已有别的覆盖则报错保留原值，不覆盖）。失败时脚本如实非零退出，MCP 与钩子已处理结果保留。
+  - `Codex-UC-Install.cmd` / `Codex-UC-Remove.cmd` 是安装包 `tools/` 下的一键入口；`tauri.conf.json` 把 `install-host-plugin.mjs/.cmd` 与两个一键脚本映射进安装包 `tools/`。安装说明见 `host/安装包接入说明.md` 与 `scripts/bundle/install-host-plugin.md`。
+  - `desktop-proxy.ps1 -Action Remove` 只撤 UC 自己管的 `CODEX_CLI_PATH` 并删桌面「Codex 无代理启动.lnk」；`-Action Bypass`（快捷方式目标）仅在 Codex 完全退出后以清空环境变量方式直接拉起 `ChatGPT.exe` 一次，不改配置。安装流程自带隔离 check（临时 `CODEX_HOME` 起 `app-server`、核对子进程是安装目录的 `codex.exe`、`/status`+`initialize` 往返、退出清理）。`UC_DESKTOP` 模式启动器从同目录读 `app-server-proxy.mjs` 与 `node.txt`，自动定位 Store 包内的真 `codex.exe`（先找运行中的 `ChatGPT.exe` 所属包，再取 `%LOCALAPPDATA%\OpenAI\Codex\bin` 最新），同目录缺 proxy/node 时退回直连。
+  - **MCP 入口自动回调**（`host/codex/mcp-entry.mjs`、`host/codex/lib/desktop-wake.mjs`）：启动器拉起 Rust MCP 后异步 `attachDesktopWake`——仅当 `proxyStatus` 显示转发器可用才在 `127.0.0.1:19393`（`CONSOLE_CALLBACK_PORT`，0 关闭）起一个共享回调监听并向控制面登记 `host`；多个 MCP 会话中只有持有监听者服务、退出后由其余会话 5 秒级接管；注册成功 60 秒续报。不再依赖人工起的 `wake-daemon.mjs`，也不开其空闲收尾扫描。单测 `node --test host/codex/desktop-wake.test.mjs`（注册一次、接管、退出后回调关闭）。
+  - **实测（正式桌面）**：2026-12-18 02:05 重启宿主后 `CODEX_CLI_PATH` 指向 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\1E5964CF…\uc-codex-proxy-launcher.exe`，`codex.exe` 的父进程为 `app-server-proxy.mjs`；`/console/status` 返回 `gardenSteerSupported:true`、`appServerProxy:{available:true,state:"active"|"idle",activeTurnId}`、`deliveryCapability:"steer-or-idle-queue"`；UC 重编并切新构建后三入口（DSH/Antigravity/Codex）均上报忙态字段。同轮 steer 的真实对话验收仍待实测，保留此边界。
 
 <a id="0.1.2"></a>
 

@@ -14,7 +14,7 @@ use crate::dot_wake::DotWakeQueue;
 use chrono::DateTime;
 use console_shared::store::ControlStore;
 use console_shared::wake::{
-    self as shared_wake, DeliveryOutcome, DeliveryVia, WakeDelivery,
+    self as shared_wake, DeliveryOutcome, WakeDelivery,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -335,37 +335,32 @@ pub async fn deliver_to_target(
     )
     .await;
 
-    // 直写队列／HTTP 两条路的落地都记一行，与改造前同一个事件名，方便对照旧日志。
+    // 2026-12-18（#1534/#1535）：办公室与花园统一走 HTTP 插件判定（不再直写 queued_items）。
+    // 三种落地都如实记一行，方便排障时看出「这次是同轮插话、空闲队列唤醒，还是没投出去」。
     match &outcome {
-        DeliveryOutcome::Woke {
-            via: DeliveryVia::DirectQueue,
-            delivered,
-            ..
-        } => {
+        DeliveryOutcome::Woke { delivered, .. } => {
+            // 注：`via` 现在恒为 plugin-http（共享投递器已不直写）；`DirectQueue` 分支不再写日志。
+            let mode = delivered.get("deliveryMode").and_then(|v| v.as_str()).unwrap_or("");
+            let ev = if mode == "steer" {
+                "push-plugin-steer"
+            } else if mode == "idle-queue-start" {
+                "push-plugin-idle-queue"
+            } else {
+                "push-plugin-http"
+            };
             let _ = dl.log_event(json!({
                 "type": "state",
                 "who": target_id,
-                "why": format!("直写队列库（绕开守护）：order={}", delivered.get("queueOrder").and_then(|v| v.as_i64()).unwrap_or(-1)),
-                "extra": { "event": "push-direct-queue", "queueDb": store.get_agent(target_id).map(|a| a.wake_queue_db).unwrap_or_default(), "queueId": delivered.get("queueId").cloned().unwrap_or(Value::Null) }
-            }));
-        }
-        // ⚠️ 2026-12-13 加（猫猫审查建议）：直写失败、但 HTTP 退回**成功**时也要留痕。
-        //    原来只有 `Silent` 分支能看出"直写坏了"；一旦退回到位就什么都不记，
-        //    事后查"为什么这次慢了几秒"无从下手（直写 3.6s vs 走 cli/HTTP 更久）。
-        //    只加日志，不动任何结构。
-        DeliveryOutcome::Woke {
-            via: DeliveryVia::PluginHttp,
-            fell_back_from: Some((code, err)),
-            ..
-        } => {
-            let _ = dl.log_event(json!({
-                "type": "state",
-                "who": target_id,
-                "why": format!("直写队列库失败（{code}），已退回 HTTP 推送并成功：{}", err.chars().take(300).collect::<String>()),
-                "extra": { "event": "push-direct-queue-failed-http-ok", "code": code }
+                "why": match mode {
+                    "steer" => "插件判定忙时同轮插话（turn/steer）".to_string(),
+                    "idle-queue-start" => "插件判定空闲：空闲队列唤醒".to_string(),
+                    _ => "插件推送成功".to_string(),
+                },
+                "extra": { "event": ev, "deliveryMode": mode, "turnId": delivered.get("turnId").cloned().unwrap_or(Value::Null), "sessionId": delivered.get("sessionId").cloned().unwrap_or(Value::Null), "via": delivered.get("via").cloned().unwrap_or(Value::Null) }
             }));
         }
         DeliveryOutcome::Silent { silent } => {
+            // 2026-12-18：`codexDirectCode` 已不会再出现（路由不再直写）；保留这支只防旧日志字段回来时丢信息。
             if silent.get("codexDirectCode").is_some() {
                 let _ = dl.log_event(json!({
                     "type": "state",
@@ -379,7 +374,6 @@ pub async fn deliver_to_target(
                 }));
             }
         }
-        _ => {}
     }
 
     outcome

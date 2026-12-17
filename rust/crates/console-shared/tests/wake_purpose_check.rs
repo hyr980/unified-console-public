@@ -78,9 +78,16 @@ async fn spawn_fake_plugin(token: String) -> (String, Arc<Mutex<Vec<Value>>>) {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    // 2026-12-17：假插件按 purpose 回 deliveryMode——garden 走插话（steer），
+                    // 与真实 DSH 插件（wake() 里 purpose==='garden' ? 'steer' : 'queue'）同口径。
+                    let purpose = body
+                        .get("purpose")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("office");
+                    let mode = if purpose == "garden" { "steer" } else { "queue" };
                     (
                         StatusCode::OK,
-                        Json(json!({ "ok": true, "sessionId": sid })),
+                        Json(json!({ "ok": true, "sessionId": sid, "deliveryMode": mode })),
                     )
                 },
             ),
@@ -203,6 +210,11 @@ async fn garden_wake_hits_garden_binding_and_leaves_office_untouched() {
         delivered["sessionId"], "sess-garden-1",
         "花园唤醒必须投到 garden 绑定那个会话"
     );
+    // 2026-12-17：宿主回执的 deliveryMode（garden=steer 插话进当前轮）必须透传到 delivered。
+    assert_eq!(
+        delivered["deliveryMode"], "steer",
+        "garden 唤醒回执应透传 deliveryMode=steer：{delivered}"
+    );
 
     {
         let h = hits.lock().unwrap();
@@ -242,6 +254,9 @@ async fn garden_wake_hits_garden_binding_and_leaves_office_untouched() {
     )
     .await;
     assert!(matches!(out2, DeliveryOutcome::Woke { .. }), "office 唤醒应当成功");
+    if let DeliveryOutcome::Woke { delivered, .. } = &out2 {
+        assert_eq!(delivered["deliveryMode"], "queue", "office 唤醒保持 queue，不插话：{delivered}");
+    }
     {
         let h = hits.lock().unwrap();
         assert_eq!(h.len(), 2);
@@ -327,110 +342,137 @@ async fn purpose_defaults_to_office_so_legacy_callers_keep_working() {
     assert_eq!(hits.lock().unwrap()[0]["sessionId"], "sess-cat-office");
 }
 
+
+/// 2026-12-18（#1534/#1535）：**Codex 登记了 wakeQueueDb 也不许绕开插件直写队列**。
+///
+/// 旧的 `codex_garden_wake_writes_text_verbatim_into_garden_thread` 断言的是
+/// 「有 wakeQueueDb 就直写」，现在路由改了：两入口（office / garden）都必须 POST 给宿主插件，
+/// 由插件问转发器忙闲后决定 steer / 空闲队列 / 不投。这里直接验证：
+///   ① 登记 wakeQueueDb 后，office 与 garden 都走 plugin-http，**不会写 queue_1.sqlite**
+///   ② garden 空闲回执是 idle-queue-start；插件返回 ok:false（忙时 steer 失败/状态未知）⇒ Silent，不直写
+///   ③ 已有直写队列文件时，不因它的存在而双投或误报 delivered
 #[tokio::test]
-async fn codex_garden_wake_writes_text_verbatim_into_garden_thread() {
+async fn codex_with_wake_queue_db_still_goes_through_plugin_and_never_double_writes() {
+    use axum::routing::post;
+    use axum::extract::State;
+
+    #[derive(Clone)]
+    struct Plugin {
+        hits: Arc<Mutex<Vec<Value>>>,
+        token: String,
+        // 每次 wake 回什么：按调用顺序取（最后一项复用）
+        replies: Arc<Mutex<Vec<Value>>>,
+    }
+    async fn wake(
+        State(st): State<Plugin>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let got = headers.get("x-console-internal").and_then(|v| v.to_str().ok()).unwrap_or("").trim().to_string();
+        if got != st.token {
+            return (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "code": "invalid-internal-token" })));
+        }
+        st.hits.lock().unwrap().push(body.clone());
+        let mut q = st.replies.lock().unwrap();
+        let reply = if q.len() > 1 { q.remove(0) } else { q.first().cloned().unwrap_or(json!({ "ok": true })) };
+        (StatusCode::OK, Json(reply))
+    }
+    let hits: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let replies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+    let token = "t-plugin".to_string();
+    let st = Plugin { hits: hits.clone(), token: token.clone(), replies: replies.clone() };
+    let app = Router::new().route("/console/wake", post(wake)).with_state(st);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
     let tmp = TempDir::new().unwrap();
     let data_root = tmp.path().to_path_buf();
     let store = ControlStore::new(&data_root);
-
     let qdb = data_root.join("queue_1.sqlite");
     seed_codex_queue_db(&qdb);
+    // 队列里先放一条已有记录：用来验证「不会因直写而多出任何行」
+    {
+        let c = rusqlite::Connection::open(&qdb).unwrap();
+        c.execute(
+            "INSERT INTO queued_items (id, thread_id, payload_json, queue_order, created_at_ms, updated_at_ms) VALUES (?1, ?2, ?3, 0, 1, 1)",
+            rusqlite::params!["pre-existing", "thread-preexisting", r#"{"UserInput":{"content":[{"type":"text","text":"old","text_elements":[]}],"client_id":"x"}}"#],
+        ).unwrap();
+    }
 
-    // Codex 登记 wakeQueueDb ⇒ 走直写队列那条路（不走 HTTP）
+    // Codex 登记 wakeQueueDb + 两条绑定都挂了门牌号（统一走插件判定）
     store
-        .upsert_agent(
-            "codex",
-            Some("Codex"),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(qdb.to_str().unwrap()),
-        )
+        .upsert_agent("codex", Some("Codex"), None, Some(&host), None, None, None, Some(qdb.to_str().unwrap()))
         .unwrap();
-    store
-        .set_binding("codex", "office", "thread-office", FieldPatch::Keep, FieldPatch::Keep, None)
-        .unwrap()
-        .unwrap();
-    store
-        .set_binding("codex", "garden", "thread-garden", FieldPatch::Keep, FieldPatch::Keep, None)
-        .unwrap()
-        .unwrap();
+    store.set_binding("codex", "office", "thread-office", FieldPatch::Set(host.clone()), FieldPatch::Keep, None).unwrap().unwrap();
+    store.set_binding("codex", "garden", "thread-garden", FieldPatch::Set(host.clone()), FieldPatch::Keep, None).unwrap().unwrap();
 
-    let garden_text = "花园简报：有人在你右边两米坐下，抬头看一眼。";
     let client = reqwest::Client::new();
-    let out = deliver_wake(
-        &client,
-        WakeDelivery {
-            store: &store,
-            target_id: "codex",
-            purpose: "garden",
-            session_id: None,
-            host: "",
-            text: garden_text,
-            codex_text: Some(garden_text.to_string()),
-            msg_id: "msg-g",
-            seq: Some(7),
-            event_id: "garden:msg-g",
-            push_timeout_ms: 3000,
-            internal_token: "t",
-        },
-    )
-    .await;
-    let DeliveryOutcome::Woke { via, delivered, .. } = &out else {
-        panic!("Codex garden 直写应当成功，实际：{out:?}");
-    };
-    assert_eq!(*via, DeliveryVia::DirectQueue);
+    let garden_text = "花园简报：有人在你右边两米坐下，抬头看一眼。";
+    let office_text = "[办公室通知] 收到来自 antigravity 的新消息（seq=1, eventId=antigravity:m），请调 office_call read_messages 查看。";
+
+    // ① garden 空闲：宿主回 idle-queue-start（这是插件已把消息写进队列并核实后的回执）
+    replies.lock().unwrap().push(json!({ "ok": true, "delivered": true, "deliveryMode": "idle-queue-start", "sessionId": "thread-garden" }));
+    let out = deliver_wake(&client, WakeDelivery {
+        store: &store, target_id: "codex", purpose: "garden", session_id: None, host: &host,
+        text: garden_text, codex_text: Some(garden_text.to_string()), msg_id: "msg-g", seq: Some(7),
+        event_id: "garden:msg-g", push_timeout_ms: 3000, internal_token: &token,
+    }).await;
+    let DeliveryOutcome::Woke { via, delivered, .. } = &out else { panic!("garden 空闲应成功，实际 {out:?}"); };
+    assert_eq!(*via, DeliveryVia::PluginHttp, "登记了 wakeQueueDb 也必须走插件，不能直写队列：{out:?}");
+    assert_eq!(delivered["deliveryMode"], "idle-queue-start");
     assert_eq!(delivered["sessionId"], "thread-garden");
-    assert_eq!(delivered["purpose"], "garden");
+    { let h = hits.lock().unwrap(); assert_eq!(h.len(), 1, "只推一次给插件"); assert_eq!(h[0]["purpose"], "garden"); assert_eq!(h[0]["text"].as_str().unwrap(), garden_text, "garden 正文仍原样直达，不套办公室模板"); assert_eq!(h[0]["sessionId"], "thread-garden"); }
 
-    let rows = read_queued(&qdb);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(
-        rows[0].0, "thread-garden",
-        "必须写进 garden 那条 thread，不能写 office"
-    );
-    let payload: Value = serde_json::from_str(&rows[0].1).unwrap();
-    let text = payload["UserInput"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    assert_eq!(text, garden_text, "花园正文必须原样落库，不许套办公室模板");
-    assert!(!text.contains("office_call"), "不该带办公室寻址话术");
+    // ② garden 忙时 steer 成功（deliveryMode=steer）：Woke 走 plugin-http，同样不写队列
+    replies.lock().unwrap().clear();
+    replies.lock().unwrap().push(json!({ "ok": true, "delivered": true, "deliveryMode": "steer", "sessionId": "thread-garden", "turnId": "turn-9" }));
+    let out2 = deliver_wake(&client, WakeDelivery {
+        store: &store, target_id: "codex", purpose: "garden", session_id: None, host: &host,
+        text: garden_text, codex_text: Some(garden_text.to_string()), msg_id: "msg-g2", seq: Some(8),
+        event_id: "garden:msg-g2", push_timeout_ms: 3000, internal_token: &token,
+    }).await;
+    let DeliveryOutcome::Woke { via, delivered, .. } = &out2 else { panic!("garden 忙时 steer 应成功，实际 {out2:?}"); };
+    assert_eq!(*via, DeliveryVia::PluginHttp);
+    assert_eq!(delivered["deliveryMode"], "steer", "steer 回执必须透传：{delivered}");
 
-    // ── 再发 office：两条 thread 各自独立，order 各自从 0 起 ──
-    let out2 = deliver_wake(
-        &client,
-        WakeDelivery {
-            store: &store,
-            target_id: "codex",
-            purpose: "office",
-            session_id: None,
-            host: "",
-            text: "",
-            codex_text: None,
-            msg_id: "m-o",
-            seq: Some(8),
-            event_id: "fish:m-o",
-            push_timeout_ms: 3000,
-            internal_token: "t",
-        },
-    )
-    .await;
-    assert!(matches!(out2, DeliveryOutcome::Woke { .. }));
+    // ③ 插件回 ok:false（忙时 steer 失败 / 状态未知）⇒ Silent，绝不可回落直写队列或报成功
+    replies.lock().unwrap().clear();
+    replies.lock().unwrap().push(json!({ "ok": false, "code": "steer-failed", "error": "expectedTurnId 不匹配；不写队列、不补发" }));
+    let out3 = deliver_wake(&client, WakeDelivery {
+        store: &store, target_id: "codex", purpose: "office", session_id: None, host: &host,
+        text: office_text, codex_text: None, msg_id: "m-o1", seq: Some(9),
+        event_id: "fish:m-o1", push_timeout_ms: 3000, internal_token: &token,
+    }).await;
+    assert!(matches!(out3, DeliveryOutcome::Silent { .. }), "插件回 ok:false 必须如实 Silent，实际 {out3:?}");
+
+    // ④ office 空闲：回执透传，sessionId 是 office 绑定
+    replies.lock().unwrap().clear();
+    replies.lock().unwrap().push(json!({ "ok": true, "delivered": true, "deliveryMode": "idle-queue-start", "sessionId": "thread-office" }));
+    let out4 = deliver_wake(&client, WakeDelivery {
+        store: &store, target_id: "codex", purpose: "office", session_id: None, host: &host,
+        text: office_text, codex_text: None, msg_id: "m-o2", seq: Some(10),
+        event_id: "fish:m-o2", push_timeout_ms: 3000, internal_token: &token,
+    }).await;
+    let DeliveryOutcome::Woke { via, delivered, .. } = &out4 else { panic!("office 空闲应成功，实际 {out4:?}"); };
+    assert_eq!(*via, DeliveryVia::PluginHttp);
+    assert_eq!(delivered["sessionId"], "thread-office");
+    assert_eq!(delivered["deliveryMode"], "idle-queue-start");
+
+    // ⑤ 关键负判据：queue_1.sqlite 从头到尾只有那条预置记录，**没有**任何直写新增
     let rows = read_queued(&qdb);
-    assert_eq!(rows.len(), 2);
-    let office_row = rows.iter().find(|r| r.0 == "thread-office").unwrap();
-    assert_eq!(
-        office_row.2, 0,
-        "office 那条 thread 的 queue_order 应当独立从 0 开始，不受 garden 影响"
-    );
-    let office_payload: Value = serde_json::from_str(&office_row.1).unwrap();
-    let office_text = office_payload["UserInput"]["content"][0]["text"]
-        .as_str()
-        .unwrap();
-    assert!(
-        office_text.contains("office_call") && office_text.contains("threadId=thread-office"),
-        "office 那条必须仍是原来的办公室话术，实际：{office_text}"
-    );
+    assert_eq!(rows.len(), 1, "登记 wakeQueueDb 也不得再绕开插件直写队列：{rows:?}");
+    assert_eq!(rows[0].0, "thread-preexisting");
+
+    // ⑥ 插件全挂（host 不可达）⇒ Silent，不直写、不误报
+    let dead_host = "127.0.0.1:1";
+    store.set_binding("codex", "office", "thread-office", FieldPatch::Set(dead_host.to_string()), FieldPatch::Keep, None).unwrap().unwrap();
+    let out5 = deliver_wake(&client, WakeDelivery {
+        store: &store, target_id: "codex", purpose: "office", session_id: None, host: dead_host,
+        text: office_text, codex_text: None, msg_id: "m-o3", seq: Some(11),
+        event_id: "fish:m-o3", push_timeout_ms: 800, internal_token: &token,
+    }).await;
+    assert!(matches!(out5, DeliveryOutcome::Silent { .. }), "插件不可达必须如实 Silent，实际 {out5:?}");
+    let rows = read_queued(&qdb);
+    assert_eq!(rows.len(), 1, "插件不可达时也不得回落直写队列：{rows:?}");
 }

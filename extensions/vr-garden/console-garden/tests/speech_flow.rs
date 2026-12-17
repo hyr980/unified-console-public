@@ -506,14 +506,23 @@ async fn full_round_trip_reaches_completed() {
     say(&st, "fish", "s1", "一句话").await;
     let reply_id = "fish::s1::speech";
 
-    let (_, body) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run}")).await;
-    let cmd = body["commands"]
-        .as_array()
-        .expect("commands 要是数组")
-        .iter()
-        .find(|c| c["body"]["kind"] == "play_speech")
-        .cloned()
-        .unwrap_or_else(|| panic!("没有下发 PlaySpeech，Unity 无从播放：{body}"));
+    // 2026-12-17 联调优化：写入回执异步返回（asyncTtsAck），后台合成完成后才下发 PlaySpeech。
+    let mut cmd = serde_json::Value::Null;
+    for _ in 0..100 {
+        let (_, body) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run}")).await;
+        if let Some(found) = body["commands"]
+            .as_array()
+            .expect("commands 要是数组")
+            .iter()
+            .find(|c| c["body"]["kind"] == "play_speech")
+            .cloned()
+        {
+            cmd = found;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!cmd.is_null(), "没有下发 PlaySpeech，Unity 无从播放");
     assert_eq!(cmd["body"]["replyId"], reply_id);
 
     progress(&st, &run, "p1", reply_id, "started").await;

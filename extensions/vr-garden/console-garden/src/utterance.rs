@@ -1,27 +1,16 @@
 //! 一段发言的完整投递：听觉路由 → 刹车 → 简报 → `purpose="garden"` 唤醒。
 //!
-//! # 为什么单独一个模块
+//! # 2026-12-17 联调优化（见 `ops::LinkOpt`，每项独立开关可回退）
 //!
-//! 这段逻辑有两个入口但必须**一字不差**：
-//! 1. `POST /v1/scene/events`（Unity 真的上报了一段录音）；
-//! 2. `POST /v1/debug/player-speech`（本机模拟，没有 Unity 时测全链路）。
-//!
-//! 如果在两个 handler 里各写一遍，最危险的一幕迟早发生：调试接口跑通了、
-//! 真 Unity 那条路却不一致（少了一次刹车、或者忘了带 `codex_text`），
-//! 而调试接口看起来「完全正常」。所以只有一份实现。
-//!
-//! # 顺序不能换
-//!
-//! ```text
-//! 听觉路由（谁听得到） → 刹车（AI 该不该继续说） → 简报（每人一份）
-//!   → 记上帝视角 → 发唤醒（锁外）
-//! ```
-//!
-//! - **路由在刹车之前**：刹车要拦的是「AI→AI 二次路由」，
-//!   得先知道有哪些 AI 在范围内。
-//! - **唤醒在锁外**：投递是网络 IO，拿着 `scenes` 锁 await 会把整个服务堵死
-//!   （原工程注释里的同一句话，这坑独立复现过）。
-//! - **上帝视角在投递之前记**：投递一失败，这条记录的因果链就断了。
+//! - **只有玩家真实语音才触发听觉唤醒**：玩家开口 → 刹车清零 → 本地地址解析（点名/群呼/未点名）
+//!   → 只唤醒被选中且 5 米内可听清的角色；其他可听者只记旁听历史（`history_only`）。
+//! - **AI 普通发言**：只按可听范围写旁听历史 + 上帝视角，**不唤醒、不占刹车计数**。
+//! - **AI 定向 @**（`direct_to` 来自 `speech.to` 或主动注视目标）：一次只直转给该目标一次，
+//!   计入 3/8/10 句共享刹车（玩家 5 米内第 3 句停，纯 AI 第 8 句附软提示、第 10 句熔断）。
+//! - **5–15 米旁听提醒默认静默**：只计数/记历史，不推送会话；`silent_mid_nudge=false` 回退旧行为。
+//! - **投递前原子去重**：键 = `场景#原始发言ID#目标角色`；投递失败释放占位允许重试。
+//! - **简报「5米内正在说话」**：只列说话人 + 真实在播音的角色，按听者位置算（`brief::nearby_speakers_for_listener`）。
+//! - **耗时时间线**：`route` / `wake_attempt` / `wake_result` 记入 `ops.timeline`，缺项不补假值。
 
 use std::sync::Arc;
 
@@ -31,6 +20,7 @@ use crate::protocol::{CharacterSample, HostEventBody, Vec3, VoiceEmotion};
 use crate::wake_bridge::{deliver_garden_brief, GardenWake, WakeReport};
 
 use crate::http::state::AppState;
+use crate::timeline::now_ms;
 
 /// 一段待投递的发言。
 #[derive(Debug, Clone)]
@@ -47,11 +37,18 @@ pub struct UtteranceInput {
     pub origin: Vec3,
     /// 当时的听众采样。空则用现场快照现取。
     pub listeners: Option<Vec<CharacterSample>>,
-    /// 同次附带的动作描述（2026-12-16：路 A 直转会话时一并打包进简报与历史。
-    /// 玩家说话时恒为 None）。
+    /// 同次附带的动作描述（2026-12-16：路 A 直转会话时一并打包进简报与历史。玩家说话时恒为 None）。
     pub action: Option<String>,
     /// 同次附带的表情（2026-12-16）。
     pub expression: Option<String>,
+    /// 原始录音/发言去重 ID（2026-12-17）。同一段录音重试沿用同键；None 时退回 `event_id`。
+    pub origin_event_id: Option<String>,
+    /// AI 定向 @ 的目标（`speech.to` 或主动注视对象）。玩家恒为 None。
+    pub direct_to: Option<String>,
+    /// 玩家稳定注视的可见角色（头显/相机 5 米内命中）。None=没有。
+    pub gaze: Option<String>,
+    /// 近期对话对象（未点名时沿用；由调用方判是否过期）。
+    pub recent: Option<String>,
 }
 
 impl UtteranceInput {
@@ -67,6 +64,14 @@ impl UtteranceInput {
     fn is_ai(&self) -> bool {
         self.speaker_id != "player"
     }
+
+    /// 去重用的原始发言 ID。
+    fn origin_id(&self) -> &str {
+        self.origin_event_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.event_id)
+    }
 }
 
 /// 一段发言投递完之后的样子。
@@ -80,12 +85,22 @@ pub struct DeliverySummary {
     pub unreached: Vec<String>,
     /// 被刹车拦下的角色（本来能听见，但不许继续 AI→AI）。
     pub brake_blocked: Vec<String>,
+    /// 实际被选中唤醒的角色（听觉范围内，含 @/群呼/单人）。
+    pub targets: Vec<String>,
+    /// 仅写入旁听历史、未唤醒的可听者（优化后普通旁听不再唤醒）。
+    pub history_only: Vec<String>,
+    /// 因去重被跳过（同一原始发言已投递过该目标）的角色。
+    pub deduped: Vec<String>,
     /// 每个目标的投递结果。
     pub wakes: Vec<(String, WakeReport)>,
     /// 这次是否附了软提示。
     pub hint: bool,
     /// 刹车的判定原因（人话）。
-    pub brake_reason: &'static str,
+    pub brake_reason: String,
+    /// 路由原因（人话）：点名/群呼/未点名/旁听/AI定向。
+    pub route_reason: String,
+    /// 是否要全员执行（群呼时）。
+    pub all_execute: bool,
 }
 
 impl DeliverySummary {
@@ -109,14 +124,13 @@ impl DeliverySummary {
 /// 把一段发言走完全链路。
 ///
 /// **不返回 Err**：任何一环失败都要就地降级并如实记账。
-/// 一段话没人听见不是「服务故障」，是「这一句没人听见」——
-/// 让整条事件处理链跟着断掉只会把问题放大。
 pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> DeliverySummary {
+    let opt = st.link_opt();
+
     // ── 段 1：持锁，路由 + 刹车 + 出简报 ──────────────────────────────
     let (jobs, summary_meta, history) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         let Some(rt) = scenes.get_mut(&input.scene_run_id) else {
-            // 实例不在了（Unity 断开 / 进程刚重启）：记一条，别静默。
             st.god.push(
                 "routed",
                 format!("实例 {} 不在，这段发言无人投递", input.scene_run_id),
@@ -131,30 +145,12 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             .unwrap_or_else(|| rt.scene.listeners());
         let player_pos = rt.scene.player_position();
 
-        // ⚠️ 说话人自己要从听众里剔掉。
-        //
-        // 不剔的话 AI 一开口就会收到自己那句简报，然后「听见自己在说话」，
-        // 很可能据此再回一句——两轮之内就自己跟自己聊起来了。
-        // 玩家不在 `listeners()` 里（那个方法只列角色），所以这条只影响 AI 发言。
+        // 说话人自己要从听众里剔掉（AI 不听见自己）。
         let listeners: Vec<CharacterSample> = listeners
             .into_iter()
             .filter(|l| l.character_id != input.speaker_id)
             .collect();
 
-        // ① 听觉路由。**原样复用 `routing::route_utterance`**，不重写规则。
-        //
-        // ⚠️⚠️ 2026-12-14 修复（猫猫二审 P0-1）：这里原来**无条件**按 5m/15m 衰减，
-        //    根本没读 `hearingRouting` 开关。后果是那个开关是个**假开关**：
-        //    能查、能切、能落盘、`/v1/status` 也回显，但听觉一点都不变。
-        //    表现是「2D 沙盘里把 hearingRouting 设成 false，10 米外的人还是听不清」，
-        //    而且没有任何报错 —— 只有把耳朵贴到那个 AI 身上才看得出。
-        //
-        //    现在按开关走：
-        //      · `hearingRouting == false`（2D 沙盘默认）⇒ 全场在场角色都听到完整原话；
-        //      · `hearingRouting == true`（VR 模式强制）⇒ 按 5m/15m 衰减。
-        //
-        // ⚠️ 开关在进路由**之前**读一次，不在循环里读：一次发言期间不该
-        //    出现"前半句按距离、后半句全场可闻"这种事（中间被切开关的话）。
         let hearing_mode =
             crate::routing::HearingMode::from_switch(st.switches_now().hearing_routing);
         let routed = crate::routing::route_utterance_with(
@@ -164,126 +160,270 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             input.action.clone(),
             &input.origin,
             &listeners,
-            None,
+            input.direct_to.as_deref(),
             hearing_mode,
         );
 
-        // ② 刹车。玩家开口 → 清零；AI 开口 → 按档位累计。
-        let (allow_ai_to_ai, hint, brake_reason) = if input.is_ai() {
-            // 档位按**玩家离发言点**的距离算：玩家在 5 米内听得见，
-            // AI 就不该抢话；他不在，AI 只能自己找话头收尾。
-            let mode =
-                BrakeMode::from_player_distance(player_pos.horizontal_distance(&input.origin));
-            let d = rt.brake.on_ai_utterance(mode);
-            (d.allow_ai_to_ai, d.hint, d.reason)
-        } else {
-            // 玩家一开口立刻清零（文档：把话茬交回玩家）。
-            rt.brake.on_player_utterance();
-            (true, false, "玩家发言，刹车计数清零")
-        };
-
         let time_hms = brief::now_hms();
-        let mut jobs: Vec<(String, String)> = Vec::new(); // (角色, 简报正文)
+        let mut jobs: Vec<(String, String)> = Vec::new(); // (角色, 简报正文) → 真正唤醒
         let mut heard: Vec<String> = Vec::new();
         let mut nudged: Vec<String> = Vec::new();
         let mut unreached: Vec<String> = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
-        // 要落进「该角色当时感知到了什么」的那一份（`host_history`）。
-        // 与 `jobs` 分开：`jobs` 是**要推出去的简报正文**，
-        // `history` 是**供以后 `/v1/read` 查证的语义记录**。
-        // 两者内容不同（简报带抬头和「你当前」，历史只需要那条事件本身），
-        // 混成一个会在「历史里出现两遍抬头」这种地方露馅。
-        let mut history: Vec<(String, String)> = Vec::new();
+        let mut targets: Vec<String> = Vec::new();
+        let mut history_only: Vec<String> = Vec::new();
+        // 只写旁听历史/上帝视角，不推会话的条目（AI 普通发言、玩家开口时的非目标可听者）。
+        let mut all_history: Vec<(String, String)> = Vec::new();
 
-        // 对话窗口（中距离旁听提醒的「20 秒内累计 5 次玩家发言」）按实例维护。
-        let now_ms = now_ms();
+        let now_ms_v = now_ms();
         let mut dialogues = st.dialogues.lock().expect("dialogues 锁");
         let tracker = dialogues.entry(input.scene_run_id.clone()).or_default();
 
-        for r in routed {
-            let to = r.character_id.clone();
-            match r.body {
-                HostEventBody::Heard {
+        // 每个可听者「正在说话的人」快照：说话人自己 + 当前真实在播音的角色。
+        // 2026-12-17：原来把采样里所有角色都列进去（人人都是“正在说话”），且按发言点算距离。
+        let active_speakers: Vec<(String, Vec3)> = rt
+            .scene
+            .snapshot
+            .characters
+            .iter()
+            .filter(|c| {
+                c.character_id != input.speaker_id
+                    && rt.scene.present.get(&c.character_id).copied().unwrap_or(false)
+            })
+            .filter(|c| c.playing_reply_id.is_some())
+            .map(|c| (c.character_id.clone(), c.transform.position))
+            .collect();
+
+        let route_reason;
+        let brake_reason_text;
+        let mut hint_flag = false;
+        let mut all_execute = false;
+
+        if input.is_ai() {
+            // ── AI 发言 ───────────────────────────────────────────────
+            let direct_target: Option<String> = input
+                .direct_to
+                .clone()
+                .filter(|t| !t.trim().is_empty() && t != &input.speaker_id)
+                .filter(|t| {
+                    // 只在场的其他角色（player 不算可唤醒会话）
+                    rt.scene.present.get(t).copied().unwrap_or(false)
+                });
+
+            let (allow_ai_to_ai, hint, brake_reason) = if direct_target.is_some() {
+                // 定向 @：计入 3/8/10 共享刹车（按逻辑发言计一次）。
+                let mode = BrakeMode::from_player_distance(
+                    player_pos.horizontal_distance(&input.origin),
+                );
+                let d = rt.brake.on_ai_utterance(mode);
+                (d.allow_ai_to_ai, d.hint, d.reason.to_string())
+            } else {
+                // 普通 AI 发言：只写旁听历史，不唤醒、不占刹车计数。
+                (true, false, "AI 普通发言：只记旁听历史，不唤醒不计数".to_string())
+            };
+            brake_reason_text = brake_reason.clone();
+            hint_flag = hint;
+            route_reason = if direct_target.is_some() {
+                format!("AI 定向 @{}：只直转目标一次（{brake_reason}）", direct_target.clone().unwrap_or_default())
+            } else {
+                brake_reason.clone()
+            };
+
+            for r in routed {
+                let to = r.character_id.clone();
+                let HostEventBody::Heard {
                     speaker_name, text, ..
-                } => {
-                    heard.push(to.clone());
-                    // AI→AI 被刹车拦下：**不进投递队列**，但要如实记账。
-                    if input.is_ai() && !allow_ai_to_ai {
-                        blocked.push(to.clone());
-                        continue;
-                    }
-                    let self_pos = rt.scene.character(&to).map(|c| c.transform.position);
-                    let self_posture = rt.scene.character(&to).map(|c| c.posture);
-                    let nearby =
-                        brief::nearby_speakers(&listeners, &input.origin, &to, &speaker_name, true);
-                    let body = brief::render_heard(
-                        &HeardBrief {
-                            to_character_id: to.clone(),
+                } = r.body
+                else {
+                    // 5–15 米 / 15 米外：AI 普通发言不给提醒、不唤醒。
+                    continue;
+                };
+                heard.push(to.clone());
+                let ev = serde_json::to_string(&HostEventBody::Heard {
+                    speaker_name: speaker_name.clone(),
+                    text: text.clone(),
+                    emotion: input.emotion.clone(),
+                    action: input.action.clone(),
+                    addressed: direct_target.as_deref() == Some(to.as_str()),
+                })
+                .unwrap_or_default();
+                all_history.push((to.clone(), ev.clone()));
+
+                let is_target = opt.player_only_wake
+                    && opt.addressed_routing
+                    && direct_target.as_deref() == Some(to.as_str());
+                if !is_target {
+                    // 普通旁听：历史已记，不计数、不唤醒。
+                    history_only.push(to.clone());
+                    continue;
+                }
+                if !allow_ai_to_ai {
+                    blocked.push(to.clone());
+                    continue;
+                }
+                let self_pos = rt.scene.character(&to).map(|c| c.transform.position);
+                let self_posture = rt.scene.character(&to).map(|c| c.posture);
+                let nearby = nearby_for(&opt, &active_speakers, &speaker_name, Some(&input.origin), &to, self_pos.as_ref());
+                let body = brief::render_heard(
+                    &HeardBrief {
+                        to_character_id: to.clone(),
+                        speaker_name: speaker_name.clone(),
+                        text: text.clone(),
+                        origin: input.origin,
+                        self_position: self_pos,
+                        self_posture,
+                        emotion: input.emotion.as_ref().map(|e| e.label.clone()),
+                        nearby_speakers: nearby,
+                        action: input.action.clone(),
+                        expression: input.expression.clone(),
+                    },
+                    &time_hms,
+                );
+                targets.push(to.clone());
+                jobs.push((to, append_hint(&body, hint)));
+            }
+        } else {
+            // ── 玩家真实语音 ─────────────────────────────────────────
+            rt.brake.on_player_utterance();
+            brake_reason_text = "玩家发言，刹车计数清零".to_string();
+
+            // 可听清名单（≤5m）；用于本地地址解析。
+            let audible_ids: Vec<String> = routed
+                .iter()
+                .filter(|r| matches!(r.body, HostEventBody::Heard { .. }))
+                .map(|r| r.character_id.clone())
+                .collect();
+            // 场景在场名单：来自现场快照 + 本次事件带的听众采样（Unity 上报的当时现场）。
+            let mut present_ids: Vec<String> = rt
+                .scene
+                .snapshot
+                .characters
+                .iter()
+                .filter(|c| rt.scene.present.get(&c.character_id).copied().unwrap_or(false))
+                .map(|c| c.character_id.clone())
+                .collect();
+            for l in &listeners {
+                if !present_ids.contains(&l.character_id) {
+                    present_ids.push(l.character_id.clone());
+                }
+            }
+
+            // 最近空闲顺序：按离玩家（发言点）由近到远（无明显更优的“空闲”信息时用它）。
+            let mut idle_order: Vec<String> = audible_ids.clone();
+            idle_order.sort_by(|a, b| {
+                let da = rt.scene.character(a).map(|c| c.transform.position.horizontal_distance(&input.origin)).unwrap_or(f64::MAX);
+                let db = rt.scene.character(b).map(|c| c.transform.position.horizontal_distance(&input.origin)).unwrap_or(f64::MAX);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            // 2026-12-17 退修：场景「近期对话对象」——服务端维护（玩家最后一次选中/被唤醒的人，60s 内有效）。
+            // 注意：未点名时最终由 address::resolve_targets 在「注视对象」之后使用；过期或不在可听范围则忽略。
+            let recent_partner: Option<String> = rt
+                .recent_partner
+                .as_ref()
+                .filter(|(_, at)| now_ms_v.saturating_sub(*at) <= crate::ops::RECENT_PARTNER_TTL_MS)
+                .map(|(id, _)| id.clone());
+            let recent_for_decision: Option<&str> = input.recent.as_deref().or(recent_partner.as_deref());
+
+            let decision = if opt.player_only_wake && opt.addressed_routing {
+                crate::address::resolve_targets(
+                    &input.text,
+                    &present_ids,
+                    &audible_ids,
+                    input.gaze.as_deref(),
+                    recent_for_decision,
+                    &idle_order,
+                )
+            } else {
+                // 回退旧行为：所有可听清者都唤醒。
+                crate::address::Decision {
+                    targets: audible_ids.clone(),
+                    reason: "回退：全场可听者都唤醒".into(),
+                    group: false,
+                    all_execute: false,
+                    ignored: Vec::new(),
+                }
+            };
+            route_reason = decision.reason.clone();
+            all_execute = decision.all_execute;
+
+            // 2026-12-17 退修：记下本次对话对象（单选时=该角色；群呼多人时记第一个请求者/注视对象），
+            // 供下一次未点名时「短期沿用对话对象」；过期由 RECENT_PARTNER_TTL_MS 判。
+            if let Some(first) = decision.targets.first() {
+                rt.recent_partner = Some((first.clone(), now_ms_v));
+            }
+
+            let picked: std::collections::HashSet<&String> = decision.targets.iter().collect();
+
+            for r in routed {
+                let to = r.character_id.clone();
+                match r.body {
+                    HostEventBody::Heard {
+                        speaker_name, text, ..
+                    } => {
+                        heard.push(to.clone());
+                        // 历史：所有可听清者都记（不是目标也留上下文供以后参考）。
+                        let ev = serde_json::to_string(&HostEventBody::Heard {
                             speaker_name: speaker_name.clone(),
                             text: text.clone(),
-                            origin: input.origin,
-                            self_position: self_pos,
-                            self_posture,
-                            emotion: input.emotion.as_ref().map(|e| e.label.clone()),
-                            nearby_speakers: nearby,
+                            emotion: input.emotion.clone(),
                             action: input.action.clone(),
-                            expression: input.expression.clone(),
-                        },
-                        &time_hms,
-                    );
-                    // 历史记「它听见了什么」，不记排版。同一份正文两用会让
-                    // `/v1/read` 吐回一堆「你当前：(3.1, -2.1)」那种只对当时的
-                    // 它有意义的话——历史读者是**后来的它**，位置早变了。
-                    if let Ok(ev) = serde_json::to_string(&HostEventBody::Heard {
-                        speaker_name: speaker_name.clone(),
-                        text,
-                        emotion: input.emotion.clone(),
-                        action: input.action.clone(),
-                        addressed: false,
-                    }) {
-                        history.push((to.clone(), ev));
+                            addressed: picked.contains(&to),
+                        })
+                        .unwrap_or_default();
+                        all_history.push((to.clone(), ev));
+                        if !picked.contains(&to) {
+                            history_only.push(to);
+                            continue;
+                        }
+                        let self_pos = rt.scene.character(&to).map(|c| c.transform.position);
+                        let self_posture = rt.scene.character(&to).map(|c| c.posture);
+                        let nearby = nearby_for(&opt, &active_speakers, &speaker_name, Some(&input.origin), &to, self_pos.as_ref());
+                        let body = brief::render_heard(
+                            &HeardBrief {
+                                to_character_id: to.clone(),
+                                speaker_name: speaker_name.clone(),
+                                text,
+                                origin: input.origin,
+                                self_position: self_pos,
+                                self_posture,
+                                emotion: input.emotion.as_ref().map(|e| e.label.clone()),
+                                nearby_speakers: nearby,
+                                action: input.action.clone(),
+                                expression: input.expression.clone(),
+                            },
+                            &time_hms,
+                        );
+                        targets.push(to.clone());
+                        jobs.push((to, body));
                     }
-                    jobs.push((to, append_hint(&body, hint)));
+                    HostEventBody::NearMissNudge { text: nudge } => {
+                        unreached.retain(|c| c != &to);
+                        let fired = tracker
+                            .window_mut(&to, now_ms_v)
+                            .record_player_utterance(now_ms_v);
+                        if !fired {
+                            continue;
+                        }
+                        if let Ok(ev) = serde_json::to_string(&HostEventBody::NearMissNudge {
+                            text: nudge.clone(),
+                        }) {
+                            all_history.push((to.clone(), ev));
+                        }
+                        if opt.silent_mid_nudge {
+                            // 默认静默：只计数/记历史，不推送会话。
+                            history_only.push(to);
+                            continue;
+                        }
+                        nudged.push(to.clone());
+                        let body = brief::render_nudge(&to, &nudge, &time_hms);
+                        targets.push(to.clone());
+                        jobs.push((to, body));
+                    }
+                    _ => {}
                 }
-                HostEventBody::NearMissNudge { text: nudge } => {
-                    unreached.retain(|c| c != &to);
-                    // 5–15 米：只发提醒，且要过「20 秒内累计 5 次玩家发言」这道闸。
-                    let fired = if input.is_ai() {
-                        // AI 之间的旁听提醒不参与玩家计数，只续时间。
-                        tracker
-                            .window_mut(&to, now_ms)
-                            .record_character_reply(now_ms);
-                        // AI→AI 也要过刹车。
-                        allow_ai_to_ai
-                    } else {
-                        tracker
-                            .window_mut(&to, now_ms)
-                            .record_player_utterance(now_ms)
-                    };
-                    if input.is_ai() && !allow_ai_to_ai {
-                        blocked.push(to.clone());
-                        continue;
-                    }
-                    if !fired {
-                        // 提醒还没到阈值：不算「收到」，但也不是「15 米外」。
-                        continue;
-                    }
-                    nudged.push(to.clone());
-                    if let Ok(ev) = serde_json::to_string(&HostEventBody::NearMissNudge {
-                        text: nudge.clone(),
-                    }) {
-                        history.push((to.clone(), ev));
-                    }
-                    let body = brief::render_nudge(&to, &nudge, &time_hms);
-                    jobs.push((to, append_hint(&body, hint)));
-                }
-                HostEventBody::FarSpeaking { .. } => {
-                    // 15 米外：确认收不到（`perceive` 返回 Nothing 时压根不会进这里，
-                    // 这条分支留给别的调用方显式表达「在说但听不清」）。
-                    unreached.push(to);
-                }
-                _ => {}
             }
+            let _ = brake_reason_text;
         }
 
         // 现场里有、但一个事件都没产生的角色 = 15 米外。
@@ -297,128 +437,119 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                 unreached.push(l.character_id.clone());
             }
         }
-        // 清掉已经过期的窗口，防止无限增长。
-        tracker.sweep(now_ms);
-        // 锁（scenes / dialogues）在本块结束时自动释放；下面投递必须在锁外。
+        tracker.sweep(now_ms_v);
 
         let summary = DeliverySummary {
             heard,
             nudged,
             unreached,
             brake_blocked: blocked,
+            targets,
+            history_only,
+            deduped: Vec::new(),
             wakes: Vec::new(),
-            hint,
-            brake_reason,
+            hint: hint_flag,
+            brake_reason: brake_reason_text,
+            route_reason,
+            all_execute,
         };
-        (jobs, summary, history)
+        let history = all_history;
+        (jobs, (summary, opt.timeline_trace), history)
     };
 
-    // ── 段 1.5：把「它听见了什么」落进逐角色历史 ──────────────────────
-    //
-    // ⚠️ 这一步不能省。改造前历史是在事件事务里预写的（`EventInput.history`），
-    //    那套跟着 `host_streams` 一起拆了之后，`/v1/read` 的 `History` 查询
-    //    就没了生产者——`garden_read(history)` 会永远返回空数组，
-    //    而且**不报错**。这是我自己拆出来的洞，`tests/fake_clients.rs` 里
-    //    那几条历史用例当场抓住它。
-    //
-    //    为什么会漏：拆的时候只盯着「谁在消费」，没想到 `push_history`
-    //    是个**写**入口，它的调用方也被我一起删了。
-    {
-        let store = st.store.lock().expect("store 锁");
-        // 每个角色本次写到哪，用来在末尾推回执游标（理由见下面的注释）。
-        let mut touched: Vec<(String, u64)> = Vec::new();
-        for (who, body_json) in &history {
-            // seq 按 (场景, 角色) 各自递增。取 MAX+1 而不是内存计数：
-            // 进程重启后内存清零，用内存计数会撞上已有的 seq，
-            // 被 `ON CONFLICT DO NOTHING` 静默丢弃（原工程踩过同一个坑）。
-            let seq = store
-                .max_history_seq(&input.scene_run_id, who)
-                .ok()
-                .flatten()
-                .map(|m| m + 1)
-                .unwrap_or(1);
-            if let Err(e) = store.push_history(
-                &input.scene_run_id,
-                who,
-                seq,
-                &format!("{}:{}", input.event_id, who),
-                body_json,
-            ) {
-                tracing::error!("角色 {who} 的历史落库失败：{e}");
-                continue;
-            }
-            touched.push((who.clone(), seq));
-        }
+    let (mut summary, trace_on) = summary_meta;
+    let scene_run_id = input.scene_run_id.clone();
+    let origin_id = input.origin_id().to_string();
 
-        // ⚠️ 必须把回执游标推到刚写的那些 seq 上，否则 `host_history` **永不清理**。
-        //
-        //    `Store::prune` 的 SQL 只删「`seq <= host_cursor.acked_seq` 且超出保留量」
-        //    的行。改造前游标由已删的 `POST /v1/hosts/ack` 推进；那条端点一拆，
-        //    `set_host_acked_seq` 就没有生产调用方了，于是游标永远停在 0，
-        //    一场几小时的会话能把库撑到几百 MB（原工程注释里警告过的同一件事）。
-        //
-        //    语义上为什么推进是对的：原来的「未回执 = 还没送到宿主手里」这个前提
-        //    在推送模式下已经不成立——花园**推一次就算尽力了**，没有重试队列。
-        //    真实的送达结果记在上帝视角（`/v1/debug/events` 的 `wake` 事件），
-        //    不靠这张表表达。继续把未回执当「待投递」是假语义。
-        for (who, seq) in &touched {
-            if let Err(e) = store.set_host_acked_seq(&input.scene_run_id, who, *seq) {
-                tracing::warn!("角色 {who} 回执游标推进失败（历史清理会被拖住）：{e}");
-            }
-        }
+    // ── 段 1.5：把「它听见/旁听了什么」落进逐角色历史（包括未唤醒的旁听者） ──
+    if trace_on {
+        st.ops.timeline.push(
+            "route",
+            &origin_id,
+            &input.speaker_id,
+            serde_json::json!({
+                "sceneRunId": scene_run_id,
+                "heard": summary.heard,
+                "targets": summary.targets,
+                "historyOnly": summary.history_only,
+                "nudged": summary.nudged,
+                "blocked": summary.brake_blocked,
+                "reason": summary.route_reason,
+            }),
+        );
     }
+    write_history(st, &scene_run_id, &input.event_id, &history);
 
-    // ── 段 2：先记上帝视角（投递之前，因果链才完整） ──────────────────
+    // ── 段 2：上帝视角 ────────────────────────────────────────────────
     st.god.push(
         "routed",
         format!(
-            "{} 说：「{}」→ 原话 {} 人 / 旁听 {} 人 / 拦下 {} 人 / 15 米外 {} 人",
-            if input.speaker_id == "player" {
-                "玩家".to_string()
-            } else {
-                input.speaker_id.clone()
-            },
+            "{} 说：「{}」→ 原话 {} 人 / 唤醒 {} 人 / 仅旁听 {} 人 / 拦下 {} 人 / 15 米外 {} 人（{}）",
+            if input.speaker_id == "player" { "玩家".to_string() } else { input.speaker_id.clone() },
             truncate(&input.text, 60),
-            summary_meta.heard.len(),
-            summary_meta.nudged.len(),
-            summary_meta.brake_blocked.len(),
-            summary_meta.unreached.len(),
+            summary.heard.len(),
+            summary.targets.len(),
+            summary.history_only.len(),
+            summary.brake_blocked.len(),
+            summary.unreached.len(),
+            summary.route_reason,
         ),
         serde_json::json!({
             "eventId": input.event_id,
             "speakerId": input.speaker_id,
             "origin": { "x": input.origin.x, "y": input.origin.y, "z": input.origin.z },
             "text": input.text,
-            "heard": summary_meta.heard,
-            "nudged": summary_meta.nudged,
-            "brakeBlocked": summary_meta.brake_blocked,
-            "unreached": summary_meta.unreached,
-            "hint": summary_meta.hint,
-            "brakeReason": summary_meta.brake_reason,
+            "heard": summary.heard,
+            "targets": summary.targets,
+            "historyOnly": summary.history_only,
+            "nudged": summary.nudged,
+            "brakeBlocked": summary.brake_blocked,
+            "unreached": summary.unreached,
+            "hint": summary.hint,
+            "brakeReason": summary.brake_reason,
+            "routeReason": summary.route_reason,
         }),
     );
 
-    // AI 被刹车拦下时单独记一条：这是「AI 没继续接话」最容易被误判成
-    // 「唤醒坏了」的地方，日志里必须有它的名字。
-    if !summary_meta.brake_blocked.is_empty() {
+    if !summary.brake_blocked.is_empty() {
         st.god.push(
             "brake",
             format!(
-                "刹车拦下 {} 个 AI 的二次路由：{}",
-                summary_meta.brake_blocked.len(),
-                summary_meta.brake_reason
+                "刹车拦下 {} 个 AI 的定向直转：{}",
+                summary.brake_blocked.len(),
+                summary.brake_reason
             ),
             serde_json::json!({
-                "blocked": summary_meta.brake_blocked,
-                "reason": summary_meta.brake_reason,
-                "hint": summary_meta.hint,
+                "blocked": summary.brake_blocked,
+                "reason": summary.brake_reason,
+                "hint": summary.hint,
             }),
         );
     }
 
-    // ── 段 3：锁外投递 ────────────────────────────────────────────────
-    let mut summary = summary_meta;
-    for (idx, (target, body)) in jobs.into_iter().enumerate() {
+    // ── 段 3：锁外投递（先去重占位、失败释放允许重试） ──────────────────
+    let mut wake_seq = 0u64;
+    for (target, body) in jobs.into_iter() {
+        wake_seq += 1;
+        let dedupe_key = format!("{}#{}#{}", scene_run_id, origin_id, target);
+        let claimed = if opt.wake_dedupe {
+            crate::ops::dedupe_claim(&st.ops.wake_dedupe, &dedupe_key, 180_000)
+        } else {
+            true
+        };
+        if !claimed {
+            tracing::info!("唤醒去重命中：{dedupe_key}（同一原始发言已投递过 {target}）");
+            summary.deduped.push(target.clone());
+            continue;
+        }
+        if trace_on {
+            st.ops.timeline.push(
+                "wake_attempt",
+                &origin_id,
+                &target,
+                serde_json::json!({ "seq": wake_seq, "briefChars": body.chars().count() }),
+            );
+        }
         let report = deliver_garden_brief(
             &st.http,
             GardenWake {
@@ -426,45 +557,121 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                 internal_token: &st.internal_token,
                 target_id: &target,
                 brief: &body,
-                // 每条唤醒一个稳定 ID：`<事件>#<目标>`，对账时能一眼对上
-                // 「这条事件里谁被叫醒了」。
                 event_id: &format!("{}#{}", input.event_id, target),
-                msg_id: &format!("{}-{idx}", input.event_id),
-                seq: Some(idx as u64 + 1),
+                msg_id: &format!("{}-{}", input.event_id, wake_seq),
+                seq: Some(wake_seq),
                 push_timeout_ms: 8_000,
+                require_steer_when_busy: opt.steer_busy,
             },
         )
         .await;
-
+        let woke = report.is_woke();
+        if trace_on {
+            st.ops.timeline.push(
+                "wake_result",
+                &origin_id,
+                &target,
+                serde_json::json!({ "woke": woke, "report": report.to_json(&target) }),
+            );
+        }
+        if !woke {
+            // 投递失败：释放占位，允许调用方重试（成功才留去重记录）。
+            if opt.wake_dedupe {
+                crate::ops::dedupe_release(&st.ops.wake_dedupe, &dedupe_key);
+            }
+        }
         st.god.push(
             "wake",
             match &report {
-                WakeReport::Woke { via, session_id } => format!(
-                    "唤醒 {target} 成功（{via}，会话 {}）",
+                WakeReport::Woke { via, session_id, delivery_confirmed } => format!(
+                    "唤醒 {target} {}（{via}，会话 {}）",
+                    if *delivery_confirmed { "成功" } else { "仅写入未确认启动" },
                     session_id.as_deref().unwrap_or("?")
                 ),
                 WakeReport::Silent { reason } => format!("唤醒 {target} 未送达：{reason}"),
             },
             {
                 let mut v = report.to_json(&target);
-                // 把简报正文也留一份：事后要能回答「它当时到底看到了什么」。
                 v["brief"] = serde_json::json!(truncate(&body, 400));
                 v
             },
         );
-
         summary.wakes.push((target, report));
     }
 
     summary
 }
 
-/// 毫秒时间戳。
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+/// 按优化开关生成「5米内正在说话」名单。
+fn nearby_for(
+    opt: &crate::ops::LinkOpt,
+    active: &[(String, Vec3)],
+    speaker_name: &str,
+    speaker_pos: Option<&Vec3>,
+    listener_id: &str,
+    self_position: Option<&Vec3>,
+) -> Vec<String> {
+    if opt.nearby_real_only {
+        let active_other: Vec<(String, Vec3)> = active
+            .iter()
+            .filter(|(id, _)| id != listener_id)
+            .cloned()
+            .collect();
+        brief::nearby_speakers_for_listener(speaker_name, speaker_pos, &active_other, self_position)
+    } else {
+        // 回退旧行为：把采样里所有非自己角色都当“正在说话”，按发言点距离（旧调用点用 listeners）。
+        let mut out = vec![speaker_name.to_string()];
+        if let Some(sp) = self_position {
+            for (id, pos) in active {
+                if id == listener_id {
+                    continue;
+                }
+                if pos.horizontal_distance(sp) <= crate::protocol::HEARING_NEAR_M {
+                    out.push(id.clone());
+                }
+            }
+        }
+        out.dedup();
+        out
+    }
+}
+
+/// 写旁听历史（段 1.5 原来的逻辑抽出来复用）。
+fn write_history(
+    st: &Arc<AppState>,
+    scene_run_id: &str,
+    event_id: &str,
+    history: &[(String, String)],
+) {
+    if history.is_empty() {
+        return;
+    }
+    let store = st.store.lock().expect("store 锁");
+    let mut touched: Vec<(String, u64)> = Vec::new();
+    for (who, body_json) in history {
+        let seq = store
+            .max_history_seq(scene_run_id, who)
+            .ok()
+            .flatten()
+            .map(|m| m + 1)
+            .unwrap_or(1);
+        if let Err(e) = store.push_history(
+            scene_run_id,
+            who,
+            seq,
+            &format!("{}:{}", event_id, who),
+            body_json,
+        ) {
+            tracing::error!("角色 {who} 的历史落库失败：{e}");
+            continue;
+        }
+        touched.push((who.clone(), seq));
+    }
+    for (who, seq) in &touched {
+        if let Err(e) = store.set_host_acked_seq(scene_run_id, who, *seq) {
+            tracing::warn!("角色 {who} 回执游标推进失败（历史清理会被拖住）：{e}");
+        }
+    }
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -476,15 +683,10 @@ fn truncate(s: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! 这里只测不依赖网络的纯逻辑（截断、显示名、摘要计数）。
-    //! 全链路（含真发唤醒到假插件）在 `tests/` 集成测试里，
-    //! 因为那需要真监听一个端口。
-
     use super::*;
 
-    #[test]
-    fn speaker_label_maps_player_to_chinese() {
-        let mut u = UtteranceInput {
+    fn base_input() -> UtteranceInput {
+        UtteranceInput {
             scene_run_id: "g".into(),
             event_id: "e".into(),
             speaker_id: "player".into(),
@@ -494,12 +696,31 @@ mod tests {
             listeners: None,
             action: None,
             expression: None,
-        };
+            origin_event_id: None,
+            direct_to: None,
+            gaze: None,
+            recent: None,
+        }
+    }
+
+    #[test]
+    fn speaker_label_maps_player_to_chinese() {
+        let mut u = base_input();
         assert_eq!(u.speaker_label(), "玩家");
         assert!(!u.is_ai());
         u.speaker_id = "fish".into();
         assert_eq!(u.speaker_label(), "fish");
         assert!(u.is_ai(), "非 player 一律当 AI");
+    }
+
+    #[test]
+    fn origin_id_prefers_original_recording_id() {
+        let mut u = base_input();
+        assert_eq!(u.origin_id(), "e");
+        u.origin_event_id = Some("rec-1".into());
+        assert_eq!(u.origin_id(), "rec-1", "重试沿用同一原始录音 ID");
+        u.origin_event_id = Some("  ".into());
+        assert_eq!(u.origin_id(), "e", "空白退回事件 ID");
     }
 
     #[test]
@@ -515,24 +736,22 @@ mod tests {
     fn summary_counts_only_real_wakes() {
         let s = DeliverySummary {
             wakes: vec![
-                (
-                    "fish".into(),
-                    WakeReport::Woke {
-                        via: "plugin-http",
-                        session_id: Some("s".into()),
-                    },
-                ),
-                (
-                    "codex".into(),
-                    WakeReport::Silent {
-                        reason: "没门牌号".into(),
-                    },
-                ),
+                ("fish".into(), WakeReport::Woke { via: "plugin-http", session_id: Some("s".into()), delivery_confirmed: true }),
+                ("codex".into(), WakeReport::Silent { reason: "没门牌号".into() }),
             ],
             ..Default::default()
         };
         assert_eq!(s.woke_count(), 1);
         assert_eq!(s.silent().len(), 1);
         assert_eq!(s.silent()[0].0, "codex");
+    }
+
+    #[test]
+    fn dedupe_claim_is_atomic_and_releasable() {
+        let map = std::sync::Mutex::new(std::collections::HashMap::new());
+        assert!(crate::ops::dedupe_claim(&map, "k", 60_000));
+        assert!(!crate::ops::dedupe_claim(&map, "k", 60_000), "第二次被去重");
+        crate::ops::dedupe_release(&map, "k");
+        assert!(crate::ops::dedupe_claim(&map, "k", 60_000), "释放后可重试");
     }
 }

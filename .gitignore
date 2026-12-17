@@ -48,6 +48,10 @@ desktop/obj/
 desktop/bin/
 # 内置 Git/gh 的暂存目录（打包脚本产出，几十上百 MB，绝不进提交）
 desktop/src-tauri/bin/
+# 例外：Codex 转发器的 Windows 可执行启动器（host/codex/bin/）要进版本库——
+# 它是受支持的可执行入口（CODEX_CLI_PATH 直接 spawn，不能是 .cmd），源码与预编译 exe 都在这里。
+!host/codex/bin/
+!host/codex/bin/**
 
 # ═══════════════════════════════════════════════════════════
 # 日志与临时

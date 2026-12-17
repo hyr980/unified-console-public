@@ -600,6 +600,11 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                         listeners: None,
                         action: r.action.clone(),
                         expression: r.expression.clone(),
+                        origin_event_id: Some(format!("write-speech-{}", super::state::uuid_like())),
+                        // AI 定向 @：speech.to 只直转该目标一次；普通发言没有 to ⇒ None（只记旁听）。
+                        direct_to: r.target.clone(),
+                        gaze: None,
+                        recent: None,
                     },
                 )
                 .await;
@@ -627,6 +632,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                             msg_id: &super::state::uuid_like(),
                             seq: None,
                             push_timeout_ms: 8_000,
+                require_steer_when_busy: false,
                         },
                     )
                     .await;
@@ -764,17 +770,37 @@ fn apply_step_locked(
                         rt.speech.capacity()
                     ));
                 } else {
-                    new_replies.push(crate::protocol::Reply {
-                        reply_id: format!("{base_reply_id}::speech{i}"),
-                        character_id: req.character_id.clone(),
-                        text: text.clone(),
-                        voice_id: sp.voice_id.clone(),
-                        to: sp.to.clone(),
-                        state: crate::protocol::ReplyState::Queued,
-                        chunks: vec![],
-                        order: 0,
-                        created_at: crate::protocol::now_rfc3339(),
-                    });
+                    // 2026-12-17 二轮退修（分句首播）：steps 第 i 步的文本按自然句拆成多条 Reply
+                    // （`<base>::speech{i}::s0`, `::s1`…），按序入队；第 1 句先合成先播，余句后台继续合成。
+                    // 单句不拆（保持 `…::speech{i}` 原名）。
+                    let sentences = crate::speech::SpeechQueue::split_sentences(&text);
+                    if sentences.len() <= 1 {
+                        new_replies.push(crate::protocol::Reply {
+                            reply_id: format!("{base_reply_id}::speech{i}"),
+                            character_id: req.character_id.clone(),
+                            text: text.clone(),
+                            voice_id: sp.voice_id.clone(),
+                            to: sp.to.clone(),
+                            state: crate::protocol::ReplyState::Queued,
+                            chunks: vec![],
+                            order: 0,
+                            created_at: crate::protocol::now_rfc3339(),
+                        });
+                    } else {
+                        for (si, sentence) in sentences.into_iter().enumerate() {
+                            new_replies.push(crate::protocol::Reply {
+                                reply_id: format!("{base_reply_id}::speech{i}::s{si}"),
+                                character_id: req.character_id.clone(),
+                                text: sentence,
+                                voice_id: sp.voice_id.clone(),
+                                to: sp.to.clone(),
+                                state: crate::protocol::ReplyState::Queued,
+                                chunks: vec![],
+                                order: 0,
+                                created_at: crate::protocol::now_rfc3339(),
+                            });
+                        }
+                    }
                     accepted.push(AcceptedAction {
                         request_id: format!("{step_request_id}::speech"),
                         what: ActionKind::Speech,
@@ -1500,9 +1526,51 @@ pub(super) async fn on_command_terminal(
     let _ = &mut speak_done;
 }
 
+/// 分句组令牌是否还有未终态的分句（`<base>::s{n}`）。
+///
+/// 2026-12-17 二轮退修（分句首播）：`on_speech_terminal` 在每句终态时调用；组令牌 `<base>::speech{i}`
+/// 应等该组全部句子都到终态（Completed/Cancelled/Failed）才释放，之后才放行下一步。
+fn group_still_playing(st: &Arc<AppState>, base: &str) -> bool {
+    let scenes = st.scenes.lock().expect("scenes 锁");
+    let Some((run_id, rt)) = scenes.iter().next() else {
+        return false;
+    };
+    let _ = run_id;
+    let prefix = format!("{base}::s");
+    // SpeechQueue 不暴露遍历全部 reply，用 get 逐个序号查（分句数很小，上限 64）。
+    for n in 0..64u32 {
+        let id = format!("{prefix}{n}");
+        if let Some(r) = rt.speech.get(&id) {
+            if !r.state.is_terminal() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 语音（TTS 播放）到终态时调用：释放对应 Speech 令牌并尝试放行下一批。
 pub(super) async fn on_speech_terminal(st: &Arc<AppState>, run_id: &str, reply_id: &str) {
+    // 2026-12-17 二轮退修（分句首播）：一条 steps 发言被拆成 `<base>::speech{i}::s0`, `::s1`…
+    // 多个 Reply 逐句播放；令牌登记在 `<base>::speech{i}` 上，因此任一句（实际是最后一句）终态时，
+    // 都要把「<base>::speech{i}」与「<base>::speech{i}::s*」视为同一组令牌来匹配。
     let mut to_release: Vec<(String, String)> = Vec::new();
+    // 先算「这一句所在的组还有没有未终态的分句」——**必须在拿 step_ctx 锁之前**算
+    // （scenes→step_ctx 才是全仓锁序，反过来会在并发放行时死锁）。
+    // 分句 reply_id 形态：`<base>::speech{i}::s{n}`；组令牌登记为 `<base>::speech{i}`。
+    let group_base: Option<String> = reply_id
+        .rsplit_once("::s")
+        .and_then(|(b, n)| {
+            if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && b.contains("::speech") {
+                Some(b.to_string())
+            } else {
+                None
+            }
+        });
+    let group_alive = group_base
+        .as_deref()
+        .map(|b| group_still_playing(st, b))
+        .unwrap_or(false);
     {
         let mut ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
         for ((rid, ch), ctx) in ctxs.iter_mut() {
@@ -1510,8 +1578,21 @@ pub(super) async fn on_speech_terminal(st: &Arc<AppState>, run_id: &str, reply_i
                 continue;
             }
             let before = ctx.inflight.len();
-            ctx.inflight
-                .retain(|(k, v)| !(*k == TokenKind::Speech && v == reply_id));
+            ctx.inflight.retain(|(k, v)| {
+                if *k != TokenKind::Speech {
+                    return true;
+                }
+                if v == reply_id {
+                    return false;
+                }
+                // 2026-12-17 二轮退修（分句首播）：组令牌 `<base>::speech{i}` 等该组全部分句终态才释放。
+                if let Some(base) = group_base.as_deref() {
+                    if v == base && base != reply_id {
+                        return group_alive;
+                    }
+                }
+                true
+            });
             if ctx.inflight.len() != before && ctx.inflight.is_empty() && !ctx.aborted && !ctx.remaining.is_empty()
             {
                 to_release.push((ch.clone(), ctx.request_id.clone()));
@@ -1689,6 +1770,11 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                         listeners: None,
                         action: r.action.clone(),
                         expression: r.expression.clone(),
+                        origin_event_id: Some(format!("write-speech-{}", super::state::uuid_like())),
+                        // AI 定向 @：speech.to 只直转该目标一次；普通发言没有 to ⇒ None（只记旁听）。
+                        direct_to: r.target.clone(),
+                        gaze: None,
+                        recent: None,
                     },
                 )
                 .await;
