@@ -195,7 +195,8 @@ extensions/vr-garden/
 - `console-garden` 将 Kimodo 的 SOMA77 BVH 按 `retarget.json` 转换为 Unity Humanoid 旋转轨道。扩展根目录与后端目录的规格应一致。更换映射后需更新目标骨架版本，防止沿用旧缓存。
 - `gesture` 可单独发送，也可与 `motion` 配合。独立手势使用 `play_gesture`，组合手势附在 `play_motion` 上。手型由 Unity 根据角色的 Avatar 绑定姿态计算。参见[手势枚举、时长与示例](../extensions/vr-garden/README.md#左右手手势)。
 - 更新时同步使用支持手势的 MCP、花园后端和 Unity 客户端。检查 MCP 的 `garden_write` 是否列出 `gesture`，再分别测试独立手势和带身体动作的手势。
-- 桌面端通过 `/v1/status` 显示在场人数、可用并发槽和启用原因。语音合成和动作生成按需启用第二个生成核心，各自共享编解码器或文本编码器。语音识别始终单实例。
+- 桌面端通过 `/v1/status` 显示在场人数、可用并发槽和启用原因。语音合成和动作生成按需启用第二个生成核心。语音合成目前是**两个独立 worker 进程各装一份** codec（实测多一份约 +123 MB 工作集，见 CHANGELOG「2026-12-17 每日审查 #1526 修复」M1，已评估不改写）；动作生成的文本编码器由 lane=0 单独拉起共享 llama-server、lane=1 只连；语音识别始终单实例。
+- **重定向（retarget）不占异步线程**：新生成动作在 `dispatch_motion` / `dispatch_step_motion` 里的 `retarget_for_character` 走 `tokio::task::spawn_blocking`（2026-12-18 审查 M2）；失败（无角色规格 / 源包缺关节 / 规格非法 / 任务异常）一律把作业标 `Failed` 并写清原因，**不把源 BVH 当轨道下发**，steps 路径同时中止该角色剩余步骤。
 
 ## 5. UC 桌面端 2D 沙盘界面（`desktop/`）
 

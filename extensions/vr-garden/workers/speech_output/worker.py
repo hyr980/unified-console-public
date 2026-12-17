@@ -15,6 +15,10 @@
   - 每个请求头带 `lane`（0 或 1），由线程池按 lane 并发执行；响应由写锁保护按帧写回。
   - 环境变量 GARDEN_WORKER_LANE 只表示父进程拉起本进程时的默认车道（0/1），
     真正路由以请求头的 lane 为准（缺省用默认车道）。
+  - ⚠️ 2026-12-18 评审 M1 实测：console-garden 的 `acquire(role, lane)` 按 `(SpeechOutput, lane)`
+    拉起的是**两个独立 OS 进程**，所以「共享一份 codec」只在单进程内成立；每进程各装一份
+    （实测 +123 MB 工作集 / 3.37 s）。已评估：改成单进程双 lane 收益不抵风险，不做。
+    本文件的 `codec_error`（共享 codec 失败，不重试）与 `lane_errors`（按车道记，可重试）是 L4 修复。
 
 目录解析（零硬编码本机路径）：
   - 权重：GARDEN_MODELS_DIR/speech_output/MOSS-TTS-Nano-100M-ONNX 与 MOSS-Audio-Tokenizer-Nano-ONNX
@@ -62,15 +66,19 @@ class TtsWorker:
         self._codec = None
         self._engines = {}          # lane -> MossTtsEngine
         self._lane_locks = {}       # lane -> threading.Lock（同一 lane 串行，不同 lane 并行）
-        self.load_error = None
+        # 2026-12-18 评审 L4：共享 codec 的加载错误与单车道生成核的加载错误分开记。
+        # 以前只有一个 self.load_error，任一车道加载失败都会把它写死，导致后续所有
+        # _ensure_shared_codec 调用直接返回那个错误、另一条健康车道也永远拉不起来。
+        self.codec_error = None
+        self.lane_errors = {}       # lane -> 最近一次加载失败原因
 
     # ── 加载 ────────────────────────────────────────────────────────────
     def _ensure_shared_codec(self):
         """加载唯一一份 Audio-Tokenizer（并发下两套生成核共用）。"""
         if self._codec is not None:
             return self._codec, None
-        if self.load_error is not None:
-            return None, self.load_error
+        if self.codec_error is not None:
+            return None, self.codec_error
         try:
             from moss_tts_engine import MossCodec
 
@@ -83,9 +91,9 @@ class TtsWorker:
             log(f"shared codec ready in {time.time() - t0:.2f}s (models={self.models_root}, threads={self.threads})")
             return codec, None
         except Exception as e:
-            self.load_error = f"{type(e).__name__}: {e}"
+            self.codec_error = f"{type(e).__name__}: {e}"
             log("codec load failed: " + traceback.format_exc())
-            return None, self.load_error
+            return None, self.codec_error
 
     def _ensure_engine(self, lane: int):
         """取（或建）某车道的生成核。lane 0 = 主套；lane 1 = 并发第二套。"""
@@ -104,12 +112,14 @@ class TtsWorker:
                 eng = MossTtsEngine(self.tts_dir, self.codec_dir, threads=self.threads, log=log, shared_codec=codec)
                 self._engines[lane] = eng
                 self._lane_locks.setdefault(lane, threading.Lock())
+                self.lane_errors.pop(lane, None)
                 log(f"gen-core lane {lane} ready in {time.time() - t0:.2f}s (threads={self.threads})")
                 return eng, None
             except Exception as e:
-                self.load_error = f"{type(e).__name__}: {e}"
+                reason = f"{type(e).__name__}: {e}"
+                self.lane_errors[lane] = reason
                 log(f"gen-core lane {lane} load failed: " + traceback.format_exc())
-                return None, self.load_error
+                return None, reason
 
     def lane_lock(self, lane: int) -> threading.Lock:
         with self._lock:

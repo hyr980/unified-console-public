@@ -25,6 +25,9 @@ use serde::{Deserialize, Serialize};
 /// 文件名（落在 `GARDEN_DATA_DIR` 下）。
 pub const MEMBERS_FILE: &str = "members.json";
 
+/// 临时文件唯一名的进程内自增序号（与微秒时间戳拼成唯一名）。
+static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 磁盘形态：`{ "members": { agentId: unityModel } }`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MembersFile {
@@ -78,10 +81,25 @@ impl MemberStore {
             std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
         }
         let json = serde_json::to_string_pretty(&f).map_err(|e| format!("序列化失败：{e}"))?;
-        // 先写临时文件再改名，避免半截文件。
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写临时文件失败：{e}"))?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| format!("改名失败：{e}"))?;
+        // 先写唯一临时文件再改名，避免半截文件；失败时尽力清掉临时文件，不留 .tmp 残留。
+        // 唯一名：时间戳微秒 + 进程内自增计数（同进程并发 replace 也不会互相踩同一个 .tmp）。
+        let unique = format!(
+            "{}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_micros())
+                .unwrap_or(0),
+            NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let tmp = self.path.with_extension(format!("json.tmp-{unique}"));
+        let write_res: Result<(), std::io::Error> = match std::fs::write(&tmp, json.as_bytes()) {
+            Ok(()) => std::fs::rename(&tmp, &self.path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写成员配置失败：{e}"));
+        }
         self.members = clean;
         Ok(())
     }
@@ -165,5 +183,48 @@ mod tests {
         std::fs::write(tmp.path().join(MEMBERS_FILE), "{ not json").unwrap();
         let store = MemberStore::open(tmp.path());
         assert!(store.all().is_empty());
+    }
+
+    #[test]
+    fn replace_uses_unique_temp_names_and_leaves_no_tmp_residue() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = MemberStore::open(tmp.path());
+        // 连续多次 replace：每次都成功，且数据目录里只剩 members.json 本身，没有任何 .tmp 残留。
+        for i in 0..5 {
+            let mut m = BTreeMap::new();
+            m.insert("fish".to_string(), format!("deepseek{i}"));
+            store.replace(m).unwrap();
+        }
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec![MEMBERS_FILE.to_string()], "不应留下临时文件：{names:?}");
+        // 重新打开读到的是最后一次写入。
+        assert_eq!(MemberStore::open(tmp.path()).unity_model("fish"), Some("deepseek4"));
+    }
+
+    #[test]
+    fn replace_rename_failure_cleans_up_temp_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = MemberStore::open(tmp.path());
+        // 把 members.json 占成一个非空目录：rename 到它会失败（目录不可被文件覆盖）。
+        let target = tmp.path().join(MEMBERS_FILE);
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("blocker"), b"x").unwrap();
+
+        let mut m = BTreeMap::new();
+        m.insert("fish".to_string(), "deepseek".to_string());
+        let err = store.replace(m).expect_err("rename 应失败");
+        assert!(err.contains("写成员配置失败"), "错误应带原因：{err}");
+
+        // 失败后临时文件必须被清理：目录里除了 members.json 目录本身，没有别的文件。
+        let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec![MEMBERS_FILE.to_string()], "失败后不应残留临时文件：{leftovers:?}");
+        // 内存表也不应被更新成失败的那份。
+        assert_eq!(store.unity_model("fish"), None);
     }
 }

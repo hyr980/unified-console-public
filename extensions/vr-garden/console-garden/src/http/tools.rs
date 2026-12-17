@@ -1634,15 +1634,26 @@ fn dispatch_motion(
                     }
                     // ② 按角色重定向：BVH → rot-track v1（MotionTarget）。
                     //    失败 ⇒ 作业标 Failed 并写清原因，不把源 BVH 当轨道下发。
-                    let target = match super::motion_delivery::retarget_for_character(
-                        &st2,
-                        &run_id2,
-                        &m.asset_id,
-                        &job.character_id,
-                    ) {
-                        Ok(t) => t,
-                        Err(reason) => {
+                    // 2026-12-18 评审 M2：重定向是同步读盘 + 算骨架 + 写盘，不能占着 Tokio 异步线程跑，
+                    // 移进 spawn_blocking（与索引复用分支同款）；失败语义不变：Err / 任务异常都走 mark_motion_failed。
+                    let st_rt = st2.clone();
+                    let run_rt = run_id2.clone();
+                    let src_rt = m.asset_id.clone();
+                    let ch_rt = job.character_id.clone();
+                    let target = match tokio::task::spawn_blocking(move || {
+                        super::motion_delivery::retarget_for_character(&st_rt, &run_rt, &src_rt, &ch_rt)
+                    })
+                    .await
+                    {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(reason)) => {
                             tracing::warn!("动作 {} 重定向失败：{reason}", m.asset_id);
+                            mark_motion_failed(&st2, &run_id2, &job.request_id, &reason);
+                            return;
+                        }
+                        Err(e) => {
+                            let reason = format!("重定向任务异常：{e}");
+                            tracing::warn!("动作 {} 重定向任务异常：{e}", m.asset_id);
                             mark_motion_failed(&st2, &run_id2, &job.request_id, &reason);
                             return;
                         }

@@ -1,6 +1,10 @@
-//! Exact tool definitions, fixed `CORE_NAMES` prompt-cache prefix order, catalog metadata, and Bili/Douyin op tables.
-//! CRITICAL: `visible_tools(agent_id)` MUST emit the exact 16 tools in the exact same order and schema
-//! as `control/mcp.mjs` so LLM prompt-cache prefixes are NEVER invalidated!
+//! Tool definitions, `VISIBLE_CORE_ORDER` (legacy fixed order), slim catalog metadata, and Bili/Douyin op tables.
+//!
+//! 2026-12-18 评审 L3：旧注释还写着「必须恰好 16 个工具、顺序不可变，否则 prompt-cache 前缀失效」。
+//! 那套约束已被 2026-12-16 的懒加载/瘦目录取代：
+//! - `tools/list` 默认只回目录级摘要；完整 schema 只给常驻工具（见 [`ORDINARY_RESIDENT`] 10 个与
+//!   [`GARDEN_RESIDENT`] 9 个），低频工具经 [`CONSOLE_TOOLS`]（`console_tools` 的 `action=list|schema|call`）发现与调用。
+//! - [`VISIBLE_CORE_ORDER`] 仅保留为历史顺序常量（勿再当契约引用它）；新增常驻工具放进上面的常驻表。
 
 use crate::garden::GardenCtx;
 use console_shared::address::address_template;

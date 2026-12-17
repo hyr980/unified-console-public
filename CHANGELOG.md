@@ -12,6 +12,18 @@
 - **三宿主忙态字段实查**：DSH `/console/status` 上报 `gardenSteerSupported:true`、`activeTurn`（随对话运行变）；Antigravity 上报 `gardenSteerSupported:false`、`activeTurn`、`gardenSameTurnHook:false`（无插话通道，仅本地队列+钩子）；Codex 经桌面代理上报 `gardenSteerSupported:true`、`activeTurn`、`deliveryCapability:"steer-or-idle-queue"` 与 `appServerProxy`。注意 Antigravity 的 `/console/status` 不带 `x-console-internal` 只回基础状态，查这些字段必须带内部凭条。
 - 本日 Codex 转发器、桌面代理安装器与双入口统一走插件判定的完整变更见下方《Codex 本机原生 turn/steer 转发器 + 桌面代理一键接入 + UC 双入口统一走插件判定》与 [host/codex/README.md](host/codex/README.md)。
 
+### 2026-12-17 每日审查 #1526 修复（M2 / L1 / L3 / L4；M1 已实测不改写；L2 维持现状）
+
+来源：小猫猫 12-17 每日代码审查（审查基线 `main 7c579f8`，办公室 #1526；当时 HEAD 为 `a454c7d`，逐项复核后仍成立）。
+
+- **M2 新动作生成后的同步重定向移出异步线程**：`extensions/vr-garden/console-garden/src/http/steps.rs` `dispatch_step_motion` 与 `tools.rs` `dispatch_motion` 两处 `retarget_for_character`（同步读盘 + 算骨架 + 写盘）改为 `tokio::task::spawn_blocking`（与索引复用分支 `dispatch_step_reused_motion` / `deliver_reused_motion` 同款）。失败语义不变：`Ok(Err(reason))` → 原 `on_motion_failed` / `mark_motion_failed` + `return`；`Err(JoinError)` → 同样先标 Failed（原因 `重定向任务异常：{e}`）再 `return`。新增 4 个测试（`tests/motion_retarget.rs`）：`steps_generated_motion_success_path_still_delivers_target`、`steps_generated_motion_retarget_failure_marks_failed_and_aborts_rest`、`write_generated_motion_retarget_failure_marks_failed_and_never_ships_bvh`、`write_generated_motion_success_path_still_delivers_target`。`cargo test --offline` 全量通过（console-garden lib 280 + 全部集成测试，motion_retarget 10/10）。
+- **M1 语音双路 codec 开销实测（结论：不改写）**：`models/subprocess.rs` 的 `acquire(role, lane)` / `process.rs` `spawn_lane` 确实按 `(SpeechOutput, lane)` 起两个独立进程，每个进程各有一份 `MossCodec`（`worker.py` 内 `_ensure_shared_codec` 的「共享」只在单进程内成立）。按 `GARDEN_TTS_LANES=2` 实际形态、用 `workers/.venv`（Python 3.14.7 + onnxruntime 1.31.1）对真实权重实测：单个 `speech_output` 进程 `MossCodec` 加载 **3.37 s**（两次 3.32–3.61 s），工作集 52.9 → 175.9 MB（**+123 MB**），私有 812 → 930.6 MB（+118 MB）；再加载一套生成核（`shared_codec`）后工作集 **1.025 GB**；两个完整进程并行总工作集 **1,956 MB**、私有 3,397 MB。多出来的只是一份 codec，约占单进程工作集的 6%，而单进程双 lane 需改多路复用协议，收益不抵风险，**不重写**。
+- **L1 成员配置原子写**：`extensions/vr-garden/console-garden/src/members.rs` `MemberStore::replace` 原先固定 `members.json.tmp` 且写/改名失败不清理；改为唯一临时名 `members.json.tmp-<微秒时间戳>-<进度自增序号>`，写或改名失败时 `remove_file` 尽力清理临时文件并返回 `写成员配置失败：{e}`（内存表不更新）。新增 2 个单测：`replace_uses_unique_temp_names_and_leaves_no_tmp_residue`（连续 5 次 replace 后目录里只剩 `members.json`）、`replace_rename_failure_cleans_up_temp_file`（目标被占成目录时 rename 失败，临时文件不残留）。
+- **L3 MCP 常驻工具旧注释**：`rust/crates/console-mcp/src/tools.rs` 顶部旧注释（声称必须恰好 16 个工具、顺序不可变否则 prompt-cache 前缀失效）与 2026-12-16 的懒加载/瘦目录矛盾；改为说明现状：`tools/list` 只回目录级摘要 + 常驻工具完整 schema（`ORDINARY_RESIDENT` 10 个、`GARDEN_RESIDENT` 9 个），低频工具经 `console_tools`（`CONSOLE_TOOLS`）发现与调用，`VISIBLE_CORE_ORDER` 退为历史顺序常量。`cargo test --offline -p console-mcp` 通过（33 个单测）。
+- **L4 隔离共享 codec 与单车道加载错误**：`extensions/vr-garden/workers/speech_output/worker.py` 原先单个 `self.load_error` 被任一车道加载失败写死，后续 `_ensure_shared_codec` 直接返回该错误、健康车道也拉不起来。改为 `codec_error`（仅共享 `MossCodec` 加载失败记，保留「不反复重试」）+ `lane_errors: {lane: 原因}`（按车道记；该车道成功加载后移除）。隔离 Python 测试验证：lane1 生成核加载失败后 lane0 仍正常、codec 只加载一次、lane1 重试仍会尝试；codec 目录缺失时 `codec_error` 置位、两条车道都拿到同一错误。
+- **L2 两份 `retarget.json` 维持现状**：`extensions/vr-garden/retarget.json` 与 `console-garden/retarget.json` 字节一致（SHA256 `DE4E3E19…`，42,998 字节）；`main.rs` 运行时读扩展根那份，`tests/digit_retarget.rs` 同时 `include_str!` 两份并断言相等。两份都有消费端，且 `console-garden/retarget.json` 不参与运行，收敛反而可能破坏测试或打包，**不改**。
+- **未验证/未动**：没有用真实模型起 `GARDEN_TTS_LANES=2` 的双路合成端到端（每个 worker 约 1 GB 工作集）；M1 数字为真实权重 + 真实 onnxruntime 的加载实测，不含推理；未重新编译 `console-garden.exe`、未重启任何服务；未改任何配置文件。上一轮 Windows 保存唤醒配置的短暂缺档未碰（不在本轮范围）。
+
 <a id="unreleased-2026-12-16"></a>
 
 ## 开发中（main）· 2026-12-16

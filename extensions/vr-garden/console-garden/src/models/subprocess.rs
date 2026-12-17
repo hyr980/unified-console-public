@@ -662,6 +662,11 @@ impl ModelAdapter for SubprocessAdapter {
     ///
     /// `lane=0` 走第一套生成核，`lane=1` 走第二套；两套生成核共享同一份
     /// Audio-Tokenizer 编解码器（由 worker 内部保证）。active_slots=1 时强制 lane=0。
+    ///
+    /// 2026-12-18 评审 M1 实测更正：共享只在**单个 worker 进程内**成立；`acquire(role, lane)` /
+    /// `spawn_lane` 按 `(SpeechOutput, lane)` 起的是两个独立 OS 进程，各加载一份 codec。
+    /// 实测多出的那一份 codec 约 +123 MB 工作集（单进程 52.9 → 175.9 MB，整进程约 1.03 GB），
+    /// 约 6%；判定不划算、不改单进程多路复用，见 CHANGELOG「2026-12-17 每日审查 #1526 修复」。
     fn synthesize_with_voice_on<'a>(
         &'a self,
         lane: u8,

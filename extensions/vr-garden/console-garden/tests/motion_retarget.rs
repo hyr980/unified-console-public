@@ -359,3 +359,164 @@ async fn step_gesture_survives_motion_reuse() {
     assert_eq!(asset_id, "src-wave@fish@rtv1", "复用也要指向按角色重定向后的目标包");
     assert_eq!(adapter.motion_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "复用不应再调模型");
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-18 审查 M2 针对性测试：新动作生成后的重定向移进 spawn_blocking，
+// 成功路径仍要下发目标 rot-track；失败路径仍要「作业 Failed + 不下发 BVH + steps 后续步骤中止」。
+// ---------------------------------------------------------------------------
+
+/// 轮询某角色 steps 上下文里的中止原因（`/v1/status` 的 stepSequences）。
+async fn wait_step_abort(st: &Arc<AppState>, character: &str, ms: u64) -> Option<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        let (s, v) = get_uri(st, "/v1/status").await;
+        if s == StatusCode::OK {
+            let seq = &v["stepSequences"][character];
+            if seq["aborted"] == true {
+                return seq["abortReason"].as_str().map(|x| x.to_string());
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+}
+
+/// 轮询动作作业状态（`SceneRuntime.motion.get`）。
+fn poll_job_state(st: &Arc<AppState>, run: &str, request_id: &str) -> Option<(String, Option<String>)> {
+    let scenes = st.scenes.lock().expect("scenes 锁");
+    let rt = scenes.get(run)?;
+    let job = rt.motion.get(request_id)?;
+    Some((format!("{:?}", job.state), job.error.clone()))
+}
+
+#[tokio::test]
+async fn steps_generated_motion_success_path_still_delivers_target() {
+    // 生成路（dispatch_step_motion）在 spawn_blocking 之后仍要正常出 play_motion 目标轨道。
+    let adapter = FakeAdapter::with_motion_bvh(MINI_BVH.as_bytes().to_vec());
+    let (st, _d) = state_with_mini(adapter.clone());
+    let run = connect(&st).await;
+    presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
+    let (code, v) = post_json(&st, "/v1/write", json!({
+        "characterId": "fish", "requestId": "m2-step-ok",
+        "steps": [{ "motion": { "prompt": "wave right hand" } }]
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("steps 生成路应下发 play_motion");
+    let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
+    assert!(asset_id.ends_with("@fish@rtv1"), "steps 生成路也应指向目标轨道：{asset_id}");
+    let (status, _bytes) = fetch_asset(&st, &asset_id).await;
+    assert_eq!(status, StatusCode::OK, "目标资产应可下载");
+}
+
+#[tokio::test]
+async fn steps_generated_motion_retarget_failure_marks_failed_and_aborts_rest() {
+    // 生成路（dispatch_step_motion）：角色没有重定向规格 → spawn_blocking 内返回 Err，
+    // 失败语义必须保持：作业 Failed（带原因）、不下发 BVH、后续 step 被中止。
+    let adapter = FakeAdapter::with_motion_bvh(MINI_BVH.as_bytes().to_vec());
+    let (st, _d) = state_with_mini(adapter);
+    let run = connect(&st).await;
+    presence(&st, "stranger", true, 2.0, 0.0, (0.0, 0.0)).await;
+    let (code, v) = post_json(&st, "/v1/write", json!({
+        "characterId": "stranger", "requestId": "m2-step-fail",
+        "steps": [
+            { "motion": { "prompt": "wave" } },
+            { "expression": "开心" }
+        ]
+    }))
+    .await;
+    assert_eq!(code, StatusCode::OK, "首步已受理：{v}");
+
+    // 等作业状态变成 Failed。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4000);
+    let mut state = None;
+    while std::time::Instant::now() < deadline {
+        state = poll_job_state(&st, &run, "m2-step-fail");
+        if let Some((s, _)) = &state {
+            if s == "Failed" {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let (s, err) = state.expect("应有动作作业");
+    assert_eq!(s, "Failed", "重定向失败应把作业标 Failed");
+    assert!(
+        err.as_deref().unwrap_or("").contains("没有动作重定向规格"),
+        "失败原因要说清缺规格：{err:?}"
+    );
+
+    // 后续步骤被中止（abortReason 带「动作生成失败」）。
+    let reason = wait_step_abort(&st, "stranger", 4000).await.expect("应见到 steps 中止");
+    assert!(reason.contains("动作生成失败"), "中止原因应归因到动作失败：{reason}");
+
+    // 绝不下发 play_motion，也没有把源 BVH 当轨道。
+    let (_, v) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run}")).await;
+    let has_motion = v["commands"]
+        .as_array()
+        .map(|a| a.iter().any(|c| c["body"]["kind"] == "play_motion"))
+        .unwrap_or(false);
+    assert!(!has_motion, "重定向失败不该下发 play_motion：{v}");
+}
+
+#[tokio::test]
+async fn write_generated_motion_retarget_failure_marks_failed_and_never_ships_bvh() {
+    // /v1/write 单条动作（dispatch_motion）：同样在 spawn_blocking 内失败 → 作业 Failed、无 play_motion。
+    let adapter = FakeAdapter::with_motion_bvh(MINI_BVH.as_bytes().to_vec());
+    let (st, _d) = state_with_mini(adapter);
+    let run = connect(&st).await;
+    presence(&st, "stranger", true, 2.0, 0.0, (0.0, 0.0)).await;
+    let (code, _) = post_json(
+        &st,
+        "/v1/write",
+        json!({ "characterId": "stranger", "requestId": "m2-write-fail", "motion": { "prompt": "wave" } }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(4000);
+    let mut state = None;
+    while std::time::Instant::now() < deadline {
+        state = poll_job_state(&st, &run, "m2-write-fail");
+        if let Some((s, _)) = &state {
+            if s == "Failed" {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    let (s, err) = state.expect("应有动作作业");
+    assert_eq!(s, "Failed", "失败语义：作业必须 Failed");
+    assert!(
+        err.as_deref().unwrap_or("").contains("没有动作重定向规格"),
+        "失败原因要写清：{err:?}"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (_, v) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run}")).await;
+    let has_motion = v["commands"]
+        .as_array()
+        .map(|a| a.iter().any(|c| c["body"]["kind"] == "play_motion"))
+        .unwrap_or(false);
+    assert!(!has_motion, "重定向失败不该下发 play_motion：{v}");
+}
+
+#[tokio::test]
+async fn write_generated_motion_success_path_still_delivers_target() {
+    // /v1/write 单条动作生成成功路径：spawn_blocking 后仍正常下发目标 rot-track。
+    let adapter = FakeAdapter::with_motion_bvh(MINI_BVH.as_bytes().to_vec());
+    let (st, _d) = state_with_mini(adapter);
+    let run = connect(&st).await;
+    presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
+    let (code, body) = post_json(
+        &st,
+        "/v1/write",
+        json!({ "characterId": "fish", "requestId": "m2-write-ok", "motion": { "prompt": "wave right hand" } }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("应下发 play_motion");
+    let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
+    assert!(asset_id.ends_with("@fish@rtv1"), "write 生成路也应指向目标轨道：{asset_id}");
+}

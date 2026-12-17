@@ -63,6 +63,9 @@ workers\.venv\Scripts\python.exe -m pip install sentencepiece==0.2.3 sherpa-onnx
 ```
 - `voicePath`：`VoiceStore::resolve(character)` 解析出的参考音色 WAV 绝对路径；缺省/不存在 → 回退模型内置声线（manifest `builtin_voices[0]`，Junhao），stderr 记日志。
 - `speed`：0.5..2.0（WSOLA 变速不变调）；`volume`：0..=1（线性增益）。
+- `lane`（0/1，2026-12-17 并发模式）：请求头带车道号，`jobId` 形如 `l1-speech_output-7`；active_slots=1 时调用方强制压回 lane 0。
+- **并发形态（2026-12-18 评审 M1 实测）**：`console-garden` 的 `acquire(role, lane)` 按 `(SpeechOutput, lane)` 起**两个独立 OS 进程**，各自加载一份 `MossCodec`（单进程内的「共享」不跨进程）。实测一份 codec 加载 3.37 s、工作集 +123 MB（52.9 → 175.9 MB）；单进程加一套生成核后约 1.03 GB；两个完整进程并行总工作集约 1.96 GB。结论：多一份 codec 约占 6%，**不重写**为单进程双 lane。
+- **加载错误隔离（L4）**：`TtsWorker.codec_error` 只记共享 `MossCodec` 加载失败（记住后不反复重试，两条车道都直接返回它）；`lane_errors[lane]` 记单车道生成核加载失败（不影响其他车道，该车道下次请求仍会重试，成功后清除）。
 
 响应（载荷 = 整段 WAV，PCM16 48kHz 双声道）：
 ```json
