@@ -1,4 +1,4 @@
-UC — Unified Console 0.1.2
+UC — Unified Console 0.1.4
 =========================
 
 统一控制台：记忆库、办公室协作、Git 与媒体管理的桌面端。
@@ -53,7 +53,7 @@ UC — Unified Console 0.1.2
   bin\                  后端服务、内置 Git 与 gh
   host\                 宿主插件源码（见第四节）
   shared\               插件共用模块
-  tools\                （未提供）
+  tools\                宿主一键接入脚本（install-host-plugin.mjs / .cmd、Codex-UC-Install.cmd、Codex-UC-Remove.cmd）
   NOTICE.md             第三方来源与许可
   third-party-licenses\ 各依赖的许可证原文
   uninstall.exe         卸载程序
@@ -71,6 +71,8 @@ UC 自带三套宿主插件源码，放在 host\ 下：
 UC 不会自动安装插件。让你的 AI 阅读对应插件目录的 README 和 host\安装包接入说明.md，按说明接入。
 那份文档写了三套各自的接法、需要改哪些文件、以及为什么不能把插件文件夹
 单独拷走。
+
+Codex 桌面若要启用「忙时同轮插话」的原生代理：完全退出 Codex，双击安装目录下的 tools\Codex-UC-Install.cmd，再从原图标启动 Codex。升级 UC 后重跑一次即可换上新代理；不想要时双击 tools\Codex-UC-Remove.cmd 撤销。
 
 没有现成插件的宿主：让你的 AI 打开项目仓库 https://github.com/hyr980/unified-console-public ，在 docs/4.0插件标准包/ 阅读《新宿主接入指南》《接入契约》和《验收清单》，按文档编写并验证插件。
 

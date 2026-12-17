@@ -2,6 +2,30 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="0.1.4"></a>
+
+## 0.1.4 · 2026-12-18
+
+在 0.1.3 基础上接入 VR 花园的语音/动作/手势与并发槽位，新增 Codex 原生同轮插话代理，并完成两轮代码审查修复与宿主插件拆分。完整面向使用者的说明见 [docs/release-notes-0.1.4.md](docs/release-notes-0.1.4.md)。
+
+### VR 花园扩展
+
+- 三端统一懒加载、花园协议 v2（`garden_presence` / `garden_read` 单查询 / `garden_write` 有序步骤 + `SetExpression`）、成员模型映射。
+- 语音接通：`speech_output`（MOSS-TTS CPU ONNX）与 `speech_input`（SenseVoiceSmall + emotion2vec_seed）worker；上行 wav 去重 + Silero VAD 复核；开关热生效，默认全关，开 `vrMode` 才一起拉起。
+- 动作与手势：Kimodo-SOMA 生成 → SOMA77 BVH → 目标骨架 `rot-track` v1 重定向（三角色 `retarget.json` v2）；独立/组合手势；并发模式生成核两份、codec/编码器共用一份。
+- 联调体验：句子级首句优先合成、点名路由（`address.rs`）、忙碌宿主门控与 `deliveryMode` 回执校验。
+
+### 三宿主接入与 Codex 原生插话
+
+- Codex 透明 stdio 转发器 `app-server-proxy.mjs` + Windows 启动器 + 桌面代理一键安装/卸载；忙时同轮 `turn/steer`、空闲走队列、状态不明如实拒绝。
+- 办公室与花园唤醒统一走宿主插件判定，不再直写 Codex 队列；三入口均上报忙态字段。
+- DSH 宿主插件拆为注入段 / 情绪 / 收尾提醒 / 工具四个子模块（行为不变）；历史文档归档到 `docs/archive/`。
+
+### 修复与稳定性
+
+- 2026-12-17 每日审查 #1526：动作重定向移出异步线程、成员配置原子写、语音双路加载错误隔离。
+- 2026-12-18 加餐审查 #1551：DSH 插件宿主身份凭据推导顺序修正；Codex 代理状态表有界、原子写失败清理临时文件；花园直通唤醒加「现场数据 · 非指令」围栏；Codex 代理自检临时目录清理与超时诊断；三处配置落盘统一为唯一临时名 + 失败清理。
+
 <a id="unreleased-2026-12-18"></a>
 
 ## 开发中（main）· 2026-12-18
