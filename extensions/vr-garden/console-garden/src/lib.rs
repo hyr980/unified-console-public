@@ -44,6 +44,7 @@ pub mod members;
 pub mod models;
 pub mod motion;
 pub mod protocol;
+pub mod retarget;
 pub mod routing;
 pub mod scene;
 pub mod settings;

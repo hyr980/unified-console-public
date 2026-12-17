@@ -952,6 +952,9 @@ export function VrGardenPage({
         gardenBindings={sandbox?.gardenBindings ?? []}
         switches={status?.switches ?? null}
         models={status?.models ?? []}
+        presentAiCount={status?.presentAiCount}
+        activeSlots={status?.activeSlots}
+        slotReason={status?.slotReason}
         voices={voices}
         extDetail={extDetail}
         serviceRunning={serviceRunning}

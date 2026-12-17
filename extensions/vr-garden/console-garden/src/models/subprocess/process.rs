@@ -189,6 +189,17 @@ impl ChannelSpawner for ProcessSpawner {
         role: ModelRole,
         cfg: &WorkerConfig,
     ) -> Result<Arc<dyn WorkerChannel>, SpawnError> {
+        self.spawn_lane(role, cfg, 0)
+    }
+
+    /// 2026-12-17：按车道号拉起。注入 `GARDEN_WORKER_LANE=<lane>`，
+    /// worker（尤其 motion 的共享编码器客户端）据此知道自己是第几套。
+    fn spawn_lane(
+        &self,
+        role: ModelRole,
+        cfg: &WorkerConfig,
+        lane: u8,
+    ) -> Result<Arc<dyn WorkerChannel>, SpawnError> {
         let label = describe_label(role, cfg);
         let Some(program) = cfg.program.as_deref() else {
             return Err(SpawnError::new(format!("{label} 的配置里没有 program")));
@@ -201,7 +212,8 @@ impl ChannelSpawner for ProcessSpawner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             // 控制台自己挂掉时子进程跟着死，不留孤儿。
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .env(super::channel::WORKER_LANE_ENV, lane.to_string());
         // 工作目录写错了要当场报出来，而不是让子进程在别的目录里找不到模型。
         //
         // ⚠️ 原工程这里是 let-chain（Rust 2024 语法）。本包 2021 edition，

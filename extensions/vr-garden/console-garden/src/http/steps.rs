@@ -136,9 +136,14 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         return bad_request(format!("steps 太多了（{} 步，上限 64）", req.steps.len()));
     }
     for (i, s) in req.steps.iter().enumerate() {
+        if let Some(g) = s.gesture {
+            if (g.left.is_none() && g.right.is_none()) || g.duration_ms.is_some_and(|ms| !(250..=10000).contains(&ms)) {
+                return bad_request(format!("steps[{i}] gesture requires left or right and optional durationMs 250..10000"));
+            }
+        }
         if !s.has_action() {
             return bad_request(format!(
-                "steps[{i}] 没有任何可执行的动作（至少给 speech / motion / expression / moveTo / follow / lookAt / interaction / stopSpeech / board / cardAction 之一）"
+                "steps[{i}] 没有任何可执行的动作（至少给 speech / motion / gesture / expression / moveTo / follow / lookAt / interaction / stopSpeech / board / cardAction 之一）"
             ));
         }
         if let Some(inv) = &s.interaction {
@@ -160,7 +165,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         .unwrap_or_else(|| format!("{}::{}", req.character_id, req.request_id));
 
     // ── 段 1：持锁——去重、覆盖旧排队、处理能立即开始的步骤、原子落库 ──────
-    let (run_id, response, jobs, motion_jobs, relays, card_outcome, card_start_wake) = {
+    let (run_id, response, jobs, motion_jobs, motion_reuse, relays, card_outcome, card_start_wake) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         let mut store = st.store.lock().expect("store 锁");
 
@@ -231,7 +236,9 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         let mut new_commands: Vec<(String, Option<String>, String)> = Vec::new(); // (id, reply, json)
         let mut built_commands: Vec<crate::protocol::SceneCommand> = Vec::new();
         let mut new_replies: Vec<crate::protocol::Reply> = Vec::new();
-        let mut motion_jobs: Vec<(crate::motion::MotionJob, Vec<String>, String)> = Vec::new();
+        let mut motion_jobs: Vec<(crate::motion::MotionJob, Vec<String>, String, Option<crate::protocol::Gesture>)> = Vec::new();
+        // 2026-12-17：索引复用命中的动作 (step_request_id, character_id, 源资产 id)
+        let mut motion_reuse: Vec<(String, String, String, Option<crate::protocol::Gesture>)> = Vec::new();
         let mut relays: Vec<RelayPlan> = Vec::new();
         let mut board_to_save: Option<(String, String, Option<(String, String)>)> = None;
         let mut card_outcome: Option<crate::cards::CardActionOutcome> = None;
@@ -310,6 +317,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                 &mut built_commands,
                 &mut new_replies,
                 &mut motion_jobs,
+                &mut motion_reuse,
                 &mut relays,
                 &mut board_to_save,
                 &mut card_outcome,
@@ -558,6 +566,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
             response,
             jobs,
             motion_jobs,
+            motion_reuse,
             relays,
             card_outcome,
             card_start_wake,
@@ -566,6 +575,13 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
 
     // ── 段 2：锁外——派动作生成、发唤醒/路 A 直转、合成 TTS ───────────────
     dispatch_step_motion(st.clone(), run_id.clone(), motion_jobs);
+
+    // 2026-12-17：索引复用的动作在锁外按目标角色重定向成 rot-track 再下发。
+    // 每个复用项一条后台任务：重定向读盘算完拿 scenes 锁追加 PlayMotion 指令；
+    // 失败走 on_motion_failed（标 Failed + 中止该角色剩余步骤 + 上帝视角）。
+    for (step_request_id, character_id, source_asset_id, gesture) in motion_reuse {
+        dispatch_step_reused_motion(st.clone(), run_id.clone(), step_request_id, character_id, source_asset_id, gesture);
+    }
 
     // 路 A：直转给其他在场 Agent 会话（听觉路由 + 刹车，全复用 deliver_utterance）。
     let mut relay_summary: Vec<(usize, Vec<String>)> = Vec::new();
@@ -669,7 +685,10 @@ fn apply_step_locked(
     new_commands: &mut Vec<(String, Option<String>, String)>,
     built_commands: &mut Vec<crate::protocol::SceneCommand>,
     new_replies: &mut Vec<crate::protocol::Reply>,
-    motion_jobs: &mut Vec<(crate::motion::MotionJob, Vec<String>, String)>,
+    motion_jobs: &mut Vec<(crate::motion::MotionJob, Vec<String>, String, Option<crate::protocol::Gesture>)>,
+    // 2026-12-17：索引复用命中的动作 (step_request_id, character_id, 源资产 id)，
+    // 锁外重定向后下发 PlayMotion。
+    motion_reuse: &mut Vec<(String, String, String, Option<crate::protocol::Gesture>)>,
     relays: &mut Vec<RelayPlan>,
     board_to_save: &mut Option<(String, String, Option<(String, String)>)>,
     card_outcome: &mut Option<crate::cards::CardActionOutcome>,
@@ -703,6 +722,7 @@ fn apply_step_locked(
     // 先取需要锁外/后置的字段，避免借用冲突。
     let speech = step.speech.clone();
     let motion = step.motion.clone();
+    let gesture = step.gesture;
     let expression = step.expression.clone();
     let move_to = step.move_to;
     let follow = step.follow;
@@ -790,17 +810,23 @@ fn apply_step_locked(
             let candidates = store.find_motions(&tags, Some(posture), 5).unwrap_or_default();
             match crate::motion::MotionScheduler::plan(&prompt, posture, &candidates) {
                 crate::motion::MotionPlan::Reuse(entry) => {
-                    local_cmds.push((
-                        Some(step_request_id.clone()),
-                        CommandBody::PlayMotion {
-                            character_id: req.character_id.clone(),
-                            motion_asset_id: entry.motion_asset_id.clone(),
-                        },
+                    // 2026-12-17：索引条目存的是源骨架 BVH（MotionSource），不是目标轨道。
+                    // 此刻持着 scenes/store 锁，不能同步做重定向（要再拿 store 锁）；
+                    // 记进 motion_reuse，段 2 锁外重定向成 rot-track 后下发 PlayMotion。
+                    motion_reuse.push((
+                        step_request_id.clone(),
+                        req.character_id.clone(),
+                        entry.motion_asset_id.clone(),
+                        gesture,
                     ));
                     accepted.push(AcceptedAction {
                         request_id: format!("{step_request_id}::motion"),
                         what: ActionKind::Motion,
                     });
+                    // 占位令牌：等锁外重定向完、PlayMotion 指令发出后换成 Command 令牌。
+                    // 没有它的话本步没有任何 inflight ⇒ 下一步立刻被放行，保序失效。
+                    ctx.inflight
+                        .push((TokenKind::Motion, step_request_id.clone()));
                 }
                 crate::motion::MotionPlan::Generate { .. } => {
                     let motion_on = switches.motion
@@ -829,7 +855,7 @@ fn apply_step_locked(
                                 &prompt,
                                 posture,
                             );
-                            motion_jobs.push((job, tags, prompt.clone()));
+                            motion_jobs.push((job, tags, prompt.clone(), gesture));
                             accepted.push(AcceptedAction {
                                 request_id: format!("{step_request_id}::motion"),
                                 what: ActionKind::Motion,
@@ -844,6 +870,20 @@ fn apply_step_locked(
     }
 
     // ── 表情 ────────────────────────────────────────────────────────────
+    // Attach to delayed/generated motion so both start together. Without a body
+    // track (including a disabled generator), send a lightweight finger command.
+    if let Some(g) = gesture.filter(|_| fail_now.is_none()) {
+        if !accepted.iter().any(|a| a.what == ActionKind::Motion) {
+            local_cmds.push((Some(step_request_id.clone()), CommandBody::PlayGesture {
+                character_id: req.character_id.clone(),
+                gesture: g,
+            }));
+        }
+        accepted.push(AcceptedAction {
+            request_id: format!("{step_request_id}::gesture"),
+            what: ActionKind::Gesture,
+        });
+    }
     if let Some(ex) = expression.as_ref().map(|e| e.trim()).filter(|e| !e.is_empty()) {
         if fail_now.is_none() {
             local_cmds.push((
@@ -1151,36 +1191,155 @@ fn apply_step_locked(
     })
 }
 
+/// 2026-12-17：steps 路径里的索引复用动作——锁外重定向成 rot-track 再下发 PlayMotion。
+///
+/// 令牌约定：apply_step_locked 里复用分支**没有**往 `ctx.inflight` 推 Motion 令牌
+/// （那时还不知道目标资产 id，要等重定向完才能分配指令）。这条后台任务负责：
+/// 1. 重定向；2. 拿锁分配指令 id、把 PlayMotion 追加给 Unity（落库 + 内存），
+/// 3. 把 `(Command, id)` 推给该角色 ctx.inflight，让后续步骤等它到终态。
+///
+/// 失败：`on_motion_failed` 会按 `(Motion, step_request_id)` 匹配，但这条路径没有
+/// Motion 令牌——所以失败时先补一条 inflight 标记再调它，保证剩余步骤真的被中止。
+fn dispatch_step_reused_motion(
+    st: Arc<AppState>,
+    run_id: String,
+    step_request_id: String,
+    character_id: String,
+    source_asset_id: String,
+    gesture: Option<crate::protocol::Gesture>,
+) {
+    tokio::spawn(async move {
+        let st2 = st.clone();
+        let run2 = run_id.clone();
+        let src2 = source_asset_id.clone();
+        let ch2 = character_id.clone();
+        let target = match tokio::task::spawn_blocking(move || {
+            super::motion_delivery::retarget_for_character(&st2, &run2, &src2, &ch2)
+        })
+        .await
+        {
+            Ok(Ok(t)) => t,
+            Ok(Err(reason)) => {
+                // 先补一个 Motion 令牌，让 on_motion_failed 的匹配能生效并中止后续步骤。
+                {
+                    let mut ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ctx) = ctxs.get_mut(&(run_id.clone(), character_id.clone())) {
+                        if !ctx.inflight.iter().any(|(k, v)| *k == TokenKind::Motion && v == &step_request_id) {
+                            ctx.inflight.push((TokenKind::Motion, step_request_id.clone()));
+                        }
+                    }
+                }
+                on_motion_failed(&st, &run_id, &step_request_id, &reason);
+                return;
+            }
+            Err(e) => {
+                on_motion_failed(&st, &run_id, &step_request_id, &format!("重定向任务异常：{e}"));
+                return;
+            }
+        };
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        let Some(rt) = scenes.get_mut(&run_id) else {
+            return;
+        };
+        let id = match st.store.lock() {
+            Ok(mut store) => next_command_id(&mut store, &run_id),
+            Err(_) => format!("cmd-{}", super::state::uuid_like()),
+        };
+        let cmd = crate::protocol::SceneCommand {
+            id: id.clone(),
+            reply_id: Some(step_request_id.clone()),
+            time: crate::protocol::now_rfc3339(),
+            body: CommandBody::PlayMotion {
+                gesture,
+                character_id: character_id.clone(),
+                motion_asset_id: target,
+            },
+        };
+        // 先落库再发布到内存（与 commit_write 路径一致：重启后未回执的指令还能补拉）。
+        if let Err(e) = st.store.lock().map(|store: std::sync::MutexGuard<'_, crate::store::Store>| {
+            store.upsert_command(
+                &run_id,
+                &cmd.id,
+                cmd.reply_id.as_deref(),
+                &serde_json::to_string(&cmd).unwrap_or_default(),
+            )
+        }) {
+            tracing::warn!("steps 复用动作指令落库任务异常：{e}");
+        }
+        rt.append_command(cmd);
+        // 令牌：本步占位的是 (Motion, step_request_id)，换成这条 PlayMotion 指令，
+        // 后续步骤等它到终态（CommandResult）才放行。
+        let mut ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(ctx) = ctxs.get_mut(&(run_id.clone(), character_id.clone())) {
+            let mut replaced = false;
+            for t in ctx.inflight.iter_mut() {
+                if t.0 == TokenKind::Motion && t.1 == step_request_id {
+                    t.0 = TokenKind::Command;
+                    t.1 = id.clone();
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                ctx.inflight.push((TokenKind::Command, id.clone()));
+            }
+        }
+    });
+}
+
 /// 把动作作业派给模型（后台）。成功后由既有 `dispatch_motion` 的同款逻辑回填。
 fn dispatch_step_motion(
     st: Arc<AppState>,
     run_id: String,
-    jobs: Vec<(crate::motion::MotionJob, Vec<String>, String)>,
+    jobs: Vec<(crate::motion::MotionJob, Vec<String>, String, Option<crate::protocol::Gesture>)>,
 ) {
     if jobs.is_empty() {
         return;
     }
-    for (job, tags, prompt) in jobs {
+    for (job, tags, prompt, gesture) in jobs {
         let st2 = st.clone();
         let run_id2 = run_id.clone();
         let step_request_id = job.request_id.clone();
         let character_id = job.character_id.clone();
         tokio::spawn(async move {
-            {
+            let lane = {
                 let mut scenes = st2.scenes.lock().expect("scenes 锁");
+                let mut lane = 0u8;
                 if let Some(rt) = scenes.get_mut(&run_id2) {
                     rt.motion.mark_generating(&step_request_id);
+                    lane = super::tools::lane_for_character(rt, &character_id);
                 }
-            }
+                lane
+            };
             let Some(adapter) = st2.adapter.clone() else {
                 on_motion_failed(&st2, &run_id2, &step_request_id, "动作模块未接通");
                 return;
             };
             let feed = if tags.is_empty() { prompt.clone() } else { tags.join(" ") };
-            match adapter.generate_motion(&feed, job.posture).await {
+            match adapter.generate_motion_on(lane, &feed, job.posture).await {
                 crate::models::JobOutcome::Ok(m) => {
+                    // ① 源 BVH 落盘为 MotionSource + 登记索引。
                     {
                         let store = st2.store.lock().expect("store 锁");
+                        let meta = crate::protocol::AssetMeta {
+                            asset_id: m.asset_id.clone(),
+                            kind: crate::protocol::AssetKind::MotionSource,
+                            bytes: m.bytes.len() as u64,
+                            scene_run_id: run_id2.clone(),
+                            allowed_characters: vec![],
+                            created_at: crate::protocol::now_rfc3339(),
+                        };
+                        if let Err(e) = store.put_asset(&meta, &m.bytes) {
+                            tracing::error!("动作包 {} 落盘失败：{e}", m.asset_id);
+                            drop(store);
+                            on_motion_failed(
+                                &st2,
+                                &run_id2,
+                                &step_request_id,
+                                &format!("源动作包 {} 落盘失败：{e}", m.asset_id),
+                            );
+                            return;
+                        }
                         let entry = crate::protocol::MotionIndexEntry {
                             motion_asset_id: m.asset_id.clone(),
                             prompt: prompt.clone(),
@@ -1195,10 +1354,25 @@ fn dispatch_step_motion(
                             tracing::warn!("动作 {} 登记索引失败：{e}", m.asset_id);
                         }
                     }
+                    // ② 按角色重定向 BVH → rot-track（MotionTarget）。失败 ⇒ 作业 Failed + 中止后续步骤。
+                    let target = match super::motion_delivery::retarget_for_character(
+                        &st2,
+                        &run_id2,
+                        &m.asset_id,
+                        &character_id,
+                    ) {
+                        Ok(t) => t,
+                        Err(reason) => {
+                            tracing::warn!("动作 {} 重定向失败：{reason}", m.asset_id);
+                            on_motion_failed(&st2, &run_id2, &step_request_id, &reason);
+                            return;
+                        }
+                    };
+                    // ③ 推进作业状态，下发 PlayMotion（motionAssetId 指向目标 rot-track）。
                     let mut scenes = st2.scenes.lock().expect("scenes 锁");
                     if let Some(rt) = scenes.get_mut(&run_id2) {
                         rt.motion.mark_generated(&step_request_id, &m.asset_id);
-                        rt.motion.mark_retargeted(&step_request_id, &m.asset_id);
+                        rt.motion.mark_retargeted(&step_request_id, &target);
                         let id = match st2.store.lock() {
                             Ok(mut store) => next_command_id(&mut store, &run_id2),
                             Err(_) => format!("cmd-{}", super::state::uuid_like()),
@@ -1208,8 +1382,9 @@ fn dispatch_step_motion(
                             reply_id: Some(step_request_id.clone()),
                             time: crate::protocol::now_rfc3339(),
                             body: CommandBody::PlayMotion {
+                                gesture,
                                 character_id: character_id.clone(),
-                                motion_asset_id: m.asset_id.clone(),
+                                motion_asset_id: target,
                             },
                         });
                         // 令牌从 Motion 换成这条 PlayMotion 指令（完成后再放行下一步）。
@@ -1353,6 +1528,7 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
     loop {
         let jobs: Vec<crate::speech_pump::SynthesisJob>;
         let mut motion_jobs = Vec::new();
+        let mut motion_reuse: Vec<(String, String, String, Option<crate::protocol::Gesture>)> = Vec::new();
         let mut relays: Vec<RelayPlan> = Vec::new();
         let released_any;
         let aborted;
@@ -1412,6 +1588,7 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                 &mut built_commands,
                 &mut new_replies,
                 &mut motion_jobs,
+                &mut motion_reuse,
                 &mut relays,
                 &mut board_to_save,
                 &mut card_outcome,
@@ -1495,6 +1672,9 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
             jobs = j;
         }
         dispatch_step_motion(st.clone(), run_id.to_string(), motion_jobs);
+        for (step_request_id, character_id, source_asset_id, gesture) in motion_reuse {
+            dispatch_step_reused_motion(st.clone(), run_id.to_string(), step_request_id, character_id, source_asset_id, gesture);
+        }
         for r in relays {
             if r.kind == RelayKind::Speech {
                 let _ = crate::utterance::deliver_utterance(

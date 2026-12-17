@@ -387,6 +387,8 @@ pub async fn scene_connect(
     if vr_token.is_some() {
         set_authority(&st, &run_id, crate::scene::SpatialAuthority::Vr);
     }
+    // 2026-12-17：新实例建好后按当下在场数同步一次槽位给适配器。
+    st.sync_active_slots();
     Json(SceneConnectResponse {
         scene_run_id: run_id,
         resumed: false,
@@ -788,6 +790,11 @@ pub async fn scene_events(
         let mut store = store;
         let _ = rt.pump_speech(&batch.scene_run_id, &mut store);
     }
+
+    // 2026-12-17：Unity 上报的 State 事件可能改变在场角色集合 ⇒ 重算槽位并同步给适配器
+    // （在场 ≥2 且 concurrencyMode 开时放行 lane1；掉回 1 人时回收第二套生成核）。
+    // 锁外调用：sync_active_slots 自己会短暂拿 scenes 锁。
+    st.sync_active_slots();
 
     // ── 第 2.2 段（2026-12-16）：steps 序列的终态放行 / 失败中止（锁外） ──
     for (cmd_id, status, detail) in step_cmd_terminal {

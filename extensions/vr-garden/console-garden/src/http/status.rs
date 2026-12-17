@@ -87,7 +87,12 @@ pub async fn set_switches(
     }
     let mut store = st.switch_store();
     let old_switches = store.get();
-    match store.patch(&patch) {
+    let patched = store.patch(&patch);
+    // ⚠️ 2026-12-17：必须在调用 st.sync_active_slots() 前放掉 switches 锁 ——
+    // sync 内部会 st.slot_plan() → switches_now() 再拿同一把 std::sync::Mutex（不可重入）。
+    // 实撞：握锁调它会和 lan_auth 等进程内测试一起永久卡死。
+    drop(store);
+    match patched {
         Ok(next) => {
             // 2026-12-17：运行期开关热生效——把「关掉」的角色立刻通知适配器回收子进程，
             // 「打开」的角色把监管表从 Disabled 恢复为可拉起。
@@ -104,6 +109,16 @@ pub async fn set_switches(
                         );
                     }
                 }
+            }
+            // 2026-12-17：并发开关切换要同步到适配器（lane1 放行 / 回收）。
+            st.sync_active_slots();
+            if old_switches.concurrency_mode != next.concurrency_mode {
+                tracing::info!(
+                    "concurrencyMode: {} → {}（activeSlots={}）",
+                    old_switches.concurrency_mode,
+                    next.concurrency_mode,
+                    st.slot_plan().active_slots
+                );
             }
             let mut body = serde_json::json!({
                 "ok": true,
@@ -321,17 +336,32 @@ pub async fn get_status(State(st): State<Arc<AppState>>) -> Response {
 
     // 模型模块的真实可用性：`配置了 program` **且** `开关开着`。
     // 两项分开报，排障时才知道是「没配」还是「被关了」。
+    //
+    // 2026-12-17：并发模式下多报一个 `lanes` 数组（已拉起的车道号），
+    // 让前端/排障能确认第二套生成核真的起来了（不只是槽位数字变了）。
+    let lanes_now: Vec<(crate::models::ModelRole, u8)> = st
+        .adapter
+        .as_ref()
+        .map(|a| a.lanes_status())
+        .unwrap_or_default();
     let model_status: Vec<serde_json::Value> = crate::models::ModelRole::all()
         .into_iter()
         .map(|role| {
             let configured = st.configured_roles.contains(&role);
             let enabled = switches.model_enabled(role);
+            let lanes: Vec<u8> = lanes_now
+                .iter()
+                .filter(|(r, _)| *r == role)
+                .map(|(_, l)| *l)
+                .collect();
             serde_json::json!({
                 "role": role.as_str(),
                 "switch": enabled,
                 "configured": configured,
                 // 真正能接活的判据
                 "available": configured && enabled,
+                // 2026-12-17：已拉起的车道（0=主套；1=并发第二套，首次请求时懒拉起）
+                "lanes": lanes,
             })
         })
         .collect();

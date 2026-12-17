@@ -103,7 +103,23 @@ pub trait ChannelSpawner: Send + Sync {
         role: ModelRole,
         cfg: &WorkerConfig,
     ) -> Result<Arc<dyn WorkerChannel>, SpawnError>;
+
+    /// 2026-12-17：按车道号拉起（并发模式第二套生成核用 lane=1）。
+    ///
+    /// 默认退化为 [`Self::spawn`]（测试假工厂无需实现）。生产实现会注入
+    /// `GARDEN_WORKER_LANE=<lane>` 环境变量，让 worker 知道自己是第几套。
+    fn spawn_lane(
+        &self,
+        role: ModelRole,
+        cfg: &WorkerConfig,
+        _lane: u8,
+    ) -> Result<Arc<dyn WorkerChannel>, SpawnError> {
+        self.spawn(role, cfg)
+    }
 }
+
+/// 子进程能看到的车道号环境变量名。
+pub const WORKER_LANE_ENV: &str = "GARDEN_WORKER_LANE";
 
 /// 截断一行文本，给日志和错误消息用（按字符算，不按字节）。
 pub fn snippet(text: &str) -> String {

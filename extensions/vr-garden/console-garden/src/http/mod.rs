@@ -31,6 +31,7 @@ pub mod assets;
 pub mod call;
 pub mod debug;
 pub mod admin;
+pub mod motion_delivery;
 pub mod read_query;
 pub mod scene;
 pub mod state;
@@ -39,6 +40,6 @@ pub mod status;
 pub mod tools;
 
 pub use state::{
-    fail, router, serve, test_state, test_state_with, uuid_like, AppState, SceneRuntime,
-    SharedAdapter,
+    fail, router, serve, test_state, test_state_with, test_state_with_retarget, uuid_like, AppState,
+    SceneRuntime, SharedAdapter,
 };

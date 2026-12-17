@@ -319,6 +319,9 @@ pub struct FakeAdapter {
     pub text: String,
     pub fail: bool,
     pub delay_ms: u64,
+    /// 2026-12-17：生成动作时返回的源载荷（BVH 文本）。`None` 用旧的占位字节
+    /// （不是合法 BVH，重定向会失败——测「没有规格/坏源包」的路径用）。
+    pub motion_bvh: Option<Vec<u8>>,
     pub transcribe_calls: Arc<AtomicUsize>,
     pub synthesize_calls: Arc<AtomicUsize>,
     pub motion_calls: Arc<AtomicUsize>,
@@ -330,6 +333,20 @@ impl FakeAdapter {
             text: text.to_string(),
             fail: false,
             delay_ms: 0,
+            motion_bvh: None,
+            transcribe_calls: Arc::new(AtomicUsize::new(0)),
+            synthesize_calls: Arc::new(AtomicUsize::new(0)),
+            motion_calls: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// 2026-12-17：生成动作时返回一段真实可解析的 BVH（重定向链路测试用）。
+    pub fn with_motion_bvh(bvh: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            text: String::new(),
+            fail: false,
+            delay_ms: 0,
+            motion_bvh: Some(bvh),
             transcribe_calls: Arc::new(AtomicUsize::new(0)),
             synthesize_calls: Arc::new(AtomicUsize::new(0)),
             motion_calls: Arc::new(AtomicUsize::new(0)),
@@ -341,6 +358,7 @@ impl FakeAdapter {
             text: text.to_string(),
             fail: false,
             delay_ms,
+            motion_bvh: None,
             transcribe_calls: Arc::new(AtomicUsize::new(0)),
             synthesize_calls: Arc::new(AtomicUsize::new(0)),
             motion_calls: Arc::new(AtomicUsize::new(0)),
@@ -352,6 +370,7 @@ impl FakeAdapter {
             text: String::new(),
             fail: true,
             delay_ms: 0,
+            motion_bvh: None,
             transcribe_calls: Arc::new(AtomicUsize::new(0)),
             synthesize_calls: Arc::new(AtomicUsize::new(0)),
             motion_calls: Arc::new(AtomicUsize::new(0)),
@@ -423,6 +442,9 @@ impl ModelAdapter for FakeAdapter {
                 source_skeleton: "soma77".into(),
                 duration_ms: 2000,
                 elapsed_ms: 1,
+                bytes: self.motion_bvh.clone().unwrap_or_else(|| {
+                    b"HIERARCHY\nROOT Root\nMOTION\nFrames: 2\n".to_vec()
+                }),
             })
         })
     }

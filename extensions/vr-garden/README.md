@@ -53,3 +53,31 @@ cargo test
 cargo build --locked --release
 Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 ```
+
+## 左右手手势
+
+`garden_write` 的每个步骤可以带 `gesture`。至少指定一只手。未指定的手沿用原动画。以下例子先做双手手势，再配合举手动作做右手手势。
+
+```json
+{
+  "steps": [
+    {"gesture": {"left": "peace", "right": "thumbs_up", "durationMs": 1500}},
+    {"motion": "Raise the right hand to shoulder height.", "gesture": {"right": "point"}}
+  ]
+}
+```
+
+| 值 | 手型 |
+|---|---|
+| `relax` | 自然放松 |
+| `open` | 张开五指 |
+| `fist` | 握拳 |
+| `point` | 伸食指 |
+| `peace` | 比耶 |
+| `thumbs_up` | 竖拇指 |
+
+单独使用时下发 `play_gesture`，时长默认 1500 毫秒，允许 250 到 10000 毫秒。独立手势无需加载动作模型。若身体动作因未配置模型或开关关闭被跳过，仍下发手势。
+
+同一步的身体动作生成或复用成功时，手势随 `play_motion` 一起下发，时长跟随动作轨道，忽略 `durationMs`。缓存只保存身体轨道，复用时可以更换手势。手型由 Unity 依据 Avatar 绑定姿态计算，手臂朝向和手腕旋转由身体动作控制。角色需要完整的目标手指骨骼。
+
+当前 `retarget.json` 的骨架和映射版本均为 2。大肥鱼 52 根，Codex 和猫猫各 51 根，均包含 30 根手指骨骼和两根脚趾骨骼。双眼由注视系统控制。

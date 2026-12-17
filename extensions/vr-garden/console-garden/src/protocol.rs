@@ -583,9 +583,12 @@ pub enum CommandBody {
     },
     /// 播放动作资源。
     PlayMotion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gesture: Option<Gesture>,
         character_id: String,
         motion_asset_id: String,
     },
+    PlayGesture { character_id: String, gesture: Gesture },
     /// 进出场。
     SetPresence { character_id: String, present: bool },
     /// 取一帧角色视角。Unity 对准后回传资源 ID。
@@ -993,6 +996,18 @@ pub struct Interactable {
     pub occupied_by: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HandPose { Relax, Open, Fist, Point, Peace, ThumbsUp }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Gesture {
+    pub left: Option<HandPose>,
+    pub right: Option<HandPose>,
+    pub duration_ms: Option<u32>,
+}
+
 /// `garden_write` 的一个步骤（`steps` 数组元素，2026-12-16 加）。
 ///
 /// 跨步按数组顺序在 VR 中依次执行；同一步内多字段并发执行。
@@ -1002,6 +1017,8 @@ pub struct Interactable {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteStep {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<Gesture>,
     #[serde(default)]
     pub request_id: Option<String>,
     #[serde(default)]
@@ -1029,7 +1046,8 @@ pub struct WriteStep {
 impl WriteStep {
     /// 这一步是否带了任何动作字段。
     pub fn has_action(&self) -> bool {
-        self.speech.is_some()
+        self.gesture.is_some()
+            || self.speech.is_some()
             || self.motion.is_some()
             || self.expression.is_some()
             || self.move_to.is_some()
@@ -1205,6 +1223,7 @@ pub struct StepSkip {
 impl From<&WriteRequest> for WriteStep {
     fn from(r: &WriteRequest) -> Self {
         WriteStep {
+            gesture: None,
             request_id: Some(r.request_id.clone()),
             speech: r.speech.clone(),
             motion: r.motion.clone(),
@@ -1232,6 +1251,7 @@ pub struct AcceptedAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
+    Gesture,
     Speech,
     Motion,
     Move,

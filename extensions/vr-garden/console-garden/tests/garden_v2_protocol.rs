@@ -877,3 +877,23 @@ async fn leaving_or_disconnect_clears_active_look_at_record() {
         "断开后 activeLookAt 应清空：{s}"
     );
 }
+
+#[tokio::test]
+async fn gestures_do_not_require_motion_worker() {
+    for with_motion in [false, true] {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let st = state_at(tmp.path(), test_limits());
+        let run = connect(&st).await;
+        presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
+        let g = json!({"left":"fist","right":"peace","durationMs":800});
+        let mut step = json!({"gesture":g});
+        if with_motion { step["motion"] = json!({"prompt":"wave"}); }
+        let (code, v) = write(&st,"fish","gesture-1",json!([step])).await;
+        assert_eq!(code, StatusCode::OK,"{v}");
+        let c = commands(&st, &run).await;
+        let cmd = c["commands"].as_array().unwrap().iter().find(|c| c["body"]["kind"]=="play_gesture").unwrap();
+        assert_eq!(cmd["body"]["gesture"],g);
+        let (code,_) = write(&st,"fish","bad",json!([{"gesture":{"durationMs":0}}])).await;
+        assert_eq!(code,StatusCode::BAD_REQUEST);
+    }
+}

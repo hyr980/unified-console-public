@@ -3,10 +3,18 @@
 
 协议（stdin/stdout 帧，见 framing.py 与 console-garden/src/models/subprocess/framing.rs）：
   请求头 {"v":1,"jobId":"speech_output-0","op":"synthesize","text":"...",
-          "voiceId":"fish","voicePath":"D:/.../deepseek.wav","speed":1.0,"volume":1.0}
+          "voiceId":"fish","voicePath":"D:/.../deepseek.wav","speed":1.0,"volume":1.0,
+          "lane":0}
   响应头 {"v":1,"jobId":"...","ok":true,"chunks":[{"offset":0,"len":N,"durationMs":ms}],
           "sampleRate":48000,"channels":2,"voice":{...},"elapsedMs":ms}
   载荷 = 整段 WAV 字节（PCM16 48kHz 双声道）。
+
+并发模式（2026-12-17）：
+  - 一个 worker 进程内：**编解码器（Audio-Tokenizer encode/decode）只加载一份**（共享），
+    生成核（MOSS-TTS prefill/decode_step/local_fixed_sampled_frame）按 lane 各一套（懒加载）。
+  - 每个请求头带 `lane`（0 或 1），由线程池按 lane 并发执行；响应由写锁保护按帧写回。
+  - 环境变量 GARDEN_WORKER_LANE 只表示父进程拉起本进程时的默认车道（0/1），
+    真正路由以请求头的 lane 为准（缺省用默认车道）。
 
 目录解析（零硬编码本机路径）：
   - 权重：GARDEN_MODELS_DIR/speech_output/MOSS-TTS-Nano-100M-ONNX 与 MOSS-Audio-Tokenizer-Nano-ONNX
@@ -18,11 +26,17 @@
 import io
 import os
 import sys
+import threading
 import time
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from framing import read_frame, write_frame, log  # noqa: E402
+
+try:
+    import queue as _queue
+except Exception:  # pragma: no cover
+    _queue = None
 
 
 def _models_root() -> str:
@@ -37,34 +51,76 @@ def _models_root() -> str:
 
 class TtsWorker:
     def __init__(self):
-        self.engine = None
-        self.load_error = None
         self.models_root = _models_root()
         self.tts_dir = os.path.join(self.models_root, "speech_output", "MOSS-TTS-Nano-100M-ONNX")
         self.codec_dir = os.path.join(self.models_root, "speech_output", "MOSS-Audio-Tokenizer-Nano-ONNX")
         self.threads = int(os.environ.get("GARDEN_TTS_THREADS", "4") or 4)
+        # 并发开关：GARDEN_TTS_LANES 默认 2（两套生成核），1 = 单套（旧行为）。
+        self.lanes = max(1, min(2, int(os.environ.get("GARDEN_TTS_LANES", "2") or 2)))
+        self.default_lane = int(os.environ.get("GARDEN_WORKER_LANE", "0") or 0)
+        self._lock = threading.Lock()
+        self._codec = None
+        self._engines = {}          # lane -> MossTtsEngine
+        self._lane_locks = {}       # lane -> threading.Lock（同一 lane 串行，不同 lane 并行）
+        self.load_error = None
 
-    def _ensure_engine(self):
-        if self.engine is not None:
-            return self.engine, None
+    # ── 加载 ────────────────────────────────────────────────────────────
+    def _ensure_shared_codec(self):
+        """加载唯一一份 Audio-Tokenizer（并发下两套生成核共用）。"""
+        if self._codec is not None:
+            return self._codec, None
         if self.load_error is not None:
             return None, self.load_error
         try:
-            from moss_tts_engine import MossTtsEngine
+            from moss_tts_engine import MossCodec
 
             for d, what in ((self.tts_dir, "MOSS-TTS-Nano-100M-ONNX"), (self.codec_dir, "MOSS-Audio-Tokenizer-Nano-ONNX")):
                 if not os.path.isdir(d):
                     raise FileNotFoundError(f"缺少权重目录 {what}：{d}")
             t0 = time.time()
-            eng = MossTtsEngine(self.tts_dir, self.codec_dir, threads=self.threads, log=log)
-            log(f"engine ready in {time.time() - t0:.2f}s (models={self.models_root}, threads={self.threads})")
-            self.engine = eng
-            return eng, None
+            codec = MossCodec(self.codec_dir, threads=self.threads, log=log)
+            self._codec = codec
+            log(f"shared codec ready in {time.time() - t0:.2f}s (models={self.models_root}, threads={self.threads})")
+            return codec, None
         except Exception as e:
             self.load_error = f"{type(e).__name__}: {e}"
-            log("engine load failed: " + traceback.format_exc())
+            log("codec load failed: " + traceback.format_exc())
             return None, self.load_error
 
+    def _ensure_engine(self, lane: int):
+        """取（或建）某车道的生成核。lane 0 = 主套；lane 1 = 并发第二套。"""
+        lane = 0 if self.lanes < 2 else max(0, min(1, lane))
+        with self._lock:
+            eng = self._engines.get(lane)
+            if eng is not None:
+                return eng, None
+            codec, err = self._ensure_shared_codec()
+            if codec is None:
+                return None, err
+            try:
+                from moss_tts_engine import MossTtsEngine
+
+                t0 = time.time()
+                eng = MossTtsEngine(self.tts_dir, self.codec_dir, threads=self.threads, log=log, shared_codec=codec)
+                self._engines[lane] = eng
+                self._lane_locks.setdefault(lane, threading.Lock())
+                log(f"gen-core lane {lane} ready in {time.time() - t0:.2f}s (threads={self.threads})")
+                return eng, None
+            except Exception as e:
+                self.load_error = f"{type(e).__name__}: {e}"
+                log(f"gen-core lane {lane} load failed: " + traceback.format_exc())
+                return None, self.load_error
+
+    def lane_lock(self, lane: int) -> threading.Lock:
+        with self._lock:
+            self._lane_locks.setdefault(lane, threading.Lock())
+            return self._lane_locks[lane]
+
+    def active_lanes(self):
+        with self._lock:
+            return sorted(self._engines.keys())
+
+    # ── 请求处理 ────────────────────────────────────────────────────────
     def handle(self, header: dict, payload: bytes):
         """返回 (response_header: dict, response_payload: bytes)。"""
         job = header.get("jobId", "")
@@ -72,12 +128,19 @@ class TtsWorker:
         base = {"v": 1, "jobId": job}
         if op == "ping":
             return {**base, "ok": True, "pong": True}, b""
+        if op == "status":
+            return {**base, "ok": True, "lanes": self.active_lanes(), "lanesAllowed": self.lanes}, b""
         if op != "synthesize":
             return {**base, "ok": False, "error": {"code": "unsupported_op", "message": f"不支持的 op：{op!r}"}}, b""
         text = (header.get("text") or "").strip()
         if not text:
             return {**base, "ok": False, "error": {"code": "bad_request", "message": "text 为空"}}, b""
-        eng, err = self._ensure_engine()
+        lane = header.get("lane")
+        try:
+            lane = int(lane) if lane is not None else self.default_lane
+        except Exception:
+            lane = self.default_lane
+        eng, err = self._ensure_engine(lane)
         if eng is None:
             return {**base, "ok": False, "error": {"code": "model_load_failed", "message": err or "模型加载失败"}}, b""
         voice_path = header.get("voicePath") or header.get("voice_path") or None
@@ -91,8 +154,9 @@ class TtsWorker:
         seed = header.get("seed")
         t0 = time.time()
         try:
-            r = eng.synthesize(text, voice_path=voice_path, speed=speed, volume=volume,
-                               seed=int(seed) if seed is not None else None)
+            with self.lane_lock(lane):
+                r = eng.synthesize(text, voice_path=voice_path, speed=speed, volume=volume,
+                                   seed=int(seed) if seed is not None else None)
         except Exception as e:
             log("synthesize failed: " + traceback.format_exc())
             return {**base, "ok": False, "error": {"code": "synthesis_failed", "message": f"{type(e).__name__}: {e}"}}, b""
@@ -108,6 +172,7 @@ class TtsWorker:
             "channels": r["channels"],
             "frames": r["frames"],
             "voice": voice,
+            "lane": lane,
             "elapsedMs": int(round((time.time() - t0) * 1000)),
         }, wav
 
@@ -115,8 +180,36 @@ class TtsWorker:
 def main():
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
+    write_lock = threading.Lock()
     worker = TtsWorker()
-    log(f"speech_output worker started (pid={os.getpid()}, models_root={worker.models_root})")
+    # 2026-12-17：先在主线程完成 onnxruntime / numpy / sentencepiece 的 import，
+    # 避免在工作线程里首次 import 时卡住（Windows 上重依赖的 import 在子线程里会阻塞）。
+    try:
+        import moss_tts_engine  # noqa: F401
+    except Exception:
+        log("pre-import moss_tts_engine failed: " + traceback.format_exc())
+    lane_env = os.environ.get("GARDEN_WORKER_LANE", "0")
+    log(f"speech_output worker started (pid={os.getpid()}, models_root={worker.models_root}, lane_env={lane_env}, lanes={worker.lanes})")
+
+    def write_reply(header, payload):
+        with write_lock:
+            write_frame(stdout, header, payload)
+
+    def run_job(header, payload):
+        job = header.get("jobId", "")
+        try:
+            resp_header, resp_payload = worker.handle(header, payload)
+        except Exception as e:
+            log("unhandled: " + traceback.format_exc())
+            resp_header = {"v": 1, "jobId": job, "ok": False, "error": {"code": "internal", "message": f"{type(e).__name__}: {e}"}}
+            resp_payload = b""
+        try:
+            write_reply(resp_header, resp_payload)
+        except Exception as e:
+            log(f"write_frame fatal: {e}")
+
+    # 主线程读帧；每个请求交给独立线程（threading.Thread）执行，按 lane 锁并行。
+    # 单线程读 + 多线程写：stdout 由 write_lock 串行化，帧不会交错。
     while True:
         try:
             header, payload = read_frame(stdin)
@@ -126,18 +219,14 @@ def main():
         if header is None:
             log("stdin EOF, exiting")
             break
-        job = header.get("jobId", "")
-        try:
-            resp_header, resp_payload = worker.handle(header, payload)
-        except Exception as e:
-            log("unhandled: " + traceback.format_exc())
-            resp_header = {"v": 1, "jobId": job, "ok": False, "error": {"code": "internal", "message": f"{type(e).__name__}: {e}"}}
-            resp_payload = b""
-        try:
-            write_frame(stdout, resp_header, resp_payload)
-        except Exception as e:
-            log(f"write_frame fatal: {e}")
-            break
+        # ping / status 走同步（不占 lane 线程），保证探活快速返回。
+        if header.get("op") in ("ping", "status"):
+            run_job(header, payload)
+            continue
+        t = threading.Thread(target=run_job, args=(header, payload), daemon=True)
+        t.start()
+        # 不 join：不同 lane 的线程并行跑；同一 lane 由 lane_lock 串行。
+        # 记下线程，退出时尽量收尾（EOF 时进程即将退出）。
 
 
 if __name__ == "__main__":

@@ -228,12 +228,17 @@ pub struct SubprocessAdapter {
     spawner: Arc<dyn ChannelSpawner>,
     /// 监管表：健康、重启计数、在飞作业。
     supervisor: Mutex<Supervisor>,
-    /// 每个角色当前的通道。进程崩了就把条目摘掉，下次请求重新拉起。
+    /// 每个角色每条车道的通道。进程崩了就把条目摘掉，下次请求重新拉起。
+    ///
+    /// 2026-12-17：键从 `ModelRole` 扩成 `(ModelRole, u8)`，支持并发模式下的第二套
+    /// 生成核（lane=1）。`speech_input` 只有 lane 0，永远单份。
     ///
     /// **锁顺序**：先 [`Self::channels`] 后 [`Self::supervisor`]，反向从不出现。
-    channels: Mutex<HashMap<ModelRole, Arc<dyn WorkerChannel>>>,
-    /// 各角色连续超时次数。
-    timeout_streak: Mutex<HashMap<ModelRole, u32>>,
+    channels: Mutex<HashMap<(ModelRole, u8), Arc<dyn WorkerChannel>>>,
+    /// 各角色各车道连续超时次数。
+    timeout_streak: Mutex<HashMap<(ModelRole, u8), u32>>,
+    /// 并发槽位数（1 或 2）。由 `set_active_slots` 更新；1 时所有请求都走 lane 0。
+    active_slots: std::sync::atomic::AtomicUsize,
     /// 作业号计数器，进程内唯一。
     job_counter: AtomicU64,
     /// 运行期开关闸门（2026-12-17 加）：每次请求/拉起前问一句「这个角色现在被允许吗」。
@@ -279,6 +284,7 @@ impl SubprocessAdapter {
             supervisor: Mutex::new(supervisor),
             channels: Mutex::new(HashMap::new()),
             timeout_streak: Mutex::new(HashMap::new()),
+            active_slots: std::sync::atomic::AtomicUsize::new(1),
             job_counter: AtomicU64::new(0),
             gate: None,
         }
@@ -289,12 +295,24 @@ impl SubprocessAdapter {
         lock(&self.supervisor).health(role).clone()
     }
 
-    /// 手动关掉一个模块：放下通道（析构即杀进程），监管表转 `Disabled`。
+    /// 手动关掉一个模块：放下全部车道的通道（析构即杀进程），监管表转 `Disabled`。
     ///
     /// 关掉后即使再调用，也会明确回「模块已停用」，不会悄悄拉起进程。
     pub fn shutdown(&self, role: ModelRole) {
-        lock(&self.channels).remove(&role);
+        lock(&self.channels).retain(|(r, _), _| *r != role);
         lock(&self.supervisor).disable(role);
+    }
+
+    /// 当前生效的并发槽位数（1 或 2）。
+    pub fn active_slots(&self) -> usize {
+        self.active_slots.load(Ordering::SeqCst)
+    }
+
+    /// 释放某个角色 lane>=1 的通道（槽位从 2 回落到 1 时调用；析构即杀对应子进程）。
+    fn release_extra_lanes(&self, role: ModelRole) {
+        lock(&self.channels).retain(|(r, l), _| !(*r == role && *l >= 1));
+        lock(&self.timeout_streak)
+            .retain(|(r, l), _| !(*r == role && *l >= 1));
     }
 
     /// 单次推理超时：配置里非零就用它，否则用全局默认。
@@ -327,15 +345,20 @@ impl SubprocessAdapter {
     /// 再试。不在一次调用里连着重启——那样一次故障就能把 `max_restarts`
     /// 的额度瞬间烧光，真正该等的是下一次业务请求。
     ///
+    /// 2026-12-17：按 `(role, lane)` 取通道。lane 只对允许并发的角色有意义
+    /// （`speech_output` / `motion`）；`speech_input` 永远走 lane 0。
+    ///
     /// 全程同步：不在临界区里 await。
-    fn acquire(&self, role: ModelRole) -> Result<Arc<dyn WorkerChannel>, Fault> {
+    fn acquire(&self, role: ModelRole, lane: u8) -> Result<Arc<dyn WorkerChannel>, Fault> {
+        let lane = if role == ModelRole::SpeechInput { 0 } else { lane.min(1) };
+        let key = (role, lane);
         let mut channels = lock(&self.channels);
-        if let Some(existing) = channels.get(&role) {
+        if let Some(existing) = channels.get(&key) {
             if existing.is_alive() {
                 return Ok(existing.clone());
             }
             // 通道已死（进程崩了 / 协议违规被关掉）：摘掉，下面重新拉起。
-            channels.remove(&role);
+            channels.remove(&key);
         }
 
         let cfg = self.cfg.get(role).clone();
@@ -346,12 +369,12 @@ impl SubprocessAdapter {
             return Err(Fault::Disabled);
         }
 
-        match self.spawner.spawn(role, &cfg) {
+        match self.spawner.spawn_lane(role, &cfg, lane) {
             Ok(channel) => {
-                channels.insert(role, channel.clone());
+                channels.insert(key, channel.clone());
                 drop(channels);
                 lock(&self.supervisor).mark_ready(role);
-                lock(&self.timeout_streak).remove(&role);
+                lock(&self.timeout_streak).remove(&key);
                 Ok(channel)
             }
             Err(error) => {
@@ -380,7 +403,7 @@ impl SubprocessAdapter {
         };
         if !gate(role) {
             // 先摘通道再动监管表，保持 channels → supervisor 锁序。
-            lock(&self.channels).remove(&role);
+            lock(&self.channels).retain(|(r, _), _| *r != role);
             lock(&self.supervisor).disable(role);
             return true;
         }
@@ -396,8 +419,8 @@ impl SubprocessAdapter {
     }
 
     /// 把一条通道标记为不可用：摘掉，让它的析构去杀进程。
-    fn drop_channel(&self, role: ModelRole) {
-        lock(&self.channels).remove(&role);
+    fn drop_channel(&self, role: ModelRole, lane: u8) {
+        lock(&self.channels).remove(&(role, lane));
     }
 
     /// 发一个作业，等回帧。第二个返回值是本端**实测**耗时（毫秒）。
@@ -406,12 +429,15 @@ impl SubprocessAdapter {
     async fn exchange(
         &self,
         role: ModelRole,
+        lane: u8,
         job_id: &str,
         header: Value,
         payload: Vec<u8>,
     ) -> (Result<Frame, ExchangeError>, u64) {
         let started = Instant::now();
         let elapsed_ms = || started.elapsed().as_millis() as u64;
+        let lane = if role == ModelRole::SpeechInput { 0 } else { lane.min(1) };
+        let key = (role, lane);
 
         // 2026-12-17：运行期开关闸门先过一道。开关关着立刻回 Disabled（并回收通道），
         // 不会走到下面的拉起逻辑 —— 「关着绝不拉起」在适配器这一层也成立。
@@ -443,7 +469,7 @@ impl SubprocessAdapter {
             sup.begin_job(job_id, role, self.timeout_for(role)).deadline
         };
 
-        let channel = match self.acquire(role) {
+        let channel = match self.acquire(role, lane) {
             Ok(channel) => channel,
             Err(fault) => {
                 self.settle_job(job_id);
@@ -456,13 +482,13 @@ impl SubprocessAdapter {
         match tokio::time::timeout_at(deadline, channel.request(job_id, frame)).await {
             Ok(Ok(response)) => {
                 self.settle_job(job_id);
-                lock(&self.timeout_streak).remove(&role);
+                lock(&self.timeout_streak).remove(&key);
                 lock(&self.supervisor).mark_ready(role);
                 (Ok(response), elapsed_ms())
             }
             Ok(Err(error)) => {
                 // 管道断了 = 进程没了。摘掉通道，下次请求重新拉起。
-                self.drop_channel(role);
+                self.drop_channel(role, lane);
                 let mut detail = error.to_string();
                 if let Some(diag) = channel.diagnostics() {
                     detail.push('；');
@@ -483,15 +509,15 @@ impl SubprocessAdapter {
                 let ms = elapsed_ms();
                 let streak = {
                     let mut streaks = lock(&self.timeout_streak);
-                    let n = streaks.entry(role).or_insert(0);
+                    let n = streaks.entry(key).or_insert(0);
                     *n += 1;
                     *n
                 };
                 if streak >= TIMEOUTS_BEFORE_RESPAWN {
                     // 连续卡这么久，多半是死锁或显存卡住，重启才是出路。
-                    tracing::warn!("{} 连续 {streak} 次超时，丢通道并重新拉起", role.as_str());
-                    self.drop_channel(role);
-                    lock(&self.timeout_streak).remove(&role);
+                    tracing::warn!("{} 车道 {lane} 连续 {streak} 次超时，丢通道并重新拉起", role.as_str());
+                    self.drop_channel(role, lane);
+                    lock(&self.timeout_streak).remove(&key);
                 }
                 self.settle_job(job_id);
                 (Err(ExchangeError::TimedOut { elapsed_ms: ms }), ms)
@@ -531,15 +557,36 @@ impl ModelAdapter for SubprocessAdapter {
     /// 开 ⇒ 若配置层允许，把 `Disabled`/`GivenUp` 恢复为 `Stopped`。
     fn set_role_enabled(&self, role: ModelRole, enabled: bool) {
         if !enabled {
-            lock(&self.channels).remove(&role);
+            lock(&self.channels).retain(|(r, _), _| *r != role);
             lock(&self.supervisor).disable(role);
-            lock(&self.timeout_streak).remove(&role);
+            lock(&self.timeout_streak).retain(|(r, _), _| *r != role);
         } else {
             let cfg = self.cfg.get(role);
             if cfg.program.is_some() && cfg.enabled {
                 lock(&self.supervisor).enable(role);
             }
         }
+    }
+
+    /// 2026-12-17：并发槽位数变化通知。
+    ///
+    /// 1 → 允许双槽（请求可带 lane=1）；0 → 回落到单槽并回收所有 lane>=1 的通道
+    /// （析构即杀第二套子进程，释放它占的权重/显存）。
+    fn set_active_slots(&self, slots: usize) {
+        let slots = slots.clamp(1, 2);
+        let prev = self.active_slots.swap(slots, Ordering::SeqCst);
+        if prev > 1 && slots < 2 {
+            for role in [ModelRole::SpeechOutput, ModelRole::Motion] {
+                self.release_extra_lanes(role);
+            }
+        }
+    }
+
+    fn lanes_status(&self) -> Vec<(ModelRole, u8)> {
+        let channels = lock(&self.channels);
+        let mut lanes: Vec<(ModelRole, u8)> = channels.keys().copied().collect();
+        lanes.sort_by_key(|(r, l)| (r.as_str(), *l));
+        lanes
     }
 
     fn transcribe<'a>(
@@ -566,7 +613,7 @@ impl ModelAdapter for SubprocessAdapter {
             });
             // 引擎自己回的错误可能比请求头里写的还准（比如子进程顺手转码了），
             // 所以这里传 wav 的副本，头部里的长度只是给子进程做预分配提示。
-            let (result, elapsed_ms) = self.exchange(role, &job_id, header, wav.to_vec()).await;
+            let (result, elapsed_ms) = self.exchange(role, 0, &job_id, header, wav.to_vec()).await;
             finish_transcription(result, elapsed_ms)
         })
     }
@@ -595,14 +642,29 @@ impl ModelAdapter for SubprocessAdapter {
             if let Some(voice) = voice_id {
                 header["voiceId"] = Value::from(voice);
             }
-            let (result, elapsed_ms) = self.exchange(role, &job_id, header, Vec::new()).await;
+            let (result, elapsed_ms) = self.exchange(role, 0, &job_id, header, Vec::new()).await;
             finish_synthesis(result, elapsed_ms)
         })
     }
 
     /// 带完整声音参数的合成：把 `voicePath`、`speed`、`volume` 与 `voiceId` 一起放进请求头。
+    /// 默认走主槽位 lane 0。
     fn synthesize_with_voice<'a>(
         &'a self,
+        text: &'a str,
+        voice: &'a VoiceSpec,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>
+    {
+        self.synthesize_with_voice_on(0, text, voice)
+    }
+
+    /// 2026-12-17：带车道号的合成（并发模式）。
+    ///
+    /// `lane=0` 走第一套生成核，`lane=1` 走第二套；两套生成核共享同一份
+    /// Audio-Tokenizer 编解码器（由 worker 内部保证）。active_slots=1 时强制 lane=0。
+    fn synthesize_with_voice_on<'a>(
+        &'a self,
+        lane: u8,
         text: &'a str,
         voice: &'a VoiceSpec,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>
@@ -615,9 +677,11 @@ impl ModelAdapter for SubprocessAdapter {
                 }
                 .into_outcome();
             }
-            let job_id = self.next_job_id(role);
-            let header = Self::build_synthesize_header(job_id.clone(), text, voice);
-            let (result, elapsed_ms) = self.exchange(role, &job_id, header, Vec::new()).await;
+            let lane = if self.active_slots() >= 2 { lane.min(1) } else { 0 };
+            let job_id = format!("l{lane}-{}", self.next_job_id(role));
+            let mut header = Self::build_synthesize_header(job_id.clone(), text, voice);
+            header["lane"] = Value::from(lane);
+            let (result, elapsed_ms) = self.exchange(role, lane, &job_id, header, Vec::new()).await;
             finish_synthesis(result, elapsed_ms)
         })
     }
@@ -625,8 +689,20 @@ impl ModelAdapter for SubprocessAdapter {
     ///
     /// 请求头带 `op: "generate_motion"`、动作词提示词和起始姿势；
     /// 响应头回 `assetId` / `sourceSkeleton` / `durationMs`，动作包字节在载荷里。
+    /// 默认走主槽位 lane 0。
     fn generate_motion<'a>(
         &'a self,
+        prompt: &'a str,
+        posture: crate::protocol::Posture,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
+    {
+        self.generate_motion_on(0, prompt, posture)
+    }
+
+    /// 2026-12-17：带车道号的动作生成（并发模式）。两套 Kimodo 扩散核共享一份编码器。
+    fn generate_motion_on<'a>(
+        &'a self,
+        lane: u8,
         prompt: &'a str,
         posture: crate::protocol::Posture,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
@@ -639,7 +715,8 @@ impl ModelAdapter for SubprocessAdapter {
                 }
                 .into_outcome();
             }
-            let job_id = self.next_job_id(role);
+            let lane = if self.active_slots() >= 2 { lane.min(1) } else { 0 };
+            let job_id = format!("l{lane}-{}", self.next_job_id(role));
             let header = json!({
                 "v": PROTOCOL_VERSION,
                 "jobId": job_id,
@@ -647,8 +724,9 @@ impl ModelAdapter for SubprocessAdapter {
                 "prompt": prompt,
                 // 起始姿势必须传：坐着的骨架套站姿动作会穿模。
                 "posture": posture_str(posture),
+                "lane": lane,
             });
-            let (result, elapsed_ms) = self.exchange(role, &job_id, header, Vec::new()).await;
+            let (result, elapsed_ms) = self.exchange(role, lane, &job_id, header, Vec::new()).await;
             finish_motion(result, elapsed_ms)
         })
     }
@@ -719,11 +797,11 @@ fn finish_motion(
 
 /// 解析动作生成响应。
 fn parse_motion(frame: Frame, measured_ms: u64) -> Result<GeneratedMotion, Fault> {
-    if let Some(fault) = worker_error(&frame.header) {
+    let Frame { header, payload } = frame;
+    if let Some(fault) = worker_error(&header) {
         return Err(fault);
     }
-    let asset_id = frame
-        .header
+    let asset_id = header
         .get("assetId")
         .and_then(Value::as_str)
         .ok_or_else(|| Fault::Protocol {
@@ -731,7 +809,7 @@ fn parse_motion(frame: Frame, measured_ms: u64) -> Result<GeneratedMotion, Fault
             // 只说「缺少 assetId」会让人去翻协议文档猜。
             detail: format!(
                 "动作响应缺少字符串字段 assetId（顶层键有：{}）",
-                top_level_keys(&frame.header)
+                top_level_keys(&header)
             ),
         })?
         .to_string();
@@ -741,27 +819,33 @@ fn parse_motion(frame: Frame, measured_ms: u64) -> Result<GeneratedMotion, Fault
             detail: format!("动作响应的 assetId 含非法字符：{asset_id}"),
         });
     }
-    let source_skeleton = frame
-        .header
+    let source_skeleton = header
         .get("sourceSkeleton")
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
-    let duration_ms = frame
-        .header
+    let duration_ms = header
         .get("durationMs")
         .and_then(Value::as_u64)
         .ok_or_else(|| Fault::Protocol {
             detail: format!(
                 "动作响应缺少非负整数字段 durationMs（顶层键有：{}）",
-                top_level_keys(&frame.header)
+                top_level_keys(&header)
             ),
         })?;
+    if payload.is_empty() {
+        return Err(Fault::Protocol {
+            detail: "动作响应载荷为空（应有 BVH 源动作包字节）".to_string(),
+        });
+    }
+    // 也把 durationMs 的来源保持在响应头；载荷是动作包本体（BVH 文本）。
+    let _ = &header;
     Ok(GeneratedMotion {
         asset_id,
         source_skeleton,
         duration_ms,
         elapsed_ms: measured_ms,
+        bytes: payload,
     })
 }
 
@@ -1797,5 +1881,154 @@ mod tests {
         );
         assert_eq!(h["speed"], json!(1.25));
         assert_eq!(h["volume"], json!(0.8));
+    }
+
+    // ── 2026-12-17 并发模式：双槽位（lane0/lane1）────────────────────────
+
+    /// 记住每次 spawn 的 (role, lane)：`ScriptedSpawner` 只数次数，看不出车道。
+    struct LaneRecordingSpawner {
+        lanes: Arc<Mutex<Vec<(ModelRole, u8)>>>,
+        sent: Arc<Mutex<Vec<Value>>>,
+    }
+
+    impl ChannelSpawner for LaneRecordingSpawner {
+        fn spawn(
+            &self,
+            role: ModelRole,
+            cfg: &WorkerConfig,
+        ) -> Result<Arc<dyn WorkerChannel>, SpawnError> {
+            self.spawn_lane(role, cfg, 0)
+        }
+
+        fn spawn_lane(
+            &self,
+            role: ModelRole,
+            _cfg: &WorkerConfig,
+            lane: u8,
+        ) -> Result<Arc<dyn WorkerChannel>, SpawnError> {
+            self.lanes.lock().unwrap().push((role, lane));
+            let reply = Frame::with_payload(
+                json!({"ok": true, "chunks": [{"offset": 0, "len": 3, "durationMs": 120}]}),
+                vec![1, 2, 3],
+            );
+            Ok(Arc::new(RecordingChannel {
+                sent: self.sent.clone(),
+                reply,
+            }) as Arc<dyn WorkerChannel>)
+        }
+    }
+
+    fn lane_adapter() -> (SubprocessAdapter, Arc<LaneRecordingSpawner>, Arc<Mutex<Vec<Value>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let spawner = Arc::new(LaneRecordingSpawner {
+            lanes: Arc::new(Mutex::new(Vec::new())),
+            sent: sent.clone(),
+        });
+        let adapter = SubprocessAdapter::with_spawner(
+            cfg_all(0),
+            3,
+            Duration::from_secs(5),
+            spawner.clone(),
+        );
+        (adapter, spawner, sent)
+    }
+
+    #[tokio::test]
+    async fn concurrent_slots_spawn_two_lanes_and_tag_headers() {
+        let (adapter, spawner, sent) = lane_adapter();
+        // 槽位 2 才允许第二套生成核
+        adapter.set_active_slots(2);
+        let spec = VoiceSpec::default();
+        let a = adapter.synthesize_with_voice_on(0, "甲说话", &spec).await;
+        let b = adapter.synthesize_with_voice_on(1, "乙说话", &spec).await;
+        assert!(matches!(a, JobOutcome::Ok(_)), "实得 {a:?}");
+        assert!(matches!(b, JobOutcome::Ok(_)), "实得 {b:?}");
+        // 两条独立车道各拉起一次；同一 lane 再请求不再多拉
+        assert_eq!(
+            spawner.lanes.lock().unwrap().as_slice(),
+            &[(ModelRole::SpeechOutput, 0), (ModelRole::SpeechOutput, 1)],
+            "角色 + 车道要各自独立拉通道"
+        );
+        let c = adapter.synthesize_with_voice_on(1, "乙再说", &spec).await;
+        assert!(matches!(c, JobOutcome::Ok(_)));
+        assert_eq!(spawner.lanes.lock().unwrap().len(), 2, "复用已起的车道");
+        let headers = sent.lock().unwrap();
+        assert_eq!(headers.len(), 3);
+        assert_eq!(headers[0]["lane"], json!(0));
+        assert_eq!(headers[0]["jobId"], json!("l0-speech_output-0"));
+        assert_eq!(headers[1]["lane"], json!(1));
+        assert_eq!(headers[1]["jobId"], json!("l1-speech_output-1"));
+        assert_eq!(headers[2]["lane"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn single_slot_forces_lane_zero_even_if_caller_asks_for_one() {
+        let (adapter, spawner, sent) = lane_adapter();
+        // 默认 active_slots = 1：即便调用方请求 lane=1，也要压回 lane 0
+        let out = adapter
+            .synthesize_with_voice_on(1, "只能单套", &VoiceSpec::default())
+            .await;
+        assert!(matches!(out, JobOutcome::Ok(_)), "实得 {out:?}");
+        assert_eq!(
+            spawner.lanes.lock().unwrap().as_slice(),
+            &[(ModelRole::SpeechOutput, 0)],
+            "单槽只该起主车道"
+        );
+        let headers = sent.lock().unwrap();
+        assert_eq!(headers[0]["lane"], json!(0));
+        assert_eq!(headers[0]["jobId"], json!("l0-speech_output-0"));
+    }
+
+    #[tokio::test]
+    async fn dropping_slots_releases_second_lane_and_keeps_main() {
+        let (adapter, _spawner, _sent) = lane_adapter();
+        adapter.set_active_slots(2);
+        let spec = VoiceSpec::default();
+        let _ = adapter.synthesize_with_voice_on(0, "主", &spec).await;
+        let _ = adapter.synthesize_with_voice_on(1, "副", &spec).await;
+        let lanes: Vec<(ModelRole, u8)> = adapter.lanes_status();
+        assert_eq!(
+            lanes,
+            vec![(ModelRole::SpeechOutput, 0), (ModelRole::SpeechOutput, 1)],
+            "双槽时两条车道都该在"
+        );
+        // 槽位从 2 → 1：只回收 lane1；主车道留着（不丢已经热起来的进程）
+        adapter.set_active_slots(1);
+        assert_eq!(
+            adapter.lanes_status(),
+            vec![(ModelRole::SpeechOutput, 0)],
+            "回落单槽只该保留主车道"
+        );
+    }
+
+    #[tokio::test]
+    async fn motion_generate_motion_on_tags_lane_and_job_id() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let lanes = Arc::new(Mutex::new(Vec::new()));
+        let spawner = Arc::new(LaneRecordingSpawner {
+            lanes: lanes.clone(),
+            sent: sent.clone(),
+        });
+        // 用统一回复帧的适配器；只要 header 就行（finish_motion 会报格式错，但不影响 header 记录）
+        let adapter = SubprocessAdapter::with_spawner(
+            cfg_all(0),
+            3,
+            Duration::from_secs(5),
+            spawner,
+        );
+        adapter.set_active_slots(2);
+        let _ = adapter
+            .generate_motion_on(1, "挥手", crate::protocol::Posture::Standing)
+            .await;
+        let headers = sent.lock().unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0]["op"], json!("generate_motion"));
+        assert_eq!(headers[0]["lane"], json!(1));
+        assert_eq!(headers[0]["jobId"], json!("l1-motion-0"));
+        assert_eq!(
+            lanes.lock().unwrap().as_slice(),
+            &[(ModelRole::Motion, 1)],
+            "动作按 lane 独立起通道"
+        );
     }
 }

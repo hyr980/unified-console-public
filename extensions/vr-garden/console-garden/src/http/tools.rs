@@ -383,6 +383,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         response,
         jobs,
         motion_to_generate,
+        motion_reuse,
         touch_target,
         card_outcome,
         card_start_wake,
@@ -442,6 +443,9 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         let mut seat_to_take: Option<String> = None;
         // 受理了但要在锁外派给模型的动作作业。
         let mut motion_to_generate: Vec<(crate::motion::MotionJob, Vec<String>)> = Vec::new();
+        // 2026-12-17：索引复用命中的动作（reply_id, character_id, 源资产 id）。
+        // 源资产是 BVH，必须锁外重定向成 rot-track 才能下发。
+        let mut motion_reuse: Vec<(Option<String>, String, String)> = Vec::new();
 
         // 2026-12-16：旧扁平路径（steps 为空）同样守「新一轮未带 lookAt 自动停掉旧注视」的规矩。
         // ⚠️ `garden_presence(enter/leave)` 也走这条旧路径（只有 interaction、steps 为空）；
@@ -742,19 +746,20 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 .unwrap_or_default();
             match crate::motion::MotionScheduler::plan(&prompt, posture, &candidates) {
                 crate::motion::MotionPlan::Reuse(entry) => {
+                    // 2026-12-17：索引里存的是源骨架包（MotionSource 的 BVH）。
+                    // 不能直接把源包 id 当目标轨道下发（Unity RotTrackClip 只认 rot-track）。
+                    // 重定向要读盘/写盘（要拿 store 锁），此刻本线程正持有两把锁，不能在锁内做；
+                    // 先登记到 motion_reuse，锁外统一重定向后再派 PlayMotion。
                     let id = next_command_id(&mut store, &run_id);
-                    commands.push((
-                        id.clone(),
-                        Some(reply_id.clone()),
-                        CommandBody::PlayMotion {
-                            character_id: req.character_id.clone(),
-                            motion_asset_id: entry.motion_asset_id.clone(),
-                        },
-                    ));
                     accepted.push(AcceptedAction {
                         request_id: id,
                         what: ActionKind::Motion,
                     });
+                    motion_reuse.push((
+                        Some(reply_id.clone()),
+                        req.character_id.clone(),
+                        entry.motion_asset_id.clone(),
+                    ));
                 }
                 crate::motion::MotionPlan::Generate { tags } => {
                     // 索引里没有，需要生成。
@@ -1306,6 +1311,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
             response,
             jobs,
             motion_to_generate,
+            motion_reuse,
             touch_target,
             card_outcome,
             card_start_wake,
@@ -1315,6 +1321,15 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
 
     // 动作作业派给模型：锁外做，因为生成是几十秒的活。
     dispatch_motion(st.clone(), run_id.clone(), motion_to_generate);
+
+    // 2026-12-17：索引复用的动作在这里按目标角色重定向成 rot-track 再下发 PlayMotion。
+    for (reply_id, character_id, source_asset_id) in motion_reuse {
+        let st3 = st.clone();
+        let run_id3 = run_id.clone();
+        tokio::spawn(async move {
+            deliver_reused_motion(st3, run_id3, reply_id, character_id, source_asset_id).await;
+        });
+    }
 
     // 2D 沙盘权威下，把文字发言同步送入听觉路由 + 上帝视角（锁外，避免持锁 await）。
     if let Some((speaker_id, text, origin)) = sandbox_speech {
@@ -1511,22 +1526,35 @@ fn dispatch_motion(
             // `mark_generated`（要求状态是 Generating）会静默返回 false，
             // 作业永远停在 Queued，播放指令也就永远发不出去——
             // 表现是「模型明明回了结果，Unity 却一条指令都没收到」。
-            {
+            let lane = {
                 let mut scenes = st2.scenes.lock().expect("scenes 锁");
+                let mut lane = 0u8;
                 if let Some(rt) = scenes.get_mut(&run_id2) {
                     rt.motion.mark_generating(&job.request_id);
+                    lane = lane_for_character(rt, &job.character_id);
                 }
-            }
-            match adapter2.generate_motion(&prompt, job.posture).await {
+                lane
+            };
+            match adapter2.generate_motion_on(lane, &prompt, job.posture).await {
                 crate::models::JobOutcome::Ok(m) => {
-                    // 先登记索引，再发指令。
-                    //
-                    // 架构稿那条：生成结果要先保存动作包、登记「提示词 / 包 ID /
-                    // 源骨架 / 起始姿势 / 时长」，之后同一个动作词才能复用。
-                    // 不登记的话每次都要重新生成——同一个摆手动作跑十遍就是十遍
-                    // GPU 扩散。
+                    // ① 源 BVH 落盘为 MotionSource + 登记动作索引（复用命中靠索引；它存的是源包）。
                     {
                         let store = st2.store.lock().expect("store 锁");
+                        let meta = crate::protocol::AssetMeta {
+                            asset_id: m.asset_id.clone(),
+                            kind: crate::protocol::AssetKind::MotionSource,
+                            bytes: m.bytes.len() as u64,
+                            scene_run_id: run_id2.clone(),
+                            allowed_characters: vec![],
+                            created_at: crate::protocol::now_rfc3339(),
+                        };
+                        if let Err(e) = store.put_asset(&meta, &m.bytes) {
+                            tracing::error!("动作包 {} 落盘失败：{e}", m.asset_id);
+                            drop(store);
+                            let reason = format!("源动作包 {} 落盘失败：{e}", m.asset_id);
+                            mark_motion_failed(&st2, &run_id2, &job.request_id, &reason);
+                            return;
+                        }
                         let entry = crate::protocol::MotionIndexEntry {
                             motion_asset_id: m.asset_id.clone(),
                             prompt: job.prompt.clone(),
@@ -1542,10 +1570,26 @@ fn dispatch_motion(
                             tracing::warn!("动作 {} 登记索引失败：{e}", m.asset_id);
                         }
                     }
+                    // ② 按角色重定向：BVH → rot-track v1（MotionTarget）。
+                    //    失败 ⇒ 作业标 Failed 并写清原因，不把源 BVH 当轨道下发。
+                    let target = match super::motion_delivery::retarget_for_character(
+                        &st2,
+                        &run_id2,
+                        &m.asset_id,
+                        &job.character_id,
+                    ) {
+                        Ok(t) => t,
+                        Err(reason) => {
+                            tracing::warn!("动作 {} 重定向失败：{reason}", m.asset_id);
+                            mark_motion_failed(&st2, &run_id2, &job.request_id, &reason);
+                            return;
+                        }
+                    };
+                    // ③ 推进作业状态并下发 PlayMotion（motionAssetId 指向目标 rot-track）。
                     let mut scenes = st2.scenes.lock().expect("scenes 锁");
                     if let Some(rt) = scenes.get_mut(&run_id2) {
                         rt.motion.mark_generated(&job.request_id, &m.asset_id);
-                        rt.motion.mark_retargeted(&job.request_id, &m.asset_id);
+                        rt.motion.mark_retargeted(&job.request_id, &target);
                         if let Some(cmd) = rt.motion.get(&job.request_id).and_then(|j| {
                             j.target_asset_id
                                 .clone()
@@ -1562,6 +1606,7 @@ fn dispatch_motion(
                                 reply_id: Some(request_id),
                                 time: crate::protocol::now_rfc3339(),
                                 body: CommandBody::PlayMotion {
+                                    gesture: None,
                                     character_id,
                                     motion_asset_id: asset,
                                 },
@@ -1578,6 +1623,62 @@ fn dispatch_motion(
     }
 }
 
+/// 索引复用命中的动作：按角色把源 BVH 重定向成 rot-track 后下发 PlayMotion。
+///
+/// 失败（角色无规格 / 重定向失败）⇒ 记日志，不伪造 done。复用路径原本没有作业状态机，
+/// 这里只尽力下发，失败了调用方看到的仍是 accepted 的指令 id——因此要把原因打到日志，
+/// 并在 `/v1/status` 的 motion 诊断里能看见（见 `god` 事件）。
+pub(super) async fn deliver_reused_motion(
+    st: Arc<AppState>,
+    run_id: String,
+    reply_id: Option<String>,
+    character_id: String,
+    source_asset_id: String,
+) {
+    let st2 = st.clone();
+    let run2 = run_id.clone();
+    let source2 = source_asset_id.clone();
+    let ch2 = character_id.clone();
+    let target = match tokio::task::spawn_blocking(move || {
+        super::motion_delivery::retarget_for_character(&st2, &run2, &source2, &ch2)
+    })
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(reason)) => {
+            tracing::warn!("复用的动作 {source_asset_id} 重定向失败（{character_id}）：{reason}");
+            st.god.push(
+                "motion",
+                format!("动作复用重定向失败（{character_id}）：{reason}"),
+                serde_json::json!({ "characterId": character_id, "sourceAssetId": source_asset_id, "reason": reason }),
+            );
+            return;
+        }
+        Err(e) => {
+            tracing::warn!("复用的动作 {source_asset_id} 重定向任务异常：{e}");
+            return;
+        }
+    };
+    let mut scenes = st.scenes.lock().expect("scenes 锁");
+    let Some(rt) = scenes.get_mut(&run_id) else {
+        return;
+    };
+    let id = match st.store.lock() {
+        Ok(mut store) => next_command_id(&mut store, &run_id),
+        Err(_) => format!("cmd-{}", uuid_like()),
+    };
+    rt.append_command(crate::protocol::SceneCommand {
+        id,
+        reply_id,
+        time: crate::protocol::now_rfc3339(),
+        body: CommandBody::PlayMotion {
+            gesture: None,
+            character_id,
+            motion_asset_id: target,
+        },
+    });
+}
+
 /// 把一条动作作业标成失败并记原因。
 fn mark_motion_failed(st: &Arc<AppState>, run_id: &str, request_id: &str, reason: &str) {
     tracing::warn!("动作作业 {request_id} 失败：{reason}");
@@ -1587,10 +1688,42 @@ fn mark_motion_failed(st: &Arc<AppState>, run_id: &str, request_id: &str, reason
     }
 }
 
+/// 2026-12-17：按角色给并发车道号（0 = 第一套生成核，1 = 第二套）。
+///
+/// 分配规则：当前场景在场角色（按 id 排序）里该角色的序号 % active_slots。
+/// - active_slots == 1 时恒返回 0（全部走主车道，退化成原来的串行）。
+/// - active_slots == 2 时两位在场角色各占一条车道，互不排队。
+/// - 不在场/找不到序号时，用 character_id 的稳定哈希兜底（仍为 0/1）。
+pub(super) fn lane_for_character(rt: &crate::http::state::SceneRuntime, character_id: &str) -> u8 {
+    if rt.active_slots < 2 {
+        return 0;
+    }
+    let mut present: Vec<&String> = rt
+        .scene
+        .present
+        .iter()
+        .filter(|(k, p)| **p && k.as_str() != "player")
+        .map(|(k, _)| k)
+        .collect();
+    present.sort();
+    if let Some(idx) = present.iter().position(|k| k.as_str() == character_id) {
+        return (idx % 2) as u8;
+    }
+    // 兜底：稳定哈希到 0/1（不依赖 Rust 的随机 HashMap 种子）。
+    let h = character_id
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    (h % 2) as u8
+}
+
 /// 锁外执行合成，把音频段回填进队列，再推进一次下发播放。
 ///
 /// 没有模型适配器时**什么都不做**：发言会停在 `Synthesizing`，
 /// 不会假装合成成功，也不会下发一条没有音频的播放指令。
+///
+/// 2026-12-17 并发模式：每位角色分到自己的车道（见 [`lane_for_character`]），
+/// 不同角色的合成彼此并发 await（各自 tokio::spawn），不再一人一句地排队。
+/// 同一条发言的多个 job 仍按原语义逐个处理。
 pub(super) async fn fill_response_with_synthesis(
     st: Arc<AppState>,
     run_id: String,
@@ -1607,93 +1740,131 @@ pub(super) async fn fill_response_with_synthesis(
         );
         return response;
     };
-    for job in jobs {
-        // 2026-12-17：按说话角色解析音色（VoiceStore 的 resolved 路径 + speed + volume），
-        // 一起交给 speech_output worker；以前只传一个 voiceId，worker 拿不到参考音色文件。
-        let voice_spec = {
-            let voices = st.voices.lock().unwrap_or_else(|p| p.into_inner());
-            let resolved = voices.resolve(&job.character_id);
-            crate::models::VoiceSpec {
-                voice_id: if resolved.voice_id.is_empty() {
-                    job.voice_id.clone()
-                } else {
-                    Some(resolved.voice_id.clone())
-                },
-                voice_path: if resolved.path.is_empty() {
-                    None
-                } else {
-                    Some(resolved.path.clone())
-                },
-                speed: resolved.speed,
-                volume: resolved.volume,
-            }
-        };
-        match adapter.synthesize_with_voice(&job.text, &voice_spec).await {
-            crate::models::JobOutcome::Ok(syn) => {
-                let mut scenes = st.scenes.lock().expect("scenes 锁");
-                let mut store = st.store.lock().expect("store 锁");
-                let Some(rt) = scenes.get_mut(&run_id) else {
-                    return response;
-                };
 
-                let mut chunks = Vec::new();
-                for (i, c) in syn.chunks.iter().enumerate() {
-                    let asset_id = safe_file_name(&format!("{}-chunk-{i}", job.reply_id));
-                    let meta = crate::protocol::AssetMeta {
-                        asset_id: asset_id.clone(),
-                        kind: crate::protocol::AssetKind::Speech,
-                        bytes: c.bytes.len() as u64,
-                        scene_run_id: run_id.clone(),
-                        allowed_characters: vec![],
-                        created_at: crate::protocol::now_rfc3339(),
-                    };
-                    if let Err(e) = store.put_asset(&meta, &c.bytes) {
-                        tracing::error!("音频段 {asset_id} 落盘失败：{e}");
-                        continue;
-                    }
-                    chunks.push(crate::protocol::AudioChunk {
-                        chunk_index: i as u32,
-                        asset_id,
-                        duration_ms: c.duration_ms,
-                    });
-                }
-
-                // 晚到保护：这期间可能已被取消。
-                if !crate::speech_pump::finish_synthesis(&mut rt.speech, &job.reply_id, chunks) {
-                    tracing::info!("发言 {} 已被取消，合成结果丢弃", job.reply_id);
-                    continue;
-                }
-                rt.pump_speech(&run_id, &mut store);
-            }
-            other => {
-                // 2026-12-17：若是「开关刚被关掉 / 模块已停用」（闸门拒绝），
-                // 这不是合成失败，属于优雅跳过：把发言留在队列里等重新打开，
-                // 不标失败、不刷错误日志。
-                if crate::models::subprocess::failure_kind(&other)
-                    == Some(crate::models::subprocess::FailureKind::Disabled)
-                {
-                    tracing::info!(
-                        "发言 {} 未合成：speechOutput 开关已关闭（优雅跳过，保留在队列）",
-                        job.reply_id
-                    );
-                    continue;
-                }
-                tracing::warn!(
-                    "发言 {} 合成失败（{:?}），本条标记失败",
-                    job.reply_id,
-                    other.error_code()
-                );
-                let mut scenes = st.scenes.lock().expect("scenes 锁");
-                let mut store = st.store.lock().expect("store 锁");
-                if let Some(rt) = scenes.get_mut(&run_id) {
-                    rt.speech.fail_synthesis(&job.reply_id, "合成失败");
-                    rt.pump_speech(&run_id, &mut store);
-                }
-            }
+    // 先给每条 job 定车道（读一次场景态即可，之后并发执行）。
+    let mut planned: Vec<(crate::speech_pump::SynthesisJob, u8)> = Vec::with_capacity(jobs.len());
+    {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        for job in jobs {
+            let lane = match scenes.get(&run_id) {
+                Some(rt) => lane_for_character(rt, &job.character_id),
+                None => 0,
+            };
+            planned.push((job, lane));
         }
     }
 
+    // 并发生成：每条 job 一个任务，各走自己的车道；全部收尾后返回。
+    let mut handles = Vec::with_capacity(planned.len());
+    for (job, lane) in planned {
+        let st_job = st.clone();
+        let run_id_job = run_id.clone();
+        let adapter_job = adapter.clone();
+        handles.push(tokio::spawn(async move {
+            synthesize_one_job(st_job, run_id_job, adapter_job, job, lane).await
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+
     response
+}
+
+/// 单条发言的合成 + 回填（并发任务体）。逻辑与原串行版一致，只多了 lane 参数。
+async fn synthesize_one_job(
+    st: Arc<AppState>,
+    run_id: String,
+    adapter: super::state::SharedAdapter,
+    job: crate::speech_pump::SynthesisJob,
+    lane: u8,
+) {
+    // 2026-12-17：按说话角色解析音色（VoiceStore 的 resolved 路径 + speed + volume），
+    // 一起交给 speech_output worker；以前只传一个 voiceId，worker 拿不到参考音色文件。
+    let voice_spec = {
+        let voices = st.voices.lock().unwrap_or_else(|p| p.into_inner());
+        let resolved = voices.resolve(&job.character_id);
+        crate::models::VoiceSpec {
+            voice_id: if resolved.voice_id.is_empty() {
+                job.voice_id.clone()
+            } else {
+                Some(resolved.voice_id.clone())
+            },
+            voice_path: if resolved.path.is_empty() {
+                None
+            } else {
+                Some(resolved.path.clone())
+            },
+            speed: resolved.speed,
+            volume: resolved.volume,
+        }
+    };
+    match adapter
+        .synthesize_with_voice_on(lane, &job.text, &voice_spec)
+        .await
+    {
+        crate::models::JobOutcome::Ok(syn) => {
+            let mut scenes = st.scenes.lock().expect("scenes 锁");
+            let mut store = st.store.lock().expect("store 锁");
+            let Some(rt) = scenes.get_mut(&run_id) else {
+                return;
+            };
+
+            let mut chunks = Vec::new();
+            for (i, c) in syn.chunks.iter().enumerate() {
+                let asset_id = safe_file_name(&format!("{}-chunk-{i}", job.reply_id));
+                let meta = crate::protocol::AssetMeta {
+                    asset_id: asset_id.clone(),
+                    kind: crate::protocol::AssetKind::Speech,
+                    bytes: c.bytes.len() as u64,
+                    scene_run_id: run_id.clone(),
+                    allowed_characters: vec![],
+                    created_at: crate::protocol::now_rfc3339(),
+                };
+                if let Err(e) = store.put_asset(&meta, &c.bytes) {
+                    tracing::error!("音频段 {asset_id} 落盘失败：{e}");
+                    continue;
+                }
+                chunks.push(crate::protocol::AudioChunk {
+                    chunk_index: i as u32,
+                    asset_id,
+                    duration_ms: c.duration_ms,
+                });
+            }
+
+            // 晚到保护：这期间可能已被取消。
+            if !crate::speech_pump::finish_synthesis(&mut rt.speech, &job.reply_id, chunks) {
+                tracing::info!("发言 {} 已被取消，合成结果丢弃", job.reply_id);
+                return;
+            }
+            rt.pump_speech(&run_id, &mut store);
+        }
+        other => {
+            // 2026-12-17：若是「开关刚被关掉 / 模块已停用」（闸门拒绝），
+            // 这不是合成失败，属于优雅跳过：把发言留在队列里等重新打开，
+            // 不标失败、不刷错误日志。
+            if crate::models::subprocess::failure_kind(&other)
+                == Some(crate::models::subprocess::FailureKind::Disabled)
+            {
+                tracing::info!(
+                    "发言 {} 未合成：speechOutput 开关已关闭（优雅跳过，保留在队列）",
+                    job.reply_id
+                );
+                return;
+            }
+            tracing::warn!(
+                "发言 {} 合成失败（{:?}），本条标记失败",
+                job.reply_id,
+                other.error_code()
+            );
+            let mut scenes = st.scenes.lock().expect("scenes 锁");
+            let mut store = st.store.lock().expect("store 锁");
+            if let Some(rt) = scenes.get_mut(&run_id) {
+                rt.speech.fail_synthesis(&job.reply_id, "合成失败");
+                rt.pump_speech(&run_id, &mut store);
+            }
+        }
+    }
 }
 
 /// 取下一个指令 ID。走持久化计数器，重启后不复用。

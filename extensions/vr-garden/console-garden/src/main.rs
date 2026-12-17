@@ -78,6 +78,34 @@ async fn main() -> std::process::ExitCode {
         }
     }
 
+    // ②b 动作重定向规格（2026-12-17）：`<data_dir>/retarget.json` 优先，其次扩展根下的
+    //     retarget.json。两份都没有 → 空表（动作生成后明确失败，不把 BVH 当 rot-track 下发）。
+    //     规格文件损坏时直接拒绝启动：带着坏规格跑，每一帧动作都是错的姿势。
+    let retarget_path = if cfg.data_dir.join("retarget.json").exists() {
+        cfg.data_dir.join("retarget.json")
+    } else {
+        ext_root.join("retarget.json")
+    };
+    let retarget = match console_garden::retarget::RetargetConfig::load(&retarget_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("重定向规格读取失败（{}）：{e}", retarget_path.display());
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if retarget.is_empty() {
+        tracing::warn!(
+            "没有动作重定向规格（{} 不存在或为空）：动作生成后会明确失败，不会把 BVH 当轨道下发",
+            retarget_path.display()
+        );
+    } else {
+        tracing::info!(
+            "动作重定向规格：{} 个角色（{}）",
+            retarget.characters.len(),
+            retarget_path.display()
+        );
+    }
+
     // ③ 库。
     let store = match Store::open(&cfg.data_dir) {
         Ok(s) => s,
@@ -171,6 +199,7 @@ async fn main() -> std::process::ExitCode {
         members: Mutex::new(console_garden::members::MemberStore::open(&cfg.data_dir)),
         step_ctx: Mutex::new(Default::default()),
         audio_dedup: Arc::new(console_garden::audio_dedup::AudioDedup::new()),
+        retarget,
     });
 
     tracing::info!(

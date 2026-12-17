@@ -230,6 +230,15 @@ fn garden_step_properties() -> Value {
         "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
         "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
         "motion": { "type": "string", "description": "动作描述：直接喂给本地 Kimodo-SOMA 的具体可见肢体动作（如「抬起右手挥手打招呼」）。花园先查动作索引，没有才生成" },
+        "gesture": {
+            "type": "object", "additionalProperties": false,
+            "description": "左右手独立手势。至少填一只手。relax 放松、open 张开、fist 握拳、point 伸食指、peace 比耶、thumbs_up 竖拇指。单独使用默认 1500ms，和 motion 同步时跟随动作时长。手臂方向由 motion 控制。",
+            "properties": {
+                "left": {"type":"string","enum":["relax","open","fist","point","peace","thumbs_up"]},
+                "right": {"type":"string","enum":["relax","open","fist","point","peace","thumbs_up"]},
+                "durationMs": {"type":"integer","minimum":250,"maximum":10000}
+            }
+        },
         "expression": {
             "type": "string",
             "description": "表情名（只能填枚举里的值）。可选：happy 开心 / angry 生气 / sad 难过 / surprised 惊讶 / relaxed 放松 / wink_left 左眼眨 / wink_right 右眼眨 / 白眼 / 发呆 / 嫌弃 / 得意 / 疑惑 / 无语 / reset。reset 复位表情（清除当前表情）；自然眨眼由 Unity 自动驱动，无需也不要手动填 blink。",

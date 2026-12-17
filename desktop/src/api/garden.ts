@@ -46,6 +46,8 @@ export interface GardenModelStatus {
   switch: boolean;
   configured: boolean;
   available: boolean;
+  /** 2026-12-17：已拉起的并行车道（0=主套；1=并发第二套生成核，懒拉起） */
+  lanes?: number[];
 }
 
 export interface GardenPresenceEntry {

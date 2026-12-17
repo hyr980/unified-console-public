@@ -445,6 +445,19 @@ fn garden_write_step(
         }
         body.insert("speech".into(), speech);
     }
+    if let Some(g) = obj.get("gesture") {
+        let valid = g.as_object().is_some_and(|o| {
+            (o.contains_key("left") || o.contains_key("right")) && o.iter().all(|(k,v)| match k.as_str() {
+                "left" | "right" => matches!(v.as_str(), Some("relax" | "open" | "fist" | "point" | "peace" | "thumbs_up")),
+                "durationMs" => v.as_u64().is_some_and(|ms| (250..=10000).contains(&ms)),
+                _ => false,
+            })
+        });
+        if !valid {
+            return Err(ToolErr::hard("bad-args", "gesture requires left/right hand pose and optional durationMs 250..10000"));
+        }
+        body.insert("gesture".into(), g.clone());
+    }
     if let Some(p) = str_of("motion") {
         body.insert("motion".into(), json!({ "prompt": p }));
     }
@@ -598,6 +611,7 @@ fn garden_write_step(
     let has_action = [
         "speech",
         "motion",
+        "gesture",
         "expression",
         "moveTo",
         "follow",
@@ -612,7 +626,7 @@ fn garden_write_step(
     if !has_action {
         return Err(ToolErr::hard(
             "bad-args",
-            format!("步骤 {step_index} 没有任何可执行的动作：至少给 text / motion / expression / moveTo / follow / lookAt / sit|stand|touch / stopSpeech / board / cardAction 之一（进/退场请用 garden_presence）"),
+            format!("步骤 {step_index} 没有任何可执行的动作：至少给 text / motion / gesture / expression / moveTo / follow / lookAt / sit|stand|touch / stopSpeech / board / cardAction 之一（进/退场请用 garden_presence）"),
         ));
     }
     Ok(Value::Object(body))
@@ -661,6 +675,7 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
     for legacy in [
         "text",
         "motion",
+        "gesture",
         "expression",
         "moveTo",
         "follow",
@@ -859,7 +874,7 @@ impl McpServer {
                 // 没见到 supervisor 的登记（MCP 单跑 / 控制面没起）：试缺省端口。
                 GardenState::Unknown
             },
-            port: Some(crate::garden::GARDEN_DEFAULT_PORT),
+            port: (!supervisor_seen || reported_running).then_some(crate::garden::GARDEN_DEFAULT_PORT),
             source: "default",
             workspace: ext_workspace,
         }
@@ -2444,5 +2459,15 @@ impl McpServer {
             }
             _ => Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}"))),
         }
+    }
+}
+
+#[test]
+fn gesture_step_validation() {
+    let g = json!({"left":"peace","right":"thumbs_up","durationMs":1200});
+    let step = garden_write_step(&json!({"gesture":g}), 0, "r", "r").ok().unwrap();
+    assert_eq!(step["gesture"],g);
+    for invalid in [json!({}),json!({"left":"oops"}),json!({"right":"fist","durationMs":0})] {
+        assert!(garden_write_step(&json!({"gesture":invalid}),0,"r","r").is_err());
     }
 }

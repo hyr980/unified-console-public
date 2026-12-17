@@ -27,6 +27,13 @@
 
 ## 开发中（main）· 2026-12-17
 
+### 三角色手指、脚趾和独立手势
+
+- 目标骨架和映射升级到 v2，轨道文件格式仍为 `rot-track` v1。大肥鱼由 20 根扩到 52 根，Codex 和猫猫由 19 根扩到 51 根。下文的 20/19 根测试记录对应第一版映射。
+- `garden_write.steps[].gesture` 支持左右手独立指定六种手型。纯手势无需动作模型。与新生成或复用的动作同一步时，手势和身体轨道一起下发。参见[参数与示例](extensions/vr-garden/README.md#左右手手势)。
+- 当控制面报告花园未启动且没有显式端口覆盖时，MCP 不再向默认端口上的其他实例发送请求。
+- 本轮测试通过 473 项花园后端测试和 38 项 MCP 测试。Unity 隔离预览验证了三角色绑定和手型复位。正式多人联调与 Quest 真机效果尚待验收。
+
 ### 花园语音接通与联调体验
 - **两个模型 Worker 落地**（`extensions/vr-garden/workers/`）：`speech_output/`（MOSS-TTS-Nano-100M-ONNX + MOSS-Audio-Tokenizer-Nano-ONNX，纯 CPU ONNX；参考音色 WAV→codec encode→prefill→逐帧采样→codec decode 出 48kHz 双声道 PCM16 WAV；支持 `voicePath`/`speed`(WSOLA)/`volume`）、`speech_input/`（SenseVoiceSmall INT8 via sherpa-onnx 转写 + emotion2vec_seed 情绪，CPU 同进程）。`console-garden` 启动时自动发现 worker 与权重（`src/models/discovery.rs`）；`switches` 运行期热生效，关掉即回收子进程；三模型默认仍全关。
 - **三角色语音下行/上行全链路**：`garden_write(text)` → TTS worker 合成 → 入 `assets` → 下发 `play_speech` → Unity 回报 `speech_progress completed` → 放行下一步。
@@ -36,6 +43,22 @@
 ### 上行收音：wav 内容去重 + Silero VAD 复核（2026-12-17）
 - `console-garden/src/audio_dedup.rs`（新，迁自旧 `vr-backend/src/hear.js`）：上行录音按 wav 字节内容 sha256 去重——TTL 190s（从完成时起算）、总条目 ≤64、处理中占位 ≤16（满了回 busy 由客户端重试，不退化成不去重）、pending grace 180s、owner token 防旧 owner 覆盖、失败不缓存、Drop 时放走等待者。接入 `http/asr.rs::transcribe_one`（命中复用 / 并发共用 / Busy 短等重入 ≤3 轮）；`models::Transcription` 加 `vad_skipped`。9 条单测 + 5 条集成测试（`tests/voice_input_dedup.rs`）。
 - `workers/speech_input` 加 Silero VAD 二次人声复核（规则同旧 `vad.js`：VAD 不可用放行；<0.1s 按能量 0.075 放行；人声 ≥0.25s 或 RMS ≥0.15 放行；模型 `GARDEN_MODELS_DIR/speech_input/vad/silero_vad.onnx`）；判非人声直接回 `vadSkipped:true, text:""` 不跑 ASR。
+
+### 并发模式（`concurrencyMode`）：生成核两份、编解码/编码器共用一份（2026-12-17）
+- **语义**：按老大定稿——生成核心权重两份（`speech_output` 的 MOSS-TTS 生成核 ×2；`motion` 的 Kimodo 扩散主干 ×2），编解码器/编码器共用一份（TTS 的 Audio-Tokenizer 一份；motion 的 Llama-3 Q4 文本编码器 llama-server 一份）。`speech_input` 始终单份。
+- **console-garden**：`SubprocessAdapter` 通道键由 `ModelRole` 扩为 `(ModelRole, lane)`；`ChannelSpawner::spawn_lane` 注入 `GARDEN_WORKER_LANE`；`ModelAdapter` 新增 `set_active_slots / lanes_status / synthesize_with_voice_on / generate_motion_on`；槽位回落（1）时 `release_extra_lanes` 回收 lane≥1；`AppState::sync_active_slots()` 接到 `set_switches` / `debug_presence` / `scene_events`（State 后锁外）/ `scene_connect`。`fill_response_with_synthesis` 改 per-job `tokio::spawn` 并发，`lane_for_character` 按在场 AI 字典序 `index % activeSlots`（<2 恒 0）；`dispatch_motion` / `dispatch_step_motion` 也走 `generate_motion_on(lane)`。`/v1/status` 的 `models[].lanes` 报已拉起车道。会话状态、语音请求头/响应头带 `lane`，jobId 形如 `l0-speech_output-N`。
+- **speech_output worker**：`MossCodec` 单例共享（Audio-Tokenizer encode+decode_full）；`MossTtsEngine(shared_codec=…)` 每 lane 只加载生成核（prefill / decode_step / local_fixed_sampled_frame）。主线程读帧、每请求 `threading.Thread`、按 `lane_lock` 并行（不同 lane 并行、同 lane 串行）、`write_lock` 串行化 stdout；`GARDEN_TTS_LANES` 默认 2。
+- **motion 接入**：新增 `workers/motion/worker.py`（Kimodo-SOMA-RP-v1.2 30 步扩散 → `motion_to_bvh` → SOMA77 BVH 字节；真跑用 `D:\AI\kimodo-bench\.venv` 的 CUDA torch + `D:\AI\kimodo-bench\repo` 的 kimodo 包；扩散权重用 vr-garden `models/motion`）。共享 Q4 编码器：lane=0 的 worker 首次需要时懒起唯一一份 `llama-cpu/llama-server.exe`（CPU，`-ngl 0`，端口 `GARDEN_Q4_PORT` 默认 18080）；lane=1 只做客户端连接；父进程（console-garden）被强杀时 watchdog 线程（Windows `OpenProcess`/`GetExitCodeProcess`）收掉 llama-server，避免 4.4GB 孤儿。`discovery.rs` 自动发现 motion（`motion_weights_ok` + `discover_kimodo_python`：`GARDEN_KIMODO_PYTHON` 或 `GARDEN_KIMODO_REPO` 父目录 `.venv`）；`GeneratedMotion` 新增 `bytes`，`parse_motion` 保留 BVH 载荷，`dispatch_motion`/`dispatch_step_motion` 落盘 `AssetKind::MotionSource`（Unity 拿 `play_motion` 去 `GET /v1/assets/{id}` 不再 404）。
+- **前端**：`GardenModelStatus.lanes`；`GardenRightColumn` 并发模式开关下新增实时槽位状态（「槽位：N 套 · 在场 AI M 位」+ 说明 + `slotReason`，`data-testid="concurrency-status"`）；`VrGardenPage` 透传 `presentAiCount / activeSlots / slotReason`。
+- **实测**：`cargo test` console-garden 453 passed / 0 failed（含 5 个新 lane 单测 + motion 权重发现单测）；Python 帧协议：单 lane TTS 2.46s，双 lane warm 并发 wall 6.63s vs 串行 8.66s；motion 真跑 1.3s 加载、编码 335ms + 扩散 1609ms + 导出 58ms、BVH 141342 B、峰值显存 1201.7 MB；隔离 e2e：2 位 AI 在场 `activeSlots=2`，TTS lanes `[1]`→`[0,1]`，motion lanes `[0,1]`（两套 worker 各一 PID，仅 1 个 llama-server），PlayMotion 资产 HTTP 200（141687 / 141211 B BVH），关 `concurrencyMode` 回收 lane1，离场回落 1；测试结束无 llama-server 残留。
+
+### 动作重定向：SOMA77 BVH → 目标骨架 `rot-track` v1（2026-12-17 下半场）
+- **问题**：此前 `dispatch_motion` / `dispatch_step_motion` 把 Kimodo 产出的 **SOMA77 BVH 源包** 直接当目标轨道下发（`PlayMotion.motionAssetId` 指向 `MotionSource`），而 Unity `RotTrackClip.Parse` 只认 `rot-track` v1（JSON 头 + float32 四元数），且 `IGardenMotionExecutor` 没有任何实现 —— 动作到不了角色身上。
+- **新增 `console-garden/src/retarget.rs`**（迁自旧 `pc-console/workers/bvh.py` + `worker.py::_retarget_reply`，同一公式与校验）：BVH 解析（HIERARCHY 树 / 每关节 CHANNELS 顺序 / OFFSET / MOTION 帧）、按关节自己声明的 CHANNELS 顺序组合局部旋转（不固定 XYZ）、`target_local = targetRest * (B * inv(sourceRest) * source_cur * inv(B))`、rot-track v1 编码（稳定字段序 JSON 头 + `dataOffset` 自稳定循环 + 帧优先 little-endian float32 XYZW）、规格加载/校验（`RetargetConfig::load`，缺文件=空表不报错，坏规格拒启动）。12 条单测。
+- **三角色规格 `extensions/vr-garden/retarget.json`**（`console-garden/retarget.json` 同副本）：`fish→vrm:deepseek` 20 骨、`codex→vrm:chatgpt` 19 骨、`antigravity→vrm:gemini` 19 骨；`jointMap` 用 SOMA77 源关节名 → Unity `HumanBodyBones`；`sourceRest` 全 identity（SOMA 标准 T-pose 实测全为恒等）；`targetRest` = 各模型 Unity 导入后实测 `humanDescription.skeleton` rest 局部旋转；`basis = inv(targetRest模型空间) * Bx(绕X180°)`（左右镜射的标准 T-pose 轴映射，数值验证：左臂绕 Z +45° 上台、右臂镜像、腿/头方向正确）。两模型没有 `UpperChest` 自动跳过该对映射。
+- **`console-garden/src/http/motion_delivery.rs`**（新）：`store_source_asset`（源 BVH 落 `MotionSource` + 索引）、`retarget_for_character`（按角色把源 BVH 重定向成 `MotionTarget`，`<源id>@<角色>@rtv<骨架版本>` 同名缓存命中不重算，读源/落盘都在短锁内）、`target_asset_id_for`。`AppState.retarget` 由 `main.rs` 从 `<data_dir>/retarget.json` 或扩展根 `retarget.json` 载入。
+- **接线**：`tools.rs`（单条 `/v1/write` 与 `steps` 共用）与 `steps.rs`（`dispatch_step_motion` / 复用分支）生成完成后先落源包再 `retarget_for_character`，`mark_retargeted` / `PlayMotion.motionAssetId` 都指向 **`MotionTarget` 目标包**；重定向失败（角色无规格、源包缺关节、规格非法）⇒ 作业 `Failed` + 原因，**不把 BVH 当轨道下发**（语音照常）。索引复用分支改为锁外 `deliver_reused_motion` / `dispatch_step_reused_motion`（重定向需再拿 store 锁，不能在持锁分支内做），steps 路径补占位 `(Motion, step_request_id)` 令牌到 PlayMotion 指令出闸替换，保序放行不变。
+- **实测**：`cargo test` console-garden 全量 **461 passed / 0 failed**（264 lib 含 12 retarget 单测 + 新增 `tests/motion_retarget.rs` 4 条：生成→目标包可下载且是合法 rot-track、按 targetRest 真改变旋转、无规格角色不下发、复用条目也重定向）；隔离 19536 真 Kimodo e2e：`PlayMotion.motionAssetId = kimodo-soma77-l0_motion_0@fish@rtv1`，`GET /v1/assets/...` 200、19763 B、`frameCount 60 / fps 30 / durationMs 2000 / dataOffset 563 / bytesPerJoint 16 / rootMotion in_place / jointOrderSemantics HumanBodyBones`，源包 141827 B 仍为 `MotionSource`。Unity `RotTrackClip.Parse` 实解三角色产物（fish 20/20、codex 19/19、antigravity 19/19 骨全绑定）。
 
 ### UC 0.1.3 审查修复（M1 / M2 / L1 / L2）
 - **M1 远程成员唤醒：删光目标后旧顶层 `to` 不再复活**：前端 `dotWakeTargets.ts`（新增纯逻辑）+ `client.ts` 读取 `raw.targets` 字段存在即多目标模式（`[]` 时不以顶层 `to` 复活 dot，旧配置无该字段时保留迁移）；写时删光目标 `to` 写空串。Rust `console-office::dot_wake::load_targets` 加 `has_targets_field` 判据。新增 2 条 Rust 测试 + 23 条 TS 断言。

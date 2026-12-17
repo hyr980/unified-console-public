@@ -247,6 +247,10 @@ pub async fn debug_presence(
                 rt.active_slots = plan.active_slots;
             }
         }
+        // 2026-12-17：把新槽位同步给适配器（lane1 放行 / 回收）。
+        if let Some(adapter) = st.adapter.as_ref() {
+            adapter.set_active_slots(plan.active_slots);
+        }
         (present_count, plan.active_slots, plan.reason.to_string())
     };
 

@@ -49,6 +49,10 @@ interface GardenRightColumnProps {
   gardenBindings: GardenBindingInfo[];
   switches: GardenSwitches | null;
   models: GardenModelStatus[];
+  /** 2026-12-17：并发槽位实时状态（来自 /v1/status） */
+  presentAiCount?: number;
+  activeSlots?: number;
+  slotReason?: string;
   voices: GardenVoicesResponse | null;
   extDetail: ExtensionDetail | null;
   serviceRunning: boolean;
@@ -81,6 +85,9 @@ export function GardenRightColumn({
   gardenBindings,
   switches,
   models,
+  presentAiCount,
+  activeSlots,
+  slotReason,
   voices,
   extDetail,
   serviceRunning,
@@ -608,6 +615,43 @@ export function GardenRightColumn({
                         })
                       }
                     />
+                  </div>
+                  {/* 2026-12-17：并发槽位实时状态 —— 开关开着也要 ≥2 位 AI 在场才会启用第二套生成核 */}
+                  <div
+                    data-testid="concurrency-status"
+                    className="vg-concurrency-status"
+                    style={{
+                      fontSize: 11.5,
+                      lineHeight: 1.45,
+                      color: 'var(--text-muted)',
+                      padding: '0 2px 2px',
+                    }}
+                  >
+                    <div>
+                      槽位：
+                      <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                        {activeSlots ?? 1}
+                      </span>{' '}
+                      套 · 在场 AI{' '}
+                      <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                        {presentAiCount ?? 0}
+                      </span>{' '}
+                      位
+                    </div>
+                    {(activeSlots ?? 1) >= 2 ? (
+                      <div>生成核 2 份（各角色并行说话）；编解码器共用 1 份。</div>
+                    ) : (
+                      <div>
+                        {switches?.concurrencyMode
+                          ? '≥2 位 AI 在场时启用第二套生成核；当前单套串行。'
+                          : '已关闭：所有角色共用 1 套生成核串行。'}
+                      </div>
+                    )}
+                    {slotReason ? (
+                      <div data-testid="concurrency-reason" style={{ opacity: 0.75 }}>
+                        {slotReason}
+                      </div>
+                    ) : null}
                   </div>
 
                   <div className="vg-switch-row">

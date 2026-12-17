@@ -145,7 +145,7 @@ extensions/vr-garden/
     - 不传 `fields`：一次返回默认全套**文本**现场——`nearby`（自己与在场的人：位置/朝向/姿态/距离）、`places`（`scene-map.json` 的 8 地标 + 16 功能区，不再空数组）、`seats`（30 个座位及占座状态）、`interactables`（座位 + 画板，不再空数组）、`history`（本角色可感知，默认 10 条）、`motion_index`、`board` 摘要、`cards`。
     - 传 `fields`：按需一次取回指定项（可多项）。`view`/`map`/`board` 的图放进 `payload.images.{view,map,board}`，MCP 自动抽成多块标准 `image` content；`payload.pending` 带地图摘要/取景指令 ID 等异步说明。
   - `garden_write({requestId?, steps:[Step…]})`：**有序步骤数组**（`WriteRequest.steps: Vec<WriteStep>`，旧扁平单步写法仍由后端兼容，但 MCP 只发 `steps` 形态）。
-    - 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。Step 字段：`text`/`to`/`voiceId`、`motion`、`expression`、`moveTo`、`follow`、`lookAt`、`sit`/`stand`/`touch`、`stopSpeech`、`board`、`cardAction`。
+    - 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。Step 字段：`text`/`to`/`voiceId`、`motion`、`gesture`、`expression`、`moveTo`、`follow`、`lookAt`、`sit`/`stand`/`touch`、`stopSpeech`、`board`、`cardAction`。
     - `text` 是直接喂本地 **MOSS-TTS** 的自然口语（不要 Markdown/舞台括号）；`motion` 是直接喂本地 **Kimodo-SOMA** 的具体可见肢体动作描述。
     - MCP 为每步填 `requestId`（第一步=顶层 `requestId`，其余带 `::stepN` 后缀）与 `replyId`（`<agentId>::<requestId>`）。
     - 回执 `WriteResponse.steps[]`：`{stepIndex, requestId, status: accepted|skipped|queued|failed|cancelled, skipped:[{item,reason}], accepted:[…], routedTo:[…], reason?}`。
@@ -162,6 +162,13 @@ extensions/vr-garden/
 - **成员卡 ↔ Unity 模型名**：`data/members.json`（`{ "members": { agentId: unityModel } }`，如 `fish→deepseek`、`codex→chatgpt`、`antigravity→gemini`，零硬编码）；`GET/POST /v1/config/members`（整体 `members` 替换或 `patch` 局部，空串=删除）；`/v1/scene/connect` 回包、`/v1/status`、`/v1/scene/commands` 回包均带 `modelNames`。
 
 ---
+
+### 4.2 动作轨道与手势
+
+- `console-garden` 将 Kimodo 的 SOMA77 BVH 按 `retarget.json` 转换为 Unity Humanoid 旋转轨道。扩展根目录与后端目录的规格应一致。更换映射后需更新目标骨架版本，防止沿用旧缓存。
+- `gesture` 可单独发送，也可与 `motion` 配合。独立手势使用 `play_gesture`，组合手势附在 `play_motion` 上。手型由 Unity 根据角色的 Avatar 绑定姿态计算。参见[手势枚举、时长与示例](../extensions/vr-garden/README.md#左右手手势)。
+- 更新时同步使用支持手势的 MCP、花园后端和 Unity 客户端。检查 MCP 的 `garden_write` 是否列出 `gesture`，再分别测试独立手势和带身体动作的手势。
+- 桌面端通过 `/v1/status` 显示在场人数、可用并发槽和启用原因。语音合成和动作生成按需启用第二个生成核心，各自共享编解码器或文本编码器。语音识别始终单实例。
 
 ## 5. UC 桌面端 2D 沙盘界面（`desktop/`）
 

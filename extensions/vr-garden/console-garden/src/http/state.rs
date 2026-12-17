@@ -103,6 +103,9 @@ pub struct AppState {
     /// 上行录音（wav 字节）的内容去重（2026-12-17：从旧 vr-backend/hear.js 迁来）。
     /// 跨重试、跨场景共享：同一份音频在窗口内重复到达直接复用第一次结果。
     pub audio_dedup: Arc<crate::audio_dedup::AudioDedup>,
+    /// 动作重定向规格（每角色一份：jointMap / sourceRest / targetRest / basis）。
+    /// 空表 = 没有任何角色可重定向，动作生成成功后要明确失败，不能把 BVH 源包当目标轨道下发。
+    pub retarget: crate::retarget::RetargetConfig,
 }
 
 impl AppState {
@@ -182,6 +185,28 @@ impl AppState {
     pub fn slot_plan(&self) -> crate::settings::SlotPlan {
         let mode = self.switches_now().concurrency_mode;
         crate::settings::plan_slots(self.present_ai_count(), mode)
+    }
+
+    /// 2026-12-17：把当前槽位方案同步给模型适配器 + 所有活跃场景实例。
+    ///
+    /// - `active_slots >= 2`：适配器放行 lane=1（第二套生成核），`speech_output` / `motion`
+    ///   的第二套在首次请求时懒拉起；`speech_input` 永远 lane 0。
+    /// - `active_slots == 1`：适配器回收所有 lane>=1 的通道（第二套生成核退出），
+    ///   所有合成/动作请求回到 lane 0。
+    ///
+    /// 调用时机：在场数变化（debug_presence / scene_events 的 State·presence 事件）、
+    /// 并发开关切换（set_switches）、新实例建立（scene_connect）。
+    pub fn sync_active_slots(&self) {
+        let plan = self.slot_plan();
+        {
+            let mut scenes = self.scenes.lock().expect("scenes 锁");
+            for rt in scenes.values_mut() {
+                rt.active_slots = plan.active_slots;
+            }
+        }
+        if let Some(adapter) = self.adapter.as_ref() {
+            adapter.set_active_slots(plan.active_slots);
+        }
     }
 }
 
@@ -600,7 +625,34 @@ pub fn test_state_with(
         members: Mutex::new(crate::members::MemberStore::open(dir)),
         step_ctx: Mutex::new(HashMap::new()),
         audio_dedup: Arc::new(crate::audio_dedup::AudioDedup::new()),
+        // 测试默认不加载真实规格：需要重定向链路的测试用 test_state_with_retarget。
+        retarget: crate::retarget::RetargetConfig::default(),
     })
+}
+
+/// 测试构造：带重定向规格（读自真实 `retarget.json` 或内联 JSON）。
+///
+/// 与 `state_with_roles` 同口径：注入 adapter 时顺手打开 motion 开关，
+/// 否则 `has_role` 判 false，动作会回「未接通」而不是走重定向链路。
+pub fn test_state_with_retarget(
+    data_dir: impl AsRef<std::path::Path>,
+    limits: crate::Limits,
+    adapter: Option<SharedAdapter>,
+    retarget: crate::retarget::RetargetConfig,
+) -> Arc<AppState> {
+    let st = test_state_with(data_dir, limits, adapter.clone());
+    if adapter.is_some() {
+        let _ = st.switch_store().patch(&crate::settings::SwitchPatch {
+            motion: Some(true),
+            ..Default::default()
+        });
+    }
+    // Arc 已构造完，独占时才能改字段；调用方刚建完，没人共享。
+    let mut owned = st;
+    Arc::get_mut(&mut owned)
+        .expect("刚建好没人共享")
+        .retarget = retarget;
+    owned
 }
 
 /// 一个不依赖具体数据库的查询参数。

@@ -133,10 +133,44 @@ def _wsola_time_stretch(x: np.ndarray, speed: float, sr: int) -> np.ndarray:
     return out[:target_len].astype(np.float32)
 
 
-class MossTtsEngine:
-    """一台常驻的 MOSS-TTS ONNX 推理引擎（CPU）。线程数固定，无 GPU 依赖。"""
+class MossCodec:
+    """共享的 Audio-Tokenizer 编解码器（encode + decode_full）。
 
-    def __init__(self, tts_dir: str, codec_dir: str, threads: int = 4, log=None):
+    2026-12-17 并发模式：多套生成核（每 lane 一份）共用这一份编解码器，
+    不再每套各加载一遍。只读会话、无状态，可被多线程同时调用。
+    """
+
+    def __init__(self, codec_dir: str, threads: int = 4, log=None):
+        self.codec_dir = os.path.abspath(codec_dir)
+        self.threads = max(1, int(threads))
+        self.log = log or (lambda *_a, **_k: None)
+        with open(os.path.join(self.codec_dir, "codec_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
+            self.meta = json.load(f)
+        c = self.meta["files"]
+        cc = lambda name: os.path.join(self.codec_dir, c[name])
+        t0 = time.time()
+        self.encode = self._session(cc("encode"))
+        self.decode = self._session(cc("decode_full"))
+        self.log(f"MOSS codec sessions loaded in {time.time() - t0:.2f}s (threads={self.threads})")
+
+    def _session(self, path: str):
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = self.threads
+        so.inter_op_num_threads = 1
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.log_severity_level = 3
+        return ort.InferenceSession(path, sess_options=so, providers=["CPUExecutionProvider"])
+
+
+class MossTtsEngine:
+    """一台常驻的 MOSS-TTS ONNX 推理引擎（CPU）。线程数固定，无 GPU 依赖。
+
+    2026-12-17：可选 `shared_codec`（[`MossCodec`]）。传入时本实例只加载
+    「生成核」（prefill / decode_step / local_fixed_sampled_frame），编解码
+    （encode / decode_full）复用共享那一份 —— 并发模式下两套生成核共用一套编解码器。
+    """
+
+    def __init__(self, tts_dir: str, codec_dir: str, threads: int = 4, log=None, shared_codec: MossCodec | None = None):
         self.tts_dir = os.path.abspath(tts_dir)
         self.codec_dir = os.path.abspath(codec_dir)
         self.threads = max(1, int(threads))
@@ -145,8 +179,13 @@ class MossTtsEngine:
             self.manifest = json.load(f)
         with open(os.path.join(self.tts_dir, "tts_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
             self.tts_meta = json.load(f)
-        with open(os.path.join(self.codec_dir, "codec_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
-            self.codec_meta = json.load(f)
+        if shared_codec is not None:
+            self.codec_meta = shared_codec.meta
+            self._codec = shared_codec
+        else:
+            with open(os.path.join(self.codec_dir, "codec_browser_onnx_meta.json"), "r", encoding="utf-8") as f:
+                self.codec_meta = json.load(f)
+            self._codec = None
         self.cfg = self.manifest["tts_config"]
         self.defaults = dict(self.manifest["generation_defaults"])
         self.rng = np.random.default_rng(1234)
@@ -173,12 +212,19 @@ class MossTtsEngine:
         c = self.codec_meta["files"]
         cc = lambda name: os.path.join(self.codec_dir, c[name])
         t0 = time.time()
+        # 生成核（每套各自加载一份）
         self._sessions["prefill"] = self._session(t("prefill"))
         self._sessions["decode"] = self._session(t("decode_step"))
         self._sessions["local_fixed_sampled_frame"] = self._session(t("local_fixed_sampled_frame"))
-        self._sessions["codec_encode"] = self._session(cc("encode"))
-        self._sessions["codec_decode"] = self._session(cc("decode_full"))
-        self.log(f"MOSS ONNX sessions loaded in {time.time() - t0:.2f}s (threads={self.threads})")
+        if self._codec is not None:
+            # 并发模式：编解码器共用一份（不在这里加载第二次）
+            self._sessions["codec_encode"] = self._codec.encode
+            self._sessions["codec_decode"] = self._codec.decode
+            self.log(f"MOSS gen-core sessions loaded in {time.time() - t0:.2f}s (threads={self.threads}, codec=shared)")
+        else:
+            self._sessions["codec_encode"] = self._session(cc("encode"))
+            self._sessions["codec_decode"] = self._session(cc("decode_full"))
+            self.log(f"MOSS ONNX sessions loaded in {time.time() - t0:.2f}s (threads={self.threads})")
 
     # ── 文本 ────────────────────────────────────────────────────────────
     def encode_text(self, text: str):

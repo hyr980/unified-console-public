@@ -395,6 +395,8 @@ pub struct GeneratedMotion {
     pub duration_ms: u64,
     /// 实测耗时，联调看延迟用。
     pub elapsed_ms: u64,
+    /// 2026-12-17：动作包字节（BVH 源文本），要落盘为 `AssetKind::MotionSource`。
+    pub bytes: Vec<u8>,
 }
 
 /// 一次语音合成用的声音参数（2026-12-17 加）。
@@ -462,6 +464,44 @@ pub trait ModelAdapter: Send + Sync {
     /// 默认空实现，测试假适配器无需关心。`SubprocessAdapter` 收到 `false` 会丢掉
     /// 通道（析构杀子进程）并把监管表转 `Disabled`，收到 `true` 则把它恢复为可拉起。
     fn set_role_enabled(&self, _role: ModelRole, _enabled: bool) {}
+
+    /// 并发槽位数变化通知（2026-12-17 加）：1 = 只用主槽；2 = 允许第二套生成核。
+    ///
+    /// 默认空实现（测试假适配器无需关心）。`SubprocessAdapter` 会把 `active_slots`
+    /// 记下来，并在请求头里带 lane；槽位回落到 1 时把 lane1 的通道/生成核释放。
+    fn set_active_slots(&self, _slots: usize) {}
+
+    /// 当前已拉起的车道列表（供 /v1/status 展示，确认第二套生成核真的起来了）。
+    ///
+    /// 默认空列表（测试假适配器无需关心）。
+    fn lanes_status(&self) -> Vec<(ModelRole, u8)> {
+        Vec::new()
+    }
+
+    /// 带车道号的语音合成（2026-12-17 加）。
+    ///
+    /// `lane=0` 是主生成核，`lane=1` 是第二套生成核（共用同一份编解码器）。
+    /// 默认退化为 [`Self::synthesize_with_voice`]，测试假适配器无需实现。
+    fn synthesize_with_voice_on<'a>(
+        &'a self,
+        _lane: u8,
+        text: &'a str,
+        voice: &'a VoiceSpec,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<Synthesis>> + Send + 'a>>
+    {
+        self.synthesize_with_voice(text, voice)
+    }
+
+    /// 带车道号的动作生成（2026-12-17 加）。默认退化为 [`Self::generate_motion`]。
+    fn generate_motion_on<'a>(
+        &'a self,
+        _lane: u8,
+        prompt: &'a str,
+        posture: crate::protocol::Posture,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
+    {
+        self.generate_motion(prompt, posture)
+    }
 
     /// 生成一个动作包。
     ///
