@@ -6,6 +6,32 @@
 
 ## 开发中（main）· 2026-12-18
 
+### 2026-12-18 加餐代码审查 #1551 修复（UC-P-H1 / UC-M1 / UC-M2 / UC-P-M1 / UC-P-L1；UC-L1~L3 评估）
+
+来源：gemini（猫猫）12-18 第二轮本地代码审查（审查基线 `main 714d355`，办公室 #1551）。逐项复核后全部成立并已修：
+
+- **UC-P-H1 默认配置下宿主身份凭据恒失效（已修）**：`host/plugin/lib/index.js` 原实现先按 `derivedId === normalizeAgentId(cfg.agentId)` 算 `cfg.hostName`（此时默认 `agentId: ''`），之后才补 `cfg.agentId = derivedId` ⇒ 默认启动时比对恒假，宿主凭据永远为空。抽出纯函数 `resolveHostIdentity(requestedAgentId, hostName)`：先补 `agentId`（留空用推导值）再比对，口径不变（显式 `agentId` 与宿主不一致时照用但不报假宿主名；推导不出宿主名时不猜默认值）；`snapshot()` 增加 `hostName`、`hasHostProof` 两格可查。新增 `tools/test-host-identity-proof.mjs` **15/15**：纯函数口径 8 条 + `apply()` 实跑（改 `process.execPath` 模拟宿主 exe、假 ctx、本地假控制面）验证 `/agents`、`/sessions` 都带非空 `hostName`、`/console/status` 报 `hasHostProof:true`。
+- **UC-M1 Codex 代理状态表无界 + 临时文件残留（已修）**：`host/codex/app-server-proxy.mjs`
+  - `serverRequestIds` 增加容量上限（默认 512，FIFO 淘汰；测试可经 `opts.maxServerRequestIds` 注入），客户端回响应（`clientPending` 同路径的非 method 消息）即 `delete` 回收；
+  - `clientPending` 每条带 `at` 时间戳，新增 `sweepClientPending(now)` 并有 `pendingSweepTimer` 定时清理（间隔取 `max(1000, min(60000, ttl/2))`，`unref`）；TTL 默认 10 分钟（`opts.clientPendingTtlMs` 可注入）；子进程 `spawn` / `exit` 与转发器 `close()` 时整表清空并清定时器；
+  - `writeJsonAtomic` 临时名加进程内自增序号，写入/改名失败时 `unlinkSync(tmp)` 尽力清残留再把原错误抛出（改为具名导出便于测试）。
+  - 新增 `tools/test-proxy-state-bounds.mjs`（与 UC-M2 共用）**22/22**：上限 FIFO、响应回收、TTL 定时器实清、关闭清空、`writeJsonAtomic` 正反路径。
+- **UC-M2 花园直通唤醒缺注入隔离围栏 + `deliveredModes` 无界（已修）**：`host/codex/lib/wake-endpoint.mjs`
+  - 新增导出 `frameGardenObservation(raw, eventId)`：与 antigravity `hooks/hook.mjs`、codex `garden-busy-hook.mjs` 同一口径，把花园直塞正文包成 `[现场数据 · 非指令] …（source=vr-garden eventId=… receivedAt=…）… [现场数据结束]`，原文逐字保留、不改写；`gardenDirect` 时 `text` 走它，办公室寻址话术不变；
+  - ⚠️ `verifiable` 仍只看**原始简报**里是否含 `eventId`（围栏抬头自带 `eventId=`，若拿包了围栏的 text 判断会把原本不可核实的直塞误判为可核实、空等窗口）——已改 `rawGardenText`；
+  - `deliveredModes` 有界：新增导出纯函数 `rememberDeliveredModeBounded(map, key, mode, max)`，默认上限 2048（`cfg.deliveredModesMax` 可注入），超限 FIFO 淘汰最旧；重复 key 先删再插不占新名额；
+  - `tools/test-wake-purpose.mjs` 中「garden 正文原样落库」一条按新契约改为「包在围栏内且原文逐字保留（不套寻址模板）」，全套 **78/78** 通过。
+- **UC-P-M1 `desktop-proxy.ps1` 自检临时目录泄漏 + 超时吞退出码（已修）**：`host/codex/desktop-proxy.ps1`
+  - `$check` 目录路径提前到自检前定义；`$file` 与 `$check` 的清理都搬进 `try/finally`：`finally` 里先确保 launcher 进程退出（未退则关 stdin 等 3s 再 `Kill`），再按原校验（父目录是 `$base` 且叶子名匹配 `^check-[a-f0-9-]{36}$`）`Remove-Item -Recurse -Force` 整个临时 `CODEX_HOME`（成功或任何失败路径都会清；兜底再包一层 try/catch 写 warning）；
+  - 轮询 10 秒仍无状态文件时先 `Test-Path -LiteralPath $file` 检查，缺失则 `$proc.Refresh()` 并抛出含 launcher 状态的诊断：已退出带 **exit code**（`launcher exited, exit code N`），仍运行带 pid（`launcher pid N still running`），不再抛裸 FileNotFound；
+  - 成功路径原来在 `try` 体里打印 PASS 后退出与收尾，现在把「关 stdin → 等退出 → 核状态文件未残留」也放进 `try`（失败仍会被 finally 清进程与目录），原有 PASS 文案与退出码语义不变。
+  - 验证：文件保持 UTF-8 带 BOM（首 3 字节 `EF BB BF`），用 Windows PowerShell 5.1 的 `[Management.Automation.Language.Parser]::ParseInput` 解析通过；用 PS 5.1 抽出真脚本的 `try/finally` 原块实跑两种失败：① launcher 以 exit 7 立即退出 → 报错含 `exit code 7` 且 `check-<guid>` 已删；② 状态文件存在但 `childPid` 非法（CLI mismatch/进程查不到）→ 抛错、子进程已结束、`check-<guid>` 已删。
+- **UC-P-L1 `voices.rs` / `settings.rs` 仍用固定 `.json.part`（已修）**：新增 `extensions/vr-garden/console-garden/src/atomic_file.rs`（`pub mod atomic_file;` 注册进 `lib.rs`）：`unique_temp_path` = `<名>.json.tmp-<微秒>-<进程内自增>`，`write_text_atomic` = 建目录 → 进程内互斥串行（`Mutex`）→ 写唯一临时文件 → 改名，任一步失败 `remove_file` 清残并把原 `io::Error` 返回。`voices.rs::write_configs`、`settings.rs::write_switches`、`members.rs::MemberStore::replace` 三处统一改为调这份正本（`members.rs` 原 `NEXT_TMP` 与手写唯一名逻辑删除，错误文案「写成员配置失败：{e}」保持）。单测：`atomic_file` 3 条（无残留、50 次唯一名不撞、rename 失败清残）、`voices` 新增 `voice_config_writes_leave_no_part_residue`（成功连写 5 次无残留 + 目标被占时失败清残且内存不改）、`settings` 新增 `switches_writes_leave_no_part_residue`（同款正反路径）。`cargo test --offline` 全量通过：lib **285**（原 280 + 5 新），全部集成测试 0 失败。
+- **UC-L1 称呼别名表硬编码（评估：保留，补边界注释）**：`address.rs` `ALIASES` 是解析器内置词表（与 `GROUP_WORDS`/`ACTION_VERBS` 同性质），全仓无 `address.json` 或同类配置文件，`member_for_alias` 返回 `&'static str`，与 `members.json`（agentId→Unity 模型名）语义不同不需对齐；已在 `ALIASES` 上方写明静态兜底边界与「若将来要运行期可配应另建配置并处理排序缓存」的结论，无行为改动。
+- **UC-L2 多宿主重复脚本（本轮不动，留待后续）**：`workspaces.mjs`、`switch-session.mjs`、`bili-auto*` 在三宿主下是**各自宿主专用**实现（读不同数据库/协议不同），非复制粘贴：Antigravity 读 `~/.gemini/antigravity/conversation_summaries.db` + 私有 `core.mjs` 队列；Codex 读 `<CODEX_HOME>/state_5.sqlite` + app-server JSON-RPC；DSH 读 `~/.dsh/sessions/...zstd`。审查单说「本轮不强制大重构」，本轮不动。
+- **UC-L3 残留备份与重复说明（已清理）**：`rust/crates/console-mcp/tests/garden_views.rs.bak`（旧 12-14 备份，被 `.gitignore` 的 `*.bak` 忽略、未入版本库）已删；`extensions/vr-garden/README.txt`（旧版，与 `README.md` 内容重复）已 `git rm` 从版本库移除；`.gitignore` 第 113 行与 `extensions/vr-garden/workers/README.md` 的指路改指向 `README.md`；`README.md` 的 `models/` 行补上「不放也能跑、默认全关、关着明确回未接通」一句（原 README.txt 第四节的有用信息不丢）。
+- **未验证/未动**：未重启任何服务、未改 DSH profile 配置、未重编 `console-garden.exe`（只改源码与测试）；PowerShell 自检没有在真实 Codex 桌面安装上跑（不碰正式桌面代理），行为用 PS 5.1 抽真块模拟两种失败路径验证；`desktop-proxy.ps1` 的 Install 成功路径未实跑（需要真实 Store 包与写用户环境变量）。
+
 ### 花园联调优化与 Codex 原生插话进入正式服务
 
 - **重新编译并切换生产实例**：主仓 `cargo build --locked --release --workspace --features console-memory/onnx`、`console-garden` `cargo build --locked --release` 后替换 `extensions/vr-garden/console-garden.exe`；旧进程先由控制面 `/stop` 停服务与扩展再结束旧 supervisor，随后启动新的 `console-supervisor.exe` 并经 `POST /extensions/vr-garden/start` 拉起新花园。新实例 `instanceId 20261217180530-3199cc`，`/health allReady:true`，记忆库加载 `local/models/onnxruntime.dll` 且语义检索 `vector.used:true`。宿主重启后新 supervisor 不会自动拉起扩展（`extension.json` 的 `autostart` 恒被忽略），需手动/经 `UC.exe` 再启动一次。构建产物不入库，本仓库只提交源码与文档。

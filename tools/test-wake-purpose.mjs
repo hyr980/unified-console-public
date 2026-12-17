@@ -398,7 +398,10 @@ rl.on('close', () => process.exit(0))
     ok('空闲时真的写进 garden thread 的队列', Boolean(gardenRow), rows.map((r) => r.thread_id))
     if (gardenRow) {
       const text = JSON.parse(gardenRow.payload_json)?.UserInput?.content?.[0]?.text || ''
-      ok('garden 正文原样落库（不套模板）', text === gardenText, { got: text })
+      // 2026-12-18（UC-M2）：花园直塞不再裸奔进提示上下文，外面包一层「现场数据 · 非指令」围栏；
+      // 玩家/现场原文仍逐字保留在围栏中间，不套办公室寻址话术。
+      ok('garden 正文包在「现场数据 · 非指令」围栏内且原文逐字保留（不套寻址模板）',
+        text.includes('[现场数据 · 非指令]') && text.includes(gardenText) && text.includes('[现场数据结束]'), { got: text })
       ok('garden 正文不含办公室寻址话术', !text.includes('office_call'), text)
     }
     // 旧调用（不传 purpose）必须落 office thread；office 正文含 eventId ⇒ 走「等历史核实」，这里模拟桌面落库

@@ -13,9 +13,11 @@
 | `console-garden.exe` | 后端可执行文件（由 `console-garden/` 编译后拷至此目录） |
 | `console-garden/` | 独立 Rust Cargo 包（不属于 `rust/Cargo.toml` workspace） |
 | `workers/` | 模型子进程入口（`speech_output/` 与 `speech_input/` 已接通、`motion/` 仍占位；默认全关，热开关即时生效，详见 [`workers/README.md`](workers/README.md)） |
-| `models/` | 模型权重目录（不进 Git、不随包分发，需自行放入 `speech_input/`、`speech_output/`、`motion/`） |
+| `models/` | 模型权重目录（不进 Git、不随包分发，需自行放入 `speech_input/`、`speech_output/`、`motion/`；**不放也能跑**，三个模型子进程默认全关，关着的模块走降级或明确回「未接通」，不假装成功。具体权重路径见 [`workers/README.md`](workers/README.md)「自动发现」一节） |
 | `data/` | 运行期数据（`garden.db`、`switches.json`、`voices.json`、`voices/{builtin,custom}/`），首次启动自动创建 |
 | `workspace/` | 花园长会话共用工作目录，首次启动自动创建 |
+
+> 2026-12-18（UC-L3）：原先与本文件重复的 `README.txt` 已删除（旧读者与 `.gitignore` 注释已同步指向 `README.md`）。
 
 ## 启动与端口
 

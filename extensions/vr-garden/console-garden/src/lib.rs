@@ -32,6 +32,7 @@
 //!   扁平读写端点 **保留**（供 console-mcp 的 `garden_read` / `garden_write`）。
 //! - 四个运行时开关可查可切可持久化（见 [`settings`]）。
 
+pub mod atomic_file;
 pub mod audio_dedup;
 pub mod auth;
 pub mod brake;

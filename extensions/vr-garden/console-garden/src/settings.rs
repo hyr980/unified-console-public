@@ -467,21 +467,16 @@ fn repair_loaded(mut s: Switches, path: &Path) -> Switches {
     s
 }
 
-/// 原子写开关文件：先写临时文件再改名。
+/// 原子写开关文件（2026-12-18 UC-P-L1：改用共享正本 `atomic_file::write_text_atomic`：
+/// 唯一临时文件 + 失败清理，与 `members.rs` / `voices.rs` 同口径）。
 ///
 /// 直接 `write` 到目标文件的话，写到一半断电会留下半截 JSON；
 /// 下次启动读不出来就回默认值，用户的开关全丢——而且这个过程**不报错**。
 fn write_switches(path: &Path, s: &Switches) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut text = serde_json::to_string_pretty(s)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     text.push('\n');
-    let tmp = path.with_extension("json.part");
-    std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::atomic_file::write_text_atomic(path, &text)
 }
 
 #[cfg(test)]
@@ -948,5 +943,41 @@ mod tests {
         // 反序列化回去必须一模一样
         let back: Switches = serde_json::from_value(v).unwrap();
         assert_eq!(back, s);
+    }
+
+    /// 2026-12-18（UC-P-L1）：落盘不再留 `switches.json.part`；失败时清理临时文件且内存不改。
+    #[test]
+    fn switches_writes_leave_no_part_residue() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = SwitchStore::open(tmp.path());
+        let mut p = SwitchPatch::default();
+        p.speech_output = Some(true);
+        store.patch(&p).unwrap();
+        let mut p2 = SwitchPatch::default();
+        p2.random_wake = Some(true);
+        store.patch(&p2).unwrap();
+        let names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec![SWITCHES_FILE.to_string()], "不应残留 .part/.tmp：{names:?}");
+
+        // 失败路径：switches.json 占成非空目录 ⇒ rename 失败，临时文件被清理、内存不变。
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let target = tmp2.path().join(SWITCHES_FILE);
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("blocker"), b"x").unwrap();
+        let mut store2 = SwitchStore::open(tmp2.path());
+        let before = store2.get();
+        let mut p3 = SwitchPatch::default();
+        p3.speech_output = Some(true);
+        let err = store2.patch(&p3).expect_err("rename 应失败");
+        assert!(err.contains("开关落盘失败"), "错误应说明落盘失败：{err}");
+        let leftovers: Vec<String> = std::fs::read_dir(tmp2.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(leftovers, vec![SWITCHES_FILE.to_string()], "失败后不应残留临时文件：{leftovers:?}");
+        assert_eq!(store2.get(), before, "落盘失败时内存开关不应变");
     }
 }

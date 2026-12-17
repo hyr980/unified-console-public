@@ -44,7 +44,8 @@ if(!(Test-Path $exe)){
 }
 Copy-Item $proxy "$dir\app-server-proxy.mjs" -Force
 Set-Content "$dir\node.txt" $NodePath -Encoding UTF8
-$env:CODEX_HOME=Join-Path $base ('check-'+[guid]::NewGuid())
+$check=Join-Path $base ('check-'+[guid]::NewGuid())
+$env:CODEX_HOME=$check
 New-Item $env:CODEX_HOME -ItemType Directory | Out-Null
 $env:UC_CODEX_PROXY_STATE_DIR="$env:CODEX_HOME\unified-console-state"
 $env:CODEX_CLI_PATH=$exe
@@ -57,10 +58,15 @@ $real=Join-Path $pkg.InstallLocation "app\resources\codex.exe"
  $info.RedirectStandardOutput=$true
  $info.CreateNoWindow=$true
  $proc=[Diagnostics.Process]::Start($info)
+ $file="$env:UC_CODEX_PROXY_STATE_DIR\app-server-proxy.json"
  try {
-  $file="$env:UC_CODEX_PROXY_STATE_DIR\app-server-proxy.json"
-  for($i=0;$i -lt 100 -and !(Test-Path $file) -and !$proc.HasExited;$i++){Start-Sleep -Milliseconds 100}
-  $state=Get-Content $file -Raw | ConvertFrom-Json
+  for($i=0;$i -lt 100 -and !(Test-Path -LiteralPath $file) -and !$proc.HasExited;$i++){Start-Sleep -Milliseconds 100}
+  if(!(Test-Path -LiteralPath $file)){
+   $proc.Refresh()
+   if($proc.HasExited){$why="launcher exited, exit code $($proc.ExitCode)"}else{$why="launcher pid $($proc.Id) still running"}
+   throw "Self-check failed: state file not created within 10s ($why); expected $file"
+  }
+  $state=Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
   if((Get-Process -Id $state.childPid).Path -ne $real){throw 'CLI mismatch'}
   $status=Invoke-RestMethod "http://127.0.0.1:$($state.port)/status" -Headers @{'x-uc-proxy-token'=$state.token} -TimeoutSec 4 -MaximumRedirection 0
   if(!$status.ok){throw 'Status failed'}
@@ -68,17 +74,23 @@ $real=Join-Path $pkg.InstallLocation "app\resources\codex.exe"
   $line=$proc.StandardOutput.ReadLineAsync()
   if(!$line.Wait(8000) -or !($line.Result | ConvertFrom-Json).result){throw 'Initialize failed'}
   "PASS status + initialize $real"
- } finally {
   $proc.StandardInput.Close()
   if(!$proc.WaitForExit(8000)){throw 'Shutdown timeout'}
-  if(Test-Path $file){throw 'State file left behind'}
+  if(Test-Path -LiteralPath $file){throw 'State file left behind'}
   'PASS shutdown'
+ } finally {
+  # Ensure the launcher process is gone even when the body threw before graceful shutdown.
+  try { if(!$proc.HasExited){ $proc.StandardInput.Close(); if(!$proc.WaitForExit(3000)){ $proc.Kill(); [void]$proc.WaitForExit(3000) } } } catch {}
+  # Always remove the temporary check-<guid> CODEX_HOME (success or failure).
+  try {
+   if(Test-Path -LiteralPath $check){
+    $resolved=(Resolve-Path -LiteralPath $check).Path
+    if((Split-Path $resolved) -eq $base -and (Split-Path $resolved -Leaf) -match '^check-[a-f0-9-]{36}$'){
+     Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+   }
+  } catch { Write-Warning ("Failed to remove self-check temp dir " + $check + ": " + $_.Exception.Message) }
  }
-
-$check=(Resolve-Path $env:CODEX_HOME).Path
-if((Split-Path $check) -eq $base -and (Split-Path $check -Leaf) -match '^check-[a-f0-9-]{36}$'){
- Remove-Item -LiteralPath $check -Recurse -Force
-}
 if($Action -eq 'Install'){
  Copy-Item $PSCommandPath "$base\desktop-proxy.ps1" -Force
  $link=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'Codex 无代理启动.lnk'))

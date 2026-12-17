@@ -382,18 +382,15 @@ impl VoiceStore {
     }
 }
 
-/// 原子写配置：先写临时文件再改名（跟 `switches.json` 同一套做法）。
+/// 原子写配置：唯一临时文件 + 失败清理（正本 `crate::atomic_file::write_text_atomic`）。
+///
+/// 2026-12-18（UC-P-L1）：原来固定 `voices.json.part`，并发写互相踩、rename 失败还留残渣；
+/// 现在与 `members.rs` 同口径。
 fn write_configs(path: &Path, m: &BTreeMap<String, VoiceConfig>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut text = serde_json::to_string_pretty(m)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     text.push('\n');
-    let tmp = path.with_extension("json.part");
-    std::fs::write(&tmp, text.as_bytes())?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::atomic_file::write_text_atomic(path, &text)
 }
 
 #[cfg(test)]
@@ -681,5 +678,54 @@ mod tests {
             .unwrap();
         assert_eq!(store.resolve("fish").voice_id, "a");
         assert_eq!(store.resolve("cat").voice_id, "b");
+    }
+
+    /// 2026-12-18（UC-P-L1）：落盘不再留 `voices.json.part`；失败时也不残留临时文件。
+    #[test]
+    fn voice_config_writes_leave_no_part_residue() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = VoiceStore::open(tmp.path());
+        for i in 0..5 {
+            store
+                .set_config(
+                    "fish",
+                    VoiceConfig {
+                        voice_id: format!("v{i}"),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        let mut names: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n != "voices")
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![VOICES_FILE.to_string()], "不应残留 .part/.tmp：{names:?}");
+
+        // 失败路径：目标 voices.json 换成非空目录 ⇒ 写入报错、临时文件被清理、内存不变。
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let mut store2 = VoiceStore::open(tmp2.path());
+        let target = tmp2.path().join(VOICES_FILE);
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("blocker"), b"x").unwrap();
+        let err = store2
+            .set_config(
+                "fish",
+                VoiceConfig {
+                    voice_id: "v1".into(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("rename 应失败");
+        assert!(err.contains("音色配置落盘失败"), "错误应说明落盘失败：{err}");
+        let leftovers: Vec<String> = std::fs::read_dir(tmp2.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n != "voices")
+            .collect();
+        assert_eq!(leftovers, vec![VOICES_FILE.to_string()], "失败后不应残留临时文件：{leftovers:?}");
+        assert!(store2.all_configs().is_empty(), "落盘失败时内存配置不应被改成失败的那份");
     }
 }

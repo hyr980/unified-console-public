@@ -39,7 +39,7 @@
  */
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -50,6 +50,11 @@ export const RUNTIME_FILE_NAME = 'app-server-proxy.json'
 const OWN_ID_PREFIX = 'uc-proxy-'
 const MAX_BODY = 128 * 1024
 const MAX_LINE_BUF = 64 * 1024 * 1024
+/** clientPending 条目默认存活上限（毫秒）：对端丢包/异常断连时残留的挂起记录靠它回收。 */
+const DEFAULT_CLIENT_PENDING_TTL_MS = 10 * 60 * 1000
+/** serverRequestIds 的默认容量上限（FIFO 淘汰；正常路径下客户端回响应即回收）。 */
+const DEFAULT_MAX_SERVER_REQUEST_IDS = 512
+let tmpFileSeq = 0
 
 function usage() {
   return [
@@ -77,11 +82,23 @@ export function parseProxyArgs(argv) {
   return out
 }
 
-function writeJsonAtomic(file, obj) {
+/**
+ * 原子写 JSON：先写同目录临时文件再改名；写入/改名任一步失败都尽力删掉临时文件，再把原错误抛出。
+ *
+ * ⚠️ 2026-12-18（UC-M1）：原来失败时不清理，状态目录里会留 `.tmp` 残渣；
+ *    临时名里再加进程内自增序号，避免同一毫秒内两次写撞名。
+ */
+export function writeJsonAtomic(file, obj) {
   mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-  writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8')
-  renameSync(tmp, file)
+  tmpFileSeq += 1
+  const tmp = `${file}.${process.pid}.${Date.now()}.${tmpFileSeq}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', 'utf8')
+    renameSync(tmp, file)
+  } catch (e) {
+    try { unlinkSync(tmp) } catch { /* 临时文件可能没写成，或已被移走 */ }
+    throw e
+  }
 }
 
 function defaultStateDir() {
@@ -155,18 +172,42 @@ export async function startAppServerProxy(o = {}) {
   const threads = new Map()
   /** 本转发器注入请求的等待者 id → {resolve,reject,timer} */
   const ownPending = new Map()
-  /** 客户端发出的请求 id → {method, threadId}（用于跟上 turn/start 的请求-响应时序） */
+  /** 客户端发出的请求 id → {method, threadId, at}（用于跟上 turn/start 的请求-响应时序；带 TTL 回收） */
   const clientPending = new Map()
-  /** app-server 发给客户端的请求 id（客户端对它们的响应不是客户端请求的响应） */
+  /** app-server 发给客户端的请求 id（客户端对它们的响应不是客户端请求的响应；有界 + 响应即回收） */
   const serverRequestIds = new Set()
+  // 2026-12-18（UC-M1）：状态表必须有界，长跑会话不能无限涨。
+  //   · serverRequestIds：客户端回响应就从 Set 删；另外设容量上限，超了按插入顺序（最旧）淘汰。
+  //   · clientPending：每条带 at 时间戳；定期扫掉过期条目，子进程退出/关闭时整表清空。
+  //   · maxServerRequestIds / clientPendingTtlMs 可由测试注入（startAppServerProxy 的 opts）。
+  const maxServerRequestIds = Number(o.maxServerRequestIds) > 0 ? Number(o.maxServerRequestIds) : DEFAULT_MAX_SERVER_REQUEST_IDS
+  const clientPendingTtlMs = Number(o.clientPendingTtlMs) > 0 ? Number(o.clientPendingTtlMs) : DEFAULT_CLIENT_PENDING_TTL_MS
   let ownSeq = 0
   let closing = false
   let server = null
   let port = 0
 
+  /** 清掉超过 TTL 的 clientPending 条目；返回被清条数（诊断/测试用）。 */
+  function sweepClientPending(now = Date.now()) {
+    let n = 0
+    for (const [sid, e] of clientPending) {
+      if (!e || typeof e.at !== 'number' || now - e.at > clientPendingTtlMs) { clientPending.delete(sid); n += 1 }
+    }
+    return n
+  }
+  const pendingSweepTimer = setInterval(() => { try { sweepClientPending() } catch { /* ignore */ } }, Math.max(1000, Math.min(60_000, Math.floor(clientPendingTtlMs / 2) || 30_000)))
+  if (typeof pendingSweepTimer.unref === 'function') pendingSweepTimer.unref()
+
+  /** 清空旁路观察状态（子进程退出/转发器关闭时调用，别把上一轮的挂起记录留到下一轮）。 */
+  function resetObservationState() {
+    clientPending.clear()
+    serverRequestIds.clear()
+  }
+
   child.on('spawn', () => {
     childAlive = true
     threads.clear()
+    resetObservationState()
   })
   child.on('error', (e) => {
     spawnError = e
@@ -242,7 +283,15 @@ export async function startAppServerProxy(o = {}) {
     try { msg = JSON.parse(rawLine) } catch { return false }
     if (!msg || typeof msg !== 'object') return false
     if (typeof msg.method === 'string') {
-      if (msg.id !== undefined && msg.id !== null) serverRequestIds.add(String(msg.id))
+      if (msg.id !== undefined && msg.id !== null) {
+        // 有界：加之前如果满了，先把最旧的（Set 迭代序＝插入序）丢掉
+        while (serverRequestIds.size >= maxServerRequestIds) {
+          const oldest = serverRequestIds.values().next().value
+          if (oldest === undefined) break
+          serverRequestIds.delete(oldest)
+        }
+        serverRequestIds.add(String(msg.id))
+      }
       observeServerMessage(msg)
       return false
     }
@@ -288,10 +337,14 @@ export async function startAppServerProxy(o = {}) {
     try { msg = JSON.parse(rawLine) } catch { return }
     if (!msg || typeof msg !== 'object' || msg.id === undefined || msg.id === null) return
     const sid = String(msg.id)
-    if (typeof msg.method !== 'string') return // 客户端发回来的响应（对服务端请求）：无需观察
+    if (typeof msg.method !== 'string') {
+      // 客户端发回来的响应（对服务端请求）：收到就把那条服务端请求 id 从观察表里回收。
+      serverRequestIds.delete(sid)
+      return
+    }
     if (msg.method === 'turn/start') {
       const tid = msg.params && typeof msg.params.threadId === 'string' ? msg.params.threadId : ''
-      clientPending.set(sid, { method: 'turn/start', threadId: tid })
+      clientPending.set(sid, { method: 'turn/start', threadId: tid, at: Date.now() })
       if (tid && !threads.has(tid)) {
         // 客户端已发出 turn/start、还没拿到响应：会话即将/正在忙，但活跃 turnId 尚不可知。
         threads.set(tid, { turnId: null, source: 'turn/start-request', updatedAt: Date.now() })
@@ -476,6 +529,8 @@ export async function startAppServerProxy(o = {}) {
   const exited = new Promise((resolveP) => {
     child.once('exit', (code, signal) => {
       childAlive = false
+      resetObservationState()
+      try { clearInterval(pendingSweepTimer) } catch { /* ignore */ }
       rejectOwnPending('app-server-exited', `app-server 已退出（code=${code} signal=${signal ?? ''}）`)
       cleanupRuntime()
       resolveP({ code: code ?? 1, signal: signal ?? null })
@@ -514,9 +569,16 @@ export async function startAppServerProxy(o = {}) {
     controlUrl: runtime.controlUrl,
     token,
     exits: exited,
+    // 诊断/测试用：旁路观察状态（只读引用；写入只在本模块内部）
+    clientPending,
+    serverRequestIds,
+    sweepClientPending,
+    limits: { maxServerRequestIds, clientPendingTtlMs },
     async close() {
       if (closing) { await exited; return }
       closing = true
+      try { clearInterval(pendingSweepTimer) } catch { /* ignore */ }
+      resetObservationState()
       rejectOwnPending('proxy-closed', '转发器关闭')
       cleanupRuntime()
       try { child.stdin.end() } catch { /* ignore */ }

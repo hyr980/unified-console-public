@@ -110,7 +110,7 @@ docs/README-repair-handoff-*.md
 #    所以这里只忽略「不可分发的大件与运行期产物」，源码照常进仓库。
 # ═══════════════════════════════════════════════════════════
 
-# 模型权重：数百 MB 起且有各自第三方许可，绝不进仓库（用户按 README.txt 自放）
+# 模型权重：数百 MB 起且有各自第三方许可，绝不进仓库（用户按 extensions/vr-garden/README.md 自放）
 /extensions/vr-garden/models/
 # 运行期数据：garden.db、音频、眼部截图、SVG、动作包（首次启动自动建）
 /extensions/vr-garden/data/

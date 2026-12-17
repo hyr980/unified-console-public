@@ -25,8 +25,7 @@ use serde::{Deserialize, Serialize};
 /// 文件名（落在 `GARDEN_DATA_DIR` 下）。
 pub const MEMBERS_FILE: &str = "members.json";
 
-/// 临时文件唯一名的进程内自增序号（与微秒时间戳拼成唯一名）。
-static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// 注：临时文件唯一名 + 失败清理已统一到 `crate::atomic_file`（UC-P-L1）。
 
 /// 磁盘形态：`{ "members": { agentId: unityModel } }`。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -82,22 +81,9 @@ impl MemberStore {
         }
         let json = serde_json::to_string_pretty(&f).map_err(|e| format!("序列化失败：{e}"))?;
         // 先写唯一临时文件再改名，避免半截文件；失败时尽力清掉临时文件，不留 .tmp 残留。
-        // 唯一名：时间戳微秒 + 进程内自增计数（同进程并发 replace 也不会互相踩同一个 .tmp）。
-        let unique = format!(
-            "{}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_micros())
-                .unwrap_or(0),
-            NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let tmp = self.path.with_extension(format!("json.tmp-{unique}"));
-        let write_res: Result<(), std::io::Error> = match std::fs::write(&tmp, json.as_bytes()) {
-            Ok(()) => std::fs::rename(&tmp, &self.path),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp);
+        // 2026-12-18（UC-P-L1）：落盘改走共享正本 `atomic_file::write_text_atomic`
+        // （voices.rs / settings.rs 也已对齐到同一份）。
+        if let Err(e) = crate::atomic_file::write_text_atomic(&self.path, &json) {
             return Err(format!("写成员配置失败：{e}"));
         }
         self.members = clean;

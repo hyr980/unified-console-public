@@ -109,4 +109,5 @@ extensions/vr-garden/models/motion/
 ```
 
 `models/` 整个目录不进仓库也不进安装包（体积 + 第三方许可）。
-详见扩展根目录的 `README.txt` 第四节。
+扩展根目录的总览见 [`README.md`](../README.md)「目录清单」的 `models/` 一行；各 worker 的权重相对路径见上面「自动发现」一节的权重路径表。
+（2026-12-18 UC-L3：原来指向的 `README.txt` 是上一轮文档同步前的重复旧版，已从版本库清理，统一读 `README.md`。）

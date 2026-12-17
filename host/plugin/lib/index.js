@@ -307,6 +307,30 @@ export function createMoodStore(opts = {}) {
   }
 }
 
+/**
+ * 由宿主进程名推导插件身份（2026-12-18 修复 UC-P-H1）。
+ *
+ * ⚠️ 顺序不能反：先补出 `agentId`（默认留空 ⇒ 用宿主推导值），再拿它与
+ *    `derivedId` 比对决定报不报 `hostName`。原实现先算 `hostName` 后补 `agentId`，
+ *    默认配置下 `normalizeAgentId('') === ''`，比对恒假 ⇒ 恒无宿主凭据。
+ *
+ * 口径保持原样：
+ *   · 配置里显式给了 `agentId` ⇒ 照用；只有它与宿主推导值一致才报 `hostName`；
+ *   · 没给 ⇒ 用推导值，能推导就报 `hostName`；
+ *   · 推导不出来 ⇒ `agentId` 保持空，由调用方决定是否硬失败。
+ *
+ * @param {string} requestedAgentId 配置里的 agentId（默认 ''）
+ * @param {string} hostName 宿主进程名（currentHostName()）
+ * @returns {{agentId:string, derivedId:string, hostName:string, hasHostProof:boolean}}
+ */
+export function resolveHostIdentity(requestedAgentId, hostName) {
+  const derivedId = normalizeAgentId(hostName)
+  const requested = requestedAgentId == null ? '' : String(requestedAgentId)
+  const agentId = requested || derivedId
+  const reportedHost = (derivedId && agentId && derivedId === normalizeAgentId(agentId)) ? hostName : ''
+  return { agentId, derivedId, hostName: reportedHost, hasHostProof: !!reportedHost }
+}
+
 export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
   const base = String(cfg.consoleUrl).replace(/\/+$/, '')
@@ -317,7 +341,13 @@ export function apply(ctx, rawConfig) {
   // ⚠️ 推导不出来是**硬错误**，不猜默认值 —— 猜出来的身份比没有更糟
   //    （三份名单各自猜一个，就回到分裂状态）。
   const hostName = currentHostName()
-  const derivedId = normalizeAgentId(hostName)
+  const ident = resolveHostIdentity(cfg.agentId, hostName)
+  const derivedId = ident.derivedId
+  if (!ident.agentId) {
+    console.error('[console-host] 拿不到宿主进程名 ⇒ 定不了身份，插件不启动（宁可不起，也别用假身份接入）')
+    return () => {}
+  }
+  cfg.agentId = ident.agentId
   /**
    * 报给后端的"宿主进程名" —— 它和 agentId 是一对：后端用同一套规则从它算 id，再跟 agentId 比。
    *
@@ -329,17 +359,12 @@ export function apply(ctx, rawConfig) {
    *             对不上（测试/脚本/降级）⇒ **不报**，让后端按"没有宿主凭据"处理。
    *    ⚠️ 不报**不等于**放行冒充：后端那边"没有 hostName"这条只用于非宿主调用，
    *       真 agent 一定跑在宿主里、一定报得出来。
+   * ⚠️ 2026-12-18（UC-P-H1）：这段判定挪到 agentId 补齐之后（见 resolveHostIdentity），
+   *    否则默认 agentId='' 时恒判对不上 ⇒ 真宿主也永远不报凭据。
    */
-  cfg.hostName = (derivedId && derivedId === normalizeAgentId(cfg.agentId)) ? hostName : ''
-  if (!cfg.agentId) {
-    if (!derivedId) {
-      console.error('[console-host] 拿不到宿主进程名 ⇒ 定不了身份，插件不启动（宁可不起，也别用假身份接入）')
-      return () => {}
-    }
-    cfg.agentId = derivedId
-  }
+  cfg.hostName = ident.hostName
   /** 这一轮有没有"宿主凭据"（能向控制面证明自己在哪个宿主里） */
-  cfg.hasHostProof = !!cfg.hostName
+  cfg.hasHostProof = ident.hasHostProof
   cfg.nick = String(cfg.nick ?? '').trim() || cfg.hostName || cfg.agentId
 
   const say = (...a) => { if (cfg.verbose) console.log('[console-host]', ...a) }
@@ -2889,6 +2914,8 @@ export function apply(ctx, rawConfig) {
       agentId: cfg.agentId,
       nick: cfg.nick,
       model: cfg.model,
+      hostName: cfg.hostName,
+      hasHostProof: cfg.hasHostProof,
       consoleUrl: base,
       instanceId: st.instanceId,
       services: st.services,

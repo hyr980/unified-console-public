@@ -12,6 +12,15 @@
 //! 输出给 `utterance::deliver_utterance` 决定唤醒谁；不在名单里的可听者只记旁听历史。
 
 /// 成员称呼表（角色 ID → 可用称呼，大小写不敏感对 ASCII）。可继续往这里补昵称。
+///
+/// ⚠️ 静态兜底边界（2026-12-18 UC-L1 评估结论，保留硬编码、不接 address.json）：
+///   · 没有任何 `address.json` 或同类称呼配置文件/接口存在（全仓 grep 过）；
+///   · 这里的称呼是解析器的**内置词表**（和下面的 GROUP_WORDS / ACTION_VERBS 同性质），
+///     不是运行期配置：改它要重新编译；`member_for_alias` 的返回类型是 `&'static str`；
+///   · 与它可能漂移的只有 `members.json`（那是 agentId → Unity 模型名的映射，回答不了
+///     「玩家叫人时怎么称呼」），两者语义不同，不需要对齐；
+///   · 真要运行期可配，应新建独立配置（而非复用 members.json），并处理「最长优先、不重叠」
+///     的排序缓存失效问题 —— 那超出本轮审查范围，留作后续需求时再设计。
 pub const ALIASES: &[(&str, &[&str])] = &[
     ("fish", &["fish", "大肥鱼", "肥鱼", "大肥"]),
     ("codex", &["codex", "gpt", "chatgpt", "chat gpt", "gpt4", "gpt-4"]),
