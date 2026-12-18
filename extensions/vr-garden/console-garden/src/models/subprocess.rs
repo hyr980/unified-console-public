@@ -687,7 +687,7 @@ impl ModelAdapter for SubprocessAdapter {
         posture: crate::protocol::Posture,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
     {
-        self.generate_motion_on(0, prompt, posture)
+        self.generate_motion_on(0, prompt, posture, 80)
     }
 
     /// 2026-12-18：带车道号的动作生成（ARDY-mini 单进程多车道并发，共享 text_encoder 与 CUDA context）。
@@ -696,6 +696,7 @@ impl ModelAdapter for SubprocessAdapter {
         lane: u8,
         prompt: &'a str,
         posture: crate::protocol::Posture,
+        frames: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
     {
         Box::pin(async move {
@@ -706,12 +707,15 @@ impl ModelAdapter for SubprocessAdapter {
                 }
                 .into_outcome();
             }
-            let lane = if self.active_slots() >= 2 { lane.min(1) } else { 0 };
+            let slots = self.active_slots();
+            let lane = if slots >= 2 { lane.min(1) } else { 0 };
             let job_id = format!("l{lane}-{}", self.next_job_id(role));
             let header = json!({
                 "v": PROTOCOL_VERSION,
                 "jobId": job_id,
                 "op": "generate_motion",
+                "frames": frames,
+                "activeSlots": slots,
                 "prompt": prompt,
                 // 起始姿势必须传：坐着的骨架套站姿动作会穿模。
                 "posture": posture_str(posture),
@@ -2101,11 +2105,13 @@ mod tests {
         );
         adapter.set_active_slots(2);
         let _ = adapter
-            .generate_motion_on(1, "A person waves their right hand.", crate::protocol::Posture::Standing)
+            .generate_motion_on(1, "A person waves their right hand.", crate::protocol::Posture::Standing, 110)
             .await;
         let headers = sent.lock().unwrap();
         assert_eq!(headers.len(), 1);
         assert_eq!(headers[0]["op"], json!("generate_motion"));
+        assert_eq!(headers[0]["frames"], 110);
+        assert_eq!(headers[0]["activeSlots"], 2);
         assert_eq!(headers[0]["lane"], json!(1));
         assert_eq!(headers[0]["jobId"], json!("l1-motion-0"));
         assert_eq!(

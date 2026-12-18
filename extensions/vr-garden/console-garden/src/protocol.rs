@@ -1164,8 +1164,19 @@ pub struct SpeechIntent {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MotionIntent {
+    /// ARDY 默认四秒，按 20 fps 取最近的完整帧。
+    #[serde(default = "default_motion_seconds")]
+    pub duration_sec: f64,
     /// 原始提示词。PC 先查索引，找不到再生成。
     pub prompt: String,
+}
+
+fn default_motion_seconds() -> f64 { 4.0 }
+
+impl MotionIntent {
+    pub fn frames(&self) -> u32 {
+        (self.duration_sec * 20.0).round() as u32
+    }
 }
 
 /// 交互点操作。
@@ -1560,6 +1571,16 @@ pub struct AssetMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_seconds_to_frames() {
+        for (input, frames) in [
+            (serde_json::json!({"prompt":"wave"}), 80),
+            (serde_json::json!({"prompt":"wave","durationSec":5.5}), 110),
+        ] {
+            assert_eq!(serde_json::from_value::<MotionIntent>(input).unwrap().frames(), frames);
+        }
+    }
 
     #[test]
     fn envelope_roundtrip_matches_documented_shape() {

@@ -352,11 +352,21 @@ class ArdyEngine:
 
         # 按车道实例化 denoiser + decoder（优先 CUDA，失败回退 CPU）
         self.lanes: list[_ArdyLane] = []
-        for idx in range(self.lanes_count):
+        self._lane_args = (ort, den_path, dec_path, cpu_threads)
+        self.resize_lanes(self.lanes_count)
+
+    def resize_lanes(self, count: int):
+        """Called by the reader only after all pending jobs have drained."""
+        if count not in (1, 2):
+            raise ValueError("expected one or two lanes")
+        del self.lanes[count:]
+        for idx in range(len(self.lanes), count):
             tl = time.time()
-            den, dec, prov = self._create_lane_sessions(ort, den_path, dec_path, cpu_threads)
+            den, dec, prov = self._create_lane_sessions(*self._lane_args)
             self.lanes.append(_ArdyLane(idx, den, dec, prov))
             self.log(f"ARDY lane={idx} ready ({prov}) in {time.time() - tl:.2f}s")
+
+        self.lanes_count = count
 
     def _create_lane_sessions(self, ort, den_path: str, dec_path: str, cpu_threads: int):
         opts = ort.SessionOptions()
@@ -501,7 +511,7 @@ class ArdyEngine:
         if not clean_prompt:
             raise ValueError("动作提示词为空")
 
-        frames_wanted = int(target_frames) if target_frames and target_frames > 0 else self.generation_frames
+        frames_wanted = int(target_frames) if target_frames and target_frames > 0 else 80  # 4 s at 20 fps, independent of the model window
         frames_wanted = max(self.num_frames_per_token, min(frames_wanted, 400))
         cfg_w = float(cfg_weight) if cfg_weight is not None else self.default_cfg_weight
         rng_seed = int(seed) if seed is not None else (int(time.time() * 1000) & 0x7FFFFFFF)

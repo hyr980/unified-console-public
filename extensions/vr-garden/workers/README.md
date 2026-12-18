@@ -8,11 +8,11 @@
 | `speech_output` | `speech_output/` | 语音合成（把 AI 的话变成声音） | **关** |
 | `motion` | `motion/` | 动作生成（按语义生成肢体动作） | **关** |
 
-## 现状（2026-12-17 更新）
+## 当前实现（2026-12-18）
 
 - `speech_output/`：**已接通**。`worker.py`（帧协议入口）+ `moss_tts_engine.py`（MOSS-TTS-Nano-100M-ONNX + MOSS-Audio-Tokenizer-Nano-ONNX，CPU ONNX）。
-- `speech_input/`：**已接通**。`worker.py` + `asr_engine.py`（SenseVoiceSmall INT8 via sherpa-onnx + emotion2vec_seed via PyTorch CPU，`emotion2vec_rt/` 是去掉 funasr/omegaconf 依赖的独立移植包）。
-- `motion/`：**未实现**，仍保持「未接通」：开关打开也会明确回报未配置，不伪造结果。
+- `speech_input/` 使用 SenseVoiceSmall INT8 和可选的 emotion2vec+ Base FP32 ONNX。
+- `motion/` 使用 ARDY Mini 生成 Core27 BVH。花园服务将源动作重定向到目标角色。
 
 ## 开关与热生效
 
@@ -29,7 +29,8 @@
 | 角色 | 入口 | 必需权重 |
 | --- | --- | --- |
 | `speech_output` | `workers/speech_output/worker.py` | `models/speech_output/MOSS-TTS-Nano-100M-ONNX/{browser_poc_manifest.json,tokenizer.model}`、`models/speech_output/MOSS-Audio-Tokenizer-Nano-ONNX/codec_browser_onnx_meta.json` |
-| `speech_input` | `workers/speech_input/worker.py` | `models/speech_input/sherpa-onnx-sense-voice-*/*.onnx` + `tokens.txt`（`emotion2vec_seed/` 可选，缺了只把情绪降级为 `null`） |
+| `speech_input` | `workers/speech_input/worker.py` | `models/speech_input/sherpa-onnx-sense-voice-*/*.onnx` + `tokens.txt`（`emotion2vec_onnx/emotion2vec_plus_base.onnx` 可选，缺了只把情绪降级为 `null`） |
+| `motion` | `workers/motion/worker.py` | `models/motion/ARDY-mini/` 下的 `model.json`、`tokenizer/tokenizer.json`、`text_encoder.onnx`、`denoiser.onnx`、`decoder.onnx` |
 
 - 三项都在位（入口 + 权重 + Python 运行时）⇒ 自动装配 `WorkerConfig`，`GET /v1/status` 的 `models[].configured = true`；
 - 缺任意一项 ⇒ 不装配并在启动日志写明缺什么；
@@ -40,20 +41,43 @@ Python 运行时发现顺序（零硬编码本机路径）：`GARDEN_PYTHON` 环
 
 ## Python 依赖与自带 venv
 
-本机系统 Python（3.14.7）已有 `onnxruntime 1.31.1`、`numpy 2.5.4`、`scipy`、`torch 2.15.0+cpu`、`pyyaml`。
-缺的轻量包（实测 cp314 轮子可用）装在扩展自带 venv `workers/.venv`：
+三个 worker 共用 Python 3.12 虚拟环境。首次安装时，在 Windows 仓库根目录运行以下命令。
 
-```
-python -m venv --system-site-packages extensions/vr-garden/workers/.venv
-workers\.venv\Scripts\python.exe -m pip install sentencepiece==0.2.3 sherpa-onnx==2.0.4 soundfile==0.14.0
+```powershell
+py -3.12 -m venv extensions/vr-garden/workers/.venv
+extensions/vr-garden/workers/.venv/Scripts/python.exe -m pip install -r extensions/vr-garden/workers/requirements.txt
 ```
 
-（`.venv/` 已在仓库 `.gitignore` 里忽略。）各 worker 依赖清单见 `speech_output/requirements.txt`、`speech_input/requirements.txt`。
+依赖清单包含 ONNX Runtime、CUDA 12 和 cuDNN 运行库。虚拟环境不入库。
 
 ## 帧协议（stdin/stdout）
 
 一行 UTF-8 JSON 头部 + `payloadBytes` 字节原始载荷；日志一律走 stderr，stdout 只走协议帧。
 与 `console-garden/src/models/subprocess/framing.rs` 严格对齐。
+
+### motion
+
+`garden_write.steps[].motionDurationSec` 与 `motion` 同级，默认 4 秒，范围 0.2–20 秒。HTTP 入口使用 `motion.durationSec`。花园按 20 fps 四舍五入到整帧，先按姿态、标签和时长查缓存。未命中时把完整英文描述交给模型。
+
+以下请求生成 5.5 秒动作，使用第二条车道。请求载荷为空，成功响应的载荷为 BVH，头部包含 `frames`、`durationMs`、`lane` 和 `sourceSkeleton`。
+
+```json
+{"v":1,"jobId":"l1-motion-1","op":"generate_motion","prompt":"A person raises their right hand, waves twice and lowers it.","posture":"standing","frames":110,"activeSlots":2,"lane":1,"payloadBytes":0}
+```
+
+- 直接调用 worker 时，`frames` 优先于 `durationSec`。都省略时使用 `GARDEN_MOTION_FRAMES`，默认 80 帧。模型每个窗口生成 40 帧，较长动作会带着历史继续生成。
+- `GARDEN_MOTION_LANES` 设置初始车道数，默认 1。控制台开启并发且至少两位 AI 在场时，请求携带 `activeSlots=2`，否则为 1。切换时先等待已提交任务完成，再增减生成核。第二路共用文本编码器，首次启用有额外加载时间。
+- 更换版本时，更新花园服务、worker 和宿主实际调用的 MCP 程序。重连后通过 `console_tools(action="schema", name="garden_write")` 核对 `motionDurationSec.default` 为 4。
+
+从仓库根目录验证协议和调度。Python 测试使用模拟模式，无需模型权重。
+
+```powershell
+cargo test --offline --manifest-path rust/Cargo.toml -p console-mcp
+cargo test --offline --manifest-path extensions/vr-garden/console-garden/Cargo.toml
+extensions/vr-garden/workers/.venv/Scripts/python.exe extensions/vr-garden/workers/motion/test_worker.py
+```
+
+2026-12-18 的 CUDA 实测中，同一进程先返回默认 80 帧，再双路返回 80 和 110 帧，最后切回单路返回 40 帧。Unity 角色播放观感和控制台开关的端到端联调仍待验收。
 
 ### speech_output
 
@@ -64,7 +88,7 @@ workers\.venv\Scripts\python.exe -m pip install sentencepiece==0.2.3 sherpa-onnx
 - `voicePath`：`VoiceStore::resolve(character)` 解析出的参考音色 WAV 绝对路径；缺省/不存在 → 回退模型内置声线（manifest `builtin_voices[0]`，Junhao），stderr 记日志。
 - `speed`：0.5..2.0（WSOLA 变速不变调）；`volume`：0..=1（线性增益）。
 - `lane`（0/1，2026-12-17 并发模式）：请求头带车道号，`jobId` 形如 `l1-speech_output-7`；active_slots=1 时调用方强制压回 lane 0。
-- **并发形态（2026-12-18 评审 M1 实测）**：`console-garden` 的 `acquire(role, lane)` 按 `(SpeechOutput, lane)` 起**两个独立 OS 进程**，各自加载一份 `MossCodec`（单进程内的「共享」不跨进程）。实测一份 codec 加载 3.37 s、工作集 +123 MB（52.9 → 175.9 MB）；单进程加一套生成核后约 1.03 GB；两个完整进程并行总工作集约 1.96 GB。结论：多一份 codec 约占 6%，**不重写**为单进程双 lane。
+- 两条语音车道共用一个进程和一份 `MossCodec`，各自按需加载生成核。
 - **加载错误隔离（L4）**：`TtsWorker.codec_error` 只记共享 `MossCodec` 加载失败（记住后不反复重试，两条车道都直接返回它）；`lane_errors[lane]` 记单车道生成核加载失败（不影响其他车道，该车道下次请求仍会重试，成功后清除）。
 
 响应（载荷 = 整段 WAV，PCM16 48kHz 双声道）：
@@ -80,7 +104,7 @@ workers\.venv\Scripts\python.exe -m pip install sentencepiece==0.2.3 sherpa-onnx
 ```json
 {"v":1,"jobId":"...","ok":true,"text":"开饭时间早上9点至下午5点。","emotion":{"label":"neutral","score":1.0},"lang":"<|zh|>","senseVoiceEmotion":"<|NEUTRAL|>","asrMs":140,"emotionMs":300,"vad":{"ok":true,"hasSpeech":true,"vadHit":true,"loudEnough":false,"speechSec":3.93,"totalSec":5.592,"segments":1,"rms":0.13214,"ms":44,"error":null},"vadSkipped":false,"elapsedMs":450}
 ```
-- `emotion` 取 emotion2vec_seed 9 类 softmax 的最大类（label 英文小写，`<unk>` 归为 `other`）；`emotion2vec_seed` 不可用/推理失败时为 `null`（转写照常返回）。
+- `emotion` 取 emotion2vec+ Base ONNX 9 类 softmax 的最大类（label 英文小写，`<unk>` 归为 `other`）；`emotion2vec+ Base ONNX` 不可用/推理失败时为 `null`（转写照常返回）。
 - **Silero VAD 二次人声复核（2026-12-17 加）**：解码 WAV 后先过 VAD，再决定是否转写（迁自旧 `vr-backend/src/vad.js` 的同一套判据）：
   - VAD 模型在 `GARDEN_MODELS_DIR/speech_input/vad/silero_vad.onnx`（可选）；缺失/加载失败时**放行给 ASR**（`vad.ok=false`, `hasSpeech=true`），不丢话。
   - 音频 < 0.1s：能量 RMS ≥ `0.15/2` 放行，否则拒。
@@ -96,7 +120,7 @@ workers\.venv\Scripts\python.exe -m pip install sentencepiece==0.2.3 sherpa-onnx
 | `GARDEN_MODELS_DIR` | 权重根目录（缺省 `<扩展根>/models`） |
 | `GARDEN_WORKERS_DIR` | workers 根目录（缺省 `<扩展根>/workers`） |
 | `GARDEN_PYTHON` | 覆盖 Python 解释器路径 |
-| `GARDEN_TTS_THREADS` / `GARDEN_ASR_THREADS` | ONNX/torch 线程数（默认 4） |
+| `GARDEN_TTS_THREADS` / `GARDEN_ASR_THREADS` | ONNX 线程数（默认 4） |
 
 ## 权重放哪
 

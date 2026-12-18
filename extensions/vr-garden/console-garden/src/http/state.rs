@@ -182,7 +182,7 @@ impl AppState {
         let scenes = self.scenes.lock().expect("scenes 锁");
         scenes
             .values()
-            .map(|rt| rt.scene.present.values().filter(|p| **p).count())
+            .map(|rt| rt.scene.present.iter().filter(|(id, p)| id.as_str() != "player" && **p).count())
             .max()
             .unwrap_or(0)
     }
@@ -197,8 +197,8 @@ impl AppState {
     ///
     /// - `active_slots >= 2`：适配器放行 lane=1（第二套生成核），`speech_output` / `motion`
     ///   的第二套在首次请求时懒拉起；`speech_input` 永远 lane 0。
-    /// - `active_slots == 1`：适配器回收所有 lane>=1 的通道（第二套生成核退出），
-    ///   所有合成/动作请求回到 lane 0。
+    /// - `active_slots == 1`：所有合成/动作请求回到 lane 0。
+    ///   ARDY 在下一次生成请求时等在途任务完成，再释放第二套生成核。
     ///
     /// 调用时机：在场数变化（debug_presence / scene_events 的 State·presence 事件）、
     /// 并发开关切换（set_switches）、新实例建立（scene_connect）。

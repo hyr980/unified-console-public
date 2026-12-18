@@ -459,7 +459,14 @@ fn garden_write_step(
         body.insert("gesture".into(), g.clone());
     }
     if let Some(p) = str_of("motion") {
-        body.insert("motion".into(), json!({ "prompt": p }));
+        let seconds = match obj.get("motionDurationSec") {
+            None => 4.0,
+            Some(v) => v.as_f64().filter(|s| (0.2..=20.0).contains(s))
+                .ok_or_else(|| ToolErr::hard("bad-args", "motionDurationSec 需为 0.2 到 20 秒的数字"))?,
+        };
+        body.insert("motion".into(), json!({ "prompt": p, "durationSec": seconds }));
+    } else if obj.contains_key("motionDurationSec") {
+        return Err(ToolErr::hard("bad-args", "motionDurationSec 需要同一步的 motion"));
     }
     if let Some(e) = str_of("expression") {
         body.insert("expression".into(), json!(e));
@@ -675,6 +682,7 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
     for legacy in [
         "text",
         "motion",
+        "motionDurationSec",
         "gesture",
         "expression",
         "moveTo",
@@ -2460,6 +2468,18 @@ impl McpServer {
             _ => Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}"))),
         }
     }
+}
+
+#[test]
+fn motion_duration_step_validation() {
+    for (step, seconds) in [(json!({"motion":"wave"}), 4.0), (json!({"motion":"wave","motionDurationSec":5.5}), 5.5)] {
+        let body = garden_write_step(&step, 0, "r", "r").ok().unwrap();
+        assert_eq!(body["motion"]["durationSec"], seconds);
+    }
+    for v in [json!(0), json!(21), json!("4"), Value::Null] {
+        assert!(garden_write_step(&json!({"motion":"wave","motionDurationSec":v}),0,"r","r").is_err());
+    }
+    assert!(garden_write_step(&json!({"text":"hi","motionDurationSec":3}),0,"r","r").is_err());
 }
 
 #[test]

@@ -75,6 +75,7 @@ impl MotionJobState {
 /// 一个动作作业。
 #[derive(Debug, Clone)]
 pub struct MotionJob {
+    pub frames: u32,
     /// 作业 ID，等于「写」里那一项的 requestId。
     pub request_id: String,
     pub character_id: String,
@@ -134,10 +135,22 @@ impl MotionScheduler {
         prompt: &str,
         posture: Posture,
     ) -> MotionJob {
+        self.submit_frames(request_id, character_id, prompt, posture, 80)
+    }
+
+    pub fn submit_frames(
+        &mut self,
+        request_id: &str,
+        character_id: &str,
+        prompt: &str,
+        posture: Posture,
+        frames: u32,
+    ) -> MotionJob {
         if let Some(j) = self.jobs.get(request_id) {
             return j.clone();
         }
         let job = MotionJob {
+            frames,
             request_id: request_id.to_string(),
             character_id: character_id.to_string(),
             prompt: prompt.to_string(),

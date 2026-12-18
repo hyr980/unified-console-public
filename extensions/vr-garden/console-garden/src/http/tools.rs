@@ -370,6 +370,11 @@ pub(super) async fn tool_write(
 ///   双路分发、按需降级）；
 /// · `req.steps` 为空 ⇒ 走本函数余下的旧扁平单步路径（向后兼容，行为不变）。
 pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response {
+    if req.motion.iter().chain(req.steps.iter().filter_map(|s| s.motion.as_ref()))
+        .any(|m| !(0.2..=20.0).contains(&m.duration_sec))
+    {
+        return bad_request("motion.durationSec must be 0.2..20 seconds");
+    }
     if !req.steps.is_empty() {
         return super::steps::start_steps_write(st, req).await;
     }
@@ -732,7 +737,9 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         }
 
         // 动作：先查索引，找不到再生成。生成这一步首轮没接模型要明确失败。
-        if let Some(MotionIntent { prompt }) = req.motion.clone() {
+        if let Some(motion) = req.motion.clone() {
+            let frames = motion.frames();
+            let MotionIntent { prompt, .. } = motion;
             // 在途动作作业的上限，来自 `Limits::motion_queue`。
             //
             // 为什么要在这判：动作走生成时是 GPU 上几十秒的活，
@@ -762,9 +769,10 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 .map(|c| c.posture)
                 .unwrap_or(Posture::Standing);
             let tags = crate::motion::extract_tags(&prompt);
-            let candidates = store
+            let mut candidates = store
                 .find_motions(&tags, Some(posture), 5)
                 .unwrap_or_default();
+            candidates.retain(|e| e.duration_ms == u64::from(frames) * 50);
             match crate::motion::MotionScheduler::plan(&prompt, posture, &candidates) {
                 crate::motion::MotionPlan::Reuse(entry) => {
                     // 2026-12-17：索引里存的是源骨架包（MotionSource 的 BVH）。
@@ -796,11 +804,12 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                     } else {
                         // 真的排进调度表。以前这里只回 `accepted`、
                         // 既不入表也不派给模型——调用方拿到「已受理」却永远等不到动作。
-                        let job = scenes.get_mut(&run_id).expect("刚取过 key").motion.submit(
+                        let job = scenes.get_mut(&run_id).expect("刚取过 key").motion.submit_frames(
                             &req.request_id,
                             &req.character_id,
                             &prompt,
                             posture,
+                            frames,
                         );
                         motion_to_generate.push((job, tags));
                         accepted.push(AcceptedAction {
@@ -1216,14 +1225,6 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 }
                 rt.scene.set_present(&req.character_id, present);
                 rt.scene.snapshot.scene_seq += 1;
-                let present_count = rt
-                    .scene
-                    .present
-                    .iter()
-                    .filter(|(k, p)| k.as_str() != "player" && **p)
-                    .count();
-                let mode = st.switches_now().concurrency_mode;
-                rt.active_slots = crate::settings::plan_slots(present_count, mode).active_slots;
                 // 落盘：重启后这个人的在场态与坐标要还在，否则又回到"叫不动"。
                 if let Err(e) = store.save_snapshot(&run_id, &rt.scene.snapshot) {
                     tracing::warn!(
@@ -1375,6 +1376,11 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
             sandbox_speech,
         )
     }; // ← 锁在这里全部释放
+
+    // 沙盘进退场也要同步适配器，避免场景已分配 lane 1 却被降回 lane 0。
+    if matches!(req.interaction.as_ref(), Some(InteractionIntent::Enter | InteractionIntent::Leave)) {
+        st.sync_active_slots();
+    }
 
     // 动作作业派给模型：锁外做，因为生成是几十秒的活。
     dispatch_motion(st.clone(), run_id.clone(), motion_to_generate);
@@ -1576,13 +1582,7 @@ fn dispatch_motion(
         let st2 = st.clone();
         let run_id2 = run_id.clone();
         let adapter2 = adapter.clone();
-        // 用 tags 拼成给模型的提示词：原始 prompt 留给索引登记，
-        // 模型只关心动作词。
-        let prompt = if tags.is_empty() {
-            job.prompt.clone()
-        } else {
-            tags.join(" ")
-        };
+        let prompt = job.prompt.clone();
         tokio::spawn(async move {
             // 先把状态推进到 Generating。漏了这一步，后面的
             // `mark_generated`（要求状态是 Generating）会静默返回 false，
@@ -1597,7 +1597,7 @@ fn dispatch_motion(
                 }
                 lane
             };
-            match adapter2.generate_motion_on(lane, &prompt, job.posture).await {
+            match adapter2.generate_motion_on(lane, &prompt, job.posture, job.frames).await {
                 crate::models::JobOutcome::Ok(m) => {
                     // ① 源 BVH 落盘为 MotionSource + 登记动作索引（复用命中靠索引；它存的是源包）。
                     {
@@ -2123,6 +2123,7 @@ pub(super) fn write_fingerprint(req: &WriteRequest) -> String {
     if let Some(m) = &req.motion {
         feed("motion");
         feed(&m.prompt);
+        feed(&m.frames().to_string());
     }
     if let Some(e) = &req.expression {
         feed("expr");

@@ -555,6 +555,7 @@ pub trait ModelAdapter: Send + Sync {
         _lane: u8,
         prompt: &'a str,
         posture: crate::protocol::Posture,
+        _frames: u32,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>
     {
         self.generate_motion(prompt, posture)

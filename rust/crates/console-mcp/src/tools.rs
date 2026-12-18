@@ -234,6 +234,7 @@ fn garden_step_properties() -> Value {
         "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
         "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
         "motion": { "type": "string", "description": "动作描述（喂给本地 ARDY Mini 动作模型）：必须使用无拼写错误的第三人称英文陈述句，以 \"A person ...\" 开头并写清具体身体部位与起落过程（例如 \"A person stands in place, raises their right hand, waves side to side, and lowers it back down.\"）。严禁使用中文或祈使句（如 \"挥手\"、\"wave right hand\" 会偏离 all-MiniLM-L6-v2 编码器分布导致原地踏步或动作漂移）。花园先查动作索引，没有才生成" },
+        "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "motion 的动作生成时长（秒），默认 4 秒。按动作自行调整，可填小数，例如短点头 2 秒、挥手并收手 4 秒、连续动作 6 秒。仅与 motion 一起使用。" },
         "gesture": {
             "type": "object", "additionalProperties": false,
             "description": "左右手独立手势。至少填一只手。relax 放松、open 张开、fist 握拳、point 伸食指、peace 比耶、thumbs_up 竖拇指。单独使用默认 1500ms，和 motion 同步时跟随动作时长。手臂方向由 motion 控制。",
@@ -1437,7 +1438,7 @@ mod tests {
         assert!(wp["enter"].is_null() && wp["leave"].is_null(), "enter/leave 已从 garden_write 剥离");
         assert!(wp["text"].is_null(), "旧扁平 text 应移除");
         let step_props = &wp["steps"]["items"]["properties"];
-        for k in ["text", "to", "voiceId", "motion", "expression", "moveTo", "follow", "lookAt", "sit", "stand", "touch", "stopSpeech", "board", "cardAction"] {
+        for k in ["text", "to", "voiceId", "motion", "motionDurationSec", "expression", "moveTo", "follow", "lookAt", "sit", "stand", "touch", "stopSpeech", "board", "cardAction"] {
             assert!(step_props[k].is_object(), "step 缺字段 {k}");
         }
         let desc = write["description"].as_str().unwrap();

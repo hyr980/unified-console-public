@@ -824,6 +824,7 @@ fn apply_step_locked(
 
     // ── 动作 ────────────────────────────────────────────────────────────
     if let Some(mo) = motion.as_ref().filter(|_| fail_now.is_none()) {
+        let frames = mo.frames();
         let prompt = mo.prompt.trim().to_string();
         if !prompt.is_empty() {
             let rt = scenes.get(run_id).expect("run exists");
@@ -833,7 +834,8 @@ fn apply_step_locked(
                 .map(|c| c.posture)
                 .unwrap_or(crate::protocol::Posture::Standing);
             let tags = crate::motion::extract_tags(&prompt);
-            let candidates = store.find_motions(&tags, Some(posture), 5).unwrap_or_default();
+            let mut candidates = store.find_motions(&tags, Some(posture), 5).unwrap_or_default();
+            candidates.retain(|e| e.duration_ms == u64::from(frames) * 50);
             match crate::motion::MotionScheduler::plan(&prompt, posture, &candidates) {
                 crate::motion::MotionPlan::Reuse(entry) => {
                     // 2026-12-17：索引条目存的是源骨架 BVH（MotionSource），不是目标轨道。
@@ -875,11 +877,12 @@ fn apply_step_locked(
                             ));
                         } else {
                             let rt_mut = scenes.get_mut(run_id).expect("run exists");
-                            let job = rt_mut.motion.submit(
+                            let job = rt_mut.motion.submit_frames(
                                 step_request_id,
                                 &req.character_id,
                                 &prompt,
                                 posture,
+                                frames,
                             );
                             motion_jobs.push((job, tags, prompt.clone(), gesture));
                             accepted.push(AcceptedAction {
@@ -1341,8 +1344,7 @@ fn dispatch_step_motion(
                 on_motion_failed(&st2, &run_id2, &step_request_id, "动作模块未接通");
                 return;
             };
-            let feed = if tags.is_empty() { prompt.clone() } else { tags.join(" ") };
-            match adapter.generate_motion_on(lane, &feed, job.posture).await {
+            match adapter.generate_motion_on(lane, &prompt, job.posture, job.frames).await {
                 crate::models::JobOutcome::Ok(m) => {
                     // ① 源 BVH 落盘为 MotionSource + 登记索引。
                     {

@@ -12,7 +12,7 @@
 | `scene-map.json` | 从 Unity 场景提取的 1:1 真实花园几何（48 点可行走边界、16 个旋转建筑区、30 个座位等）；可在 `data/scene-map.json` 覆写 |
 | `console-garden.exe` | 后端可执行文件（由 `console-garden/` 编译后拷至此目录） |
 | `console-garden/` | 独立 Rust Cargo 包（不属于 `rust/Cargo.toml` workspace） |
-| `workers/` | 模型子进程入口（`speech_output/` 与 `speech_input/` 已接通、`motion/` 仍占位；默认全关，热开关即时生效，详见 [`workers/README.md`](workers/README.md)） |
+| `workers/` | 模型子进程入口（`speech_output/` 与 `speech_input/` 已接通、`motion/` 使用 ARDY Mini；默认全关，热开关即时生效，详见 [`workers/README.md`](workers/README.md)） |
 | `models/` | 模型权重目录（不进 Git、不随包分发，需自行放入 `speech_input/`、`speech_output/`、`motion/`；**不放也能跑**，三个模型子进程默认全关，关着的模块走降级或明确回「未接通」，不假装成功。具体权重路径见 [`workers/README.md`](workers/README.md)「自动发现」一节） |
 | `data/` | 运行期数据（`garden.db`、`switches.json`、`voices.json`、`voices/{builtin,custom}/`），首次启动自动创建 |
 | `workspace/` | 花园长会话共用工作目录，首次启动自动创建 |
@@ -74,6 +74,12 @@ Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 
 忙时门在 `src/wake_bridge.rs::garden_busy_gate`：唤醒前带内部凭条问宿主 `/console/status` 的 `gardenSteerSupported` / `activeTurn` / `gardenSameTurnHook`。支持插话且忙→同轮 steer；支持插话但空闲→正常唤醒；忙且不支持→`busy-no-steer` 不投；状态不明/缺字段→`busy-state-unknown` 不投；均不写队列、不事后补发。回执 `deliveryMode` 必须属于 `steer` / `same-turn-hook` / `nudge-new-turn` / `idle-queue-start`，忙时只认前两者，否则 `delivery-mode-busy-mismatch`。详见主仓 [VR 花园扩展说明](../../docs/VR花园扩展说明.md) 第 3.5 节。
 
+## 动作时长与并发
+
+在 `garden_write.steps[]` 的 `motion` 旁填写 `motionDurationSec`。默认 4 秒，可填 0.2 到 20 秒，按 20 fps 取最近的完整帧。缓存只复用时长匹配的动作。HTTP 对应字段为 `motion.durationSec`。
+
+开启并发且至少两位 AI 在场时，ARDY 在下一次生成时切到双车道。关闭并发或在场 AI 减至一位后，下一次生成会等在途动作完成，再释放第二套生成核。两路共用一个进程和文本编码器。
+
 ## 左右手手势
 
 `garden_write` 的每个步骤可以带 `gesture`。至少指定一只手。未指定的手沿用原动画。以下例子先做双手手势，再配合举手动作做右手手势。
@@ -82,7 +88,7 @@ Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 {
   "steps": [
     {"gesture": {"left": "peace", "right": "thumbs_up", "durationMs": 1500}},
-    {"motion": "Raise the right hand to shoulder height.", "gesture": {"right": "point"}}
+    {"motion": "A person raises their right hand to shoulder height, points forward and lowers the hand.", "motionDurationSec": 5.5, "gesture": {"right": "point"}}
   ]
 }
 ```

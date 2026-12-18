@@ -287,7 +287,7 @@ async fn reused_motion_entry_is_also_retargeted() {
     let (code, body) = post_json(
         &st,
         "/v1/write",
-        json!({ "characterId": "fish", "requestId": "mr-4", "motion": { "prompt": "wave hand" } }),
+        json!({ "characterId": "fish", "requestId": "mr-4", "motion": { "prompt": "wave hand", "durationSec": 2 } }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{body}");
@@ -295,6 +295,17 @@ async fn reused_motion_entry_is_also_retargeted() {
     let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
     assert_eq!(asset_id, "src-wave@fish@rtv1", "复用也要指向按角色重定向后的目标包");
     assert_eq!(adapter.motion_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "复用不应再调模型");
+
+    // 同一提示词不填秒数应走 4 秒生成，不能命中刚才的 2 秒缓存。
+    let (code, body) = post_json(&st, "/v1/write", json!({
+        "characterId":"fish", "requestId":"mr-default", "steps":[{"motion":{"prompt":"wave hand"}}]
+    })).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while adapter.motion_calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("4 秒不能复用 2 秒动作");
 }
 
 
@@ -349,7 +360,7 @@ async fn step_gesture_survives_motion_reuse() {
     let (code, body) = post_json(
         &st,
         "/v1/write",
-        json!({ "characterId": "fish", "requestId": "mr-4", "steps":[{"gesture":{"left":"point"},"motion":{"prompt":"wave hand"}}] }),
+        json!({ "characterId": "fish", "requestId": "mr-4", "steps":[{"gesture":{"left":"point"},"motion":{"prompt":"wave hand","durationSec":2}}] }),
     )
     .await;
     assert_eq!(code, StatusCode::OK, "{body}");

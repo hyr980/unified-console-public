@@ -4,11 +4,11 @@
 
 协议（stdin/stdout 帧，与 console-garden/src/models/subprocess/framing.rs 对齐）：
   请求头 {"v":1,"jobId":"l0-motion-0","op":"generate_motion","prompt":"A person waves...",
-          "posture":"standing|sitting|walking","lane":0,"durationSec":2.0,"frames":40}
+          "posture":"standing|sitting|walking","lane":0,"durationSec":4.0,"activeSlots":1}
   请求载荷 = 空
   响应头 {"v":1,"jobId":"...","ok":true,"assetId":"ardy-core27-...",
           "sourceSkeleton":"ardy_core27","format":"bvh","formatVersion":1,
-          "frames":40,"frameTimeSec":0.05,"fps":20.0,"durationMs":2000,"lane":0}
+          "frames":80,"frameTimeSec":0.05,"fps":20.0,"durationMs":4000,"lane":0}
   响应载荷 = Core27 BVH 文本（UTF-8 bytes）
   另支持 op:"ping"（回 pong）与 op:"status"（回引擎、车道与执行器信息）。
 
@@ -20,7 +20,7 @@
 环境变量：
   GARDEN_MODELS_DIR       默认 <扩展根>/models，读取 motion/ARDY-mini/
   GARDEN_MOTION_LANES     默认 1（可设 2，单进程双车道并发）
-  GARDEN_MOTION_FRAMES    默认 40（20 FPS 下 2.0s；可通过请求头 frames / durationSec 覆盖）
+  GARDEN_MOTION_FRAMES    默认 80（20 FPS 下 4.0s；可通过请求头 frames / durationSec 覆盖）
   GARDEN_MOTION_DEVICE    auto | cuda | cpu（默认 auto，优先 CUDAExecutionProvider）
   GARDEN_MOTION_THREADS   CPU 线程数（默认 4）
   GARDEN_MOTION_DRY_RUN=1 干跑：不加载权重，返回静止合法 Core27 BVH（仅验协议）
@@ -140,7 +140,7 @@ def _resolve_target_frames(header: dict, default_frames: int, fps: float) -> int
 def main() -> int:
     dry = os.environ.get("GARDEN_MOTION_DRY_RUN", "").strip() in ("1", "true", "TRUE", "yes")
     lanes_count = max(1, min(2, int(os.environ.get("GARDEN_MOTION_LANES", "1") or "1")))
-    default_frames = max(4, int(os.environ.get("GARDEN_MOTION_FRAMES", "40") or "40"))
+    default_frames = max(4, int(os.environ.get("GARDEN_MOTION_FRAMES", "80") or "80"))
     device = os.environ.get("GARDEN_MOTION_DEVICE", "auto")
     threads = max(1, int(os.environ.get("GARDEN_MOTION_THREADS", "4") or "4"))
 
@@ -241,6 +241,26 @@ def main() -> int:
                 served += 1
                 continue
             served += 1
+            # Rust supplies a snapshot of the console switch on each request.
+            # Drain before resizing so in-flight jobs keep their original lane.
+            requested = header.get("activeSlots", lanes_count)
+            if type(requested) is not int or requested not in (1, 2):
+                write_frame(stdout, _error_header(job_id, "invalid_slots", "activeSlots must be 1 or 2"))
+                continue
+            if requested != lanes_count:
+                pool.shutdown(wait=True)
+                try:
+                    if engine is not None:
+                        engine.resize_lanes(requested)
+                        summary = engine.summary()
+                    else:
+                        summary["lanes"] = requested
+                    lanes_count = requested
+                except Exception as exc:
+                    write_frame(stdout, _error_header(job_id, "resize_failed", str(exc)))
+                    continue
+                finally:
+                    pool = ThreadPoolExecutor(max_workers=lanes_count, thread_name_prefix="ardy-lane")
             pool.submit(handle_generate, header)
     except BrokenPipeError:
         log("stdout 管道已断，退出")
