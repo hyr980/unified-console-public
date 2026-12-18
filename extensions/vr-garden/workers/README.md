@@ -135,3 +135,18 @@ extensions/vr-garden/models/motion/
 `models/` 整个目录不进仓库也不进安装包（体积 + 第三方许可）。
 扩展根目录的总览见 [`README.md`](../README.md)「目录清单」的 `models/` 一行；各 worker 的权重相对路径见上面「自动发现」一节的权重路径表。
 （2026-12-18 UC-L3：原来指向的 `README.txt` 是上一轮文档同步前的重复旧版，已从版本库清理，统一读 `README.md`。）
+
+### 受话人模型（MiniRBT v3，常驻于 `speech_input` 同进程）
+
+- **底座与许可**：HuggingFace `hfl/minirbt-h256`（revision `446e1b4012b10946f479563005700c54c9db3f7c`，许可 `Apache-2.0`），CPU INT8 ONNX，0 PyTorch，仅依赖 `onnxruntime` + `tokenizers` + `numpy`。
+- **安装路径**：`GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v3/`（缺省 `extensions/vr-garden/models/speech_input/minirbt_addressee_v3/`，`models/` 不入库）。
+- **冻结权重 SHA256**：
+  - `model_int8.onnx`（10.2 MiB）：`66648b36c6d2adfa89cd81f80ae7e34ecb425572436f2f612d91300f6f90c17d`
+  - `tokenizer.json`（439 KB）：`e3664152464ac6604e88e0b5348cb0819f5e2b75dc0a3f976dd4ab5058441b01`
+  - `config.json`：`fb0d6f36b9bd9abc1b61bfe5e55b12901091716de1e78e9fe431cfcc0d0e26d0`
+- **默认开关与启用方式**：正式默认关闭（`GARDEN_ADDRESSEE_ONNX=0`）。隔离 QA 验收可通过启动前设 `GARDEN_ADDRESSEE_ONNX=1` 或在回环调试接口调用 `POST /v1/debug/addressee-onnx {"enabled":true}` 启用（不写盘、不改正式默认）。
+- **判定与回退规则**：
+  - 只判玩家说话开头 `text[:16]`，动态读取 UC 成员卡显示名（空回退 `id`）与 `全体`，阈值从 `config.json` 读取（`threshold=0.78`、`threshold_all=0.3`）。
+  - 成员显示名重名时返回空目标；模型返回空结果时自动回退现有注视/近期对话/最近空闲上下文路由；缺失或异常时自动降级回本地规则路由，不阻断 ASR/E2V 主链路。
+  - Agent 间 `@ ID`（`speaker_id != "player"`）不进模型。
+  - 上帝视角 `routed` 事件与投递回包同时记录模型调用标记、原始目标（`modelInvoked` / `modelTargets` / `modelReason`）和最终路由目标（`targets` / `routeReason`），以及透传的 E2V 情绪（`emotion`）。

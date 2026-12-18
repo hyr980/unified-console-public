@@ -35,25 +35,30 @@ pub const DEDUP_PENDING_GRACE: Duration = Duration::from_secs(180);
 ///
 /// `text` 为 `None` 表示“处理完了但没有可投递正文”（没配 ASR、VAD 判非人声、识别为空/失败）；
 /// 这种结果同样缓存，避免同一份无效音频反复跑模型。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DedupOutcome {
     pub text: Option<String>,
+    pub emotion: Option<crate::protocol::VoiceEmotion>,
     pub vad_skipped: bool,
 }
 
 impl DedupOutcome {
     pub fn text(text: String) -> Self {
-        Self { text: Some(text), vad_skipped: false }
+        Self { text: Some(text), emotion: None, vad_skipped: false }
+    }
+
+    pub fn text_with_emotion(text: String, emotion: Option<crate::protocol::VoiceEmotion>) -> Self {
+        Self { text: Some(text), emotion, vad_skipped: false }
     }
 
     /// 处理完了但没有正文（非错误）。
     pub fn silent() -> Self {
-        Self { text: None, vad_skipped: false }
+        Self { text: None, emotion: None, vad_skipped: false }
     }
 
     /// VAD 判定不是人声，跳过转写。
     pub fn vad_rejected() -> Self {
-        Self { text: None, vad_skipped: true }
+        Self { text: None, emotion: None, vad_skipped: true }
     }
 
     /// 是否应该进入投递链。空白文本不算。

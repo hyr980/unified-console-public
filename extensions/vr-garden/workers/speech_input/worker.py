@@ -7,11 +7,12 @@
      载荷   = WAV 字节
      响应头 {"v":1,"jobId":"...","ok":true,"text":"...","emotion":{"label":"neutral","score":0.6}|null,
              "lang":"<|zh|>","senseVoiceEmotion":"<|NEUTRAL|>","asrMs":140,"emotionMs":80,"elapsedMs":230}
-  2. op="resolve_addressee"（2026-12-18 新增，常驻 Qwen3-0.6B-ONNX int8，不另起第 4 个进程）:
+  2. op="resolve_addressee"（2026-12-18 切换为常驻 MiniRBT v3 INT8 ONNX，0 torch，不另起第 4 个进程）:
      请求头 {"v":1,"jobId":"...","op":"resolve_addressee","text":"...",
-             "members":[{"id":"fish","name":"大肥鱼","distanceM":1.8},...],
-             "gaze":"fish"|null,"recent":"codex"|null,"payloadBytes":0}
-     响应头 {"v":1,"jobId":"...","ok":true,"targets":["fish"],"raw":"[\"fish\"]","tokens":4,"elapsedMs":120}
+             "members":[{"id":"fish","displayName":"大肥鱼"},...],
+             "present":[...],"audible":[...],"gaze":"fish"|null,"recent":"codex"|null,"payloadBytes":0}
+     响应头 {"v":1,"jobId":"...","ok":true,"targets":["fish"],"allExecute":false,
+             "fallback":false,"reason":"minirbt_v3:direct(fish)","scores":{...},"allScore":0.01,"ms":3,"elapsedMs":3}
   3. op="ping" / op="status"
 
 权重目录动态发现（零硬编码，纯 ONNX）：
@@ -19,11 +20,12 @@
     sherpa-onnx-sense-voice-*          （model.int8.onnx + tokens.txt）
     emotion2vec_onnx/                  （emotion2vec_plus_base.onnx fp32 + labels.txt/tokens.txt）
     vad/silero_vad.onnx                （可选，缺了放行不丢话）
-    Qwen3-0.6B-ONNX/                   （onnx/model_int8.onnx + tokenizer.json，常驻开关 GARDEN_ADDRESSEE_ONNX=1|0）
+    minirbt_addressee_v3/              （model_int8.onnx + tokenizer.json + config.json，常驻开关 GARDEN_ADDRESSEE_ONNX=1|0，默认 0）
   未设 GARDEN_MODELS_DIR 时回退 <扩展根>/models。
 线程数：GARDEN_ASR_THREADS（默认 4）。
 """
 
+import json
 import os
 import sys
 import threading
@@ -107,16 +109,16 @@ def _find_vad_model(models_root: str) -> str | None:
 
 
 def _find_addressee_dir(models_root: str) -> str | None:
-    """受话人模型目录：GARDEN_MODELS_DIR/speech_input/Qwen3-0.6B-ONNX（缺了安全降级回规则）。"""
+    """受话人模型目录：GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v3（缺了安全降级回规则）。"""
     base = os.path.join(models_root, "speech_input")
     if not os.path.isdir(base):
         return None
-    preferred = os.path.join(base, "Qwen3-0.6B-ONNX")
+    preferred = os.path.join(base, "minirbt_addressee_v3")
     if os.path.isdir(preferred):
         return preferred
     for name in sorted(os.listdir(base)):
         d = os.path.join(base, name)
-        if os.path.isdir(d) and "qwen3" in name.lower() and "onnx" in name.lower():
+        if os.path.isdir(d) and "minirbt" in name.lower() and "addressee" in name.lower():
             return d
     return None
 
@@ -127,8 +129,7 @@ class AsrWorker:
         self.load_error = None
         self.addressee = None
         self.addressee_error = None
-        # 2026-12-18 实测：未微调 Qwen3-0.6B-ONNX (int8, /no_think) 10 类受话人场景仅 3/10 且约 1.1s/句，
-        # 默认关闭以防把 0ms 动态成员卡规则判偏；后续换更大模型或微调后可通过 GARDEN_ADDRESSEE_ONNX=1 开启。
+        # 正式默认开关保持关闭（GARDEN_ADDRESSEE_ONNX=0），隔离验收或显式启用时设 GARDEN_ADDRESSEE_ONNX=1。
         self.addressee_enabled = _env_flag("GARDEN_ADDRESSEE_ONNX", default=False)
         self.models_root = _models_root()
         self.threads = int(os.environ.get("GARDEN_ASR_THREADS", "4") or 4)
@@ -180,12 +181,12 @@ class AsrWorker:
             self._addressee_loaded = True
             if not self.addressee_enabled:
                 self.addressee_error = "GARDEN_ADDRESSEE_ONNX=0（已关闭）"
-                log("Qwen3 addressee disabled by GARDEN_ADDRESSEE_ONNX=0")
+                log("MiniRBT v3 addressee disabled by GARDEN_ADDRESSEE_ONNX=0")
                 return None, self.addressee_error
             addr_dir = _find_addressee_dir(self.models_root)
             if not addr_dir:
-                self.addressee_error = f"未找到 Qwen3-0.6B-ONNX 目录（{os.path.join(self.models_root, 'speech_input', 'Qwen3-0.6B-ONNX')}）"
-                log("Qwen3 addressee model missing (安全降级回规则): " + self.addressee_error)
+                self.addressee_error = f"未找到 minirbt_addressee_v3 目录（{os.path.join(self.models_root, 'speech_input', 'minirbt_addressee_v3')}）"
+                log("MiniRBT v3 addressee model missing (安全降级回规则): " + self.addressee_error)
                 return None, self.addressee_error
             try:
                 from addressee_engine import AddresseeEngine
@@ -201,7 +202,7 @@ class AsrWorker:
             except Exception as e:
                 self.addressee = None
                 self.addressee_error = f"{type(e).__name__}: {e}"
-                log("Qwen3 addressee load failed (安全降级回规则): " + traceback.format_exc())
+                log("MiniRBT v3 addressee load failed (安全降级回规则): " + traceback.format_exc())
                 return None, self.addressee_error
 
     def warmup_resident(self):
@@ -236,22 +237,15 @@ class AsrWorker:
                 }, b""
             try:
                 res = ae.resolve(header)
-                raw_targets = res["targets"]
-                all_exec = raw_targets == ["all"]
-                if all_exec:
-                    cand = header.get("audible") or header.get("present") or []
-                    resolved_targets = [str(x) for x in cand if isinstance(x, str)]
-                else:
-                    resolved_targets = list(raw_targets)
                 return {
                     **base,
                     "ok": True,
-                    "targets": resolved_targets,
-                    "allExecute": all_exec,
+                    "targets": list(res["targets"]),
+                    "allExecute": bool(res["allExecute"]),
                     "fallback": False,
-                    "reason": f"Qwen3-0.6B-ONNX ({res['raw']})",
-                    "raw": res["raw"],
-                    "tokens": res["tokens"],
+                    "reason": res["reason"],
+                    "scores": res["scores"],
+                    "allScore": res["allScore"],
                     "ms": res["ms"],
                     "elapsedMs": res["ms"],
                 }, b""

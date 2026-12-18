@@ -326,11 +326,13 @@ pub(super) async fn tool_read(
             // 以前这里只生成一个随机 ID 就返回 `frame_pending`，全工程
             // 没有任何地方真的把取景请求发给 Unity——调用方永远等不到那一帧。
             let id = next_command_id(&mut store, &run_id);
+            let request_id = format!("frame-{}", uuid_like());
             let cmd = crate::protocol::SceneCommand {
                 id: id.clone(),
                 reply_id: None,
                 time: crate::protocol::now_rfc3339(),
                 body: CommandBody::CaptureFrame {
+                    request_id: request_id.clone(),
                     character_id: req.character_id.clone(),
                     purpose: "self_view".to_string(),
                 },
@@ -344,7 +346,7 @@ pub(super) async fn tool_read(
                 .expect("刚取过 key")
                 .append_command(cmd);
             ReadPayload::FramePending {
-                request_id: format!("frame-{}", uuid_like()),
+                request_id,
                 command_id: id,
             }
         }

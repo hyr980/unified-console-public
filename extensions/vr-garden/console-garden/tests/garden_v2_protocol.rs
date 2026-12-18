@@ -154,6 +154,12 @@ async fn merged_read_fields_select_and_images() {
     let (code, v) = read(&st, "fish", json!({ "kind": "query", "fields": ["view"] })).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert!(v["payload"]["pending"]["view"]["commandId"].is_string(), "view 应下发取景指令：{v}");
+    assert!(
+        v["payload"]["pending"]["view"]["requestId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("frame-")),
+        "view 应回传 frame-* requestId：{v}"
+    );
 
     // 未知 fields → 400 且列出可用项
     let (code, v) = read(&st, "fish", json!({ "kind": "query", "fields": ["bogus"] })).await;

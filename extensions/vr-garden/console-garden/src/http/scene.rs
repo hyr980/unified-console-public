@@ -870,16 +870,16 @@ pub async fn scene_events(
     //
     // ⚠️ `speech_input` 开关关着时，`transcribe_one` 会回 None 并记一条 warn
     //    （「未接通」），整段发言**不投递**——不拿占位符糊弄。
-    let mut transcribed: Vec<(PendingUtterance, Option<String>)> = Vec::new();
+    let mut transcribed: Vec<(PendingUtterance, Option<(String, Option<crate::protocol::VoiceEmotion>)>)> = Vec::new();
     for p in utterances {
-        let text = transcribe_one(&st, &p).await;
-        transcribed.push((p, text));
+        let res = transcribe_one(&st, &p).await;
+        transcribed.push((p, res));
     }
 
     // ── 第 3 段：走完整投递链（路由 → 刹车 → 简报 → 唤醒）──────────────
     let mut delivery: Vec<serde_json::Value> = Vec::new();
-    for (p, text) in transcribed {
-        let Some(text) = text else { continue };
+    for (p, tr) in transcribed {
+        let Some((text, emotion)) = tr else { continue };
         let summary = crate::utterance::deliver_utterance(
             &st,
             UtteranceInput {
@@ -887,7 +887,7 @@ pub async fn scene_events(
                 event_id: p.event_id.clone(),
                 speaker_id: p.speaker_id.clone(),
                 text,
-                emotion: None,
+                emotion,
                 origin: p.origin,
                 listeners: Some(p.listeners.clone()),
                 action: None,
@@ -911,6 +911,9 @@ pub async fn scene_events(
             "nudged": summary.nudged,
             "deduped": summary.deduped,
             "routeReason": summary.route_reason,
+            "emotion": summary.emotion,
+            "modelInvoked": summary.model_invoked,
+            "modelTargets": summary.model_targets,
             "silent": summary.silent(),
         }));
     }

@@ -326,6 +326,54 @@ pub fn resolve_targets_with_members(
     }
 }
 
+/// 纯注视/近期/空闲上下文回退（供受话人模型返回空目标时安全回退）。
+pub fn fallback_context_target(
+    heard: &[String],
+    gaze: Option<&str>,
+    recent: Option<&str>,
+    idle_order: &[String],
+) -> Decision {
+    let in_heard = |id: &str| heard.iter().any(|h| h == id);
+    if let Some(g) = gaze {
+        if in_heard(g) {
+            return Decision {
+                targets: vec![g.to_string()],
+                reason: "未点名：给稳定注视对象".into(),
+                group: false,
+                all_execute: false,
+                ignored: Vec::new(),
+            };
+        }
+    }
+    if let Some(r) = recent {
+        if in_heard(r) {
+            return Decision {
+                targets: vec![r.to_string()],
+                reason: "未点名：沿用近期对话对象".into(),
+                group: false,
+                all_execute: false,
+                ignored: Vec::new(),
+            };
+        }
+    }
+    if let Some(p) = pick_one(heard, gaze, recent, idle_order) {
+        return Decision {
+            targets: vec![p],
+            reason: "未点名：最近空闲角色先答".into(),
+            group: false,
+            all_execute: false,
+            ignored: Vec::new(),
+        };
+    }
+    Decision {
+        targets: Vec::new(),
+        reason: "没有可唤醒对象".into(),
+        group: false,
+        all_execute: false,
+        ignored: Vec::new(),
+    }
+}
+
 fn pick_one(audible: &[String], gaze: Option<&str>, recent: Option<&str>, idle_order: &[String]) -> Option<String> {
     if let Some(g) = gaze {
         if audible.iter().any(|x| x == g) {

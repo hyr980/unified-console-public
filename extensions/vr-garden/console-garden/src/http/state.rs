@@ -511,6 +511,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/debug/events", get(debug::debug_events))
         .route("/v1/debug/timeline", get(debug::debug_timeline))
         .route("/v1/debug/link-opt", post(debug::debug_set_link_opt))
+        .route("/v1/debug/addressee-onnx", post(debug::debug_set_addressee_onnx))
         .route("/healthz", get(status::healthz))
         // ⚠️ 鉴权中间件必须**最后**加：`middleware::from_fn_with_state` 作用在
         //    已经组装好的整个 Router 上，加在某个 route 中间只覆盖那一条。

@@ -431,9 +431,42 @@ pub async fn debug_player_speech(
         "brakeReason": summary.brake_reason,
         "routeReason": summary.route_reason,
         "allExecute": summary.all_execute,
+        "emotion": summary.emotion,
+        "modelInvoked": summary.model_invoked,
+        "modelTargets": summary.model_targets,
+        "modelAllExecute": summary.model_all_execute,
+        "modelReason": summary.model_reason,
         "wokeCount": summary.woke_count(),
         "wakes": summary.wakes.iter().map(|(t, r)| r.to_json(t)).collect::<Vec<_>>(),
         "silent": summary.silent(),
+    }))
+    .into_response()
+}
+
+/// 仅本机回环调试使用：为后续拉起的 `speech_input` 子进程切换 `GARDEN_ADDRESSEE_ONNX`。
+/// 不写盘、不改正式默认开关；重启进程即恢复默认关闭。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddresseeOnnxDebugRequest {
+    pub enabled: bool,
+}
+
+pub async fn debug_set_addressee_onnx(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<AddresseeOnnxDebugRequest>,
+) -> Response {
+    std::env::set_var("GARDEN_ADDRESSEE_ONNX", if req.enabled { "1" } else { "0" });
+    // 若 speech_input 已在运行，先释放再按当前开关状态允许重新拉起以吃进新环境变量。
+    if let Some(adapter) = st.adapter.as_ref() {
+        let was_on = st.switches_now().speech_input;
+        adapter.set_role_enabled(crate::models::ModelRole::SpeechInput, false);
+        if was_on {
+            adapter.set_role_enabled(crate::models::ModelRole::SpeechInput, true);
+        }
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "addresseeOnnx": req.enabled,
     }))
     .into_response()
 }

@@ -371,11 +371,13 @@ pub(super) fn run_query(
     if requested.iter().any(|f| f == "view") {
         // 需要 scenes 可变来追加指令；重新取。
         let id = super::tools::next_command_id(store, run_id);
+        let request_id = format!("frame-{}", super::state::uuid_like());
         let cmd = crate::protocol::SceneCommand {
             id: id.clone(),
             reply_id: None,
             time: crate::protocol::now_rfc3339(),
             body: crate::protocol::CommandBody::CaptureFrame {
+                request_id: request_id.clone(),
                 character_id: character_id.to_string(),
                 purpose: "self_view".to_string(),
             },
@@ -384,7 +386,6 @@ pub(super) fn run_query(
         if let Err(e) = store.upsert_command(run_id, &id, None, &cmd_json) {
             tracing::error!("取景指令 {id} 落库失败：{e}");
         }
-        let request_id = format!("frame-{}", super::state::uuid_like());
         if let Some(rt) = scenes.get_mut(run_id) {
             rt.append_command(cmd);
         }

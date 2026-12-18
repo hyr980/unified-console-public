@@ -596,6 +596,8 @@ pub enum CommandBody {
     SetPresence { character_id: String, present: bool },
     /// 取一帧角色视角。Unity 对准后回传资源 ID。
     CaptureFrame {
+        #[serde(default)]
+        request_id: String,
         character_id: String,
         purpose: String,
     },

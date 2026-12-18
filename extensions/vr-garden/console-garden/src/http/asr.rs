@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio_dedup::{ClaimOrWait, DedupOutcome};
-use crate::protocol::{CharacterSample, Vec3};
+use crate::protocol::{CharacterSample, Vec3, VoiceEmotion};
 
 use super::state::AppState;
 
@@ -31,12 +31,14 @@ impl PendingUtterance {
     }
 }
 
-/// 把去重结果转成可投递正文（空白不算正文）。
-fn deliverable_text(outcome: &DedupOutcome) -> Option<String> {
-    outcome.deliverable().map(|s| s.to_string())
+/// 把去重结果转成可投递正文与语音情绪（空白不算正文）。
+fn deliverable_result(outcome: &DedupOutcome) -> Option<(String, Option<VoiceEmotion>)> {
+    outcome
+        .deliverable()
+        .map(|s| (s.to_string(), outcome.emotion.clone()))
 }
 
-/// 转写一段录音。
+/// 转写一段录音，返回 `(正文, 可选语音情绪)`。
 ///
 /// 返回 `None` 表示**这段不能投递**，原因已经记进日志：
 /// - 录音读不到
@@ -46,11 +48,15 @@ fn deliverable_text(outcome: &DedupOutcome) -> Option<String> {
 ///
 /// 关键纪律：拿不到真正文就不投递。绝不拿「（待转写）」之类的占位符
 /// 当正文路由出去——那会让角色对着占位符接话。
+/// 缺失 E2V 情绪（`None`）绝不阻断发言投递。
 ///
 /// 2026-12-17 加：**按 wav 字节内容 sha256 去重**（迁移自旧 vr-backend/hear.js 的 DEDUP_*）。
 /// 同一份音频在窗口内重复到达（Unity 上传重试 / 重复上报）只转写一次、只投递一次；
 /// 处理中的并发重复等同一份结果；失败不缓存，允许重试。
-pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<String> {
+pub async fn transcribe_one(
+    st: &Arc<AppState>,
+    p: &PendingUtterance,
+) -> Option<(String, Option<VoiceEmotion>)> {
     let wav = {
         let store = st.store.lock().expect("store 锁");
         match store.get_asset(&p.audio_asset_id, None) {
@@ -96,12 +102,12 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
                 if outcome.vad_skipped {
                     tracing::info!("发言 {} 上次处理结论：VAD 判定不是人声，未投递", p.event_id);
                 }
-                return deliverable_text(&outcome);
+                return deliverable_result(&outcome);
             }
             ClaimOrWait::Wait(rx) => {
                 tracing::info!("发言 {} 与在途转写是同一段 wav 内容，等待共用结果", p.event_id);
                 match rx.await {
-                    Ok(Ok(outcome)) => return deliverable_text(&outcome),
+                    Ok(Ok(outcome)) => return deliverable_result(&outcome),
                     Ok(Err(e)) => {
                         last_reason = e;
                         continue;
@@ -136,7 +142,7 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
                                 DedupOutcome::silent()
                             }
                         } else {
-                            DedupOutcome::text(text)
+                            DedupOutcome::text_with_emotion(text, t.emotion)
                         };
                         if !claim.finish(outcome.clone()) {
                             // 占位已易主（grace 作废或被新请求顶替）：本次结果丢弃，不投递。
@@ -146,7 +152,7 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
                             );
                             return None;
                         }
-                        return deliverable_text(&outcome);
+                        return deliverable_result(&outcome);
                     }
                     other => {
                         tracing::warn!(
@@ -176,7 +182,7 @@ pub async fn transcribe_one(st: &Arc<AppState>, p: &PendingUtterance) -> Option<
                 tracing::info!("发言 {} 转写为空，不投递", p.event_id);
                 None
             } else {
-                Some(text)
+                Some((text, t.emotion))
             }
         }
         other => {

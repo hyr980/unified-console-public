@@ -1252,6 +1252,9 @@ async fn other_view_emits_capture_frame_command() {
     let cmd_id = body["payload"]["commandId"]
         .as_str()
         .expect("该回传取景指令 ID");
+    let req_id = body["payload"]["requestId"]
+        .as_str()
+        .expect("该回传取景请求 ID");
 
     let (_, cmds) = get_uri(
         &st,
@@ -1265,6 +1268,10 @@ async fn other_view_emits_capture_frame_command() {
         "取景指令 {cmd_id} 该真的发给 Unity：{cmds}"
     );
     assert_eq!(found.unwrap()["body"]["kind"], "capture_frame");
+    assert_eq!(
+        found.unwrap()["body"]["requestId"], req_id,
+        "下发给 Unity 的 capture_frame 必须带一致的 requestId"
+    );
 }
 
 /// 动作队列满了要回 busy，并且座位要退回去。
