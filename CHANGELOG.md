@@ -4,6 +4,7 @@
 
 ## 未发布
 
+- VR 花园修复了角色视角截图缺少 `requestId` 导致 Unity 拒绝请求的问题。语音路由现在保留 E2V 情绪，新增默认关闭的 MiniRBT 玩家语音受话人识别。详见[语音寻址与模型许可](extensions/vr-garden/README.md#语音寻址与模型许可)。
 - VR 花园的 ARDY Mini 动作默认 4 秒。可在 `garden_write` 每步的 `motion` 旁设置 `motionDurationSec`（0.2–20 秒）。生成时保留完整动作描述，缓存按时长匹配。
 - 修复并发模式开启后动作请求仍挤在同一车道的问题。至少两位 AI 在场时可并行生成动作，切换车道无需重启。详见[动作时长与并发](extensions/vr-garden/README.md#动作时长与并发)。
 
