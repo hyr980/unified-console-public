@@ -39,7 +39,7 @@
  */
 import http from 'node:http'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -514,10 +514,23 @@ export async function startAppServerProxy(o = {}) {
   }
   writeJsonAtomic(runtimeFile, runtime)
 
+  // A short-lived second app-server can replace and then remove the shared
+  // registration. Recover only an absent entry, never overwrite another owner.
+  const registrationTimer = setInterval(() => {
+    if (!childAlive || !server.listening || existsSync(runtimeFile)) return
+    const tmp = runtimeFile + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp'
+    try {
+      writeFileSync(tmp, JSON.stringify(runtime), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      try { linkSync(tmp, runtimeFile) } finally { unlinkSync(tmp) }
+    } catch { /* Another owner won, or storage is unavailable. Retry next tick. */ }
+  }, 2000)
+  registrationTimer.unref()
+
   let cleaned = false
   function cleanupRuntime() {
     if (cleaned) return
     cleaned = true
+    clearInterval(registrationTimer)
     try { server.close() } catch { /* ignore */ }
     try {
       // 只有文件还是本进程写的才删

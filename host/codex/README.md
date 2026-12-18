@@ -86,6 +86,16 @@ UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队�
 
 ### 插件侧（`wake-endpoint.mjs`）行为
 
+### 代理进程还在，唤醒却返回 `no-proxy`
+
+桌面端和短时启动的第二个 app-server 可能使用同一状态目录。第二个实例启动时会写入自己的登记，退出后又删除它。此时桌面代理仍在转发，但办公室和花园找不到它的本机端口。
+
+运行中的代理每 2 秒检查一次 `stateDir/app-server-proxy.json`。只有子进程仍在运行、本机端口仍在监听且登记文件缺失时，才用原端口和令牌恢复登记。恢复时先在同目录写完临时文件，再通过硬链接创建登记。如果其他实例已抢先登记，恢复操作会保留对方的文件。代理关闭时停止检查，只删除 PID 和令牌都属于自己的登记。
+
+遇到 `no-proxy` 时，等一个检查周期再查 `/console/status` 的 `appServerProxy.available`。若仍不可用，核对桌面是否已加载新版代理、子进程是否存活，以及状态目录是否可写并支持硬链接。已有但失效的登记不会被定时检查覆盖。登记内含令牌，排查时避免复制文件内容。恢复登记不会自动重放之前失败的请求，需另查对应事件的投递回执。
+
+### 状态与投递
+
 `/console/status` 每次现读 `stateDir/app-server-proxy.json` 并问转发器：
 
 | 转发器 | `gardenSteerSupported` | `activeTurn` | `deliveryCapability` |
@@ -110,7 +120,7 @@ UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队�
 
 | 脚本 | 类型 | 内容 |
 |---|---|---|
-| `node tools/test-codex-app-server-proxy.mjs` | **模拟** | 透明转发、凭据闸门、忙闲生命周期、错轮/拒绝/超时/异常、客户端模块 |
+| `node tools/test-codex-app-server-proxy.mjs` | **模拟** | 透明转发、凭据闸门、忙闲生命周期、错轮/拒绝/超时/异常、登记丢失恢复、保留其他实例登记、客户端模块 |
 | `node tools/test-wake-purpose.mjs` | **模拟** | 插件三入口（含假 app-server + 真 HTTP）；78 项 |
 | `node tools/test-codex-steer-isolated-real.mjs` | **隔离真机** | 真 `codex.exe app-server`（临时 `CODEX_HOME`，只读 config）经转发器：initialize/thread/轮内 steer/结束后拒绝 |
 | `node tools/test-codex-proxy-launcher.mjs` | **隔离真机 + 启动器** | 桌面同款 Node spawn 直启 `.exe`：非 app-server 子命令短路、`-c` 参数拼接、含空格/中文路径、拆包/UTF-8 stdio、缺环境变量报错、关 stdin 后无孤儿。31 项 |

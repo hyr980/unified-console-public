@@ -356,6 +356,13 @@ async function testClientModule() {
   const tid = ts.params.thread.id
   const cfg = { proxyRuntimeFile: h.runtimeFile, steerTimeoutMs: 2500 }
 
+  const other = JSON.stringify({ pid: 1, service: 'other' })
+  writeFileSync(h.runtimeFile, other)
+  await sleep(2200)
+  ok('不抢占其他实例的登记', readFileSync(h.runtimeFile, 'utf8') === other)
+  rmSync(h.runtimeFile)
+  for (let i = 0; i < 60 && !existsSync(h.runtimeFile); i++) await sleep(100)
+  ok('登记丢失后恢复原转发器', existsSync(h.runtimeFile) && JSON.parse(readFileSync(h.runtimeFile, 'utf8')).pid === h.runtime.pid)
   let st = await client.proxyStatus(cfg)
   ok('proxyStatus 读状态文件并返回 available + 空 activeTurns', st.available === true && st.activeTurns && Object.keys(st.activeTurns).length === 0, st)
 
