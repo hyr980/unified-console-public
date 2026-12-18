@@ -1,6 +1,6 @@
 {
-  "model": "hfl/minirbt-h256 fine-tuned v3",
-  "threshold": 0.78,
+  "model": "hfl/minirbt-h256 fine-tuned v6",
+  "threshold": 0.94,
   "threshold_all": 0.3,
   "max_len": 64,
   "max_chars": 16,
@@ -8,5 +8,5 @@
   "labels": ["0", "1"],
   "input": "(text[:16], candidate_name) -> logits[2] -> softmax[:,1] = P(candidate addressed)",
   "tokenizer": "tokenizer.json (Bert WordPiece, lowercase, strip_accents, handle_chinese_chars)",
-  "notes": "v3 dev-tuned thresholds t=0.78 t_all=0.3"
+  "notes": "v6 dev-tuned thresholds t=0.94 t_all=0.3"
 }
