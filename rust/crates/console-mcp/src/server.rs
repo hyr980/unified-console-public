@@ -656,7 +656,7 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
     let Some(steps) = args.get("steps").and_then(Value::as_array) else {
         return Err(ToolErr::hard(
             "bad-args",
-            "garden_write 现在要传 steps: 有序数组，例如 {\"steps\":[{\"text\":\"你好\"},{\"motion\":\"挥手\"}]}。旧扁平写法（text / motion 直接放顶层、enter/leave）已停用：进/退场请用 garden_presence({action:\"enter\"|\"leave\"})。",
+            "garden_write 现在要传 steps: 有序数组，例如 {\"steps\":[{\"text\":\"你好\"},{\"motion\":\"A person stands in place, raises their right hand, waves side to side, and lowers it back down.\"}]}。旧扁平写法（text / motion 直接放顶层、enter/leave）已停用：进/退场请用 garden_presence({action:\"enter\"|\"leave\"})。",
         ));
     };
     if steps.is_empty() {

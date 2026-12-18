@@ -3,8 +3,8 @@
 //! 目标：不再要求用户手写死 `program`。启动时扫一遍：
 //! - `workers/speech_output/worker.py` + `models/speech_output/MOSS-TTS-Nano-100M-ONNX` + `MOSS-Audio-Tokenizer-Nano-ONNX`
 //! - `workers/speech_input/worker.py` + `models/speech_input/sherpa-onnx-sense-voice-*`（emotion2vec 可选）
-//! - `workers/motion/worker.py` + `models/motion/Kimodo-SOMA-RP-v1.2` + 共享 Q4 gguf + `llama-cpu/llama-server.exe`
-//!   （2026-12-17 加：motion 用单独的 Kimodo Python 解释器，不走 workers/.venv）
+//! - `workers/motion/worker.py` + `models/motion/ARDY-mini/`（`text_encoder.onnx` / `denoiser.onnx` / `decoder.onnx` / `model.json` / `tokenizer/tokenizer.json`）
+//!   （2026-12-18：彻底去 Kimodo，三角色全部统一走 `workers/.venv` 纯 ONNX Python 3.12 环境）
 //!
 //! 三项（入口脚本、权重、Python 运行时）都在位时，自动装配 [`WorkerConfig`]：
 //! `program = <python>`、`args = [<worker.py>]`、`cwd = <workers_dir>`、`enabled = true`。
@@ -21,7 +21,7 @@
 //! 2. 扩展自带 venv：`<workers_dir>/.venv/Scripts/python.exe`（Windows）/ `<workers_dir>/.venv/bin/python`（类 Unix）
 //! 3. 系统 `PATH` 中的 `python`（Windows 还试 `python3` 与 `py` 的等价名）
 //!
-//! motion 专属 Python（语音的 workers/.venv 没有 kimodo/CUDA torch）：见 [`discover_kimodo_python`]。
+//! 三角色全部统一走上述 `workers/.venv`（纯 ONNX，无 PyTorch / 无双解释器）。
 
 use std::path::{Path, PathBuf};
 
@@ -125,59 +125,23 @@ fn speech_input_weights_ok(models_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 2026-12-17：解析跑 Kimodo 的 Python 解释器（motion worker 专用）。
-///
-/// `workers/.venv` 只有 CPU 版 torch + onnxruntime（语音用），没有 kimodo / hydra / CUDA torch。
-/// 顺序：
-/// 1. `GARDEN_KIMODO_PYTHON` 环境变量指向的解释器（非空且存在）
-/// 2. 约定位置 `<models_dir>/../.venv` 不算——用已知的 Kimodo venv `D:\AI\kimodo-bench\.venv`（不写死：
-///    由 `GARDEN_KIMODO_PYTHON` 覆盖，或相对 `GARDEN_KIMODO_REPO` 的兄弟目录 `.venv`）
-/// 3. `GARDEN_KIMODO_REPO` 的父目录下 `.venv/Scripts/python.exe`
-/// 4. 都没有 → Err（motion 不装配，原因写清楚）
-pub fn discover_kimodo_python() -> Result<PathBuf, String> {
-    if let Ok(v) = std::env::var("GARDEN_KIMODO_PYTHON") {
-        let v = v.trim();
-        if !v.is_empty() {
-            let p = PathBuf::from(v);
-            if p.is_file() {
-                return Ok(p);
-            }
-            return Err(format!("GARDEN_KIMODO_PYTHON 指向的解释器不存在：{}", p.display()));
-        }
-    }
-    let repo = std::env::var("GARDEN_KIMODO_REPO").unwrap_or_else(|_| r"D:\AI\kimodo-bench\repo".to_string());
-    let rep = PathBuf::from(&repo);
-    let bases = [rep.parent().map(|p| p.to_path_buf()), Some(rep.clone())];
-    for base in bases.into_iter().flatten() {
-        for cand in [
-            base.join(".venv").join("Scripts").join("python.exe"),
-            base.join(".venv").join("bin").join("python"),
-        ] {
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    Err("找不到跑 Kimodo 的 Python（设 GARDEN_KIMODO_PYTHON，或在 GARDEN_KIMODO_REPO 的父目录有 .venv）".to_string())
-}
-
-/// motion 权重是否齐全（vr-garden 自己那份，不依赖旧的 D:\AI\kimodo-bench\checkpoints）。
+/// motion 权重是否齐全（ARDY-mini 纯 ONNX 包）。
 fn motion_weights_ok(models_dir: &Path) -> Result<(), String> {
-    let motion = models_dir.join("motion");
-    let ckpt = motion.join("Kimodo-SOMA-RP-v1.2");
-    if !ckpt.join("config.yaml").is_file() {
-        return Err(format!("缺少 Kimodo 配置（{}）", ckpt.join("config.yaml").display()));
+    let dir = models_dir.join("motion").join("ARDY-mini");
+    for rel in [
+        "text_encoder.onnx",
+        "denoiser.onnx",
+        "decoder.onnx",
+        "model.json",
+    ] {
+        let p = dir.join(rel);
+        if !p.is_file() {
+            return Err(format!("缺少 ARDY-mini 权重文件（{}）", p.display()));
+        }
     }
-    if !ckpt.join("model.safetensors").is_file() {
-        return Err(format!("缺少 Kimodo 扩散权重（{}）", ckpt.join("model.safetensors").display()));
-    }
-    let gguf = motion.join("Llama-3-LLM2Vec-8B-Kimodo-TextEncoder-Q4_K_M.gguf");
-    if !gguf.is_file() {
-        return Err(format!("缺少共享 Q4 文本编码器权重（{}）", gguf.display()));
-    }
-    let llama = motion.join("llama-cpu").join("llama-server.exe");
-    if !llama.is_file() {
-        return Err(format!("缺少 llama-server（{}）", llama.display()));
+    let tok = dir.join("tokenizer").join("tokenizer.json");
+    if !tok.is_file() {
+        return Err(format!("缺少 ARDY-mini 分词器（{}）", tok.display()));
     }
     Ok(())
 }
@@ -235,9 +199,8 @@ pub fn discover_workers(models: &mut ModelConfig, workers_dir: &Path, models_dir
     try_autofill(ModelRole::SpeechOutput, "speech_output", &python, &speech_output_weights_ok, 120_000, models);
     try_autofill(ModelRole::SpeechInput, "speech_input", &python, &speech_input_weights_ok, 120_000, models);
 
-    // 2026-12-17：motion 接入（Kimodo 30 步扩散 + 共享 Q4 编码器；并发模式由适配器按 lane 拉起 0/1 两套）。
-    let kimodo_python = discover_kimodo_python();
-    try_autofill(ModelRole::Motion, "motion", &kimodo_python, &motion_weights_ok, 180_000, models);
+    // 2026-12-18：motion 切为 ARDY-mini 纯 ONNX，与语音共用 workers/.venv。
+    try_autofill(ModelRole::Motion, "motion", &python, &motion_weights_ok, 180_000, models);
     notes
 }
 
@@ -317,18 +280,16 @@ mod tests {
     }
 
     #[test]
-    fn motion_weights_requires_kimodo_gguf_and_llama_server() {
-        // 2026-12-17 加：motion 权重校验的纯函数测试（不碰环境变量）。
+    fn motion_weights_requires_ardy_mini_onnx_bundle() {
         let tmp = tempfile::TempDir::new().unwrap();
         let models = tmp.path().join("models");
-        let motion = models.join("motion");
         assert!(motion_weights_ok(&models).is_err(), "什么都没有时该报缺东西");
-        let ckpt = motion.join("Kimodo-SOMA-RP-v1.2");
-        touch(&ckpt.join("config.yaml"));
-        touch(&ckpt.join("model.safetensors"));
-        touch(&motion.join("Llama-3-LLM2Vec-8B-Kimodo-TextEncoder-Q4_K_M.gguf"));
-        assert!(motion_weights_ok(&models).is_err(), "缺 llama-server 该失败");
-        touch(&motion.join("llama-cpu").join("llama-server.exe"));
+        let ardy = models.join("motion").join("ARDY-mini");
+        for f in ["text_encoder.onnx", "denoiser.onnx", "decoder.onnx", "model.json"] {
+            touch(&ardy.join(f));
+        }
+        assert!(motion_weights_ok(&models).is_err(), "缺 tokenizer.json 该失败");
+        touch(&ardy.join("tokenizer").join("tokenizer.json"));
         assert!(motion_weights_ok(&models).is_ok(), "齐全时该通过：{:?}", motion_weights_ok(&models));
     }
 }

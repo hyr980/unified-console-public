@@ -1,31 +1,72 @@
-//! 玩家发言的本地地址解析（联调优化 2026-12-17）。
+//! 玩家发言的本地地址解析（2026-12-18：动态复用 UC 成员卡正式名 + 快/慢分流）。
 //!
-//! 规则只做**本地确定性文本判断**，不调用额外模型：
-//! - 分句后逐句找成员称呼（含昵称、并列名字）与群体词（你们仨/你们三个/你们/大家/全体…）；
+//! 规则层做**本地确定性文本判断**（0 ms）：
+//! - 动态读取 UC 成员卡正式名（`MemberCard { id, display_name }`，空则回退 `id`），不再硬编码简称/别名表；
+//! - 分句后逐句找成员正式名与群体词（你们仨/你们三个/你们/大家/全体…）；
 //! - 过滤转述（「他说：」「转告我」类）、数量词（「三个猫猫」）、否定/排除（「不要猫猫」「除了猫猫」）、
 //!   自我纠正（「不是猫猫，是大肥鱼」）；
 //! - 明确点名/群呼优先于视线；未点名才用稳定注视对象与近期对话对象，再不明确由最近空闲角色先答；
 //! - 区别「全员执行」与「只要一人回答」：群体词 + 祈使动作词 → 全员；群体词 + 谁/哪个/一个/有人 或
 //!   普通问句 → 只要一人；
-//! - 语音遵守听觉距离：最终 targets 只在 `heard`（5 米内可听清）名单里的角色。
+//! - 语音遵守听觉距离：最终 targets 只在 `heard`（5 米内可听清）名单里的角色；
+//! - 提供 `needs_llm_disambiguation` 判定是否交由 `speech_input` 常驻 `Qwen3-0.6B-ONNX` 做慢路径消歧。
 //!
 //! 输出给 `utterance::deliver_utterance` 决定唤醒谁；不在名单里的可听者只记旁听历史。
 
-/// 成员称呼表（角色 ID → 可用称呼，大小写不敏感对 ASCII）。可继续往这里补昵称。
-///
-/// ⚠️ 静态兜底边界（2026-12-18 UC-L1 评估结论，保留硬编码、不接 address.json）：
-///   · 没有任何 `address.json` 或同类称呼配置文件/接口存在（全仓 grep 过）；
-///   · 这里的称呼是解析器的**内置词表**（和下面的 GROUP_WORDS / ACTION_VERBS 同性质），
-///     不是运行期配置：改它要重新编译；`member_for_alias` 的返回类型是 `&'static str`；
-///   · 与它可能漂移的只有 `members.json`（那是 agentId → Unity 模型名的映射，回答不了
-///     「玩家叫人时怎么称呼」），两者语义不同，不需要对齐；
-///   · 真要运行期可配，应新建独立配置（而非复用 members.json），并处理「最长优先、不重叠」
-///     的排序缓存失效问题 —— 那超出本轮审查范围，留作后续需求时再设计。
-pub const ALIASES: &[(&str, &[&str])] = &[
-    ("fish", &["fish", "大肥鱼", "肥鱼", "大肥"]),
-    ("codex", &["codex", "gpt", "chatgpt", "chat gpt", "gpt4", "gpt-4"]),
-    ("antigravity", &["antigravity", "猫猫", "小猫猫"]),
-];
+/// 动态成员卡信息（来自 UC ControlStore 的 `AgentRecord.nick`；空则回退 `id`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberCard {
+    pub id: String,
+    pub display_name: String,
+}
+
+impl MemberCard {
+    pub fn new(id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        let id = id.into();
+        let nick = display_name.into();
+        let display_name = if nick.trim().is_empty() {
+            id.clone()
+        } else {
+            nick.trim().to_string()
+        };
+        Self { id, display_name }
+    }
+}
+
+/// 由成员卡与在场/可听名单构造动态称呼对 `(alias, id)`，按字符长度降序排列（最长优先、不重叠）。
+fn build_alias_pairs(
+    members: &[MemberCard],
+    present: &[String],
+    heard: &[String],
+) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut push_unique = |alias: &str, id: &str| {
+        let a = alias.trim();
+        if a.is_empty() {
+            return;
+        }
+        if !pairs
+            .iter()
+            .any(|(pa, pid)| pid == id && pa.eq_ignore_ascii_case(a))
+        {
+            pairs.push((a.to_string(), id.to_string()));
+        }
+    };
+    for m in members {
+        push_unique(&m.display_name, &m.id);
+        push_unique(&m.id, &m.id);
+    }
+    for id in present.iter().chain(heard.iter()) {
+        push_unique(id, id);
+    }
+    pairs.sort_by(|a, b| {
+        b.0.chars()
+            .count()
+            .cmp(&a.0.chars().count())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    pairs
+}
 
 /// 群体词（按长度降序匹配，避免「你们」先吃掉「你们仨」）。
 pub const GROUP_WORDS: &[&str] = &[
@@ -75,14 +116,7 @@ pub struct Decision {
     pub ignored: Vec<String>,
 }
 
-/// 解析一段玩家发言，返回要唤醒谁。
-///
-/// - `text`：转写后的玩家发言；
-/// - `present`：场景在场角色名单（解析“你们仨/大家”用）；
-/// - `heard`：5 米内可听清的角色（最终 targets 只能在其内）；
-/// - `gaze`：玩家头显/飞行相机稳定命中的可见角色（可空）；
-/// - `recent`：近期对话对象（可空，已由调用方判过期）；
-/// - `idle_order`：未点名时的兜底顺序（最近空闲先答；可空则按 `heard` 原顺序）。
+/// 兼容入口：仅以 `present`/`heard` 中的角色 ID 作为成员卡调用 [`resolve_targets_with_members`]。
 pub fn resolve_targets(
     text: &str,
     present: &[String],
@@ -91,6 +125,26 @@ pub fn resolve_targets(
     recent: Option<&str>,
     idle_order: &[String],
 ) -> Decision {
+    let mut members: Vec<MemberCard> = Vec::new();
+    for id in present.iter().chain(heard.iter()) {
+        if !members.iter().any(|m| &m.id == id) {
+            members.push(MemberCard::new(id, id));
+        }
+    }
+    resolve_targets_with_members(text, &members, present, heard, gaze, recent, idle_order)
+}
+
+/// 主入口：结合动态 UC 成员卡正式名解析一段玩家发言，返回要唤醒谁。
+pub fn resolve_targets_with_members(
+    text: &str,
+    members: &[MemberCard],
+    present: &[String],
+    heard: &[String],
+    gaze: Option<&str>,
+    recent: Option<&str>,
+    idle_order: &[String],
+) -> Decision {
+    let aliases = build_alias_pairs(members, present, heard);
     let clauses = split_clauses(text);
     let mut included: Vec<String> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
@@ -104,7 +158,7 @@ pub fn resolve_targets(
     for i in 0..clauses.len() {
         let c = clauses[i];
         if c.starts_with("不是") || c.starts_with("并非") {
-            excluded.extend(mentioned_members(c));
+            excluded.extend(mentioned_members(c, &aliases));
             ignored_note.push(format!("纠正排除：{}", c));
             // 下一分句若以「是」开头，视为纠正后的对象（正常匹配即可）。
             corrected_pairs.push((i, i.saturating_sub(1)));
@@ -136,7 +190,7 @@ pub fn resolve_targets(
             action_seen = true;
         }
         // 数量词：三个猫猫 / 两只猫… → 不当作点名。
-        let mentions = mentions_with_context(c);
+        let mentions = mentions_with_context(c, &aliases);
         for m in mentions {
             match m.kind {
                 MentionKind::Quantity => {
@@ -325,40 +379,22 @@ enum MentionKind {
     Quantity,
 }
 
-fn mentioned_members(c: &str) -> Vec<String> {
-    mentions_with_context(c)
+fn mentioned_members(c: &str, aliases: &[(String, String)]) -> Vec<String> {
+    mentions_with_context(c, aliases)
         .into_iter()
         .filter(|m| !matches!(m.kind, MentionKind::Quantity))
         .map(|m| m.id)
         .collect()
 }
 
-fn id_for_alias(alias: &str) -> Option<&'static str> {
-    for (id, names) in ALIASES {
-        if names.iter().any(|n| n.eq_ignore_ascii_case(alias)) || names.iter().any(|n| n.to_lowercase() == alias.to_lowercase()) {
-            return Some(id);
-        }
-    }
-    None
-}
-
 /// 找出一句里所有成员称呼，带上下文判断包含/排除/数量词。
-fn mentions_with_context(c: &str) -> Vec<Mention> {
+fn mentions_with_context(c: &str, all_aliases: &[(String, String)]) -> Vec<Mention> {
     let chars: Vec<char> = c.chars().collect();
     let lower: Vec<char> = c.to_lowercase().chars().collect();
     let mut hits: Vec<(usize, usize, String, String)> = Vec::new(); // (start char idx, len, id, alias)
     let mut occupied = vec![false; chars.len()];
 
-    // 收集所有称呼命中，最长优先、不重叠。
-    let mut all_aliases: Vec<(String, &'static str)> = Vec::new();
-    for (id, names) in ALIASES {
-        for n in names.iter() {
-            all_aliases.push((n.to_string(), *id));
-        }
-    }
-    all_aliases.sort_by(|a, b| b.0.chars().count().cmp(&a.0.chars().count()));
-
-    for (alias, id) in &all_aliases {
+    for (alias, id) in all_aliases {
         let al: Vec<char> = alias.to_lowercase().chars().collect();
         if al.is_empty() || al.len() > lower.len() {
             continue;
@@ -464,25 +500,67 @@ fn preceded_by_quantity(before_trim: &str) -> bool {
     false
 }
 
-/// 供测试与状态回显：某文本是否直接点了某个成员的名字（不处理否定/转述，仅调试用）。
-pub fn plain_mentions(text: &str) -> Vec<String> {
+/// 是否需要把本句送入 `speech_input` 常驻 `Qwen3-0.6B-ONNX` 做慢路径受话人消歧。
+///
+/// 快路径（返回 `false`，0 ms 直出）：
+/// - 可听成员 ≤ 1 人；
+/// - 明确群呼（你们/大家/全体等）；
+/// - 句首直接单人点名且句中未混杂其他成员名。
+///
+/// 慢路径（返回 `true`）：
+/// - 2+ 可听成员，且名字出现在句中（可能是向 A 谈论 B）或混杂多人，或未点名且无明确注视/近期对象。
+pub fn needs_llm_disambiguation(
+    text: &str,
+    members: &[MemberCard],
+    heard: &[String],
+    fast_decision: &Decision,
+) -> bool {
+    if heard.len() <= 1 || fast_decision.group {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let trimmed_lower = trimmed.to_lowercase();
+    if fast_decision.targets.len() == 1 && fast_decision.reason.starts_with("明确点名") {
+        let target_id = &fast_decision.targets[0];
+        let starts_with_target = members
+            .iter()
+            .filter(|m| &m.id == target_id)
+            .any(|m| {
+                trimmed.starts_with(&m.display_name)
+                    || trimmed_lower.starts_with(&m.id.to_lowercase())
+            });
+        let other_mentioned = members
+            .iter()
+            .filter(|m| &m.id != target_id)
+            .any(|m| {
+                trimmed.contains(&m.display_name) || trimmed_lower.contains(&m.id.to_lowercase())
+            });
+        if starts_with_target && !other_mentioned {
+            return false;
+        }
+        return true;
+    }
+    fast_decision.targets.len() != 1 || fast_decision.reason.contains("最近空闲")
+}
+
+/// 供测试与状态回显：按给定成员卡检查文本是否直接点了某个成员的名字。
+pub fn plain_mentions_with_members(text: &str, members: &[MemberCard]) -> Vec<String> {
+    let aliases = build_alias_pairs(members, &[], &[]);
     let mut out = Vec::new();
     for c in split_clauses(text) {
         if is_reported(c) {
             continue;
         }
-        for m in mentions_with_context(c) {
+        for m in mentions_with_context(c, &aliases) {
             if matches!(m.kind, MentionKind::Included) && !out.contains(&m.id) {
                 out.push(m.id);
             }
         }
     }
     out
-}
-
-/// 把别名映射回角色 id（工具/测试用）。
-pub fn member_for_alias(alias: &str) -> Option<&'static str> {
-    id_for_alias(alias)
 }
 
 #[cfg(test)]
@@ -493,15 +571,25 @@ mod tests {
         s.iter().map(|x| x.to_string()).collect()
     }
 
+    fn cards() -> Vec<MemberCard> {
+        vec![
+            MemberCard::new("fish", "大肥鱼"),
+            MemberCard::new("codex", "Codex"),
+            MemberCard::new("antigravity", "猫猫"),
+        ]
+    }
+
     #[test]
     fn explicit_name_only_wakes_that_member() {
-        let d = resolve_targets("猫猫你过来帮我看看", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("猫猫你过来帮我看看", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d.targets, v(&["antigravity"]));
     }
 
     #[test]
     fn parallel_names_wake_both() {
-        let d = resolve_targets("猫猫和大肥鱼一起过来", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("猫猫和大肥鱼一起过来", &cards(), &all, &all, None, None, &[]);
         assert!(d.targets.contains(&"antigravity".to_string()));
         assert!(d.targets.contains(&"fish".to_string()));
         assert!(!d.targets.contains(&"codex".to_string()));
@@ -509,41 +597,46 @@ mod tests {
 
     #[test]
     fn group_action_wakes_all_three() {
-        let d = resolve_targets("你们仨找个地方坐看一下动作", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("你们仨找个地方坐看一下动作", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d.targets.len(), 3);
         assert!(d.group && d.all_execute);
     }
 
     #[test]
     fn group_question_asks_one_answer() {
-        let d = resolve_targets("大家今天觉得怎么样", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, Some("codex"), &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("大家今天觉得怎么样", &cards(), &all, &all, None, Some("codex"), &[]);
         assert_eq!(d.targets, v(&["codex"]));
         assert!(!d.all_execute);
     }
 
     #[test]
     fn group_one_only_hint_picks_one() {
-        let d = resolve_targets("你们三个谁来说一句", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &v(&["fish"]));
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("你们三个谁来说一句", &cards(), &all, &all, None, None, &v(&["fish"]));
         assert_eq!(d.targets, v(&["fish"]));
     }
 
     #[test]
     fn negation_and_correction_exclude() {
-        let d = resolve_targets("不要猫猫，大肥鱼你去", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("不要猫猫，大肥鱼你去", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d.targets, v(&["fish"]));
-        let d2 = resolve_targets("不是猫猫，是大肥鱼", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let d2 = resolve_targets_with_members("不是猫猫，是大肥鱼", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d2.targets, v(&["fish"]));
     }
 
     #[test]
     fn reported_speech_is_ignored() {
-        let d = resolve_targets("他说：猫猫快过来。大肥鱼你听听", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("他说：猫猫快过来。大肥鱼你听听", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d.targets, v(&["fish"]));
     }
 
     #[test]
     fn unheard_named_member_is_not_woken() {
-        let d = resolve_targets("猫猫你过来", &v(&["fish", "antigravity"]), &v(&["fish"]), None, None, &[]);
+        let d = resolve_targets_with_members("猫猫你过来", &cards(), &v(&["fish", "antigravity"]), &v(&["fish"]), None, None, &[]);
         assert!(d.targets.is_empty());
     }
 
@@ -551,19 +644,18 @@ mod tests {
     fn unnamed_prefers_gaze_then_recent_then_idle() {
         let present = v(&["fish", "codex", "antigravity"]);
         let heard = present.clone();
-        let d = resolve_targets("这朵花真好看", &present, &heard, Some("antigravity"), Some("codex"), &v(&["fish"]));
+        let d = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, Some("antigravity"), Some("codex"), &v(&["fish"]));
         assert_eq!(d.targets, v(&["antigravity"]));
-        let d2 = resolve_targets("这朵花真好看", &present, &heard, None, Some("codex"), &v(&["fish"]));
+        let d2 = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, None, Some("codex"), &v(&["fish"]));
         assert_eq!(d2.targets, v(&["codex"]));
-        let d3 = resolve_targets("这朵花真好看", &present, &heard, None, None, &v(&["fish"]));
+        let d3 = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, None, None, &v(&["fish"]));
         assert_eq!(d3.targets, v(&["fish"]));
     }
 
-    /// 本地文本回放：核对一组典型玩家发言的预期接收者（实施版方案要求）。
-    /// 不真的唤醒三人——纯规则回放。
     #[test]
     fn text_replay_expected_receivers() {
         let all = v(&["fish", "codex", "antigravity"]);
+        let c = cards();
         let cases: Vec<(&str, Vec<String>)> = vec![
             ("猫猫你在干嘛", v(&["antigravity"])),
             ("大肥鱼你过来", v(&["fish"])),
@@ -571,7 +663,7 @@ mod tests {
             ("你们仨找个地方坐看一下动作", v(&["fish", "codex", "antigravity"])),
             ("大家一起来", v(&["fish", "codex", "antigravity"])),
             ("全体起立", v(&["fish", "codex", "antigravity"])),
-            ("大家今天觉得怎么样", v(&["fish"])), // 群呼普通问句：最近空闲一人先答（idle_order 为空时取 heard 第一个 fish）
+            ("大家今天觉得怎么样", v(&["fish"])),
             ("不要猫猫，大肥鱼你去", v(&["fish"])),
             ("不是猫猫，是大肥鱼", v(&["fish"])),
             ("除了猫猫都过来", v(&["fish", "codex"])),
@@ -579,7 +671,7 @@ mod tests {
             ("猫猫和大肥鱼一起过来", v(&["antigravity", "fish"])),
         ];
         for (text, expect) in cases {
-            let d = resolve_targets(text, &all, &all, None, None, &[]);
+            let d = resolve_targets_with_members(text, &c, &all, &all, None, None, &[]);
             let mut got = d.targets.clone();
             got.sort();
             let mut exp = expect.clone();
@@ -588,24 +680,53 @@ mod tests {
         }
     }
 
-    /// 数量词不作为点名：「三个猫猫」不是叫猫猫。
     #[test]
     fn quantity_words_are_not_names() {
-        let d = resolve_targets("这里有三个猫猫雕像", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), Some("antigravity"), None, &[]);
-        // 没有点名 → 走未点名：给稳定注视对象 antigravity（不是被「三个猫猫」点名）
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("这里有三个猫猫雕像", &cards(), &all, &all, Some("antigravity"), None, &[]);
         assert_eq!(d.targets, v(&["antigravity"]));
         assert!(!d.reason.contains("明确点名"), "不应判成点名：{}", d.reason);
     }
 
-    /// 转述主语不作为称呼：「猫猫刚说她不来了」→ 不是叫猫猫。
     #[test]
     fn reported_subject_is_not_addressed() {
-        let d = resolve_targets("猫猫刚说她不来了", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, Some("codex"), &[]);
+        let all = v(&["fish", "codex", "antigravity"]);
+        let d = resolve_targets_with_members("猫猫刚说她不来了", &cards(), &all, &all, None, Some("codex"), &[]);
         assert_eq!(d.targets, v(&["codex"]), "应走未点名→近期对象，而非点名猫猫：{}", d.reason);
         assert!(!d.reason.contains("明确点名"));
-        // 反例：「猫猫你说说看」→ 是真点名
-        let d2 = resolve_targets("猫猫你说说看", &v(&["fish", "codex", "antigravity"]), &v(&["fish", "codex", "antigravity"]), None, None, &[]);
+        let d2 = resolve_targets_with_members("猫猫你说说看", &cards(), &all, &all, None, None, &[]);
         assert_eq!(d2.targets, v(&["antigravity"]));
         assert!(d2.reason.contains("明确点名"), "{}", d2.reason);
+    }
+
+    #[test]
+    fn dynamic_member_card_rename_takes_effect_immediately() {
+        let all = v(&["fish", "codex", "antigravity"]);
+        let custom = vec![
+            MemberCard::new("fish", "阿璃"),
+            MemberCard::new("codex", "小白"),
+            MemberCard::new("antigravity", "小雨"),
+        ];
+        let d = resolve_targets_with_members("阿璃你过来一下", &custom, &all, &all, None, None, &[]);
+        assert_eq!(d.targets, v(&["fish"]));
+        // 旧硬编码昵称不再被识别为点名
+        let d2 = resolve_targets_with_members("大肥鱼你过来一下", &custom, &all, &all, Some("codex"), None, &[]);
+        assert_eq!(d2.targets, v(&["codex"]));
+        assert!(!d2.reason.contains("明确点名"));
+    }
+
+    #[test]
+    fn fast_vs_slow_disambiguation_split() {
+        let all = v(&["fish", "codex", "antigravity"]);
+        let c = cards();
+        // 句首干净单人点名 → 快路径
+        let fast = resolve_targets_with_members("猫猫，你过来帮我看看", &c, &all, &all, None, None, &[]);
+        assert!(!needs_llm_disambiguation("猫猫，你过来帮我看看", &c, &all, &fast));
+        // 句中提及第三方名字（可能是谈论而非呼叫）→ 慢路径
+        let mid = resolve_targets_with_members("我刚才跟大肥鱼聊完了", &c, &all, &all, Some("codex"), None, &[]);
+        assert!(needs_llm_disambiguation("我刚才跟大肥鱼聊完了", &c, &all, &mid));
+        // 多人混杂（「大肥鱼，你去叫一下猫猫」）→ 慢路径
+        let multi = resolve_targets_with_members("大肥鱼，你去叫一下猫猫", &c, &all, &all, None, None, &[]);
+        assert!(needs_llm_disambiguation("大肥鱼，你去叫一下猫猫", &c, &all, &multi));
     }
 }

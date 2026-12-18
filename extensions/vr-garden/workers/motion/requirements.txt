@@ -1,0 +1,4 @@
+# motion worker 依赖（纯 ONNX：ARDY Mini text_encoder + denoiser + decoder，CUDA 优先 / CPU 回落，单进程双 lane）
+# 统一安装到 extensions/vr-garden/workers/.venv（Python 3.12，见 ../requirements.txt）
+# 已彻底移除 PyTorch 与 Kimodo / llama.cpp 依赖
+-r ../requirements.txt

@@ -3,9 +3,9 @@
 //! 三个可单独开关的子进程（定案，别改）：
 //! | 子进程 | 输入 → 输出 | 模型 |
 //! | --- | --- | --- |
-//! | `speech_output` | 文本 + 音色 → 音频或分段 | MOSS-TTS-Nano ONNX，CPU |
-//! | `motion` | 提示词 + 所需姿态 → 源动作包；源动作 + 映射 → 目标轨道 | Kimodo-SOMA-RP-v1.2，CPU 编码 + GPU 30 步扩散 |
-//! | `speech_input` | 同一段录音 → 转写 + 语音情绪 | SenseVoiceSmall INT8 + emotion2vec+ Base，同一个 CPU 子进程共用开关 |
+//! | `speech_output` | 文本 + 音色 → 音频或分段 | MOSS-TTS-Nano ONNX，CPU（单进程共享 Codec + 多车道） |
+//! | `motion` | 提示词 + 所需姿态 → 源动作包；源动作 + 映射 → 目标轨道 | ARDY-mini ONNX（共享 CPU text_encoder + CUDA/CPU 10 步 DDIM，单进程多车道） |
+//! | `speech_input` | 同一段录音 → 转写 + 语音情绪；可选受话人消歧 | SenseVoiceSmall INT8 + emotion2vec+ Base ONNX + Qwen3-0.6B-ONNX 受话人（同一 CPU 子进程） |
 //!
 //! 纪律：
 //! - 每个适配器暴露就绪检查和带 `jobId` 的推理入口，返回资源引用或**结构化错误**。
@@ -416,7 +416,7 @@ pub struct SynthesizedChunk {
 pub struct GeneratedMotion {
     /// 生成出来的动作包资源 ID（源骨架）。
     pub asset_id: String,
-    /// 源骨架名，如 soma77。登记索引时要用。
+    /// 源骨架名，如 ardy_core27。登记索引时要用。
     pub source_skeleton: String,
     /// 时长（毫秒）。
     pub duration_ms: u64,
@@ -452,6 +452,36 @@ impl Default for VoiceSpec {
             volume: 1.0,
         }
     }
+}
+
+/// 传给受话人模型（Qwen3-0.6B-ONNX）的成员卡摘要（正式名来自 UC ControlStore）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddresseeMember {
+    pub id: String,
+    pub display_name: String,
+}
+
+/// 受话人消歧请求（走 speech_input 子进程的 `op: "resolve_addressee"`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddresseeRequest {
+    pub text: String,
+    pub members: Vec<AddresseeMember>,
+    pub present: Vec<String>,
+    pub audible: Vec<String>,
+    pub gaze: Option<String>,
+    pub recent: Option<String>,
+}
+
+/// 受话人消歧结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddresseeResult {
+    pub targets: Vec<String>,
+    pub all_execute: bool,
+    pub reason: String,
+    /// 为 true 时表示模型未就绪/禁用/置信不足，调用方回退到规则引擎。
+    pub fallback: bool,
+    pub elapsed_ms: u64,
 }
 
 /// 模型适配器统一接口。
@@ -539,6 +569,25 @@ pub trait ModelAdapter: Send + Sync {
         prompt: &'a str,
         posture: crate::protocol::Posture,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>;
+
+    /// 受话人消歧（可选慢路径，跑在 speech_input 常驻 Qwen3-0.6B-ONNX 上）。
+    /// 默认返回 fallback=true，交由调用方安全回退至本地规则引擎。
+    fn resolve_addressee<'a>(
+        &'a self,
+        _req: &'a AddresseeRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = JobOutcome<AddresseeResult>> + Send + 'a>,
+    > {
+        Box::pin(async {
+            JobOutcome::Ok(AddresseeResult {
+                targets: Vec::new(),
+                all_execute: false,
+                reason: "adapter 未启用受话人模型，回退规则".into(),
+                fallback: true,
+                elapsed_ms: 0,
+            })
+        })
+    }
 }
 
 #[cfg(test)]

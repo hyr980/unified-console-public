@@ -1,40 +1,38 @@
 use console_garden::retarget::{retarget_bvh_to_rot_track, RetargetConfig};
 
-// SOMA77 has a metacarpal before each non-thumb proximal phalanx.
-// Unity calls the three thumb slots Proximal, Intermediate and Distal.
+// ARDY Mini Core27 (cskel27) 24/23/23 关键关节隔离测试。
 #[test]
-fn isolated_digit_and_toe_rotations_reach_only_the_intended_slot() {
+fn isolated_core27_key_joint_rotations_reach_only_the_intended_slot() {
     let json = include_str!("../retarget.json");
     assert_eq!(json, include_str!("../../retarget.json"));
     let config = RetargetConfig::from_json(json).unwrap();
-    let mut pairs = Vec::new();
-    for side in ["Left", "Right"] {
-        pairs.push((format!("{side}ToeBase"), format!("{side}Toes")));
-        for (source, target, start) in [
-            ("Thumb", "Thumb", 1),
-            ("Index", "Index", 2),
-            ("Middle", "Middle", 2),
-            ("Ring", "Ring", 2),
-            ("Pinky", "Little", 2),
-        ] {
-            for (i, segment) in ["Proximal", "Intermediate", "Distal"].iter().enumerate() {
-                pairs.push((
-                    format!("{side}Hand{source}{}", start + i),
-                    format!("{side}{target}{segment}"),
-                ));
-            }
-        }
-    }
-    for (id, n) in [("fish", 52), ("codex", 51), ("antigravity", 51)] {
+    let pairs = [
+        ("Neck", "Neck"),
+        ("LeftUpLeg", "LeftUpperLeg"),
+        ("LeftLeg", "LeftLowerLeg"),
+        ("RightUpLeg", "RightUpperLeg"),
+        ("RightLeg", "RightLowerLeg"),
+        ("LeftToeBase", "LeftToes"),
+        ("RightToeBase", "RightToes"),
+        ("LeftHandThumb1", "LeftThumbProximal"),
+        ("RightHandThumb1", "RightThumbProximal"),
+    ];
+    for (id, n) in [("fish", 24), ("codex", 23), ("antigravity", 23)] {
         let spec = config.for_character(id).unwrap();
+        assert_eq!(spec.mapping_version, 3, "{id} mappingVersion 应为 3");
         assert_eq!(spec.joint_map.len(), n);
         let mut bvh = String::from(
-            "HIERARCHY\nROOT Root { OFFSET 0 0 0 CHANNELS 3 Xrotation Yrotation Zrotation\n",
+            "HIERARCHY\nROOT Root { OFFSET 0 0 0 CHANNELS 3 Zrotation Xrotation Yrotation\n",
         );
         for (name, _) in &spec.joint_map {
-            bvh.push_str(&format!("JOINT {name} {{ OFFSET 0 1 0 CHANNELS 3 Xrotation Yrotation Zrotation End Site {{ OFFSET 0 1 0 }} }}\n"));
+            bvh.push_str(&format!(
+                "JOINT {name} {{ OFFSET 0 1 0 CHANNELS 3 Zrotation Xrotation Yrotation End Site {{ OFFSET 0 1 0 }} }}\n"
+            ));
         }
-        bvh.push_str("}\nMOTION\nFrames: 33\nFrame Time: 0.0333333\n");
+        bvh.push_str(&format!(
+            "}}\nMOTION\nFrames: {}\nFrame Time: 0.0500000\n",
+            pairs.len() + 1
+        ));
         for frame in 0..=pairs.len() {
             bvh.push_str("0 0 0 ");
             for (src, _) in &spec.joint_map {

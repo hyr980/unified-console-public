@@ -1,10 +1,11 @@
-"""SenseVoiceSmall INT8（sherpa-onnx）+ emotion2vec_seed（PyTorch CPU）推理引擎。
+"""SenseVoiceSmall INT8（sherpa-onnx）+ emotion2vec+ Base ONNX（fp32 CPU）推理引擎。
 
 职责：
   - 输入任意 WAV 字节 → 解码为单声道 float32；不是 16kHz 就线性重采样到 16kHz。
   - 转写：sherpa_onnx.OfflineRecognizer.from_sense_voice，zh/en/ja/ko/yue 自动语种、带 ITN 标点。
-  - 情绪：emotion2vec_seed（emotion2vec_rt 独立移植包）→ 9 类 softmax → 取最大类为 {label, score}。
-    若 emotion2vec 加载失败（缺 torch、权重损坏等）→ 优雅降级为 emotion=None 并写清晰日志；
+  - 情绪：emotion2vec_plus_base.onnx（onnxruntime CPUExecutionProvider，内置 layer_norm 与 softmax）
+    → 9 类概率 → 取最大类为 {label, score}。
+    若 emotion2vec 加载失败（缺 onnxruntime、权重缺失等）→ 优雅降级为 emotion=None 并写清晰日志；
     转写结果照常返回。
 """
 
@@ -35,7 +36,20 @@ _EMO_LABEL_ALIASES = {
     "sad": "sad",
     "surprised": "surprised",
     "unk": "other",
+    "<unk>": "other",
 }
+
+_DEFAULT_EMO_LABELS = [
+    "生气/angry",
+    "厌恶/disgusted",
+    "恐惧/fearful",
+    "开心/happy",
+    "中立/neutral",
+    "其他/other",
+    "难过/sad",
+    "吃惊/surprised",
+    "<unk>",
+]
 
 
 def read_wav_mono16k(wav_bytes: bytes):
@@ -65,21 +79,8 @@ def read_wav_mono16k(wav_bytes: bytes):
     return data, orig_sr, float(len(data)) / ASR_SAMPLE_RATE
 
 
-def _fix_types(o):
-    if isinstance(o, dict):
-        return {k: _fix_types(v) for k, v in o.items()}
-    if isinstance(o, list):
-        return [_fix_types(v) for v in o]
-    if isinstance(o, str):
-        try:
-            return float(o) if ("e" in o.lower() or "." in o) else int(o)
-        except ValueError:
-            return o
-    return o
-
-
 class SpeechInputEngine:
-    """常驻引擎：SenseVoice + emotion2vec_seed + Silero VAD 复核（可选）。"""
+    """常驻引擎：SenseVoice + emotion2vec+ Base ONNX + Silero VAD 复核（可选）。"""
 
     def __init__(self, asr_dir: str, emotion_dir: str, threads: int = 4, log=None, vad_model: str | None = None):
         self.asr_dir = os.path.abspath(asr_dir)
@@ -219,46 +220,41 @@ class SpeechInputEngine:
 
     def _load_emotion(self):
         try:
-            import torch
-            import yaml
+            import onnxruntime as ort
 
             t0 = time.time()
-            cfg_path = os.path.join(self.emotion_dir, "config.yaml")
-            ckpt_path = os.path.join(self.emotion_dir, "model.pt")
-            tok_path = os.path.join(self.emotion_dir, "tokens.txt")
-            for p in (cfg_path, ckpt_path, tok_path):
-                if not os.path.isfile(p):
-                    raise FileNotFoundError(f"缺少 emotion2vec 文件：{p}")
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = yaml.safe_load(f)
-            model_conf = _fix_types(cfg["model_conf"])
-            labels = [ln.strip() for ln in open(tok_path, "r", encoding="utf-8") if ln.strip()]
-            # 延迟到用时再 import，避免 torch/sherpa 同时导入争抢（也便于缺 torch 时只降级情绪）
-            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-            from emotion2vec_rt.model import Emotion2vec
+            onnx_path = os.path.join(self.emotion_dir, "emotion2vec_plus_base.onnx")
+            if not os.path.isfile(onnx_path):
+                alt_path = os.path.join(self.emotion_dir, "model.onnx")
+                if os.path.isfile(alt_path):
+                    onnx_path = alt_path
+                else:
+                    raise FileNotFoundError(f"缺少 emotion2vec ONNX 模型：{onnx_path}")
 
-            model = Emotion2vec(model_conf=model_conf, vocab_size=len(labels))
-            sd = torch.load(ckpt_path, map_location="cpu", weights_only=False)["model"]
-            mapped = {}
-            for k, v in sd.items():
-                if k.startswith("d2v_model."):
-                    mapped[k[len("d2v_model."):]] = v
-                elif k.startswith("proj."):
-                    # 分类头 proj 在 checkpoint 里是顶层键（不在 d2v_model. 前缀下）
-                    mapped[k] = v
-            missing = model.load_state_dict(mapped, strict=False)
-            # 训练用 decoder 的权重在推理路径用不到；除它之外不该有缺失
-            bad_missing = [k for k in missing.missing_keys if ".decoder." not in k]
-            if bad_missing:
-                raise RuntimeError(f"emotion2vec 权重缺失关键键：{bad_missing[:5]}")
-            model.eval()
-            self.emo_model = model
+            labels = None
+            for fname in ("labels.txt", "tokens.txt"):
+                p = os.path.join(self.emotion_dir, fname)
+                if os.path.isfile(p):
+                    loaded = [ln.strip() for ln in open(p, "r", encoding="utf-8") if ln.strip()]
+                    if loaded:
+                        labels = loaded
+                        break
+            if not labels:
+                labels = list(_DEFAULT_EMO_LABELS)
+
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = min(self.threads, 4)
+            opts.inter_op_num_threads = 1
+            opts.log_severity_level = 3
+            sess = ort.InferenceSession(onnx_path, sess_options=opts, providers=["CPUExecutionProvider"])
+            self.emo_model = sess
+            self.emo_input_name = sess.get_inputs()[0].name
             self.emo_labels = labels
-            self.emo_torch = torch
-            self.log(f"emotion2vec ready in {time.time() - t0:.2f}s ({len(labels)} labels)")
+            self.log(f"emotion2vec ONNX ready in {time.time() - t0:.2f}s ({onnx_path}, {len(labels)} labels)")
         except Exception as e:
+            self.emo_model = None
             self.emo_error = f"{type(e).__name__}: {e}"
-            self.log("emotion2vec load failed (降级为 emotion=None): " + self.emo_error)
+            self.log("emotion2vec ONNX load failed (降级为 emotion=None): " + self.emo_error)
 
     # ── 转写 ────────────────────────────────────────────────────────────
     def transcribe(self, mono: np.ndarray):
@@ -280,20 +276,19 @@ class SpeechInputEngine:
         if self.emo_model is None:
             return None, 0
         try:
-            torch = self.emo_torch
             t0 = time.time()
             max_samples = 320000  # 训练 cfg.task.max_sample_size：20s @16k
             clip = mono[:max_samples] if mono.size > max_samples else mono
             if clip.size < 1600:  # <0.1s 几乎无内容，模型给的结果没意义
                 return None, 0
-            x = torch.from_numpy(np.ascontiguousarray(clip, dtype=np.float32))
-            x = torch.nn.functional.layer_norm(x, x.shape).view(1, -1)
-            with torch.no_grad():
-                feats = self.emo_model.extract_features(x, padding_mask=None)
-                h = feats["x"].mean(dim=1)
-                logits = self.emo_model.proj(h)
-                probs = torch.softmax(logits, dim=-1)[0].tolist()
-            best_i = int(np.argmax(probs))
+            # emotion2vec_plus_base.onnx 内置 layer_norm 与 softmax，输入原始 16kHz float32 波形 [1, samples]
+            x = np.ascontiguousarray(clip, dtype=np.float32).reshape(1, -1)
+            out = self.emo_model.run(None, {self.emo_input_name: x})[0]
+            probs = np.asarray(out, dtype=np.float32).reshape(-1)
+            n = min(len(probs), len(self.emo_labels))
+            if n == 0:
+                return None, 0
+            best_i = int(np.argmax(probs[:n]))
             raw_label = self.emo_labels[best_i]
             name = raw_label.split("/")[-1].strip().lower() if "/" in raw_label else raw_label.strip().lower()
             label = _EMO_LABEL_ALIASES.get(name, name)
@@ -302,8 +297,8 @@ class SpeechInputEngine:
                 "label": label,
                 "score": score,
                 "rawLabel": raw_label,
-                "scores": {self.emo_labels[i]: float(probs[i]) for i in range(len(self.emo_labels))},
+                "scores": {self.emo_labels[i]: float(probs[i]) for i in range(n)},
             }, int(round((time.time() - t0) * 1000))
         except Exception as e:
-            self.log("emotion inference failed (降级 emotion=None): " + f"{type(e).__name__}: {e}")
+            self.log("emotion ONNX inference failed (降级 emotion=None): " + f"{type(e).__name__}: {e}")
             return None, 0

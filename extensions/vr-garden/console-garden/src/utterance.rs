@@ -127,6 +127,139 @@ impl DeliverySummary {
 pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> DeliverySummary {
     let opt = st.link_opt();
 
+    // 2026-12-18：玩家语音在锁外读取 UC 成员卡正式名，完成快/慢受话人解析（避免持 scenes 锁跨 .await）。
+    let precomputed_decision: Option<crate::address::Decision> =
+        if !input.is_ai() && opt.player_only_wake && opt.addressed_routing {
+            let agents_map = st.control.load_agents();
+            let (present_ids, audible_ids, idle_order, recent_for_decision) = {
+                let scenes = st.scenes.lock().expect("scenes 锁");
+                if let Some(rt) = scenes.get(&input.scene_run_id) {
+                    let listeners = input
+                        .listeners
+                        .clone()
+                        .unwrap_or_else(|| rt.scene.listeners())
+                        .into_iter()
+                        .filter(|l| l.character_id != input.speaker_id)
+                        .collect::<Vec<_>>();
+                    let hearing_mode = crate::routing::HearingMode::from_switch(
+                        st.switches_now().hearing_routing,
+                    );
+                    let routed = crate::routing::route_utterance_with(
+                        input.speaker_label(),
+                        &input.text,
+                        input.emotion.clone(),
+                        input.action.clone(),
+                        &input.origin,
+                        &listeners,
+                        input.direct_to.as_deref(),
+                        hearing_mode,
+                    );
+                    let audible_ids: Vec<String> = routed
+                        .iter()
+                        .filter(|r| matches!(r.body, HostEventBody::Heard { .. }))
+                        .map(|r| r.character_id.clone())
+                        .collect();
+                    let mut present_ids: Vec<String> = rt
+                        .scene
+                        .snapshot
+                        .characters
+                        .iter()
+                        .filter(|c| rt.scene.present.get(&c.character_id).copied().unwrap_or(false))
+                        .map(|c| c.character_id.clone())
+                        .collect();
+                    for l in &listeners {
+                        if !present_ids.contains(&l.character_id) {
+                            present_ids.push(l.character_id.clone());
+                        }
+                    }
+                    let mut idle_order = audible_ids.clone();
+                    idle_order.sort_by(|a, b| {
+                        let da = rt
+                            .scene
+                            .character(a)
+                            .map(|c| c.transform.position.horizontal_distance(&input.origin))
+                            .unwrap_or(f64::MAX);
+                        let db = rt
+                            .scene
+                            .character(b)
+                            .map(|c| c.transform.position.horizontal_distance(&input.origin))
+                            .unwrap_or(f64::MAX);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    let now_ms_v = now_ms();
+                    let recent_partner = rt
+                        .recent_partner
+                        .as_ref()
+                        .filter(|(_, at)| {
+                            now_ms_v.saturating_sub(*at) <= crate::ops::RECENT_PARTNER_TTL_MS
+                        })
+                        .map(|(id, _)| id.clone());
+                    let recent = input.recent.clone().or(recent_partner);
+                    (present_ids, audible_ids, idle_order, recent)
+                } else {
+                    (Vec::new(), Vec::new(), Vec::new(), None)
+                }
+            };
+
+            let members: Vec<crate::address::MemberCard> = present_ids
+                .iter()
+                .map(|id| {
+                    let nick = agents_map
+                        .get(id)
+                        .map(|a| a.nick.as_str())
+                        .unwrap_or(id.as_str());
+                    crate::address::MemberCard::new(id, nick)
+                })
+                .collect();
+
+            let mut decision = crate::address::resolve_targets_with_members(
+                &input.text,
+                &members,
+                &present_ids,
+                &audible_ids,
+                input.gaze.as_deref(),
+                recent_for_decision.as_deref(),
+                &idle_order,
+            );
+
+            if crate::address::needs_llm_disambiguation(&input.text, &members, &audible_ids, &decision)
+                && st.switches_now().speech_input
+            {
+                if let Some(adapter) = st.adapter.as_ref() {
+                    let req = crate::models::AddresseeRequest {
+                        text: input.text.clone(),
+                        members: members
+                            .iter()
+                            .map(|m| crate::models::AddresseeMember {
+                                id: m.id.clone(),
+                                display_name: m.display_name.clone(),
+                            })
+                            .collect(),
+                        present: present_ids.clone(),
+                        audible: audible_ids.clone(),
+                        gaze: input.gaze.clone(),
+                        recent: recent_for_decision.clone(),
+                    };
+                    if let crate::models::JobOutcome::Ok(res) = adapter.resolve_addressee(&req).await {
+                        if !res.fallback {
+                            let filtered: Vec<String> = res
+                                .targets
+                                .into_iter()
+                                .filter(|id| audible_ids.contains(id))
+                                .collect();
+                            decision.targets = filtered;
+                            decision.all_execute = res.all_execute;
+                            decision.reason =
+                                format!("受话人 ONNX（{}ms）：{}", res.elapsed_ms, res.reason);
+                        }
+                    }
+                }
+            }
+            Some(decision)
+        } else {
+            None
+        };
+
     // ── 段 1：持锁，路由 + 刹车 + 出简报 ──────────────────────────────
     let (jobs, summary_meta, history) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
@@ -326,14 +459,16 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             let recent_for_decision: Option<&str> = input.recent.as_deref().or(recent_partner.as_deref());
 
             let decision = if opt.player_only_wake && opt.addressed_routing {
-                crate::address::resolve_targets(
-                    &input.text,
-                    &present_ids,
-                    &audible_ids,
-                    input.gaze.as_deref(),
-                    recent_for_decision,
-                    &idle_order,
-                )
+                precomputed_decision.unwrap_or_else(|| {
+                    crate::address::resolve_targets(
+                        &input.text,
+                        &present_ids,
+                        &audible_ids,
+                        input.gaze.as_deref(),
+                        recent_for_decision,
+                        &idle_order,
+                    )
+                })
             } else {
                 // 回退旧行为：所有可听清者都唤醒。
                 crate::address::Decision {

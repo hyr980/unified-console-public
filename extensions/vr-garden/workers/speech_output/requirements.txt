@@ -1,7 +1,3 @@
-# speech_output worker 依赖（CPU ONNX 推理，不依赖 torch）
-# 安装到扩展自带 venv：workers/.venv（见 ../README.md）
-# 基准环境：Windows + Python 3.14.7（cp314 轮子实测可用）
-numpy>=1.24        # 数组运算；本机系统 Python 已带 2.5.4（venv --system-site-packages 继承）
-onnxruntime>=1.20  # 五张 MOSS ONNX 图 + 编解码器 codec ONNX
-sentencepiece>=0.1.99  # 读 tokenizer.model 把中文转 token（实测 0.2.3 cp314 可用）
-soundfile>=0.12    # 读参考音色 WAV（24kHz 单声道等任意格式）
+# speech_output worker 依赖（纯 ONNX：MOSS-TTS-Nano-100M + MOSS-Audio-Tokenizer-Nano，CPU 单进程双 lane 共享 Codec）
+# 统一安装到 extensions/vr-garden/workers/.venv（Python 3.12，见 ../requirements.txt）
+-r ../requirements.txt

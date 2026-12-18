@@ -1,0 +1,23 @@
+# VR 花园统一纯 ONNX 推理环境依赖（0 PyTorch，0 llama.cpp）
+# 目标环境：Windows + Python 3.12，单一虚拟环境 extensions/vr-garden/workers/.venv
+# 覆盖全部 3 个 worker：speech_input (Silero VAD + SenseVoice + E2V fp32 + Qwen3-0.6B int8)、
+# speech_output (MOSS-TTS-Nano + MossCodec)、motion (ARDY Mini GPU/CPU ONNX)
+
+# ONNX Runtime（GPU 版同时提供 CUDAExecutionProvider 与 CPUExecutionProvider；锁 <1.22 对齐 CUDA 12）
+onnxruntime-gpu>=1.20,<1.22
+
+# 官方轻量 CUDA 12 / cuDNN 运行库（替代借壳 PyTorch torch\lib DLL）
+nvidia-cuda-runtime-cu12
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+nvidia-cufft-cu12
+
+# 语音识别、VAD 与分词
+sherpa-onnx>=1.10
+tokenizers>=0.20,<1.0
+sentencepiece>=0.1.99
+
+# 数值与音频 IO
+numpy>=1.26,<3
+scipy>=1.13
+soundfile>=0.12

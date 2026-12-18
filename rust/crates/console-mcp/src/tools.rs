@@ -233,7 +233,7 @@ fn garden_step_properties() -> Value {
         "text": { "type": "string", "description": "要说的话：直接喂给本地 MOSS-TTS 的自然口语。不要写 Markdown、列表或括号舞台说明。" },
         "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
         "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
-        "motion": { "type": "string", "description": "动作描述：直接喂给本地 Kimodo-SOMA 的具体可见肢体动作（如「抬起右手挥手打招呼」）。花园先查动作索引，没有才生成" },
+        "motion": { "type": "string", "description": "动作描述（喂给本地 ARDY Mini 动作模型）：必须使用无拼写错误的第三人称英文陈述句，以 \"A person ...\" 开头并写清具体身体部位与起落过程（例如 \"A person stands in place, raises their right hand, waves side to side, and lowers it back down.\"）。严禁使用中文或祈使句（如 \"挥手\"、\"wave right hand\" 会偏离 all-MiniLM-L6-v2 编码器分布导致原地踏步或动作漂移）。花园先查动作索引，没有才生成" },
         "gesture": {
             "type": "object", "additionalProperties": false,
             "description": "左右手独立手势。至少填一只手。relax 放松、open 张开、fist 握拳、point 伸食指、peace 比耶、thumbs_up 竖拇指。单独使用默认 1500ms，和 motion 同步时跟随动作时长。手臂方向由 motion 控制。",
@@ -306,7 +306,7 @@ fn garden_write_def() -> Value {
     });
     json!({
         "name": GARDEN_WRITE,
-        "description": "在 VR 花园里行动。传 steps 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行；text 是直接喂给本地 MOSS-TTS 的自然口语（不要 Markdown 或舞台括号），motion 是直接喂给本地 Kimodo-SOMA 的具体可见肢体动作描述。新调用会覆盖取消自己尚未开始的旧排队步骤（在播的语音自然播完，除非 stopSpeech）；中途某步失败则中止后续步骤并回报原因。进/退场请用 garden_presence。",
+        "description": "在 VR 花园里行动。传 steps 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行；text 是直接喂给本地 MOSS-TTS 的自然口语（不要 Markdown 或舞台括号），motion 是直接喂给本地 ARDY Mini 的第三人称英文陈述句动作描述（以 \"A person ...\" 开头，严禁中文和祈使句）。新调用会覆盖取消自己尚未开始的旧排队步骤（在播的语音自然播完，除非 stopSpeech）；中途某步失败则中止后续步骤并回报原因。进/退场请用 garden_presence。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1419,7 +1419,7 @@ mod tests {
     }
 
     /// 新 schema 的硬要求：garden_read 有 fields/historyLimit；
-    /// garden_write 有 steps 有序数组且描述点名 MOSS-TTS 与 Kimodo-SOMA；
+    /// garden_write 有 steps 有序数组且描述点名 MOSS-TTS 与 ARDY Mini；
     /// garden_presence 有 enter/leave；garden_write 不再有 enter/leave。
     #[test]
     fn garden_protocol_schema_upgrades() {
@@ -1442,12 +1442,12 @@ mod tests {
         }
         let desc = write["description"].as_str().unwrap();
         assert!(desc.contains("MOSS-TTS"), "描述要点名 MOSS-TTS：{desc}");
-        assert!(desc.contains("Kimodo-SOMA"), "描述要点名 Kimodo-SOMA：{desc}");
+        assert!(desc.contains("ARDY Mini"), "描述要点名 ARDY Mini：{desc}");
         assert!(desc.contains("有序") || desc.contains("依次"), "描述要说明 steps 保序：{desc}");
         let td = step_props["text"]["description"].as_str().unwrap();
         assert!(td.contains("MOSS-TTS") && (td.contains("Markdown") || td.contains("舞台")), "text 说明：{td}");
         let md = step_props["motion"]["description"].as_str().unwrap();
-        assert!(md.contains("Kimodo-SOMA"), "motion 说明：{md}");
+        assert!(md.contains("ARDY Mini") && md.contains("A person"), "motion 说明：{md}");
 
         // 2026-12-16：steps[].expression 必须给出明确的可用值 enum（不含自动眨眼 blink），
         // 并在说明里写明 reset 复位表情、自然眨眼由 Unity 自动驱动无需手动填。
