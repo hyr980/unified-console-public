@@ -36,6 +36,7 @@ pub mod atomic_file;
 pub mod audio_dedup;
 pub mod auth;
 pub mod brake;
+pub mod board_svg;
 pub mod brief;
 pub mod cards;
 pub mod god_view;

@@ -275,6 +275,20 @@ pub struct SceneConnectResponse {
     /// `characterId`（agentId）翻成场景里的模型名。
     #[serde(default)]
     pub model_names: std::collections::BTreeMap<String, String>,
+    /// 画板贴图（2026-12-19 加）：Unity 进园时据此恢复画板当前贴图。
+    /// 没有画过画板（或还没有渲染好的贴图）时不返回该字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<BoardInfo>,
+}
+
+/// 画板当前贴图信息（connect 回包用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardInfo {
+    /// PNG 贴图的 image 资源 ID（GET /v1/assets/{assetId}）。
+    pub asset_id: String,
+    /// 画板版本号，单调递增，Unity 按它防旧图回退。
+    pub revision: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -605,6 +619,12 @@ pub enum CommandBody {
     SetExpression {
         character_id: String,
         expression: String,
+    },
+    /// 画板贴图更新（2026-12-19 加）：服务端把画板 SVG 栅格化成 PNG 存成 image 资源，
+    /// 下发本指令让 Unity 下载并设到画板贴图上。`revision` 递增，Unity 按它防旧图回退。
+    UpdateBoard {
+        asset_id: String,
+        revision: u64,
     },
 }
 
@@ -1034,6 +1054,10 @@ pub struct WriteStep {
     pub expression: Option<String>,
     #[serde(default)]
     pub move_to: Option<Vec3>,
+    /// 按地标站位移动（2026-12-19 加）：填站位 id（如 `pool-03`）或地名（如 `鲸鱼水池`），
+    /// 服务端从 scene-map 的 `spots` 里选一个没有被别人占用的站位，解析成 move_to 下发。
+    #[serde(default)]
+    pub move_to_spot: Option<String>,
     #[serde(default)]
     pub follow: Option<bool>,
     #[serde(default)]
@@ -1056,6 +1080,7 @@ impl WriteStep {
             || self.motion.is_some()
             || self.expression.is_some()
             || self.move_to.is_some()
+            || self.move_to_spot.is_some()
             || self.follow.is_some()
             || self.look_at.is_some()
             || self.interaction.is_some()
@@ -1083,6 +1108,10 @@ pub struct WriteRequest {
     /// 显式 `false` 则关闭路 A（只进模型 → Unity）。
     #[serde(default)]
     pub relay_to_agents: Option<bool>,
+    /// 2026-12-19 加：steps 某一步失败时是否继续执行后续步骤（默认 false = 中止后续并标 cancelled）。
+    /// 自拼步骤（比如一条 speech 失败不影响后面 moveTo）可设 true。
+    #[serde(default)]
+    pub continue_on_error: Option<bool>,
     #[serde(default)]
     pub speech: Option<SpeechIntent>,
     #[serde(default)]
@@ -1245,6 +1274,7 @@ impl From<&WriteRequest> for WriteStep {
             motion: r.motion.clone(),
             expression: r.expression.clone(),
             move_to: r.move_to,
+            move_to_spot: None,
             follow: r.follow,
             look_at: r.look_at.clone(),
             interaction: r.interaction.clone(),

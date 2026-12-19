@@ -489,6 +489,9 @@ fn garden_write_step(
             }
         }
     }
+    if let Some(q) = str_of("moveToSpot") {
+        body.insert("moveToSpot".into(), json!(q));
+    }
     if let Some(f) = obj.get("follow").and_then(Value::as_bool) {
         body.insert("follow".into(), json!(f));
     }
@@ -621,6 +624,7 @@ fn garden_write_step(
         "gesture",
         "expression",
         "moveTo",
+        "moveToSpot",
         "follow",
         "lookAt",
         "interaction",
@@ -633,7 +637,7 @@ fn garden_write_step(
     if !has_action {
         return Err(ToolErr::hard(
             "bad-args",
-            format!("步骤 {step_index} 没有任何可执行的动作：至少给 text / motion / gesture / expression / moveTo / follow / lookAt / sit|stand|touch / stopSpeech / board / cardAction 之一（进/退场请用 garden_presence）"),
+            format!("步骤 {step_index} 没有任何可执行的动作：至少给 text / motion / gesture / expression / moveTo / moveToSpot / follow / lookAt / sit|stand|touch / stopSpeech / board / cardAction 之一（进/退场请用 garden_presence）"),
         ));
     }
     Ok(Value::Object(body))
@@ -686,6 +690,7 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         "gesture",
         "expression",
         "moveTo",
+        "moveToSpot",
         "follow",
         "lookAt",
         "sit",
@@ -720,6 +725,11 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
         "replyId": base_reply_id,
         "steps": out_steps,
     });
+    let mut body = body;
+    // 2026-12-19：steps 某步失败时是否继续后续步骤（默认 false=中止剩余并标 cancelled）。
+    if let Some(cont) = args.get("continueOnError").and_then(Value::as_bool) {
+        body["continueOnError"] = json!(cont);
+    }
     Ok((body, request_id))
 }
 
@@ -2606,4 +2616,31 @@ fn gesture_step_validation() {
     for invalid in [json!({}),json!({"left":"oops"}),json!({"right":"fist","durationMs":0})] {
         assert!(garden_write_step(&json!({"gesture":invalid}),0,"r","r").is_err());
     }
+}
+
+#[test]
+fn move_to_spot_step_translates() {
+    let step = garden_write_step(&json!({"moveToSpot": "pool-03"}), 0, "r", "r").ok().unwrap();
+    assert_eq!(step["moveToSpot"], "pool-03");
+    let step = garden_write_step(&json!({"moveToSpot": "鲸鱼水池"}), 0, "r", "r").ok().unwrap();
+    assert_eq!(step["moveToSpot"], "鲸鱼水池");
+}
+
+#[test]
+fn continue_on_error_is_forwarded_but_not_a_step_field() {
+    let (body, _) = garden_write_request(
+        "fish",
+        &json!({"requestId": "r-cont", "continueOnError": true, "steps": [{"text": "hi"}]}),
+    )
+    .ok()
+    .unwrap();
+    assert_eq!(body["continueOnError"], true, "{body}");
+    // continueOnError 只放顶层；步骤对象仍按旧规则翻译
+    let (body2, _) = garden_write_request(
+        "fish",
+        &json!({"requestId": "r-cont-2", "steps": [{"text": "hi"}]}),
+    )
+    .ok()
+    .unwrap();
+    assert!(body2.get("continueOnError").is_none(), "{body2}");
 }

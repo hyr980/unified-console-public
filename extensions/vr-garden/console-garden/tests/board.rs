@@ -449,3 +449,166 @@ async fn board_payload_uses_the_field_names_console_mcp_expects() {
         "别同时给 base64 和 data 两份，容易漂：{image}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 2026-12-19 画板 SVG → PNG 贴图（Unity NW_SVG_Board_Canvas 贴图）
+// ---------------------------------------------------------------------------
+
+/// 取一份 GET /v1/assets/{id} 的原始字节。
+async fn get_asset_bytes(st: &std::sync::Arc<console_garden::http::AppState>, id: &str) -> (StatusCode, Vec<u8>) {
+    use tower::util::ServiceExt;
+    let mut req = axum::http::Request::builder()
+        .method("GET")
+        .uri(format!("/v1/assets/{id}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))));
+    let res = console_garden::http::router(st.clone()).oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("body")
+        .to_vec();
+    (status, bytes)
+}
+
+/// 写画板只给 svg ⇒ 服务端渲染 PNG 贴图资源并下发 update_board 指令。
+#[tokio::test]
+async fn board_write_renders_png_texture_and_emits_update_board() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let run_id = connect(&st).await;
+
+    let (status, w) = write_board(
+        &st,
+        "artist",
+        json!({ "requestId": "tex-1", "board": { "svg": SVG, "summary": "贴图测试" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "写画板应成功：{w}");
+
+    // 库里画板有 revision 与 asset_id
+    let (asset_id, revision) = {
+        let store = st.store.lock().expect("store 锁");
+        store
+            .load_board_texture(&run_id)
+            .expect("查画板贴图")
+            .expect("写画板后应有贴图信息")
+    };
+    assert_eq!(revision, 1, "首次写画板 revision 应为 1");
+    assert!(!asset_id.is_empty(), "asset_id 不能为空");
+
+    // 资源能下载到 PNG（魔数校验）
+    let (gstatus, bytes) = get_asset_bytes(&st, &asset_id).await;
+    assert_eq!(gstatus, StatusCode::OK, "贴图资源应可下载");
+    assert_eq!(
+        &bytes[..8],
+        &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'],
+        "贴图资源应是 PNG"
+    );
+
+    // 指令里有 update_board
+    let (cstatus, cv) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run_id}&after=0")).await;
+    assert_eq!(cstatus, StatusCode::OK, "拉指令应成功：{cv}");
+    let cmds = cv["commands"].as_array().expect("commands 数组");
+    let ub = cmds
+        .iter()
+        .find(|c| c["body"]["kind"] == "update_board")
+        .expect("应有 update_board 指令");
+    assert_eq!(ub["body"]["revision"], 1);
+    assert_eq!(ub["body"]["assetId"], asset_id);
+}
+
+/// 第二次写画板 ⇒ revision 递增、资产 id 变化。
+#[tokio::test]
+async fn board_texture_revision_increments_on_each_write() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let _run = connect(&st).await;
+
+    write_board(&st, "artist", json!({ "requestId": "r1", "board": { "svg": SVG } })).await;
+    write_board(
+        &st,
+        "artist",
+        json!({ "requestId": "r2", "board": { "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#f00\"/></svg>" } }),
+    )
+    .await;
+
+    let (a2, rev2) = {
+        let store = st.store.lock().expect("store 锁");
+        store.load_board_texture(&_run).unwrap().unwrap()
+    };
+    assert_eq!(rev2, 2, "第二次写画板 revision 应到 2");
+    let (gstatus, _) = get_asset_bytes(&st, &a2).await;
+    assert_eq!(gstatus, StatusCode::OK);
+}
+
+/// connect 回包带 board（进园恢复贴图）。
+#[tokio::test]
+async fn connect_returns_board_texture_info() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let run_id = connect(&st).await;
+    write_board(&st, "artist", json!({ "requestId": "cb-1", "board": { "svg": SVG } })).await;
+
+    let (status, v) = post_json(&st, "/v1/scene/connect", json!({ "sceneRunId": run_id })).await;
+    assert_eq!(status, StatusCode::OK, "重连应成功：{v}");
+    assert_eq!(v["board"]["revision"], 1, "connect 应回画板 revision：{v}");
+    assert!(
+        v["board"]["assetId"].as_str().map(|s| !s.is_empty()).unwrap_or(false),
+        "connect 应回画板 assetId：{v}"
+    );
+}
+
+/// 坏 SVG 不炸服务：画板写入仍成功，只是不产生贴图（也不发 update_board）。
+/// 2026-12-19 复审修复：渲染失败时 revision 不递增、沿用旧贴图、不下发 UpdateBoard。
+#[tokio::test]
+async fn broken_svg_does_not_break_board_write() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let run_id = connect(&st).await;
+
+    // 先写一张好的，确认 revision=1、有贴图
+    let (status, w) = write_board(
+        &st,
+        "artist",
+        json!({ "requestId": "good-svg-1", "board": { "svg": SVG, "summary": "好图" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{w}");
+    let (old_asset, old_rev) = {
+        let store = st.store.lock().expect("store 锁");
+        store.load_board_texture(&run_id).unwrap().unwrap()
+    };
+    assert_eq!(old_rev, 1);
+
+    // 再写坏 SVG：画板正文保存，但贴图/revision 不动，也不下发新的 update_board
+    let (status, w) = write_board(
+        &st,
+        "artist",
+        json!({ "requestId": "bad-svg-1", "board": { "svg": "<svg not-closed", "summary": "坏图" } }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "坏 SVG 也应能写入画板：{w}");
+
+    let body = read_board(&st, "reader").await;
+    assert_eq!(body["payload"]["summary"], "坏图");
+
+    let (asset2, rev2) = {
+        let store = st.store.lock().expect("store 锁");
+        store.load_board_texture(&run_id).unwrap().unwrap()
+    };
+    assert_eq!(rev2, old_rev, "渲染失败时 revision 不该递增：{rev2} vs {old_rev}");
+    assert_eq!(asset2, old_asset, "渲染失败时沿用旧贴图 asset_id");
+
+    let (cstatus, cv) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run_id}&after=0")).await;
+    assert_eq!(cstatus, StatusCode::OK);
+    let ub_count = cv["commands"].as_array().unwrap().iter()
+        .filter(|c| c["body"]["kind"] == "update_board")
+        .count();
+    assert_eq!(ub_count, 1, "坏 SVG 不该再发 update_board（只有第一次好图那一条）：{cv}");
+}

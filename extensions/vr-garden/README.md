@@ -65,6 +65,14 @@ console_bind_session({ sessionId: "<当前会话ID>", purpose: "garden", workspa
 
 花园工作区内自动加载 `garden_read`、`garden_write` 与 `garden_pool_write`（并屏蔽普通 `pool_write`）；换会话时调 `console_switch_session({ purpose: "garden", workspace: "<花园工作区路径>" })`。
 
+## 地标交互站位与画板贴图（2026-12-19）
+
+`scene-map.json` 的 `spots` 有 7 个地标的 38 个站位（鲸鱼水池 8 个方向、中心凉亭 6、露天影院 6、画画区 5、温室小屋 5、花架牌桌 4、大猫雕像 4；南广场门是玩家入口，不设站位）。每个站位都在 Unity NavMesh 可走面内，四周留 0.4m 安全边距。`garden_write` 的步骤可用 `moveToSpot` 填地名或 `spotId`，地名会自动避开别人占着的站位。`lookAt` 也接受地名和 `spotId`。`garden_read(fields:[places])` 的每个地标带 `spots`，沙盘图标出蓝点。
+
+写画板时服务端会把 SVG 渲染成 PNG 贴图（`update_board` 指令下发给 Unity）。画板读回字段里，`hasImage`/`hasPreviewImage` 是调用方给的预览位图，`hasTexture` 是服务端渲染的贴图；渲染失败不递增 `revision`，也不下发 `update_board`。
+
+`garden_write` 顶层可选 `continueOnError`（默认 `false`）：某步失败时，默认中止后续步骤并标 `cancelled`；设 `true` 则失败只记在该步，后续步骤照常执行。
+
 ## 本地编译与测试
 
 ```powershell

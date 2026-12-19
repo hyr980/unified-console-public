@@ -123,6 +123,22 @@ export interface GardenZone {
   polygon?: Array<[number, number]>;
 }
 
+export interface GardenNavMesh {
+  source?: string;
+  vertices: Array<[number, number]>;
+  triangles: Array<[number, number, number]>;
+}
+
+export interface GardenSpot {
+  spotId: string;
+  name: string;
+  place: string;
+  kind: string;
+  position: GardenVec3;
+  lookAt: GardenVec3;
+  yaw: number;
+}
+
 export interface GardenSceneMap {
   source: 'builtin' | 'file';
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number; gridStepM: number };
@@ -130,6 +146,8 @@ export interface GardenSceneMap {
   obstacles: GardenRect[];
   landmarks: Array<{ name: string; position: GardenVec3 }>;
   seats: GardenSeatSpot[];
+  /** 地标交互站位（2026-12-19 加）：每个地标多个方向，全部落在 NavMesh 内。 */
+  spots?: GardenSpot[];
   board?: GardenRect | null;
   islandPolygon?: Array<[number, number]>;
   walkablePolygon?: Array<[number, number]>;
@@ -140,6 +158,8 @@ export interface GardenSceneMap {
   rocks?: Array<[number, number, number]>;
   lights?: Array<[number, number]>;
   benches?: Array<Array<[number, number]>>;
+  /** Unity NavMesh 真实可走面三角网格（2026-12-19 加，正本，带真实的洞） */
+  navMesh?: GardenNavMesh | null;
 }
 
 export interface GardenTransform {
@@ -225,6 +245,10 @@ export interface SandboxStateResponse {
     summary: string;
     svg: string;
     hasImage: boolean;
+    /** 调用方上传的可选预览位图是否存在（hasImage 的别名）。 */
+    hasPreviewImage?: boolean;
+    /** 服务端是否已把 SVG 渲染成 Unity 贴图（2026-12-19 加）。 */
+    hasTexture?: boolean;
     image?: { data: string; mimeType: string } | null;
   };
   cards: CardTableView | null;

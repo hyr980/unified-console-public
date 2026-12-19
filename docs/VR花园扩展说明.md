@@ -102,7 +102,11 @@ extensions/vr-garden/
 - **真实 Unity 场景地图（`scene-map.json` / `map_render.rs`）**：
   - 优先读 `<data_dir>/scene-map.json`，缺失时若上级目录存在 `extension.json` 则读 `<ext_dir>/scene-map.json`，仍缺失或损坏则回落内置默认花园。
   - 当前 `extensions/vr-garden/scene-map.json` 从 Unity 场景 `VRGarden_Island.glb`、`Stage2WalkableBoundary.cs`、`GardenBuiltinSeats.cs` 1:1 提取（范围 `X[-34, 34] × Z[-24, 24]`，含 17 点八角岛屿轮廓、48 点可行走边界、16 个旋转建筑多边形、11 张长椅、59 块石板路、31 棵树、42 丛灌木、34 块山石、33 盏路灯与 30 个座位，其中西南凉棚三椅映射为 `card-seat-1/2/3`）。
+  - 2026-12-19：`navMesh` 字段保存 Unity `NavMesh.CalculateTriangulation()` 导出的真实可走面三角网（`vertices` 为 `[x,z]`、`triangles` 为下标三元组），是可行走正本；沙盘图绿色可走面、`/v1/sandbox/state` 的 `map.navMesh` 与 UC 前端 `isWalkablePoint` 统一使用它，旧的 `walkablePolygon` 只作回退。
+  - `spots` 字段保存 7 个地标的 38 个交互站位（鲸鱼水池 8、中心凉亭 6、露天影院 6、画画区 5、温室小屋 5、花架牌桌 4、大猫雕像 4；南广场门是玩家入口，不设站位）。每个站位含 `spotId`/`place`/`position`/`lookAt`/`yaw`，生成脚本校验全部在 NavMesh 可走面内且彼此间距 ≥1.2m。
 - **共享画板（`read(board)` / `write(board)`）**：整块覆盖矢量 SVG、摘要与可选预览位图（`{ data, mimeType }` 成对校验），与 `requestId` 去重同事务落库。
+  - 2026-12-19：写画板（仅 SVG 也可）时服务端用 `resvg` 将 SVG 栅格化为 PNG 贴图（image 资源 `board-tex-<sceneRunId>-<revision>`），通过 `update_board { assetId, revision }` 指令下发给 Unity 贴到画板材质；`/v1/scene/connect` 回包带 `board { assetId, revision }` 供进园恢复。渲染在 `spawn_blocking` 锁外完成；渲染失败不递增 `revision`、沿用旧贴图、不下发 `update_board`。
+  - 画板读回分三种字段：`hasImage`（= `hasPreviewImage`，调用方给的预览位图）、`hasTexture`（服务端是否已渲染贴图）。`/v1/sandbox/state` 同步带这三个字段。
 - **斗地主裁判（`cards.rs`）**：标准三人斗地主牌型判定与叫/抢地主流程，手牌按 `character_id` 严格隔离，底牌未翻前不暴露；`card-seat-1/2/3` 坐满自动开局落盘，并在首家为 AI 时自动发送牌桌唤醒（不计闲聊刹车）；`GET /v1/sandbox/state` 仅返回 `"player"` 视角。
 - **音色双目录（`voices.rs`）**：扫描 `data/voices/builtin/` 与 `data/voices/custom/`（仅认 `wav`/`mp3`/`ogg`/`flac`），配置落 `data/voices.json`；语速夹至 `0.5..=2.0`、音量夹至 `0.0..=1.0`；文件缺失按「自定义 → 同名内置 → 首个内置 → 模型缺省」回退并在 `resolved` 明示 `fellBack` 与 `fallbackReason`。
 
@@ -169,14 +173,16 @@ extensions/vr-garden/
 - **花园工具协议（v2）**：
   - `garden_presence({action:"enter"|"leave", requestId?})`：进/退场独立工具（从 `garden_write` 剥离）；花园侧仍是 `WriteRequest.interaction = {op:"enter"|"leave"}`。
   - `garden_read({fields?: string[], historyLimit?, radiusM?, limit?, sinceSeq?, query?})`：**合并单查询**（花园 `ReadQuery::Query { kind:"query", … }`）。
-    - 不传 `fields`：一次返回默认全套**文本**现场——`nearby`（自己与在场的人：位置/朝向/姿态/距离）、`places`（`scene-map.json` 的 8 地标 + 16 功能区，不再空数组）、`seats`（30 个座位及占座状态）、`interactables`（座位 + 画板，不再空数组）、`history`（本角色可感知，默认 10 条）、`motion_index`、`board` 摘要、`cards`。
-    - 传 `fields`：按需一次取回指定项（可多项）。`view`/`map`/`board` 的图放进 `payload.images.{view,map,board}`，MCP 自动抽成多块标准 `image` content；`payload.pending` 带地图摘要/取景指令 ID 等异步说明。
-  - `garden_write({requestId?, steps:[Step…]})`：**有序步骤数组**（`WriteRequest.steps: Vec<WriteStep>`，旧扁平单步写法仍由后端兼容，但 MCP 只发 `steps` 形态）。
-    - 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。Step 字段：`text`/`to`/`voiceId`、`motion`、`gesture`、`expression`、`moveTo`、`follow`、`lookAt`、`sit`/`stand`/`touch`、`stopSpeech`、`board`、`cardAction`。
+    - 不传 `fields`：一次返回默认全套**文本**现场——`nearby`（自己与在场的人：位置/朝向/姿态/距离）、`places`（`scene-map.json` 的 8 地标 + 16 功能区，每个地标带 `spots` 站位列表）、`seats`（30 个座位及占座状态）、`interactables`（座位 + 画板 + 38 个 `spot` 点，带 `occupiedBy`）、`history`（本角色可感知，默认 10 条）、`motion_index`、`board`（含 `hasPreviewImage`/`hasTexture`）、`cards`。
+    - 传 `fields`：按需一次取回指定项（可多项）。`view`/`map`/`board` 的图放进 `payload.images.{view,map,board}`，MCP 自动抽成多块标准 `image` content；`payload.pending` 带地图摘要/取景指令 ID 等异步说明。`map` 图例含 `SPOT` 蓝点，显示 38 个交互站位。
+  - `garden_write({requestId?, continueOnError?, steps:[Step…]})`：**有序步骤数组**（`WriteRequest.steps: Vec<WriteStep>`，旧扁平单步写法仍由后端兼容，但 MCP 只发 `steps` 形态）。
+    - 跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行。Step 字段：`text`/`to`/`voiceId`、`motion`、`gesture`、`expression`、`moveTo`、`moveToSpot`、`follow`、`lookAt`、`sit`/`stand`/`touch`、`stopSpeech`、`board`、`cardAction`。
+    - `moveToSpot`：走到地标交互站位，填 `spotId`（如 `pool-03`）或地名（如 `鲸鱼水池`）；地名自动挑一个未被别人占用的同地标站位（0.75m 内有人算占用，自己站着的点在同地名再走一次时会让开），解析结果就是普通 `move_to` 坐标。
+    - `lookAt` 支持角色 id、`player`、物体名，以及地标名/站位 id（Unity 侧解析为注视点 `lookAt` 坐标）。
     - `text` 是直接喂本地 **MOSS-TTS** 的自然口语（不要 Markdown/舞台括号）；`motion` 是直接喂本地 **Kimodo-SOMA** 的具体可见肢体动作描述。
     - MCP 为每步填 `requestId`（第一步=顶层 `requestId`，其余带 `::stepN` 后缀）与 `replyId`（`<agentId>::<requestId>`）。
     - 回执 `WriteResponse.steps[]`：`{stepIndex, requestId, status: accepted|skipped|queued|failed|cancelled, skipped:[{item,reason}], accepted:[…], routedTo:[…], reason?}`。
-    - 中断语义：同角色新 `garden_write` 覆盖取消该角色尚未开始的旧排队步骤；正在播的语音除非显式 `stopSpeech` 否则自然播完；中途某步失败则中止后续步骤并回报原因（后续步骤 `status="cancelled"` + `reason`）。
+    - 中断语义：同角色新 `garden_write` 覆盖取消该角色尚未开始的旧排队步骤；正在播的语音除非显式 `stopSpeech` 否则自然播完；中途某步失败默认中止后续步骤并回报原因（后续步骤 `status="cancelled"` + `reason`）；传 `continueOnError: true` 时失败只记在该步，后续步骤照常执行（异步指令失败也会回写该步 `outcomes` 为 failed）。
   - `garden_pool_write`：仅在已装扩展且当前工作区匹配花园专用工作区时加载（同时屏蔽普通 `pool_write`），写入竞争档时自动注入 `sourceSpace: "vr-garden"`。
 - **花园会话换会话**：调用 `console_switch_session({ purpose: "garden", workspace: "<花园工作区>" })` 只替换 `garden` 绑定，不影响 `office` 绑定。
 

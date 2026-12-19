@@ -60,6 +60,35 @@ function pointInPolygon(x: number, z: number, poly: Array<[number, number]>): bo
   return inside;
 }
 
+function pointInTriangleXZ(
+  x: number,
+  z: number,
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+): boolean {
+  const d1 = (x - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (z - b[1]);
+  const d2 = (x - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (z - c[1]);
+  const d3 = (x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (z - a[1]);
+  const neg = d1 < 0 || d2 < 0 || d3 < 0;
+  const pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+
+/** Unity NavMesh 真实可走面判定：点是否落在任一可走三角形内（正本，带真实的洞）。 */
+function inNavMesh(map: GardenSceneMap, x: number, z: number): boolean {
+  const nm = map.navMesh;
+  if (!nm || !nm.vertices || !nm.triangles) return false;
+  for (const t of nm.triangles) {
+    const a = nm.vertices[t[0]];
+    const b = nm.vertices[t[1]];
+    const c = nm.vertices[t[2]];
+    if (!a || !b || !c) continue;
+    if (pointInTriangleXZ(x, z, a, b, c)) return true;
+  }
+  return false;
+}
+
 function isWalkablePoint(map: GardenSceneMap, x: number, z: number): boolean {
   if (
     x < map.bounds.minX ||
@@ -68,6 +97,11 @@ function isWalkablePoint(map: GardenSceneMap, x: number, z: number): boolean {
     z > map.bounds.maxZ
   ) {
     return false;
+  }
+  // 2026-12-19：Unity NavMesh 是真实可走面的正本（带洞），优先用；
+  // 没有 navMesh 的真实地图再退回旧的外包轮廓 + zones 判定。
+  if (map.navMesh && map.navMesh.triangles && map.navMesh.triangles.length > 0) {
+    return inNavMesh(map, x, z);
   }
   if (map.walkablePolygon && map.walkablePolygon.length >= 3) {
     if (!pointInPolygon(x, z, map.walkablePolygon)) return false;
@@ -495,7 +529,27 @@ export function GardenCanvas2D({
           }
 
           // 3. Walkable inner lawn (soft verdant glow, no harsh neon border)
-          if (m.walkablePolygon && m.walkablePolygon.length >= 3) {
+          // 2026-12-19：有 Unity NavMesh（正本，带真实的洞）时按三角网画，
+          // 没有才回退旧的 walkablePolygon 外包轮廓。
+          if (m.navMesh && m.navMesh.triangles && m.navMesh.triangles.length > 0 && m.navMesh.vertices) {
+            const nm = m.navMesh;
+            ctx.fillStyle = dark ? 'rgba(38, 86, 61, 0.5)' : 'rgba(134, 212, 150, 0.4)';
+            ctx.beginPath();
+            for (const t of nm.triangles) {
+              const a = nm.vertices[t[0]];
+              const b = nm.vertices[t[1]];
+              const c = nm.vertices[t[2]];
+              if (!a || !b || !c) continue;
+              const [ax, ay] = proj.toScreen(a[0], a[1]);
+              const [bx, by] = proj.toScreen(b[0], b[1]);
+              const [cx, cy] = proj.toScreen(c[0], c[1]);
+              ctx.moveTo(ax, ay);
+              ctx.lineTo(bx, by);
+              ctx.lineTo(cx, cy);
+              ctx.closePath();
+            }
+            ctx.fill('evenodd');
+          } else if (m.walkablePolygon && m.walkablePolygon.length >= 3) {
             tracePoly(m.walkablePolygon);
             const [lx0, ly0] = proj.toScreen(18, -18);
             const [lx1, ly1] = proj.toScreen(-18, 20);
@@ -915,6 +969,23 @@ export function GardenCanvas2D({
               ctx.textBaseline = 'middle';
               ctx.fillText(num, sx, sy + 0.5);
             }
+          }
+
+          // 9b. 地标交互站位（spots）：青色小菱形，可 moveToSpot / lookAt 的目标点
+          for (const sp of m.spots ?? []) {
+            const [sx, sy] = proj.toScreen(sp.position.x, sp.position.z);
+            const r = 3.2;
+            ctx.beginPath();
+            ctx.moveTo(sx, sy - r);
+            ctx.lineTo(sx + r, sy);
+            ctx.lineTo(sx, sy + r);
+            ctx.lineTo(sx - r, sy);
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.55)';
+            ctx.fill();
+            ctx.strokeStyle = 'rgba(125, 211, 252, 0.85)';
+            ctx.lineWidth = 0.8;
+            ctx.stroke();
           }
 
           // 10. Clean pill-backed landmark captions

@@ -94,6 +94,31 @@ pub enum SeatKind {
     CardTable,
 }
 
+/// 地标的交互站位（2026-12-19 加，来自 `scene-map.json` 的 `spots`）。
+///
+/// 每个站位都是一次可以直接 `moveTo` 的落点，且**必须落在 NavMesh 可走面内**；
+/// `lookAt` 是该站位看向地标本体的注视点。多个站位分布在不同方位，避免两人抢同一个点。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Spot {
+    pub spot_id: String,
+    pub name: String,
+    /// 所属地名（如「鲸鱼水池」），lookAt 直接填它即可。
+    pub place: String,
+    #[serde(default)]
+    pub place_id: String,
+    #[serde(default)]
+    pub zone_id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub position: Vec3,
+    pub look_at: Vec3,
+    #[serde(default)]
+    pub yaw: f64,
+    #[serde(default)]
+    pub clearance_m: f64,
+}
+
 /// 一个座位。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,6 +155,8 @@ pub struct SceneMap {
     pub obstacles: Vec<Rect>,
     pub landmarks: Vec<Landmark>,
     pub seats: Vec<SeatSpot>,
+    /// 地标交互站位（2026-12-19 加）：每个地标多个方位，全部落在 NavMesh 可走面内。
+    pub spots: Vec<Spot>,
     /// 画板所占的矩形（贴在某面「墙」上）。
     pub board: Option<Rect>,
     /// 岛屿外轮廓多边形 `[x, z]`（可选，来自真实 Unity 场景）。
@@ -150,11 +177,78 @@ pub struct SceneMap {
     pub lights: Vec<[f64; 2]>,
     /// 长椅/斜放木桌的精确四角多边形（可选）。
     pub benches: Vec<Vec<[f64; 2]>>,
+    /// Unity NavMesh 真实可走面三角网格（2026-12-19 加，来自
+    /// `NavMesh.CalculateTriangulation`）：`vertices` 是 `[x, z]`，`triangles` 是顶点下标三元组。
+    /// 这是可走面的正本（带真实的洞），`walkable_polygon` 只是外包粗轮廓。
+    pub nav_mesh: Option<NavMesh>,
     pub source: MapSource,
 }
 
+/// Unity NavMesh 可走面三角网格（xz 平面）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavMesh {
+    #[serde(default)]
+    pub source: String,
+    pub vertices: Vec<[f64; 2]>,
+    pub triangles: Vec<[usize; 3]>,
+}
+
+impl NavMesh {
+    /// 一个 xz 点是否落在某个可走三角形内。
+    pub fn contains_xz(&self, x: f64, z: f64) -> bool {
+        for t in &self.triangles {
+            if let (Some(a), Some(b), Some(c)) = (
+                self.vertices.get(t[0]),
+                self.vertices.get(t[1]),
+                self.vertices.get(t[2]),
+            ) {
+                if point_in_triangle_xz(x, z, a, b, c) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+/// 点在 xz 三角形内（含边）。
+fn point_in_triangle_xz(x: f64, z: f64, a: &[f64; 2], b: &[f64; 2], c: &[f64; 2]) -> bool {
+    let d1 = (x - b[0]) * (a[1] - b[1]) - (a[0] - b[0]) * (z - b[1]);
+    let d2 = (x - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (z - c[1]);
+    let d3 = (x - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (z - a[1]);
+    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(has_neg && has_pos)
+}
+
 impl SceneMap {
-    /// 牌桌座位（`card-seat-*`）。斗地主工具用它算三家位置。
+    /// 按 spotId 或地名找站位（2026-12-19 加）。
+    ///
+    /// - 传 spotId（如 `pool-03`）：只认精确 id；
+    /// - 传地名（如 `鲸鱼水池`）或 zoneId：返回该地名下的全部站位（按 spotId 排序）。
+    pub fn find_spots(&self, query: &str) -> Vec<&Spot> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        if let Some(s) = self.spots.iter().find(|s| s.spot_id.eq_ignore_ascii_case(q)) {
+            return vec![s];
+        }
+        let mut v: Vec<&Spot> = self
+            .spots
+            .iter()
+            .filter(|s| {
+                s.place == q
+                    || s.zone_id.eq_ignore_ascii_case(q)
+                    || s.name == q
+                    || s.place_id == q
+            })
+            .collect();
+        v.sort_by(|a, b| a.spot_id.cmp(&b.spot_id));
+        v
+    }
+
     pub fn card_seats(&self) -> Vec<&SeatSpot> {
         self.seats
             .iter()
@@ -190,6 +284,8 @@ struct SceneMapDoc {
     #[serde(default)]
     seats: Vec<SeatSpot>,
     #[serde(default)]
+    spots: Vec<Spot>,
+    #[serde(default)]
     board: Option<Rect>,
     #[serde(default)]
     island_polygon: Vec<[f64; 2]>,
@@ -209,6 +305,8 @@ struct SceneMapDoc {
     lights: Vec<[f64; 2]>,
     #[serde(default)]
     benches: Vec<Vec<[f64; 2]>>,
+    #[serde(default)]
+    nav_mesh: Option<NavMesh>,
 }
 
 impl SceneMapDoc {
@@ -342,6 +440,8 @@ pub fn builtin_scene_map() -> SceneMap {
                 kind: SeatKind::Normal,
             },
         ],
+        // 内置默认花园没有真实地标站位（真实场景才导出 spots）。
+        spots: Vec::new(),
         // 东墙贴一块竖长画板。
         board: Some(Rect::new(11.0, 11.8, -2.5, 2.5)),
         island_polygon: Vec::new(),
@@ -353,6 +453,7 @@ pub fn builtin_scene_map() -> SceneMap {
         rocks: Vec::new(),
         lights: Vec::new(),
         benches: Vec::new(),
+        nav_mesh: None,
         source: MapSource::Builtin,
     }
 }
@@ -387,6 +488,7 @@ pub fn load_scene_map(data_dir: &Path) -> SceneMap {
                     obstacles: doc.obstacles,
                     landmarks: doc.landmarks,
                     seats: doc.seats,
+                    spots: doc.spots,
                     board: doc.board,
                     island_polygon: doc.island_polygon,
                     walkable_polygon: doc.walkable_polygon,
@@ -397,6 +499,7 @@ pub fn load_scene_map(data_dir: &Path) -> SceneMap {
                     rocks: doc.rocks,
                     lights: doc.lights,
                     benches: doc.benches,
+                    nav_mesh: doc.nav_mesh,
                     source: MapSource::File,
                 },
                 Err(why) => {
@@ -500,6 +603,22 @@ pub const COLOR_PLAYER: Rgb = Rgb(0x60, 0xa5, 0xfa);
 pub const COLOR_LABEL: Rgb = Rgb(0xcb, 0xd5, 0xe1);
 pub const COLOR_SEAT: Rgb = Rgb(0x9c, 0xa3, 0xaf);
 pub const COLOR_LANDMARK: Rgb = Rgb(0xd8, 0xb4, 0xfe);
+/// 真实花园的岛屿外形（在背景之上、可行走区之下的底色）。
+pub const COLOR_ISLAND: Rgb = Rgb(0x1e, 0x2b, 0x23);
+/// 建筑分区（凉亭/水池/温室/影院等）的填充色。
+pub const COLOR_ZONE: Rgb = Rgb(0x3c, 0x4a, 0x45);
+/// 建筑分区轮廓色。
+pub const COLOR_ZONE_LINE: Rgb = Rgb(0x6b, 0x8a, 0x9c);
+/// 石板路圆点。
+pub const COLOR_PATH: Rgb = Rgb(0x9a, 0x92, 0x80);
+/// 树木/灌木/石头（植被区）。用单独的像素级颜色区分，避免与可行走区混。
+pub const COLOR_VEGETATION: Rgb = Rgb(0x22, 0x5c, 0x36);
+/// 长椅（斜放的木椅）轮廓。
+pub const COLOR_BENCH: Rgb = Rgb(0x8a, 0x6a, 0x4a);
+/// 地灯光点。
+pub const COLOR_LIGHT: Rgb = Rgb(0xe8, 0xd8, 0x7a);
+/// 地标交互站位（spots）。
+pub const COLOR_SPOT: Rgb = Rgb(0x38, 0xbd, 0xf8);
 
 /// 色块画布。RGBA8，行优先。
 pub struct Canvas {
@@ -630,6 +749,54 @@ impl Canvas {
                     self.set(x, y, c);
                 }
             }
+        }
+    }
+
+    /// 实心多边形（偶奇规则扫描线填充）。顶点按顺时针或逆时针给都行。
+    ///
+    /// 用于把真实花园的 `walkablePolygon` / `islandPolygon` / `zones[].polygon` 画出来 ——
+    /// 这些不是轴对齐矩形，硬套 `fill` 会画错形状。
+    pub fn fill_polygon(&mut self, pts: &[(i32, i32)], c: Rgb) {
+        if pts.len() < 3 {
+            return;
+        }
+        let min_y = pts.iter().map(|p| p.1).min().unwrap_or(0);
+        let max_y = pts.iter().map(|p| p.1).max().unwrap_or(0);
+        let n = pts.len();
+        for y in min_y..=max_y {
+            // 扫描线与每条边的交点（用半开区间避免顶点重复计数）。
+            let mut xs: Vec<f64> = Vec::new();
+            for i in 0..n {
+                let (x0, y0) = (pts[i].0 as f64, pts[i].1 as f64);
+                let (x1, y1) = (pts[(i + 1) % n].0 as f64, pts[(i + 1) % n].1 as f64);
+                let yf = y as f64;
+                if (y0 <= yf && y1 > yf) || (y1 <= yf && y0 > yf) {
+                    let t = (yf - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
+            }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut k = 0;
+            while k + 1 < xs.len() {
+                let xa = xs[k].ceil() as i32;
+                let xb = xs[k + 1].floor() as i32;
+                for x in xa..=xb {
+                    self.set(x, y, c);
+                }
+                k += 2;
+            }
+        }
+    }
+
+    /// 画多边形轮廓线（不填充）。
+    pub fn stroke_polygon(&mut self, pts: &[(i32, i32)], c: Rgb) {
+        if pts.len() < 2 {
+            return;
+        }
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            self.line(a.0, a.1, b.0, b.1, c);
         }
     }
 
@@ -1042,45 +1209,66 @@ struct View {
     oy: f64,
     /// 内容区（去掉留白后）的屏幕矩形：x0, y0, x1, y1。
     content: (i32, i32, i32, i32),
+    /// 真实 Unity 地图投影（与前端 GardenCanvas2D 的 `isRealUnity` 一致）：
+    /// `sx = 屏幕中心x - (wx - midX)*scale`、`sy = 屏幕中心y + (wz - midZ)*scale`。
+    /// 内置默认花园保持老的 `x 右 / z 上` 约定。
+    real_unity: bool,
+    mid_x: f64,
+    mid_z: f64,
+    screen_cx: f64,
+    screen_cy: f64,
 }
 
 impl View {
-    fn new(bounds: &MapBounds, width: u32, height: u32) -> Self {
+    /// `real_unity = true` 时用前端的真实地图投影（X 翻转、Z 不翻）。
+    fn new_with(bounds: &MapBounds, width: u32, height: u32, real_unity: bool) -> Self {
         let cw = (width as f64 - 2.0 * MARGIN_PX).max(8.0);
         let ch = (height as f64 - 2.0 * MARGIN_PX).max(8.0);
         let world_w = (bounds.max_x - bounds.min_x).max(1e-6);
         let world_h = (bounds.max_z - bounds.min_z).max(1e-6);
         // 两个方向取同一个 scale —— 等比，绝不各轴独立缩放。
         let scale = (cw / world_w).min(ch / world_h);
-        let cx = (bounds.min_x + bounds.max_x) / 2.0;
-        let cz = (bounds.min_z + bounds.max_z) / 2.0;
-        let ox = width as f64 / 2.0 - cx * scale;
-        let oy = height as f64 / 2.0 + cz * scale;
+        let mid_x = (bounds.min_x + bounds.max_x) / 2.0;
+        let mid_z = (bounds.min_z + bounds.max_z) / 2.0;
+        let ox = width as f64 / 2.0 - mid_x * scale;
+        let oy = height as f64 / 2.0 + mid_z * scale;
         let view = Self {
             scale,
             ox,
             oy,
             content: (0, 0, 0, 0),
+            real_unity,
+            mid_x,
+            mid_z,
+            screen_cx: width as f64 / 2.0,
+            screen_cy: height as f64 / 2.0,
         };
         let (x0, y0) = view.px(bounds.min_x, bounds.max_z);
         let (x1, y1) = view.px(bounds.max_x, bounds.min_z);
         Self {
-            content: (x0, y0, x1, y1),
+            content: (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)),
             ..view
         }
     }
 
     fn px(&self, x: f64, z: f64) -> (i32, i32) {
-        (
-            (self.ox + x * self.scale).round() as i32,
-            (self.oy - z * self.scale).round() as i32,
-        )
+        if self.real_unity {
+            (
+                (self.screen_cx - (x - self.mid_x) * self.scale).round() as i32,
+                (self.screen_cy + (z - self.mid_z) * self.scale).round() as i32,
+            )
+        } else {
+            (
+                (self.ox + x * self.scale).round() as i32,
+                (self.oy - z * self.scale).round() as i32,
+            )
+        }
     }
 
     fn rect_px(&self, r: &Rect) -> (i32, i32, i32, i32) {
         let (x0, y0) = self.px(r.min_x, r.max_z);
         let (x1, y1) = self.px(r.max_x, r.min_z);
-        (x0, y0, x1, y1)
+        (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
     }
 
     /// 世界朝向（度）→ 屏幕上的单位方向向量 `(dx, dy)`。
@@ -1095,6 +1283,12 @@ impl View {
     fn yaw_dir(yaw_deg: f64) -> (f64, f64) {
         let rad = yaw_deg.to_radians();
         (rad.cos(), -rad.sin())
+    }
+
+    /// 真实地图投影下的方向：X 翻转、Z 不翻（前端真实地图同一套）。
+    fn yaw_dir_real(yaw_deg: f64) -> (f64, f64) {
+        let rad = yaw_deg.to_radians();
+        (-rad.cos(), rad.sin())
     }
 }
 
@@ -1121,17 +1315,29 @@ pub fn render_png(input: &RenderInput<'_>) -> Result<Vec<u8>, String> {
         ));
     }
 
+    let real_unity = input.map.island_polygon.len() >= 3;
     let (w, h) = canvas_size(bounds);
-    let view = View::new(bounds, w, h);
+    let view = View::new_with(bounds, w, h, real_unity);
     let mut canvas = Canvas::new(w, h, COLOR_BACKGROUND);
 
-    for r in &input.map.walkable {
-        let (x0, y0, x1, y1) = view.rect_px(r);
-        canvas.fill(x0, y0, x1, y1, COLOR_WALKABLE);
-    }
-    for r in &input.map.obstacles {
-        let (x0, y0, x1, y1) = view.rect_px(r);
-        canvas.fill(x0, y0, x1, y1, COLOR_OBSTACLE);
+    // ── 真实 Unity 场景清单（scene-map.json 带 islandPolygon）──────────────
+    // 2026-12-19：照前端 2D 沙盘补全图层，不再只是「大矩形 + 障碍」。
+    // 先画岛屿底色与可走多边形，再画它上面的各类细节。
+    if real_unity {
+        draw_island_and_walkable(&mut canvas, &view, input.map);
+    } else {
+        for r in &input.map.walkable {
+            let (x0, y0, x1, y1) = view.rect_px(r);
+            canvas.fill(x0, y0, x1, y1, COLOR_WALKABLE);
+        }
+        // 内置默认花园没有真实多边形，障碍矩形是它唯一的障碍表达，照旧画。
+        // 真实地图（带 islandPolygon）的障碍由 zones 的斜多边形体现，
+        // 不再盖这些轴对齐矩形 —— 否则鲸鱼池/影院/温室外面会多一圈方框，
+        // 和前端 2D 沙盘画面对不上（前端只在可走判定里用 obstacles，不画它）。
+        for r in &input.map.obstacles {
+            let (x0, y0, x1, y1) = view.rect_px(r);
+            canvas.fill(x0, y0, x1, y1, COLOR_OBSTACLE);
+        }
     }
     if let Some(b) = &input.map.board {
         let (x0, y0, x1, y1) = view.rect_px(b);
@@ -1146,14 +1352,132 @@ pub fn render_png(input: &RenderInput<'_>) -> Result<Vec<u8>, String> {
     canvas.fill(bx0, by0, bx0, by1, COLOR_BORDER);
     canvas.fill(bx1, by0, bx1, by1, COLOR_BORDER);
 
+    if real_unity {
+        draw_paths(&mut canvas, &view, input.map);
+        draw_zones(&mut canvas, &view, input.map);
+        draw_benches(&mut canvas, &view, input.map);
+        draw_vegetation(&mut canvas, &view, input.map);
+        draw_lights(&mut canvas, &view, input.map);
+    }
     draw_landmarks(&mut canvas, &view, input.map);
     draw_seats(&mut canvas, &view, input.map);
+    draw_spots(&mut canvas, &view, input.map);
     draw_characters(&mut canvas, &view, input);
     draw_player(&mut canvas, &view, input.snapshot);
     draw_axes(&mut canvas, &view, bounds);
     draw_legend(&mut canvas, w);
 
     canvas.to_png()
+}
+
+/// 真实地图底层：岛屿外形 + 可走面。
+///
+/// 可走面优先用 Unity NavMesh 三角网格（`nav_mesh`，正本，带真实的洞）；
+/// 没有 nav_mesh 时才退回旧的 `walkable_polygon` 外包粗轮廓。
+fn draw_island_and_walkable(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    let island: Vec<(i32, i32)> = map
+        .island_polygon
+        .iter()
+        .map(|p| view.px(p[0], p[1]))
+        .collect();
+    canvas.fill_polygon(&island, COLOR_ISLAND);
+    canvas.stroke_polygon(&island, COLOR_BORDER);
+
+    if let Some(nm) = &map.nav_mesh {
+        // 逐三角形填充（偶奇填充对带洞三角网不适用，逐三角形最稳）。
+        for t in &nm.triangles {
+            if let (Some(a), Some(b), Some(c)) = (
+                nm.vertices.get(t[0]),
+                nm.vertices.get(t[1]),
+                nm.vertices.get(t[2]),
+            ) {
+                let pa = view.px(a[0], a[1]);
+                let pb = view.px(b[0], b[1]);
+                let pc = view.px(c[0], c[1]);
+                canvas.triangle(pa, pb, pc, COLOR_WALKABLE);
+            }
+        }
+        return;
+    }
+
+    let walk: Vec<(i32, i32)> = map
+        .walkable_polygon
+        .iter()
+        .map(|p| view.px(p[0], p[1]))
+        .collect();
+    if walk.len() >= 3 {
+        canvas.fill_polygon(&walk, COLOR_WALKABLE);
+        canvas.stroke_polygon(&walk, COLOR_ZONE_LINE);
+    }
+}
+
+/// 石板小路圆点（`[x, z, r]`）。
+fn draw_paths(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for p in &map.paths {
+        let (cx, cy) = view.px(p[0], p[1]);
+        let r = ((p[2] * view.scale * 0.46) as i32).max(2);
+        canvas.disc(cx, cy, r, COLOR_PATH);
+    }
+}
+
+/// 建筑/功能分区：只画轮廓线（不填充）。
+///
+/// ⚠️ 2026-12-19：不能像之前那样用不透明色块填充 —— 它是画在可走面之上的，
+///    一填就把 Unity NavMesh 的绿色可走面盖掉一大块（凉亭/水池/影院/温室全变灰），
+///    看起来像可走面被截没了。这里只描轮廓，可走面自己会透出来；
+///    真正的「洞」由 NavMesh 三角网的空缺体现（没有三角形的地方就是走不了）。
+fn draw_zones(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for z in &map.zones {
+        if z.polygon.len() >= 3 {
+            let pts: Vec<(i32, i32)> = z
+                .polygon
+                .iter()
+                .map(|p| view.px(p[0], p[1]))
+                .collect();
+            canvas.stroke_polygon(&pts, COLOR_ZONE_LINE);
+        } else {
+            let (x0, y0, x1, y1) = view.rect_px(&z.rect);
+            canvas.stroke_polygon(
+                &[(x0, y0), (x1, y0), (x1, y1), (x0, y1)],
+                COLOR_ZONE_LINE,
+            );
+        }
+    }
+}
+
+/// 长椅精确多边形轮廓。
+fn draw_benches(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for poly in &map.benches {
+        if poly.len() < 3 {
+            continue;
+        }
+        let pts: Vec<(i32, i32)> = poly.iter().map(|p| view.px(p[0], p[1])).collect();
+        canvas.stroke_polygon(&pts, COLOR_BENCH);
+    }
+}
+
+/// 树木/灌木/石头：圆点。
+fn draw_vegetation(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for t in &map.trees {
+        let (cx, cy) = view.px(t[0], t[1]);
+        canvas.disc(cx, cy, ((t[2] * view.scale * 0.5) as i32).max(3), COLOR_VEGETATION);
+    }
+    for b in &map.bushes {
+        let (cx, cy) = view.px(b[0], b[1]);
+        canvas.disc(cx, cy, ((b[2] * view.scale * 0.5) as i32).max(2), COLOR_VEGETATION);
+    }
+    for r in &map.rocks {
+        let (cx, cy) = view.px(r[0], r[1]);
+        canvas.disc(cx, cy, ((r[2] * view.scale * 0.5) as i32).max(2), COLOR_OBSTACLE);
+    }
+}
+
+/// 地灯光点。
+fn draw_lights(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for l in &map.lights {
+        let (cx, cy) = view.px(l[0], l[1]);
+        canvas.disc(cx, cy, 2, COLOR_LIGHT);
+    }
 }
 
 fn draw_grid(canvas: &mut Canvas, view: &View, bounds: &MapBounds) {
@@ -1255,6 +1579,24 @@ fn draw_seats(canvas: &mut Canvas, view: &View, map: &SceneMap) {
     }
 }
 
+/// 地标交互站位：蓝色小菱形 + 编号（只画站位 id 末尾两位，避免图面堆字）。
+fn draw_spots(canvas: &mut Canvas, view: &View, map: &SceneMap) {
+    for s in &map.spots {
+        let (cx, cy) = view.px(s.position.x, s.position.z);
+        canvas.fill(cx, cy - 4, cx, cy + 4, COLOR_SPOT);
+        canvas.fill(cx - 4, cy, cx + 4, cy, COLOR_SPOT);
+        let short: String = s
+            .spot_id
+            .rsplit('-')
+            .next()
+            .unwrap_or(&s.spot_id)
+            .chars()
+            .take(4)
+            .collect();
+        draw_text(canvas, cx + 6, cy - 3, &short, 1, COLOR_SPOT);
+    }
+}
+
 /// 角色：在场实心绿圆 + 朝向箭头；不在场/呼叫中空心琥珀色圆。
 fn draw_characters(canvas: &mut Canvas, view: &View, input: &RenderInput<'_>) {
     for ch in &input.snapshot.characters {
@@ -1270,7 +1612,11 @@ fn draw_characters(canvas: &mut Canvas, view: &View, input: &RenderInput<'_>) {
             PresenceState::Present => {
                 canvas.disc(cx, cy, 7, COLOR_PRESENT);
                 // 箭头从圆心朝 yaw 方向伸出去，长度 20px 起（短了看不出方向）。
-                let (dx, dy) = View::yaw_dir(ch.transform.yaw);
+                let (dx, dy) = if view.real_unity {
+                    View::yaw_dir_real(ch.transform.yaw)
+                } else {
+                    View::yaw_dir(ch.transform.yaw)
+                };
                 draw_arrow(canvas, cx, cy, dx, dy, 20, COLOR_PRESENT);
                 let label = ascii_label(&ch.character_id, 10);
                 let lw = text_width(&label, 1);
@@ -1299,7 +1645,11 @@ fn draw_player(canvas: &mut Canvas, view: &View, snapshot: &SceneSnapshot) {
         (cx - 8, cy + 7),
         COLOR_PLAYER,
     );
-    let (dx, dy) = View::yaw_dir(p.yaw);
+    let (dx, dy) = if view.real_unity {
+        View::yaw_dir_real(p.yaw)
+    } else {
+        View::yaw_dir(p.yaw)
+    };
     draw_arrow(canvas, cx, cy, dx, dy, 22, COLOR_PLAYER);
     draw_text(canvas, cx - 9, cy + 11, "YOU", 1, COLOR_PLAYER);
 }
@@ -1394,6 +1744,7 @@ fn draw_legend(canvas: &mut Canvas, width: u32) {
         ("CALLING", COLOR_AWAY),
         ("PLAYER", COLOR_PLAYER),
         ("SEAT", COLOR_SEAT),
+        ("SPOT", COLOR_SPOT),
         ("LANDMARK", COLOR_LANDMARK),
     ];
     let mut x = MARGIN_PX as i32;

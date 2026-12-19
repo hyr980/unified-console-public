@@ -380,6 +380,19 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
     if !req.steps.is_empty() {
         return super::steps::start_steps_write(st, req).await;
     }
+    // 2026-12-19 复审修复：画板 SVG 渲染（含首次系统字体扫描）是纯 CPU 活，
+    // 放到持 store/scenes 锁之前、用 spawn_blocking 完成，避免锁内阻塞 Tokio 与其他读写。
+    let pre_rendered_board: Option<Result<Vec<u8>, String>> = match req.board.as_ref() {
+        Some(b) => {
+            let svg = b.svg.clone();
+            Some(
+                tokio::task::spawn_blocking(move || crate::board_svg::render_svg_to_png(&svg))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("画板渲染任务异常：{e}"))),
+            )
+        }
+        None => None,
+    };
     // 整段持锁逻辑包在一个块里。
     //
     // 为什么用块而不是在末尾 drop()：`std::sync::MutexGuard` 不是 `Send`，
@@ -932,7 +945,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         //    · 但它跟别的写操作共享同一个 requestId 去重（上面的 fingerprint 已经覆盖到
         //      `board` 字段，因为 `write_fingerprint` 是对整个 req 做的指纹）
         //    · 落库要和其它写一起在同一个事务里，避免"板子写了、回执没写"这种半截状态
-        let mut board_to_save: Option<(String, String, Option<(String, String)>)> = None;
+        let mut board_to_save: Option<crate::store::BoardCommit> = None;
         if let Some(b) = req.board.as_ref() {
             // 预览图必须 data 与 mimeType 成对。只给一半是脏数据，明确拒掉而不是猜。
             let img = match b.image.as_ref() {
@@ -966,7 +979,33 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 .map(str::to_string)
                 // 没给摘要就按矢量长度给个如实描述，不让读的人看到空摘要
                 .unwrap_or_else(|| format!("画板已更新（矢量 {} 字节）", b.svg.len()));
-            board_to_save = Some((summary, b.svg.clone(), img));
+            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
+            // 复审修复：SVG 渲染已在持锁前完成（pre_rendered_board）；渲染失败时
+            // **不递增 revision、沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
+            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
+                &mut store,
+                &run_id,
+                pre_rendered_board.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
+            );
+            if let Some(a) = push_asset {
+                let id = next_command_id(&mut store, &run_id);
+                commands.push((
+                    id,
+                    None,
+                    CommandBody::UpdateBoard {
+                        asset_id: a,
+                        revision,
+                    },
+                ));
+            }
+            board_to_save = Some(crate::store::BoardCommit {
+                summary,
+                svg: b.svg.clone(),
+                image_data: img.as_ref().map(|(d, _)| d.clone()),
+                image_mime: img.as_ref().map(|(_, m)| m.clone()),
+                revision,
+                asset_id,
+            });
             accepted.push(AcceptedAction {
                 request_id: format!("{}::board", req.request_id),
                 what: ActionKind::Board,
@@ -1104,13 +1143,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
             commands: &command_rows,
             replies: &new_replies,
             // 画板与回执同事务（块 4 前置，2026-12-14）
-            board: board_to_save.as_ref().map(|(s, v, i)| {
-                (
-                    s.as_str(),
-                    v.as_str(),
-                    i.as_ref().map(|(d, m)| (d.as_str(), m.as_str())),
-                )
-            }),
+            board: board_to_save,
         }) {
             // 落库失败：内存一点没动过，座位也要退回去。
             if let Some(seat) = &seat_to_take {
@@ -2357,6 +2390,7 @@ mod tests {
             reply_id: None,
             steps: Vec::new(),
             relay_to_agents: None,
+            continue_on_error: None,
             speech: None,
             motion: None,
             expression: None,

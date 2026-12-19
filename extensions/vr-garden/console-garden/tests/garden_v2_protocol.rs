@@ -319,6 +319,75 @@ async fn steps_failure_aborts_the_rest() {
 }
 
 #[tokio::test]
+async fn steps_continue_on_error_runs_later_steps() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let _run = connect(&st).await;
+    presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
+    presence(&st, "cat", true, 3.0, 0.0, (0.0, 0.0)).await;
+    // cat 先占 bench-south-2
+    write(&st, "cat", "cat-sit-c", json!([{ "interaction": { "op": "sit", "seatId": "bench-south-2" } }])).await;
+
+    // 不设 continueOnError：后续 cancelled（默认行为不变）
+    let (_, v) = write(
+        &st,
+        "fish",
+        "cont-off-1",
+        json!([
+            { "interaction": { "op": "sit", "seatId": "bench-south-2" } },
+            { "expression": "生气" }
+        ]),
+    )
+    .await;
+    assert_eq!(v["steps"][0]["status"], "failed", "{v}");
+    assert_eq!(v["steps"][1]["status"], "cancelled", "{v}");
+
+    // continueOnError=true：失败只记在该步，后续照常执行
+    let (code, v) = post_json(
+        &st,
+        "/v1/write",
+        json!({
+            "characterId": "fish",
+            "requestId": "cont-on-1",
+            "continueOnError": true,
+            "steps": [
+                { "interaction": { "op": "sit", "seatId": "bench-south-2" } },
+                { "expression": "开心" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["steps"][0]["status"], "failed", "{v}");
+    assert_eq!(v["steps"][1]["status"], "accepted", "continueOnError=true 后续步骤照常受理：{v}");
+}
+
+#[tokio::test]
+async fn board_read_distinguishes_preview_image_and_texture() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let _run = connect(&st).await;
+    // 只写 SVG（无预览位图）：hasPreviewImage=false，但服务端渲染了贴图 → hasTexture=true
+    let (code, _) = post_json(
+        &st,
+        "/v1/write",
+        json!({
+            "characterId": "artist",
+            "requestId": "board-tex-flag-1",
+            "board": { "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"#abc\"/></svg>", "summary": "只写矢量" }
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let (code, v) = read(&st, "artist", json!({ "kind": "query", "fields": ["board"] })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let board = &v["payload"]["board"];
+    assert_eq!(board["hasPreviewImage"], false, "没给预览位图：{board}");
+    assert_eq!(board["hasImage"], false, "hasImage 仍是预览位图语义：{board}");
+    assert_eq!(board["hasTexture"], true, "服务端渲了 SVG 贴图 → hasTexture=true：{board}");
+}
+
+#[tokio::test]
 async fn steps_new_write_supersedes_old_queued_steps() {
     let tmp = tempfile::TempDir::new().unwrap();
     // 注入假 TTS 让第 1 步带异步令牌（Speech 令牌），后续步骤排队等待放行
@@ -911,4 +980,145 @@ async fn gestures_do_not_require_motion_worker() {
         let (code,_) = write(&st,"fish","bad",json!([{"gesture":{"durationMs":0}}])).await;
         assert_eq!(code,StatusCode::BAD_REQUEST);
     }
+}
+
+// =========================================================================
+// E. 地标交互站位（spots）+ moveToSpot（2026-12-19）
+// =========================================================================
+
+fn copy_real_scene_map(tmp: &tempfile::TempDir) {
+    let map_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("scene-map.json");
+    std::fs::copy(&map_src, tmp.path().join("scene-map.json")).unwrap();
+}
+
+fn real_spots() -> Vec<Value> {
+    let map_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("scene-map.json");
+    let txt = std::fs::read_to_string(map_src).unwrap();
+    let v: Value = serde_json::from_str(&txt).unwrap();
+    v["spots"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn spots_are_navmesh_walkable_and_multiple_per_landmark() {
+    let spots = real_spots();
+    assert!(spots.len() >= 38, "应有至少 38 个地标站位：{}", spots.len());
+    let map_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("scene-map.json");
+    let map: Value = serde_json::from_str(&std::fs::read_to_string(map_src).unwrap()).unwrap();
+    let nm = &map["navMesh"];
+    let verts = nm["vertices"].as_array().unwrap();
+    let tris = nm["triangles"].as_array().unwrap();
+    let mut per_place: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for s in &spots {
+        let x = s["position"]["x"].as_f64().unwrap();
+        let z = s["position"]["z"].as_f64().unwrap();
+        let inside = tris.iter().any(|t| {
+            let a = &verts[t[0].as_u64().unwrap() as usize];
+            let b = &verts[t[1].as_u64().unwrap() as usize];
+            let c = &verts[t[2].as_u64().unwrap() as usize];
+            let (ax, az) = (a[0].as_f64().unwrap(), a[1].as_f64().unwrap());
+            let (bx, bz) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap());
+            let (cx, cz) = (c[0].as_f64().unwrap(), c[1].as_f64().unwrap());
+            let d1 = (x - bx) * (az - bz) - (ax - bx) * (z - bz);
+            let d2 = (x - cx) * (bz - cz) - (bx - cx) * (z - cz);
+            let d3 = (x - ax) * (cz - az) - (cx - ax) * (z - az);
+            !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
+        });
+        assert!(inside, "站位 {} 不在 NavMesh 可走面内：{}", s["spotId"], s["position"]);
+        *per_place.entry(s["place"].as_str().unwrap().to_string()).or_default() += 1;
+    }
+    assert!(per_place.len() >= 7, "覆盖 7 个地标（开场门是玩家用的，不设站位）：{per_place:?}");
+    assert!(
+        !per_place.contains_key("南广场门"),
+        "开场门是给玩家用的，不该有交互站位：{per_place:?}"
+    );
+    for (place, n) in &per_place {
+        assert!(*n >= 4, "地标 {place} 至少 4 个站位，实际 {n}");
+    }
+    assert!(per_place.get("鲸鱼水池").copied().unwrap_or(0) >= 8, "池子四周至少 8 个方向：{per_place:?}");
+}
+
+#[tokio::test]
+async fn move_to_spot_by_place_picks_free_spot_and_skips_occupied() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    copy_real_scene_map(&tmp);
+    let st = state_at(tmp.path(), test_limits());
+    let run = connect(&st).await;
+    let spots = real_spots();
+    let pool: Vec<&Value> = spots.iter().filter(|s| s["place"] == "鲸鱼水池").collect();
+    assert!(pool.len() >= 8);
+    // cat 站到 pool-01 上（debug 事件走同一套现场状态）
+    let first = pool[0].clone();
+    let (code, v) = post_json(
+        &st,
+        "/v1/scene/events",
+        state_batch(
+            &run,
+            1,
+            "state-spot-1",
+            json!([
+                state_char("cat", first["position"]["x"].as_f64().unwrap(), first["position"]["z"].as_f64().unwrap(), true),
+                state_char("fish", 5.0, 5.0, true)
+            ]),
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+
+    // 传地名：应挑一个没被占用的站位（不是 pool-01）
+    let (code, v) = write(&st, "fish", "spot-place-1", json!([{ "moveToSpot": "鲸鱼水池" }])).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["steps"][0]["status"], "accepted", "{v}");
+    let cmds = commands(&st, &run).await;
+    let mv = cmds["commands"].as_array().unwrap().iter().find(|c| c["body"]["kind"] == "move_to").unwrap();
+    let target = &mv["body"]["target"];
+    let matches_other = pool.iter().skip(1).any(|s| {
+        (s["position"]["x"].as_f64().unwrap() - target["x"].as_f64().unwrap()).abs() < 1e-6
+            && (s["position"]["z"].as_f64().unwrap() - target["z"].as_f64().unwrap()).abs() < 1e-6
+    });
+    assert!(matches_other, "应选到池子其他方向的空站位：{target}");
+
+    // 传具体 spotId：只认那一个点
+    let second = pool[1]["position"].clone();
+    let (code, v) = write(&st, "fish", "spot-id-1", json!([{ "moveToSpot": pool[1]["spotId"].clone() }])).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let cmds = commands(&st, &run).await;
+    let last_mv = cmds["commands"].as_array().unwrap().iter().rev().find(|c| c["body"]["kind"] == "move_to").unwrap();
+    assert!((last_mv["body"]["target"]["x"].as_f64().unwrap() - second["x"].as_f64().unwrap()).abs() < 1e-6);
+    assert!((last_mv["body"]["target"]["z"].as_f64().unwrap() - second["z"].as_f64().unwrap()).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn move_to_spot_unknown_fails_step_and_read_exposes_spots() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    copy_real_scene_map(&tmp);
+    let st = state_at(tmp.path(), test_limits());
+    let _run = connect(&st).await;
+    presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
+
+    // 不存在的站位 → 该步 failed 并中止后续
+    let (code, v) = write(&st, "fish", "spot-bad-1", json!([{ "moveToSpot": "不存在的地方" }, { "expression": "开心" }])).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["steps"][0]["status"], "failed", "{v}");
+    assert!(v["steps"][0]["reason"].as_str().unwrap().contains("找不到交互站位"), "{v}");
+    assert_eq!(v["steps"][1]["status"], "cancelled", "{v}");
+
+    // places 每个地标带 spots；interactables 带 spot 点 + occupiedBy
+    let (code, v) = read(&st, "fish", json!({ "kind": "query", "fields": ["places", "interactables"] })).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let pool_place = v["payload"]["places"]["places"].as_array().unwrap().iter()
+        .find(|p| p["name"] == "鲸鱼水池").expect("要有鲸鱼水池");
+    let spots = pool_place["spots"].as_array().unwrap();
+    assert!(spots.len() >= 8, "places 里鲸鱼水池要带站位：{spots:?}");
+    assert!(spots[0]["spotId"].is_string() && spots[0]["position"]["x"].is_number());
+    let points = v["payload"]["interactables"]["points"].as_array().unwrap();
+    assert!(points.iter().any(|p| p["kind"] == "spot" && p["pointId"] == "pool-01"), "interactables 要含站位");
 }

@@ -29,7 +29,7 @@ use axum::{
 };
 
 use crate::protocol::{
-    CommandStatus, ErrorCode, SceneConnectRequest, SceneConnectResponse, SceneEventBatch,
+    BoardInfo, CommandStatus, ErrorCode, SceneConnectRequest, SceneConnectResponse, SceneEventBatch,
     SceneEventBody, Transform, Vec3,
 };
 use crate::scene::SceneInstance;
@@ -85,6 +85,7 @@ pub async fn scene_connect(
             let pending_ids: Vec<String> =
                 rt.pending_commands.iter().map(|c| c.id.clone()).collect();
             let snapshot = rt.scene.snapshot.clone();
+            let board = board_info_of(&store, run_id);
             drop(scenes);
             drop(store);
             // 已存在实例：把令牌绑到它上面（重连换发）。占用者检查在这里做。
@@ -111,6 +112,7 @@ pub async fn scene_connect(
                 pending_command_ids: pending_ids,
                 vr_token,
                 model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+                board,
             })
             .into_response();
         }
@@ -166,6 +168,7 @@ pub async fn scene_connect(
                 },
             };
             scenes.insert(run_id.to_string(), rt);
+            let board = board_info_of(&store, run_id);
             drop(scenes);
             drop(store);
             // 进程重启后 VR 重新连上 ⇒ 权威切回 VR（快照里那批人还在原地）。
@@ -180,6 +183,7 @@ pub async fn scene_connect(
                 pending_command_ids: pending_ids,
                 vr_token,
                 model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+                board,
             })
             .into_response();
         }
@@ -236,6 +240,7 @@ pub async fn scene_connect(
                 .get(&active_key)
                 .map(|rt| rt.pending_commands.iter().map(|c| c.id.clone()).collect())
                 .unwrap_or_default();
+            let board = board_info_of(&store, &active_key);
             drop(scenes);
             drop(store);
             let present: Vec<String> = snapshot
@@ -271,6 +276,7 @@ pub async fn scene_connect(
                 pending_command_ids: pending_ids,
                 vr_token: Some(vr_token),
                 model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+                board,
             })
             .into_response();
         }
@@ -299,6 +305,7 @@ pub async fn scene_connect(
             .get(&active_key)
             .map(|rt| rt.scene.authority.as_str().to_string())
             .unwrap_or_else(|| "sandbox".to_string());
+        let board = board_info_of(&store, &active_key);
         drop(scenes);
         drop(store);
         let present: Vec<String> = snapshot
@@ -334,6 +341,7 @@ pub async fn scene_connect(
             pending_command_ids: pending_ids,
             vr_token: None,
             model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+            board,
         })
         .into_response();
     }
@@ -397,6 +405,7 @@ pub async fn scene_connect(
         pending_command_ids: vec![],
         vr_token,
         model_names: st.members.lock().unwrap_or_else(|p| p.into_inner()).all(),
+        board: None,
     })
     .into_response()
 }
@@ -406,6 +415,18 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 读画板当前贴图信息（2026-12-19 加）。没有画板或没有渲染贴图时返回 None。
+fn board_info_of(store: &crate::store::Store, run_id: &str) -> Option<BoardInfo> {
+    store
+        .load_board_texture(run_id)
+        .ok()
+        .flatten()
+        .map(|(asset_id, revision)| BoardInfo {
+            asset_id,
+            revision,
+        })
 }
 
 /// 切某个实例的空间权威端。实例不在就静默跳过（刚被别的路径删掉的话）。

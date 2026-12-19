@@ -160,11 +160,26 @@ pub(super) fn run_query(
     if requested.iter().any(|f| f == "places") {
         let mut places: Vec<Value> = Vec::new();
         for l in &map.landmarks {
+            let spots: Vec<Value> = map
+                .spots
+                .iter()
+                .filter(|s| s.place == l.name || s.place_id == format!("landmark:{}", l.name))
+                .map(|s| {
+                    json!({
+                        "spotId": s.spot_id,
+                        "name": s.name,
+                        "position": s.position,
+                        "lookAt": s.look_at,
+                        "yaw": s.yaw,
+                    })
+                })
+                .collect();
             places.push(json!({
                 "placeId": format!("landmark:{}", l.name),
                 "name": l.name,
                 "kind": "landmark",
                 "position": { "x": l.position.x, "y": l.position.y, "z": l.position.z },
+                "spots": spots,
             }));
         }
         for z in &map.zones {
@@ -248,6 +263,27 @@ pub(super) fn run_query(
                 "rect": b,
             }));
         }
+        for s in &map.spots {
+            let occupier = {
+                let rt = scenes.get(run_id).expect("run exists");
+                rt.scene
+                    .snapshot
+                    .characters
+                    .iter()
+                    .find(|c| c.transform.position.horizontal_distance(&s.position) < 0.75)
+                    .map(|c| c.character_id.clone())
+            };
+            points.push(json!({
+                "pointId": s.spot_id,
+                "name": s.name,
+                "kind": "spot",
+                "place": s.place,
+                "position": s.position,
+                "lookAt": s.look_at,
+                "yaw": s.yaw,
+                "occupiedBy": occupier,
+            }));
+        }
         payload.interactables = Some(json!({ "points": points }));
     }
 
@@ -285,20 +321,31 @@ pub(super) fn run_query(
     }
 
     // ── board：摘要 + SVG（+ 预览图进 images.board） ───────────────────
+    // 2026-12-19：区分两种「图」—— `hasPreviewImage` 是调用方给可选预览位图，
+    // `hasTexture` 是服务端把 SVG 渲染成的 Unity 贴图；两者在同一次 store 锁内读，避免不一致。
     if requested.iter().any(|f| f == "board") {
+        let texture = store.load_board_texture(run_id).ok().flatten();
         match store.load_board(run_id) {
             Ok(Some((summary, svg, image))) => {
-                let has_image = image.is_some();
+                let has_preview = image.is_some();
                 if let Some((data, mime)) = image {
                     images.insert("board".into(), json!({ "data": data, "mimeType": mime }));
                 }
-                payload.board = Some(json!({ "summary": summary, "svg": svg, "hasImage": has_image }));
+                payload.board = Some(json!({
+                    "summary": summary,
+                    "svg": svg,
+                    "hasImage": has_preview,
+                    "hasPreviewImage": has_preview,
+                    "hasTexture": texture.is_some(),
+                }));
             }
             Ok(None) => {
                 payload.board = Some(json!({
                     "summary": "画板还是空的，还没有人往上画东西。",
                     "svg": "",
                     "hasImage": false,
+                    "hasPreviewImage": false,
+                    "hasTexture": false,
                 }));
             }
             Err(e) => {
@@ -307,6 +354,8 @@ pub(super) fn run_query(
                     "summary": format!("画板读取失败（{e}），暂时看不到内容。"),
                     "svg": "",
                     "hasImage": false,
+                    "hasPreviewImage": false,
+                    "hasTexture": false,
                 }));
             }
         }

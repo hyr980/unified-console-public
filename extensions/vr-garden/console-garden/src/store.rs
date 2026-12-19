@@ -75,7 +75,20 @@ pub struct WriteCommit<'a> {
     /// ⚠️ 2026-12-14 加（块 4 前置）：画板必须**跟回执在同一个事务里**落库。
     ///    分成两次写的话，中间失败会出现"回执说画上了、板上其实没画"，
     ///    而调用方因为拿到 200 不会再重试 —— 那一笔就永久丢了。
-    pub board: Option<(&'a str, &'a str, Option<(&'a str, &'a str)>)>,
+    pub board: Option<BoardCommit>,
+}
+
+/// 画板落库内容（2026-12-19 加 revision/asset_id：Unity 贴图恢复与防旧图用）。
+#[derive(Debug, Clone, Default)]
+pub struct BoardCommit {
+    pub summary: String,
+    pub svg: String,
+    pub image_data: Option<String>,
+    pub image_mime: Option<String>,
+    /// 画板版本号，单调递增。
+    pub revision: u64,
+    /// 渲染出的 PNG 贴图 image 资源 ID；渲染失败时沿用 Previous。
+    pub asset_id: Option<String>,
 }
 /// 把任意外来字符串清洗成合法文件名。
 ///
@@ -200,6 +213,36 @@ impl Store {
         if version < 3 {
             self.migrate_v3_card_table()?;
         }
+        if version < 4 {
+            self.migrate_v4_board_revision()?;
+        }
+        Ok(())
+    }
+
+    /// 第四版：画板表加 `revision` 与 `asset_id` 列（2026-12-19，Unity SVG 贴图接入）。
+    /// 旧库的 board 表没有这两列；已有行回填 revision=0、asset_id=NULL。
+    /// 2026-12-19 复审修复：逐列检查是否已存在，重复/半成品迁移不再因「duplicate column」失败。
+    fn migrate_v4_board_revision(&mut self) -> Result<()> {
+        let has_col = |conn: &rusqlite::Connection, name: &str| -> Result<bool> {
+            let mut stmt = conn.prepare("PRAGMA table_info(board)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let col: String = row.get(1)?;
+                if col == name {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let tx = self.conn.transaction()?;
+        if !has_col(&tx, "revision")? {
+            tx.execute("ALTER TABLE board ADD COLUMN revision INTEGER NOT NULL DEFAULT 0", [])?;
+        }
+        if !has_col(&tx, "asset_id")? {
+            tx.execute("ALTER TABLE board ADD COLUMN asset_id TEXT", [])?;
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -832,25 +875,24 @@ impl Store {
         )?;
 
         // 画板跟回执、指令、发言在**同一个事务**里落库（2026-12-14，块 4 前置）。
-        if let Some((summary, svg, image)) = w.board {
-            let (data, mime) = match image {
-                Some((d, m)) => (Some(d), Some(m)),
-                None => (None, None),
-            };
+        if let Some(b) = w.board {
             tx.execute(
-                r#"INSERT INTO board (scene_run_id, svg, summary, image_data, image_mime, updated_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                r#"INSERT INTO board (scene_run_id, svg, summary, image_data, image_mime, updated_at, revision, asset_id)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                    ON CONFLICT(scene_run_id) DO UPDATE SET
                      svg=excluded.svg, summary=excluded.summary,
                      image_data=excluded.image_data, image_mime=excluded.image_mime,
-                     updated_at=excluded.updated_at"#,
+                     updated_at=excluded.updated_at,
+                     revision=excluded.revision, asset_id=excluded.asset_id"#,
                 params![
                     w.scene_run_id,
-                    svg,
-                    summary,
-                    data,
-                    mime,
-                    crate::protocol::now_rfc3339()
+                    b.svg,
+                    b.summary,
+                    b.image_data,
+                    b.image_mime,
+                    crate::protocol::now_rfc3339(),
+                    b.revision as i64,
+                    b.asset_id
                 ],
             )?;
         }
@@ -1288,6 +1330,30 @@ impl Store {
             _ => None,
         };
         Ok(Some((summary, svg, image)))
+    }
+
+    /// 画板贴图版本计数器并自增（2026-12-19 加）：写画板时分配新 revision。
+    pub fn next_board_revision(&mut self, scene_run_id: &str) -> Result<u64> {
+        self.next_counter(scene_run_id, "board-revision")
+    }
+
+    /// 读画板贴图信息（2026-12-19 加）：`(asset_id, revision)`。
+    ///
+    /// 没有画板、或还没渲染出 PNG 贴图（asset_id 为 NULL）时返回 `None`。
+    /// connect 回包据此恢复 Unity 画板贴图。
+    pub fn load_board_texture(&self, scene_run_id: &str) -> Result<Option<(String, u64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT asset_id, revision FROM board WHERE scene_run_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![scene_run_id])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let asset_id: Option<String> = row.get(0)?;
+        let revision: i64 = row.get(1)?;
+        Ok(asset_id
+            .filter(|s| !s.is_empty())
+            .map(|a| (a, revision.max(0) as u64)))
     }
 
     pub fn save_restore_state(&self, scene_run_id: &str, ch: &CharacterState) -> Result<()> {
@@ -1813,7 +1879,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3, "user_version 该升到 3");
+        assert_eq!(version, 4, "user_version 该升到 4");
     }
 
     #[test]
@@ -1842,7 +1908,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 3, "新库也要直接是 v3，不能停在旧版本");
+        assert_eq!(version, 4, "新库也要直接是 v4，不能停在旧版本");
     }
 
     #[test]

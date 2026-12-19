@@ -46,6 +46,9 @@ pub struct QueuedStep {
     pub step_index: usize,
     pub step_request_id: String,
     pub step: WriteStep,
+    /// 2026-12-19 复审修复：写画板步骤的 SVG 已在持锁前用 `spawn_blocking` 渲染完，
+    /// 这里存结果（Ok=png 字节，Err=渲染失败原因），持锁段内只做落盘与 revision 推进。
+    pub board_png: Option<Result<Vec<u8>, String>>,
 }
 
 /// 路 A 的触发类型。
@@ -98,8 +101,15 @@ pub struct CharStepCtx {
     /// 整个序列是否已中止（失败或被新写入覆盖）。
     pub aborted: bool,
     pub abort_reason: Option<String>,
+    /// 2026-12-19：某步失败时继续执行后续步骤（WriteRequest.continue_on_error）。
+    pub continue_on_error: bool,
     /// 整轮已受理/已回报的结果（供 `/v1/status` 与调试）。
     pub outcomes: Vec<StepOutcome>,
+    /// 2026-12-19 复审修复：本步已解析出的 move 目标坐标（stepIndex → Vec3），
+    /// 供沙盘快照同步直接复用，不再重复读盘解析 scene-map.json、也不会与下发坐标不一致。
+    pub resolved_moves: std::collections::HashMap<usize, crate::protocol::Vec3>,
+    /// 2026-12-19 复审修复：本步发出的指令 id → stepIndex，异步指令失败时能回写对应步的结果。
+    pub command_steps: std::collections::HashMap<String, usize>,
 }
 
 impl CharStepCtx {
@@ -113,7 +123,10 @@ impl CharStepCtx {
             inflight: Vec::new(),
             aborted: false,
             abort_reason: None,
+            continue_on_error: false,
             outcomes: Vec::new(),
+            resolved_moves: std::collections::HashMap::new(),
+            command_steps: std::collections::HashMap::new(),
         }
     }
 }
@@ -143,7 +156,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         }
         if !s.has_action() {
             return bad_request(format!(
-                "steps[{i}] 没有任何可执行的动作（至少给 speech / motion / gesture / expression / moveTo / follow / lookAt / interaction / stopSpeech / board / cardAction 之一）"
+                "steps[{i}] 没有任何可执行的动作（至少给 speech / motion / gesture / expression / moveTo / moveToSpot / follow / lookAt / interaction / stopSpeech / board / cardAction 之一）"
             ));
         }
         if let Some(inv) = &s.interaction {
@@ -163,6 +176,21 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         .reply_id
         .clone()
         .unwrap_or_else(|| format!("{}::{}", req.character_id, req.request_id));
+
+    // 2026-12-19 复审修复：SVG → PNG 渲染（含首次系统字体扫描）挪到持锁外，
+    // 用 spawn_blocking 跑纯 CPU 渲染，避免持有 store/scenes 锁时阻塞 Tokio 与其他读写。
+    // 结果按步骤下标暂存，持锁段内只做贴图落盘与 revision 推进。
+    let mut board_png_by_step: std::collections::HashMap<usize, Result<Vec<u8>, String>> =
+        std::collections::HashMap::new();
+    for (i, s) in req.steps.iter().enumerate() {
+        if s.board.is_some() {
+            let svg = s.board.as_ref().map(|b| b.svg.clone()).unwrap_or_default();
+            let rendered = tokio::task::spawn_blocking(move || crate::board_svg::render_svg_to_png(&svg))
+                .await
+                .unwrap_or_else(|e| Err(format!("画板渲染任务异常：{e}")));
+            board_png_by_step.insert(i, rendered);
+        }
+    }
 
     // ── 段 1：持锁——去重、覆盖旧排队、处理能立即开始的步骤、原子落库 ──────
     let (run_id, response, jobs, motion_jobs, motion_reuse, relays, card_outcome, card_start_wake) = {
@@ -227,6 +255,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
 
         // 本轮的上下文：先登记（剩余步骤在下面按序填充）。
         let mut ctx = CharStepCtx::new(req.request_id.clone(), reply_id.clone(), req.steps.len());
+        ctx.continue_on_error = req.continue_on_error.unwrap_or(false);
 
         let mut response = WriteResponse {
             reply_id: reply_id.clone(),
@@ -240,7 +269,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         // 2026-12-17：索引复用命中的动作 (step_request_id, character_id, 源资产 id)
         let mut motion_reuse: Vec<(String, String, String, Option<crate::protocol::Gesture>)> = Vec::new();
         let mut relays: Vec<RelayPlan> = Vec::new();
-        let mut board_to_save: Option<(String, String, Option<(String, String)>)> = None;
+        let mut board_to_save: Option<crate::store::BoardCommit> = None;
         let mut card_outcome: Option<crate::cards::CardActionOutcome> = None;
         let mut card_start_wake: Option<(String, String)> = None;
 
@@ -292,6 +321,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                 step_index: i,
                 step_request_id,
                 step: step.clone(),
+                board_png: board_png_by_step.remove(&i),
             });
         }
 
@@ -333,28 +363,33 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                     ctx.started_through = Some(qs.step_index);
                 }
                 Err((outcome, why)) => {
-                    // 失败：这一步标 failed，中止后面所有还排着的步骤（逐个记 cancelled）。
+                    // 失败：这一步标 failed。
+                    // 默认（continue_on_error=false）：中止后面所有还排着的步骤（逐个记 cancelled）。
+                    // continue_on_error=true（2026-12-19 加）：后续步骤照常继续，失败原因留在本步。
+                    let will_continue = ctx.continue_on_error;
                     ctx.outcomes.push(outcome.clone());
                     response.steps.push(outcome.clone());
-                    abort(&mut ctx, why.clone());
                     ctx.started_through = Some(qs.step_index);
-                    while let Some(rest) = ctx.remaining.pop_front() {
-                        let cancelled = StepOutcome {
-                            step_index: rest.step_index,
-                            request_id: rest.step_request_id.clone(),
-                            status: "cancelled".into(),
-                            skipped: Vec::new(),
-                            accepted: Vec::new(),
-                            routed_to: Vec::new(),
-                            reason: Some(format!(
-                                "前序步骤（第 {} 步）失败已中止：{why}",
-                                qs.step_index
-                            )),
-                        };
-                        ctx.outcomes.push(cancelled.clone());
-                        response.steps.push(cancelled);
+                    if !will_continue {
+                        abort(&mut ctx, why.clone());
+                        while let Some(rest) = ctx.remaining.pop_front() {
+                            let cancelled = StepOutcome {
+                                step_index: rest.step_index,
+                                request_id: rest.step_request_id.clone(),
+                                status: "cancelled".into(),
+                                skipped: Vec::new(),
+                                accepted: Vec::new(),
+                                routed_to: Vec::new(),
+                                reason: Some(format!(
+                                    "前序步骤（第 {} 步）失败已中止：{why}",
+                                    qs.step_index
+                                )),
+                            };
+                            ctx.outcomes.push(cancelled.clone());
+                            response.steps.push(cancelled);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
@@ -393,13 +428,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
             response_json: &response_json,
             commands: &new_commands,
             replies: &new_replies,
-            board: board_to_save.as_ref().map(|(s, v, i)| {
-                (
-                    s.as_str(),
-                    v.as_str(),
-                    i.as_ref().map(|(d, m)| (d.as_str(), m.as_str())),
-                )
-            }),
+            board: board_to_save.clone(),
         }) {
             // 回滚：释放本轮占的座位与已取消的旧上下文…（把新 ctx 不入表）
             return fail(
@@ -452,10 +481,17 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
         }
 
         // 2D 沙盘权威：把本轮的移动/坐姿/起身同步进快照（与旧路径同口径）。
+        // 2026-12-19 复审修复：move 目标直接复用 apply_step_locked 已解析出的坐标
+        // （ctx.resolved_moves），不再在锁内重复读盘解析 scene-map.json，也不会与下发坐标不一致。
         if rt.scene.authority == crate::scene::SpatialAuthority::Sandbox {
             let mut snap_dirty = false;
-            for s in &req.steps {
-                if let Some(target) = s.move_to {
+            let map_for_seats = crate::map_render::load_scene_map(&st.data_dir);
+            for (step_index, s) in req.steps.iter().enumerate() {
+                let target = match ctx.resolved_moves.get(&step_index) {
+                    Some(p) => Some(*p),
+                    None => s.move_to,
+                };
+                if let Some(target) = target {
                     if req.character_id == "player" {
                         rt.scene.snapshot.player.position = target;
                         snap_dirty = true;
@@ -474,8 +510,7 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                 }
                 match s.interaction.as_ref() {
                     Some(crate::protocol::InteractionIntent::Sit { seat_id }) => {
-                        let map = crate::map_render::load_scene_map(&st.data_dir);
-                        let spot = map.seats.iter().find(|sp| sp.seat_id == *seat_id);
+                        let spot = map_for_seats.seats.iter().find(|sp| sp.seat_id == *seat_id);
                         if let Some(ch) = rt
                             .scene
                             .snapshot
@@ -677,6 +712,46 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
     Json(response).into_response()
 }
 
+/// 解析 `moveToSpot` 的站位：传 spotId 只认那一个点；传地名则在同地名的多个站位里
+/// 挑一个没人占用的（0.75m 内有人算占用）。2026-12-19 加。
+///
+/// 优先级：① 谁都不在的点；② 只有自己站着的点（同地名再走一次时换到另一侧，
+/// 不原地踏步）；③ 全被占 ⇒ 报错。调用方传 `exclude_char = None` 时只按"别人"判占用。
+///
+/// 解析结果就是普通 `move_to` 坐标——Unity 侧照旧走 NavMesh 寻路，不需要新指令。
+fn resolve_spot_move(
+    map: &crate::map_render::SceneMap,
+    snapshot: &crate::protocol::SceneSnapshot,
+    character_id: &str,
+    query: &str,
+) -> Result<crate::map_render::Spot, String> {
+    let found = map.find_spots(query);
+    if found.is_empty() {
+        return Err(format!(
+            "找不到交互站位：{query}（可用地名或 spotId，如 鲸鱼水池 / pool-03）"
+        ));
+    }
+    let occupied_by_anyone = |s: &crate::map_render::Spot| {
+        snapshot.characters.iter().any(|c| {
+            c.posture != crate::protocol::Posture::Sitting
+                && c.transform.position.horizontal_distance(&s.position) < 0.75
+        })
+    };
+    let occupied_by_other = |s: &crate::map_render::Spot| {
+        snapshot.characters.iter().any(|c| {
+            c.character_id != character_id
+                && c.posture != crate::protocol::Posture::Sitting
+                && c.transform.position.horizontal_distance(&s.position) < 0.75
+        })
+    };
+    found
+        .iter()
+        .find(|s| !occupied_by_anyone(s))
+        .or_else(|| found.iter().find(|s| !occupied_by_other(s)))
+        .map(|s| (*s).clone())
+        .ok_or_else(|| format!("站位 {query} 的所有点位都已被占用"))
+}
+
 /// 一「步」在持锁段内的应用：按字段翻译成指令/发言/作业，并登记令牌。
 #[allow(clippy::too_many_arguments)]
 fn apply_step_locked(
@@ -696,7 +771,7 @@ fn apply_step_locked(
     // 锁外重定向后下发 PlayMotion。
     motion_reuse: &mut Vec<(String, String, String, Option<crate::protocol::Gesture>)>,
     relays: &mut Vec<RelayPlan>,
-    board_to_save: &mut Option<(String, String, Option<(String, String)>)>,
+    board_to_save: &mut Option<crate::store::BoardCommit>,
     card_outcome: &mut Option<crate::cards::CardActionOutcome>,
     _card_start_wake: &mut Option<(String, String)>,
 ) -> Result<StepOutcome, (StepOutcome, String)> {
@@ -731,6 +806,7 @@ fn apply_step_locked(
     let gesture = step.gesture;
     let expression = step.expression.clone();
     let move_to = step.move_to;
+    let move_to_spot = step.move_to_spot.clone();
     let follow = step.follow;
     let look_at = step.look_at.clone();
     let interaction = step.interaction.clone();
@@ -929,7 +1005,26 @@ fn apply_step_locked(
         }
     }
     // ── 移动/跟随/看向 ─────────────────────────────────────────────────
+    // 2026-12-19：moveToSpot 按站位移动。传 spotId 只认那一个点；传地名则在同地名的
+    // 多个站位里挑第一个没被别人占用的（0.75m 内有人算占用）。解析结果就是普通 move_to。
+    let move_to: Option<crate::protocol::Vec3> = match (move_to, move_to_spot.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(p), _) => Some(p),
+        (None, None) => None,
+        (None, Some(q)) => {
+            let map = crate::map_render::load_scene_map(&st.data_dir);
+            let rt = scenes.get(run_id).expect("run exists");
+            match resolve_spot_move(&map, &rt.scene.snapshot, &req.character_id, q) {
+                Ok(s) => Some(s.position),
+                Err(why) => {
+                    fail_now = Some(why);
+                    None
+                }
+            }
+        }
+    };
     if let Some(target) = move_to.filter(|_| fail_now.is_none()) {
+        // 2026-12-19 复审修复：记下本步解析出的目标坐标，供沙盘快照同步直接复用。
+        ctx.resolved_moves.insert(i, target);
         local_cmds.push((
             Some(step_request_id.clone()),
             CommandBody::MoveTo {
@@ -1109,7 +1204,40 @@ fn apply_step_locked(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("画板已更新（矢量 {} 字节）", b.svg.len()));
-            *board_to_save = Some((summary, b.svg.clone(), img));
+            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
+            // 复审修复：SVG 渲染已在持锁前完成（qs.board_png）；渲染失败时**不递增 revision、
+            // 沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
+            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
+                store,
+                run_id,
+                qs.board_png.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
+            );
+            if let Some(a) = push_asset {
+                // 画板贴图指令不占用本步的异步令牌：它只是通知 Unity 换贴图，
+                // 不阻塞后续步骤（与自动清除注视的指令同口径，直接进 new_commands/built_commands）。
+                let id = next_command_id(store, run_id);
+                let cmd = crate::protocol::SceneCommand {
+                    id: id.clone(),
+                    reply_id: None,
+                    time: crate::protocol::now_rfc3339(),
+                    body: CommandBody::UpdateBoard {
+                        asset_id: a,
+                        revision,
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&cmd) {
+                    new_commands.push((id, None, json));
+                    built_commands.push(cmd);
+                }
+            }
+            *board_to_save = Some(crate::store::BoardCommit {
+                summary,
+                svg: b.svg.clone(),
+                image_data: img.as_ref().map(|(d, _)| d.clone()),
+                image_mime: img.as_ref().map(|(_, m)| m.clone()),
+                revision,
+                asset_id,
+            });
             accepted.push(AcceptedAction {
                 request_id: format!("{step_request_id}::board"),
                 what: ActionKind::Board,
@@ -1195,6 +1323,8 @@ fn apply_step_locked(
     // 令牌登记按「本步发出的指令」全部入 inflight，这样下一步会等它们完成。
     for id in &step_cmd_ids {
         ctx.inflight.push((TokenKind::Command, id.clone()));
+        // 2026-12-19 复审修复：记下指令 id → 步骤下标，异步失败时能回写对应步的结果。
+        ctx.command_steps.insert(id.clone(), i);
     }
     // 复用的动作/生成的动作：生成的那条在上面的 motion 分支已 push (Motion, step_request_id)。
 
@@ -1460,6 +1590,7 @@ pub(super) fn on_motion_failed(st: &Arc<AppState>, run_id: &str, request_id: &st
     }
     let mut ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
     let mut aborted_for: Option<String> = None;
+    let mut continue_chars: Vec<(String, String)> = Vec::new();
     for ((rid, ch), ctx) in ctxs.iter_mut() {
         if rid == run_id
             && ctx
@@ -1467,10 +1598,30 @@ pub(super) fn on_motion_failed(st: &Arc<AppState>, run_id: &str, request_id: &st
                 .iter()
                 .any(|(k, v)| *k == TokenKind::Motion && v == request_id)
         {
-            abort(ctx, format!("动作生成失败（{request_id}）：{reason}；后续步骤中止"));
-            ctx.remaining.clear();
-            aborted_for = Some(ch.clone());
+            if ctx.continue_on_error {
+                // 继续执行后续步骤：只摘掉这个失败的动作令牌，后面照常放行。
+                ctx.inflight
+                    .retain(|(k, v)| !(*k == TokenKind::Motion && v == request_id));
+                let ch_reason = format!("动作生成失败：{reason}");
+                if let Some(o) = ctx.outcomes.iter_mut().find(|o| o.request_id == request_id) {
+                    o.status = "failed".into();
+                    o.reason = Some(ch_reason.clone());
+                }
+                continue_chars.push((ch.clone(), ctx.request_id.clone()));
+            } else {
+                abort(ctx, format!("动作生成失败（{request_id}）：{reason}；后续步骤中止"));
+                ctx.remaining.clear();
+                aborted_for = Some(ch.clone());
+            }
         }
+    }
+    drop(ctxs);
+    for (character, request_id) in continue_chars {
+        let st2 = st.clone();
+        let run2 = run_id.to_string();
+        tokio::spawn(async move {
+            release_next_steps(&st2, &run2, &character, &request_id).await;
+        });
     }
     if let Some(ch) = aborted_for {
         st.god.push(
@@ -1494,10 +1645,10 @@ pub(super) async fn on_command_terminal(
     let failed = matches!(status, CommandStatus::Failed | CommandStatus::Expired);
     let mut to_release: Vec<(String, String)> = Vec::new(); // (character, request_id)
     let mut aborted_chars: Vec<(String, String)> = Vec::new();
+    let mut continued_notes: Vec<(String, String)> = Vec::new();
     let mut speak_done: Vec<String> = Vec::new();
     {
         let mut ctxs = st.step_ctx.lock().unwrap_or_else(|p| p.into_inner());
-        let mut terminal_for_char: Option<(String, String)> = None;
         for ((rid, ch), ctx) in ctxs.iter_mut() {
             if rid != run_id {
                 continue;
@@ -1509,21 +1660,37 @@ pub(super) async fn on_command_terminal(
                 continue;
             }
             if failed {
-                abort(
-                    ctx,
-                    format!(
-                        "指令 {command_id} 执行失败（{}）；后续步骤中止",
-                        detail.unwrap_or("未给原因")
-                    ),
-                );
-                ctx.remaining.clear();
-                aborted_chars.push((ch.clone(), detail.unwrap_or("执行失败").to_string()));
+                // 2026-12-19 复审修复：异步失败要回写对应步的结果（原来 continue_on_error 只记上帝视角，
+                // ctx.outcomes 里那步仍是 accepted）。
+                let ch_reason = detail.unwrap_or("执行失败").to_string();
+                if let Some(step_index) = ctx.command_steps.get(command_id).copied() {
+                    if let Some(o) = ctx.outcomes.iter_mut().find(|o| o.step_index == step_index) {
+                        o.status = "failed".into();
+                        o.reason = Some(format!("指令 {command_id} 执行失败：{ch_reason}"));
+                    }
+                }
+                if ctx.continue_on_error {
+                    // 2026-12-19：continue_on_error=true 时某条指令失败只记原因，
+                    // 后续步骤照常放行（不再中止）。
+                    continued_notes.push((ch.clone(), format!("{command_id}: {ch_reason}")));
+                    if ctx.inflight.is_empty() && !ctx.aborted && !ctx.remaining.is_empty() {
+                        // 复审修复：直接推入待放行列表，不再用单值变量覆盖同批多角色。
+                        to_release.push((ch.clone(), ctx.request_id.clone()));
+                    }
+                } else {
+                    abort(
+                        ctx,
+                        format!(
+                            "指令 {command_id} 执行失败（{ch_reason}）；后续步骤中止"
+                        ),
+                    );
+                    ctx.remaining.clear();
+                    aborted_chars.push((ch.clone(), ch_reason));
+                }
             } else if ctx.inflight.is_empty() && !ctx.aborted && !ctx.remaining.is_empty() {
-                terminal_for_char = Some((ch.clone(), ctx.request_id.clone()));
+                // 复审修复：直接推入待放行列表，不再用单值变量覆盖同批多角色。
+                to_release.push((ch.clone(), ctx.request_id.clone()));
             }
-        }
-        if let Some(t) = terminal_for_char {
-            to_release.push(t);
         }
     }
     for (ch, reason) in aborted_chars {
@@ -1531,6 +1698,13 @@ pub(super) async fn on_command_terminal(
             "steps",
             format!("{ch} 的 steps 序列中止：{reason}"),
             serde_json::json!({ "characterId": ch, "commandId": command_id, "reason": reason }),
+        );
+    }
+    for (ch, reason) in continued_notes {
+        st.god.push(
+            "steps",
+            format!("{ch} 的某步失败但继续执行后续步骤：{reason}"),
+            serde_json::json!({ "characterId": ch, "commandId": command_id, "reason": reason, "continued": true }),
         );
     }
     for (character, request_id) in to_release {
@@ -1642,7 +1816,7 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
             if ctx.aborted || !ctx.inflight.is_empty() || ctx.remaining.is_empty() {
                 return;
             }
-            // 取出下一步
+            // 取出下一步（画板步骤的 PNG 已在 start_steps_write 持锁前渲染好并存进 QueuedStep.board_png）
             let qs = ctx.remaining.pop_front().expect("刚判非空");
             // 构造该步的「合成请求」：复用 apply_step_locked。需要 base Read/WriteRequest：
             let req = WriteRequest {
@@ -1651,6 +1825,7 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                 reply_id: Some(ctx.reply_id.clone()),
                 steps: Vec::new(),
                 relay_to_agents: None,
+                continue_on_error: None,
                 speech: None,
                 motion: None,
                 expression: None,
@@ -1711,20 +1886,24 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                 }
                 Err((outcome, why)) => {
                     let at = outcome.step_index;
+                    let will_continue = ctx.continue_on_error;
                     ctx.outcomes.push(outcome);
-                    abort(ctx, why.clone());
-                    while let Some(rest) = ctx.remaining.pop_front() {
-                        ctx.outcomes.push(StepOutcome {
-                            step_index: rest.step_index,
-                            request_id: rest.step_request_id.clone(),
-                            status: "cancelled".into(),
-                            skipped: Vec::new(),
-                            accepted: Vec::new(),
-                            routed_to: Vec::new(),
-                            reason: Some(format!("前序步骤（第 {at} 步）失败已中止：{why}")),
-                        });
+                    ctx.started_through = Some(qs.step_index);
+                    if !will_continue {
+                        abort(ctx, why.clone());
+                        while let Some(rest) = ctx.remaining.pop_front() {
+                            ctx.outcomes.push(StepOutcome {
+                                step_index: rest.step_index,
+                                request_id: rest.step_request_id.clone(),
+                                status: "cancelled".into(),
+                                skipped: Vec::new(),
+                                accepted: Vec::new(),
+                                routed_to: Vec::new(),
+                                reason: Some(format!("前序步骤（第 {at} 步）失败已中止：{why}")),
+                            });
+                        }
                     }
-                    true
+                    !will_continue
                 }
             };
             aborted = aborted_now;
@@ -1746,9 +1925,7 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                     response_json: &response_json,
                     commands: &new_commands,
                     replies: &new_replies,
-                    board: board_to_save.as_ref().map(|(s, v, i): &(String, String, Option<(String, String)>)| {
-                        (s.as_str(), v.as_str(), i.as_ref().map(|(d, m)| (d.as_str(), m.as_str())))
-                    }),
+                    board: board_to_save.clone(),
                 }) {
                     tracing::error!("steps 放行落库失败：{e}");
                 }

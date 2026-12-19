@@ -1,4 +1,4 @@
-UC — Unified Console 0.1.5
+UC — Unified Console 0.1.6
 =========================
 
 统一控制台：记忆库、办公室协作、Git 与媒体管理的桌面端。

@@ -188,14 +188,14 @@ pub const GARDEN_READ_FIELDS: &[&str] = &[
 fn garden_read_def() -> Value {
     json!({
         "name": GARDEN_READ,
-        "description": "读 VR 花园现场。不传 fields 一次返回默认全套文本现场（自己与在场的人、建筑地点与 30 个座位及占座、近期历史、动作索引、画板摘要、牌桌）；传 fields 按需取指定项，一次调用全带回（view/map/board 可能当轮返回图片内容块）。",
+        "description": "读 VR 花园现场。不传 fields 一次返回默认全套文本现场（自己与在场的人、建筑地点与地标交互站位、30 个座位及占座、近期历史、动作索引、画板摘要、牌桌）；传 fields 按需取指定项，一次调用全带回（view/map/board 可能当轮返回图片内容块）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string", "enum": ["nearby", "places", "seats", "interactables", "history", "motion_index", "view", "board", "map", "cards"] },
-                    "description": "可选：要读的项（可多项，一次全带回）。nearby=自己与在场的人（位置/朝向/姿态/距离）；places=建筑地点（来自 scene-map）；seats=30 个座位及占座状态；interactables=可交互点（座位等）；history=我能感知到的近期历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；map=俯视网格图（可能回图）；cards=牌桌状态。不传=默认全套文本现场。"
+                    "description": "可选：要读的项（可多项，一次全带回）。nearby=自己与在场的人（位置/朝向/姿态/距离）；places=建筑地点+每个地标的交互站位 spots（来自 scene-map）；seats=30 个座位及占座状态；interactables=可交互点（座位、画板、地标站位）；history=我能感知到的近期历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；map=俯视网格图（可能回图）；cards=牌桌状态。不传=默认全套文本现场。"
                 },
                 "radiusM": { "type": "number", "description": "nearby 的半径（米），默认 30（想只看近处可传 15）" },
                 "limit": { "type": "number", "description": "history/places/motion_index 的条数上限；historyLimit 未给时也作历史条数" },
@@ -256,11 +256,15 @@ fn garden_step_properties() -> Value {
         },
         "moveTo": {
             "type": "object",
-            "description": "走到某个坐标 {x,y,z}",
+            "description": "走到某个坐标 {x,y,z}（必须落在可走区域 NavMesh 内；没把握时优先用 moveToSpot）",
             "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" } }
         },
+        "moveToSpot": {
+            "type": "string",
+            "description": "走到某个地标交互站位：填站位 id（如 pool-03）或地名（如 鲸鱼水池）。地名会自动挑一个没被别人占用的同地标站位（池子四周、凉亭四周都有多个方向），多个角色不会挤在同一个点。可用站位见 garden_read(fields:[places]) 每个地点的 spots。"
+        },
         "follow": { "type": "boolean", "description": "true=跟随玩家，false=停止跟随" },
-        "lookAt": { "type": "string", "description": "看向某个角色 id 或点名物" },
+        "lookAt": { "type": "string", "description": "看向某个角色 id、玩家、物件名，或地标名/站位 id（如 鲸鱼水池、pool-03、中心凉亭）" },
         "sit": { "type": "string", "description": "坐到某个座位 id" },
         "stand": { "type": "boolean", "description": "true=站起来" },
         "touch": { "type": "string", "description": "碰某个角色 id（会唤醒对方）" },
@@ -312,6 +316,7 @@ fn garden_write_def() -> Value {
             "type": "object",
             "properties": {
                 "requestId": { "type": "string", "description": "可选幂等键。重试请沿用同一个（换了会重复执行）；不传由 MCP 生成并在结果里回显" },
+                "continueOnError": { "type": "boolean", "description": "可选，默认 false：某一步失败时中止后续步骤并标 cancelled；设 true 则失败只记在该步，后续步骤照常执行（自拼多步时用）" },
                 "steps": {
                     "type": "array",
                     "description": "有序步骤列表，至少一步。每个元素是一个 step 对象，字段同下。",
@@ -1438,7 +1443,7 @@ mod tests {
         assert!(wp["enter"].is_null() && wp["leave"].is_null(), "enter/leave 已从 garden_write 剥离");
         assert!(wp["text"].is_null(), "旧扁平 text 应移除");
         let step_props = &wp["steps"]["items"]["properties"];
-        for k in ["text", "to", "voiceId", "motion", "motionDurationSec", "expression", "moveTo", "follow", "lookAt", "sit", "stand", "touch", "stopSpeech", "board", "cardAction"] {
+        for k in ["text", "to", "voiceId", "motion", "motionDurationSec", "expression", "moveTo", "moveToSpot", "follow", "lookAt", "sit", "stand", "touch", "stopSpeech", "board", "cardAction"] {
             assert!(step_props[k].is_object(), "step 缺字段 {k}");
         }
         let desc = write["description"].as_str().unwrap();

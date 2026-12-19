@@ -81,6 +81,13 @@ reqwest = { version = "0.12", default-features = false, features = [
 getrandom = "0.2"
 # 2026-12-17：上行录音按 wav 字节内容 sha256 去重（迁自旧 vr-backend/hear.js）。
 sha2 = "0.11"
+# 2026-12-19 画板 SVG → PNG 贴图：写画板时在服务端把 SVG 栅格化成 PNG，供 Unity 当贴图用。
+# 只用默认特性里的纯矢量与文字部分（text / system-fonts / memmap-fonts）；
+# 关掉 raster-images（gif/image-webp/zune-jpeg，本地缓存没这几个 crate 且画板不需要嵌入位图）
+# 与 svgz。resvg 0.50 要求 rust 1.85+（本机 1.100.1）。
+resvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+# resvg 0.50 的 pixmap 类型来自 tiny-skia 0.12（resvg 自己重导出 `tiny_skia`，但编码 PNG 需要 Pixmap::encode_png，
+# 直接复用 resvg::tiny_skia 即可，这里不单独再开一条依赖；见 board_svg.rs）
 
 [dev-dependencies]
 tempfile = "3"

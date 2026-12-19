@@ -475,6 +475,7 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
                     "obstacles": map.obstacles,
                     "landmarks": map.landmarks,
                     "seats": map.seats,
+                    "spots": map.spots,
                     "board": map.board,
                     "islandPolygon": map.island_polygon,
                     "walkablePolygon": map.walkable_polygon,
@@ -485,6 +486,7 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
                     "rocks": map.rocks,
                     "lights": map.lights,
                     "benches": map.benches,
+                    "navMesh": map.nav_mesh,
                 },
                 "snapshot": serde_json::Value::Null,
                 "presence": [],
@@ -493,6 +495,8 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
                     "summary": "",
                     "svg": "",
                     "hasImage": false,
+                    "hasPreviewImage": false,
+                    "hasTexture": false,
                 },
                 "cards": serde_json::Value::Null,
                 "gardenBindings": garden_bindings,
@@ -544,22 +548,32 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
             .map(|(seat_id, who)| (seat_id.clone(), serde_json::Value::String(who.clone())))
             .collect();
 
-        let board_json = match store.load_board(&active_run_id) {
-            Ok(Some((summary, svg, image))) => serde_json::json!({
-                "summary": summary,
-                "svg": svg,
-                "hasImage": image.is_some(),
-                "image": image.map(|(data, mime_type)| serde_json::json!({
-                    "data": data,
-                    "mimeType": mime_type,
-                })),
-            }),
-            _ => serde_json::json!({
-                "summary": "",
-                "svg": "",
-                "hasImage": false,
-                "image": serde_json::Value::Null,
-            }),
+        let board_json = {
+            // 2026-12-19 复审修复：在同一次 store 锁里先读格式与贴图，避免两条查询之间被写请求穿插
+            // 造成「hasTexture 与 svg 来自不同版本」的短暂不一致。
+            let texture = store.load_board_texture(&active_run_id).ok().flatten();
+            let has_texture = texture.is_some();
+            match store.load_board(&active_run_id) {
+                Ok(Some((summary, svg, image))) => serde_json::json!({
+                    "summary": summary,
+                    "svg": svg,
+                    "hasImage": image.is_some(),
+                    "hasPreviewImage": image.is_some(),
+                    "hasTexture": has_texture,
+                    "image": image.map(|(data, mime_type)| serde_json::json!({
+                        "data": data,
+                        "mimeType": mime_type,
+                    })),
+                }),
+                _ => serde_json::json!({
+                    "summary": "",
+                    "svg": "",
+                    "hasImage": false,
+                    "hasPreviewImage": false,
+                    "hasTexture": has_texture,
+                    "image": serde_json::Value::Null,
+                }),
+            }
         };
 
         let seat_rows: Vec<(String, Option<String>)> = crate::cards::SEAT_IDS
@@ -613,6 +627,7 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
             "obstacles": map.obstacles,
             "landmarks": map.landmarks,
             "seats": map.seats,
+            "spots": map.spots,
             "board": map.board,
             "islandPolygon": map.island_polygon,
             "walkablePolygon": map.walkable_polygon,
@@ -623,6 +638,7 @@ pub async fn get_sandbox_state(State(st): State<Arc<AppState>>) -> Response {
             "rocks": map.rocks,
             "lights": map.lights,
             "benches": map.benches,
+            "navMesh": map.nav_mesh,
         },
         "snapshot": snapshot,
         "presence": presence,

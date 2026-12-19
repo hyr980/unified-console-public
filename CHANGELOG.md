@@ -4,6 +4,18 @@
 
 ## 未发布
 
+<a id="0.1.6"></a>
+
+## 0.1.6 · 2026-12-19
+
+详见 [0.1.6 更新说明](docs/release-notes-0.1.6.md)。
+
+- VR 花园画板：写画板时服务端把 SVG 栅格化为 PNG 贴图，经 `update_board` 下发给 Unity 贴到 `NW_SVG_Board_Canvas`，`connect` 回包带 `board` 供进园恢复；读画板区分 `hasPreviewImage`（预览位图）与 `hasTexture`（服务端贴图）。渲染在锁外完成，失败不递增 `revision`、不下发 `update_board`。
+- VR 花园地标交互站位：`scene-map.json` 新增 `spots`（7 个地标共 38 个站位，全在 Unity NavMesh 可走面内）；`garden_write` 步骤新增 `moveToSpot`（地名自动避让已占站位）；`lookAt` 支持地名/站位 id；`garden_read` 的 `places` 与 `interactables` 带站位；沙盘图与 UC 画布标出站位。
+- VR 花园 `garden_write` 顶层新增 `continueOnError`（默认 `false` 保持原中止语义）；修复 `steps` 异步失败回写、同批多角色放行覆盖等问题。
+- VR 花园沙盘图与 UC 前端统一以 Unity `navMesh` 三角网为可行走正本；修复重启花园后 Unity 桥不自动重连（长轮询 404 自动重连，带次数上限）。
+- 修复 Unity 装配器在角色被隐藏后找不到驱动导致所有指令回「未注册执行器」的问题。
+
 <a id="0.1.5"></a>
 
 ## 0.1.5 · 2026-12-19
