@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 /// Single-engine mode switch controlled by `CONSOLE_EMOTION_ENGINE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineMode {
-    /// New structured-fact + real-time decay engine (default).
+    /// Structured-fact + real-time decay engine (default).
     V3,
-    /// Legacy emo2 arithmetic engine (instant rollback path).
-    Legacy,
     /// Emergency kill switch: records nothing, always returns calm/silent.
     Off,
 }
@@ -17,7 +15,6 @@ impl EngineMode {
     pub fn as_str(self) -> &'static str {
         match self {
             EngineMode::V3 => "v3",
-            EngineMode::Legacy => "legacy",
             EngineMode::Off => "off",
         }
     }

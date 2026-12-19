@@ -245,32 +245,37 @@ pub fn pool_write(
     // ⚠️ 两条 INSERT 分开写，不用同一条 SQL 里 `COALESCE(?,'')` 糊过去：
     //    `source_space` 的语义是「NULL ＝ 没标记」，如果普通写入也显式写空串，
     //    库里就会混进 '' 与 NULL 两种"空"，将来 `WHERE source_space IS NULL` 会漏行。
-    let res = if let Some(sp) = space {
+    let tx_res: Result<(i64, f64), rusqlite::Error> = (|| {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        if let Some(sp) = space {
+            db.execute(
+                "INSERT INTO items (rel, title, category, tag, mtime, body, indexed_at, summary_head, status, version, source, track, scope, workspace_key, domain, importance, tier, inject_kind, origin, event_kind, event_at, author_id, author_name, source_space)
+                 VALUES (?,'',?,'常规',?,?,?,?,'active',1,?,'agent',?,?,'memory',3,'dynamic','none','pool',?,?,?,?,?)",
+                params![
+                    rel, POOL_CATEGORY, today, text, now_ms, summary_head, by, scope, ws, k, now_ms, aid, aname, sp
+                ],
+            )?;
+        } else {
+            db.execute(
+                "INSERT INTO items (rel, title, category, tag, mtime, body, indexed_at, summary_head, status, version, source, track, scope, workspace_key, domain, importance, tier, inject_kind, origin, event_kind, event_at, author_id, author_name)
+                 VALUES (?,'',?,'常规',?,?,?,?,'active',1,?,'agent',?,?,'memory',3,'dynamic','none','pool',?,?,?,?)",
+                params![
+                    rel, POOL_CATEGORY, today, text, now_ms, summary_head, by, scope, ws, k, now_ms, aid, aname
+                ],
+            )?;
+        }
+        let id = db.last_insert_rowid();
+        let init_heat = pool_init_pct(&ws);
         db.execute(
-            "INSERT INTO items (rel, title, category, tag, mtime, body, indexed_at, summary_head, status, version, source, track, scope, workspace_key, domain, importance, tier, inject_kind, origin, event_kind, event_at, author_id, author_name, source_space)
-             VALUES (?,'',?,'常规',?,?,?,?,'active',1,?,'agent',?,?,'memory',3,'dynamic','none','pool',?,?,?,?,?)",
-            params![
-                rel, POOL_CATEGORY, today, text, now_ms, summary_head, by, scope, ws, k, now_ms, aid, aname, sp
-            ],
-        )
-    } else {
-        db.execute(
-            "INSERT INTO items (rel, title, category, tag, mtime, body, indexed_at, summary_head, status, version, source, track, scope, workspace_key, domain, importance, tier, inject_kind, origin, event_kind, event_at, author_id, author_name)
-             VALUES (?,'',?,'常规',?,?,?,?,'active',1,?,'agent',?,?,'memory',3,'dynamic','none','pool',?,?,?,?)",
-            params![
-                rel, POOL_CATEGORY, today, text, now_ms, summary_head, by, scope, ws, k, now_ms, aid, aname
-            ],
-        )
-    };
-    match res {
-        Ok(_) => {
-            let id = db.last_insert_rowid();
-            let init_heat = pool_init_pct(&ws);
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO heat (item_id, stability, difficulty, heat_pct, last_review, review_cnt, hits)
-                 VALUES (?, 1.0, 5.0, ?, ?, 0, 0)",
-                params![id, init_heat, now_ms],
-            );
+            "INSERT OR REPLACE INTO heat (item_id, stability, difficulty, heat_pct, last_review, review_cnt, hits)
+             VALUES (?, 1.0, 5.0, ?, ?, 0, 0)",
+            params![id, init_heat, now_ms],
+        )?;
+        db.execute_batch("COMMIT")?;
+        Ok((id, init_heat))
+    })();
+    match tx_res {
+        Ok((id, init_heat)) => {
             let mut out = json!({
                 "ok": true,
                 "id": id,
@@ -284,7 +289,10 @@ pub fn pool_write(
             attach_space(&mut out, space);
             out
         }
-        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            json!({ "ok": false, "error": e.to_string() })
+        }
     }
 }
 

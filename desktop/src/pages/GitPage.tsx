@@ -133,6 +133,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const [scanRoot, setScanRoot] = useState('');
   const [scanResult, setScanResult] = useState<GitScanResult | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [addingScanPaths, setAddingScanPaths] = useState<Set<string>>(() => new Set());
   const [cloneUrl, setCloneUrl] = useState('');
   const [cloneDest, setCloneDest] = useState('');
   const [cloning, setCloning] = useState(false);
@@ -1063,18 +1064,33 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
                     <button
                       type="button"
                       className="ghost-btn"
+                      disabled={addingScanPaths.has(r.path)}
                       style={{ fontSize: 11, padding: '2px 8px' }}
                       onClick={async () => {
-                        const res = await addGitRepo(r.path);
-                        if (res.ok) {
-                          onNotify(`已添加：${res.path}`);
-                          await loadAll();
-                        } else {
-                          onNotify(`添加失败：${res.error || '未知错误'}`);
+                        if (addingScanPaths.has(r.path)) return;
+                        setAddingScanPaths((prev) => {
+                          const next = new Set(prev);
+                          next.add(r.path);
+                          return next;
+                        });
+                        try {
+                          const res = await addGitRepo(r.path);
+                          if (res.ok) {
+                            onNotify(`已添加：${res.path}`);
+                            await loadAll();
+                          } else {
+                            onNotify(`添加失败：${res.error || '未知错误'}`);
+                          }
+                        } finally {
+                          setAddingScanPaths((prev) => {
+                            const next = new Set(prev);
+                            next.delete(r.path);
+                            return next;
+                          });
                         }
                       }}
                     >
-                      添加
+                      {addingScanPaths.has(r.path) ? '添加中…' : '添加'}
                     </button>
                   )}
                 </div>

@@ -7,9 +7,9 @@
 | BGE 中文向量检索 | 从 [Xenova 的 ONNX 文件页](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/main)取 `tokenizer.json` 与 `onnx/model_quantized.onnx`（程序启动直接检查这两个文件；`config.json`、`special_tokens_map.json`、`tokenizer_config.json` 可一并保留），放到 `bge-small-zh-v1.5/` 下。底座是 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5)。 | 用关键词检索；不要把精确命中当成语义检索已通过。 |
 | 多语情绪模型 | [Horizon-Labs 模型文件页](https://huggingface.co/Horizon-Labs/multilingual-emotions-small/tree/main)供旧版来源参考。现行 Rust 代码未核实有该权重的运行时加载，不把它写成当前安装项。 | 现行 Rust 不加载这个旧模型。 |
 | `goemotions-v1` | 无已核实的可分发来源，不提供下载或打包。 | 不使用此轮次成果判定模型。 |
-| NRC-VAD 及项目派生词表（仅旧版 `legacy` 回退） | 默认不需要。情绪系统 v3 默认使用结构化事实状态机（无需词表）；仅当显式设置 `CONSOLE_EMOTION_ENGINE=legacy` 回退旧版算术引擎时才读取。原始条款见[作者页](https://saifmohammad.com/WebPages/nrc-vad.html)（不在本项目提供副本）。 | v3 默认完全不使用词表；`legacy` 下缺文件时仅使用原有任务信号。 |
+| NRC-VAD 及项目派生词表（已退役） | 不需要。情绪系统 v3 使用结构化事实状态机，旧版 v1/v2 引擎与词表读取路径已退役移除。原始条款见[作者页](https://saifmohammad.com/WebPages/nrc-vad.html)（不在本项目提供副本）。 | v3 完全不使用词表。 |
 
-当前默认 v3 情绪引擎不读取 `emotion-word-vad.json`；仅当显式切回 `CONSOLE_EMOTION_ENGINE=legacy` 时，才会可选读取本机模型目录中的 `emotion-word-vad.json`（要求 UTF-8 JSON、≤ 64 KB、结构为 `{"table":[{"en","zh","v","a","d","category"},...]}` 且 `v/a/d` 在 `[-1, 1]`）。项目不提供该文件，不把其内容编译进程序，也不随包分发。旧提交与旧构建仍需按其实际内容核查。
+当前情绪引擎 v3 不读取 `emotion-word-vad.json`，旧版 v1/v2 引擎及词表解析代码已移除。项目不提供该文件，不把其内容编译进程序，也不随包分发。旧提交与旧构建仍需按其实际内容核查。
 
 下载时记录上游版本或提交号；在 PowerShell 用 `Get-FileHash <文件> -Algorithm SHA256`，对照同一版本、同一文件的上游 SHA-256（Hugging Face 大文件可查 LFS 指针）。没有可信的上游摘要，不要把自己算出的值称作上游校验。配置、分词器与 ONNX 权重来自同一版本；启动后确认所需的模型能力实际启用。
 

@@ -214,6 +214,11 @@ impl ChannelSpawner for ProcessSpawner {
             // 控制台自己挂掉时子进程跟着死，不留孤儿。
             .kill_on_drop(true)
             .env(super::channel::WORKER_LANE_ENV, lane.to_string());
+        if role == ModelRole::SpeechInput {
+            if let Some(enabled) = super::addressee_onnx_override() {
+                command.env("GARDEN_ADDRESSEE_ONNX", if enabled { "1" } else { "0" });
+            }
+        }
         // 工作目录写错了要当场报出来，而不是让子进程在别的目录里找不到模型。
         //
         // ⚠️ 原工程这里是 let-chain（Rust 2024 语法）。本包 2021 edition，

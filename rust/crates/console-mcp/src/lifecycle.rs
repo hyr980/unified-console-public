@@ -73,7 +73,8 @@ pub async fn ensure_supervisor_running(client: &reqwest::Client, ports: &Ports, 
         .env("OFFICE_PORT", ports.office.to_string())
         .env("MEM3_PORT", ports.memory.to_string())
         .env("BILI_PORT", ports.bili.to_string())
-        .env("DOUYIN_PORT", ports.douyin.to_string());
+        .env("DOUYIN_PORT", ports.douyin.to_string())
+        .env("GIT_PORT", ports.git.to_string());
 
     #[cfg(windows)]
     {

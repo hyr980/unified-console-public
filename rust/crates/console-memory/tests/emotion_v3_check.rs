@@ -473,7 +473,7 @@ fn agent_isolation_single_engine_switch_and_no_dual_write() {
     assert_eq!(off_st["engine"], "off");
     assert_eq!(off_st["episodeView"]["rendered"], "");
     assert_eq!(model_info(EngineMode::V3)["usesLexicon"], false);
-    assert_eq!(model_info(EngineMode::Legacy)["engine"], "legacy");
+    assert_eq!(model_info(EngineMode::Off)["engine"], "off");
 
     let missing_cause = dispatch_event(
         EngineMode::V3,
@@ -489,7 +489,6 @@ fn agent_isolation_single_engine_switch_and_no_dual_write() {
         &paths,
         "dafeiyu",
         &json!({ "steps": 1, "toolCalls": 1 }),
-        paths.data_root.as_path(),
     );
 }
 

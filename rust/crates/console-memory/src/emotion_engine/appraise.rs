@@ -117,6 +117,8 @@ pub fn appraise_round(
             }
             entry.status = "open".to_string();
             entry.resolved_at = None;
+            passed_check_keys.remove(key);
+            resolved_this_round.retain(|(k, _, _)| k != key);
             touched_keys.insert(key.clone());
         } else {
             passed_check_keys.insert(key.clone());

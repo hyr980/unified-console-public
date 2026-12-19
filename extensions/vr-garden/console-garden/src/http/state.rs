@@ -108,6 +108,8 @@ pub struct AppState {
     pub retarget: crate::retarget::RetargetConfig,
     /// 联调优化运行态：独立开关 + 唤醒去重表 + 耗时时间线（2026-12-17）。
     pub ops: crate::ops::OpsState,
+    /// 仅回环隔离 QA 用的内存态成员卡覆盖（id -> displayName）；默认 None 走 `st.control.load_agents()`，绝不落盘修改 UC `agents.json`。
+    pub debug_agents: Mutex<Option<std::collections::BTreeMap<String, String>>>,
 }
 
 impl AppState {
@@ -512,6 +514,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/debug/timeline", get(debug::debug_timeline))
         .route("/v1/debug/link-opt", post(debug::debug_set_link_opt))
         .route("/v1/debug/addressee-onnx", post(debug::debug_set_addressee_onnx))
+        .route("/v1/debug/agents", post(debug::debug_set_agents))
         .route("/healthz", get(status::healthz))
         // ⚠️ 鉴权中间件必须**最后**加：`middleware::from_fn_with_state` 作用在
         //    已经组装好的整个 Router 上，加在某个 route 中间只覆盖那一条。
@@ -641,6 +644,7 @@ pub fn test_state_with(
         // 测试默认不加载真实规格：需要重定向链路的测试用 test_state_with_retarget。
         retarget: crate::retarget::RetargetConfig::default(),
         ops: crate::ops::OpsState::new(dir),
+        debug_agents: Mutex::new(None),
     })
 }
 

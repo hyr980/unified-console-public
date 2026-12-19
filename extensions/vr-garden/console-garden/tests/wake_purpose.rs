@@ -181,7 +181,7 @@ async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
     let (status, v) = post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "text": "你们谁去看看花坛", "position": [0.0, 0.0] }),
+        json!({ "text": "fish，去看看花坛", "position": [0.0, 0.0] }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "调试接口失败：{v}");
@@ -210,7 +210,7 @@ async fn debug_player_speech_end_to_end_delivers_a_human_brief() {
         // 人话判据：抬头 + 原话 + 距离 + 坐标
         assert!(text.starts_with("【VR花园·fish】"), "实际：\n{text}");
         assert!(
-            text.contains("你们谁去看看花坛"),
+            text.contains("fish，去看看花坛"),
             "原话要逐字带上：\n{text}"
         );
         assert!(text.contains("2.0m"), "该带距离：\n{text}");

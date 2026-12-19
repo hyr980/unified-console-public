@@ -455,7 +455,7 @@ pub async fn debug_set_addressee_onnx(
     State(st): State<Arc<AppState>>,
     Json(req): Json<AddresseeOnnxDebugRequest>,
 ) -> Response {
-    std::env::set_var("GARDEN_ADDRESSEE_ONNX", if req.enabled { "1" } else { "0" });
+    crate::models::subprocess::set_addressee_onnx_override(req.enabled);
     // 若 speech_input 已在运行，先释放再按当前开关状态允许重新拉起以吃进新环境变量。
     if let Some(adapter) = st.adapter.as_ref() {
         let was_on = st.switches_now().speech_input;
@@ -566,4 +566,52 @@ pub async fn debug_events(
         "cursor": events.last().map(|e| e.seq).unwrap_or(after),
     }))
     .into_response()
+}
+
+/// `POST /v1/debug/agents` —— 仅回环隔离 QA 用的动态成员卡内存覆盖（不落盘、不改 UC `agents.json`）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugAgentEntry {
+    pub id: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugAgentsRequest {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub members: Vec<DebugAgentEntry>,
+}
+
+pub async fn debug_set_agents(
+    State(st): State<Arc<AppState>>,
+    Json(req): Json<DebugAgentsRequest>,
+) -> Response {
+    // 2026-12-18：除 RoutePolicy::LoopbackOnly 外，服务端额外强制仅允许无 internal_token 的隔离 QA 实例使用，
+    // 正式实例（有 internal_token）一律 403 拒绝覆盖成员卡。
+    if !st.internal_token.trim().is_empty() {
+        return fail(
+            StatusCode::FORBIDDEN,
+            ErrorCode::BadRequest,
+            "POST /v1/debug/agents 仅允许隔离 QA 实例使用，正式实例拒绝覆盖成员卡",
+        );
+    }
+    let mut guard = st.debug_agents.lock().unwrap_or_else(|p| p.into_inner());
+    if req.clear {
+        *guard = None;
+        return Json(serde_json::json!({ "ok": true, "cleared": true, "count": 0 })).into_response();
+    }
+    let mut map = std::collections::BTreeMap::new();
+    for m in req.members {
+        let id = m.id.trim().to_string();
+        let name = m.display_name.trim().to_string();
+        if !id.is_empty() && !name.is_empty() {
+            map.insert(id, name);
+        }
+    }
+    let count = map.len();
+    *guard = Some(map);
+    Json(serde_json::json!({ "ok": true, "cleared": false, "count": count })).into_response()
 }

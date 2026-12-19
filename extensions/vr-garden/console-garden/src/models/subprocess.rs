@@ -55,7 +55,23 @@ pub mod framing;
 mod process;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
+/// 运行期本机调试覆盖 `GARDEN_ADDRESSEE_ONNX`（0 = 继承环境，1 = "0"，2 = "1"）。
+/// 避免在多线程进程里调用不安全的 `std::env::set_var`。
+static ADDRESSEE_ONNX_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_addressee_onnx_override(enabled: bool) {
+    ADDRESSEE_ONNX_OVERRIDE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+pub(crate) fn addressee_onnx_override() -> Option<bool> {
+    match ADDRESSEE_ONNX_OVERRIDE.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -300,6 +316,7 @@ impl SubprocessAdapter {
     /// 关掉后即使再调用，也会明确回「模块已停用」，不会悄悄拉起进程。
     pub fn shutdown(&self, role: ModelRole) {
         lock(&self.channels).retain(|(r, _), _| *r != role);
+        lock(&self.timeout_streak).retain(|(r, _), _| *r != role);
         lock(&self.supervisor).disable(role);
     }
 
@@ -369,7 +386,8 @@ impl SubprocessAdapter {
                 channels.insert(key, channel.clone());
                 drop(channels);
                 lock(&self.supervisor).mark_ready(role);
-                lock(&self.timeout_streak).remove(&key);
+                // 进程换代：清掉该角色所有逻辑车道的旧超时计数，避免旧进程状态串到新进程。
+                lock(&self.timeout_streak).retain(|(r, _), _| *r != role);
                 Ok(channel)
             }
             Err(error) => {
@@ -399,6 +417,7 @@ impl SubprocessAdapter {
         if !gate(role) {
             // 先摘通道再动监管表，保持 channels → supervisor 锁序。
             lock(&self.channels).retain(|(r, _), _| *r != role);
+            lock(&self.timeout_streak).retain(|(r, _), _| *r != role);
             lock(&self.supervisor).disable(role);
             return true;
         }
@@ -413,9 +432,10 @@ impl SubprocessAdapter {
         false
     }
 
-    /// 把一条通道标记为不可用：摘掉，让它的析构去杀进程。
+    /// 把该角色的单物理进程通道标记为不可用：摘掉（析构杀进程）并清掉该角色全部逻辑车道的旧超时计数。
     fn drop_channel(&self, role: ModelRole, _lane: u8) {
         lock(&self.channels).remove(&(role, 0));
+        lock(&self.timeout_streak).retain(|(r, _), _| *r != role);
     }
 
     /// 发一个作业，等回帧。第二个返回值是本端**实测**耗时（毫秒）。
@@ -431,7 +451,8 @@ impl SubprocessAdapter {
     ) -> (Result<Frame, ExchangeError>, u64) {
         let started = Instant::now();
         let elapsed_ms = || started.elapsed().as_millis() as u64;
-        let key = (role, 0);
+        // 单物理进程槽位仍是 (role, 0)，但连续超时计数按逻辑车道 (role, lane) 独立统计。
+        let streak_key = (role, lane);
 
         // 2026-12-17：运行期开关闸门先过一道。开关关着立刻回 Disabled（并回收通道），
         // 不会走到下面的拉起逻辑 —— 「关着绝不拉起」在适配器这一层也成立。
@@ -476,13 +497,13 @@ impl SubprocessAdapter {
         match tokio::time::timeout_at(deadline, channel.request(job_id, frame)).await {
             Ok(Ok(response)) => {
                 self.settle_job(job_id);
-                lock(&self.timeout_streak).remove(&key);
+                lock(&self.timeout_streak).remove(&streak_key);
                 lock(&self.supervisor).mark_ready(role);
                 (Ok(response), elapsed_ms())
             }
             Ok(Err(error)) => {
-                // 管道断了 = 进程没了。摘掉通道，下次请求重新拉起。
-                self.drop_channel(role, 0);
+                // 管道断了 = 进程没了。摘掉物理通道并清理该角色全部逻辑车道旧状态，下次请求重新拉起。
+                self.drop_channel(role, lane);
                 let mut detail = error.to_string();
                 if let Some(diag) = channel.diagnostics() {
                     detail.push('；');
@@ -503,15 +524,14 @@ impl SubprocessAdapter {
                 let ms = elapsed_ms();
                 let streak = {
                     let mut streaks = lock(&self.timeout_streak);
-                    let n = streaks.entry(key).or_insert(0);
+                    let n = streaks.entry(streak_key).or_insert(0);
                     *n += 1;
                     *n
                 };
                 if streak >= TIMEOUTS_BEFORE_RESPAWN {
-                    // 连续卡这么久，多半是死锁或显存卡住，重启才是出路。
+                    // 连续卡这么久，多半是死锁或显存卡住，重启才是出路；drop_channel 会一并清掉全车道旧计数。
                     tracing::warn!("{} 车道 {lane} 连续 {streak} 次超时，丢通道并重新拉起", role.as_str());
                     self.drop_channel(role, lane);
-                    lock(&self.timeout_streak).remove(&key);
                 }
                 self.settle_job(job_id);
                 (Err(ExchangeError::TimedOut { elapsed_ms: ms }), ms)
@@ -644,15 +664,10 @@ impl ModelAdapter for SubprocessAdapter {
         self.synthesize_with_voice_on(0, text, voice)
     }
 
-    /// 2026-12-17：带车道号的合成（并发模式）。
+    /// 2026-12-18：带车道号的合成（单物理进程多车道并发）。
     ///
-    /// `lane=0` 走第一套生成核，`lane=1` 走第二套；两套生成核共享同一份
-    /// Audio-Tokenizer 编解码器（由 worker 内部保证）。active_slots=1 时强制 lane=0。
-    ///
-    /// 2026-12-18 评审 M1 实测更正：共享只在**单个 worker 进程内**成立；`acquire(role, lane)` /
-    /// `spawn_lane` 按 `(SpeechOutput, lane)` 起的是两个独立 OS 进程，各加载一份 codec。
-    /// 实测多出的那一份 codec 约 +123 MB 工作集（单进程 52.9 → 175.9 MB，整进程约 1.03 GB），
-    /// 约 6%；判定不划算、不改单进程多路复用，见 CHANGELOG「2026-12-17 每日审查 #1526 修复」。
+    /// 物理进程槽位统一收敛到 `(SpeechOutput, 0)`，共享唯一一份 Audio-Tokenizer 编解码器；
+    /// 请求头携带逻辑 `"lane": 0|1` 交由 worker 内线程池调度，active_slots=1 时强制 lane=0。
     fn synthesize_with_voice_on<'a>(
         &'a self,
         lane: u8,
@@ -766,6 +781,20 @@ fn finish_addressee(
     };
     let h = &frame.header;
     if h.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        if let Some(err_obj) = h.get("error").filter(|v| v.is_object()) {
+            let code = err_obj
+                .get("code")
+                .and_then(|v| v.as_str())
+                .or_else(|| h.get("code").and_then(|v| v.as_str()))
+                .unwrap_or("addressee_error")
+                .to_string();
+            let msg = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("受话人模型报错")
+                .to_string();
+            return Fault::WorkerError { code, message: msg }.into_outcome();
+        }
         let msg = h
             .get("error")
             .and_then(|v| v.as_str())
@@ -2118,6 +2147,90 @@ mod tests {
             lanes.lock().unwrap().as_slice(),
             &[(ModelRole::Motion, 0)],
             "动作双车道复用同一物理进程以共享 CUDA context 与 text_encoder"
+        );
+    }
+
+    /// 按文本决定卡死还是立即返回成功的假通道，用于验证单物理进程下逻辑车道的超时隔离。
+    struct ScriptedTimeoutChannel {
+        reply: Frame,
+    }
+
+    impl WorkerChannel for ScriptedTimeoutChannel {
+        fn request<'a>(&'a self, _job_id: &'a str, frame: Frame) -> RequestFuture<'a> {
+            let hang = frame.header["text"].as_str() == Some("HANG");
+            let reply = self.reply.clone();
+            Box::pin(async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                Ok(reply)
+            })
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn diagnostics(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn logical_lane_timeout_streaks_are_isolated_and_cleared_on_respawn() {
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawns_clone = spawns.clone();
+        let reply = Frame::with_payload(
+            json!({"ok": true, "chunks": [{"offset": 0, "len": 3, "durationMs": 120}]}),
+            vec![1, 2, 3],
+        );
+        let spawner = ScriptedSpawner::new(move |_| {
+            spawns_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(ScriptedTimeoutChannel {
+                reply: reply.clone(),
+            }) as Arc<dyn WorkerChannel>)
+        });
+        let adapter = SubprocessAdapter::with_spawner(
+            cfg_all(40),
+            3,
+            Duration::from_millis(40),
+            spawner,
+        );
+        adapter.set_active_slots(2);
+        let spec = VoiceSpec::default();
+
+        // 1. 两个逻辑车道各超时一次：分开计数，不触发连续超时阈值，也不重启物理进程。
+        let r0 = adapter.synthesize_with_voice_on(0, "HANG", &spec).await;
+        assert!(matches!(r0, JobOutcome::Timeout { .. }), "lane0 首次应超时，实得 {r0:?}");
+        let r1 = adapter.synthesize_with_voice_on(1, "HANG", &spec).await;
+        assert!(matches!(r1, JobOutcome::Timeout { .. }), "lane1 首次应超时，实得 {r1:?}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "双车道各一次超时不得触发换代重启");
+        assert_eq!(adapter.lanes_status(), vec![(ModelRole::SpeechOutput, 0)]);
+
+        // 2. lane1 成功只清 lane1，不得串清 lane0 的超时计数。
+        let ok1 = adapter.synthesize_with_voice_on(1, "OK", &spec).await;
+        assert!(matches!(ok1, JobOutcome::Ok(_)), "lane1 应成功，实得 {ok1:?}");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "lane1 成功不应重启");
+
+        // 3. lane0 继续超时达到 TIMEOUTS_BEFORE_RESPAWN：丢掉物理通道并清理该角色全部逻辑车道旧状态。
+        for _ in 1..TIMEOUTS_BEFORE_RESPAWN {
+            let rx = adapter.synthesize_with_voice_on(0, "HANG", &spec).await;
+            assert!(matches!(rx, JobOutcome::Timeout { .. }));
+        }
+        assert!(
+            adapter.lanes_status().is_empty(),
+            "同车道连续超时达阈值后应丢弃物理通道"
+        );
+
+        // 4. 下一次请求（哪怕走 lane1）拉起新一代物理进程，且旧计数已清空：新进程上单次超时不再立刻重启。
+        let ok_gen2 = adapter.synthesize_with_voice_on(1, "OK", &spec).await;
+        assert!(matches!(ok_gen2, JobOutcome::Ok(_)));
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "应拉起第二代物理进程");
+
+        let gen2_hang = adapter.synthesize_with_voice_on(0, "HANG", &spec).await;
+        assert!(matches!(gen2_hang, JobOutcome::Timeout { .. }));
+        assert_eq!(
+            adapter.lanes_status(),
+            vec![(ModelRole::SpeechOutput, 0)],
+            "进程换代后旧超时状态已清零，单次超时不应再触发重启"
         );
     }
 }

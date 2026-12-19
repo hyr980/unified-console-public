@@ -828,7 +828,7 @@ export function App() {
       await hydrateFromBackend(true);
       return [];
     },
-    [hydrateFromBackend],
+    [hydrateFromBackend, liveGitPort],
   );
 
   const vrExtension = extensions.find((e) => e.id === 'vr-garden' && e.installed);

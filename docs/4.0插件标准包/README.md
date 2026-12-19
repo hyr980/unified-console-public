@@ -14,4 +14,4 @@
 | 在独立实例验证 | [验收清单](验收清单.md) |
 | 接 Dot、Gemini 这类远程成员 | [远程成员邮件唤醒配置](../remote-member-wake.md) |
 
-主动调用使用 `console-mcp.exe`（stdio），用 `tools/list` 与 `console_catalog` 发现能力。`tools/list` 默认返回瘦目录：常驻工具带完整 `inputSchema`，其余只给摘要与参数名，完整 schema 用 `tool_schema({name})` 按需查 —— 这套机制在服务端实现，宿主不需要自己的懒加载插件。消化 / 做梦这类维护任务不在 MCP 工具里，由宿主插件在独立的 `maintenance` 绑定会话中执行。HTTP 接口只用于受信的本机接入，不要把控制面、回调或内部凭据暴露到公网。
+主动调用使用 `console-mcp.exe`（stdio），用 `tools/list` 与 `console_tools`（旧名 `tool_schema` 仅作兼容别名）发现能力。`tools/list` 默认返回瘦目录（普通工作区 `ORDINARY_RESIDENT` 10 项常驻，花园工作区 `GARDEN_RESIDENT` 9 项常驻），其余工具完整 schema 用 `console_tools({name})` 按需查 —— 这套机制在服务端实现，宿主不需要自己的懒加载插件。消化 / 做梦这类维护任务不在 MCP 工具里，由宿主插件在独立的 `maintenance` 绑定会话中执行。HTTP 接口只用于受信的本机接入，不要把控制面、回调或内部凭据暴露到公网。

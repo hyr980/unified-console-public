@@ -435,7 +435,7 @@ async fn api_repos_clone(State(st): State<GitState>, Json(body): Json<Value>) ->
     match cloned {
         Ok((v, key)) => {
             {
-                let mut list = st.registry.lock().unwrap();
+                let mut list = st.registry.lock().unwrap_or_else(|e| e.into_inner());
                 let norm = normalize_path_key(&key);
                 if !list.iter().any(|r| normalize_path_key(r) == norm) {
                     list.push(key.clone());
@@ -450,7 +450,7 @@ async fn api_repos_clone(State(st): State<GitState>, Json(body): Json<Value>) ->
 }
 
 /// `POST /api/repos/scan {root, maxRepos?}`
-async fn api_repos_scan(State(_st): State<GitState>, Json(body): Json<Value>) -> Response {
+async fn api_repos_scan(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
     // ⚠️ 默认限定范围；全盘扫描必须显式传 root（设计说明第 5 节）
     let root = body
         .get("root")
@@ -463,8 +463,19 @@ async fn api_repos_scan(State(_st): State<GitState>, Json(body): Json<Value>) ->
             "要 root（扫描起点）。全盘扫描是显式操作 —— 默认不扫，避免踩 node_modules 和系统目录。",
         );
     };
+    if !root.is_absolute() {
+        return err("bad-args", "root 要是绝对路径");
+    }
     if !root.exists() {
         return err("not-found", format!("目录不存在：{}", root.display()));
+    }
+    for guard in [&st.data_root, &st.git_dir] {
+        if crate::validate::path_within(&root, guard) {
+            return err(
+                "forbidden-path",
+                format!("不能扫描 UC 自己的数据目录：{}", guard.display()),
+            );
+        }
     }
     let max = body
         .get("maxRepos")
@@ -1534,7 +1545,7 @@ async fn api_github_logout(State(st): State<GitState>) -> Response {
 ///
 /// 按 remote URL 归一化认成同一库（不按路径）。只读 `git remote -v`，不联网。
 async fn api_github_links(State(st): State<GitState>) -> Response {
-    let list = st.registry.lock().unwrap().clone();
+    let list = st.registry.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let res = tokio::task::spawn_blocking(move || {
         let mut out: Vec<Value> = Vec::new();
         for p in list {

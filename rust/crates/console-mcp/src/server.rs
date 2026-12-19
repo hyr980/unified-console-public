@@ -739,6 +739,7 @@ pub struct McpServer {
     ///    而控制面没起时那条 HTTP 要等 1.5 秒超时 —— 每次都等会把
     ///    `tools/list` 从毫秒级拖到秒级，宿主的握手就可能超时。
     garden_ws_cache: Arc<Mutex<Option<(std::time::Instant, Option<String>)>>>,
+    heartbeat_started: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl McpServer {
@@ -771,6 +772,7 @@ impl McpServer {
             cached_name: Arc::new(Mutex::new(String::new())),
             token_cache: Arc::new(Mutex::new((String::new(), String::new()))),
             garden_ws_cache: Arc::new(Mutex::new(None)),
+            heartbeat_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1240,16 +1242,18 @@ impl McpServer {
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if method == "notifications/initialized" || method == "initialized" {
-            let srv = self.clone();
-            tokio::spawn(async move {
-                srv.send_heartbeat().await;
-                let mut iv = tokio::time::interval(Duration::from_secs(300));
-                iv.tick().await;
-                loop {
-                    iv.tick().await;
+            if !self.heartbeat_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let srv = self.clone();
+                tokio::spawn(async move {
                     srv.send_heartbeat().await;
-                }
-            });
+                    let mut iv = tokio::time::interval(Duration::from_secs(300));
+                    iv.tick().await;
+                    loop {
+                        iv.tick().await;
+                        srv.send_heartbeat().await;
+                    }
+                });
+            }
             return None;
         }
 
@@ -1770,12 +1774,22 @@ impl McpServer {
                 } else {
                     "0"
                 };
+                if mine == "1" && self.agent_id.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "no-identity",
+                        "error": "mine=true 检索交接需要配置 CONSOLE_AGENT_ID",
+                    }));
+                }
                 let req_topk = if category.is_some() { 20 } else { want };
                 let mut qs = format!(
                     "/recall?q={}&topK={req_topk}&domain={}&mine={mine}",
                     urlencoding::encode(query),
                     urlencoding::encode(domain)
                 );
+                if let Some(ws) = args.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    qs.push_str(&format!("&workspace={}", urlencoding::encode(ws)));
+                }
                 if let Some(m) = args.get("mode").and_then(|v| v.as_str()) {
                     qs.push_str(&format!("&mode={}", urlencoding::encode(m)));
                 }
@@ -1835,13 +1849,46 @@ impl McpServer {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID，不能署名写入" }));
                 }
+                let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("memory");
+                let explicit_ws = args
+                    .get("workspace")
+                    .or_else(|| args.get("ws"))
+                    .or_else(|| args.get("工作区"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let resolved_ws = explicit_ws.or_else(|| {
+                    let cur = gctx.current_workspace.trim();
+                    if !cur.is_empty() {
+                        Some(cur.to_string())
+                    } else {
+                        gctx.workspace.as_ref().map(|p| p.to_string_lossy().to_string())
+                    }
+                });
+                if domain == "handover" && resolved_ws.is_none() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "workspace-required",
+                        "error": "写入交接（domain=handover）必须提供 workspace（工作区路径或名称），避免落成未分类",
+                    }));
+                }
                 let name = self.ensure_name().await;
                 let mut body = args.clone();
+                let mut headers = self.mem_headers();
+                if let Some(ws) = resolved_ws {
+                    if let Some(obj) = body.as_object_mut() {
+                        if !obj.contains_key("workspace") && !obj.contains_key("ws") && !obj.contains_key("工作区") {
+                            obj.insert("workspace".into(), json!(ws));
+                        }
+                    }
+                    headers.push(("x-console-workspace", ws));
+                }
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("by".into(), json!(self.agent_id));
                 }
                 match self
-                    .http_call(&self.memory_base(), "/remember", "POST", Some(body), &self.mem_headers(), 20000)
+                    .http_call(&self.memory_base(), "/remember", "POST", Some(body), &headers, 20000)
                     .await
                 {
                     Ok(mut r) => {
@@ -2111,14 +2158,44 @@ impl McpServer {
                     return Err(ToolErr::hard("bad-args", "必须且只能给 filePath / base64 / imageUrl 三者之一"));
                 }
                 let bytes = if let Some(p) = fp {
-                    let meta = std::fs::metadata(p.trim()).map_err(|e| ToolErr::hard("client-error", format!("读文件失败：{e}")))?;
-                    if !meta.is_file() {
+                    let trimmed = p.trim();
+                    let sym = std::fs::symlink_metadata(trimmed)
+                        .map_err(|e| ToolErr::hard("client-error", format!("读文件失败：{e}")))?;
+                    if sym.file_type().is_symlink() {
+                        return Err(ToolErr::hard("bad-args", "不允许发送符号链接文件"));
+                    }
+                    if !sym.is_file() {
                         return Err(ToolErr::hard("bad-args", format!("不是文件：{p}")));
                     }
-                    if meta.len() as usize > MAX_IMAGE_BYTES {
+                    if sym.len() as usize > MAX_IMAGE_BYTES {
                         return Err(ToolErr::hard("too-large", "图片超过 20MB 上限"));
                     }
-                    std::fs::read(p.trim()).map_err(|e| ToolErr::hard("client-error", e.to_string()))?
+                    let canon = std::fs::canonicalize(trimmed)
+                        .map_err(|e| ToolErr::hard("client-error", format!("路径解析失败：{e}")))?;
+                    let mut allowed_roots: Vec<PathBuf> = vec![
+                        self.layout.data_root.clone(),
+                        std::env::temp_dir(),
+                    ];
+                    if !gctx.current_workspace.trim().is_empty() {
+                        allowed_roots.push(PathBuf::from(gctx.current_workspace.trim()));
+                    }
+                    if let Some(ws) = gctx.workspace.as_ref() {
+                        allowed_roots.push(ws.clone());
+                    }
+                    if let Ok(cwd) = std::env::current_dir() {
+                        allowed_roots.push(cwd);
+                    }
+                    let allowed_canon: Vec<PathBuf> = allowed_roots
+                        .into_iter()
+                        .filter_map(|r| std::fs::canonicalize(r).ok())
+                        .collect();
+                    if !allowed_canon.iter().any(|root| canon.starts_with(root)) {
+                        return Err(ToolErr::hard(
+                            "forbidden-path",
+                            "filePath 超出允许范围（仅限当前工作区、UC 数据目录或临时目录内的图片）",
+                        ));
+                    }
+                    std::fs::read(&canon).map_err(|e| ToolErr::hard("client-error", e.to_string()))?
                 } else if let Some(raw) = b64 {
                     let payload = if let Some(idx) = raw.find(',') {
                         if raw.starts_with("data:") { &raw[idx + 1..] } else { raw }
@@ -2129,10 +2206,49 @@ impl McpServer {
                         .decode(payload.trim())
                         .map_err(|e| ToolErr::hard("not-an-image", format!("base64 解码失败：{e}")))?
                 } else {
-                    let resp = self
-                        .client
-                        .get(iurl.unwrap().trim())
+                    let raw_url = iurl.unwrap().trim();
+                    let parsed = reqwest::Url::parse(raw_url)
+                        .map_err(|e| ToolErr::hard("bad-args", format!("imageUrl 不合法：{e}")))?;
+                    if !matches!(parsed.scheme(), "http" | "https") {
+                        return Err(ToolErr::hard("bad-args", "imageUrl 只允许 http/https 协议"));
+                    }
+                    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+                    if host.is_empty()
+                        || host == "localhost"
+                        || host.ends_with(".localhost")
+                        || host.ends_with(".local")
+                    {
+                        return Err(ToolErr::hard("forbidden-url", "imageUrl 禁止访问本机或内网域名"));
+                    }
+                    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+                        let blocked = match ip {
+                            std::net::IpAddr::V4(v4) => {
+                                v4.is_loopback()
+                                    || v4.is_private()
+                                    || v4.is_link_local()
+                                    || v4.is_unspecified()
+                                    || v4.is_broadcast()
+                                    || v4.is_multicast()
+                            }
+                            std::net::IpAddr::V6(v6) => {
+                                v6.is_loopback()
+                                    || v6.is_unspecified()
+                                    || v6.is_multicast()
+                                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+                            }
+                        };
+                        if blocked {
+                            return Err(ToolErr::hard("forbidden-url", "imageUrl 禁止访问环回、私网或链路本地地址"));
+                        }
+                    }
+                    let no_redir_client = reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .timeout(Duration::from_secs(15))
+                        .build()
+                        .map_err(|e| ToolErr::hard("client-error", format!("构造下载客户端失败：{e}")))?;
+                    let resp = no_redir_client
+                        .get(parsed)
                         .send()
                         .await
                         .map_err(|e| ToolErr::hard("client-error", format!("下载失败：{e}")))?;

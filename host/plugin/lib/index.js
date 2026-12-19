@@ -2054,19 +2054,22 @@ export function apply(ctx, rawConfig) {
     } catch { return null }
   }
 
-  // 2026-12-17：把宿主广播的运行状态缓存下来（只读观察，不影响会话）。
+  // 2026-12-17：把宿主广播的运行状态缓存下来（只读观察，不影响会话）；保留 disposer 随插件卸载释放。
+  const turnStatusDisposers = []
   try {
     if (!(st.turnRunning instanceof Map)) st.turnRunning = new Map()
-    ctx.on('api-session/status', (sessionId, running) => {
+    const offApiStatus = ctx.on('api-session/status', (sessionId, running) => {
       try { st.turnRunning.set(String(sessionId), running === true) } catch { /* ignore */ }
     })
-    ctx.on('agent/status', (payload) => {
+    if (typeof offApiStatus === 'function') turnStatusDisposers.push(offApiStatus)
+    const offAgentStatus = ctx.on('agent/status', (payload) => {
       try {
         const id = payload && payload.agent ? payload.agent.id : (payload && payload.agentId)
         const status = payload && payload.status
         if (id) st.turnRunning.set(String(id), status === 'running')
       } catch { /* ignore */ }
     })
+    if (typeof offAgentStatus === 'function') turnStatusDisposers.push(offAgentStatus)
   } catch { /* 老宿主没有该事件：dshActiveTurn 按空闲，steer 仍安全 */ }
 
   function snapshot() {
@@ -2182,7 +2185,7 @@ export function apply(ctx, rawConfig) {
       })
     })
 
-    const disposers = []
+    const disposers = [...turnStatusDisposers]
 
     // ② 触发启动 + 自报身份（一次）。不 await 进主流程，失败只记日志。
     const boot = (async () => {

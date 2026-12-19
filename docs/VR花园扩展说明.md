@@ -19,7 +19,7 @@ extensions/vr-garden/
 ├── scene-map.json         # 真实 Unity 花园 1:1 几何地图（可选由 data/scene-map.json 覆盖）
 ├── console-garden.exe     # 编译后的后端二进制（分发态优先路径）
 ├── console-garden/        # 独立 Rust 后端源码
-├── workers/               # 三个重型模型子进程入口目录（当前占位，默认全关）
+├── workers/               # 三个重型模型子进程入口目录（speech_input / speech_output / motion，默认全关）
 ├── models/                # 模型权重目录（不进 Git、不随包分发，需自行放置）
 │   ├── speech_input/      # 语音转写权重
 │   ├── speech_output/     # 语音合成（TTS）权重

@@ -416,13 +416,16 @@ pub fn edit_memo(
 ) -> Result<Value, (String, String)> {
     let aid = canonical_agent(Some(agent_id));
     let conn = open_bucket(paths, which, &aid).map_err(|e| ("db-error".to_string(), e))?;
-    let cur: (String, String, Option<String>, Option<String>, i64, i64) = conn
+    let cur: (String, String, Option<String>, Option<String>, i64, i64, String) = conn
         .query_row(
-            "SELECT topic, content, detail, keywords, version, shared FROM memos WHERE id = ?",
+            "SELECT topic, content, detail, keywords, version, shared, owner_agent FROM memos WHERE id = ?",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )
         .map_err(|_| ("no-memo".to_string(), format!("条目不存在：{id}")))?;
+    if which == "user" && cur.6 != aid {
+        return Err(("no-memo".to_string(), format!("条目不存在：{id}")));
+    }
 
     archive_history(&conn, id, "edit").map_err(|e| ("db-error".to_string(), e))?;
 
@@ -457,14 +460,33 @@ pub fn supersede_memo(
 ) -> Result<Value, String> {
     let aid = canonical_agent(Some(agent_id));
     let conn = open_bucket(paths, which, &aid)?;
+    if which == "user" {
+        let owner: Option<String> = conn
+            .query_row("SELECT owner_agent FROM memos WHERE id = ?", params![old_id], |r| r.get(0))
+            .ok();
+        if owner.as_deref() != Some(aid.as_str()) {
+            return Ok(json!({
+                "ok": true,
+                "superseded": 0,
+                "byId": new_id,
+            }));
+        }
+    }
     let _ = archive_history(&conn, old_id, "supersede");
     let now = Utc::now().timestamp_millis();
-    let changed = conn
-        .execute(
+    let changed = if which == "user" {
+        conn.execute(
+            "UPDATE memos SET status='superseded', updated_at=? WHERE id=? AND owner_agent=? AND status='active'",
+            params![now, old_id, aid],
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        conn.execute(
             "UPDATE memos SET status='superseded', updated_at=? WHERE id=? AND status='active'",
             params![now, old_id],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
     Ok(json!({
         "ok": true,
         "superseded": changed,
@@ -475,23 +497,30 @@ pub fn supersede_memo(
 pub fn list_versions(paths: &MemoryPaths, which: &str, agent_id: &str, id: i64) -> Result<Value, (String, String)> {
     let aid = canonical_agent(Some(agent_id));
     let conn = open_bucket(paths, which, &aid).map_err(|e| ("db-error".to_string(), e))?;
-    let cur = conn
+    let (cur, owner_agent, shared): (Value, String, i64) = conn
         .query_row(
-            "SELECT id, version, topic, content, detail, status, updated_at FROM memos WHERE id = ?",
+            "SELECT id, version, topic, content, detail, status, updated_at, owner_agent, shared FROM memos WHERE id = ?",
             params![id],
             |r| {
-                Ok(json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "version": r.get::<_, i64>(1)?,
-                    "topic": r.get::<_, String>(2)?,
-                    "content": r.get::<_, String>(3)?,
-                    "detail": r.get::<_, Option<String>>(4)?,
-                    "status": r.get::<_, String>(5)?,
-                    "updatedAt": r.get::<_, Option<i64>>(6)?,
-                }))
+                Ok((
+                    json!({
+                        "id": r.get::<_, i64>(0)?,
+                        "version": r.get::<_, i64>(1)?,
+                        "topic": r.get::<_, String>(2)?,
+                        "content": r.get::<_, String>(3)?,
+                        "detail": r.get::<_, Option<String>>(4)?,
+                        "status": r.get::<_, String>(5)?,
+                        "updatedAt": r.get::<_, Option<i64>>(6)?,
+                    }),
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
             },
         )
         .map_err(|_| ("no-memo".to_string(), format!("条目不存在：{id}")))?;
+    if which == "user" && !visible_in_user_bucket(shared, &owner_agent, &aid) {
+        return Err(("no-memo".to_string(), format!("条目不存在：{id}")));
+    }
 
     let mut stmt = conn
         .prepare(
@@ -527,9 +556,14 @@ pub fn restore_version(
 ) -> Result<Value, (String, String)> {
     let aid = canonical_agent(Some(agent_id));
     let conn = open_bucket(paths, which, &aid).map_err(|e| ("db-error".to_string(), e))?;
-    let cur_ver: i64 = conn
-        .query_row("SELECT version FROM memos WHERE id = ?", params![id], |r| r.get(0))
+    let (cur_ver, owner_agent): (i64, String) = conn
+        .query_row("SELECT version, owner_agent FROM memos WHERE id = ?", params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .map_err(|_| ("no-memo".to_string(), format!("条目不存在：{id}")))?;
+    if which == "user" && owner_agent != aid {
+        return Err(("no-memo".to_string(), format!("条目不存在：{id}")));
+    }
     let hist: (String, String, Option<String>, Option<String>, String) = conn
         .query_row(
             "SELECT topic, content, detail, keywords, status FROM memos_history
@@ -764,5 +798,17 @@ mod tests {
 
         let rest = restore_version(&paths, "user", "fish", id, 2).unwrap();
         assert_eq!(rest["version"], 5);
+
+        // 另一成员不能编辑/覆盖/回滚/偷看别人的私有 user 桶条目
+        assert!(edit_memo(&paths, "user", "codex", id, None, Some("越权改"), None, None, None).is_err());
+        assert!(list_versions(&paths, "user", "codex", id).is_err());
+        assert!(restore_version(&paths, "user", "codex", id, 2).is_err());
+        let sup = supersede_memo(&paths, "user", "codex", id, None).unwrap();
+        assert_eq!(sup["superseded"], 0);
+
+        // 共享条目别人能查版本，但不能越权修改或回滚
+        let shared_id = r2["id"].as_i64().unwrap();
+        assert!(list_versions(&paths, "user", "codex", shared_id).is_ok());
+        assert!(edit_memo(&paths, "user", "codex", shared_id, None, Some("越权改共享"), None, None, None).is_err());
     }
 }

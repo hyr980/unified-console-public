@@ -1,9 +1,9 @@
-//! 情绪引擎「用户情绪隔离 + 旧引擎回退兼容」测试。
+//! 情绪引擎「用户情绪隔离 + 零本地词表依赖」测试。
 //!
 //! v3 硬契约：
 //! - 绝不把用户自己的抱怨/愤怒/难过当作 Agent 自己的情绪；
 //! - 绝不依赖本地不可分发的 `models/emotion-word-vad.json` 词表；
-//! - 当显式切回 `EngineMode::Legacy`（`CONSOLE_EMOTION_ENGINE=legacy`）时，旧引擎回退链路仍完整可用。
+//! - 旧情绪引擎 v1/v2 已退役，仅保留 `v3`（默认）与 `off`。
 
 use console_memory::db::MemoryPaths;
 use console_memory::emotion::record_round;
@@ -86,16 +86,15 @@ fn v3_works_without_local_lexicon_file() {
 }
 
 #[test]
-fn legacy_rollback_mode_remains_functional_when_explicitly_selected() {
-    let (tmp, p) = paths();
-    let models = tmp.path().join("models");
+fn off_mode_skips_recording_and_stays_silent() {
+    let (_tmp, p) = paths();
     let r = dispatch_round(
-        EngineMode::Legacy,
+        EngineMode::Off,
         &p,
         "fish",
         &smooth_round(json!({ "userText": "我很愤怒" })),
-        &models,
     );
     assert_eq!(r["ok"], true);
-    assert_eq!(r["userEmotion"], "愤怒");
+    assert_eq!(r["engine"], "off");
+    assert_eq!(r["skipped"], true);
 }

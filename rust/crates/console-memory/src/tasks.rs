@@ -183,17 +183,23 @@ pub fn create_task(db: &Connection, kind: &str, candidates: &Value, dedupe_key: 
         .or_else(|| candidates.get("ids").and_then(|v| v.as_array()).map(|a| a.len() as i64))
         .unwrap_or(0);
 
-    if let Err(e) = db.execute(
-        "INSERT INTO maint_tasks (id, kind, state, candidates, total, dedupe_key, attempts, created_at, updated_at)
-         VALUES (?, ?, 'claimable', ?, ?, ?, 0, ?, ?)",
-        params![id, k, cand_str, total, dedupe_key, now, now],
-    ) {
+    let create_res: Result<(), rusqlite::Error> = (|| {
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        db.execute(
+            "INSERT INTO maint_tasks (id, kind, state, candidates, total, dedupe_key, attempts, created_at, updated_at)
+             VALUES (?, ?, 'claimable', ?, ?, ?, 0, ?, ?)",
+            params![id, k, cand_str, total, dedupe_key, now, now],
+        )?;
+        db.execute(
+            "INSERT INTO maint_notify (task_id, kind, created_at) VALUES (?, ?, ?)",
+            params![id, k, now],
+        )?;
+        db.execute_batch("COMMIT")
+    })();
+    if let Err(e) = create_res {
+        let _ = db.execute_batch("ROLLBACK");
         return json!({ "ok": false, "error": e.to_string() });
     }
-    let _ = db.execute(
-        "INSERT INTO maint_notify (task_id, kind, created_at) VALUES (?, ?, ?)",
-        params![id, k, now],
-    );
     json!({
         "ok": true,
         "deduplicated": false,
@@ -808,8 +814,8 @@ pub fn mark_notified(
         Ok(t) => t,
         Err(_) => return json!({ "ok": false, "code": "not-found", "error": "通知不存在" }),
     };
-    if let (Some(got), Some(want)) = (notify_token, cur_token.as_deref()) {
-        if got != want {
+    if let Some(want) = cur_token.as_deref().filter(|s| !s.is_empty()) {
+        if notify_token != Some(want) {
             return json!({ "ok": false, "code": "stale-notify-claim", "error": "notifyToken 不匹配" });
         }
     }
@@ -953,10 +959,25 @@ pub fn check_nightly_gate(db: &Connection, last_nightly_ms: i64, now_ms: i64) ->
         .unwrap_or(0);
     let gap_days = if last_nightly_ms > 0 {
         (now - last_nightly_ms) / 86_400_000
+    } else if new_items > 0 {
+        let oldest: Option<i64> = db
+            .query_row(
+                "SELECT MIN(indexed_at) FROM items
+                 WHERE status='active' AND COALESCE(domain,'memory')='memory'
+                   AND version = 1 AND COALESCE(origin,'') != 'pool'
+                   AND indexed_at > 0",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten();
+        oldest.map(|ts| ((now - ts) / 86_400_000).max(0)).unwrap_or(0)
     } else {
         0
     };
-    let run = new_items >= NIGHTLY_MIN_NEW_ITEMS || (last_nightly_ms > 0 && gap_days >= NIGHTLY_MAX_GAP_DAYS);
+    let run = new_items >= NIGHTLY_MIN_NEW_ITEMS
+        || (last_nightly_ms > 0 && gap_days >= NIGHTLY_MAX_GAP_DAYS)
+        || (last_nightly_ms == 0 && new_items > 0 && gap_days >= NIGHTLY_MAX_GAP_DAYS);
     json!({
         "run": run,
         "newItems": new_items,

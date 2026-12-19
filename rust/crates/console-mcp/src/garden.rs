@@ -326,7 +326,15 @@ pub fn scan_roots(roots: &[PathBuf]) -> GardenCtx {
                 .get("workspaceRel")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(':'))
+                .filter(|s| {
+                    !s.is_empty()
+                        && *s != "."
+                        && *s != ".."
+                        && !s.contains("..")
+                        && !s.contains('/')
+                        && !s.contains('\\')
+                        && !s.contains(':')
+                })
                 .unwrap_or(DEFAULT_WORKSPACE_REL);
             return GardenCtx {
                 installed: true,

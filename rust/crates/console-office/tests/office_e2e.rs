@@ -484,3 +484,272 @@ async fn direct_wake_carries_sender_token_and_never_reports_false_success() {
         "补投不许再推一次插件（已经叫醒过的按目标防重）"
     );
 }
+
+async fn spawn_office_with_ui_token(tmp: &TempDir, ui_token: &str) -> (String, String, OfficeBridge) {
+    let data_root = tmp.path().to_path_buf();
+    let office_dir = data_root.join("office");
+    let token = mint_internal_token(&data_root);
+    let dl = OfficeDataLayer::new(office_dir, data_root);
+    let bridge = OfficeBridge::new(dl, token.clone(), ui_token.to_string(), 2000);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = build_router(bridge.clone(), port);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://127.0.0.1:{port}"), token, bridge)
+}
+
+#[tokio::test]
+async fn admin_tools_enforce_boss_and_ui_token_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let ui_token = "ui-secret-batch1";
+    let (base, token, bridge) = spawn_office_with_ui_token(&tmp, ui_token).await;
+    let client = reqwest::Client::new();
+
+    // Seed synthetic members
+    let store = ControlStore::new(tmp.path());
+    store.upsert_agent("fish", Some("Fish"), None, None, None, None, None, None).unwrap();
+    store.upsert_agent("codex", Some("Codex"), None, None, None, None, None, None).unwrap();
+
+    // Bring codex online via heartbeat
+    let hb: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "codex", "tool": "heartbeat", "args": {} }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(hb["ok"], true);
+    assert!(bridge.is_online("codex"));
+
+    // 1. Non-boss member attempting admin tools MUST be rejected without mutating state
+    for (tool, args) in [
+        ("set_debug", json!({ "on": true })),
+        ("kick_member", json!({ "memberId": "codex" })),
+        ("connect_member", json!({ "memberId": "codex", "connected": false })),
+        ("set_mcp_alive_ms", json!({ "ms": 1000 })),
+        ("call_online", json!({ "target": "codex" })),
+        ("ack_refuse_dead", json!({ "task": "T1-1" })),
+        ("address", json!({ "term": "恶意称呼" })),
+        ("set_busy", json!({ "memberId": "codex", "busy": true })),
+    ] {
+        let resp = client
+            .post(format!("{base}/api/call"))
+            .header("x-console-internal", &token)
+            .json(&json!({ "memberId": "fish", "tool": tool, "args": args }))
+            .send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "non-boss {tool} must be rejected");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "forbidden", "non-boss {tool} should return forbidden");
+    }
+    assert_eq!(bridge.get_state()["debug"], false, "debug_bypass must remain false");
+    assert!(bridge.is_online("codex"), "codex must remain online");
+
+    // 2. Non-boss member CAN still read address and toggle its own busy/connect state
+    let read_addr: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "fish", "tool": "address", "args": {} }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(read_addr["ok"], true);
+
+    let self_busy: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "fish", "tool": "set_busy", "args": { "busy": true } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(self_busy["ok"], true);
+
+    // 3. Spoofed boss WITHOUT valid X-Office-UI MUST be rejected
+    let spoof = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .header("x-office-ui", "wrong-ui-token")
+        .json(&json!({ "memberId": "boss", "tool": "set_debug", "args": { "enabled": true } }))
+        .send().await.unwrap();
+    assert_eq!(spoof.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bridge.get_state()["debug"], false);
+
+    // 4. Authorized boss WITH valid X-Office-UI succeeds (including frontend field names `enabled` / `target`)
+    let ok_debug: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .header("x-office-ui", ui_token)
+        .json(&json!({ "memberId": "boss", "tool": "set_debug", "args": { "enabled": true } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(ok_debug["ok"], true);
+    assert_eq!(bridge.get_state()["debug"], true);
+
+    let ok_kick: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .header("x-office-ui", ui_token)
+        .json(&json!({ "memberId": "boss", "tool": "kick_member", "args": { "target": "codex" } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(ok_kick["ok"], true);
+    assert!(!bridge.is_online("codex"));
+
+    let ok_conn: Value = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .header("x-office-ui", ui_token)
+        .json(&json!({ "memberId": "boss", "tool": "connect_member", "args": { "memberId": "codex", "connected": false } }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(ok_conn["ok"], true);
+}
+
+#[tokio::test]
+async fn task_deliver_and_copy_into_enforce_output_boundary_and_reject_loops() {
+    let tmp = TempDir::new().unwrap();
+    let (base, token, bridge) = spawn_office(&tmp).await;
+    let client = reqwest::Client::new();
+
+    let store = ControlStore::new(tmp.path());
+    store.upsert_agent("fish", Some("Fish"), None, None, None, None, None, None).unwrap();
+
+    // Assign task T20261218-001 with 2 subtasks from boss -> fish
+    let assign_resp: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({
+            "memberId": "boss",
+            "envelope": {
+                "id": "m-assign-deliver-1",
+                "source": "boss",
+                "specversion": "1.0",
+                "type": "task.assign",
+                "to": ["fish"],
+                "data": {
+                    "task": "T20261218-001",
+                    "subtasks": [
+                        { "id": "T20261218-001-1", "to": "fish", "desc": "越界测试" },
+                        { "id": "T20261218-001-2", "to": "fish", "desc": "正常交付测试" }
+                    ]
+                }
+            }
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(assign_resp["ok"], true);
+
+    // 1. Out-of-bounds `where` outside 产出/ MUST NOT be copied into 收件/
+    let outside_dir = TempDir::new().unwrap();
+    let secret_file = outside_dir.path().join("secret.txt");
+    std::fs::write(&secret_file, "top-secret").unwrap();
+
+    let deliver_oob: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({
+            "memberId": "fish",
+            "envelope": {
+                "id": "m-deliver-oob",
+                "source": "fish",
+                "specversion": "1.0",
+                "type": "task.deliver",
+                "to": ["boss"],
+                "data": {
+                    "task": "T20261218-001-1",
+                    "where": outside_dir.path().to_string_lossy()
+                }
+            }
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(deliver_oob["ok"], true);
+    assert!(
+        !bridge.dl.inbox_dir("T20261218-001").join("secret.txt").exists(),
+        "out-of-bounds file must NOT be copied into inbox"
+    );
+    // 校验失败时，子任务不能被误标 done，主任务不能被误关闭，保留可重试状态
+    let task_after_oob = bridge.dl.get_task("T20261218-001").unwrap();
+    assert!(!task_after_oob.closed, "main task must stay open after failed delivery");
+    let sub1 = task_after_oob.subtasks.iter().find(|s| s.id == "T20261218-001-1").unwrap();
+    assert_ne!(sub1.state, "done", "failed delivery must NOT mark subtask done");
+
+    // 1b. 修正 where 为合法产出路径后重试子任务 1 应成功交付并标 done
+    let valid_dir = bridge.dl.work_dir("fish", "20261218").unwrap();
+    std::fs::write(valid_dir.join("result.txt"), "ok-payload").unwrap();
+    let retry_ok: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({
+            "memberId": "fish",
+            "envelope": {
+                "id": "m-deliver-retry-1",
+                "source": "fish",
+                "specversion": "1.0",
+                "type": "task.deliver",
+                "to": ["boss"],
+                "data": {
+                    "task": "T20261218-001-1",
+                    "where": valid_dir.to_string_lossy()
+                }
+            }
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(retry_ok["ok"], true);
+    let task_after_retry = bridge.dl.get_task("T20261218-001").unwrap();
+    assert!(!task_after_retry.closed, "subtask 2 still open so main task stays open");
+    assert_eq!(
+        task_after_retry.subtasks.iter().find(|s| s.id == "T20261218-001-1").unwrap().state,
+        "done"
+    );
+
+    // 2. 子任务 2 无附件交付（不填 where）按原契约直接验收通过并关闭主任务
+    let deliver_no_attach: Value = client
+        .post(format!("{base}/api/message"))
+        .header("x-console-internal", &token)
+        .json(&json!({
+            "memberId": "fish",
+            "envelope": {
+                "id": "m-deliver-no-attach",
+                "source": "fish",
+                "specversion": "1.0",
+                "type": "task.deliver",
+                "to": ["boss"],
+                "data": {
+                    "task": "T20261218-001-2"
+                }
+            }
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(deliver_no_attach["ok"], true);
+    assert_eq!(
+        std::fs::read_to_string(bridge.dl.inbox_dir("T20261218-001").join("result.txt")).unwrap(),
+        "ok-payload"
+    );
+    let task_final = bridge.dl.get_task("T20261218-001").unwrap();
+    assert!(task_final.closed, "main task closes once all subtasks succeed");
+
+    // 2b. 目标边界：非法 main_id 路径穿越被拒且不破坏收件根外既有文件
+    let sentinel = bridge.dl.dirs_root.join("sentinel.txt");
+    std::fs::write(&sentinel, "do-not-touch").unwrap();
+    for bad_id in ["../escape", "..\\escape", "a/b", "..", "."] {
+        assert!(
+            bridge.dl.validated_inbox_dir(bad_id).is_err(),
+            "bad main_id={bad_id} must be rejected"
+        );
+        assert!(
+            bridge.dl.deliver_into_inbox(&valid_dir, bad_id).is_err(),
+            "deliver_into_inbox must reject bad main_id={bad_id}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "do-not-touch");
+
+    // 3. Direct copy_into self-containment loop (dest inside src) MUST fail
+    let loop_src = tmp.path().join("loop_src");
+    std::fs::create_dir_all(&loop_src).unwrap();
+    std::fs::write(loop_src.join("a.txt"), "x").unwrap();
+    let loop_err = OfficeDataLayer::copy_into(&loop_src, &loop_src.join("nested")).unwrap_err();
+    assert_eq!(loop_err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 4. Direct copy_into excessive depth (>32) MUST fail
+    let mut deep = tmp.path().join("deep_root");
+    let deep_root = deep.clone();
+    for i in 0..35 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("leaf.txt"), "leaf").unwrap();
+    let depth_err = OfficeDataLayer::copy_into(&deep_root, &tmp.path().join("deep_out")).unwrap_err();
+    assert_eq!(depth_err.kind(), std::io::ErrorKind::InvalidInput);
+}

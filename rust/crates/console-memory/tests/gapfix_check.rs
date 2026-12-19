@@ -29,12 +29,27 @@ async fn spawn_memory() -> (TempDir, String, MemoryPaths) {
 }
 
 async fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
-    let r = reqwest::Client::new()
+    post_headers(base, path, body, &[]).await
+}
+
+async fn post_headers(base: &str, path: &str, body: Value, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut req = reqwest::Client::new()
         .post(format!("{base}{path}"))
-        .json(&body)
-        .send()
-        .await
-        .expect("请求失败");
+        .json(&body);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = req.send().await.expect("请求失败");
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap_or(json!({})))
+}
+
+async fn get_headers(base: &str, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut req = reqwest::Client::new().get(format!("{base}{path}"));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let r = req.send().await.expect("请求失败");
     let code = r.status().as_u16();
     (code, r.json().await.unwrap_or(json!({})))
 }
@@ -174,17 +189,67 @@ async fn write_by_path_routes_to_items_handover_and_memos() {
         let (pinned, inject): (i64, String) = m.query_row("SELECT pinned, inject_kind FROM items WHERE id=?", [pid], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         assert_eq!((pinned, inject.as_str()), (1, "always"));
     }
-    // dynamic/builtin/agent：topic 校验 + 写进 memos
-    let (code, r) = post(&base, "/write", json!({"path":"dynamic/builtin/agent","text":"这是一条写进我的规矩永久档的内容","topic":"红线","agentId":"fish"})).await;
+    // dynamic/builtin/agent：topic 校验 + 身份绑定 + 写进 memos
+    // 缺身份拒绝（400）
+    let (code, _) = post(&base, "/write", json!({"path":"dynamic/builtin/agent","text":"缺身份不该落库","topic":"红线"})).await;
+    assert_eq!(code, 400);
+    // 跨成员伪造 body.agentId 拒绝（403）
+    let (code, _) = post_headers(
+        &base,
+        "/write",
+        json!({"path":"dynamic/builtin/agent","text":"越权冒充 fish","topic":"红线","agentId":"fish"}),
+        &[("x-mem3-agent", "codex")],
+    )
+    .await;
+    assert_eq!(code, 403);
+    // 带匹配 x-mem3-agent 正常落库
+    let (code, r) = post_headers(
+        &base,
+        "/write",
+        json!({"path":"dynamic/builtin/agent","text":"这是一条写进我的规矩永久档的内容","topic":"红线","agentId":"fish"}),
+        &[("x-mem3-agent", "fish")],
+    )
+    .await;
     assert_eq!(code, 200, "{r}");
     assert_eq!(r["topic"], "红线");
     assert!(r["table"].as_str().unwrap().contains("memos@agents/fish.db"), "{r}");
     // 非法 topic
-    let (code, e) = post(&base, "/write", json!({"path":"dynamic/builtin/agent","text":"topic 不合法的写入测试内容","topic":"随便","agentId":"fish"})).await;
+    let (code, e) = post_headers(
+        &base,
+        "/write",
+        json!({"path":"dynamic/builtin/agent","text":"topic 不合法的写入测试内容","topic":"随便","agentId":"fish"}),
+        &[("x-mem3-agent", "fish")],
+    )
+    .await;
     assert_eq!(code, 400, "{e}");
     assert!(e["error"].as_str().unwrap().contains("不合法"), "{e}");
     // dryRun memos 不落库
-    let (code, r) = post(&base, "/write", json!({"path":"dynamic/builtin/agent","text":"dryRun 的永久档内容不该落库","topic":"做事","agentId":"fish","dryRun":true})).await;
+    let (code, r) = post_headers(
+        &base,
+        "/write",
+        json!({"path":"dynamic/builtin/agent","text":"dryRun 的永久档内容不该落库","topic":"做事","agentId":"fish","dryRun":true}),
+        &[("x-mem3-agent", "fish")],
+    )
+    .await;
     assert_eq!(code, 200);
     assert_eq!(r["dryRun"], true);
+
+    // /get 认 x-mem3-agent 请求头：codex 不带 ?agent= 也不能偷看 fish 的私有条目
+    let (_, priv_res) = post(
+        &base,
+        "/remember",
+        json!({"agent":"fish","text":"fish 的私有工作区条目内容用于测试请求头隔离","category":"方法论","scope":"workspace"}),
+    )
+    .await;
+    let priv_id = priv_res["id"].as_i64().unwrap();
+    let (code, _) = get_headers(&base, &format!("/get?id={priv_id}&domain=memory"), &[("x-mem3-agent", "codex")]).await;
+    assert_eq!(code, 404, "带 x-mem3-agent: codex 不应读到 fish 的私有条目");
+    let (code, _) = get_headers(&base, &format!("/get?id={priv_id}&domain=memory&agent=fish"), &[("x-mem3-agent", "codex")]).await;
+    assert_eq!(code, 404, "x-mem3-agent: codex 不能通过 ?agent=fish 伪造身份");
+    let (code, _) = get_headers(&base, &format!("/get?id={priv_id}&domain=memory"), &[("x-mem3-agent", "fish")]).await;
+    assert_eq!(code, 200);
+
+    // /export 拒绝越界 outDir
+    let (code, _) = post(&base, "/export", json!({"domain":"memory","outDir":"../outside_export"})).await;
+    assert_eq!(code, 403);
 }

@@ -168,12 +168,20 @@ pub fn attach_many(
     let _ = std::fs::create_dir_all(&dir);
 
     if replace {
+        if let Err(e) = db.execute("DELETE FROM attachments WHERE item_id=?", params![item_id]) {
+            return json!({
+                "ok": false,
+                "error": format!("清理旧附件记录失败：{e}"),
+                "dir": dir.to_string_lossy(),
+                "done": [],
+                "skipped": [],
+            });
+        }
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let _ = std::fs::remove_file(e.path());
             }
         }
-        let _ = db.execute("DELETE FROM attachments WHERE item_id=?", params![item_id]);
     }
 
     let mut done: Vec<Value> = Vec::new();

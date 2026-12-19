@@ -1273,17 +1273,23 @@ export function OfficePage({
                                 onClick={async () => {
                                   let filePath = attachedMd?.path;
                                   let fullContent = cleanForBubble;
+                                  let loadFailed = false;
                                   if (filePath) {
                                     const diskContent = await readOfficeMd(filePath);
                                     if (diskContent) fullContent = diskContent;
+                                    else loadFailed = true;
                                   } else {
                                     const persisted = await saveOfficeMd(`msg-${m.seq}.md`, cleanForBubble);
                                     if (persisted) filePath = persisted.path;
                                   }
                                   setMdReader({
                                     title: attachedMd?.name || `msg-${m.seq}.md`,
-                                    subtitle: `${displayName} · ${m.time} · #${m.seq} · ${effectiveCount} 字`,
-                                    content: fullContent,
+                                    subtitle: loadFailed
+                                      ? `${displayName} · ${m.time} · #${m.seq} · 附件读取失败，已回退消息正文`
+                                      : `${displayName} · ${m.time} · #${m.seq} · ${effectiveCount} 字`,
+                                    content: loadFailed
+                                      ? `> ⚠️ 未能读取本地附件（${filePath}），已回退显示消息气泡内容：\n\n${fullContent}`
+                                      : fullContent,
                                     filePath,
                                   });
                                 }}
@@ -1343,7 +1349,12 @@ export function OfficePage({
                                         filePath: ref.path,
                                       });
                                     } else {
-                                      void openExternalPath(ref.path);
+                                      setMdReader({
+                                        title: ref.name,
+                                        subtitle: `${ref.path} · 本地读取失败`,
+                                        content: `> ⚠️ 无法读取文件 \`${ref.path}\`（文件可能已移动、删除或无权限），可尝试外部打开确认。`,
+                                        filePath: ref.path,
+                                      });
                                     }
                                   }}
                                   style={{

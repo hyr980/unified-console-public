@@ -539,14 +539,19 @@ impl OfficeBridge {
             return;
         }
         let exec = msg.get("source").and_then(|v| v.as_str()).unwrap_or("");
-        let where_path = msg.get("data").and_then(|d| d.get("where")).and_then(|v| v.as_str());
+        let where_path = msg
+            .get("data")
+            .and_then(|d| d.get("where"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_explicit_where = where_path.is_some();
         let mut placed = false;
         let mut place_err: Option<String> = None;
-        if let Some(src) = where_path.filter(|s| !s.is_empty()) {
+        if let Some(src) = where_path {
             let src_p = std::path::Path::new(src);
-            if src_p.exists() {
-                let dest = self.dl.inbox_dir(main_id);
-                match OfficeDataLayer::copy_into(src_p, &dest) {
+            if src_p.exists() || std::fs::symlink_metadata(src_p).is_ok() {
+                match self.dl.deliver_into_inbox(src_p, main_id) {
                     Ok(()) => placed = true,
                     Err(e) => place_err = Some(e.to_string()),
                 }
@@ -562,14 +567,25 @@ impl OfficeBridge {
             json!({ "task": sub_id, "note": "收到了" }),
         );
         let lbl = address_label(&self.dl.control_data_root);
+        // 显式指定了 where 但校验或复制失败：只记收件回执，**绝不**标 done 或误关主任务，保留可重试状态。
+        if has_explicit_where && !placed {
+            let err_note = format!(
+                "系统自动判：交付校验/复制失败，任务保持进行中请修正 where 后重试（目标：{}；原因：{}）",
+                where_path.unwrap_or(""),
+                place_err.as_deref().unwrap_or("未知错误")
+            );
+            self.system_append(
+                "task.status",
+                vec![exec.to_string()],
+                None,
+                json!({ "task": sub_id, "state": "working", "note": err_note }),
+            );
+            return;
+        }
         let note = if placed {
             format!("系统自动判：产出已进{lbl}收件目录")
         } else {
-            format!(
-                "系统自动判：验收通过（⚠️ 产出没能复制进{lbl}收件目录 —— 东西在：{}，{lbl}自己去拿；原因：{}）",
-                where_path.unwrap_or("(交付时没填产出目录)"),
-                place_err.as_deref().unwrap_or("交付时没填 where")
-            )
+            format!("系统自动判：验收通过（无附件交付，未填写 where）")
         };
         self.system_append(
             "task.status",
@@ -646,6 +662,19 @@ impl OfficeBridge {
             .collect()
     }
 
+    fn require_boss(member_id: &str, tool: &str) -> Option<Value> {
+        if member_id == "boss" {
+            None
+        } else {
+            Some(json!({
+                "ok": false,
+                "code": "forbidden",
+                "error": format!("权限不足：{tool} 仅限 boss 调用（当前调用者：{member_id}）"),
+                "notify": "该管理操作仅限管理员",
+            }))
+        }
+    }
+
     pub async fn invoke_tool(
         &self,
         member_id: &str,
@@ -705,6 +734,9 @@ impl OfficeBridge {
                 json!({ "ok": true, "data": { "memberId": member_id, "at": Utc::now().to_rfc3339() } })
             }
             "set_mcp_alive_ms" => {
+                if let Some(deny) = Self::require_boss(member_id, tool) {
+                    return Ok(deny);
+                }
                 let ms = args
                     .get("ms")
                     .or_else(|| args.get("mcpAliveMs"))
@@ -761,67 +793,66 @@ impl OfficeBridge {
                 };
                         map.insert(id, card.clone());
                         card
-                    })
-                    .unwrap_or_else(|_| {
-                        // 落盘失败也给调用方一张卡（旧口径：不因为写盘失败把开户整个打回）
-                        MemberCard {
-                            id: member_id.to_string(),
-                            name: member_id.to_string(),
-                            nick: String::new(),
-                            model: String::new(),
-                            host: String::new(),
-                            host_at: String::new(),
-                            host_name: String::new(),
-                            joined_at: String::new(),
-                            folder: String::new(),
-                        }
                     });
-                json!({ "ok": true, "data": { "card": card } })
+                match card {
+                    Ok(card) => json!({ "ok": true, "data": { "card": card } }),
+                    Err(e) => json!({ "ok": false, "error": format!("保存成员册失败: {e}"), "notify": "开户落盘失败" }),
+                }
             }
             "register" => {
                 let store = ControlStore::new(&self.dl.control_data_root);
                 let ctrl_agent = store.get_agent(member_id);
                 let now = Utc::now().to_rfc3339();
-                let mut map = self.dl.load_members();
-                let prev = map.get(member_id).cloned();
                 let host_arg = args.get("host").and_then(|v| v.as_str()).unwrap_or("");
-                let card = MemberCard {
-                    id: member_id.to_string(),
-                    name: ctrl_agent
-                        .as_ref()
-                        .map(|a| if a.nick.is_empty() { a.id.clone() } else { a.nick.clone() })
-                        .unwrap_or_else(|| prev.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
-                    nick: ctrl_agent
-                        .as_ref()
-                        .map(|a| a.nick.clone())
-                        .unwrap_or_else(|| prev.as_ref().map(|p| p.nick.clone()).unwrap_or_default()),
-                    model: ctrl_agent
-                        .as_ref()
-                        .map(|a| a.model.clone())
-                        .unwrap_or_else(|| prev.as_ref().map(|p| p.model.clone()).unwrap_or_default()),
-                    host: if !host_arg.is_empty() {
-                        host_arg.to_string()
-                    } else {
-                        prev.as_ref().map(|p| p.host.clone()).unwrap_or_default()
-                    },
-                    host_at: if !host_arg.is_empty() {
-                        now.clone()
-                    } else {
-                        prev.as_ref().map(|p| p.host_at.clone()).unwrap_or_default()
-                    },
-                    host_name: ctrl_agent
-                        .as_ref()
-                        .map(|a| a.host_name.clone())
-                        .unwrap_or_default(),
-                    joined_at: prev
-                        .as_ref()
-                        .map(|p| p.joined_at.clone())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(now),
-                    folder: prev.as_ref().map(|p| p.folder.clone()).unwrap_or_default(),
+                let card = match self.dl.update_members(|map| {
+                    let prev = map.get(member_id).cloned();
+                    let card = MemberCard {
+                        id: member_id.to_string(),
+                        name: ctrl_agent
+                            .as_ref()
+                            .map(|a| if a.nick.is_empty() { a.id.clone() } else { a.nick.clone() })
+                            .unwrap_or_else(|| prev.as_ref().map(|p| p.name.clone()).unwrap_or_default()),
+                        nick: ctrl_agent
+                            .as_ref()
+                            .map(|a| a.nick.clone())
+                            .unwrap_or_else(|| prev.as_ref().map(|p| p.nick.clone()).unwrap_or_default()),
+                        model: ctrl_agent
+                            .as_ref()
+                            .map(|a| a.model.clone())
+                            .unwrap_or_else(|| prev.as_ref().map(|p| p.model.clone()).unwrap_or_default()),
+                        host: if !host_arg.is_empty() {
+                            host_arg.to_string()
+                        } else {
+                            prev.as_ref().map(|p| p.host.clone()).unwrap_or_default()
+                        },
+                        host_at: if !host_arg.is_empty() {
+                            now.clone()
+                        } else {
+                            prev.as_ref().map(|p| p.host_at.clone()).unwrap_or_default()
+                        },
+                        host_name: ctrl_agent
+                            .as_ref()
+                            .map(|a| a.host_name.clone())
+                            .unwrap_or_default(),
+                        joined_at: prev
+                            .as_ref()
+                            .map(|p| p.joined_at.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(now),
+                        folder: prev.as_ref().map(|p| p.folder.clone()).unwrap_or_default(),
+                    };
+                    map.insert(member_id.to_string(), card.clone());
+                    card
+                }) {
+                    Ok(card) => card,
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("保存成员册失败: {e}"),
+                            "notify": "注册落盘失败",
+                        }));
+                    }
                 };
-                map.insert(member_id.to_string(), card.clone());
-                let _ = self.dl.save_members(&map);
                 if let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) {
                     if !sid.is_empty() {
                         self.state
@@ -998,10 +1029,10 @@ impl OfficeBridge {
             "over" => {
                 let main_id = args.get("task").or_else(|| args.get("taskId")).and_then(|v| v.as_str()).unwrap_or("");
                 match check_over(&self.dl, main_id, member_id) {
-                    Ok(_) => {
-                        let _ = self.dl.close_task(main_id);
-                        json!({ "ok": true, "data": { "task": main_id, "closed": true } })
-                    }
+                    Ok(_) => match self.dl.close_task(main_id) {
+                        Ok(_) => json!({ "ok": true, "data": { "task": main_id, "closed": true } }),
+                        Err(e) => json!({ "ok": false, "error": format!("关闭主任务落盘失败: {e}"), "notify": "结案落盘失败" }),
+                    },
                     Err(e) => e,
                 }
             }
@@ -1011,116 +1042,105 @@ impl OfficeBridge {
                 if sub_id.is_empty() {
                     json!({ "ok": false, "error": "缺 task", "notify": "缺少子任务 id" })
                 } else {
-                    let _ = self.dl.set_subtask_state(sub_id, "blocked", Some(reason));
-                    json!({ "ok": true, "data": { "task": sub_id, "state": "blocked", "reason": reason } })
+                    match self.dl.set_subtask_state(sub_id, "blocked", Some(reason)) {
+                        Ok(_) => json!({ "ok": true, "data": { "task": sub_id, "state": "blocked", "reason": reason } }),
+                        Err(e) => json!({ "ok": false, "error": format!("更新子任务状态失败: {e}"), "notify": "拒收状态落盘失败" }),
+                    }
                 }
             }
             "reassign" => {
-                // ⚠️⚠️ 2026-12-06 重写（复审发现，缺陷 D1–D6：改派语义整体走样）。
-                //
-                //    旧 Node 的 `assignRetry`（`backend/office/timeout.js`）有**五道校验**，
-                //    并且是「**新起一件**」而不是「就地改写旧件」：
-                //      ① 子任务不存在 ⇒ 拒
-                //      ② `state == done` ⇒ 拒（重派只补没完成的那份）
-                //      ③ 目标在 `tried` 里 ⇒ 拒（重派必须换人）
-                //      ④ `opts.by` 不是派发者 ⇒ 拒
-                //      ⑤ `to == 派发者` ⇒ 判 `selfDo`，**不进任务表、不派消息**
-                //      ⑥ 目标手上已有「已交付等验收」的件 ⇒ 拒
-                //    新子任务 id = `<主任务>-<现存最大序号+1>`，**旧 id 一律不复用**。
-                //    消息 id 固定 `reassign-<旧subId>`（稳定，重发不换 id）。
-                //
-                //    Rust 原实现全都缺：就地改 `st.to`、不看状态、不验派发者、不判 selfDo、
-                //    消息 id 带毫秒戳（每次重发都是新 id ⇒ 防不住重发）。
                 let sub_id = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
                 let to = args.get("to").and_then(|v| v.as_str()).unwrap_or("");
                 if sub_id.is_empty() || to.is_empty() {
                     return Ok(json!({ "ok": false, "error": "task 与 to 必填", "notify": "参数不完整" }));
                 }
-                let mut tasks = self.dl.list_tasks();
-
-                // 找到子任务所在的主任务，并取出该子任务的现状
-                let mut hit: Option<(usize, usize, String, Vec<String>, String)> = None;
-                for (ti, t) in tasks.iter().enumerate() {
-                    for (si, st) in t.subtasks.iter().enumerate() {
-                        if st.id == sub_id {
-                            // 派发者 = 主任务的 `assigner` 字段
-                            let assigner = t.assigner.clone();
-                            hit = Some((ti, si, assigner, st.tried.clone(), st.state.clone()));
+                let now = Utc::now().to_rfc3339();
+                enum ReassignStep {
+                    Early(Value),
+                    Reassigned { main_id: String, new_sub_id: String, old_desc: String },
+                }
+                let step = match self.dl.update_tasks(|tasks| {
+                    let mut hit: Option<(usize, usize, String, Vec<String>, String)> = None;
+                    for (ti, t) in tasks.iter().enumerate() {
+                        for (si, st) in t.subtasks.iter().enumerate() {
+                            if st.id == sub_id {
+                                let assigner = t.assigner.clone();
+                                hit = Some((ti, si, assigner, st.tried.clone(), st.state.clone()));
+                            }
                         }
                     }
-                }
-                let Some((ti, si, assigner, tried, state)) = hit else {
-                    return Ok(json!({ "ok": false, "error": format!("子任务不存在: {sub_id}"), "notify": format!("子任务不存在: {sub_id}") }));
-                };
-
-                // ② done 的不重派
-                if state == "done" {
-                    let why = format!("done 的子任务不重发（重派只补没完成的那份）: {sub_id}");
-                    return Ok(json!({ "ok": false, "error": why, "notify": why }));
-                }
-                // ③ 必须换人
-                if tried.contains(&to.to_string()) {
-                    let why = format!("重派必须换人：{to} 已经试过（{}），已拒收", tried.join(","));
-                    return Ok(json!({ "ok": false, "error": why, "notify": why }));
-                }
-                // ④ 只能由派发者本人发起
-                if !assigner.is_empty() && member_id != assigner {
-                    let why = format!("换人重派只能由派发者发起（{sub_id} 不是 {assigner} 派的那批，是 {member_id} 在调），已拒收");
-                    return Ok(json!({ "ok": false, "error": why, "notify": why }));
-                }
-                // ⑤ 派给派发者本人 ⇒ selfDo，不动任务表、不派消息
-                if to == assigner && !assigner.is_empty() {
-                    let _ = self.dl.save_tasks(&tasks);
-                    return Ok(json!({
-                        "ok": true,
-                        "data": { "selfDo": true, "reason": "无人可换，派发者自己干（服务端之外）", "assigner": assigner }
-                    }));
-                }
-                // ⑥ 目标手上有「已交付、等验收」的件 ⇒ 拒
-                {
+                    let Some((ti, si, assigner, tried, state)) = hit else {
+                        return (false, ReassignStep::Early(json!({ "ok": false, "error": format!("子任务不存在: {sub_id}"), "notify": format!("子任务不存在: {sub_id}") })));
+                    };
+                    if state == "done" {
+                        let why = format!("done 的子任务不重发（重派只补没完成的那份）: {sub_id}");
+                        return (false, ReassignStep::Early(json!({ "ok": false, "error": why, "notify": why })));
+                    }
+                    if tried.contains(&to.to_string()) {
+                        let why = format!("重派必须换人：{to} 已经试过（{}），已拒收", tried.join(","));
+                        return (false, ReassignStep::Early(json!({ "ok": false, "error": why, "notify": why })));
+                    }
+                    if !assigner.is_empty() && member_id != assigner {
+                        let why = format!("换人重派只能由派发者发起（{sub_id} 不是 {assigner} 派的那批，是 {member_id} 在调），已拒收");
+                        return (false, ReassignStep::Early(json!({ "ok": false, "error": why, "notify": why })));
+                    }
+                    if to == assigner && !assigner.is_empty() {
+                        return (false, ReassignStep::Early(json!({
+                            "ok": true,
+                            "data": { "selfDo": true, "reason": "无人可换，派发者自己干（服务端之外）", "assigner": assigner }
+                        })));
+                    }
                     let busy = tasks.iter().any(|t| {
                         t.subtasks.iter().any(|s| s.to == to && s.state == "delivered")
                     });
                     if busy {
                         let why = format!("重派目标 {to} 手上有「已交付、等验收」的任务，不能派新任务，已拒收");
-                        return Ok(json!({ "ok": false, "error": why, "notify": why }));
+                        return (false, ReassignStep::Early(json!({ "ok": false, "error": why, "notify": why })));
                     }
-                }
 
-                // ── 通过校验：**新起一件**（旧件保留、改成 cancelled），不复用旧 id ──
-                let main_id = tasks[ti].id.clone();
-                let old_desc = tasks[ti].subtasks[si].desc.clone();
-                let mut max_no = 0u32;
-                for s in &tasks[ti].subtasks {
-                    if let Some(rest) = s.id.strip_prefix(&format!("{main_id}-")) {
-                        if let Ok(n) = rest.parse::<u32>() {
-                            if n > max_no { max_no = n; }
+                    let main_id = tasks[ti].id.clone();
+                    let old_desc = tasks[ti].subtasks[si].desc.clone();
+                    let mut max_no = 0u32;
+                    for s in &tasks[ti].subtasks {
+                        if let Some(rest) = s.id.strip_prefix(&format!("{main_id}-")) {
+                            if let Ok(n) = rest.parse::<u32>() {
+                                if n > max_no { max_no = n; }
+                            }
                         }
                     }
-                }
-                let new_sub_id = format!("{main_id}-{}", max_no + 1);
-                let now = Utc::now().to_rfc3339();
-
-                // 旧件：记下 tried 并标 cancelled（旧 id 不复用，但状态要如实）
-                {
-                    let st = &mut tasks[ti].subtasks[si];
-                    if !st.tried.contains(&st.to) {
-                        st.tried.push(st.to.clone());
+                    let new_sub_id = format!("{main_id}-{}", max_no + 1);
+                    {
+                        let st = &mut tasks[ti].subtasks[si];
+                        if !st.tried.contains(&st.to) {
+                            st.tried.push(st.to.clone());
+                        }
+                        st.tried.push(to.to_string());
+                        st.state = "cancelled".to_string();
+                        st.updated_at = now.clone();
                     }
-                    st.tried.push(to.to_string());
-                    st.state = "cancelled".to_string();
-                    st.updated_at = now.clone();
-                }
-                // 新件：挂在目标名下
-                {
-                    let mut newst = tasks[ti].subtasks[si].clone();
-                    newst.id = new_sub_id.clone();
-                    newst.to = to.to_string();
-                    newst.state = "assigned".to_string();
-                    newst.updated_at = now.clone();
-                    tasks[ti].subtasks.push(newst);
-                }
-                let _ = self.dl.save_tasks(&tasks);
+                    {
+                        let mut newst = tasks[ti].subtasks[si].clone();
+                        newst.id = new_sub_id.clone();
+                        newst.to = to.to_string();
+                        newst.state = "assigned".to_string();
+                        newst.updated_at = now.clone();
+                        tasks[ti].subtasks.push(newst);
+                    }
+                    (true, ReassignStep::Reassigned { main_id, new_sub_id, old_desc })
+                }) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("保存改派任务失败: {e}"),
+                            "notify": "改派落盘失败",
+                        }));
+                    }
+                };
+                let (main_id, new_sub_id, old_desc) = match step {
+                    ReassignStep::Early(resp) => return Ok(resp),
+                    ReassignStep::Reassigned { main_id, new_sub_id, old_desc } => (main_id, new_sub_id, old_desc),
+                };
 
                 // 派发消息：id **稳定**（`reassign-<旧subId>`），重发不换 id
                 let assign_env = json!({
@@ -1154,12 +1174,36 @@ impl OfficeBridge {
                 })
             }
             "ack_refuse_dead" => {
-                let sub_id = args.get("task").and_then(|v| v.as_str()).unwrap_or("");
-                let _ = self.dl.set_subtask_state(sub_id, "cancelled", Some("无可用执行者，已取消"));
-                json!({ "ok": true, "data": { "task": sub_id, "state": "cancelled" } })
+                if let Some(deny) = Self::require_boss(member_id, tool) {
+                    return Ok(deny);
+                }
+                let sub_id = args
+                    .get("task")
+                    .or_else(|| args.get("subId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match self.dl.set_subtask_state(sub_id, "cancelled", Some("无可用执行者，已取消")) {
+                    Ok(_) => json!({ "ok": true, "data": { "task": sub_id, "state": "cancelled" } }),
+                    Err(e) => json!({ "ok": false, "error": format!("取消子任务落盘失败: {e}"), "notify": "取消落盘失败" }),
+                }
             }
             "kick_member" => {
-                let target = args.get("memberId").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(deny) = Self::require_boss(member_id, tool) {
+                    return Ok(deny);
+                }
+                let target = args
+                    .get("memberId")
+                    .or_else(|| args.get("target"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if target.is_empty() || target == "boss" {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("非法的踢出目标：{target}"),
+                        "notify": "目标成员不合法",
+                    }));
+                }
                 let mut g = self.state.lock().unwrap();
                 g.presence.insert(target.to_string(), "offline".to_string());
                 g.offline_reason.insert(target.to_string(), "kick".to_string());
@@ -1167,17 +1211,42 @@ impl OfficeBridge {
                 json!({ "ok": true, "data": { "memberId": target, "kicked": true } })
             }
             "call_online" => {
-                let target = args.get("memberId").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(deny) = Self::require_boss(member_id, tool) {
+                    return Ok(deny);
+                }
+                let target = args
+                    .get("memberId")
+                    .or_else(|| args.get("target"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 json!({ "ok": true, "data": { "memberId": target, "called": true } })
             }
             "set_busy" => {
-                let target = args.get("memberId").and_then(|v| v.as_str()).unwrap_or(member_id);
+                let target = args
+                    .get("memberId")
+                    .or_else(|| args.get("target"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(member_id);
+                if target != member_id {
+                    if let Some(deny) = Self::require_boss(member_id, tool) {
+                        return Ok(deny);
+                    }
+                }
                 let busy = args.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
                 self.state.lock().unwrap().busy.insert(target.to_string(), busy);
                 json!({ "ok": true, "data": { "memberId": target, "busy": busy } })
             }
             "set_debug" => {
-                let on = args.get("on").or_else(|| args.get("debug")).and_then(|v| v.as_bool()).unwrap_or(false);
+                if let Some(deny) = Self::require_boss(member_id, tool) {
+                    return Ok(deny);
+                }
+                let on = args
+                    .get("on")
+                    .or_else(|| args.get("debug"))
+                    .or_else(|| args.get("enabled"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 self.state.lock().unwrap().debug_bypass = on;
                 json!({ "ok": true, "data": { "debug": on } })
             }
@@ -1193,13 +1262,20 @@ impl OfficeBridge {
                 //      与 `console_shared::address::address_label` 的查找顺序一致。
                 let addr_file = self.dl.control_data_root.join("office").join("address.json");
                 if let Some(term) = args.get("term").and_then(|v| v.as_str()) {
+                    if let Some(deny) = Self::require_boss(member_id, tool) {
+                        return Ok(deny);
+                    }
                     match normalize_term(term) {
                         Some(norm) => {
                             if let Some(parent) = addr_file.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                                if let Err(e) = std::fs::create_dir_all(parent) {
+                                    return Ok(json!({ "ok": false, "error": format!("创建称呼目录失败: {e}"), "notify": "称呼落盘失败" }));
+                                }
                             }
-                            let _ = write_json_atomic(&addr_file, &json!({ "term": norm }));
-                            json!({ "ok": true, "data": { "term": norm } })
+                            match write_json_atomic(&addr_file, &json!({ "term": norm })) {
+                                Ok(()) => json!({ "ok": true, "data": { "term": norm } }),
+                                Err(e) => json!({ "ok": false, "error": format!("保存称呼失败: {e}"), "notify": "称呼落盘失败" }),
+                            }
                         }
                         None => json!({ "ok": false, "error": "称呼不合法（1~16 字，不含换行或制表符）", "notify": "称呼不合法" }),
                     }
@@ -1208,7 +1284,17 @@ impl OfficeBridge {
                 }
             }
             "connect_member" => {
-                let target = args.get("memberId").and_then(|v| v.as_str()).unwrap_or(member_id);
+                let target = args
+                    .get("memberId")
+                    .or_else(|| args.get("target"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(member_id);
+                if target != member_id {
+                    if let Some(deny) = Self::require_boss(member_id, tool) {
+                        return Ok(deny);
+                    }
+                }
                 let on = args.get("connected").and_then(|v| v.as_bool()).unwrap_or(true);
                 let mut g = self.state.lock().unwrap();
                 if on {
@@ -1368,12 +1454,14 @@ impl OfficeBridge {
             "set_my_folder" => {
                 let folder = args.get("folder").and_then(|v| v.as_str()).unwrap_or("");
                 // ⚠️ 2026-12-06：同样收进 `update_members`（锁内读改写）
-                let _ = self.dl.update_members(|map| {
+                match self.dl.update_members(|map| {
                     if let Some(card) = map.get_mut(member_id) {
                         card.folder = folder.to_string();
                     }
-                });
-                json!({ "ok": true, "data": { "memberId": member_id, "folder": folder } })
+                }) {
+                    Ok(_) => json!({ "ok": true, "data": { "memberId": member_id, "folder": folder } }),
+                    Err(e) => json!({ "ok": false, "error": format!("保存个人目录失败: {e}") }),
+                }
             }
             "open_folder" | "pick_folder" => {
                 json!({ "ok": true, "data": { "path": args.get("path").and_then(|v| v.as_str()).unwrap_or("") } })

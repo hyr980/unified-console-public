@@ -115,7 +115,7 @@ New-Item -ItemType Directory -Path $binTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $dataTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $modelsTarget -Force | Out-Null
 
-foreach ($f in Get-ChildItem -File -Path $BinDir -Filter 'console-*.exe') {
+foreach ($f in Get-ChildItem -File -Path $BinDir -Filter 'console-*.exe' | Where-Object { $_.Name -ne 'console-douyin.exe' }) {
   Copy-Item $f.FullName (Join-Path $binTarget $f.Name) -Force
 }
 Copy-Item $DesktopExe (Join-Path $OutDir 'UC.exe') -Force

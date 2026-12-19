@@ -29,6 +29,7 @@ export function GitHubSearchPanel({
   const [searching, setSearching] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const searchSeqRef = useRef(0);
+  const mineSeqRef = useRef(0);
 
   const remoteAvailable = status?.loggedIn === true && status?.online === true;
 
@@ -45,11 +46,13 @@ export function GitHubSearchPanel({
   }, [open, onClose]);
 
   const loadMine = useCallback(async () => {
+    const seq = ++mineSeqRef.current;
     if (!remoteAvailable) {
       setMine([]);
       return;
     }
     const r = await fetchGitHubRepos(50);
+    if (seq !== mineSeqRef.current) return;
     if (!r.ok || !r.repos) {
       setErr(r.error ?? '读远端仓库失败');
       return;
@@ -60,6 +63,10 @@ export function GitHubSearchPanel({
 
   useEffect(() => {
     if (open) void loadMine();
+    else mineSeqRef.current += 1;
+    return () => {
+      mineSeqRef.current += 1;
+    };
   }, [open, loadMine]);
 
   const runSearch = useCallback(async () => {

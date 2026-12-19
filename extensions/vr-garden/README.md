@@ -6,9 +6,9 @@
 
 ## 语音寻址与模型许可
 
-玩家在句首喊成员昵称时，MiniRBT 可根据前 16 个字符和当前成员卡显示名判断在叫谁。换名后无需为每个昵称重新训练。模型只处理玩家语音，角色之间仍按指定 ID 传递消息。重名无法区分、没有明确目标或模型不可用时，系统沿用注视和近期对话等上下文选择受话人。听觉范围仍然有效。
+玩家在句首喊成员昵称时，MiniRBT 可根据前 16 个字符和当前成员卡显示名判断在叫谁。换名后无需为每个昵称重新训练。模型只处理玩家语音，角色之间仍按指定 ID 传递消息。仅唤醒明确点名且可听的成员。重名不选，空目标不回退。模型不可用时使用本地点名规则。
 
-当前仓库默认关闭此功能（`GARDEN_ADDRESSEE_ONNX=0`）。模型权重单独提供，克隆仓库不会自动安装。启用方法、v6 文件校验值和目录见 [Worker 说明](workers/README.md)。为兼容现有安装，目录名仍为 `minirbt_addressee_v3`。请按配置与校验值确认版本，替换三份运行文件后重启语音输入进程。
+当前仓库默认关闭此功能（`GARDEN_ADDRESSEE_ONNX=0`）。模型权重单独提供，克隆仓库不会自动安装。启用方法、v11 文件校验值和目录见 [Worker 说明](workers/README.md)。请将三份运行文件放入独立目录 `minirbt_addressee_v11`，重启语音输入进程后生效。
 
 ### 模型来源与分发
 
@@ -89,7 +89,7 @@ Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
 | `wakeDedupe` | true | 按场景+原始录音 ID+目标原子去重 |
 | `timelineTrace` | true | 记录全链路耗时时间线 |
 | `steerBusy` | 生产 true | 忙会话必须同轮插话，禁止排队降级 |
-| `addressedRouting` | true | 本地规则：点名/群呼/未点名按注视→近期→最近空闲选人 |
+| `addressedRouting` | true | 本地规则：只接受明确点名，不按群体称谓或注视选人 |
 
 忙时门在 `src/wake_bridge.rs::garden_busy_gate`：唤醒前带内部凭条问宿主 `/console/status` 的 `gardenSteerSupported` / `activeTurn` / `gardenSameTurnHook`。支持插话且忙→同轮 steer；支持插话但空闲→正常唤醒；忙且不支持→`busy-no-steer` 不投；状态不明/缺字段→`busy-state-unknown` 不投；均不写队列、不事后补发。回执 `deliveryMode` 必须属于 `steer` / `same-turn-hook` / `nudge-new-turn` / `idle-queue-start`，忙时只认前两者，否则 `delivery-mode-busy-mismatch`。详见主仓 [VR 花园扩展说明](../../docs/VR花园扩展说明.md) 第 3.5 节。
 

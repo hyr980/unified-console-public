@@ -103,7 +103,7 @@ pub struct DeliverySummary {
     pub all_execute: bool,
     /// 语音情绪（来自 emotion2vec+ Base ONNX；缺失为 None，绝不阻断投递）。
     pub emotion: Option<VoiceEmotion>,
-    /// 本次发言是否实际调用了 MiniRBT v3 受话人模型。
+    /// 本次发言是否实际调用了 MiniRBT v11 受话人模型。
     pub model_invoked: bool,
     /// 受话人模型返回的原始目标 ID 列表（未调用时为 None）。
     pub model_targets: Option<Vec<String>>,
@@ -137,7 +137,7 @@ impl DeliverySummary {
 pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> DeliverySummary {
     let opt = st.link_opt();
 
-    // 2026-12-18：玩家语音在锁外读取 UC 成员卡正式名，完成 MiniRBT v3 受话人判定与安全回退（避免持 scenes 锁跨 .await）。
+    // 2026-12-18：玩家语音在锁外读取 UC 成员卡正式名，完成 MiniRBT v11 受话人判定与安全回退（避免持 scenes 锁跨 .await）。
     // Agent 间 @ ID（input.is_ai()）绝不进受话人模型。
     struct ModelTrace {
         invoked: bool,
@@ -154,7 +154,16 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
 
     let precomputed_decision: Option<crate::address::Decision> =
         if !input.is_ai() && opt.player_only_wake && opt.addressed_routing {
-            let agents_map = st.control.load_agents();
+            let debug_override = st
+                .debug_agents
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            let agents_map = if debug_override.is_none() {
+                Some(st.control.load_agents())
+            } else {
+                None
+            };
             let (present_ids, audible_ids, idle_order, recent_for_decision) = {
                 let scenes = st.scenes.lock().expect("scenes 锁");
                 if let Some(rt) = scenes.get(&input.scene_run_id) {
@@ -228,10 +237,13 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             let members: Vec<crate::address::MemberCard> = present_ids
                 .iter()
                 .map(|id| {
-                    let nick = agents_map
-                        .get(id)
-                        .map(|a| a.nick.as_str())
-                        .unwrap_or(id.as_str());
+                    let nick = if let Some(ref ov) = debug_override {
+                        ov.get(id).map(String::as_str).unwrap_or(id.as_str())
+                    } else if let Some(ref am) = agents_map {
+                        am.get(id).map(|a| a.nick.as_str()).unwrap_or(id.as_str())
+                    } else {
+                        id.as_str()
+                    };
                     crate::address::MemberCard::new(id, nick)
                 })
                 .collect();
@@ -246,8 +258,8 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                 &idle_order,
             );
 
-            // MiniRBT v3（CPU INT8，约 3ms）：对所有有可听成员的玩家发言尝试调用，
-            // 空结果回退注视/近期/空闲上下文路由；禁用或异常时保持原规则/上下文路由不动。
+            // MiniRBT v11（CPU INT8，约 3ms）：对所有有可听成员的玩家发言尝试调用，
+            // 空结果不唤醒。禁用或异常时仅使用明确点名规则。
             if !audible_ids.is_empty() && st.switches_now().speech_input {
                 if let Some(adapter) = st.adapter.as_ref() {
                     let req = crate::models::AddresseeRequest {
@@ -268,43 +280,13 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                         if !res.fallback {
                             model_trace.invoked = true;
                             model_trace.targets = Some(res.targets.clone());
-                            model_trace.all_execute = Some(res.all_execute);
+                            model_trace.all_execute = Some(false);
                             model_trace.reason = Some(res.reason.clone());
-                            if res.targets.is_empty() {
-                                let ctx = crate::address::fallback_context_target(
-                                    &audible_ids,
-                                    input.gaze.as_deref(),
-                                    recent_for_decision.as_deref(),
-                                    &idle_order,
-                                );
-                                decision.targets = ctx.targets;
-                                decision.all_execute = false;
-                                decision.reason = format!(
-                                    "受话人 MiniRBT v3（{}ms，{}）空结果回退上下文：{}",
-                                    res.elapsed_ms, res.reason, ctx.reason
-                                );
-                            } else {
-                                let filtered: Vec<String> = res
-                                    .targets
-                                    .into_iter()
-                                    .filter(|id| audible_ids.contains(id))
-                                    .collect();
-                                if filtered.is_empty() {
-                                    decision.targets = Vec::new();
-                                    decision.all_execute = false;
-                                    decision.reason = format!(
-                                        "受话人 MiniRBT v3（{}ms）目标不在 5 米听觉范围内：{}",
-                                        res.elapsed_ms, res.reason
-                                    );
-                                } else {
-                                    decision.targets = filtered;
-                                    decision.all_execute = res.all_execute;
-                                    decision.reason = format!(
-                                        "受话人 MiniRBT v3（{}ms）：{}",
-                                        res.elapsed_ms, res.reason
-                                    );
-                                }
-                            }
+                            decision.targets = res.targets.into_iter()
+                                .filter(|id| audible_ids.contains(id))
+                                .collect();
+                            decision.all_execute = false;
+                            decision.reason = format!("受话人 MiniRBT v11（{}ms）：{}", res.elapsed_ms, res.reason);
                         } else {
                             model_trace.reason = Some(res.reason);
                         }
@@ -700,6 +682,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             "targets": summary.targets,
             "modelInvoked": summary.model_invoked,
             "modelTargets": summary.model_targets,
+            "allExecute": summary.all_execute,
             "modelAllExecute": summary.model_all_execute,
             "modelReason": summary.model_reason,
             "historyOnly": summary.history_only,

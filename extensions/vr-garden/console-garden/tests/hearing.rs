@@ -74,7 +74,7 @@ async fn within_five_metres_receives_the_verbatim_text() {
     let (status, v) = post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "text": "这朵花该浇水了", "position": [0.0, 0.0] }),
+        json!({ "text": "near，这朵花该浇水了", "position": [0.0, 0.0] }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -313,7 +313,7 @@ async fn height_does_not_matter() {
     let v = post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "text": "听得见吗", "position": [0.0, 0.0] }),
+        json!({ "text": "high，听得见吗", "position": [0.0, 0.0] }),
     )
     .await
     .1;
@@ -381,7 +381,7 @@ async fn heard_but_unbound_is_recorded_as_silent() {
     let v = post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "text": "有人吗", "position": [0.0, 0.0] }),
+        json!({ "text": "lonely，有人吗", "position": [0.0, 0.0] }),
     )
     .await
     .1;

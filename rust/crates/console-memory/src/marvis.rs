@@ -432,6 +432,20 @@ pub fn queue_status(root: &Path) -> Value {
 /// ⚠️ 只认 `<batch>.jsonl`，按顺序试 `outbox` 然后 `done`。
 ///    空行过滤掉（`filter(l => l.trim())`），解析失败的行**丢掉**保留其余（`filter(Boolean)`）。
 pub fn read_result(root: &Path, batch: &str) -> Value {
+    let valid_batch = !batch.is_empty()
+        && batch != "."
+        && batch != ".."
+        && !batch.contains("..")
+        && batch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid_batch {
+        return json!({
+            "ok": false,
+            "batch": batch,
+            "error": "batch 名不合法",
+        });
+    }
     for d in ["outbox", "done"] {
         let p = root.join(d).join(format!("{batch}.jsonl"));
         if !p.exists() {
@@ -463,6 +477,16 @@ mod tests {
     use crate::db::open_sqlite;
     use rusqlite::params;
     use tempfile::TempDir;
+
+    #[test]
+    fn 读结果拒绝路径穿越() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("secret.jsonl"), "{\"k\":1}\n").unwrap();
+        for bad in ["../secret", "..\\secret", "a/b", "..", "."] {
+            let r = read_result(tmp.path(), bad);
+            assert_eq!(r["ok"], false, "应拒绝非法 batch={bad}: {r}");
+        }
+    }
 
     fn seed(db: &Connection) {
         // 命中：带 markdown 壳

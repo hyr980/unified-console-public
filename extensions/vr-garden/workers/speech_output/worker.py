@@ -27,6 +27,7 @@
 日志一律走 stderr；stdout 只写协议帧。
 """
 
+import concurrent.futures
 import io
 import os
 import sys
@@ -70,15 +71,17 @@ class TtsWorker:
         # 以前只有一个 self.load_error，任一车道加载失败都会把它写死，导致后续所有
         # _ensure_shared_codec 调用直接返回那个错误、另一条健康车道也永远拉不起来。
         self.codec_error = None
+        self.codec_error_at = 0.0
         self.lane_errors = {}       # lane -> 最近一次加载失败原因
 
     # ── 加载 ────────────────────────────────────────────────────────────
     def _ensure_shared_codec(self):
-        """加载唯一一份 Audio-Tokenizer（并发下两套生成核共用）。"""
+        """加载唯一一份 Audio-Tokenizer（并发下两套生成核共用；短暂故障 5s 后允许重试恢复）。"""
         if self._codec is not None:
             return self._codec, None
-        if self.codec_error is not None:
+        if self.codec_error is not None and (time.time() - self.codec_error_at) < 5.0:
             return None, self.codec_error
+        self.codec_error = None
         try:
             from moss_tts_engine import MossCodec
 
@@ -88,10 +91,13 @@ class TtsWorker:
             t0 = time.time()
             codec = MossCodec(self.codec_dir, threads=self.threads, log=log)
             self._codec = codec
+            self.codec_error = None
+            self.codec_error_at = 0.0
             log(f"shared codec ready in {time.time() - t0:.2f}s (models={self.models_root}, threads={self.threads})")
             return codec, None
         except Exception as e:
             self.codec_error = f"{type(e).__name__}: {e}"
+            self.codec_error_at = time.time()
             log("codec load failed: " + traceback.format_exc())
             return None, self.codec_error
 
@@ -218,25 +224,27 @@ def main():
         except Exception as e:
             log(f"write_frame fatal: {e}")
 
-    # 主线程读帧；每个请求交给独立线程（threading.Thread）执行，按 lane 锁并行。
+    # 主线程读帧；合成请求交给有界线程池执行，按 lane 锁并行，避免请求积压时无限建线程。
     # 单线程读 + 多线程写：stdout 由 write_lock 串行化，帧不会交错。
-    while True:
-        try:
-            header, payload = read_frame(stdin)
-        except Exception as e:
-            log(f"read_frame fatal: {e}")
-            break
-        if header is None:
-            log("stdin EOF, exiting")
-            break
-        # ping / status 走同步（不占 lane 线程），保证探活快速返回。
-        if header.get("op") in ("ping", "status"):
-            run_job(header, payload)
-            continue
-        t = threading.Thread(target=run_job, args=(header, payload), daemon=True)
-        t.start()
-        # 不 join：不同 lane 的线程并行跑；同一 lane 由 lane_lock 串行。
-        # 记下线程，退出时尽量收尾（EOF 时进程即将退出）。
+    max_workers = max(2, worker.lanes * 2)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="tts-lane")
+    try:
+        while True:
+            try:
+                header, payload = read_frame(stdin)
+            except Exception as e:
+                log(f"read_frame fatal: {e}")
+                break
+            if header is None:
+                log("stdin EOF, exiting")
+                break
+            # ping / status 走同步（不占 lane 线程），保证探活快速返回。
+            if header.get("op") in ("ping", "status"):
+                run_job(header, payload)
+                continue
+            pool.submit(run_job, header, payload)
+    finally:
+        pool.shutdown(wait=False)
 
 
 if __name__ == "__main__":

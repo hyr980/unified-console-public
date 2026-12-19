@@ -98,8 +98,8 @@ if (!existsSync(manifestPath)) {
       else actual.push(relative(stage, p).split(sep).join('/'));
     }
   })(stage);
-  // 这份 manifest 只校验第三方 Git/gh；本项目的后端由安装打包脚本从当前源码编出。
-  const backends = new Set(['supervisor', 'mcp', 'office', 'memory', 'git', 'bili', 'douyin']
+  // 这份 manifest 只校验第三方 Git/gh；本项目的默认后端由安装打包脚本从当前源码编出（不含 console-douyin）。
+  const backends = new Set(['supervisor', 'mcp', 'office', 'memory', 'git', 'bili']
     .map((name) => 'console-' + name + '.exe'));
   const extra = actual.filter((p) => p !== 'manifest.json' && !recorded.has(p) && !backends.has(p));
   if (extra.length > 0) fail(`暂存目录里有 manifest 没记的文件：${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ' …' : ''}`);

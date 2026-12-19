@@ -192,8 +192,12 @@ impl Bm25 {
         let mut acc: HashMap<i64, f64> = HashMap::new();
         for term in terms.iter() {
             let Some(by_field) = self.index.get(term) else { continue };
-            // `matchingFields = fieldTermFreqs.size`（这个 term 出现在几个字段里）
-            let matching_fields = by_field.len() as f64;
+            // `doc_freq`：该 term 命中的去重文档数（修正原先错用字段数 `by_field.len()` 导致 IDF 失真）
+            let mut matching_doc_ids: HashSet<i64> = HashSet::new();
+            for docs in by_field.values() {
+                matching_doc_ids.extend(docs.keys().copied());
+            }
+            let doc_freq = matching_doc_ids.len() as f64;
             for (field_id, docs) in by_field.iter() {
                 let boost = match *field_id {
                     0 => BOOST_TITLE,
@@ -215,7 +219,7 @@ impl Bm25 {
                         .find(|d| d.id == *id)
                         .map(|d| d.lens[*field_id])
                         .unwrap_or(0.0);
-                    let raw = bm25_score(*tf, matching_fields, self.n_docs, fl, avg);
+                    let raw = bm25_score(*tf, doc_freq, self.n_docs, fl, avg);
                     *acc.entry(*id).or_insert(0.0) += boost * raw;
                 }
             }
@@ -499,7 +503,7 @@ fn search_bm25_route(
         }
         let mut merged: Vec<(i64, f64)> = acc.into_iter().collect();
         merged.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        hits = merged.into_iter().map(|(id, _)| (id, 0.0)).collect();
+        hits = merged;
     }
     hits.truncate(top_k);
     hits
@@ -931,9 +935,10 @@ fn search_hybrid(
 
     let mut out: Vec<SearchHit> = if fact_query {
         let bm_hits = search_bm25_route(db, bm, query, scope, domains, true);
+        let score_by_id: HashMap<i64, f64> = bm_hits.iter().copied().collect();
         let mut hits = hydrate(db, &bm_hits.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        for (i, h) in hits.iter_mut().enumerate() {
-            h.score = bm_hits.get(i).map(|(_, s)| *s).unwrap_or(0.0);
+        for h in hits.iter_mut() {
+            h.score = score_by_id.get(&h.id).copied().unwrap_or(0.0);
         }
         hits
     } else {
@@ -956,20 +961,18 @@ fn search_hybrid(
         }
         let mut fused: Vec<(i64, f64)> = acc.into_iter().collect();
         fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let score_by_id: HashMap<i64, f64> = fused.iter().copied().collect();
         let ids: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
         let mut hits = hydrate(db, &ids);
-        for (i, h) in hits.iter_mut().enumerate() {
-            if let Some((_, s)) = fused.get(i) {
-                h.score = *s;
+        for h in hits.iter_mut() {
+            if let Some(&s) = score_by_id.get(&h.id) {
+                h.score = s;
             }
         }
         hits
     };
 
-    // ⑥ superseded 分区（必须最后一道：它只排序，别的步骤不许再排）
-    out = order_by_superseded(out, false);
-
-    // ⑦ 可选 MMR（用向量余弦做条目间相似度）
+    // ⑥ 可选 MMR（用向量余弦做条目间相似度）
     if use_mmr && out.len() > 1 {
         if let Ok(qv) = crate::encoder::encode(data_root, models_root, query) {
             if let Ok(rows) = crate::vector::load_vectors(db) {
@@ -999,6 +1002,9 @@ fn search_hybrid(
             }
         }
     }
+
+    // ⑦ superseded 分区（必须最后一道：放到 MMR 之后，避免 MMR 把 superseded 重新排到 active 前面）
+    out = order_by_superseded(out, false);
 
     out.truncate(top_k);
     out

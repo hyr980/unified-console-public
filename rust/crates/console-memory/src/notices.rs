@@ -223,10 +223,12 @@ pub fn ack_notices(db: &Connection, agent_id: &str, notice_id: Option<f64>, now:
     match notice_id {
         Some(id) if id.is_finite() => {
             // `Number(noticeId)`；非整数绑进去是 REAL，SQLite 里 `id = 1.5` 匹配不到任何行
+            // 必须绑定当前 agent_id，禁止越权 ack 他人通知。
+            let who = normalize_with_default(agent_id);
             let n = db
                 .execute(
-                    "UPDATE agent_notices SET acked_at = ? WHERE id = ? AND acked_at IS NULL",
-                    params![now, id],
+                    "UPDATE agent_notices SET acked_at = ? WHERE id = ? AND agent_id = ? AND acked_at IS NULL",
+                    params![now, id, who],
                 )
                 .map_err(|e| e.to_string())?;
             Ok(n as i64)
@@ -493,17 +495,15 @@ mod tests {
     }
 
     #[test]
-    fn ack_给id时不校验归属_照抄正本() {
-        // ⚠️ 正本 `WHERE id = ? AND acked_at IS NULL` 里没有 agent_id ⇒ 谁都能 ack 别人的。
-        //    实测 Node 一致（agentId=codex ack fish 的 2 号 ⇒ {acked:1}）。
+    fn ack_给id时必须校验归属_禁止越权ack() {
         let db = memdb();
         let fish_id = seed(&db, "fish", "fish 的", 1);
         let n = ack_notices(&db, "codex", Some(fish_id as f64), 10).unwrap();
-        assert_eq!(n, 1, "正本允许越权 ack，这里必须能复现（不是我去放宽的）");
+        assert_eq!(n, 0, "别人不能越权 ack fish 的通知");
         let acked: Option<i64> = db
             .query_row("SELECT acked_at FROM agent_notices WHERE id = ?", params![fish_id], |r| r.get(0))
             .unwrap();
-        assert_eq!(acked, Some(10));
+        assert_eq!(acked, None, "被越权尝试后 fish 的通知应保持未读");
     }
 
     #[test]

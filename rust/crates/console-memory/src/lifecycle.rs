@@ -329,7 +329,7 @@ pub fn realtime_sunk(
         if pool_only && kind.is_empty() {
             continue;
         }
-        let hours = effective_hours_between(&marks, lr.unwrap_or(0), now);
+        let hours = effective_hours_between(&marks, lr.or(indexed_at).or(event_at).unwrap_or(now), now);
         let heat = decayed_pct(pct, hours, half_life_hours);
         if heat >= sink_pct {
             continue;
@@ -646,19 +646,35 @@ pub fn apply_plan(db: &Connection, plan: &ScanPlan) -> (usize, usize, usize, usi
     let Ok(mut set_tier) = db.prepare("UPDATE items SET tier = ?1 WHERE id = ?2 AND tier = ?3") else {
         return out;
     };
-    let _ = db.execute_batch("BEGIN IMMEDIATE");
-    let run = |stmt: &mut rusqlite::Statement, target: &str, list: &[MoveItem]| -> usize {
+    if db.execute_batch("BEGIN IMMEDIATE").is_err() {
+        return out;
+    }
+    let run = |stmt: &mut rusqlite::Statement, target: &str, list: &[MoveItem]| -> Result<usize, rusqlite::Error> {
         let mut n = 0;
         for x in list {
-            n += stmt.execute(params![target, x.id, x.from]).unwrap_or(0);
+            n += stmt.execute(params![target, x.id, x.from])?;
         }
-        n
+        Ok(n)
     };
-    out.0 = run(&mut set_tier, "dynamic", &plan.to_dynamic);
-    out.1 = run(&mut set_tier, "buffer", &plan.to_buffer);
-    out.2 = run(&mut set_tier, "hot", &plan.to_hot);
-    out.3 = run(&mut set_tier, "cold", &plan.to_cold);
-    let _ = db.execute_batch("COMMIT");
+    let step = (|| -> Result<(usize, usize, usize, usize), rusqlite::Error> {
+        let a = run(&mut set_tier, "dynamic", &plan.to_dynamic)?;
+        let b = run(&mut set_tier, "buffer", &plan.to_buffer)?;
+        let c = run(&mut set_tier, "hot", &plan.to_hot)?;
+        let d = run(&mut set_tier, "cold", &plan.to_cold)?;
+        Ok((a, b, c, d))
+    })();
+    match step {
+        Ok(counts) => {
+            if db.execute_batch("COMMIT").is_ok() {
+                out = counts;
+            } else {
+                let _ = db.execute_batch("ROLLBACK");
+            }
+        }
+        Err(_) => {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+    }
     out
 }
 
@@ -770,11 +786,15 @@ pub fn reinforce(
             _ => None,
         };
         if let Some(up) = up {
-            let _ = db.execute(
-                "UPDATE items SET tier = ?1 WHERE id = ?2 AND tier = ?3",
-                params![up, item_id, tier],
-            );
-            promoted = true;
+            if matches!(
+                db.execute(
+                    "UPDATE items SET tier = ?1 WHERE id = ?2 AND tier = ?3",
+                    params![up, item_id, tier],
+                ),
+                Ok(n) if n > 0
+            ) {
+                promoted = true;
+            }
         }
     }
 

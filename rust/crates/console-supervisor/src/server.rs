@@ -1872,7 +1872,7 @@ async fn logs_poll(
     //    `Dropped` 恒 0 —— 桌面日志页整页空白，而且不报错。
     //
     //    ⇒ 同时给两套键名（新名 + 旧名），既不破坏已有调用方，也让旧桌面端立刻能用。
-    let dropped = (last_seq - since_seq).saturating_sub(rows.len() as u64);
+    let dropped = last_seq.saturating_sub(since_seq).saturating_sub(rows.len() as u64);
     let lines: Vec<Value> = rows
         .iter()
         .map(|r| {

@@ -89,13 +89,31 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// ⚠️ 这里就是规则 ① 的唯一收口：`origin='pool'` 与 `archived` 都在 SQL 里掐掉。
 ///    漏在别处也没用 —— 所有向量检索都从这儿拿数据。
 pub fn load_vectors(db: &Connection) -> Result<Vec<VecRow>, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT v.item_id, i.title, COALESCE(i.status,'active'), COALESCE(i.origin,''), v.vec
-             FROM vectors v JOIN items i ON i.id = v.item_id
-             WHERE i.status != 'archived' AND COALESCE(i.origin,'') <> ?1",
-        )
-        .map_err(|e| e.to_string())?;
+    let mut has_domain = false;
+    let mut has_inject_kind = false;
+    if let Ok(mut info) = db.prepare("PRAGMA table_info(items)") {
+        if let Ok(cols) = info.query_map([], |r| r.get::<_, String>(1)) {
+            for col in cols.flatten() {
+                if col == "domain" {
+                    has_domain = true;
+                } else if col == "inject_kind" {
+                    has_inject_kind = true;
+                }
+            }
+        }
+    }
+    let mut sql = String::from(
+        "SELECT v.item_id, i.title, COALESCE(i.status,'active'), COALESCE(i.origin,''), v.vec
+         FROM vectors v JOIN items i ON i.id = v.item_id
+         WHERE i.status != 'archived' AND COALESCE(i.origin,'') <> ?1",
+    );
+    if has_domain {
+        sql.push_str(" AND COALESCE(i.domain,'memory') = 'memory'");
+    }
+    if has_inject_kind {
+        sql.push_str(" AND COALESCE(i.inject_kind,'') <> 'always'");
+    }
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params![POOL_ORIGIN], |r| {
             Ok((

@@ -7,12 +7,12 @@
      载荷   = WAV 字节
      响应头 {"v":1,"jobId":"...","ok":true,"text":"...","emotion":{"label":"neutral","score":0.6}|null,
              "lang":"<|zh|>","senseVoiceEmotion":"<|NEUTRAL|>","asrMs":140,"emotionMs":80,"elapsedMs":230}
-  2. op="resolve_addressee"（2026-12-18 切换为常驻 MiniRBT v3 INT8 ONNX，0 torch，不另起第 4 个进程）:
+  2. op="resolve_addressee"（2026-12-18 切换为常驻 MiniRBT v11 INT8 ONNX，0 torch，不另起第 4 个进程）:
      请求头 {"v":1,"jobId":"...","op":"resolve_addressee","text":"...",
              "members":[{"id":"fish","displayName":"大肥鱼"},...],
              "present":[...],"audible":[...],"gaze":"fish"|null,"recent":"codex"|null,"payloadBytes":0}
-     响应头 {"v":1,"jobId":"...","ok":true,"targets":["fish"],"allExecute":false,
-             "fallback":false,"reason":"minirbt_v3:direct(fish)","scores":{...},"allScore":0.01,"ms":3,"elapsedMs":3}
+     响应头 {"v":1,"jobId":"...","ok":true,"targets":["fish"],
+             "fallback":false,"reason":"minirbt_v11:direct(fish)","scores":{...},"ms":3,"elapsedMs":3}
   3. op="ping" / op="status"
 
 权重目录动态发现（零硬编码，纯 ONNX）：
@@ -20,11 +20,12 @@
     sherpa-onnx-sense-voice-*          （model.int8.onnx + tokens.txt）
     emotion2vec_onnx/                  （emotion2vec_plus_base.onnx fp32 + labels.txt/tokens.txt）
     vad/silero_vad.onnx                （可选，缺了放行不丢话）
-    minirbt_addressee_v3/              （model_int8.onnx + tokenizer.json + config.json，常驻开关 GARDEN_ADDRESSEE_ONNX=1|0，默认 0）
+    minirbt_addressee_v11/              （model_int8.onnx + tokenizer.json + config.json，常驻开关 GARDEN_ADDRESSEE_ONNX=1|0，默认 0）
   未设 GARDEN_MODELS_DIR 时回退 <扩展根>/models。
 线程数：GARDEN_ASR_THREADS（默认 4）。
 """
 
+import concurrent.futures
 import json
 import os
 import sys
@@ -109,17 +110,13 @@ def _find_vad_model(models_root: str) -> str | None:
 
 
 def _find_addressee_dir(models_root: str) -> str | None:
-    """受话人模型目录：GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v3（缺了安全降级回规则）。"""
+    """受话人模型目录：GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v11（缺了安全降级回规则）。"""
     base = os.path.join(models_root, "speech_input")
     if not os.path.isdir(base):
         return None
-    preferred = os.path.join(base, "minirbt_addressee_v3")
+    preferred = os.path.join(base, "minirbt_addressee_v11")
     if os.path.isdir(preferred):
         return preferred
-    for name in sorted(os.listdir(base)):
-        d = os.path.join(base, name)
-        if os.path.isdir(d) and "minirbt" in name.lower() and "addressee" in name.lower():
-            return d
     return None
 
 
@@ -134,6 +131,7 @@ class AsrWorker:
         self.models_root = _models_root()
         self.threads = int(os.environ.get("GARDEN_ASR_THREADS", "4") or 4)
         self._load_lock = threading.Lock()
+        self._addressee_load_lock = threading.Lock()
         self._addressee_loaded = False
 
     def _ensure_engine(self):
@@ -175,18 +173,18 @@ class AsrWorker:
                 return None, self.load_error
 
     def _ensure_addressee(self):
-        with self._load_lock:
+        with self._addressee_load_lock:
             if self._addressee_loaded:
                 return self.addressee, self.addressee_error
             self._addressee_loaded = True
             if not self.addressee_enabled:
                 self.addressee_error = "GARDEN_ADDRESSEE_ONNX=0（已关闭）"
-                log("MiniRBT v3 addressee disabled by GARDEN_ADDRESSEE_ONNX=0")
+                log("MiniRBT v11 addressee disabled by GARDEN_ADDRESSEE_ONNX=0")
                 return None, self.addressee_error
             addr_dir = _find_addressee_dir(self.models_root)
             if not addr_dir:
-                self.addressee_error = f"未找到 minirbt_addressee_v3 目录（{os.path.join(self.models_root, 'speech_input', 'minirbt_addressee_v3')}）"
-                log("MiniRBT v3 addressee model missing (安全降级回规则): " + self.addressee_error)
+                self.addressee_error = f"未找到 minirbt_addressee_v11 目录（{os.path.join(self.models_root, 'speech_input', 'minirbt_addressee_v11')}）"
+                log("MiniRBT v11 addressee model missing (安全降级回规则): " + self.addressee_error)
                 return None, self.addressee_error
             try:
                 from addressee_engine import AddresseeEngine
@@ -202,7 +200,7 @@ class AsrWorker:
             except Exception as e:
                 self.addressee = None
                 self.addressee_error = f"{type(e).__name__}: {e}"
-                log("MiniRBT v3 addressee load failed (安全降级回规则): " + traceback.format_exc())
+                log("MiniRBT v11 addressee load failed (安全降级回规则): " + traceback.format_exc())
                 return None, self.addressee_error
 
     def warmup_resident(self):
@@ -241,11 +239,9 @@ class AsrWorker:
                     **base,
                     "ok": True,
                     "targets": list(res["targets"]),
-                    "allExecute": bool(res["allExecute"]),
                     "fallback": False,
                     "reason": res["reason"],
                     "scores": res["scores"],
-                    "allScore": res["allScore"],
                     "ms": res["ms"],
                     "elapsedMs": res["ms"],
                 }, b""
@@ -324,6 +320,7 @@ class AsrWorker:
 def main():
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
+    write_lock = threading.Lock()
     worker = AsrWorker()
     log(
         f"speech_input worker started (pid={os.getpid()}, models_root={worker.models_root}, "
@@ -332,15 +329,12 @@ def main():
     # 随启动后台预热常驻（不阻塞 ping；单测可通过 GARDEN_SPEECH_INPUT_LAZY=1 跳过自动预热）
     if not _env_flag("GARDEN_SPEECH_INPUT_LAZY", default=False):
         threading.Thread(target=worker.warmup_resident, daemon=True).start()
-    while True:
-        try:
-            header, payload = read_frame(stdin)
-        except Exception as e:
-            log(f"read_frame fatal: {e}")
-            break
-        if header is None:
-            log("stdin EOF, exiting")
-            break
+
+    def write_reply(resp_header, resp_payload):
+        with write_lock:
+            write_frame(stdout, resp_header, resp_payload)
+
+    def run_job(header, payload):
         job = header.get("jobId", "")
         try:
             resp_header, resp_payload = worker.handle(header, payload)
@@ -349,10 +343,33 @@ def main():
             resp_header = {"v": 1, "jobId": job, "ok": False, "error": {"code": "internal", "message": f"{type(e).__name__}: {e}"}}
             resp_payload = b""
         try:
-            write_frame(stdout, resp_header, resp_payload)
+            write_reply(resp_header, resp_payload)
         except Exception as e:
             log(f"write_frame fatal: {e}")
-            break
+
+    # 分池并发：ping/status 同步直回，resolve_addressee 与 transcribe 分离执行，避免慢 ASR 阻塞探活或受话人判定
+    asr_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-infer")
+    addr_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="addr-infer")
+    try:
+        while True:
+            try:
+                header, payload = read_frame(stdin)
+            except Exception as e:
+                log(f"read_frame fatal: {e}")
+                break
+            if header is None:
+                log("stdin EOF, exiting")
+                break
+            op = header.get("op", "")
+            if op in ("ping", "status"):
+                run_job(header, payload)
+            elif op == "resolve_addressee":
+                addr_pool.submit(run_job, header, payload)
+            else:
+                asr_pool.submit(run_job, header, payload)
+    finally:
+        asr_pool.shutdown(wait=False)
+        addr_pool.shutdown(wait=False)
 
 
 if __name__ == "__main__":

@@ -19,10 +19,11 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-/// 起一个真实监听端口的内存态服务，返回基址
-async fn spawn_memory() -> (TempDir, String) {
+/// 起一个真实监听端口的内存态服务，返回 (TempDir, 基址, internal_token)
+async fn spawn_memory() -> (TempDir, String, String) {
     let tmp = TempDir::new().unwrap();
     let root: PathBuf = tmp.path().to_path_buf();
+    let tok = console_shared::env::mint_internal_token(&root);
     let paths = MemoryPaths::new(root.join("memory"), root.clone());
     let st = MemoryState::open(paths).expect("建 MemoryState 失败");
     let app = build_router(st);
@@ -39,7 +40,7 @@ async fn spawn_memory() -> (TempDir, String) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    (tmp, format!("http://127.0.0.1:{port}"))
+    (tmp, format!("http://127.0.0.1:{port}"), tok)
 }
 
 async fn post_json(base: &str, path: &str, body: Value) -> Value {
@@ -70,9 +71,19 @@ fn id_of(w: &Value) -> i64 {
         .expect("写入没返回 id")
 }
 
+async fn get_json_with_headers(base: &str, path: &str, hdrs: &[(&str, &str)]) -> (u16, Value) {
+    let mut req = reqwest::Client::new().get(format!("{base}{path}"));
+    for (k, v) in hdrs {
+        req = req.header(*k, *v);
+    }
+    let r = req.send().await.expect("请求失败");
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap_or(json!({})))
+}
+
 #[tokio::test]
 async fn 私有条目的作者存进了_agent_key() {
-    let (_tmp, base) = spawn_memory().await;
+    let (_tmp, base, _tok) = spawn_memory().await;
 
     let w = post_json(
         &base,
@@ -105,7 +116,7 @@ async fn 私有条目的作者存进了_agent_key() {
 async fn 全局条目谁都读得到() {
     // 反面判据的对照：`scope='user-global'` **本来就该全局可见**。
     // 没有这一条，"全部拒绝"也会被当成"隔离生效"。
-    let (_tmp, base) = spawn_memory().await;
+    let (_tmp, base, _tok) = spawn_memory().await;
 
     let w = post_json(
         &base,
@@ -125,24 +136,66 @@ async fn 全局条目谁都读得到() {
 }
 
 #[tokio::test]
-async fn 不报身份时维持原样() {
-    // 界面/CLI 那条路不传 agent，收紧会让它们全部 404。
-    // 这是故意留的兼容，不是漏判 —— 写成测试免得以后被"顺手收紧"改坏。
-    let (_tmp, base) = spawn_memory().await;
+async fn 无身份调用不能绕过私有隔离_仅可信内部凭条可跨作者查看() {
+    let (_tmp, base, tok) = spawn_memory().await;
 
-    let w = post_json(
+    let priv_w = post_json(
         &base,
         "/remember",
         json!({
             "agent": "fish",
-            "text": "不报身份兼容验证条目",
+            "text": "私有条目：未报身份且无内部凭条时禁止直接读取",
             "category": "实测",
             "scope": "workspace",
         }),
     )
     .await;
-    let id = id_of(&w);
+    let priv_id = id_of(&priv_w);
 
-    let (s, v) = get_json(&base, &format!("/get?id={id}&domain=memory")).await;
-    assert_eq!(s, 200, "不报身份时应当照旧能读：{v:?}");
+    let glob_w = post_json(
+        &base,
+        "/remember",
+        json!({
+            "agent": "fish",
+            "text": "全局条目：未报身份时仍允许读取 user-global",
+            "category": "实测",
+            "scope": "user-global",
+        }),
+    )
+    .await;
+    let glob_id = id_of(&glob_w);
+
+    // 1. 无身份且无内部凭条 -> 私有条目 404，全局条目 200
+    let (s_priv_anon, v_priv_anon) = get_json(&base, &format!("/get?id={priv_id}&domain=memory")).await;
+    assert_eq!(s_priv_anon, 404, "无身份调用不应绕过私有隔离：{v_priv_anon:?}");
+
+    let (s_glob_anon, v_glob_anon) = get_json(&base, &format!("/get?id={glob_id}&domain=memory")).await;
+    assert_eq!(s_glob_anon, 200, "无身份调用仍应能读全局条目：{v_glob_anon:?}");
+
+    // 2. 伪造内部凭条 -> 仍 404
+    let (s_bad_tok, _) = get_json_with_headers(
+        &base,
+        &format!("/get?id={priv_id}&domain=memory"),
+        &[("x-console-internal", "wrong-token")],
+    )
+    .await;
+    assert_eq!(s_bad_tok, 404, "伪造内部凭条不应读取私有条目");
+
+    // 3. 合法桌面 UI / 内部凭条（无 agent） -> 200
+    let (s_ui, v_ui) = get_json_with_headers(
+        &base,
+        &format!("/get?id={priv_id}&domain=memory"),
+        &[("x-console-internal", &tok)],
+    )
+    .await;
+    assert_eq!(s_ui, 200, "持有有效 x-console-internal 的可信 UI 应可读私有条目：{v_ui:?}");
+
+    // 4. 合法内部凭条 + 他人 x-mem3-agent -> 仍按显式调用者身份隔离（404）
+    let (s_other_hdr, _) = get_json_with_headers(
+        &base,
+        &format!("/get?id={priv_id}&domain=memory"),
+        &[("x-console-internal", &tok), ("x-mem3-agent", "codex")],
+    )
+    .await;
+    assert_eq!(s_other_hdr, 404, "显式携带他人 x-mem3-agent 时仍须隔离");
 }

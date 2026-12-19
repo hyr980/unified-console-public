@@ -1396,6 +1396,58 @@ fn read_member_profiles(state: tauri::State<'_, BackendState>) -> Result<Value, 
     serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())
 }
 
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp-{}-{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        ts
+    ));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        let _ = f.sync_all();
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        #[cfg(target_os = "windows")]
+        {
+            if path.exists() {
+                let bak = path.with_file_name(format!(
+                    "{}.old-{}-{}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                    std::process::id(),
+                    ts
+                ));
+                let _ = std::fs::remove_file(&bak);
+                if std::fs::rename(path, &bak).is_ok() {
+                    match std::fs::rename(&tmp, path) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&bak);
+                            return Ok(());
+                        }
+                        Err(e2) => {
+                            let _ = std::fs::rename(&bak, path);
+                            let _ = std::fs::remove_file(&tmp);
+                            return Err(e2.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn write_member_profiles(
     state: tauri::State<'_, BackendState>,
@@ -1406,7 +1458,7 @@ fn write_member_profiles(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join("member-profiles.json");
     let serialized = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-    std::fs::write(&path, serialized).map_err(|e| e.to_string())
+    write_bytes_atomic(&path, serialized.as_bytes())
 }
 
 /// 窗口偏好（目前只有「关闭窗口最小化到托盘」）。
@@ -1479,7 +1531,7 @@ fn write_window_prefs(
             .unwrap_or(true);
         let body = serde_json::to_string_pretty(&serde_json::json!({ "minimizeToTray": enabled }))
             .map_err(|e| e.to_string())?;
-        return std::fs::write(dir.join("window-prefs.json"), body).map_err(|e| e.to_string());
+        return write_bytes_atomic(&dir.join("window-prefs.json"), body.as_bytes());
     }
     #[cfg(not(desktop))]
     {
@@ -1570,15 +1622,36 @@ fn save_office_md(
             }
         })
         .collect();
-    let final_name = if safe_name.ends_with(".md") {
+    let base_name = if safe_name.ends_with(".md") {
         safe_name
     } else if safe_name.is_empty() {
         "message.md".to_string()
     } else {
         format!("{safe_name}.md")
     };
-    let full_path = dir.join(&final_name);
-    std::fs::write(&full_path, content.as_bytes()).map_err(|e| format!("写入 md 失败：{e}"))?;
+    let stem = base_name.strip_suffix(".md").unwrap_or(&base_name);
+    let mut final_name = base_name.clone();
+    let mut full_path = dir.join(&final_name);
+    if full_path.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        for attempt in 0u32..1000 {
+            let candidate = if attempt == 0 {
+                format!("{stem}-{ts}.md")
+            } else {
+                format!("{stem}-{ts}-{attempt}.md")
+            };
+            let p = dir.join(&candidate);
+            if !p.exists() {
+                final_name = candidate;
+                full_path = p;
+                break;
+            }
+        }
+    }
+    write_bytes_atomic(&full_path, content.as_bytes()).map_err(|e| format!("写入 md 失败：{e}"))?;
     Ok(serde_json::json!({
         "ok": true,
         "path": full_path.to_string_lossy().to_string(),
@@ -1586,10 +1659,35 @@ fn save_office_md(
     }))
 }
 
+fn is_within_allowed_roots(canon: &std::path::Path, roots: &[PathBuf]) -> bool {
+    roots
+        .iter()
+        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .any(|root| canon.starts_with(&root))
+}
+
 #[tauri::command]
-fn read_office_md(path: String) -> Result<String, String> {
-    let p = PathBuf::from(&path);
-    std::fs::read_to_string(&p).map_err(|e| format!("读取 md 失败：{e}"))
+fn read_office_md(state: tauri::State<'_, BackendState>, path: String) -> Result<String, String> {
+    let p = PathBuf::from(path.trim());
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "md" | "markdown" | "txt") {
+        return Err("只允许读取 Markdown/文本附件（.md / .markdown / .txt）".into());
+    }
+    let sym = std::fs::symlink_metadata(&p).map_err(|e| format!("读取 md 失败：{e}"))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err("不允许读取符号链接或非文件目标".into());
+    }
+    let canon = std::fs::canonicalize(&p).map_err(|e| format!("读取 md 失败：{e}"))?;
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let allowed = [PathBuf::from(&cfg.data_root), state.workspace_root.clone()];
+    if !is_within_allowed_roots(&canon, &allowed) {
+        return Err("读取路径超出允许范围（仅限当前工作区或 UC 数据目录）".into());
+    }
+    std::fs::read_to_string(&canon).map_err(|e| format!("读取 md 失败：{e}"))
 }
 
 #[tauri::command]
@@ -1643,8 +1741,8 @@ fn save_office_image(
 }
 
 #[tauri::command]
-fn read_image_data_url(path: String) -> Result<String, String> {
-    let p = PathBuf::from(&path);
+fn read_image_data_url(state: tauri::State<'_, BackendState>, path: String) -> Result<String, String> {
+    let p = PathBuf::from(path.trim());
     let ext = p
         .extension()
         .and_then(|s| s.to_str())
@@ -1658,21 +1756,84 @@ fn read_image_data_url(path: String) -> Result<String, String> {
         "bmp" => "image/bmp",
         _ => return Err("不支持的图片格式".into()),
     };
-    let bytes = std::fs::read(&p).map_err(|e| format!("读取图片失败：{e}"))?;
+    let sym = std::fs::symlink_metadata(&p).map_err(|e| format!("读取图片失败：{e}"))?;
+    if sym.file_type().is_symlink() || !sym.is_file() {
+        return Err("不允许读取符号链接或非文件目标".into());
+    }
+    if sym.len() > 20 * 1024 * 1024 {
+        return Err("图片超过 20MB 上限".into());
+    }
+    let canon = std::fs::canonicalize(&p).map_err(|e| format!("读取图片失败：{e}"))?;
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let allowed = [
+        PathBuf::from(&cfg.data_root),
+        state.workspace_root.clone(),
+        std::env::temp_dir(),
+    ];
+    if !is_within_allowed_roots(&canon, &allowed) {
+        return Err("图片路径超出允许范围（仅限当前工作区、UC 数据目录或临时目录）".into());
+    }
+    let bytes = std::fs::read(&canon).map_err(|e| format!("读取图片失败：{e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(format!("data:{mime};base64,{b64}"))
 }
 
+fn is_trusted_shell_origin(url: &tauri::Url) -> bool {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    if scheme == "tauri" && host == "localhost" {
+        return true;
+    }
+    if (scheme == "http" || scheme == "https") && host == "tauri.localhost" {
+        return true;
+    }
+    // Vite dev server origin (matches tauri.conf.json build.devUrl)
+    if scheme == "http" && (host == "127.0.0.1" || host == "localhost") && url.port() == Some(1420) {
+        return true;
+    }
+    false
+}
+
 #[tauri::command]
 async fn run_shell_command(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, BackendState>,
     command: String,
     cwd: Option<String>,
 ) -> Result<ShellResult, String> {
-    let workdir = cwd
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.workspace_root.clone());
+    // 调用方授权校验：仅允许主窗口（main）且来自受信任应用源（拦截 tray-menu 或任何非应用页面）
+    if window.label() != "main" {
+        return Err("仅主窗口允许执行受管终端命令".into());
+    }
+    let current_url = window
+        .url()
+        .map_err(|e| format!("无法校验窗口来源：{e}"))?;
+    if !is_trusted_shell_origin(&current_url) {
+        return Err(format!("未受信任的窗口来源，拒绝执行命令：{current_url}"));
+    }
+    if command.trim().is_empty() || command.contains('\0') {
+        return Err("命令不能为空且不能包含非法空字符".into());
+    }
+    let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
+    let allowed_roots = [
+        state.workspace_root.clone(),
+        PathBuf::from(&cfg.data_root),
+    ];
+    let workdir = if let Some(raw_cwd) = cwd.filter(|s| !s.trim().is_empty()) {
+        if raw_cwd.contains('\0') {
+            return Err("工作目录包含非法字符".into());
+        }
+        let canon = std::fs::canonicalize(raw_cwd.trim()).map_err(|e| format!("工作目录无效：{e}"))?;
+        if !canon.is_dir() {
+            return Err("工作目录不是有效文件夹".into());
+        }
+        if !is_within_allowed_roots(&canon, &allowed_roots) {
+            return Err("工作目录超出允许范围（仅限当前工作区或 UC 数据目录）".into());
+        }
+        canon
+    } else {
+        state.workspace_root.clone()
+    };
 
     let output = tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "windows")]
@@ -1917,15 +2078,33 @@ fn open_models_dir(state: tauri::State<'_, BackendState>) -> Result<String, Stri
 
 #[tauri::command]
 fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("路径不合法".into());
+    }
     let resolved = {
-        let p = PathBuf::from(&path);
+        let p = PathBuf::from(trimmed);
         if p.is_absolute() {
             p
         } else {
             state.workspace_root.join(p)
         }
     };
-    let target = resolved.to_string_lossy().to_string();
+    let canon = std::fs::canonicalize(&resolved).map_err(|e| format!("目标路径不存在或不可访问：{e}"))?;
+    if canon.is_file() {
+        let ext = canon
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            ext.as_str(),
+            "exe" | "bat" | "cmd" | "ps1" | "vbs" | "js" | "jse" | "msi" | "scr" | "com" | "hta" | "lnk"
+        ) {
+            return Err("安全限制：不允许通过外部打开直接执行可执行文件".into());
+        }
+    }
+    let target = canon.to_string_lossy().to_string();
     #[cfg(target_os = "windows")]
     {
         Command::new("explorer.exe")

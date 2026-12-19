@@ -204,10 +204,6 @@ export function backendEnv(service) {
       // 这份实例不推 GitHub：云同步挂起来会后台打网络，开发/验收阶段是干扰
       MEM3_CLOUDSYNC_H: '0',
       MEM3_MODEL: MEMORY_MODEL,
-      // ⭐ 情绪三个模型（见上面 MEMORY_MODELS_ROOT 那段注释：不指就是"静默不算"）
-      MEM3_EMO_WORDVAD: join(MEMORY_MODELS_ROOT, 'emotion-word-vad.json'),
-      MEM3_EMO_MODEL: join(MEMORY_MODELS_ROOT, 'goemotions-v1'),
-      MEM3_TEXTEMO_MODEL: join(MEMORY_MODELS_ROOT, 'emomult-v1'),
     }
   }
   if (service === 'bili') {

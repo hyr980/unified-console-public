@@ -25,14 +25,20 @@ fn check_cors(headers: &HeaderMap, port: u16) -> Result<Option<String>, Response
         return Ok(None);
     };
     let self_origin = format!("http://127.0.0.1:{port}");
-    if origin == "null" || origin == self_origin {
+    let allowed = origin == self_origin
+        || origin == "http://tauri.localhost"
+        || origin == "https://tauri.localhost"
+        || origin == "tauri://localhost"
+        || origin == "http://127.0.0.1:1420"
+        || origin == "http://localhost:1420";
+    if allowed {
         Ok(Some(origin.to_string()))
     } else {
         Err((
             StatusCode::FORBIDDEN,
             Json(json!({
                 "ok": false,
-                "error": "跨源请求被拒：只接受本机界面（file:// 或本服务自己发的页面）与不带 Origin 的接入端"
+                "error": "跨源请求被拒：只接受本机 UC 桌面端、本服务页面与不带 Origin 的接入端（已拒绝 Origin: null）"
             })),
         )
             .into_response())
@@ -68,7 +74,7 @@ pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
 
 async fn api_options(State(st): State<AppState>, headers: HeaderMap) -> Response {
     match check_cors(&headers, st.port) {
-        Ok(cors) => with_cors(StatusCode::NO_CONTENT.into_response(), cors.or_else(|| Some("null".into()))),
+        Ok(cors) => with_cors(StatusCode::NO_CONTENT.into_response(), cors),
         Err(e) => e,
     }
 }

@@ -4,30 +4,133 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod os_lock {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut c_void,
+    }
+
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+
+        fn UnlockFileEx(
+            h_file: *mut c_void,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle() as *mut c_void,
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            )
+        };
+        if ok != 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(33) | Some(997) => Ok(false),
+                _ => Err(err),
+            }
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = UnlockFileEx(file.as_raw_handle() as *mut c_void, 0, 1, 0, &mut ov);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod os_lock {
+    use std::fs::File;
+    use std::os::unix::io::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    pub fn try_lock_exclusive(file: &File) -> std::io::Result<bool> {
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            Ok(true)
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(false)
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    pub fn unlock(file: &File) {
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 /**
- * 跨进程文件锁（`create_new` 排他创建），与 `console-office` 的账本锁同一套思路。
+ * 跨进程文件锁（OS 级排他锁：Windows `LockFileEx` / Unix `flock`）。
  *
- * ⚠️⚠️ 2026-12-06 加（复审发现，阻断 A2）：
- *    `agents.json` / `sessions.json` / `bindings.json` 的写入模式是
- *    「`load_xxx()` 读全量 → 改一个 → `save_xxx()` 写全量」，中间**没有任何锁**。
- *    `write_json_atomic` 只保证"单次写不撕裂"，挡不住"两个写者各读一份旧的全量、
- *    各写一份自己的"——后写的把先写的整段覆盖掉。
- *
- *    实测（rust-edge）：60 并发写入落盘只剩 24–30 条；
- *    **4 个独立进程共写 200 条，落盘只剩 52 条（丢 74%）**；串行写 60/60 全在。
- *    并发上报 120 个 agent，最后只剩 8 个。
- *
- *    要命的地方是：**零错误上报、文件永远是合法 JSON**，监控看不见。
- *    绑定走同一套代码，撞上就静默抹掉。
- *
- *    ⇒ 所有"读全量→改→写全量"的操作都必须在同一把文件锁内完成。
- *      锁按文件路径区分（`<file>.lock`），不同文件的写者互不阻塞。
+ * 相比旧版 `create_new` + 30 秒 mtime 抢占 + `Drop` 删文件：
+ * - 锁所有权由操作系统内核绑定在已打开的 `File` 句柄上，进程崩溃/被杀时内核自动释放；
+ * - 慢写者（持锁 > 30 秒）不会被误判为已死而遭抢占；
+ * - `Drop` 只解锁不删锁文件，彻底消除旧持有者 `Drop` 误删新持有者锁文件的 TOCTOU 竞态。
  */
 pub struct StoreLock {
-    path: PathBuf,
+    file: File,
 }
 
 impl StoreLock {
@@ -36,44 +139,48 @@ impl StoreLock {
             "{}.lock",
             file.extension().and_then(|s| s.to_str()).unwrap_or("json")
         ));
+        Self::acquire_at(&lock_path)
+    }
+
+    pub fn acquire_at(lock_path: &Path) -> std::io::Result<Self> {
+        Self::acquire_at_with_timeout(lock_path, std::time::Duration::from_secs(5))
+    }
+
+    pub fn acquire_at_with_timeout(
+        lock_path: &Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(lock_path)?;
+        let deadline = std::time::Instant::now() + timeout;
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    let _ = f.sync_all();
-                    return Ok(Self { path: lock_path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // 残留锁抢占：>30 秒视为持有者已死（一次 panic 不能把文件永久锁死）
-                    if let Ok(meta) = fs::metadata(&lock_path) {
-                        if let Ok(m) = meta.modified() {
-                            if m.elapsed().map(|d| d.as_secs() > 30).unwrap_or(false) {
-                                let _ = fs::remove_file(&lock_path);
-                                continue;
-                            }
-                        }
-                    }
-                    if std::time::Instant::now() > deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("等锁超时：{}", lock_path.display()),
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(e) => return Err(e),
+            if os_lock::try_lock_exclusive(&f)? {
+                let _ = f.set_len(0);
+                let _ = f.seek(SeekFrom::Start(0));
+                let _ = write!(f, "{}", std::process::id());
+                let _ = f.flush();
+                return Ok(Self { file: f });
             }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("等锁超时：{}", lock_path.display()),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 }
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        os_lock::unlock(&self.file);
     }
 }
 
@@ -375,6 +482,7 @@ impl ControlStore {
         workspace: Option<&str>,
         host: Option<&str>,
     ) -> std::io::Result<SessionRecord> {
+        let _lock = StoreLock::acquire_for(&self.sessions_file())?;
         let mut list = self.load_sessions();
         let now = Utc::now().to_rfc3339();
         let idx = list
@@ -439,6 +547,7 @@ impl ControlStore {
         workspace: FieldPatch,
         expected_version: Option<i64>,
     ) -> std::io::Result<Result<BindingRecord, BindingRecord>> {
+        let _lock = StoreLock::acquire_for(&self.bindings_file())?;
         let mut list = self.load_bindings();
         let idx = list
             .iter()
@@ -479,6 +588,7 @@ impl ControlStore {
         purpose: &str,
         expected_version: Option<i64>,
     ) -> std::io::Result<Result<bool, BindingRecord>> {
+        let _lock = StoreLock::acquire_for(&self.bindings_file())?;
         let mut list = self.load_bindings();
         let Some(idx) = list
             .iter()
@@ -503,6 +613,15 @@ impl ControlStore {
         if key.is_empty() {
             return json!({ "ok": false, "code": "id-required", "error": "要删哪个 agent？id 必填" });
         }
+        let Ok(_lock_a) = StoreLock::acquire_for(&self.agents_file()) else {
+            return json!({ "ok": false, "code": "lock-timeout", "error": "获取 agents 锁超时" });
+        };
+        let Ok(_lock_s) = StoreLock::acquire_for(&self.sessions_file()) else {
+            return json!({ "ok": false, "code": "lock-timeout", "error": "获取 sessions 锁超时" });
+        };
+        let Ok(_lock_b) = StoreLock::acquire_for(&self.bindings_file()) else {
+            return json!({ "ok": false, "code": "lock-timeout", "error": "获取 bindings 锁超时" });
+        };
         let mut agents = self.load_agents();
         if !agents.contains_key(key) {
             return json!({ "ok": false, "code": "unknown-agent", "error": format!("没有这个 agent：{key}") });
@@ -522,14 +641,20 @@ impl ControlStore {
         }
         if my_sessions > 0 {
             let kept: Vec<_> = sessions.into_iter().filter(|s| s.agent_id != key).collect();
-            let _ = self.save_sessions(&kept);
+            if let Err(e) = self.save_sessions(&kept) {
+                return json!({ "ok": false, "code": "io-error", "error": format!("保存 sessions 失败：{e}") });
+            }
         }
         if my_bindings > 0 {
             let kept: Vec<_> = bindings.into_iter().filter(|b| b.agent_id != key).collect();
-            let _ = self.save_bindings(&kept);
+            if let Err(e) = self.save_bindings(&kept) {
+                return json!({ "ok": false, "code": "io-error", "error": format!("保存 bindings 失败：{e}") });
+            }
         }
         agents.remove(key);
-        let _ = self.save_agents(&agents);
+        if let Err(e) = self.save_agents(&agents) {
+            return json!({ "ok": false, "code": "io-error", "error": format!("保存 agents 失败：{e}") });
+        }
         json!({
             "ok": true,
             "removed": key,
@@ -626,5 +751,67 @@ mod tests {
             .upsert_agent("codex", Some("Codex"), None, None, None, None, None, None)
             .unwrap();
         assert!(store.get_agent("codex").is_some());
+    }
+
+    #[test]
+    fn store_lock_holds_across_slow_holder_and_hands_off_cleanly() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Barrier,
+        };
+        use std::time::Duration;
+
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("state.json.lock");
+
+        // 1. Slow holder: even while held, another acquirer with short timeout MUST get WouldBlock (no mtime steal)
+        let holder_a = StoreLock::acquire_at(&lock_path).unwrap();
+        let err = StoreLock::acquire_at_with_timeout(&lock_path, Duration::from_millis(60))
+            .err()
+            .expect("concurrent acquire must fail while holder_a is alive");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // 2. Concurrent waiter acquires cleanly as soon as holder_a drops, and holder_a's drop does NOT break holder_b's exclusivity
+        let lock_path_b = lock_path.clone();
+        let barrier = Arc::new(Barrier::new(2));
+        let b_clone = barrier.clone();
+        let handle = std::thread::spawn(move || {
+            b_clone.wait();
+            let holder_b = StoreLock::acquire_at_with_timeout(&lock_path_b, Duration::from_secs(2))
+                .expect("holder_b must acquire after holder_a drops");
+            // While holder_b holds the lock, a third acquirer must still be blocked
+            let err_c = StoreLock::acquire_at_with_timeout(&lock_path_b, Duration::from_millis(50))
+                .err()
+                .expect("third acquirer must be blocked while holder_b holds lock");
+            assert_eq!(err_c.kind(), std::io::ErrorKind::WouldBlock);
+            drop(holder_b);
+        });
+        barrier.wait();
+        std::thread::sleep(Duration::from_millis(40));
+        drop(holder_a);
+        handle.join().unwrap();
+
+        // 3. Multi-thread contention never overlaps critical sections
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..6 {
+            let p = lock_path.clone();
+            let act = active.clone();
+            let max_c = max_concurrent.clone();
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let _g = StoreLock::acquire_at(&p).unwrap();
+                    let now = act.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_c.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(2));
+                    act.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

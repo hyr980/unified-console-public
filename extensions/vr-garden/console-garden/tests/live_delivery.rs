@@ -14,7 +14,7 @@ async fn live_plugin_receives_garden_brief_over_real_http() {
     let (code, v) = common::post_json(
         &st,
         "/v1/debug/player-speech",
-        json!({ "text": "过来看看这朵花", "position": [0.0, 0.0] }),
+        json!({ "text": "fish，过来看看这朵花", "position": [0.0, 0.0] }),
     )
     .await;
     assert_eq!(code, axum::http::StatusCode::OK, "{v}");

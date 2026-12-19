@@ -236,10 +236,15 @@ export function createReminderRuntime({
     } catch { return '' }
   }
 
-  /** 判断某 DSH 会话是否已被删除或归档（不依赖外挂插件，直接检查原生目录） */
+  /** 判断某 DSH 会话是否已被删除或归档（先查宿主内存集合，再检查原生目录） */
   const isSessionArchivedOrMissing = (sid) => {
     if (!sid || !/^session-[0-9a-zA-Z_-]{8,}$/.test(sid)) return true
     try {
+      const archived = globalThis.archivedSessionIds
+      if (archived) {
+        if (typeof archived.has === 'function' && archived.has(sid)) return true
+        if (Array.isArray(archived) && archived.includes(sid)) return true
+      }
       const dshRoot = path.join(os.homedir(), '.dsh')
       const sessionsRoot = process.env.DSH_SESSIONS_DIR || path.join(dshRoot, 'sessions')
       // 检查是否已被归档到 dsh-session-archive

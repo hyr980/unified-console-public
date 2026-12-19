@@ -205,6 +205,7 @@ async fn main() -> std::process::ExitCode {
             o.opt.lock().unwrap_or_else(|p| p.into_inner()).steer_busy = true;
             o
         },
+        debug_agents: Mutex::new(None),
     });
 
     tracing::info!(

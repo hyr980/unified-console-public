@@ -49,7 +49,6 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 | 来源 | 当前实现及使用范围 | 上游许可文本 |
 | --- | --- | --- |
-| [GAMYGDALA](https://github.com/broekens/gamygdala)，Joost Broekens（TU Delft） | [`emotion_v1.rs`](rust/crates/console-memory/src/emotion_v1.rs) 保留早期移植的公式、情绪分档和 PAD 坐标表，用于已弃用的兼容接口，不是当前 v2 缺词表时的降级路径。旧版调整了衰减尺度、目标清单和事件来源。 | [MIT](third-party-licenses/GAMYGDALA.txt) |
 | [MiniSearch 7.2.0](https://github.com/lucaong/minisearch)，Luca Ongaro | [`multi.rs`](rust/crates/console-memory/src/multi.rs) 在 Rust 中复现 BM25 参数与评分逻辑，当前后端不加载 `minisearch` npm 包。 | [MIT](third-party-licenses/MiniSearch-7.2.0.txt) |
 | [ts-fsrs 6.0.0](https://github.com/open-spaced-repetition/ts-fsrs)，Open Spaced Repetition | [`heat.rs`](rust/crates/console-memory/src/heat.rs) 移植用于记忆热度计算的参数和公式，当前后端不加载 `ts-fsrs` npm 包。 | [MIT](third-party-licenses/ts-fsrs-6.0.0.txt) |
 
@@ -60,7 +59,7 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 ## 可选模型与数据
 
 - **语义检索**：启用 `onnx` 构建选项并备齐本机分词器、BGE 模型文件和 ONNX Runtime 动态库后才可使用向量编码。未启用或加载失败时使用关键词检索，从结果里区分是否实际使用了向量。底座与转换产物见 [可选模型指南](docs/models.md)。
-- **情绪词表（仅旧版 `legacy` 回退）**：当前默认 v3 情绪引擎使用结构化事实状态机，不读取 `emotion-word-vad.json`。仅在显式设置 `CONSOLE_EMOTION_ENGINE=legacy` 回退旧引擎时，才可选读取本机模型目录里的 `emotion-word-vad.json`。项目不提供 [NRC-VAD](https://saifmohammad.com/WebPages/nrc-vad.html) 原始数据或其派生词表，也不把内容编译进程序。
+- **情绪引擎**：现行 v3 情绪引擎使用结构化事实状态机，不读取 `emotion-word-vad.json`；旧版 v1/v2 情绪引擎已退役移除。项目不提供 [NRC-VAD](https://saifmohammad.com/WebPages/nrc-vad.html) 原始数据或其派生词表，也不把内容编译进程序。
 - **历史情绪模型**：[Horizon-Labs 的多语情绪模型](https://huggingface.co/Horizon-Labs/multilingual-emotions-small) 和来源链不完整的 `goemotions-v1` 是旧版记录，不列为当前 Rust 版的安装项，不随项目分发。
 
 本项目不随源码或安装包提供模型权重、分词器或情绪词表。允许安装或本机读取不等于允许再分发；项目自己的许可不替代任何上游条款。

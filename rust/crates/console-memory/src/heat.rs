@@ -217,9 +217,9 @@ pub fn forgetting_curve(stability: Option<f64>, last_review: Option<i64>, days: 
         })
         .collect();
 
-    // 找到「掉到 50%」大概是第几天（二分，止于 3650 天）
-    let mut lo = elapsed;
-    let mut hi = elapsed + 3650.0;
+    // 找到「掉到 50%」大概是第几天（从 0 起二分总天数，避免已衰减条目被 elapsed 下界抬高）
+    let mut lo = 0.0;
+    let mut hi = 3650.0;
     for _ in 0..40 {
         let mid = (lo + hi) / 2.0;
         if retrievability(stability, mid, now_ms) > 0.5 {

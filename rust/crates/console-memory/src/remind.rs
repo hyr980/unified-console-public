@@ -279,12 +279,21 @@ fn read_json_string(chars: &[char], mut i: usize) -> Option<(String, usize)> {
     None
 }
 
-/// 写回（`touch` 的落盘那一步）：先建目录，再整份重写
+/// 写回（`touch` 的落盘那一步）：先建目录，再写临时文件并原子替换
 fn write_rec_at(path: &std::path::Path, rec: &Rec) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, rec.to_pretty_json())
+    let tmp = path.with_extension(format!(
+        "tmp.{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    std::fs::write(&tmp, rec.to_pretty_json())?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `touch(key, when)` —— 记一笔（key 用 RULES 里的 key）
@@ -301,7 +310,9 @@ pub fn touch_at(path: &std::path::Path, key: &str, when: Option<String>) -> Stri
     let mut rec = read_rec_at(path);
     let value = when.unwrap_or_else(now_iso);
     rec.set(key, Value::String(value.clone()));
-    let _ = write_rec_at(path, &rec);
+    if let Err(e) = write_rec_at(path, &rec) {
+        eprintln!("[console-memory] remind::touch_at 写回失败 ({}): {e}", path.display());
+    }
     value
 }
 

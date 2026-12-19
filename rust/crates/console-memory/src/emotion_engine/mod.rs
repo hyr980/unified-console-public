@@ -6,7 +6,7 @@
 //! - `state`: Per-agent isolated SQLite (`emo3_*` tables) and real-time exponential decay.
 //! - `output`: Natural Chinese mood/cause/warmth rendering and backward-compatible API views.
 //!
-//! Switch: `CONSOLE_EMOTION_ENGINE` = `"v3"` (default) | `"legacy"` | `"off"`.
+//! Switch: `CONSOLE_EMOTION_ENGINE` = `"v3"` (default) | `"off"`.
 //! Only ONE engine drives emotion at a time: zero dual-write, zero dual-injection.
 
 pub mod appraise;
@@ -19,7 +19,6 @@ use crate::buckets::canonical_agent;
 use crate::db::MemoryPaths;
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::path::Path;
 use types::EngineMode;
 
 /// Resolve the active single-engine mode from `CONSOLE_EMOTION_ENGINE`.
@@ -30,7 +29,6 @@ pub fn active_engine_mode() -> EngineMode {
         .to_ascii_lowercase()
         .as_str()
     {
-        "legacy" | "v2" => EngineMode::Legacy,
         "off" | "disabled" | "none" => EngineMode::Off,
         _ => EngineMode::V3,
     }
@@ -70,8 +68,9 @@ pub fn record_round_v3(paths: &MemoryPaths, agent_id: &str, body: &Value) -> Val
     }
 
     let open_blockers = state::load_open_blockers(&conn, &fact.workspace_key, &fact.session_id);
-    let recent_rounds = state::load_recent_rounds(&conn, 20);
-    let recent_episodes = state::load_recent_episodes(&conn, 20);
+    let recent_rounds = state::load_recent_rounds(&conn, &fact.workspace_key, &fact.session_id, 20);
+    let recent_episodes =
+        state::load_recent_episodes_for_session(&conn, &fact.workspace_key, &fact.session_id, 20);
 
     let outcome = appraise::appraise_round(&fact, &open_blockers, &recent_rounds, &recent_episodes);
     if let Err(e) = state::persist_round_and_outcome(&mut conn, &fact, &outcome) {
@@ -186,11 +185,9 @@ pub fn dispatch_round(
     paths: &MemoryPaths,
     agent_id: &str,
     body: &Value,
-    models_root: &Path,
 ) -> Value {
     match mode {
         EngineMode::V3 => record_round_v3(paths, agent_id, body),
-        EngineMode::Legacy => crate::emotion::legacy_record_round_with_models(paths, agent_id, body, models_root),
         EngineMode::Off => json!({
             "ok": true,
             "engine": "off",
@@ -210,7 +207,6 @@ pub fn dispatch_event(
 ) -> Result<Value, (u16, Value)> {
     match mode {
         EngineMode::V3 => record_event_v3(paths, agent_id, body),
-        EngineMode::Legacy => Ok(crate::emotion::legacy_record_event(paths, agent_id, body)),
         EngineMode::Off => Ok(json!({
             "ok": true,
             "engine": "off",
@@ -237,11 +233,6 @@ pub fn dispatch_state(
             max_items,
             include_items_view,
         ),
-        EngineMode::Legacy => {
-            let mut v = crate::emotion::legacy_read_state(paths, agent_id);
-            v["engine"] = json!("legacy");
-            v
-        }
         EngineMode::Off => {
             let aid = canonical_agent(Some(agent_id));
             let mut v = json!({
@@ -281,12 +272,6 @@ pub fn model_info(mode: EngineMode) -> Value {
             "usesLexicon": false,
             "usesLlm": false,
             "selfRecall": false,
-        }),
-        EngineMode::Legacy => json!({
-            "ok": true,
-            "engine": "legacy",
-            "mode": "arithmetic-fallback",
-            "loaded": false,
         }),
         EngineMode::Off => json!({
             "ok": true,

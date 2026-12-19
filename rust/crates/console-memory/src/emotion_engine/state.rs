@@ -5,7 +5,7 @@
 //! - NEVER touches main `mem.db`.
 //! - Read-only state queries NEVER create an empty DB file on disk.
 //! - Uses dedicated `emo3_*` tables scoped by `(workspace, session_id, check_key)` with ZERO
-//!   dual-write to `emo2_*`, so rolling back to `CONSOLE_EMOTION_ENGINE=legacy` is instant and lossless.
+//!   dual-write to `emo2_*`; legacy v1/v2 engines are retired while existing `emo2_*` user rows stay read-only compatible.
 
 use crate::buckets::canonical_agent;
 use crate::db::MemoryPaths;
@@ -157,15 +157,22 @@ pub fn load_open_blockers(
     out
 }
 
-pub fn load_recent_rounds(conn: &Connection, limit: i64) -> Vec<RecentRoundSnap> {
+pub fn load_recent_rounds(
+    conn: &Connection,
+    workspace: &str,
+    session_id: &str,
+    limit: i64,
+) -> Vec<RecentRoundSnap> {
     let mut out = Vec::new();
     let Ok(mut stmt) = conn.prepare(
         "SELECT COALESCE(workspace,''), session_id, wall_at, steps, tool_calls, tool_fails, aborted
-         FROM emo3_rounds ORDER BY wall_at DESC, id DESC LIMIT ?1",
+         FROM emo3_rounds
+         WHERE COALESCE(workspace,'') = ?1 AND session_id = ?2
+         ORDER BY wall_at DESC, id DESC LIMIT ?3",
     ) else {
         return out;
     };
-    if let Ok(rows) = stmt.query_map(params![limit], |r| {
+    if let Ok(rows) = stmt.query_map(params![workspace, session_id, limit], |r| {
         Ok(RecentRoundSnap {
             workspace: r.get(0)?,
             session_id: r.get(1)?,
@@ -195,6 +202,51 @@ pub fn load_recent_episodes(conn: &Connection, limit: i64) -> Vec<EmotionEpisode
         return out;
     };
     if let Ok(rows) = stmt.query_map(params![limit], |r| {
+        let key: String = r.get(1)?;
+        let emotion = EmotionKind::parse(&key, "task").unwrap_or(EmotionKind::Calm);
+        Ok(EmotionEpisode {
+            id: r.get(0)?,
+            emotion,
+            amp0: r.get(2)?,
+            tau_h: r.get(3)?,
+            t0: r.get(4)?,
+            cause_zh: r.get(5)?,
+            source: r.get(6)?,
+            workspace: r.get(7)?,
+            session_id: r.get(8)?,
+            check_key: r.get(9)?,
+            evidence_json: r.get(10)?,
+            resolved_at: r.get(11)?,
+        })
+    }) {
+        for r in rows.flatten() {
+            if r.emotion != EmotionKind::Calm {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+pub fn load_recent_episodes_for_session(
+    conn: &Connection,
+    workspace: &str,
+    session_id: &str,
+    limit: i64,
+) -> Vec<EmotionEpisode> {
+    let mut out = Vec::new();
+    if !table_exists(conn, "emo3_episodes") {
+        return out;
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, emotion_key, amp0, tau_h, t0, cause_zh, source, COALESCE(workspace,''), COALESCE(session_id,''), check_key, evidence_json, resolved_at
+         FROM emo3_episodes
+         WHERE COALESCE(workspace,'') = ?1 AND COALESCE(session_id,'') = ?2
+         ORDER BY t0 DESC LIMIT ?3",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = stmt.query_map(params![workspace, session_id, limit], |r| {
         let key: String = r.get(1)?;
         let emotion = EmotionKind::parse(&key, "task").unwrap_or(EmotionKind::Calm);
         Ok(EmotionEpisode {
@@ -256,6 +308,7 @@ pub fn persist_round_and_outcome(
                label_zh = excluded.label_zh,
                fail_count = excluded.fail_count,
                last_error_code = excluded.last_error_code,
+               first_at = CASE WHEN emo3_blockers.status = 'resolved' THEN excluded.first_at ELSE emo3_blockers.first_at END,
                last_at = excluded.last_at,
                status = excluded.status,
                resolved_at = excluded.resolved_at",
@@ -340,7 +393,7 @@ pub fn persist_episode(conn: &mut Connection, ep: &EmotionEpisode) -> Result<(),
 
 /// Real-time exponential decay formula for a single episode at timestamp `now_ms`.
 pub fn decayed_intensity(ep: &EmotionEpisode, now_ms: i64) -> f64 {
-    if ep.tau_h <= 0.0 || ep.amp0 <= 0.0 {
+    if !ep.tau_h.is_finite() || !ep.amp0.is_finite() || ep.tau_h <= 0.0 || ep.amp0 <= 0.0 {
         return 0.0;
     }
     let dt_h = ((now_ms - ep.t0).max(0) as f64) / 3_600_000.0;
@@ -505,8 +558,9 @@ pub fn read_snapshot(
         None
     };
 
-    let rounds = v3_rounds + legacy_rounds;
-    let total_episodes = v3_ep_count + legacy_ep_count;
+    let has_v3_data = v3_rounds > 0 || v3_ep_count > 0;
+    let rounds = if has_v3_data { v3_rounds } else { legacy_rounds };
+    let total_episodes = if has_v3_data { v3_ep_count } else { legacy_ep_count };
     let has_data = rounds > 0 || total_episodes > 0 || legacy_mood.is_some();
 
     ReadSnapshot {

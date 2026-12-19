@@ -114,14 +114,22 @@ fn read_budget(db_path: &Path, _agent: &str) -> (i64, &'static str) {
     else {
         return (DEFAULT_BUDGET, "default");
     };
-    // 表可能不存在（老库），查不到就当默认
+    // 表可能不存在（老库），查不到就当默认；优先读新键 `inject_budget_chars`，兼容老键 `inject_budget`
     let v: Option<i64> = c
         .query_row(
-            "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'inject_budget'",
+            "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'inject_budget_chars'",
             [],
             |r| r.get(0),
         )
-        .ok();
+        .ok()
+        .or_else(|| {
+            c.query_row(
+                "SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'inject_budget'",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        });
     match v {
         Some(n) if n > 0 => (n, "settings"),
         _ => (DEFAULT_BUDGET, "default"),

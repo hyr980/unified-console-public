@@ -76,7 +76,7 @@ fn audit_write_remove(
     before_summary: Option<&str>,
     version: Option<i64>,
     note: Option<&str>,
-) {
+) -> rusqlite::Result<()> {
     let hash = |s: Option<&str>| -> Option<String> {
         match s {
             None => None,
@@ -89,7 +89,7 @@ fn audit_write_remove(
     };
     let body_len = |s: Option<&str>| -> Option<i64> { s.map(|v| v.chars().count() as i64) };
     let note_cut = note.map(|v| v.chars().take(300).collect::<String>());
-    let _ = db.execute(
+    db.execute(
         "INSERT INTO audit (ts, actor, item_id, action, fields,
                             before_hash, after_hash, before_len, after_len,
                             summary_before, summary_after, version, note)
@@ -104,7 +104,8 @@ fn audit_write_remove(
             version,
             note_cut,
         ],
-    );
+    )?;
+    Ok(())
 }
 
 /// `removeItem(db, opts)`（`items.mjs:678`）
@@ -186,12 +187,24 @@ pub fn remove_item(
         );
     }
 
-    // 真删：文件 → 关联表 → 主表。顺序上先删文件，避免留下孤儿目录
-    let mut files_removed = false;
+    // 真删：先将附件目录可逆移至同级临时备份，再在显式 SQLite 事务内删关联表、主表并写审计；
+    // 任一步 DB 失败立即 ROLLBACK 并恢复附件目录，绝不静默丢文件或留半删状态。
+    let mut backup_dir: Option<std::path::PathBuf> = None;
     if dir.exists() {
-        if std::fs::remove_dir_all(&dir).is_ok() {
-            files_removed = true;
+        let staging = dir.with_file_name(format!(
+            ".removing-{cur_id}-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        if let Err(e) = std::fs::rename(&dir, &staging) {
+            return (
+                500,
+                json!({
+                    "ok": false,
+                    "error": format!("暂存附件目录失败，未改动数据库：{e}"),
+                }),
+            );
         }
+        backup_dir = Some(staging);
     }
 
     // ⚠️ 删之前把正文/摘要取出来，audit 才能记指纹（正本传的是整行 cur）
@@ -204,11 +217,6 @@ pub fn remove_item(
         })
         .unwrap_or((None, None));
 
-    let _ = db.execute("DELETE FROM attachments WHERE item_id=?", [cur_id]);
-    let _ = db.execute("DELETE FROM vectors WHERE item_id=?", [cur_id]);
-    let _ = db.execute("DELETE FROM heat WHERE item_id=?", [cur_id]);
-    let _ = db.execute("DELETE FROM items WHERE id=?", [cur_id]);
-
     // ⚠️ audit 表**有意不删**：删掉正文之后，这条审计记录是唯一还能证明"它存在过、被谁删了"的东西
     let actor = body
         .get("by")
@@ -217,15 +225,111 @@ pub fn remove_item(
         .filter(|s| !s.is_empty())
         .unwrap_or("api");
     let note = body.get("note").and_then(|v| v.as_str());
-    audit_write_remove(
-        db,
-        actor,
-        cur_id,
-        before_body.as_deref(),
-        before_summary.as_deref(),
-        cur_version,
-        note,
-    );
+
+    struct RemoveTxErr {
+        error: String,
+        rolled_back: bool,
+        rollback_error: Option<String>,
+    }
+
+    let db_result: Result<(), RemoveTxErr> = (|| {
+        // 仅当本次调用成功开启了事务且连接仍处于事务中时，才执行 ROLLBACK，避免误动外层事务或遗留悬挂事务。
+        let tx_started = match db.execute_batch("BEGIN IMMEDIATE") {
+            Ok(()) => true,
+            Err(e) => {
+                return Err(RemoveTxErr {
+                    error: format!("开启事务失败：{e}"),
+                    rolled_back: false,
+                    rollback_error: None,
+                });
+            }
+        };
+
+        let finish_rollback = |db: &Connection, err_msg: String| -> RemoveTxErr {
+            if !tx_started {
+                return RemoveTxErr {
+                    error: err_msg,
+                    rolled_back: false,
+                    rollback_error: None,
+                };
+            }
+            if db.is_autocommit() {
+                // SQLite 已在语句/提交报错时自动回滚并退出事务
+                return RemoveTxErr {
+                    error: err_msg,
+                    rolled_back: true,
+                    rollback_error: None,
+                };
+            }
+            match db.execute_batch("ROLLBACK") {
+                Ok(()) => RemoveTxErr {
+                    error: err_msg,
+                    rolled_back: db.is_autocommit(),
+                    rollback_error: None,
+                },
+                Err(rb_err) => RemoveTxErr {
+                    error: err_msg,
+                    rolled_back: db.is_autocommit(),
+                    rollback_error: Some(rb_err.to_string()),
+                },
+            }
+        };
+
+        let step = (|| -> rusqlite::Result<()> {
+            db.execute("DELETE FROM attachments WHERE item_id=?", [cur_id])?;
+            db.execute("DELETE FROM vectors WHERE item_id=?", [cur_id])?;
+            db.execute("DELETE FROM heat WHERE item_id=?", [cur_id])?;
+            db.execute("DELETE FROM items WHERE id=?", [cur_id])?;
+            audit_write_remove(
+                db,
+                actor,
+                cur_id,
+                before_body.as_deref(),
+                before_summary.as_deref(),
+                cur_version,
+                note,
+            )?;
+            Ok(())
+        })();
+        match step {
+            Ok(()) => match db.execute_batch("COMMIT") {
+                Ok(()) => Ok(()),
+                Err(e) => Err(finish_rollback(db, format!("提交事务失败：{e}"))),
+            },
+            Err(e) => Err(finish_rollback(db, format!("删除记录失败：{e}"))),
+        }
+    })();
+
+    if let Err(tx_err) = db_result {
+        let mut restored = true;
+        let mut restore_error: Option<String> = None;
+        if let Some(staging) = backup_dir.as_ref() {
+            if let Err(e) = std::fs::rename(staging, &dir) {
+                restored = false;
+                restore_error = Some(e.to_string());
+            }
+        }
+        let mut payload = json!({
+            "ok": false,
+            "error": tx_err.error,
+            "rolledBack": tx_err.rolled_back,
+            "attachmentsRestored": restored,
+        });
+        if let Some(rb_err) = tx_err.rollback_error {
+            payload["rollbackError"] = json!(rb_err);
+        }
+        if let Some(re_err) = restore_error {
+            payload["restoreError"] = json!(re_err);
+        }
+        return (500, payload);
+    }
+
+    let mut files_removed = false;
+    if let Some(staging) = backup_dir.as_ref() {
+        if std::fs::remove_dir_all(staging).is_ok() {
+            files_removed = true;
+        }
+    }
 
     (
         200,
@@ -291,6 +395,7 @@ pub fn sync_domain(db: &Connection, write: bool) -> Value {
     let total = rows.len() as i64;
     let mut changed = 0i64;
     let mut handover = 0i64;
+    let mut pending_updates: Vec<(i64, &'static str)> = Vec::new();
     for (id, category, domain) in rows.iter() {
         let d = crate::domain::domain_of_category(category);
         if d == "handover" {
@@ -299,8 +404,40 @@ pub fn sync_domain(db: &Connection, write: bool) -> Value {
         if domain != d {
             changed += 1;
             if write {
-                let _ = db.execute("UPDATE items SET domain = ? WHERE id = ?", rusqlite::params![d, id]);
+                pending_updates.push((*id, d));
             }
+        }
+    }
+    if write && !pending_updates.is_empty() {
+        let mut tx_started = false;
+        let tx_res: Result<(), rusqlite::Error> = (|| {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            tx_started = true;
+            for (id, d) in &pending_updates {
+                db.execute("UPDATE items SET domain = ? WHERE id = ?", rusqlite::params![d, id])?;
+            }
+            db.execute_batch("COMMIT")
+        })();
+        if let Err(e) = tx_res {
+            let mut rolled_back = false;
+            if tx_started {
+                if db.is_autocommit() {
+                    rolled_back = true;
+                } else {
+                    let _ = db.execute_batch("ROLLBACK");
+                    rolled_back = db.is_autocommit();
+                }
+            }
+            return json!({
+                "ok": false,
+                "error": format!("同步 domain 失败：{e}"),
+                "rolledBack": rolled_back,
+                "total": total,
+                "changed": 0,
+                "handover": handover,
+                "memory": total - handover,
+                "wrote": false,
+            });
         }
     }
     json!({
@@ -584,5 +721,109 @@ mod tests {
         let p = item_dir(Path::new("D:/data/attachments"), 42);
         assert!(p.ends_with("42"));
         let _ = params![1];
+    }
+
+    #[test]
+    fn remove_item_rolls_back_db_and_restores_attachments_on_delete_failure() {
+        let (tmp, db) = fresh();
+        let att_root = tmp.path().join("attachments");
+        let dir = item_dir(&att_root, 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        let att_file = dir.join("proof.txt");
+        std::fs::write(&att_file, "keep-me-intact").unwrap();
+
+        db.execute(
+            "INSERT INTO attachments (item_id, filename, orig_name, caption, size, sha256, mime, added_at)
+             VALUES (1, 'proof.txt', 'proof.txt', 'cap', 14, 'abc', 'text/plain', 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO heat (item_id, stability, difficulty, heat_pct, last_review, review_cnt, hits)
+             VALUES (1, 1.0, 5.0, 80.0, 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "CREATE TRIGGER fail_delete_items BEFORE DELETE ON items
+             BEGIN SELECT RAISE(ABORT, 'injected_delete_fail'); END;",
+            [],
+        )
+        .unwrap();
+
+        let att_cnt_before: i64 = db.query_row("SELECT COUNT(*) FROM attachments WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        assert!(att_cnt_before >= 1);
+
+        let (code, resp) = remove_item(&db, &att_root, &json!({ "id": 1, "confirm": true, "by": "qa" }));
+        assert_eq!(code, 500, "DB 失败应返回 500：{resp}");
+        assert_eq!(resp["ok"], false);
+        assert_eq!(resp["rolledBack"], true);
+        assert_eq!(resp["attachmentsRestored"], true);
+
+        let item_cnt: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE id=1", [], |r| r.get(0)).unwrap();
+        let att_cnt: i64 = db.query_row("SELECT COUNT(*) FROM attachments WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        let heat_cnt: i64 = db.query_row("SELECT COUNT(*) FROM heat WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(item_cnt, 1, "items 必须回滚保留");
+        assert_eq!(att_cnt, att_cnt_before, "attachments 必须回滚保留");
+        assert_eq!(heat_cnt, 1, "heat 必须回滚保留");
+        assert!(att_file.exists(), "附件文件必须完整恢复");
+        assert_eq!(std::fs::read_to_string(&att_file).unwrap(), "keep-me-intact");
+        assert!(db.is_autocommit(), "失败后连接必须退出事务");
+    }
+
+    #[test]
+    fn remove_item_rolls_back_and_keeps_connection_writable_on_commit_failure() {
+        let (tmp, db) = fresh();
+        let att_root = tmp.path().join("attachments");
+        let dir = item_dir(&att_root, 1);
+        std::fs::create_dir_all(&dir).unwrap();
+        let att_file = dir.join("commit_fail.txt");
+        std::fs::write(&att_file, "intact-after-commit-fail").unwrap();
+
+        // 开启外键约束并建延迟外键子表，使 4 条 DELETE + audit 全部执行成功，直到 COMMIT 时才报错
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE deferred_ref (
+                 id INTEGER PRIMARY KEY,
+                 item_id INTEGER NOT NULL REFERENCES items(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             INSERT INTO deferred_ref (id, item_id) VALUES (1, 1);",
+        )
+        .unwrap();
+
+        let (code, resp) = remove_item(&db, &att_root, &json!({ "id": 1, "confirm": true, "by": "qa" }));
+        assert_eq!(code, 500, "COMMIT 失败应返回 500：{resp}");
+        assert_eq!(resp["ok"], false);
+        assert!(
+            resp["error"].as_str().unwrap_or("").contains("提交事务失败"),
+            "错误应指向 COMMIT 阶段：{resp}"
+        );
+        assert_eq!(resp["rolledBack"], true, "应显式回滚活动事务：{resp}");
+        assert_eq!(resp["attachmentsRestored"], true, "附件目录应已恢复：{resp}");
+        assert!(db.is_autocommit(), "COMMIT 失败回滚后连接不得遗留活动事务");
+
+        // 数据与附件完全一致，且未残留 remove 审计
+        let item_cnt: i64 = db.query_row("SELECT COUNT(*) FROM items WHERE id=1", [], |r| r.get(0)).unwrap();
+        let vec_cnt: i64 = db.query_row("SELECT COUNT(*) FROM vectors WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        let heat_cnt: i64 = db.query_row("SELECT COUNT(*) FROM heat WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        let att_cnt: i64 = db.query_row("SELECT COUNT(*) FROM attachments WHERE item_id=1", [], |r| r.get(0)).unwrap();
+        let audit_rm_cnt: i64 = db
+            .query_row("SELECT COUNT(*) FROM audit WHERE item_id=1 AND action='remove'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(item_cnt, 1);
+        assert_eq!(vec_cnt, 1);
+        assert_eq!(heat_cnt, 1);
+        assert_eq!(att_cnt, 1);
+        assert_eq!(audit_rm_cnt, 0, "COMMIT 失败后不得残留 remove 审计");
+        assert!(att_file.exists(), "附件必须恢复到原路径");
+        assert_eq!(std::fs::read_to_string(&att_file).unwrap(), "intact-after-commit-fail");
+
+        // 验证同一连接可以立即重新开启事务并正常写入
+        db.execute_batch("BEGIN IMMEDIATE; UPDATE items SET summary = 'post-commit-fail-writable' WHERE id = 1; COMMIT;")
+            .expect("回滚后同一连接必须可再次开启事务并写入");
+        let updated: String = db
+            .query_row("SELECT summary FROM items WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(updated, "post-commit-fail-writable");
     }
 }

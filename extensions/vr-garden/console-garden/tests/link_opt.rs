@@ -2,7 +2,7 @@
 //!
 //! 守的判据（每一条都有反向面）：
 //! 1. 玩家点名只唤醒被点者；旁听的可听者只记历史不唤醒（historyOnly）。
-//! 2. 玩家群呼「你们仨找个地方坐」= 全员执行：三人各一次写入。
+//! 2. 玩家群呼不唤醒任何人。
 //! 3. AI 普通发言不唤醒、不占刹车计数；AI 定向 @ 只直转目标一次。
 //! 4. 同一原始发言 ID 重试：同一目标只唤醒一次（deduped），新发言不因文字相同丢失。
 //! 5. 简报「5米内正在说话」只列说话人 / 真实在播者，不把旁观者列进去。
@@ -30,7 +30,7 @@ async fn named_member_is_the_only_one_woken_and_others_keep_history_only() {
         presence(&st, who, true, 2.0, 0.0, (0.0, 0.0)).await;
         bind(&st, who, "garden", &format!("sess-{who}"), &host);
     }
-    let (code, v) = post_json(&st, "/v1/debug/player-speech", player_says("猫猫你过来帮我看看这边花坛", (0.0, 0.0))).await;
+    let (code, v) = post_json(&st, "/v1/debug/player-speech", player_says("antigravity，你过来帮我看看这边花坛", (0.0, 0.0))).await;
     assert_eq!(code, StatusCode::OK, "{v}");
     assert_eq!(v["targets"], json!(["antigravity"]), "只唤醒被点名的猫猫：{v}");
     assert_eq!(v["wokeCount"], 1);
@@ -43,7 +43,7 @@ async fn named_member_is_the_only_one_woken_and_others_keep_history_only() {
 }
 
 #[tokio::test]
-async fn group_action_wakes_all_three_each_once() {
+async fn group_action_wakes_nobody() {
     let tmp = tempfile::TempDir::new().unwrap();
     let st = state_at(tmp.path(), test_limits());
     set_hearing_routing(&st, true);
@@ -54,11 +54,11 @@ async fn group_action_wakes_all_three_each_once() {
         bind(&st, who, "garden", &format!("sess-{who}"), &host);
     }
     let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("你们仨找个地方坐看一下动作", (0.0, 0.0))).await;
-    assert_eq!(v["allExecute"], json!(true), "群呼动作：全员执行：{v}");
+    assert_eq!(v["allExecute"], json!(false));
     let targets = v["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 3, "三人各一次：{v}");
-    assert_eq!(v["wokeCount"], 3, "三人各推一次：{v}");
-    assert_eq!(hits.lock().unwrap().len(), 3);
+    assert!(targets.is_empty());
+    assert_eq!(v["wokeCount"], 0);
+    assert!(hits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -71,7 +71,7 @@ async fn repeated_origin_event_id_is_deduped_per_target() {
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
 
-    let mut body = player_says("大肥鱼你过来", (0.0, 0.0));
+    let mut body = player_says("fish，你过来", (0.0, 0.0));
     body["originEventId"] = json!("orig-dup-1");
     let (_, v1) = post_json(&st, "/v1/debug/player-speech", body.clone()).await;
     assert_eq!(v1["wokeCount"], 1, "{v1}");
@@ -81,7 +81,7 @@ async fn repeated_origin_event_id_is_deduped_per_target() {
     assert_eq!(hits.lock().unwrap().len(), 1, "只推一次");
 
     // 不同原始发言即使文字相同也不得丢失
-    let mut body2 = player_says("大肥鱼你过来", (0.0, 0.0));
+    let mut body2 = player_says("fish，你过来", (0.0, 0.0));
     body2["originEventId"] = json!("orig-dup-2");
     let (_, v3) = post_json(&st, "/v1/debug/player-speech", body2).await;
     assert_eq!(v3["wokeCount"], 1, "新发言同文不同 ID 不得丢：{v3}");
@@ -124,7 +124,7 @@ async fn nearby_speakers_only_lists_real_speaker_not_bystanders() {
     presence(&st, "codex", true, 2.0, 0.5, (0.0, 0.0)).await;
     presence(&st, "antigravity", true, 2.0, -0.5, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你听听", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你听听", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 1, "{v}");
     let h = hits.lock().unwrap();
     let text = h[0]["text"].as_str().unwrap();
@@ -164,7 +164,7 @@ async fn busy_host_without_steer_is_not_delivered_and_never_queued() {
     // 绑定 host 指向状态宿主；wake 推往别处不会发生（因为忙态门先拒）
     bind(&st, "fish", "garden", "sess-fish", &busy_host);
     let _ = wake_host;
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你说句话", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你说句话", (0.0, 0.0))).await;
     assert_eq!(v["heard"], json!(["fish"]), "听觉层面听到：{v}");
     assert_eq!(v["wokeCount"], 0, "忙且无插话能力 ⇒ 未投递：{v}");
     let silent = v["silent"].as_array().unwrap();
@@ -184,7 +184,7 @@ async fn unknown_host_state_is_treated_as_undelivered_not_fallback_queue() {
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &vague_host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 0, "状态不明不投递：{v}");
     let silent = v["silent"].as_array().unwrap();
     let why = silent[0][1].as_str().unwrap_or("");
@@ -219,7 +219,7 @@ async fn steer_capable_host_is_delivered_normally_and_idle_host_too() {
         format!("127.0.0.1:{}", addr.port())
     };
     bind(&st, "fish", "garden", "sess-fish", &merged);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 1, "忙但支持插话 ⇒ 正常投递：{v}");
     let h = hits.lock().unwrap();
     assert_eq!(h.len(), 1);
@@ -275,7 +275,7 @@ async fn post_utterance_event(
 }
 
 #[tokio::test]
-async fn real_voice_path_gaze_picks_farther_visible_target_and_switches_when_looking_away() {
+async fn unnamed_voice_does_not_wake_gaze_or_nearby_targets() {
     use console_garden::models::ModelRole;
     let adapter = FakeAdapter::ok("你过来");
     let tmp = tempfile::TempDir::new().unwrap();
@@ -292,30 +292,21 @@ async fn real_voice_path_gaze_picks_farther_visible_target_and_switches_when_loo
         { "characterId": "fish", "position": { "x": 1.5, "y": 0.0, "z": 0.0 } },
         { "characterId": "antigravity", "position": { "x": 3.5, "y": 0.0, "z": 0.0 } }
     ]);
-    // ① 看乙说「你过来」→ 只乙收到（尽管甲更近）
     put_audio(&st, "rec-gaze-1", vec![1u8; 32]).await;
     let v1 = post_utterance_event(&st, &run, "utt-gaze-1", "rec-gaze-1", listeners.clone(), Some("antigravity")).await;
-    assert_eq!(v1["delivery"][0]["targets"], json!(["antigravity"]), "看乙只唤醒乙：{v1}");
-    assert_eq!(v1["delivery"][0]["wokeCount"], 1, "{v1}");
-    {
-        let h = hits.lock().unwrap();
-        assert_eq!(h.len(), 1);
-        assert_eq!(h[0]["sessionId"], "sess-antigravity", "只投给乙：{h:?}");
-    }
-    // ② 转头看甲再说同一句（新录音）→ 只甲收到（旧注视不沿用）
+    assert_eq!(v1["delivery"][0]["targets"], json!([]));
+    assert_eq!(v1["delivery"][0]["wokeCount"], 0);
+    assert!(hits.lock().unwrap().is_empty());
     put_audio(&st, "rec-gaze-2", vec![2u8; 32]).await;
     let v2 = post_utterance_event(&st, &run, "utt-gaze-2", "rec-gaze-2", listeners.clone(), Some("fish")).await;
-    assert_eq!(v2["delivery"][0]["targets"], json!(["fish"]), "看甲只唤醒甲：{v2}");
-    {
-        let h = hits.lock().unwrap();
-        assert_eq!(h.len(), 2);
-        assert_eq!(h[1]["sessionId"], "sess-fish", "只投给甲：{h:?}");
-    }
-    // ③ 不点名、不带注视：短期沿用上一轮对话对象（甲）
+    assert_eq!(v2["delivery"][0]["targets"], json!([]));
+    assert_eq!(v2["delivery"][0]["wokeCount"], 0);
+    assert!(hits.lock().unwrap().is_empty());
     put_audio(&st, "rec-gaze-3", vec![3u8; 32]).await;
     let v3 = post_utterance_event(&st, &run, "utt-gaze-3", "rec-gaze-3", listeners.clone(), None).await;
-    assert_eq!(v3["delivery"][0]["targets"], json!(["fish"]), "未点名沿用近期对象甲：{v3}");
-    assert_eq!(v3["delivery"][0]["wokeCount"], 1, "{v3}");
+    assert_eq!(v3["delivery"][0]["targets"], json!([]));
+    assert_eq!(v3["delivery"][0]["wokeCount"], 0);
+    assert!(hits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -335,14 +326,11 @@ async fn real_voice_path_gaze_to_out_of_range_or_absent_target_is_ignored() {
         { "characterId": "fish", "position": { "x": 1.5, "y": 0.0, "z": 0.0 } },
         { "characterId": "antigravity", "position": { "x": 7.0, "y": 0.0, "z": 0.0 } }
     ]);
-    // 注视的乙在 5m 外（听不清）：语音遵守听觉距离 → 乙不该被唤醒；甲在 5m 内、未点名、无近期对象 → 最近空闲先答
     put_audio(&st, "rec-gaze-far", vec![4u8; 32]).await;
     let v = post_utterance_event(&st, &run, "utt-gaze-far", "rec-gaze-far", listeners, Some("antigravity")).await;
-    assert_eq!(v["delivery"][0]["targets"], json!(["fish"]), "注视超距的乙不唤醒，回落到可听清的甲：{v}");
-    assert_eq!(v["delivery"][0]["wokeCount"], 1);
-    let h = hits.lock().unwrap();
-    assert_eq!(h.len(), 1);
-    assert_eq!(h[0]["sessionId"], "sess-fish");
+    assert_eq!(v["delivery"][0]["targets"], json!([]));
+    assert_eq!(v["delivery"][0]["wokeCount"], 0);
+    assert!(hits.lock().unwrap().is_empty());
 }
 // ── 2026-12-17 二轮退修（猫猫 #1506 第3项）：TTS 分句首播 ──
 // 判据：多句文本拆成多条独立 Reply（<base>::s0, ::s1…）逐条合成/播放；第 1 句合成完就 Ready→Playing，
@@ -590,7 +578,7 @@ async fn antigravity_same_turn_hook_is_accepted_when_host_confirms_same_turn_hoo
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来看看", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来看看", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 1, "宿主报同轮 Hook 能力并回执确认 ⇒ 投递成功：{v}");
     assert_eq!(hits.lock().unwrap().len(), 1, "推了一次给宿主");
 }
@@ -609,7 +597,7 @@ async fn same_turn_hook_receipt_without_same_turn_delivery_mode_is_rejected_not_
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来看看", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来看看", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 0, "回执不是同轮投递（只是排队）⇒ 按未投递：{v}");
     let silent = v["silent"].as_array().unwrap();
     let why = silent[0][1].as_str().unwrap_or("");
@@ -631,7 +619,7 @@ async fn same_turn_hook_flag_missing_or_false_keeps_busy_reject() {
         let _run = connect(&st).await;
         presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
         bind(&st, "fish", "garden", "sess-fish", &host);
-        let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+        let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
         assert_eq!(v["wokeCount"], 0, "没报同轮 Hook 能力（false/缺字段）⇒ 忙时照旧拒投：{v}");
         assert!(hits.lock().unwrap().is_empty(), "门在写队列前就拒，不应推到宿主");
         let why = v["silent"].as_array().unwrap()[0][1].as_str().unwrap_or("");
@@ -652,7 +640,7 @@ async fn same_turn_hook_idle_host_is_free_and_nudge_receipt_accepted() {
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 1, "空闲（activeTurn=false）⇒ Free，照常投递：{v}");
 }
 #[tokio::test]
@@ -669,7 +657,7 @@ async fn busy_same_turn_hook_rejects_nudge_new_turn_receipt_as_race() {
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 0, "忙时回执却是空闲 nudge 路径 ⇒ 按未投递：{v}");
     let why = v["silent"].as_array().unwrap()[0][1].as_str().unwrap_or("");
     assert!(why.contains("delivery-mode-busy-mismatch"), "原因写清忙转闲竞态：{why}");
@@ -690,7 +678,7 @@ async fn idle_host_with_idle_queue_start_receipt_is_accepted_for_garden_start() 
     let _run = connect(&st).await;
     presence(&st, "fish", true, 2.0, 0.0, (0.0, 0.0)).await;
     bind(&st, "fish", "garden", "sess-fish", &host);
-    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("大肥鱼你过来", (0.0, 0.0))).await;
+    let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("fish，你过来", (0.0, 0.0))).await;
     assert_eq!(v["wokeCount"], 1, "空闲 + 队列启动回执 ⇒ 视为一次即时启动成功：{v}");
     assert_eq!(hits.lock().unwrap().len(), 1);
     // codex #1523：DirectQueue/idle-queue-start 仅写入不能证明启动 ⇒ 回执必须标 confirmed=false

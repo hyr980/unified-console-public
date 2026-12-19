@@ -665,6 +665,7 @@ pub fn merge(
             //    原来只记了 op 记录 —— 画布上那颗新合并节点按 commit 记录查，会显示「操作者未知」。
             //    只在真长出提交时补一条 commit 记录；快进没有新提交，绝不冒记。
             let created_merge_commit = !ff && before != after && !after.is_empty();
+            let mut attr_error = attr_error;
             if created_merge_commit {
                 let crec = attribution::commit_record(
                     &repo.to_string_lossy(),
@@ -674,7 +675,12 @@ pub fn merge(
                     target.trim(),
                     "合并提交",
                 );
-                let _ = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(crec.clone(), &gh::current_login_cached()));
+                if let Err(e) = attribution::append_for_repo(attr_dir, &repo.to_string_lossy(), &attribution::attach_account(crec.clone(), &gh::current_login_cached())) {
+                    attr_error = Some(match attr_error {
+                        Some(prev) => format!("{prev}; {e}"),
+                        None => e,
+                    });
+                }
             }
             Ok(MergeOutcome::Done(json!({
                 "target": target.trim(),
@@ -831,6 +837,7 @@ pub fn merge_into_commit(
             let src = resolve_commit(repo, source.trim()).unwrap_or_default();
             let ff = !src.is_empty() && after == src && before != src;
             // 真实新提交要记操作人（定案 #4694）；快进没有新提交就不记
+            let mut attr_error: Option<String> = None;
             if !after.is_empty() && after != before {
                 let crec = attribution::commit_record(
                     &repo.to_string_lossy(),
@@ -840,11 +847,13 @@ pub fn merge_into_commit(
                     &branch,
                     "合并提交",
                 );
-                let _ = attribution::append_for_repo(
+                if let Err(e) = attribution::append_for_repo(
                     attr_dir,
                     &repo.to_string_lossy(),
                     &attribution::attach_account(crec, &gh::current_login_cached()),
-                );
+                ) {
+                    attr_error = Some(e);
+                }
             }
             // 合并成了：本仓库的恢复信息可以清了。
             // 清不掉不能一声不响（#4777④）：带上 cleanupWarning，让人知道还留着旧状态
@@ -858,6 +867,7 @@ pub fn merge_into_commit(
                 "after": after,
                 "fastForward": ff,
                 "createdBranch": true,
+                "attributionError": attr_error,
                 "cleanupWarning": cleanup_warning,
             })))
         }
@@ -1009,7 +1019,20 @@ fn write_pending_merge(attr_dir: &Path, repo: &Path, state: &Value) -> Result<()
         std::fs::create_dir_all(dir).map_err(|e| format!("建恢复信息目录失败：{e}"))?;
     }
     let body = serde_json::to_string_pretty(state).map_err(|e| format!("序列化恢复信息失败：{e}"))?;
-    std::fs::write(&path, body).map_err(|e| format!("写恢复信息失败（{}）：{e}", path.display()))
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = path.with_extension(format!("json.tmp.{}.{nanos}", std::process::id()));
+    std::fs::write(&tmp, body).map_err(|e| format!("写恢复信息临时文件失败（{}）：{e}", tmp.display()))?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("替换恢复信息失败（{}）：{e}", path.display()));
+    }
+    Ok(())
 }
 
 /// 清掉某个仓库的恢复信息。
@@ -1336,6 +1359,7 @@ pub fn cherry_pick(
         Ok(_) => {
             let after = resolve_commit(repo, "HEAD").unwrap_or_default();
             // 复制出来的也是一笔真实新提交，记操作人
+            let mut attr_error: Option<String> = None;
             if !after.is_empty() {
                 let crec = attribution::commit_record(
                     &repo.to_string_lossy(),
@@ -1345,11 +1369,13 @@ pub fn cherry_pick(
                     &branch,
                     "复制的提交",
                 );
-                let _ = attribution::append_for_repo(
+                if let Err(e) = attribution::append_for_repo(
                     attr_dir,
                     &repo.to_string_lossy(),
                     &attribution::attach_account(crec, &gh::current_login_cached()),
-                );
+                ) {
+                    attr_error = Some(e);
+                }
             }
             // 复制成了：清理恢复信息。清不掉不能当成功什么都不说（#4777④）
             let cleanup_warning = if created_branch { clear_pending_merge(attr_dir, repo).err() } else { None };
@@ -1362,6 +1388,7 @@ pub fn cherry_pick(
                 "after": after,
                 "createdBranch": created_branch,
                 "cherryPicked": true,
+                "attributionError": attr_error,
                 "cleanupWarning": cleanup_warning,
             })))
         }
@@ -1454,7 +1481,24 @@ pub fn merge_resolve(
             if let Some(dir) = abs.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("建目录失败：{e}"))?;
             }
-            std::fs::write(&abs, body).map_err(|e| format!("写文件失败（{rel}）：{e}"))?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_name = format!(
+                ".{}.tmp.{}.{nanos}",
+                abs.file_name().and_then(|n| n.to_str()).unwrap_or("conflict"),
+                std::process::id()
+            );
+            let tmp = abs.with_file_name(tmp_name);
+            std::fs::write(&tmp, body).map_err(|e| format!("写临时文件失败（{rel}）：{e}"))?;
+            if abs.exists() {
+                let _ = std::fs::remove_file(&abs);
+            }
+            if let Err(e) = std::fs::rename(&tmp, &abs) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("替换文件失败（{rel}）：{e}"));
+            }
         }
         other => return Err(format!("choice 只能是 ours / theirs / manual，收到：{other}")),
     }
@@ -1823,9 +1867,17 @@ pub fn pull(
         return Err("正在合并中，先把合并处理完（或 abort）再拉取".to_string());
     }
 
+    let remote = remote.trim();
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("远端名不合法：{remote}"));
+    }
+
     run_with_timeout(
         repo,
-        &[a("fetch"), a("--no-tags"), remote.trim().to_string()],
+        &[a("fetch"), a("--no-tags"), a("--"), remote.to_string()],
         NET_TIMEOUT_SECS,
     )?;
     let tracked = upstream_target(repo, &branch);
@@ -2283,7 +2335,13 @@ pub fn push(
         return Err(msg);
     }
     let branch = plan.branch.clone();
-    let remote = plan.remote.clone();
+    let remote = plan.remote.trim().to_string();
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("远端名不合法：{remote}"));
+    }
     let target_branch = plan.target_branch.clone();
     let local_sha = plan.local_sha.clone();
     let shas = plan.shas.clone();
@@ -2295,6 +2353,7 @@ pub fn push(
         //    status 的 ahead/behind 永远是 0，下次又变成「首次推送」。
         //    对已有上游的分支加这个只会刷新它指向的那条，不会改历史。
         a("--set-upstream"),
+        a("--"),
         remote.to_string(),
         // 目标分支取上游的远端分支名（异名也不能推错），见 #4767①
         format!("refs/heads/{branch}:refs/heads/{target_branch}"),

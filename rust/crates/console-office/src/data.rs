@@ -2,7 +2,7 @@ use chrono::Utc;
 use console_shared::store::{read_json_value, write_json_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
@@ -109,63 +109,29 @@ pub struct OfficeDataLayer {
 }
 
 /**
- * 跨进程文件锁（基于 `create_new` 的排他创建）。
+ * 跨进程文件锁（复用 `console_shared::store::StoreLock` 的 OS 级排他锁：
+ * Windows `LockFileEx` / Unix `flock`）。
  *
- * ⚠️ 2026-12-06 加：为什么不用进程内 `Mutex` ——
- *    `OfficeDataLayer` 是普通结构体，被 clone 成多份塞进 `OfficeBridge`。
- *    进程内锁只挡得住同一份数据层的两个线程；而**同一份 `data/office` 目录
- *    完全可能被两个进程同时打开**（比如旧实例没退干净、或桌面端另起一份）。
- *    账本 `board.jsonl` 是纯追加文件，两份进程同时写就是直接写坏。
- *    ⇒ 用文件锁，跨进程有效。
- *
- * 实现取舍：
- *   · 用 `create_new(true)` 建锁文件，建成功＝拿到锁；已存在＝等一下再试；
- *   · 超时给 5 秒（与 Codex 队列那边的 `busy_timeout` 同量级，够两个写者排完队）；
- *   · 拿到锁后**先写自己的 pid**，方便卡死时人工看出是谁占着；
- *   · `Drop` 时删文件 —— 进程 panic 时可能留下残留锁，所以超过 30 秒的锁文件
- *     视为「上个持有者已死」，直接抢占（否则一次 panic 就把账本永久锁死）。
+ * 锁所有权由内核绑定在打开的文件句柄上，慢写者不会被误抢占，进程崩溃内核自动释放，
+ * `Drop` 不删锁文件，避免旧持有者退出误删新持有者锁文件的竞态。
  */
 pub struct FileLock {
-    path: PathBuf,
+    _inner: console_shared::store::StoreLock,
 }
 
 impl FileLock {
     pub fn acquire(path: &Path) -> std::io::Result<Self> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(mut f) => {
-                    let _ = write!(f, "{}", std::process::id());
-                    let _ = f.sync_all();
-                    return Ok(Self { path: path.to_path_buf() });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // 残留锁抢占：超过 30 秒还挂着，视为持有者已死
-                    if let Ok(meta) = fs::metadata(path) {
-                        if let Ok(modified) = meta.modified() {
-                            if modified.elapsed().map(|d| d.as_secs() > 30).unwrap_or(false) {
-                                let _ = fs::remove_file(path);
-                                continue;
-                            }
-                        }
-                    }
-                    if std::time::Instant::now() > deadline {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            format!("账本锁等超时（{} 被占用）", path.display()),
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                Err(e) => return Err(e),
+        let inner = console_shared::store::StoreLock::acquire_at(path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("账本锁等超时（{} 被占用）", path.display()),
+                )
+            } else {
+                e
             }
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        })?;
+        Ok(Self { _inner: inner })
     }
 }
 
@@ -515,14 +481,30 @@ impl OfficeDataLayer {
         self.list_tasks().into_iter().find(|t| t.id == main_id)
     }
 
-    pub fn upsert_task(&self, task: TaskRecord) -> std::io::Result<()> {
+    /// 持锁读-改-写整个任务板（并发安全）。
+    pub fn update_tasks<F, R>(&self, f: F) -> std::io::Result<R>
+    where
+        F: FnOnce(&mut Vec<TaskRecord>) -> (bool, R),
+    {
+        fs::create_dir_all(&self.data_dir)?;
+        let _guard = FileLock::acquire(&self.data_dir.join(".tasks.lock"))?;
         let mut tasks = self.list_tasks();
-        if let Some(pos) = tasks.iter().position(|t| t.id == task.id) {
-            tasks[pos] = task;
-        } else {
-            tasks.push(task);
+        let (changed, out) = f(&mut tasks);
+        if changed {
+            self.save_tasks_unlocked(&tasks)?;
         }
-        self.save_tasks(&tasks)
+        Ok(out)
+    }
+
+    pub fn upsert_task(&self, task: TaskRecord) -> std::io::Result<()> {
+        self.update_tasks(|tasks| {
+            if let Some(pos) = tasks.iter().position(|t| t.id == task.id) {
+                tasks[pos] = task;
+            } else {
+                tasks.push(task);
+            }
+            (true, ())
+        })
     }
 
     pub fn set_subtask_state(&self, sub_id: &str, state: &str, note: Option<&str>) -> std::io::Result<bool> {
@@ -538,19 +520,17 @@ impl OfficeDataLayer {
     }
 
     pub fn close_task(&self, main_id: &str) -> std::io::Result<bool> {
-        let mut tasks = self.list_tasks();
-        let mut changed = false;
-        for t in &mut tasks {
-            if t.id == main_id && !t.closed {
-                t.closed = true;
-                t.closed_at = Some(Utc::now().to_rfc3339());
-                changed = true;
+        self.update_tasks(|tasks| {
+            let mut changed = false;
+            for t in tasks.iter_mut() {
+                if t.id == main_id && !t.closed {
+                    t.closed = true;
+                    t.closed_at = Some(Utc::now().to_rfc3339());
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.save_tasks(&tasks)?;
-        }
-        Ok(changed)
+            (changed, changed)
+        })
     }
 
     pub fn next_task_id(&self) -> String {
@@ -727,19 +707,305 @@ impl OfficeDataLayer {
         self.inbox_root().join(main_id)
     }
 
-    pub fn copy_into(src: &Path, dest: &Path) -> std::io::Result<()> {
-        let meta = fs::metadata(src)?;
-        if meta.is_dir() {
-            fs::create_dir_all(dest)?;
-            for entry in fs::read_dir(src)? {
-                let entry = entry?;
-                Self::copy_into(&entry.path(), &dest.join(entry.file_name()))?;
+    fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+        if meta.file_type().is_symlink() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
             }
-        } else {
+        }
+        false
+    }
+
+    fn validate_single_segment(seg: &str) -> std::io::Result<()> {
+        let s = seg.trim();
+        if s.is_empty()
+            || s == "."
+            || s == ".."
+            || s.contains("..")
+            || s.contains('/')
+            || s.contains('\\')
+            || s.contains(':')
+            || s.chars().any(|c| c.is_control())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("非法路径段（仅允许单个安全目录名）：{seg}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_no_reparse_between(root: &Path, target: &Path) -> std::io::Result<()> {
+        let mut cur = target.to_path_buf();
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if Self::is_reparse_or_symlink(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("路径经过符号链接或重解析点，拒绝访问：{}", cur.display()),
+                    ));
+                }
+            }
+            if cur == root {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent == cur {
+                break;
+            }
+            cur = parent.to_path_buf();
+        }
+        Ok(())
+    }
+
+    /// 校验并返回收件目录 `收件/<主任务 id>`，保证 `main_id` 为单路径段且目标严格留在 `inbox_root()` 内（不经符号链接/重解析点）。
+    pub fn validated_inbox_dir(&self, main_id: &str) -> std::io::Result<PathBuf> {
+        Self::validate_single_segment(main_id)?;
+        let root = self.inbox_root();
+        fs::create_dir_all(&root)?;
+        let root_meta = fs::symlink_metadata(&root)?;
+        if Self::is_reparse_or_symlink(&root_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("收件根目录是符号链接或重解析点：{}", root.display()),
+            ));
+        }
+        let canon_root = fs::canonicalize(&root)?;
+        let dest = root.join(main_id.trim());
+        Self::check_no_reparse_between(&root, &dest)?;
+        let canon_dest = Self::canonicalize_with_missing_tail(&dest)?;
+        if !canon_dest.starts_with(&canon_root) || canon_dest == canon_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("目标路径超出收件目录边界：{}", dest.display()),
+            ));
+        }
+        Ok(dest)
+    }
+
+    /// 校验 `task.deliver` 的 `where` 源路径是否位于本办公室 `产出/` 根目录内且非符号链接/重解析点。
+    pub fn validate_deliver_source(&self, src: &Path) -> std::io::Result<PathBuf> {
+        let meta = fs::symlink_metadata(src)?;
+        if Self::is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("拒绝复制符号链接或重解析点路径：{}", src.display()),
+            ));
+        }
+        let out_root = self.output_root();
+        let root_meta = fs::symlink_metadata(&out_root)?;
+        if Self::is_reparse_or_symlink(&root_meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("产出根目录是符号链接或重解析点：{}", out_root.display()),
+            ));
+        }
+        let canon_root = fs::canonicalize(&out_root)?;
+        let canon_src = fs::canonicalize(src)?;
+        if !canon_src.starts_with(&canon_root) || canon_src == canon_root {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "源路径超出允许的产出目录边界：{}（仅允许 {} 下的子路径）",
+                    src.display(),
+                    self.output_root().display()
+                ),
+            ));
+        }
+        Self::check_no_reparse_between(&out_root, src)?;
+        Ok(canon_src)
+    }
+
+    /// 完整的受边界约束交付复制：源严格限定在 `产出/` 内，目标严格限定在 `收件/<main_id>` 内，
+    /// 且递归过程中每层源、目标与已有文件均禁止经过符号链接/重解析点或越界。
+    pub fn deliver_into_inbox(&self, src: &Path, main_id: &str) -> std::io::Result<()> {
+        let valid_src = self.validate_deliver_source(src)?;
+        let dest = self.validated_inbox_dir(main_id)?;
+        let canon_out_root = fs::canonicalize(self.output_root())?;
+        let canon_inbox_root = fs::canonicalize(self.inbox_root())?;
+        Self::copy_into_with_bounds(&valid_src, &dest, Some(&canon_out_root), Some(&canon_inbox_root))
+    }
+
+    pub fn copy_into(src: &Path, dest: &Path) -> std::io::Result<()> {
+        Self::copy_into_with_bounds(src, dest, None, None)
+    }
+
+    fn copy_into_with_bounds(
+        src: &Path,
+        dest: &Path,
+        src_bound: Option<&Path>,
+        dest_bound: Option<&Path>,
+    ) -> std::io::Result<()> {
+        const MAX_COPY_DEPTH: usize = 32;
+        let canon_src = fs::canonicalize(src)?;
+        let dest_check = Self::canonicalize_with_missing_tail(dest)?;
+        if dest_check == canon_src || dest_check.starts_with(&canon_src) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "拒绝循环复制：目标路径 {} 位于源路径 {} 内部",
+                    dest.display(),
+                    src.display()
+                ),
+            ));
+        }
+        if let Some(sb) = src_bound {
+            if !canon_src.starts_with(sb) || canon_src == sb {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("源路径超出边界：{}", src.display()),
+                ));
+            }
+        }
+        if let Some(db) = dest_bound {
+            if !dest_check.starts_with(db) || dest_check == db {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("目标路径超出边界：{}", dest.display()),
+                ));
+            }
+        }
+        let mut visited = HashSet::new();
+        Self::copy_into_checked(src, dest, 0, MAX_COPY_DEPTH, &mut visited, src_bound, dest_bound)
+    }
+
+    fn canonicalize_with_missing_tail(path: &Path) -> std::io::Result<PathBuf> {
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = path;
+        loop {
+            if cur.exists() {
+                let mut base = fs::canonicalize(cur)?;
+                for seg in tail.into_iter().rev() {
+                    base.push(seg);
+                }
+                return Ok(base);
+            }
+            let Some(name) = cur.file_name() else {
+                return Ok(path.to_path_buf());
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cur.parent() else {
+                return Ok(path.to_path_buf());
+            };
+            if parent == cur {
+                return Ok(path.to_path_buf());
+            }
+            cur = parent;
+        }
+    }
+
+    fn copy_into_checked(
+        src: &Path,
+        dest: &Path,
+        depth: usize,
+        max_depth: usize,
+        visited: &mut HashSet<PathBuf>,
+        src_bound: Option<&Path>,
+        dest_bound: Option<&Path>,
+    ) -> std::io::Result<()> {
+        if depth > max_depth {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("目录复制层级超过上限（>{max_depth}）：{}", src.display()),
+            ));
+        }
+        let meta = fs::symlink_metadata(src)?;
+        if Self::is_reparse_or_symlink(&meta) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("拒绝跟随符号链接或重解析点：{}", src.display()),
+            ));
+        }
+        let canon_src = fs::canonicalize(src)?;
+        if let Some(sb) = src_bound {
+            if !canon_src.starts_with(sb) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("递归源路径超出产出根边界：{}", src.display()),
+                ));
+            }
+        }
+        if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+            if Self::is_reparse_or_symlink(&dest_meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("目标位置是符号链接或重解析点，拒绝写入：{}", dest.display()),
+                ));
+            }
+        }
+        if let Some(db) = dest_bound {
+            Self::check_no_reparse_between(db, dest)?;
+            let dest_check = Self::canonicalize_with_missing_tail(dest)?;
+            if !dest_check.starts_with(db) || dest_check == db {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("目标路径超出收件根边界：{}", dest.display()),
+                ));
+            }
+        }
+        if meta.is_dir() {
+            if !visited.insert(canon_src.clone()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("检测到目录循环引用：{}", src.display()),
+                ));
+            }
+            fs::create_dir_all(dest)?;
+            if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+                if Self::is_reparse_or_symlink(&dest_meta) {
+                    visited.remove(&canon_src);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("目标目录是符号链接或重解析点：{}", dest.display()),
+                    ));
+                }
+            }
+            let res = (|| -> std::io::Result<()> {
+                for entry in fs::read_dir(src)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    Self::validate_single_segment(&name_str)?;
+                    Self::copy_into_checked(
+                        &entry.path(),
+                        &dest.join(&name),
+                        depth + 1,
+                        max_depth,
+                        visited,
+                        src_bound,
+                        dest_bound,
+                    )?;
+                }
+                Ok(())
+            })();
+            visited.remove(&canon_src);
+            res?;
+        } else if meta.is_file() {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
+            if let Ok(dest_meta) = fs::symlink_metadata(dest) {
+                if Self::is_reparse_or_symlink(&dest_meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("目标文件是符号链接或重解析点，拒绝覆盖：{}", dest.display()),
+                    ));
+                }
+            }
             fs::copy(src, dest)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("不支持的非常规文件类型：{}", src.display()),
+            ));
         }
         Ok(())
     }

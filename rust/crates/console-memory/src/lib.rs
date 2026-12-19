@@ -11,8 +11,6 @@ pub mod db;
 pub mod domain;
 pub mod emotion;
 pub mod emotion_engine;
-// GAMYGDALA v1（正本 lib/emotion.mjs，**正本自己标了已废弃**，见文件头）
-pub mod emotion_v1;
 pub mod encoder;
 // 热度与遗忘曲线（正本 `lib/heat.mjs`）—— /heat、/forgetting
 pub mod exports;
@@ -54,4 +52,3 @@ pub mod toolcalls;
 pub mod treeview;
 pub mod uptime;
 pub mod vector;
-mod user_emotion;

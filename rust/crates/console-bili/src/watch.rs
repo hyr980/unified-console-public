@@ -17,7 +17,7 @@
 
 use crate::http_api::BiliState;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
 /// 拉一次未读数。
@@ -108,25 +108,33 @@ pub async fn run_watch_loop(st: BiliState) {
         };
         let d = crate::im::decide_notify(prev, total, false, true);
         if d.notify {
-            // ④ 叫醒：往办公室发一条系统消息。
-            //    ⚠️ 发不出去不重试 —— 这条是提醒，不是账本；重试会把
-            //    "办公室没开" 拖成无限循环，反而占着监听。
+            let targets = {
+                let g = st.watch.lock().unwrap();
+                if g.targets.is_empty() {
+                    vec!["boss".to_string()]
+                } else {
+                    g.targets.clone()
+                }
+            };
             let text = format!("B 站私信有 {} 条未读（第 {} 次巡检）", total, ticks);
-            let env = json!({
-                "id": format!("bili-im-{}-{}", Utc::now().timestamp_millis(), ticks),
-                "specversion": "1.0",
-                "type": "chat.message",
-                "source": "system",
-                "to": ["boss"],
-                "data": { "text": text, "source": "bili-im", "unread": total },
-            });
-            let _ = st
-                .client
-                .post(format!("{}/api/call", st.office_base.trim_end_matches('/')))
-                .json(&json!({ "memberId": "system", "tool": "send_message", "args": { "envelope": env } }))
-                .timeout(Duration::from_secs(8))
-                .send()
-                .await;
+            let resp = crate::im::notify_office(
+                &st.client,
+                &st.office_base,
+                &st.data_root,
+                &targets,
+                &text,
+                total,
+            )
+            .await;
+            if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                let err = resp
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("办公室唤醒失败")
+                    .to_string();
+                let mut g = st.watch.lock().unwrap();
+                g.last_error = Some(err);
+            }
         }
 
         // ⑤ 睡到下轮

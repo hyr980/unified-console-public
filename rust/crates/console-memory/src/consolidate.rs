@@ -106,14 +106,20 @@ fn effective_body(rows: &[Value], opts: &Value) -> String {
 /// 校验。返回 `Err(错误文案)` 表示该拒（旧 Node 是 throw，路由层转 500；
 /// 这里让调用方决定状态码，文案保持一致）。
 pub fn validate(db: &Connection, ids: &[i64], opts: &Value) -> Result<Vec<Value>, String> {
-    // ① 至少 2 条
-    if ids.len() < 2 {
-        return Err("ids 至少要 2 条（合并单条没有意义）".to_string());
+    // ① 去重后至少 2 条（拒绝 [1, 1] 这类自合并）
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if !unique_ids.contains(&id) {
+            unique_ids.push(id);
+        }
+    }
+    if unique_ids.len() < 2 {
+        return Err("ids 至少要 2 条不同的条目（合并单条没有意义）".to_string());
     }
 
-    // 查出来（按 id 查得到的才算）
+    // 查出来（按去重后的 id 查得到的才算）
     let mut rows: Vec<Value> = Vec::new();
-    for &id in ids {
+    for &id in &unique_ids {
         let r = db
             .query_row(
                 "SELECT id, title, category, COALESCE(body,'') AS body, COALESCE(summary,'') AS summary,
@@ -225,58 +231,66 @@ pub fn apply(db: &Connection, rows: &[Value], opts: &Value, now: i64) -> Result<
         .unwrap_or_else(|| "memory".to_string());
 
     let rel = format!("consolidate-{by}-{now}");
-    db.execute(
-        "INSERT INTO items (rel, title, category, tag, mtime, summary, summary_head, body,
-                            status, version, source, domain, workspace_key, indexed_at,
-                            author_id, author_name, inject_kind, importance, pinned, tier,
-                            track, scope, agent_key)
-         VALUES (?1,?2,?3,'常规',?4,?5,?5,?6,'active',1,'consolidate',?7,'',?8,?9,NULL,'none',3,0,'dynamic','agent','user-global','')",
-        params![
-            rel,
-            title,
-            category,
-            chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            summary,
-            body,
-            domain,
-            now,
-            by
-        ],
-    )
-    .map_err(|e| format!("写新条目失败：{e}"))?;
-    let nid = db.last_insert_rowid();
-    // 变更审计：新条目 create、源条目 status（旧 consolidateItems 新建走 saveItem、源条目走 editItem）
-    crate::audit::audit_write(
-        db,
-        by,
-        nid,
-        "create",
-        &["create".to_string()],
-        None,
-        Some(&crate::audit::snapshot_row(Some(&body), Some(&summary))),
-        Some(1),
-        Some(&format!("合并自 {} 条", rows.len())),
-    );
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("开启合并事务失败：{e}"))?;
+    let tx_res: Result<(i64, Vec<i64>), String> = (|| {
+        db.execute(
+            "INSERT INTO items (rel, title, category, tag, mtime, summary, summary_head, body,
+                                status, version, source, domain, workspace_key, indexed_at,
+                                author_id, author_name, inject_kind, importance, pinned, tier,
+                                track, scope, agent_key)
+             VALUES (?1,?2,?3,'常规',?4,?5,?5,?6,'active',1,'consolidate',?7,'',?8,?9,NULL,'none',3,0,'dynamic','agent','user-global','')",
+            params![
+                rel,
+                title,
+                category,
+                chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                summary,
+                body,
+                domain,
+                now,
+                by
+            ],
+        )
+        .map_err(|e| format!("写新条目失败：{e}"))?;
+        let nid = db.last_insert_rowid();
+        // 变更审计：新条目 create、源条目 status（旧 consolidateItems 新建走 saveItem、源条目走 editItem）
+        crate::audit::audit_write(
+            db,
+            by,
+            nid,
+            "create",
+            &["create".to_string()],
+            None,
+            Some(&crate::audit::snapshot_row(Some(&body), Some(&summary))),
+            Some(1),
+            Some(&format!("合并自 {} 条", rows.len())),
+        );
 
-    let mut marked: Vec<i64> = Vec::new();
-    for r in rows {
-        let Some(id) = r.get("id").and_then(|v| v.as_i64()) else {
-            continue;
-        };
-        if id == nid {
-            // 目标自己那条不再改状态
-            continue;
-        }
-        let st = if mode == "supersede" { "superseded" } else { "archived" };
-        let src_body = r.get("body").and_then(|v| v.as_str()).unwrap_or("");
-        let src_summary = r.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-        if db
-            .execute(
+        let mut marked: Vec<i64> = Vec::new();
+        for r in rows {
+            let Some(id) = r.get("id").and_then(|v| v.as_i64()) else {
+                continue;
+            };
+            if id == nid {
+                // 目标自己那条不再改状态
+                continue;
+            }
+            let st = if mode == "supersede" { "superseded" } else { "archived" };
+            let src_body = r.get("body").and_then(|v| v.as_str()).unwrap_or("");
+            let src_summary = r.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            db.execute(
                 "UPDATE items SET status = ?1, version = COALESCE(version,1) + 1 WHERE id = ?2",
                 params![st, id],
             )
-            .is_ok()
-        {
+            .map_err(|e| format!("更新源条目 #{id} 状态失败：{e}"))?;
+            let new_ver: Option<i64> = db
+                .query_row(
+                    "SELECT COALESCE(version, 1) FROM items WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .ok();
             crate::audit::audit_write(
                 db,
                 by,
@@ -285,29 +299,44 @@ pub fn apply(db: &Connection, rows: &[Value], opts: &Value, now: i64) -> Result<
                 &[format!("status→{st}")],
                 Some(&crate::audit::snapshot_row(Some(src_body), Some(src_summary))),
                 Some(&crate::audit::snapshot_row(Some(src_body), Some(src_summary))),
-                Some(1),
+                new_ver,
                 Some(&format!("并入 #{nid}")),
             );
             marked.push(id);
         }
+
+        // 事件流水
+        db.execute(
+            "INSERT INTO events (ts, type, payload) VALUES (?1,'consolidate',?2)",
+            params![
+                now,
+                json!({
+                    "target": nid,
+                    "sources": rows.iter().filter_map(|r| r.get("id").and_then(|v| v.as_i64())).collect::<Vec<_>>(),
+                    "mode": mode,
+                    "category": category,
+                })
+                .to_string()
+            ],
+        )
+        .map_err(|e| format!("写合并事件失败：{e}"))?;
+
+        Ok((nid, marked))
+    })();
+
+    match tx_res {
+        Ok(val) => {
+            if let Err(e) = db.execute_batch("COMMIT") {
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(format!("提交合并事务失败：{e}"));
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(err)
+        }
     }
-
-    // 事件流水
-    let _ = db.execute(
-        "INSERT INTO events (ts, type, payload) VALUES (?1,'consolidate',?2)",
-        params![
-            now,
-            json!({
-                "target": nid,
-                "sources": rows.iter().filter_map(|r| r.get("id").and_then(|v| v.as_i64())).collect::<Vec<_>>(),
-                "mode": mode,
-                "category": category,
-            })
-            .to_string()
-        ],
-    );
-
-    Ok((nid, marked))
 }
 
 #[cfg(test)]

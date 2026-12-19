@@ -979,7 +979,7 @@ async fn utterance_without_model_is_not_routed_as_placeholder() {
 /// 5 米内收到**真转写结果**；15 米外一条都没有。
 #[tokio::test]
 async fn proximity_routing_uses_real_transcript() {
-    let adapter = FakeAdapter::ok("你们好啊");
+    let adapter = FakeAdapter::ok("near，你好啊");
     let (st, _d) = state_with(Some(adapter.clone()));
     // ⚠️ 这条验的是**按距离路由**（2 米听见、10 米听不清）。
     //    2026-12-14（二审 P0-1）之后 `hearingRouting` 默认 false = 全场可闻，
@@ -1012,14 +1012,14 @@ async fn proximity_routing_uses_real_transcript() {
 
     let d = &body["delivery"][0];
     assert_eq!(d["heard"], json!(["near"]), "2 米该听到：{body}");
-    assert_eq!(d["wokeCount"], 1, "未点名：只该由最近的一人先答（near）：{body}");
+    assert_eq!(d["wokeCount"], 1, "仅唤醒被点名的近处成员（near）：{body}");
 
     // 真推出去的正文里必须是**真转写**，不是占位符
     {
         let h = hits.lock().unwrap();
         assert_eq!(h.len(), 1, "只推了一条");
         let text = h[0]["text"].as_str().unwrap();
-        assert!(text.contains("你们好啊"), "必须是真转写结果：\n{text}");
+        assert!(text.contains("near，你好啊"), "必须是真转写结果：\n{text}");
     }
 
     // far 在 15 米外，不该有任何唤醒

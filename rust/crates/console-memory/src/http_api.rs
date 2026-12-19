@@ -263,12 +263,6 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/emotion2/state", get(handle_emo2_state))
         .route("/emotion2/agents", get(handle_emo2_agents))
         .route("/emotion2/model", get(handle_emo2_model))
-        // ⚠️ 2026-12-06 补：GAMYGDALA v1 的两条。
-        //    **正本自己标了「已废弃」**（lib/emotion.mjs 文件头：4.0 里没有任何调用方，
-        //    实测生产日志 0 次调用）。用户原话「加个已废弃就好了…别乱删」。
-        //    ⇒ 实现它们是为了"与 main 完全一致"，**不往这里加任何新功能**。
-        .route("/emotion/appraise", post(handle_emotion_appraise))
-        .route("/emotion/goals", get(handle_emotion_goals).post(handle_emotion_goals))
         .route("/emotion", get(handle_emo2_state))
         .route("/checkup", get(handle_checkup).post(handle_checkup))
         // ⚠️ 2026-12-06 修（结构比对发现，真差异）：
@@ -571,9 +565,12 @@ pub(crate) fn query_db_items(
         return Vec::new();
     };
     let mut out = Vec::new();
-    let want_ws_label = workspace_filter
-        .filter(|s| !s.trim().is_empty())
-        .map(handover_workspace_label);
+    let want_ws_raw = workspace_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let want_ws_norm = want_ws_raw.map(|s| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
+    let want_ws_is_path = want_ws_raw.is_some_and(|s| s.contains('/') || s.contains('\\'));
+    let want_ws_label = want_ws_raw.map(handover_workspace_label);
 
     if let Ok(rows) = stmt.query_map([], |r| {
         Ok((
@@ -607,7 +604,14 @@ pub(crate) fn query_db_items(
                 }
                 if let Some(ref wl) = want_ws_label {
                     let row_ws = handover_workspace_from_row(Some(&r.12), &r.2);
-                    if handover_workspace_label(&row_ws) != *wl {
+                    let row_is_path = row_ws.contains('/') || row_ws.contains('\\');
+                    let matched = if want_ws_is_path && row_is_path {
+                        let row_norm = row_ws.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+                        want_ws_norm.as_deref() == Some(row_norm.as_str())
+                    } else {
+                        handover_workspace_label(&row_ws) == *wl
+                    };
+                    if !matched {
                         continue;
                     }
                 }
@@ -696,25 +700,23 @@ async fn handle_recall(
         .or_else(|| b.get("workspace").and_then(|v| v.as_str()).map(String::from));
 
     let (caller_id, _) = resolve_author(&headers);
+    if mine && caller_id.is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "mine=true 需要有效的 Agent 身份头（x-mem3-agent）" })),
+        )
+            .into_response();
+    }
     let mine_author = if mine { caller_id.as_deref() } else { None };
 
     let mut rows: Vec<(f64, bool, Value)> = Vec::new();
     let mut vec_status: Value = json!({ "used": false });
     if domain == "memory" || domain == "all" {
-        let db = st.main_db.lock().unwrap();
-        rows.extend(query_db_items(&db, &query, None, None, latest_only, false));
+        {
+            let db = st.main_db.lock().unwrap();
+            rows.extend(query_db_items(&db, &query, None, None, latest_only, false));
+        }
 
-        // ⚠️⚠️ 2026-12-06 加（复审未实现项「向量检索」）：
-        //    以前这里只有词面匹配 —— 换个说法就搜不到。而库里**向量早就有了**
-        //    （生产实测 2671 条 512 维），只是从来没读过。
-        //
-        //    三条规则照旧 Node `recall.mjs`：
-        //      ① pool 不进向量池（`vector::load_vectors` 里收口）；
-        //      ② superseded 降权不剔除（`rank_by_vector` 里分区）；
-        //      ③ **事实式查询跳过向量路** —— 这条最反直觉，但实测：
-        //         仅 BM25 @5 74.1% / 仅向量 @5 19.7% / 两者 RRF @5 61.8%（比单 BM25 还差）。
-        //         根因：向量只编码「标题＋首段＋关键词」，正文里的事实没进去，
-        //         语义相似的噪声一混就把真正命中正文的那条挤下去。
         if !query.trim().is_empty() {
             let is_fact = crate::vector::is_fact_query(&query);
             if is_fact {
@@ -722,9 +724,18 @@ async fn handle_recall(
             } else {
                 let repo_root = st.paths.data_root.clone();
                 let models_root = models_root_of(&st);
-                match crate::encoder::encode(&repo_root, &models_root, &query) {
+                let q_clone = query.clone();
+                let enc_res = tokio::task::spawn_blocking(move || {
+                    crate::encoder::encode(&repo_root, &models_root, &q_clone)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("向量编码任务异常：{e}")));
+                match enc_res {
                     Ok(qv) => {
-                        let vrows = crate::vector::load_vectors(&db).unwrap_or_default();
+                        let vrows = {
+                            let db = st.main_db.lock().unwrap();
+                            crate::vector::load_vectors(&db).unwrap_or_default()
+                        };
                         let ok_count = vrows.len();
                         let hits = crate::vector::rank_by_vector(&vrows, &qv, 40, latest_only);
                         let n = hits.len();
@@ -772,7 +783,7 @@ async fn handle_recall(
                             vec_meta.entry(id).or_insert_with(|| h.clone());
                         }
 
-                        // 先把已有的词面条目改成分数=RFF、并标好它被哪几路命中
+                        // 先把已有的词面条目改成分数=RRF、并标好它被哪几路命中（保留 revived 1.2x 复苏加权）
                         for row in rows.iter_mut() {
                             let id = match row.2.get("id").and_then(|v| v.as_i64()) {
                                 Some(i) => i,
@@ -787,6 +798,9 @@ async fn handle_recall(
                             if let Some(&r) = vec_rank.get(&id) {
                                 score += 1.0 / (RRF_K + r as f64);
                                 vias.push("vector");
+                            }
+                            if row.2.get("revived").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                score *= 1.2;
                             }
                             row.0 = score;
                             if let Some(obj) = row.2.as_object_mut() {
@@ -817,17 +831,48 @@ async fn handle_recall(
                             }
                             let score = 1.0 / (RRF_K + *rank as f64);
                             let m = vec_meta.get(id).cloned().unwrap_or(json!({}));
+                            let mut item_obj = json!({
+                                "id": id,
+                                "title": m.get("title").cloned().unwrap_or(json!("")),
+                                "status": m.get("status").cloned().unwrap_or(json!("active")),
+                                "superseded": m.get("superseded").cloned().unwrap_or(json!(false)),
+                                "domain": "memory",
+                                "score": (score * 1000.0).round() / 1000.0,
+                                "via": "vector",
+                            });
+                            if let Ok(db) = st.main_db.lock() {
+                                let meta_row: Option<(String, String, String, String, String, i64)> = db
+                                    .query_row(
+                                        "SELECT COALESCE(category,''), COALESCE(summary,''), COALESCE(author_id,''), COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(indexed_at,0) FROM items WHERE id = ?1",
+                                        rusqlite::params![id],
+                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                                    )
+                                    .ok();
+                                if let Some((cat, summary, by, ws, scope, updated_at)) = meta_row {
+                                    if let Some(want_author) = mine_author {
+                                        if !by.eq_ignore_ascii_case(want_author) {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(ref want_ws) = workspace {
+                                        if !want_ws.is_empty() && !ws.is_empty() && ws != *want_ws {
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(obj) = item_obj.as_object_mut() {
+                                        obj.insert("category".into(), json!(cat));
+                                        obj.insert("summary".into(), json!(summary));
+                                        obj.insert("by".into(), json!(by));
+                                        obj.insert("workspace".into(), json!(ws));
+                                        obj.insert("scope".into(), json!(scope));
+                                        obj.insert("updatedAt".into(), json!(updated_at));
+                                    }
+                                }
+                            }
                             rows.push((
                                 score,
                                 m.get("superseded").and_then(|v| v.as_bool()).unwrap_or(false),
-                                json!({
-                                    "id": id,
-                                    "title": m.get("title").cloned().unwrap_or(json!("")),
-                                    "status": m.get("status").cloned().unwrap_or(json!("active")),
-                                    "superseded": m.get("superseded").cloned().unwrap_or(json!(false)),
-                                    "score": (score * 1000.0).round() / 1000.0,
-                                    "via": "vector",
-                                }),
+                                item_obj,
                             ));
                             added += 1;
                         }
@@ -851,7 +896,24 @@ async fn handle_recall(
     }
     if domain == "handover" || domain == "all" {
         let hdb = st.handover_db.lock().unwrap();
-        rows.extend(query_db_items(&hdb, &query, mine_author, workspace.as_deref(), latest_only, true));
+        let mut hrows = query_db_items(&hdb, &query, mine_author, workspace.as_deref(), latest_only, true);
+        // 当 memory 路已切换到 RRF 尺度时，将 handover 路也按名次映射到同一 RRF 尺度，避免 domain=all 量纲失衡
+        if domain == "all" && vec_status.get("used").and_then(|v| v.as_bool()).unwrap_or(false) {
+            const RRF_K: f64 = 15.0;
+            hrows.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            for (rank, row) in hrows.iter_mut().enumerate() {
+                let s = 1.0 / (RRF_K + rank as f64);
+                row.0 = s;
+                if let Some(obj) = row.2.as_object_mut() {
+                    obj.insert("score".into(), json!((s * 1000.0).round() / 1000.0));
+                    obj.insert("via".into(), json!("lexical+rrf"));
+                }
+            }
+        }
+        rows.extend(hrows);
     }
 
     rows.sort_by(|a, b| {
@@ -1037,23 +1099,27 @@ fn fetch_row_by_title(db: &Connection, title: &str, noheat: bool) -> Option<Valu
     fetch_row_by_id(db, id, noheat)
 }
 
-async fn handle_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn handle_get(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let domain = q.get("domain").map(String::as_str).unwrap_or("");
     let noheat = matches!(q.get("noheat").map(String::as_str), Some("1" | "true"));
     let id = q.get("id").and_then(|s| s.parse::<i64>().ok());
     let title = q.get("title").map(String::as_str);
-    // ⚠️ 2026-12-06 加：调用者身份（可选）。给了才做归属校验，没给保持原来的全局可读。
-    //
-    // 为什么要这道闸：`/get` 原来**完全不看归属** —— 拿到 id 就能读正文，不管那条
-    // 是不是自己的。旧 Node 也是这样（`index.mjs:2527` 直接 `getItem`），属于**继承下来的洞**，
-    // 但对"私有条目"来说是不能留的：实测 `codex` 拿 id 读到了 `fish` 写的正文。
-    //
-    // 判据照 `lib/protocol/visibility.mjs`：
-    //   · `scope='user-global'` ⇒ 全局可见，谁都读得到（这是设计如此，不是漏洞）；
-    //   · 其余（`scope='workspace'` 或私有）⇒ 只有 `agent_key` 对得上的才给。
-    // ⚠️ 不给 `agent` 参数时**维持原样**（不校验）—— 界面/CLI 那条路就是这么调的，
-    //    贸然收紧会让它们全部 404。这是"补一道能补的"，不是"一次收紧到底"。
-    let caller = q.get("agent").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    // ⚠️ 调用者身份：优先认 `x-mem3-agent` 请求头（防止带头却靠省略或伪造 `?agent=` 绕过隔离），
+    //    没有请求头时再退回 `?agent=`；两者都缺时维持界面/CLI 兼容。
+    let caller = headers
+        .get("x-mem3-agent")
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_agent_id)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            q.get("agent")
+                .map(|s| normalize_agent_id(s))
+                .filter(|s| !s.is_empty())
+        });
 
     let find_in = |db: &Connection| -> Option<Value> {
         if let Some(i) = id {
@@ -1084,9 +1150,18 @@ async fn handle_get(State(st): State<MemoryState>, Query(q): Query<HashMap<Strin
         _ => find_in(&st.main_db.lock().unwrap()).or_else(|| find_in(&st.handover_db.lock().unwrap())),
     };
 
-    // 归属校验（只在调用者报了身份时生效）
-    if let (Some(v), Some(who)) = (&hit, &caller) {
-        if !item_visible_to(v, who) {
+    // 归属校验：
+    // - 带身份（x-mem3-agent 或 ?agent=）：严格按 item_visible_to(v, who) 隔离；
+    // - 不带身份但持有有效内部凭条（x-console-internal，如受信任桌面 UI）：允许查看任意条目；
+    // - 既不带身份又无有效内部凭条：仅允许查看全局/无主条目（item_visible_to(v, "")），禁止绕过私有隔离。
+    let is_internal = st.verify_internal_token(&headers);
+    if let Some(v) = &hit {
+        let allowed = match &caller {
+            Some(who) => item_visible_to(v, who),
+            None if is_internal => true,
+            None => item_visible_to(v, ""),
+        };
+        if !allowed {
             return (
                 StatusCode::NOT_FOUND,
                 Json(json!({ "ok": false, "error": "条目不存在" })),
@@ -3102,11 +3177,52 @@ async fn handle_export(State(st): State<MemoryState>, Json(body): Json<Value>) -
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("memory");
-    let out_dir = body
-        .get("outDir")
-        .and_then(|v| v.as_str())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::exports::default_out_dir(&st.paths));
+    let out_dir = if let Some(raw_dir) = body.get("outDir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = std::path::PathBuf::from(raw_dir);
+        if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "code": "forbidden-path", "error": "outDir 不允许包含路径穿越（..）" })),
+            )
+                .into_response();
+        }
+        let mut resolved = candidate.clone();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        while !resolved.exists() {
+            let Some(name) = resolved.file_name().map(|n| n.to_os_string()) else {
+                break;
+            };
+            tail.push(name);
+            let Some(parent) = resolved.parent() else {
+                break;
+            };
+            resolved = parent.to_path_buf();
+        }
+        let Ok(mut canon) = std::fs::canonicalize(&resolved) else {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "code": "forbidden-path", "error": "outDir 路径不可解析或父目录不存在" })),
+            )
+                .into_response();
+        };
+        for seg in tail.into_iter().rev() {
+            canon.push(seg);
+        }
+        let allowed_roots: Vec<std::path::PathBuf> = [&st.paths.memory_dir, &st.paths.data_root]
+            .into_iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "code": "forbidden-path", "error": "outDir 必须位于当前 UC 数据目录或记忆目录之内" })),
+            )
+                .into_response();
+        }
+        canon
+    } else {
+        crate::exports::default_out_dir(&st.paths)
+    };
 
     let att_root = attachments_root(&st);
     let db = st.main_db.lock().unwrap();
@@ -3707,7 +3823,6 @@ async fn handle_emo2_round(
         &st.paths,
         &aid,
         &body,
-        &models_root_of(&st),
     ))
     .into_response()
 }
@@ -3783,58 +3898,6 @@ async fn handle_emo2_state(
         include_view,
     ))
     .into_response()
-}
-
-/// `POST /emotion/appraise` —— GAMYGDALA v1 评估（**已废弃**，见 `emotion_v1.rs` 文件头）
-async fn handle_emotion_appraise(
-    State(st): State<MemoryState>,
-    Json(body): Json<Value>,
-) -> Json<Value> {
-    let now = Utc::now().timestamp_millis();
-    let db = st.main_db.lock().unwrap();
-    let r = crate::emotion_v1::appraise(&db, &body, now);
-    // 正本还顺手把"评完之后 PAD 变成什么样"一起回了（作为将来做梦归纳的素材）
-    let state = crate::emotion_v1::emotion_state(&db, now);
-    Json(json!({
-        "ok": true,
-        "produced": r["produced"],
-        "tookGoals": r["tookGoals"],
-        "pad": state["pad"],
-    }))
-}
-
-/// `/emotion/goals` —— 列/设目标（**已废弃**）
-async fn handle_emotion_goals(
-    State(st): State<MemoryState>,
-    body: Option<Json<Value>>,
-) -> Response {
-    let now = Utc::now().timestamp_millis();
-    let _ = now;
-    let db = st.main_db.lock().unwrap();
-    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
-    // POST 带 name ⇒ 设目标
-    if let Some(name) = b.get("name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-        let utility = b.get("utility").and_then(|v| v.as_f64());
-        let note = b.get("note").and_then(|v| v.as_str());
-        let r = crate::emotion_v1::set_goal(&db, name, utility, note);
-        return Json(json!({
-            "ok": true,
-            "name": r["name"],
-            "utility": r["utility"],
-            "created": r["created"],
-            "goals": crate::emotion_v1::list_goals(&db),
-        }))
-        .into_response();
-    }
-    // 没有 name 但是 POST ⇒ 400（正本 `if (!body.name) return 400`）
-    if b.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "name 必填" })),
-        )
-            .into_response();
-    }
-    Json(json!({ "ok": true, "goals": crate::emotion_v1::list_goals(&db) })).into_response()
 }
 
 async fn handle_emo2_agents(State(st): State<MemoryState>) -> Json<Value> {
@@ -3973,14 +4036,51 @@ async fn handle_write(
             )
                 .into_response();
         }
-        let agent_id = body
+        let hdr_agent = headers
+            .get("x-mem3-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(normalize_agent_id)
+            .filter(|s| is_valid_agent_id(s));
+        let body_agent = body
             .get("agentId")
             .and_then(|v| v.as_str())
-            .or_else(|| headers.get("x-mem3-agent").and_then(|v| v.to_str().ok()))
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .unwrap_or_else(|| buckets::DEFAULT_AGENT.to_string());
+            .filter(|s| !s.is_empty());
+        let agent_id = if let Some(raw_body_agent) = body_agent {
+            let norm_body = normalize_agent_id(raw_body_agent);
+            if !is_valid_agent_id(&norm_body) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "code": "invalid-agent-id", "error": format!("agentId 不合法：{raw_body_agent:?}") })),
+                )
+                    .into_response();
+            }
+            if hdr_agent.as_deref() == Some(norm_body.as_str()) || st.verify_internal_token(&headers) {
+                norm_body
+            } else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "ok": false,
+                        "code": "internal-token-required",
+                        "error": "点名写别人的永久层需要内部凭条（x-console-internal）；写自己的请带匹配的 x-mem3-agent"
+                    })),
+                )
+                    .into_response();
+            }
+        } else if let Some(me) = hdr_agent {
+            me
+        } else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "code": "no-identity",
+                    "error": "写入永久层要有主人：请带 x-mem3-agent，或带内部凭条（x-console-internal）指定 agentId"
+                })),
+            )
+                .into_response();
+        };
         let table_name = if which == "agent" {
             format!("memos@agents/{agent_id}.db")
         } else {

@@ -514,19 +514,20 @@ export async function readMemberProfiles(): Promise<MemberProfileMap> {
 }
 
 export async function writeMemberProfiles(profiles: MemberProfileMap): Promise<boolean> {
+  const invoke = getTauriInvoke();
+  if (invoke) {
+    try {
+      await invoke('write_member_profiles', { payload: profiles });
+    } catch {
+      return false;
+    }
+  }
   try {
     window.localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(profiles));
   } catch {
     // ignore storage quota errors
   }
-  const invoke = getTauriInvoke();
-  if (!invoke) return true;
-  try {
-    await invoke('write_member_profiles', { payload: profiles });
-    return true;
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 export async function saveMemberAvatar(
@@ -540,6 +541,9 @@ export async function saveMemberAvatar(
         memberId,
         dataBase64: dataUrl,
       });
+      if (res && res.ok === false) {
+        return { ok: false, dataUrl };
+      }
       return { ok: true, path: res?.path, dataUrl: res?.dataUrl || dataUrl };
     } catch {
       return { ok: false, dataUrl };
@@ -937,7 +941,7 @@ export async function setOfficeBinding(
   workspace?: string,
 ): Promise<{ ok: boolean; error?: string }> {
   // 1. Register session first so newly picked host sessions are recognized by control plane
-  await requestBackend('control', '/sessions', {
+  const sRes = await requestBackend<{ ok?: boolean; error?: string }>('control', '/sessions', {
     method: 'POST',
     body: {
       agentId,
@@ -947,13 +951,20 @@ export async function setOfficeBinding(
     withInternalToken: true,
     timeoutMs: 3000,
   });
+  if (!sRes.ok || sRes.data?.ok === false) {
+    return { ok: false, error: sRes.data?.error || sRes.error || '注册会话失败' };
+  }
 
   // 2. Read current binding expectedVersion for optimistic concurrency
   let expectedVersion = 0;
   const bRes = await requestBackend<{
     bindings?: Array<{ agentId?: string; purpose?: string; version?: number }>;
+    error?: string;
   }>('control', '/bindings', { withInternalToken: true, timeoutMs: 2500 });
-  if (bRes.ok && Array.isArray(bRes.data?.bindings)) {
+  if (!bRes.ok) {
+    return { ok: false, error: bRes.data?.error || bRes.error || '读取当前绑定版本失败' };
+  }
+  if (Array.isArray(bRes.data?.bindings)) {
     const cur = bRes.data.bindings.find((b) => b.agentId === agentId && b.purpose === 'office');
     if (cur && typeof cur.version === 'number') expectedVersion = cur.version;
   }
@@ -1710,9 +1721,11 @@ export async function fetchPoolItems(_limit = 100): Promise<{ live: boolean; ite
       //    原先只读 it.heat ⇒ 永远 undefined ⇒ 恒走兜底 50 ⇒ 热度全显示 50%、
       //    红线分组 heat>=sinkPct 恒真、「按热度」排序等于没排。
       //    it.heat 保留给 /buffer 那半（它确实叫 heat），两条路都要认。
-      const rawHeat = typeof it.heatPct === 'number' ? it.heatPct : typeof it.heat === 'number' ? it.heat : 50;
+      const hasHeatPct = typeof it.heatPct === 'number';
+      const rawHeat = hasHeatPct ? it.heatPct! : typeof it.heat === 'number' ? it.heat : 50;
+      // heatPct 恒为 0..100 百分数，不得把 0.5% 误放大为 50%；仅旧字段 heat 在 (0, 1] 时按比例换算
       const heat =
-        rawHeat <= 1 && rawHeat > 0
+        !hasHeatPct && rawHeat <= 1 && rawHeat > 0
           ? Math.round(rawHeat * 100)
           : Math.round(Math.min(100, Math.max(0, rawHeat)) * 10) / 10;
       // ⚠️ 2026-12-09 修：/pool 只给 `mtime`（日期串）和 `eventAt`（毫秒时间戳），
@@ -2183,7 +2196,7 @@ export async function fetchMemoryItemDetail(id: number): Promise<{
       item?: { body?: string; text?: string; title?: string };
       body?: string;
       text?: string;
-    }>('memory', `/get?id=${id}`, { timeoutMs: 3000 }),
+    }>('memory', `/get?id=${id}`, { timeoutMs: 3000, withInternalToken: true }),
     requestBackend<{
       ok?: boolean;
       // ⚠️ 2026-12-09 修：后端返回的键是 `items`（实测 {count,itemId,items,ok}），
@@ -2706,6 +2719,7 @@ function gitError(res: { ok: boolean; data?: unknown; error?: string | null }): 
     'ambiguous-target',
     'conflict-pending',
     'merge-commit',
+    'need-internal',
   ];
   const code = (known.find((k) => k === raw) ?? 'unknown') as GitErrorCode;
   const error = (typeof data.error === 'string' ? data.error : null) ?? res.error ?? '未知错误';

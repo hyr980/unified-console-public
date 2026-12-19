@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   fetchGitHubReleaseTags,
   openExternalUrl,
@@ -24,6 +24,8 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
   const [title, setTitle] = useState('');
   const [notes, setNotes] = useState('');
   const [assets, setAssets] = useState<string[]>([]);
+  const assetsRef = useRef<string[]>([]);
+  assetsRef.current = assets;
   const [preview, setPreview] = useState<GitHubReleasePreview | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [picking, setPicking] = useState(false);
@@ -56,7 +58,7 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
     setError('');
     try {
       const files = await pickReleaseAssets();
-      const next = [...new Set([...assets, ...files])];
+      const next = [...new Set([...assetsRef.current, ...files])];
       if (next.length > 20) setError('最多可选择 20 个附件');
       else if (new Set(next.map((path) => filename(path).toLowerCase())).size !== next.length) {
         setError('有同名附件，请重命名后再选');
@@ -144,7 +146,7 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
           <label className="git-tag-field">更新说明<textarea value={notes} rows={5} maxLength={5000} onChange={(event) => setNotes(event.target.value)} /></label>
           {!!assets.length && <ul className="git-release-assets">{assets.map((path) => (
             <li key={path}><span title={path}>{filename(path)}</span>
-              <button type="button" className="ghost-btn" aria-label={`移除 ${filename(path)}`} onClick={() => setAssets((old) => old.filter((item) => item !== path))}>移除</button>
+              <button type="button" className="ghost-btn" disabled={picking} aria-label={`移除 ${filename(path)}`} onClick={() => setAssets((old) => old.filter((item) => item !== path))}>移除</button>
             </li>
           ))}</ul>}
           <div className="git-tag-actions">

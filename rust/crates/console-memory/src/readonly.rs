@@ -1754,14 +1754,14 @@ fn vector_graph_fingerprint(
         .unwrap_or(0);
     let (vec_count, vec_max_id, vec_dim_sum): (i64, i64, i64) = main
         .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(item_id), 0), COALESCE(SUM(dim), 0) FROM vectors",
+            "SELECT COUNT(*), COALESCE(MAX(item_id), 0), COALESCE(SUM(dim + LENGTH(vec)), 0) FROM vectors",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok()?;
     let (item_count, item_max_id, item_max_indexed): (i64, i64, i64) = main
         .query_row(
-            "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(indexed_at), 0) FROM items",
+            "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(indexed_at), 0) + COALESCE(SUM(COALESCE(version, 1)), 0) + COALESCE(SUM(LENGTH(COALESCE(title,'')) + LENGTH(COALESCE(status,''))), 0) FROM items",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -2148,15 +2148,30 @@ pub fn handle_vector_graph_cached(
 fn load_graph_vectors(
     db: &Connection,
 ) -> Result<Vec<(i64, String, String, String, String, Vec<f32>)>, String> {
-    let mut stmt = db
-        .prepare(
-            "SELECT v.item_id, COALESCE(i.title,''), COALESCE(i.category,''),
-                    COALESCE(i.status,'active'), COALESCE(i.tier,''), v.vec
-             FROM vectors v JOIN items i ON i.id = v.item_id
-             WHERE COALESCE(i.origin,'') <> ?
-             ORDER BY v.item_id ASC",
-        )
-        .map_err(|e| e.to_string())?;
+    let has_domain = db
+        .prepare("PRAGMA table_info(items)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().any(|c| c == "domain"))
+        })
+        .unwrap_or(false);
+    let sql = if has_domain {
+        "SELECT v.item_id, COALESCE(i.title,''), COALESCE(i.category,''),
+                COALESCE(i.status,'active'), COALESCE(i.tier,''), v.vec
+         FROM vectors v JOIN items i ON i.id = v.item_id
+         WHERE COALESCE(i.origin,'') <> ?
+           AND COALESCE(i.domain,'memory') = 'memory'
+         ORDER BY v.item_id ASC"
+    } else {
+        "SELECT v.item_id, COALESCE(i.title,''), COALESCE(i.category,''),
+                COALESCE(i.status,'active'), COALESCE(i.tier,''), v.vec
+         FROM vectors v JOIN items i ON i.id = v.item_id
+         WHERE COALESCE(i.origin,'') <> ?
+         ORDER BY v.item_id ASC"
+    };
+    let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params!["pool"], |r| {
             Ok((

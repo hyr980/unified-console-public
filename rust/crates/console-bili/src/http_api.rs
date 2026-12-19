@@ -415,10 +415,11 @@ async fn api_video(State(st): State<BiliState>, Json(body): Json<Value>) -> Resp
     // ⚠️ 2026-12-06：改走 `bili_get`（带 Cookie 与 buvid3）——
     //    不带 buvid3 的请求会被风控判成脚本，回网页而不是 JSON。
     match st.bili_get(&url, 10).await {
-        Ok(r) => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            Json(json!({ "ok": true, "bvid": bvid, "data": v })).into_response()
-        }
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(json!({ "ok": true, "bvid": bvid, "data": v })).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析视频详情响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -445,10 +446,11 @@ async fn api_search(State(st): State<BiliState>, Json(body): Json<Value>) -> Res
         st.api_base.trim_end_matches('/')
     );
     match st.bili_get(&url, 10).await {
-        Ok(r) => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            Json(json!({ "ok": true, "keyword": kw, "data": v })).into_response()
-        }
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(json!({ "ok": true, "keyword": kw, "data": v })).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析搜索响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -612,10 +614,11 @@ async fn api_comments(State(st): State<BiliState>, Json(body): Json<Value>) -> R
         st.api_base.trim_end_matches('/')
     );
     match st.bili_get(&url, 10).await {
-        Ok(r) => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            Json(json!({ "ok": true, "bvid": bvid, "aid": aid, "data": v })).into_response()
-        }
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(json!({ "ok": true, "bvid": bvid, "aid": aid, "data": v })).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析评论响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -633,18 +636,21 @@ async fn api_subtitle(State(st): State<BiliState>, Json(body): Json<Value>) -> R
         st.api_base.trim_end_matches('/')
     );
     match st.bili_get(&url, 12).await {
-        Ok(r) => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            let subs = v
-                .get("data")
-                .and_then(|d| d.get("subtitle"))
-                .and_then(|s| s.get("subtitles"))
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let n = subs.as_array().map(|a| a.len()).unwrap_or(0);
-            Json(json!({ "ok": true, "bvid": bvid, "cid": cid, "count": n, "subtitles": subs }))
-                .into_response()
-        }
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => {
+                let subs = v
+                    .get("data")
+                    .and_then(|d| d.get("subtitle"))
+                    .and_then(|s| s.get("subtitles"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let n = subs.as_array().map(|a| a.len()).unwrap_or(0);
+                Json(json!({ "ok": true, "bvid": bvid, "cid": cid, "count": n, "subtitles": subs }))
+                    .into_response()
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析字幕响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -666,17 +672,20 @@ async fn api_subtitle_has(State(st): State<BiliState>, Json(body): Json<Value>) 
         st.api_base.trim_end_matches('/')
     );
     match st.bili_get(&url, 12).await {
-        Ok(r) => {
-            let v: Value = r.json().await.unwrap_or_else(|_| json!({}));
-            let subs = v
-                .get("data")
-                .and_then(|d| d.get("subtitle"))
-                .and_then(|s| s.get("subtitles"))
-                .and_then(|s| s.as_array())
-                .map(|a| !a.is_empty())
-                .unwrap_or(false);
-            Json(json!({ "ok": true, "bvid": bvid, "cid": cid, "has": subs })).into_response()
-        }
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => {
+                let subs = v
+                    .get("data")
+                    .and_then(|d| d.get("subtitle"))
+                    .and_then(|s| s.get("subtitles"))
+                    .and_then(|s| s.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false);
+                Json(json!({ "ok": true, "bvid": bvid, "cid": cid, "has": subs })).into_response()
+            }
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析字幕探测响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -744,15 +753,15 @@ pub fn extract_bvid(input: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // 直接以 BV 开头
-    if s.len() >= 12 && s.starts_with("BV") {
-        return Some(s[..12].to_string());
-    }
-    // 从链接里抠 `BV...`
-    if let Some(pos) = s.find("BV") {
-        let tail = &s[pos..];
-        if tail.len() >= 12 {
-            return Some(tail[..12].to_string());
+    let bytes = s.as_bytes();
+    for (idx, w) in bytes.windows(2).enumerate() {
+        if w == b"BV" {
+            if let Some(tail) = s.get(idx..) {
+                let cand: String = tail.chars().take(12).collect();
+                if cand.len() == 12 && cand.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return Some(cand);
+                }
+            }
         }
     }
     None
@@ -764,7 +773,11 @@ async fn api_im_sessions(State(st): State<BiliState>, Json(_body): Json<Value>) 
     }
     let url = format!("{}/session_svr/v1/session_svr/get_sessions?session_type=1", st.vc_base.trim_end_matches('/'));
     match st.client.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(r) => Json(r.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true, "sessions": [] }))).into_response(),
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析私信会话响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -776,7 +789,11 @@ async fn api_im_messages(State(st): State<BiliState>, Json(body): Json<Value>) -
     let tid = body.get("talkerId").and_then(|v| v.as_str()).unwrap_or("");
     let url = format!("{}/svr_sync/v1/svr_sync/fetch_session_msgs?talker_id={tid}&session_type=1", st.vc_base.trim_end_matches('/'));
     match st.client.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(r) => Json(r.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true, "messages": [] }))).into_response(),
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析私信消息响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -787,7 +804,11 @@ async fn api_im_unread(State(st): State<BiliState>) -> Response {
     }
     let url = format!("{}/session_svr/v1/session_svr/single_unread", st.vc_base.trim_end_matches('/'));
     match st.client.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(r) => Json(r.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true, "total": 0 }))).into_response(),
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析未读数响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }
@@ -798,7 +819,11 @@ async fn api_im_inbox(State(st): State<BiliState>, Json(_body): Json<Value>) -> 
     }
     let url = format!("{}/im/inbox", st.vc_base.trim_end_matches('/'));
     match st.client.get(&url).timeout(Duration::from_secs(10)).send().await {
-        Ok(r) => Json(r.json::<Value>().await.unwrap_or_else(|_| json!({ "ok": true, "unreadThreads": [] }))).into_response(),
+        Ok(r) if r.status().is_success() => match r.json::<Value>().await {
+            Ok(v) => Json(v).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("解析收件箱响应失败：{e}") }))).into_response(),
+        },
+        Ok(r) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": format!("上游返回 HTTP {}", r.status().as_u16()) }))).into_response(),
         Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e.to_string() }))).into_response(),
     }
 }

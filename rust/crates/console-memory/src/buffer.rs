@@ -271,6 +271,31 @@ pub fn apply_digest(
     body: &Value,
     now: i64,
 ) -> Result<(Option<i64>, Vec<i64>), String> {
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("开启消化事务失败：{e}"))?;
+    let res = apply_digest_in_tx(db, ids, keep, body, now);
+    match res {
+        Ok(val) => {
+            if let Err(e) = db.execute_batch("COMMIT") {
+                let _ = db.execute_batch("ROLLBACK");
+                return Err(format!("提交消化事务失败：{e}"));
+            }
+            Ok(val)
+        }
+        Err(err) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(err)
+        }
+    }
+}
+
+fn apply_digest_in_tx(
+    db: &Connection,
+    ids: &[i64],
+    keep: &str,
+    body: &Value,
+    now: i64,
+) -> Result<(Option<i64>, Vec<i64>), String> {
     let mut new_id: Option<i64> = None;
 
     if keep != "garbage" {
@@ -356,19 +381,21 @@ pub fn apply_digest(
                         chrono::Local::now().format("%Y/%m/%d")
                     )
                 });
-            let _ = db.execute(
+            db.execute(
                 "INSERT INTO categories (seq, name, description, created_at) VALUES (?1,?2,?3,?4)",
                 params![next_seq, cat, cat_note, now],
-            );
+            )
+            .map_err(|e| format!("新建类目失败：{e}"))?;
             // 事件流水（表结构 `events(ts, type, payload)`，生产库实测）
-            let _ = db.execute(
+            db.execute(
                 "INSERT INTO events (ts, type, payload) VALUES (?1,'category',?2)",
                 params![
                     now,
                     json!({ "name": cat, "seq": next_seq, "why": "buffer/digested createCategory" })
                         .to_string()
                 ],
-            );
+            )
+            .map_err(|e| format!("写类目事件失败：{e}"))?;
         }
         let _ = note;
     }
@@ -381,30 +408,30 @@ pub fn apply_digest(
         } else {
             "UPDATE items SET status = 'superseded' WHERE id = ?"
         };
-        if db.execute(sql, params![id]).is_ok() {
-            // 源条目状态变更的审计（旧 Node buffer/digested 走 editItem(status) ⇒ audit 'status'）
-            let row = db
-                .query_row(
-                    "SELECT COALESCE(body,''), COALESCE(summary,''), version FROM items WHERE id = ?",
-                    params![id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
-                )
-                .ok();
-            let (body_s, summary_s, ver) = row.unwrap_or((String::new(), String::new(), 1));
-            let target_status = if keep == "garbage" { "archived" } else { "superseded" };
-            crate::audit::audit_write(
-                db,
-                body.get("by").and_then(|v| v.as_str()).unwrap_or("lead"),
-                id,
-                "status",
-                &[format!("status→{target_status}")],
-                Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
-                Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
-                Some(ver),
-                new_id.map(|n| format!("并入 #{n}")).as_deref(),
-            );
-            done.push(id);
-        }
+        db.execute(sql, params![id])
+            .map_err(|e| format!("更新源条目 #{id} 状态失败：{e}"))?;
+        // 源条目状态变更的审计（旧 Node buffer/digested 走 editItem(status) ⇒ audit 'status'）
+        let row = db
+            .query_row(
+                "SELECT COALESCE(body,''), COALESCE(summary,''), version FROM items WHERE id = ?",
+                params![id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .ok();
+        let (body_s, summary_s, ver) = row.unwrap_or((String::new(), String::new(), 1));
+        let target_status = if keep == "garbage" { "archived" } else { "superseded" };
+        crate::audit::audit_write(
+            db,
+            body.get("by").and_then(|v| v.as_str()).unwrap_or("lead"),
+            id,
+            "status",
+            &[format!("status→{target_status}")],
+            Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
+            Some(&crate::audit::snapshot_row(Some(&body_s), Some(&summary_s))),
+            Some(ver),
+            new_id.map(|n| format!("并入 #{n}")).as_deref(),
+        );
+        done.push(id);
     }
 
     // 连链：新条目 ↔ 各源条目
@@ -414,16 +441,17 @@ pub fn apply_digest(
     if let Some(nid) = new_id {
         let kind = if keep == "rule" { "abstract_of" } else { "same_incident" };
         for &src in &done {
-            let _ = db.execute(
+            db.execute(
                 "INSERT OR IGNORE INTO links (src, dst, kind, created_at) VALUES (?1,?2,?3,?4)",
                 params![nid, src, kind, now],
-            );
+            )
+            .map_err(|e| format!("写关联链失败：{e}"))?;
         }
     }
 
     // 活动流水 digest（旧 Node：`logEventAs(db,'digest',{keep,ids,target:newId})`）
     // 2026-12-14 补回：旧版消化完成会写这条 events；它是「有效小时」来源之一。
-    let _ = db.execute(
+    db.execute(
         "INSERT INTO events (ts, type, payload) VALUES (?1, 'digest', ?2)",
         params![
             now,
@@ -435,7 +463,55 @@ pub fn apply_digest(
             })
             .to_string()
         ],
-    );
+    )
+    .map_err(|e| format!("写消化事件失败：{e}"))?;
 
     Ok((new_id, done))
+}
+
+#[cfg(test)]
+mod digest_tx_tests {
+    use super::*;
+    use crate::db::open_sqlite;
+    use tempfile::TempDir;
+
+    #[test]
+    fn apply_digest_rolls_back_all_writes_on_events_failure() {
+        let tmp = TempDir::new().unwrap();
+        let db = open_sqlite(&tmp.path().join("mem.db")).unwrap();
+        db.execute(
+            "INSERT INTO items (id, rel, title, category, body, summary, status, version, indexed_at)
+             VALUES (10, 'pool-10', '源条目', '池', '正文', '摘要', 'active', 1, 100)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "CREATE TRIGGER fail_digest_event BEFORE INSERT ON events
+             WHEN NEW.type = 'digest'
+             BEGIN SELECT RAISE(ABORT, 'injected_digest_event_fail'); END;",
+            [],
+        )
+        .unwrap();
+
+        let body = json!({
+            "category": "规则",
+            "title": "新规则",
+            "body": "正文",
+            "by": "qa",
+            "createCategory": true
+        });
+        let err = apply_digest(&db, &[10], "rule", &body, 200).unwrap_err();
+        assert!(err.contains("写消化事件失败"), "unexpected err: {err}");
+
+        let total_items: i64 = db.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
+        let src_status: String = db
+            .query_row("SELECT status FROM items WHERE id=10", [], |r| r.get(0))
+            .unwrap();
+        let cat_cnt: i64 = db
+            .query_row("SELECT COUNT(*) FROM categories WHERE name='规则'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_items, 1, "失败回滚后不应残留新条目");
+        assert_eq!(src_status, "active", "失败回滚后源条目状态必须保持 active");
+        assert_eq!(cat_cnt, 0, "失败回滚后不应残留新建类目");
+    }
 }

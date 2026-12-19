@@ -1,13 +1,10 @@
-"""常驻受话人分类器（MiniRBT v3 ONNX INT8，CPU，0 torch，随 speech_input 进程常驻）。
+"""常驻受话人分类器（MiniRBT v11 ONNX INT8，CPU，0 torch，随 speech_input 进程常驻）。
 
 职责：
-  - 基于冻结的 `minirbt_addressee_v3`（`hfl/minirbt-h256` 微调，Apache-2.0），
+  - 基于冻结的 `minirbt_addressee_v11`（`hfl/minirbt-h256` 微调，Apache-2.0），
     仅用 `onnxruntime` + `tokenizers` + `numpy` 做 CPU 推理；
   - 仅判玩家说话开头 `text[:max_chars]`（默认 16 字）；
-  - 动态读取 UC 成员卡显示名（空则回退 id）+ `all_candidate`（默认「全体」），不做硬编码角色名表；
-  - 阈值与截断参数从 `config.json` 读取（默认 `threshold=0.78`, `threshold_all=0.3`, `max_len=64`, `max_chars=16`）；
-  - 成员显示名重名时返回空目标，交由上层安全回退注视/上下文路由；
-  - 按 `audible` 过滤输出（`audible` 为空/未提供时不过滤）；
+  - 只对成员显示名打分，重名不选，空目标不回退。显式空听众列表表示无人可听。
   - 权重缺失或加载失败时安全降级（`ready=False`），绝不阻断 ASR/E2V 主链路。
 """
 
@@ -22,7 +19,7 @@ import numpy as np
 
 
 class AddresseeEngine:
-    """常驻 MiniRBT v3（CPU int8）受话人分类引擎。"""
+    """常驻 MiniRBT v11（CPU int8）受话人分类引擎。"""
 
     def __init__(self, model_dir: str, threads: int = 4, log=None):
         self.model_dir = os.path.abspath(model_dir)
@@ -33,11 +30,9 @@ class AddresseeEngine:
         self.error: str | None = None
         self.model_path: str | None = None
         self._lock = threading.Lock()
-        self.threshold = 0.78
-        self.threshold_all = 0.30
+        self.threshold = 0.94
         self.max_len = 64
         self.max_chars = 16
-        self.all_candidate = "全体"
         self._load()
 
     def _load(self):
@@ -47,15 +42,13 @@ class AddresseeEngine:
             from tokenizers import Tokenizer
 
             cfg_path = os.path.join(self.model_dir, "config.json")
-            if os.path.isfile(cfg_path):
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    cfg = json.load(f)
-                self.threshold = float(cfg.get("threshold", self.threshold))
-                self.threshold_all = float(cfg.get("threshold_all", self.threshold_all))
-                self.max_len = int(cfg.get("max_len", self.max_len))
-                self.max_chars = int(cfg.get("max_chars", self.max_chars))
-                self.all_candidate = str(cfg.get("all_candidate", self.all_candidate) or "全体")
-
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            if "threshold_all" in cfg or "all_candidate" in cfg or not cfg.get("scope", "").startswith("named_single_or_multi_only"):
+                raise ValueError("必须使用仅点名版模型")
+            self.threshold = float(cfg.get("threshold", self.threshold))
+            self.max_len = int(cfg.get("max_len", self.max_len))
+            self.max_chars = int(cfg.get("max_chars", self.max_chars))
             onnx_path = os.path.join(self.model_dir, "model_int8.onnx")
             if not os.path.isfile(onnx_path):
                 alt = os.path.join(self.model_dir, "model.onnx")
@@ -85,15 +78,15 @@ class AddresseeEngine:
             self.tokenizer = tok
             self.model_path = onnx_path
             self.log(
-                f"MiniRBT v3 addressee ONNX ready in {time.time() - t0:.2f}s "
+                f"MiniRBT v11 addressee ONNX ready in {time.time() - t0:.2f}s "
                 f"(model={os.path.basename(onnx_path)}, thr={self.threshold}, "
-                f"thr_all={self.threshold_all}, max_chars={self.max_chars}, threads={self.threads})"
+                f"max_chars={self.max_chars}, threads={self.threads})"
             )
         except Exception as e:
             self.sess = None
             self.tokenizer = None
             self.error = f"{type(e).__name__}: {e}"
-            self.log("MiniRBT v3 addressee ONNX load failed (降级回规则): " + self.error)
+            self.log("MiniRBT v11 addressee ONNX load failed (降级回规则): " + self.error)
 
     @property
     def ready(self) -> bool:
@@ -143,69 +136,47 @@ class AddresseeEngine:
             if isinstance(audible_raw, list)
             else None
         )
-        present_raw = req.get("present")
-        present_list = (
-            [str(x).strip() for x in present_raw if isinstance(x, str) and str(x).strip()]
-            if isinstance(present_raw, list)
-            else None
-        )
 
         if not text or not members:
             return {
                 "targets": [],
-                "allExecute": False,
                 "scores": {},
-                "allScore": 0.0,
                 "ms": int(round((time.perf_counter() - t0) * 1000)),
                 "reason": "empty_input",
             }
 
         prefix = text[: self.max_chars]
-        # 严格对齐 minirbt_addressee_v3/addr_engine.py：输入对顺序为 (text[:16], candidate)。
-        pairs = [(prefix, m["displayName"]) for m in members] + [(prefix, self.all_candidate)]
+        # 严格对齐 minirbt_addressee_v11/addr_engine.py：输入对顺序为 (text[:16], candidate)。
+        pairs = [(prefix, m["displayName"]) for m in members]
         probs = self._score_pairs(pairs)
 
-        scores = {m["id"]: round(p, 4) for m, p in zip(members, probs[:-1])}
-        all_score = round(probs[-1], 4)
+        scores = {m["id"]: round(p, 4) for m, p in zip(members, probs)}
 
         allowed = set(audible_list) if audible_list is not None else None
-        if all_score >= self.threshold_all:
-            if allowed is not None:
-                targets = [m["id"] for m in members if m["id"] in allowed]
-            elif present_list is not None:
-                targets = list(present_list)
-            else:
-                targets = [m["id"] for m in members]
-            all_execute = True
-            reason = f"minirbt_v3:all(all_score={all_score:.3f})"
+        name_counts: dict[str, int] = {}
+        for m in members:
+            nm = m["displayName"].casefold()
+            name_counts[nm] = name_counts.get(nm, 0) + 1
+        raw_hits = [m for m, p in zip(members, probs) if p >= self.threshold]
+        dup_hits = [m["id"] for m in raw_hits if name_counts[m["displayName"].casefold()] > 1]
+        unique_hits = [m["id"] for m in raw_hits if name_counts[m["displayName"].casefold()] == 1]
+        if allowed is not None:
+            targets = [mid for mid in unique_hits if mid in allowed]
         else:
-            all_execute = False
-            name_counts: dict[str, int] = {}
-            for m in members:
-                nm = m["displayName"].casefold()
-                name_counts[nm] = name_counts.get(nm, 0) + 1
-            raw_hits = [m for m, p in zip(members, probs[:-1]) if p >= self.threshold]
-            dup_hits = [m["id"] for m in raw_hits if name_counts[m["displayName"].casefold()] > 1]
-            unique_hits = [m["id"] for m in raw_hits if name_counts[m["displayName"].casefold()] == 1]
-            if allowed is not None:
-                targets = [mid for mid in unique_hits if mid in allowed]
-            else:
-                targets = unique_hits
-            if targets:
-                reason = f"minirbt_v3:direct({','.join(targets)})"
-            elif dup_hits:
-                reason = f"minirbt_v3:duplicate_display_name({','.join(dup_hits)})"
-            elif unique_hits:
-                reason = f"minirbt_v3:inaudible({','.join(unique_hits)})"
-            else:
-                reason = f"minirbt_v3:empty(all_score={all_score:.3f})"
+            targets = unique_hits
+        if targets:
+            reason = f"minirbt_v11:direct({','.join(targets)})"
+        elif dup_hits:
+            reason = f"minirbt_v11:duplicate_display_name({','.join(dup_hits)})"
+        elif unique_hits:
+            reason = f"minirbt_v11:inaudible({','.join(unique_hits)})"
+        else:
+            reason = f"minirbt_v11:empty"
 
         elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
         return {
             "targets": targets,
-            "allExecute": all_execute,
             "scores": scores,
-            "allScore": all_score,
             "ms": elapsed_ms,
             "reason": reason,
         }

@@ -686,8 +686,14 @@ pub fn repo_graph(owner: &str, name: &str, limit: u32) -> Result<Value, GhError>
                         break;
                     }
                 }
-                Err(GhError::Offline(_) | GhError::RateLimited(_)) => break 'branches,
-                Err(_) => break,
+                Err(GhError::Offline(_) | GhError::RateLimited(_)) => {
+                    truncated = true;
+                    break 'branches;
+                }
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
             }
         }
     }
@@ -1424,7 +1430,7 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
         let tail = String::from_utf8_lossy(&rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default())
             .to_string();
         {
-            let mut cg = child_bg.lock().unwrap();
+            let mut cg = child_bg.lock().unwrap_or_else(|e| e.into_inner());
             match cg.take() {
                 Some((id, mut c)) if id == my_id => {
                     if timed_out {
@@ -1457,7 +1463,7 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
         // 失败也可能是用户在别处换了号）
         invalidate_login_cache();
 
-        let mut g = slot_bg.lock().unwrap();
+        let mut g = slot_bg.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sess) = g.as_mut() {
             // 这个线程已经被新会话取代 —— 不要覆盖新会话的状态
             if sess.id != my_id {
@@ -1492,7 +1498,7 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
 
 /// 登录会话现状。
 pub fn login_status(slot: &LoginSlot) -> Value {
-    let g = slot.lock().unwrap();
+    let g = slot.lock().unwrap_or_else(|e| e.into_inner());
     match g.as_ref() {
         Some(sess) => sess.snapshot(),
         None => json!({ "state": "none" }),
@@ -1505,12 +1511,12 @@ pub fn login_cancel(slot: &LoginSlot, child_slot: &LoginChild) -> Value {
     invalidate_login_cache();
 
     {
-        let mut cg = child_slot.lock().unwrap();
+        let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, c)) = cg.as_mut() {
             let _ = c.kill();
         }
     }
-    let mut g = slot.lock().unwrap();
+    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sess) = g.as_mut() {
         if sess.state == "pending" {
             sess.state = "cancelled".to_string();
