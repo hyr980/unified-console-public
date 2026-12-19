@@ -1,5 +1,7 @@
 # Windows 本地部署
 
+> 从 0.1.5 起，默认 Windows 安装包不含抖音后端。安装版请跳过抖音 CLI 引导。下文抖音配置仅适用于另行编译并部署了该后端的源码环境。
+
 ## 1. 装好工具并编译后端
 
 安装 Rust stable、Windows MSVC 构建工具与 Windows SDK。用 PowerShell 从仓库根运行：
