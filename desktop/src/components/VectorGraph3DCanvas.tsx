@@ -79,9 +79,8 @@ let layout3DCache: {
   radii: Float32Array;
 } | null = null;
 
-function layout3DSignature(nodes: GraphMemoryNode[]): string {
-  if (nodes.length === 0) return 'empty3d';
-  return JSON.stringify(nodes.map(({ id, x, y, z }) => [id, x, y, z ?? 0.5]));
+function layout3DSignature(nodes: Graph3DRenderNode[]): string {
+  return JSON.stringify(nodes.map(({ id, x, y, z, cluster, heat }) => [id, x, y, z, cluster, heat]));
 }
 
 const VERTEX_SHADER = `
@@ -213,43 +212,26 @@ function truncateLabel(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
-/**
- * 节点内容哈希 —— 判断「后端数据有没有真的变」。
- *
- * ⚠️ 不能只用「数量 + 首尾 id」：中间节点的标题/状态/坐标改了它不变，
- * 前端就不刷新、显示陈旧数据（今天修 datasetSignature 时踩过）。
- * ⚠️ 也不能全节点字符串拼接：2707 节点要 0.226ms 且生成近 10 万字符（实测）。
- * 滚动哈希两头都好：0.042ms，能检出中间改动。
- */
-export function hashNodes(nodes: GraphMemoryNode[]): string {
-  if (nodes.length === 0) return 'empty';
-  let h = nodes.length;
-  for (const n of nodes) {
-    h = (Math.imul(h, 31) + n.id) | 0;
-    h = (Math.imul(h, 31) + (n.title ? n.title.length : 0)) | 0;
-    h = (Math.imul(h, 31) + (n.status ? n.status.charCodeAt(0) : 0)) | 0;
-    h = (Math.imul(h, 31) + (n.category ? n.category.length : 0)) | 0;
-  }
-  return `${nodes.length}:${nodes[0].id}:${nodes[nodes.length - 1].id}:${h >>> 0}`;
+type Graph3DRenderNode = Pick<GraphMemoryNode, 'id' | 'title' | 'category' | 'heat' | 'x' | 'y' | 'cluster'> & {
+  z: number;
+  status: string;
+};
+
+// 只序列化绘图用到的值。数组换引用但内容相同仍复用渲染器；同长度改名也会刷新。
+export function graph3DNodeKey(nodes: GraphMemoryNode[]): string {
+  return JSON.stringify(nodes.map(({ id, title, category, heat, x, y, z, cluster, status }): Graph3DRenderNode =>
+    ({ id, title, category, heat, x, y, z: z ?? 0.5, cluster, status: status ?? 'active' })));
 }
 
-/** 边内容哈希（同上理由） */
-export function hashEdges(edges: GraphMemoryEdge[]): string {
-  if (edges.length === 0) return 'empty';
-  let h = edges.length;
-  for (const e of edges) {
-    h = (Math.imul(h, 31) + e.src) | 0;
-    h = (Math.imul(h, 31) + e.dst) | 0;
-    h = (Math.imul(h, 31) + (e.weight ? Math.round(e.weight * 1000) : 0)) | 0;
-  }
-  return `${edges.length}:${edges[0].src}:${edges[edges.length - 1].dst}:${h >>> 0}`;
+export function graph3DEdgeKey(edges: GraphMemoryEdge[]): string {
+  return JSON.stringify(edges.map(({ src, dst, kind, weight }) => ({ src, dst, kind, weight })));
 }
 
 export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3DCanvasProps>(
   function VectorGraph3DCanvas(
     {
-      nodes,
-      edges,
+      nodes: inputNodes,
+      edges: inputEdges,
       showSunk,
       searchQuery,
       selectedNodeId,
@@ -269,10 +251,15 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
     // ⚠️ 2026-12-09：showSunk 用 ref 读 —— 切换筛选时不重建渲染器，只在绘制时生效
     const showSunkRef = useRef(showSunk);
     showSunkRef.current = showSunk;
-    // ⚠️ 2026-12-09：内容哈希签名 —— 后端数据变了要能检出（不能用「数量+首尾 id」，
-    // 那样中间节点改了前端不刷新，显示陈旧数据）。实测滚动哈希 0.042ms/2707 节点。
-    const nodesSig = useMemo(() => hashNodes(nodes), [nodes]);
-    const edgesSig = useMemo(() => hashEdges(edges), [edges]);
+    const nodesKey = useMemo(() => graph3DNodeKey(inputNodes), [inputNodes]);
+    const edgesKey = useMemo(() => graph3DEdgeKey(inputEdges), [inputEdges]);
+    const nodes = useMemo(() => JSON.parse(nodesKey) as Graph3DRenderNode[], [nodesKey]);
+    const edges = useMemo(() => JSON.parse(edgesKey) as GraphMemoryEdge[], [edgesKey]);
+    // 详情正文和附件不属于绘图快照；打开时按节点 ID 取最新完整数据。
+    const inputNodesRef = useRef(inputNodes);
+    useEffect(() => {
+      inputNodesRef.current = inputNodes;
+    }, [inputNodes]);
 
     const searchRef = useRef(searchQuery.trim().toLowerCase());
     searchRef.current = searchQuery.trim().toLowerCase();
@@ -1520,7 +1507,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           cancelSingleClickTimer();
           lastClick = { id: -1, ts: 0 };
           flyToNodeIndex(hit);
-          onOpenRef.current(node);
+          const latest = inputNodesRef.current[hit];
+          const detail = latest?.id === node.id ? latest : inputNodesRef.current.find((item) => item.id === node.id);
+          if (detail) onOpenRef.current(detail);
         } else {
           // ⚠️ 2026-12-09 修：单击只选中，不再 240ms 后自动打开详情。
           // 原先单击 240ms 就弹详情，而 2D 是双击才打开 —— 两模式行为不一致，
@@ -1670,20 +1659,15 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         pulseMat.dispose();
         renderer.dispose();
       };
-      // ⚠️ 2026-12-09 性能：依赖不能是 [nodes, edges] 引用，也不能只写「数量 + 首尾 id」。
-      //   - 引用：父组件切「遗忘区」筛选时会传新数组 ⇒ 每次切换都整套重建 WebGL（卡顿）。
-      //   - 数量+首尾 id：**后端数据变了但这两样没变时前端不刷新**，会显示陈旧数据
-      //     （这正是今天修 datasetSignature 的那个 bug，不能再犯一遍）。
-      // 所以用内容哈希：数据真的变了才重建，引用变了但内容没变不重建。
-      // 筛选走 showSunk prop（见下个 effect），不参与这里的依赖。
-    }, [nodesSig, edgesSig]);
+      // 筛选和搜索在下一段只更新视觉属性。快照只有在绘图数据实际变化时才更换。
+    }, [nodes, edges]);
 
     // 搜索词、外部选中节点 ID、或「显示遗忘区」变化时按需重绘（不重建渲染器）
     useEffect(() => {
       ctrlRef.current?.refreshVisuals();
     }, [searchQuery, selectedNodeId, showSunk]);
 
-    if (nodes.length === 0) {
+    if (inputNodes.length === 0) {
       return (
         <div
           style={{

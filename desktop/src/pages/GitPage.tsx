@@ -453,7 +453,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         setLoading(false);
       }
     }
-  }, [loadOne, loadGh, loadRemotes]);
+  }, [loadOne, loadGh, loadRemotes, onNotify]);
 
   useEffect(() => {
     void loadAll();

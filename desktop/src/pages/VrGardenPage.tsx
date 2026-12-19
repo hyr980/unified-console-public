@@ -348,10 +348,9 @@ export function VrGardenPage({
   const stoppedCardPresence = usePresence(!serviceRunning, 175);
   const canvasPresence = usePresence(serviceRunning && sandbox?.map ? sandbox.map : null, 180);
 
-  // 玩家刚坐上牌桌时自动展开牌桌，起身时恢复默认
+  // 只在坐下/起身时自动调整；仍坐着时允许手动关闭，不会立即弹回。
   useEffect(() => {
-    if (playerAtCardTable) setCardDockManual(true);
-    else if (cardDockManual === true && !playerAtCardTable) setCardDockManual(null);
+    setCardDockManual((manual) => playerAtCardTable ? true : manual === true ? null : manual);
   }, [playerAtCardTable]);
 
   async function handleControlExtension(action: 'start' | 'stop' | 'restart') {

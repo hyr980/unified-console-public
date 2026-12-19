@@ -719,10 +719,10 @@ export function OfficePage({
     });
   }
 
-  const activeTaskAssigneeId: OfficeMember['id'] = useMemo(() => {
-    const first = recipients.find((r) => r !== 'all') as OfficeMember['id'] | undefined;
-    return first ?? members[0]?.id ?? '';
-  }, [recipients]);
+  // 成员列表可能在任务框打开之后才加载；默认接收人始终由当前列表计算。
+  const activeTaskAssigneeId: OfficeMember['id'] =
+    recipients.find((id) => id !== 'all') ?? members[0]?.id ?? '';
+  const taskHasNoAssignee = taskMode && !activeTaskAssigneeId;
 
   function toggleTaskMode() {
     setTaskMode((prev) => {
@@ -801,7 +801,7 @@ export function OfficePage({
   const [sending, setSending] = useState(false);
 
   async function handleSend() {
-    if (sendingRef.current) return;
+    if (sendingRef.current || taskHasNoAssignee) return;
     const text = draft.trim();
     const cleanTitle = taskTitle.trim();
     if (!text && !cleanTitle && pendingImages.length === 0) return;
@@ -1787,7 +1787,7 @@ export function OfficePage({
             type="button"
             className="composer-chip"
             onClick={() => void handleSend()}
-            disabled={sending || (!draft.trim() && !taskTitle.trim() && pendingImages.length === 0)}
+            disabled={sending || taskHasNoAssignee || (!draft.trim() && !taskTitle.trim() && pendingImages.length === 0)}
             aria-label={taskMode ? '派发任务' : '发送消息'}
             aria-busy={sending}
             style={{
@@ -1810,7 +1810,7 @@ export function OfficePage({
                   ? '0 0 18px rgba(159,202,255,0.4)'
                   : 'none',
             }}
-            title={sending ? '发送中…' : taskMode ? '派发任务 (Enter)' : '发送 (Enter)'}
+            title={sending ? '发送中…' : taskHasNoAssignee ? '还没有可选的任务接收人' : taskMode ? '派发任务 (Enter)' : '发送 (Enter)'}
           >
             {sending ? <Loader2 size={16} strokeWidth={2.4} className="uc-spin" /> : <ArrowUp size={16} strokeWidth={2.4} />}
           </button>

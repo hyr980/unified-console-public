@@ -274,11 +274,12 @@ export function App() {
     setResolvedTheme(saveAndApplyTheme(nextTheme, true));
   }, []);
 
+  const toastId = toast?.id;
   useEffect(() => {
-    if (!toast) return;
+    if (toastId === undefined) return;
     const t = window.setTimeout(() => setToast(null), 2800);
     return () => window.clearTimeout(t);
-  }, [toast?.id]);
+  }, [toastId]);
 
   const refreshGitHubStatus = useCallback(async () => {
     const seq = ++ghSeqRef.current;
@@ -443,7 +444,7 @@ export function App() {
     }
 
     return probe;
-  }, []);
+  }, [applyProfilesToMembers]);
 
   // 开屏两条光束就是核心服务的真实进度；媒体不参与启动等待。
   const bootStart = useRef<{ replayKey: number; promise: ReturnType<typeof ensureDesktopServices> } | null>(null);

@@ -1168,7 +1168,7 @@ function BlankMenu({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onDown);
     };
-  }, [onClose]);
+  }, [menuRef, onClose]);
 
   /** 弹原生文件夹选择器；取消返回 null，调不起来抛错（调用方退到手填）。 */
   const pick = async (title: string): Promise<string | null> => pickFolder(title);
@@ -2210,7 +2210,7 @@ function BranchMenu({
   useEffect(() => {
     const first = menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)');
     first?.focus();
-  }, []);
+  }, [menuRef]);
 
   const locals = useMemo(
     () => block.branches.filter((b) => !b.remote).sort((a, b) => a.name.localeCompare(b.name)),
@@ -2439,7 +2439,7 @@ function WorkingNodeMenu({
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onDown);
     };
-  }, [onClose]);
+  }, [menuRef, onClose]);
 
   return (
     <div

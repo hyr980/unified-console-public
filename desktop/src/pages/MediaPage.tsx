@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePresence } from '../hooks/usePresence';
 import { CheckCircle2, Lock, QrCode, RefreshCw, ShieldAlert, X } from 'lucide-react';
 import {
@@ -109,25 +109,25 @@ export function MediaPage({ navCollapsed, media, services, onRefreshServices, on
   const qrCloseRef = useRef<HTMLButtonElement | null>(null);
   const guardCancelRef = useRef<HTMLButtonElement | null>(null);
 
-  function restoreFocus(el: HTMLElement | null) {
+  const restoreFocus = useCallback((el: HTMLElement | null) => {
     if (!el) return;
     // 弹窗卸载发生在这次更新之后（keydown 是原生监听，更新可能异步提交），所以等下一帧再还焦点。
     window.requestAnimationFrame(() => {
       if (el.isConnected) el.focus();
     });
-  }
+  }, []);
 
-  function closeQrModal() {
+  const closeQrModal = useCallback(() => {
     setQrModal(null);
     restoreFocus(qrTriggerRef.current);
     qrTriggerRef.current = null;
-  }
+  }, [restoreFocus]);
 
-  function closeConfirmGuard() {
+  const closeConfirmGuard = useCallback(() => {
     setConfirmGuard(null);
     restoreFocus(guardTriggerRef.current);
     guardTriggerRef.current = null;
-  }
+  }, [restoreFocus]);
 
   // Esc 关闭（写法同 MemoryPage.tsx 的 activeReaderNode 监听）
   useEffect(() => {
@@ -139,7 +139,7 @@ export function MediaPage({ navCollapsed, media, services, onRefreshServices, on
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [qrModal, confirmGuard]);
+  }, [qrModal, confirmGuard, closeConfirmGuard, closeQrModal]);
 
   // 初始焦点
   useEffect(() => {

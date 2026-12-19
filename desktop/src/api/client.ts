@@ -51,8 +51,7 @@ import type {
   ServiceId,
   ServiceStatusItem,
 } from './types';
-import { cleanDotWakeTargets, compatDotWakeTo, normalizeDotWakeRead } from './dotWakeTargets.ts';
-import type { RawDotWakeConfig } from './dotWakeTargets.ts';
+import { cleanDotWakeTargets, compatDotWakeTo, normalizeDotWakeRead, type RawDotWakeConfig } from './dotWakeTargets.ts';
 
 // ── Tauri IPC helpers ────────────────────────────────────────────────────────
 
