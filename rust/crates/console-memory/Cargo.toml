@@ -26,6 +26,8 @@ serde_json.workspace = true
 sha1.workspace = true
 tokenizers = { version = "0.20", optional = true }
 tokio.workspace = true
+# 2026-12-20：解码 x-console-workspace 头里被 MCP URL 编码过的中文工作区路径。
+urlencoding.workspace = true
 # 向量图谱的投影算法：UMAP（保住非线性簇）。
 #
 # ⚠️ 为什么不用 PCA（2026-12-08 换掉）：PCA 是**线性**投影，文本向量成团是

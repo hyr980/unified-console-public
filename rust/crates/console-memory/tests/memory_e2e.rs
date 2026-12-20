@@ -43,6 +43,24 @@ async fn memory_handover_auth_buckets_dream_and_emotion_compat() {
     let h_fish_id = h_fish["id"].as_i64().unwrap();
     assert!(h_fish_id > 1_000_000);
 
+    // 2026-12-20：中文工作区路径经 x-console-workspace 头（MCP 侧 URL 编码后）写入，后端须解码还原。
+    let h_cn: Value = client
+        .post(format!("{base}/remember"))
+        .header("x-mem3-agent", "fish")
+        .header("x-console-workspace", urlencoding::encode(r"D:\unity\unity项目\vr-aichat").into_owned())
+        .json(&json!({
+            "text": "中文工作区路径经编码头写入的交接",
+            "domain": "handover"
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(h_cn["ok"], true, "{h_cn}");
+    assert_eq!(h_cn["category"], "交接\\vr-aichat");
+    let h_cn_search: Value = client
+        .get(format!("{base}/recall?q=中文工作区&domain=handover&mine=1&workspace={}", urlencoding::encode(r"D:\unity\unity项目\vr-aichat")))
+        .header("x-mem3-agent", "fish")
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(h_cn_search["items"].as_array().unwrap().len(), 1, "{h_cn_search}");
+
     let h_codex: Value = client
         .post(format!("{base}/remember"))
         .header("x-mem3-agent", "codex")

@@ -1625,7 +1625,11 @@ async fn handle_remember(
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(String::from)
+                // 2026-12-20：MCP 侧对中文工作区路径做了 URL 编码再放 header（HTTP 头不支持非 ASCII），
+                // 这里解码还原；纯 ASCII 路径（含旧客户端直接传原路径）解码结果不变。
+                .map(|s| urlencoding::decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
         });
 
     let explicit_cat = body

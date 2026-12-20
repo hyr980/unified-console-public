@@ -1892,7 +1892,10 @@ impl McpServer {
                             obj.insert("workspace".into(), json!(ws));
                         }
                     }
-                    headers.push(("x-console-workspace", ws));
+                    // 2026-12-20 修复：HTTP 头只能放 ASCII，中文工作区路径（如 D:\unity\unity项目\vr-aichat）
+                    // 直接塞进 header 会让 reqwest 报 builder error: failed to parse header value。
+                    // 这里先 URL 编码，后端 console-memory 读 x-console-workspace 时再解码。
+                    headers.push(("x-console-workspace", urlencoding::encode(&ws).into_owned()));
                 }
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("by".into(), json!(self.agent_id));
