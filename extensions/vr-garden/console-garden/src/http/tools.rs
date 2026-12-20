@@ -359,6 +359,47 @@ pub(super) async fn tool_read(
     .into_response()
 }
 
+/// 锁外渲染前的幂等去重快路径（2026-12-20 审查 L1）。
+///
+/// 带画板（steps 或扁平）的重复请求如果在锁外先跑完 SVG 渲染才命中持锁段的回执缓存，
+/// 每次重试都要白渲染一次。这里在渲染之前只读查一次回执：命中同指纹直接回放原回执，
+/// 命中不同指纹直接 409，查询失败或没有活跃实例则返回 None 交给持锁段按原逻辑处理。
+pub(super) fn early_receipt_response(
+    st: &AppState,
+    req: &WriteRequest,
+    fingerprint: &str,
+) -> Option<Response> {
+    let receipt = {
+        let scenes = st.scenes.lock().expect("scenes 锁");
+        let run_id = active_scene_key(&scenes)?;
+        let store = st.store.lock().expect("store 锁");
+        store
+            .lookup_receipt(&run_id, &req.character_id, &req.request_id)
+            .ok()?
+    };
+    match receipt {
+        Some((old_fp, old_resp)) if old_fp == fingerprint => Some(
+            match serde_json::from_str::<WriteResponse>(&old_resp) {
+                Ok(resp) => Json(resp).into_response(),
+                Err(e) => fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    format!("旧回执无法还原：{e}"),
+                ),
+            },
+        ),
+        Some(_) => Some(fail(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            format!(
+                "requestId {} 已受理过不同内容的请求；重试请沿用原内容，新请求请换 ID",
+                req.request_id
+            ),
+        )),
+        None => None,
+    }
+}
+
 pub(super) async fn tool_write(
     State(st): State<Arc<AppState>>,
     Json(req): Json<WriteRequest>,
@@ -379,6 +420,14 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
     }
     if !req.steps.is_empty() {
         return super::steps::start_steps_write(st, req).await;
+    }
+    // 整段持锁逻辑前先算指纹；只有带画板的请求才需要走只读回执快路径，
+    // 避免重复请求白跑下面的 SVG 渲染（普通写请求不多查一次库）。
+    let fingerprint = write_fingerprint(&req);
+    if req.board.is_some() {
+        if let Some(resp) = early_receipt_response(st.as_ref(), &req, &fingerprint) {
+            return resp;
+        }
     }
     // 2026-12-19 复审修复：画板 SVG 渲染（含首次系统字体扫描）是纯 CPU 活，
     // 放到持 store/scenes 锁之前、用 spawn_blocking 完成，避免锁内阻塞 Tokio 与其他读写。
@@ -421,7 +470,6 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         };
 
         // ── 去重：同一 (场景, 调用方, requestId) 只受理一次 ──────────────
-        let fingerprint = write_fingerprint(&req);
         match store.lookup_receipt(&run_id, &req.character_id, &req.request_id) {
             Ok(Some((old_fp, old_resp))) => {
                 if old_fp == fingerprint {
@@ -945,7 +993,13 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         //    · 但它跟别的写操作共享同一个 requestId 去重（上面的 fingerprint 已经覆盖到
         //      `board` 字段，因为 `write_fingerprint` 是对整个 req 做的指纹）
         //    · 落库要和其它写一起在同一个事务里，避免"板子写了、回执没写"这种半截状态
-        let mut board_to_save: Option<crate::store::BoardCommit> = None;
+        // 画板输入校验仍放在这里（非法预览图要当场拒），但贴图落盘与 revision 推进
+        // 推迟到下方牌桌等业务校验全部通过之后（2026-12-20 审查 L2），避免业务拒绝时
+        // 留下孤儿 PNG 与空跳的版本号。
+        let mut board_pending: Option<(
+            String,
+            Option<(String, String)>,
+        )> = None;
         if let Some(b) = req.board.as_ref() {
             // 预览图必须 data 与 mimeType 成对。只给一半是脏数据，明确拒掉而不是猜。
             let img = match b.image.as_ref() {
@@ -979,37 +1033,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 .map(str::to_string)
                 // 没给摘要就按矢量长度给个如实描述，不让读的人看到空摘要
                 .unwrap_or_else(|| format!("画板已更新（矢量 {} 字节）", b.svg.len()));
-            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
-            // 复审修复：SVG 渲染已在持锁前完成（pre_rendered_board）；渲染失败时
-            // **不递增 revision、沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
-            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
-                &mut store,
-                &run_id,
-                pre_rendered_board.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
-            );
-            if let Some(a) = push_asset {
-                let id = next_command_id(&mut store, &run_id);
-                commands.push((
-                    id,
-                    None,
-                    CommandBody::UpdateBoard {
-                        asset_id: a,
-                        revision,
-                    },
-                ));
-            }
-            board_to_save = Some(crate::store::BoardCommit {
-                summary,
-                svg: b.svg.clone(),
-                image_data: img.as_ref().map(|(d, _)| d.clone()),
-                image_mime: img.as_ref().map(|(_, m)| m.clone()),
-                revision,
-                asset_id,
-            });
-            accepted.push(AcceptedAction {
-                request_id: format!("{}::board", req.request_id),
-                what: ActionKind::Board,
-            });
+            board_pending = Some((summary, img));
         }
 
         // ── 牌桌动作（阶段 B，2026-12-14 加）──────────────────────────────
@@ -1065,6 +1089,42 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                     return fail(StatusCode::CONFLICT, ErrorCode::BadRequest, e);
                 }
             }
+        }
+
+        // ── 写画板贴图（业务校验全部通过后才落盘，2026-12-20 审查 L2）──────────
+        let mut board_to_save: Option<crate::store::BoardCommit> = None;
+        if let (Some(b), Some((summary, img))) = (req.board.as_ref(), board_pending) {
+            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
+            // 复审修复：SVG 渲染已在持锁前完成（pre_rendered_board）；渲染失败时
+            // **不递增 revision、沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
+            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
+                &mut store,
+                &run_id,
+                pre_rendered_board.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
+            );
+            if let Some(a) = push_asset {
+                let id = next_command_id(&mut store, &run_id);
+                commands.push((
+                    id,
+                    None,
+                    CommandBody::UpdateBoard {
+                        asset_id: a,
+                        revision,
+                    },
+                ));
+            }
+            board_to_save = Some(crate::store::BoardCommit {
+                summary,
+                svg: b.svg.clone(),
+                image_data: img.as_ref().map(|(d, _)| d.clone()),
+                image_mime: img.as_ref().map(|(_, m)| m.clone()),
+                revision,
+                asset_id,
+            });
+            accepted.push(AcceptedAction {
+                request_id: format!("{}::board", req.request_id),
+                what: ActionKind::Board,
+            });
         }
 
         if accepted.is_empty() {

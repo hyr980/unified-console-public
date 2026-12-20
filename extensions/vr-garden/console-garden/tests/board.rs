@@ -612,3 +612,71 @@ async fn broken_svg_does_not_break_board_write() {
         .count();
     assert_eq!(ub_count, 1, "坏 SVG 不该再发 update_board（只有第一次好图那一条）：{cv}");
 }
+
+/// 2026-12-20 审查 L1：带画板的重复请求在锁外渲染前命中回执缓存直接回放，不白渲染。
+#[tokio::test]
+async fn duplicate_board_write_replays_without_rerendering_svg() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let _run = connect(&st).await;
+
+    let req = json!({ "requestId": "l1-1", "board": { "svg": SVG, "summary": "第一次" } });
+    let (first_status, first) = write_board(&st, "artist", req.clone()).await;
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+
+    // 第二次同内容：走快路径回放，结果与第一次一致（不再新增 update_board / revision）。
+    let (second_status, second) = write_board(&st, "artist", req).await;
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(second, first, "重复请求应回放同一回执");
+    let (_, rev) = {
+        let store = st.store.lock().expect("store 锁");
+        store.load_board_texture(&_run).unwrap().unwrap()
+    };
+    assert_eq!(rev, 1, "重复请求不应推进 revision");
+
+    // 同 requestId 换内容：快路径直接 409，不触发渲染。
+    let (conflict, body) = write_board(
+        &st,
+        "artist",
+        json!({ "requestId": "l1-1", "board": { "svg": "<svg/>", "summary": "换了内容" } }),
+    )
+    .await;
+    assert_eq!(conflict, StatusCode::CONFLICT, "{body}");
+}
+
+/// 2026-12-20 审查 L2：业务校验（牌桌动作）被拒时，画板贴图不落盘、revision 不推进。
+#[tokio::test]
+async fn card_rejection_does_not_leak_board_texture_or_revision() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let st = state_at(tmp.path(), test_limits());
+    let run_id = connect(&st).await;
+
+    // 没发牌（牌桌没开）时出牌请求被拒；同时带画板。
+    let (status, w) = write_board(
+        &st,
+        "artist",
+        json!({
+            "requestId": "l2-1",
+            "board": { "svg": SVG, "summary": "应被连带拒绝" },
+            "cardAction": { "op": "pass" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "牌桌未开局应被拒：{w}");
+
+    let tex = {
+        let store = st.store.lock().expect("store 锁");
+        store.load_board_texture(&run_id).expect("查画板贴图")
+    };
+    assert!(tex.is_none(), "业务拒绝时不应留下贴图记录：{tex:?}");
+    let rev = {
+        let store = st.store.lock().expect("store 锁");
+        store.counter(&run_id, "board-revision").unwrap_or(0)
+    };
+    assert_eq!(rev, 0, "业务拒绝时 revision 不应推进");
+    let (_, cv) = get_uri(&st, &format!("/v1/scene/commands?scene_run_id={run_id}&after=0")).await;
+    let ub_count = cv["commands"].as_array().unwrap().iter()
+        .filter(|c| c["body"]["kind"] == "update_board")
+        .count();
+    assert_eq!(ub_count, 0, "业务拒绝时不应下发 update_board：{cv}");
+}

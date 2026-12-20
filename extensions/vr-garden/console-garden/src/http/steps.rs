@@ -172,6 +172,13 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
     }
 
     let fingerprint = write_fingerprint(&req);
+    // 2026-12-20 审查 L1：带画板步骤的重复请求在锁外渲染前先走一次只读回执快路径，
+    // 命中同指纹直接回放、命中不同指纹直接 409，避免白渲染一次 SVG（不含画板的请求不多查）。
+    if req.steps.iter().any(|s| s.board.is_some()) {
+        if let Some(resp) = super::tools::early_receipt_response(st.as_ref(), &req, &fingerprint) {
+            return resp;
+        }
+    }
     let reply_id = req
         .reply_id
         .clone()
@@ -1175,7 +1182,10 @@ fn apply_step_locked(
         }
     }
     // ── 画板 ────────────────────────────────────────────────────────────
-    if let Some(b) = board.filter(|_| fail_now.is_none()) {
+    // 2026-12-20 审查 L2：画板输入校验放在这里（非法预览图当场拒），但贴图落盘与
+    // revision 推进推迟到下面牌桌业务校验通过之后，避免业务拒绝时留下孤儿 PNG 与空跳版本号。
+    let mut board_pending: Option<(String, Option<(String, String)>)> = None;
+    if let Some(b) = board.as_ref().filter(|_| fail_now.is_none()) {
         let img = match b.image.as_ref() {
             Some(im) => {
                 if im.data.trim().is_empty() || im.mime_type.trim().is_empty() {
@@ -1204,44 +1214,7 @@ fn apply_step_locked(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("画板已更新（矢量 {} 字节）", b.svg.len()));
-            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
-            // 复审修复：SVG 渲染已在持锁前完成（qs.board_png）；渲染失败时**不递增 revision、
-            // 沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
-            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
-                store,
-                run_id,
-                qs.board_png.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
-            );
-            if let Some(a) = push_asset {
-                // 画板贴图指令不占用本步的异步令牌：它只是通知 Unity 换贴图，
-                // 不阻塞后续步骤（与自动清除注视的指令同口径，直接进 new_commands/built_commands）。
-                let id = next_command_id(store, run_id);
-                let cmd = crate::protocol::SceneCommand {
-                    id: id.clone(),
-                    reply_id: None,
-                    time: crate::protocol::now_rfc3339(),
-                    body: CommandBody::UpdateBoard {
-                        asset_id: a,
-                        revision,
-                    },
-                };
-                if let Ok(json) = serde_json::to_string(&cmd) {
-                    new_commands.push((id, None, json));
-                    built_commands.push(cmd);
-                }
-            }
-            *board_to_save = Some(crate::store::BoardCommit {
-                summary,
-                svg: b.svg.clone(),
-                image_data: img.as_ref().map(|(d, _)| d.clone()),
-                image_mime: img.as_ref().map(|(_, m)| m.clone()),
-                revision,
-                asset_id,
-            });
-            accepted.push(AcceptedAction {
-                request_id: format!("{step_request_id}::board"),
-                what: ActionKind::Board,
-            });
+            board_pending = Some((summary, img));
         }
     }
     // ── 牌桌 ────────────────────────────────────────────────────────────
@@ -1279,6 +1252,50 @@ fn apply_step_locked(
             Err(e) => {
                 fail_now = Some(format!("牌桌动作被拒（第 {i} 步）：{e}"));
             }
+        }
+    }
+
+    // ── 写画板贴图（业务校验全部通过后才落盘，2026-12-20 审查 L2）──────────
+    if fail_now.is_none() {
+        if let (Some(b), Some((summary, img))) = (board.as_ref(), board_pending) {
+            // 2026-12-19：写画板时把 SVG 渲染成 PNG 贴图并下发 update_board 指令。
+            // 复审修复：SVG 渲染已在锁前完成（qs.board_png）；渲染失败时**不递增 revision、
+            // 沿用旧贴图、不下发 UpdateBoard**，避免旧图配新版本号。
+            let (revision, asset_id, push_asset) = crate::board_svg::commit_rendered_board_texture(
+                store,
+                run_id,
+                qs.board_png.clone().unwrap_or_else(|| Err("画板渲染结果缺失".to_string())),
+            );
+            if let Some(a) = push_asset {
+                // 画板贴图指令不占用本步的异步令牌：它只是通知 Unity 换贴图，
+                // 不阻塞后续步骤（与自动清除注视的指令同口径，直接进 new_commands/built_commands）。
+                let id = next_command_id(store, run_id);
+                let cmd = crate::protocol::SceneCommand {
+                    id: id.clone(),
+                    reply_id: None,
+                    time: crate::protocol::now_rfc3339(),
+                    body: CommandBody::UpdateBoard {
+                        asset_id: a,
+                        revision,
+                    },
+                };
+                if let Ok(json) = serde_json::to_string(&cmd) {
+                    new_commands.push((id, None, json));
+                    built_commands.push(cmd);
+                }
+            }
+            *board_to_save = Some(crate::store::BoardCommit {
+                summary,
+                svg: b.svg.clone(),
+                image_data: img.as_ref().map(|(d, _)| d.clone()),
+                image_mime: img.as_ref().map(|(_, m)| m.clone()),
+                revision,
+                asset_id,
+            });
+            accepted.push(AcceptedAction {
+                request_id: format!("{step_request_id}::board"),
+                what: ActionKind::Board,
+            });
         }
     }
 
