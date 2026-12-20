@@ -42,7 +42,7 @@
 ## 忙时同轮插话：app-server 转发器（2026-12-18；桌面代理已接入正式桌面）
 
 Codex 桌面（Windows）把 `codex app-server` 当 **stdio** 子进程拉起，外部无端口可连；
-UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队，进不了当前轮）。
+UC 办公室以前只能直写 `queue_1.sqlite`（忙时也只能排队，进不了当前轮）。
 本目录新增 `app-server-proxy.mjs`：透明的 stdio 转发器，坐在桌面客户端与真 `codex.exe app-server` 之间：
 
 ```
@@ -88,7 +88,7 @@ UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队�
 
 ### 代理进程还在，唤醒却返回 `no-proxy`
 
-桌面端和短时启动的第二个 app-server 可能使用同一状态目录。第二个实例启动时会写入自己的登记，退出后又删除它。此时桌面代理仍在转发，但办公室和花园找不到它的本机端口。
+桌面端和短时启动的第二个 app-server 可能使用同一状态目录。第二个实例启动时会写入自己的登记，退出后又删除它。此时桌面代理仍在转发，但办公室找不到它的本机端口。
 
 运行中的代理每 2 秒检查一次 `stateDir/app-server-proxy.json`。只有子进程仍在运行、本机端口仍在监听且登记文件缺失时，才用原端口和令牌恢复登记。恢复时先在同目录写完临时文件，再通过硬链接创建登记。如果其他实例已抢先登记，恢复操作会保留对方的文件。代理关闭时停止检查，只删除 PID 和令牌都属于自己的登记。
 
@@ -98,23 +98,20 @@ UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队�
 
 `/console/status` 每次现读 `stateDir/app-server-proxy.json` 并问转发器：
 
-| 转发器 | `gardenSteerSupported` | `activeTurn` | `deliveryCapability` |
-|---|---|---|---|
-| 可用 | `true` | 按**当前 garden 绑定会话**是否活跃给 `true/false` | `steer-or-idle-queue` |
-| 不可用 | `false` | `null`（不明） | `queue-only` |
+转发器可用时，`deliveryCapability` 为 `steer-or-idle-queue`，不可用时为 `queue-only`。
 
-`POST /console/wake`（办公室与花园共用）先问忙闲再决定，**不按 purpose 区别对待**：
+`POST /console/wake`先问忙闲再决定，**不按 purpose 区别对待**：
 
 - **忙**：校验 `threadId` 在活跃 + `expectedTurnId` 等于活跃轮 → 原生 `turn/steer`；
   成功回 `ok:true, stage:"steered", deliveryMode:"steer", turnId, expectedTurnId`；
   错轮 / 活跃轮 id 未知 / app-server 拒绝 / 超时 → `ok:false`（`turn-mismatch` / `active-turn-unknown` / `steer-rejected` / `steer-timeout` …），**绝不回落写队列**。
-- **空闲**：保留原空闲队列唤醒（办公室原话术 / 花园原正文）；回执统一带 `deliveryMode:"idle-queue-start", delivered:true`。
+- **空闲**：保留原空闲队列唤醒；回执统一带 `deliveryMode:"idle-queue-start", delivered:true`。
 - **状态不明**（无转发器/超时）：`ok:false`（`no-proxy` / `proxy-status-timeout` …），不猜空闲、不写队列。
-- **去重**：同一 `eventId`（garden 加 `garden:` 前缀）在途时并发第二个回 `ok:false inflight`（不会两个都报成功）；
+- **去重**：同一 `eventId`在途时并发第二个回 `ok:false inflight`（不会两个都报成功）；
   已成功送达过的重推回 `ok:true, duplicate:true` 并沿原 `deliveryMode`（`steer` 或 `idle-queue-start`）。
 
 `console-shared::wake::deliver_wake` 不再因 `wakeQueueDb` 直写 `queued_items`（见其文件头注释）：
-两入口一律走插件 HTTP 判定。`console-garden` 的 `BusyGate` 区分「支持插话但空闲→Free」与「支持插话且忙→SteerCapable」。
+办公室唤醒通过插件 HTTP 接口判定投递方式。
 
 ### 验证
 
@@ -125,11 +122,9 @@ UC 办公室/花园以前只能直写 `queue_1.sqlite`（忙时也只能排队�
 | `node tools/test-codex-steer-isolated-real.mjs` | **隔离真机** | 真 `codex.exe app-server`（临时 `CODEX_HOME`，只读 config）经转发器：initialize/thread/轮内 steer/结束后拒绝 |
 | `node tools/test-codex-proxy-launcher.mjs` | **隔离真机 + 启动器** | 桌面同款 Node spawn 直启 `.exe`：非 app-server 子命令短路、`-c` 参数拼接、含空格/中文路径、拆包/UTF-8 stdio、缺环境变量报错、关 stdin 后无孤儿。31 项 |
 | `node --test host/codex/desktop-wake.test.mjs` | **模拟** | 回调自动注册一次、第二个 MCP 不重复注册、持有者退出后接管、全部退出后端口关闭 |
-| 正式桌面（2026-12-18 02:05 实测） | **已接入** | `CODEX_CLI_PATH` 指向 `CodexProxy\<id>\uc-codex-proxy-launcher.exe`，`codex.exe` 父进程是 `app-server-proxy.mjs`；`/console/status` 报 `gardenSteerSupported:true`、`appServerProxy:{available:true,state:"active"|"idle"}`、`deliveryCapability:"steer-or-idle-queue"`。**真实对话中的同轮 steer 采纳效果仍待实测** |
+| 正式桌面（2026-12-18 02:05 实测） | **已接入** | `CODEX_CLI_PATH` 指向 `CodexProxy\<id>\uc-codex-proxy-launcher.exe`，`codex.exe` 父进程是 `app-server-proxy.mjs`；`/console/status` 报 `appServerProxy:{available:true,state:"active"|"idle"}`、`deliveryCapability:"steer-or-idle-queue"`。**真实对话中的同轮 steer 采纳效果仍待实测** |
 
 > 部署时先接通桌面转发器，再切换服务构建。代理不可用时无法投递，回退需同时恢复对应服务构建。
-
-
 
 ## B 站私信自动交接
 

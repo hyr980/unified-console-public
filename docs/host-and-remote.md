@@ -18,8 +18,8 @@
 
 | 宿主 | 默认 `agentId` | 适配器目录 | 会话发现 & 唤醒方式 |
 | --- | --- | --- | --- |
-| **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调；`/console/status` 上报 `gardenSteerSupported:true` 与 `activeTurn`，花园唤醒走 `sessionController.prompt(mode:"steer")` 插当前轮，办公室仍 `mode:"queue"` |
-| **Antigravity** | `antigravity` | [`host/antigravity/`](../host/antigravity/README.md) | 通过 `mcp-entry.mjs` 本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）配合 `nudge.mjs`（`agentapi send-message`）唤醒，不走 `wakeQueueDb`。`/console/status` 上报 `gardenSteerSupported:false`、`activeTurn`、`gardenSameTurnHook`（默认 `false`）；花园忙时只允许同轮 Hook 注入，不支持 steer |
+| **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
+| **Antigravity** | `antigravity` | [`host/antigravity/`](../host/antigravity/README.md) | 通过 `mcp-entry.mjs` 本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）配合 `nudge.mjs`（`agentapi send-message`）唤醒，不走 `wakeQueueDb`。 |
 | **Codex** | `codex` | [`host/codex/`](../host/codex/README.md) | 桌面代理可用时：`mcp-entry.mjs` 自动在 `127.0.0.1:19393` 起共享回调并向控制面登记 `host`，`/console/wake` 先问 app-server 转发器忙闲——忙时原生 `turn/steer` 插当前轮、空闲走桌面队列 `queued_items`（`wakeQueueDb` 仅作登记信息，UC 不再直接写它）；无转发器时如实 `ok:false` 不写队列。接入用 `tools/Codex-UC-Install.cmd`，回退用 `tools/Codex-UC-Remove.cmd`。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
 
 3. 在宿主里打开一个测试会话并完成绑定（在办公室成员卡点「绑定」选具体工作区与会话）。若会话列表为空：DSH 先核对 `host/plugin` 是否已加载，以及它登记的成员 ID 和成员卡是否一致；Antigravity/Codex 先核对 `host/` 插件安装与会话目录环境变量。

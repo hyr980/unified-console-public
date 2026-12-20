@@ -100,7 +100,7 @@
 
 跟 `bili_call` / `bili_ops` 完全同构（`rust/crates/console-mcp/src/tools.rs:269` 的 `BILI_OPS` + `find_bili_op` 是范式）。
 
-- 现行 `console-mcp` 已收口为按工作区分档的瘦目录（普通工作区 `ORDINARY_RESIDENT` 10 项、花园工作区 `GARDEN_RESIDENT` 9 项），`git_call` / `git_ops` 按需通过 `console_tools`（兼容别名 `tool_schema`）查询完整参数，后续 Git 加多少 op 都不涨常驻体积
+- 现行 `console-mcp` 已收口为按工作区分档的瘦目录（普通工作区 `ORDINARY_RESIDENT` 10 项），`git_call` / `git_ops` 按需通过 `console_tools`（兼容别名 `tool_schema`）查询完整参数，后续 Git 加多少 op 都不涨常驻体积
 - ⚠️ **每一项都必须有合法 `inputSchema`** —— 2026-12-09 实撞：缺了 `inputSchema` 会让 DSH 校验整份工具表时一条不合格整批不注册，UC 全部工具从宿主消失，而手喂 JSON 仍有回复。瘦目录瘦内容不瘦结构
 - 瘦目录下 `git_ops` 默认按需展开，完整参数说明走 `console_tools({name:"git_call"})`（旧名 `tool_schema` 兼容保留）
 

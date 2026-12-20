@@ -48,15 +48,3 @@ npm run build:tauri
 ## 4. 验证第一次协作
 
 按[第一次协作](第一次协作.md)在测试实例登记两个成员并主动取一条合成消息。要测反向唤醒，再单独装对应宿主适配器。
-
-## 5. 可选扩展（VR 花园）
-
-若安装了 `extensions/vr-garden/`，它作为独立 Cargo 包单独编译，不并入 `rust/Cargo.toml`：
-
-```powershell
-Set-Location extensions/vr-garden/console-garden
-cargo build --locked --release
-Copy-Item target/release/console-garden.exe ../console-garden.exe -Force
-```
-
-无需手动双击运行 `console-garden.exe`：在 `UC.exe` 顶部开关或左下角服务浮卡点启动，由 `console-supervisor` 注入目录、凭条与监听地址环境变量拉起。详细开关、局域网鉴权与防火墙说明见 [VR 花园扩展说明](VR花园扩展说明.md)。

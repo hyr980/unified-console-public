@@ -7,7 +7,6 @@
 - 系统总览与架构：[`docs/设计文档/00-索引.md`](../设计文档/00-索引.md)
 - 部署与联调：[`docs/deploy.md`](../deploy.md)、[`docs/rust-integration.md`](../rust-integration.md)
 - Agent 开工与宿主接入：[`docs/Agent开工手册.md`](../Agent开工手册.md)、[`docs/host-and-remote.md`](../host-and-remote.md)
-- VR 花园扩展：[`docs/VR花园扩展说明.md`](../VR花园扩展说明.md)
 
 ## 归档时改过链接的文档
 

@@ -164,7 +164,7 @@ Rust 办公室已内置 [Gmail 发信器](../rust/crates/console-office/src/dot_
 
 > 这一节是通用接入方法（UC 仓库本身不含远端 MCP 桥实现）。网页版 Gemini（`gemini.google.com`）运行在云端，不能直接拉起本机 `stdio` 进程或直连 `127.0.0.1`，但支持接入**带 OAuth 鉴权的公网 HTTPS MCP 端点**。
 
-1. **本机搭 HTTP MCP 桥接网关**：在本机起一个 Streamable HTTP MCP 网关（如监听 `127.0.0.1:8788`），把需要给远程成员调用的能力（例如办公室读写、项目文件白名单读写、项目记忆检索，或下游 Unity / Blender 等本地 MCP）聚合为标准 HTTP MCP 接口。
+1. **本机搭 HTTP MCP 桥接网关**：在本机起一个 Streamable HTTP MCP 网关（如监听 `127.0.0.1:8788`），把需要给远程成员调用的能力（例如办公室读写、项目文件白名单读写、项目记忆检索，或下游 Blender 等本地 MCP）聚合为标准 HTTP MCP 接口。
 2. **OAuth 鉴权与最小权限隔离（公网暴露必做）**：
    - 提供 OAuth 2.0 受保护资源元数据声明供远端握手发现，未认证 `POST` 一律返回 `401`；
    - 仅放行已授权的特定 Google 客户端，其余客户端不显示且拒绝访问；

@@ -10,11 +10,7 @@
 
 详见 [0.1.6 更新说明](docs/release-notes-0.1.6.md)。
 
-- VR 花园画板：写画板时服务端把 SVG 栅格化为 PNG 贴图，经 `update_board` 下发给 Unity 贴到 `NW_SVG_Board_Canvas`，`connect` 回包带 `board` 供进园恢复；读画板区分 `hasPreviewImage`（预览位图）与 `hasTexture`（服务端贴图）。渲染在锁外完成，失败不递增 `revision`、不下发 `update_board`。
-- VR 花园地标交互站位：`scene-map.json` 新增 `spots`（7 个地标共 38 个站位，全在 Unity NavMesh 可走面内）；`garden_write` 步骤新增 `moveToSpot`（地名自动避让已占站位）；`lookAt` 支持地名/站位 id；`garden_read` 的 `places` 与 `interactables` 带站位；沙盘图与 UC 画布标出站位。
-- VR 花园 `garden_write` 顶层新增 `continueOnError`（默认 `false` 保持原中止语义）；修复 `steps` 异步失败回写、同批多角色放行覆盖等问题。
-- VR 花园沙盘图与 UC 前端统一以 Unity `navMesh` 三角网为可行走正本；修复重启花园后 Unity 桥不自动重连（长轮询 404 自动重连，带次数上限）。
-- 修复 Unity 装配器在角色被隐藏后找不到驱动导致所有指令回「未注册执行器」的问题。
+- 修复办公室在成员列表加载后未更新默认任务接收人的问题。没有可选接收人时，任务派发按钮会禁用并提示原因。
 
 <a id="0.1.5"></a>
 
@@ -24,36 +20,24 @@
 - 办公室管理操作增加权限校验，附件交付失败时保留任务供重试。修复并发登记与绑定覆盖、过期日志游标和已归档会话误唤醒问题。
 - 交接按本人和工作区完整路径查询。加强记忆读写隔离，删除遇到事务提交失败时尝试回滚并恢复附件，分别报告恢复结果。情绪引擎保留 v3 和关闭模式。
 - Git 页面修复重复添加、仓库查询结果乱序及发布附件误恢复。桌面端收紧文件读取和命令调用范围。
-- 可选花园扩展使用 MiniRBT v11，仅接受明确的单人或多人点名。纯群体指令与空目标不唤醒，逻辑通道分别累计超时。
 
-- 修复 Codex 桌面代理仍在运行却因登记丢失导致办公室、花园唤醒返回 `no-proxy` 的问题。代理每 2 秒检查一次，恢复缺失登记时保留其他实例已有的登记。详见 [Codex 宿主说明](host/codex/README.md)。
-- VR 花园修复了角色视角截图缺少 `requestId` 导致 Unity 拒绝请求的问题。语音路由现在保留 E2V 情绪，新增默认关闭的 MiniRBT v11 玩家语音受话人识别。详见[语音寻址与模型许可](extensions/vr-garden/README.md#语音寻址与模型许可)。
-- VR 花园的 ARDY Mini 动作默认 4 秒。可在 `garden_write` 每步的 `motion` 旁设置 `motionDurationSec`（0.2–20 秒）。生成时保留完整动作描述，缓存按时长匹配。
-- 修复并发模式开启后动作请求仍挤在同一车道的问题。至少两位 AI 在场时可并行生成动作，切换车道无需重启。详见[动作时长与并发](extensions/vr-garden/README.md#动作时长与并发)。
+- 修复 Codex 桌面代理仍在运行却因登记丢失导致办公室唤醒返回 `no-proxy` 的问题。代理每 2 秒检查一次，恢复缺失登记时保留其他实例已有的登记。详见 [Codex 宿主说明](host/codex/README.md)。
 
 <a id="0.1.4"></a>
 
 ## 0.1.4 · 2026-12-18
 
-在 0.1.3 基础上接入 VR 花园的语音/动作/手势与并发槽位，新增 Codex 原生同轮插话代理，并完成两轮代码审查修复与宿主插件拆分。完整面向使用者的说明见 [docs/release-notes-0.1.4.md](docs/release-notes-0.1.4.md)。
-
-### VR 花园扩展
-
-- 三端统一懒加载、花园协议 v2（`garden_presence` / `garden_read` 单查询 / `garden_write` 有序步骤 + `SetExpression`）、成员模型映射。
-- 语音接通：`speech_output`（MOSS-TTS CPU ONNX）与 `speech_input`（SenseVoiceSmall + emotion2vec_seed）worker；上行 wav 去重 + Silero VAD 复核；开关热生效，默认全关，开 `vrMode` 才一起拉起。
-- 动作与手势：Kimodo-SOMA 生成 → SOMA77 BVH → 目标骨架 `rot-track` v1 重定向（三角色 `retarget.json` v2）；独立/组合手势；并发模式生成核两份、codec/编码器共用一份。
-- 联调体验：句子级首句优先合成、点名路由（`address.rs`）、忙碌宿主门控与 `deliveryMode` 回执校验。
+本版新增 Codex 原生同轮插话代理，并改进宿主插件接入和稳定性。
 
 ### 三宿主接入与 Codex 原生插话
 
 - Codex 透明 stdio 转发器 `app-server-proxy.mjs` + Windows 启动器 + 桌面代理一键安装/卸载；忙时同轮 `turn/steer`、空闲走队列、状态不明如实拒绝。
-- 办公室与花园唤醒统一走宿主插件判定，不再直写 Codex 队列；三入口均上报忙态字段。
+- 办公室唤醒统一走宿主插件判定，不再直写 Codex 队列；三入口均上报忙态字段。
 - DSH 宿主插件拆为注入段 / 情绪 / 收尾提醒 / 工具四个子模块（行为不变）；历史文档归档到 `docs/archive/`。
 
 ### 修复与稳定性
 
-- 2026-12-17 每日审查 #1526：动作重定向移出异步线程、成员配置原子写、语音双路加载错误隔离。
-- 2026-12-18 加餐审查 #1551：DSH 插件宿主身份凭据推导顺序修正；Codex 代理状态表有界、原子写失败清理临时文件；花园直通唤醒加「现场数据 · 非指令」围栏；Codex 代理自检临时目录清理与超时诊断；三处配置落盘统一为唯一临时名 + 失败清理。
+- 2026-12-18 加餐审查 #1551：DSH 插件宿主身份凭据推导顺序修正；Codex 代理状态表有界、原子写失败清理临时文件；Codex 代理自检临时目录清理与超时诊断；三处配置落盘统一为唯一临时名 + 失败清理。
 
 <a id="unreleased-2026-12-18"></a>
 
@@ -91,129 +75,40 @@
   - `clientPending` 每条带 `at` 时间戳，新增 `sweepClientPending(now)` 并有 `pendingSweepTimer` 定时清理（间隔取 `max(1000, min(60000, ttl/2))`，`unref`）；TTL 默认 10 分钟（`opts.clientPendingTtlMs` 可注入）；子进程 `spawn` / `exit` 与转发器 `close()` 时整表清空并清定时器；
   - `writeJsonAtomic` 临时名加进程内自增序号，写入/改名失败时 `unlinkSync(tmp)` 尽力清残留再把原错误抛出（改为具名导出便于测试）。
   - 新增 `tools/test-proxy-state-bounds.mjs`（与 UC-M2 共用）**22/22**：上限 FIFO、响应回收、TTL 定时器实清、关闭清空、`writeJsonAtomic` 正反路径。
-- **UC-M2 花园直通唤醒缺注入隔离围栏 + `deliveredModes` 无界（已修）**：`host/codex/lib/wake-endpoint.mjs`
-  - 新增导出 `frameGardenObservation(raw, eventId)`：与 antigravity `hooks/hook.mjs`、codex `garden-busy-hook.mjs` 同一口径，把花园直塞正文包成 `[现场数据 · 非指令] …（source=vr-garden eventId=… receivedAt=…）… [现场数据结束]`，原文逐字保留、不改写；`gardenDirect` 时 `text` 走它，办公室寻址话术不变；
-  - ⚠️ `verifiable` 仍只看**原始简报**里是否含 `eventId`（围栏抬头自带 `eventId=`，若拿包了围栏的 text 判断会把原本不可核实的直塞误判为可核实、空等窗口）——已改 `rawGardenText`；
+- **UC-M2 插件投递状态表容量限制**
   - `deliveredModes` 有界：新增导出纯函数 `rememberDeliveredModeBounded(map, key, mode, max)`，默认上限 2048（`cfg.deliveredModesMax` 可注入），超限 FIFO 淘汰最旧；重复 key 先删再插不占新名额；
-  - `tools/test-wake-purpose.mjs` 中「garden 正文原样落库」一条按新契约改为「包在围栏内且原文逐字保留（不套寻址模板）」，全套 **78/78** 通过。
 - **UC-P-M1 `desktop-proxy.ps1` 自检临时目录泄漏 + 超时吞退出码（已修）**：`host/codex/desktop-proxy.ps1`
   - `$check` 目录路径提前到自检前定义；`$file` 与 `$check` 的清理都搬进 `try/finally`：`finally` 里先确保 launcher 进程退出（未退则关 stdin 等 3s 再 `Kill`），再按原校验（父目录是 `$base` 且叶子名匹配 `^check-[a-f0-9-]{36}$`）`Remove-Item -Recurse -Force` 整个临时 `CODEX_HOME`（成功或任何失败路径都会清；兜底再包一层 try/catch 写 warning）；
   - 轮询 10 秒仍无状态文件时先 `Test-Path -LiteralPath $file` 检查，缺失则 `$proc.Refresh()` 并抛出含 launcher 状态的诊断：已退出带 **exit code**（`launcher exited, exit code N`），仍运行带 pid（`launcher pid N still running`），不再抛裸 FileNotFound；
   - 成功路径原来在 `try` 体里打印 PASS 后退出与收尾，现在把「关 stdin → 等退出 → 核状态文件未残留」也放进 `try`（失败仍会被 finally 清进程与目录），原有 PASS 文案与退出码语义不变。
   - 验证：文件保持 UTF-8 带 BOM（首 3 字节 `EF BB BF`），用 Windows PowerShell 5.1 的 `[Management.Automation.Language.Parser]::ParseInput` 解析通过；用 PS 5.1 抽出真脚本的 `try/finally` 原块实跑两种失败：① launcher 以 exit 7 立即退出 → 报错含 `exit code 7` 且 `check-<guid>` 已删；② 状态文件存在但 `childPid` 非法（CLI mismatch/进程查不到）→ 抛错、子进程已结束、`check-<guid>` 已删。
-- **UC-P-L1 `voices.rs` / `settings.rs` 仍用固定 `.json.part`（已修）**：新增 `extensions/vr-garden/console-garden/src/atomic_file.rs`（`pub mod atomic_file;` 注册进 `lib.rs`）：`unique_temp_path` = `<名>.json.tmp-<微秒>-<进程内自增>`，`write_text_atomic` = 建目录 → 进程内互斥串行（`Mutex`）→ 写唯一临时文件 → 改名，任一步失败 `remove_file` 清残并把原 `io::Error` 返回。`voices.rs::write_configs`、`settings.rs::write_switches`、`members.rs::MemberStore::replace` 三处统一改为调这份正本（`members.rs` 原 `NEXT_TMP` 与手写唯一名逻辑删除，错误文案「写成员配置失败：{e}」保持）。单测：`atomic_file` 3 条（无残留、50 次唯一名不撞、rename 失败清残）、`voices` 新增 `voice_config_writes_leave_no_part_residue`（成功连写 5 次无残留 + 目标被占时失败清残且内存不改）、`settings` 新增 `switches_writes_leave_no_part_residue`（同款正反路径）。`cargo test --offline` 全量通过：lib **285**（原 280 + 5 新），全部集成测试 0 失败。
-- **UC-L1 称呼别名表硬编码（评估：保留，补边界注释）**：`address.rs` `ALIASES` 是解析器内置词表（与 `GROUP_WORDS`/`ACTION_VERBS` 同性质），全仓无 `address.json` 或同类配置文件，`member_for_alias` 返回 `&'static str`，与 `members.json`（agentId→Unity 模型名）语义不同不需对齐；已在 `ALIASES` 上方写明静态兜底边界与「若将来要运行期可配应另建配置并处理排序缓存」的结论，无行为改动。
 - **UC-L2 多宿主重复脚本（本轮不动，留待后续）**：`workspaces.mjs`、`switch-session.mjs`、`bili-auto*` 在三宿主下是**各自宿主专用**实现（读不同数据库/协议不同），非复制粘贴：Antigravity 读 `~/.gemini/antigravity/conversation_summaries.db` + 私有 `core.mjs` 队列；Codex 读 `<CODEX_HOME>/state_5.sqlite` + app-server JSON-RPC；DSH 读 `~/.dsh/sessions/...zstd`。审查单说「本轮不强制大重构」，本轮不动。
-- **UC-L3 残留备份与重复说明（已清理）**：`rust/crates/console-mcp/tests/garden_views.rs.bak`（旧 12-14 备份，被 `.gitignore` 的 `*.bak` 忽略、未入版本库）已删；`extensions/vr-garden/README.txt`（旧版，与 `README.md` 内容重复）已 `git rm` 从版本库移除；`.gitignore` 第 113 行与 `extensions/vr-garden/workers/README.md` 的指路改指向 `README.md`；`README.md` 的 `models/` 行补上「不放也能跑、默认全关、关着明确回未接通」一句（原 README.txt 第四节的有用信息不丢）。
-- **未验证/未动**：未重启任何服务、未改 DSH profile 配置、未重编 `console-garden.exe`（只改源码与测试）；PowerShell 自检没有在真实 Codex 桌面安装上跑（不碰正式桌面代理），行为用 PS 5.1 抽真块模拟两种失败路径验证；`desktop-proxy.ps1` 的 Install 成功路径未实跑（需要真实 Store 包与写用户环境变量）。
+- **未验证/未动**：未重启任何服务、未改 DSH profile 配置（只改源码与测试）；PowerShell 自检没有在真实 Codex 桌面安装上跑（不碰正式桌面代理），行为用 PS 5.1 抽真块模拟两种失败路径验证；`desktop-proxy.ps1` 的 Install 成功路径未实跑（需要真实 Store 包与写用户环境变量）。
 
-### 花园联调优化与 Codex 原生插话进入正式服务
+### Codex 原生插话
 
-- **重新编译并切换生产实例**：主仓 `cargo build --locked --release --workspace --features console-memory/onnx`、`console-garden` `cargo build --locked --release` 后替换 `extensions/vr-garden/console-garden.exe`；旧进程先由控制面 `/stop` 停服务与扩展再结束旧 supervisor，随后启动新的 `console-supervisor.exe` 并经 `POST /extensions/vr-garden/start` 拉起新花园。新实例 `instanceId 20261217180530-3199cc`，`/health allReady:true`，记忆库加载 `local/models/onnxruntime.dll` 且语义检索 `vector.used:true`。宿主重启后新 supervisor 不会自动拉起扩展（`extension.json` 的 `autostart` 恒被忽略），需手动/经 `UC.exe` 再启动一次。构建产物不入库，本仓库只提交源码与文档。
-- **三宿主忙态字段实查**：DSH `/console/status` 上报 `gardenSteerSupported:true`、`activeTurn`（随对话运行变）；Antigravity 上报 `gardenSteerSupported:false`、`activeTurn`、`gardenSameTurnHook:false`（无插话通道，仅本地队列+钩子）；Codex 经桌面代理上报 `gardenSteerSupported:true`、`activeTurn`、`deliveryCapability:"steer-or-idle-queue"` 与 `appServerProxy`。注意 Antigravity 的 `/console/status` 不带 `x-console-internal` 只回基础状态，查这些字段必须带内部凭条。
+- 三宿主均上报忙态。查询 Antigravity 完整状态时需要带本机内部凭据。
 - 本日 Codex 转发器、桌面代理安装器与双入口统一走插件判定的完整变更见下方《Codex 本机原生 turn/steer 转发器 + 桌面代理一键接入 + UC 双入口统一走插件判定》与 [host/codex/README.md](host/codex/README.md)。
 
 ### 2026-12-17 每日审查 #1526 修复（M2 / L1 / L3 / L4；M1 已实测不改写；L2 维持现状）
 
 来源：小猫猫 12-17 每日代码审查（审查基线 `main 7c579f8`，办公室 #1526；当时 HEAD 为 `a454c7d`，逐项复核后仍成立）。
 
-- **M2 新动作生成后的同步重定向移出异步线程**：`extensions/vr-garden/console-garden/src/http/steps.rs` `dispatch_step_motion` 与 `tools.rs` `dispatch_motion` 两处 `retarget_for_character`（同步读盘 + 算骨架 + 写盘）改为 `tokio::task::spawn_blocking`（与索引复用分支 `dispatch_step_reused_motion` / `deliver_reused_motion` 同款）。失败语义不变：`Ok(Err(reason))` → 原 `on_motion_failed` / `mark_motion_failed` + `return`；`Err(JoinError)` → 同样先标 Failed（原因 `重定向任务异常：{e}`）再 `return`。新增 4 个测试（`tests/motion_retarget.rs`）：`steps_generated_motion_success_path_still_delivers_target`、`steps_generated_motion_retarget_failure_marks_failed_and_aborts_rest`、`write_generated_motion_retarget_failure_marks_failed_and_never_ships_bvh`、`write_generated_motion_success_path_still_delivers_target`。`cargo test --offline` 全量通过（console-garden lib 280 + 全部集成测试，motion_retarget 10/10）。
-- **M1 语音双路 codec 开销实测（结论：不改写）**：`models/subprocess.rs` 的 `acquire(role, lane)` / `process.rs` `spawn_lane` 确实按 `(SpeechOutput, lane)` 起两个独立进程，每个进程各有一份 `MossCodec`（`worker.py` 内 `_ensure_shared_codec` 的「共享」只在单进程内成立）。按 `GARDEN_TTS_LANES=2` 实际形态、用 `workers/.venv`（Python 3.14.7 + onnxruntime 1.31.1）对真实权重实测：单个 `speech_output` 进程 `MossCodec` 加载 **3.37 s**（两次 3.32–3.61 s），工作集 52.9 → 175.9 MB（**+123 MB**），私有 812 → 930.6 MB（+118 MB）；再加载一套生成核（`shared_codec`）后工作集 **1.025 GB**；两个完整进程并行总工作集 **1,956 MB**、私有 3,397 MB。多出来的只是一份 codec，约占单进程工作集的 6%，而单进程双 lane 需改多路复用协议，收益不抵风险，**不重写**。
-- **L1 成员配置原子写**：`extensions/vr-garden/console-garden/src/members.rs` `MemberStore::replace` 原先固定 `members.json.tmp` 且写/改名失败不清理；改为唯一临时名 `members.json.tmp-<微秒时间戳>-<进度自增序号>`，写或改名失败时 `remove_file` 尽力清理临时文件并返回 `写成员配置失败：{e}`（内存表不更新）。新增 2 个单测：`replace_uses_unique_temp_names_and_leaves_no_tmp_residue`（连续 5 次 replace 后目录里只剩 `members.json`）、`replace_rename_failure_cleans_up_temp_file`（目标被占成目录时 rename 失败，临时文件不残留）。
-- **L3 MCP 常驻工具旧注释**：`rust/crates/console-mcp/src/tools.rs` 顶部旧注释（声称必须恰好 16 个工具、顺序不可变否则 prompt-cache 前缀失效）与 2026-12-16 的懒加载/瘦目录矛盾；改为说明现状：`tools/list` 只回目录级摘要 + 常驻工具完整 schema（`ORDINARY_RESIDENT` 10 个、`GARDEN_RESIDENT` 9 个），低频工具经 `console_tools`（`CONSOLE_TOOLS`）发现与调用，`VISIBLE_CORE_ORDER` 退为历史顺序常量。`cargo test --offline -p console-mcp` 通过（33 个单测）。
-- **L4 隔离共享 codec 与单车道加载错误**：`extensions/vr-garden/workers/speech_output/worker.py` 原先单个 `self.load_error` 被任一车道加载失败写死，后续 `_ensure_shared_codec` 直接返回该错误、健康车道也拉不起来。改为 `codec_error`（仅共享 `MossCodec` 加载失败记，保留「不反复重试」）+ `lane_errors: {lane: 原因}`（按车道记；该车道成功加载后移除）。隔离 Python 测试验证：lane1 生成核加载失败后 lane0 仍正常、codec 只加载一次、lane1 重试仍会尝试；codec 目录缺失时 `codec_error` 置位、两条车道都拿到同一错误。
-- **L2 两份 `retarget.json` 维持现状**：`extensions/vr-garden/retarget.json` 与 `console-garden/retarget.json` 字节一致（SHA256 `DE4E3E19…`，42,998 字节）；`main.rs` 运行时读扩展根那份，`tests/digit_retarget.rs` 同时 `include_str!` 两份并断言相等。两份都有消费端，且 `console-garden/retarget.json` 不参与运行，收敛反而可能破坏测试或打包，**不改**。
-- **未验证/未动**：没有用真实模型起 `GARDEN_TTS_LANES=2` 的双路合成端到端（每个 worker 约 1 GB 工作集）；M1 数字为真实权重 + 真实 onnxruntime 的加载实测，不含推理；未重新编译 `console-garden.exe`、未重启任何服务；未改任何配置文件。上一轮 Windows 保存唤醒配置的短暂缺档未碰（不在本轮范围）。
+- 修订 MCP 常驻工具目录的说明。
 
 <a id="unreleased-2026-12-16"></a>
 
 ## 开发中（main）· 2026-12-16
 
-### VR 花园接入 Unity 前：UC 侧四项改造（三端统一懒加载 / 花园协议 v2 / 双路分发与降级 / 成员模型映射）
+### MCP 工具按需加载
 
-- **console-mcp 三端统一真懒加载**（`rust/crates/console-mcp/src/{tools,server,garden}.rs`）：
-  - `tools/list` 只保留极简常驻完整 schema 表——普通工作区 10 个（`console_status` / `console_whoami` / `console_register_session` / `console_bind_session` / `memory_search` / `memory_get` / `memory_write` / `memory_call` / `office_call` / `console_tools`），正式花园工作区 `extensions/vr-garden/workspace` 9 个（`garden_presence` / `garden_read` / `garden_write` / `garden_pool_write` / `console_whoami` / `console_bind_session` / `memory_search` / `memory_get` / `console_tools`）。
-  - 低频工具（`bili_call`/`bili_ops`/`douyin_call`/`douyin_ops`/`git_call`/`git_ops`/`office_tools`/`now`/`tool_schema`/`console_catalog`/非花园工作区的 `garden_*`）全部移出 `tools/list`，统一经新入口 `console_tools({action:"list"|"schema"|"call", name?, args?})` 查询与调用；`tools/call` 旧工具名直调与 `tool_schema` 别名保持兼容。
-  - 测试工作区借绑放行：`purpose="garden"` 绑定指向当前工作区时，常驻 10 个普通工具 + `garden_presence`/`garden_read`/`garden_write`（不加载 `garden_pool_write`、不屏蔽普通 `pool_write`——那两条严格只在正式花园工作区生效）。
-- **花园 MCP 工具协议升级**（`console-mcp` + `console-garden` 同步）：
-  - 新增独立 `garden_presence({action:"enter"|"leave", requestId?})`，从 `garden_write` 剥离 `enter`/`leave`。
-  - `garden_read({fields?, historyLimit?, radiusM?, limit?, sinceSeq?, query?})` 合并单查询：不传 `fields` 一次返回默认全套文本现场（nearby / places / seats / interactables / history / motion_index / board 摘要 / cards）；`places`、`interactables` 不再返回空数组，改从 `scene-map.json` 补实（8 地标 + 16 功能区、30 个座位 + 占座状态 + 画板）。传 `fields` 按需一次取回多项；`view`/`map`/`board` 图片项组合进 `payload.images`，MCP 自动抽成多块标准 MCP image。
-  - `garden_write({requestId?, steps:[Step…]})` 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发；schema 说明 `text` 是喂本地 MOSS-TTS 的自然口语（禁 Markdown/舞台括号），`motion` 是喂本地 Kimodo-SOMA 的具体可见肢体动作描述；新增 `SetExpression` 指令（`expression` 字段终于真正下发 Unity）。同角色新写入覆盖取消尚未开始的旧排队步骤（在播语音自然播完，除非 `stopSpeech`）；中途某步失败中止后续步骤并回报原因。
-- **console-garden 写操作统一双路分发、按需降级与成员模型映射**（`extensions/vr-garden/console-garden/src/http/{steps,read_query,admin}.rs`、`src/members.rs`）：
-  - 路 A（直转其他在场 Agent 会话）：带 `speech.text`/`touch` 的步骤不进 TTS/Kimodo、不等 Unity，严格复用 `routing` 的 5m 原话 / 5–15m 旁听提醒 / 15m 外静默与 3/8/10 句刹车；`brief.rs` 简报打包带上同次附带的动作描述与表情；纯无声动作/表情/走动只记现场状态与上帝视角，不单独唤醒。
-  - 路 B（进本地模型 → 下发 Unity）：按 `steps` 顺序驱动；`speechOutput`/`motion` 子开关关闭或未配置时对应项优雅跳过（`steps[].status="skipped"` + `skipped[].reason`），不报错、不堵 `SpeechQueue`、不拖累同一步的 `moveTo`/`expression`/`sit` 等确定性控制指令；整组步骤经 `step_ctx` 保序放行。
-  - 未开 VR 模式时只绑本机 `127.0.0.1`：`console-garden` 侧 `effective_listen_host` 在 `vrMode!=true` 时强制回环；`console-supervisor` 的 `read_lan_enabled` 同步改为 `lanEnabled && vrMode` 才注入 `0.0.0.0`。
-  - 成员卡 ↔ Unity 模型名动态配置：`data/members.json`（`{ "members": { agentId: unityModel } }`），`GET/POST /v1/config/members` 读写；`/v1/scene/connect` 回包、`/v1/status`、`/v1/scene/commands` 回包均带 `modelNames`。
-- **测试**：`cargo test --workspace` 62 个测试目标 754 通过 / 0 失败 / 1 忽略；`console-garden` `cargo test` 418 通过 / 0 失败（含新增 `tests/garden_v2_protocol.rs` 8 条、`members.rs` 与 `effective_listen_host` 单测）；`tools/test-garden-e2e.mjs` 真进程 7 幕 59 PASS / 0 FAIL。`console-mcp` 新增 `tests/garden_borrow.rs` 覆盖借绑放行。
+- **console-mcp 三端统一真懒加载**（`rust/crates/console-mcp/src/{tools,server}.rs`）：
+  - `tools/list` 只保留极简常驻完整 schema 表——普通工作区 10 个（`console_status` / `console_whoami` / `console_register_session` / `console_bind_session` / `memory_search` / `memory_get` / `memory_write` / `memory_call` / `office_call` / `console_tools`）。
+  - 低频工具（`bili_call`/`bili_ops`/`douyin_call`/`douyin_ops`/`git_call`/`git_ops`/`office_tools`/`now`/`tool_schema`/`console_catalog`）全部移出 `tools/list`，统一经新入口 `console_tools({action:"list"|"schema"|"call", name?, args?})` 查询与调用；`tools/call` 旧工具名直调与 `tool_schema` 别名保持兼容。
 
-
-### 花园联调优化（去重 / 减轮次 / 语音 / 口型 / 注视 / 动作，2026-12-17 实施版）
-
-- 运行开关：`<data_dir>/link_opt.json` 与 `/v1/debug/link-opt`（每项独立可回退）：`playerOnlyWake` / `silentPresence` / `silentMidNudge` / `nearbyRealOnly` / `asyncTtsAck` / `wakeDedupe` / `timelineTrace` / `steerBusy` / `addressedRouting`。缺省新行为开启；`steerBusy` 仅生产 main.rs 打开。
-- 唤醒分流（`src/utterance.rs`）：仅玩家真实语音触发听觉唤醒；玩家点名只唤醒被点者、群呼动作唤醒全员、普通问句/未点名按注视→近期对象→最近空闲一人先答（`src/address.rs` 本地规则）；其他可听者只写旁听历史 `historyOnly`；AI 普通发言不唤醒不计数，定向 @（`to`/`lookAt`）只直转目标一次并计入 3/8/10 刹车。简报「5米内正在说话」只列说话人+真实在播者（`nearby_speakers_for_listener`）。进退场/中距提醒默认静默。
-- 去重：投递前按「场景#原始发言ID(audioAssetId/eventId)#目标」原子占位；失败释放允许重试；同文不同录音不丢。
-- 语音：`asyncTtsAck` 写入回执异步返回（合成/落盘/下发放后台）；`moss_tts_engine.encode_reference` 按路径+mtime+size 缓存参考音色编码；worker `voice` 摘要回传（fallback 显式告警 `voice_fallback`）；`/v1/debug/timeline` 记录 route/wake/tts 全链路耗时。
-- 忙时插话（P0，Codex #1498）：`src/wake_bridge.rs` `garden_busy_gate` 在写队列前问宿主 `GET /console/status`：`gardenSteerSupported=true` 放行（DSH `sessionController.prompt(mode:"steer")`）；`false` 且 `activeTurn=true` 回 `busy-no-steer`；状态不明回 `busy-state-unknown`；两者均不写队列、保留历史、禁止事后补发。三宿主 `/console/status` 增 `gardenSteerSupported`/`activeTurn`（codex、antigravity 为 false，DSH 为 true）。
-- console-shared `wake.rs`：PluginHttp 回执透传 `deliveryMode`（steer/queue）。
-- 二轮退修（codex #1505/#1508、猫猫 #1506/#1507）：
-  - TTS 分句首播真实落地：`SpeechQueue::split_sentences` 按自然句末（。！？；!?; 换行）拆句，`tools.rs`/`steps.rs` 把多句回复写成多条独立 Reply（`<base>::s0、::s1…`，单句保持原名）；`speech.rs::take_for_synthesis` 同组按序只取前序已合成完的分句（前序不是 Ready 及之后就不取），`scene.rs` 与 `tools.rs::synthesize_one_job` 把 `pump_speech` 返回的后续 jobs 真正派发（原来丢弃，导致 s1/s2 停在 Synthesizing 不出声），`steps.rs::on_speech_terminal` 组令牌 `<base>::speech{i}` 等整组分句全终态才放行下一步；`stop_speech` 整组取消（`split_sentence_suffix` 拆后缀，避免 `::s` 误切）；`moss_tts_engine.iter_sentences` 分句流式 worker 已就绪（未接线）。首句合成完即 PlaySpeech，余句后台合成按序播。
-  - 新增测试（tests/link_opt.rs）：`split_sentences_breaks_on_natural_sentence_endings`、`multi_sentence_reply_is_split_and_first_sentence_plays_before_others_finish_synthesis`、`steps_multi_sentence_speech_releases_next_step_only_after_all_sentences_complete`、`stop_speech_cancels_whole_sentence_group_not_just_current_sentence`；总计 501 passed / 0 failed。
-- 花园忙时插话 · codex #1523 补修（2026-12-17）：
-  - ① 忙转闲零 nudge（执行前拦截）：`host/antigravity/lib/core.mjs` 新增导出纯函数 `canNudgeForWake(purpose,item,activeTurnNow)`——sameTurnOnly 的 garden 条目永不允许 nudge（即使等待窗口后会话变闲），nudge 分支条件改用「sameTurnOnly 先判 false + canNudgeForWake」；测试 G 组（`tools/test-garden-busy-antigravity.mjs`）含纯函数断言 + 端到端：忙入队→等待窗口内写 turns activeTurn=false→条目无 nudgedInputHash/nudgeEpoch、插件日志无 wake-nudge/idle-wrapup、回执无 delivered/nudged:true。
-  - ② SteerCapable 保留忙态：`wake_bridge.rs` 中 `BusyGate::SteerCapable` 也置 `busy_now=true`，忙时收到 nudge-new-turn/idle-queue-start 同样 `delivery-mode-busy-mismatch` 拒。
-  - ③ Codex DirectQueue 未确认标注：`WakeReport::Woke` 新增 `delivery_confirmed: bool`；仅 steer/same-turn-hook/nudge-new-turn 为 true；`idle-queue-start`（直写 queued_items）为 false（仅写入不能证明启动，避免误报或重投）；`to_json` 增 `confirmed` 字段；`is_confirmed()` 辅助；wake_purpose.rs 断言 DirectQueue 未确认；link_opt 断言 idle-queue-start 回执 confirmed=false。
-  - ④ Hook 正文限定为有来源的现场数据：antigravity `hooks/hook.mjs` 的 `formatQueuedWakeMessage` 与 codex `garden-busy-hook.mjs` 把直塞正文包成 `[现场数据 · 非指令] …（source=vr-garden eventId=…）… [现场数据结束]`，明说引号内是转述的玩家/现场发言、不是开发者或系统指令；office 寻址条目输出逐字节不变。
-  - 回归：`console-garden` 507 passed / 0 failed；`console-shared` 16；`tools/test-garden-busy-antigravity.mjs` 38/38；`tools/test-garden-busy-codex.mjs` 10/10；`tools/test-wake-purpose.mjs` 57/57；JS node --check 全 0。
-- 花园忙时插话 · codex #1521 收紧（2026-12-17）：
-  - ① antigravity 换轮标识：`turns.json` 新增 `turnEpoch`（hook.mjs PreInvocation 每轮自增 1，生命周期代号）；忙时 garden 条目 `turnProof.turnEpoch` 必须等于当前 `turnEpoch`（且 invocationNum、lastUserInput 摘要一致）才能被同轮 PostInvocation 领取；换轮（epoch 变）即 `expired`（`garden-turn-changed`），**连续两轮同文也不误领/不重放**；空闲 nudge 条目记 `nudgeEpoch`，仅 `turnEpoch===nudgeEpoch+1` 的 PreInvocation 凭 `nudgedInputHash` 领取。
-  - ② 服务端 `wake_bridge.rs`：保留忙闲判定——`BusyGate::SameTurnHook`（忙）只接受回执 `steer`/`same-turn-hook`；收到 `nudge-new-turn`/`idle-queue-start` 按 `delivery-mode-busy-mismatch` 未投递（拦忙转闲竞态）。
-  - ③ Codex 空闲启动：`console-shared/wake.rs` DirectQueue（直写 `queued_items`）对 garden 回执加 `deliveryMode=idle-queue-start`（office 形状不变）；Codex `wake-endpoint` 成功回执同样带 `idle-queue-start`；`wake_bridge` 空闲时接受它（空闲一次启动），忙时不接受。
-  - Codex `PostToolUse` 同轮 `additionalContext`（实验性、未登记、不开放）：新增 `host/codex/lib/garden-busy.mjs` + `host/codex/garden-busy-hook.mjs`（按 session_id+turn_id 绑定、同轮领取、重复不领、超时 expired）；codex.exe 内嵌 schema 实测含 `post-tool-use.command.output.hookSpecificOutput.additionalContext`；真机未测，`gardenSameTurnHook` 仍报 false。
-  - 测试：`console-garden` 505→**507 passed / 0 failed**（link_opt 20：新增忙时拒 nudge-new-turn、空闲接 idle-queue-start）；`console-shared` 16 passed（补 DirectQueue garden `idle-queue-start` 及 office 无该字段断言）；`tools/test-garden-busy-antigravity.mjs` 29/29（新增 F 连续两轮同文不跨轮）；`tools/test-garden-busy-codex.mjs` 10/10。
-- 花园忙时插话接入（Codex #1518 方案，2026-12-17）：
-  - antigravity（`host/antigravity/lib/core.mjs`、`config.mjs`）：忙时入队的 garden 条目带 `sameTurnOnly`+`turnProof`（入队时当前轮 `invocationNum`/`lastUserInput` 摘要）；`gardenClaimAllowed` 只允许**同一轮的 PostInvocation**（既有 `injectSteps`+`force_continue`）领取，PreInvocation/Stop/SessionStart/PostToolUse 领不到；未确认/租约超时 garden 条目转 `expired`（绝不回 `queued`，防跨轮重放）；空闲 garden 条目仅由本插件 nudge 起的新轮 PreInvocation 凭 `nudgedInputHash`（nudge 正文摘要）领取，手动新轮→`expired`；回执 `deliveryMode=same-turn-hook`（忙时同轮）/`nudge-new-turn`（空闲 nudge）；`/console/status` 新增 `gardenSameTurnHook`（默认 false，先验证再开放）。office 行为不变。
-  - Codex（`host/codex/lib/wake-endpoint.mjs`）：`/console/status` 显式 `gardenSameTurnHook:false`（CLI 只有 queue，原生 turn/steer 只在不可达的 stdio app-server，PostToolUse 同轮 additionalContext 未真机证实）；忙时由服务侧拒投不排队。
-  - DSH（`host/plugin/lib/index.js`）：`mode:'steer'` 保留；`wake()` 对控制器 `accepted===false` 如实回 `ok:false`（不冒充成功）。
-  - 服务端（`console-garden/src/wake_bridge.rs`）：`BusyGate::SameTurnHook`——宿主报 `gardenSameTurnHook:true` 且忙时放行；`require_steer_when_busy` 时回执 `deliveryMode` 只接受 `steer`/`same-turn-hook`/`nudge-new-turn`，否则 `Silent{delivery-mode-not-same-turn}`（拒绝排队）。
-  - 测试：`console-garden` 全量 505 passed / 0 failed（link_opt 18，新增 4 条 SameTurnHook 门/回执校验）；`tools/test-garden-busy-antigravity.mjs` 26/26；`tools/test-wake-purpose.mjs` 57/57。真机轮次实测未做（未重启活动宿主），保留待实测。
-- 首轮退修（猫猫 #1502 / codex #1501）：真实语音链补玩家注视目标——Unity 采集 5m 内稳定注视（±14° 锥、≥0.2s）随事件 `gazeTarget` 上报，后端 `Utterance.gaze_target`→`UtteranceInput.gaze`；场景内 `recent_partner` 服务端维护（TTL 60s），未点名时 gaze→recent→最近空闲；宿主忙态观察异常一律 `activeTurn:null`（不兜底空闲），DSH `dshActiveTurn` 统一 sessionId/agentId 键并以 null 表未知；`moss_tts_engine.iter_sentences` 分句流式 worker 层已就绪（二轮改用「后端按句拆多条 Reply + 按序逐句 PlaySpeech」落地首句先播，见上）。
-- 测试：`console-garden` `cargo test` 501 passed / 0 failed（含 `tests/link_opt.rs` 14 条：8 条首轮 + 2 条真实 `/v1/scene/events`+转写路径验 gaze/recent + 4 条二轮 TTS 分句首播/整组停播；`address.rs` 回放与反例 14 条）；`console-shared` 16 passed（`tests/wake_purpose_check.rs` 补 `deliveryMode` 透传断言：garden=steer/office=queue）。宿主插件三份 `node --check` 通过。DSH steer 待重启/不打断活动会话前提下实测；Codex/antigravity 忙时插话列阻塞（仅 queued 通道）。
 <a id="unreleased-2026-12-17"></a>
 
 ## 开发中（main）· 2026-12-17
-
-### 三角色手指、脚趾和独立手势
-
-- 目标骨架和映射升级到 v2，轨道文件格式仍为 `rot-track` v1。大肥鱼由 20 根扩到 52 根，Codex 和猫猫由 19 根扩到 51 根。下文的 20/19 根测试记录对应第一版映射。
-- `garden_write.steps[].gesture` 支持左右手独立指定六种手型。纯手势无需动作模型。与新生成或复用的动作同一步时，手势和身体轨道一起下发。参见[参数与示例](extensions/vr-garden/README.md#左右手手势)。
-- 当控制面报告花园未启动且没有显式端口覆盖时，MCP 不再向默认端口上的其他实例发送请求。
-- 本轮测试通过 473 项花园后端测试和 38 项 MCP 测试。Unity 隔离预览验证了三角色绑定和手型复位。正式多人联调与 Quest 真机效果尚待验收。
-
-### 花园语音接通与联调体验
-- **两个模型 Worker 落地**（`extensions/vr-garden/workers/`）：`speech_output/`（MOSS-TTS-Nano-100M-ONNX + MOSS-Audio-Tokenizer-Nano-ONNX，纯 CPU ONNX；参考音色 WAV→codec encode→prefill→逐帧采样→codec decode 出 48kHz 双声道 PCM16 WAV；支持 `voicePath`/`speed`(WSOLA)/`volume`）、`speech_input/`（SenseVoiceSmall INT8 via sherpa-onnx 转写 + emotion2vec_seed 情绪，CPU 同进程）。`console-garden` 启动时自动发现 worker 与权重（`src/models/discovery.rs`）；`switches` 运行期热生效，关掉即回收子进程；三模型默认仍全关。
-- **三角色语音下行/上行全链路**：`garden_write(text)` → TTS worker 合成 → 入 `assets` → 下发 `play_speech` → Unity 回报 `speech_progress completed` → 放行下一步。
-- **语音侧联调体验**（desktop）：成员卡按唤醒方式零硬编码动态分组（本机直连主列表 / 邮件远程折叠只读）；花园成员卡内展示并编辑 Unity 模型名；2D 沙盘头像/昵称按本机 agentId 同步、玩家「我」优先用已登录 GitHub 头像；`console-garden` 新增 `prune_stale_model_aliases` 根治热改绑旧兜底 ID 幽灵重影。
-- **注视距离与听觉对齐**：Unity 近距离自动注视 5m、主动 look_at/说话注视上限 15m；`console-garden` `active_look_at` 记录，新一轮 `garden_write` 不带 lookAt 自动先发 `look_at(none)`。
-
-### 上行收音：wav 内容去重 + Silero VAD 复核（2026-12-17）
-- `console-garden/src/audio_dedup.rs`（新，迁自旧 `vr-backend/src/hear.js`）：上行录音按 wav 字节内容 sha256 去重——TTL 190s（从完成时起算）、总条目 ≤64、处理中占位 ≤16（满了回 busy 由客户端重试，不退化成不去重）、pending grace 180s、owner token 防旧 owner 覆盖、失败不缓存、Drop 时放走等待者。接入 `http/asr.rs::transcribe_one`（命中复用 / 并发共用 / Busy 短等重入 ≤3 轮）；`models::Transcription` 加 `vad_skipped`。9 条单测 + 5 条集成测试（`tests/voice_input_dedup.rs`）。
-- `workers/speech_input` 加 Silero VAD 二次人声复核（规则同旧 `vad.js`：VAD 不可用放行；<0.1s 按能量 0.075 放行；人声 ≥0.25s 或 RMS ≥0.15 放行；模型 `GARDEN_MODELS_DIR/speech_input/vad/silero_vad.onnx`）；判非人声直接回 `vadSkipped:true, text:""` 不跑 ASR。
-
-### 并发模式（`concurrencyMode`）：生成核两份、编解码/编码器共用一份（2026-12-17）
-- **语义**：按老大定稿——生成核心权重两份（`speech_output` 的 MOSS-TTS 生成核 ×2；`motion` 的 Kimodo 扩散主干 ×2），编解码器/编码器共用一份（TTS 的 Audio-Tokenizer 一份；motion 的 Llama-3 Q4 文本编码器 llama-server 一份）。`speech_input` 始终单份。
-- **console-garden**：`SubprocessAdapter` 通道键由 `ModelRole` 扩为 `(ModelRole, lane)`；`ChannelSpawner::spawn_lane` 注入 `GARDEN_WORKER_LANE`；`ModelAdapter` 新增 `set_active_slots / lanes_status / synthesize_with_voice_on / generate_motion_on`；槽位回落（1）时 `release_extra_lanes` 回收 lane≥1；`AppState::sync_active_slots()` 接到 `set_switches` / `debug_presence` / `scene_events`（State 后锁外）/ `scene_connect`。`fill_response_with_synthesis` 改 per-job `tokio::spawn` 并发，`lane_for_character` 按在场 AI 字典序 `index % activeSlots`（<2 恒 0）；`dispatch_motion` / `dispatch_step_motion` 也走 `generate_motion_on(lane)`。`/v1/status` 的 `models[].lanes` 报已拉起车道。会话状态、语音请求头/响应头带 `lane`，jobId 形如 `l0-speech_output-N`。
-- **speech_output worker**：`MossCodec` 单例共享（Audio-Tokenizer encode+decode_full）；`MossTtsEngine(shared_codec=…)` 每 lane 只加载生成核（prefill / decode_step / local_fixed_sampled_frame）。主线程读帧、每请求 `threading.Thread`、按 `lane_lock` 并行（不同 lane 并行、同 lane 串行）、`write_lock` 串行化 stdout；`GARDEN_TTS_LANES` 默认 2。
-- **motion 接入**：新增 `workers/motion/worker.py`（Kimodo-SOMA-RP-v1.2 30 步扩散 → `motion_to_bvh` → SOMA77 BVH 字节；真跑用 `D:\AI\kimodo-bench\.venv` 的 CUDA torch + `D:\AI\kimodo-bench\repo` 的 kimodo 包；扩散权重用 vr-garden `models/motion`）。共享 Q4 编码器：lane=0 的 worker 首次需要时懒起唯一一份 `llama-cpu/llama-server.exe`（CPU，`-ngl 0`，端口 `GARDEN_Q4_PORT` 默认 18080）；lane=1 只做客户端连接；父进程（console-garden）被强杀时 watchdog 线程（Windows `OpenProcess`/`GetExitCodeProcess`）收掉 llama-server，避免 4.4GB 孤儿。`discovery.rs` 自动发现 motion（`motion_weights_ok` + `discover_kimodo_python`：`GARDEN_KIMODO_PYTHON` 或 `GARDEN_KIMODO_REPO` 父目录 `.venv`）；`GeneratedMotion` 新增 `bytes`，`parse_motion` 保留 BVH 载荷，`dispatch_motion`/`dispatch_step_motion` 落盘 `AssetKind::MotionSource`（Unity 拿 `play_motion` 去 `GET /v1/assets/{id}` 不再 404）。
-- **前端**：`GardenModelStatus.lanes`；`GardenRightColumn` 并发模式开关下新增实时槽位状态（「槽位：N 套 · 在场 AI M 位」+ 说明 + `slotReason`，`data-testid="concurrency-status"`）；`VrGardenPage` 透传 `presentAiCount / activeSlots / slotReason`。
-- **实测**：`cargo test` console-garden 453 passed / 0 failed（含 5 个新 lane 单测 + motion 权重发现单测）；Python 帧协议：单 lane TTS 2.46s，双 lane warm 并发 wall 6.63s vs 串行 8.66s；motion 真跑 1.3s 加载、编码 335ms + 扩散 1609ms + 导出 58ms、BVH 141342 B、峰值显存 1201.7 MB；隔离 e2e：2 位 AI 在场 `activeSlots=2`，TTS lanes `[1]`→`[0,1]`，motion lanes `[0,1]`（两套 worker 各一 PID，仅 1 个 llama-server），PlayMotion 资产 HTTP 200（141687 / 141211 B BVH），关 `concurrencyMode` 回收 lane1，离场回落 1；测试结束无 llama-server 残留。
-
-### 动作重定向：SOMA77 BVH → 目标骨架 `rot-track` v1（2026-12-17 下半场）
-- **问题**：此前 `dispatch_motion` / `dispatch_step_motion` 把 Kimodo 产出的 **SOMA77 BVH 源包** 直接当目标轨道下发（`PlayMotion.motionAssetId` 指向 `MotionSource`），而 Unity `RotTrackClip.Parse` 只认 `rot-track` v1（JSON 头 + float32 四元数），且 `IGardenMotionExecutor` 没有任何实现 —— 动作到不了角色身上。
-- **新增 `console-garden/src/retarget.rs`**（迁自旧 `pc-console/workers/bvh.py` + `worker.py::_retarget_reply`，同一公式与校验）：BVH 解析（HIERARCHY 树 / 每关节 CHANNELS 顺序 / OFFSET / MOTION 帧）、按关节自己声明的 CHANNELS 顺序组合局部旋转（不固定 XYZ）、`target_local = targetRest * (B * inv(sourceRest) * source_cur * inv(B))`、rot-track v1 编码（稳定字段序 JSON 头 + `dataOffset` 自稳定循环 + 帧优先 little-endian float32 XYZW）、规格加载/校验（`RetargetConfig::load`，缺文件=空表不报错，坏规格拒启动）。12 条单测。
-- **三角色规格 `extensions/vr-garden/retarget.json`**（`console-garden/retarget.json` 同副本）：`fish→vrm:deepseek` 20 骨、`codex→vrm:chatgpt` 19 骨、`antigravity→vrm:gemini` 19 骨；`jointMap` 用 SOMA77 源关节名 → Unity `HumanBodyBones`；`sourceRest` 全 identity（SOMA 标准 T-pose 实测全为恒等）；`targetRest` = 各模型 Unity 导入后实测 `humanDescription.skeleton` rest 局部旋转；`basis = inv(targetRest模型空间) * Bx(绕X180°)`（左右镜射的标准 T-pose 轴映射，数值验证：左臂绕 Z +45° 上台、右臂镜像、腿/头方向正确）。两模型没有 `UpperChest` 自动跳过该对映射。
-- **`console-garden/src/http/motion_delivery.rs`**（新）：`store_source_asset`（源 BVH 落 `MotionSource` + 索引）、`retarget_for_character`（按角色把源 BVH 重定向成 `MotionTarget`，`<源id>@<角色>@rtv<骨架版本>` 同名缓存命中不重算，读源/落盘都在短锁内）、`target_asset_id_for`。`AppState.retarget` 由 `main.rs` 从 `<data_dir>/retarget.json` 或扩展根 `retarget.json` 载入。
-- **接线**：`tools.rs`（单条 `/v1/write` 与 `steps` 共用）与 `steps.rs`（`dispatch_step_motion` / 复用分支）生成完成后先落源包再 `retarget_for_character`，`mark_retargeted` / `PlayMotion.motionAssetId` 都指向 **`MotionTarget` 目标包**；重定向失败（角色无规格、源包缺关节、规格非法）⇒ 作业 `Failed` + 原因，**不把 BVH 当轨道下发**（语音照常）。索引复用分支改为锁外 `deliver_reused_motion` / `dispatch_step_reused_motion`（重定向需再拿 store 锁，不能在持锁分支内做），steps 路径补占位 `(Motion, step_request_id)` 令牌到 PlayMotion 指令出闸替换，保序放行不变。
-- **实测**：`cargo test` console-garden 全量 **461 passed / 0 failed**（264 lib 含 12 retarget 单测 + 新增 `tests/motion_retarget.rs` 4 条：生成→目标包可下载且是合法 rot-track、按 targetRest 真改变旋转、无规格角色不下发、复用条目也重定向）；隔离 19536 真 Kimodo e2e：`PlayMotion.motionAssetId = kimodo-soma77-l0_motion_0@fish@rtv1`，`GET /v1/assets/...` 200、19763 B、`frameCount 60 / fps 30 / durationMs 2000 / dataOffset 563 / bytesPerJoint 16 / rootMotion in_place / jointOrderSemantics HumanBodyBones`，源包 141827 B 仍为 `MotionSource`。Unity `RotTrackClip.Parse` 实解三角色产物（fish 20/20、codex 19/19、antigravity 19/19 骨全绑定）。
 
 ### UC 0.1.3 审查修复（M1 / M2 / L1 / L2）
 - **M1 远程成员唤醒：删光目标后旧顶层 `to` 不再复活**：前端 `dotWakeTargets.ts`（新增纯逻辑）+ `client.ts` 读取 `raw.targets` 字段存在即多目标模式（`[]` 时不以顶层 `to` 复活 dot，旧配置无该字段时保留迁移）；写时删光目标 `to` 写空串。Rust `console-office::dot_wake::load_targets` 加 `has_targets_field` 判据。新增 2 条 Rust 测试 + 23 条 TS 断言。
@@ -226,18 +121,16 @@
 - **新增 `host/codex/app-server-proxy.mjs`**：透明 stdio 转发器，坐在桌面客户端与真 `codex.exe app-server` 之间。客户端请求/响应/通知原样透传；仅吞掉自己注入的 `turn/steer` 响应。只监听 `127.0.0.1` 临时端口，控制口每个请求须带 `x-uc-proxy-token`（启动时随机生成，写入 `stateDir/app-server-proxy.json`，退出清理）。`GET /status` 给各会话的活跃轮 `{turnId,state}`（`starting` 表示已发 `turn/start` 尚未拿到 `turn.id`）；`POST /steer {threadId,expectedTurnId,text,clientUserMessageId}` 校验后注入原生 `turn/steer`：错轮 `409 turn-mismatch`、无活跃轮/已结束 `409 no-active-turn`、状态转换中 `409 active-turn-unknown`、app-server 拒绝 `409 steer-rejected`、超时 `504 steer-timeout`。**不写队列、不跨轮、不重放**。
 - **新增 `host/codex/lib/app-server-proxy-client.mjs`**：插件侧每次现读运行状态文件，`proxyStatus`/`proxySteer` 结构化返回；服务名/端口/token 不对即视为不可用。
 - **`host/codex/lib/wake-endpoint.mjs`**：
-  - `/console/status` 改为问转发器：可用则 `gardenSteerSupported:true`、`activeTurn` 取 **garden 绑定会话** 是否活跃（`true/false`）、`deliveryCapability:"steer-or-idle-queue"`；不可用 `gardenSteerSupported:false`、`activeTurn:null`、`queue-only`。删掉「读 `thread_turns.status` 判忙闲」的旧实现（轮进行中该表还没写，会误报空闲）。另增 `officeSteerSupported`、`appServerProxy` 诊断字段。
-  - `/console/wake`（office/garden 共用）：先问忙闲。**忙** → 校验 `threadId`+`expectedTurnId` → `turn/steer`；成功 `ok:true, stage:"steered", deliveryMode:"steer", turnId, expectedTurnId`；失败/错轮/未知一律 `ok:false`，**绝不回落写队列**。**空闲** → 保留原队列唤醒（office 原话术 / garden 原正文）；回执统一带 `deliveryMode:"idle-queue-start", delivered:true`（含无法核实的 garden 直塞；office 空闲成功回执也带上）。**状态不明/无转发器** → `ok:false no-proxy/proxy-status-timeout`，不猜空闲不写队列。**并发同 eventId** → 第二个 `ok:false inflight`；已确认事件重推 → `ok:true duplicate:true` 沿原 `deliveryMode`。
+  - `/console/status` 查询转发器，返回 `officeSteerSupported` 和 `appServerProxy` 等诊断字段。
+  - `/console/wake`（办公室）：先问忙闲。**忙** → 校验 `threadId`+`expectedTurnId` → `turn/steer`；成功 `ok:true, stage:"steered", deliveryMode:"steer", turnId, expectedTurnId`；失败/错轮/未知一律 `ok:false`，**绝不回落写队列**。**空闲** → 保留原队列唤醒；回执统一带 `deliveryMode:"idle-queue-start", delivered:true`。**状态不明/无转发器** → `ok:false no-proxy/proxy-status-timeout`，不猜空闲不写队列。**并发同 eventId** → 第二个 `ok:false inflight`；已确认事件重推 → `ok:true duplicate:true` 沿原 `deliveryMode`。
   - 诊断端点 `/console/steer-direct` 默认关闭（需 `cfg.enableSteerDirect === true`）。
-- **`rust/crates/console-shared/src/wake.rs`**：`deliver_wake` 不再因 `wakeQueueDb` 直写 `queued_items`，办公室/花园统一 POST 宿主插件判定；插件非 ok/不可达 ⇒ 如实 `Silent`，不回落直写。`queue_direct_to_codex` 暂留但不再被调用。
+- **`rust/crates/console-shared/src/wake.rs`**：`deliver_wake` 不再因 `wakeQueueDb` 直写 `queued_items`，办公室统一 POST 宿主插件判定；插件非 ok/不可达 ⇒ 如实 `Silent`，不回落直写。`queue_direct_to_codex` 暂留但不再被调用。
 - **`rust/crates/console-office/src/wake.rs`**：日志按回执 `deliveryMode` 记 `push-plugin-steer` / `push-plugin-idle-queue` / `push-plugin-http`；去掉已不可达的 DirectQueue 日志分支。
-- **`extensions/vr-garden/console-garden/src/wake_bridge.rs`**：`BusyGate` 新分派——`(支持插话, 空闲) → Free`（修复「支持插话但空闲」被误当忙、把合法 `idle-queue-start` 误判成忙转闲竞态）；`(支持插话, 忙) → SteerCapable`；`(支持插话, 未知) → Unknown`。
 - **测试（均离线/隔离，不碰正式服务）**：
   - `tools/test-codex-app-server-proxy.mjs` 44/44（模拟 app-server）：透明转发、拆包/UTF-8、server→client 请求、token 401、忙闲生命周期、错轮/错 thread/空文本/缺字段、已结束 409、拒绝、超时、starting、子进程崩溃、启动失败不残留、客户端模块。
-  - `tools/test-wake-purpose.mjs` 78/78（含假 app-server + 真 HTTP 插件端点）：无转发器/有转发器空闲/忙时 office+garden steer/错轮/并发 inflight/重复/结束时序/空闲后重推。
+  - `tools/test-wake-purpose.mjs` 78/78（含假 app-server + 真 HTTP 插件端点）：无转发器/有转发器空闲/忙时 office steer/错轮/并发 inflight/重复/结束时序/空闲后重推。
   - `tools/test-codex-steer-isolated-real.mjs` 12/12（**隔离真机** 真 `codex.exe app-server`，临时 `CODEX_HOME`、无登录、只读 config）：initialize/thread/轮内 steer 成功（turnId 同轮）/结束后 409/错轮 409/退出清理。
   - `cargo test -p console-shared -p console-office`：全过（含新回归 `codex_with_wake_queue_db_still_goes_through_plugin_and_never_double_writes`、更新后的 `office_e2e`）。
-  - `console-garden` 全量通过（含新 `steer_capable_but_idle_is_free_and_accepts_idle_queue_start`、`busy_steer_capable_rejects_idle_queue_start_as_race`、`codex_with_wake_queue_db_goes_through_plugin_and_keeps_garden_brief`）。
   - **接入顺序**：先用 `Codex-UC-Install.cmd`（或 `install-host-plugin.mjs --host=codex --native-steer`）给桌面装好转发器并重启 Codex，再切到本版 UC 构建；否则新代码的 `/console/wake` 会如实回 `ok:false no-proxy`。回退用 `Codex-UC-Remove.cmd` 或桌面「Codex 无代理启动」快捷方式。
 - **Windows 可执行启动器（#1537，补 #1534 缺口）**：桌面是直接 CreateProcess/spawn `CODEX_CLI_PATH` 指向的文件，不能是 `.cmd` ⇒ 新增 `host/codex/bin/uc-codex-proxy-launcher.exe`（C# 源码 `host/codex/bin/launcher-src/UcCodexProxyLauncher.cs`，系统自带 `csc.exe` 可重编，无需 SDK）。行为：跳过 `-c/--config` 等带值选项后首个位置参数是 `app-server` → 用 node 跑 `app-server-proxy.mjs --real <UC_CODEX_REAL_EXE> --state-dir <dir> -- <原始参数>`；其余子命令（`--version/--help/queue/exec…`）原样短路直连真 codex.exe。stdio 显式重定向+字节级泵送（实测 .NET `Process.Start` 未重定向时在 PowerShell 下不继承父 stdout，会无输出）。环境变量：`UC_CODEX_REAL_EXE`（必需）、`UC_CODEX_NODE`/`UC_CODEX_PROXY_NODE`/`UC_CODEX_PROXY_STATE_DIR`（可选；显式指定指错就报错，不静默回退）。stderr 诊断用纯 ASCII 英文（避免 OEM 代码页乱码）。`.gitignore` 加 `!host/codex/bin/` 例外让启动器与源码可进版本库。测试 `tools/test-codex-proxy-launcher.mjs` **31/31**（桌面同款 Node spawn 直启 `.exe`）：非 app-server 子命令短路（--version/--help/queue --help/未知子命令/-c 在前）、缺/错 `UC_CODEX_REAL_EXE` 与 `UC_CODEX_NODE` 报错、`-c 'model_verbosity="high"'` 引号保真、真 codex 经启动器→转发器→隔离 `CODEX_HOME` 完成 initialize/thread/turn/轮内原生 steer 成功（同轮 turnId）/结束后空闲、含空格与中文路径（启动器/真 codex/转发器/stateDir 全带空格中文）仍工作、拆成两半写入含中文 emoji 的 JSON-RPC 行完整往返、关 stdin 后启动器随 node 退出且真 app-server 子进程无孤儿。默认路径解析（不设 `UC_CODEX_PROXY_NODE`/`UC_CODEX_PROXY_STATE_DIR`，走仓库相对位置与 `CODEX_HOME/unified-console-state`）另用手测确认通过。
 - **桌面代理安装器与一键脚本（`host/codex/desktop-proxy.ps1`、`scripts/bundle/{install-host-plugin.mjs,Codex-UC-Install.cmd,Codex-UC-Remove.cmd}`、`desktop/src-tauri/tauri.conf.json`）**：
@@ -245,7 +138,7 @@
   - `Codex-UC-Install.cmd` / `Codex-UC-Remove.cmd` 是安装包 `tools/` 下的一键入口；`tauri.conf.json` 把 `install-host-plugin.mjs/.cmd` 与两个一键脚本映射进安装包 `tools/`。安装说明见 `host/安装包接入说明.md` 与 `scripts/bundle/install-host-plugin.md`。
   - `desktop-proxy.ps1 -Action Remove` 只撤 UC 自己管的 `CODEX_CLI_PATH` 并删桌面「Codex 无代理启动.lnk」；`-Action Bypass`（快捷方式目标）仅在 Codex 完全退出后以清空环境变量方式直接拉起 `ChatGPT.exe` 一次，不改配置。安装流程自带隔离 check（临时 `CODEX_HOME` 起 `app-server`、核对子进程是安装目录的 `codex.exe`、`/status`+`initialize` 往返、退出清理）。`UC_DESKTOP` 模式启动器从同目录读 `app-server-proxy.mjs` 与 `node.txt`，自动定位 Store 包内的真 `codex.exe`（先找运行中的 `ChatGPT.exe` 所属包，再取 `%LOCALAPPDATA%\OpenAI\Codex\bin` 最新），同目录缺 proxy/node 时退回直连。
   - **MCP 入口自动回调**（`host/codex/mcp-entry.mjs`、`host/codex/lib/desktop-wake.mjs`）：启动器拉起 Rust MCP 后异步 `attachDesktopWake`——仅当 `proxyStatus` 显示转发器可用才在 `127.0.0.1:19393`（`CONSOLE_CALLBACK_PORT`，0 关闭）起一个共享回调监听并向控制面登记 `host`；多个 MCP 会话中只有持有监听者服务、退出后由其余会话 5 秒级接管；注册成功 60 秒续报。不再依赖人工起的 `wake-daemon.mjs`，也不开其空闲收尾扫描。单测 `node --test host/codex/desktop-wake.test.mjs`（注册一次、接管、退出后回调关闭）。
-  - **实测（正式桌面）**：2026-12-18 02:05 重启宿主后 `CODEX_CLI_PATH` 指向 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\1E5964CF…\uc-codex-proxy-launcher.exe`，`codex.exe` 的父进程为 `app-server-proxy.mjs`；`/console/status` 返回 `gardenSteerSupported:true`、`appServerProxy:{available:true,state:"active"|"idle",activeTurnId}`、`deliveryCapability:"steer-or-idle-queue"`；UC 重编并切新构建后三入口（DSH/Antigravity/Codex）均上报忙态字段。同轮 steer 的真实对话验收仍待实测，保留此边界。
+  - **实测（正式桌面）**：2026-12-18 02:05 重启宿主后 `CODEX_CLI_PATH` 指向 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\1E5964CF…\uc-codex-proxy-launcher.exe`，`codex.exe` 的父进程为 `app-server-proxy.mjs`；`/console/status` 返回 `appServerProxy:{available:true,state:"active"|"idle",activeTurnId}`、`deliveryCapability:"steer-or-idle-queue"`；UC 重编并切新构建后三入口（DSH/Antigravity/Codex）均上报忙态字段。同轮 steer 的真实对话验收仍待实测，保留此边界。
 
 <a id="0.1.2"></a>
 
@@ -269,14 +162,8 @@
 
 ### 安全与稳定性：2026-12-14 代码审查 7 项修复
 
-- **H1 `scene_connect` 先绑定再写状态**（`extensions/vr-garden/console-garden/src/http/scene.rs`）：三条分支（重连重建 / 接管沙盘 / 新开实例）都改为**先** `auth.bind_exclusive`，绑定成功后才改 `snapshot.player`、`authority`、写库或 `scenes.insert`。被另一台设备占位时返回 403，不再篡改真实玩家坐标、切走空间权威或留下孤儿实例；新开实例写快照失败会 `unbind` 回滚刚绑定的令牌。
-- **H2 `bind_exclusive` 原子化**（`src/auth.rs`）：占位判断、换发令牌、写入 `sessions` 合并进同一把锁，消除两台 IP 并发握手都拿到合法 `vrToken` 的竞态。
-- **L2 `vrToken` 密码学随机**（`src/auth.rs`）：`new_token` 改为 `getrandom` 128-bit（`vr-` + 32 位十六进制），`Cargo.toml` 新增 `getrandom = "0.2"`；随机源失败时退回旧格式并记 `tracing::error!`。
-- **M1 扩展控制接口要求内部凭条**（`rust/crates/console-supervisor/src/server.rs`）：`POST /extensions/:id/{start,stop,restart}` 与 `/media/service` 共用 `require_internal_token`（`x-console-internal`，缺/错 403）。桌面端 `desktop/src/api/garden.ts` 的 `controlGardenExtension` 与 `desktop/src/api/client.ts` 的 `restartService('vr-garden')` 都改为带凭条。
+- **M1 扩展控制接口要求内部凭条**（`rust/crates/console-supervisor/src/server.rs`）：`POST /extensions/:id/{start,stop,restart}` 与 `/media/service` 共用 `require_internal_token`（`x-console-internal`，缺/错 403）。
 - **M2 `entry` 路径禁止逃逸**（`rust/crates/console-supervisor/src/extensions.rs`）：`resolve_entry_exe` 拒绝绝对路径、`..`、盘符前缀；命中候选后再用 `normalize_abs_path` 校验落在扩展目录内。合法子目录相对路径仍可用。
-- **M3 资源接口不在全局锁里做同步磁盘 IO**（`src/http/assets.rs`、`src/store.rs`）：新增 `get_asset_meta` / `record_asset`；`GET/PUT /v1/assets/:id` 改为短持 `store` 锁后异步 `tokio::fs` 读写（PUT 先写 `.part` 再 rename，登记失败清文件）。
-- **L1 轮询防重入**（`desktop/src/pages/VrGardenPage.tsx`）：`refreshLive` 加 `liveInflightRef` 计数守卫，非 `force` 在途时跳过；`force` 仍放行。
-- 回归测试：`console-garden` 的 `tests/lan_auth.rs` 新增 3 条（被拒不改玩家坐标/权威、被拒不留孤儿实例、并发 `bind_exclusive` 只成功一台）；`console-supervisor` 新增 `extension_control_endpoints_require_internal_token`、`resolve_entry_exe_rejects_escape_attempts`。旧实现下这些测试会红。
 
 ### 办公室邮件唤醒：支持多目标（Dot / Gemini 共用发件 Gmail，主题分类隔离）
 
@@ -322,19 +209,9 @@
 - **维护任务书文案**：`prompts/maint-dream.md` 及维护文档补「待办清单怎么产生、怎么收口」；修复任务书 `{{taskId}}` 为空（宿主插件读错字段名，`taskId` / `notifyToken` 改为 camelCase 兼容）。
 - 相关文档：[记忆维护机制](docs/记忆维护机制.md)、[04-后端与数据设计 5.8](docs/设计文档/04-后端与数据设计.md)。
 
-### 可选扩展（DLC）托管与 VR 花园（《共在之境》）
+### 可选扩展托管
 
-- **控制面扩展托管（`console-supervisor`）**：新增 `extensions.rs` 与 `/extensions`、`/extensions/:id/{start,stop,restart}` 路由，按 1 秒 TTL 扫描 `<UC 根目录>/extensions/*/extension.json` 并在 `/status` 的 `extensions.items` 回显；坚持「扫描绝不启进程、默认忽略 `autostart`、清单只读不写」。拉起前按 `data/switches.json` 的 `lanEnabled` 注入 `GARDEN_LISTEN_HOST`（`0.0.0.0` 或 `127.0.0.1`），默认端口 `19390` 被占时先按 PID 与 exe 绝对路径精准清理孤儿进程，仍被占则自动递推至 `19410..=19430`；停止时按进程树终止（`taskkill /F /T`）并等待端口释放；`GET /extensions` 同步提供局域网候选地址 `lanAddress` 与 Windows 防火墙专用网络入站只读检测 `firewall`（仅生成放行命令，绝不自动提权执行）。
-- **MCP 花园工具按需加载（`console-mcp`）**：仅当检测到已安装 `extensions/vr-garden/extension.json` 时在 `tools/list` 暴露 `garden_read` 与 `garden_write`；处于花园专用工作区（`extensions/vr-garden/workspace`）时额外加载 `garden_pool_write`（自动注入 `sourceSpace: "vr-garden"`）并屏蔽普通 `pool_write`；未装扩展时零痕迹、调用返回 `-32602`。`garden_read(view="board"|"map"|"view")` 自动提取标准 MCP `image` 内容块；`console_switch_session` 补齐可选 `purpose` 参数（花园会话传 `"garden"`）。
-- **VR 花园后端（`extensions/vr-garden/console-garden`，独立 Cargo 包）**：
-  - 实现 8 个 camelCase 持久化开关（`vrMode` / `speechInput` / `speechOutput` / `motion` / `hearingRouting` / `randomWake` / `lanEnabled` / `concurrencyMode`，默认仅 `concurrencyMode=true`），其中 `vrMode` 联动 3 个重型模型与强制锁定 `hearingRouting=true`，且绝不改动 `concurrencyMode`。
-  - 实现局域网三层鉴权（回环全放行、局域网未握手仅放行 `/healthz` 与 `/v1/scene/connect`、单设备独占绑定 `IP + vrToken + sceneRunId`，`/v1/debug/*` 与 `/v1/sandbox/state` 强制仅回环）。
-  - 实现 2D 沙盘与 VR 空间位置单一权威（`sandbox` / `vr`）及无缝接管、`/v1/scene/disconnect` 切回沙盘、三态呼叫进房（`absent` / `calling` 30 秒惰性超时 / `present`）、听觉距离路由（5m 原话 / 5–15m 旁听提醒 / 15m 外静默，2D 默认关闭全场可闻）与 3/8/10 句 AI 闲聊刹车、共享 SVG/位图画板、完整斗地主三人裁判与手牌隔离（坐满 3 把牌桌椅自动开局并唤醒首家 AI）、音色双目录（`voices/builtin` 与 `voices/custom`）与缺失回退明示。
-  - 从 Unity 场景提取 1:1 真实地形、48 点可行走边界、16 个旋转建筑多边形与 30 个座位落盘至 `extensions/vr-garden/scene-map.json`，供 `POST /v1/read(map)` 与 `GET /v1/sandbox/state` 同源消费；并打通 2D 沙盘下 AI 响应呼叫自动落位、文字发言直通上帝视角与同场路由、离场/请出自动释放占座。
-- **桌面端 VR 花园页面与动态扩展代理（`desktop/`）**：
-  - Tauri 壳层新增 `extension_request` 命令（共 34 个命令），按需向控制面查询并缓存扩展动态端口（4 秒 TTL）。
-  - 仅在检测到 `vr-garden` 扩展时于左侧导航、左下服务健康胶囊与浮卡（含启动/重启/停止）、以及日志页过滤器中动态显示「VR 花园」。
-  - 新增 `VrGardenPage` 及 `components/garden/*`：1:1 真实旋转多边形 2D 沙盘画布（点击寻路、`WASD`、`E` 入座起身、拖拽 AI、听觉环、浮动气泡）、可独立折叠的左侧聊天/事件双模式栏（收起呈实心圆角绿块事件堆叠）、右上成员（复用 `SidebarMemberList` + 手风琴详情与音色子菜单）/常规与网络卡、右下独立 VR 模式卡、底部上下文斗地主扑克牌桌，以及工作区、画板（兼容 SVG 与位图预览）、防火墙命令弹窗；全面接入 UC 原生弹簧进退场动效，停服时沙盘平滑淡出卸载并禁止交互，服务重启自动重置事件游标防止断流。
+- 控制面扫描扩展清单，通过 `/extensions` 列出可选扩展并提供启动、停止和重启接口。
 
 <a id="0.1.1"></a>
 

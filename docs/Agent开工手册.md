@@ -82,15 +82,3 @@ memory_write({domain: "handover", workspace: "<当前工作区绝对路径>", ..
 ## 7. 私有永久层
 
 按各自宿主规则与用户授权维护，不擅自改动。
-
-## 8. VR 花园专用会话与工具（装有 `extensions/vr-garden` 时）
-
-仅当本机安装了 `extensions/vr-garden/extension.json` 时，`console-mcp` 才会暴露花园工具；未装时零痕迹。
-
-- **独立绑定**：将工作目录设为 `<UC根目录>\extensions\vr-garden\workspace`（可在桌面端 VR 花园「花园工作区」弹窗一键复制），绑定 `purpose: "garden"`，与 `purpose: "office"` 相互独立：
-  ```js
-  console_bind_session({sessionId, purpose: "garden", workspace: "<花园工作区路径>"})
-  ```
-- **读现场**：`garden_read({view: "nearby" | "places" | "interactables" | "history" | "motion_index" | "view" | "board" | "map" | "cards", ...})`；其中 `board` / `map` / `view` 会在有图时当轮返回标准 MCP `image` 内容块。
-- **执行动作**：`garden_write({requestId?, text?, to?, voiceId?, motion?, expression?, moveTo?, follow?, lookAt?, sit?, stand?, touch?, enter?, leave?, stopSpeech?, board?, cardAction?})`；同一动作重试必须沿用同一个 `requestId`。
-- **花园收尾与换会话**：处于花园工作区时，`tools/list` 会加载 `garden_pool_write`（自动注入 `sourceSpace: "vr-garden"`）并屏蔽普通 `pool_write`；花园长会话满上下文换会话时，调 `console_switch_session({purpose: "garden", workspace: "<花园工作区路径>"})` 只替换花园绑定，不碰办公室绑定。

@@ -31,7 +31,6 @@
 - **宿主插件维护回执修复**：修复 `host/plugin/lib/index.js` 中 `notifyToken` 局部变量作用域错误导致的 `ReferenceError`，恢复维护通知回执上报。
 - **性能与并发加固**：
   - `console-memory` 的 `/remember` 将向量编码移出 `main_db` / `handover_db` 锁外并通过 `spawn_blocking` 执行，缩短持锁窗口；
-  - `console-garden` 异步上传资源 `put_asset` 改用唯一随机 `.part` 临时文件后再原子改名，消除同 ID 并发上传竞态。
 
 ---
 

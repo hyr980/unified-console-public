@@ -16,7 +16,6 @@
 - **维护记忆**：「消化」整理竞争档里的零散记录，「做梦」回看静态层，判断哪些该更新、合并或归档。后端安排任务，接入的 Agent 领取和执行。
 - **桌面与媒体**：启动时加载办公室、记忆库和 Git。B 站默认关闭，可在媒体账号页启用。0.1.5 默认安装包不含抖音后端，相关源码保留。
 
-
 ## 快速开始
 
 Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入，安装版可跳过抖音 CLI，之后可在设置页重开）。源码版可自行构建。Windows 安装包已发布到 [GitHub Releases](https://github.com/hyr980/unified-console-public/releases)（当前 0.1.6，0.1.5 / 0.1.4 / 0.1.3 / 0.1.2 / 0.1.1 / 0.1.0 也可下载）；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)、[随包宿主接入说明](host/安装包接入说明.md)与[发版说明](docs/release-notes-0.1.6.md)，都与安装包共用源码。
@@ -91,7 +90,6 @@ https://github.com/hyr980/unified-console-public
 | 已接入的 Agent 怎么查记忆、用办公室 | [Agent 开工手册](docs/Agent开工手册.md) |
 | 看记忆库怎么整理和做梦 | [记忆维护机制](docs/记忆维护机制.md) · [做梦作业单](docs/做梦作业单.md) |
 | 看系统现行架构与模块设计 | [设计文档总索引](docs/设计文档/00-索引.md) |
-| 看可选扩展与 VR 花园前后端说明 | [VR 花园扩展说明](docs/VR花园扩展说明.md) · [扩展包 README](extensions/vr-garden/README.md) |
 | 报告问题 | [GitHub Issues](https://github.com/hyr980/unified-console-public/issues) |
 
 ## 许可

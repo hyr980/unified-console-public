@@ -16,11 +16,6 @@
 ⚠️ **它不碰后端进程**：不 spawn、不 kill、不探 pid。后端的生死只归托管进程，
 这样才可能做到「关 Agent 不影响服务」（架构 §1 第一条已定要求）。
 
-## 花园忙时唤醒与状态上报（2026-12-17）
-
-- `/console/status` 的 `state` 新增 `gardenSteerSupported:true` 与 `activeTurn`（`dshActiveTurn()`：由宿主 `api-session/status` / `agent/status` 广播缓存的 `turnRunning` 判断当前绑定会话是否在跑；拿不到返回 `null` 表示未知，不兜底空闲）。
-- `/console/wake`：`purpose="garden"` 用 `sessionController.prompt({mode:"steer"})` 插当前轮（空闲时同样立即开新轮）；`office`/`maintenance` 仍 `mode:"queue"`。控制器明确拒绝（`accepted===false`）时返回 `ok:false` 不冒充成功；回执与 HTTP 响应透传 `deliveryMode`（`steer`/`queue`）。`/console/wake` 的 HTTP 回包新增 `deliveryMode` 字段。
-
 ## 三个不是随手写的点
 
 **启动失败不能挡对话。**

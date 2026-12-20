@@ -17,7 +17,7 @@
 └── extensions/        # 可选 DLC 扩展（无则零痕迹，删目录即卸载）
     └── <ext-id>/
         ├── extension.json
-        ├── data/      # 扩展运行库与配置（如 switches.json / voices.json / garden.db）
+        ├── data/      # 扩展运行库与配置
         ├── workspace/ # 扩展专用工作区
         └── models/    # 扩展独立模型权重（不进 Git / 不随包分发）
 ```
