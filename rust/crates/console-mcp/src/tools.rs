@@ -188,20 +188,20 @@ pub const GARDEN_READ_FIELDS: &[&str] = &[
 fn garden_read_def() -> Value {
     json!({
         "name": GARDEN_READ,
-        "description": "读 VR 花园现场。不传 fields 一次返回默认全套文本现场（自己与在场的人、建筑地点与地标交互站位、30 个座位及占座、近期历史、动作索引、画板摘要、牌桌）；传 fields 按需取指定项，一次调用全带回（view/map/board 可能当轮返回图片内容块）。",
+        "description": "读花园现场，默认全套文本。fields 可多选，view/board/map 可能回图。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "fields": {
                     "type": "array",
                     "items": { "type": "string", "enum": ["nearby", "places", "seats", "interactables", "history", "motion_index", "view", "board", "map", "cards"] },
-                    "description": "可选：要读的项（可多项，一次全带回）。nearby=自己与在场的人（位置/朝向/姿态/距离）；places=建筑地点+每个地标的交互站位 spots（来自 scene-map）；seats=30 个座位及占座状态；interactables=可交互点（座位、画板、地标站位）；history=我能感知到的近期历史；motion_index=动作索引；view=看当前视角（可能回图）；board=看画板（可能回图 + SVG 源码）；map=俯视网格图（可能回图）；cards=牌桌状态。不传=默认全套文本现场。"
+                    "description": "nearby 在场者和自己；places 地标及 spots；seats 占座；interactables 交互点；history 感知历史；motion_index 动作；view 视角；board 画板及 SVG；map 俯视图；cards 牌桌"
                 },
-                "radiusM": { "type": "number", "description": "nearby 的半径（米），默认 30（想只看近处可传 15）" },
-                "limit": { "type": "number", "description": "history/places/motion_index 的条数上限；historyLimit 未给时也作历史条数" },
-                "historyLimit": { "type": "number", "description": "history 的条数，默认 10" },
-                "sinceSeq": { "type": "number", "description": "history 时只要这个序号之后的" },
-                "query": { "type": "string", "description": "motion_index 的动作词过滤" }
+                "radiusM": { "type": "number", "description": "nearby 半径，默认30米" },
+                "limit": { "type": "number", "description": "限制 places、motion_index 和未指定 historyLimit 的历史条数" },
+                "historyLimit": { "type": "number", "description": "历史条数，默认10" },
+                "sinceSeq": { "type": "number", "description": "仅取此序号之后的历史" },
+                "query": { "type": "string", "description": "筛选动作词" }
             },
             "required": []
         }
@@ -212,12 +212,12 @@ fn garden_read_def() -> Value {
 fn garden_presence_def() -> Value {
     json!({
         "name": GARDEN_PRESENCE,
-        "description": "VR 花园进/退场（独立工具）。enter 要求该角色有 purpose=garden 的会话绑定；不等同于说话或动作，只改在场状态。",
+        "description": "只改在场状态，进场需已绑定 garden 会话。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["enter", "leave"], "description": "enter=进场；leave=退场" },
-                "requestId": { "type": "string", "description": "可选幂等键；重试请沿用同一个" }
+                "action": { "type": "string", "enum": ["enter", "leave"], "description": "enter 进场，leave 退场" },
+                "requestId": { "type": "string", "description": "重试复用同一键" }
             },
             "required": ["action"]
         }
@@ -230,14 +230,14 @@ fn garden_presence_def() -> Value {
 /// 新一次同角色 `garden_write` 会覆盖取消该角色尚未开始的旧排队步骤。
 fn garden_step_properties() -> Value {
     json!({
-        "text": { "type": "string", "description": "要说的话：直接喂给本地 MOSS-TTS 的自然口语。不要写 Markdown、列表或括号舞台说明。" },
-        "to": { "type": "string", "description": "说话对象角色 id；不填就是对在场所有人说" },
-        "voiceId": { "type": "string", "description": "可选音色 id，不填用角色默认音色" },
-        "motion": { "type": "string", "description": "动作描述（喂给本地 ARDY Mini 动作模型）：必须使用无拼写错误的第三人称英文陈述句，以 \"A person ...\" 开头并写清具体身体部位与起落过程（例如 \"A person stands in place, raises their right hand, waves side to side, and lowers it back down.\"）。严禁使用中文或祈使句（如 \"挥手\"、\"wave right hand\" 会偏离 all-MiniLM-L6-v2 编码器分布导致原地踏步或动作漂移）。花园先查动作索引，没有才生成" },
-        "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "motion 的动作生成时长（秒），默认 4 秒。按动作自行调整，可填小数，例如短点头 2 秒、挥手并收手 4 秒、连续动作 6 秒。仅与 motion 一起使用。" },
+        "text": { "type": "string", "description": "MOSS-TTS 口语，禁 Markdown 和舞台说明" },
+        "to": { "type": "string", "description": "角色 ID，省略则对全场说" },
+        "voiceId": { "type": "string", "description": "默认用角色音色" },
+        "motion": { "type": "string", "description": "先查 motion_index，缺项再用 ARDY Mini。只写 A person 开头的第三人称英文陈述句，写清部位、动作和收势，禁中文或祈使句" },
+        "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "仅配合 motion，单位秒" },
         "gesture": {
             "type": "object", "additionalProperties": false,
-            "description": "左右手独立手势。至少填一只手。relax 放松、open 张开、fist 握拳、point 伸食指、peace 比耶、thumbs_up 竖拇指。单独使用默认 1500ms，和 motion 同步时跟随动作时长。手臂方向由 motion 控制。",
+            "description": "至少一只手。默认1500ms，配 motion 时跟随其时长，手臂方向由 motion 控制",
             "properties": {
                 "left": {"type":"string","enum":["relax","open","fist","point","peace","thumbs_up"]},
                 "right": {"type":"string","enum":["relax","open","fist","point","peace","thumbs_up"]},
@@ -246,7 +246,7 @@ fn garden_step_properties() -> Value {
         },
         "expression": {
             "type": "string",
-            "description": "表情名（只能填枚举里的值）。可选：happy 开心 / angry 生气 / sad 难过 / surprised 惊讶 / relaxed 放松 / wink_left 左眼眨 / wink_right 右眼眨 / 白眼 / 发呆 / 嫌弃 / 得意 / 疑惑 / 无语 / reset。reset 复位表情（清除当前表情）；自然眨眼由 Unity 自动驱动，无需也不要手动填 blink。",
+            "description": "reset 复位表情，Unity 自动眨眼",
             "enum": [
                 "happy", "angry", "sad", "surprised", "relaxed",
                 "wink_left", "wink_right",
@@ -256,31 +256,31 @@ fn garden_step_properties() -> Value {
         },
         "moveTo": {
             "type": "object",
-            "description": "走到某个坐标 {x,y,z}（必须落在可走区域 NavMesh 内；没把握时优先用 moveToSpot）",
+            "description": "目标须在 NavMesh 内，不确定用 moveToSpot",
             "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" } }
         },
         "moveToSpot": {
             "type": "string",
-            "description": "走到某个地标交互站位：填站位 id（如 pool-03）或地名（如 鲸鱼水池）。地名会自动挑一个没被别人占用的同地标站位（池子四周、凉亭四周都有多个方向），多个角色不会挤在同一个点。可用站位见 garden_read(fields:[places]) 每个地点的 spots。"
+            "description": "填 places.spots 站位 ID 或地名，地名自动选空位"
         },
-        "follow": { "type": "boolean", "description": "true=跟随玩家，false=停止跟随" },
-        "lookAt": { "type": "string", "description": "看向某个角色 id、玩家、物件名，或地标名/站位 id（如 鲸鱼水池、pool-03、中心凉亭）" },
-        "sit": { "type": "string", "description": "坐到某个座位 id" },
-        "stand": { "type": "boolean", "description": "true=站起来" },
-        "touch": { "type": "string", "description": "碰某个角色 id（会唤醒对方）" },
-        "stopSpeech": { "type": "string", "description": "停播：填要停的 replyId，或填 \"current\" 停当前在播的那条" },
+        "follow": { "type": "boolean", "description": "是否跟随玩家" },
+        "lookAt": { "type": "string", "description": "角色 ID、玩家、物件、地标或站位 ID" },
+        "sit": { "type": "string", "description": "座位 ID" },
+        "stand": { "type": "boolean", "description": "true 起立" },
+        "touch": { "type": "string", "description": "角色 ID，会唤醒对方" },
+        "stopSpeech": { "type": "string", "description": "停播 replyId 或 current" },
         "board": {
             "type": "object",
-            "description": "画板写入（整块覆盖，不是增量）。只想更新矢量就把 image 留空 —— 那时旧图会被清掉，避免图和 svg 对不上。",
+            "description": "整板覆盖，省略 image 会清除旧图",
             "properties": {
-                "svg": { "type": "string", "description": "画板矢量源码（正本，可编辑）" },
-                "summary": { "type": "string", "description": "一句话说明画着什么；不填由后端按 svg 长度给默认描述" },
+                "svg": { "type": "string", "description": "可编辑 SVG 源码" },
+                "summary": { "type": "string", "description": "画面简述，默认自动生成" },
                 "image": {
                     "type": "object",
-                    "description": "预览位图（可选，必须 data 与 mimeType 成对）",
+                    "description": "预览图",
                     "properties": {
-                        "data": { "type": "string", "description": "base64（不含 data: 前缀）" },
-                        "mimeType": { "type": "string", "description": "如 image/png、image/jpeg" }
+                        "data": { "type": "string", "description": "纯 base64，无 data: 前缀" },
+                        "mimeType": { "type": "string", "description": "如 image/png" }
                     },
                     "required": ["data", "mimeType"]
                 }
@@ -289,10 +289,10 @@ fn garden_step_properties() -> Value {
         },
         "cardAction": {
             "type": "object",
-            "description": "牌桌动作：只传这一项也能成一次有效调用。动之前先 garden_read(fields:[cards]) 确认轮到自己、手上有哪些牌。",
+            "description": "先读 cards 确认轮次和手牌",
             "properties": {
-                "op": { "type": "string", "enum": ["bid", "rob", "pass_bid", "play", "pass"], "description": "bid=叫地主；rob=抢地主；pass_bid=不叫/不抢；play=出牌（要带 cards）；pass=不出" },
-                "cards": { "type": "array", "items": { "type": "string" }, "description": "只在 op=play 时给，例如 [\"3S\",\"10H\"]；其它 op 带它会被拒" }
+                "op": { "type": "string", "enum": ["bid", "rob", "pass_bid", "play", "pass"], "description": "bid 叫地主，rob 抢，pass_bid 不叫或不抢，play 出牌，pass 不出" },
+                "cards": { "type": "array", "items": { "type": "string" }, "description": "仅 play 必填，如 3S、10H，其余禁传" }
             },
             "required": ["op"]
         }
@@ -311,15 +311,15 @@ fn garden_write_def() -> Value {
     });
     json!({
         "name": GARDEN_WRITE,
-        "description": "在 VR 花园里行动。传 steps 有序数组：跨步按数组顺序在 VR 中依次执行，同一步内多字段并发执行；text 是直接喂给本地 MOSS-TTS 的自然口语（不要 Markdown 或舞台括号），motion 是直接喂给本地 ARDY Mini 的第三人称英文陈述句动作描述（以 \"A person ...\" 开头，严禁中文和祈使句）。新调用会覆盖取消自己尚未开始的旧排队步骤（在播的语音自然播完，除非 stopSpeech）；中途某步失败则中止后续步骤并回报原因。进/退场请用 garden_presence。",
+        "description": "花园行动，步骤依次执行，同一步内并发（MOSS-TTS 语音、ARDY Mini 动作等）。新调用取消本人未开始的旧步骤，在播语音须用 stopSpeech 停止。进退场用 garden_presence。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "requestId": { "type": "string", "description": "可选幂等键。重试请沿用同一个（换了会重复执行）；不传由 MCP 生成并在结果里回显" },
-                "continueOnError": { "type": "boolean", "description": "可选，默认 false：某一步失败时中止后续步骤并标 cancelled；设 true 则失败只记在该步，后续步骤照常执行（自拼多步时用）" },
+                "requestId": { "type": "string", "description": "默认生成并回显，重试复用以免重复执行" },
+                "continueOnError": { "type": "boolean", "description": "失败默认取消后续步骤，true 继续" },
                 "steps": {
                     "type": "array",
-                    "description": "有序步骤列表，至少一步。每个元素是一个 step 对象，字段同下。",
+                    "description": "至少一步",
                     "items": step
                 }
             },
@@ -340,14 +340,14 @@ fn garden_write_def() -> Value {
 fn garden_pool_write_def() -> Value {
     json!({
         "name": GARDEN_POOL_WRITE,
-        "description": "花园工作区专用收尾写入（等价 pool_write，但会自动打上「来自 VR 空间」的来源标记）。花园工作区里请用它，别用 pool_write。",
+        "description": "花园收尾用此工具替代 pool_write，自动标记 VR 来源。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "workspace": { "type": "string", "description": "工作区绝对路径（花园会话就是花园专用工作区）" },
-                "kind": { "type": "string", "description": "事件类别：rule=规则 / pitfall=坑 / fact=事实 / todo=待办 / work=干活 / said=他说过的话" },
-                "body": { "type": "string", "description": "正文（竞争档没有标题，正文就是全部内容）" },
-                "dryRun": { "type": "boolean", "description": "true=只校验不落库" }
+                "workspace": { "type": "string", "description": "花园工作区绝对路径" },
+                "kind": { "type": "string", "description": "rule 规则、pitfall 坑、fact 事实、todo 待办、work 工作、said 原话" },
+                "body": { "type": "string", "description": "完整正文" },
+                "dryRun": { "type": "boolean", "description": "true 仅校验" }
             },
             "required": ["workspace", "kind", "body"]
         }
@@ -469,7 +469,7 @@ pub fn tools_list_response_with_garden(
 pub fn console_tools_def() -> Value {
     json!({
         "name": CONSOLE_TOOLS,
-        "description": "统一懒加载入口：查询并调用全部控制台/记忆/办公室/B站/抖音/Git/花园工具（含未常驻的低频工具）。action=list 列工具目录，action=schema 查某个工具的完整参数定义，action=call 按 name+args 调用它。",
+        "description": "UC 工具：list 查目录，schema 查参数，call 按 name、args 调用。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -513,9 +513,180 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
 
 pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "office_members", what: "列办公室全体成员卡与在线/忙闲状态", args: "" },
-    CatalogBrief { name: "office_send", what: "向办公室发送一条信封消息（入账＋定向唤醒）", args: "to type data" },
+    CatalogBrief { name: "office_send", what: "向办公室发送一条信封消息（入账＋定向唤醒）", args: "to type data inreplyto?" },
     CatalogBrief { name: "office_send_image", what: "把本地图片/base64/图片链接存成办公室附件并发送消息", args: "to filePath? base64? imageUrl? text? type?" },
 ];
+
+/// `office_call` MCP 层快捷操作（`send` / `reply` / `read` / `schema`）的按子项完整 schema 定义。
+///
+/// 这些快捷操作在 MCP 层解析并复用 `office_send` / `read_messages`，不属于 `office-bridge` 后端工具，
+/// 因此只在 MCP 层声明，不冒充后端工具。
+pub fn office_shortcut_schemas() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "send",
+            "layer": "mcp-shortcut",
+            "description": "快捷发送办公室普通聊天消息（chat.message）；单次发送不自动重试，返回 id、seq 与逐目标状态（入账/投递器确认/未确认/跳过）。禁止传 source 覆盖身份。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "oneOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+                        ],
+                        "description": "收件人 id（单个字符串或数组，自动去重），例如 \"alice\" 或 [\"alice\",\"bob\"]"
+                    },
+                    "text": { "type": "string", "minLength": 1, "description": "消息正文（非空）" },
+                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：回复的原消息 id" }
+                },
+                "required": ["to", "text"]
+            },
+            "example": { "tool": "send", "args": { "to": ["alice", "bob"], "text": "请分别回执" } }
+        }),
+        json!({
+            "name": "reply",
+            "layer": "mcp-shortcut",
+            "description": "快捷回复办公室消息（chat.message）；可带原消息 id（inreplyto），不自动抄送；兼容 fish 旧版顶层 to/text 与无 inreplyto 写法。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "oneOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
+                        ],
+                        "description": "收件人 id（单个字符串或数组，自动去重）"
+                    },
+                    "text": { "type": "string", "minLength": 1, "description": "回复正文（非空）" },
+                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：原消息 id（不传也合法）" }
+                },
+                "required": ["to", "text"]
+            },
+            "example": { "tool": "reply", "args": { "to": "alice", "text": "收到", "inreplyto": "msg-1" } }
+        }),
+        json!({
+            "name": "read",
+            "layer": "mcp-shortcut",
+            "description": "按 seq 或 msgId 精确读取单条办公室原消息；同传两者时必须指向同一条；未命中返回 found=false，不回退近期消息。afterSeq 不是精确查询。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seq": { "type": "integer", "minimum": 1, "description": "消息序号（>=1）" },
+                    "msgId": { "type": "string", "minLength": 1, "description": "消息 id" }
+                },
+                "required": []
+            },
+            "example": { "tool": "read", "args": { "seq": 42 } }
+        }),
+        json!({
+            "name": "schema",
+            "layer": "mcp-shortcut",
+            "description": "按需查看 office_call 单个快捷项或后端工具的完整参数 schema；不传 name 时返回精简工具清单。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "可选：快捷项名（send/reply/read）或后端工具名（如 read_messages/send_message/list_tasks）" }
+                },
+                "required": []
+            },
+            "example": { "tool": "schema", "args": { "name": "send" } }
+        }),
+    ]
+}
+
+pub fn office_shortcut_schema(name: &str) -> Option<Value> {
+    office_shortcut_schemas()
+        .into_iter()
+        .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// `memory_call` MCP 层快捷操作（`resume` / `recall` / `remember` / `schema`）的按子项完整 schema 定义。
+pub fn memory_shortcut_schemas(garden: &GardenCtx) -> Vec<Value> {
+    let remember_blocked = garden.in_garden_workspace();
+    let mut remember = json!({
+        "name": "remember",
+        "layer": "mcp-shortcut",
+        "description": if remember_blocked {
+            format!("【花园工作区已屏蔽】请改用 {GARDEN_POOL_WRITE}（自动带 VR 来源标记），禁止通过 remember 绕过。")
+        } else {
+            "记录一条当前工作区短期池经验（走既有 pool_write 校验与权限，落入动态短期池，不自动晋升永久层、不改写旧条目）。作者取自 CONSOLE_AGENT_ID，工作区取自显式绝对路径或 CONSOLE_WORKSPACE。".to_string()
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["rule", "pitfall", "fact", "todo", "work", "said"],
+                    "description": "条目类型：rule / pitfall / fact / todo / work / said"
+                },
+                "body": { "type": "string", "minLength": 1, "description": "要记录的经验正文（非空）" },
+                "workspace": { "type": "string", "minLength": 1, "description": "可选：当前项目绝对路径；不传时仅使用宿主注入的 CONSOLE_WORKSPACE，不猜进程 cwd" },
+                "dryRun": { "type": "boolean", "description": "可选：仅校验不落库（默认 false）" }
+            },
+            "required": ["kind", "body"]
+        },
+        "example": { "tool": "remember", "args": { "kind": "pitfall", "body": "经验" } }
+    });
+    if remember_blocked {
+        if let Some(obj) = remember.as_object_mut() {
+            obj.insert("blocked".into(), json!(true));
+            obj.insert("useInstead".into(), json!(GARDEN_POOL_WRITE));
+        }
+    }
+    vec![
+        json!({
+            "name": "resume",
+            "layer": "mcp-shortcut",
+            "description": "取本人在当前工作区的最新有效交接（默认 1 条），返回来源 id、日期、版本、标题、摘要、工作区；无匹配直接返回空，不跨作者/跨项目/跨共享记忆回退。可传 includeBody=true 一次带回正文。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "minLength": 1, "description": "可选：当前项目绝对路径；不传时仅使用宿主注入的 CONSOLE_WORKSPACE，不猜进程 cwd" },
+                    "includeBody": { "type": "boolean", "description": "可选：是否同一次调用附带完整交接正文（默认 false）" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 5, "description": "可选：最多返回条数（默认 1，上限 5）" }
+                },
+                "required": []
+            },
+            "example": { "tool": "resume", "args": {} }
+        }),
+        json!({
+            "name": "recall",
+            "layer": "mcp-shortcut",
+            "description": "只搜能核验归属当前工作区且对本人可见的有效条目（交接仅限本人），先过滤再排序与按 domain+id 去重并截断；保留冲突不合并结论，不猜旧记录归属。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1, "description": "检索关键词（非空）" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "可选：返回条数上限（默认 5，上限 20）" },
+                    "workspace": { "type": "string", "minLength": 1, "description": "可选：当前项目绝对路径；不传时仅使用宿主注入的 CONSOLE_WORKSPACE，不猜进程 cwd" }
+                },
+                "required": ["query"]
+            },
+            "example": { "tool": "recall", "args": { "query": "最近验收", "limit": 5 } }
+        }),
+        remember,
+        json!({
+            "name": "schema",
+            "layer": "mcp-shortcut",
+            "description": "按子项查看 memory_call 快捷操作或扩展记忆工具的完整参数 schema；不传 name 时返回精简子项清单。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "可选：快捷项名（resume/recall/remember）或扩展工具名（如 pool_search/pool_write/memory_list/memory_edit/memory_budget/feel）" }
+                },
+                "required": []
+            },
+            "example": { "tool": "schema", "args": { "name": "recall" } }
+        }),
+    ]
+}
+
+pub fn memory_shortcut_schema(garden: &GardenCtx, name: &str) -> Option<Value> {
+    memory_shortcut_schemas(garden)
+        .into_iter()
+        .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name))
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct OpSpec {
@@ -684,37 +855,23 @@ pub fn visible_tools_with_garden(
 /// 一处说「请用 garden_pool_write」、另一处还写着「用 pool_write」，
 /// 模型就会照着后一处去调一个被拦掉的工具。
 fn memory_call_desc(garden: &GardenCtx) -> String {
-    let base = "调记忆库其余工具（pool_search / pool_write / memory_list / memory_edit / memory_budget / feel / console_switch_session）；清单见 console_catalog({group:\"memory\"})。";
+    let base = "当前工作区：resume 续本人交接，recall 按 query 检索。";
     if garden.in_garden_workspace() {
-        // ⚠️ 屏蔽说明写在这里而不是只靠 dispatch 拦截：模型是先读 description 再决定调什么的。
-        //    只在 dispatch 拦，它得先撞一次错才知道，那一轮就白烧了。
-        return format!(
-            "{base}⚠️ 当前在 VR 花园工作区：收尾写入请改用 {GARDEN_POOL_WRITE}（自动带 VR 来源标记），pool_write 已屏蔽；其余读记忆工具照常。"
-        );
+        return format!("{base}pool_write、remember 已屏蔽，收尾用 {GARDEN_POOL_WRITE}。");
     }
-    base.to_string()
+    format!("{base}remember 用 kind、body 记入短期池。")
 }
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
-    let is_fish = agent_id == "fish";
-    let office_call_desc = if is_fish {
-        "调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。普通回信用 tool=reply，另填 to 和 text，不传信封。"
-    } else {
-        "调办公室工具（list_tasks / read_messages / over 等），清单见 office_tools。"
-    };
-    let office_call_props = if is_fish {
-        json!({
-            "tool": { "type": "string", "description": "工具名，如 list_tasks / next_task_id / over" },
-            "args": { "type": "object", "description": "工具参数" },
-            "to": { "type": "string", "description": "tool=reply 时填写收件人 id，例如 codex" },
-            "text": { "type": "string", "description": "tool=reply 时填写短回信正文" }
-        })
-    } else {
-        json!({
-            "tool": { "type": "string", "description": "工具名，如 list_tasks / next_task_id / over" },
-            "args": { "type": "object", "description": "工具参数" }
-        })
-    };
+    let office_call_desc = "办公室：send 发信，reply 回复（可带 inreplyto），read 按 seq 或 msgId 读原文。";
+    let mut office_call_props = json!({
+        "tool": { "type": "string", "description": "操作或后端工具名" },
+        "args": { "type": "object", "description": "send/reply 用 {to,text}，to 可为数组。查参数用 tool=schema、args={name}" }
+    });
+    if agent_id == "fish" {
+        office_call_props["to"] = json!({"type":"string","description":"旧版 reply 收件人"});
+        office_call_props["text"] = json!({"type":"string","description":"旧版 reply 正文"});
+    }
 
     vec![
         json!({
@@ -767,7 +924,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "memory_search",
-            "description": "检索共享记忆库。domain=memory(默认) 查知识，handover 查交接（默认 mine=true 只看自己，传 false 看全部）。",
+            "description": "检索知识或交接。续接当前工作区用 memory_call 的 resume。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -776,7 +933,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                     "mode": { "type": "string", "enum": ["related", "diverse", "vector"], "description": "默认 related" },
                     "domain": { "type": "string", "enum": ["memory", "handover", "all"], "description": "默认 memory" },
                     "category": { "type": "string", "description": "可选类目过滤" },
-                    "mine": { "type": "boolean", "description": "handover 默认 true 只看自己；传 false 看全部" }
+                    "mine": { "type": "boolean", "description": "交接默认只查本人，false 仍受权限限制" }
                 },
                 "required": ["query"]
             }
@@ -817,8 +974,8 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "tool": { "type": "string", "description": "工具名，如 pool_search / pool_write / memory_list / memory_edit / memory_budget / feel" },
-                    "args": { "type": "object", "description": "该工具的参数（见 console_catalog 返回的 args）" }
+                    "tool": { "type": "string", "description": "操作或扩展名，如 pool_search、memory_list" },
+                    "args": { "type": "object", "description": "例 {includeBody:true} 取交接正文。缺 workspace 时传绝对路径。查参数用 tool=schema、args={name}" }
                 },
                 "required": ["tool"]
             }

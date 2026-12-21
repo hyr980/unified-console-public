@@ -1542,6 +1542,14 @@ impl McpServer {
                         "console_tools(action=\"schema\") 必须给 name（工具名）",
                     ));
                 }
+                if let Some(sub) = want.strip_prefix("office_call.") {
+                    let sub_res = self.office_shortcut_schema_lookup(sub.trim()).await?;
+                    return Ok(VisibleResult::json(sub_res));
+                }
+                if let Some(sub) = want.strip_prefix("memory_call.") {
+                    let sub_res = self.memory_shortcut_schema_lookup(sub.trim(), gctx)?;
+                    return Ok(VisibleResult::json(sub_res));
+                }
                 let Some(def) = crate::tools::full_tool_def_with_garden(
                     &self.agent_id,
                     &self.layout.data_root,
@@ -2073,7 +2081,29 @@ impl McpServer {
             "memory_call" => {
                 let target = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if target.is_empty() {
-                    return Err(ToolErr::hard("bad-args", "必须给 tool（要调哪个工具）"));
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "tool",
+                        "error": "必须给 tool（快捷项 resume / recall / remember / schema 或扩展记忆工具名）",
+                        "example": { "tool": "recall", "args": { "query": "最近验收", "limit": 5 } },
+                    }));
+                }
+                match target {
+                    "resume" => return self.memory_shortcut_resume(args).await,
+                    "recall" => return self.memory_shortcut_recall(args).await,
+                    "remember" => return self.memory_shortcut_remember(args, gctx).await,
+                    "schema" => {
+                        let sub = args
+                            .get("args")
+                            .and_then(|v| v.get("name"))
+                            .or_else(|| args.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        return self.memory_shortcut_schema_lookup(sub, gctx);
+                    }
+                    _ => {}
                 }
                 let allowed = CATALOG_MEMORY_NAMES.contains(&target)
                     || (VISIBLE_CORE_ORDER.contains(&target)
@@ -2114,46 +2144,65 @@ impl McpServer {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID，不能发消息" }));
                 }
                 let rnd: u32 = rand::thread_rng().gen();
-                let env = json!({
+                let mut env = json!({
                     "id": format!("msg-{}-{rnd:06x}", chrono::Utc::now().timestamp_millis()),
                     "source": self.agent_id,
                     "specversion": "1.0",
                     "type": args.get("type"),
                     "to": args.get("to"),
+                    "time": chrono::Utc::now().to_rfc3339(),
                     "data": args.get("data"),
                 });
+                if let Some(ir) = args
+                    .get("inreplyto")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(obj) = env.as_object_mut() {
+                        obj.insert("inreplyto".to_string(), json!(ir));
+                    }
+                }
                 self.office_call_http("/api/message", "POST", Some(json!({ "memberId": self.agent_id, "envelope": env }))).await
             }
             "office_call" => {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
                 }
-                let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
-                if self.agent_id == "fish" && tool == "reply" {
-                    let recipient = args
-                        .get("to")
-                        .or_else(|| args.get("args").and_then(|a| a.get("to")))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let reply_text = args
-                        .get("text")
-                        .or_else(|| args.get("args").and_then(|a| a.get("text")))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    if recipient.is_empty() || reply_text.is_empty() {
-                        return Ok(json!({ "ok": false, "code": "invalid-arguments", "error": "请填写收件人 to 和正文 text" }));
-                    }
-                    return Box::pin(self.dispatch_core_tool(
-                        "office_send",
-                        &json!({ "to": [recipient], "type": "chat.message", "data": { "text": reply_text } }),
-                        gctx,
-                    ))
-                    .await;
+                let tool = args.get("tool").and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+                if tool.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "tool",
+                        "error": "必须指定 tool（快捷项 send / reply / read / schema，或后端工具名）",
+                        "example": { "tool": "send", "args": { "to": ["alice"], "text": "请回执" } }
+                    }));
                 }
-                let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-                self.office_call_http("/api/call", "POST", Some(json!({ "memberId": self.agent_id, "tool": tool, "args": inner_args }))).await
+                match tool {
+                    "schema" => {
+                        let sub = args
+                            .get("args")
+                            .and_then(|a| a.get("name"))
+                            .or_else(|| args.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        self.office_shortcut_schema_lookup(sub).await
+                    }
+                    "send" => self.office_shortcut_send(false, args, gctx).await,
+                    "reply" => self.office_shortcut_send(true, args, gctx).await,
+                    "read" => self.office_shortcut_read(args).await,
+                    _ => {
+                        let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                        self.office_call_http(
+                            "/api/call",
+                            "POST",
+                            Some(json!({ "memberId": self.agent_id, "tool": tool, "args": inner_args })),
+                        )
+                        .await
+                    }
+                }
             }
             "office_tools" => self.office_call_http("/api/tools", "GET", None).await,
             "office_send_image" => {
@@ -2596,6 +2645,1063 @@ impl McpServer {
             }
             _ => Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}"))),
         }
+    }
+
+    async fn office_shortcut_schema_lookup(&self, sub: &str) -> Result<Value, ToolErr> {
+        let example = json!({ "tool": "schema", "args": { "name": "send" } });
+        if sub.is_empty() {
+            let shortcuts: Vec<Value> = crate::tools::office_shortcut_schemas()
+                .into_iter()
+                .map(|s| {
+                    json!({
+                        "name": s["name"],
+                        "layer": "mcp-shortcut",
+                        "description": s["description"],
+                        "example": s["example"],
+                    })
+                })
+                .collect();
+            let (backend_tools, backend_ok) = match self.office_call_http("/api/tools", "GET", None).await {
+                Ok(v) => {
+                    let list: Vec<Value> = v
+                        .get("tools")
+                        .and_then(|t| t.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|item| {
+                                    json!({
+                                        "name": item.get("name").cloned().unwrap_or(Value::Null),
+                                        "layer": "office-backend",
+                                        "description": item.get("description").cloned().unwrap_or(Value::Null),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (list, true)
+                }
+                Err(_) => (Vec::new(), false),
+            };
+            return Ok(json!({
+                "ok": true,
+                "shortcuts": shortcuts,
+                "backendTools": backend_tools,
+                "backendAvailable": backend_ok,
+                "hint": "查单个子项的完整 inputSchema 请传 office_call({tool:\"schema\", args:{name:\"<工具名>\"}}) 或 console_tools({action:\"schema\", name:\"office_call.<工具名>\"})。",
+            }));
+        }
+        if let Some(def) = crate::tools::office_shortcut_schema(sub) {
+            return Ok(json!({
+                "ok": true,
+                "layer": "mcp-shortcut",
+                "name": sub,
+                "tool": def,
+            }));
+        }
+        let resp = self.office_call_http("/api/tools", "GET", None).await?;
+        let found = resp
+            .get("tools")
+            .and_then(|t| t.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|item| item.get("name").and_then(|v| v.as_str()) == Some(sub))
+                    .cloned()
+            });
+        if let Some(def) = found {
+            Ok(json!({
+                "ok": true,
+                "layer": "office-backend",
+                "name": sub,
+                "tool": def,
+            }))
+        } else {
+            Ok(json!({
+                "ok": false,
+                "code": "unknown-office-tool",
+                "field": "name",
+                "error": format!("未找到办公室快捷项或后端工具：{sub}"),
+                "example": example,
+            }))
+        }
+    }
+
+    async fn office_shortcut_send(
+        &self,
+        is_reply: bool,
+        args: &Value,
+        gctx: &GardenCtx,
+    ) -> Result<Value, ToolErr> {
+        let example = if is_reply {
+            json!({ "tool": "reply", "args": { "to": "alice", "text": "收到", "inreplyto": "msg-1" } })
+        } else {
+            json!({ "tool": "send", "args": { "to": ["alice", "bob"], "text": "请分别回执" } })
+        };
+        let raw_inner = args.get("args");
+        if let Some(v) = raw_inner {
+            if !v.is_null() && !v.is_object() {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                    "example": example,
+                }));
+            }
+        }
+        let inner = raw_inner.and_then(|v| v.as_object());
+        if inner.and_then(|o| o.get("source")).is_some() || args.get("source").is_some() {
+            return Ok(json!({
+                "ok": false,
+                "code": "identity-override-forbidden",
+                "field": "source",
+                "error": "禁止覆盖发送者身份 source；发送者由受信任进程身份 CONSOLE_AGENT_ID 决定",
+                "example": example,
+            }));
+        }
+
+        let raw_to = inner
+            .and_then(|o| o.get("to"))
+            .or_else(|| if is_reply { args.get("to") } else { None });
+        let mut to_list: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        match raw_to {
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "to",
+                        "error": "to 不能为空字符串",
+                        "example": example,
+                    }));
+                }
+                to_list.push(t.to_string());
+            }
+            Some(Value::Array(arr)) => {
+                if arr.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "to",
+                        "error": "to 数组不能为空",
+                        "example": example,
+                    }));
+                }
+                for item in arr {
+                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "bad-args",
+                            "field": "to",
+                            "error": "to 数组中的每个元素都必须是非空字符串",
+                            "example": example,
+                        }));
+                    };
+                    if seen.insert(s.to_string()) {
+                        to_list.push(s.to_string());
+                    }
+                }
+            }
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "to",
+                    "error": "to 必须是非空收件人 id 字符串或非空字符串数组",
+                    "example": example,
+                }));
+            }
+        }
+
+        let raw_text = inner
+            .and_then(|o| o.get("text"))
+            .or_else(|| if is_reply { args.get("text") } else { None });
+        let Some(text) = raw_text.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(json!({
+                "ok": false,
+                "code": "bad-args",
+                "field": "text",
+                "error": "text 必须是非空字符串",
+                "example": example,
+            }));
+        };
+
+        let raw_ir = inner
+            .and_then(|o| o.get("inreplyto"))
+            .or_else(|| if is_reply { args.get("inreplyto") } else { None });
+        let inreplyto = match raw_ir {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "inreplyto",
+                        "error": "inreplyto 若提供必须是非空原消息 id",
+                        "example": example,
+                    }));
+                }
+                Some(t.to_string())
+            }
+            Some(_) => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "inreplyto",
+                    "error": "inreplyto 必须是字符串",
+                    "example": example,
+                }));
+            }
+        };
+
+        let mut send_payload = json!({
+            "to": to_list,
+            "type": "chat.message",
+            "data": { "text": text },
+        });
+        if let Some(ref ir) = inreplyto {
+            send_payload["inreplyto"] = json!(ir);
+        }
+
+        let resp = Box::pin(self.dispatch_core_tool("office_send", &send_payload, gctx)).await?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Ok(resp);
+        }
+
+        let data = resp.get("data").unwrap_or(&Value::Null);
+        let delivered = data.get("delivered").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let silent = data.get("silent").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let skipped = data.get("skipped").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+        let mut recipients: Vec<Value> = Vec::new();
+        let mut accounted: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for item in &delivered {
+            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !tid.is_empty() {
+                accounted.insert(tid.clone());
+            }
+            let mut rec = json!({
+                "targetId": tid,
+                "ledgered": true,
+                "status": "投递器确认",
+                "statusCode": "deliverer_confirmed",
+            });
+            if let Some(mode) = item.get("deliveryMode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["deliveryMode"] = json!(mode);
+            }
+            if let Some(via) = item.get("via").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["via"] = json!(via);
+            }
+            if let Some(sid) = item.get("sessionId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["sessionId"] = json!(sid);
+            }
+            recipients.push(rec);
+        }
+        for item in &silent {
+            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !tid.is_empty() {
+                accounted.insert(tid.clone());
+            }
+            let mut rec = json!({
+                "targetId": tid,
+                "ledgered": true,
+                "status": "未确认",
+                "statusCode": "unconfirmed",
+            });
+            if let Some(reason) = item.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["reason"] = json!(reason);
+            }
+            if let Some(mode) = item.get("deliveryMode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["deliveryMode"] = json!(mode);
+            }
+            recipients.push(rec);
+        }
+        for item in &skipped {
+            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !tid.is_empty() {
+                accounted.insert(tid.clone());
+            }
+            let mut rec = json!({
+                "targetId": tid,
+                "ledgered": true,
+                "status": "跳过",
+                "statusCode": "skipped",
+            });
+            if let Some(reason) = item.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                rec["reason"] = json!(reason);
+            }
+            recipients.push(rec);
+        }
+        for tid in &to_list {
+            if tid != "@all" && !accounted.contains(tid) {
+                recipients.push(json!({
+                    "targetId": tid,
+                    "ledgered": true,
+                    "status": "入账",
+                    "statusCode": "ledgered",
+                }));
+            }
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "id": data.get("id").cloned().unwrap_or(Value::Null),
+            "seq": data.get("seq").cloned().unwrap_or(Value::Null),
+            "ledgered": true,
+            "ledgerStatus": "入账",
+            "recipients": recipients,
+            "delivered": delivered,
+            "silent": silent,
+            "skipped": skipped,
+            "note": "投递器确认仅表示已交给投递器，不代表对方已读或已开始处理；未确认不推断为已排队。",
+        });
+        if resp.get("duplicate").and_then(|v| v.as_bool()) == Some(true)
+            || data.get("duplicate").and_then(|v| v.as_bool()) == Some(true)
+        {
+            out["duplicate"] = json!(true);
+        }
+        if let Some(ir) = inreplyto {
+            out["inreplyto"] = json!(ir);
+        }
+        Ok(out)
+    }
+
+    async fn office_shortcut_read(&self, args: &Value) -> Result<Value, ToolErr> {
+        let example = json!({ "tool": "read", "args": { "seq": 42 } });
+        let raw_inner = args.get("args");
+        if let Some(v) = raw_inner {
+            if !v.is_null() && !v.is_object() {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                    "example": example,
+                }));
+            }
+        }
+        let inner = raw_inner.and_then(|v| v.as_object());
+        let has_seq = inner.and_then(|o| o.get("seq")).map(|v| !v.is_null()).unwrap_or(false);
+        let has_msg_id = inner.and_then(|o| o.get("msgId")).map(|v| !v.is_null()).unwrap_or(false);
+        if !has_seq && !has_msg_id {
+            if inner
+                .and_then(|o| o.get("afterSeq").or_else(|| o.get("sinceSeq")))
+                .is_some()
+            {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "afterSeq",
+                    "error": "read 是精确查询，不把 afterSeq 当精确单条查询；请传 seq 或 msgId（增量范围拉取请用 read_messages）",
+                    "example": example,
+                }));
+            }
+            return Ok(json!({
+                "ok": false,
+                "code": "bad-args",
+                "field": "seq/msgId",
+                "error": "必须提供 seq 或 msgId 至少一项进行精确查询",
+                "example": example,
+            }));
+        }
+
+        let mut read_args = serde_json::Map::new();
+        if has_seq {
+            let Some(seq) = inner
+                .and_then(|o| o.get("seq"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n >= 1)
+            else {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "seq",
+                    "error": "seq 必须是大于等于 1 的整数",
+                    "example": example,
+                }));
+            };
+            read_args.insert("seq".to_string(), json!(seq));
+        }
+        if has_msg_id {
+            let Some(msg_id) = inner
+                .and_then(|o| o.get("msgId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "msgId",
+                    "error": "msgId 必须是非空字符串",
+                    "example": { "tool": "read", "args": { "msgId": "msg-1" } },
+                }));
+            };
+            read_args.insert("msgId".to_string(), json!(msg_id));
+        }
+
+        let resp = self
+            .office_call_http(
+                "/api/call",
+                "POST",
+                Some(json!({
+                    "memberId": self.agent_id,
+                    "tool": "read_messages",
+                    "args": Value::Object(read_args),
+                })),
+            )
+            .await?;
+        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            return Ok(resp);
+        }
+        let data = resp.get("data").unwrap_or(&Value::Null);
+        if data.get("mismatch").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(json!({
+                "ok": false,
+                "code": "seq-msgid-mismatch",
+                "field": "seq/msgId",
+                "error": "seq 与 msgId 不指向同一条消息",
+                "example": example,
+            }));
+        }
+        let msg = data
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .cloned();
+        Ok(json!({
+            "ok": true,
+            "found": msg.is_some(),
+            "message": msg.unwrap_or(Value::Null),
+        }))
+    }
+
+    fn is_absolute_workspace_path(raw: &str) -> bool {
+        let s = raw.trim();
+        if s.is_empty() {
+            return false;
+        }
+        let b = s.as_bytes();
+        let is_win_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        let is_unc = s.starts_with("\\\\") || s.starts_with("//");
+        let is_posix = s.starts_with('/');
+        is_win_drive || is_unc || is_posix
+    }
+
+    fn canonical_workspace_path(raw: &str) -> String {
+        let joined = raw.trim().replace('\\', "/");
+        let path = if joined == "/" {
+            "/"
+        } else {
+            joined.trim_end_matches('/')
+        };
+        if path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") {
+            path.to_lowercase()
+        } else {
+            path.to_string()
+        }
+    }
+
+    /// 严格解析记忆快捷操作的工作区路径：
+    /// 只认本次调用显式传入的绝对路径，或宿主注入的 `CONSOLE_WORKSPACE` 绝对路径。
+    /// 绝不回退到服务进程 cwd、控制面历史绑定或猜测项目名。
+    fn resolve_memory_shortcut_workspace(
+        inner: Option<&serde_json::Map<String, Value>>,
+        example: &Value,
+    ) -> Result<String, Value> {
+        let arg_ws = inner.and_then(|o| o.get("workspace")).filter(|v| !v.is_null());
+        let arg_ws_alias = inner.and_then(|o| o.get("ws")).filter(|v| !v.is_null());
+        let explicit_raw = match (arg_ws, arg_ws_alias) {
+            (Some(a), Some(b)) => {
+                let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) else {
+                    return Err(json!({
+                        "ok": false,
+                        "code": "workspace-required",
+                        "field": "workspace",
+                        "error": "workspace 必须是明确的工作区绝对路径字符串",
+                        "example": example,
+                    }));
+                };
+                if Self::canonical_workspace_path(sa) != Self::canonical_workspace_path(sb) {
+                    return Err(json!({
+                        "ok": false,
+                        "code": "workspace-required",
+                        "field": "workspace",
+                        "error": "workspace 与 ws 冲突，无法确认目标工作区；请只传一个明确的绝对路径",
+                        "example": example,
+                    }));
+                }
+                Some(sa.to_string())
+            }
+            (Some(a), None) => {
+                let Some(sa) = a.as_str() else {
+                    return Err(json!({
+                        "ok": false,
+                        "code": "workspace-required",
+                        "field": "workspace",
+                        "error": "workspace 必须是明确的工作区绝对路径字符串",
+                        "example": example,
+                    }));
+                };
+                Some(sa.to_string())
+            }
+            (None, Some(b)) => {
+                let Some(sb) = b.as_str() else {
+                    return Err(json!({
+                        "ok": false,
+                        "code": "workspace-required",
+                        "field": "workspace",
+                        "error": "workspace 必须是明确的工作区绝对路径字符串",
+                        "example": example,
+                    }));
+                };
+                Some(sb.to_string())
+            }
+            (None, None) => None,
+        };
+
+        if let Some(raw) = explicit_raw {
+            if !Self::is_absolute_workspace_path(&raw) {
+                return Err(json!({
+                    "ok": false,
+                    "code": "workspace-required",
+                    "field": "workspace",
+                    "error": "workspace 必须是绝对路径（例如 D:\\project 或 /path/to/project），不接受相对路径或空值",
+                    "example": example,
+                }));
+            }
+            return Ok(Self::canonical_workspace_path(&raw));
+        }
+
+        if let Ok(env_ws) = std::env::var(garden::WORKSPACE_ENV) {
+            let trimmed = env_ws.trim();
+            if Self::is_absolute_workspace_path(trimmed) {
+                return Ok(Self::canonical_workspace_path(trimmed));
+            }
+        }
+
+        Err(json!({
+            "ok": false,
+            "code": "workspace-required",
+            "field": "workspace",
+            "error": "缺少受信任的当前工作区绝对路径（未显式传 workspace 且宿主未注入有效的 CONSOLE_WORKSPACE）；不会猜测进程 cwd 或历史绑定，请显式传入当前项目绝对路径",
+            "example": example,
+        }))
+    }
+
+    fn memory_shortcut_schema_lookup(
+        &self,
+        sub: &str,
+        gctx: &GardenCtx,
+    ) -> Result<Value, ToolErr> {
+        if sub.is_empty() {
+            let shortcuts: Vec<Value> = crate::tools::memory_shortcut_schemas(gctx)
+                .into_iter()
+                .map(|s| {
+                    let mut entry = json!({
+                        "name": s["name"],
+                        "layer": "mcp-shortcut",
+                        "what": s["description"],
+                    });
+                    if s.get("blocked").and_then(|v| v.as_bool()) == Some(true) {
+                        entry["blocked"] = json!(true);
+                        entry["useInstead"] = s["useInstead"].clone();
+                    }
+                    entry
+                })
+                .collect();
+            let mut extended: Vec<Value> = CATALOG_MEMORY_NAMES
+                .iter()
+                .map(|&n| {
+                    if gctx.in_garden_workspace() && n == "pool_write" {
+                        json!({
+                            "name": n,
+                            "layer": "extended",
+                            "blocked": true,
+                            "useInstead": GARDEN_POOL_WRITE,
+                        })
+                    } else {
+                        json!({ "name": n, "layer": "extended" })
+                    }
+                })
+                .collect();
+            if gctx.in_garden_workspace() {
+                extended.push(json!({ "name": GARDEN_POOL_WRITE, "layer": "garden" }));
+            }
+            return Ok(json!({
+                "ok": true,
+                "shortcuts": shortcuts,
+                "extendedTools": extended,
+                "hint": "查单项完整参数：memory_call({tool:\"schema\", args:{name:\"<子项名>\"}}) 或 console_tools({action:\"schema\", name:\"memory_call.<子项名>\"})",
+            }));
+        }
+        if let Some(def) = crate::tools::memory_shortcut_schema(gctx, sub) {
+            return Ok(json!({
+                "ok": true,
+                "name": sub,
+                "layer": "mcp-shortcut",
+                "tool": def,
+            }));
+        }
+        let is_extended = CATALOG_MEMORY_NAMES.contains(&sub)
+            || (sub == GARDEN_POOL_WRITE && gctx.in_garden_workspace());
+        if is_extended {
+            if let Some(def) = crate::tools::full_tool_def_with_garden(
+                &self.agent_id,
+                &self.layout.data_root,
+                gctx,
+                sub,
+            ) {
+                return Ok(json!({
+                    "ok": true,
+                    "name": sub,
+                    "layer": "extended",
+                    "tool": def,
+                }));
+            }
+        }
+        Ok(json!({
+            "ok": false,
+            "code": "unknown-tool",
+            "field": "name",
+            "error": format!("memory_call 没有这个子项：{sub}"),
+            "example": { "tool": "schema", "args": { "name": "recall" } },
+        }))
+    }
+
+    async fn memory_shortcut_resume(&self, args: &Value) -> Result<Value, ToolErr> {
+        let example = json!({ "tool": "resume", "args": { "workspace": r"D:\project", "includeBody": false } });
+        if self.agent_id.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，无法确认本人交接身份",
+            }));
+        }
+        let raw_inner = args.get("args");
+        if let Some(v) = raw_inner {
+            if !v.is_null() && !v.is_object() {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                    "example": example,
+                }));
+            }
+        }
+        let inner = raw_inner.and_then(|v| v.as_object());
+        if inner
+            .and_then(|o| o.get("author").or_else(|| o.get("authorId")))
+            .is_some()
+            || inner.and_then(|o| o.get("mine")).and_then(|v| v.as_bool()) == Some(false)
+        {
+            return Ok(json!({
+                "ok": false,
+                "code": "identity-override-forbidden",
+                "field": "author",
+                "error": "resume 只允许续接本人（CONSOLE_AGENT_ID）在当前工作区的有效交接，禁止覆盖作者或跨作者查询",
+                "example": example,
+            }));
+        }
+        let ws = match Self::resolve_memory_shortcut_workspace(inner, &example) {
+            Ok(w) => w,
+            Err(err_val) => return Ok(err_val),
+        };
+        let include_body = match inner.and_then(|o| o.get("includeBody")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "includeBody",
+                    "error": "includeBody 必须是布尔值 true / false",
+                    "example": example,
+                }));
+            }
+        };
+        let limit = match inner.and_then(|o| o.get("limit")) {
+            None | Some(Value::Null) => 1usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=5).contains(&n) => n as usize,
+                _ => {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "limit",
+                        "error": "limit 必须是 1 到 5 之间的整数",
+                        "example": example,
+                    }));
+                }
+            },
+        };
+
+        let list_path = format!(
+            "/list?domain=handover&mine=true&workspace={}&limit={limit}",
+            urlencoding::encode(&ws)
+        );
+        let resp = self
+            .http_call(&self.memory_base(), &list_path, "GET", None, &self.mem_headers(), 20000)
+            .await?;
+        let raw_items = resp
+            .get("items")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut items: Vec<Value> = Vec::with_capacity(raw_items.len());
+        for it in raw_items {
+            let id = it.get("id").cloned().unwrap_or(Value::Null);
+            let date = it.get("mtime").cloned().unwrap_or(json!(""));
+            let version = it.get("version").cloned().unwrap_or(json!(1));
+            let title = it.get("title").cloned().unwrap_or(json!(""));
+            let summary = it.get("summary").cloned().unwrap_or(json!(""));
+            let status = it.get("status").cloned().unwrap_or(json!("active"));
+            let row_ws = it
+                .get("workspaceKey")
+                .and_then(|v| v.as_str())
+                .map(Self::canonical_workspace_path)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ws.clone());
+            let mut out = json!({
+                "id": id,
+                "date": date,
+                "version": version,
+                "title": title,
+                "summary": summary,
+                "workspace": row_ws,
+                "status": status,
+            });
+            if include_body {
+                let Some(num_id) = id.as_i64() else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-body-fetch-failed",
+                        "partial": true,
+                        "error": "交接条目缺少合法数字 id，无法拉取正文",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                };
+                let Some(expected_ver) = it.get("version").and_then(|v| v.as_i64()) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-version-mismatch",
+                        "partial": true,
+                        "itemId": num_id,
+                        "expectedVersion": it.get("version").cloned().unwrap_or(Value::Null),
+                        "error": "交接摘要缺少合法整数 version，已拒绝拼接正文",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                };
+                let get_path = format!("/get?id={num_id}&domain=handover");
+                let full = match self
+                    .http_call(&self.memory_base(), &get_path, "GET", None, &self.mem_headers(), 20000)
+                    .await
+                {
+                    Ok(v) if v.get("ok").and_then(|x| x.as_bool()) != Some(false) => v,
+                    Ok(v) => {
+                        let reason = v
+                            .get("error")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("交接正文接口返回失败");
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "resume-body-fetch-failed",
+                            "partial": true,
+                            "itemId": num_id,
+                            "error": format!("拉取交接正文失败：{reason}"),
+                            "workspace": ws,
+                            "authorId": self.agent_id,
+                            "item": out,
+                        }));
+                    }
+                    Err(e) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "resume-body-fetch-failed",
+                            "partial": true,
+                            "itemId": num_id,
+                            "error": format!("拉取交接正文失败：{}", e.message),
+                            "workspace": ws,
+                            "authorId": self.agent_id,
+                            "item": out,
+                        }));
+                    }
+                };
+                let Some(got_id) = full.get("id").and_then(|v| v.as_i64()) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-version-mismatch",
+                        "partial": true,
+                        "itemId": num_id,
+                        "actualItemId": full.get("id").cloned().unwrap_or(Value::Null),
+                        "error": "交接正文缺少合法整数 id，已拒绝拼接",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                };
+                if got_id != num_id {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-version-mismatch",
+                        "partial": true,
+                        "itemId": num_id,
+                        "actualItemId": got_id,
+                        "error": "交接正文返回条目 id 与摘要不一致，已拒绝拼接",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                }
+                let Some(actual_ver) = full.get("version").and_then(|v| v.as_i64()) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-version-mismatch",
+                        "partial": true,
+                        "itemId": num_id,
+                        "expectedVersion": expected_ver,
+                        "actualVersion": full.get("version").cloned().unwrap_or(Value::Null),
+                        "error": "交接正文缺少合法整数 version，已拒绝拼接",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                };
+                if actual_ver != expected_ver {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-version-mismatch",
+                        "partial": true,
+                        "itemId": num_id,
+                        "expectedVersion": expected_ver,
+                        "actualVersion": actual_ver,
+                        "error": "交接摘要与正文版本不一致，已拒绝将旧摘要拼配新正文",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                }
+                let Some(body_str) = full.get("body").and_then(|v| v.as_str()) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "resume-body-missing",
+                        "partial": true,
+                        "itemId": num_id,
+                        "error": "交接正文缺失，已拒绝返回不完整的 includeBody 结果",
+                        "workspace": ws,
+                        "authorId": self.agent_id,
+                        "item": out,
+                    }));
+                };
+                out["body"] = json!(body_str);
+            }
+            items.push(out);
+        }
+
+        Ok(json!({
+            "ok": true,
+            "workspace": ws,
+            "authorId": self.agent_id,
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+
+    async fn memory_shortcut_recall(&self, args: &Value) -> Result<Value, ToolErr> {
+        let example = json!({ "tool": "recall", "args": { "query": "最近验收", "limit": 5, "workspace": r"D:\project" } });
+        if self.agent_id.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，无法核验条目可见性",
+            }));
+        }
+        let raw_inner = args.get("args");
+        if let Some(v) = raw_inner {
+            if !v.is_null() && !v.is_object() {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                    "example": example,
+                }));
+            }
+        }
+        let inner = raw_inner.and_then(|v| v.as_object());
+        let Some(query) = inner
+            .and_then(|o| o.get("query").or_else(|| o.get("q")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(json!({
+                "ok": false,
+                "code": "bad-args",
+                "field": "query",
+                "error": "query 必须是非空字符串",
+                "example": example,
+            }));
+        };
+        let limit = match inner.and_then(|o| o.get("limit")) {
+            None | Some(Value::Null) => 5usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=20).contains(&n) => n as usize,
+                _ => {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "bad-args",
+                        "field": "limit",
+                        "error": "limit 必须是 1 到 20 之间的整数",
+                        "example": example,
+                    }));
+                }
+            },
+        };
+        let ws = match Self::resolve_memory_shortcut_workspace(inner, &example) {
+            Ok(w) => w,
+            Err(err_val) => return Ok(err_val),
+        };
+        let path = format!(
+            "/scoped-recall?q={}&workspace={}&limit={limit}",
+            urlencoding::encode(query),
+            urlencoding::encode(&ws)
+        );
+        self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000)
+            .await
+    }
+
+    async fn memory_shortcut_remember(
+        &self,
+        args: &Value,
+        gctx: &GardenCtx,
+    ) -> Result<Value, ToolErr> {
+        let example = json!({ "tool": "remember", "args": { "kind": "pitfall", "body": "经验", "workspace": r"D:\project" } });
+        if gctx.in_garden_workspace() {
+            return Err(ToolErr::hard(
+                "garden-use-garden-pool-write",
+                format!(
+                    "当前在 VR 花园工作区，remember 与 pool_write 均已屏蔽，禁止通过别名绕过。请改用 {GARDEN_POOL_WRITE}（会自动加上「来自 VR 空间」的来源标记）。"
+                ),
+            ));
+        }
+        if self.agent_id.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "本进程没有配置 CONSOLE_AGENT_ID，不能写入记忆",
+            }));
+        }
+        let raw_inner = args.get("args");
+        if let Some(v) = raw_inner {
+            if !v.is_null() && !v.is_object() {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                    "example": example,
+                }));
+            }
+        }
+        let inner = raw_inner.and_then(|v| v.as_object());
+        if inner
+            .and_then(|o| o.get("by").or_else(|| o.get("author")).or_else(|| o.get("authorId")))
+            .is_some()
+        {
+            return Ok(json!({
+                "ok": false,
+                "code": "identity-override-forbidden",
+                "field": "by",
+                "error": "禁止覆盖作者身份；署名由受信任进程身份 CONSOLE_AGENT_ID 决定",
+                "example": example,
+            }));
+        }
+        const VALID_KINDS: &[&str] = &["rule", "pitfall", "fact", "todo", "work", "said"];
+        let kind = inner
+            .and_then(|o| o.get("kind"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !VALID_KINDS.contains(&kind) {
+            return Ok(json!({
+                "ok": false,
+                "code": "bad-args",
+                "field": "kind",
+                "error": "kind 必须是 rule / pitfall / fact / todo / work / said 之一",
+                "example": example,
+            }));
+        }
+        let Some(body_text) = inner
+            .and_then(|o| o.get("body"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(json!({
+                "ok": false,
+                "code": "bad-args",
+                "field": "body",
+                "error": "body 必须是非空字符串",
+                "example": example,
+            }));
+        };
+        let dry_run = match inner.and_then(|o| o.get("dryRun")) {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            _ => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "dryRun",
+                    "error": "dryRun 必须是布尔值 true / false",
+                    "example": example,
+                }));
+            }
+        };
+        let ws = match Self::resolve_memory_shortcut_workspace(inner, &example) {
+            Ok(w) => w,
+            Err(err_val) => return Ok(err_val),
+        };
+        if gctx.installed && ws.contains(garden::GARDEN_WORKSPACE_MARKER) {
+            return Err(ToolErr::hard(
+                "garden-use-garden-pool-write",
+                format!(
+                    "目标工作区属于 VR 花园专用工作区，禁止通过 remember 绕过。请改用 {GARDEN_POOL_WRITE}（会自动加上「来自 VR 空间」的来源标记）。"
+                ),
+            ));
+        }
+
+        let payload = json!({
+            "workspace": ws,
+            "kind": kind,
+            "body": body_text,
+            "dryRun": dry_run,
+        });
+        let mut resp = self
+            .http_call(&self.memory_base(), "/pool", "POST", Some(payload), &self.mem_headers(), 20000)
+            .await?;
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert("workspace".into(), json!(ws));
+            obj.insert("storageTarget".into(), json!("pool"));
+            obj.insert("tier".into(), json!("dynamic"));
+            obj.insert("visibilityScope".into(), json!("workspace"));
+            obj.insert("promotedToPermanent".into(), json!(false));
+            obj.insert("rewroteExisting".into(), json!(false));
+        }
+        Ok(resp)
     }
 }
 

@@ -110,7 +110,11 @@ def _find_vad_model(models_root: str) -> str | None:
 
 
 def _find_addressee_dir(models_root: str) -> str | None:
-    """受话人模型目录：GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v11（缺了安全降级回规则）。"""
+    """受话人模型目录：优先 GARDEN_ADDRESSEE_MODEL_DIR（隔离验收指向 model_v12 用），
+    否则 GARDEN_MODELS_DIR/speech_input/minirbt_addressee_v11（缺了安全降级回规则）。"""
+    override = os.environ.get("GARDEN_ADDRESSEE_MODEL_DIR", "").strip()
+    if override and os.path.isdir(override):
+        return override
     base = os.path.join(models_root, "speech_input")
     if not os.path.isdir(base):
         return None
@@ -126,8 +130,9 @@ class AsrWorker:
         self.load_error = None
         self.addressee = None
         self.addressee_error = None
-        # 正式默认开关保持关闭（GARDEN_ADDRESSEE_ONNX=0），隔离验收或显式启用时设 GARDEN_ADDRESSEE_ONNX=1。
-        self.addressee_enabled = _env_flag("GARDEN_ADDRESSEE_ONNX", default=False)
+        # 2026-12-21 正式切版：受话人常驻 ONNX 默认开启（v12.7 rbt6 已过三轮盲测 + 方案A复核）；
+        # 仍保留 GARDEN_ADDRESSEE_ONNX=0 作为显式关闭开关。
+        self.addressee_enabled = _env_flag("GARDEN_ADDRESSEE_ONNX", default=True)
         self.models_root = _models_root()
         self.threads = int(os.environ.get("GARDEN_ASR_THREADS", "4") or 4)
         self._load_lock = threading.Lock()
@@ -235,7 +240,7 @@ class AsrWorker:
                 }, b""
             try:
                 res = ae.resolve(header)
-                return {
+                out = {
                     **base,
                     "ok": True,
                     "targets": list(res["targets"]),
@@ -244,7 +249,12 @@ class AsrWorker:
                     "scores": res["scores"],
                     "ms": res["ms"],
                     "elapsedMs": res["ms"],
-                }, b""
+                }
+                # v12 模块 B：纠偏后的 prefix 与变更明细（仅开启 GARDEN_ADDRESSEE_V12 时返回，便于排障）
+                if res.get("normalizedPrefix") is not None:
+                    out["normalizedPrefix"] = res["normalizedPrefix"]
+                    out["normalizedChanges"] = res.get("normalizedChanges") or []
+                return out, b""
             except Exception as e:
                 log("resolve_addressee failed: " + traceback.format_exc())
                 return {

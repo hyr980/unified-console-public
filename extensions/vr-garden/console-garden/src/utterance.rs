@@ -22,6 +22,31 @@ use crate::wake_bridge::{deliver_garden_brief, GardenWake, WakeReport};
 use crate::http::state::AppState;
 use crate::timeline::now_ms;
 
+/// v12 模块 B：读取 garden 数据目录下的可选 `aliases.json`（`{ "agentId": ["别名1","别名2"] }`）。
+/// 文件缺失/损坏返回空表（不阻塞、不 panic；别名只是增强项）。
+fn load_alias_config(data_dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let p = data_dir.join("aliases.json");
+    let Ok(text) = std::fs::read_to_string(&p) else { return Default::default() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        tracing::warn!("aliases.json 解析失败，忽略别名配置：{}", p.display());
+        return Default::default();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            let list: Vec<String> = match val {
+                serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                serde_json::Value::String(s) => vec![s.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect(),
+                _ => Vec::new(),
+            };
+            if !list.is_empty() {
+                out.insert(k.trim().to_string(), list);
+            }
+        }
+    }
+    out
+}
+
 /// 一段待投递的发言。
 #[derive(Debug, Clone)]
 pub struct UtteranceInput {
@@ -247,6 +272,15 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                     crate::address::MemberCard::new(id, nick)
                 })
                 .collect();
+            // v12 模块 B：别名（可选，来自 data_dir/aliases.json；缺失时为空，行为同旧）
+            let alias_cfg = load_alias_config(&st.data_dir);
+            let members: Vec<crate::address::MemberCard> = members
+                .into_iter()
+                .map(|m| {
+                    let al = alias_cfg.get(&m.id).cloned().unwrap_or_default();
+                    m.with_aliases(al)
+                })
+                .collect();
 
             let mut decision = crate::address::resolve_targets_with_members(
                 &input.text,
@@ -269,6 +303,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                             .map(|m| crate::models::AddresseeMember {
                                 id: m.id.clone(),
                                 display_name: m.display_name.clone(),
+                                aliases: m.aliases.clone(),
                             })
                             .collect(),
                         present: present_ids.clone(),

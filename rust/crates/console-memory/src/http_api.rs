@@ -182,6 +182,7 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/stats", get(stats))
         .route("/inject", get(handle_inject).post(handle_inject))
         .route("/recall", get(handle_recall).post(handle_recall))
+        .route("/scoped-recall", get(handle_scoped_recall).post(handle_scoped_recall))
         // ⚠️ 2026-12-06 修（结构比对发现，真差异）：`/find` 原来**直接指向 handle_recall**。
         //    正本里它们是两套东西：
         //      · `/recall` → 给"注入"用（简短、带 `<memory-recall>` 块）
@@ -994,6 +995,371 @@ async fn handle_recall(
         //    没有这一格，调用方看到结果少会以为"库里就这些"，
         //    而实际可能是降级了 —— 假成功比降级更坏。
         "vector": vec_status,
+    }))
+    .into_response()
+}
+
+/// 规范化绝对工作区路径（与 `listing::list_own_handover` 同口径）。
+fn canonical_workspace_key(raw: &str) -> String {
+    let joined = raw.trim().replace('\\', "/");
+    let path = if joined == "/" { "/" } else { joined.trim_end_matches('/') };
+    if path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+fn compact_summary(summary: &str, summary_head: &str, body: &str) -> String {
+    let src = if !summary.trim().is_empty() {
+        summary.trim()
+    } else if !summary_head.trim().is_empty() {
+        summary_head.trim()
+    } else {
+        body.trim()
+    };
+    let clean: String = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(160).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+/// 严格按当前工作区与可见性筛选的只读检索（供 `memory_call({tool:"recall"})` 使用）。
+///
+/// 规则：
+/// - 必须先验明调用者身份（`x-mem3-agent`）与当前工作区绝对路径（`workspace`）；
+/// - 先过滤 `status = 'active'`、可核验的 `workspace_key`（空值/`*` 一律排除，不猜旧记录归属）与可见性，
+///   交接库（`handover`）额外限制 `author_id == caller`，全部筛选完再排序、按 `(domain, id)` 去重、截断；
+/// - 保留冲突条目原样返回，不替调用方拼“最新结论”。
+async fn handle_scoped_recall(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let hdr_raw = headers
+        .get("x-mem3-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let me = normalize_agent_id(hdr_raw);
+    if hdr_raw.is_empty() || !is_valid_agent_id(&me) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "no-identity",
+                "error": "workspace 检索要有受信任调用者身份（x-mem3-agent）",
+            })),
+        )
+            .into_response();
+    }
+    let b = body.map(|Json(v)| v).unwrap_or(Value::Null);
+    let query = q
+        .get("q")
+        .or_else(|| q.get("query"))
+        .cloned()
+        .or_else(|| {
+            b.get("q")
+                .or_else(|| b.get("query"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad-args", "field": "query", "error": "query 必填" })),
+        )
+            .into_response();
+    }
+    let raw_ws = q
+        .get("workspace")
+        .cloned()
+        .or_else(|| b.get("workspace").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let want_ws = canonical_workspace_key(&raw_ws);
+    if want_ws.is_empty() || want_ws == pool::WS_ANY {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "workspace-required", "field": "workspace", "error": "workspace 必填且必须是明确的工作区绝对路径" })),
+        )
+            .into_response();
+    }
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .or_else(|| b.get("limit").and_then(|v| v.as_u64()).map(|n| n as usize))
+        .unwrap_or(5)
+        .clamp(1, 20);
+
+    // (score, indexed_at, id, domain, item_json)
+    let mut candidates: Vec<(f64, i64, i64, String, Value)> = Vec::new();
+    let db_err_resp = |stage: &str, err: rusqlite::Error| -> Response {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "code": "db-error",
+                "error": format!("{stage}: {err}"),
+            })),
+        )
+            .into_response()
+    };
+
+    // 1. 主库（memory + pool）：先按 status/workspace_key/可见性筛出候选 id（不读正文），再仅按命中 id 取正文
+    {
+        let db = st.main_db.lock().unwrap();
+        let meta_sql = "SELECT id, COALESCE(workspace_key,'') \
+                        FROM items \
+                        WHERE status = 'active' \
+                          AND workspace_key IS NOT NULL \
+                          AND TRIM(workspace_key) != '' \
+                          AND TRIM(workspace_key) != '*' \
+                          AND (COALESCE(scope,'user-global') = 'user-global' \
+                               OR COALESCE(agent_key,'') = '' \
+                               OR agent_key = ?1) \
+                        ORDER BY indexed_at DESC, id DESC";
+        let matched_ids: Result<Vec<i64>, rusqlite::Error> = (|| {
+            let mut stmt = db.prepare(meta_sql)?;
+            let rows = stmt.query_map(params![me], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, ws_raw) = row?;
+                if canonical_workspace_key(&ws_raw) == want_ws {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })();
+        let matched_ids = match matched_ids {
+            Ok(ids) => ids,
+            Err(e) => return db_err_resp("主库候选筛选失败", e),
+        };
+
+        let space_expr = pool::space_col(&db);
+        for chunk in matched_ids.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let body_sql = format!(
+                "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''), \
+                        status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name, \
+                        COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(origin,''), \
+                        COALESCE(event_kind,''), COALESCE(indexed_at,0), COALESCE(agent_key,''), {space_expr} \
+                 FROM items \
+                 WHERE id IN ({placeholders}) \
+                 ORDER BY indexed_at DESC, id DESC"
+            );
+            let batch_res: Result<(), rusqlite::Error> = (|| {
+                let mut stmt = db.prepare(&body_sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, i64>(16)?,
+                        r.get::<_, String>(17)?,
+                        r.get::<_, Option<String>>(18)?,
+                    ))
+                })?;
+                for row in rows {
+                    let r = row?;
+                    let row_ws = canonical_workspace_key(&r.12);
+                    if row_ws != want_ws {
+                        continue;
+                    }
+                    let vis_probe = json!({ "scope": r.13, "agentKey": r.17 });
+                    if !item_visible_to(&vis_probe, &me) {
+                        continue;
+                    }
+                    let score = score_lexical(&query, &r.1, &r.3, &r.5, &r.2);
+                    if score <= 0.0 {
+                        continue;
+                    }
+                    let is_pool = r.14 == "pool" || !r.15.is_empty();
+                    let dom = if is_pool {
+                        "pool".to_string()
+                    } else {
+                        r.8.clone()
+                    };
+                    let source = if is_pool {
+                        if r.15.is_empty() {
+                            "pool".to_string()
+                        } else {
+                            format!("pool/{}", r.15)
+                        }
+                    } else if r.2.is_empty() {
+                        "memory".to_string()
+                    } else {
+                        r.2.clone()
+                    };
+                    let mut item = json!({
+                        "id": r.0,
+                        "domain": dom,
+                        "source": source,
+                        "status": r.6,
+                        "version": r.7,
+                        "workspace": row_ws,
+                        "date": r.9,
+                        "title": r.1,
+                        "summary": compact_summary(&r.3, &r.4, &r.5),
+                        "authorId": r.10,
+                    });
+                    let sp = pool::space_of_row(r.18);
+                    pool::attach_space(&mut item, sp.as_deref());
+                    candidates.push((score, r.16, r.0, dom, item));
+                }
+                Ok(())
+            })();
+            if let Err(e) = batch_res {
+                return db_err_resp("主库候选正文读取失败", e);
+            }
+        }
+    }
+
+    // 2. 交接库（handover）：先按 status/author_id/workspace_key 筛出候选 id（不读正文），再仅按命中 id 取正文
+    {
+        let hdb = st.handover_db.lock().unwrap();
+        let meta_sql = "SELECT id, COALESCE(workspace_key,'') \
+                        FROM items \
+                        WHERE status = 'active' \
+                          AND author_id = ?1 \
+                          AND workspace_key IS NOT NULL \
+                          AND TRIM(workspace_key) != '' \
+                          AND TRIM(workspace_key) != '*' \
+                        ORDER BY indexed_at DESC, id DESC";
+        let matched_ids: Result<Vec<i64>, rusqlite::Error> = (|| {
+            let mut stmt = hdb.prepare(meta_sql)?;
+            let rows = stmt.query_map(params![me], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (id, ws_raw) = row?;
+                if canonical_workspace_key(&ws_raw) == want_ws {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })();
+        let matched_ids = match matched_ids {
+            Ok(ids) => ids,
+            Err(e) => return db_err_resp("交接库候选筛选失败", e),
+        };
+
+        for chunk in matched_ids.chunks(200) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let body_sql = format!(
+                "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''), \
+                        status, version, COALESCE(mtime,''), author_id, COALESCE(workspace_key,''), COALESCE(indexed_at,0) \
+                 FROM items \
+                 WHERE id IN ({placeholders}) \
+                 ORDER BY indexed_at DESC, id DESC"
+            );
+            let batch_res: Result<(), rusqlite::Error> = (|| {
+                let mut stmt = hdb.prepare(&body_sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, Option<String>>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, i64>(11)?,
+                    ))
+                })?;
+                for row in rows {
+                    let r = row?;
+                    let row_ws = canonical_workspace_key(&r.10);
+                    if row_ws != want_ws {
+                        continue;
+                    }
+                    let score = score_lexical(&query, &r.1, &r.3, &r.5, &r.2);
+                    if score <= 0.0 {
+                        continue;
+                    }
+                    let item = json!({
+                        "id": r.0,
+                        "domain": "handover",
+                        "source": "handover",
+                        "status": r.6,
+                        "version": r.7,
+                        "workspace": row_ws,
+                        "date": r.8,
+                        "title": r.1,
+                        "summary": compact_summary(&r.3, &r.4, &r.5),
+                        "authorId": r.9,
+                    });
+                    candidates.push((score, r.11, r.0, "handover".to_string(), item));
+                }
+                Ok(())
+            })();
+            if let Err(e) = batch_res {
+                return db_err_resp("交接库候选正文读取失败", e);
+            }
+        }
+    }
+
+    // 排序 -> 按 (domain, id) 去重 -> 截断
+    candidates.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    let mut seen: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
+    let mut items: Vec<Value> = Vec::new();
+    for (_, _, id, dom, item) in candidates {
+        if seen.insert((dom, id)) {
+            items.push(item);
+            if items.len() >= limit {
+                break;
+            }
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "query": query,
+        "workspace": want_ws,
+        "count": items.len(),
+        "items": items,
     }))
     .into_response()
 }

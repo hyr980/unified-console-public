@@ -753,3 +753,35 @@ async fn task_deliver_and_copy_into_enforce_output_boundary_and_reject_loops() {
     let depth_err = OfficeDataLayer::copy_into(&deep_root, &tmp.path().join("deep_out")).unwrap_err();
     assert_eq!(depth_err.kind(), std::io::ErrorKind::InvalidInput);
 }
+#[tokio::test]
+async fn member_directory_includes_offline_and_busy_unless_filtered() {
+    let tmp = TempDir::new().unwrap();
+    let (base, token, _) = spawn_office(&tmp).await;
+    let client = reqwest::Client::new();
+    std::fs::create_dir_all(tmp.path().join("office")).unwrap();
+    std::fs::write(tmp.path().join("office/members.json"), json!({"members":{
+        "alice":{"id":"alice"}, "bob":{"id":"bob"},
+        "offline":{"id":"offline","host":"127.0.0.1:1234"}
+    }}).to_string()).unwrap();
+    for (id, tool) in [("alice", "heartbeat"), ("bob", "heartbeat"), ("bob", "set_busy")] {
+        let res: Value = client.post(format!("{base}/api/call"))
+            .header("x-console-internal", &token)
+            .json(&json!({"memberId":id, "tool":tool, "args":{"busy":true}}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(res["ok"], true);
+    }
+    for (query, count) in [("", 3), ("?availableOnly=true", 1), ("?availableOnly=true&byMemberId=alice", 0)] {
+        let res: Value = client.get(format!("{base}/api/members{query}"))
+            .header("x-console-internal", &token)
+            .send().await.unwrap().json().await.unwrap();
+        let rows = res["data"]["members"].as_array().unwrap();
+        assert_eq!(rows.len(), count, "{res}");
+        if count == 3 {
+            assert_eq!(rows[1]["busy"], true);
+            assert_eq!(rows[2]["online"], false);
+            assert_eq!(rows[2]["wakeMethods"], json!(["plugin"]));
+        } else if count == 1 {
+            assert_eq!(rows[0]["id"], "alice");
+        }
+    }
+}

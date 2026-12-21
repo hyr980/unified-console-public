@@ -460,6 +460,9 @@ impl Default for VoiceSpec {
 pub struct AddresseeMember {
     pub id: String,
     pub display_name: String,
+    /// v12 模块 B：可选多称呼（aliases），由 garden 数据目录 aliases.json 配置；缺省空。
+    #[serde(default)]
+    pub aliases: Vec<String>,
 }
 
 /// 受话人消歧请求（走 speech_input 子进程的 `op: "resolve_addressee"`）。

@@ -15,6 +15,8 @@
 pub struct MemberCard {
     pub id: String,
     pub display_name: String,
+    /// v12 模块 B：可选多称呼（aliases）。
+    pub aliases: Vec<String>,
 }
 
 impl MemberCard {
@@ -26,7 +28,12 @@ impl MemberCard {
         } else {
             nick.trim().to_string()
         };
-        Self { id, display_name }
+        Self { id, display_name, aliases: Vec::new() }
+    }
+
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
     }
 }
 
@@ -52,6 +59,9 @@ fn build_alias_pairs(
     for m in members {
         push_unique(&m.display_name, &m.id);
         push_unique(&m.id, &m.id);
+        for a in &m.aliases {
+            push_unique(a, &m.id);
+        }
     }
     for id in present.iter().chain(heard.iter()) {
         push_unique(id, id);
@@ -382,12 +392,15 @@ pub fn needs_llm_disambiguation(
             .any(|m| {
                 trimmed.starts_with(&m.display_name)
                     || trimmed_lower.starts_with(&m.id.to_lowercase())
+                    || m.aliases.iter().any(|a| trimmed.starts_with(a.as_str()) || trimmed_lower.starts_with(&a.to_lowercase()))
             });
         let other_mentioned = members
             .iter()
             .filter(|m| &m.id != target_id)
             .any(|m| {
-                trimmed.contains(&m.display_name) || trimmed_lower.contains(&m.id.to_lowercase())
+                trimmed.contains(&m.display_name)
+                    || trimmed_lower.contains(&m.id.to_lowercase())
+                    || m.aliases.iter().any(|a| trimmed.contains(a.as_str()) || trimmed_lower.contains(&a.to_lowercase()))
             });
         if starts_with_target && !other_mentioned {
             return false;

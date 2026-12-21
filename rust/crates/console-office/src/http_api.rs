@@ -99,7 +99,7 @@ async fn root_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
                 "GET  /api/alive?memberId=",
                 "POST /api/call        { memberId, tool, args }",
                 "POST /api/message     { memberId, envelope }",
-                "GET  /api/members?byMemberId=",
+                "GET  /api/members?availableOnly=false&byMemberId=",
             ],
             "tools": tools,
         }))
@@ -298,6 +298,8 @@ async fn api_message(
 
 #[derive(Deserialize)]
 struct MembersQuery {
+    #[serde(default, rename = "availableOnly")]
+    available_only: bool,
     #[serde(rename = "byMemberId")]
     by_member_id: Option<String>,
 }
@@ -316,7 +318,7 @@ async fn api_members(
     let opts = extract_opts(&headers);
     let resp = match st
         .bridge
-        .invoke_tool(caller, "list_members", &json!({ "byMemberId": by }), &opts)
+        .invoke_tool(caller, "list_members", &json!({ "byMemberId": by, "availableOnly": q.available_only }), &opts)
         .await
     {
         Ok(r) => {

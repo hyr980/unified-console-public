@@ -618,45 +618,136 @@ impl OfficeBridge {
     }
 
     pub fn list_tools(&self) -> Vec<Value> {
-        let specs: &[(&str, &str)] = &[
-            ("heartbeat", "续命心跳（只更新时间戳不叫模型）"),
-            ("register", "报到并更新成员卡与在线态"),
-            ("set_mcp_alive_ms", "设置 MCP 活动判在线的超时窗口（毫秒）"),
-            ("open_account", "只发/更新成员卡（不伪造在线状态）"),
-            ("presence", "切换在线/离线状态"),
-            ("get_member", "查单个成员卡与状态"),
-            ("list_members", "列可派发成员名单（在线且空闲）"),
-            ("next_task_id", "生成下一个主任务 id"),
-            ("send_message", "发送一条信封消息（入账＋定向唤醒）"),
-            ("reassign", "将子任务改派给另一成员"),
-            ("refuse", "拒绝/标记子任务无法完成"),
-            ("over", "收口一个全部子任务已达终态的主任务"),
-            ("ack_refuse_dead", "确认无活人可接的拒绝"),
-            ("kick_member", "踢成员下线"),
-            ("call_online", "呼叫成员上线"),
-            ("set_busy", "设置成员忙闲状态"),
-            ("set_debug", "开关调试绕过模式"),
-            ("address", "读取或修改对用户的称呼（address.json）"),
-            ("get_members", "列全部成员卡（含在线/忙闲/控制面身份）"),
-            ("connect_member", "登记或断开成员连接状态"),
-            ("read_messages", "按 seq/limit/member 读取消息账本"),
-            ("list_tasks", "列出任务板"),
-            ("read_log", "读取事件日志"),
-            ("my_dirs", "我的产出目录：返回我今天的产出目录绝对路径（目录自动建好，直接拿去写文件）"),
-            ("pending_alerts", "待处理提示：判挂（等用户点\"我知道了\"）＋ 今天超时告知"),
-            ("read_alerts", "读告警历史（按天；缺省今天）"),
-            ("inbox_path", "返回收件目录路径"),
-            ("set_my_folder", "设置成员产出目录"),
-            ("open_folder", "返回目录路径（服务端不弹窗）"),
-            ("pick_folder", "目录选择占位接口"),
+        let obj = |props: Value, req: &[&str]| {
+            json!({
+                "type": "object",
+                "properties": props,
+                "required": req,
+            })
+        };
+        let empty = || obj(json!({}), &[]);
+        let specs: Vec<(&str, &str, Value)> = vec![
+            ("heartbeat", "续命心跳（只更新时间戳不叫模型）", obj(json!({
+                "memberId": { "type": "string", "description": "可选：成员 id（通常由外层 memberId 决定）" }
+            }), &[])),
+            ("register", "报到并更新成员卡与在线态", obj(json!({
+                "host": { "type": "string", "description": "可选：宿主端点 host:port" },
+                "sessionId": { "type": "string", "description": "可选：当前会话 id" }
+            }), &[])),
+            ("set_mcp_alive_ms", "设置 MCP 活动判在线的超时窗口（毫秒）", obj(json!({
+                "ms": { "type": "integer", "minimum": 100, "description": "在线超时毫秒数（仅 boss）" },
+                "mcpAliveMs": { "type": "integer", "minimum": 100, "description": "ms 的兼容别名" }
+            }), &[])),
+            ("open_account", "只发/更新成员卡（不伪造在线状态）", obj(json!({
+                "nick": { "type": "string", "description": "可选：显示昵称" },
+                "model": { "type": "string", "description": "可选：模型名" },
+                "host": { "type": "string", "description": "可选：宿主端点 host:port" }
+            }), &[])),
+            ("presence", "切换在线/离线状态", obj(json!({
+                "state": { "type": "string", "enum": ["online", "offline"], "description": "目标状态，默认 online" },
+                "presence": { "type": "string", "enum": ["online", "offline"], "description": "state 的兼容别名" }
+            }), &[])),
+            ("get_member", "查单个成员卡与状态", obj(json!({
+                "memberId": { "type": "string", "description": "可选：要查的成员 id，缺省为调用者本人" }
+            }), &[])),
+            ("list_members", "默认列全员与在线、忙闲状态。wakeMethods 表示配置的唤醒方式（plugin/email），不代表已送达", obj(json!({
+                "availableOnly": { "type": "boolean", "default": false, "description": "仅列在线且空闲的成员" },
+                "byMemberId": { "type": "string", "description": "可选：排除指定派发者" }
+            }), &[])),
+            ("next_task_id", "生成下一个主任务 id", empty()),
+            ("send_message", "发送一条信封消息（入账＋定向唤醒）", obj(json!({
+                "envelope": {
+                    "type": "object",
+                    "description": "完整信封对象（source 必须与调用者一致）",
+                    "properties": {
+                        "id": { "type": "string", "description": "全局唯一消息 id" },
+                        "source": { "type": "string", "description": "发送者成员 id" },
+                        "specversion": { "type": "string", "enum": ["1.0"], "description": "协议版本，固定 1.0" },
+                        "type": { "type": "string", "description": "消息类型，如 chat.message / task.assign / task.deliver / task.ack / task.status" },
+                        "to": { "type": "array", "items": { "type": "string" }, "description": "收件人 id 数组（或 [\"@all\"]）" },
+                        "time": { "type": "string", "description": "可选：RFC3339 时间戳" },
+                        "inreplyto": { "type": "string", "description": "可选：回复的原消息 id" },
+                        "data": { "type": "object", "description": "消息载荷（如 chat.message 为 {text}）" }
+                    },
+                    "required": ["id", "source", "specversion", "type", "to", "data"]
+                }
+            }), &["envelope"])),
+            ("reassign", "将子任务改派给另一成员", obj(json!({
+                "task": { "type": "string", "description": "子任务 id" },
+                "to": { "type": "string", "description": "新执行者成员 id" }
+            }), &["task", "to"])),
+            ("refuse", "拒绝/标记子任务无法完成", obj(json!({
+                "task": { "type": "string", "description": "子任务 id" },
+                "reason": { "type": "string", "description": "可选：拒绝原因" }
+            }), &["task"])),
+            ("over", "收口一个全部子任务已达终态的主任务", obj(json!({
+                "task": { "type": "string", "description": "主任务 id" }
+            }), &["task"])),
+            ("ack_refuse_dead", "确认无活人可接的拒绝", obj(json!({
+                "task": { "type": "string", "description": "子任务 id（仅 boss）" },
+                "subId": { "type": "string", "description": "task 的兼容别名" }
+            }), &[])),
+            ("kick_member", "踢成员下线", obj(json!({
+                "memberId": { "type": "string", "description": "目标成员 id（仅 boss）" },
+                "target": { "type": "string", "description": "memberId 的兼容别名" }
+            }), &[])),
+            ("call_online", "呼叫成员上线", obj(json!({
+                "memberId": { "type": "string", "description": "目标成员 id（仅 boss）" },
+                "target": { "type": "string", "description": "memberId 的兼容别名" }
+            }), &[])),
+            ("set_busy", "设置成员忙闲状态", obj(json!({
+                "memberId": { "type": "string", "description": "可选：目标成员 id（改他人仅限 boss）" },
+                "target": { "type": "string", "description": "memberId 的兼容别名" },
+                "busy": { "type": "boolean", "description": "true=忙碌，false=空闲" }
+            }), &[])),
+            ("set_debug", "开关调试绕过模式", obj(json!({
+                "on": { "type": "boolean", "description": "是否开启调试绕过（仅 boss）" },
+                "debug": { "type": "boolean", "description": "on 的兼容别名" },
+                "enabled": { "type": "boolean", "description": "on 的兼容别名" }
+            }), &[])),
+            ("address", "读取或修改对用户的称呼（address.json）", obj(json!({
+                "term": { "type": "string", "description": "可选：新称呼（1~16 字，修改仅限 boss；不传为读取）" }
+            }), &[])),
+            ("get_members", "列全部成员卡（含在线/忙闲/控制面身份）", empty()),
+            ("connect_member", "登记或断开成员连接状态", obj(json!({
+                "memberId": { "type": "string", "description": "可选：目标成员 id（改他人仅限 boss）" },
+                "target": { "type": "string", "description": "memberId 的兼容别名" },
+                "connected": { "type": "boolean", "description": "true=连接，false=断开（默认 true）" }
+            }), &[])),
+            ("read_messages", "按精确 seq/msgId 或范围 afterSeq/limit/member/date 读取消息账本", obj(json!({
+                "seq": { "type": "integer", "minimum": 1, "description": "精确查单条：按消息序号匹配（未命中返回空，不回退近期消息）" },
+                "msgId": { "type": "string", "description": "精确查单条：按消息 id 匹配；与 seq 同传时必须指向同一条消息" },
+                "afterSeq": { "type": "integer", "minimum": 0, "description": "范围增量拉取：只返回 seq > afterSeq 的消息（不是精确单条查询）" },
+                "sinceSeq": { "type": "integer", "minimum": 0, "description": "afterSeq 的兼容别名" },
+                "limit": { "type": "integer", "minimum": 1, "description": "范围查询时最多返回末尾条数（缺省 200）" },
+                "member": { "type": "string", "description": "范围查询时按发送者或收件人过滤" },
+                "date": { "type": "string", "description": "范围查询时按天过滤（YYYYMMDD）" }
+            }), &[])),
+            ("list_tasks", "列出任务板", empty()),
+            ("read_log", "读取事件日志", obj(json!({
+                "date": { "type": "string", "description": "可选：日期 YYYYMMDD，缺省今天" }
+            }), &[])),
+            ("my_dirs", "我的产出目录：返回我今天的产出目录绝对路径（目录自动建好，直接拿去写文件）", empty()),
+            ("pending_alerts", "待处理提示：判挂（等用户点\"我知道了\"）＋ 今天超时告知", empty()),
+            ("read_alerts", "读告警历史（按天；缺省今天）", obj(json!({
+                "date": { "type": "string", "description": "可选：日期 YYYYMMDD，缺省今天" }
+            }), &[])),
+            ("inbox_path", "返回收件目录路径", empty()),
+            ("set_my_folder", "设置成员产出目录", obj(json!({
+                "folder": { "type": "string", "description": "产出目录绝对路径" }
+            }), &["folder"])),
+            ("open_folder", "返回目录路径（服务端不弹窗）", obj(json!({
+                "path": { "type": "string", "description": "可选：目录路径" }
+            }), &[])),
+            ("pick_folder", "目录选择占位接口", empty()),
         ];
         specs
-            .iter()
-            .map(|(name, desc)| {
+            .into_iter()
+            .map(|(name, desc, schema)| {
                 json!({
                     "name": name,
                     "description": desc,
-                    "inputSchema": { "type": "object", "properties": {}, "required": [] }
+                    "inputSchema": schema
                 })
             })
             .collect()
@@ -884,7 +975,17 @@ impl OfficeBridge {
                 }
                 json!({ "ok": true, "data": { "memberId": member_id, "presence": want } })
             }
-            "get_members" => {
+            "get_members" | "list_members" => {
+                let compact = tool == "list_members";
+                if compact && args.get("availableOnly").is_some_and(|v| !v.is_boolean()) {
+                    return Ok(json!({"ok": false, "error": "availableOnly 必须是布尔值"}));
+                }
+                let available_only = compact && args["availableOnly"] == true;
+                let exclude = args.get("byMemberId").and_then(Value::as_str).unwrap_or("");
+                let wake = self.dot_wake.get_status();
+                let email: BTreeSet<&str> = wake["targets"].as_array().into_iter().flatten()
+                    .filter(|t| wake["enabled"] == true && t["configured"] == true)
+                    .filter_map(|t| t["id"].as_str()).collect();
                 let cards = self.dl.load_members();
                 let store = ControlStore::new(&self.dl.control_data_root);
                 let ctrl_agents = store.load_agents();
@@ -897,12 +998,26 @@ impl OfficeBridge {
                 }
                 let list: Vec<Value> = ids
                     .into_iter()
-                    .map(|id| {
+                    .filter_map(|id| {
                         let c = cards.get(&id);
                         let a = ctrl_agents.get(&id);
                         let online = self.is_online(&id);
                         let busy = self.state.lock().unwrap().busy.get(&id).copied().unwrap_or(false);
-                        json!({
+                        if (compact && id == exclude) || (available_only && (!online || busy)) {
+                            return None;
+                        }
+                        let mut methods = Vec::new();
+                        if !crate::wake::pick_host(&self.dl, &id).0.is_empty() {
+                            methods.push("plugin");
+                        }
+                        if email.contains(id.as_str()) {
+                            methods.push("email");
+                        }
+                        if compact {
+                            return Some(json!({"id": id, "online": online, "busy": busy, "wakeMethods": methods}));
+                        }
+                        Some(json!({
+                            "wakeMethods": methods,
                             "id": id,
                             "name": a.map(|x| if x.nick.is_empty() { x.id.as_str() } else { x.nick.as_str() }).or_else(|| c.map(|x| x.name.as_str())).unwrap_or(&id),
                             "nick": a.map(|x| x.nick.as_str()).or_else(|| c.map(|x| x.nick.as_str())).unwrap_or(""),
@@ -911,7 +1026,7 @@ impl OfficeBridge {
                             "online": online,
                             "busy": busy,
                             "connected": self.is_connected(&id),
-                        })
+                        }))
                     })
                     .collect();
                 json!({ "ok": true, "data": { "members": list } })
@@ -936,20 +1051,6 @@ impl OfficeBridge {
                         }
                     })
                 }
-            }
-            "list_members" => {
-                let cards = self.dl.load_members();
-                let store = ControlStore::new(&self.dl.control_data_root);
-                let mut ids: BTreeSet<String> = cards.keys().cloned().collect();
-                for k in store.load_agents().keys() {
-                    ids.insert(k.clone());
-                }
-                let avail: Vec<Value> = ids
-                    .into_iter()
-                    .filter(|id| self.is_online(id) && !self.state.lock().unwrap().busy.get(id).copied().unwrap_or(false))
-                    .map(|id| json!({ "id": id, "online": true, "busy": false }))
-                    .collect();
-                json!({ "ok": true, "data": { "members": avail } })
             }
             "next_task_id" => {
                 json!({ "ok": true, "data": { "taskId": self.dl.next_task_id() } })
@@ -1307,6 +1408,90 @@ impl OfficeBridge {
                 json!({ "ok": true, "data": { "memberId": target, "connected": on } })
             }
             "read_messages" => {
+                // 2026-12-20（UC-MCP-design-v1）：支持按 seq / msgId 精确查询单条消息。
+                // 同传 seq + msgId 时必须指向同一条；未命中绝不回退到近期消息。
+                let has_seq = args.get("seq").map(|v| !v.is_null()).unwrap_or(false);
+                let has_msg_id = args.get("msgId").map(|v| !v.is_null()).unwrap_or(false);
+                if has_seq || has_msg_id {
+                    let seq_want = if has_seq {
+                        match args.get("seq").and_then(|v| v.as_u64()).filter(|&n| n >= 1) {
+                            Some(n) => Some(n),
+                            None => {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "code": "bad-args",
+                                    "field": "seq",
+                                    "error": "seq 必须是大于等于 1 的整数",
+                                    "notify": "seq 参数不合法",
+                                }));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let msg_id_want = if has_msg_id {
+                        match args
+                            .get("msgId")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(s) => Some(s.to_string()),
+                            None => {
+                                return Ok(json!({
+                                    "ok": false,
+                                    "code": "bad-args",
+                                    "field": "msgId",
+                                    "error": "msgId 必须是非空字符串",
+                                    "notify": "msgId 参数不合法",
+                                }));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let all = self.dl.read_messages();
+                    let seq_hit = seq_want.and_then(|s| {
+                        all.iter()
+                            .find(|m| m.get("seq").and_then(|v| v.as_u64()) == Some(s))
+                            .cloned()
+                    });
+                    let id_hit = msg_id_want.as_deref().and_then(|id| {
+                        all.iter()
+                            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(id))
+                            .cloned()
+                    });
+                    let (items, mismatch) = match (seq_want, msg_id_want.as_deref()) {
+                        (Some(_), Some(id)) => {
+                            if let Some(m) = seq_hit.as_ref() {
+                                if m.get("id").and_then(|v| v.as_str()) == Some(id) {
+                                    (vec![m.clone()], false)
+                                } else {
+                                    (Vec::new(), true)
+                                }
+                            } else if id_hit.is_some() {
+                                (Vec::new(), true)
+                            } else {
+                                (Vec::new(), false)
+                            }
+                        }
+                        (Some(_), None) => (seq_hit.into_iter().collect(), false),
+                        (None, Some(_)) => (id_hit.into_iter().collect(), false),
+                        (None, None) => (Vec::new(), false),
+                    };
+                    let count = items.len();
+                    let found = count > 0;
+                    let mut data = json!({
+                        "count": count,
+                        "messages": items,
+                        "found": found,
+                        "exact": true,
+                    });
+                    if mismatch {
+                        data["mismatch"] = json!(true);
+                    }
+                    return Ok(json!({ "ok": true, "data": data }));
+                }
                 // ⚠️ 2026-12-06 修（复审发现，缺陷 D7）：旧 Node `bridge.js:2123-2148` 的口径是：
                 //    · 参数 `date`（YYYYMMDD，缺省全部）/**`member`**/`limit`（缺省 **200**）；
                 //    · `limit` **没有硬上限** —— 这里原来 `.min(500)`，界面翻历史时

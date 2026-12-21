@@ -19,7 +19,13 @@ import numpy as np
 
 
 class AddresseeEngine:
-    """常驻 MiniRBT v11（CPU int8）受话人分类引擎。"""
+    """常驻 MiniRBT v11/v12（CPU int8）受话人分类引擎。
+
+    v12 模块 B（P0）开关：环境变量 GARDEN_ADDRESSEE_V12=1 才启用
+      - 句首动态纠偏（name_normalizer: 英文缩写合并 / 口语音译 / 中文同音纠偏）；
+      - 成员多称呼 aliases（对 displayName+aliases 分别打分，同一 id 取最高分；重名跨全部称呼判定）；
+      - 未开开关时行为与 v11 完全一致（正式运行不受影响）。
+    """
 
     def __init__(self, model_dir: str, threads: int = 4, log=None):
         self.model_dir = os.path.abspath(model_dir)
@@ -33,7 +39,18 @@ class AddresseeEngine:
         self.threshold = 0.94
         self.max_len = 64
         self.max_chars = 16
+        # 2026-12-21 正式切版：v12 路径默认启用（name_normalizer 纠偏 + aliases 多称呼）；
+        # 仍保留 GARDEN_ADDRESSEE_V12=0 作为显式关闭开关。
+        self.v12_enabled = str(os.environ.get("GARDEN_ADDRESSEE_V12", "1")).strip().lower() in ("1", "true", "yes", "on")
+        self._norm = None
         self._load()
+        if self.v12_enabled:
+            try:
+                import name_normalizer as _nn
+                self._norm = _nn
+            except Exception as e:  # noqa: BLE001
+                self.v12_enabled = False
+                self.log(f"name_normalizer 不可用，v12 纠偏关闭：{e}")
 
     def _load(self):
         t0 = time.time()
@@ -118,7 +135,7 @@ class AddresseeEngine:
 
         text = str(req.get("text") or "").strip()
         raw_members = req.get("members") or []
-        members: list[dict[str, str]] = []
+        members: list[dict] = []
         seen_ids: set[str] = set()
         for m in raw_members:
             if not isinstance(m, dict):
@@ -128,7 +145,14 @@ class AddresseeEngine:
                 continue
             seen_ids.add(mid)
             dname = str(m.get("displayName") or m.get("name") or m.get("nick") or mid).strip() or mid
-            members.append({"id": mid, "displayName": dname})
+            aliases = []
+            raw_aliases = m.get("aliases")
+            if isinstance(raw_aliases, list):
+                for a in raw_aliases:
+                    a = str(a or "").strip()
+                    if a and a != dname and a not in aliases:
+                        aliases.append(a)
+            members.append({"id": mid, "displayName": dname, "aliases": aliases})
 
         audible_raw = req.get("audible")
         audible_list = (
@@ -146,6 +170,9 @@ class AddresseeEngine:
             }
 
         prefix = text[: self.max_chars]
+        if self.v12_enabled and self._norm is not None:
+            return self._resolve_v12(text, prefix, members, audible_list, t0)
+
         # 严格对齐 minirbt_addressee_v11/addr_engine.py：输入对顺序为 (text[:16], candidate)。
         pairs = [(prefix, m["displayName"]) for m in members]
         probs = self._score_pairs(pairs)
@@ -179,4 +206,57 @@ class AddresseeEngine:
             "scores": scores,
             "ms": elapsed_ms,
             "reason": reason,
+        }
+
+    def _resolve_v12(self, text, prefix, members, audible_list, t0):
+        """v12 模块 B：句首动态纠偏 + aliases 多称呼打分（同一 id 取最高分）。"""
+        norm = self._norm.normalize_prefix(text, members, self.max_chars)
+        nprefix = norm.get("normalized_prefix") or prefix
+        # 对每个成员的全部称呼（displayName + aliases）打分，取该 id 的最高分
+        pairs = []
+        owner = []  # 每对对应的 member id 与称呼
+        for m in members:
+            names = [m["displayName"]] + list(m.get("aliases") or [])
+            for nm in names:
+                pairs.append((nprefix, nm))
+                owner.append((m["id"], nm))
+        probs = self._score_pairs(pairs) if pairs else []
+        best = {}  # id -> (score, name)
+        for (mid, nm), p in zip(owner, probs):
+            cur = best.get(mid)
+            if cur is None or p > cur[0]:
+                best[mid] = (p, nm)
+        scores = {m["id"]: round(best.get(m["id"], (0.0, ""))[0], 4) for m in members}
+        # 重名跨全部称呼判定：任一称呼归属多个不同 id 时该称呼不触发
+        name_owner: dict[str, set] = {}
+        for m in members:
+            for nm in [m["displayName"]] + list(m.get("aliases") or []):
+                name_owner.setdefault(nm.casefold(), set()).add(m["id"])
+        allowed = set(audible_list) if audible_list is not None else None
+        raw_hits = [m for m in members if best.get(m["id"], (0.0, ""))[0] >= self.threshold]
+        dup_hits, unique_hits = [], []
+        for m in raw_hits:
+            _, hit_name = best[m["id"]]
+            if len(name_owner.get(hit_name.casefold(), set())) > 1:
+                dup_hits.append(m["id"])
+            else:
+                unique_hits.append(m["id"])
+        targets = [mid for mid in unique_hits if allowed is None or mid in allowed]
+        tag = "minirbt_v12"
+        if targets:
+            reason = f"{tag}:direct({','.join(targets)})"
+        elif dup_hits:
+            reason = f"{tag}:duplicate_name({','.join(dup_hits)})"
+        elif unique_hits:
+            reason = f"{tag}:inaudible({','.join(unique_hits)})"
+        else:
+            reason = f"{tag}:empty"
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        return {
+            "targets": targets,
+            "scores": scores,
+            "ms": elapsed_ms,
+            "reason": reason,
+            "normalizedPrefix": nprefix,
+            "normalizedChanges": norm.get("changes") or [],
         }

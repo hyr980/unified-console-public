@@ -4,6 +4,10 @@
 
 ## 未发布
 
+- 办公室与记忆库 MCP 新增高频快捷动作：`office_call` 支持 `send` / `reply` / `read`，`memory_call` 支持 `resume` / `remember` / `recall`，减少日常读写与续接交接的调用轮次。
+- 记忆库 `scoped-recall` 改为两段式查询：先按活跃状态、工作区规范键（兼容中文路径、斜杠与大小写）及可见性/本人身份初筛，再按命中 ID 分片取正文，杜绝全库正文扫描；数据库查询与行解码异常显式返回错误，不再吞为空结果。
+- `memory_call(tool="resume", args={includeBody: true})` 增加严格的 `id` 与 `version` 存在性及类型校验，防止旧摘要与新正文错拼；补齐办公室与记忆库快捷工具隔离集成测试。
+
 <a id="0.1.6"></a>
 
 ## 0.1.6 · 2026-12-19
