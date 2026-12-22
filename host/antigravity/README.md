@@ -15,6 +15,10 @@
 - `cli.mjs`：主动查询状态、队列与手动确认辅助命令。
 - `install.mjs`：一键安装/切换 `hostproof`（19396/19399/19398）或 `prod`（19395/8787/19391）配置到 `~/.gemini/config/plugins/unified-console`。
 
+## 后台记忆维护交接（2026-12-23）
+
+宿主不再实现自动收尾提醒或维护派送。原话增量采集由 `transcriptIngestEnabled`（默认 false，需明确开启）控制，独立于生命周期钩子；所有办公室、情绪与明确交接操作照常运行。旧收尾配置不再生效。
+
 ## 宿主能力边界（Antigravity 2.0）
 
 - **统一 MCP**：使用 Rust 的 `console-mcp.exe`，安装前先编译后端。

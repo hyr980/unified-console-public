@@ -10,5 +10,6 @@
   "callbackPort": 19393,
   "verifyWaitMs": 6000,
   "queueTimeoutMs": 20000,
-  "knownSessions": []
+  "knownSessions": [],
+  "transcriptIngestEnabled": false
 }

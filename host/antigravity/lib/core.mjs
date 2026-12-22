@@ -3,13 +3,7 @@ import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unli
 import http from 'node:http'
 import { join } from 'node:path'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText, renderMoodInjection, stableMoodText, MOOD_CLEARED } from '../../../shared/emotion.mjs'
-import { addressTemplate } from '../../../shared/address.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
-import {
-  DEFAULT_IDLE_WRAPUP_EXCLUDES,
-  idleWrapupPromptText,
-  isIdleWrapupExcluded,
-} from '../../plugin/lib/reminder.js'
 import { collectAntigravityWorkspaces } from './workspaces.mjs'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
 import { nudgeSession } from './nudge.mjs'
@@ -130,7 +124,7 @@ export async function probeCallbackHost(cfg, hostPort) {
  * Returns '' if no verified matching callback endpoint is listening so hooks never overwrite fallback ports.
  */
 export async function resolveEffectiveHostPort(cfg) {
-  const { runtimeFile, turnsFile } = statePaths(cfg)
+  const { runtimeFile } = statePaths(cfg)
 
   function pushWorkspacesToConsole() {
     try {
@@ -145,53 +139,6 @@ export async function resolveEffectiveHostPort(cfg) {
     }
   }
 
-  function startIdleWrapupTimer() {
-    if (cfg.idleWrapupEnabled === false) return null
-    const idleMs = Math.max(60_000, Number(cfg.idleWrapupMs) || (5 * 60 * 1000))
-    const scanMs = Math.max(10_000, Number(cfg.idleWrapupScanMs) || 30_000)
-    const excludes = Array.isArray(cfg.idleWrapupExcludeWorkspaces)
-      ? cfg.idleWrapupExcludeWorkspaces
-      : DEFAULT_IDLE_WRAPUP_EXCLUDES
-    const timer = setInterval(async () => {
-      try {
-        const state = readJson(turnsFile, defaultTurnsState())
-        const sessions = state && state.sessions ? state.sessions : {}
-        const now = Date.now()
-        for (const [sid, row] of Object.entries(sessions)) {
-          const idle = row && row.idleWrapup
-          if (!idle || !idle.dirty || idle.triggered || idle.inIdleTurn || row.activeTurn) continue
-          if (!idle.lastActiveAt || now - idle.lastActiveAt < idleMs) continue
-          const ws = idle.workspace || row.workspace || ''
-          if (isIdleWrapupExcluded(ws, excludes)) {
-            await updateTurnSession(cfg, sid, (r) => {
-              if (r.idleWrapup) { r.idleWrapup.dirty = false; r.idleWrapup.triggered = true }
-            })
-            continue
-          }
-          // 原子锁定单次触发状态，避免重入或重复唤醒
-          const claimed = await updateTurnSession(cfg, sid, (r) => {
-            if (!r.idleWrapup || !r.idleWrapup.dirty || r.idleWrapup.triggered || r.idleWrapup.inIdleTurn) return false
-            r.idleWrapup.dirty = false
-            r.idleWrapup.triggered = true
-            r.idleWrapup.inIdleTurn = true
-            return true
-          })
-          if (!claimed) continue
-          const res = await nudgeSession(cfg, sid, idleWrapupPromptText(), { timeoutMs: 15000 })
-          logDiag(cfg, res.ok ? 'idle-wrapup-sent' : 'idle-wrapup-failed', {
-            sessionId: sid, workspace: ws || null, ok: res.ok, error: res.error || null,
-          })
-          if (!res.ok) {
-            await updateTurnSession(cfg, sid, (r) => {
-              if (r.idleWrapup) r.idleWrapup.inIdleTurn = false
-            })
-          }
-        }
-      } catch { /* 空闲扫描异常不影响主唤醒服务 */ }
-    }, scanMs)
-    if (typeof timer.unref === 'function') timer.unref()
-    return timer
-  }
   const rt = readJson(runtimeFile, null)
   if (rt && rt.hostPort && isSameInstanceState(cfg, rt)) {
     if (await probeCallbackHost(cfg, rt.hostPort)) return rt.hostPort
@@ -431,21 +378,9 @@ export function isSessionActiveTurn(cfg, sessionId) {
 
 export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolName = '', toolInput = null, workspace = '', cwd = '' }) {
   if (!sessionId) return { ok: false }
-  const inputObj = toolInput && typeof toolInput === 'object' ? toolInput : {}
-  const innerName = String(inputObj.ToolName || inputObj.toolName || '')
-  const innerArgs = inputObj.Arguments && typeof inputObj.Arguments === 'object'
-    ? inputObj.Arguments
-    : (inputObj.arguments && typeof inputObj.arguments === 'object' ? inputObj.arguments : inputObj)
-  const name = `${toolName || ''} ${innerName}`.toLowerCase()
-  const isPoolWrite = name.includes('pool_write')
-  const isMemWrite = name.includes('memory_write')
-  const domain = String(innerArgs?.domain || inputObj?.domain || '').toLowerCase()
-  const isHandover = isMemWrite && domain === 'handover'
-  const isMemory = isPoolWrite || (isMemWrite && !isHandover)
-
   return updateTurnSession(cfg, sessionId, (row) => {
     if (!row.acc || !row.acc.startedAt) {
-      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), wroteMemory: false, wroteHandover: false, toolEvents: [] }
+      row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: Date.now(), toolEvents: [] }
     }
     const rawStep = Number(stepIdx) || 0
     if (rawStep > 0) {
@@ -460,112 +395,9 @@ export async function recordToolResult(cfg, { sessionId, stepIdx, isError, toolN
     if (row.acc.toolEvents.length < 32) {
       row.acc.toolEvents.push(buildToolCheckEvent({ toolName, toolInput, isError, workspace: workspace || row.workspace || '', cwd: cwd || workspace || row.workspace || '' }))
     }
-    if (isMemory) row.acc.wroteMemory = true
-    if (isHandover) row.acc.wroteHandover = true
     row.activeTurn = true
     row.activeUpdatedAt = Date.now()
     return { ...row.acc }
-  })
-}
-
-export function wrapupReminderText(code) {
-  if (code === 'handover') return addressTemplate('（收尾提醒｜必须自觉执行、不要问{user}：交接已写完，手头事结束后请自行判断并用 `pool_write`（填 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）补一句可复用结论进竞争档；确实没有才跳过）')
-  if (code === 'rounds') return addressTemplate('（收尾提醒｜必须自觉执行、不要问{user}：这一段干了不少活，处理完当前事后请自行判断并用 `pool_write`（填 workspace、kind: rule|pitfall|fact|todo|work|said、简短 body）记入可复用结论/踩坑/待办，不记流水账；确实没有才跳过）')
-  return ''
-}
-
-export async function consumeWrapupReminder(cfg, sessionId) {
-  if (!cfg.wrapupEnabled || !sessionId) return ''
-  return updateTurnSession(cfg, sessionId, (row) => {
-    const code = row.wrapupPending || null
-    row.wrapupPending = null
-    return wrapupReminderText(code)
-  })
-}
-
-export async function evaluateWrapupReminder(cfg, { sessionId, acc = null, workspace = '', now = Date.now() } = {}) {
-  if (!cfg.wrapupEnabled || !sessionId) return { remind: false, reason: 'disabled-or-no-session' }
-  return updateTurnSession(cfg, sessionId, (row) => {
-    row.wrapupPending = null
-    if (workspace) row.workspace = workspace
-    // 如果本轮正是 5 分钟空闲自动收尾唤醒本身，直接锁定，绝不再武装（除非用户重新发消息）
-    if (row.idleWrapup && row.idleWrapup.inIdleTurn) {
-      row.idleWrapup = {
-        ...row.idleWrapup,
-        inIdleTurn: false,
-        dirty: false,
-        triggered: true,
-        lastActiveAt: now,
-      }
-      return { remind: false, code: null, reason: 'idle-wrapup-settled' }
-    }
-    const round = acc || (row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null)
-    if (!row.wrapupGate) row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: 0, remindedKey: '' }
-    const g = {
-      workedSinceRemind: Number(row.wrapupGate.workedSinceRemind) || 0,
-      lastRemindAt: Number(row.wrapupGate.lastRemindAt) || 0,
-      remindedKey: String(row.wrapupGate.remindedKey || ''),
-    }
-    const armIdle = (settled) => {
-      row.idleWrapup = {
-        workspace: workspace || row.workspace || row.idleWrapup?.workspace || '',
-        lastActiveAt: now,
-        dirty: !settled,
-        triggered: Boolean(settled),
-        inIdleTurn: false,
-      }
-    }
-    if (!round || !(round.toolCalls > 0)) {
-      armIdle(false)
-      return { remind: false, code: null, reason: 'no-tool-calls' }
-    }
-    const roundKey = `${round.startedAt}:${round.toolCalls}:${round.toolFails}`
-    if (g.remindedKey && g.remindedKey === roundKey) {
-      return { remind: false, code: null, reason: 'already-reminded' }
-    }
-    if (cfg.wrapupForceOnHandover && round.wroteHandover && !round.wroteMemory) {
-      row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: now, remindedKey: roundKey }
-      armIdle(true)
-      return {
-        remind: true,
-        immediate: true,
-        code: 'handover',
-        reason: '写了交接，该补一句进竞争档的结论',
-        message: wrapupReminderText('handover'),
-      }
-    }
-    if (round.wroteMemory) {
-      armIdle(true)
-      return { remind: false, code: null, reason: 'already-wrote-memory' }
-    }
-    const worked = g.workedSinceRemind + 1
-    const every = Math.max(1, Number(cfg.wrapupEvery) || 3)
-    if (worked < every) {
-      row.wrapupGate = { ...g, workedSinceRemind: worked }
-      armIdle(false)
-      return { remind: false, code: null, reason: `worked ${worked}/${every}` }
-    }
-    const cooldownMs = Math.max(0, Number(cfg.wrapupCooldownMin) || 0) * 60000
-    if (g.lastRemindAt && now - g.lastRemindAt < cooldownMs) {
-      row.wrapupGate = { ...g, workedSinceRemind: worked }
-      armIdle(false)
-      return { remind: false, code: null, reason: 'cooldown' }
-    }
-    const minTools = Math.max(1, Number(cfg.wrapupMinTools) || 3)
-    if (round.toolCalls < minTools) {
-      row.wrapupGate = { ...g, workedSinceRemind: worked }
-      armIdle(false)
-      return { remind: false, code: null, reason: `toolCalls ${round.toolCalls} < ${minTools}` }
-    }
-    row.wrapupGate = { workedSinceRemind: 0, lastRemindAt: now, remindedKey: roundKey }
-    row.wrapupPending = 'rounds'
-    armIdle(false)
-    return {
-      remind: true,
-      code: 'rounds',
-      reason: `worked ${worked}, toolCalls ${round.toolCalls}`,
-      message: wrapupReminderText('rounds'),
-    }
   })
 }
 
@@ -620,7 +452,7 @@ export async function flushEmotionRound(cfg, { sessionId, executionKey, workspac
     if (Array.isArray(row.flushedTurns) && row.flushedTurns.includes(dedupeKey)) {
       return { duplicate: true, acc: null, userText: '' }
     }
-    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, wroteMemory: false, wroteHandover: false, toolEvents: [] }
+    row.acc = { steps: 0, toolCalls: 0, toolFails: 0, startedAt: 0, toolEvents: [] }
     if (Number(row.lastSeenStepIdx) > 0) {
       row.roundBaseStep = Number(row.lastSeenStepIdx)
     }
@@ -2015,7 +1847,7 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
   const runtime = { hostPort: '' }
   const handler = createCallbackHandler(cfg, runtime)
   const server = http.createServer(handler)
-  const { runtimeFile, turnsFile } = statePaths(cfg)
+  const { runtimeFile } = statePaths(cfg)
 
   function pushWorkspacesToConsole() {
     try {
@@ -2030,53 +1862,6 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
     }
   }
 
-  function startIdleWrapupTimer() {
-    if (cfg.idleWrapupEnabled === false) return null
-    const idleMs = Math.max(60_000, Number(cfg.idleWrapupMs) || (5 * 60 * 1000))
-    const scanMs = Math.max(10_000, Number(cfg.idleWrapupScanMs) || 30_000)
-    const excludes = Array.isArray(cfg.idleWrapupExcludeWorkspaces)
-      ? cfg.idleWrapupExcludeWorkspaces
-      : DEFAULT_IDLE_WRAPUP_EXCLUDES
-    const timer = setInterval(async () => {
-      try {
-        const state = readJson(turnsFile, defaultTurnsState())
-        const sessions = state && state.sessions ? state.sessions : {}
-        const now = Date.now()
-        for (const [sid, row] of Object.entries(sessions)) {
-          const idle = row && row.idleWrapup
-          if (!idle || !idle.dirty || idle.triggered || idle.inIdleTurn || row.activeTurn) continue
-          if (!idle.lastActiveAt || now - idle.lastActiveAt < idleMs) continue
-          const ws = idle.workspace || row.workspace || ''
-          if (isIdleWrapupExcluded(ws, excludes)) {
-            await updateTurnSession(cfg, sid, (r) => {
-              if (r.idleWrapup) { r.idleWrapup.dirty = false; r.idleWrapup.triggered = true }
-            })
-            continue
-          }
-          // 原子锁定单次触发状态，避免重入或重复唤醒
-          const claimed = await updateTurnSession(cfg, sid, (r) => {
-            if (!r.idleWrapup || !r.idleWrapup.dirty || r.idleWrapup.triggered || r.idleWrapup.inIdleTurn) return false
-            r.idleWrapup.dirty = false
-            r.idleWrapup.triggered = true
-            r.idleWrapup.inIdleTurn = true
-            return true
-          })
-          if (!claimed) continue
-          const res = await nudgeSession(cfg, sid, idleWrapupPromptText(), { timeoutMs: 15000 })
-          logDiag(cfg, res.ok ? 'idle-wrapup-sent' : 'idle-wrapup-failed', {
-            sessionId: sid, workspace: ws || null, ok: res.ok, error: res.error || null,
-          })
-          if (!res.ok) {
-            await updateTurnSession(cfg, sid, (r) => {
-              if (r.idleWrapup) r.idleWrapup.inIdleTurn = false
-            })
-          }
-        }
-      } catch { /* 空闲扫描异常不影响主唤醒服务 */ }
-    }, scanMs)
-    if (typeof timer.unref === 'function') timer.unref()
-    return timer
-  }
 
   function saveRuntime(hostPort) {
     writeJsonAtomic(runtimeFile, {
@@ -2119,7 +1904,6 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
           pushWorkspacesToConsole()
           const wsTimer = setInterval(() => { pushWorkspacesToConsole() }, 60_000)
           if (typeof wsTimer.unref === 'function') wsTimer.unref()
-          const idleTimer = startIdleWrapupTimer()
           logDiag(cfg, 'callback-listening-fallback', { requested, hostPort: runtime.hostPort, scopeHash: cfg.scopeHash })
           resolve({
             server: fallback,
@@ -2127,7 +1911,6 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
             hostPort: runtime.hostPort,
             close: () => new Promise((done) => {
               clearInterval(wsTimer)
-              if (idleTimer) clearInterval(idleTimer)
               clearRuntimeIfOwned()
               fallback.close(() => done())
             }),
@@ -2146,7 +1929,6 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
       pushWorkspacesToConsole()
       const wsTimer = setInterval(() => { pushWorkspacesToConsole() }, 60_000)
       if (typeof wsTimer.unref === 'function') wsTimer.unref()
-      const idleTimer = startIdleWrapupTimer()
       logDiag(cfg, 'callback-listening', { hostPort: runtime.hostPort, scopeHash: cfg.scopeHash })
       resolve({
         server,
@@ -2154,7 +1936,6 @@ export async function startCallbackServer(cfg, { port = cfg.callbackPort } = {})
         hostPort: runtime.hostPort,
         close: () => new Promise((done) => {
           clearInterval(wsTimer)
-          if (idleTimer) clearInterval(idleTimer)
           clearRuntimeIfOwned()
           server.close(() => done())
         }),

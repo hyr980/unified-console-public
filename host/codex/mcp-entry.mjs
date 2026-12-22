@@ -27,11 +27,31 @@ import { queueDbPath } from './lib/codex-queue.mjs'
 import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
 import { attachDesktopWake } from './lib/desktop-wake.mjs'
+import { createCodexTranscriptCollector } from './lib/transcript-collector.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
 
 const cfg = loadConfig()
+
+// 2026-12-23（fish）：对话记忆升级第二阶段——Codex 会话增量白名单采集（默认关，可配置开启）。
+// 只读 state_5.sqlite + rollout jsonl；失败不影响 MCP 主链路。
+let codexTranscriptCollector = null
+if (process.env.CONSOLE_CODEX_TRANSCRIPT_INGEST === '1' || cfg.transcriptIngestEnabled === true) {
+  try {
+    codexTranscriptCollector = createCodexTranscriptCollector({
+      agentId: cfg.agentId,
+      memoryUrl: cfg.memoryUrl || `http://${cfg.consoleHost}:${cfg.memoryPort}`,
+      codexHome: cfg.codexHome,
+      stateFile: process.env.CONSOLE_CODEX_TRANSCRIPT_STATE || resolve(cfg.stateDir, 'transcript-collector-state.json'),
+      scanMs: Number(process.env.CONSOLE_CODEX_TRANSCRIPT_SCAN_MS) || 30000,
+      warn: (m, e) => process.stderr.write(`[codex-mcp-entry] transcript collector: ${m} ${String(e || '')}\n`),
+    })
+    codexTranscriptCollector.start()
+  } catch (e) {
+    process.stderr.write('[codex-mcp-entry] transcript collector 启动失败（不影响 MCP）：' + String(e?.message || e) + '\n')
+  }
+}
 
 /**
  * 报到：把「我是谁、用什么模型、门牌号」告诉控制面。
@@ -114,6 +134,7 @@ let shuttingDown = false
 function shutdown(code = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  try { codexTranscriptCollector?.stop() } catch { /* ignore */ }
   void detachWake?.()
   try { child.stdin.end() } catch { /* ignore */ }
   try { child.kill() } catch { /* ignore */ }

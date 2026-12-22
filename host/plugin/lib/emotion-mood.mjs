@@ -4,7 +4,7 @@
  * 从 `host/plugin/lib/index.js` 拆出，保持行为与诊断字段完全一致。
  */
 
-import { sessionKeyOf } from './reminder.js'
+import { sessionKeyOf } from './session-utils.mjs'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection } from '../../../shared/emotion.mjs'
 
 export function createEmotionMood({
@@ -316,7 +316,7 @@ export function createEmotionMood({
     //    ⇒ 这时候报，后端 `latestRound()` 一定能读到闭合的那一轮。
     //
     // ⚠️ payload 形状跟 `tools/result` 不一样（是 `{ agent, turn, signal }`），
-    //    所以会话 id 要过 `sessionKeyOf`（它把四种形态全吃，见 reminder.js）。
+    //    所以会话 id 要过 `sessionKeyOf`（它把四种形态全吃，见 session-utils.mjs）。
     //
     // ⚠️ 这里**同步**清定时器再报：不清的话兜底那条会在几秒后再报一次同样的累计，
     //    而后端已经见过这一轮 ⇒ 同一轮记两遍。

@@ -2358,15 +2358,6 @@ export async function saveMemoryLifecycleConfig(
   };
 }
 
-export async function saveClosingReminder(enabled: boolean): Promise<{ ok: boolean }> {
-  const res = await requestBackend('memory', '/remind', {
-    method: 'POST',
-    body: { enabled },
-    withInternalToken: true,
-  });
-  return { ok: res.ok };
-}
-
 // ── Media (Bili + Douyin) API ────────────────────────────────────────────────
 
 export async function fetchMediaState(): Promise<{ live: boolean; media: Partial<MediaState> }> {
@@ -4060,7 +4051,6 @@ export const INITIAL_SETTINGS: AppSettings = {
   address: '用户',
   theme: 'dark',
   minimizeToTray: true,
-  closingReminder: true,
   debugMode: false,
   ports: {
     control: 19395,

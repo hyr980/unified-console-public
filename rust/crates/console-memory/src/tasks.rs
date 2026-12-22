@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 /// Compiled-in generic maintenance prompts (Git source of truth, host-agnostic).
 pub const BUILTIN_MAINT_DIGEST_PROMPT: &str = include_str!("../../../../prompts/maint-digest.md");
 pub const BUILTIN_MAINT_DREAM_PROMPT: &str = include_str!("../../../../prompts/maint-dream.md");
+pub const BUILTIN_MAINT_EXTRACT_PROMPT: &str = include_str!("../../../../prompts/maint-extract.md");
 
 /// Ensure the generic maintenance scratch/staging directory exists under `<dataRoot>/maintenance`.
 pub fn ensure_maintenance_dir(data_root: &Path) -> PathBuf {
@@ -26,6 +27,52 @@ pub fn ensure_maintenance_dir(data_root: &Path) -> PathBuf {
 }
 
 /// Render the host-agnostic maintenance task prompt for any agent/host.
+// Deployment opt-in: absent file keeps loopback development compatibility.
+// A present but unreadable/malformed file MUST NOT fall back to compatibility.
+pub struct MaintenanceAuth {
+    pub agent_id: String,
+    pub token: String,
+}
+
+pub fn maintenance_auth(data_root: &Path) -> Result<Option<MaintenanceAuth>, ()> {
+    let path = data_root.join("maintenance-auth.json");
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink is not an absent policy.
+            return match std::fs::symlink_metadata(&path) {
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(()),
+            };
+        },
+        Err(_) => return Err(()),
+    };
+    let v: Value = serde_json::from_slice(&raw).map_err(|_| ())?;
+    let id = v.get("agentId").and_then(Value::as_str).ok_or(())?;
+    let token = v.get("token").and_then(Value::as_str).ok_or(())?;
+    if !console_shared::identity::is_valid_agent_id(id) || token.len() < 32
+        || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(());
+    }
+    Ok(Some(MaintenanceAuth { agent_id: id.to_owned(), token: token.to_owned() }))
+}
+
+/// Maintenance does not gain a bypass over private memory. Explicit private
+/// legacy rows without an agent key use their author as the fallback owner.
+pub fn maintenance_scope_visible(scope: &str, agent: &str, author: &str, owner: &str) -> bool {
+    if scope == "user-global" { return true; }
+    if !agent.is_empty() { return agent == owner; }
+    if scope == "agent-private" { return !author.is_empty() && author == owner; }
+    true
+}
+
+pub fn maintenance_item_visible(db: &Connection, id: i64, owner: &str) -> bool {
+    db.query_row(
+        "SELECT COALESCE(scope,'user-global'),COALESCE(agent_key,''),COALESCE(author_id,'') FROM items WHERE id=? AND domain='memory' AND status='active'",
+        params![id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)),
+    ).ok().is_some_and(|(scope,agent,author)| maintenance_scope_visible(&scope,&agent,&author,owner))
+}
+
 pub fn render_task_prompt(
     kind: &str,
     task_id: &str,
@@ -34,11 +81,10 @@ pub fn render_task_prompt(
     agent_id: &str,
     data_root: &Path,
 ) -> Value {
-    let is_dream = kind == "dream";
-    let (raw, source) = if is_dream {
-        (BUILTIN_MAINT_DREAM_PROMPT.trim(), "prompts/maint-dream.md")
-    } else {
-        (BUILTIN_MAINT_DIGEST_PROMPT.trim(), "prompts/maint-digest.md")
+    let (raw, source) = match kind {
+        "dream" => (BUILTIN_MAINT_DREAM_PROMPT.trim(), "prompts/maint-dream.md"),
+        "extract" => (BUILTIN_MAINT_EXTRACT_PROMPT.trim(), "prompts/maint-extract.md"),
+        _ => (BUILTIN_MAINT_DIGEST_PROMPT.trim(), "prompts/maint-digest.md"),
     };
     let maint_dir = ensure_maintenance_dir(data_root);
     let filled = raw
@@ -68,6 +114,7 @@ pub const DEFAULT_NOTIFY_LEASE_MS: i64 = 120 * 1000;
 fn lease_ms_for_kind(kind: &str) -> i64 {
     match kind {
         "dream" => 30 * 60 * 1000,
+        "extract" => 30 * 60 * 1000,
         "digest" => 120 * 60 * 1000,
         _ => 15 * 60 * 1000,
     }
@@ -419,16 +466,17 @@ fn apply_to_db(
         let version = item.get("version").and_then(Value::as_i64).or(*candidate_ver)
             .ok_or_else(|| invalid("请带上刚读到的候选 version"))?;
         let row = db.query_row(
-            "SELECT status,version,COALESCE(scope,'user-global'),COALESCE(workspace_key,''),COALESCE(agent_key,''),COALESCE(origin,'') FROM items WHERE id=? AND domain='memory'",
+            "SELECT status,version,COALESCE(scope,'user-global'),COALESCE(workspace_key,''),COALESCE(agent_key,''),COALESCE(origin,''),source_space FROM items WHERE id=? AND domain='memory'",
             params![iid],
-            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?)),
+            |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?)),
         ).map_err(|e| if matches!(e,rusqlite::Error::QueryReturnedNoRows) {
             ("stale",format!("候选 #{iid} 已不存在"))
         } else { sql_error(e) })?;
         if row.1 != version || row.0 != "active" {
             return Err(("stale",format!("候选 #{iid} 已变化，请重读后再判断")));
         }
-        Ok((iid,row.1,row.2,row.3,row.4,row.5))
+        if !maintenance_item_visible(db, iid, owner) { return Err(invalid("候选不在维护者可见范围")); }
+        Ok((iid,row.1,row.2,row.3,row.4,row.5,row.6))
     };
 
     match kind {
@@ -446,7 +494,15 @@ fn apply_to_db(
                 }
             }
             for it in items {
-                let (iid,version,_,_,_,_) = load(it,&mut seen)?;
+                let (iid,version,scope,workspace,agent,_,_) = load(it,&mut seen)?;
+                if it["verdict"].as_str()==Some("merge") {
+                    for target in it["mergeWith"].as_array().into_iter().flatten() {
+                        let Some(tid)=target.as_i64() else { return Err(invalid("mergeWith 需要候选 id")); };
+                        if tid==iid || !maintenance_item_visible(db,tid,owner) { return Err(invalid("合并目标不可见或是自身")); }
+                        let dest=db.query_row("SELECT COALESCE(scope,'user-global'),COALESCE(workspace_key,''),COALESCE(agent_key,'') FROM items WHERE id=?",params![tid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).map_err(sql_error)?;
+                        if dest!=(scope.clone(),workspace.clone(),agent.clone()) { return Err(invalid("合并目标工作区或范围不同")); }
+                    }
+                }
                 let verdict = it["verdict"].as_str().unwrap_or_default();
                 let reason = it["reason"].as_str().unwrap_or_default();
                 if matches!(verdict,"rewrite"|"merge") || (verdict == "archive" && !allow_archive) {
@@ -505,8 +561,8 @@ fn apply_to_db(
                     if row.5 != "pool" { return Err(invalid("消化只能使用竞争档原料")); }
                     rows.push(row);
                 }
-                let (_,_,scope,workspace,agent,_) = &rows[0];
-                if rows.iter().any(|r| &r.2 != scope || &r.3 != workspace || &r.4 != agent) {
+                let (_,_,scope,workspace,agent,_,source_space) = &rows[0];
+                if rows.iter().any(|r| &r.2 != scope || &r.3 != workspace || &r.4 != agent || &r.6 != source_space) {
                     return Err(invalid("每组原料的工作区和可见范围必须相同"));
                 }
                 if !agent.is_empty() && agent != owner {
@@ -532,13 +588,13 @@ fn apply_to_db(
                     let rel=format!("digest://{id}/{n}");
                     let head:String=body.chars().take(60).collect();
                     db.execute(
-                        "INSERT INTO items(rel,title,category,body,summary_head,indexed_at,mtime,status,source,track,scope,workspace_key,agent_key,domain,tier,inject_kind,origin,author_id) VALUES (?,?,?,?,?,?,?,'active','digest','agent',?,?,?,'memory',?,?,'digest',?)",
-                        params![rel,title,category,body,head,now,chrono::Local::now().format("%Y-%m-%d").to_string(),target_scope,workspace,target,tier,inject,if keep=="rule" && target.is_empty() {""} else {owner}],
+                        "INSERT INTO items(rel,title,category,body,summary_head,indexed_at,mtime,status,source,track,scope,workspace_key,agent_key,domain,tier,inject_kind,origin,author_id,source_space) VALUES (?,?,?,?,?,?,?,'active','digest','agent',?,?,?,'memory',?,?,'digest',?,?)",
+                        params![rel,title,category,body,head,now,chrono::Local::now().format("%Y-%m-%d").to_string(),target_scope,workspace,target,tier,inject,if keep=="rule" && target.is_empty() {""} else {owner},source_space],
                     ).map_err(sql_error)?;
                     written.push(db.last_insert_rowid());
                 }
                 let mark=if keep=="garbage" {"archived"} else {"superseded"};
-                for (iid,_,_,_,_,_) in rows {
+                for (iid,_,_,_,_,_,_) in rows {
                     db.execute("UPDATE items SET status=? WHERE id=?",params![mark,iid]).map_err(sql_error)?;
                     applied+=1;
                 }

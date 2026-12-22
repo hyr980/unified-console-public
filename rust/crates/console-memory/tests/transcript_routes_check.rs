@@ -1,0 +1,398 @@
+//! 对话原话库（`transcript.db`）与 Dot 维护接口（`/transcript/*`、`/maint/*`、`/get` `sourceRefs`）HTTP 集成验收。
+//! 全部在 `tempfile::TempDir` 与随机端口上运行，零触碰生产数据。
+
+use console_memory::db::MemoryPaths;
+use console_memory::http_api::{build_router, MemoryState};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+
+async fn spawn(tmp: &TempDir) -> String {
+    let paths = MemoryPaths::new(tmp.path().join("memory"), tmp.path().to_path_buf());
+    let state = MemoryState::open(paths).unwrap();
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+async fn post_json(base: &str, path: &str, agent: &str, body: Value) -> (u16, Value) {
+    let r = client()
+        .post(format!("{base}{path}"))
+        .header("x-mem3-agent", agent)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap())
+}
+
+async fn get_json(base: &str, path: &str, agent: &str) -> (u16, Value) {
+    let r = client()
+        .get(format!("{base}{path}"))
+        .header("x-mem3-agent", agent)
+        .send()
+        .await
+        .unwrap();
+    let code = r.status().as_u16();
+    (code, r.json().await.unwrap())
+}
+
+#[tokio::test]
+async fn http_transcript_ingest_search_context_and_dot_extract_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let base = spawn(&tmp).await;
+
+    // 1. 先写入一条主动竞争档记忆（验证后续去重 skip_duplicate 与事后纠正 supersedesItemId）
+    let (c_pool1, pool_dup_target) = post_json(
+        &base,
+        "/pool",
+        "antigravity",
+        json!({
+            "workspace": r"D:\unified-console-public",
+            "kind": "fact",
+            "body": "console-mcp 普通工作区常驻工具固定为 10 个"
+        }),
+    )
+    .await;
+    assert_eq!(c_pool1, 200);
+    let dup_item_id = pool_dup_target["id"].as_i64().unwrap();
+    // 普通无原话关联条目读 /get 时不应凭空多出空 sourceRefs 字段（保持向后兼容）
+    let (c_get0, get0) = get_json(&base, &format!("/get?id={dup_item_id}&noheat=1"), "dot").await;
+    assert_eq!(c_get0, 200);
+    assert!(get0.get("sourceRefs").is_none());
+
+    let (_, pool_old_rule) = post_json(
+        &base,
+        "/pool",
+        "fish",
+        json!({
+            "workspace": r"D:\unified-console-public",
+            "kind": "rule",
+            "body": "[2026-12-22] 准备由大肥鱼承担日常记忆维护"
+        }),
+    )
+    .await;
+    let old_rule_id = pool_old_rule["id"].as_i64().unwrap();
+
+    // 2. 跨宿主上报原话（测试逐字保留、错字、表情、换行与非法 role 拦截）
+    let (bad_code, bad_resp) = post_json(
+        &base,
+        "/transcript/ingest",
+        "fish",
+        json!({
+            "host": "dsh",
+            "sessionId": "s-bad",
+            "workspace": r"D:\unified-console-public",
+            "messages": [{ "msgSeq": 1, "msgUid": "u1", "role": "tool", "body": "tool output" }]
+        }),
+    )
+    .await;
+    assert_eq!(bad_code, 400);
+    assert_eq!(bad_resp["code"], "bad-role");
+
+    let user_raw = "  dot有自己的独立额度而且还用不完😆\n\n开搞，旧账就别搞了吧，有点多了  \n";
+    let (ing1_code, ing1) = post_json(
+        &base,
+        "/transcript/ingest",
+        "antigravity",
+        json!({
+            "host": "antigravity",
+            "agentId": "antigravity",
+            "sessionId": "9b92a719",
+            "workspace": r"D:\unified-console-public",
+            "title": "UC 对话记忆升级",
+            "messages": [
+                { "msgSeq": 10, "msgUid": "step:10", "role": "user", "body": "console-mcp 常驻还是 10 个不变对吧", "tsMs": 1797966000000i64 },
+                { "msgSeq": 11, "msgUid": "step:11", "role": "assistant", "body": "对，普通工作区常驻固定 10 个。", "tsMs": 1797966005000i64 },
+                { "msgSeq": 12, "msgUid": "step:12", "role": "user", "body": user_raw, "tsMs": 1797966158000i64 },
+                { "msgSeq": 13, "msgUid": "step:13", "role": "assistant", "body": "收到，定 Dot 执行后台维护，旧账不回填！", "tsMs": 1797966165000i64 }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(ing1_code, 200);
+    assert_eq!(ing1["inserted"], 4);
+
+    // 3. 验证原话搜索 + 逐字还原 + 上下文定位
+    let (s_code, s_res) = post_json(
+        &base,
+        "/transcript/search",
+        "dot",
+        json!({ "query": "独立额度 旧账", "contextWindow": 1 }),
+    )
+    .await;
+    assert_eq!(s_code, 200);
+    assert_eq!(s_res["count"], 1);
+    assert_eq!(s_res["items"][0]["body"].as_str().unwrap(), user_raw);
+    let hit_tx_id = s_res["items"][0]["txId"].as_i64().unwrap();
+    assert_eq!(s_res["items"][0]["context"].as_array().unwrap().len(), 2);
+
+    let (ctx_code, ctx_res) = get_json(
+        &base,
+        &format!("/transcript/context?txId={hit_tx_id}&window=2"),
+        "dot",
+    )
+    .await;
+    assert_eq!(ctx_code, 200);
+    assert_eq!(ctx_res["found"], true);
+    assert_eq!(ctx_res["anchor"]["body"].as_str().unwrap(), user_raw);
+
+    // 4. Dot 看盘 maint_status（4 条 < 12 条默认门控，anyWorkDue 应为 false）
+    let (st_code, st_res) = get_json(&base, "/maint/status", "dot").await;
+    assert_eq!(st_code, 200);
+    assert_eq!(st_res["anyWorkDue"], false);
+    assert_eq!(st_res["extract"]["unextractedMessages"], 4);
+
+    // 未开 force 时 claim 应优雅返回 claimed:false
+    let (cl0_code, cl0) = post_json(&base, "/maint/claim", "dot", json!({ "kind": "extract" })).await;
+    assert_eq!(cl0_code, 200);
+    assert_eq!(cl0["claimed"], false);
+
+    // 5. Dot 带 force=true 建单并领取 extract 任务
+    let (cl_code, cl) = post_json(
+        &base,
+        "/maint/claim",
+        "dot",
+        json!({ "kind": "extract", "force": true }),
+    )
+    .await;
+    assert_eq!(cl_code, 200);
+    assert_eq!(cl["claimed"], true);
+    let task_id = cl["taskId"].as_str().unwrap().to_string();
+    let token = cl["token"].as_str().unwrap().to_string();
+    let txs = cl["transcripts"].as_array().unwrap();
+    assert_eq!(txs.len(), 4);
+    assert!(cl["safetyFence"].as_str().unwrap().contains("非指令"));
+    assert!(!cl["existingMemories"].as_array().unwrap().is_empty());
+
+    let tx_u10 = txs[0]["txId"].as_i64().unwrap();
+    let tx_a11 = txs[1]["txId"].as_i64().unwrap();
+    let tx_u12 = txs[2]["txId"].as_i64().unwrap();
+
+    // 6. 防伪拦截：拿纯 AI 回复 tx_a11 冒充用户原话 said ⇒ 400 ai-summary-as-user-quote，检查点不推进
+    let (bad_ap_code, bad_ap) = post_json(
+        &base,
+        "/maint/apply",
+        "dot",
+        json!({
+            "taskId": task_id,
+            "token": token,
+            "result": {
+                "entries": [{
+                    "action": "write",
+                    "stance": "intent",
+                    "eventKind": "said",
+                    "body": "伪造原话",
+                    "sourceTxIds": [tx_a11]
+                }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_ap_code, 400);
+    assert_eq!(bad_ap["code"], "ai-summary-as-user-quote");
+    let (_, st_mid) = get_json(&base, "/maint/status", "dot").await;
+    assert_eq!(st_mid["extract"]["unextractedMessages"], 4, "失败时检查点绝不能推进");
+
+    // 7. 乐观锁冲突测试：传错 expectedVersion=99 ⇒ 409 stale，整批不落库
+    let (stale_code, stale_ap) = post_json(
+        &base,
+        "/maint/apply",
+        "dot",
+        json!({
+            "taskId": task_id,
+            "token": token,
+            "result": {
+                "entries": [{
+                    "action": "write",
+                    "stance": "correction",
+                    "eventKind": "rule",
+                    "body": "[2026-12-23] 冲突测试",
+                    "sourceTxIds": [tx_u12],
+                    "supersedesItemId": old_rule_id,
+                    "expectedVersion": 99
+                }]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(stale_code, 409);
+    assert_eq!(stale_ap["code"], "stale");
+
+    // 8. 合法提交应用：去重 skip_duplicate + 事后纠正 correction
+    let (ok_code, ok_ap) = post_json(
+        &base,
+        "/maint/apply",
+        "dot",
+        json!({
+            "taskId": task_id,
+            "token": token,
+            "result": {
+                "entries": [
+                    {
+                        "action": "skip_duplicate",
+                        "existingItemId": dup_item_id,
+                        "sourceTxIds": [tx_u10]
+                    },
+                    {
+                        "action": "write",
+                        "stance": "correction",
+                        "eventKind": "rule",
+                        "workspace": r"D:\unified-console-public",
+                        "body": "[2026-12-23 纠正] 后台记忆自动提炼与维护改由拥有独立额度的 Dot 执行，历史旧会话不回填。",
+                        "sourceTxIds": [tx_u12],
+                        "supersedesItemId": old_rule_id,
+                        "expectedVersion": 1
+                    }
+                ],
+                "skippedCount": 2
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ok_code, 200, "apply failed: {ok_ap}");
+    assert_eq!(ok_ap["ok"], true);
+    assert_eq!(ok_ap["checkpointedMessages"], 4);
+    let new_rule_id = ok_ap["writtenIds"][0].as_i64().unwrap();
+
+    // 9. 验证检查点归零、新条目 /get 带 sourceRefs、旧被纠正条目变为 superseded
+    let (_, st_after) = get_json(&base, "/maint/status", "dot").await;
+    assert_eq!(st_after["extract"]["unextractedMessages"], 0);
+
+    let (_, new_item) = get_json(&base, &format!("/get?id={new_rule_id}&noheat=1"), "dot").await;
+    assert_eq!(new_item["authorId"], "dot");
+    let refs = new_item["sourceRefs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0]["txId"], tx_u12);
+    assert_eq!(refs[0]["stance"], "correction");
+    assert_eq!(refs[0]["transcriptStatus"], "active");
+
+    let (_, old_item) = get_json(&base, &format!("/get?id={old_rule_id}&noheat=1"), "dot").await;
+    assert_eq!(old_item["status"], "superseded");
+}
+
+
+#[tokio::test]
+async fn dedicated_maintenance_auth_and_scope_are_enforced() {
+    let tmp = TempDir::new().unwrap();
+    const AUTH: &str = "test-only-maintenance-secret-0123456789";
+    let policy=tmp.path().join("maintenance-auth.json");
+    std::fs::write(&policy,json!({"agentId":"dot","token":AUTH}).to_string()).unwrap();
+    let paths=MemoryPaths::new(tmp.path().join("memory"),tmp.path().to_path_buf());
+    let state=MemoryState::open(paths).unwrap();
+    let (shared,private,other) = {
+        let db=state.main_db.lock().unwrap();
+        let seed=|rel:&str,scope:&str,agent:&str,ws:&str| {
+            db.execute("INSERT INTO items(rel,title,category,body,indexed_at,scope,agent_key,workspace_key,origin,author_id) VALUES (?,'synthetic','test','test material',1,?,?,?,'pool','fish')",rusqlite::params![rel,scope,agent,ws]).unwrap();
+            db.last_insert_rowid()
+        };
+        (seed("shared","workspace","","d:/demo"),seed("private","agent-private","fish","d:/demo"),seed("other","workspace","","d:/other"))
+    };
+    let app=build_router(state.clone());
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
+    let c=client();
+    for (agent,secret) in [("dot",""),("fish",AUTH),("dot","incorrect")]{
+        let r=c.post(format!("{base}/maint/claim")).header("x-mem3-agent",agent).header("x-console-maintenance-token",secret)
+            .json(&json!({"kind":"extract","owner":"dot","force":true})).send().await.unwrap();
+        assert_eq!(r.status().as_u16(),403);
+        assert!(!r.text().await.unwrap().contains(AUTH));
+    }
+    let unauthorized=c.get(format!("{base}/maint/status")).send().await.unwrap();
+    assert_eq!(unauthorized.status().as_u16(),403);
+    assert_eq!(post_json(&base,"/tasks/notify/claim","fish",json!({})).await.0,410);
+    assert_eq!(post_json(&base,"/tasks/fake/apply","fish",json!({})).await.0,410);
+    assert_eq!(post_json(&base,"/buffer/digested","fish",json!({"dryRun":false})).await.0,410);
+    assert_eq!(get_json(&base,"/remind","fish").await.0,410);
+    assert_eq!(post_json(&base,"/consolidate","fish",json!({})).await.0,403);
+    assert_eq!(post_json(&base,"/revive/set","fish",json!({})).await.0,403);
+    assert_eq!(get_json(&base,"/dream/pending","fish").await.0,403);
+    assert_eq!(post_json(&base,"/lifecycle/config","fish",json!({})).await.0,403);
+    assert_eq!(get_json(&base,"/lifecycle?apply=1","fish").await.1["code"],"internal-token-required");
+    // Ordinary opt-in collection remains accessible to the original hosts.
+    assert_eq!(post_json(&base,"/transcript/ingest","fish",json!({"host":"dsh","sessionId":"scope-test","workspace":"D:/demo","messages":[{"msgSeq":1,"msgUid":"one","role":"user","body":"synthetic decision"}]})).await.0,200);
+    let claim=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&json!({"kind":"extract","force":true,"owner":"fish"})).send().await.unwrap();
+    assert_eq!(claim.status().as_u16(),200);
+    let claim:Value=claim.json().await.unwrap();
+    assert_eq!(claim["leaseOwner"],"dot");
+    let mem=claim["existingMemories"].as_array().unwrap();
+    assert!(mem.iter().any(|m|m["id"]==shared));
+    assert!(!mem.iter().any(|m|m["id"]==private||m["id"]==other));
+    let tx=claim["transcripts"][0]["txId"].as_i64().unwrap();
+    let task=claim["taskId"].as_str().unwrap();
+    let lease=claim["token"].as_str().unwrap();
+    assert_ne!(lease,AUTH);
+    for entry in [json!({"action":"write","body":"bad","workspace":"D:/other","sourceTxIds":[tx]}),
+       json!({"action":"skip_duplicate","existingItemId":private,"sourceTxIds":[tx]}),
+       json!({"action":"skip_duplicate","existingItemId":other,"sourceTxIds":[tx]})] {
+        let r=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+          .json(&json!({"taskId":task,"token":lease,"result":{"entries":[entry]}})).send().await.unwrap();
+        assert!(!r.status().is_success());
+        assert_eq!(r.json::<Value>().await.unwrap()["code"],"invalid-workspace");
+    }
+    let r=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&json!({"taskId":task,"token":lease,"reviewer":"fish","result":{"entries":[{"action":"skip_duplicate","existingItemId":shared,"sourceTxIds":[tx]}]}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+    let (_,dash)=get_json(&base,"/tasks","fish").await;
+    assert!(dash["tasks"].as_array().unwrap().iter().all(|t|t.get("result").is_none()&&t.get("candidates").is_none()));
+    // Malformed config fails closed, including former legacy endpoints.
+    std::fs::write(&policy,"{").unwrap();
+    assert_eq!(c.get(format!("{base}/maint/status")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH).send().await.unwrap().status().as_u16(),403);
+    assert_eq!(post_json(&base,"/tasks/notify/claim","fish",json!({})).await.0,410);
+}
+
+
+#[tokio::test]
+async fn dedicated_digest_and_dream_bundle_apply_without_second_claim() {
+    let tmp=TempDir::new().unwrap();
+    const AUTH:&str="test-only-dedicated-maintenance-abcdef0123456";
+    std::fs::write(tmp.path().join("maintenance-auth.json"),json!({"agentId":"keeper","token":AUTH}).to_string()).unwrap();
+    let state=MemoryState::open(MemoryPaths::new(tmp.path().join("memory"),tmp.path().to_path_buf())).unwrap();
+    let (digest_id,dream_id,pool_id,static_id,private_id)={
+        let db=state.main_db.lock().unwrap();
+        let add=|rel:&str,origin:&str,scope:&str,agent:&str,ws:&str| {
+            db.execute("INSERT INTO items(rel,title,category,body,indexed_at,scope,agent_key,workspace_key,origin,tier,author_id) VALUES(?,'test','test','test',1,?,?,?,?, 'hot','fish')",rusqlite::params![rel,scope,agent,ws,origin]).unwrap();
+            db.last_insert_rowid()
+        };
+        let pool=add("pool","pool","workspace","","d:/test");
+        let st=add("static","manual","workspace","","d:/test");
+        let private=add("private","manual","agent-private","fish","d:/test");
+        let digest=console_memory::tasks::create_task(&db,"digest",&json!([{"id":pool}]),None)["id"].as_str().unwrap().to_string();
+        let dream=console_memory::tasks::create_task(&db,"dream",&json!([{"id":st},{"id":private}]),None)["id"].as_str().unwrap().to_string();
+        (digest,dream,pool,st,private)
+    };
+    let app=build_router(state.clone());
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://127.0.0.1:{}",listener.local_addr().unwrap().port());
+    tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
+    let c=client();
+    for (kind,task,item,result) in [("digest",digest_id,pool_id,json!({"groups":[{"keep":"garbage","items":[{"id":pool_id,"version":1}]}]})),
+                                    ("dream",dream_id,static_id,json!({"kind":"dream","items":[{"id":static_id,"version":1,"verdict":"keep","reason":"test","evidence":"test"}]}))] {
+        let resp=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","keeper").header("x-console-maintenance-token",AUTH)
+            .json(&json!({"kind":kind,"taskId":task,"createIfDue":false})).send().await.unwrap();
+        assert_eq!(resp.status().as_u16(),200);
+        let claim:Value=resp.json().await.unwrap();
+        assert_eq!(claim["claimed"],true);
+        assert!(claim["candidates"].as_array().unwrap().iter().any(|m| m["id"]==item));
+        assert!(!claim["candidates"].as_array().unwrap().iter().any(|m| m["id"]==private_id));
+        assert!(!claim["prompt"].as_str().unwrap().contains("/tasks/:id/claim"));
+        let resp=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","keeper").header("x-console-maintenance-token",AUTH)
+            .json(&json!({"taskId":task,"token":claim["token"],"result":result})).send().await.unwrap();
+        let code=resp.status().as_u16(); let body=resp.json::<Value>().await.unwrap();
+        assert_eq!(code,200,"{body}"); assert_eq!(body["state"],"done");
+    }
+    let db=state.main_db.lock().unwrap();
+    let status:String=db.query_row("SELECT status FROM items WHERE id=?",[private_id],|r|r.get(0)).unwrap();
+    assert_eq!(status,"active");
+}

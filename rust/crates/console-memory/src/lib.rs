@@ -47,6 +47,8 @@ pub mod snapshot;
 pub mod statsmod;
 pub mod stale;
 pub mod tasks;
+// 对话原话库（transcript.db）与 Claude Auto-Dream 式增量提炼（extract）
+pub mod transcript;
 // 工具调用留痕 + 工具经验候选（正本 `lib/toolcalls.mjs` + `lib/lessons.mjs`）
 pub mod toolcalls;
 pub mod treeview;

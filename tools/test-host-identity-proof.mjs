@@ -97,9 +97,11 @@ console.log('\n[2] apply() 实跑（process.execPath 改成宿主 exe 名，连�
     // 默认配置：agentId 留空；autoEnsure 保持默认开（否则不会上报），autoStartSupervisor 关掉避免拉起真托管。
     apply(ctx, {
       autoStartSupervisor: false, ensureRetries: 1,
-      consoleUrl: `http://127.0.0.1:${port}`, port: 0, maintenancePollMs: 0,
-      injectSection: false, injectMood: false, emotionReport: false, reminderEnabled: false,
-      biliAutoHandover: false, idleWrapupEnabled: false, reminderDiagFile: '', maintDiagFile: '',
+      consoleUrl: `http://127.0.0.1:${port}`, port: 0, workspaceSnapshotPollMs: 0,
+      // Explicit legacy ON settings must not revive removed maintenance paths.
+      maintenancePollMs: 1, reminderEnabled: true, idleWrapupEnabled: true,
+      injectSection: false, injectMood: false, emotionReport: false,
+      biliAutoHandover: false, biliAutoDiagFile: '',
       verbose: false,
     })
     for (let i = 0; i < 100 && !seen.some((x) => x.url === '/agents'); i++) await sleep(50)
@@ -128,6 +130,12 @@ console.log('\n[2] apply() 实跑（process.execPath 改成宿主 exe 名，连�
       const j = await r.json()
       const s = j && j.state
       ok('/console/status 报 hostName 非空且 hasHostProof=true', Boolean(s && s.hostName === 'the coding assistant' && s.hasHostProof === true && s.agentId === 'the-coding-assistant'), s && { agentId: s.agentId, hostName: s.hostName, hasHostProof: s.hasHostProof })
+      for (const route of ['/console/maintenance', '/dsh-maintenance/notify']) {
+        const retired = await fetch(`http://${agents.body.host}${route}`, {method:'POST', headers:{'content-type':'application/json'}, body:'{}'})
+        ok(`旧维护通知端点 ${route} 已移除`, retired.status === 404, retired.status)
+      }
+      ok('旧配置不能触发维护任务请求', !seen.some(x => x.url.startsWith('/tasks/notify')), seen.map(x => x.url))
+      ok('工作区快照独立启动', seen.some(x => x.url === '/agents/the-coding-assistant/workspaces'), seen.map(x => x.url))
     } else {
       ok('/console/status 报 hostName 非空且 hasHostProof=true', false, '/agents 没带 host')
     }

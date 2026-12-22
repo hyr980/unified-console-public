@@ -822,7 +822,6 @@ export interface AppSettings {
   address: string;
   theme: 'dark' | 'light' | 'system';
   minimizeToTray: boolean;
-  closingReminder: boolean;
   debugMode: boolean;
   ports: Record<ConfigurablePort, number>;
   mcpAliveMin: number;

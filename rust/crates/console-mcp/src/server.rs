@@ -437,8 +437,38 @@ fn garden_write_step(
 
     if let Some(text) = str_of("text") {
         let mut speech = json!({ "text": text });
-        if let Some(to) = str_of("to") {
-            speech["to"] = json!(to);
+        if let Some(to_val) = obj.get("to") {
+            match to_val {
+                Value::Null => {}
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        speech["to"] = json!(trimmed);
+                    }
+                }
+                Value::Array(items) => {
+                    let mut targets: Vec<String> = Vec::new();
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            return Err(ToolErr::hard("bad-args", "to 数组元素必须是非空字符串"));
+                        };
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            return Err(ToolErr::hard("bad-args", "to 数组元素不能为空字符串"));
+                        }
+                        if !targets.iter().any(|x| x == trimmed) {
+                            targets.push(trimmed.to_string());
+                        }
+                    }
+                    if targets.is_empty() {
+                        return Err(ToolErr::hard("bad-args", "to 数组不能为空"));
+                    }
+                    speech["to"] = json!(targets);
+                }
+                _ => {
+                    return Err(ToolErr::hard("bad-args", "to 必须是角色 ID 字符串或非空字符串数组"));
+                }
+            }
         }
         if let Some(v) = str_of("voiceId") {
             speech["voiceId"] = json!(v);
@@ -1229,6 +1259,16 @@ impl McpServer {
         h
     }
 
+    fn maintenance_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = self.mem_headers();
+        // Only a dedicated maintenance process receives this credential; do not
+        // load it from shared disk or reuse the broader internal service token.
+        if let Ok(token) = std::env::var("CONSOLE_MAINTENANCE_TOKEN") {
+            if !token.is_empty() { headers.push(("x-console-maintenance-token", token)); }
+        }
+        headers
+    }
+
     pub async fn send_heartbeat(&self) {
         if self.agent_id.is_empty() {
             return;
@@ -2010,6 +2050,85 @@ impl McpServer {
                 }
                 let path = format!("/pool?{}", params.join("&"));
                 self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
+            }
+            "transcript_search" => {
+                self.http_call(
+                    &self.memory_base(),
+                    "/transcript/search",
+                    "POST",
+                    Some(args.clone()),
+                    &self.mem_headers(),
+                    20000,
+                )
+                .await
+            }
+            "transcript_context" => {
+                match self
+                    .http_call(
+                        &self.memory_base(),
+                        "/transcript/context",
+                        "POST",
+                        Some(args.clone()),
+                        &self.mem_headers(),
+                        20000,
+                    )
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e) if matches!(e.status, Some(400 | 404)) => {
+                        Ok(e.body.unwrap_or_else(|| json!({ "ok": false, "code": "bad-args", "error": e.message })))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "maint_status" => {
+                self.http_call(
+                    &self.memory_base(),
+                    "/maint/status",
+                    "GET",
+                    None,
+                    &self.maintenance_headers(),
+                    20000,
+                )
+                .await
+            }
+            "maint_claim" => {
+                match self
+                    .http_call(
+                        &self.memory_base(),
+                        "/maint/claim",
+                        "POST",
+                        Some(args.clone()),
+                        &self.maintenance_headers(),
+                        25000,
+                    )
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e) if matches!(e.status, Some(400 | 404 | 409)) => {
+                        Ok(e.body.unwrap_or_else(|| json!({ "ok": false, "code": "claim-failed", "error": e.message })))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "maint_apply" => {
+                match self
+                    .http_call(
+                        &self.memory_base(),
+                        "/maint/apply",
+                        "POST",
+                        Some(args.clone()),
+                        &self.maintenance_headers(),
+                        30000,
+                    )
+                    .await
+                {
+                    Ok(v) => Ok(v),
+                    Err(e) if matches!(e.status, Some(400 | 404 | 409)) => {
+                        Ok(e.body.unwrap_or_else(|| json!({ "ok": false, "code": "apply-failed", "error": e.message })))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "feel" => {
                 if self.agent_id.is_empty() {
@@ -3746,6 +3865,17 @@ fn gesture_step_validation() {
     assert_eq!(step["gesture"],g);
     for invalid in [json!({}),json!({"left":"oops"}),json!({"right":"fist","durationMs":0})] {
         assert!(garden_write_step(&json!({"gesture":invalid}),0,"r","r").is_err());
+    }
+}
+
+#[test]
+fn speech_to_step_validation() {
+    let single = garden_write_step(&json!({"text": "hi", "to": "fish"}), 0, "r", "r").ok().unwrap();
+    assert_eq!(single["speech"]["to"], "fish");
+    let multi = garden_write_step(&json!({"text": "hi", "to": ["fish", "antigravity", "fish"]}), 0, "r", "r").ok().unwrap();
+    assert_eq!(multi["speech"]["to"], json!(["fish", "antigravity"]));
+    for invalid in [json!([]), json!([""]), json!([123]), json!(42)] {
+        assert!(garden_write_step(&json!({"text": "hi", "to": invalid}), 0, "r", "r").is_err(), "expected err for {invalid}");
     }
 }
 

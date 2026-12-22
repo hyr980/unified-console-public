@@ -5,5 +5,4 @@
     consoleUrl: 'http://127.0.0.1:29395'
     injectSection: false
     emotionReport: false
-    maintenanceWorkspace: false
-    maintenancePollMs: 0
+    workspaceSnapshotPollMs: 0

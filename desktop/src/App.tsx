@@ -29,7 +29,6 @@ import {
   readWindowPrefs,
   reassignOfficeTask,
   restartService,
-  saveClosingReminder,
   saveMemberAvatar,
   saveOfficeAddress,
   sendOfficeMessage,
@@ -790,7 +789,7 @@ export function App() {
   const handleSaveSettings = useCallback(
     // ⚠️ 2026-12-09 修：逐项收集真实结果，失败如实报告。
     // 原先先 setSettings(next) 乐观落状态，然后 setInstanceConfig / saveOfficeAddress /
-    // setOfficeDebug / saveClosingReminder / writeDotWakeConfig 的返回值全被忽略，
+    // setOfficeDebug / writeDotWakeConfig 的返回值全被忽略，
     // 而 SettingsPage 那边无条件提示「设置已保存」—— 写盘失败用户也以为成功了。
     // 现在返回失败清单：全成功才落状态，有失败就不改 settings（让草稿保留在界面上）。
     async (next: AppSettings): Promise<string[]> => {
@@ -809,10 +808,9 @@ export function App() {
         modelsRoot: next.dataRoot.replace(/data$/i, 'models'),
       });
       if (!inst) failed.push('实例配置（端口/数据目录）');
-      const [addr, dbg, reminder, dotWake, winPrefs] = await Promise.all([
+      const [addr, dbg, dotWake, winPrefs] = await Promise.all([
         saveOfficeAddress(next.address),
         setOfficeDebug(next.debugMode),
-        saveClosingReminder(next.closingReminder),
         writeDotWakeConfig(next.dotWake),
         // ⚠️ 2026-12-09：关窗口行为由 Rust 侧读 desktop/window-prefs.json 决定，
         // 这里不写盘的话开关还是形同虚设。写失败同样进失败清单，不能假装成功。
@@ -820,7 +818,6 @@ export function App() {
       ]);
       if (!addr?.ok) failed.push('办公室称呼');
       if (!dbg?.ok) failed.push('调试模式');
-      if (!reminder?.ok) failed.push('关闭提醒');
       if (!dotWake) failed.push('远程成员邮件唤醒');
       if (!winPrefs) failed.push('关闭最小化到托盘');
       if (failed.length > 0) return failed;

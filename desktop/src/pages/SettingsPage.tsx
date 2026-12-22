@@ -117,7 +117,6 @@ export function SettingsPage({
         ports: settings.ports,
         address: settings.address,
         debugMode: settings.debugMode,
-        closingReminder: settings.closingReminder,
         dataRoot: settings.dataRoot,
         mcpAliveMin: settings.mcpAliveMin,
         dotWake: settings.dotWake,
@@ -369,19 +368,6 @@ export function SettingsPage({
             aria-labelledby="uc-sw-tray"
             data-checked={draft.minimizeToTray}
             onClick={() => setDraft({ ...draft, minimizeToTray: !draft.minimizeToTray })}
-          />
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span id="uc-sw-reminder">会话收尾记忆提醒</span>
-          <button
-            type="button"
-            className="toggle-switch"
-            role="switch"
-            aria-checked={draft.closingReminder}
-            aria-labelledby="uc-sw-reminder"
-            data-checked={draft.closingReminder}
-            onClick={() => setDraft({ ...draft, closingReminder: !draft.closingReminder })}
           />
         </div>
 

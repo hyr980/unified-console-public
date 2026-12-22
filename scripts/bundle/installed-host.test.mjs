@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync } from 'node:fs'
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { setTimeout as pause } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
@@ -30,6 +30,10 @@ test('Codex and Antigravity start the bundled MCP without rust/target or user se
       cpSync(join(root, 'host', host), join(dir, 'host', host), { recursive: true })
     }
     cpSync(join(root, 'shared'), join(dir, 'shared'), { recursive: true })
+    for (const host of ['codex', 'antigravity']) {
+      const installedConfig = JSON.parse(readFileSync(join(dir, 'host', host, 'config.json'), 'utf8'))
+      assert.equal(installedConfig.transcriptIngestEnabled, false, host + ' fresh installs must opt in to transcript collection')
+    }
     mkdirSync(join(dir, 'bin'))
     mkdirSync(join(dir, 'home'))
     const bundled = join(dir, 'bin', exe)

@@ -25,13 +25,9 @@
   "daemonDir": "",
   "nudgeEnabled": true,
   "nudgeWaitMs": 8000,
-  "wrapupEnabled": true,
-  "wrapupEvery": 3,
-  "wrapupCooldownMin": 5,
-  "wrapupMinTools": 3,
-  "wrapupForceOnHandover": true,
   "biliAutoHandover": true,
   "biliAutoThresholdPercent": 70,
   "biliAutoSwitch": true,
-  "conversationsDir": ""
+  "conversationsDir": "",
+  "transcriptIngestEnabled": false
 }

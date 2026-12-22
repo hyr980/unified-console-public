@@ -13,12 +13,12 @@
 - **办公室**：成员可以互发消息、分派和领取任务。把办公室绑定到指定会话，消息就能定向投递。是否能唤醒会话，取决于宿主是否接好了通知。
 - **记忆库**：永久层放长期规则，竞争档放近期进展和经验，静态层放可复用的知识。默认可按关键词检索；启用向量模型后，写入静态层会自动补算向量（竞争档与永久层不入向量池）。
 - **换会话**：交接按作者和工作区存放。Agent 默认只读自己在当前工作区的最新一份；要查别的工作区或成员时再主动查。新会话不会被塞进整份交接。
-- **维护记忆**：「消化」整理竞争档里的零散记录，「做梦」回看静态层，判断哪些该更新、合并或归档。后端安排任务，接入的 Agent 领取和执行。
+- **维护记忆**：原话采集独立运行（需明确启用）。指定维护者以 `memory_call` 统一领取「提炼」「消化」「做梦」任务，普通宿主不再自动收尾。
 - **桌面与媒体**：启动时加载办公室、记忆库和 Git。B 站默认关闭，可在媒体账号页启用。0.1.5 默认安装包不含抖音后端，相关源码保留。
 
 ## 快速开始
 
-Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入，安装版可跳过抖音 CLI，之后可在设置页重开）。源码版可自行构建。Windows 安装包已发布到 [GitHub Releases](https://github.com/hyr980/unified-console-public/releases)（当前 0.1.6，0.1.5 / 0.1.4 / 0.1.3 / 0.1.2 / 0.1.1 / 0.1.0 也可下载）；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)、[随包宿主接入说明](host/安装包接入说明.md)与[发版说明](docs/release-notes-0.1.6.md)，都与安装包共用源码。
+Windows 桌面端用 [Tauri 2](https://v2.tauri.app/) 做应用外壳，用 [React](https://react.dev/) 写界面；办公室和记忆库等服务由本机 Rust 后端运行。首次打开 `UC.exe` 会展开三步「快速开始」引导（协助准备可选向量模型、宿主 MCP 接入，安装版可跳过抖音 CLI，之后可在设置页重开）。源码版可自行构建。Windows 安装包已发布到 [GitHub Releases](https://github.com/hyr980/unified-console-public/releases)（当前 0.1.7，0.1.6 / 0.1.5 / 0.1.4 / 0.1.3 / 0.1.2 / 0.1.1 / 0.1.0 也可下载）；开发版也可直接查阅[安装版使用说明](scripts/bundle/README-安装包.txt)、[随包宿主接入说明](host/安装包接入说明.md)与[发版说明](docs/release-notes-0.1.7.md)，都与安装包共用源码。
 
 | 你想做什么 | 直接去这里 |
 | --- | --- |
@@ -65,9 +65,9 @@ https://github.com/hyr980/unified-console-public
 
 | 宿主 | 插件目录 | 怎么装 / 怎么挂 | 主要功能 |
 | --- | --- | --- | --- |
-| **DeepSeek Harness (DSH)** | [`host/plugin/`](host/plugin/README.md) | 将 DSH profile 下的 `node_modules/@dsh/console-host` 软链（Windows 可用 `mklink /J`）指向本目录并在 DSH 启用插件 | 自动 `POST /ensure`、反向端口 `19397` 唤醒、永久层与心境注入、空闲收尾提醒、过滤 `archivedSessionIds` 上报工作区与活跃会话 |
-| **Antigravity** | [`host/antigravity/`](host/antigravity/README.md) | 运行 `node host/antigravity/install.mjs --profile prod`（联调可用 `--profile hostproof`）安装到 `~/.gemini/config/plugins/unified-console/`，按需核对生成 `config.json` 中的 `dataRoot` | `hook-shim.mjs` 直连仓库钩子：`SessionStart` 永久层注入、`PreInvocation` 队列与心境注入、轮次情绪结算、空闲收尾提醒、自动换会话与工作区上报 |
-| **Codex（CLI / 桌面端）** | [`host/codex/`](host/codex/README.md) | 在 `<CODEX_HOME>/config.toml` 将 `[mcp_servers.unified_console_v4]` 的 `command` 设为 `node`、`args` 指向 `host/codex/mcp-entry.mjs`（若自定义了 `CODEX_HOME` 需在 `.env` 中显式传入 `CODEX_HOME` 与 `CONSOLE_DATA_ROOT`）；按需在 `<CODEX_HOME>/hooks.json` 的 `UserPromptSubmit` / `PostToolUse` / `Stop` 挂载 `emotion-hook.mjs` 与 `wrapup-hook.mjs` | 启动自动报到并登记 `queue_1.sqlite` 走 `direct-queue` 唤醒、采集未归档工作区与会话、每轮情绪注入与结算、收尾与交接提醒 |
+| **DeepSeek Harness (DSH)** | [`host/plugin/`](host/plugin/README.md) | 将 DSH profile 下的 `node_modules/@dsh/console-host` 软链（Windows 可用 `mklink /J`）指向本目录并在 DSH 启用插件 | 自动 `POST /ensure`、反向端口 `19397` 唤醒、永久层与心境注入、可选原话采集、过滤 `archivedSessionIds` 上报工作区与活跃会话 |
+| **Antigravity** | [`host/antigravity/`](host/antigravity/README.md) | 运行 `node host/antigravity/install.mjs --profile prod`（联调可用 `--profile hostproof`）安装到 `~/.gemini/config/plugins/unified-console/`，按需核对生成 `config.json` 中的 `dataRoot` | `hook-shim.mjs` 直连仓库钩子：`SessionStart` 永久层注入、`PreInvocation` 队列与心境注入、轮次情绪结算、可选原话采集、自动换会话与工作区上报 |
+| **Codex（CLI / 桌面端）** | [`host/codex/`](host/codex/README.md) | 在 `<CODEX_HOME>/config.toml` 将 `[mcp_servers.unified_console_v4]` 的 `command` 设为 `node`、`args` 指向 `host/codex/mcp-entry.mjs`（若自定义了 `CODEX_HOME` 需在 `.env` 中显式传入 `CODEX_HOME` 与 `CONSOLE_DATA_ROOT`）；按需在 `<CODEX_HOME>/hooks.json` 的 `UserPromptSubmit` / `PostToolUse` / `Stop` 挂载 `emotion-hook.mjs` 与 `handover-hook.mjs` | 启动自动报到并登记 `queue_1.sqlite` 走 `direct-queue` 唤醒、采集未归档工作区与会话、每轮情绪注入与结算、可选原话采集与换会话交接 |
 
 其他任意支持 stdio MCP 的宿主（如 Cursor、Claude Code 等）可直接参照 [通用与三宿主模板](docs/4.0接入候选/README.md) 拉起 `console-mcp.exe`（L1 零代码即连）。
 

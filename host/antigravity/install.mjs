@@ -1,6 +1,6 @@
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import os from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { DEFAULTS, HOST_PLUGIN_ROOT, REPO_ROOT } from './lib/config.mjs'
 // ⚠️ hostproof 端口从正本读（见 shared/hostproof-ports.mjs 文件头）：
 //    原来这里手写 19396/19399/19398，其中 19396 是抖音生产默认、19397 是 DSH 门牌号
@@ -84,6 +84,17 @@ const targetDir = targetArg
  *    以后再加配置项，只改 `DEFAULTS` 一处，装完自然就在。
  */
 const effectiveConfig = { ...DEFAULTS, ...profile }
+// Fresh installs must opt in. On an upgrade, retain an explicit opt-in only
+// for the same already-authorized UC data root and agent, not a new profile.
+try {
+  const old = JSON.parse(readFileSync(join(targetDir, 'config.json'), 'utf8'))
+  const canon = p => process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p)
+  if (old.transcriptIngestEnabled === true && old.agentId === effectiveConfig.agentId &&
+      typeof old.dataRoot === 'string' && old.dataRoot.trim() &&
+      canon(old.dataRoot) === canon(effectiveConfig.dataRoot)) {
+    effectiveConfig.transcriptIngestEnabled = true
+  }
+} catch { /* missing/invalid previous configuration: keep false */ }
 
 const nodeBin = process.execPath
 const mcpEntry = join(HOST_PLUGIN_ROOT, 'mcp-entry.mjs')
@@ -152,7 +163,7 @@ const hooksJson = {
 }
 
 const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
-- New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, wrap-up reminder, and office binding.
+- New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, and office binding.
 - Rebind office with Hook-injected \`sessionId\` via \`console_bind_session(sessionId, purpose="office")\`; read recent messages via \`office_call(tool="read_messages", args={limit: 10})\`.
 - Proactively persist learned general rules/fixes into persistent rules.
 `

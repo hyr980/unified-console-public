@@ -466,7 +466,8 @@ mod tests {
 
         // Builtin opening prompt is always injected for every agent, renders {user}, and is excluded from budget.
         assert!(fish_txt.contains("开场与协作规矩（系统内置 · 只读）"));
-        assert!(fish_txt.contains("收尾提醒必须自觉执行"));
+        assert!(fish_txt.contains("不需要每轮自动收尾或重复提炼"));
+        assert!(!fish_txt.contains("收尾提醒必须自觉执行"), "retired wrap-up instruction must not be injected");
         assert!(!fish_txt.contains("{user}"), "placeholder {{user}} must be rendered via address_template");
         assert!(codex_txt.contains("开场与协作规矩（系统内置 · 只读）"));
         let builtin_chars = fish_inj["builtinChars"].as_u64().unwrap();

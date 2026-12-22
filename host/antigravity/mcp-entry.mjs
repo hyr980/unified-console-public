@@ -1,14 +1,38 @@
 import { spawn } from 'node:child_process'
+import { join } from 'node:path'
 import { resolveServiceBin } from '../../shared/service-bin.mjs'
 import { REPO_ROOT, loadConfig, statePaths } from './lib/config.mjs'
 import { checkServicesAndEnsure, registerAgent, registerSession, startCallbackServer } from './lib/core.mjs'
 import { defaultTurnsState, logDiag, readJson } from './lib/state.mjs'
+import { createAgyTranscriptCollector } from './lib/transcript-collector.mjs'
 
 const cfg = loadConfig()
 const mcpBin = resolveServiceBin(REPO_ROOT, 'console-mcp')
 if (!mcpBin) {
   process.stderr.write('[antigravity-mcp-entry] 找不到 console-mcp：安装版请检查 bin 目录；开发版请先构建后端。\n')
   process.exit(1)
+}
+
+// 2026-12-23（fish）：对话记忆升级第二阶段——AGY 会话增量白名单采集（默认关，可配置开启）。
+// 只读 transcript_full.jsonl / conversation_summaries.db；失败不影响 MCP 主链路。
+let agyTranscriptCollector = null
+const transcriptIngestEnabled = process.env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_INGEST === '1'
+  || cfg.transcriptIngestEnabled === true
+if (transcriptIngestEnabled) {
+  try {
+    agyTranscriptCollector = createAgyTranscriptCollector({
+      agentId: cfg.agentId,
+      memoryUrl: cfg.memoryUrl,
+      summariesDbPath: process.env.CONSOLE_ANTIGRAVITY_SUMMARIES_DB || '',
+      brainRoot: process.env.CONSOLE_ANTIGRAVITY_BRAIN_ROOT || '',
+      stateFile: process.env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_STATE || join(cfg.stateDir, 'transcript-collector-state.json'),
+      scanMs: Number(process.env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_SCAN_MS) || 30000,
+      warn: (m, e) => logDiag(cfg, 'transcript-collector-error', { m, e: String(e || '') }),
+    })
+    agyTranscriptCollector.start()
+  } catch (e) {
+    process.stderr.write('[antigravity-mcp-entry] transcript collector 启动失败（不影响 MCP）：' + String(e?.message || e) + '\n')
+  }
 }
 
 const cb = await startCallbackServer(cfg)
@@ -62,6 +86,7 @@ let shuttingDown = false
 async function shutdown(code = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  try { agyTranscriptCollector?.stop() } catch { /* ignore */ }
   try { child.stdin.end() } catch { /* ignore */ }
   try { await cb.close() } catch { /* ignore */ }
   try { child.kill() } catch { /* ignore */ }

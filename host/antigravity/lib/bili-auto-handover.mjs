@@ -138,16 +138,16 @@ export function biliAutoReminderText(opts = {}) {
     return `${base}本轮结束时${spec}。（本轮**不换会话**，写完交接继续用当前会话。）`
   }
   if (!opts.labeled) {
-    return `${base}本轮结束时${spec}；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+    return `${base}本轮结束时${spec}；**写完交接后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
   }
-  return `${base}本轮结束时${spec}，标题带上「${BILI_AUTO_DEFAULTS.label}」；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+  return `${base}本轮结束时${spec}，标题带上「${BILI_AUTO_DEFAULTS.label}」；**写完交接后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
 }
 
 /**
  * 判一次工具调用是不是「往记忆库里写交接」。
  *
- * ⚠️ 与 DSH 侧 `host/plugin/lib/reminder.js` 的 `classifyMemoryTool` **同一个判据**，
- *    但这里只关心"是不是交接"，不关心"是不是记了别的"（本宿主没接收尾提醒那条）。
+ * ⚠️ 与 DSH 侧 `host/plugin/lib/session-utils.mjs` 的 `isHandoverWrite` **同一个判据**，
+ *    只承认显式交接写入。
  *
  * ⚠️ 写交接按**严**判：必须显式 domain=handover。
  *    不带 domain 时后端会自己归类（流水词命中 ≥2 算 handover），

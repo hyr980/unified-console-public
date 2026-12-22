@@ -86,7 +86,7 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 ### dsh-memoir（当前 DSH 插件仍参考）
 
-`host/plugin/lib/reminder.js` 的自动收尾提醒门槛参考了其口径。
+已退役的宿主自动收尾提醒（原 `host/plugin/lib/reminder.js`）曾参考其口径，保留历史致谢。
 
 - 项目：https://github.com/Qinling-Melon-Farmers/dsh-memoir
 - 作者：Qinling-Melon-Farmers

@@ -86,6 +86,8 @@ export const DEFAULTS = {
   biliAutoHandover: true,
   biliAutoThresholdPercent: 70,
   biliAutoSwitch: true,
+  // 2026-12-23 对话记忆升级：原生 rollout.jsonl 增量白名单采集开关（默认关）
+  transcriptIngestEnabled: false,
 }
 
 function readJsonSafe(file) {
@@ -151,6 +153,7 @@ export function loadConfig(overrides = {}, env = process.env) {
 
   const consoleHost = String(env.CONSOLE_HOST ?? m.consoleHost ?? DEFAULTS.consoleHost)
   const consolePort = intOr(env.CONSOLE_PORT, intOr(m.consolePort, DEFAULTS.consolePort))
+  const memoryPort = intOr(env.MEM3_PORT, intOr(m.memoryPort, DEFAULTS.memoryPort))
   const dataRoot = String(env.CONSOLE_DATA_ROOT ?? m.dataRoot ?? DEFAULTS.dataRoot)
   // codexHome：环境变量 → config → 默认 ~/.codex（不写死用户目录）
   const codexHome = String(env.CODEX_HOME || m.codexHome || join(homedir(), '.codex'))
@@ -172,7 +175,8 @@ export function loadConfig(overrides = {}, env = process.env) {
     consolePort,
     consoleUrl: `http://${consoleHost}:${consolePort}`,
     officePort: intOr(env.OFFICE_PORT, intOr(m.officePort, DEFAULTS.officePort)),
-    memoryPort: intOr(env.MEM3_PORT, intOr(m.memoryPort, DEFAULTS.memoryPort)),
+    memoryPort,
+    memoryUrl: `http://${consoleHost}:${memoryPort}`,
     biliPort: intOr(env.BILI_PORT, intOr(m.biliPort, DEFAULTS.biliPort)),
     douyinPort: intOr(env.DOUYIN_PORT, intOr(m.douyinPort, DEFAULTS.douyinPort)),
     dataRoot,
@@ -190,5 +194,6 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoHandover: m.biliAutoHandover !== false,
     biliAutoThresholdPercent: intOr(m.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent),
     biliAutoSwitch: m.biliAutoSwitch !== false,
+    transcriptIngestEnabled: m.transcriptIngestEnabled === true || env.CONSOLE_CODEX_TRANSCRIPT_INGEST === '1',
   }
 }

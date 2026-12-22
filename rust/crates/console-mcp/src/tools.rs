@@ -45,6 +45,11 @@ pub const CATALOG_MEMORY_NAMES: &[&str] = &[
     "pool_search",
     "feel",
     "console_switch_session",
+    "transcript_search",
+    "transcript_context",
+    "maint_status",
+    "maint_claim",
+    "maint_apply",
 ];
 
 pub const CATALOG_CONSOLE_NAMES: &[&str] = &[
@@ -166,10 +171,7 @@ pub const GARDEN_WRITE: &str = "garden_write";
 pub const GARDEN_PRESENCE: &str = "garden_presence";
 /// 花园工作区专用收尾工具名。
 ///
-/// ⚠️ 这个名字是**跨仓契约**：`host/plugin/lib/reminder.js` 的
-/// `gardenWrapupPromptText` 直接把它写进自动提醒文案里、
-/// `console-memory` 那边要靠它的写入识别「来自 VR 空间」。
-/// 改名字必须同时改那两处，否则提醒会指向一个不存在的工具。
+/// 保留主动记忆工具的名称及「来自 VR 空间」来源标记。旧自动收尾提醒已退役。
 pub const GARDEN_POOL_WRITE: &str = "garden_pool_write";
 
 /// 四个花园工具（`tools/list` 里是否出现由 [`GardenCtx`] 决定）。
@@ -231,7 +233,13 @@ fn garden_presence_def() -> Value {
 fn garden_step_properties() -> Value {
     json!({
         "text": { "type": "string", "description": "MOSS-TTS 口语，禁 Markdown 和舞台说明" },
-        "to": { "type": "string", "description": "角色 ID，省略则对全场说" },
+        "to": {
+            "description": "角色 ID（支持单个字符串或非空字符串数组，省略则对全场说）",
+            "oneOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+            ]
+        },
         "voiceId": { "type": "string", "description": "默认用角色音色" },
         "motion": { "type": "string", "description": "先查 motion_index，缺项再用 ARDY Mini。只写 A person 开头的第三人称英文陈述句，写清部位、动作和收势，禁中文或祈使句" },
         "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "仅配合 motion，单位秒" },
@@ -333,14 +341,11 @@ fn garden_write_def() -> Value {
 /// 参数与 `pool_write` **完全一致**，只多一件事：MCP 会往请求体里自动注入
 /// 「来自 VR 空间」的来源标记（字段名见 [`crate::garden::VR_SOURCE_SPACE_FIELD`]）。
 ///
-/// ⚠️ 为什么不复用 `pool_write` 而是另开一个工具：宿主的自动收尾提醒在花园工作区
-/// 走的是另一套文案（`reminder.js` 的 `gardenWrapupPromptText`），它要点名一个
-/// **只在花园里存在**的工具名 —— 这样模型在花园会话里看到 `pool_write` 被屏蔽、
-/// `garden_pool_write` 在上面，不会把 VR 里的对话记到办公室的竞争档里去。
+/// 花园主动记忆仍使用独立工具，防止把 VR 对话混入办公室竞争档。
 fn garden_pool_write_def() -> Value {
     json!({
         "name": GARDEN_POOL_WRITE,
-        "description": "花园收尾用此工具替代 pool_write，自动标记 VR 来源。",
+        "description": "花园主动记忆用此工具替代 pool_write，自动标记 VR 来源。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -385,9 +390,98 @@ pub fn full_tool_def_with_garden(
             return None;
         }
     }
+    if let Some(ext) = extended_memory_tool_def(name) {
+        return Some(ext);
+    }
     visible_tools_with_garden(agent_id, data_root, garden)
         .into_iter()
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
+}
+
+/// 对话原话检索与 Dot 后台维护扩展工具定义（走懒加载 `memory_call` 或 `console_tools`，不进常驻表）。
+pub fn extended_memory_tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "transcript_search",
+            "description": "检索三端宿主清洗后的真实对话原话（用户原话 + AI 正式回复），自动附带同会话前后文与 tx:<id> 来源锚点。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "检索关键词（空格分词，大小写不敏感；不传则按过滤条件列最近原话）" },
+                    "workspace": { "type": "string", "description": "可选：工作区路径过滤" },
+                    "host": { "type": "string", "enum": ["dsh", "antigravity", "codex"], "description": "可选：宿主过滤" },
+                    "agentId": { "type": "string", "description": "可选：成员 ID 过滤" },
+                    "sessionId": { "type": "string", "description": "可选：原生会话 ID 过滤" },
+                    "role": { "type": "string", "enum": ["user", "assistant"], "description": "可选：角色过滤（user 真人原话 / assistant AI 正式回复）" },
+                    "sinceMs": { "type": "integer", "description": "可选：起始毫秒时间戳" },
+                    "untilMs": { "type": "integer", "description": "可选：截止毫秒时间戳" },
+                    "contextWindow": { "type": "integer", "minimum": 0, "maximum": 10, "description": "每条命中附带同会话前后各几条消息（默认 2）" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "返回条数上限（默认 10，最大 50）" },
+                    "includeInactive": { "type": "boolean", "description": "可选：是否包含已被编辑分支覆盖或已删除的历史记录（默认 false）" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "transcript_context",
+            "description": "按原话锚点 txId 或 (host + sessionId + msgSeq) 精确拉取某处对话原话及其完整前后文。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "txId": { "type": "integer", "description": "原话记录数字 ID（如 tx:42 传 42）" },
+                    "host": { "type": "string", "enum": ["dsh", "antigravity", "codex"], "description": "未传 txId 时必填：宿主名" },
+                    "sessionId": { "type": "string", "description": "未传 txId 时必填：会话 ID" },
+                    "msgSeq": { "type": "integer", "description": "可选：会话内消息序号（不传取最新一条）" },
+                    "window": { "type": "integer", "minimum": 0, "maximum": 30, "description": "前后各展开多少条上下文（默认 4，最大 30）" },
+                    "includeInactive": { "type": "boolean", "description": "可选：是否包含非活跃分支记录（默认 false）" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "maint_status",
+            "description": "记忆维护双门控看盘（供 Dot 定时巡检首步调用）：毫秒级查看原话增量提炼（extract）、竞争档消化（digest）、静态层做梦（dream）闸门是否开启及在途任务。anyWorkDue=false 时可直接结束本轮巡检。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        }),
+        json!({
+            "name": "maint_claim",
+            "description": "一步建单并领取记忆维护任务（extract 原话增量提炼 / digest 竞争档消化 / dream 静态层做梦），直接返回租约 token、作业提示词与完整候选正文（noheat=1 不刷热度）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["extract", "digest", "dream"], "description": "任务类型（默认 extract）" },
+                    "taskId": { "type": "string", "description": "可选：指定已有 claimable 任务 ID" },
+                    "createIfDue": { "type": "boolean", "description": "若无现成可领任务且闸门已开，是否自动建单并领取（默认 true）" },
+                    "force": { "type": "boolean", "description": "是否无视门控阈值强制建单（默认 false，仅手动触发或测试时传 true）" },
+                    "ttlMs": { "type": "integer", "description": "可选：自定义租约毫秒时长" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "maint_apply",
+            "description": "提交并原子应用记忆维护结果（extract / digest / dream），或续租（op=renew）/ 报失败（op=fail）。应用成功后后端才推进原话提炼检查点；若报 stale 或校验错误则整批不落库，按提示重读修订后重试。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "taskId": { "type": "string", "description": "任务 ID" },
+                    "token": { "type": "string", "description": "maint_claim 返回的领取凭据 token" },
+                    "op": { "type": "string", "enum": ["apply", "renew", "fail"], "description": "默认 apply（一步提交并应用）；长任务续租用 renew；放弃重排用 fail" },
+                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?}；digest 传 {groups}；dream 传 {items}" },
+                    "allowArchive": { "type": "boolean", "description": "可选：dream 任务是否直接归档而非仅记待办（默认 false）" },
+                    "error": { "type": "string", "description": "op=fail 时的失败原因" },
+                    "requeue": { "type": "boolean", "description": "op=fail 时是否放回可领队列（默认 true）" }
+                },
+                "required": ["taskId", "token"]
+            }
+        }),
+    ]
+}
+
+pub fn extended_memory_tool_def(name: &str) -> Option<Value> {
+    extended_memory_tool_defs()
+        .into_iter()
+        .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
 }
 
 /// `tool_schema` 的等价定义（只作兼容别名，由 `console_tools(action="schema")` 取代）。
@@ -509,6 +603,11 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     //    按 purpose 换会话（花园满上下文换会话只动 garden 绑定），这里不写的话
     //    调用方根本不知道能传 —— 参数存在但没人知道，等于没做。
     CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）；purpose 缺省 office，花园传 garden", args: "workspace? fromSessionId? purpose?" },
+    CatalogBrief { name: "transcript_search", what: "检索清洗后的三端真实对话原话（附带同会话前后文与 tx:<id> 来源锚点）", args: "query? workspace? host? agentId? sessionId? role? sinceMs? untilMs? contextWindow? limit?" },
+    CatalogBrief { name: "transcript_context", what: "按 txId 或 (host + sessionId + msgSeq) 精确拉取原话前后文", args: "txId? host? sessionId? msgSeq? window?" },
+    CatalogBrief { name: "maint_status", what: "记忆维护双门控看盘（extract 原话提炼 / digest 消化 / dream 做梦闸门与在途任务）", args: "" },
+    CatalogBrief { name: "maint_claim", what: "一步建单并领取记忆维护任务（带回租约 token、提示词与 noheat=1 候选材料包）", args: "kind? taskId? createIfDue? force? ttlMs?" },
+    CatalogBrief { name: "maint_apply", what: "提交并原子应用维护任务结果（成功后推进原话检查点），支持 renew 续租与 fail 报失败", args: "taskId token op? result? allowArchive? error? requeue?" },
 ];
 
 pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
@@ -1083,6 +1182,7 @@ pub fn catalog_entries_with_garden(
     garden: &GardenCtx,
 ) -> Vec<Value> {
     let mut all = visible_tools_with_garden(agent_id, data_root, garden);
+    all.extend(extended_memory_tool_defs());
     all.push(console_tools_def());
     all.push(tool_schema_alias_def());
     let mut out: Vec<Value> = all

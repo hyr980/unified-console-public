@@ -54,12 +54,6 @@ export const DEFAULTS = {
   // 2026-12-17 花园忙时插话（Codex #1518）：PostInvocation 同轮注入默认关（先验证再开放）。
   gardenSameTurnHook: false,
   nudgeWaitMs: 8000,
-  // 每轮自动收尾提醒（纯规则 B 方案：按干活轮数/冷却/工具门槛触发，不额外调模型）
-  wrapupEnabled: true,
-  wrapupEvery: 3,
-  wrapupCooldownMin: 5,
-  wrapupMinTools: 3,
-  wrapupForceOnHandover: true,
   // ⭐ B 站私信自动交接（2026-11-22，与 DSH 侧同一套判据）
   //    ⚠️ 判据层 `lib/bili-auto-handover.mjs` 是照 DSH 那份移过来的，一字不改；
   //       真差别只有一处：**上下文用量的数据来源**（这边没有 tokenMeter，
@@ -69,6 +63,8 @@ export const DEFAULTS = {
   biliAutoSwitch: true,
   // 会话库目录（空＝用 ctx-usage.mjs 里的默认值 ~/.gemini/antigravity/conversations）
   conversationsDir: '',
+  // 2026-12-23 对话记忆升级：原生 transcript_full.jsonl 增量白名单采集开关（默认关）
+  transcriptIngestEnabled: false,
 }
 
 export function normalizeDataRoot(p) {
@@ -194,16 +190,12 @@ export function loadConfig(overrides = {}, env = process.env) {
     // 2026-12-17 花园忙时插话（Codex #1518）：PostInvocation 同轮注入（injectSteps + force_continue）能力开关。
     // 默认关=未开放（先验证再开放）；真机验证通过后由配置/环境变量显式打开，/console/status 才报 gardenSameTurnHook:true。
     gardenSameTurnHook: boolOr(env.CONSOLE_ANTIGRAVITY_GARDEN_SAME_TURN, boolOr(merged.gardenSameTurnHook, DEFAULTS.gardenSameTurnHook)),
-    wrapupEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP, boolOr(merged.wrapupEnabled, DEFAULTS.wrapupEnabled)),
-    wrapupEvery: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_EVERY, intOr(merged.wrapupEvery, DEFAULTS.wrapupEvery)),
-    wrapupCooldownMin: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_COOLDOWN_MIN, intOr(merged.wrapupCooldownMin, DEFAULTS.wrapupCooldownMin)),
-    wrapupMinTools: intOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_MIN_TOOLS, intOr(merged.wrapupMinTools, DEFAULTS.wrapupMinTools)),
-    wrapupForceOnHandover: boolOr(env.CONSOLE_ANTIGRAVITY_WRAPUP_FORCE_HANDOVER, boolOr(merged.wrapupForceOnHandover, DEFAULTS.wrapupForceOnHandover)),
     // ⭐ B 站私信自动交接（开关都能在 config.json 或环境变量里改）
     biliAutoHandover: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_AUTO, boolOr(merged.biliAutoHandover, DEFAULTS.biliAutoHandover)),
     biliAutoThresholdPercent: intOr(env.CONSOLE_ANTIGRAVITY_BILI_THRESHOLD, intOr(merged.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent)),
     biliAutoSwitch: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_SWITCH, boolOr(merged.biliAutoSwitch, DEFAULTS.biliAutoSwitch)),
     conversationsDir: String(env.CONSOLE_ANTIGRAVITY_CONVERSATIONS_DIR ?? merged.conversationsDir ?? DEFAULTS.conversationsDir),
+    transcriptIngestEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_INGEST, boolOr(merged.transcriptIngestEnabled, DEFAULTS.transcriptIngestEnabled)),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
   }
 }

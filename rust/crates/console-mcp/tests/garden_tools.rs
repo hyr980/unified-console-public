@@ -405,7 +405,7 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
     // =====================================================================
     let garden_ws = ext_root.join("vr-garden").join("workspace");
     std::fs::create_dir_all(&garden_ws).unwrap();
-    // ⚠️ 故意用反斜杠 + 大写混写，验证规范化（正斜杠 + 小写）与 reminder.js 同口径
+    // ⚠️ 故意用反斜杠 + 大写混写，验证规范化（正斜杠 + 小写）与原话提炼同口径
     std::env::set_var(
         "CONSOLE_WORKSPACE",
         garden_ws.to_string_lossy().replace('/', "\\").to_uppercase(),

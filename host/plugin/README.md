@@ -43,13 +43,9 @@
 | `port` | `19397` | 本插件的反向端点（门牌号）。固定端口，跨重启不变 |
 | `autoEnsure` | `true` | 打开 Agent 是否触发启动 |
 | `enabled` | `true` | 总开关 |
-| `reminderEnabled` | `true` | 自动收尾提醒（**不是代写记忆**，只加一行提示） |
-| `reminderEvery` | `3` | 累计几个干活轮提醒一次 |
-| `reminderCooldownMin` | `5` | 两次提醒最小间隔（分钟） |
-| `reminderMinTools` | `3` | 触发轮最少工具调用数 |
-| `reminderOnHandover` | `true` | 写了交接就无条件提醒（跳过上面两关） |
-| `reminderOrder` | `303` | 那段提示在运行时上下文里的顺序（3.0 也用 303） |
-| `reminderDiagFile` | 空（默认落 `DSH_HOME\console-host\reminder-diag.jsonl`） | 诊断日志；空串＝不写 |
+| `workspaceSnapshotPollMs` | `60000` | 工作区快照刷新周期（0 只推启动快照） |
+| `transcriptIngestEnabled` | `false` | 明确授权后开启原话增量采集；仅采集白名单内容 |
+| `biliAutoDiagFile` | 空（默认落 `DSH_HOME/console-host/bili-auto-diag.jsonl`） | B 站交接诊断日志；空串＝不写 |
 | `biliAutoHandover` | `true` | B 站私信自动交接总开关（只管"提醒/换会话"，不影响唤醒） |
 | `biliAutoThresholdPercent` | `70` | 触发阈值（已用百分比）。README 定的试跑起点 |
 | `biliAutoSwitch` | `true` | 是否真开新会话（关掉＝只提醒不换，最小可验版） |
@@ -87,9 +83,7 @@
 **连续计数只在真写过交接时才 +1**：README §3 的范围是「连续自动交接」，落到实处是
 「真交接过」。没写交接直接换会话 ⇒ 计数不动（诊断里记 `bili_auto_switch_without_handover`）。
 
-⚠️ **`handoverWritten` 那条监听器必须独立于收尾提醒**：它原来长在 `onReminderToolResult` 里，
-那个函数一开篇就判 `reminderEnabled` ⇒ 关掉收尾提醒就顺带把它废了，且**静默**。
-现在拆成 `onBiliAutoToolResult` 单独注册，各判各的开关。
+交接监听器 `onBiliAutoToolResult` 独立维护交接计数，与后台记忆维护无关。
 
 任一步失败都报出是哪一步（`steps.created/prompted`），别只回一句"失败了"。
 拿不到工作区就**拒绝开**——宁可不开，也不开到一个不知道哪里的目录。
@@ -103,32 +97,14 @@
 验收：`node tools/test-bili-auto-handover.mjs`（65 项，不需要后端在跑，脚本自己起假控制面）。
 反向验证过十二处，每处都能让对应项变红：阈值恒 false／`isBiliImWake` 恒 true／
 第一次就打标签／手动交接不清零／唤醒后不武装／开场正文改一个字／`biliAutoSwitch` 恒 true／
-去掉绑定工作区兜底／手动断点只查会话记录／没写交接也计数／插件直接替新会话绑办公室／
-把交接监听器重新捆回收尾提醒开关。
+去掉绑定工作区兜底／手动断点只查会话记录／没写交接也计数／插件直接替新会话绑办公室。
 
 **2026-11-22 自查删掉的死代码**：`advanceChain` 原来有一档 `workspace-changed`（"换工作区就清零"），
 **没有任何调用方**，而且等价行为在 `auto-done` 分支里已经有了 ⇒ 删掉，判据只剩一处。
 同时删掉 `armed.handoverWritten`（只写不读）。
 
-### 自动收尾提醒（2026-11-19 补）
+### 后台记忆维护交接（2026-12-23）
 
-判据移植自 3.0 的 `plugin/lib/reminder.js`，搬过来只改**认工具那一处**：
-3.0 的 agent 用 `mem3` 命令行写记忆，插件只看得见命令行字符串，所以那份靠正则认；
-4.0 起走统一 MCP，工具名和参数都是结构的 ⇒ 改成认 `memory_write`（MCP 前缀 `mcp__xxx__` 会剥掉）。
+后台提炼、归纳、整理由统一维护成员通过维护任务接口处理。宿主不再轮询维护通知、另开维护会话或催促本轮补竞争档；普通记忆读写、显式写交接、办公室、情绪与 B 站自动交接不变。
 
-⚠️ **`pool_write` 也算"记过"**（2026-11-19 补）：它写的正是**竞争档**，也就是这条提醒
-催的那件事。只认 `memory_write` 的话，你用 `pool_write` 交了答案、插件不认账、下一轮
-照样催 —— 这种"照做了还被催"比不提醒更糟，会把人训练成忽略提醒。
-另外两个宿主（antigravity / codex）本来就是认两个的，只有 DSH 这份漏了。
-
-轮次边界用宿主的 **`agent/turn-stopping`**（真边界，`@mode serial`，宿主会 await），
-不用情绪那套「静默 5 秒」的近似法 —— 用真边界才不会把两轮算成一轮，
-用户中途插话也不会被误判成"这一轮完了"。
-
-提示文案走 `systemPrompt.context`（每轮现算、追加在历史尾部），**不走 `section`**：
-section 在提示词头部，内容一变就把前缀缓存从那儿往后全废（3.0 当天血案）。
-代价是文案只能是「代号→固定句子」的映射（`reminderText`），不许带会变的数字。
-
-验收：`node tools/test-reminder.mjs`（39 项，不需要服务在跑）。
-反向验证过六处：拆 turn-stopping 监听 / 塌成全局桶 / 不清理上一轮 pending /
-不记 wroteMemory / 去掉交接强制 / 去掉 MCP 前缀剥壳 —— 每一处都能让对应项变红。
+旧配置中的维护轮询和收尾提醒开关不再触发任何维护行为。升级时可删这些旧配置；旧正数 `maintenancePollMs` 仅用于兼容工作区快照的刷新周期，旧 0 恢复为 60 秒快照刷新，若需要主动关闭周期快照则明确设置 `workspaceSnapshotPollMs: 0`。

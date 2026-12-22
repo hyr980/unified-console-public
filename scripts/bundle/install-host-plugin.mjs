@@ -340,14 +340,32 @@ function uninstallDsh(dshHome) {
 /** 把我们这一条钩子是不是「同一条」判出来（按脚本绝对路径 + 事件，不靠字符串包含）。 */
 function isOurHookCommand(command, scriptAbs) {
   if (typeof command !== 'string') return false
-  // 两侧都做「去引号 + 反斜杠归一 + 小写」再比，避开 JSON 转义带来的 \\ 与 \ 差异。
-  const norm = (s) =>
-    s
-      .replace(/"/g, '')
-      .replace(/\\\\/g, '\\') // 先把双反斜杠压成单（JSON 序列化留下的）
-      .replace(/\//g, '\\')
-      .toLowerCase()
-  return norm(command).includes(norm(scriptAbs))
+  // 路径必须是独立参数；不能匹配同名后缀或用户其它脚本。
+  const norm = (v) => v.replace(/\\\\/g, '\\').replace(/\//g, '\\').toLowerCase()
+  const args = command.match(/"[^"]*"|'[^']*'|[^\s]+/g) || []
+  return args.some((arg) => norm(arg.replace(/^["']|["']$/g, '')) === norm(scriptAbs))
+}
+
+// 保留同一 matcher 组内的其他用户钩子；装卸载均逐条、精确处理。
+function removeCodexHooks(hooks, predicate) {
+  let removed = 0
+  for (const [event, list] of Object.entries(hooks)) {
+    if (!Array.isArray(list)) continue
+    hooks[event] = list.flatMap((entry) => {
+      if (Array.isArray(entry?.hooks)) {
+        const kept = entry.hooks.filter((hook) => {
+          if (!predicate(hook)) return true
+          removed++
+          return false
+        })
+        return kept.length === entry.hooks.length ? [entry] : kept.length ? [{ ...entry, hooks: kept }] : []
+      }
+      if (!predicate(entry)) return [entry]
+      removed++
+      return []
+    })
+  }
+  return removed
 }
 
 /**
@@ -413,11 +431,11 @@ function installCodex(codexHome) {
 
   const wantedHooks = {
     Stop: [
-      { statusMessage: '检查本轮短期记忆', type: 'command', command: hookCommandFor(node, join(src, 'wrapup-hook.mjs')), timeout: 10, [UC_MARK]: true },
+      { statusMessage: '处理交接后的会话切换', type: 'command', command: hookCommandFor(node, join(src, 'handover-hook.mjs')), timeout: 10, [UC_MARK]: true },
       { statusMessage: '结算本轮情绪', type: 'command', command: hookCommandFor(node, join(src, 'emotion-hook.mjs')), timeout: 10, [UC_MARK]: true },
     ],
     PostToolUse: [
-      { statusMessage: '记录本轮工具调用', type: 'command', command: hookCommandFor(node, join(src, 'wrapup-hook.mjs')), timeout: 10, [UC_MARK]: true },
+      { statusMessage: '检查交接写入结果', type: 'command', command: hookCommandFor(node, join(src, 'handover-hook.mjs')), timeout: 10, [UC_MARK]: true },
       { statusMessage: '记录本轮情绪工具统计', type: 'command', command: hookCommandFor(node, join(src, 'emotion-hook.mjs')), timeout: 10, [UC_MARK]: true },
     ],
     UserPromptSubmit: [
@@ -425,15 +443,19 @@ function installCodex(codexHome) {
     ],
   }
 
+  // 升级：只移除当前 UC 目录的旧入口，不碰其他安装或用户钩子。
+  // 未升级的配置仍可通过旧文件的兼容入口完成交接，但不再执行自动收尾。
+  const retired = removeCodexHooks(hooksObj.hooks,
+    (hook) => isOurHookCommand(hook?.command, join(src, 'wrapup-hook.mjs')))
   // 逐条算「缺哪些」，按脚本绝对路径比对（不再靠 JSON 字符串切引号）
   const toAdd = []
   for (const [event, list] of Object.entries(wantedHooks)) {
     if (!Array.isArray(hooksObj.hooks[event])) hooksObj.hooks[event] = []
     for (const h of list) {
-      const scriptAbs = h.command.includes('wrapup-hook') ? join(src, 'wrapup-hook.mjs') : join(src, 'emotion-hook.mjs')
+      const scriptAbs = h.command.includes('handover-hook') ? join(src, 'handover-hook.mjs') : join(src, 'emotion-hook.mjs')
       const present = hooksObj.hooks[event].some((entry) => {
         const inner = Array.isArray(entry?.hooks) ? entry.hooks : [entry]
-        return inner.some((x) => isOurHookCommand(x?.command, scriptAbs) && x?.statusMessage === h.statusMessage)
+        return inner.some((x) => isOurHookCommand(x?.command, scriptAbs))
       })
       if (!present) toAdd.push({ event, hook: h })
     }
@@ -441,9 +463,9 @@ function installCodex(codexHome) {
 
   // ── 阶段二：报告计划 ────────────────────────────────────────────────
   log(`  config.toml  ${hasMcp ? '已有 UC 的 MCP 段，跳过' : '将追加 UC 的 MCP 段'}`)
-  log(`  hooks.json   ${toAdd.length === 0 ? '已含全部 UC 钩子，跳过' : `将追加 ${toAdd.length} 条 UC 钩子`}`)
+  log(`  hooks.json   ${retired || toAdd.length ? `将移除 ${retired} 条旧收尾入口、追加 ${toAdd.length} 条 UC 钩子` : '已含全部 UC 钩子，跳过'}`)
 
-  if (hasMcp && toAdd.length === 0) {
+  if (hasMcp && toAdd.length === 0 && retired === 0) {
     say('  =', '无需改动')
     return 0
   }
@@ -476,7 +498,7 @@ function installCodex(codexHome) {
     ].join('\n')
     writes.push({ file: configPath, content: configText + block, label: 'config.toml' })
   }
-  if (toAdd.length > 0) {
+  if (toAdd.length > 0 || retired > 0) {
     for (const { event, hook } of toAdd) {
       hooksObj.hooks[event].push({ hooks: [hook] })
     }
@@ -557,22 +579,11 @@ function uninstallCodex(codexHome) {
   // hooks.json：只删带 uc-managed 标记或指向本目录脚本的钩子
   const ph = readJsonOrFail(hooksPath, 'hooks.json')
   if (ph && ph.data?.hooks) {
-    let removed = 0
-    for (const [event, list] of Object.entries(ph.data.hooks)) {
-      if (!Array.isArray(list)) continue
-      const kept = list.filter((entry) => {
-        const inner = Array.isArray(entry?.hooks) ? entry.hooks : [entry]
-        const ours = inner.some(
-          (x) =>
-            x?.[UC_MARK] === true ||
-            isOurHookCommand(x?.command, join(src, 'wrapup-hook.mjs')) ||
-            isOurHookCommand(x?.command, join(src, 'emotion-hook.mjs'))
-        )
-        if (ours) removed++
-        return !ours
-      })
-      ph.data.hooks[event] = kept
-    }
+    const removed = removeCodexHooks(ph.data.hooks, (hook) =>
+      hook?.[UC_MARK] === true ||
+      ['wrapup-hook.mjs', 'handover-hook.mjs', 'emotion-hook.mjs'].some(
+        (script) => isOurHookCommand(hook?.command, join(src, script))
+      ))
     if (removed > 0) {
       if (dryRun) say('  ~', `[dry-run] 将从 hooks.json 移除 ${removed} 条 UC 钩子`)
       else {

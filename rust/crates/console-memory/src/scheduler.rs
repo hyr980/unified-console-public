@@ -157,6 +157,10 @@ pub fn run_tick(
     // 这样有人改完正文，待办清单当轮就收敛（旧版 sweepPending，2026-12-14 补回）。
     out.dream_pending_cleared = tasks::sweep_dream_pending(db).unwrap_or(0);
 
+    // In dedicated-maintainer mode only /maint/claim creates work; the scheduler's
+    // lifecycle tick and lease/pending cleanup above are still required.
+    if !matches!(tasks::maintenance_auth(data_root), Ok(None)) { return out; }
+
     let cands = digest_candidates(db, now_ms, cfg);
     out.digest_candidates = cands.len();
     if cands.len() >= cfg.refine_note_count && cfg.refine_note_count > 0 {
@@ -232,7 +236,11 @@ fn panic_message(e: &(dyn std::any::Any + Send)) -> String {
 ///
 /// ⚠️ `SunkRow` 不带 version，所以这里只回 id；版本由 `candidates_payload`
 ///    现读（旧版注释强调「版本要现读，候选里不带版本，提交时就没法做校验」）。
-fn digest_candidates(db: &Connection, now_ms: i64, cfg: &LifecycleCfg) -> Vec<i64> {
+pub fn digest_candidates(db: &Connection, now_ms: i64, cfg: &LifecycleCfg) -> Vec<i64> {
+    digest_candidates_for_agent(db,now_ms,cfg,None)
+}
+
+pub fn digest_candidates_for_agent(db: &Connection, now_ms: i64, cfg: &LifecycleCfg, owner: Option<&str>) -> Vec<i64> {
     let rows = lifecycle::realtime_sunk(
         db,
         now_ms,
@@ -241,8 +249,8 @@ fn digest_candidates(db: &Connection, now_ms: i64, cfg: &LifecycleCfg) -> Vec<i6
         true, // pool_only：只从竞争档取料
         true, // active_only
     );
-    let take = rows.len().min(cfg.refine_note_count.max(1));
-    rows.iter().take(take).map(|r| r.id).collect()
+    rows.iter().filter(|r| owner.is_none_or(|a| tasks::maintenance_item_visible(db,r.id,a)))
+        .take(cfg.refine_note_count.max(1)).map(|r| r.id).collect()
 }
 
 /// 做梦的取料：静态层（非 pool）的活跃条目，优先「最久没被复核」的。
@@ -257,7 +265,11 @@ fn digest_candidates(db: &Connection, now_ms: i64, cfg: &LifecycleCfg) -> Vec<i6
 ///   · 已在 `dream_pending` 且版本未变：上次判了 rewrite/merge/archive 还没人处理，
 ///     再抽只会判同一结论、耗同一个复核额度（旧版 Node 的 `pendingIds` 排除，
 ///     2026-12-14 补回；版本变了＝已有人改过，可以重新复核）
-fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
+pub fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
+    dream_candidates_for_agent(db,limit,None)
+}
+
+pub fn dream_candidates_for_agent(db: &Connection, limit: usize, owner: Option<&str>) -> Vec<i64> {
     let sql = "SELECT i.id FROM items i
                LEFT JOIN heat h ON h.item_id = i.id
                WHERE i.status = 'active'
@@ -278,9 +290,9 @@ fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
             return Vec::new();
         }
     };
-    let rows = stmt.query_map([limit as i64], |r| r.get::<_, i64>(0));
+    let rows = stmt.query_map([if owner.is_some() { -1 } else { limit as i64 }], |r| r.get::<_, i64>(0));
     match rows {
-        Ok(it) => it.filter_map(Result::ok).collect(),
+        Ok(it) => it.filter_map(Result::ok).filter(|id| owner.is_none_or(|a| tasks::maintenance_item_visible(db,*id,a))).take(limit).collect(),
         Err(e) => {
             eprintln!("[memory3] 做梦候选读取失败: {e}");
             Vec::new()
@@ -292,7 +304,7 @@ fn dream_candidates(db: &Connection, limit: usize) -> Vec<i64> {
 ///
 /// 版本必须现读 —— 提交时要靠它做「我读的这一版还算数吗」的校验；
 /// 候选里不带版本的写法在旧版被标为缺陷。
-fn candidates_payload(db: &Connection, ids: &[i64]) -> Value {
+pub fn candidates_payload(db: &Connection, ids: &[i64]) -> Value {
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
         let version: i64 = db

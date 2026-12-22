@@ -3,7 +3,7 @@
 // 依据：`docs/B站私信自动交接/README.md`（用户确认的实现与验收要求）。
 //
 // ⚠️ 本文件**只放判据**（纯函数、不碰 ctx、不碰网络），接线在 `index.js`。
-//    理由与 `reminder.js` 同一条：纯函数才能被验收脚本直接喂假数据，
+//    理由：纯函数才能被验收脚本直接喂假数据，
 //    否则只能靠"起个假宿主、等真链路"，那种测试一出错就分不清是判据错了还是接线错了。
 //
 // 这份要回答四个问题：
@@ -93,7 +93,7 @@ export function handoverLabelFor(state) {
 /**
  * 到阈值时注入旧会话的那句话。
  *
- * ⚠️ 与 `reminderText` 同一条规矩：入参只有**代号**，句子固定，
+ * ⚠️ 保持文案稳定：入参只有**代号**，句子固定，
  *    不许把百分比、剩余轮数这类会变的数字拼进去（那会让同一句话每次都不一样）。
  *
  * ⚠️ 内容照 README §1 的原意：先把手头这条私信处理完，**本轮结束时**才写交接换会话。
@@ -129,9 +129,9 @@ export function biliAutoReminderText(opts = {}) {
     return `${base}本轮结束时${spec}。（本轮**不换会话**，写完交接继续用当前会话。）`
   }
   if (!opts.labeled) {
-    return `${base}本轮结束时${spec}；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+    return `${base}本轮结束时${spec}；**写完交接后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
   }
-  return `${base}本轮结束时${spec}，标题带上「${BILI_AUTO_DEFAULTS.label}」；**写完交接并顺手补竞争档后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
+  return `${base}本轮结束时${spec}，标题带上「${BILI_AUTO_DEFAULTS.label}」；**写完交接后，这一轮的最后一个动作**是调用 console_switch_session 换会话 —— 换完这一轮就结束，后面不要再做别的事。`
 }
 
 /**

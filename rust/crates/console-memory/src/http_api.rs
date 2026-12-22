@@ -11,6 +11,7 @@ use crate::pool;
 use crate::readonly;
 use crate::tasks;
 use crate::toolcalls;
+use crate::transcript;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -32,6 +33,7 @@ pub struct MemoryState {
     pub paths: MemoryPaths,
     pub main_db: Arc<Mutex<Connection>>,
     pub handover_db: Arc<Mutex<Connection>>,
+    pub transcript_db: Arc<Mutex<Connection>>,
     pub started_at: i64,
     pub internal_token_env: String,
     pub vector_graph_cache: Arc<Mutex<readonly::VectorGraphCache>>,
@@ -40,13 +42,16 @@ pub struct MemoryState {
 impl MemoryState {
     pub fn open(paths: MemoryPaths) -> rusqlite::Result<Self> {
         let main_db = open_sqlite(&paths.main_db())?;
+        let _ = transcript::ensure_transcript_refs_table(&main_db);
         let handover_db = open_sqlite(&paths.handover_db())?;
+        let transcript_db = transcript::open_transcript_sqlite(&paths.transcript_db())?;
         ensure_handover_id_floor(&handover_db, HANDOVER_ID_FLOOR);
         let internal_token_env = std::env::var("CONSOLE_INTERNAL_TOKEN").unwrap_or_default();
         Ok(Self {
             paths,
             main_db: Arc::new(Mutex::new(main_db)),
             handover_db: Arc::new(Mutex::new(handover_db)),
+            transcript_db: Arc::new(Mutex::new(transcript_db)),
             started_at: Utc::now().timestamp_millis(),
             internal_token_env,
             vector_graph_cache: Arc::new(Mutex::new(readonly::VectorGraphCache::default())),
@@ -176,6 +181,59 @@ fn authorize_scoped_agent(
     Ok(me)
 }
 
+fn maintenance_author(st: &MemoryState, headers: &HeaderMap) -> Result<String, Response> {
+    let raw = headers.get("x-mem3-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let deny = || (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"maintenance-auth-required","error":"维护接口未获授权"}))).into_response();
+    if !is_valid_agent_id(raw) { return Err(deny()); }
+    match tasks::maintenance_auth(&st.paths.data_root) {
+        Ok(None) => Ok(raw.to_owned()),
+        Ok(Some(auth)) => {
+            let got = headers.get("x-console-maintenance-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+            if raw == auth.agent_id && !got.is_empty() && constant_time_eq(got,&auth.token) {
+                Ok(raw.to_owned())
+            } else { Err(deny()) }
+        }
+        Err(_) => Err(deny()),
+    }
+}
+
+async fn legacy_maintenance_guard(
+    State(st): State<MemoryState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    match tasks::maintenance_auth(&st.paths.data_root) {
+        Ok(None) => next.run(req).await,
+        _ => (StatusCode::GONE, Json(json!({"ok":false,"code":"legacy-maintenance-retired","error":"旧维护执行入口已停用，请使用 /maint/*"}))).into_response(),
+    }
+}
+
+async fn maintenance_admin_guard(
+    State(st): State<MemoryState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    if matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) || st.verify_internal_token(req.headers()) {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"internal-token-required","error":"此手动维护操作需要管理端授权"}))).into_response()
+    }
+}
+
+async fn maintenance_material_guard(
+    State(st): State<MemoryState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    if matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) || st.verify_internal_token(req.headers())
+        || maintenance_author(&st,req.headers()).is_ok() {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"maintenance-auth-required","error":"维护材料未获授权"}))).into_response()
+    }
+}
+
+// Public task dashboard shows progress, not private task material/results.
+fn redact_task_material(task: &mut Value) {
+    if let Some(o) = task.as_object_mut() {
+        for key in ["candidates", "result", "error", "lastError"] { o.remove(key); }
+    }
+}
+
 pub fn build_router(state: MemoryState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -205,23 +263,15 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/bucket/:which/:action", get(handle_bucket_action).post(handle_bucket_action))
         .route("/tasks", get(handle_tasks_list))
         .route("/tasks/create", post(handle_tasks_create))
-        .route("/tasks/expire", post(handle_tasks_expire))
-        .route("/tasks/notify/pending", get(handle_tasks_notify_pending))
-        .route("/tasks/notify/claim", post(handle_tasks_notify_claim))
-        .route("/tasks/notify/:id", post(handle_tasks_notify_mark))
-        .route("/tasks/notify/:id/pause", post(handle_tasks_notify_pause))
         .route("/tasks/:id", get(handle_tasks_get))
-        .route("/tasks/:id/prompt", get(handle_tasks_prompt))
-        .route("/tasks/:id/claim", post(handle_tasks_claim))
-        .route("/tasks/:id/renew", post(handle_tasks_renew))
-        .route("/tasks/:id/submit", post(handle_tasks_submit))
-        .route("/tasks/:id/apply", post(handle_tasks_apply))
-        .route("/tasks/:id/complete", post(handle_tasks_complete))
-        .route("/tasks/:id/fail", post(handle_tasks_fail))
-        .route("/tasks/:id/cancel", post(handle_tasks_cancel))
-        .route("/dream/pending", get(handle_dream_pending))
+        .route("/transcript/ingest", post(handle_transcript_ingest))
+        .route("/transcript/session-status", post(handle_transcript_session_status))
+        .route("/transcript/search", get(handle_transcript_search).post(handle_transcript_search))
+        .route("/transcript/context", get(handle_transcript_context).post(handle_transcript_context))
+        .route("/maint/status", get(handle_maint_status))
+        .route("/maint/claim", post(handle_maint_claim))
+        .route("/maint/apply", post(handle_maint_apply))
         .route("/nightly", get(handle_nightly).post(handle_nightly))
-        .route("/revive", get(handle_revive_list))
         // ⚠️ 2026-12-06 补：沉降机制（正本 `lib/protocol/lifecycle.mjs`）。
         //    这块原来整块缺失 —— 记忆只会在库里躺着，永远不会因为"很久没被用到"
         //    而沉淀，也永远不会因为"刚被看过"而回血。不报错，只是分层永远停在
@@ -234,7 +284,6 @@ pub fn build_router(state: MemoryState) -> Router {
         // ⚠️ 2026-12-06 补：缓冲区（给子代理取料 + 收消化结果）。
         //    这是**唯一**能让条目离开缓冲区的口，源条目只改 status 不真删。
         .route("/buffer", get(handle_buffer))
-        .route("/buffer/digested", post(handle_buffer_digested))
         // ⚠️ 2026-12-06 补：老条目发现（正本 `lib/items.mjs` 的 `listStale`）。
         //    用户 2026-10-31：「翻到过期的就该去改，所以得能先把老的捞出来」。
         .route("/stale", get(handle_stale))
@@ -244,7 +293,6 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/pending", get(handle_pending))
         // ⚠️ 2026-12-06 补：合并（正本 `lib/items.mjs` 的 `consolidateItems`）。
         //    源条目只改 status 不真删，可以 /edit 改回。默认 dryRun。
-        .route("/consolidate", post(handle_consolidate))
         // ⚠️ 2026-12-06 补：附件（正本 `lib/attachments.mjs`）。
         //    附件不写进 body，导出时动态渲染 —— 这样改附件不用重算向量。
         .route("/attach/list", get(handle_attach_list))
@@ -257,8 +305,6 @@ pub fn build_router(state: MemoryState) -> Router {
         // ⚠️ 2026-12-06 补：常驻层寿命分析（正本 `lib/protocol/resident.mjs`）。
         //    需要读**外部** memento 库做交叉分析，拿不到就如实报缺哪个文件。
         .route("/resident", get(handle_resident))
-        .route("/revive/set", post(handle_revive_set))
-        .route("/revive/clear", post(handle_revive_clear))
         .route("/emotion2/round", post(handle_emo2_round))
         .route("/emotion2/event", post(handle_emo2_event))
         .route("/emotion2/state", get(handle_emo2_state))
@@ -323,7 +369,6 @@ pub fn build_router(state: MemoryState) -> Router {
         //    任何方法都照常处理，所以这里用 `any(...)`。
         .route("/budget", any(handle_budget))
         .route("/snapshot", any(handle_snapshot))
-        .route("/remind", any(handle_remind))
         .route("/remove", any(handle_remove))
         .route("/remember/classify", any(handle_remember_classify))
         .route("/domain/sync", any(handle_domain_sync))
@@ -357,6 +402,32 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/notices/pending", any(notices::handle_notices_pending))
         .route("/notices/ack", any(notices::handle_notices_ack))
         .route("/notices/undelivered", any(notices::handle_notices_undelivered))
+        .merge(Router::new()
+        .route("/tasks/expire", post(handle_tasks_expire))
+        .route("/tasks/notify/pending", get(handle_tasks_notify_pending))
+        .route("/tasks/notify/claim", post(handle_tasks_notify_claim))
+        .route("/tasks/notify/:id", post(handle_tasks_notify_mark))
+        .route("/tasks/notify/:id/pause", post(handle_tasks_notify_pause))
+        .route("/tasks/:id/prompt", get(handle_tasks_prompt))
+        .route("/tasks/:id/claim", post(handle_tasks_claim))
+        .route("/tasks/:id/renew", post(handle_tasks_renew))
+        .route("/tasks/:id/submit", post(handle_tasks_submit))
+        .route("/tasks/:id/apply", post(handle_tasks_apply))
+        .route("/tasks/:id/complete", post(handle_tasks_complete))
+        .route("/tasks/:id/fail", post(handle_tasks_fail))
+        .route("/tasks/:id/cancel", post(handle_tasks_cancel))
+        .route("/buffer/digested", post(handle_buffer_digested))
+        .route("/remind", any(handle_remind))
+            .route_layer(axum::middleware::from_fn_with_state(state.clone(), legacy_maintenance_guard)))
+        .merge(Router::new()
+        .route("/consolidate", post(handle_consolidate))
+        .route("/revive/set", post(handle_revive_set))
+        .route("/revive/clear", post(handle_revive_clear))
+            .route_layer(axum::middleware::from_fn_with_state(state.clone(), maintenance_admin_guard)))
+        .merge(Router::new()
+        .route("/dream/pending", get(handle_dream_pending))
+        .route("/revive", get(handle_revive_list))
+            .route_layer(axum::middleware::from_fn_with_state(state.clone(), maintenance_material_guard)))
         .with_state(state)
 }
 
@@ -1549,7 +1620,23 @@ async fn handle_get(
     }
 
     match hit {
-        Some(v) => Json(v).into_response(),
+        Some(mut v) => {
+            if domain != "handover" {
+                if let Some(rid) = v.get("id").and_then(|x| x.as_i64()) {
+                    let refs = {
+                        let mdb = st.main_db.lock().unwrap();
+                        let tdb = st.transcript_db.lock().unwrap();
+                        transcript::get_item_source_refs(&mdb, &tdb, rid)
+                    };
+                    if !refs.is_empty() {
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("sourceRefs".to_string(), json!(refs));
+                        }
+                    }
+                }
+            }
+            Json(v).into_response()
+        }
         None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "条目不存在" }))).into_response(),
     }
 }
@@ -3178,13 +3265,20 @@ async fn handle_bucket_action(
 
 async fn handle_tasks_list(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let db = st.main_db.lock().unwrap();
-    Json(tasks::list_tasks(&db, q.get("state").map(String::as_str), q.get("kind").map(String::as_str)))
+    let mut out = tasks::list_tasks(&db, q.get("state").map(String::as_str), q.get("kind").map(String::as_str));
+    if !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) {
+        if let Some(arr) = out["tasks"].as_array_mut() { for t in arr { redact_task_material(t); } }
+    }
+    Json(out)
 }
 
 async fn handle_tasks_get(State(st): State<MemoryState>, AxumPath(id): AxumPath<String>) -> Response {
     let db = st.main_db.lock().unwrap();
     match tasks::get_task(&db, &id) {
-        Some(t) => Json(json!({ "ok": true, "task": t })).into_response(),
+        Some(mut t) => {
+            if !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) { redact_task_material(&mut t); }
+            Json(json!({ "ok": true, "task": t })).into_response()
+        },
         None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{id}") }))).into_response(),
     }
 }
@@ -3227,7 +3321,10 @@ async fn handle_tasks_prompt(
     Json(rendered).into_response()
 }
 
-async fn handle_tasks_create(State(st): State<MemoryState>, Json(body): Json<Value>) -> Json<Value> {
+async fn handle_tasks_create(State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+    if !matches!(tasks::maintenance_auth(&st.paths.data_root),Ok(None)) && !st.verify_internal_token(&headers) {
+        return Json(json!({"ok":false,"code":"internal-token-required","error":"手动建单需要桌面内部授权"}));
+    }
     let db = st.main_db.lock().unwrap();
     let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let cands = body
@@ -3236,7 +3333,9 @@ async fn handle_tasks_create(State(st): State<MemoryState>, Json(body): Json<Val
         .cloned()
         .unwrap_or_else(|| json!([]));
     let dedupe_key = body.get("dedupeKey").and_then(|v| v.as_str());
-    Json(tasks::create_task(&db, kind, &cands, dedupe_key))
+    let mut out = tasks::create_task(&db, kind, &cands, dedupe_key);
+    if !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) { redact_task_material(&mut out["task"]); }
+    Json(out)
 }
 
 async fn handle_tasks_claim(
@@ -3305,8 +3404,18 @@ async fn handle_tasks_apply(
     let allow_archive = b.get("allowArchive").and_then(|v| v.as_bool()).unwrap_or(false);
     let db = st.main_db.lock().unwrap();
     let token = b.get("token").or_else(|| b.get("claimToken")).and_then(Value::as_str);
-    let out = tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token);
-    if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+    let is_extract = db
+        .query_row("SELECT kind FROM maint_tasks WHERE id = ?", params![id], |r| r.get::<_, String>(0))
+        .ok()
+        .as_deref()
+        == Some("extract");
+    let out = if is_extract {
+        let tdb = st.transcript_db.lock().unwrap();
+        transcript::apply_extract_task(&db, &tdb, &id, reviewer, b.get("result"), token)
+    } else {
+        tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token)
+    };
+    if !is_extract && out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         if let Some(arr) = out.get("writtenIds").and_then(|v| v.as_array()) {
             let models_root = models_root_of(&st);
             for wid in arr.iter().filter_map(|x| x.as_i64()) {
@@ -4008,8 +4117,12 @@ async fn handle_lifecycle_config_get(State(st): State<MemoryState>) -> Json<Valu
 
 async fn handle_lifecycle_config_post(
     State(st): State<MemoryState>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if !matches!(tasks::maintenance_auth(&st.paths.data_root),Ok(None)) && !st.verify_internal_token(&headers) {
+        return (StatusCode::FORBIDDEN,Json(json!({"ok":false,"code":"internal-token-required"}))).into_response();
+    }
     match crate::lifecycle::LifecycleCfg::save_to_dir(&st.paths.memory_dir, &body) {
         Ok(cfg) => Json(json!({ "ok": true, "config": cfg.to_json() })).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -4019,10 +4132,14 @@ async fn handle_lifecycle_config_post(
 async fn handle_lifecycle(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
 ) -> Json<Value> {
     let now = Utc::now().timestamp_millis();
     let do_apply = q.get("apply").map(|s| s == "1").unwrap_or(false);
     let do_reseed = q.get("reseed").map(|s| s == "1").unwrap_or(false);
+    if (do_apply || do_reseed) && !matches!(tasks::maintenance_auth(&st.paths.data_root),Ok(None)) && !st.verify_internal_token(&headers) {
+        return Json(json!({"ok":false,"code":"internal-token-required"}));
+    }
     let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
     let db = st.main_db.lock().unwrap();
 
@@ -5102,6 +5219,502 @@ fn not_found_fallthrough(path: &str) -> Response {
         Json(json!({ "error": "not found", "path": path })),
     )
         .into_response()
+}
+
+// ───────────────────── 对话原话库（transcript.db）与 Dot 维护快捷路由 ─────────────────────
+
+async fn handle_transcript_ingest(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (hdr_agent, _) = resolve_author(&headers);
+    let tdb = st.transcript_db.lock().unwrap();
+    let out = transcript::ingest_batch(&tdb, &body, hdr_agent.as_deref());
+    let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(out)).into_response()
+}
+
+async fn handle_transcript_session_status(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let tdb = st.transcript_db.lock().unwrap();
+    let out = transcript::update_session_status(&tdb, &body);
+    let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(out)).into_response()
+}
+
+fn merge_query_and_body(q: &HashMap<String, String>, body: Option<Json<Value>>) -> Value {
+    let mut obj = match body.map(|j| j.0) {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    for (k, v) in q {
+        if obj.contains_key(k) {
+            continue;
+        }
+        if matches!(
+            k.as_str(),
+            "limit" | "contextWindow" | "window" | "sinceMs" | "untilMs" | "txId" | "msgSeq"
+        ) {
+            if let Ok(n) = v.parse::<i64>() {
+                obj.insert(k.clone(), json!(n));
+                continue;
+            }
+        }
+        if k == "includeInactive" {
+            obj.insert(k.clone(), json!(matches!(v.as_str(), "1" | "true")));
+            continue;
+        }
+        obj.insert(k.clone(), json!(v));
+    }
+    Value::Object(obj)
+}
+
+async fn handle_transcript_search(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let args = merge_query_and_body(&q, body);
+    let tdb = st.transcript_db.lock().unwrap();
+    Json(transcript::search_transcripts(&tdb, &args))
+}
+
+async fn handle_transcript_context(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let args = merge_query_and_body(&q, body);
+    let tdb = st.transcript_db.lock().unwrap();
+    let out = transcript::get_transcript_context(&tdb, &args);
+    let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(out)).into_response()
+}
+
+async fn handle_maint_status(State(st): State<MemoryState>, headers: HeaderMap) -> Response {
+    let owner = match maintenance_author(&st,&headers) { Ok(v)=>v, Err(e)=>return e };
+    let mdb = st.main_db.lock().unwrap();
+    let tdb = st.transcript_db.lock().unwrap();
+    Json(transcript::maint_overview_status(
+        &mdb,
+        &tdb,
+        &st.paths.memory_dir,
+        Utc::now().timestamp_millis(),
+        &owner,
+    )).into_response()
+}
+
+/// 一步建单（可选 `createIfDue` / `force`）+ 领取 + 打包全部候选材料（`noheat=1` 不刷热度）。
+async fn handle_maint_claim(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
+    let owner = match maintenance_author(&st,&headers) { Ok(v)=>v, Err(e)=>return e };
+
+    let create_if_due = b
+        .get("createIfDue")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let force = b.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let ttl_ms = b.get("ttlMs").and_then(Value::as_i64);
+    let memory_base = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(|h| format!("http://{h}"))
+        .unwrap_or_else(|| "http://127.0.0.1:19391".to_string());
+
+    let mdb = st.main_db.lock().unwrap();
+    let tdb = st.transcript_db.lock().unwrap();
+    let _ = tasks::expire_leases(&mdb);
+
+    // 1. 确定要领的任务 ID：优先显式 taskId，其次按 kind 找 claimable 或自动建单
+    let mut target_id = b
+        .get("taskId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let kind_req = b
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("extract");
+    if !matches!(kind_req, "extract" | "digest" | "dream") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad-kind", "error": format!("kind 只能是 extract / digest / dream（收到 {kind_req:?}）") })),
+        )
+            .into_response();
+    }
+
+    if target_id.is_none() {
+        target_id = mdb
+            .query_row(
+                "SELECT id FROM maint_tasks WHERE kind = ? AND state = 'claimable' ORDER BY created_at ASC LIMIT 1",
+                params![kind_req],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+    }
+
+    if target_id.is_none() && create_if_due {
+        let now = Utc::now().timestamp_millis();
+        match kind_req {
+            "extract" => {
+                let cr = transcript::create_extract_task(&mdb, &tdb, force);
+                if let Some(id) = cr.get("id").and_then(Value::as_str) {
+                    let st_now = cr
+                        .get("task")
+                        .and_then(|t| t.get("state"))
+                        .and_then(Value::as_str);
+                    if st_now == Some("claimable") {
+                        target_id = Some(id.to_string());
+                    } else {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "ok": false,
+                                "code": "task-in-flight",
+                                "error": format!("已有在途 extract 任务 {id}（state={st_now:?}）"),
+                                "taskId": id,
+                            })),
+                        )
+                            .into_response();
+                    }
+                } else {
+                    return Json(json!({
+                        "ok": true,
+                        "claimed": false,
+                        "kind": "extract",
+                        "reason": cr.get("reason").or_else(|| cr.get("gate").and_then(|g| g.get("reason"))).cloned().unwrap_or_else(|| json!("未达提炼门控")),
+                        "gate": cr.get("gate"),
+                    }))
+                    .into_response();
+                }
+            }
+            "digest" => {
+                let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
+                let cands = crate::scheduler::digest_candidates_for_agent(&mdb, now, &cfg, Some(&owner));
+                if cands.is_empty() || (!force && cands.len() < cfg.refine_note_count) {
+                    return Json(json!({
+                        "ok": true,
+                        "claimed": false,
+                        "kind": "digest",
+                        "candidates": cands.len(),
+                        "refineNoteCount": cfg.refine_note_count,
+                        "reason": "竞争档沉降候选未达消化阈值",
+                    }))
+                    .into_response();
+                }
+                let payload = crate::scheduler::candidates_payload(&mdb, &cands);
+                let cr = tasks::create_task(&mdb, "digest", &payload, None);
+                if let Some(id) = cr.get("id").and_then(Value::as_str) {
+                    target_id = Some(id.to_string());
+                }
+            }
+            "dream" => {
+                let last = tasks::last_dream_at_ms(&mdb);
+                let gate = tasks::check_nightly_gate(&mdb, last, now);
+                if !force && gate.get("run").and_then(Value::as_bool) != Some(true) {
+                    return Json(json!({
+                        "ok": true,
+                        "claimed": false,
+                        "kind": "dream",
+                        "gate": gate,
+                        "reason": "未达做梦闸门",
+                    }))
+                    .into_response();
+                }
+                let ids = crate::scheduler::dream_candidates_for_agent(&mdb, 20, Some(&owner));
+                if ids.is_empty() {
+                    return Json(json!({
+                        "ok": true,
+                        "claimed": false,
+                        "kind": "dream",
+                        "reason": "暂无可复核的静态层候选条目",
+                    }))
+                    .into_response();
+                }
+                let payload = crate::scheduler::candidates_payload(&mdb, &ids);
+                let cr = tasks::create_task(&mdb, "dream", &payload, None);
+                if let Some(id) = cr.get("id").and_then(Value::as_str) {
+                    target_id = Some(id.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(tid) = target_id else {
+        return Json(json!({
+            "ok": true,
+            "claimed": false,
+            "kind": kind_req,
+            "reason": "当前没有可领取的任务",
+        }))
+        .into_response();
+    };
+
+    if let Some(mut task) = tasks::get_task(&mdb,&tid) {
+        if task["kind"].as_str()!=Some(kind_req) {
+            return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"code":"bad-kind","error":"taskId 的任务类型不匹配"}))).into_response();
+        }
+        if task["state"].as_str()!=Some("claimable") {
+            redact_task_material(&mut task);
+            return (StatusCode::CONFLICT,Json(json!({"ok":false,"claimed":false,"code":"task-in-flight","task":task}))).into_response();
+        }
+    }
+    let claim = tasks::claim_task(&mdb, &tid, &owner, ttl_ms);
+    if claim.get("ok").and_then(Value::as_bool) != Some(true) {
+        return (StatusCode::CONFLICT, Json(claim)).into_response();
+    }
+
+    let task = tasks::get_task(&mdb, &tid).unwrap_or_else(|| json!({}));
+    let actual_kind = task
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or(kind_req);
+    let total = task.get("total").and_then(Value::as_i64).unwrap_or(0);
+
+    if actual_kind == "extract" {
+        let bundle = transcript::build_extract_bundle(
+            &mdb,
+            &tdb,
+            &task,
+            &memory_base,
+            &owner,
+            &st.paths.data_root,
+        );
+        return Json(json!({
+            "ok": true,
+            "claimed": true,
+            "taskId": tid,
+            "kind": "extract",
+            "token": claim["token"],
+            "leaseOwner": owner,
+            "leaseUntil": claim["leaseUntil"],
+            "safetyFence": bundle["safetyFence"],
+            "prompt": bundle["prompt"],
+            "transcripts": bundle["transcripts"],
+            "existingMemories": bundle["existingMemories"],
+        }))
+        .into_response();
+    }
+
+    // digest / dream：顺带以 noheat=1 打包全部候选条目正文与最新 version，一步给齐
+    let mut items = Vec::new();
+    if let Some(arr) = task.get("candidates").and_then(Value::as_array) {
+        for c in arr {
+            if let Some(cid) = c.get("id").or(Some(c)).and_then(Value::as_i64) {
+                if let Some(row) = fetch_row_by_id(&mdb, cid, true) {
+                    if tasks::maintenance_item_visible(&mdb, cid, &owner) {
+                        items.push(row);
+                    }
+                }
+            }
+        }
+    }
+    let categories: Vec<String> = mdb
+        .prepare("SELECT name FROM categories ORDER BY seq ASC")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(0))
+                .ok()
+                .map(|it| it.flatten().collect())
+        })
+        .unwrap_or_default();
+    let rendered = tasks::render_task_prompt(
+        actual_kind,
+        &tid,
+        total,
+        &memory_base,
+        &owner,
+        &st.paths.data_root,
+    );
+
+    Json(json!({
+        "ok": true,
+        "claimed": true,
+        "taskId": tid,
+        "kind": actual_kind,
+        "token": claim["token"],
+        "leaseOwner": owner,
+        "leaseUntil": claim["leaseUntil"],
+        "prompt": rendered["prompt"],
+        "categories": categories,
+        "candidates": items,
+    }))
+    .into_response()
+}
+
+/// 一步完成 `submit + apply`（或 `op = "renew" | "fail"`），确保失败/冲突不推进检查点。
+async fn handle_maint_apply(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let owner = match maintenance_author(&st,&headers) { Ok(v)=>v, Err(e)=>return e };
+    let task_id = body
+        .get("taskId")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let token = body
+        .get("token")
+        .or_else(|| body.get("claimToken"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if task_id.is_empty() || token.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad-args", "error": "taskId 与 token 必填" })),
+        )
+            .into_response();
+    }
+
+    let op = body
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("apply");
+    let mdb = st.main_db.lock().unwrap();
+
+    let task_owner = mdb.query_row("SELECT lease_owner FROM maint_tasks WHERE id=?", params![task_id], |r| r.get::<_,Option<String>>(0)).ok().flatten();
+    if task_owner.as_deref() != Some(owner.as_str()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"maintenance-owner-mismatch","error":"不可应用或续租其他维护者的任务"}))).into_response();
+    }
+
+    match op {
+        "renew" => {
+            let ttl_ms = body.get("ttlMs").and_then(Value::as_i64);
+            let r = tasks::renew_lease(&mdb, task_id, token, ttl_ms);
+            let code = if r["ok"].as_bool() == Some(true) {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            return (code, Json(r)).into_response();
+        }
+        "fail" => {
+            let err_msg = body
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            let requeue = body
+                .get("requeue")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let r = tasks::fail_task(&mdb, task_id, token, err_msg, requeue);
+            let code = if r["ok"].as_bool() == Some(true) {
+                StatusCode::OK
+            } else {
+                StatusCode::CONFLICT
+            };
+            return (code, Json(r)).into_response();
+        }
+        "apply" => {}
+        other => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "code": "bad-op", "error": format!("op 只能是 apply / renew / fail（收到 {other:?}）") })),
+            )
+                .into_response();
+        }
+    }
+
+    let Some(result) = body.get("result") else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "code": "bad-args", "error": "op=apply 时 result 必填" })),
+        )
+            .into_response();
+    };
+
+    // 若任务尚在 in_progress，先 submit 进入 pending_apply；若已在 pending_apply（如上次 stale 重试），直接带 correction apply
+    let cur_state: Option<(String, String)> = mdb
+        .query_row(
+            "SELECT kind, state FROM maint_tasks WHERE id = ?",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((kind, state)) = cur_state else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{task_id}") })),
+        )
+            .into_response();
+    };
+
+    if state == "in_progress" {
+        let sub = tasks::submit_task(&mdb, task_id, token, result);
+        if sub.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = if sub["code"].as_str() == Some("invalid-result") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::CONFLICT
+            };
+            return (code, Json(sub)).into_response();
+        }
+    }
+
+    let reviewer = Some(owner.as_str());
+    let allow_archive = body
+        .get("allowArchive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let out = if kind == "extract" {
+        let tdb = st.transcript_db.lock().unwrap();
+        transcript::apply_extract_task(&mdb, &tdb, task_id, reviewer, Some(result), Some(token))
+    } else {
+        let res = tasks::apply_task(&mdb, task_id, reviewer, allow_archive, Some(result), Some(token));
+        if res.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(arr) = res.get("writtenIds").and_then(Value::as_array) {
+                let models_root = models_root_of(&st);
+                for wid in arr.iter().filter_map(Value::as_i64) {
+                    let _ = crate::backfill::try_embed_static_item(
+                        &mdb,
+                        wid,
+                        &st.paths.data_root,
+                        &models_root,
+                    );
+                }
+            }
+        }
+        res
+    };
+
+    let status_code = if out.get("ok").and_then(Value::as_bool) == Some(true) {
+        StatusCode::OK
+    } else if matches!(
+        out.get("code").and_then(Value::as_str),
+        Some("invalid-result" | "invalid-workspace" | "ai-summary-as-user-quote" | "bad-args")
+    ) {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::CONFLICT
+    };
+    (status_code, Json(out)).into_response()
 }
 
 

@@ -10,16 +10,12 @@
 
 import fs from 'node:fs'
 import http from 'node:http'
-import os from 'node:os'
 import path from 'node:path'
 // 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
 import crypto from 'node:crypto'
 // 身份正本：id 从宿主进程名推导（2026-11-17 用户定，见该文件头）
 import { currentHostName, normalizeAgentId } from '../../../shared/identity.mjs'
-// 收尾提醒的判据与文案在 lib/reminder.js，运行时与 5 分钟空闲扫描在 lib/reminder-runtime.mjs
-import {
-  DEFAULT_IDLE_WRAPUP_EXCLUDES, classifyMemoryTool, sessionKeyOf,
-} from './reminder.js'
+import { handoverSessionKey, isHandoverWrite, sessionKeyOf, workspaceSnapshotInterval } from './session-utils.mjs'
 // B 站私信自动交接的判据（`docs/B站私信自动交接/README.md`），纯函数，接线在本文件
 import {
   BILI_AUTO_DEFAULTS, BILI_AUTO_OPEN_PROMPT, advanceChain, biliAutoReminderText,
@@ -33,8 +29,9 @@ import { collectDshWorkspaces } from './workspaces.mjs'
 // 拆分的宿主插件子模块（保持行为与既有导出完全一致）
 import { createInjectSection } from './inject-section.mjs'
 import { createEmotionMood } from './emotion-mood.mjs'
-import { createReminderRuntime } from './reminder-runtime.mjs'
 import { createToolsRegistrar } from './tools.mjs'
+// 对话记忆升级第一阶段：DSH 原生会话增量白名单采集器（2026-12-23 fish）
+import { createTranscriptCollector } from './transcript-collector.mjs'
 
 export const name = 'console-host'
 
@@ -46,26 +43,7 @@ export const name = 'console-host'
  *    `cannot get property "systemPrompt" without inject`。
  *    宿主的规矩是「没声明 inject 的服务不许取」，这是防止插件悄悄依赖别的服务。
  *
- * ⚠️⚠️ 2026-12-12 实撞：**`sessionController` 也漏了，后果比 systemPrompt 那次更隐蔽。**
- *
- *    现象：调度器建出了做梦任务，插件每 60 秒也真去 `tasks/notify/claim` 领到了
- *    （`maint_notify.lease_owner=fish`、`notify_token` 有、`lease_until` 每轮都在续），
- *    但 `last_attempt_at` 恒为 null、任务永远停在 `claimable` ——
- *    **领了却从没尝试投递**，也不留任何错误码。
- *
- *    根因：维护会话走 `freshMaintenanceSession: true` 分支，必须
- *    `ctx.get('sessionController').create({cwd})` 现开一个会话。而 `sessionController`
- *    没写进 inject ⇒ `ctx.get` 回 undefined ⇒ `targetErr = 'no-session-controller'`。
- *    这条分支原本还会回执（code='no-session'），但更早的 `call('/bindings')` 那步
- *    抛错被外层 catch 吞了，于是连回执都没发出去 ⇒ 后端看到的是「从没试过」，
- *    只能一直重领、一直超时，形成每 60 秒一次的空转。
- *
- *    为什么以前没暴露：历史那几次 dreamed 成功时，维护会话**已经绑好了**，
- *    走的是 `prevSessionId` 分支，压根不需要 `sc`。只有「需要现开一个新会话」时才会撞。
- *
- *    `sessions` 与 `tokenMeter` 同样在用，一并声明（它们都有空值保护，缺了不崩，
- *    但声明上更诚实：插件确实依赖它们）。
- *
+ * sessionController、sessions、tokenMeter 仍用于唤醒、换会话与 B 站自动交接。
  * ⚠️ 但**取的时候一律走 `ctx.get('xxx')`**，不要用 `ctx.xxx`：
  *    前者拿不到就回 undefined（能优雅降级），后者在服务缺失时直接抛。
  *    这样「宿主刚好没这个服务」不至于把整个插件废掉。
@@ -140,80 +118,10 @@ const DEFAULTS = {
   emotionReport: true,
   /** 一轮结束的判定：最后一次工具调用之后静默这么久就算这一轮完了（毫秒） */
   emotionIdleMs: 5000,
-  /**
-   * ⭐ 自动收尾提醒（2026-11-19 按用户要求补，判据移植自 3.0 `plugin/lib/reminder.js`）。
-   *
-   * ⚠️ 这**不是**「自动替你写记忆」：它只在上下文里加一行极短提示，
-   *    记什么、记不记由 Agent 自己判断（架构 §4 第 4 条）。
-   * ⚠️ 判据挂在 `agent/turn-stopping` 上 —— 那是宿主的**真轮次边界**
-   *    （`docs/subsystems/core.zh.md` 的 cordis 目录写明它的签名与时机），
-   *    不是情绪那边"静默 5 秒"的近似法。用真边界才不会把两轮算成一轮。
-   */
-  reminderEnabled: true,
-  /** 累计 N 个干活轮提醒一次（memoir 默认 1，3.0 与这里都是 3） */
-  reminderEvery: 3,
-  /** 两次提醒最小间隔（分钟） */
-  reminderCooldownMin: 5,
-  /** 触发轮最少工具调用数 */
-  reminderMinTools: 3,
-  /** 写了交接 ⇒ 无条件提醒（跳过 every 与 cooldown） */
-  reminderOnHandover: true,
-  /** 收尾提醒在运行时上下文里的顺序（3.0 用 303；context 是升序拼接） */
-  reminderOrder: 303,
-  /**
-   * 诊断日志：提醒是**后台静默行为**，界面上什么都看不到，出问题时只有这条能查。
-   *
-   * ⚠️ 三态，别写成两态（2026-11-19 自己踩的）：
-   *    · `null`（默认）⇒ 走下面那个默认路径（只在真宿主里写）；
-   *    · `''`        ⇒ **显式关掉**，一个字都不写（验收脚本用它，免得往 DSH_HOME 拉屎）；
-   *    · 其他字符串   ⇒ 就用它。
-   *    原来默认写成 `''`，于是"默认落在 DSH_HOME 下"这句注释**根本没生效** ——
-   *    真跑起来一个文件都不写，而我还以为有日志可查（第一次验证就是这么扑空的）。
-   */
-  reminderDiagFile: null,
-  /** 5 分钟静默空闲自动收尾开关：未归档且未触发交接自动收尾的会话，静默满阈值唤醒收尾一次 */
-  idleWrapupEnabled: true,
-  /** 空闲自动收尾静默阈值（毫秒，默认 5 分钟） */
-  idleWrapupMs: 5 * 60 * 1000,
-  /** 空闲自动收尾扫描间隔（毫秒，默认 30 秒） */
-  idleWrapupScanMs: 30 * 1000,
-  /** 空闲自动收尾排除的工作区关键词列表（默认跳过上学区 schoolforbots 与维护区） */
-  idleWrapupExcludeWorkspaces: [...DEFAULT_IDLE_WRAPUP_EXCLUDES],
-  /**
-   * ⭐ 专用维护工作区（消化／做梦任务的落点）。
-   *
-   * 留空时默认自动推导到统一控制台的通用维护取料区（优先使用后端返回的 `<dataRoot>/maintenance`，
-   * 回退到 `<仓库>/local/maintenance`）并自动建目录，天然在沙箱内且不污染 Git。
-   * 如需显式禁用维护通知轮询，可设为 `false`。
-   */
-  maintenanceWorkspace: '',
-  /** 维护工作区那个会话的用途标记：绑定它时用这个 purpose，别跟 office 混 */
-  maintenancePurpose: 'maintenance',
-  /**
-   * 每次收到新维护任务（提炼整理 / 做梦）时自动新建一个干净的维护会话并接管绑定，
-   * 避免长期复用同一个旧维护会话导致旧提示词与历史上下文越滚越脏。
-   */
-  freshMaintenanceSession: true,
-  /**
-   * ⭐ 维护任务的轮询间隔（毫秒）。0＝只靠开机那一次，不轮询。
-   *
-   * ⚠️ 为什么是**插件轮询**、不是后端主动推：
-   *    架构写的是「后端建任务＋推通知」，但这里有个绕不过去的地址发现问题 ——
-   *    记忆库后端是独立进程，它**不知道**宿主门牌号（那个在控制面的 agents.json 里）。
-   *    让后端去翻控制面的数据目录＝两个服务互相摸对方的落盘，换布局就断，而且不报错。
-   *    ⇒ 插件本来就要问 `/ensure` 拿记忆库地址，方向是反过来的、链路是现成的；
-   *      拉一次 `/tasks/notify/pending` 就一个 GET，代价可以忽略。
-   *    ⚠️ 代价说清楚：**不是实时的**，最坏要等一个间隔。60 秒对"夜间整理"这类活足够。
-   */
-  maintenancePollMs: 60000,
-  /**
-   * 维护链路诊断日志落点。空串＝不写；未设置（undefined）＝默认写
-   * `<DSH_HOME>/console-host/maint-diag.jsonl`。
-   *
-   * ⚠️ 2026-12-12 加：这条链路失败是静默的（后端只看到 attempts=0，等于"从没试过"），
-   *    没有这个文件，排查「领了但没投」只能靠猜。
-   */
-  maintDiagFile: undefined,
+  /** 独立工作区快照刷新周期。0 只推启动时快照。 */
+  workspaceSnapshotPollMs: 60000,
+  /** B 站交接诊断日志：空串关闭；默认保存至 DSH_HOME。 */
+  biliAutoDiagFile: null,
   /**
    * ⭐ B 站私信自动交接（2026-11-22 加，依据 `docs/B站私信自动交接/README.md`）。
    *
@@ -227,6 +135,16 @@ const DEFAULTS = {
   biliAutoThresholdPercent: 70,
   /** 换会话的开关：单独一格，先只提醒不换也能跑（最小可验版本） */
   biliAutoSwitch: true,
+  /**
+   * 2026-12-23（fish，对话记忆升级第一阶段）：DSH 原生会话增量白名单采集开关。
+   * 默认关；开时按间隔扫描 <sessionsRoot> 的 session.v4.jsonl.zstd 增量，POST 到 memoryUrl/transcript/ingest。
+   * memoryUrl / sessionsRoot / stateFile 支持显式注入（隔离测试调用），不传走默认（DSH_HOME 派生）。
+   */
+  transcriptIngestEnabled: false,
+  transcriptMemoryUrl: '',
+  transcriptSessionsRoot: '',
+  transcriptStateFile: '',
+  transcriptScanMs: 30000,
   verbose: false,
 }
 
@@ -330,7 +248,7 @@ export function resolveHostIdentity(requestedAgentId, hostName) {
 }
 
 export function apply(ctx, rawConfig) {
-  const cfg = { ...DEFAULTS, ...(rawConfig || {}) }
+  const cfg = { ...DEFAULTS, ...(rawConfig || {}), workspaceSnapshotPollMs: workspaceSnapshotInterval(rawConfig || {}) }
   const base = String(cfg.consoleUrl).replace(/\/+$/, '')
 
   // ⭐ 身份从此由**宿主进程名**推导（2026-11-17 用户定）：
@@ -391,8 +309,8 @@ export function apply(ctx, rawConfig) {
     seenOrder: [],
     /** 正在叫的事件 id（并发去重：`seen` 只能挡"已叫完"，挡不住"正叫到一半"） */
     inflight: new Set(),
-    /** 维护通知的轮询定时器（关了插件要清掉，否则重载会叠出好几个） */
-    maintTimer: null,
+    /** 工作区快照独立定时器（插件重载必须清理）。 */
+    workspaceSnapshotTimer: null,
     /** 端点是否起来了 */
     listening: false,
     stopped: false,
@@ -590,36 +508,32 @@ export function apply(ctx, rawConfig) {
     sessionIdOf,
   })
 
-  // ─────────────── 自动收尾提醒（已拆至 lib/reminder-runtime.mjs）───────────────
-
-  const { remindDiag, remKeyOf, registerReminder, getReminderSnapshot } = createReminderRuntime({
-    ctx,
-    cfg,
-    st,
-    isRealHost,
-    resolveWorkspace,
-    sessionCwd,
-    sessionIdOf,
-  })
+  const biliDiagFile = cfg.biliAutoDiagFile ?? rawConfig?.reminderDiagFile ??
+    ((isRealHost && process.env.DSH_HOME) ? path.join(process.env.DSH_HOME, 'console-host', 'bili-auto-diag.jsonl') : '')
+  const biliDiag = (tag, obj) => {
+    if (!biliDiagFile) return
+    try {
+      try {
+        if (fs.statSync(biliDiagFile).size > 512 * 1024) {
+          try { fs.renameSync(biliDiagFile, biliDiagFile + '.old') } catch { /* occupied */ }
+        }
+      } catch { /* not created yet */ }
+      fs.mkdirSync(path.dirname(biliDiagFile), { recursive: true })
+      fs.appendFileSync(biliDiagFile, JSON.stringify({ t: Date.now(), tag, ...obj }) + '\n', 'utf8')
+    } catch { /* never interrupt handover */ }
+  }
 
   /**
    * `tools/result` 上**只属于自动交接**的那部分：认出「本轮写过交接」，喂给连续计数。
    *
-   * ⚠️⚠️ **必须与收尾提醒解耦**（2026-11-22 修）：它原来长在 `onReminderToolResult` 里面，
-   *    而那个函数**开头第一句就是 `if (cfg.reminderEnabled === false) return`**。
-   *    于是：关掉收尾提醒、只留自动交接 ⇒ 这里的 `handoverWritten` **永远置不上**
-   *    ⇒ 自动交接的分支永远走「没写交接」⇒ 连续计数永远不加 ⇒ 标签永远是"第 1 次"。
-   *    两条独立的链路被一个开关捆在一起，而且**失败是静默的**。
-   *    ⇒ 拆成自己的监听器，各自判各自的开关。
    */
   const onBiliAutoToolResult = (exec) => {
     if (cfg.biliAutoHandover === false) return
     try {
-      const r = classifyMemoryTool(exec && exec.name, exec && exec.arguments)
-      if (!r.handover) return
+      if (!isHandoverWrite(exec && exec.name, exec && exec.arguments)) return
       const sid = sessionKeyOf(exec)
       if (!sid) return
-      const key = remKeyOf(sid)
+      const key = handoverSessionKey(sid)
       const armed = key ? biliAuto.armed.get(key) : null
       // ① 被武装过 ⇒ 这是**自动交接**那条路：只在本会话上打标记，计数等换会话时结算
       if (armed) {
@@ -638,7 +552,7 @@ export function apply(ctx, rawConfig) {
           const { cwd: ws, from } = await resolveWorkspace(sid)
           if (!ws) return
           bumpChain(ws, { type: 'manual-handover', workspace: ws })
-          remindDiag('bili_auto_manual_break', { sessionId: sid, workspace: ws, wsFrom: from })
+          biliDiag('bili_auto_manual_break', { sessionId: sid, workspace: ws, wsFrom: from })
         } catch { /* 计数错了最多标签打错一次，不影响写交接 */ }
       })()
     } catch { /* 观察失败绝不影响工具执行 */ }
@@ -788,7 +702,7 @@ export function apply(ctx, rawConfig) {
     try {
       if (cfg.biliAutoHandover === false) return
       if (!isBiliImWake(eventId)) return
-      const key = remKeyOf(sessionId)
+      const key = handoverSessionKey(sessionId)
       if (!key) return
       const pressure = sessionPressure(sessionId)
       const verdict = judgeThreshold(pressure, cfg.biliAutoThresholdPercent)
@@ -804,7 +718,7 @@ export function apply(ctx, rawConfig) {
       }
       if (!verdict.known) {
         // 拿不到用量 ⇒ 不猜、不提醒。留痕是为了"为什么没提醒"可查
-        remindDiag('bili_auto_no_pressure', { sessionId, eventId })
+        biliDiag('bili_auto_no_pressure', { sessionId, eventId })
         return
       }
       if (!verdict.reached) return
@@ -817,9 +731,9 @@ export function apply(ctx, rawConfig) {
       //    自动交接这条路走的就是"Agent 照提醒做"，所以关掉它就等于这条路不自动换。
       const wantSwitch = cfg.biliAutoSwitch !== false
       biliAuto.armed.set(key, { text: biliAutoReminderText({ labeled, switch: wantSwitch }), ws, wsFrom, labeled, switch: wantSwitch, sessionId, at: Date.now() })
-      remindDiag('bili_auto_armed', { sessionId, ws, wsFrom, labeled, switch: wantSwitch, percent: verdict.percent })
+      biliDiag('bili_auto_armed', { sessionId, ws, wsFrom, labeled, switch: wantSwitch, percent: verdict.percent })
     } catch (e) {
-      remindDiag('bili_auto_arm_error', { sessionId, error: String((e && e.message) || e) })
+      biliDiag('bili_auto_arm_error', { sessionId, error: String((e && e.message) || e) })
     }
   }
 
@@ -827,7 +741,7 @@ export function apply(ctx, rawConfig) {
   const biliAutoContextText = (context) => {
     try {
       if (cfg.biliAutoHandover === false) return ''
-      const key = remKeyOf(context)
+      const key = handoverSessionKey(context)
       if (!key) return ''
       const a = biliAuto.armed.get(key)
       return a ? a.text : ''
@@ -838,15 +752,14 @@ export function apply(ctx, rawConfig) {
     if (cfg.biliAutoHandover === false) return null
     if (typeof ctx.on !== 'function') return null
     const offs = []
-    // ⚠️ 这条监听器**独立注册**（2026-11-22 修）：它原来寄生在收尾提醒那个监听器里，
-    //    而那个一开篇就判 `reminderEnabled`。关掉收尾提醒就顺带把它废了，且静默。
+    // 交接监听器独立注册，不依赖后台维护。
     const offResult = ctx.on('tools/result', onBiliAutoToolResult)
     if (typeof offResult === 'function') offs.push(offResult)
     const sp = ctx.get('systemPrompt')
     if (sp && typeof sp.context === 'function') {
       const off = sp.context({
         name: 'console-bili-auto',
-        // 排在收尾提醒（303）之后：两条一起出现时，"该换会话了"读起来是最后一句
+        // 交接通知保持原顺序。
         order: 304,
         text: biliAutoContextText,
         interpolate: false,
@@ -959,7 +872,7 @@ export function apply(ctx, rawConfig) {
     //   ① 有 fromSessionId ⇒ 按它的会话 key 查（最准）
     //   ② 没传 ⇒ 在工作区里找 armed（armed 记录里存了 ws，且只含本插件这一家的会话）
     //   ⚠️ armed 表是**本进程内存**、只存本 agent 的会话 ⇒ 天然不会跨 agent 串。
-    const armedOf = (sid) => (sid ? biliAuto.armed.get(remKeyOf(sid) || '') || null : null)
+    const armedOf = (sid) => (sid ? biliAuto.armed.get(handoverSessionKey(sid) || '') || null : null)
     let armedNow = armedOf(String(fromSessionId || ''))
     if (!armedNow) {
       // 没给 fromSessionId：先算工作区，再在工作区里找一个 armed
@@ -1107,558 +1020,6 @@ export function apply(ctx, rawConfig) {
           : `新会话 ${sessionId} 已开在 ${cwd}，开场已投。这一条是 ${wantPurpose} 用途的换会话，办公室绑定没有被动过；新会话的 ${wantPurpose} 绑定由它自己（按 ${wantPurpose} 用途）去绑。`)
         : undefined,
       ...(ok ? {} : { error: `部分步骤失败：${JSON.stringify(steps)}` }),
-    }
-  }
-
-  // ─────────────── 维护任务：拉待通知、投进专用工作区 ───────────────
-
-  /**
-   * 问记忆库有没有「等着投的维护任务通知」，有就投进专用维护工作区。
-   *
-   * 为什么要它：任务表能建、能领、能交，但**没人主动叫**那个工作区 ⇒
-   * 任务躺在库里等人工去领。用户定的分工是「后端建任务＋推通知，插件把通知
-   * 投到写死路径的专用工作区」—— 这就是插件那一半。
-   *
-   * ⚠️ 三条判据：
-   *  ① **投递成功才回执**（`POST /tasks/notify/<id>` 带 `ok:true`）——
-   *     不回执的话后端会一直以为没投到，同一件事反复推。
-   *  ② **失败也回执**（`ok:false` + error）：让后端记一次 attempts 和原因，
-   *     而不是永远停在"从没试过"；重试用的是后端的 pending 列表，不是这里自己记。
-   *  ③ **会话怎么来**：先查绑定（`purpose='maintenance'`）；没有绑定才用
-   *     `sessionController.create({ cwd: maintenanceWorkspace })` 现开一个。
-   *     ⚠️ 不开新的优先：每次现开会在界面上堆一串会话，而绑定是用户自己点出来的、
-   *     他知道该投哪儿。
-   *
-   * ⚠️ 这一整段任何失败都只记日志 —— 维护任务是后台活，不能因为它把对话搞挂。
-   *
-   * ⚠️⚠️ **单飞**（2026-11-18 GPT 评审第 3、4 条指出的真问题）：
-   *    这个函数有三个入口，彼此**完全不知道对方的存在**：
-   *      ① 开机时拉一次（下面 boot 里）
-   *      ② `maintenancePollMs` 定时器每轮一次
-   *      ③ HTTP 端点 `/console/maintenance`、`/dsh-maintenance/notify`（控制面/后端推过来时）
-   *    三个撞在一起时：**同一批 pending 会被拉两遍、投两遍**。
-   *    表现是"维护工作区里同一件事出现两条"，而且投递数翻倍。
-   *    上游（后端 pending 列表）不是原子领取，所以只能在插件这一侧先挡住。
-   *    ⇒ 在途时共用同一个 Promise，后来者直接拿结果，不再发第二次。
-   *
-   * ⚠️ 这只是插件侧止血。真正的治理（稳定 requestId + 领取租约 + 回执带凭据）
-   *    必须放在后端 —— 见交接里第 3、4 条。
-   */
-  let maintInflight = null
-  let unboundMaintenanceSession = null
-  /**
-   * 当前这一轮维护投递的取消令牌（`{ cancelled, owner }`）。
-   * ⚠️ 2026-12-13（M2）：`cancelled` 由 80 秒硬超时置位，循环每条投递前检查。
-   *    这是"超时之后别再往会话里塞东西"的唯一开关 —— 光靠 Promise.race 只结束外层，
-   *    底层循环是停不下来的。
-   */
-  let maintRound = null
-
-  /**
-   * 维护链路的诊断落盘。
-   *
-   * ⚠️ 2026-12-12 加：这条链路失败是**静默**的 —— 后端看到的是
-   *    `attempts=0 / last_attempt_at=null`（等于"从没试过"），
-   *    而宿主的控制台输出用户看不到。没有这个文件，排查只能靠猜。
-   *
-   *    写 `<DSH_HOME>/console-host/maint-diag.jsonl`，与 reminder-diag.jsonl 同一个目录。
-   *    写失败绝不影响主流程。
-   */
-  const maintDiagFile = (() => {
-    if (cfg.maintDiagFile !== undefined) {
-      return cfg.maintDiagFile ? String(cfg.maintDiagFile) : null
-    }
-    const home = process.env.DSH_HOME
-    return home ? path.join(home, 'console-host', 'maint-diag.jsonl') : null
-  })()
-
-  /**
-   * 诊断目录**只建一次**。
-   * ⚠️ 2026-12-13（UC 0.1.1 审查 L2）：原来每条记录都 `fs.mkdirSync(..., {recursive:true})`，
-   *    而这条链路默认每 60 秒跑一轮、每轮写 3~5 条 ⇒ 一小时几百次同步建目录调用，
-   *    全在插件主线程上。目录不会自己消失，建一次就够。
-   *    建失败不抛（盘满/权限问题不该让维护链路陪葬），`maintDiag` 里写文件那步也会兜。
-   */
-  let maintDiagDirReady = false
-  function ensureMaintDiagDir() {
-    if (maintDiagDirReady || !maintDiagFile) return
-    try {
-      fs.mkdirSync(path.dirname(maintDiagFile), { recursive: true })
-      maintDiagDirReady = true
-    } catch {
-      /* 建不出来就算了 —— 下次写文件时还会再试一次，且失败不影响投递 */
-    }
-  }
-
-  /** 诊断文件体积上限：超过就轮转成 `.old`（只留一代，够排查用）。 */
-  const MAINT_DIAG_MAX_BYTES = 2 * 1024 * 1024
-
-  /**
-   * ⚠️ 2026-12-13（L2）：体积轮转。
-   *    这条文件原来只增不减，长期挂机会一直涨（每轮至少一条 `claimed` 带 300 字符 bodyHead）。
-   *    检查时机放在 run_maintenance 里"即将写一条"之前，代价是一次 `statSync`，
-   *    比"每轮多写一条"便宜。轮转策略是最朴素的"改名顶掉上一代"：
-   *      `maint-diag.jsonl` → `maint-diag.jsonl.old`（旧的 .old 直接被覆盖）
-   *    ⇒ 最多占 2 份 = 约 4MB，且永远保留**最近**那一段，这是排查最需要的部分。
-   */
-  function rotateMaintDiagIfNeeded() {
-    if (!maintDiagFile) return
-    try {
-      const st = fs.statSync(maintDiagFile)
-      if (st.size < MAINT_DIAG_MAX_BYTES) return
-      const old = `${maintDiagFile}.old`
-      try { fs.rmSync(old, { force: true }) } catch { /* 删不掉就尝试直接覆盖写 */ }
-      fs.renameSync(maintDiagFile, old)
-    } catch {
-      /* 文件还不存在 / 改名失败：都不影响主流程，下一轮再试 */
-    }
-  }
-
-  /**
-   * 空轮询降频的状态记忆。
-   *
-   * ⚠️ 2026-12-13（L2）：正常空轮询（`count === 0` + HTTP 200）原来是**每轮必写一条**，
-   *    一小时 60 条、一天 1440 条，而内容几乎完全一样（status 200 / count 0 / 同 URL）。
-   *    真正需要留痕的是**状态变化**：从"领到东西"变回"领不到"、
-   *    或 HTTP 状态码变了 —— 那才是"链路是不是断了"的证据。
-   *    ⇒ 空轮询只在首次、以及从非空转空时写一条；持续空就静默。
-   */
-  let maintDiagLastEmpty = null   // null=还没写过；true=上次是空轮询
-
-  function maintDiag(tag, extra) {
-    if (!maintDiagFile) return
-    try {
-      // ① 空轮询降频：只有"第一次空"和"从有到无"这两种值得记。
-      //    ⚠️ 判断放在这里而不是调用点，是为了让所有 `claimed` 记录口径一致 ——
-      //       分散到调用点就会出现"这个分支降频了、那个没降"。
-      if (tag === 'claimed') {
-        const isEmpty = Number(extra && extra.count) === 0 && Number(extra && extra.status) === 200
-        if (isEmpty && maintDiagLastEmpty === true) return    // 持续空：静默
-        maintDiagLastEmpty = isEmpty
-      } else if (tag === 'deliver-start' || tag === 'receipt-result') {
-        // 有活干就说明不空了，下一轮从非空转空时该留一条
-        if (tag === 'deliver-start') maintDiagLastEmpty = false
-      }
-
-      ensureMaintDiagDir()
-      rotateMaintDiagIfNeeded()
-      fs.appendFileSync(
-        maintDiagFile,
-        JSON.stringify({ at: new Date().toISOString(), tag, ...(extra || {}) }) + '\n',
-        'utf8',
-      )
-    } catch {
-      /* 诊断写失败不影响投递 */
-    }
-  }
-  /**
-   * 维护轮询的"上一轮还没结束"保护。
-   *
-   * ⚠️⚠️ 2026-12-12 实撞（这是任务卡死的第二个原因，比 inject 那个更隐蔽）：
-   *
-   *    原来只有 `if (maintInflight) return maintInflight` —— 一旦某一轮
-   *    **永不 settle**（宿主的 `sc.create` / `sc.prompt` 不理会传入的 AbortSignal），
-   *    这个 `maintInflight` 就永远非空：
-   *       · 之后每 60 秒的定时器调用都只是把同一个挂起的 Promise 返回出去
-   *       · ⇒ **再也不会发起新的 /tasks/notify/claim**
-   *       · 现象：`lease_until` 停在某一刻不再续、`last_attempt_at` 恒 null、
-   *         任务永远 `claimable` —— 看起来像"插件死了"，实际是它卡在一个永不返回的 Promise 上。
-   *
-   *    修法：给上一轮加一个硬性"最长存活时间"。超过就丢弃它、允许开新一轮
-   *    （旧那轮即使后来真返回了，`.finally` 里比对身份、不会误清掉新一轮的引用）。
-   */
-  const MAINT_INFLIGHT_MAX_MS = 90_000
-  let maintInflightAt = 0
-
-  /**
-   * 带**可清理定时器**的超时包装。
-   *
-   * ⚠️⚠️ 2026-12-13 加（UC 0.1.1 审查 M2）：原来三处都是裸 `new Promise((_, reject) =>
-   *    setTimeout(...).unref?.())` —— `unref()` 只保证"这个定时器不挡进程退出"，
-   *    **它不会因为 work 先返回而消失**。于是每次正常投递都会留下一个还活着的定时器，
-   *    60 秒一轮、每轮几条通知，这些定时器会一直累积到各自到期才释放。
-   *
-   *    这条比"内存涨一点"更严重的后果是：`setTimeout` 回调里如果拿着旧的闭包
-   *    （比如旧的 `unboundMaintenanceSession` 引用），到点触发时改的是早就过期的状态。
-   *
-   *    修法：`finally` 里无条件 `clearTimeout` —— 无论 work 成功、失败还是超时，
-   *    定时器都在这一刻被收掉。三处（guard / sc.create / sc.prompt）统一走这一个函数。
-   *
-   * @param {Promise} work 真正的工作
-   * @param {number} ms 超时毫秒
-   * @param {string} reason 超时时的错误消息
-   * @param {Function} [onTimeout] 超时瞬间的钩子（用来置取消标志）
-   */
-  async function withDeadline(work, ms, reason, onTimeout) {
-    let timer = null
-    try {
-      return await Promise.race([
-        work,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            try { if (typeof onTimeout === 'function') onTimeout() } catch { /* 钩子失败不影响超时本身 */ }
-            reject(new Error(reason))
-          }, ms)
-          // 仍然 unref：不挡进程退出（但这**不是**清理手段，清理在 finally）
-          if (typeof timer.unref === 'function') timer.unref()
-        }),
-      ])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
-  }
-
-  function pullMaintenanceNotices() {
-    const now = Date.now()
-    if (maintInflight) {
-      // 上一轮还在合理时间内 ⇒ 复用它，别并发起第二轮（后端是原子领取，并发没意义）
-      if (now - maintInflightAt < MAINT_INFLIGHT_MAX_MS) return maintInflight
-      // 超过上限还没结束 ⇒ 认为它卡死了，丢弃引用、开新一轮
-      warn('维护轮询上一轮超过', MAINT_INFLIGHT_MAX_MS, 'ms 未结束，丢弃并重开')
-      // ⚠️ 2026-12-13（M2）：丢弃引用时要**同时叫停那一轮**，否则它会在后台
-      //    继续跑 `for (const n of pending)` 循环 —— 与新一轮并发投递，
-      //    两边一起改 `unboundMaintenanceSession`，往同一个维护会话交错塞消息。
-      if (maintRound && maintRound.owner === maintInflight) maintRound.cancelled = true
-      maintInflight = null
-    }
-    maintInflightAt = now
-
-    // ⚠️⚠️ 2026-12-13 加（UC 0.1.1 审查 M2 的核心）：**取消令牌**。
-    //
-    //    原来 `Promise.race([work, guard])` 在 80 秒超时后只结束外层、清空
-    //    `maintInflight`，而 `work`（`doPullMaintenanceNotices`）**仍在后台继续跑**
-    //    `for (const n of pending)`。单轮 limit 是 20 条、每条 sc.prompt 最长 20 秒 +
-    //    回执 6 秒 ⇒ 最坏一轮能跑几分钟。而下一轮 60 秒轮询照常启动
-    //    ⇒ 两轮并发，共享修改 `unboundMaintenanceSession`、向同一个维护会话交错投递。
-    //    现象是"同一件事投两遍""会话里两条不相干的提示词交叉"。
-    //
-    //    修法：这一轮带一个 `cancelled` 标志，超时时置位；底层循环**每条投递前检查**
-    //    并提前中止。已经发出去的回执照常发（不回执会让后端无限重试）。
-    const round = { cancelled: false, owner: null }
-    maintRound = round
-
-    const work = doPullMaintenanceNotices(round)
-    let mine = null
-    mine = withDeadline(work, 80_000, 'maintenance-round-timeout', () => { round.cancelled = true })
-      .catch((e) => {
-        warn('维护轮询异常：', String((e && e.message) || e))
-        return { ok: false, reason: String((e && e.message) || e) }
-      })
-      .finally(() => {
-        // ⚠️ 只清自己这一轮的引用：若已被新的轮次接手，别把它的引用清掉。
-        if (maintInflight === mine) maintInflight = null
-        if (maintRound === round) maintRound = null
-      })
-    round.owner = mine
-    maintInflight = mine
-    return maintInflight
-  }
-
-  async function doPullMaintenanceNotices(round = null) {
-    // ⚠️ 2026-12-13（M2）：这一轮的取消令牌。`round` 为 null 时（老调用方/测试直接调）
-    //    造一个永不取消的哑令牌，行为与改动前一致。
-    const rnd = round || { cancelled: false }
-    const isCancelled = () => rnd.cancelled === true
-    if (cfg.maintenanceWorkspace === false) return { ok: false, reason: 'disabled' }
-    const defaultMaintDir = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../../../local/maintenance')
-    const maintWorkspace = (typeof cfg.maintenanceWorkspace === 'string' && cfg.maintenanceWorkspace.trim())
-      ? cfg.maintenanceWorkspace.trim()
-      : defaultMaintDir
-    try { fs.mkdirSync(maintWorkspace, { recursive: true }) } catch { /* 建目录失败后面照常报错 */ }
-    try {
-      const mb = await memoryBase()
-      if (!mb) { maintDiag('no-memory-backend'); return { ok: false, reason: 'no-memory-backend' } }
-
-      // ⚠️ **领取**（POST /tasks/notify/claim），不是"看一眼"（2026-11-18 GPT 评审第 3 条）：
-      //    看一眼不占位 ⇒ 三个入口同时看，各自都以为"还没人投过" ⇒ 同一批投三遍。
-      //    领取是原子的：后端给每条打上 notify_token + 到期，回执必须原样带回。
-      const r = await fetch(`${mb}/tasks/notify/claim`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        // ⚠️ 2026-12-13（M2）：单轮领取上限 20 → 5。
-        //    20 条 × 每条最坏 26 秒（prompt 20s + 回执 6s）远超整轮 80 秒上限，
-        //    必然出现"超时了但循环还在跑"。5 条 × 26s = 130s 仍可能超，
-        //    但配合下面的取消令牌，超时后能立刻停手（剩下一轮再领）。
-        //    要放大得先改整轮上限，两个数字是一对。
-        body: JSON.stringify({ owner: cfg.agentId, limit: 5 }),
-        signal: AbortSignal.timeout(8000),
-      })
-      let j = null
-      try {
-        j = await r.json()
-      } catch (e) {
-        maintDiag('claim-json-failed', { status: r.status, err: String(e?.message || e) })
-        return { ok: false, reason: 'claim-json-failed' }
-      }
-      // ⚠️⚠️ 2026-12-12 实撞（这是整条链路卡死的**真正根因**）：
-      //
-      //    后端 `claim_notifications` 返回的是 `{ ok, count, items: [...] }`，
-      //    而这里原来读的是 `j.claimed` —— 那个字段**根本不存在**，永远是 undefined，
-      //    于是 `pending` 恒为空数组，函数直接 `return { delivered: 0 }` 收工。
-      //
-      //    后果是个很难看出来的死锁：
-      //      · 后端那边**已经把通知租给它了**（lease_owner / notify_token / lease_until 都写了）
-      //      · 插件却以为"没领到"，什么都不投、也不发回执
-      //      · 租约因此一直占着，下一轮 claim 因为 `lease_until > now` 被拒
-      //      · ⇒ 每 60 秒循环一次：后端续租、插件报 count=0、任务永远 claimable
-      //
-      //    排查时最迷惑的地方：诊断里 `count=0` 与库里 token 每轮都在变**同时成立** ——
-      //    看起来像"两个调用者"，实际是同一个调用：后端给了、插件没认。
-      //
-      //    兼容写法：两个字段都认（`items` 是当前正本，`claimed` 留给历史后端）。
-      const pending = (j && (j.items || j.claimed)) || []
-      maintDiag('claimed', {
-        status: r.status,
-        count: pending.length,
-        // ⚠️ 2026-12-12：把实际请求的 URL 和原始响应体也记下来 ——
-        //    "插件报 count=0 但手动 curl 能领到"这种矛盾，只能靠这两项分辨：
-        //    是打错了地址，还是后端真的判它领不到。
-        url: `${mb}/tasks/notify/claim`,
-        bodyHead: JSON.stringify(j).slice(0, 300),
-      })
-      if (!pending.length) return { ok: true, delivered: 0 }
-
-      // 只有成功读取绑定列表并确认无目标时，才能首次创建维护会话。
-      let target = null
-      let sc
-      let created = false
-      let targetErr = ''
-      try {
-        const reply = await call('/bindings', { timeoutMs: 4000 })
-        maintDiag('bindings', { ok: reply.ok, status: reply.status, hasArray: Array.isArray(reply.data?.bindings) })
-        if (!reply.ok || !Array.isArray(reply.data?.bindings)) {
-          throw new Error(`bindings-unavailable: HTTP ${reply.status}`)
-        }
-        const binding = reply.data.bindings.find(
-          (entry) => entry?.agentId === cfg.agentId && entry.purpose === cfg.maintenancePurpose,
-        )
-        const prevSessionId = binding?.sessionId || null
-        const wantFresh = cfg.freshMaintenanceSession !== false
-        sc = ctx.get('sessionController')
-        maintDiag('session-controller', {
-          hasSc: !!sc,
-          hasCreate: !!(sc && typeof sc.create === 'function'),
-          hasPrompt: !!(sc && typeof sc.prompt === 'function'),
-          prevSessionId,
-          wantFresh,
-        })
-        if (!wantFresh && prevSessionId) {
-          target = prevSessionId
-          unboundMaintenanceSession = null
-        } else if (!sc || typeof sc.create !== 'function' || typeof sc.prompt !== 'function') {
-          if (prevSessionId && sc && typeof sc.prompt === 'function') {
-            target = prevSessionId
-          } else {
-            targetErr = 'no-session-controller'
-          }
-        } else {
-          if (!unboundMaintenanceSession) {
-            // ⚠️ 2026-12-12：`sc.create` 同样加硬超时。它会拉起一个真会话，
-            //    宿主忙或磁盘慢时可能很久不返回；没有超时就会把整轮投递吊死，
-            //    连带所有回执都发不出去（现象与 prompt 挂住完全一样）。
-            const made = await withDeadline(
-              sc.create({ cwd: maintWorkspace }),
-              30000,
-              'create-session-timeout-30s',
-            )
-            const id = made?.sessionId || made?.session?.id || made?.id
-            if (typeof id !== 'string' || !id) throw new Error('create-returned-no-session')
-            unboundMaintenanceSession = id
-            created = true
-          }
-          // Keep the same session available if registration or binding has to be retried.
-          const sessionId = unboundMaintenanceSession
-          await reportSession(sessionId, 'maintenance')
-          const result = await call('/bindings', {
-            method: 'POST',
-            body: {
-              agentId: cfg.agentId,
-              purpose: cfg.maintenancePurpose,
-              sessionId,
-              host: st.hostPort,
-              hostName: cfg.hostName,
-              expectedVersion: binding?.version ?? 0,
-            },
-            timeoutMs: 6000,
-          })
-          if (!result.ok || result.data?.ok !== true || result.data.binding?.sessionId !== sessionId) {
-            throw new Error(`maintenance-bind-failed: ${result.data?.code || result.status}`)
-          }
-          target = sessionId
-          unboundMaintenanceSession = null
-          // 新维护会话成功接管绑定后，直接清理 DSH 原生会话目录下的旧维护会话文件夹
-          // （~/.dsh/sessions/<workspace>/<prevSessionId>），不依赖任何外挂删除插件。
-          if (prevSessionId && prevSessionId !== sessionId && /^session-[0-9a-zA-Z_-]{8,}$/.test(prevSessionId)) {
-            const sessionsRoot = process.env.DSH_SESSIONS_DIR
-              || path.join(os.homedir(), '.dsh', 'sessions')
-            try {
-              if (fs.existsSync(sessionsRoot)) {
-                let removed = 0
-                for (const ent of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
-                  if (!ent.isDirectory()) continue
-                  const targetDir = path.join(sessionsRoot, ent.name, prevSessionId)
-                  if (fs.existsSync(targetDir)) {
-                    fs.rmSync(targetDir, { recursive: true, force: true })
-                    removed += 1
-                  }
-                }
-                if (removed > 0) {
-                  say(`已清理旧维护会话目录（${removed} 处）：`, prevSessionId)
-                }
-              }
-            } catch (e) {
-              warn('清理旧维护会话目录失败（不影响新任务投递）：', prevSessionId, String(e?.message || e))
-            }
-          }
-        }
-      } catch (e) {
-        targetErr = String(e?.message || e)
-      }
-
-      const renderMaintPrompt = async (n) => {
-        // 优先从后端通用接口拉取同一套 Git 正本渲染结果（保证所有宿主口径完全一致）
-        // 字段名与后端 claim_notifications 的返回对齐：camelCase 的 taskId / notifyToken。
-        // 兼容旧写法 snake_case（历史后端）。2026-12-14 实撞：只读 n.task_id 导致
-        // 任务书里 {{taskId}} 渲染成空串（/tasks//claim），且回执 notifyToken 传 null。
-        const taskId = n.taskId || n.task_id || ''
-        try {
-          if (!taskId) throw new Error('notify-missing-taskId')
-          const pr = await fetch(`${mb}/tasks/${encodeURIComponent(taskId)}/prompt`, {
-            headers: { 'x-mem3-agent': cfg.agentId },
-            signal: AbortSignal.timeout(4000),
-          })
-          if (pr.ok) {
-            const pj = await pr.json()
-            if (pj?.ok && typeof pj.prompt === 'string' && pj.prompt.trim()) {
-              return pj.prompt.trim()
-            }
-          }
-        } catch { /* 旧后端或超时时无缝回退本地 Git 正本 */ }
-        const isDream = String(n.kind || '') === 'dream'
-        const fileName = isDream ? 'maint-dream.md' : 'maint-digest.md'
-        let tpl = ''
-        try {
-          tpl = fs.readFileSync(new URL(`../../../prompts/${fileName}`, import.meta.url), 'utf8').trim()
-        } catch {
-          tpl = isDream
-            ? '【维护任务 · 静态层做梦回看（dream）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 逐条判定（revive/keep/rewrite/merge/archive）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply，成功即完成、不再调 complete；rewrite/merge 只进 /dream/pending 待办清单，本任务不改正文。'
-            : '【维护任务 · 竞争档提炼整理（digest）｜完全自主闭环】任务 ID：{{taskId}}（{{total}} 条候选），后端：{{memoryBase}}，身份头：x-mem3-agent: {{agentId}}。全程自主完成，不问{user}、不等审核：POST /tasks/{{taskId}}/claim → 逐条 GET /get?id=<id>&noheat=1 → 自主判断归属（进特定 Agent 永久层 / 共享永久层 / 静态层热区 / 归档）→ POST /tasks/{{taskId}}/submit（token 与 result 平级）→ POST /tasks/{{taskId}}/apply，成功即完成、不再调 complete。'
-        }
-        const filled = tpl
-          .replaceAll('{{taskId}}', String(taskId))
-          .replaceAll('{{total}}', String(n.total ?? 0))
-          .replaceAll('{{memoryBase}}', String(mb || ''))
-          .replaceAll('{{agentId}}', String(cfg.agentId || ''))
-        return addressTemplate(filled)
-      }
-
-      let delivered = 0
-      let deliveryError = targetErr
-      maintDiag('deliver-start', { pending: pending.length, target, targetErr })
-      for (const n of pending) {
-        // ⚠️⚠️ 2026-12-13（M2）：每条投递**之前**先看这一轮是否已被叫停。
-        //
-        //    80 秒硬超时只结束外层 Promise，底层这个循环是停不下来的 ——
-        //    不停就会与下一轮并发，两边一起改 `unboundMaintenanceSession`、
-        //    往同一个维护会话交错塞提示词。
-        //    ⇒ 超时后立刻停手：剩下的通知**不回执**（不回执 = 没投，后端会重领），
-        //      让下一轮干净地接过去。这比"投一半又并发一轮"明确得多。
-        //    ⚠️ 已经发出去的那几条回执照常发（在循环体后半段，不在这里）。
-        if (isCancelled()) {
-          maintDiag('deliver-cancelled', { remaining: pending.length - delivered, target })
-          break
-        }
-        // ⚠️ 2026-12-12 实撞：`renderMaintPrompt` 若抛异常，循环会整个中断，
-        //    后面所有通知的回执都发不出去 ⇒ 后端看到 attempts=0（等于"从没试过"），
-        //    于是无限重试。这里兜住，渲染失败也要走完回执那一步。
-        let line = ''
-        try {
-          line = await renderMaintPrompt(n)
-        } catch (e) {
-          deliveryError ||= 'render-prompt-failed'
-          maintDiag('render-failed', { id: n.id, err: String(e?.message || e) })
-          warn('维护任务提示词渲染失败：', n.id, String(e?.message || e))
-        }
-        maintDiag('rendered', { id: n.id, len: line.length })
-        let ok = false
-        let err = targetErr      // 拿不到会话时，每条都算"这次没投"，**但必须回执**
-        let code = targetErr ? 'no-session' : null
-        if (!line && !targetErr) {
-          // 渲染不出来就别试图投递，直接按失败回执。
-          err = 'render-prompt-failed'
-          code = 'prompt-failed'
-        } else if (!targetErr) {
-          try {
-            if (sc && typeof sc.prompt === 'function') {
-              // ⚠️⚠️ 2026-12-12 实撞：`sc.prompt` 收了一个 AbortSignal.timeout(15000)，
-              //    但**宿主的实现不一定理会它**。一旦它永不 settle，这一轮
-              //    `doPullMaintenanceNotices` 就永远不返回 ⇒ 回执永远发不出去 ⇒
-              //    任务永远停在 claimable，而 `last_attempt_at` 恒为 null
-              //    （后端看到的是"从没试过"，只能无限重领，每 60 秒空转一次）。
-              //    ⇒ 外面再套一层硬超时：到点就当失败处理，保证回执照发。
-              await withDeadline(
-                sc.prompt({
-                  // ⚠️ **稳定 ID**：一条通知永远同一个 requestId（2026-11-18 GPT 评审第 3 条）。
-                  //    原来拼了 `Date.now()` ⇒ 同一条通知每次重投都换 ID ⇒
-                  //    宿主即便支持去重也认不出来，结果就是重复投递。
-                  //    ID 里只放通知自身的 id：它才是"这件事的唯一身份"，
-                  //    重试是同一件事的又一次尝试，不是新的一件事。
-                  requestId: `console-maint-${n.id}`,
-                  sessionId: target,
-                  mode: 'queue',
-                  content: [{ type: 'text', text: line }],
-                  clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                }, AbortSignal.timeout(15000)),
-                20000,
-                'prompt-timeout-20s',
-              )
-              ok = true
-            } else {
-              err = 'no-session-controller.prompt'
-              code = 'no-session-controller'
-            }
-          } catch (e) {
-            err = String((e && e.message) || e)
-            // ⚠️ 结构化原因（GPT 评审第 4 条）：光有字符串，事后只能靠眼睛认。
-            //    'timeout' / 'aborted' 是临时故障，值得退避重试；
-            //    'no-session*' 是配置问题，人修好才可能好。
-            code = /timeout|aborted|ETIMEDOUT/i.test(err) ? 'timeout' : 'prompt-failed'
-          }
-        }
-        // ⚠️⚠️ 回执**无论如何都要发**（2026-11-18 实撞）：
-        //    原来"拿不到会话就提前 return"，于是这几十条通知**一条回执都没发** ⇒
-        //    后端看到的是 attempts=0、last_error=null，等于"从没试过"。
-        //    后果：它会一直重试、永远学不到"这个宿主投不了"，而排查时也看不出问题在哪。
-        //    ⇒ 失败也要记 attempts 和原因，让后端能判断"是不是该停手了"。
-        // ⚠️ 并且要**带回 notify_token**：后端靠它认"这一笔是我领的"，
-        //    对不上就说明被别人接手了（409），不能覆盖别人。
-        const notifyToken = n.notifyToken || n.notify_token || null
-        maintDiag('receipt-sending', { id: n.id, ok, code, err })
-        try {
-          const receipt = await fetch(`${mb}/tasks/notify/${n.id}`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ok, error: err || null, errorCode: code, notifyToken }),
-            signal: AbortSignal.timeout(6000),
-          })
-          const result = await receipt.json()
-          maintDiag('receipt-result', { id: n.id, status: receipt.status, result })
-          if (!receipt.ok || result?.ok !== true) {
-            throw new Error(result?.code || `HTTP ${receipt.status}`)
-          }
-          if (ok) delivered += 1
-        } catch (e) {
-          deliveryError ||= 'notification-receipt-failed'
-          warn('维护通知回执失败：', n.id, String(e?.message || e))
-        }
-        if (!ok) deliveryError ||= code || 'notification-delivery-failed'
-      }
-      if (delivered) say(`维护通知已投递 ${delivered} 条`, created ? '(新开的维护会话)' : `(${target})`)
-      else if (targetErr) warn('维护通知投不出去：', targetErr)
-      return { ok: !deliveryError, delivered, target, created, reason: deliveryError || undefined }
-    } catch (e) {
-      warn('拉维护通知失败（不影响对话）：', String((e && e.message) || e))
-      return { ok: false, reason: String((e && e.message) || e) }
     }
   }
 
@@ -1999,17 +1360,17 @@ export function apply(ctx, rawConfig) {
         //       garden 的换会话不动办公室那条链（否则花园换一次会话就把办公室的标签打歪了）。
         if (out.ok && from && purpose === 'office') {
           try {
-            const key = remKeyOf(from)
+            const key = handoverSessionKey(from)
             const armed = key ? biliAuto.armed.get(key) : null
             if (armed) {
               biliAuto.armed.delete(key)
               if (armed.handoverWritten) {
                 bumpChain(armed.ws, { type: 'auto-done', workspace: armed.ws })
-                remindDiag('bili_auto_done', {
+                biliDiag('bili_auto_done', {
                   sessionId: from, workspace: armed.ws, chain: chainOf(armed.ws), handoverWritten: true,
                 })
               } else {
-                remindDiag('bili_auto_switch_without_handover', { sessionId: from, workspace: armed.ws })
+                biliDiag('bili_auto_switch_without_handover', { sessionId: from, workspace: armed.ws })
               }
             }
           } catch { /* 计数失败不影响换会话 */ }
@@ -2017,22 +1378,6 @@ export function apply(ctx, rawConfig) {
         const resp = { ...out, fromSessionId: from || null }
         if (!out.ok) resp.error = out.error || 'switch-session-failed'
         return jsonRes(res, 200, resp)
-      }
-      /**
-       * 维护任务通知：控制面（或记忆库后端）推过来时，插件去拉待通知并投进维护工作区。
-       *
-       * ⚠️ 为什么不把任务内容直接放进这个请求体：任务的真身在记忆库里（`/tasks/<id>`），
-       *    推过来的只是「有活了」这个信号。插件按信号去拉，这样两边不会各存一份、
-       *    也不会出现"推来的内容跟库里不一致"。
-       */
-      case '/console/maintenance':
-      case '/dsh-maintenance/notify': {
-        const r = await pullMaintenanceNotices()
-        return jsonRes(res, 200, {
-          ok: r.ok, delivered: r.delivered || 0,
-          target: r.target, created: r.created,
-          error: r.ok ? undefined : r.reason,
-        })
       }
       default:
         return jsonRes(res, 404, { ok: false, error: `没有这个端点：${url.pathname}` })
@@ -2127,7 +1472,6 @@ export function apply(ctx, rawConfig) {
        *      lastFail        —— 最近一次网络失败
        */
       emotion: getEmotionSnapshot(),
-      reminder: getReminderSnapshot(),
     }
   }
 
@@ -2217,18 +1561,12 @@ export function apply(ctx, rawConfig) {
       }
       // 顺手把本机 DSH 工作区与会话快照发给后端缓存
       pushWorkspacesSnapshot().catch(() => {})
-      // ⭐ 顺手清一次维护通知：开机时后端可能已经攒着几件等着投的
-      //    （关机期间建的任务、或上次投递失败的）。失败只记日志。
-      pullMaintenanceNotices().catch(() => {})
-      // ⭐ 之后按间隔轮询：后端不会主动推（它不知道宿主门牌号，见 maintenancePollMs 注释）。
-      //    ⚠️ unref：别让这个定时器拖着进程不退出。
-      const pollMs = Number(cfg.maintenancePollMs) || 0
-      if (pollMs > 0 && !st.maintTimer) {
-        st.maintTimer = setInterval(() => {
-          pullMaintenanceNotices().catch(() => {})
-          pushWorkspacesSnapshot().catch(() => {})
-        }, Math.max(15000, pollMs))
-        if (typeof st.maintTimer.unref === 'function') st.maintTimer.unref()
+      const snapshotMs = cfg.workspaceSnapshotPollMs
+      if (snapshotMs > 0 && !st.stopped && !st.workspaceSnapshotTimer) {
+        st.workspaceSnapshotTimer = setInterval(() => {
+          if (!st.stopped) pushWorkspacesSnapshot().catch(() => {})
+        }, Math.max(15000, snapshotMs))
+        st.workspaceSnapshotTimer.unref?.()
       }
     })()
     boot.catch((e) => warn('启动流程失败（不影响对话）：', String((e && e.message) || e)))
@@ -2255,14 +1593,32 @@ export function apply(ctx, rawConfig) {
     const offMood = registerMood()
     if (typeof offMood === 'function') disposers.push(offMood)
 
-    // ③-d 自动收尾提醒：判据挂在真轮次边界（`agent/turn-stopping`），文案走运行时上下文。
-    // ⚠️ 与情绪那条**互不依赖**：情绪算不出来不影响提醒，反之亦然。
-    const offRemind = registerReminder()
-    if (typeof offRemind === 'function') disposers.push(offRemind)
+    // ③-d2 ⭐ 2026-12-23（fish）：对话记忆升级第一阶段——DSH 原生会话增量白名单采集。
+    // ⚠️ 只在开关打开时启动；失败只记日志，绝不影响对话。采集器内部自带失败不推进游标。
+    let transcriptCollector = null
+    if (cfg.transcriptIngestEnabled === true) {
+      try {
+        transcriptCollector = createTranscriptCollector({
+          agentId: cfg.agentId,
+          memoryUrl: cfg.transcriptMemoryUrl || '',
+          resolveMemoryUrl: cfg.transcriptMemoryUrl ? undefined : memoryBase,
+          sessionsRoot: cfg.transcriptSessionsRoot || '',
+          stateFile: cfg.transcriptStateFile || '',
+          // Legacy maintenance directories remain excluded from transcript ingestion.
+          maintenanceWorkspace: typeof rawConfig?.maintenanceWorkspace === 'string' ? rawConfig.maintenanceWorkspace : '',
+          scanMs: cfg.transcriptScanMs,
+          warn,
+          isStopped: () => st.stopped,
+        })
+        transcriptCollector.start()
+        disposers.push(() => { try { transcriptCollector.stop() } catch { /* 已停 */ } })
+      } catch (e) {
+        warn('transcript collector 启动失败（不影响对话）：', String((e && e.message) || e))
+      }
+    }
 
     // ③-e ⭐ B 站私信自动交接的提醒段（2026-11-22）。
-    // ⚠️ 与收尾提醒**互不依赖**：那段是"干了不少活、记一句"，
-    //    这段是"上下文快满了、换会话"—— 两件事，两个段，别合。
+    // B 站交接是换会话机制，与后台记忆维护无关。
     const offBiliAuto = registerBiliAutoContext()
     if (typeof offBiliAuto === 'function') disposers.push(offBiliAuto)
 
@@ -2294,7 +1650,7 @@ export function apply(ctx, rawConfig) {
       st.stopped = true
       for (const d of disposers) { try { if (typeof d === 'function') d() } catch { /* 已释放 */ } }
       // ⚠️ 定时器必须显式清：unref 只让它不挡退出，不清的话插件重载会叠出好几个轮询
-      try { if (st.maintTimer) { clearInterval(st.maintTimer); st.maintTimer = null } } catch { /* 已清 */ }
+      try { if (st.workspaceSnapshotTimer) { clearInterval(st.workspaceSnapshotTimer); st.workspaceSnapshotTimer = null } } catch { /* 已清 */ }
       // ⚠️ 关的是 st.server（正常路径＝原 server，降级路径＝随机端口的那个）
       try { if (st.server) st.server.close() } catch { /* 已关 */ }
       try { server.close() } catch { /* 未在监听 */ }

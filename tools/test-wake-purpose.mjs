@@ -561,181 +561,27 @@ async function testDshStatic() {
 
   // ⑧ doSwitchSession 里不许再出现裸 `purpose === 'office'` 判定
   //    （归一化后应统一用 wantPurpose，混用会让 office 分支永远为假）
-  const dsFull = src.slice(dsIdx, src.indexOf('// ─────────────── 维护任务', dsIdx))
+  const dsFull = src.slice(dsIdx, src.indexOf('// ─────────────── 反向端点', dsIdx))
   ok('doSwitchSession 内统一用 wantPurpose 判定，无裸 purpose ===',
     !/[^tA-Za-z]purpose === 'office'/.test(dsFull.replace(/wantPurpose === 'office'/g, 'GIARD')),
     (dsFull.match(/[^tA-Za-z]purpose === 'office'/g) || []).slice(0, 3))
 }
 
-// ═══════════════════════════════════════════════════════════════
-// 四、花园工作区收尾提醒分支
-// ═══════════════════════════════════════════════════════════════
-async function testGardenWrapup() {
-  console.log('\n[4] 花园工作区收尾提醒分支（host/plugin/lib/reminder.js）')
-  const mod = await importRepo('host/plugin/lib/reminder.js')
-  ok('导出 isGardenWorkspace', typeof mod.isGardenWorkspace === 'function', Object.keys(mod).filter((k) => /garden/i.test(k)))
-  if (typeof mod.isGardenWorkspace === 'function') {
-    ok('认 Windows 反斜杠路径', mod.isGardenWorkspace('D:\\unified-console-public\\extensions\\vr-garden\\workspace') === true)
-    ok('认正斜杠路径', mod.isGardenWorkspace('D:/unified-console-public/extensions/vr-garden/workspace') === true)
-    ok('大小写不敏感', mod.isGardenWorkspace('D:/UC/Extensions/VR-Garden/Workspace') === true)
-    ok('普通开发工作区不误判', mod.isGardenWorkspace('D:/unity/unity项目/dsh-vrchatwork') === false)
-    ok('空值不误判', mod.isGardenWorkspace('') === false && mod.isGardenWorkspace(null) === false)
-    ok('子目录也算花园工作区', mod.isGardenWorkspace('D:/UC/extensions/vr-garden/workspace/sub') === true)
-  }
-  // office 文案一个字都不许变（回归判据）
-  const t = mod.reminderText('rounds')
-  ok('office 收尾文案仍指向 pool_write', t.includes('pool_write'), t)
-  ok('office 收尾文案仍在催竞争档', t.includes('竞争档') || t.includes('可复用'), t)
-  const idle = mod.idleWrapupPromptText()
-  ok('office 空闲收尾文案仍指向 pool_write', idle.includes('pool_write'), idle)
-}
-
-// ═══════════════════════════════════════════════════════════════
-// 五、维护链路 M2 / L2（UC 0.1.1 审查）
-// ═══════════════════════════════════════════════════════════════
-/**
- * 这两项都是"结构性缺陷"，判据只能是**源码接线 + 依赖注入后的行为**：
- *
- * - M2：80s 超时后底层循环必须能停手（原来只结束外层 Promise，循环照跑）。
- *   真正的行为验证需要一个会挂住的 sc.prompt + 一个 80s 的真实时钟，
- *   跑一遍要 80 秒，不适合塞进每次回归。⇒ 这里核对三件事：
- *     ① 存在取消令牌并被传入 doPullMaintenanceNotices
- *     ② 循环体前有 isCancelled() 提前 break
- *     ③ 三处 Promise.race 的 setTimeout 都走 withDeadline（finally 里 clearTimeout）
- *   并且补一条**可瞬时跑完**的等价验证：直接调 withDeadline，断言超时钩子被调用、
- *   且正常返回时定时器被清掉（用 fake timer 计数）。
- *
- * - L2：目录只建一次、空轮询降频、2MB 轮转。
- */
-async function testMaintenanceHardening() {
-  console.log('\n[5] 维护链路 M2 / L2（host/plugin/lib/index.js）')
-  const file = path.join(REPO, 'host/plugin/lib/index.js')
-  const src = fs.readFileSync(file, 'utf8')
-
-  // ── M2 ──
-  ok('M2: 存在取消令牌 maintRound', /let\s+maintRound\s*=\s*null/.test(src), '未找到 maintRound 声明')
-  ok('M2: 80s 超时时置位 cancelled',
-    /withDeadline\(work,\s*80_000[\s\S]{0,160}?round\.cancelled\s*=\s*true/.test(src),
-    '超时钩子未置位 cancelled')
-  ok('M2: doPullMaintenanceNotices 接收 round 参数',
-    /async function doPullMaintenanceNotices\(round\s*=/.test(src))
-  ok('M2: 投递循环内有取消检查并提前 break',
-    /for \(const n of pending\)[\s\S]{0,600}?if \(isCancelled\(\)\)[\s\S]{0,200}?break/.test(src),
-    '循环里没有 isCancelled() 提前中止')
-  ok('M2: 三处 Promise.race 已改为 withDeadline（finally 清定时器）',
-    (src.match(/withDeadline\(/g) || []).length >= 4,
-    `withDeadline 出现 ${(src.match(/withDeadline\(/g) || []).length} 次（含定义应为 4+）`)
-  ok('M2: withDeadline 在 finally 里 clearTimeout',
-    /finally \{\s*if \(timer\) clearTimeout\(timer\)/.test(src))
-  ok('M2: 单轮 claim limit 已从 20 降到 5',
-    /limit:\s*5\s*\}/.test(src) && !/limit:\s*20\s*\}/.test(src),
-    { has5: /limit:\s*5\s*\}/.test(src), stillHas20: /limit:\s*20\s*\}/.test(src) })
-
-  // ── L2 ──
-  ok('L2: 目录改为只建一次（有 maintDiagDirReady 门闩）',
-    /maintDiagDirReady/.test(src) && /function ensureMaintDiagDir/.test(src))
-  ok('L2: 有 2MB 体积轮转', /MAINT_DIAG_MAX_BYTES\s*=\s*2 \* 1024 \* 1024/.test(src) && /rotateMaintDiagIfNeeded/.test(src))
-  ok('L2: 空轮询降频（持续空不写）',
-    /maintDiagLastEmpty/.test(src) && /isEmpty && maintDiagLastEmpty === true\) return/.test(src))
-
-  // ── L2 行为验证：把 maintDiag 抽出来真跑一遍，数落盘行数 ──
-  //
-  // 光核源码证明不了"持续空真的不写"。这里把函数抽出来、配一个真临时文件，
-  // 依次喂：空 ×3 → 有活 → 再空 ×3，然后数文件里实际有几行。
-  // 期望：空#1 写 1 行；空#2/#3 不写；有活写 1 行；再空#1 写 1 行（从非空转空）；再空#2/#3 不写 ⇒ 共 3 行。
-  const diagStart = src.indexOf('function maintDiag(')
-  if (diagStart === -1) {
-    ok('L2: 能定位 maintDiag 函数', false, '找不到')
-    return
-  }
-  let di = src.indexOf('{', diagStart); let ddepth = 0; let dend = -1
-  for (let p = di; p < src.length; p += 1) {
-    if (src[p] === '{') ddepth += 1
-    else if (src[p] === '}') { ddepth -= 1; if (ddepth === 0) { dend = p + 1; break } }
-  }
-  const diagBody = src.slice(diagStart, dend)
-  const tmpDiag = path.join(tmpdir('diag'), 'maint-diag.jsonl')
-  const mkDiag = new Function(
-    'fs', 'path', 'maintDiagFile', 'ensureMaintDiagDir', 'rotateMaintDiagIfNeeded', 'maintDiagState',
-    `${diagBody.replace(/maintDiagLastEmpty/g, 'maintDiagState.lastEmpty')}; return maintDiag;`,
-  )
-  const state = { lastEmpty: null }
-  const diag = mkDiag(fs, path, tmpDiag, () => {
-    fs.mkdirSync(path.dirname(tmpDiag), { recursive: true })
-  }, () => {}, state)
-
-  diag('claimed', { status: 200, count: 0 })   // 空 #1 → 写
-  diag('claimed', { status: 200, count: 0 })   // 空 #2 → 不写
-  diag('claimed', { status: 200, count: 0 })   // 空 #3 → 不写
-  diag('deliver-start', { pending: 2 })        // 有活 → 写
-  diag('claimed', { status: 200, count: 0 })   // 从非空转空 → 写
-  diag('claimed', { status: 200, count: 0 })   // 空 #2 → 不写
-  diag('claimed', { status: 200, count: 0 })   // 空 #3 → 不写
-
-  const lines = fs.existsSync(tmpDiag)
-    ? fs.readFileSync(tmpDiag, 'utf8').trim().split('\n').filter(Boolean)
-    : []
-  ok('L2: 7 次调用里空轮询被降频，只落 3 行', lines.length === 3,
-    { got: lines.length, tags: lines.map((l) => { try { return JSON.parse(l).tag } catch { return '?' } }) })
-}
-
-/** withDeadline 的行为验证（瞬时、无真实 80s 等待） */
-async function testWithDeadlineBehavior() {
-  console.log('\n[6] withDeadline 行为（清理定时器 / 触发超时钩子）')
-  // 从源码里把 withDeadline 抽出来独立跑 —— 不另抄一份实现，避免"测的是抄来的副本"
-  const src = fs.readFileSync(path.join(REPO, 'host/plugin/lib/index.js'), 'utf8')
-  const start = src.indexOf('async function withDeadline(')
-  if (start === -1) {
-    ok('withDeadline 存在', false, '源码里找不到')
-    return
-  }
-  // 截到函数闭合：按大括号配平
-  let i = src.indexOf('{', start)
-  let depth = 0
-  let end = -1
-  for (let p = i; p < src.length; p += 1) {
-    if (src[p] === '{') depth += 1
-    else if (src[p] === '}') {
-      depth -= 1
-      if (depth === 0) { end = p + 1; break }
-    }
-  }
-  const body = src.slice(start, end)
-  // 用真实 setTimeout 的计数器替换它以观察是否被 clear
-  const instrumented = body.replace(/setTimeout\(/g, 'TIMERS.set(').replace(/clearTimeout\(/g, 'TIMERS.clear(')
-  const TIMERS = {
-    n: 0,
-    cleared: 0,
-    set(fn, ms) { this.n += 1; const t = setTimeout(fn, ms); return t },
-    clear(t) { if (t) this.cleared += 1; return clearTimeout(t) },
-  }
-  // eslint-disable-next-line no-new-func
-  const fn = new Function('TIMERS', `${instrumented}; return withDeadline;`)(TIMERS)
-
-  // ① 正常返回：定时器必须被清掉
-  const r1 = await fn(Promise.resolve('ok'), 5000, 'should-not-timeout')
-  ok('withDeadline 正常返回时结果透传', r1 === 'ok', r1)
-  ok('withDeadline 正常返回时定时器被 clearTimeout', TIMERS.cleared === 1, { set: TIMERS.n, cleared: TIMERS.cleared })
-
-  // ② 超时：钩子必须被调用、且抛的是指定消息
-  //
-  // ⚠️ 必须给一个**保活句柄**。
-  //    这里的 work 是永不 settle 的 Promise（模拟宿主不理会 AbortSignal 的 sc.prompt），
-  //    它的定时器在 finally 里被 clear 掉之后，事件循环就空了 ——
-  //    Node 会在 await 悬挂期间**直接退出进程**，连汇总都不打，
-  //    看起来像"测试卡住"或"测试没跑完"，实际是进程正常退出了。
-  //    （这个坑我自己先踩了一次，用独立探针确认过：加保活后 RESULT thrown=boom hook=1 cleared=1。）
-  let hookCalled = 0
-  let thrown = ''
-  const keepAlive = setInterval(() => {}, 1000)
-  try {
-    await fn(new Promise(() => {}), 30, 'boom-timeout', () => { hookCalled += 1 })
-  } catch (e) { thrown = String(e?.message || e) } finally {
-    clearInterval(keepAlive)
-  }
-  ok('withDeadline 超时时抛指定消息', thrown === 'boom-timeout', thrown)
-  ok('withDeadline 超时时调用了 onTimeout 钩子（用于置 cancelled）', hookCalled === 1, { hookCalled })
-  ok('withDeadline 超时后也清了定时器', TIMERS.cleared === 2, { set: TIMERS.n, cleared: TIMERS.cleared })
+// 四、旧提醒退役后的独立宿主能力
+async function testHostMaintenanceRetired() {
+  const dsh = fs.readFileSync(path.join(REPO, 'host/plugin/lib/index.js'), 'utf8')
+  const agy = fs.readFileSync(path.join(REPO, 'host/antigravity/hooks/hook.mjs'), 'utf8')
+  const agyCore = await importRepo('host/antigravity/lib/core.mjs')
+  const util = await importRepo('host/plugin/lib/session-utils.mjs')
+  ok('旧维护 0 不再影响工作区快照', util.workspaceSnapshotInterval({maintenancePollMs:0}) === 60000)
+  ok('旧正数配置兼容快照周期', util.workspaceSnapshotInterval({maintenancePollMs:45000}) === 45000)
+  ok('显式新配置优先级高且允许关闭快照', util.workspaceSnapshotInterval({maintenancePollMs:45000, workspaceSnapshotPollMs:0}) === 0)
+  ok('DSH 保留工作区独立轮询', /workspaceSnapshotTimer = setInterval/.test(dsh) && /pushWorkspacesSnapshot\(\)/.test(dsh))
+  ok('DSH 不再包含旧维护通知派送或自动收尾', !/pullMaintenanceNotices|registerReminder|tasks\/notify\/claim|case '\/console\/maintenance'/.test(dsh))
+  ok('DSH 保留情绪、交接与原话采集', /registerEmotionReport\(\)/.test(dsh) && /registerBiliAutoContext\(\)/.test(dsh) && /createTranscriptCollector\(/.test(dsh))
+  ok('会话身份兼容且交接判据严格', util.sessionKeyOf({agent:{session:{id:'s'}}}) === 's' && util.isHandoverWrite('mcp__uc__memory_write',{domain:'handover'}) && !util.isHandoverWrite('pool_write',{domain:'handover'}))
+  ok('AGY 不再暴露旧收尾方法', !('consumeWrapupReminder' in agyCore) && !('evaluateWrapupReminder' in agyCore))
+  ok('AGY 保留生命周期的办公队列与情绪', /claimQueuedWakesForSession/.test(agy) && /flushEmotionRound/.test(agy))
 }
 
 async function main() {
@@ -757,19 +603,9 @@ async function main() {
     ok('DSH 静态核对未抛异常', false, String(e?.stack || e))
   }
   try {
-    await testGardenWrapup()
+    await testHostMaintenanceRetired()
   } catch (e) {
-    ok('花园收尾分支测试未抛异常', false, String(e?.stack || e))
-  }
-  try {
-    await testMaintenanceHardening()
-  } catch (e) {
-    ok('维护链路加固核对未抛异常', false, String(e?.stack || e))
-  }
-  try {
-    await testWithDeadlineBehavior()
-  } catch (e) {
-    ok('withDeadline 行为测试未抛异常', false, String(e?.stack || e))
+    ok('宿主记忆维护退役核对未抛异常', false, String(e?.stack || e))
   }
 
   console.log(`\n──── 汇总：PASS ${pass} / FAIL ${fail} ────`)

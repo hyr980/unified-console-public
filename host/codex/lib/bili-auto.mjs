@@ -67,7 +67,7 @@ export function promptReminder(cfg, input) {
     const chain = db.prepare('SELECT count FROM handover_chain WHERE workspace = ?').get(workspace)
     const reminder = biliAutoReminderText({ labeled: chain?.count > 0, switch: cfg.biliAutoSwitch })
     return cfg.biliAutoSwitch
-      ? reminder.split('；')[0] + '。写完交接后用当前工作区的竞争档完成收尾，然后结束本轮。Codex 的 Stop 钩子会负责续接。'
+      ? reminder.split('；')[0] + '。写完交接后结束本轮。Codex 的 Stop 钩子会负责续接。'
       : reminder
   })
 }

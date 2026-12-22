@@ -35,7 +35,7 @@ host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 | 宿主 | 动作 | 说明 |
 |---|---|---|
 | **DSH** | 在 `<DSH_HOME>\profiles\<profile>\node_modules\@dsh\console-host` 建 **Junction**，指向安装目录的 `host\plugin` | 只装桌面端在用的 profile。改之前不会碰你的其他 profile |
-| **Codex** | 往 `%CODEX_HOME%\config.toml` 追加 `[mcp_servers.unified_console_v4]` 段；往 `hooks.json` 合并 Stop / PostToolUse / UserPromptSubmit 三个钩子 | 都是**幂等**的：已经有就不重复加。改之前备份成 `<文件名>.bak-uc-<时间戳>` |
+| **Codex** | 往 `%CODEX_HOME%\config.toml` 追加 `[mcp_servers.unified_console_v4]` 段；往 `hooks.json` 合并 Stop / PostToolUse / UserPromptSubmit 的交接与情绪钩子（同目录旧 `wrapup-hook.mjs` 登记自动迁移至 `handover-hook.mjs`） | 都是**幂等**的：已经有就不重复加。改之前备份成 `<文件名>.bak-uc-<时间戳>` |
 | **Antigravity** | 跑插件自带的 `install.mjs`，装到 `~\.gemini\config\plugins\unified-console` | 用的是 `prod` 配置（生产端口），不是联调那组 |
 
 ### 数据放在哪

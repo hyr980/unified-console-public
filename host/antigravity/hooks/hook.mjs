@@ -5,8 +5,6 @@ import {
   checkServicesAndEnsure,
   claimQueuedWakesForSession,
   confirmHookDelivery,
-  consumeWrapupReminder,
-  evaluateWrapupReminder,
   fetchAndFreezeSnapshot,
   fetchMoodTextForTurn,
   flushEmotionRound,
@@ -265,9 +263,8 @@ async function main() {
       })
     }
 
-    const [wakes, wrapupMsg, moodMsg] = await Promise.all([
+    const [wakes, moodMsg] = await Promise.all([
       claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PreInvocation', ...hookMeta }),
-      consumeWrapupReminder(cfg, sessionId).catch(() => ''),
       fetchMoodTextForTurn(cfg, sessionId).catch(() => ''),
     ])
     if (wakes.length) {
@@ -280,9 +277,6 @@ async function main() {
       const biliMsg = await maybeBiliAutoReminder(cfg, { sessionId, wakes })
       if (biliMsg) injectSteps.push({ systemMessage: { systemMessage: biliMsg } })
     } catch { /* 静默 */ }
-    if (wrapupMsg) {
-      injectSteps.push({ systemMessage: { systemMessage: wrapupMsg } })
-    }
     if (moodMsg) {
       injectSteps.push({ systemMessage: { systemMessage: moodMsg } })
     }
@@ -363,7 +357,7 @@ async function main() {
       continuationActive,
     }).catch(() => {})
 
-    const emotionRes = await flushEmotionRound(cfg, { sessionId, workspace })
+    await flushEmotionRound(cfg, { sessionId, workspace })
     if (!continuationActive && reason === 'NO_TOOL_CALL') {
       const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'Stop', ...hookMeta })
       if (wakes.length) {
@@ -380,21 +374,6 @@ async function main() {
           decision: 'continue',
           reason: msg,
         })
-      }
-      const wrapup = await evaluateWrapupReminder(cfg, { sessionId, acc: emotionRes?.acc || null }).catch(() => ({ remind: false }))
-      if (wrapup?.remind && wrapup.immediate && wrapup.message) {
-        logDiag(cfg, 'wrapup-reminder-immediate', { sessionId, code: wrapup.code, reason: wrapup.reason })
-        await updateTurnSession(cfg, sessionId, (row) => {
-          row.activeTurn = true
-          row.activeUpdatedAt = Date.now()
-        })
-        return out({
-          decision: 'continue',
-          reason: wrapup.message,
-        })
-      }
-      if (wrapup?.remind) {
-        logDiag(cfg, 'wrapup-reminder-pending', { sessionId, code: wrapup.code, reason: wrapup.reason })
       }
     }
     return out({})

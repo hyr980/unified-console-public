@@ -6,7 +6,7 @@
 
 ## 普通新会话的开场
 
-保留现有的情绪和收尾钩子。在启用了同一套统一 MCP 的 Codex 配置里，把下面的 `SessionStart` 项合并进 `hooks.json` 的 `hooks` 对象（已有同名项就追加，不要覆盖），并把脚本路径换成实际绝对路径：
+保留情绪与交接换会话钩子；旧自动收尾催记已退役，MCP 原话增量采集交由统一后台维护。在启用了同一套统一 MCP 的 Codex 配置里，把下面的 `SessionStart` 项合并进 `hooks.json` 的 `hooks` 对象（已有同名项就追加，不要覆盖），并把脚本路径换成实际绝对路径：
 
 ```json
 {
@@ -37,7 +37,7 @@
 3. 用 `console_whoami` 核对已登记的 `wakeQueueDb`，再把真实聊天 ID 和工作区绑定到办公室。先在隔离实例验证定向消息入队、目标桌面聊天开始新一轮、聊天读取到消息正文。
 4. 办公室通过 SQLite 写入队列，Codex 桌面端负责消费。办公室的 `direct-queue` 回执表示入队成功。以目标聊天实际收到提示为送达验收依据。
 
-桌面代理可用时，MCP 入口自动在本机 127.0.0.1:19393 接收唤醒并向控制面登记。多个 MCP 会话复用同一监听，持有监听的会话退出后由其他会话接管。设置 CONSOLE_CALLBACK_PORT=0 可关闭自动监听。无需另起 wake-daemon.mjs，也不会开启它的空闲收尾扫描。
+桌面代理可用时，MCP 入口自动在本机 127.0.0.1:19393 接收唤醒并向控制面登记。多个 MCP 会话复用同一监听，持有监听的会话退出后由其他会话接管。设置 CONSOLE_CALLBACK_PORT=0 可关闭自动监听。无需另起 wake-daemon.mjs；记忆维护不由宿主守护负责。
 
 ## 忙时同轮插话：app-server 转发器（2026-12-18；桌面代理已接入正式桌面）
 
@@ -82,7 +82,7 @@ UC 办公室以前只能直写 `queue_1.sqlite`（忙时也只能排队，进不
 
 ### 桌面回调自动监听（`mcp-entry.mjs` + `lib/desktop-wake.mjs`）
 
-转发器可用时，MCP 入口（`mcp-entry.mjs`）拉起 Rust MCP 后异步调用 `attachDesktopWake(cfg)`：先 `proxyStatus` 确认 `available`，再在 `127.0.0.1:19393`（`CONSOLE_CALLBACK_PORT`，设 `0` 关闭）起共享唤醒监听，向控制面登记 `host`。同一桌面多个 MCP 会话只有一个持有监听，持有者退出后其余会话约 5 秒内接管；注册成功后 60 秒续报。不启动旧 `wake-daemon.mjs` 的空闲收尾扫描。单测：`node --test host/codex/desktop-wake.test.mjs`（一次注册、会话退出后转移所有权、退出后端口关闭）。
+转发器可用时，MCP 入口（`mcp-entry.mjs`）拉起 Rust MCP 后异步调用 `attachDesktopWake(cfg)`：先 `proxyStatus` 确认 `available`，再在 `127.0.0.1:19393`（`CONSOLE_CALLBACK_PORT`，设 `0` 关闭）起共享唤醒监听，向控制面登记 `host`。同一桌面多个 MCP 会话只有一个持有监听，持有者退出后其余会话约 5 秒内接管；注册成功后 60 秒续报。旧 `wake-daemon.mjs` 只保留兼容回调，不负责记忆维护。单测：`node --test host/codex/desktop-wake.test.mjs`（一次注册、会话退出后转移所有权、退出后端口关闭）。
 
 ### 插件侧（`wake-endpoint.mjs`）行为
 
@@ -128,8 +128,8 @@ UC 办公室以前只能直写 `queue_1.sqlite`（忙时也只能排队，进不
 
 ## B 站私信自动交接
 
-Codex 沿用已登记的提示提交、工具结束和收尾钩子。提示提交钩子识别办公室送来的 B 站私信事件，从 Codex 会话 transcript 的最新用量记录判断是否达到阈值。读取不到用量时继续处理私信。默认阈值为 70%，可在本目录的 config.json 用 biliAutoThresholdPercent 调整。biliAutoHandover 控制提醒，biliAutoSwitch 控制提醒是否要求换会话。
+Codex 使用提示提交、工具结束和 Stop 交接换会话钩子。新安装使用 `handover-hook.mjs`；旧 `wrapup-hook.mjs` 仅为兼容转发，不再催记或访问旧收尾状态库。提示提交钩子识别办公室送来的 B 站私信事件，从 Codex 会话 transcript 的最新用量记录判断是否达到阈值。读取不到用量时继续处理私信。默认阈值为 70%，可在本目录的 config.json 用 biliAutoThresholdPercent 调整。biliAutoHandover 控制提醒，biliAutoSwitch 控制提醒是否要求换会话。
 
-旧会话回复私信后写交接，完成竞争档收尾并结束本轮。Stop 钩子只对本轮已成功写交接的自动触发执行续接。用户明确要求手动换会话时，写完交接及竞争档后在本轮最后一行加上「【Codex 换会话】」。Stop 钩子用独立工作进程执行换会话，并在状态目录的 switch-after-stop.jsonl 记录结果。该进程通过本机 App Server 在同一工作区创建新会话，登记后投递「看交接（自动）」，并确认开场进入会话历史。新会话读开场说明、竞争档和自己的交接后，再自行绑定办公室。Windows 下，开场回合结束且独立 App Server 退出后，通过 Codex 桌面链接打开接续会话，使桌面端加载已绑定的会话并消费队列。正常唤醒继续使用桌面队列。
+旧会话回复私信后写交接并结束本轮。Stop 钩子只对本轮已成功写交接的自动触发执行续接。用户明确要求手动换会话时，写完交接后在本轮最后一行加上「【Codex 换会话】」。Stop 钩子用独立工作进程执行换会话，并在状态目录的 switch-after-stop.jsonl 记录结果。该进程通过本机 App Server 在同一工作区创建新会话，登记后投递「看交接（自动）」，并确认开场进入会话历史。新会话读开场说明、竞争档和自己的交接后，再自行绑定办公室。Windows 下，开场回合结束且独立 App Server 退出后，通过 Codex 桌面链接打开接续会话，使桌面端加载已绑定的会话并消费队列。正常唤醒继续使用桌面队列。
 
 已运行中的旧版 MCP 需要重新加载才会提供新版 memory_call 路由。实机验收包括压缩前提醒、实际私信回复、新会话接管和后续办公消息送达。

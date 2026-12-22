@@ -503,6 +503,10 @@ impl MemoryPaths {
     pub fn emotion_db(&self, agent_id: &str) -> PathBuf {
         self.emotion_dir().join(format!("{agent_id}.db"))
     }
+
+    pub fn transcript_db(&self) -> PathBuf {
+        self.memory_dir.join("transcript.db")
+    }
 }
 
 #[cfg(test)]

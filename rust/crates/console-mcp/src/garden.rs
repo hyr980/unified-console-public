@@ -15,10 +15,8 @@
 //!    `SCAN_CACHE_TTL_MS` 一致）：用户刚把扩展目录放进去，1 秒内就能在工具表里看到，
 //!    而同一秒内的 N 次 `tools/list` 只扫一次盘。
 //!
-//! 3. **路径判据必须与 `host/plugin/lib/reminder.js` 的 `isGardenWorkspace` 同口径**：
-//!    统一正斜杠 + 小写后做**子串**匹配。两边判的是同一件事（这句提醒该用哪套口径、
-//!    这个会话该不该换收尾工具），口径一旦漂开就会出现「提醒让用花园工具，
-//!    工具表里却没有」这种最难受的错位。
+//! 3. **路径判据必须统一**：
+//!    统一正斜杠 + 小写后做**子串**匹配。两边判的是同一件事（这条有意记忆和原话提炼是否来自花园），口径一旦漂开就会出现「花园原话标记和工具表不一致」这种最难受的错位。
 //!
 //! ## ⚠️ 为什么这里有一份 `resolve_extension_roots()` 的副本
 //!
@@ -56,7 +54,7 @@ pub const GARDEN_PORT_ENV: &str = "GARDEN_PORT";
 pub const GARDEN_DEFAULT_PORT: u16 = 19390;
 /// 清单里没写 `workspaceRel` 时的缺省目录名。
 pub const DEFAULT_WORKSPACE_REL: &str = "workspace";
-/// 工作区路径特征片段。**必须与 `reminder.js` 的 `GARDEN_WORKSPACE_MARKER` 一致**。
+/// 工作区路径特征片段。**原话提炼的来源标记也用此判据**。
 pub const GARDEN_WORKSPACE_MARKER: &str = "extensions/vr-garden/workspace";
 /// 当前工作区来源（优先于进程 cwd）。
 pub const WORKSPACE_ENV: &str = "CONSOLE_WORKSPACE";
@@ -226,7 +224,7 @@ impl GardenCtx {
 
     /// 某个工作区路径是不是花园专用工作区。
     ///
-    /// 判据（与 `reminder.js` 的 `isGardenWorkspace` 同口径）：
+    /// 判据（与原话提炼同口径）：
     /// 统一正斜杠 + 小写 + trim，然后**子串**匹配。
     /// 除了固定的 `extensions/vr-garden/workspace` 片段，还额外认
     /// 「扫到的实际 workspace 路径」—— 因为 `UC_EXTENSIONS_DIR` 可以把扩展根
@@ -258,7 +256,7 @@ impl GardenCtx {
     }
 }
 
-/// 与 `reminder.js` 完全一致的规范化：反斜杠换正斜杠、小写、trim。
+/// 工作区统一规范化：反斜杠换正斜杠、小写、trim。
 pub fn normalize_ws(s: &str) -> String {
     s.trim().replace('\\', "/").to_lowercase()
 }
