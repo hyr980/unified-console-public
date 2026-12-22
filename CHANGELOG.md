@@ -16,8 +16,7 @@
 - 记忆库 `scoped-recall` 改为两段式查询：先按活跃状态、工作区规范键（兼容中文路径、斜杠与大小写）及可见性/本人身份初筛，再按命中 ID 分片取正文，杜绝全库正文扫描；数据库查询与行解码异常显式返回错误，不再吞为空结果。
 - `memory_call(tool="resume", args={includeBody: true})` 增加严格的 `id` 与 `version` 存在性及类型校验，防止旧摘要与新正文错拼；补齐办公室与记忆库快捷工具隔离集成测试。
 - 2026-12-21 / 12-22 代码审查修复：
-  - `console-garden` / `speech_input`：`utterance.rs` `aliases.json` 按 `(mtime, len)` 缓存；`name_normalizer.py` 移除误归一缩略词、去重改 `tuple` 并预编译正则限 4 轮迭代；`addressee_engine.py` 等统一 `MiniRBT v12` 文案；`worker.py` 仅禁用或就绪才锁定加载状态，缺失/失败按指数退避（2s–60s）重试，避免重复 I/O 与刷日志；`address.rs` 移除死分支。
-  - `console-office` / `console-mcp` / `console-memory` / `console-shared`：`office_call` 统一顶层可选 `to`/`text`；`console_catalog` 改用 `resident_names_for(garden)`；`bridge.rs` 与 `data.rs` 改 `BufReader` 逐行流式查找并修复 `find_message` 快速跳过条件（`is_some() &&`）；提取共用 `console_shared::env::canonical_workspace_key` 消除 `server.rs` 与 `http_api.rs` 重复实现（折叠 `.`/`..`/连续斜杠，Windows/UNC 小写化，根盘符保留 `d:/`）；`tests/office_shortcuts.rs` 加 `env_lock()` 串行保护。
+  - `console-office` / `console-mcp` / `console-memory` / `console-shared`：`office_call` 统一顶层可选 `to`/`text`；`console_catalog` 统一工具目录判定口径；`bridge.rs` 与 `data.rs` 改 `BufReader` 逐行流式查找并修复 `find_message` 快速跳过条件（`is_some() &&`）；提取共用 `console_shared::env::canonical_workspace_key` 消除 `server.rs` 与 `http_api.rs` 重复实现（折叠 `.`/`..`/连续斜杠，Windows/UNC 小写化，根盘符保留 `d:/`）；`tests/office_shortcuts.rs` 加 `env_lock()` 串行保护。
 
 <a id="0.1.6"></a>
 
