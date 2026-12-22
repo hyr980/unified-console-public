@@ -53,14 +53,14 @@ _FALLBACK_PINYIN = {
 }
 
 # 常见词防误伤：这些词里即使含有成员名的同音字，也不替换（命中整词则不替换该位置）
-_COMMON_FALSE_FRIENDS = [
+_COMMON_FALSE_FRIENDS = (
     # 猫猫 -> 毛毛
-    "毛毛雨", "毛毛躁躁", "毛毛虫", "毛毛草", "毛毛雨", "鸡毛蒜皮",
+    "毛毛雨", "毛毛躁躁", "毛毛虫", "毛毛草", "鸡毛蒜皮",
     # 龙娘 -> 姑娘 / 老娘 / 龙阳 等
     "姑娘", "老娘", "娘子", "娘娘", "龙阳", "龙虾", "龙门", "龙头", "龙舟", "龙井", "乌龙",
     # 大肥鱼 -> 大飞鱼 等常见/近形
     "飞鱼", "飞鱼服",
-]
+)
 
 
 def _pinyin_of(ch_or_text):
@@ -127,7 +127,8 @@ def _common_word_at(text, start, length, extra_bad=()):
       - 「大飞鱼」里长度为 3 的「大飞鱼」不会被内部的「飞鱼」误拦（飞鱼 不是从 0 开始）。
     """
     end = start + length
-    for w in list(_COMMON_FALSE_FRIENDS) + list(extra_bad):
+    # 2026-12-21 审查 L3：基础词表已是 tuple，不再每次调用构造 list。
+    for w in _COMMON_FALSE_FRIENDS + tuple(extra_bad):
         wl = len(w)
         if wl <= length:
             continue
@@ -151,21 +152,26 @@ def _ascii_aliases(members):
 
 
 def _merge_spaced_ascii(text, ascii_names):
-    """把被拆开的 ASCII 字母合并：`G P T` / `g.p.t.` / `g-p-t` -> `GPT`；前后非字母数字。"""
+    """把被拆开的 ASCII 字母合并：`G P T` / `g.p.t.` / `g-p-t` -> `GPT`；前后非字母数字。
+
+    2026-12-21 审查 L3：正则预编译 + 最多 4 轮迭代（合并后长度只会变短，不会死循环）。
+    """
     if not ascii_names:
         return text
-    changed = True
-    while changed:
+    compiled = []
+    for up in ascii_names:
+        # 构造匹配：字母间可有 空格 / . / - / 零宽（只允许 1 个分隔符），首尾不能贴字母数字
+        parts = r"\s*[.\-]?\s*".join(re.escape(ch) for ch in up)
+        compiled.append((up, re.compile(r"(?<![A-Za-z0-9])" + parts + r"(?![A-Za-z0-9])", re.IGNORECASE)))
+    for _ in range(4):
         changed = False
-        for up, ids in ascii_names.items():
-            L = len(up)
-            # 构造匹配：字母间可有 空格 / . / - / 零宽（只允许 1 个分隔符），首尾不能贴字母数字
-            parts = r"\s*[.\-]?\s*".join(re.escape(ch) for ch in up)
-            pat = re.compile(r"(?<![A-Za-z0-9])" + parts + r"(?![A-Za-z0-9])", re.IGNORECASE)
+        for up, pat in compiled:
             new = pat.sub(up, text)
             if new != text:
                 text = new
                 changed = True
+        if not changed:
+            break
     return text
 
 
@@ -183,11 +189,11 @@ def _spoken_aliases(text, members):
 
 
 # GPT 英文缩写在 MOSS-TTS-Nano + SenseVoiceSmall 下的高频 ASR 畸变（整词匹配，避开 ChatGPT/PPT/GPT4o 等）
+# 2026-12-21 审查 M4：移出高频技术缩写 APT / IGBT / PPG（避免把正常术语误改写成成员名 GPT）。
 _GPT_DISTORTION_TOKENS = (
     "GBT", "GPG", "DPT", "TPT", "CPT", "GTT", "GDT", "GPD", "GP7",
-    "GBG", "GBD", "GBJ", "GPJ", "HPT", "KPT", "APT", "IGBT", "IGPT",
+    "GBG", "GBD", "GBJ", "GPJ", "HPT", "KPT", "IGPT",
     "VGPT", "AGPT", "NGPT", "PGPT", "GPPT", "GPTT", "VPT", "VTBT",
-    "PPG",
 )
 # 中文音译畸变（仅含 GP 或 G屁 的明确形态，避免误伤「急脾气/解脾气」等常见词）
 _GPT_CN_DISTORTIONS = ("GP气", "G屁气", "G脾气")

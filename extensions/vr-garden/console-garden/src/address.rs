@@ -6,7 +6,7 @@
 //!   自我纠正（「不是猫猫，是大肥鱼」）；
 //! 仅明确点名唤醒，未点名不选人。
 //! - 语音遵守听觉距离：最终 targets 只在 `heard`（5 米内可听清）名单里的角色；
-//! - 提供 `needs_llm_disambiguation` 判定是否交由 `speech_input` 常驻 `Qwen3-0.6B-ONNX` 做慢路径消歧。
+//! - 提供 `needs_llm_disambiguation` 判定是否交由 `speech_input` 常驻 MiniRBT v12 受话人模型做慢路径消歧。
 //!
 //! 输出给 `utterance::deliver_utterance` 决定唤醒谁；不在名单里的可听者只记旁听历史。
 
@@ -317,12 +317,12 @@ fn mentions_with_context(c: &str, all_aliases: &[(String, String)]) -> Vec<Menti
         let quantity = preceded_by_quantity(before_trim);
         let neg_before = NEG_BEFORE.iter().any(|n| before_trim.ends_with(n));
         let neg_after = NEG_AFTER.iter().any(|n| after_trim.starts_with(n));
-        // 「是我/是X」纠正的肯定，不算否定
+        // 「不是猫猫，是大肥鱼」：上游 split_clauses 已按「，」切句，后分句的「是大肥鱼」会独立成为
+        // Included；这里被否定的猫猫一律归 Excluded，最终目标由 included 的其他称呼决定。
+        // 2026-12-21 审查 L7：去掉永远不会成立的 `!(... && after_trim.starts_with("，是"))` 死分支。
         let kind = if quantity {
             MentionKind::Quantity
-        } else if neg_before && !(before_trim.ends_with("不是") && after_trim.starts_with("，是")) {
-            // 注意「不是猫猫，是大肥鱼」里猫猫是被排除的；上面条件只对后接“，是”的做保留会错，这里一律排除、
-            // 由 included 的其他称呼决定结果。
+        } else if neg_before {
             MentionKind::Excluded
         } else if neg_after {
             MentionKind::Excluded
@@ -361,7 +361,7 @@ fn preceded_by_quantity(before_trim: &str) -> bool {
     false
 }
 
-/// 是否需要把本句送入 `speech_input` 常驻 `Qwen3-0.6B-ONNX` 做慢路径受话人消歧。
+/// 是否需要把本句送入 `speech_input` 常驻 MiniRBT v12 受话人模型做慢路径消歧。
 ///
 /// 快路径（返回 `false`，0 ms 直出）：
 /// - 可听成员 ≤ 1 人；

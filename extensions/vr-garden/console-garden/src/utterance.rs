@@ -24,27 +24,62 @@ use crate::timeline::now_ms;
 
 /// v12 模块 B：读取 garden 数据目录下的可选 `aliases.json`（`{ "agentId": ["别名1","别名2"] }`）。
 /// 文件缺失/损坏返回空表（不阻塞、不 panic；别名只是增强项）。
+///
+/// 2026-12-21 审查 M3：按 (mtime, len) 缓存，文件没变就不再每次异步投递都读盘解析。
 fn load_alias_config(data_dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type AliasMap = std::collections::BTreeMap<String, Vec<String>>;
+    static CACHE: OnceLock<Mutex<Option<(std::path::PathBuf, Option<(SystemTime, u64)>, AliasMap)>>> = OnceLock::new();
+
     let p = data_dir.join("aliases.json");
-    let Ok(text) = std::fs::read_to_string(&p) else { return Default::default() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        tracing::warn!("aliases.json 解析失败，忽略别名配置：{}", p.display());
-        return Default::default();
-    };
-    let mut out = std::collections::BTreeMap::new();
-    if let Some(obj) = v.as_object() {
-        for (k, val) in obj {
-            let list: Vec<String> = match val {
-                serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-                serde_json::Value::String(s) => vec![s.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect(),
-                _ => Vec::new(),
-            };
-            if !list.is_empty() {
-                out.insert(k.trim().to_string(), list);
+    let sig = std::fs::metadata(&p).ok().and_then(|m| {
+        let mt = m.modified().ok()?;
+        Some((mt, m.len()))
+    });
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_path, cached_sig, cached_map)) = guard.as_ref() {
+            if cached_path == &p && *cached_sig == sig {
+                return cached_map.clone();
             }
         }
     }
-    out
+
+    let parsed: AliasMap = if sig.is_none() {
+        Default::default()
+    } else {
+        match std::fs::read_to_string(&p) {
+            Err(_) => Default::default(),
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Err(_) => {
+                    tracing::warn!("aliases.json 解析失败，忽略别名配置：{}", p.display());
+                    Default::default()
+                }
+                Ok(v) => {
+                    let mut out = AliasMap::new();
+                    if let Some(obj) = v.as_object() {
+                        for (k, val) in obj {
+                            let list: Vec<String> = match val {
+                                serde_json::Value::Array(arr) => arr.iter().filter_map(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+                                serde_json::Value::String(s) => vec![s.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect(),
+                                _ => Vec::new(),
+                            };
+                            if !list.is_empty() {
+                                out.insert(k.trim().to_string(), list);
+                            }
+                        }
+                    }
+                    out
+                }
+            },
+        }
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((p, sig, parsed.clone()));
+    }
+    parsed
 }
 
 /// 一段待投递的发言。
@@ -128,7 +163,7 @@ pub struct DeliverySummary {
     pub all_execute: bool,
     /// 语音情绪（来自 emotion2vec+ Base ONNX；缺失为 None，绝不阻断投递）。
     pub emotion: Option<VoiceEmotion>,
-    /// 本次发言是否实际调用了 MiniRBT v11 受话人模型。
+    /// 本次发言是否实际调用了 MiniRBT v12 受话人模型。
     pub model_invoked: bool,
     /// 受话人模型返回的原始目标 ID 列表（未调用时为 None）。
     pub model_targets: Option<Vec<String>>,
@@ -162,7 +197,7 @@ impl DeliverySummary {
 pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> DeliverySummary {
     let opt = st.link_opt();
 
-    // 2026-12-18：玩家语音在锁外读取 UC 成员卡正式名，完成 MiniRBT v11 受话人判定与安全回退（避免持 scenes 锁跨 .await）。
+    // 2026-12-18：玩家语音在锁外读取 UC 成员卡正式名，完成受话人判定与安全回退（避免持 scenes 锁跨 .await）。
     // Agent 间 @ ID（input.is_ai()）绝不进受话人模型。
     struct ModelTrace {
         invoked: bool,
@@ -292,7 +327,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                 &idle_order,
             );
 
-            // MiniRBT v11（CPU INT8，约 3ms）：对所有有可听成员的玩家发言尝试调用，
+            // 受话人 MiniRBT v12（CPU INT8，约 3ms；权重目录名沿用 minirbt_addressee_v11）：对所有有可听成员的玩家发言尝试调用，
             // 空结果不唤醒。禁用或异常时仅使用明确点名规则。
             if !audible_ids.is_empty() && st.switches_now().speech_input {
                 if let Some(adapter) = st.adapter.as_ref() {
@@ -321,7 +356,7 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                                 .filter(|id| audible_ids.contains(id))
                                 .collect();
                             decision.all_execute = false;
-                            decision.reason = format!("受话人 MiniRBT v11（{}ms）：{}", res.elapsed_ms, res.reason);
+                            decision.reason = format!("受话人 MiniRBT v12（{}ms）：{}", res.elapsed_ms, res.reason);
                         } else {
                             model_trace.reason = Some(res.reason);
                         }
@@ -972,5 +1007,32 @@ mod tests {
         assert!(!crate::ops::dedupe_claim(&map, "k", 60_000), "第二次被去重");
         crate::ops::dedupe_release(&map, "k");
         assert!(crate::ops::dedupe_claim(&map, "k", 60_000), "释放后可重试");
+    }
+
+    /// 2026-12-21 审查 M3：aliases.json 按 (mtime, len) 缓存，内容不变直接命中缓存；
+    /// 修改文件后签名变化能重新解析。用独立临时目录，避免碰真实 data 目录的缓存项。
+    #[test]
+    fn alias_config_cache_serves_same_file_and_reloads_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "cg_alias_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("aliases.json");
+        std::fs::write(&p, r#"{"codex":["GPT"]}"#).unwrap();
+        let first = load_alias_config(&dir);
+        assert_eq!(first.get("codex").map(Vec::as_slice), Some(&["GPT".to_string()][..]));
+        let cached = load_alias_config(&dir);
+        assert_eq!(cached, first, "文件未变应命中缓存返回相同映射");
+        // 改内容并改长度（保证签名不同）
+        std::fs::write(&p, r#"{"codex":["GPT","龙娘"],"fish":["大肥鱼"]}"#).unwrap();
+        let changed = load_alias_config(&dir);
+        assert_eq!(changed.get("codex").map(Vec::as_slice), Some(&["GPT".to_string(), "龙娘".to_string()][..]));
+        assert_eq!(changed.get("fish").map(Vec::as_slice), Some(&["大肥鱼".to_string()][..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

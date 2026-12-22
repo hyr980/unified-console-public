@@ -7,7 +7,7 @@
      载荷   = WAV 字节
      响应头 {"v":1,"jobId":"...","ok":true,"text":"...","emotion":{"label":"neutral","score":0.6}|null,
              "lang":"<|zh|>","senseVoiceEmotion":"<|NEUTRAL|>","asrMs":140,"emotionMs":80,"elapsedMs":230}
-  2. op="resolve_addressee"（2026-12-18 切换为常驻 MiniRBT v11 INT8 ONNX，0 torch，不另起第 4 个进程）:
+  2. op="resolve_addressee"（常驻 MiniRBT v12 ONNX INT8，0 torch，不另起第 4 个进程）:
      请求头 {"v":1,"jobId":"...","op":"resolve_addressee","text":"...",
              "members":[{"id":"fish","displayName":"大肥鱼"},...],
              "present":[...],"audible":[...],"gaze":"fish"|null,"recent":"codex"|null,"payloadBytes":0}
@@ -20,7 +20,7 @@
     sherpa-onnx-sense-voice-*          （model.int8.onnx + tokens.txt）
     emotion2vec_onnx/                  （emotion2vec_plus_base.onnx fp32 + labels.txt/tokens.txt）
     vad/silero_vad.onnx                （可选，缺了放行不丢话）
-    minirbt_addressee_v11/              （model_int8.onnx + tokenizer.json + config.json，常驻开关 GARDEN_ADDRESSEE_ONNX=1|0，默认 0）
+    minirbt_addressee_v11/              （model_int8.onnx + tokenizer.json + config.json，现为 v12.7 rbt6 权重；常驻开关 GARDEN_ADDRESSEE_ONNX=1|0，默认 1）
   未设 GARDEN_MODELS_DIR 时回退 <扩展根>/models。
 线程数：GARDEN_ASR_THREADS（默认 4）。
 """
@@ -138,6 +138,8 @@ class AsrWorker:
         self._load_lock = threading.Lock()
         self._addressee_load_lock = threading.Lock()
         self._addressee_loaded = False
+        self._addressee_retry_after = 0.0
+        self._addressee_fail_count = 0
 
     def _ensure_engine(self):
         with self._load_lock:
@@ -181,15 +183,23 @@ class AsrWorker:
         with self._addressee_load_lock:
             if self._addressee_loaded:
                 return self.addressee, self.addressee_error
-            self._addressee_loaded = True
             if not self.addressee_enabled:
+                # 显式关闭是终态，才锁定 _addressee_loaded。
+                self._addressee_loaded = True
                 self.addressee_error = "GARDEN_ADDRESSEE_ONNX=0（已关闭）"
-                log("MiniRBT v11 addressee disabled by GARDEN_ADDRESSEE_ONNX=0")
+                log("受话人模型已由 GARDEN_ADDRESSEE_ONNX=0 关闭")
+                return None, self.addressee_error
+            now = time.monotonic()
+            if now < self._addressee_retry_after:
                 return None, self.addressee_error
             addr_dir = _find_addressee_dir(self.models_root)
             if not addr_dir:
+                # 2026-12-21 审查 L5：加载失败不锁定，带指数退避重试（防模型长期缺失刷日志与重复 I/O）。
+                self._addressee_fail_count += 1
+                backoff = min(60.0, 2.0 * (2 ** min(self._addressee_fail_count - 1, 5)))
+                self._addressee_retry_after = now + backoff
                 self.addressee_error = f"未找到 minirbt_addressee_v11 目录（{os.path.join(self.models_root, 'speech_input', 'minirbt_addressee_v11')}）"
-                log("MiniRBT v11 addressee model missing (安全降级回规则): " + self.addressee_error)
+                log(f"受话人模型目录缺失（安全降级回规则，{backoff:.0f}s 后重试）: " + self.addressee_error)
                 return None, self.addressee_error
             try:
                 from addressee_engine import AddresseeEngine
@@ -198,14 +208,24 @@ class AsrWorker:
                 if ae.ready:
                     self.addressee = ae
                     self.addressee_error = None
+                    self._addressee_loaded = True
+                    self._addressee_fail_count = 0
+                    self._addressee_retry_after = 0.0
                 else:
                     self.addressee = None
+                    self._addressee_fail_count += 1
+                    backoff = min(60.0, 2.0 * (2 ** min(self._addressee_fail_count - 1, 5)))
+                    self._addressee_retry_after = now + backoff
                     self.addressee_error = ae.error
+                    log(f"受话人模型加载未就绪（{backoff:.0f}s 后重试）: " + str(self.addressee_error))
                 return self.addressee, self.addressee_error
             except Exception as e:
                 self.addressee = None
+                self._addressee_fail_count += 1
+                backoff = min(60.0, 2.0 * (2 ** min(self._addressee_fail_count - 1, 5)))
+                self._addressee_retry_after = now + backoff
                 self.addressee_error = f"{type(e).__name__}: {e}"
-                log("MiniRBT v11 addressee load failed (安全降级回规则): " + traceback.format_exc())
+                log(f"受话人模型加载异常（{backoff:.0f}s 后重试）: " + traceback.format_exc())
                 return None, self.addressee_error
 
     def warmup_resident(self):

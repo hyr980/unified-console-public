@@ -270,6 +270,62 @@ impl OfficeDataLayer {
             .collect()
     }
 
+    /// 2026-12-21 审查 L8：按 seq / msgId 精确查单条，逐行流式扫描账本、命中即停，
+    /// 不再先整文件读入并解析全部消息再线性查找。语义与原 `read_messages()` 后过滤一致：
+    /// 返回 (seq 命中, msgId 命中)；同传两者时由调用方比较是否同一条。
+    pub fn find_message(&self, seq_want: Option<u64>, id_want: Option<&str>) -> (Option<Value>, Option<Value>) {
+        use std::io::{BufRead, BufReader};
+        let Ok(f) = fs::File::open(self.messages_file()) else {
+            return (None, None);
+        };
+        let mut seq_hit: Option<Value> = None;
+        let mut id_hit: Option<Value> = None;
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else { continue };
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            // 快速路径：不含目标 seq/msgId 特征的行不必解析整条 JSON
+            let maybe_seq = seq_want.is_some() && t.contains("\"seq\"");
+            let maybe_id = id_want.is_some() && t.contains("\"id\"");
+            if !maybe_seq && !maybe_id {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(t) else {
+                continue;
+            };
+            if seq_hit.is_none() {
+                if let Some(s) = seq_want {
+                    if v.get("seq").and_then(|x| x.as_u64()) == Some(s) {
+                        seq_hit = Some(v.clone());
+                    }
+                }
+            }
+            if id_hit.is_none() {
+                if let Some(id) = id_want {
+                    if v.get("id").and_then(|x| x.as_str()) == Some(id) {
+                        id_hit = Some(v.clone());
+                    }
+                }
+            }
+            if seq_hit.is_some() && id_hit.is_some() {
+                break;
+            }
+            // 只查 msgId 时命中即可停；只查 seq 或 seq 命中且 id 已对上时也可停
+            // （seq 命中的 id 与目标不符时，调用方按 mismatch 处理，无需再找 id_hit）。
+            if seq_want.is_none() && id_hit.is_some() {
+                break;
+            }
+            if let Some(s) = seq_hit.as_ref() {
+                if id_want.is_none() || s.get("id").and_then(|x| x.as_str()) == id_want {
+                    break;
+                }
+            }
+        }
+        (seq_hit, id_hit)
+    }
+
     /**
      * 追加一条消息（**并发安全**）。
      *

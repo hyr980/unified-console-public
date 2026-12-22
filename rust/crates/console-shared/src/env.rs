@@ -452,10 +452,57 @@ pub fn normalize_path_for_compare(p: &str) -> String {
     s
 }
 
+/// 规范化工作区绝对路径键（供 `console-mcp` 与 `console-memory` 共用）：
+/// - 统一使用 `/`，折叠 `.`、`..` 与连续斜杠；
+/// - 仅对 Windows 盘符 / UNC 路径转小写，POSIX 路径保留原大小写；
+/// - Windows 根盘符保留尾斜杠（`d:/`），非根子路径不带尾斜杠（`d:/foo/bar`）。
+pub fn canonical_workspace_key(raw: &str) -> String {
+    let joined = raw.trim().replace('\\', "/");
+    let is_unc = joined.starts_with("//");
+    let is_win = joined.as_bytes().get(1) == Some(&b':') || is_unc;
+    let prefix_len = if is_win && !is_unc { 2 } else { 0 };
+    let (prefix, rest) = joined.split_at(prefix_len.min(joined.len()));
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if !segs.is_empty() {
+                    segs.pop();
+                }
+            }
+            s => segs.push(s),
+        }
+    }
+    let rebuilt = if is_unc {
+        format!("//{}", segs.join("/"))
+    } else if is_win {
+        format!("{}/{}", prefix, segs.join("/"))
+    } else if joined.starts_with('/') {
+        format!("/{}", segs.join("/"))
+    } else {
+        segs.join("/")
+    };
+    if is_win {
+        rebuilt.to_lowercase()
+    } else {
+        rebuilt
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn canonical_workspace_key_normalizes_separators_dots_and_case() {
+        assert_eq!(canonical_workspace_key(r"D:\Unity\a\..\b\\"), "d:/unity/b");
+        assert_eq!(canonical_workspace_key("d:/unity//b/"), "d:/unity/b");
+        assert_eq!(canonical_workspace_key(r"D:\"), "d:/");
+        assert_eq!(canonical_workspace_key(r"\\Server\Share\dir\.\sub\"), "//server/share/dir/sub");
+        assert_eq!(canonical_workspace_key("/Home/User/Proj/../App/"), "/Home/User/App");
+    }
 
     #[test]
     fn layout_creates_local_dirs_and_mints_idempotent_token() {

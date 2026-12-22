@@ -999,15 +999,9 @@ async fn handle_recall(
     .into_response()
 }
 
-/// 规范化绝对工作区路径（与 `listing::list_own_handover` 同口径）。
+/// 规范化绝对工作区路径（与 `listing::list_own_handover` 及 `console-mcp` 同口径）。
 fn canonical_workspace_key(raw: &str) -> String {
-    let joined = raw.trim().replace('\\', "/");
-    let path = if joined == "/" { "/" } else { joined.trim_end_matches('/') };
-    if path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") {
-        path.to_lowercase()
-    } else {
-        path.to_string()
-    }
+    console_shared::env::canonical_workspace_key(raw)
 }
 
 fn compact_summary(summary: &str, summary_head: &str, body: &str) -> String {

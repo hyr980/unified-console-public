@@ -1,7 +1,7 @@
-"""常驻受话人分类器（MiniRBT v11 ONNX INT8，CPU，0 torch，随 speech_input 进程常驻）。
+"""常驻受话人分类器（MiniRBT v12 rbt6 ONNX INT8，CPU，0 torch，随 speech_input 进程常驻）。
 
 职责：
-  - 基于冻结的 `minirbt_addressee_v11`（`hfl/minirbt-h256` 微调，Apache-2.0），
+  - 基于冻结的 `minirbt_addressee_v11` 目录权重（现为 v12.7 rbt6；`hfl/minirbt-h256` 微调，Apache-2.0），
     仅用 `onnxruntime` + `tokenizers` + `numpy` 做 CPU 推理；
   - 仅判玩家说话开头 `text[:max_chars]`（默认 16 字）；
   - 只对成员显示名打分，重名不选，空目标不回退。显式空听众列表表示无人可听。
@@ -19,12 +19,12 @@ import numpy as np
 
 
 class AddresseeEngine:
-    """常驻 MiniRBT v11/v12（CPU int8）受话人分类引擎。
+    """常驻 MiniRBT v12（CPU int8）受话人分类引擎。
 
-    v12 模块 B（P0）开关：环境变量 GARDEN_ADDRESSEE_V12=1 才启用
+    v12 模块 B（P0）开关：环境变量 GARDEN_ADDRESSEE_V12 默认 1（置 0 关闭）
       - 句首动态纠偏（name_normalizer: 英文缩写合并 / 口语音译 / 中文同音纠偏）；
       - 成员多称呼 aliases（对 displayName+aliases 分别打分，同一 id 取最高分；重名跨全部称呼判定）；
-      - 未开开关时行为与 v11 完全一致（正式运行不受影响）。
+      - 关掉时行为与 v11 完全一致（只对 displayName 打分）。
     """
 
     def __init__(self, model_dir: str, threads: int = 4, log=None):
@@ -95,7 +95,7 @@ class AddresseeEngine:
             self.tokenizer = tok
             self.model_path = onnx_path
             self.log(
-                f"MiniRBT v11 addressee ONNX ready in {time.time() - t0:.2f}s "
+                f"MiniRBT v12 addressee ONNX ready in {time.time() - t0:.2f}s "
                 f"(model={os.path.basename(onnx_path)}, thr={self.threshold}, "
                 f"max_chars={self.max_chars}, threads={self.threads})"
             )
@@ -103,7 +103,7 @@ class AddresseeEngine:
             self.sess = None
             self.tokenizer = None
             self.error = f"{type(e).__name__}: {e}"
-            self.log("MiniRBT v11 addressee ONNX load failed (降级回规则): " + self.error)
+            self.log("MiniRBT v12 addressee ONNX load failed (降级回规则): " + self.error)
 
     @property
     def ready(self) -> bool:

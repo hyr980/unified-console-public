@@ -5,7 +5,7 @@
 //! | --- | --- | --- |
 //! | `speech_output` | 文本 + 音色 → 音频或分段 | MOSS-TTS-Nano ONNX，CPU（单进程共享 Codec + 多车道） |
 //! | `motion` | 提示词 + 所需姿态 → 源动作包；源动作 + 映射 → 目标轨道 | ARDY-mini ONNX（共享 CPU text_encoder + CUDA/CPU 10 步 DDIM，单进程多车道） |
-//! | `speech_input` | 同一段录音 → 转写 + 语音情绪；可选受话人消歧 | SenseVoiceSmall INT8 + emotion2vec+ Base ONNX + Qwen3-0.6B-ONNX 受话人（同一 CPU 子进程） |
+//! | `speech_input` | 同一段录音 → 转写 + 语音情绪；可选受话人消歧 | SenseVoiceSmall INT8 + emotion2vec+ Base ONNX + MiniRBT v12（rbt6 ONNX INT8，权重目录 minirbt_addressee_v11）受话人（同一 CPU 子进程） |
 //!
 //! 纪律：
 //! - 每个适配器暴露就绪检查和带 `jobId` 的推理入口，返回资源引用或**结构化错误**。
@@ -454,7 +454,7 @@ impl Default for VoiceSpec {
     }
 }
 
-/// 传给受话人模型（Qwen3-0.6B-ONNX）的成员卡摘要（正式名来自 UC ControlStore）。
+/// 传给受话人模型（MiniRBT v12 ONNX INT8）的成员卡摘要（正式名来自 UC ControlStore）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddresseeMember {
@@ -574,7 +574,7 @@ pub trait ModelAdapter: Send + Sync {
         posture: crate::protocol::Posture,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobOutcome<GeneratedMotion>> + Send + 'a>>;
 
-    /// 受话人消歧（可选慢路径，跑在 speech_input 常驻 Qwen3-0.6B-ONNX 上）。
+    /// 受话人判定（跑在 speech_input 常驻 MiniRBT v12 ONNX INT8 上）。
     /// 默认返回 fallback=true，交由调用方安全回退至本地规则引擎。
     fn resolve_addressee<'a>(
         &'a self,

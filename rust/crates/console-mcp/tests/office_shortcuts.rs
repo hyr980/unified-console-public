@@ -16,9 +16,17 @@ use console_shared::store::{ControlStore, FieldPatch};
 use console_supervisor::server::{build_router as build_supervisor, SupervisorState};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// 2026-12-21 审查 L9：本文件改 UC_EXTENSIONS_DIR / CONSOLE_WORKSPACE 进程全局环境变量，
+/// 与同 crate 其他测试共享进程，必须与 memory_shortcuts.rs 同款进程内互斥锁串行。
+fn env_lock() -> &'static AsyncMutex<()> {
+    static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| AsyncMutex::new(()))
+}
 
 #[derive(Clone)]
 struct FakeDelivererState {
@@ -85,6 +93,7 @@ async fn spawn_fake_deliverer(
 
 #[tokio::test]
 async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
+    let _lock = env_lock().lock().await;
     let tmp = TempDir::new().unwrap();
     let empty_ext = tmp.path().join("no-ext");
     std::fs::create_dir_all(&empty_ext).unwrap();

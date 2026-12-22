@@ -3095,17 +3095,7 @@ impl McpServer {
     }
 
     fn canonical_workspace_path(raw: &str) -> String {
-        let joined = raw.trim().replace('\\', "/");
-        let path = if joined == "/" {
-            "/"
-        } else {
-            joined.trim_end_matches('/')
-        };
-        if path.as_bytes().get(1) == Some(&b':') || path.starts_with("//") {
-            path.to_lowercase()
-        } else {
-            path.to_string()
-        }
+        console_shared::env::canonical_workspace_key(raw)
     }
 
     /// 严格解析记忆快捷操作的工作区路径：
@@ -3360,7 +3350,8 @@ impl McpServer {
         for it in raw_items {
             let id = it.get("id").cloned().unwrap_or(Value::Null);
             let date = it.get("mtime").cloned().unwrap_or(json!(""));
-            let version = it.get("version").cloned().unwrap_or(json!(1));
+            // 2026-12-21 审查 L6：缺失 version 不再静默补 1（会伪造匹配），原样回 null。
+            let version = it.get("version").cloned().unwrap_or(Value::Null);
             let title = it.get("title").cloned().unwrap_or(json!(""));
             let summary = it.get("summary").cloned().unwrap_or(json!(""));
             let status = it.get("status").cloned().unwrap_or(json!("active"));
@@ -3492,6 +3483,37 @@ impl McpServer {
                         "authorId": self.agent_id,
                         "item": out,
                     }));
+                }
+                // 2026-12-21 审查 L6：/get 返回的归属字段也要在 MCP 层复核一遍（不只依赖后端 ACL），
+                // 防止跨作者或跨工作区的正文被拼到本人交接摘要上。缺字段的老条目保持兼容不拦。
+                if let Some(got_author) = full.get("authorId").and_then(|v| v.as_str()) {
+                    if !got_author.trim().is_empty() && got_author != self.agent_id {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "resume-owner-mismatch",
+                            "partial": true,
+                            "itemId": num_id,
+                            "error": "交接正文作者与当前身份不一致，已拒绝拼接",
+                            "workspace": ws,
+                            "authorId": self.agent_id,
+                            "item": out,
+                        }));
+                    }
+                }
+                if let Some(got_ws) = full.get("workspaceKey").and_then(|v| v.as_str()) {
+                    let got_ws_c = Self::canonical_workspace_path(got_ws);
+                    if !got_ws_c.is_empty() && !ws.is_empty() && got_ws_c != ws {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "resume-workspace-mismatch",
+                            "partial": true,
+                            "itemId": num_id,
+                            "error": "交接正文工作区与请求工作区不一致，已拒绝拼接",
+                            "workspace": ws,
+                            "authorId": self.agent_id,
+                            "item": out,
+                        }));
+                    }
                 }
                 let Some(body_str) = full.get("body").and_then(|v| v.as_str()) else {
                     return Ok(json!({
@@ -3675,7 +3697,7 @@ impl McpServer {
             Ok(w) => w,
             Err(err_val) => return Ok(err_val),
         };
-        if gctx.installed && ws.contains(garden::GARDEN_WORKSPACE_MARKER) {
+        if gctx.installed && garden::normalize_ws(&ws).contains(garden::GARDEN_WORKSPACE_MARKER) {
             return Err(ToolErr::hard(
                 "garden-use-garden-pool-write",
                 format!(
@@ -3752,4 +3774,27 @@ fn continue_on_error_is_forwarded_but_not_a_step_field() {
     .ok()
     .unwrap();
     assert!(body2.get("continueOnError").is_none(), "{body2}");
+}
+
+/// 2026-12-21 审查 L6：工作区路径折叠 `.`/`..`/连续斜杠与大小写归一。
+#[test]
+fn canonical_workspace_path_folds_dot_segments_and_slashes() {
+    assert_eq!(
+        McpServer::canonical_workspace_path(r"D:\项目\a\..\b"),
+        "d:/项目/b"
+    );
+    assert_eq!(
+        McpServer::canonical_workspace_path("D:/项目//b///"),
+        "d:/项目/b"
+    );
+    assert_eq!(
+        McpServer::canonical_workspace_path(r"D:\项目\.\子\..\b"),
+        "d:/项目/b"
+    );
+    // POSIX 路径保留大小写，只折叠多余段
+    assert_eq!(
+        McpServer::canonical_workspace_path("/home/User/proj/../App/"),
+        "/home/User/App"
+    );
+    assert_eq!(McpServer::canonical_workspace_path("/"), "/");
 }

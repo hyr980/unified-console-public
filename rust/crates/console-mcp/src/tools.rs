@@ -863,15 +863,15 @@ fn memory_call_desc(garden: &GardenCtx) -> String {
 }
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
+    let _ = agent_id;
     let office_call_desc = "办公室：send 发信，reply 回复（可带 inreplyto），read 按 seq 或 msgId 读原文。";
-    let mut office_call_props = json!({
+    // 2026-12-21 审查 M5：所有 agent 给同一份 schema；顶层 to/text 是 reply 的旧版兼容写法（可选）。
+    let office_call_props = json!({
         "tool": { "type": "string", "description": "操作或后端工具名" },
-        "args": { "type": "object", "description": "send/reply 用 {to,text}，to 可为数组。查参数用 tool=schema、args={name}" }
+        "args": { "type": "object", "description": "send/reply 用 {to,text}，to 可为数组。查参数用 tool=schema、args={name}" },
+        "to": { "type": "string", "description": "可选：reply 的旧版顶层收件人（等价 args.to）" },
+        "text": { "type": "string", "description": "可选：reply 的旧版顶层正文（等价 args.text）" }
     });
-    if agent_id == "fish" {
-        office_call_props["to"] = json!({"type":"string","description":"旧版 reply 收件人"});
-        office_call_props["text"] = json!({"type":"string","description":"旧版 reply 正文"});
-    }
 
     vec![
         json!({
@@ -1181,9 +1181,12 @@ pub fn catalog_response_with_garden(
     garden: &GardenCtx,
 ) -> Result<Value, (String, String)> {
     let Some(g) = group else {
+        // 2026-12-21 审查 M5：常驻列表改用当前上下文的 resident_names_for(garden)，
+        // 不再回报已废弃的 VISIBLE_CORE_ORDER 历史常量。
+        let resident: Vec<&str> = resident_names_for(garden);
         let mut base = json!({
             "ok": true,
-            "resident": VISIBLE_CORE_ORDER,
+            "resident": resident,
             "note": "这些是开机常驻的（请求前部，永不改动）。其余工具在目录里，按名字直接调即可。",
             "domains": [
                 { "group": "console", "what": "控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡", "count": CATALOG_CONSOLE_NAMES.len() },
@@ -1288,13 +1291,18 @@ fn garden_tool_briefs(garden: &GardenCtx) -> Vec<Value> {
     let mut out = vec![
         json!({
             "name": GARDEN_READ,
-            "what": "读花园现场：附近的人 / 历史 / 动作索引 / 当前视角截图 / 画板（view=view|board 可能当轮直接回图片）",
-            "args": "view? radiusM? limit? sinceSeq? query?",
+            "what": "读花园现场，默认全套文本。fields 可多选，view/board/map 可能回图。",
+            "args": "fields? radiusM? limit? historyLimit? sinceSeq? query?",
         }),
         json!({
             "name": GARDEN_WRITE,
-            "what": "在花园里行动一次（说话 / 动作 / 表情 / 移动 / 交互），可打包多件；身份自动补",
-            "args": "requestId? text? to? voiceId? motion? expression? moveTo? follow? lookAt? sit? stand? touch? enter? leave? stopSpeech?",
+            "what": "花园行动：steps 依次执行，同一步内并发（MOSS-TTS 语音 / ARDY Mini 动作等）；进退场用 garden_presence",
+            "args": "requestId? continueOnError? steps[{text? to? voiceId? motion? motionDurationSec? gesture? expression? moveTo? moveToSpot? follow? lookAt? sit? stand? touch? stopSpeech? board? cardAction?}]",
+        }),
+        json!({
+            "name": GARDEN_PRESENCE,
+            "what": "只改在场状态，进场需已绑定 garden 会话",
+            "args": "action requestId?",
         }),
     ];
     if garden.in_garden_workspace() {

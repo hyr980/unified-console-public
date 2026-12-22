@@ -989,6 +989,11 @@ impl OfficeBridge {
                 let cards = self.dl.load_members();
                 let store = ControlStore::new(&self.dl.control_data_root);
                 let ctrl_agents = store.load_agents();
+                // 2026-12-21 审查 L2：busy 快照一次读出，循环内不再逐个成员加锁。
+                let busy_map: BTreeMap<String, bool> = {
+                    let g = self.state.lock().unwrap();
+                    g.busy.clone()
+                };
                 let mut ids: BTreeSet<String> = BTreeSet::new();
                 for k in cards.keys() {
                     ids.insert(k.clone());
@@ -1002,7 +1007,7 @@ impl OfficeBridge {
                         let c = cards.get(&id);
                         let a = ctrl_agents.get(&id);
                         let online = self.is_online(&id);
-                        let busy = self.state.lock().unwrap().busy.get(&id).copied().unwrap_or(false);
+                        let busy = busy_map.get(&id).copied().unwrap_or(false);
                         if (compact && id == exclude) || (available_only && (!online || busy)) {
                             return None;
                         }
@@ -1450,17 +1455,8 @@ impl OfficeBridge {
                     } else {
                         None
                     };
-                    let all = self.dl.read_messages();
-                    let seq_hit = seq_want.and_then(|s| {
-                        all.iter()
-                            .find(|m| m.get("seq").and_then(|v| v.as_u64()) == Some(s))
-                            .cloned()
-                    });
-                    let id_hit = msg_id_want.as_deref().and_then(|id| {
-                        all.iter()
-                            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(id))
-                            .cloned()
-                    });
+                    // 2026-12-21 审查 L8：先流式扫完必要行再提前停（命中即停），不再整账本解析后线性查。
+                    let (seq_hit, id_hit) = self.dl.find_message(seq_want, msg_id_want.as_deref());
                     let (items, mismatch) = match (seq_want, msg_id_want.as_deref()) {
                         (Some(_), Some(id)) => {
                             if let Some(m) = seq_hit.as_ref() {
