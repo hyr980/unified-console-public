@@ -29,6 +29,6 @@
   "biliAutoThresholdPercent": 70,
   "biliAutoSwitch": true,
   "conversationsDir": "",
-  "transcriptIngestEnabled": true,
+  "transcriptIngestEnabled": false,
   "unifiedRecallEnabled": false
 }
