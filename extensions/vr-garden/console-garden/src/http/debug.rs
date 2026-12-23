@@ -408,6 +408,7 @@ pub async fn debug_player_speech(
             expression: None,
             origin_event_id: req.origin_event_id.clone(),
             direct_to: if speaker_id == "player" { None } else { req.direct_to.clone() },
+            direct_targets: Vec::new(),
             gaze: req.gaze.clone(),
             recent: req.recent.clone(),
         },

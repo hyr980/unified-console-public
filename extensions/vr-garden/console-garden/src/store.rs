@@ -216,6 +216,32 @@ impl Store {
         if version < 4 {
             self.migrate_v4_board_revision()?;
         }
+        if version < 5 {
+            self.migrate_v5_reply_targets()?;
+        }
+        Ok(())
+    }
+
+    /// 第五版（2026-12-23 审查 M2）：reply 表加 `targets_json` 列（结构化多目标）。
+    /// 旧库没有这列；已有行回填 '[]'（旧数据只有 `to_id` 字符串，由读取侧兼容）。
+    fn migrate_v5_reply_targets(&mut self) -> Result<()> {
+        let has_col = |conn: &rusqlite::Connection, name: &str| -> Result<bool> {
+            let mut stmt = conn.prepare("PRAGMA table_info(reply)")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let col: String = row.get(1)?;
+                if col == name {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let tx = self.conn.transaction()?;
+        if !has_col(&tx, "targets_json")? {
+            tx.execute("ALTER TABLE reply ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]'", [])?;
+        }
+        tx.execute_batch("PRAGMA user_version = 5;")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -266,6 +292,7 @@ impl Store {
                 text          TEXT NOT NULL,
                 voice_id      TEXT,
                 to_id         TEXT,
+                targets_json  TEXT NOT NULL DEFAULT '[]',
                 state         TEXT NOT NULL,
                 chunks_json   TEXT NOT NULL DEFAULT '[]',
                 ord           INTEGER NOT NULL,
@@ -841,9 +868,11 @@ impl Store {
         for reply in w.replies {
             let chunks = serde_json::to_string(&reply.chunks)
                 .map_err(|e| StoreError::Corrupt(format!("chunks 序列化失败：{e}")))?;
+            let targets_json = serde_json::to_string(&reply.targets)
+                .map_err(|e| StoreError::Corrupt(format!("targets 序列化失败：{e}")))?;
             tx.execute(
-                r#"INSERT INTO reply (reply_id, character_id, text, voice_id, to_id, state, chunks_json, ord, created_at)
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                r#"INSERT INTO reply (reply_id, character_id, text, voice_id, to_id, targets_json, state, chunks_json, ord, created_at)
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                    ON CONFLICT(reply_id) DO NOTHING"#,
                 params![
                     reply.reply_id,
@@ -851,6 +880,7 @@ impl Store {
                     reply.text,
                     reply.voice_id,
                     reply.to,
+                    targets_json,
                     "queued",
                     chunks,
                     reply.order as i64,
@@ -1402,9 +1432,11 @@ impl Store {
     pub fn insert_reply(&self, r: &Reply) -> Result<()> {
         let chunks = serde_json::to_string(&r.chunks)
             .map_err(|e| StoreError::Corrupt(format!("chunks 序列化失败：{e}")))?;
+        let targets_json = serde_json::to_string(&r.targets)
+            .map_err(|e| StoreError::Corrupt(format!("targets 序列化失败：{e}")))?;
         self.conn.execute(
-            r#"INSERT INTO reply (reply_id, character_id, text, voice_id, to_id, state, chunks_json, ord, created_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            r#"INSERT INTO reply (reply_id, character_id, text, voice_id, to_id, targets_json, state, chunks_json, ord, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                ON CONFLICT(reply_id) DO NOTHING"#,
             params![
                 r.reply_id,
@@ -1412,6 +1444,7 @@ impl Store {
                 r.text,
                 r.voice_id,
                 r.to,
+                targets_json,
                 state_str(r.state),
                 chunks,
                 r.order as i64,
@@ -1440,7 +1473,7 @@ impl Store {
     /// 按受理顺序取指定状态的发言。用于「轮到谁合成 / 谁播」。
     pub fn replies_in_state(&self, state: ReplyState) -> Result<Vec<Reply>> {
         let mut stmt = self.conn.prepare(
-            "SELECT reply_id, character_id, text, voice_id, to_id, state, chunks_json, ord, created_at
+            "SELECT reply_id, character_id, text, voice_id, to_id, state, chunks_json, ord, created_at, targets_json
              FROM reply WHERE state = ?1 ORDER BY ord",
         )?;
         let rows = stmt.query_map(params![state_str(state)], row_to_reply)?;
@@ -1694,12 +1727,14 @@ fn parse_reply_state(s: &str) -> rusqlite::Result<ReplyState> {
 fn row_to_reply(r: &rusqlite::Row<'_>) -> rusqlite::Result<Reply> {
     let state: String = r.get(5)?;
     let chunks: String = r.get(6)?;
+    let targets_json: String = r.get(9)?;
     Ok(Reply {
         reply_id: r.get(0)?,
         character_id: r.get(1)?,
         text: r.get(2)?,
         voice_id: r.get(3)?,
         to: r.get(4)?,
+        targets: serde_json::from_str(&targets_json).unwrap_or_default(),
         state: parse_reply_state(&state)?,
         chunks: serde_json::from_str(&chunks).unwrap_or_default(),
         order: r.get::<_, i64>(7)? as u64,
@@ -1879,7 +1914,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "user_version 该升到 4");
+        assert_eq!(version, 5, "user_version 该升到 5");
     }
 
     #[test]
@@ -1908,7 +1943,7 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4, "新库也要直接是 v4，不能停在旧版本");
+        assert_eq!(version, 5, "新库也要直接是 v5，不能停在旧版本");
     }
 
     #[test]
@@ -2065,6 +2100,7 @@ mod tests {
                 text: "hi".into(),
                 voice_id: None,
                 to: None,
+                targets: vec![],
                 state: ReplyState::Queued,
                 chunks: vec![],
                 order: i as u64,
@@ -2240,6 +2276,7 @@ mod tests {
             text: "hello".into(),
             voice_id: None,
             to: None,
+            targets: vec![],
             state: ReplyState::Queued,
             chunks: vec![],
             order: 1,
@@ -2254,6 +2291,28 @@ mod tests {
         s.update_reply("r1", ReplyState::Ready, &chunks).unwrap();
         let ready = s.replies_in_state(ReplyState::Ready).unwrap();
         assert_eq!(ready[0].chunks, chunks);
+    }
+
+    #[test]
+    fn reply_targets_persist_and_roundtrip() {
+        // 2026-12-23 审查 M2：structured targets 与 to 一并持久化、读回一致。
+        let (s, _d) = tmp_store();
+        s.insert_reply(&Reply {
+            reply_id: "r-multi".into(),
+            character_id: "fish".into(),
+            text: "hello".into(),
+            voice_id: None,
+            to: Some("fish,antigravity".into()),
+            targets: vec!["fish".into(), "antigravity".into()],
+            state: ReplyState::Queued,
+            chunks: vec![],
+            order: 1,
+            created_at: crate::protocol::now_rfc3339(),
+        })
+        .unwrap();
+        let queued = s.replies_in_state(ReplyState::Queued).unwrap();
+        assert_eq!(queued[0].targets, vec!["fish".to_string(), "antigravity".to_string()]);
+        assert_eq!(queued[0].to.as_deref(), Some("fish,antigravity"), "旧 to 字段保留");
     }
 
     // ── 旧数据清理 ────────────────────────────────────────────────────

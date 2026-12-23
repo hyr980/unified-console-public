@@ -662,7 +662,9 @@ export function OfficePage({
       // 刚打开：记下当前焦点（触发元素）
       modalTriggerRef.current = document.activeElement as HTMLElement | null;
       const el = modalLayerRef.current;
-      const first = el?.querySelector<HTMLElement>(
+      const dialogs = el?.querySelectorAll<HTMLElement>('[role="dialog"]');
+      const activeDialog = dialogs && dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
+      const first = activeDialog?.querySelector<HTMLElement>(
         'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
       );
       first?.focus();
@@ -986,9 +988,7 @@ export function OfficePage({
                   window.setTimeout(applyCompensation, 420);
                 } finally {
                   setLoadingMore(false);
-                  // ⚠️ 2026-12-09 修：只有成功才收起「显示更多」胶囊。
-                  // 原先写在 finally ⇒ 加载失败也会把按钮收起来，用户看不到自己点的按钮还在。
-                  setNearTop(true);
+                  syncScrollMetrics();
                 }
               }}
               style={{
@@ -1141,34 +1141,8 @@ export function OfficePage({
                       : displayName
                 }
               >
-                {/* ⚠️ 2026-12-09 修：自定义头像淡入，不要硬切。
-                    原先 avatarUrl 一有值就直接渲染 <img> —— 图片解码需要时间，
-                    那一帧先显示默认字符头像，解码完再硬切成图片（老大反馈的「闪一下」）。
-                    现在默认字符头像始终打底，图片加载完成后淡入盖上去。 */}
-                {avatarUrl ? (
-                  <img
-                    src={avatarUrl}
-                    alt={displayName}
-                    onLoad={(e) => {
-                      e.currentTarget.style.opacity = '1';
-                    }}
-                    onError={() => {
-                      if (m.isBoss && bossAvatarFromGitHub && !bossAvatarBroken) {
-                        setBossAvatarBroken(true);
-                      }
-                    }}
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      objectFit: 'cover',
-                      display: 'block',
-                      opacity: 0,
-                      transition: 'opacity 0.24s ease',
-                    }}
-                  />
-                ) : null}
-                {/* 默认字符头像始终渲染在底层；图片淡入后盖住它。
-                    有 avatarUrl 时不需要它可见（图片会盖住），但要留着占位防布局跳动。 */}
+                {/* 默认字符头像打底，<img> 叠在上层；不再用内联 opacity:0 + onLoad 改 DOM，
+                    避免 React 重渲染把已缓存图片的 opacity 覆盖回 0 导致头像变空白。 */}
                 <span
                   aria-hidden={Boolean(avatarUrl)}
                   style={{
@@ -1176,11 +1150,30 @@ export function OfficePage({
                     inset: 0,
                     display: avatarUrl ? 'grid' : 'block',
                     placeItems: 'center',
-                    opacity: avatarUrl ? 0 : 1,
+                    zIndex: 0,
                   }}
                 >
                   {avatarChar}
                 </span>
+                {avatarUrl ? (
+                  <img
+                    src={avatarUrl}
+                    alt={displayName}
+                    onError={() => {
+                      if (m.isBoss && bossAvatarFromGitHub && !bossAvatarBroken) {
+                        setBossAvatarBroken(true);
+                      }
+                    }}
+                    style={{
+                      position: 'relative',
+                      zIndex: 1,
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      display: 'block',
+                    }}
+                  />
+                ) : null}
               </button>
 
               <div
@@ -1195,30 +1188,51 @@ export function OfficePage({
                 <div
                   style={{
                     display: 'flex',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
-                    gap: 8,
+                    gap: '4px 8px',
                     padding: '0 6px',
                     fontSize: 11.5,
                     color: 'var(--text-secondary)',
+                    minWidth: 0,
                   }}
                 >
-                  <span>{displayName}</span>
+                  <span style={{ flexShrink: 0 }}>{displayName}</span>
                   {targetLabels.length > 0 && (
                     <span
                       style={{
-                        fontSize: 11,
-                        padding: '1px 7px',
-                        borderRadius: 'var(--radius-pill)',
-                        background: 'var(--surface-chip)',
-                        border: '1px solid var(--border-glass)',
-                        color: 'var(--accent-blue)',
-                        fontWeight: 500,
+                        display: 'inline-flex',
+                        flexWrap: 'wrap',
+                        alignItems: 'center',
+                        gap: 4,
+                        minWidth: 0,
+                        maxWidth: '100%',
                       }}
                     >
-                      {targetLabels.map((name) => `@${name}`).join(' ')}
+                      {targetLabels.map((name, ti) => (
+                        <span
+                          key={`${name}-${ti}`}
+                          style={{
+                            fontSize: 11,
+                            padding: '1px 7px',
+                            borderRadius: 'var(--radius-pill)',
+                            background: 'var(--surface-chip)',
+                            border: '1px solid var(--border-glass)',
+                            color: 'var(--accent-blue)',
+                            fontWeight: 500,
+                            maxWidth: 160,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={`@${name}`}
+                        >
+                          @{name}
+                        </span>
+                      ))}
                     </span>
                   )}
-                  <span className="mono bubble-hover-meta" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  <span className="mono bubble-hover-meta" style={{ fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
                     {m.time} · #{m.seq}
                   </span>
                 </div>
@@ -1242,6 +1256,7 @@ export function OfficePage({
                       ? '0 0 24px rgba(159, 202, 255, 0.25)'
                       : 'var(--shadow-bubble)',
                     whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
                     lineHeight: 1.65,
                     transition: 'border-color 0.25s ease, box-shadow 0.25s ease',
                   }}
@@ -1575,6 +1590,7 @@ export function OfficePage({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              gap: 8,
               padding: '5px 10px',
               borderRadius: 'var(--radius-sm)',
               background: 'var(--surface-input)',
@@ -1582,10 +1598,10 @@ export function OfficePage({
               color: 'var(--text-secondary)',
             }}
           >
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               回复 {quoteMsg.sourceName}：{quoteMsg.text}
             </span>
-            <button type="button" className="icon-btn" aria-label="取消引用" style={{ width: 20, height: 20 }} onClick={() => setQuoteMsg(null)}>
+            <button type="button" className="icon-btn" aria-label="取消引用" style={{ width: 20, height: 20, flexShrink: 0 }} onClick={() => setQuoteMsg(null)}>
               <X size={12} />
             </button>
           </div>
@@ -1990,9 +2006,7 @@ export function OfficePage({
           </div>
 
           {inspectorMode === 'members' && (
-            // display:contents 让这层不参与布局（等价于原来的片段），
-            // 同时又能挂 enter-swap 避免切模式时内容硬切。
-            <div className="enter-swap" style={{ display: 'contents' }}>
+            <div className="enter-swap" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <SidebarMemberList
                 members={members}
                 selectedId={selectedMemberId}
@@ -2614,11 +2628,23 @@ export function OfficePage({
               gap: 10,
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, minWidth: 0 }}>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: 'var(--text-secondary)',
+                  minWidth: 0,
+                  flex: 1,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+                title={lightboxPresence.value.name}
+              >
                 {lightboxPresence.value.name}
               </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                 <button
                   type="button"
                   className="ghost-btn"

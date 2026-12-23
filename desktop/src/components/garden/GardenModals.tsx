@@ -74,6 +74,7 @@ export function GardenWorkspaceModal({
             className="mono"
             style={{
               flex: 1,
+              minWidth: 0,
               fontSize: 12,
               overflow: 'hidden',
               textOverflow: 'ellipsis',
@@ -86,7 +87,7 @@ export function GardenWorkspaceModal({
           <button
             type="button"
             className="ghost-btn"
-            style={{ padding: '4px 10px', fontSize: 12 }}
+            style={{ padding: '4px 10px', fontSize: 12, flexShrink: 0 }}
             onClick={async () => {
               if (!workspacePath) return;
               try {

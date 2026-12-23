@@ -347,11 +347,29 @@ class AsrWorker:
         }, b""
 
 
+def _preimport_heavy_libs() -> None:
+    """主线程预导入重库，避免工作线程首次 import 阻塞。
+
+    2026-12-23 实测（隔离帧协议直连）：GARDEN_SPEECH_INPUT_LAZY=1 跳过启动预热线程时，
+    首位 transcribe 在 asr-infer 子线程里首次 import numpy._core.multiarray 卡死（faulthandler
+    栈停在 importlib create_module）；主线程先 import 后同一条 lazy 请求 2.4s 成功。
+    与 speech_output/worker.py 主线程预导入 moss_tts_engine 同款做法；失败不阻断（真实
+    加载时还会再报一次并由 _ensure_engine 记录原因）。
+    """
+    for name in ("numpy", "onnxruntime", "sherpa_onnx", "soundfile"):
+        try:
+            __import__(name)
+        except Exception as e:  # noqa: BLE001
+            log(f"pre-import {name} failed: {type(e).__name__}: {e}")
+
+
 def main():
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
     write_lock = threading.Lock()
     worker = AsrWorker()
+    # 2026-12-23：主线程先 import 重库（同 speech_output 做法），防 lazy/预热线程里首次 import 卡住。
+    _preimport_heavy_libs()
     log(
         f"speech_input worker started (pid={os.getpid()}, models_root={worker.models_root}, "
         f"addressee_onnx={worker.addressee_enabled})"

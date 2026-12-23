@@ -2544,7 +2544,7 @@ export function RollbackModal({
     textAlign: 'left',
     padding: '10px 12px',
     borderRadius: 'var(--radius-sm)',
-    background: active ? (danger ? 'var(--accent-red-soft)' : 'var(--surface-chip-active)') : 'var(--surface-subtle)',
+    background: active ? (danger ? 'var(--accent-red-bg)' : 'var(--surface-chip-active)') : 'var(--surface-subtle)',
     border: `1px solid ${active ? (danger ? 'var(--accent-red)' : 'var(--accent-blue)') : 'var(--hairline)'}`,
     cursor: 'pointer',
     display: 'flex',

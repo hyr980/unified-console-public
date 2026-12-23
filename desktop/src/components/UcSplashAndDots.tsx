@@ -158,8 +158,6 @@ export function UcSplashAndDots({
     const RIPPLE_DURATION = 960;
     const RIPPLE_BAND = 115;
     const POINTER_RADIUS = 220;
-    const POINTER_AUDIO_EXTRA = 72;
-    const SPOT_PAD = POINTER_RADIUS + POINTER_AUDIO_EXTRA + 8;
     const SPECTRUM_HEIGHT = 176;
     const STILL_INTERVAL = 1000 / 30;
 
@@ -213,17 +211,35 @@ export function UcSplashAndDots({
     };
     const onPointerLeave = () => {
       mouse.active = false;
+      if (!rafId && phase === 'done' && (mouse.strength > 0.004 || previousSpot)) {
+        lastFrame = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        computeGeometry();
+        fullDraw = true;
+        if (!rafId) {
+          lastFrame = performance.now();
+          rafId = requestAnimationFrame(tick);
+        }
+      }
     };
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('blur', onPointerLeave);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     function computeGeometry() {
+      const nextW = window.innerWidth;
+      const nextH = window.innerHeight;
+      if (nextW <= 0 || nextH <= 0) return;
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      W = window.innerWidth;
-      H = window.innerHeight;
-      canvas!.width = Math.floor(W * dpr);
-      canvas!.height = Math.floor(H * dpr);
+      W = nextW;
+      H = nextH;
+      canvas!.width = Math.max(1, Math.round(W * dpr));
+      canvas!.height = Math.max(1, Math.round(H * dpr));
       ctx!.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       const cx = W / 2;
@@ -378,19 +394,10 @@ export function UcSplashAndDots({
         return audio.bands[i0] * (1 - mu) + audio.bands[i1] * mu;
       };
 
-      const paintRegion = (left: number, top: number, right: number, bottom: number, clip: boolean) => {
-        if (right <= left || bottom <= top) return;
-        if (clip) {
-          ctx!.save();
-          ctx!.beginPath();
-          ctx!.rect(left, top, right - left, bottom - top);
-          ctx!.clip();
-        }
-        ctx!.clearRect(left, top, right - left, bottom - top);
-        if (!rippleDone && !rippleActive) {
-          if (clip) ctx!.restore();
-          return;
-        }
+      const paintFullFrame = () => {
+        if (W <= 0 || H <= 0) return;
+        ctx!.clearRect(0, 0, W, H);
+        if (!rippleDone && !rippleActive) return;
 
         const rippleT = rippleDone ? 1 : clamp01((now - rippleStartTime) / RIPPLE_DURATION);
         const currentR = easeOutCubic(rippleT) * geom.maxRadius;
@@ -414,36 +421,39 @@ export function UcSplashAndDots({
         const mixBaseG = isLight ? 41 : 234;
         const mixBaseB = isLight ? 59 : 242;
 
-        const firstRow = Math.max(0, Math.floor((top - offsetY - 4) / GRID_SPACING));
-        const lastRow = Math.min(rows, Math.ceil((bottom - offsetY + 4) / GRID_SPACING));
-        const firstCol = Math.max(0, Math.floor((left - offsetX - 4) / GRID_SPACING));
-        const lastCol = Math.min(cols, Math.ceil((right - offsetX + 4) / GRID_SPACING));
+        // 2026-12-23 修：全屏清画 + 静态底点单次合批绘制（替代局部 clip 脏矩形），
+        // 彻底消除小数 DPI（125%/150%）与快速移鼠在脏矩形边缘切半圆点、留残影/接缝的问题。
+        const highlighted: Array<{ x: number; y: number; radius: number; r: number; g: number; b: number; a: number }> = [];
+        const baseRadius = 1.15;
+        ctx!.beginPath();
 
-        for (let r = firstRow; r < lastRow; r++) {
+        for (let r = 0; r < rows; r++) {
           const y = offsetY + r * GRID_SPACING;
           const distFromBottom = H - y;
           const inSpectrumZone = bottomLive && distFromBottom <= SPECTRUM_HEIGHT + 16;
 
-          for (let c = firstCol; c < lastCol; c++) {
+          for (let c = 0; c < cols; c++) {
             const x = offsetX + c * GRID_SPACING;
             const distFromCenter = rippleDone ? 0 : Math.hypot(x - geom.cx, y - geom.cy);
 
             if (!rippleDone && distFromCenter > currentR) continue;
 
-            let radius = 1.15;
+            let radius = baseRadius;
             let alpha = baseAlpha;
             let rgbR = baseR;
             let rgbG = baseG;
             let rgbB = baseB;
             let colorWeight = 0;
+            let isSpecial = false;
 
             if (!rippleDone) {
               const behindWave = currentR - distFromCenter;
               if (behindWave < RIPPLE_BAND) {
                 const u = behindWave / RIPPLE_BAND;
                 const swell = Math.pow(Math.sin(u * Math.PI), 1.35);
-                radius = 1.15 + swell * 2.55;
+                radius = baseRadius + swell * 2.55;
                 alpha = baseAlpha + swell * (isLight ? 0.34 : 0.56);
+                isSpecial = true;
               }
             }
 
@@ -457,10 +467,9 @@ export function UcSplashAndDots({
               if (distFromBottom < colHeight) {
                 const vNorm = 1 - distFromBottom / Math.max(1, colHeight);
                 const vCurve = vNorm * vNorm * (3 - 2 * vNorm);
-                // 波峰边缘略微提亮，层次更像水面反光
                 const crest = Math.exp(-Math.pow((vNorm - 0.22) * 3.8, 2)) * 0.24 * bandVal;
                 const specPower = clamp01(vCurve * 0.88 + crest);
-                radius = Math.max(radius, 1.15 + specPower * 1.9);
+                radius = Math.max(radius, baseRadius + specPower * 1.9);
                 alpha = Math.min(isLight ? 0.44 : 0.52, Math.max(alpha, baseAlpha + specPower * (isLight ? 0.31 : 0.38)));
                 const [gr, gg, gb] = sampleGemini(nx * 0.85 + audio.colorPhase * 0.45);
                 const mix = Math.min(1, specPower * 1.15);
@@ -468,18 +477,18 @@ export function UcSplashAndDots({
                 rgbG = Math.round(mixBaseG + (gg - mixBaseG) * mix);
                 rgbB = Math.round(mixBaseB + (gb - mixBaseB) * mix);
                 colorWeight = mix;
+                isSpecial = true;
               }
             }
 
             // Smooth magnetic pointer-following dot scale & Gemini 4-color nebula gradient
-            // 子模式 2 开启时，鼠标所在光晕随低频节拍呼吸、中高频流光加速
             if (mouse.strength > 0.005 && (rippleDone || rippleT > 0.55)) {
               const dx = x - mouse.sx;
               const dy = y - mouse.sy;
               const md = Math.hypot(dx, dy);
               if (md < effectivePointerRadius) {
                 const norm = 1 - md / effectivePointerRadius;
-                const curve = norm * norm * (3 - 2 * norm) * mouse.strength; // smoothstep
+                const curve = norm * norm * (3 - 2 * norm) * mouse.strength;
                 let audioBoost = 0;
                 if (cursorAudioOn) {
                   const rippleShimmer = Math.sin(md * 0.052 - now * 0.0072) * 0.5 + 0.5;
@@ -498,14 +507,27 @@ export function UcSplashAndDots({
                   rgbG = Math.round(mixBaseG + (gg - mixBaseG) * pointerMix);
                   rgbB = Math.round(mixBaseB + (gb - mixBaseB) * pointerMix);
                 }
+                isSpecial = true;
               }
             }
 
-            ctx!.beginPath();
-            ctx!.arc(x, y, radius, 0, Math.PI * 2);
-            ctx!.fillStyle = `rgba(${rgbR}, ${rgbG}, ${rgbB}, ${alpha.toFixed(3)})`;
-            ctx!.fill();
+            if (isSpecial) {
+              highlighted.push({ x, y, radius, r: rgbR, g: rgbG, b: rgbB, a: alpha });
+            } else {
+              ctx!.moveTo(x + baseRadius, y);
+              ctx!.arc(x, y, baseRadius, 0, Math.PI * 2);
+            }
           }
+        }
+
+        ctx!.fillStyle = `rgba(${baseR}, ${baseG}, ${baseB}, ${baseAlpha.toFixed(3)})`;
+        ctx!.fill();
+
+        for (const h of highlighted) {
+          ctx!.beginPath();
+          ctx!.arc(h.x, h.y, h.radius, 0, Math.PI * 2);
+          ctx!.fillStyle = `rgba(${h.r}, ${h.g}, ${h.b}, ${h.a.toFixed(3)})`;
+          ctx!.fill();
         }
 
         if (!rippleDone && rippleT < 0.92) {
@@ -518,28 +540,10 @@ export function UcSplashAndDots({
           ctx!.lineWidth = 1.5;
           ctx!.stroke();
         }
-        if (clip) ctx!.restore();
       };
 
-      if (paintAll) {
-        paintRegion(0, 0, W, H, false);
-        return;
-      }
-
-      if (needSpot) {
-        const a = spot ?? prevSpotSnapshot!;
-        const b = prevSpotSnapshot ?? a;
-        const sl = Math.max(0, Math.floor(Math.min(a.x, b.x) - SPOT_PAD));
-        const st = Math.max(0, Math.floor(Math.min(a.y, b.y) - SPOT_PAD));
-        const sr = Math.min(W, Math.ceil(Math.max(a.x, b.x) + SPOT_PAD));
-        const sb = Math.min(H, Math.ceil(Math.max(a.y, b.y) + SPOT_PAD));
-        paintRegion(sl, st, sr, sb, true);
-      }
-
-      if (needBottom) {
-        const bt = Math.max(0, Math.floor(H - SPECTRUM_HEIGHT - 20));
-        paintRegion(0, bt, W, H, true);
-      }
+      void prevSpotSnapshot;
+      paintFullFrame();
     }
 
     function tick(now: number) {
@@ -753,6 +757,7 @@ export function UcSplashAndDots({
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('blur', onPointerLeave);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('resize', onResize);
       themeObserver.disconnect();
       offThemeTransition();

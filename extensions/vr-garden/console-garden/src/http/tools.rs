@@ -615,6 +615,8 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
             }
             let order = new_replies.len() as u64;
             let reply_id_full = format!("{reply_id}::speech");
+            // 2026-12-23 审查 M2：结构化目标列表（`to` 仍保留兼容）。
+            let target_vec: Vec<String> = to.as_ref().map(|t| t.to_vec()).unwrap_or_default();
             // 2026-12-17 二轮退修（分句首播）：文本按自然句末拆成多句，各成一条 Reply 按序入队；
             // 第 1 句先合成先播，余句后台继续合成（speech_pump 逐条 take_for_synthesis）。
             // 单句不拆（与旧行为一致，replyId 仍是 `…::speech`）；多句时才加 `::s{n}` 后缀。
@@ -625,7 +627,8 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                     character_id: req.character_id.clone(),
                     text,
                     voice_id,
-                    to,
+                    to: to.as_ref().map(|t| t.to_vec().join(",")).filter(|s| !s.is_empty()),
+                    targets: target_vec.clone(),
                     state: ReplyState::Queued,
                     chunks: vec![],
                     order,
@@ -638,7 +641,8 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                         character_id: req.character_id.clone(),
                         text: sentence,
                         voice_id: voice_id.clone(),
-                        to: to.clone(),
+                        to: to.as_ref().map(|t| t.to_vec().join(",")).filter(|s| !s.is_empty()),
+                        targets: target_vec.clone(),
                         state: ReplyState::Queued,
                         chunks: vec![],
                         order: order + si as u64,
@@ -1505,6 +1509,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 expression: None,
                 origin_event_id: Some(format!("write-speech-{}", uuid_like())),
                 direct_to: None,
+                direct_targets: Vec::new(),
                 gaze: None,
                 recent: None,
             },
@@ -2212,7 +2217,8 @@ pub(super) fn write_fingerprint(req: &WriteRequest) -> String {
     if let Some(s) = &req.speech {
         feed("speech");
         feed(&s.text);
-        feed(s.to.as_deref().unwrap_or(""));
+        let to_key = s.to.as_ref().map(|t| t.to_vec().join(",")).unwrap_or_default();
+        feed(&to_key);
         feed(s.voice_id.as_deref().unwrap_or(""));
     }
     if let Some(m) = &req.motion {

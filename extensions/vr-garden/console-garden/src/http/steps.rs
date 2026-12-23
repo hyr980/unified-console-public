@@ -67,6 +67,7 @@ pub struct RelayPlan {
     pub step_index: usize,
     pub text: String,
     pub target: Option<String>,
+    pub targets: Vec<String>,
     pub action: Option<String>,
     pub expression: Option<String>,
     pub origin: crate::protocol::Vec3,
@@ -643,8 +644,9 @@ pub(super) async fn start_steps_write(st: Arc<AppState>, req: WriteRequest) -> R
                         action: r.action.clone(),
                         expression: r.expression.clone(),
                         origin_event_id: Some(format!("write-speech-{}", super::state::uuid_like())),
-                        // AI 定向 @：speech.to 只直转该目标一次；普通发言没有 to ⇒ None（只记旁听）。
+                        // AI 定向 @：兼容旧单人 speech.to 字符串与新多人数组。
                         direct_to: r.target.clone(),
+                        direct_targets: r.targets.clone(),
                         gaze: None,
                         recent: None,
                     },
@@ -829,11 +831,13 @@ fn apply_step_locked(
         if !text.is_empty() {
             // 路 A：直转（不进 TTS / 不等 Unity）。
             if relay_on {
+                let target_list = sp.to.as_ref().map(|t| t.to_vec()).unwrap_or_default();
                 relays.push(RelayPlan {
                     kind: RelayKind::Speech,
                     step_index: i,
                     text: text.clone(),
-                    target: sp.to.clone(),
+                    target: target_list.first().cloned(),
+                    targets: target_list,
                     action: motion.as_ref().map(|m| m.prompt.clone()),
                     expression: expression.clone(),
                     origin,
@@ -857,13 +861,16 @@ fn apply_step_locked(
                     // （`<base>::speech{i}::s0`, `::s1`…），按序入队；第 1 句先合成先播，余句后台继续合成。
                     // 单句不拆（保持 `…::speech{i}` 原名）。
                     let sentences = crate::speech::SpeechQueue::split_sentences(&text);
+                    // 2026-12-23 审查 M2：结构化目标列表（`to` 仍保留兼容）。
+                    let sp_targets: Vec<String> = sp.to.as_ref().map(|t| t.to_vec()).unwrap_or_default();
                     if sentences.len() <= 1 {
                         new_replies.push(crate::protocol::Reply {
                             reply_id: format!("{base_reply_id}::speech{i}"),
                             character_id: req.character_id.clone(),
                             text: text.clone(),
                             voice_id: sp.voice_id.clone(),
-                            to: sp.to.clone(),
+                            to: sp.to.as_ref().map(|t| t.to_vec().join(",")).filter(|s| !s.is_empty()),
+                            targets: sp_targets,
                             state: crate::protocol::ReplyState::Queued,
                             chunks: vec![],
                             order: 0,
@@ -876,7 +883,8 @@ fn apply_step_locked(
                                 character_id: req.character_id.clone(),
                                 text: sentence,
                                 voice_id: sp.voice_id.clone(),
-                                to: sp.to.clone(),
+                                to: sp.to.as_ref().map(|t| t.to_vec().join(",")).filter(|s| !s.is_empty()),
+                                targets: sp_targets.clone(),
                                 state: crate::protocol::ReplyState::Queued,
                                 chunks: vec![],
                                 order: 0,
@@ -1128,6 +1136,7 @@ fn apply_step_locked(
                         step_index: i,
                         text: String::new(),
                         target: Some(target.clone()),
+                        targets: Vec::new(),
                         action: motion.as_ref().map(|m| m.prompt.trim().to_string()),
                         expression: expression.clone(),
                         origin,
@@ -1978,8 +1987,9 @@ async fn release_next_steps(st: &Arc<AppState>, run_id: &str, character: &str, r
                         action: r.action.clone(),
                         expression: r.expression.clone(),
                         origin_event_id: Some(format!("write-speech-{}", super::state::uuid_like())),
-                        // AI 定向 @：speech.to 只直转该目标一次；普通发言没有 to ⇒ None（只记旁听）。
+                        // AI 定向 @：兼容旧单人 speech.to 字符串与新多人数组。
                         direct_to: r.target.clone(),
+                        direct_targets: r.targets.clone(),
                         gaze: None,
                         recent: None,
                     },

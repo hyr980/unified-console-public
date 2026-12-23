@@ -219,10 +219,10 @@ export function GardenCardTable({
         {[leftSeat].map((s, idx) => (
           <div key={`L-${idx}`} className={`vg-card-opp ${s?.isTurn ? 'turn' : ''}`}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-              <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span style={{ minWidth: 0, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {nameOf(s?.characterId)}
               </span>
-              {s?.isLandlord && <Crown size={12} color="var(--accent-amber)" />}
+              {s?.isLandlord && <Crown size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />}
             </div>
             <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
               {s?.characterId ? `${s.cardsLeft} 张${s.passed ? ' · 不出' : ''}` : '等待入座'}
@@ -271,10 +271,10 @@ export function GardenCardTable({
         {[rightSeat].map((s, idx) => (
           <div key={`R-${idx}`} className={`vg-card-opp ${s?.isTurn ? 'turn' : ''}`}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-              <span style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span style={{ minWidth: 0, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {nameOf(s?.characterId)}
               </span>
-              {s?.isLandlord && <Crown size={12} color="var(--accent-amber)" />}
+              {s?.isLandlord && <Crown size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />}
             </div>
             <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
               {s?.characterId ? `${s.cardsLeft} 张${s.passed ? ' · 不出' : ''}` : '等待入座'}

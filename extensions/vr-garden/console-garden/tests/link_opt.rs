@@ -43,7 +43,7 @@ async fn named_member_is_the_only_one_woken_and_others_keep_history_only() {
 }
 
 #[tokio::test]
-async fn group_action_wakes_nobody() {
+async fn group_phrase_does_not_wake_all_and_picks_one_in_5m() {
     let tmp = tempfile::TempDir::new().unwrap();
     let st = state_at(tmp.path(), test_limits());
     set_hearing_routing(&st, true);
@@ -56,9 +56,9 @@ async fn group_action_wakes_nobody() {
     let (_, v) = post_json(&st, "/v1/debug/player-speech", player_says("你们仨找个地方坐看一下动作", (0.0, 0.0))).await;
     assert_eq!(v["allExecute"], json!(false));
     let targets = v["targets"].as_array().unwrap();
-    assert!(targets.is_empty());
-    assert_eq!(v["wokeCount"], 0);
-    assert!(hits.lock().unwrap().is_empty());
+    assert_eq!(targets.len(), 1, "群称不强制全唤醒，应走注视>近期>5m随机一人：{v}");
+    assert_eq!(v["wokeCount"], 1);
+    assert_eq!(hits.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -294,19 +294,20 @@ async fn unnamed_voice_does_not_wake_gaze_or_nearby_targets() {
     ]);
     put_audio(&st, "rec-gaze-1", vec![1u8; 32]).await;
     let v1 = post_utterance_event(&st, &run, "utt-gaze-1", "rec-gaze-1", listeners.clone(), Some("antigravity")).await;
-    assert_eq!(v1["delivery"][0]["targets"], json!([]));
-    assert_eq!(v1["delivery"][0]["wokeCount"], 0);
-    assert!(hits.lock().unwrap().is_empty());
+    assert_eq!(v1["delivery"][0]["targets"], json!(["antigravity"]));
+    assert_eq!(v1["delivery"][0]["wokeCount"], 1);
+    assert_eq!(hits.lock().unwrap().len(), 1);
     put_audio(&st, "rec-gaze-2", vec![2u8; 32]).await;
     let v2 = post_utterance_event(&st, &run, "utt-gaze-2", "rec-gaze-2", listeners.clone(), Some("fish")).await;
-    assert_eq!(v2["delivery"][0]["targets"], json!([]));
-    assert_eq!(v2["delivery"][0]["wokeCount"], 0);
-    assert!(hits.lock().unwrap().is_empty());
+    assert_eq!(v2["delivery"][0]["targets"], json!(["fish"]));
+    assert_eq!(v2["delivery"][0]["wokeCount"], 1);
+    assert_eq!(hits.lock().unwrap().len(), 2);
     put_audio(&st, "rec-gaze-3", vec![3u8; 32]).await;
     let v3 = post_utterance_event(&st, &run, "utt-gaze-3", "rec-gaze-3", listeners.clone(), None).await;
-    assert_eq!(v3["delivery"][0]["targets"], json!([]));
-    assert_eq!(v3["delivery"][0]["wokeCount"], 0);
-    assert!(hits.lock().unwrap().is_empty());
+    // 无注视时延续 60s 近期对话对象 fish
+    assert_eq!(v3["delivery"][0]["targets"], json!(["fish"]));
+    assert_eq!(v3["delivery"][0]["wokeCount"], 1);
+    assert_eq!(hits.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -328,9 +329,10 @@ async fn real_voice_path_gaze_to_out_of_range_or_absent_target_is_ignored() {
     ]);
     put_audio(&st, "rec-gaze-far", vec![4u8; 32]).await;
     let v = post_utterance_event(&st, &run, "utt-gaze-far", "rec-gaze-far", listeners, Some("antigravity")).await;
-    assert_eq!(v["delivery"][0]["targets"], json!([]));
-    assert_eq!(v["delivery"][0]["wokeCount"], 0);
-    assert!(hits.lock().unwrap().is_empty());
+    // 7m 外注视目标被忽略，回退 5m 内唯一候选 fish
+    assert_eq!(v["delivery"][0]["targets"], json!(["fish"]));
+    assert_eq!(v["delivery"][0]["wokeCount"], 1);
+    assert_eq!(hits.lock().unwrap().len(), 1);
 }
 // ── 2026-12-17 二轮退修（猫猫 #1506 第3项）：TTS 分句首播 ──
 // 判据：多句文本拆成多条独立 Reply（<base>::s0, ::s1…）逐条合成/播放；第 1 句合成完就 Ready→Playing，

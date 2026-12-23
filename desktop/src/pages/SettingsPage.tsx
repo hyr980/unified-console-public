@@ -81,6 +81,7 @@ export function SettingsPage({
     else saveAudioReactiveConfig(next);
   };
   const [oauthOpen, setOauthOpen] = useState(false);
+  const [mcpAliveText, setMcpAliveText] = useState(() => String(settings.mcpAliveMin));
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [highlightDotWake, setHighlightDotWake] = useState(false);
   /**
@@ -129,6 +130,7 @@ export function SettingsPage({
     lastEditableSigRef.current = editableSig;
     setDraft(settings);
     setPortTexts(toPortTexts(settings.ports));
+    setMcpAliveText(String(settings.mcpAliveMin));
   }, [editableSig, settings]);
 
   useEffect(() => {
@@ -200,6 +202,7 @@ export function SettingsPage({
   function resetDraft() {
     setDraft(settings);
     setPortTexts(toPortTexts(settings.ports));
+    setMcpAliveText(String(settings.mcpAliveMin));
   }
 
   async function openDir(label: string, path: string) {
@@ -301,8 +304,8 @@ export function SettingsPage({
             color: 'var(--text-secondary)',
           }}
         >
-          <span>实例：{liveInstanceId || '未连接'}</span>
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={liveDataRoot || ''}>
+          <span style={{ flexShrink: 0 }}>实例：{liveInstanceId || '未连接'}</span>
+          <span style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={liveDataRoot || ''}>
             dataRoot：{liveDataRoot || '未连接'}
           </span>
         </div>
@@ -614,7 +617,7 @@ export function SettingsPage({
                   <div
                     style={{
                       display: 'grid',
-                      gridTemplateColumns: '110px 1fr 180px 28px',
+                      gridTemplateColumns: 'minmax(88px, 110px) minmax(0, 1fr) minmax(110px, 180px) 28px',
                       gap: 8,
                       alignItems: 'center',
                     }}
@@ -833,9 +836,25 @@ export function SettingsPage({
             <span style={{ color: 'var(--text-secondary)', fontSize: 13 }}>MCP 在线时限</span>
             <span className="mono" style={{ fontSize: 13 }}>
               <input
-                type="number"
-                value={draft.mcpAliveMin}
-                onChange={(e) => setDraft({ ...draft, mcpAliveMin: Number(e.target.value) || 15 })}
+                type="text"
+                inputMode="numeric"
+                value={mcpAliveText}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMcpAliveText(raw);
+                  const n = Number(raw.trim());
+                  if (raw.trim() !== '' && Number.isFinite(n) && n >= 1) {
+                    setDraft({ ...draft, mcpAliveMin: Math.round(n) });
+                  }
+                }}
+                onBlur={() => {
+                  const n = Number(mcpAliveText.trim());
+                  const valid = mcpAliveText.trim() !== '' && Number.isFinite(n) && n >= 1 ? Math.round(n) : 15;
+                  setMcpAliveText(String(valid));
+                  if (valid !== draft.mcpAliveMin) {
+                    setDraft({ ...draft, mcpAliveMin: valid });
+                  }
+                }}
                 style={{ width: 42, background: 'transparent', border: 'none', textAlign: 'right' }}
               />{' '}
               分钟

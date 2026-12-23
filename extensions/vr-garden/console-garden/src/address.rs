@@ -91,6 +91,32 @@ pub struct Decision {
     pub all_execute: bool,
     /// 被明确排除/忽略的名字或数量词。
     pub ignored: Vec<String>,
+    /// 2026-12-23 审查 M1：是否由「显式点名（含多人 / 点名对象不可听）」得出。
+    /// 供逻辑分支判断，不依赖中文 reason 文案（改文案不会静默改变行为）。
+    pub explicit_named: bool,
+    /// 2026-12-23 审查 M1：命中哪一级路由（结构化，便于分支/调试）。
+    pub route: RouteSource,
+}
+
+/// 2026-12-23 审查 M1：路由来源标记（替代对中文 reason 的前缀/子串判断）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteSource {
+    /// 显式点名，且目标在 5m 听觉范围内。
+    ExplicitNamed,
+    /// 显式点名，但点名对象不在 5m 听觉范围内（targets 为空）。
+    ExplicitNamedUnheard,
+    /// 开口前稳定注视（gaze）。
+    Gaze,
+    /// 5m 内 60s 近期对话延续。
+    Recent,
+    /// 5m 内随机一人。
+    RandomHeard,
+    /// 没有可唤醒对象。
+    None,
+    /// 回退：全场可听者都唤醒（旧行为）。
+    FallbackAllHeard,
+    /// 由受话人 MiniRBT 模型覆盖。
+    Model,
 }
 
 /// 兼容入口：仅以 `present`/`heard` 中的角色 ID 作为成员卡调用 [`resolve_targets_with_members`]。
@@ -112,14 +138,39 @@ pub fn resolve_targets(
 }
 
 /// 主入口：结合动态 UC 成员卡正式名解析一段玩家发言，返回要唤醒谁。
+///
+/// 已定路由优先级（2026-12-22）：
+/// 1. 显式点名（含多人）— 若点名了但全在 5m 外/被排除，则返回空，不误唤醒别人；
+/// 2. 开口锁定明确注视（`gaze`，需在 `heard` 5m 内且未被排除）；
+/// 3. 5m 内 60s 近期有效对话（`recent`，需在 `heard` 5m 内且未被排除）；
+/// 4. 5m 内随机一人（从 `heard` 剔除被排除者后选 1 人）。
+/// 群称（「你们」「大家」「全体」等）不强制全唤醒，无显式点名时照走 2→3→4。
 pub fn resolve_targets_with_members(
     text: &str,
     members: &[MemberCard],
     present: &[String],
     heard: &[String],
-    _gaze: Option<&str>,
-    _recent: Option<&str>,
+    gaze: Option<&str>,
+    recent: Option<&str>,
+    idle_order: &[String],
+) -> Decision {
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64 ^ (d.subsec_nanos() as u64).rotate_left(17))
+        .unwrap_or(0);
+    resolve_targets_with_members_and_seed(text, members, present, heard, gaze, recent, idle_order, seed)
+}
+
+/// 可注入随机种子的确定性入口（供隔离回归矩阵精确验证 4 级路由）。
+pub fn resolve_targets_with_members_and_seed(
+    text: &str,
+    members: &[MemberCard],
+    present: &[String],
+    heard: &[String],
+    gaze: Option<&str>,
+    recent: Option<&str>,
     _idle_order: &[String],
+    random_seed: u64,
 ) -> Decision {
     let aliases = build_alias_pairs(members, present, heard);
     let clauses = split_clauses(text);
@@ -186,6 +237,8 @@ pub fn resolve_targets_with_members(
                 group: false,
                 all_execute: false,
                 ignored: ignored_note,
+                explicit_named: true,
+                route: RouteSource::ExplicitNamed,
             };
         }
         // 被点名者都不可听（>5m / 不在场）：语音遵守听觉距离 ⇒ 不唤醒。
@@ -195,14 +248,71 @@ pub fn resolve_targets_with_members(
             group: false,
             all_execute: false,
             ignored: ignored_note,
+            explicit_named: true,
+            route: RouteSource::ExplicitNamedUnheard,
         };
     }
+
+    // 2) 开口锁定明确注视（需在 5m 内可听清且未被排除）
+    if let Some(g) = gaze.map(str::trim).filter(|s| !s.is_empty()) {
+        if in_heard(g) && !excluded.iter().any(|x| x == g) {
+            return Decision {
+                targets: vec![g.to_string()],
+                reason: format!("开口前稳定注视：{g}"),
+                group: false,
+                all_execute: false,
+                ignored: ignored_note,
+                explicit_named: false,
+                route: RouteSource::Gaze,
+            };
+        }
+    }
+
+    // 3) 5m 内 60s 近期有效对话（由调用方按 RECENT_PARTNER_TTL_MS 过滤过期）
+    if let Some(r) = recent.map(str::trim).filter(|s| !s.is_empty()) {
+        if in_heard(r) && !excluded.iter().any(|x| x == r) {
+            return Decision {
+                targets: vec![r.to_string()],
+                reason: format!("近期对话延续（60s 内）：{r}"),
+                group: false,
+                all_execute: false,
+                ignored: ignored_note,
+                explicit_named: false,
+                route: RouteSource::Recent,
+            };
+        }
+    }
+
+    // 4) 5m 内随机一人（剔除被排除者后无偏选取 1 人；群称亦不强制全唤醒）
+    let mut candidates: Vec<String> = heard_set
+        .iter()
+        .filter(|id| !excluded.contains(id))
+        .cloned()
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    if !candidates.is_empty() {
+        let idx = (random_seed as usize) % candidates.len();
+        let chosen = candidates[idx].clone();
+        return Decision {
+            targets: vec![chosen.clone()],
+            reason: format!("5 米内随机一人：{chosen}"),
+            group: false,
+            all_execute: false,
+            ignored: ignored_note,
+            explicit_named: false,
+            route: RouteSource::RandomHeard,
+        };
+    }
+
     Decision {
         targets: Vec::new(),
         reason: "没有可唤醒对象".into(),
         group: false,
         all_execute: false,
         ignored: ignored_note,
+        explicit_named: false,
+        route: RouteSource::None,
     }
 }
 
@@ -384,7 +494,8 @@ pub fn needs_llm_disambiguation(
         return false;
     }
     let trimmed_lower = trimmed.to_lowercase();
-    if fast_decision.targets.len() == 1 && fast_decision.reason.starts_with("明确点名") {
+    // 2026-12-23 审查 M1：改用结构化 route，不再依赖中文 reason 文案。
+    if fast_decision.targets.len() == 1 && fast_decision.route == RouteSource::ExplicitNamed {
         let target_id = &fast_decision.targets[0];
         let starts_with_target = members
             .iter()
@@ -407,7 +518,12 @@ pub fn needs_llm_disambiguation(
         }
         return true;
     }
-    fast_decision.targets.len() != 1 || fast_decision.reason.contains("最近空闲")
+    // 2026-12-23 审查 M1：原版这里判断 `reason.contains("最近空闲")`（旧路由「最近空闲」），
+    // 该路由已被 2026-12-22 的 4 级路由（注视 > 60s 近期 > 5m 随机）取代，无此 route。
+    // 结构化后：只要不是「唯一确定目标的显式点名」，就交给 MiniRBT 慢路径消歧。
+    // 保留原语义：单个 target（非显式点名、如注视/近期/随机）时旧逻辑返回 false（不消歧），
+    // 只有 targets.len()!=1 时返回 true。
+    fast_decision.targets.len() != 1
 }
 
 /// 供测试与状态回显：按给定成员卡检查文本是否直接点了某个成员的名字。
@@ -482,15 +598,32 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_ignores_gaze_recent_and_idle() {
+    fn unnamed_follows_gaze_then_recent_then_random_in_5m() {
         let present = v(&["fish", "codex", "antigravity"]);
         let heard = present.clone();
-        let d = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, Some("antigravity"), Some("codex"), &v(&["fish"]));
-        assert!(d.targets.is_empty());
-        let d2 = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, None, Some("codex"), &v(&["fish"]));
-        assert!(d2.targets.is_empty());
-        let d3 = resolve_targets_with_members("这朵花真好看", &cards(), &present, &heard, None, None, &v(&["fish"]));
-        assert!(d3.targets.is_empty());
+        // 1) 注视优先于近期与随机
+        let d = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &heard, Some("antigravity"), Some("codex"), &v(&["fish"]), 0);
+        assert_eq!(d.targets, v(&["antigravity"]));
+        assert!(d.reason.contains("注视"), "{}", d.reason);
+        // 2) 无注视时回退 60s 近期对话
+        let d2 = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &heard, None, Some("codex"), &v(&["fish"]), 0);
+        assert_eq!(d2.targets, v(&["codex"]));
+        assert!(d2.reason.contains("近期对话"), "{}", d2.reason);
+        // 3) 注视在 5m 外时跳过注视，选 5m 内近期对话
+        let d_out = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &v(&["fish", "codex"]), Some("antigravity"), Some("codex"), &[], 0);
+        assert_eq!(d_out.targets, v(&["codex"]));
+        // 4) 无注视无近期时，5m 内随机一人（不为空、仅 1 人）
+        let d3 = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &heard, None, None, &v(&["fish"]), 1);
+        assert_eq!(d3.targets.len(), 1);
+        assert!(heard.contains(&d3.targets[0]));
+        assert!(d3.reason.contains("随机一人"), "{}", d3.reason);
+        // 不同种子可覆盖不同候选
+        let d4 = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &heard, None, None, &v(&["fish"]), 2);
+        assert_eq!(d4.targets.len(), 1);
+        assert_ne!(d3.targets, d4.targets);
+        // 5) 5m 内无人时返回空
+        let d_empty = resolve_targets_with_members_and_seed("这朵花真好看", &cards(), &present, &[], Some("antigravity"), Some("codex"), &[], 0);
+        assert!(d_empty.targets.is_empty());
     }
 
     #[test]
@@ -501,41 +634,46 @@ mod tests {
             ("猫猫你在干嘛", v(&["antigravity"])),
             ("大肥鱼你过来", v(&["fish"])),
             ("codex 和 猫猫 一起看看这个", v(&["codex", "antigravity"])),
-            ("你们仨找个地方坐看一下动作", vec![]),
-            ("大家一起来", vec![]),
-            ("全体起立", vec![]),
-            ("大家今天觉得怎么样", vec![]),
             ("不要猫猫，大肥鱼你去", v(&["fish"])),
             ("不是猫猫，是大肥鱼", v(&["fish"])),
-            ("除了猫猫都过来", vec![]),
             ("他说：猫猫快过来。大肥鱼你听听", v(&["fish"])),
             ("猫猫和大肥鱼一起过来", v(&["antigravity", "fish"])),
         ];
         for (text, expect) in cases {
-            let d = resolve_targets_with_members(text, &c, &all, &all, None, None, &[]);
+            let d = resolve_targets_with_members_and_seed(text, &c, &all, &all, None, None, &[], 0);
             let mut got = d.targets.clone();
             got.sort();
             let mut exp = expect.clone();
             exp.sort();
             assert_eq!(got, exp, "回放「{text}」期望 {expect:?} 实际 {:?}（原因：{}）", d.targets, d.reason);
         }
+        // 群称不强制全唤醒：最多随机选 1 人（不走全员唤醒）
+        for text in ["你们仨找个地方坐看一下动作", "大家一起来", "全体起立", "大家今天觉得怎么样"] {
+            let d = resolve_targets_with_members_and_seed(text, &c, &all, &all, None, None, &[], 0);
+            assert_eq!(d.targets.len(), 1, "群称「{text}」不应全员唤醒，实际 {:?}", d.targets);
+            assert!(!d.group && !d.all_execute);
+        }
+        // 排除某人且无明确包含人时，不选被排除者
+        let ex = resolve_targets_with_members_and_seed("除了猫猫都过来", &c, &all, &all, Some("antigravity"), Some("antigravity"), &[], 0);
+        assert_eq!(ex.targets.len(), 1);
+        assert_ne!(ex.targets[0], "antigravity");
     }
 
     #[test]
     fn quantity_words_are_not_names() {
         let all = v(&["fish", "codex", "antigravity"]);
-        let d = resolve_targets_with_members("这里有三个猫猫雕像", &cards(), &all, &all, Some("antigravity"), None, &[]);
-        assert!(d.targets.is_empty());
+        let d = resolve_targets_with_members_and_seed("这里有三个猫猫雕像", &cards(), &all, &all, Some("antigravity"), None, &[], 0);
         assert!(!d.reason.contains("明确点名"), "不应判成点名：{}", d.reason);
+        assert_eq!(d.targets, v(&["antigravity"]), "未点名时按注视回退");
     }
 
     #[test]
     fn reported_subject_is_not_addressed() {
         let all = v(&["fish", "codex", "antigravity"]);
-        let d = resolve_targets_with_members("猫猫刚说她不来了", &cards(), &all, &all, None, Some("codex"), &[]);
-        assert!(d.targets.is_empty());
+        let d = resolve_targets_with_members_and_seed("猫猫刚说她不来了", &cards(), &all, &all, None, Some("codex"), &[], 0);
         assert!(!d.reason.contains("明确点名"));
-        let d2 = resolve_targets_with_members("猫猫你说说看", &cards(), &all, &all, None, None, &[]);
+        assert_eq!(d.targets, v(&["codex"]), "转述不触发点名，回退 60s 近期对话");
+        let d2 = resolve_targets_with_members_and_seed("猫猫你说说看", &cards(), &all, &all, None, None, &[], 0);
         assert_eq!(d2.targets, v(&["antigravity"]));
         assert!(d2.reason.contains("明确点名"), "{}", d2.reason);
     }
@@ -548,12 +686,12 @@ mod tests {
             MemberCard::new("codex", "小白"),
             MemberCard::new("antigravity", "小雨"),
         ];
-        let d = resolve_targets_with_members("阿璃你过来一下", &custom, &all, &all, None, None, &[]);
+        let d = resolve_targets_with_members_and_seed("阿璃你过来一下", &custom, &all, &all, None, None, &[], 0);
         assert_eq!(d.targets, v(&["fish"]));
-        // 旧硬编码昵称不再被识别为点名
-        let d2 = resolve_targets_with_members("大肥鱼你过来一下", &custom, &all, &all, Some("codex"), None, &[]);
-        assert!(d2.targets.is_empty());
+        // 旧硬编码昵称不再被识别为点名，回退注视目标 codex
+        let d2 = resolve_targets_with_members_and_seed("大肥鱼你过来一下", &custom, &all, &all, Some("codex"), None, &[], 0);
         assert!(!d2.reason.contains("明确点名"));
+        assert_eq!(d2.targets, v(&["codex"]));
     }
 
     #[test]
@@ -569,5 +707,51 @@ mod tests {
         // 多人混杂（「大肥鱼，你去叫一下猫猫」）→ 慢路径
         let multi = resolve_targets_with_members("大肥鱼，你去叫一下猫猫", &c, &all, &all, None, None, &[]);
         assert!(needs_llm_disambiguation("大肥鱼，你去叫一下猫猫", &c, &all, &multi));
+    }
+
+    #[test]
+    fn decision_exposes_structured_route_and_explicit_named() {
+        let all = v(&["fish", "codex", "antigravity"]);
+        let c = cards();
+        let one = resolve_targets_with_members_and_seed("猫猫你在干嘛", &c, &all, &all, None, None, &[], 0);
+        assert!(one.explicit_named, "显式单人点名 explicit_named=true");
+        assert_eq!(one.route, RouteSource::ExplicitNamed);
+        let multi = resolve_targets_with_members_and_seed("大肥鱼和猫猫一起过来", &c, &all, &all, None, None, &[], 0);
+        assert!(multi.explicit_named, "显式多人点名 explicit_named=true");
+        assert_eq!(multi.route, RouteSource::ExplicitNamed);
+        let unheard = resolve_targets_with_members_and_seed("猫猫你过来", &c, &v(&["fish", "antigravity"]), &v(&["fish"]), None, None, &[], 0);
+        assert!(unheard.explicit_named);
+        assert_eq!(unheard.route, RouteSource::ExplicitNamedUnheard);
+        assert!(unheard.targets.is_empty());
+        let g = resolve_targets_with_members_and_seed("这朵花真好看", &c, &all, &all, Some("antigravity"), Some("codex"), &[], 0);
+        assert!(!g.explicit_named);
+        assert_eq!(g.route, RouteSource::Gaze);
+        let r = resolve_targets_with_members_and_seed("这朵花真好看", &c, &all, &all, None, Some("codex"), &[], 0);
+        assert!(!r.explicit_named);
+        assert_eq!(r.route, RouteSource::Recent);
+        let rnd = resolve_targets_with_members_and_seed("这朵花真好看", &c, &all, &all, None, None, &[], 1);
+        assert!(!rnd.explicit_named);
+        assert_eq!(rnd.route, RouteSource::RandomHeard);
+        let none = resolve_targets_with_members_and_seed("这朵花真好看", &c, &all, &[], None, None, &[], 0);
+        assert!(!none.explicit_named);
+        assert_eq!(none.route, RouteSource::None);
+    }
+
+    #[test]
+    fn explicit_named_is_independent_of_reason_text() {
+        let all = v(&["fish", "codex", "antigravity"]);
+        let c = cards();
+        let mut multi = resolve_targets_with_members_and_seed("大肥鱼和猫猫一起过来", &c, &all, &all, None, None, &[], 0);
+        assert!(multi.explicit_named);
+        assert!(multi.targets.contains(&"fish".to_string()));
+        assert!(multi.targets.contains(&"antigravity".to_string()));
+        multi.reason = "文案被改掉".into();
+        assert!(multi.explicit_named, "explicit_named 不依赖中文 reason 文案");
+        let single = resolve_targets_with_members_and_seed("猫猫你过来一下", &c, &all, &all, None, None, &[], 0);
+        assert_eq!(single.route, RouteSource::ExplicitNamed);
+        let mut single_text_changed = single.clone();
+        single_text_changed.reason = "换成别的文案".into();
+        assert!(!needs_llm_disambiguation("猫猫你过来一下", &c, &all, &single_text_changed),
+            "单人句首点名改文案后仍走快路径（结构化 route）");
     }
 }

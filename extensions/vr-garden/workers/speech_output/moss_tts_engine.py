@@ -41,6 +41,53 @@ CHANNELS = 2
 RAISE_ON_BAD_EOS = False
 
 
+def _proc_mem_mb():
+    """当前进程工作集（MB），仅诊断用；Windows 用 psapi GetProcessMemoryInfo，失败返回 None。
+
+    2026-12-23（fish）：低开销（一次系统调用），不引入 psutil 依赖，不抛异常。
+    """
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            kern = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            # 2026-12-23 审查 L1：显式声明 restype/argtypes。不设 restype 时 ctypes 默认按 c_int
+            # 取返回值，64 位下句柄会被截断。
+            kern.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+            handle = kern.GetCurrentProcess()
+            if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                return None
+            return round(pmc.WorkingSetSize / 1048576.0, 1)
+        try:
+            with open("/proc/self/statm", "r", encoding="ascii") as f:
+                pages = int(f.read().split()[1])
+            return round(pages * (os.sysconf("SC_PAGE_SIZE") / 1048576.0), 1)
+        except Exception:
+            return None
+    except Exception:
+        return None
+
+
 def _linear_resample(x: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     if src_sr == dst_sr or x.size == 0:
         return x.astype(np.float32, copy=False)
@@ -191,6 +238,9 @@ class MossTtsEngine:
         self.rng = np.random.default_rng(1234)
         self._sessions = {}
         self._ref_cache = {}
+        # 2026-12-23 审查 L2：实例级可变诊断字段——并发/串行调用时每次覆盖；
+        # 只作为「最近一次 generate_frames」的便捷回显，仅供串行调用使用（见 docstring）。
+        self.last_gen_diag = None
         self._load_sessions()
         self._tokenizer = None
         if spm is not None:
@@ -389,8 +439,19 @@ class MossTtsEngine:
         cont = bool(int(np.asarray(named["should_continue"]).reshape(-1)[0]))
         return cont, [int(x) for x in frame]
 
-    def generate_frames(self, prompt_codes, text_ids, max_new_frames=None, seed=None, on_progress=None):
-        """prefill + 逐帧 fixed 采样 + decode_step 推进 KV cache。"""
+    def generate_frames(self, prompt_codes, text_ids, max_new_frames=None, seed=None, on_progress=None, diag_out=None):
+        """prefill + 逐帧 fixed 采样 + decode_step 推进 KV cache。
+
+        2026-12-23（fish）：返回值改为 (frames, diag) 不了——保持旧签名 `frames` 不破坏调用方，
+        诊断信息写进 self.last_gen_diag（每次调用覆盖，供上层日志/回包读取）：
+        - stop_reason: 'eos' | 'max_frames' | 'empty'
+        - frames, max_frames, elapsed_ms, first_frame_ms, avg_frame_ms
+        只做计数/计时，不做任何音频裁剪，也不改变既有生成/采样逻辑。
+        2026-12-23 审查 L2：新增可选输出参数 `diag_out`（dict，提供后把本次诊断写入其中，
+        不依赖实例级字段 → 并发/串行调用都安全）。不传 `diag_out` 时仍写 `self.last_gen_diag`
+        以便既有的串行调用方继续工作（⚠️ self.last_gen_diag 仅限串行调用，并发会被后一次覆盖）。
+        """
+        t_start = time.time()
         if seed is not None:
             self.rng = np.random.default_rng(int(seed))
         d = self.defaults
@@ -408,10 +469,15 @@ class MossTtsEngine:
         next_row[0, 0, 0] = int(self.cfg["audio_assistant_slot_token_id"])
         decode_input_names = list(self.tts_meta["onnx"]["decode_input_names"][2:])
         decode_out_names = list(self.tts_meta["onnx"]["decode_output_names"][1:])
+        first_frame_ms = None
+        stop_reason = "max_frames"
         for step in range(max_frames):
             cont, frame = self._sampled_frame(global_hidden, prev_sets)
             if not cont:
+                stop_reason = "eos"
                 break
+            if first_frame_ms is None:
+                first_frame_ms = int(round((time.time() - t_start) * 1000))
             for ch, tok in enumerate(frame):
                 prev_sets[ch].add(tok)
             frames.append(frame)
@@ -428,6 +494,20 @@ class MossTtsEngine:
             past = {n.replace("present_", "past_"): dn[n] for n in decode_out_names}
             if on_progress is not None and (step + 1) % 25 == 0:
                 on_progress(step + 1, max_frames)
+        if not frames:
+            stop_reason = "empty"
+        elapsed_ms = int(round((time.time() - t_start) * 1000))
+        diag = {
+            "stopReason": stop_reason,
+            "frames": len(frames),
+            "maxFrames": max_frames,
+            "elapsedMs": elapsed_ms,
+            "firstFrameMs": first_frame_ms,
+            "avgFrameMs": round(elapsed_ms / len(frames), 1) if frames else None,
+        }
+        if isinstance(diag_out, dict):
+            diag_out.update(diag)
+        self.last_gen_diag = diag
         return frames
 
     # ── 解码 ─────────────────────────────────────────────────────────────
@@ -449,17 +529,26 @@ class MossTtsEngine:
     # ── 高层合成 ─────────────────────────────────────────────────────────
     def synthesize(self, text: str, voice_path: str | None = None, speed: float = 1.0, volume: float = 1.0,
                    max_new_frames: int | None = None, seed: int | None = None):
-        """返回 dict: wav_bytes, duration_ms, sample_rate, channels, voice(信息), frames, elapsedMs。"""
+        """返回 dict: wav_bytes, duration_ms, sample_rate, channels, voice(信息), frames, elapsedMs。
+
+        2026-12-23（fish）：附加低开销诊断（genDiag / memMb），不改音频行为。
+        """
         t0 = time.time()
+        mem_start = _proc_mem_mb()
         voice, prompt_codes = self._resolve_voice(voice_path)
         prepared = self._prepare_text(text)
         chunks = self.split_text(prepared, max_tokens=75)
         all_wav = []
         total_frames = 0
+        gen_diags = []
         for ci, chunk in enumerate(chunks):
             ids = self.encode_text(chunk)
-            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None)
+            # 用 diag_out 拿到本次诊断（不依赖实例级 last_gen_diag 的并发覆盖问题）
+            diag = {}
+            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None, diag_out=diag)
             total_frames += len(frames)
+            if diag:
+                gen_diags.append(dict(diag))
             audio = self.decode_frames(frames)
             if audio.shape[0] == 0:
                 continue
@@ -475,6 +564,7 @@ class MossTtsEngine:
         wavef = self._postprocess(wavef, speed, volume)
         wav_bytes = self._encode_wav(wavef)
         dur_ms = int(round(wavef.shape[0] / SAMPLE_RATE * 1000.0))
+        mem_end = _proc_mem_mb()
         return {
             "wav": wav_bytes,
             "durationMs": dur_ms,
@@ -483,6 +573,9 @@ class MossTtsEngine:
             "frames": total_frames,
             "voice": voice,
             "elapsedMs": int(round((time.time() - t0) * 1000)),
+            "genDiag": gen_diags,
+            "memStartMb": mem_start,
+            "memEndMb": mem_end,
         }
 
     def _resolve_voice(self, voice_path: str | None):

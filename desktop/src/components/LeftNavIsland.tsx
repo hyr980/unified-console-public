@@ -314,7 +314,7 @@ export function LeftNavIsland({
           aria-expanded={statusOpen}
           aria-label={services.map((svc) => svc.label + ' ' + STATUS_LABELS[svc.phase]).join('、')}
           style={{
-            display: collapsed ? 'flex' : 'flex',
+            display: 'flex',
             flexWrap: collapsed ? 'wrap' : 'nowrap',
             alignItems: 'center',
             justifyContent: 'center',

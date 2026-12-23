@@ -378,6 +378,7 @@ mod tests {
             text: format!("text-{id}"),
             voice_id: None,
             to: None,
+            targets: vec![],
             state: ReplyState::Queued,
             chunks: vec![],
             order: 0,

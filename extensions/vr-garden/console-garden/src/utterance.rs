@@ -103,8 +103,10 @@ pub struct UtteranceInput {
     pub expression: Option<String>,
     /// 原始录音/发言去重 ID（2026-12-17）。同一段录音重试沿用同键；None 时退回 `event_id`。
     pub origin_event_id: Option<String>,
-    /// AI 定向 @ 的目标（`speech.to` 或主动注视对象）。玩家恒为 None。
+    /// AI 定向 @ 的单目标（兼容旧单人 `speech.to` 字符串）。玩家恒为 None。
     pub direct_to: Option<String>,
+    /// AI 定向 @ 的多目标（新 `speech.to` 数组，合并去重后生效）。
+    pub direct_targets: Vec<String>,
     /// 玩家稳定注视的可见角色（头显/相机 5 米内命中）。None=没有。
     pub gaze: Option<String>,
     /// 近期对话对象（未点名时沿用；由调用方判是否过期）。
@@ -327,9 +329,13 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                 &idle_order,
             );
 
-            // 受话人 MiniRBT v12（CPU INT8，约 3ms；权重目录名沿用 minirbt_addressee_v11）：对所有有可听成员的玩家发言尝试调用，
-            // 空结果不唤醒。禁用或异常时仅使用明确点名规则。
-            if !audible_ids.is_empty() && st.switches_now().speech_input {
+            // 显式点名（含多人）优先级最高，绝不被 MiniRBT 低优先结果覆盖。
+            // 2026-12-23 审查 M1：改用结构化字段 explicit_named，不再依赖中文 reason 文案。
+            let explicitly_named = decision.explicit_named;
+
+            // 受话人 MiniRBT v12（CPU INT8，约 3ms；权重目录名沿用 minirbt_addressee_v11）：
+            // 仅在未显式点名且有可听成员时尝试调用，避免覆盖显式点名（含多人）。
+            if !explicitly_named && !audible_ids.is_empty() && st.switches_now().speech_input {
                 if let Some(adapter) = st.adapter.as_ref() {
                     let req = crate::models::AddresseeRequest {
                         text: input.text.clone(),
@@ -352,11 +358,24 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                             model_trace.targets = Some(res.targets.clone());
                             model_trace.all_execute = Some(false);
                             model_trace.reason = Some(res.reason.clone());
-                            decision.targets = res.targets.into_iter()
+                            let model_targets: Vec<String> = res
+                                .targets
+                                .into_iter()
                                 .filter(|id| audible_ids.contains(id))
                                 .collect();
-                            decision.all_execute = false;
-                            decision.reason = format!("受话人 MiniRBT v12（{}ms）：{}", res.elapsed_ms, res.reason);
+                            // 已定路由（2026-12-22）：模型返回非空且在 5m 内时采用；
+                            // 若模型返回空，则保留本地规则按「注视 > 60s 近期对话 > 5m 随机一人」的结果。
+                            if !model_targets.is_empty() {
+                                decision.targets = model_targets;
+                                decision.all_execute = false;
+                                decision.reason = format!("受话人 MiniRBT v12（{}ms）：{}", res.elapsed_ms, res.reason);
+                                decision.route = crate::address::RouteSource::Model;
+                            } else {
+                                decision.reason = format!(
+                                    "{}（MiniRBT 空返回，保留本地路由）",
+                                    decision.reason
+                                );
+                            }
                         } else {
                             model_trace.reason = Some(res.reason);
                         }
@@ -441,18 +460,28 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
         let mut all_execute = false;
 
         if input.is_ai() {
-            // ── AI 发言 ───────────────────────────────────────────────
-            let direct_target: Option<String> = input
+            // ── AI 发言（支持多人 @，兼容旧单人 direct_to）──────────────────
+            let mut direct_targets: Vec<String> = Vec::new();
+            for t in input
                 .direct_to
-                .clone()
-                .filter(|t| !t.trim().is_empty() && t != &input.speaker_id)
-                .filter(|t| {
-                    // 只在场的其他角色（player 不算可唤醒会话）
-                    rt.scene.present.get(t).copied().unwrap_or(false)
-                });
+                .iter()
+                .map(String::as_str)
+                .chain(input.direct_targets.iter().map(String::as_str))
+            {
+                let trimmed = t.trim();
+                if trimmed.is_empty() || trimmed == input.speaker_id {
+                    continue;
+                }
+                if !rt.scene.present.get(trimmed).copied().unwrap_or(false) {
+                    continue;
+                }
+                if !direct_targets.iter().any(|x| x == trimmed) {
+                    direct_targets.push(trimmed.to_string());
+                }
+            }
 
-            let (allow_ai_to_ai, hint, brake_reason) = if direct_target.is_some() {
-                // 定向 @：计入 3/8/10 共享刹车（按逻辑发言计一次）。
+            let (allow_ai_to_ai, hint, brake_reason) = if !direct_targets.is_empty() {
+                // 定向 @（含多人）：计入 3/8/10 共享刹车（按逻辑发言计一次）。
                 let mode = BrakeMode::from_player_distance(
                     player_pos.horizontal_distance(&input.origin),
                 );
@@ -464,8 +493,8 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
             };
             brake_reason_text = brake_reason.clone();
             hint_flag = hint;
-            route_reason = if direct_target.is_some() {
-                format!("AI 定向 @{}：只直转目标一次（{brake_reason}）", direct_target.clone().unwrap_or_default())
+            route_reason = if !direct_targets.is_empty() {
+                format!("AI 定向 @{}：直转目标一次（{brake_reason}）", direct_targets.join("、"))
             } else {
                 brake_reason.clone()
             };
@@ -480,19 +509,18 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                     continue;
                 };
                 heard.push(to.clone());
+                let is_addressed = direct_targets.iter().any(|x| x == &to);
                 let ev = serde_json::to_string(&HostEventBody::Heard {
                     speaker_name: speaker_name.clone(),
                     text: text.clone(),
                     emotion: input.emotion.clone(),
                     action: input.action.clone(),
-                    addressed: direct_target.as_deref() == Some(to.as_str()),
+                    addressed: is_addressed,
                 })
                 .unwrap_or_default();
                 all_history.push((to.clone(), ev.clone()));
 
-                let is_target = opt.player_only_wake
-                    && opt.addressed_routing
-                    && direct_target.as_deref() == Some(to.as_str());
+                let is_target = opt.player_only_wake && opt.addressed_routing && is_addressed;
                 if !is_target {
                     // 普通旁听：历史已记，不计数、不唤醒。
                     history_only.push(to.clone());
@@ -585,6 +613,8 @@ pub async fn deliver_utterance(st: &Arc<AppState>, input: UtteranceInput) -> Del
                     group: false,
                     all_execute: false,
                     ignored: Vec::new(),
+                    explicit_named: false,
+                    route: crate::address::RouteSource::FallbackAllHeard,
                 }
             };
             route_reason = decision.reason.clone();
@@ -952,9 +982,28 @@ mod tests {
             expression: None,
             origin_event_id: None,
             direct_to: None,
+            direct_targets: Vec::new(),
             gaze: None,
             recent: None,
         }
+    }
+
+    #[test]
+    fn speech_target_supports_single_string_and_multi_array() {
+        let single: crate::protocol::SpeechIntent =
+            serde_json::from_str(r#"{"text":"你好","to":"fish"}"#).unwrap();
+        assert_eq!(single.to.as_ref().unwrap().to_vec(), vec!["fish".to_string()]);
+
+        let multi: crate::protocol::SpeechIntent =
+            serde_json::from_str(r#"{"text":"你好","to":["fish","antigravity","fish"," "]}"#).unwrap();
+        assert_eq!(
+            multi.to.as_ref().unwrap().to_vec(),
+            vec!["fish".to_string(), "antigravity".to_string()]
+        );
+
+        let none: crate::protocol::SpeechIntent =
+            serde_json::from_str(r#"{"text":"你好"}"#).unwrap();
+        assert!(none.to.is_none());
     }
 
     #[test]

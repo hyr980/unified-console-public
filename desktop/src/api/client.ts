@@ -658,23 +658,30 @@ export function formatAgentShort(id: string): string {
 
 function formatCompactTime(raw?: string | number | null): string {
   if (!raw) return '';
+  const fmtLocal = (d: Date) =>
+    `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   if (typeof raw === 'number') {
     const d = new Date(raw > 1e12 ? raw : raw * 1000);
-    if (!Number.isNaN(d.getTime())) {
-      return d.toTimeString().slice(0, 5);
-    }
+    if (!Number.isNaN(d.getTime())) return fmtLocal(d);
   }
   const s = String(raw).trim();
-  // 20261206190343 -> 19:03
+  // 20261206190343 -> 统一经本地 Date 解析后输出 HH:mm
   if (/^\d{14}$/.test(s)) {
+    const d = new Date(
+      Number(s.slice(0, 4)),
+      Number(s.slice(4, 6)) - 1,
+      Number(s.slice(6, 8)),
+      Number(s.slice(8, 10)),
+      Number(s.slice(10, 12)),
+      Number(s.slice(12, 14)),
+    );
+    if (!Number.isNaN(d.getTime())) return fmtLocal(d);
     return `${s.slice(8, 10)}:${s.slice(10, 12)}`;
   }
-  // ISO timestamp -> HH:MM
+  // ISO timestamp -> 本地 HH:mm
   if (s.includes('T') && s.length >= 16) {
     const d = new Date(s);
-    if (!Number.isNaN(d.getTime())) {
-      return d.toTimeString().slice(0, 5);
-    }
+    if (!Number.isNaN(d.getTime())) return fmtLocal(d);
     return s.slice(11, 16);
   }
   return s.slice(0, 16);
@@ -1089,7 +1096,18 @@ export async function fetchOfficeMessages(
         id: String(m.id ?? `msg-${m.seq ?? idx}`),
         source,
         sourceName: formatAgentName(source),
-        to: Array.isArray(m.to) ? m.to.map(String) : ['@all'],
+        to: (() => {
+          const rawTo: unknown = m.to;
+          if (Array.isArray(rawTo)) {
+            const arr = rawTo.map((x) => String(x).trim()).filter(Boolean);
+            return arr.length > 0 ? arr : ['@all'];
+          }
+          if (typeof rawTo === 'string') {
+            const arr = rawTo.split(',').map((x) => x.trim()).filter(Boolean);
+            return arr.length > 0 ? arr : ['@all'];
+          }
+          return ['@all'];
+        })(),
         type,
         text: cleanedText,
         images: images.length > 0 ? images : undefined,

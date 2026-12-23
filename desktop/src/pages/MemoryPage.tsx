@@ -651,6 +651,7 @@ export function MemoryPage({
             position: 'fixed',
             top: 96,
             left: '50%',
+            transform: 'translateX(-50%)',
             width: 340,
             padding: 14,
             zIndex: 'var(--z-panel)',
@@ -1450,6 +1451,8 @@ export function MemoryPage({
                               border: '1px solid rgba(159,202,255,0.2)',
                               color: 'var(--accent-blue)',
                               fontSize: 11,
+                              whiteSpace: 'nowrap',
+                              flexShrink: 0,
                             }}
                           >
                             {h.workspace}
@@ -1625,11 +1628,13 @@ export function MemoryPage({
                         {memoOverrides[memo.uid]?.content ?? memo.content}
                       </div>
                       {isLocked && (
-                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 10.5, color: 'var(--text-muted)' }}>
-                          <span className="mono">{memo.source || 'prompts/opening.md'}</span>
+                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={memo.source || 'prompts/opening.md'}>
+                            {memo.source || 'prompts/opening.md'}
+                          </span>
                           <button
                             className="ghost-btn"
-                            style={{ padding: '1px 7px', fontSize: 10.5 }}
+                            style={{ padding: '1px 7px', fontSize: 10.5, flexShrink: 0 }}
                             onClick={() => setHistoryMemoId((cur) => (cur === memo.uid ? null : memo.uid))}
                           >
                             {histOpen ? '收起' : '展开全文'}
@@ -1676,7 +1681,7 @@ export function MemoryPage({
                                       gap: 8,
                                     }}
                                   >
-                                    <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                                       v{ver.version}
                                       {ver.reason ? ` · ${ver.reason}` : ''}
                                       {ver.archivedAt ? ` · ${formatMaintTime(ver.archivedAt)}` : ''}

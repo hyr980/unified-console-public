@@ -1178,14 +1178,88 @@ pub struct StopSpeechIntent {
     pub reply_id: Option<String>,
 }
 
+/// AI 发言定向目标：兼容旧单人字符串（`"fish"`）与新多人数组（`["fish", "antigravity"]`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechTarget {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl SpeechTarget {
+    /// 展开为去空、去重、保序的目标列表。
+    pub fn to_vec(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |s: &str| {
+            let t = s.trim();
+            if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+                out.push(t.to_string());
+            }
+        };
+        match self {
+            SpeechTarget::One(s) => push_unique(s),
+            SpeechTarget::Many(list) => {
+                for s in list {
+                    push_unique(s);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn first(&self) -> Option<&str> {
+        match self {
+            SpeechTarget::One(s) => {
+                let t = s.trim();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            SpeechTarget::Many(list) => list.iter().map(String::as_str).find(|s| !s.trim().is_empty()),
+        }
+    }
+}
+
+impl Serialize for SpeechTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            SpeechTarget::One(s) => serializer.serialize_str(s),
+            SpeechTarget::Many(list) => list.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SpeechTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = SpeechTarget;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("string or array of strings")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(SpeechTarget::One(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(SpeechTarget::One(v))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<String>()? {
+                    out.push(item);
+                }
+                Ok(SpeechTarget::Many(out))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// 发言意图。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechIntent {
     pub text: String,
-    /// 说话对象。没有明确对象时为空。
+    /// 说话对象（兼容 `"fish"` 单人与 `["fish", "antigravity"]` 多人）。没有明确对象时为空。
     #[serde(default)]
-    pub to: Option<String>,
+    pub to: Option<SpeechTarget>,
     /// 音色 ID。为空时用角色默认音色。
     #[serde(default)]
     pub voice_id: Option<String>,
@@ -1531,6 +1605,10 @@ pub struct Reply {
     pub voice_id: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
+    /// 2026-12-23 审查 M2：结构化的多目标列表（由 `SpeechTarget::to_vec()` 得到）。
+    /// `to` 仍保留向后兼容（多人时是 `join(",")`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     pub state: ReplyState,
     /// 已合成的音频段。
     #[serde(default)]

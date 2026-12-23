@@ -816,8 +816,8 @@
   transform: translateX(-50%);
   z-index: var(--z-island);
   pointer-events: auto;
-  width: min(720px, calc(100vw - 620px));
-  min-width: 460px;
+  width: min(720px, max(320px, calc(100vw - 620px)));
+  max-width: calc(100vw - 32px);
   padding: 12px 14px;
   display: flex;
   flex-direction: column;

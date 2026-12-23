@@ -916,6 +916,7 @@ pub async fn scene_events(
                 // 2026-12-17 联调优化：去重键用原始录音 ID（audioAssetId）；重试同一段录音沿用同一键。
                 origin_event_id: Some(p.audio_asset_id.clone()),
                 direct_to: None,
+                direct_targets: Vec::new(),
                 // 2026-12-17 退修：Unity 上报的玩家稳定注视目标（真实语音链带上）；旧端不传为 None。
                 gaze: p.gaze_target.clone(),
                 // recent 由 utterance 按场景（SceneRuntime.recent_partner）维护，不再在此写死 None。

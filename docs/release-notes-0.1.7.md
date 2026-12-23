@@ -23,6 +23,16 @@
 
 普通宿主不再执行后台维护，但可继续主动写重要工作经验和本人换会话交接。新装用户不会自动开启原话采集，需明确配置授权；指定 Dot 的定时巡检也需要实际配置，不是安装包无条件启动云端任务。
 
+## 桌面端 UI 与 VR 花园修复（2026-12-23）
+
+- **桌面端（`desktop/`）**：
+  - 修复 GitHub 头像加载异常：`tauri.conf.json` CSP `img-src` 放行 `github.com` / `avatars.githubusercontent.com`；`OfficePage` 头像取消内联 `opacity: 0` 覆写，避免重渲染时已缓存头像变空白。
+  - 修复背景圆点矩阵显示异常：`UcSplashAndDots` 改为全屏清画 + 静态底点单次合批绘制，消除小数 DPI 脏矩形切半圆点与残影，补齐 `pointerleave`/`blur` 淡出及 `visibilitychange` 最小化恢复重绘。
+  - 修复前端静态审查全部 19 项显示与交互问题：花园牌桌 `.vg-card-dock` 窄窗防撞侧栏、弹窗焦点限定当前 `[role="dialog"]`、补齐未定义变量 `--accent-red-bg` / `--bg-hover`、多目标 `to` 兼容逗号字符串、`@` 徽章换行、长文本 `overflowWrap: anywhere`、多处 flex 路径 `minWidth: 0`/`flexShrink: 0`、`mcpAliveMin` 改字符串草稿、`#uc-maint-panel` 减弱动效居中及时间本地化口径统一。
+- **VR 花园后端与语音（`extensions/vr-garden/`）**：
+  - `console-garden`：`address::Decision` 新增结构化 `explicit_named` 与 `RouteSource`，消除对中文 `reason` 字符串的逻辑依赖；`Reply` 新增结构化 `targets: Vec<String>`（SQLite 幂等 `migrate_v5`）并保留 `to` 向后兼容；4 级语音路由保护显式点名不被 MiniRBT 覆盖。
+  - `speech_output`：`moss_tts_engine.py` 补齐 `GetCurrentProcess` / `GetProcessMemoryInfo` ctypes 句柄签名，新增逐次调用隔离的 `diag_out` 参数及懒加载线程防卡死预导入。
+
 ## 迁移与验收
 
 参见 [后台维护 API](后台维护任务.md)、[宿主接入](host-and-remote.md) 与 [隔离和回退](rust-integration.md)。在独立检出和合成数据上验证：Rust 工作区单元回归 477 项；原话三端端到端调试与实际 release 后端各 41 项；严格维护 HTTP 回归 3 项；宿主采集、交接、办公室、插件安装布局回归通过；前端 TypeScript 与生产构建通过。实际用户的宿主重连和正式数据迁移须另行检查。

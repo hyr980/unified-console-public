@@ -180,6 +180,16 @@ class TtsWorker:
         voice = r.get("voice") or {}
         if voice.get("fallback"):
             log("voice fallback: " + str(voice.get("reason") or ""))
+        gen_diag = r.get("genDiag") or []
+        # 2026-12-23（fish）：终止诊断一行日志（低开销）。stopReason=eos/max_frames/empty，
+        # frames/maxFrames/firstFrameMs/elapsedMs/avgFrameMs + 进程工作集前后值。
+        stop_reason = ",".join(str(g.get("stopReason")) for g in gen_diag) if gen_diag else "?"
+        log(
+            f"job={job} lane={lane} stop={stop_reason} frames={r.get('frames')} "
+            f"maxFrames={gen_diag[0].get('maxFrames') if gen_diag else None} "
+            f"elapsedMs={r.get('elapsedMs')} memMb={r.get('memStartMb')}->{r.get('memEndMb')} "
+            f"durMs={r.get('durationMs')}"
+        )
         return {
             **base,
             "ok": True,
@@ -190,6 +200,10 @@ class TtsWorker:
             "voice": voice,
             "lane": lane,
             "elapsedMs": int(round((time.time() - t0) * 1000)),
+            # 诊断字段（调用方不消费也不影响既有契约）
+            "genDiag": gen_diag,
+            "memStartMb": r.get("memStartMb"),
+            "memEndMb": r.get("memEndMb"),
         }, wav
 
 
