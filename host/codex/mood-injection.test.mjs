@@ -66,21 +66,25 @@ test('Codex hook emits per session on change, clears once, retries after transpo
     assert.equal(code, 0)
     return JSON.parse(out).hookSpecificOutput?.additionalContext || ''
   }
-  assert.equal(await invoke(), prefix + 'A')
+  // ⚠️ 2026-12-23：UserPromptSubmit 现在总会带一行当前会话 ID 提示（session 参数用），
+  //    所以原先「没变化就返回空串」的断言改为「没变化时只剩提示」。
+  const hintOf = (session) => `[Unified Console] 当前会话 ID=${session}；调 memory_search / memory_get 时把 session 参数填成这个 ID。`
+  const withHint = (session, text) => [text, hintOf(session)].filter(Boolean).join('\n\n')
+  assert.equal(await invoke(), withHint('s1', prefix + 'A'))
   ctx.set(agedA)
-  assert.equal(await invoke(), '')
-  assert.equal(await invoke('s2'), prefix + 'A')
+  assert.equal(await invoke(), withHint('s1', ''))
+  assert.equal(await invoke('s2'), withHint('s2', prefix + 'A'))
   ctx.set(null)
-  assert.equal(await invoke(), '')
+  assert.equal(await invoke(), withHint('s1', ''))
   ctx.set(a)
-  assert.equal(await invoke(), '')
+  assert.equal(await invoke(), withHint('s1', ''))
   ctx.set(b)
-  assert.equal(await invoke(), prefix + 'B')
+  assert.equal(await invoke(), withHint('s1', prefix + 'B'))
   ctx.set('')
-  assert.equal(await invoke(), MOOD_CLEARED)
-  assert.equal(await invoke(), '')
+  assert.equal(await invoke(), withHint('s1', MOOD_CLEARED))
+  assert.equal(await invoke(), withHint('s1', ''))
   ctx.set(b)
-  assert.equal(await invoke(), prefix + 'B')
+  assert.equal(await invoke(), withHint('s1', prefix + 'B'))
 })
 
 test('Antigravity emits at most once on overlapping invocations and across unchanged turns', async (t) => {

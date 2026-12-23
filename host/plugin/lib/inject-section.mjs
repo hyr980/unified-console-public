@@ -12,6 +12,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
+import { withSessionHint } from '../../../shared/session-hint.mjs'
 
 export function createInjectSection({
   ctx,
@@ -146,10 +147,13 @@ export function createInjectSection({
         const text = (j && j.ok && j.text) ? String(j.text) : ''
         const version = (j && j.ok && j.version) ? String(j.version) : ''
         if (!text) return
+        // 带着当前会话 ID 追加一行提示：MCP 拿不到会话，只能靠模型在
+        // memory_search / memory_get 调用里把 session 填上。
+        const hinted = withSessionHint(key, text)
         if (key) {
-          freezeInjection(key, text, version)
+          freezeInjection(key, hinted, version)
         } else {
-          injectBoot = text
+          injectBoot = hinted
           injectBootVersion = version
         }
       } catch (e) {
@@ -209,7 +213,7 @@ export function createInjectSection({
         }
         if (signal?.aborted) return presentation
         if (!injectFrozen.has(sid)) {
-          freezeInjection(sid, OPENING_FALLBACK, 'fallback-manual')
+          freezeInjection(sid, withSessionHint(sid, OPENING_FALLBACK), 'fallback-manual')
           warn('首轮记忆注入未就绪，本会话用固定手册入口继续：', sid)
         }
       }

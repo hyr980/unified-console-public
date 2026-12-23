@@ -4,6 +4,7 @@ import http from 'node:http'
 import { join } from 'node:path'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodText, renderMoodInjection, stableMoodText, MOOD_CLEARED } from '../../../shared/emotion.mjs'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
+import { withSessionHint } from '../../../shared/session-hint.mjs'
 import { collectAntigravityWorkspaces } from './workspaces.mjs'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
 import { nudgeSession } from './nudge.mjs'
@@ -296,7 +297,7 @@ export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch
       if (j?.ok !== true || typeof j.text !== 'string' || !j.text.trim()) {
         throw new Error('inject returned no opening')
       }
-      const text = j.text
+      const text = withSessionHint(sessionId, j.text)
       record = {
         agentId: cfg.agentId,
         sessionId,
@@ -316,7 +317,7 @@ export async function fetchAndFreezeSnapshot(cfg, sessionId, { fetchImpl = fetch
         timedOut: /abort|timeout/i.test(msg),
         error: msg,
         frozenAt: new Date().toISOString(),
-        text: OPENING_FALLBACK,
+        text: withSessionHint(sessionId, OPENING_FALLBACK),
       }
     }
 

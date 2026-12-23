@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection, MOOD_CLEARED } from '../../shared/emotion.mjs'
 import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
 import { promptReminder } from './lib/bili-auto.mjs'
+import { renderSessionHint } from '../../shared/session-hint.mjs'
 
 function resolveStateDir(cfg) {
   if (process.env.CONSOLE_CODEX_STATE_DIR) return process.env.CONSOLE_CODEX_STATE_DIR
@@ -130,7 +131,8 @@ async function handleHook(input) {
     const opening = prompt === '看交接（自动）'
       ? '按永久层内置「开场与协作规矩」接手：核对身份，查当前工作区竞争档与自己最新一条交接（跳过【作废】），读完后用当前会话 ID 接管办公室并只拉近期 10 条消息。'
       : ''
-    const additionalContext = [moodText, reminder, opening].filter(Boolean).join('\n\n')
+    const sessionHint = renderSessionHint(session)
+    const additionalContext = [moodText, reminder, opening, sessionHint].filter(Boolean).join('\n\n')
     if (!additionalContext) return {}
     return {
       hookSpecificOutput: {

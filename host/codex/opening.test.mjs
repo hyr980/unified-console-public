@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { OPENING_FALLBACK } from '../../shared/opening.mjs'
+import { withSessionHint } from '../../shared/session-hint.mjs'
 import { fetchAndFreezeSnapshot } from '../antigravity/lib/core.mjs'
 import { loadConfig as loadAntigravityConfig } from '../antigravity/lib/config.mjs'
 
@@ -48,16 +49,16 @@ test('Codex startup injects its own opening; resume/compaction do not fetch', as
   const port = server.address().port
   const input = { hook_event_name: 'SessionStart', source: 'startup', session_id: 'test-session' }
   assert.deepEqual((await invoke(input, port)).hookSpecificOutput, {
-    hookEventName: 'SessionStart', additionalContext: 'stub fixed opening',
+    hookEventName: 'SessionStart', additionalContext: withSessionHint('test-session', 'stub fixed opening'),
   })
   for (const source of ['resume', 'compact']) {
     assert.deepEqual(await invoke({ ...input, source }, port), {})
   }
   assert.equal(calls, 1)
   replyAgent = 'fish'
-  assert.equal((await invoke(input, port)).hookSpecificOutput.additionalContext, OPENING_FALLBACK)
+  assert.equal((await invoke(input, port)).hookSpecificOutput.additionalContext, withSessionHint('test-session', OPENING_FALLBACK))
   status = 503
-  assert.equal((await invoke(input, port)).hookSpecificOutput.additionalContext, OPENING_FALLBACK)
+  assert.equal((await invoke(input, port)).hookSpecificOutput.additionalContext, withSessionHint('test-session', OPENING_FALLBACK))
 })
 
 test('Antigravity uses one stable fallback after unavailable opening', async (t) => {
@@ -81,7 +82,7 @@ test('Antigravity uses one stable fallback after unavailable opening', async (t)
       })
     },
   })
-  assert.equal(first.text, OPENING_FALLBACK)
+  assert.equal(first.text, withSessionHint('stub-fallback', OPENING_FALLBACK))
   assert.equal(first.version, 'fallback-manual')
   const second = await fetchAndFreezeSnapshot(cfg, 'stub-fallback', {
     fetchImpl: async () => { assert.fail('frozen fallback should not refetch') },
