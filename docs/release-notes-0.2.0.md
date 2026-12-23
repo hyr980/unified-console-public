@@ -17,6 +17,9 @@
 
 - Codex、DSH、Antigravity 均接入 append-only 被动召回钩子（默认关闭，不改写系统提示词开头前缀），实际注入后通过 `/recall/unified/confirm` 记入冷却环；升级插件时保留已配置的 `unifiedRecallEnabled`。
 - 新增 `recall-host-settings.json` 与后端配置接口，支持在桌面端记忆库页直接切换各宿主被动召回开关，未单独覆写时明确显示「跟随宿主」状态。
+- **会话 ID 透传与热度记录（自 `0.1.7` 补录）**：
+  - `9471ba7`：三端注入文本带上当前会话 ID，提示记忆工具填写 `session` 参数。
+  - `f262bc0`：检索与读取时将 `session` 写入 `heat.last_seen_session`。
 
 ## 桌面端体验升级与应用内更新
 

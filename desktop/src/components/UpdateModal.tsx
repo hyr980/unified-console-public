@@ -86,7 +86,7 @@ export function UpdateModal({
                 {info?.hasUpdate ? `发现新版本 v${info.latestVersion}` : '版本更新'}
               </div>
               <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                当前 v{info?.currentVersion || '0.1.7'}
+                当前 v{info?.currentVersion || '0.2.0'}
                 {info?.hasUpdate ? ` → 最新 v${info.latestVersion}` : '（已是最新）'}
               </div>
             </div>
