@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import { usePresence } from '../hooks/usePresence';
 import {
   ArrowDown,
@@ -801,6 +801,36 @@ export function OfficePage({
   // 且没有 in-flight 标记，快速双击 Enter 会把同一条消息发两遍。
   const sendingRef = useRef(false);
   const [sending, setSending] = useState(false);
+  const [sendPulse, setSendPulse] = useState(false);
+  const sendPulseTimerRef = useRef<number | null>(null);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  // 输入框随字数/行数自适应撑高，不挤掉上方文字；超过最大高度后再开启内部滚动
+  const COMPOSER_MIN_HEIGHT = 24;
+  const COMPOSER_MAX_HEIGHT = 220;
+  useLayoutEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(Math.max(el.scrollHeight, COMPOSER_MIN_HEIGHT), COMPOSER_MAX_HEIGHT);
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > COMPOSER_MAX_HEIGHT ? 'auto' : 'hidden';
+  }, [draft, taskMode]);
+
+  useEffect(() => {
+    return () => {
+      if (sendPulseTimerRef.current != null) window.clearTimeout(sendPulseTimerRef.current);
+    };
+  }, []);
+
+  function scrollChatToBottom(behavior: ScrollBehavior = 'smooth') {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    atBottomRef.current = true;
+    setUnreadCount(0);
+  }
 
   async function handleSend() {
     if (sendingRef.current || taskHasNoAssignee) return;
@@ -809,13 +839,29 @@ export function OfficePage({
     if (!text && !cleanTitle && pendingImages.length === 0) return;
     const finalText = quoteMsg ? `> ${quoteMsg.sourceName}: ${quoteMsg.text.slice(0, 48)}\n${text}` : text;
     const imgs = pendingImages.length > 0 ? [...pendingImages] : undefined;
-    // 先留一份快照，失败时原样回填
+    // 先留一份快照，仅在真实发送失败且用户未继续输入新内容时原样回填
     const snapshot = { draft, taskTitle, quoteMsg, pendingImages, taskMode };
+
+    // 乐观立即清空输入 + 重置高度 + 触发发出动效 + 立刻沉底消息流（消除发送延迟与留字）
+    pendingOwnSendsRef.current = Math.min(3, pendingOwnSendsRef.current + 1);
+    setDraft('');
+    setTaskTitle('');
+    setTaskMode(false);
+    setPendingImages([]);
+    setQuoteMsg(null);
+    setRecipientMenuOpen(false);
+    setSendPulse(true);
+    if (sendPulseTimerRef.current != null) window.clearTimeout(sendPulseTimerRef.current);
+    sendPulseTimerRef.current = window.setTimeout(() => setSendPulse(false), 360);
+
+    scrollChatToBottom('smooth');
+    window.requestAnimationFrame(() => scrollChatToBottom('smooth'));
+
     sendingRef.current = true;
     setSending(true);
     try {
       let result: 'sent' | 'local' | 'failed' | void;
-      if (taskMode) {
+      if (snapshot.taskMode) {
         const resolvedTitle = cleanTitle || text.split('\n')[0].slice(0, 32) || '图片任务';
         result = await onSendMessage(
           finalText || resolvedTitle,
@@ -832,26 +878,19 @@ export function OfficePage({
         result = await onSendMessage(finalText, recipients, undefined, imgs);
       }
       if (result === 'failed') {
-        // 失败：把内容还回去，让用户能改一改再发，不丢字
-        setDraft(snapshot.draft);
-        setTaskTitle(snapshot.taskTitle);
-        setQuoteMsg(snapshot.quoteMsg);
-        setPendingImages(snapshot.pendingImages);
-        setTaskMode(snapshot.taskMode);
+        pendingOwnSendsRef.current = Math.max(0, pendingOwnSendsRef.current - 1);
+        // 失败：若用户还没接着打新字，把原内容完整还回去，不丢字
+        if (!draftRef.current.trim()) {
+          setDraft(snapshot.draft);
+          setTaskTitle(snapshot.taskTitle);
+          setQuoteMsg(snapshot.quoteMsg);
+          setPendingImages(snapshot.pendingImages);
+          setTaskMode(snapshot.taskMode);
+        }
         return;
       }
-      // 成功或「离线暂存」都算发出去了，清空输入
-      // ⚠️ 2026-12-09：登记「自己发了一条」，这样消息追加回来时强制落底，
-      // 不会被算成未读而停在上面看不到自己发的内容。
-      // 封顶 3：万一发送成功但消息一直没追加回来（后端丢消息），配额不会无限累积，
-      // 否则之后别人发的消息会被误当成「自己发的」而全部强拉到底。
-      pendingOwnSendsRef.current = Math.min(3, pendingOwnSendsRef.current + 1);
-      setDraft('');
-      setTaskTitle('');
-      setTaskMode(false);
-      setPendingImages([]);
-      setQuoteMsg(null);
-      setRecipientMenuOpen(false);
+      // 后端确认后再次确保消息流在底部
+      window.requestAnimationFrame(() => scrollChatToBottom('smooth'));
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -1518,7 +1557,7 @@ export function OfficePage({
         }}
       >
         <div
-          className={entered ? 'glass-island enter-bottom' : 'glass-island'}
+          className={`${entered ? 'glass-island enter-bottom' : 'glass-island'} office-composer-island${sendPulse ? ' is-send-pulse' : ''}`}
           onDragOver={(e) => {
             e.preventDefault();
             if (!composerDragOver) setComposerDragOver(true);
@@ -1535,7 +1574,6 @@ export function OfficePage({
             opacity: entered ? 1 : 0,
             borderColor: composerDragOver ? 'var(--accent-blue)' : undefined,
             boxShadow: composerDragOver ? '0 0 24px rgba(159,202,255,0.22)' : undefined,
-            transition: 'border-color 0.2s ease, box-shadow 0.2s ease',
           }}
         >
         {pendingImages.length > 0 && (
@@ -1543,6 +1581,7 @@ export function OfficePage({
             {pendingImages.map((img, idx) => (
               <div
                 key={`${img.path}-${idx}`}
+                className="office-image-thumb"
                 style={{
                   position: 'relative',
                   width: 58,
@@ -1634,6 +1673,7 @@ export function OfficePage({
                   派发任务
                 </span>
                 <input
+                  className="office-composer-input"
                   value={taskTitle}
                   onChange={(e) => setTaskTitle(e.target.value)}
                   placeholder="任务标题（留空则自动取下方首行）…"
@@ -1707,6 +1747,7 @@ export function OfficePage({
 
         <textarea
           ref={composerRef}
+          className="office-composer-textarea"
           rows={1}
           value={draft}
           aria-label={taskMode ? '任务说明' : '消息内容'}
@@ -1717,7 +1758,7 @@ export function OfficePage({
             if (val.endsWith('@')) setRecipientMenuOpen(true);
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void handleSend();
             }
@@ -1731,7 +1772,9 @@ export function OfficePage({
             color: 'var(--text-primary)',
             fontSize: 14,
             lineHeight: 1.55,
-            maxHeight: 112,
+            minHeight: 24,
+            maxHeight: 220,
+            overflowY: 'hidden',
           }}
         />
 
@@ -1801,7 +1844,7 @@ export function OfficePage({
 
           <button
             type="button"
-            className="composer-chip"
+            className={`composer-chip office-send-btn${sendPulse ? ' is-launching' : ''}`}
             onClick={() => void handleSend()}
             disabled={sending || taskHasNoAssignee || (!draft.trim() && !taskTitle.trim() && pendingImages.length === 0)}
             aria-label={taskMode ? '派发任务' : '发送消息'}

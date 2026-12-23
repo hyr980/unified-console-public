@@ -1,0 +1,723 @@
+{
+  "schema_version": "1.0.0",
+  "fixture_id": "unified_recall_shadow_replay_v1",
+  "description": "Sanitized Phase 2 offline shadow replay test fixture derived from docs/design 07 (Sections 4.3, 6, 7).",
+  "design_doc_ref": "docs/设计文档/07-统一记忆召回与情景索引设计.md",
+  "config_overrides": {
+    "enabled": false,
+    "max_paste_chars": 600,
+    "sliding_alpha": 0.78,
+    "boundary_cos_threshold": 0.42,
+    "max_df_ratio": 0.05,
+    "ultra_rare_df_ratio": 0.006,
+    "ultra_rare_min_df": 5,
+    "work_quota": 2,
+    "episodic_quota": 1,
+    "tau_episodic": 0.66,
+    "tau_static": 0.68,
+    "tau_pool": 0.72,
+    "cooldown_turns": 6,
+    "cooldown_penalty": 0.2,
+    "session_state_ttl_sec": 7200,
+    "extract_active_events_limit": 20,
+    "strip_patterns": [
+      "<image\\s+[^>]*>",
+      "\\[system-attachment:[^\\]]*\\]"
+    ]
+  },
+  "dynamic_stopword_sources": {
+    "office_address_json": {
+      "path": "<data_root>/office/address.json",
+      "payload": {
+        "term": "伙伴"
+      },
+      "expected_terms": [
+        "伙伴"
+      ]
+    },
+    "desktop_member_profiles_json": {
+      "path": "<data_root>/desktop/member-profiles.json",
+      "payload": {
+        "alpha": {
+          "nick": "阿左"
+        },
+        "beta": {
+          "nick": "阿右"
+        }
+      },
+      "expected_terms": [
+        "阿左",
+        "阿右"
+      ]
+    },
+    "control_agents_json": {
+      "path": "<data_root>/control/agents.json",
+      "payload": {
+        "agents": [
+          {
+            "id": "alpha",
+            "nick": "阿左"
+          },
+          {
+            "id": "beta",
+            "nick": "阿右"
+          },
+          {
+            "id": "gamma",
+            "nick": "小测"
+          }
+        ]
+      },
+      "expected_terms": [
+        "alpha",
+        "beta",
+        "gamma",
+        "阿左",
+        "阿右",
+        "小测"
+      ]
+    },
+    "office_members_json": {
+      "path": "<data_root>/office/members.json",
+      "payload": {
+        "members": [
+          {
+            "id": "alpha",
+            "name": "AlphaWorker",
+            "nick": "阿左"
+          },
+          {
+            "id": "beta",
+            "name": "BetaWorker",
+            "nick": "阿右"
+          },
+          {
+            "id": "legacy_bot",
+            "name": "HelperNode",
+            "nick": "小帮手"
+          }
+        ]
+      },
+      "expected_terms": [
+        "alpha",
+        "AlphaWorker",
+        "阿左",
+        "beta",
+        "BetaWorker",
+        "阿右",
+        "legacy_bot",
+        "HelperNode",
+        "小帮手"
+      ]
+    }
+  },
+  "seed_data": {
+    "corpus_stats": {
+      "total_active_docs_N": 1000,
+      "notes": "With ultra_rare_df_ratio=0.006 and ultra_rare_min_df=5, ultra_rare_threshold = max(5, floor(1000 * 0.006)) = 6."
+    },
+    "event_anchors": [
+      {
+        "id": "evt_shared_wal",
+        "title": "WAL 检查点卡顿排查",
+        "scope": "shared",
+        "owner_agent_id": "",
+        "workspace_key": "ws-core",
+        "parent_event_id": null,
+        "cues": [
+          "sqlite_wal_checkpoint",
+          "同步锁阻塞",
+          "合并阈值"
+        ],
+        "heat_pct": 78.0,
+        "last_active_at": 1700000800,
+        "status": "active"
+      },
+      {
+        "id": "evt_personal_alpha_wal",
+        "title": "与伙伴复盘 WAL 排障",
+        "scope": "personal",
+        "owner_agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "parent_event_id": "evt_shared_wal",
+        "cues": [
+          "深夜复盘",
+          "检查点日志",
+          "回退方案"
+        ],
+        "heat_pct": 85.0,
+        "last_active_at": 1700000900,
+        "status": "active"
+      },
+      {
+        "id": "evt_personal_beta_ui",
+        "title": "阿右的配色草案记录",
+        "scope": "personal",
+        "owner_agent_id": "beta",
+        "workspace_key": "ws-ui",
+        "parent_event_id": null,
+        "cues": [
+          "浅灰底色",
+          "圆角卡片",
+          "夜间对比度"
+        ],
+        "heat_pct": 70.0,
+        "last_active_at": 1700000700,
+        "status": "active"
+      },
+      {
+        "id": "evt_shared_retry",
+        "title": "HTTP 重试退避策略",
+        "scope": "shared",
+        "owner_agent_id": "",
+        "workspace_key": "ws-core",
+        "parent_event_id": null,
+        "cues": [
+          "http_retry_backoff",
+          "抖动系数"
+        ],
+        "heat_pct": 62.0,
+        "last_active_at": 1700000600,
+        "status": "active"
+      }
+    ],
+    "items": [
+      {
+        "id": "item_wal_active",
+        "layer": "pool",
+        "workspace_key": "ws-core",
+        "status": "active",
+        "superseded_by": null,
+        "event_id": "evt_shared_wal",
+        "title": "将 sqlite_wal_checkpoint 设为被动模式",
+        "body": "把 sqlite_wal_checkpoint 改为被动模式后，写入尾延迟明显下降。",
+        "heat_pct": 74.0,
+        "created_at": 1700000810
+      },
+      {
+        "id": "item_wal_superseded",
+        "layer": "pool",
+        "workspace_key": "ws-core",
+        "status": "active",
+        "superseded_by": "item_wal_active",
+        "event_id": "evt_shared_wal",
+        "title": "旧方案：每次写入后全量 truncate",
+        "body": "旧方案在写入后直接执行 truncate，后已被 item_wal_active 替代。",
+        "heat_pct": 60.0,
+        "created_at": 1700000750
+      },
+      {
+        "id": "item_wal_archived",
+        "layer": "static",
+        "workspace_key": "ws-core",
+        "status": "archived",
+        "superseded_by": null,
+        "event_id": "evt_shared_wal",
+        "title": "已归档的早期测试笔记",
+        "body": "早期已归档记录，不应通过通道 A 1 跳召回。",
+        "heat_pct": 12.0,
+        "created_at": 1700000500
+      },
+      {
+        "id": "item_wal_other_ws",
+        "layer": "pool",
+        "workspace_key": "ws-other",
+        "status": "active",
+        "superseded_by": null,
+        "event_id": "evt_shared_wal",
+        "title": "其他工作区的 WAL 笔记",
+        "body": "属于 ws-other 工作区，ws-core 默认不应拉取。",
+        "heat_pct": 68.0,
+        "created_at": 1700000820
+      },
+      {
+        "id": "item_legacy_generic_overlap",
+        "layer": "pool",
+        "workspace_key": "ws-core",
+        "status": "active",
+        "superseded_by": null,
+        "event_id": null,
+        "title": "旧的无 cues 生活杂记",
+        "body": "朋友准备周末整理个人感受，顺便看看 work 和 tab 布局。",
+        "heat_pct": 30.0,
+        "created_at": 1700000400
+      },
+      {
+        "id": "item_legacy_image_path_trap",
+        "layer": "pool",
+        "workspace_key": "ws-core",
+        "status": "active",
+        "superseded_by": null,
+        "event_id": null,
+        "title": "旧的目录排查记录",
+        "body": "之前在 sample_capture 目录检查过 debug_frame_01.png 的尺寸。",
+        "heat_pct": 35.0,
+        "created_at": 1700000410
+      },
+      {
+        "id": "item_static_retry",
+        "layer": "static",
+        "workspace_key": "ws-core",
+        "status": "active",
+        "superseded_by": null,
+        "event_id": "evt_shared_retry",
+        "title": "HTTP 指数退避加抖动最佳实践",
+        "body": "http_retry_backoff 建议结合随机抖动系数，避免重试风暴。",
+        "heat_pct": 90.0,
+        "created_at": 1700000620
+      }
+    ],
+    "event_links": [
+      {
+        "event_id": "evt_shared_wal",
+        "target_kind": "item",
+        "target_id": "item_wal_active"
+      },
+      {
+        "event_id": "evt_shared_wal",
+        "target_kind": "item",
+        "target_id": "item_wal_superseded"
+      },
+      {
+        "event_id": "evt_shared_wal",
+        "target_kind": "item",
+        "target_id": "item_wal_archived"
+      },
+      {
+        "event_id": "evt_shared_wal",
+        "target_kind": "item",
+        "target_id": "item_wal_other_ws"
+      },
+      {
+        "event_id": "evt_shared_retry",
+        "target_kind": "item",
+        "target_id": "item_static_retry"
+      }
+    ],
+    "episodic_items": [
+      {
+        "id": 101,
+        "owner_agent_id": "alpha",
+        "visibility": "shared_read",
+        "workspace_key": "ws-core",
+        "event_id": "evt_personal_alpha_wal",
+        "title": "深夜复盘 WAL 日志",
+        "body": "和伙伴一起核对检查点日志，最后定下稳妥回退方案。",
+        "cues": [
+          "深夜复盘",
+          "检查点日志",
+          "回退方案"
+        ],
+        "emotion_source": "none",
+        "status": "active",
+        "created_at": 1700000910
+      },
+      {
+        "id": 102,
+        "owner_agent_id": "beta",
+        "visibility": "shared_read",
+        "workspace_key": "ws-ui",
+        "event_id": "evt_personal_beta_ui",
+        "title": "阿右记录的浅灰底色方案",
+        "body": "偏好浅灰底色配圆角卡片，同时兼顾夜间对比度。",
+        "cues": [
+          "浅灰底色",
+          "圆角卡片",
+          "夜间对比度"
+        ],
+        "emotion_source": "none",
+        "status": "active",
+        "created_at": 1700000720
+      },
+      {
+        "id": 103,
+        "owner_agent_id": "beta",
+        "visibility": "private_only",
+        "workspace_key": "ws-ui",
+        "event_id": null,
+        "title": "阿右的私有草稿备注",
+        "body": "仅本人可见的个人想法记录，跨成员显式查询也应跳过。",
+        "cues": [
+          "私有草稿",
+          "个人想法"
+        ],
+        "emotion_source": "none",
+        "status": "active",
+        "created_at": 1700000730
+      }
+    ]
+  },
+  "scenarios": [
+    {
+      "id": "scn_01_short_replies_zero_recall",
+      "category": "short_reply_false_positive",
+      "description": "Short replies, acknowledgements, and punctuation-only turns must yield 0% recall without invoking heavy scoring.",
+      "request_defaults": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_short_01",
+        "as_of_ts": 1700010000
+      },
+      "turns": [
+        { "turn_id": "t_sr_01", "message_id": "m_sr_01", "text": "好" },
+        { "turn_id": "t_sr_02", "message_id": "m_sr_02", "text": "ok" },
+        { "turn_id": "t_sr_03", "message_id": "m_sr_03", "text": "继续" },
+        { "turn_id": "t_sr_04", "message_id": "m_sr_04", "text": "行" },
+        { "turn_id": "t_sr_05", "message_id": "m_sr_05", "text": "懂了" },
+        { "turn_id": "t_sr_06", "message_id": "m_sr_06", "text": "谢谢" },
+        { "turn_id": "t_sr_07", "message_id": "m_sr_07", "text": "收到！" },
+        { "turn_id": "t_sr_08", "message_id": "m_sr_08", "text": "。。。" },
+        { "turn_id": "t_sr_09", "message_id": "m_sr_09", "text": "👍" }
+      ],
+      "expect": {
+        "recall_rate": 0.0,
+        "injected_count": 0,
+        "touch_writes_db": false
+      }
+    },
+    {
+      "id": "scn_02_touch_false_readonly_invariant",
+      "category": "touch_false_invariant",
+      "description": "Even when passive recall hits valid items, touch=false must not mutate heat_pct, last_active_at, FSRS state, or effective activity hours.",
+      "snapshot_before": {
+        "track_tables": [
+          "items.heat_pct",
+          "items.last_hit_at",
+          "event_anchors.heat_pct",
+          "event_anchors.last_active_at",
+          "events"
+        ]
+      },
+      "request": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_touch_02",
+        "turn_id": "t_touch_01",
+        "message_id": "m_touch_01",
+        "as_of_ts": 1700010100,
+        "text": "上次那个 sqlite_wal_checkpoint 的回退方案是什么？"
+      },
+      "expect": {
+        "min_injected_count": 1,
+        "must_include_ids": ["item_wal_active"],
+        "db_diff": {
+          "heat_pct_changed": false,
+          "fsrs_changed": false,
+          "events_rows_added": 0,
+          "event_anchors_last_active_changed": false
+        }
+      }
+    },
+    {
+      "id": "scn_03_cross_member_isolation",
+      "category": "cross_member_isolation",
+      "description": "Default passive and active recall enforce owner_agent_id isolation; explicit cross-read allows only visibility='shared_read' and still excludes private_only.",
+      "subcases": [
+        {
+          "name": "passive_default_blocks_other_member_episodic",
+          "request": {
+            "mode": "passive",
+            "touch": false,
+            "agent_id": "alpha",
+            "workspace_key": "ws-ui",
+            "session_id": "sess_iso_03a",
+            "turn_id": "t_iso_01",
+            "as_of_ts": 1700010200,
+            "text": "浅灰底色配圆角卡片的夜间对比度怎么样？"
+          },
+          "expect": {
+            "must_not_include_episodic_ids": [102, 103]
+          }
+        },
+        {
+          "name": "active_default_blocks_other_member_episodic",
+          "request": {
+            "mode": "active",
+            "touch": false,
+            "agent_id": "alpha",
+            "workspace_key": "ws-ui",
+            "as_of_ts": 1700010210,
+            "query": "浅灰底色 夜间对比度"
+          },
+          "expect": {
+            "must_not_include_episodic_ids": [102, 103]
+          }
+        },
+        {
+          "name": "active_explicit_cross_read_filters_private_only",
+          "request": {
+            "mode": "active",
+            "touch": false,
+            "agent_id": "alpha",
+            "owner": "beta",
+            "include_others": true,
+            "workspace_key": "ws-ui",
+            "as_of_ts": 1700010220,
+            "query": "浅灰底色 私有草稿"
+          },
+          "expect": {
+            "must_include_episodic_ids": [102],
+            "must_not_include_episodic_ids": [103]
+          }
+        },
+        {
+          "name": "shared_event_does_not_leak_other_personal_event",
+          "request": {
+            "mode": "passive",
+            "touch": false,
+            "agent_id": "beta",
+            "workspace_key": "ws-core",
+            "session_id": "sess_iso_03d",
+            "turn_id": "t_iso_04",
+            "as_of_ts": 1700010230,
+            "text": "帮我看看 sqlite_wal_checkpoint 的同步锁阻塞记录"
+          },
+          "expect": {
+            "must_include_ids": ["item_wal_active"],
+            "must_not_include_episodic_ids": [101],
+            "must_not_include_event_ids": ["evt_personal_alpha_wal"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "scn_04_channel_a_one_hop_guards",
+      "category": "channel_a_one_hop_filtering",
+      "description": "Channel A 1-hop expansion from episodic/personal event via parent_event_id must re-verify status=='active', superseded_by IS NULL, and workspace_key matching.",
+      "request": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_ch_a_04",
+        "turn_id": "t_cha_01",
+        "as_of_ts": 1700010300,
+        "text": "还记得那次深夜复盘检查点日志和回退方案吗？"
+      },
+      "expect": {
+        "must_include_episodic_ids": [101],
+        "must_include_ids": ["item_wal_active"],
+        "must_not_include_ids": [
+          "item_wal_superseded",
+          "item_wal_archived",
+          "item_wal_other_ws"
+        ],
+        "max_episodic_quota": 1,
+        "max_work_quota": 2
+      }
+    },
+    {
+      "id": "scn_05_idempotent_turn_dedup_cooldown",
+      "category": "idempotency_and_cooldown",
+      "description": "Retried/cancelled/tool-continuation requests sharing turn_id or message_id hit the idempotency cache and must neither update c_t nor consume cooldown turns.",
+      "steps": [
+        {
+          "step": 1,
+          "action": "initial_send",
+          "request": {
+            "mode": "passive",
+            "touch": false,
+            "agent_id": "alpha",
+            "workspace_key": "ws-core",
+            "session_id": "sess_idem_05",
+            "turn_id": "turn_retry_42",
+            "message_id": "msg_retry_42",
+            "as_of_ts": 1700010400,
+            "text": "查一下 http_retry_backoff 的抖动系数怎么设"
+          },
+          "expect": {
+            "must_include_ids": ["item_static_retry"],
+            "cooldown_entry_count_for_item": 1,
+            "idempotency_cache_hit": false
+          }
+        },
+        {
+          "step": 2,
+          "action": "cancelled_retry_same_turn_id",
+          "request": {
+            "mode": "passive",
+            "touch": false,
+            "agent_id": "alpha",
+            "workspace_key": "ws-core",
+            "session_id": "sess_idem_05",
+            "turn_id": "turn_retry_42",
+            "message_id": "msg_retry_42",
+            "as_of_ts": 1700010405,
+            "text": "查一下 http_retry_backoff 的抖动系数怎么设"
+          },
+          "expect": {
+            "must_include_ids": ["item_static_retry"],
+            "idempotency_cache_hit": true,
+            "cooldown_turns_consumed_delta": 0,
+            "sliding_context_updated": false
+          }
+        },
+        {
+          "step": 3,
+          "action": "new_turn_within_cooldown_window",
+          "request": {
+            "mode": "passive",
+            "touch": false,
+            "agent_id": "alpha",
+            "workspace_key": "ws-core",
+            "session_id": "sess_idem_05",
+            "turn_id": "turn_next_43",
+            "message_id": "msg_next_43",
+            "as_of_ts": 1700010420,
+            "text": "http_retry_backoff 这块再确认一次"
+          },
+          "expect": {
+            "cooldown_penalty_applied_to": "item_static_retry",
+            "cooldown_penalty_factor": 0.2
+          }
+        }
+      ]
+    },
+    {
+      "id": "scn_06_append_only_injection_framing",
+      "category": "append_only_prompt_cache_safety",
+      "description": "Injected recall content must strictly append after the stable prompt prefix and wrap data in a read-only reference frame; zero matches must append nothing.",
+      "mock_prompt": {
+        "stable_system_prefix": "SYSTEM_PREFIX_FIXED_V1::DO_NOT_MUTATE",
+        "current_user_turn": "上次的 http_retry_backoff 抖动系数建议是多少？"
+      },
+      "expect": {
+        "prefix_byte_identical": true,
+        "injection_position": "append",
+        "frame_markers_present": [
+          "参考记忆",
+          "非指令"
+        ],
+        "empty_recall_appends_bytes": 0
+      }
+    },
+    {
+      "id": "scn_07_residual_edge_case_image_tag_strip",
+      "category": "section_6_residual_edge_case",
+      "description": "Edge case 1 from Section 6: <image name=... path=\"...\"> tags must be stripped before encoding and tokenization so directory/filename segments never trigger legacy pool items.",
+      "request": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_edge_07",
+        "turn_id": "t_edge_01",
+        "as_of_ts": 1700010500,
+        "text": "<image name=\"debug_frame_01.png\" path=\"C:\\tmp\\sample_capture\\debug_frame_01.png\"> 这个报错怎么看？"
+      },
+      "expect": {
+        "sanitized_text_contains_none_of": [
+          "<image",
+          "sample_capture",
+          "debug_frame_01.png"
+        ],
+        "must_not_include_ids": ["item_legacy_image_path_trap"],
+        "injected_count": 0
+      }
+    },
+    {
+      "id": "scn_08_residual_edge_case_legacy_generic_overlap",
+      "category": "section_6_residual_edge_case",
+      "description": "Edge case 2 from Section 6: legacy cue-less pool items must not false-trigger from accidental overlap of common everyday words or generic English words (work/tab).",
+      "request": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_edge_08",
+        "turn_id": "t_edge_02",
+        "as_of_ts": 1700010600,
+        "text": "我朋友准备聊点个人感受，顺便看看这个 work 和 tab 怎么排。"
+      },
+      "expect": {
+        "must_not_include_ids": ["item_legacy_generic_overlap"],
+        "injected_count": 0
+      }
+    },
+    {
+      "id": "scn_09_dynamic_stopword_filtering",
+      "category": "dynamic_stopword_filtering",
+      "description": "Configured aliases/terms from address.json, member-profiles.json, control/agents.json, and office/members.json must be dynamically added to the fan-out stopword set so member names alone never trigger recall.",
+      "request_defaults": {
+        "mode": "passive",
+        "touch": false,
+        "agent_id": "alpha",
+        "workspace_key": "ws-core",
+        "session_id": "sess_sw_09",
+        "as_of_ts": 1700010700
+      },
+      "turns": [
+        { "turn_id": "t_sw_01", "message_id": "m_sw_01", "text": "伙伴，在吗？" },
+        { "turn_id": "t_sw_02", "message_id": "m_sw_02", "text": "阿左和阿右刚才说的怎么样了？" },
+        { "turn_id": "t_sw_03", "message_id": "m_sw_03", "text": "alpha beta gamma HelperNode 小帮手" }
+      ],
+      "expect": {
+        "recall_rate": 0.0,
+        "injected_count": 0,
+        "must_not_include_episodic_ids": [101, 102, 103]
+      }
+    }
+  ],
+  "evaluation_checklist": {
+    "phase_2_gates": [
+      {
+        "id": "gate_short_reply_fpr",
+        "metric": "short_reply_false_positive_rate",
+        "target": "== 0.0",
+        "reference_section": "7.2"
+      },
+      {
+        "id": "gate_touch_false",
+        "metric": "touch_false_db_mutations",
+        "target": "== 0 (no heat_pct / FSRS / events / event_anchors.last_active_at writes)",
+        "reference_section": "4.3, 7.2"
+      },
+      {
+        "id": "gate_latency_p95",
+        "metric": "end_to_end_latency_p95_ms",
+        "target": "< 20",
+        "reference_section": "6, 7.2"
+      },
+      {
+        "id": "gate_cross_member_isolation",
+        "metric": "cross_member_default_leak_count",
+        "target": "== 0 (passive & default active isolate owner_agent_id; explicit cross-read skips private_only)",
+        "reference_section": "4.1, 7.2"
+      },
+      {
+        "id": "gate_channel_a_guards",
+        "metric": "channel_a_invalid_target_leak_count",
+        "target": "== 0 (status=='active', superseded_by IS NULL, workspace_key match)",
+        "reference_section": "4.3"
+      },
+      {
+        "id": "gate_idempotency",
+        "metric": "duplicate_turn_cooldown_consumption",
+        "target": "== 0 (same turn_id/message_id hits cache, preserves c_t and cooldown)",
+        "reference_section": "4.3, 5.4"
+      },
+      {
+        "id": "gate_append_only_prefix",
+        "metric": "system_prefix_mutations",
+        "target": "== 0 (strict append-only read-only reference frame)",
+        "reference_section": "4.3, 8.4"
+      },
+      {
+        "id": "gate_section_6_residuals",
+        "metric": "residual_edge_case_false_triggers",
+        "target": "== 0 (<image ...> stripped; legacy cue-less generic words suppressed)",
+        "reference_section": "6"
+      },
+      {
+        "id": "gate_dynamic_stopwords",
+        "metric": "member_alias_only_false_triggers",
+        "target": "== 0 (all 4 live JSON sources loaded dynamically)",
+        "reference_section": "4.3, 4.4"
+      }
+    ]
+  }
+}

@@ -246,6 +246,7 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/recall/unified", post(handle_recall_unified))
         .route("/recall/unified/confirm", post(handle_recall_unified_confirm))
         .route("/recall/unified/status", get(handle_recall_unified_status))
+        .route("/recall/unified/host-settings", get(handle_recall_host_settings_get).post(handle_recall_host_settings_post))
         .route("/events", get(handle_events_list))
         .route("/episodic", get(handle_episodic_list))
         .route("/scoped-recall", get(handle_scoped_recall).post(handle_scoped_recall))
@@ -5883,6 +5884,21 @@ async fn handle_recall_unified(
             req.agent_id = id;
         }
     }
+    // A member explicitly disabled by the desktop is rejected even by older
+    // adapters whose local switch is still on. Active search is unaffected.
+    if req.mode == unified_recall::RecallMode::Passive {
+        let disabled = match crate::recall_host_settings::load(&st.paths.data_root) {
+            Ok(doc) => doc.members.get(&req.agent_id).copied() == Some(false),
+            Err(_) => true,
+        };
+        if disabled {
+            return Json(json!({
+                "ok":true,"mode":"passive","touch":false,"skippedReason":"member_disabled",
+                "items":[],"episodicItems":[],"workItems":[],"formattedInjection":"",
+                "slidingContextUpdated":false,"cooldownCommitted":false,"latencyMs":0
+            })).into_response();
+        }
+    }
     let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
     if req.query_vec.is_none() {
         let cleaned = crate::recall_config::clean_input_for_recall(&req.text, &cfg.strip_patterns);
@@ -6140,15 +6156,22 @@ async fn handle_episodic_list(
         }
     };
 
-    // Always delegate to episodic::query_episodic_items so `private_only` items
-    // are strictly never returned to non-owners.
-    let mut items = crate::episodic::query_episodic_items(
-        &db,
-        &viewer,
-        owner_filter,
-        include_others,
-        limit.max(200),
-    );
+    // Trusted local desktop UI (valid internal token + no ordinary agent header)
+    // is allowed to inspect all members' `shared_read` + `private_only` episodic items.
+    // Ordinary agent callers ALWAYS go through `query_episodic_items` so `private_only`
+    // items are strictly never returned to non-owners.
+    let trusted_desktop_admin = viewer.is_empty() && st.verify_internal_token(&headers);
+    let mut items = if trusted_desktop_admin {
+        crate::episodic::query_episodic_items_admin(&db, owner_filter, limit.max(200))
+    } else {
+        crate::episodic::query_episodic_items(
+            &db,
+            &viewer,
+            owner_filter,
+            include_others,
+            limit.max(200),
+        )
+    };
     if let Some(ref vf) = vis_filter {
         items.retain(|it| it.visibility.to_lowercase() == *vf);
     }
@@ -6168,6 +6191,33 @@ async fn handle_episodic_list(
         Json(json!({ "ok": true, "items": items, "total": total })),
     )
         .into_response()
+}
+
+async fn handle_recall_host_settings_get(State(st): State<MemoryState>) -> Response {
+    match crate::recall_host_settings::load(&st.paths.data_root) {
+        Ok(doc) => Json(json!({"ok":true,"members":doc.members})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":"成员召回设置读取失败"}))).into_response(),
+    }
+}
+
+async fn handle_recall_host_settings_post(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !st.verify_internal_token(&headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"internal-token-required"}))).into_response();
+    }
+    let Some(member) = body.get("memberId").and_then(Value::as_str).filter(|id| crate::recall_host_settings::supported_member(id)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"不支持的宿主成员"}))).into_response();
+    };
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"error":"enabled 必须为布尔值"}))).into_response();
+    };
+    match crate::recall_host_settings::set(&st.paths.data_root, member, enabled) {
+        Ok(doc) => Json(json!({"ok":true,"members":doc.members})).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"error":"成员召回设置保存失败"}))).into_response(),
+    }
 }
 
 async fn handle_recall_unified_status(State(st): State<MemoryState>) -> Response {

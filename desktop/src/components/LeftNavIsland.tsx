@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Box,
   BrainCircuit,
   ExternalLink,
@@ -40,6 +41,9 @@ interface LeftNavIslandProps {
   onStopService?: (id: ServiceId) => void;
   onEnsureAllServices: () => void;
   onStopAllServices: () => void;
+  updateAvailable?: boolean;
+  updateVersion?: string;
+  onOpenUpdate?: () => void;
 }
 
 const STATUS_CLASSES: Record<ServiceStatusItem['phase'], string> = {
@@ -82,6 +86,9 @@ export function LeftNavIsland({
   onStopService,
   onEnsureAllServices,
   onStopAllServices,
+  updateAvailable = false,
+  updateVersion,
+  onOpenUpdate,
 }: LeftNavIslandProps) {
   const [statusOpen, setStatusOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -287,22 +294,40 @@ export function LeftNavIsland({
           )}
         </button>
 
-        <button
-          className={`nav-item-btn ${activePage === 'settings' ? 'active' : ''}`}
-          onClick={() => onSelectPage('settings')}
-          title={collapsed ? '设置' : undefined}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: collapsed ? 'center' : 'flex-start',
-            gap: 10,
-            padding: collapsed ? '10px 0' : '10px 12px',
-            borderRadius: 'var(--radius-control)',
-          }}
-        >
-          <Settings size={16} strokeWidth={1.8} />
-          {!collapsed && <span>设置</span>}
-        </button>
+        <div className={`sidebar-settings-row${collapsed ? ' collapsed' : ''}`}>
+          <button
+            className={`nav-item-btn ${activePage === 'settings' ? 'active' : ''}`}
+            onClick={() => onSelectPage('settings')}
+            title={collapsed ? '设置' : undefined}
+            style={{
+              flex: collapsed ? undefined : 1,
+              minWidth: 0,
+              width: collapsed ? '100%' : undefined,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: collapsed ? 'center' : 'flex-start',
+              gap: 10,
+              padding: collapsed ? '10px 0' : '10px 12px',
+              borderRadius: 'var(--radius-control)',
+            }}
+          >
+            <Settings size={16} strokeWidth={1.8} style={{ flexShrink: 0 }} />
+            {!collapsed && <span>设置</span>}
+          </button>
+
+          {updateAvailable && onOpenUpdate && (
+            <button
+              type="button"
+              className={`sidebar-update-pill${collapsed ? ' collapsed' : ''}`}
+              onClick={onOpenUpdate}
+              title={updateVersion ? `发现新版本 v${updateVersion}，点击查看更新` : '发现新版本，点击查看更新'}
+              aria-label={updateVersion ? `发现新版本 v${updateVersion}` : '发现新版本'}
+            >
+              <ArrowUpCircle size={13} strokeWidth={2.2} />
+              {!collapsed && <span>更新</span>}
+            </button>
+          )}
+        </div>
 
         <button
           type="button"

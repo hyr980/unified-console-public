@@ -4,6 +4,7 @@ import os from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { normalizeAgentId } from '../../../shared/identity.mjs'
+import { memberRecallEnabled } from '../../../shared/recall-host-settings.mjs'
 // ⚠️ hostproof 那组端口的**正本在 shared/hostproof-ports.mjs**（跟 tools/hostproof.mjs 同一处），
 //    这里只引用、不再抄字面量 —— 抄一份就会出现"hostproof 换了端口、插件还连旧地址"。
 import { HOSTPROOF_PORTS } from '../../../shared/hostproof-ports.mjs'
@@ -65,6 +66,8 @@ export const DEFAULTS = {
   conversationsDir: '',
   // 2026-12-23 对话记忆升级：原生 transcript_full.jsonl 增量白名单采集开关（默认关）
   transcriptIngestEnabled: false,
+  // 2026-12-23 Phase 3C 统一记忆被动召回开关（默认关，需 CONSOLE_UNIFIED_RECALL=1|true 或 config.json 显式开启）
+  unifiedRecallEnabled: false,
 }
 
 export function normalizeDataRoot(p) {
@@ -196,6 +199,7 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoSwitch: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_SWITCH, boolOr(merged.biliAutoSwitch, DEFAULTS.biliAutoSwitch)),
     conversationsDir: String(env.CONSOLE_ANTIGRAVITY_CONVERSATIONS_DIR ?? merged.conversationsDir ?? DEFAULTS.conversationsDir),
     transcriptIngestEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_INGEST, boolOr(merged.transcriptIngestEnabled, DEFAULTS.transcriptIngestEnabled)),
+    unifiedRecallEnabled: memberRecallEnabled(dataRoot, agentId, boolOr(env.CONSOLE_UNIFIED_RECALL, boolOr(merged.unifiedRecallEnabled, DEFAULTS.unifiedRecallEnabled))),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',
   }
 }

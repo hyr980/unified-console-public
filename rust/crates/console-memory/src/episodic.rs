@@ -656,6 +656,70 @@ pub fn query_episodic_items(
     .unwrap_or_default()
 }
 
+/// Trusted local desktop (internal-token admin) query: returns both `shared_read`
+/// and `private_only` episodic items, optionally filtered by `owner_filter`.
+/// Never expose this path to ordinary agent callers.
+pub fn query_episodic_items_admin(
+    db: &Connection,
+    owner_filter: Option<&str>,
+    limit: usize,
+) -> Vec<EpisodicItem> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let target = owner_filter.map(str::trim).filter(|s| !s.is_empty());
+    let mapper = |r: &rusqlite::Row<'_>| {
+        let cues_raw: String = r.get(7)?;
+        let tx_raw: String = r.get(8)?;
+        let emo_raw: Option<String> = r.get(10)?;
+        Ok(EpisodicItem {
+            id: r.get(0)?,
+            owner_agent_id: r.get(1)?,
+            visibility: r.get(2)?,
+            workspace_key: r.get(3)?,
+            event_id: r.get(4)?,
+            title: r.get(5)?,
+            body: r.get(6)?,
+            cues: parse_json_str_vec(&cues_raw),
+            source_tx_refs: parse_json_i64_vec(&tx_raw),
+            emotion_source: r.get(9)?,
+            emotion_snapshot: emo_raw.and_then(|s| serde_json::from_str(&s).ok()),
+            status: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+        })
+    };
+    if let Some(owner) = target {
+        let Ok(mut stmt) = db.prepare(
+            "SELECT id, owner_agent_id, visibility, workspace_key, event_id, title, body,
+                    cues_json, source_tx_refs_json, emotion_source, emotion_snapshot_json,
+                    status, created_at, updated_at
+               FROM episodic_items
+              WHERE status = 'active' AND owner_agent_id = ?1
+              ORDER BY updated_at DESC, id DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![owner, limit as i64], mapper)
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    } else {
+        let Ok(mut stmt) = db.prepare(
+            "SELECT id, owner_agent_id, visibility, workspace_key, event_id, title, body,
+                    cues_json, source_tx_refs_json, emotion_source, emotion_snapshot_json,
+                    status, created_at, updated_at
+               FROM episodic_items
+              WHERE status = 'active'
+              ORDER BY updated_at DESC, id DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit as i64], mapper)
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+}
+
 /// Evaluate active `event_anchors` using the existing competitive-tier heat decay and
 /// effective active hours (`lifecycle::effective_hours_between`). Transitions anchors
 /// whose realtime heat falls below `cfg.sink_pct` to `status = 'dormant'`.

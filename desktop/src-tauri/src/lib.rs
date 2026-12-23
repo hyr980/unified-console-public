@@ -2437,6 +2437,140 @@ fn tray_icon_for(theme: &str) -> tauri::image::Image<'static> {
     Image::from_bytes(bytes).expect("bundled tray icon must decode")
 }
 
+/// 路子 A 更新能力：通过系统内置 curl 下载 HTTPS 安装包到临时目录 `uc-update/`（零新增 Cargo 依赖）。
+#[tauri::command]
+async fn download_update_installer(url: String, file_name: String) -> Result<String, String> {
+    let trimmed_url = url.trim().to_string();
+    if !trimmed_url.starts_with("https://") {
+        return Err("仅允许从 HTTPS 地址下载更新包".into());
+    }
+    let safe_name: String = file_name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe_name.is_empty() || safe_name.starts_with('.') || safe_name.contains("..") {
+        return Err("更新包文件名非法".into());
+    }
+
+    let update_dir = std::env::temp_dir().join("uc-update");
+    std::fs::create_dir_all(&update_dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
+    let dest_path = update_dir.join(&safe_name);
+    let dest_str = dest_path.to_string_lossy().to_string();
+    let dest_for_task = dest_path.clone();
+
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("curl.exe");
+            c.creation_flags(0x0800_0000);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("curl");
+
+        cmd.args([
+            "-fL",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "600",
+            "-o",
+        ])
+        .arg(&dest_for_task)
+        .arg(&trimmed_url)
+        .output()
+    })
+    .await
+    .map_err(|e| format!("下载线程异常：{e}"))?
+    .map_err(|e| format!("调用 curl 下载失败：{e}"))?;
+
+    if !status.status.success() {
+        let _ = std::fs::remove_file(&dest_path);
+        let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("下载失败（退出码 {:?}）", status.status.code())
+        } else {
+            format!("下载失败：{stderr}")
+        });
+    }
+
+    let meta = std::fs::metadata(&dest_path).map_err(|e| format!("校验下载文件失败：{e}"))?;
+    if meta.len() == 0 {
+        let _ = std::fs::remove_file(&dest_path);
+        return Err("下载到的安装包为空文件".into());
+    }
+    Ok(dest_str)
+}
+
+/// 路子 A 安装更新：先通知 console-supervisor 优雅停掉托管子进程（释放 Windows .exe 锁），
+/// 再拉起安装包并退出当前桌面端进程，不动 local/data 用户数据。
+#[tauri::command]
+async fn install_update_and_quit(
+    installer_path: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    let target = std::path::PathBuf::from(installer_path.trim());
+    let update_dir = std::env::temp_dir().join("uc-update");
+    let canon_dir = std::fs::canonicalize(&update_dir).map_err(|e| format!("临时目录无效：{e}"))?;
+    let canon_target = std::fs::canonicalize(&target).map_err(|e| format!("找不到安装包：{e}"))?;
+    if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
+        return Err("仅允许拉起临时更新目录中的安装包".into());
+    }
+
+    // 1. 优雅停掉托管子进程，避免 Windows 文件占用导致覆盖安装失败
+    let cfg = state.config.lock().ok().map(|g| g.clone());
+    if let Some(cfg) = cfg {
+        let stop_url = format!("http://127.0.0.1:{}/stop", cfg.control_port);
+        let _ = state
+            .client
+            .post(&stop_url)
+            .timeout(Duration::from_millis(2500))
+            .json(&serde_json::json!({ "force": true }))
+            .send()
+            .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+
+    // 2. 拉起安装包
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&canon_target)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canon_target)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败：{e}"))?;
+    }
+
+    // 3. 延迟退出当前桌面端，让安装包顺利覆盖
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        app_handle.exit(0);
+    });
+    Ok(())
+}
+
 /// 切换托盘图标主题。前端在 `applyThemeToDom` 之后调用。
 ///
 /// 用 `set_icon` 热替换，不需要重建托盘、也不会丢 tooltip。
@@ -2681,6 +2815,8 @@ pub fn run() {
             win_quit,
             win_set_tray_theme,
             win_hide_tray_menu,
+            download_update_installer,
+            install_update_and_quit,
             set_audio_reactive,
             get_audio_spectrum
         ])

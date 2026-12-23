@@ -35,6 +35,7 @@ pub mod pending;
 pub mod pool;
 pub mod readonly;
 pub mod recall_config;
+pub mod recall_host_settings;
 // 维护提醒（正本 `lib/remind.mjs`）—— /remind
 pub mod remind;
 // 真删／分类试算／域同步（正本 index.mjs + lib/items.mjs / lib/remember.mjs / lib/domain.mjs）

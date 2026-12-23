@@ -11,6 +11,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { memberRecallEnabled } from '../../../shared/recall-host-settings.mjs'
 
 const LIB_DIR = dirname(fileURLToPath(import.meta.url))
 export const HOST_ROOT = resolve(LIB_DIR, '..')
@@ -197,8 +198,9 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoThresholdPercent: intOr(m.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent),
     biliAutoSwitch: m.biliAutoSwitch !== false,
     transcriptIngestEnabled: m.transcriptIngestEnabled === true || env.CONSOLE_CODEX_TRANSCRIPT_INGEST === '1',
-    unifiedRecallEnabled: env.CONSOLE_UNIFIED_RECALL !== undefined && env.CONSOLE_UNIFIED_RECALL !== ''
-      ? /^(1|true)$/i.test(String(env.CONSOLE_UNIFIED_RECALL).trim())
-      : m.unifiedRecallEnabled === true,
+    unifiedRecallEnabled: memberRecallEnabled(dataRoot, String(env.CONSOLE_AGENT_ID ?? m.agentId ?? DEFAULTS.agentId),
+      env.CONSOLE_UNIFIED_RECALL !== undefined && env.CONSOLE_UNIFIED_RECALL !== ''
+        ? /^(1|true)$/i.test(String(env.CONSOLE_UNIFIED_RECALL).trim())
+        : m.unifiedRecallEnabled === true),
   }
 }

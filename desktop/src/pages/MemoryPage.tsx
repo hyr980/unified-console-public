@@ -23,6 +23,8 @@ import {
   fetchHandoverItems,
   fetchPoolItems,
   fetchUnifiedRecallStatus,
+  fetchRecallHostSettings,
+  saveRecallHostSetting,
   openExternalPath,
   requestBackend,
   saveMemoryLifecycleConfig,
@@ -93,7 +95,11 @@ interface MaintTask {
   error?: string | null;
 }
 
-const MAINT_KIND_LABELS: Record<string, string> = { digest: '竞争档消化', dream: '静态层做梦' };
+const MAINT_KIND_LABELS: Record<string, string> = {
+  extract: '原话提炼',
+  digest: '竞争档消化',
+  dream: '静态层做梦',
+};
 
 // 历史版本：形状照 `rust/crates/console-memory/src/buckets.rs:475` 的 `list_versions`
 // （current 取 memos 表，history 取 memos_history 表）。
@@ -307,6 +313,46 @@ export function MemoryPage({
   const [selectedMemberId, setSelectedMemberId] = useState<OfficeMember['id'] | null>(
     initialPermanentMember ?? members[0]?.id ?? null,
   );
+  const [recallHostSettings, setRecallHostSettings] = useState<Record<string, boolean> | null>(null);
+  const [recallSwitchPending, setRecallSwitchPending] = useState(false);
+  const canToggleRecall = selectedMemberId !== null && ['codex', 'fish', 'antigravity'].includes(selectedMemberId);
+  useEffect(() => {
+    if (!permOpen || permSharedMode || !canToggleRecall) return;
+    let cancelled = false;
+    const load = () => {
+      void fetchRecallHostSettings().then((value) => {
+        if (!cancelled && value !== null) setRecallHostSettings(value);
+      });
+    };
+    load();
+    window.addEventListener('focus', load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', load);
+    };
+  }, [permOpen, permSharedMode, selectedMemberId, canToggleRecall]);
+
+  const toggleMemberRecall = async () => {
+    if (!selectedMemberId || !canToggleRecall || recallSwitchPending) return;
+    const id = selectedMemberId;
+    const currentSettings = recallHostSettings ?? (await fetchRecallHostSettings()) ?? {};
+    const nextEnabled = currentSettings[id] !== true;
+    const memberLabel = members.find((m) => m.id === id)?.name ?? id;
+    setRecallSwitchPending(true);
+    setRecallHostSettings({ ...currentSettings, [id]: nextEnabled });
+    try {
+      const result = await saveRecallHostSetting(id, nextEnabled);
+      if (result.members) {
+        setRecallHostSettings(result.members);
+        onNotify(`已${nextEnabled ? '开启' : '关闭'} ${memberLabel} 的被动召回（下一轮生效）`);
+      } else {
+        setRecallHostSettings(currentSettings);
+        onNotify(result.error ?? '被动召回设置保存失败');
+      }
+    } finally {
+      setRecallSwitchPending(false);
+    }
+  };
   // ⚠️ 2026-12-09：存 uid（owner:id）不用裸 id，避免跨桶撞号
   const [historyMemoId, setHistoryMemoId] = useState<string | null>(null);
   const [maintOpen, setMaintOpen] = useState(false);
@@ -460,6 +506,7 @@ export function MemoryPage({
   // Episodic & Event Anchor filter state
   const [episodicMode, setEpisodicMode] = useState<'events' | 'items'>('events');
   const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'dormant'>('all');
+  const [episodicOwnerFilter, setEpisodicOwnerFilter] = useState<string>('all');
   const [episodicVisFilter, setEpisodicVisFilter] = useState<'all' | 'shared_read' | 'private_only'>('all');
   const [episodicSearch, setEpisodicSearch] = useState('');
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
@@ -580,6 +627,7 @@ export function MemoryPage({
   const filteredEpisodicItems = useMemo(() => {
     const q = episodicSearch.trim().toLowerCase();
     return episodicItems.filter((it) => {
+      if (episodicOwnerFilter !== 'all' && it.ownerAgentId !== episodicOwnerFilter) return false;
       if (episodicVisFilter !== 'all' && it.visibility !== episodicVisFilter) return false;
       if (
         q &&
@@ -593,7 +641,7 @@ export function MemoryPage({
       }
       return true;
     });
-  }, [episodicItems, episodicVisFilter, episodicSearch]);
+  }, [episodicItems, episodicOwnerFilter, episodicVisFilter, episodicSearch]);
 
   async function openHandoverReader(h: HandoverItem) {
     const baseNode: GraphMemoryNode = {
@@ -746,7 +794,9 @@ export function MemoryPage({
             top: 96,
             left: '50%',
             transform: 'translateX(-50%)',
-            width: 340,
+            width: 348,
+            maxHeight: 'calc(100vh - 116px)',
+            overflow: 'hidden',
             padding: 14,
             zIndex: 'var(--z-panel)',
             pointerEvents: 'auto',
@@ -755,8 +805,8 @@ export function MemoryPage({
             gap: 10,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 600 }}>
-            <span>记忆维护任务（消化 / 做梦）</span>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 600, flexShrink: 0 }}>
+            <span>记忆维护任务（提炼 / 消化 / 做梦）</span>
             <button type="button" className="icon-btn" aria-label="关闭维护面板" style={{ width: 22, height: 22 }} onClick={() => setMaintOpen(false)}>
               <X size={13} />
             </button>
@@ -889,8 +939,23 @@ export function MemoryPage({
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <span>统一召回</span>
-                <span className="mono" style={{ fontSize: 11, color: recallStatus?.config.enabled ? 'var(--accent-green)' : 'var(--text-muted)' }}>
-                  {recallStatus ? (recallStatus.config.enabled ? '已开' : '未开') : '离线'}
+                <span
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    color:
+                      recallStatus && (recallStatus.activeSessions > 0 || recallStatus.config.enabled)
+                        ? 'var(--accent-green)'
+                        : 'var(--text-muted)',
+                  }}
+                >
+                  {recallStatus
+                    ? recallStatus.activeSessions > 0
+                      ? `运行中 · ${recallStatus.activeSessions} 会话`
+                      : recallStatus.config.enabled
+                        ? '全局已开'
+                        : '按成员控制'
+                    : '离线'}
                 </span>
               </span>
               <ChevronDown
@@ -917,27 +982,27 @@ export function MemoryPage({
                 >
                   {recallStatus ? (
                     <>
-                      <span style={{ color: 'var(--text-muted)' }}>active_sessions</span>
+                      <span style={{ color: 'var(--text-muted)' }}>活跃会话</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
                         {recallStatus.activeSessions}
                       </span>
-                      <span style={{ color: 'var(--text-muted)' }}>max_paste_chars</span>
+                      <span style={{ color: 'var(--text-muted)' }}>长粘贴跳过</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
-                        {recallStatus.config.maxPasteChars}
+                        {recallStatus.config.maxPasteChars} 字
                       </span>
-                      <span style={{ color: 'var(--text-muted)' }}>session_state_ttl_sec</span>
+                      <span style={{ color: 'var(--text-muted)' }}>会话状态 TTL</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
-                        {recallStatus.config.sessionStateTtlSec}
+                        {Math.round(recallStatus.config.sessionStateTtlSec / 60)} 分钟
                       </span>
-                      <span style={{ color: 'var(--text-muted)' }}>ultra_rare_df_ratio</span>
+                      <span style={{ color: 'var(--text-muted)' }}>专词稀缺比例</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
                         {recallStatus.config.ultraRareDfRatio}
                       </span>
-                      <span style={{ color: 'var(--text-muted)' }}>work / episodic</span>
+                      <span style={{ color: 'var(--text-muted)' }}>工作 / 情景配额</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
                         {recallStatus.config.workQuota} / {recallStatus.config.episodicQuota}
                       </span>
-                      <span style={{ color: 'var(--text-muted)' }}>tau_episodic</span>
+                      <span style={{ color: 'var(--text-muted)' }}>情景硬阈值</span>
                       <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
                         {recallStatus.config.tauEpisodic}
                       </span>
@@ -951,7 +1016,7 @@ export function MemoryPage({
           </div>
           <div className="hairline" />
           {/* 真实维护任务：数据源 GET /tasks（后端 tasks::list_tasks）。加载/空/错误三态都要说清楚。 */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, flexShrink: 0 }}>
             <span style={{ color: 'var(--text-secondary)' }}>维护任务</span>
             <button
               className="ghost-btn"
@@ -962,51 +1027,64 @@ export function MemoryPage({
               {maintLoading ? '刷新中…' : '刷新'}
             </button>
           </div>
-          {maintLoading && maintTasks.length === 0 && (
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px' }}>正在读取维护任务…</div>
-          )}
-          {!maintLoading && maintError && (
-            <div style={{ fontSize: 11.5, color: 'var(--accent-red)', padding: '6px 2px', lineHeight: 1.5 }}>
-              维护任务读取失败：{maintError}
-              {maintTasks.length > 0 && <div style={{ color: 'var(--text-muted)' }}>下面是上次成功读到的记录。</div>}
-            </div>
-          )}
-          {!maintError && !maintLoading && maintTasks.length === 0 && (
-            <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px', lineHeight: 1.5 }}>
-              暂无维护任务。点上面的「触发消化」或「触发做梦」后，这里会显示后端真实排队的任务。
-            </div>
-          )}
-          {maintTasks.map((t) => (
-            <div
-              key={t.id}
-              style={{
-                padding: '8px 10px',
-                borderRadius: 'var(--radius-control)',
-                background: 'var(--surface-subtle)',
-                border: '1px solid var(--hairline)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4,
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                <span>{MAINT_KIND_LABELS[t.kind] ?? t.kind}</span>
-                <span
-                  className="mono"
-                  style={{ fontSize: 11, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                >
-                  <Clock size={10} />
-                  {formatMaintTime(t.createdAt)}
-                </span>
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              overflowY: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              paddingRight: 2,
+            }}
+          >
+            {maintLoading && maintTasks.length === 0 && (
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px' }}>正在读取维护任务…</div>
+            )}
+            {!maintLoading && maintError && (
+              <div style={{ fontSize: 11.5, color: 'var(--accent-red)', padding: '6px 2px', lineHeight: 1.5 }}>
+                维护任务读取失败：{maintError}
+                {maintTasks.length > 0 && <div style={{ color: 'var(--text-muted)' }}>下面是上次成功读到的记录。</div>}
               </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                {MAINT_STATE_LABELS[t.state] ?? t.state}
-                {t.total > 0 ? ` · ${t.total} 条候选` : ''}
-                {t.error ? ` · ${t.error}` : ''}
+            )}
+            {!maintError && !maintLoading && maintTasks.length === 0 && (
+              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '6px 2px', lineHeight: 1.5 }}>
+                暂无维护任务。点上面的「触发消化」或「触发做梦」后，这里会显示后端真实排队的任务。
               </div>
-              <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t.id}</div>
-            </div>
-          ))}
+            )}
+            {maintTasks.map((t) => (
+              <div
+                key={t.id}
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-control)',
+                  background: 'var(--surface-subtle)',
+                  border: '1px solid var(--hairline)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  flexShrink: 0,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                  <span>{MAINT_KIND_LABELS[t.kind] ?? t.kind}</span>
+                  <span
+                    className="mono"
+                    style={{ fontSize: 11, color: 'var(--text-muted)', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                  >
+                    <Clock size={10} />
+                    {formatMaintTime(t.createdAt)}
+                  </span>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                  {MAINT_STATE_LABELS[t.state] ?? t.state}
+                  {t.total > 0 ? ` · ${t.total} 条候选` : ''}
+                  {t.error ? ` · ${t.error}` : ''}
+                </div>
+                <div className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t.id}</div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -1783,32 +1861,63 @@ export function MemoryPage({
                         );
                       })
                     : (
-                        [
-                          { id: 'all', label: '全部' },
-                          { id: 'shared_read', label: '共享' },
-                          { id: 'private_only', label: '私密' },
-                        ] as const
-                      ).map((chip) => {
-                        const active = episodicVisFilter === chip.id;
-                        return (
-                          <button
-                            key={chip.id}
-                            type="button"
-                            className="composer-chip"
-                            onClick={() => setEpisodicVisFilter(chip.id)}
-                            style={{
-                              padding: '4px 10px',
-                              borderRadius: 'var(--radius-pill)',
-                              fontSize: 12,
-                              background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
-                              border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
-                              color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                            }}
-                          >
-                            {chip.label}
-                          </button>
-                        );
-                      })}
+                        <>
+                          {(
+                            [
+                              { id: 'all', label: '全部成员' },
+                              ...members.map((m) => ({ id: m.id, label: m.name })),
+                            ] as Array<{ id: string; label: string }>
+                          ).map((chip) => {
+                            const active = episodicOwnerFilter === chip.id;
+                            return (
+                              <button
+                                key={`owner-${chip.id}`}
+                                type="button"
+                                className="composer-chip"
+                                onClick={() => setEpisodicOwnerFilter(chip.id)}
+                                style={{
+                                  padding: '4px 10px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  fontSize: 12,
+                                  background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                                  border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                }}
+                              >
+                                {chip.label}
+                              </button>
+                            );
+                          })}
+                          <span style={{ width: 1, height: 14, background: 'var(--hairline)', margin: '0 2px' }} />
+                          {(
+                            [
+                              { id: 'all', label: '全部' },
+                              { id: 'shared_read', label: '共享' },
+                              { id: 'private_only', label: '私密' },
+                            ] as const
+                          ).map((chip) => {
+                            const active = episodicVisFilter === chip.id;
+                            return (
+                              <button
+                                key={chip.id}
+                                type="button"
+                                className="composer-chip"
+                                onClick={() => setEpisodicVisFilter(chip.id)}
+                                style={{
+                                  padding: '4px 10px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  fontSize: 12,
+                                  background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                                  border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                                }}
+                              >
+                                {chip.label}
+                              </button>
+                            );
+                          })}
+                        </>
+                      )}
                 </div>
               </div>
 
@@ -1825,6 +1934,7 @@ export function MemoryPage({
               >
                 <Search size={12} color="var(--text-muted)" />
                 <input
+                  className="office-composer-input"
                   value={episodicSearch}
                   onChange={(e) => setEpisodicSearch(e.target.value)}
                   placeholder="筛选…"
@@ -2222,6 +2332,70 @@ export function MemoryPage({
                 selectedId={selectedMemberId}
                 onSelect={setSelectedMemberId}
               />
+            </div>
+          </div>
+
+          {/* Selected member's second-level controls, separate from the shared memo view. */}
+          <div className="accordion-grid" data-open={!permSharedMode && canToggleRecall}>
+            <div className="accordion-inner">
+              {selectedMemberId && canToggleRecall && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '7px 10px',
+                    borderRadius: 'var(--radius-control)',
+                    background: 'var(--surface-subtle)',
+                    border: '1px solid var(--hairline)',
+                    fontSize: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span id="uc-member-passive-recall" style={{ color: 'var(--text-primary)' }}>被动召回</span>
+                    {recallHostSettings !== null && recallHostSettings[selectedMemberId] === undefined && (
+                      <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>跟随宿主</span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="composer-chip"
+                      style={{
+                        padding: '2px 8px',
+                        borderRadius: 'var(--radius-pill)',
+                        fontSize: 11,
+                        background: 'var(--surface-chip)',
+                        border: '1px solid var(--hairline)',
+                        color: 'var(--text-secondary)',
+                      }}
+                      title="跳转到情景页查看该成员的私有情景"
+                      onClick={() => {
+                        setSubView('episodic');
+                        setEpisodicMode('items');
+                        setEpisodicOwnerFilter(selectedMemberId);
+                      }}
+                    >
+                      看情景
+                    </button>
+                    <button
+                      type="button"
+                      className="toggle-switch"
+                      role="switch"
+                      aria-labelledby="uc-member-passive-recall"
+                      aria-checked={recallHostSettings?.[selectedMemberId] === true}
+                      data-checked={recallHostSettings?.[selectedMemberId] === true}
+                      disabled={recallSwitchPending}
+                      title={recallHostSettings === null
+                        ? '点击可立即重试并切换被动召回'
+                        : recallHostSettings[selectedMemberId] === undefined
+                          ? '尚未在控制台覆盖（当前跟随宿主本地配置）；点击即可由控制台接管'
+                          : '下一轮对话生效'}
+                      onClick={() => void toggleMemberRecall()}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

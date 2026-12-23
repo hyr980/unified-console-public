@@ -1900,6 +1900,28 @@ export async function fetchEpisodicItems(opts?: {
   };
 }
 
+export type RecallHostSettings = Record<string, boolean>;
+
+export async function fetchRecallHostSettings(): Promise<RecallHostSettings | null> {
+  const res = await requestBackend<{ ok?: boolean; members?: RecallHostSettings }>(
+    'memory', '/recall/unified/host-settings', { timeoutMs: 3000 },
+  );
+  return res.ok && res.data?.ok === true && res.data.members ? res.data.members : null;
+}
+
+export async function saveRecallHostSetting(memberId: string, enabled: boolean): Promise<{
+  members: RecallHostSettings | null; error?: string;
+}> {
+  const res = await requestBackend<{ ok?: boolean; members?: RecallHostSettings; error?: string }>(
+    'memory', '/recall/unified/host-settings',
+    { method: 'POST', body: { memberId, enabled }, withInternalToken: true, timeoutMs: 5000 },
+  );
+  if (!res.ok || res.data?.ok !== true || !res.data.members) {
+    return { members: null, error: res.data?.error ?? res.error ?? '保存失败' };
+  }
+  return { members: res.data.members };
+}
+
 export async function fetchUnifiedRecallStatus(): Promise<{
   live: boolean;
   status: UnifiedRecallStatus | null;

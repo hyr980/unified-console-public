@@ -746,6 +746,11 @@ pub fn format_append_only_injection(
     );
     for it in episodic_items {
         let ev = it.event_id.as_deref().unwrap_or("-");
+        let snippet: String = if it.body.chars().count() > 240 {
+            format!("{}…", it.body.chars().take(240).collect::<String>())
+        } else {
+            it.body.clone()
+        };
         lines.push(format!(
             "- [层:episodic|通道:{}|id={}|event={}|ts={}] {}：{}",
             it.channel,
@@ -753,21 +758,35 @@ pub fn format_append_only_injection(
             ev,
             it.created_at,
             it.title,
-            it.body
+            snippet
         ));
     }
     for it in work_items {
         let ev = it.event_id.as_deref().unwrap_or("-");
-        lines.push(format!(
-            "- [层:{}|通道:{}|id={}|event={}|ts={}] {}：{}",
-            it.source_layer,
-            it.channel,
-            it.item_id.unwrap_or(0),
-            ev,
-            it.created_at,
-            it.title,
-            it.body
-        ));
+        let iid = it.item_id.unwrap_or(0);
+        if it.source_layer == "static" {
+            // 静态层被动召回只注入标题与 id，绝不把整篇长文塞进上下文；需要正文由模型按需调 memory_get(id)
+            lines.push(format!(
+                "- [层:static|通道:{}|id={}|event={}|ts={}] {}（需全文请调 memory_get(id={})）",
+                it.channel, iid, ev, it.created_at, it.title, iid
+            ));
+        } else {
+            let snippet: String = if it.body.chars().count() > 240 {
+                format!("{}…", it.body.chars().take(240).collect::<String>())
+            } else {
+                it.body.clone()
+            };
+            lines.push(format!(
+                "- [层:{}|通道:{}|id={}|event={}|ts={}] {}：{}",
+                it.source_layer,
+                it.channel,
+                iid,
+                ev,
+                it.created_at,
+                it.title,
+                snippet
+            ));
+        }
     }
     lines.push("</memory-recall-append>".to_string());
     lines.join("\n")
@@ -1242,7 +1261,7 @@ pub fn execute_unified_recall(
 
     // ── Channel B: Static layer hybrid retrieval ──
     if let Ok(mut stmt) = db.prepare(
-        "SELECT i.id, i.title, COALESCE(i.body,''), COALESCE(i.keywords,''),
+        "SELECT i.id, i.title, COALESCE(i.body,''), COALESCE(i.summary,''), COALESCE(i.keywords,''),
                 COALESCE(i.status,'active'), i.workspace_key, COALESCE(i.scope,'user-global'),
                 i.indexed_at, v.vec
            FROM items i
@@ -1259,14 +1278,15 @@ pub fn execute_unified_recall(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, Option<Vec<u8>>>(8)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, Option<Vec<u8>>>(9)?,
             ))
         }) {
             for row in rows.flatten() {
-                let (id, title, body, keywords, status, ws, scope, indexed_at, vec_blob) = row;
+                let (id, title, body, summary, keywords, status, ws, scope, indexed_at, vec_blob) = row;
                 if seen_item_ids.contains(&id) {
                     continue;
                 }
@@ -1276,7 +1296,13 @@ pub fn execute_unified_recall(
                 if !workspace_matches(ws.as_deref(), &req.workspace_key, &scope) {
                     continue;
                 }
-                let haystack = format!("{title} {body} {keywords}").to_lowercase();
+                // 被动模式下只扫标题 + 关键词 + 摘要 + 正文前 160 字，防止 2500 字长文后半段白嫖 2-gram 凑分
+                let haystack = if req.mode == RecallMode::Passive {
+                    let body_head: String = body.chars().take(160).collect();
+                    format!("{title} {keywords} {summary} {body_head}").to_lowercase()
+                } else {
+                    format!("{title} {body} {keywords}").to_lowercase()
+                };
                 let lex_hits = non_overlapping_matches(&query_tokens, &haystack);
                 let has_tech_hit = lex_hits.iter().any(|t| {
                     is_technical_ascii(t)
@@ -1289,6 +1315,10 @@ pub fn execute_unified_recall(
                 let lex_sat = ((lex_hits.len() as f64) / 2.0).min(1.0);
 
                 let raw_score = if req.query_vec.is_some() && vec_blob.is_some() {
+                    // 被动模式下硬语义底线 0.65，防止低相似度无关长文靠词面拉高总分混过阈值
+                    if req.mode == RecallMode::Passive && sem_score < 0.65 {
+                        continue;
+                    }
                     if lex_hits.is_empty() && sem_score < cfg.static_semantic_solo_threshold {
                         continue;
                     }

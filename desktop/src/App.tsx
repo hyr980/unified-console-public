@@ -68,6 +68,7 @@ import { CustomContextMenu } from './components/ContextMenu';
 import { GitHubLoginModal } from './components/GitHubLoginModal';
 import { LeftNavIsland } from './components/LeftNavIsland';
 import { QuickStartModal } from './components/QuickStartModal';
+import { UpdateModal } from './components/UpdateModal';
 import { UcSplashAndDots } from './components/UcSplashAndDots';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { LogsPage } from './pages/LogsPage';
@@ -80,6 +81,12 @@ import { SettingsPage } from './pages/SettingsPage';
 import { VrGardenPage } from './pages/VrGardenPage';
 import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from './styles/animations';
+import {
+  checkAppUpdate,
+  getIgnoredUpdateVersion,
+  setIgnoredUpdateVersion,
+  type AppUpdateInfo,
+} from './utils/updater';
 import {
   loadAudioReactiveConfig,
   saveAudioReactiveConfig,
@@ -180,6 +187,33 @@ export function App() {
   const profilesRef = useRef<MemberProfileMap>({});
   const [ghStatus, setGhStatus] = useState<GitHubStatus | null>(null);
   const [ghLoginOpen, setGhLoginOpen] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [ignoredUpdateVersion, setIgnoredUpdateVersionState] = useState<string>(() => getIgnoredUpdateVersion());
+
+  const runUpdateCheck = useCallback(async (force = false) => {
+    setUpdateChecking(true);
+    try {
+      const info = await checkAppUpdate(force);
+      if (info) setUpdateInfo(info);
+    } catch {
+      // 网络受限或 GitHub 限流时静默忽略，不打扰主流程
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void runUpdateCheck(false);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [runUpdateCheck]);
+
+  const updateAvailable = Boolean(
+    updateInfo?.hasUpdate && updateInfo.latestVersion && updateInfo.latestVersion !== ignoredUpdateVersion,
+  );
   const ghSeqRef = useRef(0);
 
   useEffect(() => {
@@ -559,8 +593,8 @@ export function App() {
   }, [notify, hydrateFromBackend]);
 
   const handleSendMessage = useCallback(
-    // ⚠️ 2026-12-09：返回 'sent' | 'local' | 'failed'，让 OfficePage 能决定要不要回填草稿。
-    // 原先返回 void ⇒ 前端先清空草稿/图片再发，发送失败时用户打的那段字和图直接丢了。
+    // 乐观追加本机消息，消除发送延迟感；成功由 hydrateFromBackend 无缝替换为后端真 seq，
+    // 在线发送失败时撤回乐观消息并返回 'failed' 供 OfficePage 回填草稿。
     async (
       text: string,
       to: string[],
@@ -569,6 +603,30 @@ export function App() {
     ): Promise<'sent' | 'local' | 'failed'> => {
       const now = new Date().toTimeString().slice(0, 5);
       const body = task ? task.note || task.title : text;
+      const optimisticId = `optimistic-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const optimisticText = task
+        ? `[任务 · ${task.title} · ${task.timeoutMinutes}分钟]\n${body}`
+        : body;
+
+      setMessages((prev) => {
+        const nextSeq = (prev[prev.length - 1]?.seq ?? 1240) + 1;
+        return [
+          ...prev,
+          {
+            seq: nextSeq,
+            id: optimisticId,
+            source: 'boss',
+            sourceName: settings.address || '用户',
+            to,
+            type: task ? 'task.assign' : 'chat.message',
+            text: optimisticText,
+            images: images && images.length > 0 ? images : undefined,
+            time: now,
+            isBoss: true,
+          },
+        ];
+      });
+
       const res = await sendOfficeMessage(
         body,
         to,
@@ -587,30 +645,15 @@ export function App() {
       }
 
       if (!backendLive) {
-        const nextSeq = (messages[messages.length - 1]?.seq ?? 1240) + 1;
-        setMessages((prev) => [
-          ...prev,
-          {
-            seq: nextSeq,
-            id: `local-${Date.now()}`,
-            source: 'boss',
-            sourceName: settings.address || '用户',
-            to,
-            type: task ? 'task.assign' : 'chat.message',
-            text: task ? `[任务 · ${task.title} · ${task.timeoutMinutes}分钟]\n${body}` : body,
-            images: images && images.length > 0 ? images : undefined,
-            time: now,
-            isBoss: true,
-          },
-        ]);
         notify(`办公室离线，消息仅本地暂存（${res.error || '未连接'}）`);
         return 'local';
       } else {
+        setMessages((prev) => prev.filter((m) => m.id !== optimisticId));
         notify(`发送失败：${res.error || '未知错误'}`);
         return 'failed';
       }
     },
-    [backendLive, hydrateFromBackend, members, messages, notify, settings.address],
+    [backendLive, hydrateFromBackend, members, notify, settings.address],
   );
 
   const handleUpdateMemberAvatar = useCallback(
@@ -887,6 +930,9 @@ export function App() {
         onStopService={handleStopService}
         onEnsureAllServices={handleEnsureAllServices}
         onStopAllServices={handleStopAllServices}
+        updateAvailable={updateAvailable}
+        updateVersion={updateInfo?.latestVersion}
+        onOpenUpdate={() => setUpdateModalOpen(true)}
       />
 
       {activePage === 'office' && (
@@ -1046,6 +1092,21 @@ export function App() {
           setGhLoginOpen(false);
           notify(`已登录 GitHub：${login || '账号已就绪'}`);
           void refreshGitHubStatus();
+        }}
+      />
+
+      <UpdateModal
+        open={updateModalOpen}
+        updateInfo={updateInfo}
+        checking={updateChecking}
+        onClose={() => setUpdateModalOpen(false)}
+        onRecheck={async () => {
+          await runUpdateCheck(true);
+        }}
+        onIgnoreVersion={(ver) => {
+          setIgnoredUpdateVersion(ver);
+          setIgnoredUpdateVersionState(ver);
+          notify(`已忽略 v${ver} 更新提示`);
         }}
       />
 

@@ -2,14 +2,23 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
-<a id="unreleased-unified-recall"></a>
+<a id="0.2.0"></a>
 
-## 未发布（Unreleased）· 统一记忆召回 Phase 1–4 与 `情景` 标签页
+## 0.2.0 · 2026-12-24
 
-- **Phase 1 · 数据层与维护增量（`console-memory`）**：`mem.db` 新增 `event_anchors`、`event_links`、`episodic_items`、`episodic_vectors` 4 张表；`RecallConfig` 接入 4 处动态成员/称呼泛词源；`maint_apply`（Extract）支持可选 `events`、`episodics` 与 `write` 项的 `eventId`；既有 `scheduler.rs` 巡检附带执行冷门事件锚点休眠（`dormant`）与孤儿 `event_links` 清理。
-- **Phase 2 · 统一召回核心与只读接口**：新增 `POST /recall/unified`（`touch=false`、双桶配额、硬阈值与冷却/幂等）、`POST /recall/unified/confirm`、只读 `GET /recall/unified/status`、`GET /events` 与 `GET /episodic`；个人情景独立于 `items` 热度、sightings、Digest 与 Dream。
-- **Phase 3 · 三端宿主被动召回钩子（默认关闭）**：Codex、DSH、Antigravity 均已接入 append-only 被动召回钩子（不改写系统提示词开头前缀），实际注入后经 `/recall/unified/confirm` 记入冷却环。
-- **Phase 4 · 主动入口统一与桌面端 `情景` 标签页**：`/recall`、`/scoped-recall`、`/find` 底层统一接入 `unified_recall` 核心；`console-mcp` 的 `memory_search` / `memory_get` 新增可选 `domain: "episodic"`、`owner`、`includeOthers`；桌面端 `MemoryPage` 新增第 4 个 `情景` 标签页、`uc-maint-panel` 只读 `统一召回` 配置折叠区与 `运行里程` 单行状态。
+详见 [0.2.0 更新说明](docs/release-notes-0.2.0.md)。
+
+- **统一记忆召回核心（Phase 1–4）**：
+  - `console-memory` 的 `mem.db` 新增 `event_anchors`、`event_links`、`episodic_items`、`episodic_vectors` 4 张表；`RecallConfig` 接入 4 处动态成员/称呼泛词源（零个人硬编码）；`maint_apply`（Extract）支持可选 `events`、`episodics` 与 `write` 项的 `eventId`；既有 `scheduler.rs` 巡检附带冷门事件锚点休眠（`dormant`）与孤儿 `event_links` 清理。
+  - 新增 `POST /recall/unified`（`touch=false`、双桶配额、硬阈值、冷却与幂等确认）、`POST /recall/unified/confirm`、只读 `GET /recall/unified/status`、`GET /events` 与 `GET /episodic`；静态层被动召回仅注入标题与 ID（`需全文请调 memory_get(id=...)`）并强制语义门槛 `>= 0.65`，避免长文误塞。
+  - `/recall`、`/scoped-recall`、`/find` 底层统一接入 `unified_recall` 核心；`console-mcp` 的 `memory_search` / `memory_get` 新增可选 `domain: "episodic"`、`owner`、`includeOthers`；受信任本机桌面端可通过内部令牌查看全部成员的共享与私密情景。
+- **三端被动召回钩子与统一宿主开关**：
+  - Codex、DSH、Antigravity 接入 append-only 被动召回钩子（默认关闭，不改写系统提示词开头前缀），升级时保留用户已开启的 `unifiedRecallEnabled`。
+  - 新增 `recall-host-settings.json` 统一配置与 HTTP 路由，支持从桌面端直接切换各宿主被动召回开关并显示「跟随宿主」回退状态。
+- **桌面端体验与应用内更新**：
+  - **办公室输入框优化**：去掉焦点矩形蓝框（仅保留闪烁光标）、随输入行数自适应高度（`24px`–`220px`）、IME 组合态保护、发送后即刻乐观上屏并清空输入框且平滑沉底，补齐入场/发送微动效。
+  - **记忆库页与维护面板修复**：新增第 4 个 `情景` 标签页（支持按成员过滤、全部/共享/私密筛选与成员抽屉「看情景」快捷跳转）；修复被动召回开关初始化为 `null` 时卡死不可点的问题；修复 `#uc-maint-panel` 底部溢出、任务列表独立滚动、`extract` 显示为「原话提炼」及统一召回状态摘要。
+  - **应用内更新检查与安装**：启动后静默检查 GitHub Releases，有新版本时在侧栏「设置」旁显示黄色「更新」胶囊与更新弹窗，支持一键下载安装包、优雅停服释放文件锁后自动拉起安装器（不触碰 `local/data/`）。
 
 <a id="0.1.7"></a>
 

@@ -23,6 +23,7 @@ import {
 } from './bili-auto-handover.mjs'
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
+import { memberRecallEnabled } from '../../../shared/recall-host-settings.mjs'
 import { hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
 // 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
 import { collectDshWorkspaces } from './workspaces.mjs'
@@ -301,6 +302,7 @@ export function apply(ctx, rawConfig) {
   const st = {
     /** 控制面报回来的实例号；空＝还没连上 */
     instanceId: '',
+    recallDataRoot: '',
     /** 两路后端状态 */
     services: {},
     /** 本插件的门牌号 */
@@ -409,6 +411,7 @@ export function apply(ctx, rawConfig) {
         const r = await call('/ensure', { method: 'POST', timeoutMs: 40000 })
         if (r.ok && r.data) {
           st.instanceId = r.data.instanceId || ''
+          if (typeof r.data.dataRoot === 'string') st.recallDataRoot = r.data.dataRoot
           st.services = r.data.services || {}
           st.ensureOk = r.data.allReady === true
           st.ensureError = st.ensureOk ? '' : '两路未全就绪'
@@ -489,6 +492,7 @@ export function apply(ctx, rawConfig) {
     if (st.memoryPort) return `http://127.0.0.1:${st.memoryPort}`
     const r = await call('/ensure', { method: 'POST', timeoutMs: 20000 })
     const p = r && r.data && r.data.services && r.data.services.memory && r.data.services.memory.port
+    if (typeof r?.data?.dataRoot === 'string') st.recallDataRoot = r.data.dataRoot
     if (p) { st.memoryPort = Number(p); return `http://127.0.0.1:${st.memoryPort}` }
     return null
   }
@@ -1506,9 +1510,20 @@ export function apply(ctx, rawConfig) {
   const unifiedRecallState = new Map() // sessionId -> { turnKey, text, itemKeys, turnId, messageId, confirmed, at }
 
   const isUnifiedRecallEnabled = () => {
-    if (cfg.unifiedRecallEnabled === true) return true
     const envVal = String(process.env.CONSOLE_UNIFIED_RECALL || '').trim().toLowerCase()
-    return envVal === '1' || envVal === 'true'
+    const legacyEnabled = cfg.unifiedRecallEnabled === true || envVal === '1' || envVal === 'true'
+    return memberRecallEnabled(st.recallDataRoot, cfg.agentId, legacyEnabled)
+  }
+
+  const ensureRecallDataRoot = async () => {
+    if (st.recallDataRoot) return
+    try {
+      const r = await fetch(`${base}/status`, { signal: AbortSignal.timeout(400) })
+      if (r.ok) {
+        const v = await r.json()
+        if (typeof v?.dataRoot === 'string') st.recallDataRoot = v.dataRoot
+      }
+    } catch { /* legacy local switch remains the fallback */ }
   }
 
   const textFromMessageContent = (content) => {
@@ -1619,7 +1634,7 @@ export function apply(ctx, rawConfig) {
   }
 
   const registerUnifiedRecall = () => {
-    if (!isUnifiedRecallEnabled()) return null
+    // Register even while disabled; UI changes take effect next turn.
     if (typeof ctx.on !== 'function') return null
     const sp = ctx.get('systemPrompt')
     if (!sp || typeof sp.context !== 'function') return null
@@ -1638,10 +1653,12 @@ export function apply(ctx, rawConfig) {
     })
 
     const offAssembly = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      if (!context?.signal?.aborted) await ensureRecallDataRoot()
+      const sid = sessionIdOf({ agent: context?.agent || context?.scope })
       if (!isUnifiedRecallEnabled() || context?.signal?.aborted) {
+        if (sid) unifiedRecallState.delete(sid)
         return typeof next === 'function' ? next() : assembly
       }
-      const sid = sessionIdOf({ agent: context?.agent || context?.scope })
       let mb = null
       let entry = sid ? unifiedRecallState.get(sid) : null
       let fetchedThisTurn = false
@@ -1705,7 +1722,7 @@ export function apply(ctx, rawConfig) {
       }
 
       const presentation = typeof next === 'function' ? await next() : assembly
-      if (!sid || !entry || !entry.text || context?.signal?.aborted) return presentation
+      if (!isUnifiedRecallEnabled() || !sid || !entry || !entry.text || context?.signal?.aborted) return presentation
 
       let nextPresentation = presentation
       let attached = false

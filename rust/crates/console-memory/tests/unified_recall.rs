@@ -989,3 +989,82 @@ fn episodic_vector_round_trip_enables_semantic_recall() {
         "expected episodic_vectors round-trip to support semantic episodic recall"
     );
 }
+
+#[test]
+fn static_passive_injection_outputs_title_only_and_blocks_low_sem() {
+    let env = load_fixture_env();
+    let mut sessions = UnifiedRecallSessionStore::new();
+    let long_secret_tail = "LONG_STATIC_BODY_SENTINEL_DO_NOT_INJECT";
+    let huge_body = format!("简短导语。{}{}", "重复正文。".repeat(300), long_secret_tail);
+    env.conn
+        .execute(
+            "INSERT INTO items (
+                rel, title, category, body, keywords, status, indexed_at, scope,
+                workspace_key, domain, tier, origin
+             ) VALUES ('fixture/long_static', '超长静态笔记标题', '测试', ?1, 'static_title_only_tok',
+                       'active', 1700010000, 'user-global', '', 'memory', 'static', 'static')",
+            params![huge_body],
+        )
+        .unwrap();
+    let sid = env.conn.last_insert_rowid();
+    // Write a unit vector [1, 0, 0, 0]
+    let item_vec = [1.0f32, 0.0, 0.0, 0.0];
+    let blob: Vec<u8> = item_vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+    env.conn
+        .execute(
+            "INSERT INTO vectors (item_id, dim, vec, text_hash) VALUES (?1, 4, ?2, 'h')",
+            params![sid, blob],
+        )
+        .unwrap();
+
+    // 1. Low semantic similarity (cos = 0.45 < 0.65) must be blocked even with lexical hit.
+    let low_sem = execute_unified_recall(
+        &env.conn,
+        env.root(),
+        &env.cfg,
+        &mut sessions,
+        &UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            touch: false,
+            agent_id: "alpha".to_string(),
+            workspace_key: "ws-core".to_string(),
+            session_id: Some("sess_static_guard_1".to_string()),
+            turn_id: Some("t1".to_string()),
+            as_of_ts: Some(1700010900),
+            text: "请查 static_title_only_tok".to_string(),
+            query_vec: Some(vec![0.45, 0.893, 0.0, 0.0]),
+            ..Default::default()
+        },
+    );
+    assert!(
+        low_sem.work_items.iter().all(|x| x.item_id != Some(sid)),
+        "low semantic similarity (< 0.65) must not pass passive static channel"
+    );
+
+    // 2. High semantic similarity (cos = 0.90) passes, and formatted_injection MUST output title only (no body).
+    let high_sem = execute_unified_recall(
+        &env.conn,
+        env.root(),
+        &env.cfg,
+        &mut sessions,
+        &UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            touch: false,
+            agent_id: "alpha".to_string(),
+            workspace_key: "ws-core".to_string(),
+            session_id: Some("sess_static_guard_2".to_string()),
+            turn_id: Some("t2".to_string()),
+            as_of_ts: Some(1700010900),
+            text: "请查 static_title_only_tok".to_string(),
+            query_vec: Some(vec![0.90, 0.436, 0.0, 0.0]),
+            ..Default::default()
+        },
+    );
+    assert!(high_sem.work_items.iter().any(|x| x.item_id == Some(sid)));
+    assert!(high_sem.formatted_injection.contains("超长静态笔记标题"));
+    assert!(high_sem.formatted_injection.contains(&format!("memory_get(id={sid})")));
+    assert!(
+        !high_sem.formatted_injection.contains(long_secret_tail),
+        "static passive injection must NOT dump full body"
+    );
+}
