@@ -89,12 +89,18 @@ const effectiveConfig = { ...DEFAULTS, ...profile }
 try {
   const old = JSON.parse(readFileSync(join(targetDir, 'config.json'), 'utf8'))
   const canon = p => process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p)
-  if (old.transcriptIngestEnabled === true && old.agentId === effectiveConfig.agentId &&
-      typeof old.dataRoot === 'string' && old.dataRoot.trim() &&
-      canon(old.dataRoot) === canon(effectiveConfig.dataRoot)) {
-    effectiveConfig.transcriptIngestEnabled = true
+  const sameScope = old.agentId === effectiveConfig.agentId &&
+    typeof old.dataRoot === 'string' && old.dataRoot.trim() &&
+    canon(old.dataRoot) === canon(effectiveConfig.dataRoot)
+  if (sameScope) {
+    if (old.transcriptIngestEnabled === true) {
+      effectiveConfig.transcriptIngestEnabled = true
+    }
+    if (typeof old.unifiedRecallEnabled === 'boolean') {
+      effectiveConfig.unifiedRecallEnabled = old.unifiedRecallEnabled
+    }
   }
-} catch { /* missing/invalid previous configuration: keep false */ }
+} catch { /* missing/invalid previous configuration: keep defaults */ }
 
 const nodeBin = process.execPath
 const mcpEntry = join(HOST_PLUGIN_ROOT, 'mcp-entry.mjs')
