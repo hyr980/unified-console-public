@@ -77,7 +77,7 @@
 - **`host/plugin/lib/index.js` 纯结构拆分（零行为变更）**：gemini 将原文件 3,302 行降到 2,313 行（`-1042/+53`），拆为 4 个工厂模块并保持 `index.js` 导出的公开形状不变：
   - `inject-section.mjs`（`createInjectSection`，230 行）：永久层记忆注入段、冻结/落盘快照、单飞去重、`system-prompt/assemble` 兜底；
   - `emotion-mood.mjs`（`createEmotionMood`，354 行）：情绪注入段 `console-mood` + 情绪轮次上报；
-  - `reminder-runtime.mjs`（`createReminderRuntime`，387 行）：自动收尾提醒运行时 + 5 分钟空闲自动收尾扫描；
+  - `reminder-runtime.mjs`（`createReminderRuntime`，387 行）：自动收尾提醒运行时 + 5 分钟空闲自动收尾扫描（已于 0.1.7 移除）；
   - `tools.mjs`（`createToolsRegistrar`，150 行）：宿主侧注册的 `console_status` / `console_ensure` / `console_bind_current`。
   - `handleWake`、`switchSession`/`doSwitchSession`、`maintDiag`、`withDeadline` 留在 `index.js`；`tools/test-wake-purpose.mjs` 未改直接通过。
   - 验证：5 个文件 `node --check` 全过；`node host/plugin/lib/mood-store.test.mjs` 10/10、`node tools/test-host-identity-proof.mjs` 15/15、`node tools/test-wake-purpose.mjs` 78/78；`import('./host/plugin/lib/index.js')` 实测导出仍是 `apply,createMoodStore,inject,name,renderMoodText,resolveHostIdentity,sessionIdOf` 七个；`index.js` 里对旧导入名（`REMINDER_DEFAULTS`/`settleRound`/`renderMoodInjection`/`OPENING_FALLBACK` 等）的残留引用为零。

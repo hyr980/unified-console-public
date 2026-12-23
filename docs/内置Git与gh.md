@@ -78,11 +78,12 @@ third-party-licenses/
 ## 4. 接进安装包（Tauri）
 
 `desktop/src-tauri/tauri.conf.json` 里已经预置了 `bundle.resources` 映射（`bin/git/`、`bin/gh.exe`），
-但 `bundle.active` 仍是 `false` —— 也就是说**配置已就位、还没真的打过安装包**：
+且 `bundle.active` 已设为 `true`（`targets: ["nsis"]`，Windows NSIS 打包配置已启用）：
 
 ```json
 "bundle": {
-  "active": false,
+  "active": true,
+  "targets": ["nsis"],
   "resources": {
     "bin/git/": "bin/git/",
     "bin/gh.exe": "bin/gh.exe"
@@ -117,4 +118,4 @@ third-party-licenses/
 
 - 已做到：四档发现（含 exe 同级）、固定清单模板、打包脚本（pin / 自检 / 下载校验 / 离线组装）、
   离线核对工具、`.gitignore` 排除、许可与 NOTICE 入口、本文档。
-- 没做：**没有下载任何二进制**、没启用 Tauri 打包、没在干净机验证、没做安装器脚本与签名校验链。
+- 没做：**没有下载任何二进制**、没在干净机验证、没做安装器脚本与签名校验链。

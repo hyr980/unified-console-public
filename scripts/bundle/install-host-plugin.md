@@ -56,6 +56,7 @@ host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 | 记忆库 | 19391 |
 | B 站 | 19394 |
 | 抖音 | 19396 |
+| Git | 19398 |
 
 ---
 
@@ -71,8 +72,7 @@ tools\Codex-UC-Remove.cmd                          Codex 一键撤销（等价 -
 
 `--host=codex --native-steer` 只支持当前 Windows 用户的 Codex 桌面版（Store 包；拒绝临时 `--codex-home`）：它把 `uc-codex-proxy-launcher.exe`（`UC_DESKTOP` 模式）、`app-server-proxy.mjs`、`node.txt` 版本化放到 `%LOCALAPPDATA%\UnifiedConsole\CodexProxy\<哈希>\`，先跑一遍隔离冒烟，再把用户级 `CODEX_CLI_PATH` 指向启动器，并在桌面放一个「Codex 无代理启动」快捷方式。若已有其他 `CODEX_CLI_PATH` 覆盖，安装中止并保留原值。**完全退出 Codex 再重开**才生效；只撤代理可运行该目录 `desktop-proxy.ps1 -Action Remove`。
 
-`--uninstall` 在 **Codex** 上不会替你去改配置，只打印要手删哪几段——那是你自己的
-配置文件，脚本不擅自删。
+`--uninstall` 在 **Codex** 上会先备份再自动移除 `config.toml` 中的 `[mcp_servers.unified_console_v4]` 与 `hooks.json` 中由 UC 托管的钩子（带 `uc-managed` 标记或指向本安装目录）。
 
 ---
 
@@ -100,7 +100,7 @@ DSH 那边是个 Junction，指向安装目录里的 `host\plugin`。
 能返回实例信息、`office` 与 `memory` 都是 ready 就算通。
 
 **Codex**：重开 Codex，`/mcp` 里应该能看到 `unified_console_v4`。
-钩子生效后，每轮结束会多出「检查本轮短期记忆」「结算本轮情绪」两个状态提示。
+钩子生效后，当前会显示「注入当前情绪状态」状态提示（旧自动收尾提醒已于 0.1.7 移除，不再提示「检查本轮短期记忆」）。
 
 **Antigravity**：重启后在插件列表里看到 `unified-console`，且 MCP 里有
 `unified_console_v4`。
