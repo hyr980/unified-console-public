@@ -489,7 +489,7 @@ pub fn try_embed_episodic_item(
     models_root: &std::path::Path,
 ) -> Result<bool, String> {
     let Ok((title, body)) = db.query_row(
-        "SELECT title, body FROM episodic_items WHERE id = ?",
+        "SELECT title, body FROM episodic_items WHERE id = ? AND status = 'active'",
         params![episodic_id],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     ) else {

@@ -249,6 +249,7 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/recall/unified/host-settings", get(handle_recall_host_settings_get).post(handle_recall_host_settings_post))
         .route("/events", get(handle_events_list))
         .route("/episodic", get(handle_episodic_list))
+        .route("/episodic/draft", post(handle_episodic_draft))
         .route("/scoped-recall", get(handle_scoped_recall).post(handle_scoped_recall))
         // ⚠️ 2026-12-06 修（结构比对发现，真差异）：`/find` 原来**直接指向 handle_recall**。
         //    正本里它们是两套东西：
@@ -5646,6 +5647,7 @@ async fn handle_maint_claim(
             "transcripts": bundle["transcripts"],
             "existingMemories": bundle["existingMemories"],
             "activeEvents": bundle["activeEvents"],
+            "episodicDrafts": bundle["episodicDrafts"],
         }))
         .into_response();
     }
@@ -5816,21 +5818,22 @@ async fn handle_maint_apply(
         .unwrap_or(false);
 
     let out = if kind == "extract" {
-        let res = {
+        let mut res = {
             let tdb = st.transcript_db.lock().unwrap();
             transcript::apply_extract_task(&mdb, &tdb, task_id, reviewer, Some(result), Some(token))
         };
         if res.get("ok").and_then(Value::as_bool) == Some(true) {
             if let Some(arr) = res.get("episodicIds").and_then(Value::as_array) {
                 let models_root = models_root_of(&st);
+                let mut embedded = Vec::new();
+                let mut missing = Vec::new();
                 for eid in arr.iter().filter_map(Value::as_i64) {
-                    let _ = crate::episodic::try_embed_episodic_item(
-                        &mdb,
-                        eid,
-                        &st.paths.data_root,
-                        &models_root,
-                    );
+                    if crate::episodic::try_embed_episodic_item(&mdb,eid,&st.paths.data_root,&models_root).unwrap_or(false) {
+                        embedded.push(eid);
+                    } else { missing.push(eid); }
                 }
+                res["episodicVectorIds"] = json!(embedded);
+                res["episodicVectorMissingIds"] = json!(missing);
             }
         }
         res
@@ -6113,6 +6116,16 @@ async fn handle_events_list(
         Json(json!({ "ok": true, "events": events, "total": total })),
     )
         .into_response()
+}
+
+async fn handle_episodic_draft(State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let owner = match authorize_scoped_agent(&st, &headers, &HashMap::new(), "情景草稿") { Ok(v)=>v, Err(e)=>return e };
+    let db = st.main_db.lock().unwrap();
+    let tdb = st.transcript_db.lock().unwrap();
+    match crate::episodic_draft::write(&db, &tdb, &owner, &body, chrono::Utc::now().timestamp_millis()) {
+        Ok(v)=>Json(v).into_response(),
+        Err(e)=>(StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"draft-write-rejected","error":e}))).into_response(),
+    }
 }
 
 async fn handle_episodic_list(

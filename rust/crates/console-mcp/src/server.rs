@@ -2101,6 +2101,15 @@ impl McpServer {
                     Err(e) => Err(e),
                 }
             }
+            "episodic_draft" => {
+                let mut body = args.clone();
+                let example = json!({"tool":"episodic_draft","args":{"workspace":"D:/project","title":"经历","body":"第一视角记录"}});
+                let workspace = match Self::resolve_memory_shortcut_workspace(args.as_object(), &example) {
+                    Ok(v)=>v, Err(e)=>return Ok(e),
+                };
+                body["workspace"] = json!(workspace);
+                self.http_call(&self.memory_base(), "/episodic/draft", "POST", Some(body), &self.mem_headers(), 20000).await
+            }
             "maint_status" => {
                 self.http_call(
                     &self.memory_base(),

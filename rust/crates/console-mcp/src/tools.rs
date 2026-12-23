@@ -47,6 +47,7 @@ pub const CATALOG_MEMORY_NAMES: &[&str] = &[
     "console_switch_session",
     "transcript_search",
     "transcript_context",
+    "episodic_draft",
     "maint_status",
     "maint_claim",
     "maint_apply",
@@ -439,6 +440,18 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "episodic_draft",
+            "description": "随缘记录自己的私有情景草稿（不进召回/向量/正式情景）；明确有值得记住的第一视角经历才写，不凑数。可带同成员同工作区的原话引用。",
+            "inputSchema": {"type":"object","properties": {
+                "workspace":{"type":"string","description":"明确工作区；默认当前宿主工作区"},
+                "title":{"type":"string","maxLength":120},"body":{"type":"string","maxLength":4000},
+                "cues":{"type":"array","items":{"type":"string"},"maxItems":4},
+                "sourceTxRefs":{"type":"array","items":{"type":"integer"},"maxItems":12},
+                "draftId":{"type":"integer","description":"可选，修改自己的待整理草稿"},
+                "expectedVersion":{"type":"integer","description":"修改时必填"}
+            },"required":["title","body"]}
+        }),
+        json!({
             "name": "maint_status",
             "description": "记忆维护双门控看盘（供 Dot 定时巡检首步调用）：毫秒级查看原话增量提炼（extract）、竞争档消化（digest）、静态层做梦（dream）闸门是否开启及在途任务。anyWorkDue=false 时可直接结束本轮巡检。",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
@@ -467,7 +480,7 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
                     "taskId": { "type": "string", "description": "任务 ID" },
                     "token": { "type": "string", "description": "maint_claim 返回的领取凭据 token" },
                     "op": { "type": "string", "enum": ["apply", "renew", "fail"], "description": "默认 apply（一步提交并应用）；长任务续租用 renew；放弃重排用 fail" },
-                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?}；digest 传 {groups}；dream 传 {items}" },
+                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?, draftDecisions?}；digest 传 {groups}；dream 传 {items}" },
                     "allowArchive": { "type": "boolean", "description": "可选：dream 任务是否直接归档而非仅记待办（默认 false）" },
                     "error": { "type": "string", "description": "op=fail 时的失败原因" },
                     "requeue": { "type": "boolean", "description": "op=fail 时是否放回可领队列（默认 true）" }
@@ -605,6 +618,7 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）；purpose 缺省 office，花园传 garden", args: "workspace? fromSessionId? purpose?" },
     CatalogBrief { name: "transcript_search", what: "检索清洗后的三端真实对话原话（附带同会话前后文与 tx:<id> 来源锚点）", args: "query? workspace? host? agentId? sessionId? role? sinceMs? untilMs? contextWindow? limit?" },
     CatalogBrief { name: "transcript_context", what: "按 txId 或 (host + sessionId + msgSeq) 精确拉取原话前后文", args: "txId? host? sessionId? msgSeq? window?" },
+    CatalogBrief { name: "episodic_draft", what: "随缘记录自己的私有情景草稿，不参加召回，等待维护转正", args: "title body cues? sourceTxRefs? workspace? draftId? expectedVersion?" },
     CatalogBrief { name: "maint_status", what: "记忆维护双门控看盘（extract 原话提炼 / digest 消化 / dream 做梦闸门与在途任务）", args: "" },
     CatalogBrief { name: "maint_claim", what: "一步建单并领取记忆维护任务（带回租约 token、提示词与 noheat=1 候选材料包）", args: "kind? taskId? createIfDue? force? ttlMs?" },
     CatalogBrief { name: "maint_apply", what: "提交并原子应用维护任务结果（成功后推进原话检查点），支持 renew 续租与 fail 报失败", args: "taskId token op? result? allowArchive? error? requeue?" },

@@ -952,3 +952,32 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
     assert!(b3_body > b3_summary && b3_body <= 640, "memory_resume_body={b3_body} json={p3_body}");
     assert!(b4 > 0 && b4 <= 320, "memory_remember={b4} json={p4}");
 }
+
+#[tokio::test]
+async fn episodic_draft_memory_call_uses_member_and_explicit_workspace() {
+    let _lock=env_lock().lock().await;
+    let _env=EnvGuard::capture();
+    let tmp=TempDir::new().unwrap();
+    let root=tmp.path().join("local").join("data");
+    std::env::remove_var("CONSOLE_WORKSPACE");
+    std::env::set_var("UC_EXTENSIONS_DIR",tmp.path().join("empty_extensions"));
+    std::env::set_var("GARDEN_PORT","1");
+    let (port,state)=spawn_memory(&root,"test-token".into()).await;
+    let alice=make_server("alice",&tmp,port);
+    let bob=make_server("bob",&tmp,port);
+    let schema=alice.dispatch_tool("memory_call",&json!({"tool":"schema","args":{"name":"episodic_draft"}})).await.unwrap();
+    assert!(schema.to_string().contains("episodic_draft"),"{schema}");
+    let missing=alice.dispatch_tool("memory_call",&json!({"tool":"episodic_draft","args":{"title":"Draft","body":"Synthetic shared experience"}})).await.unwrap();
+    assert_eq!(missing["code"],"workspace-required");
+    std::env::set_var("CONSOLE_WORKSPACE","D:/demo");
+    let created=alice.dispatch_tool("memory_call",&json!({"tool":"episodic_draft","args":{"title":"Draft","body":"Synthetic shared experience"}})).await.unwrap();
+    assert_eq!(created["status"],"draft","{created}");
+    let id=created["draftId"].as_i64().unwrap();
+    // The other member cannot amend the original draft; even identical workspace & version isn't authorization.
+    let attempt=bob.dispatch_tool("memory_call",&json!({"tool":"episodic_draft","args":{"workspace":"D:/demo","draftId":id,"expectedVersion":1,"title":"wrong","body":"wrong"}})).await;
+    assert!(attempt.is_err() || attempt.unwrap()["ok"]==false);
+    let db=state.main_db.lock().unwrap();
+    let owner=db.query_row("SELECT owner_agent_id FROM episodic_items WHERE id=?",[id],|r|r.get::<_,String>(0)).unwrap();
+    assert_eq!(owner,"alice");
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM episodic_vectors",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+}

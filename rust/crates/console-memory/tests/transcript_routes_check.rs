@@ -455,3 +455,93 @@ async fn extract_claim_active_events_are_scoped_before_limit() {
         .json(&json!({"taskId":claim["taskId"],"token":claim["token"],"result":{"entries":[],"skippedCount":1}}))
         .send().await.unwrap().status().as_u16(),200);
 }
+
+#[tokio::test]
+async fn private_draft_lease_visibility_and_promotion() {
+    use rusqlite::params;
+    let tmp=TempDir::new().unwrap();
+    const AUTH:&str="test-only-draft-maintenance-secret-0123456789";
+    std::fs::write(tmp.path().join("maintenance-auth.json"),json!({"agentId":"dot","token":AUTH}).to_string()).unwrap();
+    let state=MemoryState::open(MemoryPaths::new(tmp.path().join("memory"),tmp.path().to_path_buf())).unwrap();
+    let now=chrono::Utc::now().timestamp_millis();
+    let txid={
+        let tdb=state.transcript_db.lock().unwrap();
+        let res=console_memory::transcript::ingest_batch(&tdb,&json!({"host":"dsh","agentId":"fish","sessionId":"draft-test","workspace":"D:/demo","messages":[{"msgSeq":1,"msgUid":"u1","role":"user","body":"The synthetic shared experience","tsMs":now-1000}]}),None);
+        assert_eq!(res["ok"],true);
+        // Already extracted historical source: must not be checkpointed a second time.
+        tdb.execute("UPDATE transcript_messages SET extracted_task_id='old-task'",[]).unwrap();
+        tdb.query_row("SELECT id FROM transcript_messages",[],|r|r.get::<_,i64>(0)).unwrap()
+    };
+    let app=build_router(state.clone());
+    let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base=format!("http://127.0.0.1:{}",listener.local_addr().unwrap().port());
+    tokio::spawn(async move {axum::serve(listener,app).await.unwrap();});
+    let c=client();
+    let draft=json!({"title":"Test private draft","body":"My synthetic experience","cues":["test cue"],"workspace":"D:/demo","sourceTxRefs":[txid]});
+    assert_eq!(post_json(&base,"/episodic/draft","",draft.clone()).await.0,400);
+    let mut spoof=draft.clone();spoof["ownerAgentId"]=json!("codex");
+    assert_eq!(post_json(&base,"/episodic/draft","fish",spoof).await.0,400);
+    assert_eq!(post_json(&base,"/episodic/draft","codex",draft.clone()).await.0,400);
+    let (http,created)=post_json(&base,"/episodic/draft","fish",draft.clone()).await;
+    assert_eq!(http,200);assert_eq!(created["status"],"draft");
+    let id=created["draftId"].as_i64().unwrap();
+    assert_eq!(post_json(&base,"/episodic/draft","fish",draft.clone()).await.1["draftId"],id);
+    let mut update=draft.clone();update["draftId"]=json!(id);update["expectedVersion"]=json!(1);
+    assert_eq!(post_json(&base,"/episodic/draft","fish",update.clone()).await.1["version"],2);
+    assert_eq!(post_json(&base,"/episodic/draft","fish",update).await.0,400);
+    let (http,other)=post_json(&base,"/episodic/draft","codex",json!({"title":"another draft","body":"other private","workspace":"D:/demo"})).await;
+    assert_eq!(http,200);let other_id=other["draftId"].as_i64().unwrap();
+    for owner in ["fish","codex","dot",""] {
+        assert_eq!(get_json(&base,"/episodic?includeOthers=true",owner).await.1["total"],0);
+    }
+    {
+        let db=state.main_db.lock().unwrap();
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM episodic_vectors",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert!(!console_memory::episodic::try_embed_episodic_item(&db,id,tmp.path(),tmp.path()).unwrap());
+        db.execute("UPDATE episodic_items SET updated_at=? WHERE id=?",params![now-7*3600*1000,id]).unwrap();
+    }
+    let status=c.get(format!("{base}/maint/status")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(status["extract"]["unextractedMessages"],0);
+    assert_eq!(status["extract"]["pendingDrafts"],2);
+    assert_eq!(status["extract"]["run"],true);
+    assert_eq!(post_json(&base,"/maint/claim","fish",json!({"kind":"extract","force":true})).await.0,403);
+    let claim=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+      .json(&json!({"kind":"extract"})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(claim["claimed"],true);
+    assert_eq!(claim["transcripts"].as_array().unwrap().len(),0);
+    let drafts=claim["episodicDrafts"].as_array().unwrap();
+    assert_eq!(drafts.len(),2);
+    let d=drafts.iter().find(|d|d["draftId"]==id).unwrap();
+    assert_eq!(d["expectedVersion"],2);
+    assert_eq!(d["sourceTranscripts"][0]["txId"],txid);
+    assert_eq!(d["ownerAgentId"],"fish");
+    let task=claim["taskId"].as_str().unwrap();let lease=claim["token"].as_str().unwrap();
+    let apply=|result:Value|c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH).json(&json!({"taskId":task,"token":lease,"result":result}));
+    for bad in [
+        json!({"entries":[],"draftDecisions":[{"draftId":id,"expectedVersion":1,"action":"promote","sourceTxRefs":[txid]}]}),
+        json!({"entries":[],"draftDecisions":[{"draftId":id,"expectedVersion":2,"action":"promote","visibility":"shared_read","sourceTxRefs":[txid]}]}),
+        json!({"entries":[],"draftDecisions":[{"draftId":other_id,"expectedVersion":1,"action":"promote","sourceTxRefs":[txid]}]}),
+        json!({"entries":[{"sourceTxIds":[txid],"body":"leak draft witness"}],"draftDecisions":[]}),
+    ] {assert!(!apply(bad).send().await.unwrap().status().is_success());}
+    assert_eq!(get_json(&base,"/episodic","fish").await.1["total"],0);
+    let result=apply(json!({"entries":[],"draftDecisions":[
+        {"draftId":id,"expectedVersion":2,"action":"promote","sourceTxRefs":[txid]},
+        {"draftId":other_id,"expectedVersion":1,"action":"archive","reason":"no evidence"}
+    ]})).send().await.unwrap();
+    let status=result.status();let value=result.json::<Value>().await.unwrap();
+    assert!(status.is_success(),"{value}");
+    assert_eq!(value["promotedDraftIds"],json!([id]));
+    assert_eq!(value["archivedDraftIds"],json!([other_id]));
+    assert_eq!(value["checkpointedMessages"],0);
+    assert_eq!(get_json(&base,"/episodic","fish").await.1["items"][0]["visibility"],"private_only");
+    assert_eq!(get_json(&base,"/episodic?includeOthers=true&owner=fish","codex").await.1["total"],0);
+    let db=state.main_db.lock().unwrap();
+    assert_eq!(db.query_row("SELECT status FROM episodic_items WHERE id=?",params![other_id],|r|r.get::<_,String>(0)).unwrap(),"archived");
+    if std::env::var("UC_DRAFT_TEST_REAL_EMBED").ok().as_deref()==Some("1") {
+        assert_eq!(db.query_row("SELECT dim FROM episodic_vectors WHERE episodic_id=?",params![id],|r|r.get::<_,i64>(0)).unwrap(),512);
+    }
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM episodic_vectors WHERE episodic_id=?",params![other_id],|r|r.get::<_,i64>(0)).unwrap(),0);
+
+    let tdb=state.transcript_db.lock().unwrap();
+    assert_eq!(tdb.query_row("SELECT extracted_task_id FROM transcript_messages WHERE id=?",params![txid],|r|r.get::<_,String>(0)).unwrap(),"old-task");
+}

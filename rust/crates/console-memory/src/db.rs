@@ -311,6 +311,8 @@ CREATE TABLE IF NOT EXISTS episodic_items (
   emotion_source        TEXT NOT NULL DEFAULT 'none', -- 'none' | 'recorded' | 'inferred'
   emotion_snapshot_json TEXT,                -- 可选：当时的情绪标签与诱因
   status                TEXT NOT NULL DEFAULT 'active',
+  version               INTEGER NOT NULL DEFAULT 1,
+  draft_review_after    INTEGER NOT NULL DEFAULT 0,
   created_at            INTEGER NOT NULL,
   updated_at            INTEGER NOT NULL
 );
@@ -365,6 +367,7 @@ fn ensure_cols(conn: &Connection, table: &str, cols: &[(&str, &str)]) -> rusqlit
 /// Rolls back cleanly on any failure without dropping or overwriting existing rows.
 fn migrate_columns_transactional(conn: &mut Connection) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure_cols(&tx, "episodic_items", &[("version", "INTEGER NOT NULL DEFAULT 1"), ("draft_review_after", "INTEGER NOT NULL DEFAULT 0")])?;
     ensure_cols(
         &tx,
         "items",
