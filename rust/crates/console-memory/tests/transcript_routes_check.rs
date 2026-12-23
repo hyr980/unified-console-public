@@ -538,7 +538,8 @@ async fn private_draft_lease_visibility_and_promotion() {
     let db=state.main_db.lock().unwrap();
     assert_eq!(db.query_row("SELECT status FROM episodic_items WHERE id=?",params![other_id],|r|r.get::<_,String>(0)).unwrap(),"archived");
     if std::env::var("UC_DRAFT_TEST_REAL_EMBED").ok().as_deref()==Some("1") {
-        assert_eq!(db.query_row("SELECT dim FROM episodic_vectors WHERE episodic_id=?",params![id],|r|r.get::<_,i64>(0)).unwrap(),512);
+        let expected=std::env::var("UC_DRAFT_TEST_EXPECT_DIM").ok().and_then(|s|s.parse::<i64>().ok()).unwrap_or(512);
+        assert_eq!(db.query_row("SELECT dim FROM episodic_vectors WHERE episodic_id=?",params![id],|r|r.get::<_,i64>(0)).unwrap(),expected);
     }
     assert_eq!(db.query_row("SELECT COUNT(*) FROM episodic_vectors WHERE episodic_id=?",params![other_id],|r|r.get::<_,i64>(0)).unwrap(),0);
 

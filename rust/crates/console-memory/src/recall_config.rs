@@ -43,6 +43,8 @@ pub struct RecallConfig {
     pub episodic_semantic_solo_threshold: f64,
     /// Semantic-only bypass threshold for static items without lexical confirmation.
     pub static_semantic_solo_threshold: f64,
+    /// Passive static semantic floor, calibrated per embedding model (legacy default .65).
+    pub static_semantic_floor: f64,
     /// Number of recent turns during which an injected item receives a cooldown penalty.
     pub cooldown_turns: usize,
     /// Score multiplier applied to items inside the cooldown window.
@@ -75,6 +77,7 @@ impl Default for RecallConfig {
             w_cue: 0.45,
             episodic_semantic_solo_threshold: 0.75,
             static_semantic_solo_threshold: 0.78,
+            static_semantic_floor: 0.65,
             cooldown_turns: 6,
             cooldown_penalty: 0.20,
             session_state_ttl_sec: 7200,
@@ -166,6 +169,7 @@ impl RecallConfig {
         ) {
             c.static_semantic_solo_threshold = x;
         }
+        if let Some(x)=get_f64("staticSemanticFloor","static_semantic_floor") {c.static_semantic_floor=x.clamp(0.45,1.0);}
         if let Some(x) = get_usize("cooldownTurns", "cooldown_turns") {
             c.cooldown_turns = x;
         }

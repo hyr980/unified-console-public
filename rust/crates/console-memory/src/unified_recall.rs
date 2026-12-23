@@ -1315,8 +1315,8 @@ pub fn execute_unified_recall(
                 let lex_sat = ((lex_hits.len() as f64) / 2.0).min(1.0);
 
                 let raw_score = if req.query_vec.is_some() && vec_blob.is_some() {
-                    // 被动模式下硬语义底线 0.65，防止低相似度无关长文靠词面拉高总分混过阈值
-                    if req.mode == RecallMode::Passive && sem_score < 0.65 {
+                    // 被动模式下按模型校准的硬语义底线（默认 0.65），防止低相似度无关长文靠词面拉高总分混过阈值
+                    if req.mode == RecallMode::Passive && sem_score < cfg.static_semantic_floor {
                         continue;
                     }
                     if lex_hits.is_empty() && sem_score < cfg.static_semantic_solo_threshold {

@@ -6,11 +6,32 @@ use std::net::SocketAddr;
 #[tokio::main]
 async fn main() {
     let layout = LocalLayout::from_env();
+    let args:Vec<String>=std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        if args.first().is_some_and(|a|a=="--reindex-prepare")
+            && console_shared::env::EmbeddingConfig::load(&layout.models_root).ok().and_then(|c|c.provider).as_deref()==Some("directml") {
+            // A full GPU rebuild must never silently switch to CPU mid-run.
+            std::env::set_var("MEM3_EMBED_REQUIRE_GPU","1");
+        }
+        let result=match args.as_slice(){
+            [cmd,source,stage] if cmd=="--reindex-prepare"=>console_memory::embedding_migration::prepare(std::path::Path::new(source),std::path::Path::new(stage),&layout.data_root,&layout.models_root),
+            [cmd,fixture] if cmd=="--embedding-probe"=>console_memory::embedding_migration::probe(&layout.data_root,&layout.models_root,std::path::Path::new(fixture)),
+            _=>Err("usage: console-memory [--reindex-prepare SOURCE_DB STAGE_DB | --embedding-probe FIXTURE_JSON]".into()),
+        };
+        match result {Ok(v)=>println!("{v}"),Err(e)=>{eprintln!("{e}");std::process::exit(1)}}
+        return;
+    }
     let _ = layout.ensure_dirs();
     let ports = Ports::from_env();
     let mem_dir = layout.memory_dir();
     let paths = MemoryPaths::new(mem_dir.clone(), layout.data_root.clone());
     let state = MemoryState::open(paths).expect("failed to open memory databases");
+    // Guard before accepting any read/write traffic. A mismatched model never writes into the old index.
+    if let Err(e)=console_memory::embedding_migration::activate(&state.main_db.lock().unwrap(),&layout.models_root){
+        eprintln!("embedding unavailable: {e}");
+        console_memory::encoder::disable(e);
+    }
+
     // ⭐ 2026-12-09 接上里程心跳：uptime.rs 定义了 run_heartbeat 但全库零调用，
     //    导致 /uptime 的 lastBeatAt 永久冻结（实测停在 12-06，里程不再涨）。
     //    必须在 build_router 之前 clone 出 db —— build_router 会把 state 移走。

@@ -441,6 +441,16 @@ pub fn build_router(state: MemoryState) -> Router {
         .with_state(state)
 }
 
+fn embedding_status(st:&MemoryState)->Value {
+    let root=models_root_of(st);
+    let runtime=crate::encoder::status(&st.paths.data_root,&root);
+    let index=crate::embedding_migration::index_state(&st.main_db.lock().unwrap());
+    let dim=runtime["loaded"]["dimension"].as_u64().filter(|d|*d>0).or_else(||index.as_ref().map(|(_,d)|*d as u64).filter(|d|*d>0));
+    let loaded=runtime["modelFiles"]=="ok" && runtime["loaded"].get("error").is_none();
+    json!({"loaded":loaded,"dim":dim.unwrap_or(0),"maxLen":crate::encoder::MAX_LEN,"runtime":runtime,
+          "indexFingerprint":index.map(|(f,_)|f)})
+}
+
 async fn health(State(st): State<MemoryState>) -> Json<Value> {
     // ⚠️ 条目数不在这里算 —— 正本 health 没有那几个字段（要看统计走 `/stats`）。
     Json(json!({
@@ -450,12 +460,7 @@ async fn health(State(st): State<MemoryState>) -> Json<Value> {
         //    前端/探针按 `model.loaded` 判"模型加载了没"、按 `db` 看它到底读的哪个库。
         //    少了它们，探活只能知道"服务活着"，不知道"它读对库了没"。
         "version": "0.1.0",
-        "model": {
-            "loaded": models_root_of(&st)
-                .join("bge-small-zh-v1.5").join("onnx").join("model_quantized.onnx").exists(),
-            "dim": 512,
-            "maxLen": 512,
-        },
+        "model": embedding_status(&st),
         "db": st.paths.main_db().to_string_lossy(),
         "root": st.paths.memory_dir.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         "pid": std::process::id(),
@@ -488,16 +493,7 @@ async fn stats(State(st): State<MemoryState>) -> Json<Value> {
             json!(crate::statsmod::db_size_mb(&db_path)),
         );
         // `model`：与正本同形（是否加载 / 维度 / 最大长度）
-        let models_root = models_root_of(&st);
-        let loaded = models_root
-            .join("bge-small-zh-v1.5")
-            .join("onnx")
-            .join("model_quantized.onnx")
-            .exists();
-        o.insert(
-            "model".into(),
-            json!({ "loaded": loaded, "dim": 512, "maxLen": 512 }),
-        );
+        o.insert("model".into(), embedding_status(&st));
     }
     Json(body)
 }

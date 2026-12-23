@@ -21,10 +21,11 @@
 //!    载入失败就记住原因、不再重试（每轮检索都去试一次会白烧时间）。
 
 use std::path::{Path, PathBuf};
+use console_shared::env::EmbeddingConfig;
 use std::sync::{Mutex, OnceLock};
 
 /// 模型目录名（与 Node 版同一个）
-pub const MODEL_DIR_NAME: &str = "bge-small-zh-v1.5";
+pub const MODEL_DIR_NAME: &str = console_shared::env::DEFAULT_EMBED_MODEL;
 /// 最大 token 数（与 Node 版 `MAX_LEN` 同值）
 pub const MAX_LEN: usize = 512;
 
@@ -56,6 +57,10 @@ pub struct Encoder {
     env: Box<ort::environment::Environment>,
     /// 向量维度（从模型输出读，不在代码里写死）
     pub dim: usize,
+    pub provider: String,
+    pub fallback_reason: Option<String>,
+    #[cfg(feature = "onnx")]
+    onnx_path: PathBuf,
 }
 
 static STATE: OnceLock<Mutex<LoadState>> = OnceLock::new();
@@ -143,6 +148,11 @@ pub fn find_onnxruntime_in(repo_root: &Path, models_root: &Path) -> Option<PathB
     } else {
         "libonnxruntime.so"
     };
+    if let Ok(c) = EmbeddingConfig::load(models_root) {
+        if let Some(p)=c.runtime_dll.map(|p|models_root.join(p)).filter(|p|p.is_file()) {
+            return Some(p);
+        }
+    }
     let in_models = models_root.join(dll_name);
     if in_models.is_file() {
         return Some(in_models);
@@ -160,21 +170,32 @@ pub fn find_onnxruntime_in(repo_root: &Path, models_root: &Path) -> Option<PathB
 
 /// 模型目录（`<模型根>/bge-small-zh-v1.5`）
 pub fn model_dir(models_root: &Path) -> PathBuf {
-    models_root.join(MODEL_DIR_NAME)
+    EmbeddingConfig::load(models_root).unwrap_or_default().directory(models_root)
 }
 
-/// 模型文件是否齐全
 pub fn model_files(models_root: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let dir = model_dir(models_root);
-    let onnx = dir.join("onnx").join("model_quantized.onnx");
-    let tok = dir.join("tokenizer.json");
-    if !onnx.exists() {
-        return Err(format!("缺模型文件：{}", onnx.display()));
+    EmbeddingConfig::load(models_root)?.files(models_root)
+}
+
+/// Content fingerprint binds an index to actual ONNX weights, tokenizer and pooling contract.
+pub fn model_fingerprint(models_root: &Path) -> Result<String,String> {
+    use sha1::{Digest,Sha1};
+    use std::io::Read;
+    let (model,tok)=model_files(models_root)?;
+    let mut h=Sha1::new();
+    h.update(b"uc-embedding-cls-l2-512-v1");
+    let mut buf=vec![0;1024*1024];
+    for p in [model,tok] {
+        let mut f=std::fs::File::open(p).map_err(|e|e.to_string())?;
+        h.update(f.metadata().map_err(|e|e.to_string())?.len().to_le_bytes());
+        loop { let n=f.read(&mut buf).map_err(|e|e.to_string())?; if n==0 {break;} h.update(&buf[..n]); }
     }
-    if !tok.exists() {
-        return Err(format!("缺分词器：{}", tok.display()));
-    }
-    Ok((onnx, tok))
+    Ok(format!("sha1:{}",hex::encode(h.finalize())))
+}
+
+/// Fail closed on an incompatible vector index; normal lexical retrieval stays available.
+pub fn disable(reason:String) {
+    if let Ok(mut g)=state().lock(){*g=LoadState::Failed(reason);}
 }
 
 /// 懒加载编码器。
@@ -220,7 +241,8 @@ pub fn ensure_ready(repo_root: &Path, models_root: &Path) -> Result<(), String> 
 
     #[cfg(feature = "onnx")]
     {
-        match build_encoder(&onnx, &tok, &dylib) {
+        let cfg = EmbeddingConfig::load(models_root)?;
+        match build_encoder(&onnx, &tok, &dylib, &cfg) {
             Ok(enc) => {
                 *g = LoadState::Ready(Box::new(enc));
                 Ok(())
@@ -235,45 +257,48 @@ pub fn ensure_ready(repo_root: &Path, models_root: &Path) -> Result<(), String> 
 }
 
 #[cfg(feature = "onnx")]
-fn build_encoder(onnx: &Path, tok: &Path, dylib: &Path) -> Result<Encoder, String> {
-    use ort::session::builder::GraphOptimizationLevel;
-    use ort::session::Session;
+fn make_session(env:&ort::environment::Environment, onnx:&Path, dml: bool, device:Option<i32>) -> Result<ort::session::Session,String> {
+    use ort::session::{Session, builder::GraphOptimizationLevel};
+    let mut b=Session::builder(env).map_err(|e|e.to_string())?;
+    b=b.with_optimization_level(if dml {GraphOptimizationLevel::Level2} else {GraphOptimizationLevel::Level3}).map_err(|e|e.to_string())?;
+    if !dml {
+        let threads=std::env::var("MEM3_EMBED_CPU_THREADS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(4).clamp(1,8);
+        b=b.with_intra_threads(threads).map_err(|e|e.to_string())?;
+    }
+    if dml {
+        #[cfg(windows)]
+        {
+            let ep=if let Some(id)=device {ort::ep::DirectML::default().with_device_id(id)}
+                else {ort::ep::DirectML::default().with_performance_preference(ort::ep::directml::PerformancePreference::HighPerformance)};
+            b=b.with_memory_pattern(false).map_err(|e|e.to_string())?
+                .with_parallel_execution(false).map_err(|e|e.to_string())?
+                .with_execution_providers([ep.build().error_on_failure()]).map_err(|e|e.to_string())?;
+        }
+        #[cfg(not(windows))] { let _=device; return Err("DirectML is Windows-only".into()); }
+    }
+    if let Ok(path)=std::env::var("MEM3_EMBED_PROFILE") {if !path.is_empty(){b=b.with_profiling(Path::new(&path)).map_err(|e|e.to_string())?;}}
+    b.commit_from_file(onnx).map_err(|e|e.to_string())
+}
 
+#[cfg(feature = "onnx")]
+fn build_encoder(onnx: &Path, tok: &Path, dylib: &Path, config:&EmbeddingConfig) -> Result<Encoder, String> {
     let tokenizer = tokenizers::Tokenizer::from_file(tok).map_err(|e| format!("读分词器失败：{e}"))?;
-
-    // ⚠️ `ort::init_from(path)` 直接指定动态库，**比设环境变量干净**：
-    //    环境变量是进程级的，设了会影响同进程里所有 ONNX 使用者；
-    //    而这个函数只作用于这次初始化。
     let env = ort::init_from(dylib)
         .map_err(|e| format!("加载 onnxruntime（{}）失败：{e}", dylib.display()))?
-        .build()
-        .map_err(|e| format!("建 ONNX 环境失败：{e}"))?;
-
-    let session = Session::builder(&env)
-        .map_err(|e| format!("建会话构建器失败：{e}"))?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(|e| format!("设优化级别失败：{e}"))?
-        .commit_from_file(onnx)
-        .map_err(|e| format!("加载模型失败：{e}"))?;
-
-    // 维度从模型输出读，不在代码里写死 512 ——
-    // 换模型时若写死，向量长度对不上会让余弦恒等于 0（而且不报错）
-    //
-    // ⚠️ `tensor_shape()` 返回的是 `Option<&Shape>`，不是 `&Shape`，
-    //    要先摊平才能 `.last()`。
-    let dim = session
-        .outputs()
-        .first()
-        .and_then(|o| o.dtype().tensor_shape())
-        .and_then(|s| s.last().copied())
-        .map(|d| d as usize)
-        .unwrap_or(512);
-    Ok(Encoder {
-        session,
-        tokenizer,
-        env: Box::new(env),
-        dim,
-    })
+        .build().map_err(|e| format!("建 ONNX 环境失败：{e}"))?;
+    let want_dml=config.provider.as_deref()==Some("directml");
+    let strict_gpu=std::env::var("MEM3_EMBED_REQUIRE_GPU").as_deref()==Ok("1");
+    if strict_gpu&&!want_dml{return Err("GPU-only encoding requires provider=directml".into());}
+    let (session,provider,fallback_reason)=if want_dml {
+        match make_session(&env,onnx,true,config.device_id) {
+            Ok(s)=>(s,"directml".to_string(),None),
+            Err(e) if strict_gpu=>return Err(format!("GPU-only DirectML initialization failed: {e}")),
+            Err(e)=>(make_session(&env,onnx,false,None)?,"cpu".to_string(),Some(e)),
+        }
+    } else {(make_session(&env,onnx,false,None)?,"cpu".to_string(),None)};
+    let dim = session.outputs().first().and_then(|o|o.dtype().tensor_shape())
+        .and_then(|s|s.last().copied()).filter(|d|*d>0).map(|d|d as usize).unwrap_or(0);
+    Ok(Encoder {session,tokenizer,env:Box::new(env),dim,provider,fallback_reason,onnx_path:onnx.to_path_buf()})
 }
 
 /// 把一批文本编码成归一化向量（`embed(texts)` 的批量版）。
@@ -310,7 +335,17 @@ pub fn encode(repo_root: &Path, models_root: &Path, text: &str) -> Result<Vec<f3
 
     #[cfg(feature = "onnx")]
     {
-        enc.encode_text(text)
+        match enc.encode_text(text) {
+            Ok(v)=>{enc.dim=v.len(); Ok(v)},
+            Err(e) if enc.provider=="directml" => {
+                if std::env::var("MEM3_EMBED_REQUIRE_GPU").as_deref()==Ok("1"){return Err(format!("GPU-only DirectML inference failed: {e}"));}
+                // Keep exactly the same model/tokenizer: only execution provider changes.
+                enc.session=make_session(&enc.env,&enc.onnx_path,false,None)?;
+                enc.provider="cpu".into();enc.fallback_reason=Some(e);
+                let v=enc.encode_text(text)?;enc.dim=v.len();Ok(v)
+            }
+            Err(e)=>Err(e),
+        }
     }
 }
 
@@ -373,34 +408,51 @@ impl Encoder {
                 }
             },
         };
-        let (shape_out, data) = out.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
-        let dims: Vec<usize> = shape_out.iter().map(|&d| d as usize).collect();
-        if dims.len() != 3 {
-            return Err(format!("输出形状不对：{dims:?}（期望 [1,n,dim]）"));
-        }
-        let dim = dims[2];
-        if data.len() < dim {
-            return Err("输出数据不够一个向量".to_string());
-        }
-        // CLS：第一行
-        let mut v: Vec<f32> = data[..dim].to_vec();
+        let mut v: Vec<f32> = if let Ok((shape,data))=out.try_extract_tensor::<f32>() {
+            let dim=cls_dim(shape,data.len())?;
+            data[..dim].to_vec()
+        } else {
+            let (shape,data)=out.try_extract_tensor::<half::f16>().map_err(|e|e.to_string())?;
+            let dim=cls_dim(shape,data.len())?;
+            data[..dim].iter().map(|x|x.to_f32()).collect()
+        };
 
         // L2 归一化
         let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if norm > 0.0 {
-            for x in v.iter_mut() {
-                *x /= norm;
-            }
-        }
+        if !norm.is_finite() || norm<=0.0 {return Err("embedding is not finite/nonzero".into());}
+        for x in &mut v { *x /= norm; }
         Ok(v)
     }
 }
 
+#[cfg(feature="onnx")]
+fn cls_dim(shape:&ort::value::Shape, len: usize)->Result<usize,String>{
+    let dims:Vec<i64>=shape.iter().copied().collect();
+    if dims.len()!=3 || dims[0]!=1 || dims[2]<=0 || dims[2] as usize>len {
+        return Err(format!("model output must be [1,n,dim]: {dims:?}"));
+    }
+    Ok(dims[2] as usize)
+}
+
+#[cfg(feature="onnx")]
+pub fn finish_profile()->Option<PathBuf>{
+    let mut g=state().lock().ok()?;
+    let LoadState::Ready(e)=&mut *g else{return None};
+    e.session.end_profiling().ok().map(PathBuf::from)
+}
 /// 当前是否真的能编码（给 `/health` 与降级提示用）
 pub fn status(repo_root: &Path, models_root: &Path) -> serde_json::Value {
     let files = model_files(models_root);
     let dylib = find_onnxruntime_in(repo_root, models_root);
+    let cfg=EmbeddingConfig::load(models_root);
+    let actual=state().lock().ok().map(|g|match &*g {
+        LoadState::Ready(e)=>serde_json::json!({"provider":e.provider,"dimension":e.dim,"fallbackReason":e.fallback_reason}),
+        LoadState::Failed(e)=>serde_json::json!({"error":e}),
+        LoadState::Untried=>serde_json::json!({"state":"unloaded"}),
+    }).unwrap_or_default();
     serde_json::json!({
+        "requestedProvider":cfg.as_ref().ok().and_then(|c|c.provider.as_deref()),
+        "loaded":actual,
         "modelFiles": match &files { Ok(_) => "ok".to_string(), Err(e) => e.clone() },
         "onnxRuntime": match &dylib { Some(p) => p.display().to_string(), None => "没找到".to_string() },
         "compiledWithOnnx": cfg!(feature = "onnx"),

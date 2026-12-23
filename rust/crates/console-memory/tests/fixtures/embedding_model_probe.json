@@ -1,0 +1,176 @@
+[
+  {
+    "id": "static1",
+    "query": "为什么本地代理连接不上",
+    "positive": "排查本地 MCP 代理的端口监听、网络连接和鉴权失败。",
+    "negative": "MCP 代理连接术语在这个文案中重复出现，但正文在介绍番茄鸡蛋的做法，不涉及排查端口。",
+    "positiveTitle": "MCP 本地代理连接排查",
+    "negativeTitle": "番茄鸡蛋",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "static2",
+    "query": "没有向量时怎么找出来",
+    "positive": "定时核对静态记忆记录与向量记录，使用 dryRun 检查缺失的向量。",
+    "negative": "声卡采集音频时要防止原声重复播放。",
+    "positiveTitle": "静态记忆向量缺失检查",
+    "negativeTitle": "声卡音频",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "static3",
+    "query": "新版安装包怎么保证隐私默认正确",
+    "positive": "发版前检查公开配置的原话采集默认关闭，避免本机私有设置泄漏。",
+    "negative": "编译时使用 release 模式能缩短启动耗时。",
+    "positiveTitle": "安装包隐私默认检查",
+    "negativeTitle": "release 编译",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "static4",
+    "query": "颜色不匹配要怎么修",
+    "positive": "材质底色与参考立绘不一致，重新核对色板和纹理 UV 分区。",
+    "negative": "确认后端进程健康端口是否启动。",
+    "positiveTitle": "材质颜色纹理修正",
+    "negativeTitle": "后端端口",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "static5",
+    "query": "挂了的连接如何恢复",
+    "positive": "MCP 断线时先确认本地端口与公网认证入口，只有服务停止才按原配置重启。",
+    "negative": "三维图谱节点坐标可按向量投影生成。",
+    "positiveTitle": "MCP 连接恢复步骤",
+    "negativeTitle": "图谱坐标",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "static6",
+    "query": "防止重复写入同一个决定",
+    "positive": "提炼前检查现有同工作区记忆，重复项只追加来源引用。",
+    "negative": "决定写入同一张卡片的标题仅示例，正文讨论重复播放音乐的回声和声卡。",
+    "positiveTitle": "决定去重写入",
+    "negativeTitle": "重复语音播放",
+    "positiveCues": [],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic1",
+    "query": "窗边看灯笼那晚",
+    "positive": "角色甲与角色乙在虚构节日场景坐在窗边看红色灯笼，屋外刚下完雨。",
+    "negative": "角色甲在图书馆翻了一本机械设计教程。",
+    "positiveTitle": "窗边红色灯笼",
+    "negativeTitle": "机械教程",
+    "positiveCues": [
+      "窗边",
+      "灯笼"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic2",
+    "query": "果园采摘橘子的日子",
+    "positive": "测试剧本里，角色乙带着角色甲去果园，摘了一篮橘子。",
+    "negative": "排查麦克风设备连接。",
+    "positiveTitle": "果园采摘活动",
+    "negativeTitle": "麦克风连接",
+    "positiveCues": [
+      "果园",
+      "橘子"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic3",
+    "query": "机器人挥手时为什么开心",
+    "positive": "虚构角色一起修复了机器人，看到它第一次挥手，角色甲觉得很开心。",
+    "negative": "编译缓存占磁盘空间，需要定期清理。",
+    "positiveTitle": "修好机器人后的开心",
+    "negativeTitle": "编译缓存",
+    "positiveCues": [
+      "机器人",
+      "挥手"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic4",
+    "query": "山顶看落日的那次",
+    "positive": "测试故事中，两位虚构人物登上山顶，看到橙色的夕阳落下。",
+    "negative": "白天挑了些水果和面包。",
+    "positiveTitle": "山顶落日",
+    "negativeTitle": "水果面包",
+    "positiveCues": [
+      "山顶",
+      "落日"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic5",
+    "query": "谁把纸船放进溪流",
+    "positive": "测试故事中角色乙把折好的纸船放进溪流，角色甲在桥边帮忙。",
+    "negative": "远程操作时尝试关闭无关窗口。",
+    "positiveTitle": "溪流里的纸船",
+    "negativeTitle": "远程窗口",
+    "positiveCues": [
+      "纸船",
+      "溪流"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  },
+  {
+    "id": "episodic6",
+    "query": "上次玩捉迷藏在树后找到人",
+    "positive": "测试剧情中两位人物在游戏场景里躲藏，最后在树后发现对方。",
+    "negative": "阅读文件时发现编码格式不正确。",
+    "positiveTitle": "捉迷藏的树后",
+    "negativeTitle": "文件编码",
+    "positiveCues": [
+      "捉迷藏",
+      "树后"
+    ],
+    "negativeCues": [
+      "与当前话题无关",
+      "测试反例"
+    ]
+  }
+]

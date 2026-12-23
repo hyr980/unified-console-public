@@ -14,11 +14,12 @@ base64.workspace = true
 chrono.workspace = true
 console-shared = { path = "../console-shared" }
 hex.workspace = true
+half = "2"
 # ⚠️ ndarray 是 umap-rs 的输入格式（`fit` 收 ArrayView2）。
 #    版本必须与 umap-rs 依赖的 0.17.x 一致，否则类型对不上。
 #    ort 也带进来一份 0.17.2，三者共用同一个版本，不会重复编译。
 ndarray = "0.17"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-23"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "half", "load-dynamic", "api-23"] }
 rand.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -70,6 +71,6 @@ tempfile.workspace = true
 # ⚠️ 这里必须显式 `dep:tokenizers` —— 写成空数组 `onnx = []` 的话，
 #    特性本身"存在"但不会把 tokenizers 链接进来，编译期报
 #    `use of unresolved module or unlinked crate tokenizers`。
-onnx = ["dep:tokenizers"]
+onnx = ["dep:tokenizers", "ort/directml"]
 # `tokenizers` 单独留一个别名，便于只做分词实验
 tokenizers = ["dep:tokenizers"]

@@ -12,6 +12,7 @@ pub mod domain;
 pub mod emotion;
 pub mod emotion_engine;
 pub mod encoder;
+pub mod embedding_migration;
 pub mod episodic;
 pub mod episodic_draft;
 // 热度与遗忘曲线（正本 `lib/heat.mjs`）—— /heat、/forgetting

@@ -234,14 +234,7 @@ pub fn is_fact_query(q: &str) -> bool {
 ///    调用方会以为"向量搜过了、就这些结果"，而不是"向量那一路根本没跑"。
 ///    假成功比降级更坏。
 pub fn degraded_reason(model_dir: &Path) -> Option<String> {
-    let onnx = model_dir.join("bge-small-zh-v1.5").join("onnx").join("model_quantized.onnx");
-    let tok = model_dir.join("bge-small-zh-v1.5").join("tokenizer.json");
-    if !onnx.exists() {
-        return Some(format!("缺模型文件：{}", onnx.display()));
-    }
-    if !tok.exists() {
-        return Some(format!("缺分词器：{}", tok.display()));
-    }
+    if let Err(e)=crate::encoder::model_files(model_dir) {return Some(e);}
     // 模型文件在，但本 crate 没有 ONNX 推理能力
     Some(
         "模型文件在，但这份构建没有接入 ONNX 运行时（Rust 版的查询编码暂未实现）；\

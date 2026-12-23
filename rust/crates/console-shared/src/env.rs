@@ -5,6 +5,64 @@ use std::path::{Path, PathBuf};
 
 pub const HOST: &str = "127.0.0.1";
 
+/// Local embedding selection. Defaults preserve the existing small quantized CPU model.
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(rename_all="camelCase", deny_unknown_fields)]
+pub struct EmbeddingConfig {
+    pub model_dir: Option<PathBuf>,
+    pub model_file: Option<PathBuf>,
+    pub runtime_dll: Option<PathBuf>,
+    pub provider: Option<String>,
+    pub device_id: Option<i32>,
+    pub migration_stage: Option<PathBuf>,
+}
+pub const DEFAULT_EMBED_MODEL: &str = "bge-small-zh-v1.5";
+impl EmbeddingConfig {
+    pub fn load(root: &Path) -> Result<Self, String> {
+        let config=std::env::var_os("MEM3_EMBED_CONFIG").map(PathBuf::from)
+            .unwrap_or_else(||root.join("embedding-config.json"));
+        let mut c=if config.exists() {
+            serde_json::from_slice::<Self>(&fs::read(&config).map_err(|e|e.to_string())?)
+                .map_err(|e|format!("invalid embedding config: {e}"))?
+        } else if std::env::var_os("MEM3_EMBED_CONFIG").is_some() {
+            return Err("explicit embedding config does not exist".into());
+        } else {Self::default()};
+        if let Some(v)=std::env::var_os("MEM3_MODEL").filter(|s|!s.is_empty()){c.model_dir=Some(v.into());}
+        if let Some(v)=std::env::var_os("MEM3_MODEL_FILE").filter(|s|!s.is_empty()){c.model_file=Some(v.into());}
+        if let Ok(v)=std::env::var("MEM3_EMBED_PROVIDER"){c.provider=Some(v);}
+        if let Ok(v)=std::env::var("MEM3_DML_DEVICE"){c.device_id=Some(v.parse().map_err(|_|"invalid DirectML device index")?);}
+        let provider=c.provider.as_deref().unwrap_or("cpu").to_ascii_lowercase();
+        if provider!="cpu" && provider!="directml" {return Err("provider must be cpu or directml".into());}
+        if c.device_id.is_some_and(|v|v<0){return Err("deviceId must be nonnegative".into());}
+        c.provider=Some(provider);
+        Ok(c)
+    }
+    pub fn directory(&self,root:&Path)->PathBuf {
+        let p=self.model_dir.clone().unwrap_or_else(||PathBuf::from(DEFAULT_EMBED_MODEL));
+        root.join(p)
+    }
+    pub fn files(&self,root:&Path)->Result<(PathBuf,PathBuf),String> {
+        let dir=self.directory(root);
+        let file=if let Some(p)=&self.model_file {dir.join(p)}
+            else {
+                let names=if dir.file_name().and_then(|s|s.to_str())==Some(DEFAULT_EMBED_MODEL) {
+                    ["model_quantized.onnx","model_fp16.onnx","model.onnx"]
+                } else {["model_fp16.onnx","model.onnx","model_quantized.onnx"]};
+                names.iter().map(|n|dir.join("onnx").join(n)).find(|p|p.is_file())
+                    .unwrap_or_else(||dir.join("onnx").join(names[0]))
+            };
+        let tok=dir.join("tokenizer.json");
+        if !file.is_file(){return Err(format!("缺模型文件：{}",file.display()));}
+        if !tok.is_file(){return Err(format!("缺分词器：{}",tok.display()));}
+        Ok((file,tok))
+    }
+    pub fn is_legacy_default(&self,root:&Path)->bool {
+        self.directory(root)==root.join(DEFAULT_EMBED_MODEL) &&
+          self.files(root).ok().is_some_and(|(model,_)|model==root.join(DEFAULT_EMBED_MODEL).join("onnx/model_quantized.onnx"))
+    }
+}
+
+
 #[derive(Debug, Clone, Copy)]
 pub struct Ports {
     pub control: u16,
@@ -368,12 +426,7 @@ impl LocalLayout {
     }
 
     pub fn memory_model_dir(&self) -> PathBuf {
-        std::env::var("MEM3_MODEL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.models_root.join("bge-small-zh-v1.5"))
+        EmbeddingConfig::load(&self.models_root).unwrap_or_default().directory(&self.models_root)
     }
 }
 

@@ -514,6 +514,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "console-shared",
+ "half",
  "hex",
  "manifolds-rs",
  "ndarray",
@@ -2168,6 +2169,7 @@ version = "2.0.0-rc.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
 dependencies = [
+ "half",
  "libloading",
  "ndarray",
  "ort-sys",
