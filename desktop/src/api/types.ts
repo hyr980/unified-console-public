@@ -207,6 +207,60 @@ export interface MemoryRuntimeMetrics {
   refineNoteCount: number;
 }
 
+export interface EventAnchorItem {
+  id: string;
+  title: string;
+  scope: 'shared' | 'personal';
+  ownerAgentId: string;
+  workspaceKey: string;
+  parentEventId?: string | null;
+  cues: string[];
+  heatPct: number;
+  lastActiveAt: number;
+  firstTs: number;
+  lastTs: number;
+  status: 'active' | 'dormant';
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface EpisodicItem {
+  id: number;
+  ownerAgentId: string;
+  visibility: 'shared_read' | 'private_only';
+  workspaceKey: string;
+  eventId?: string | null;
+  title: string;
+  body: string;
+  cues: string[];
+  sourceTxRefs: number[];
+  emotionSource: 'none' | 'recorded' | 'inferred';
+  emotionSnapshot?: Record<string, unknown> | null;
+  status: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UnifiedRecallConfig {
+  enabled: boolean;
+  maxPasteChars: number;
+  sessionStateTtlSec: number;
+  ultraRareDfRatio: number;
+  ultraRareMinDf: number;
+  workQuota: number;
+  episodicQuota: number;
+  tauEpisodic: number;
+  tauStatic: number;
+  tauPool: number;
+  cooldownTurns: number;
+  cooldownPenalty: number;
+}
+
+export interface UnifiedRecallStatus {
+  activeSessions: number;
+  config: UnifiedRecallConfig;
+}
+
 export interface MediaState {
   /**
    * ⚠️ 2026-12-09 修：字段名对齐后端真实配置键。

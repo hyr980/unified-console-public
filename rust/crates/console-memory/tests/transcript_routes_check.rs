@@ -400,3 +400,58 @@ async fn dedicated_digest_and_dream_bundle_apply_without_second_claim() {
     let status:String=db.query_row("SELECT status FROM items WHERE id=?",[private_id],|r|r.get(0)).unwrap();
     assert_eq!(status,"active");
 }
+
+#[tokio::test]
+async fn extract_claim_active_events_are_scoped_before_limit() {
+    let tmp = TempDir::new().unwrap();
+    const AUTH: &str = "test-only-active-events-maintenance-0123456789";
+    std::fs::write(tmp.path().join("maintenance-auth.json"),
+        json!({"agentId":"keeper","token":AUTH}).to_string()).unwrap();
+    let memory_dir = tmp.path().join("memory");
+    let state = MemoryState::open(MemoryPaths::new(memory_dir.clone(), tmp.path().to_path_buf())).unwrap();
+    std::fs::write(memory_dir.join("recall-config.json"), json!({"extractActiveEventsLimit":2}).to_string()).unwrap();
+    {
+        let db = state.main_db.lock().unwrap();
+        let seed = |id: &str, scope: &str, owner: &str, ws: &str, status: &str, time: i64| {
+            db.execute("INSERT INTO event_anchors (id,title,scope,owner_agent_id,workspace_key,cues_json,heat_pct,last_active_at,first_ts,last_ts,status,created_at,updated_at)
+                VALUES (?1,?1,?2,?3,?4,'[\"synthetic cue\"]',60,?5,?5,?5,?6,?5,?5)",
+                rusqlite::params![id,scope,owner,ws,time,status]).unwrap();
+        };
+        seed("other-workspace", "shared", "", "d:/other", "active", 100);
+        seed("other-owner", "personal", "other-agent", "d:/demo", "active", 99);
+        seed("dormant", "shared", "", "d:/demo", "dormant", 98);
+        seed("unscoped", "shared", "", "", "active", 97);
+        seed("same-owner-other", "personal", "agent-a", "d:/other", "active", 96);
+        seed("shared-recent", "shared", "", "d:/demo", "active", 90);
+        seed("personal-recent", "personal", "agent-a", "d:/demo", "active", 89);
+        seed("shared-old", "shared", "", "d:/demo", "active", 88);
+    }
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    assert_eq!(post_json(&base, "/transcript/ingest", "agent-a",
+        json!({"host":"dsh","agentId":"agent-a","sessionId":"active-events","workspace":"D:\\demo",
+          "messages":[{"msgSeq":1,"msgUid":"one","role":"user","body":"synthetic event"}]})).await.0, 200);
+    let c = client();
+    let response = c.post(format!("{base}/maint/claim")).header("x-mem3-agent","keeper")
+        .header("x-console-maintenance-token",AUTH)
+        .json(&json!({"kind":"extract","force":true})).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let claim:Value = response.json().await.unwrap();
+    assert_eq!(claim["leaseOwner"], "keeper");
+    let anchors = claim["activeEvents"].as_array().unwrap();
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0]["id"], "shared-recent");
+    assert_eq!(anchors[1]["id"], "personal-recent");
+    assert_eq!(anchors[1]["ownerAgentId"], "agent-a");
+    assert_eq!(anchors[1]["workspace"], "d:/demo");
+    assert_eq!(anchors[0].as_object().unwrap().len(),6);
+    assert!(claim["safetyFence"].as_str().unwrap().contains("activeEvents"));
+    assert!(claim["prompt"].as_str().unwrap().contains("activeEvents"));
+    // Old clients still apply without the optional event fields.
+    assert_eq!(c.post(format!("{base}/maint/apply")).header("x-mem3-agent","keeper")
+        .header("x-console-maintenance-token",AUTH)
+        .json(&json!({"taskId":claim["taskId"],"token":claim["token"],"result":{"entries":[],"skippedCount":1}}))
+        .send().await.unwrap().status().as_u16(),200);
+}

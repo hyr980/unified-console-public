@@ -34,6 +34,8 @@
 
 核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/distribution.md)。
 
+> **依赖变更核对（统一记忆召回与情景索引，Phase 1–4）**：该轮改动未向 `rust/Cargo.toml`、`rust/crates/console-memory/Cargo.toml`、`rust/crates/console-mcp/Cargo.toml`、`desktop/package.json` 或 `desktop/src-tauri/Cargo.toml` 新增任何 Cargo 或 npm 第三方依赖；新增模块（`episodic.rs`、`recall_config.rs`、`unified_recall.rs`）均仅复用既有工作区依赖与标准库实现。
+
 ### 内置运行时（安装包随包，不是源码依赖）
 
 Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（定案 #4720 / #4768③）。两者的版本与 SHA256 固定在一个清单里，打包脚本按清单取官方资产、校验后解进安装包；两者的许可文本在打包时从官方包里复制出来一起分发。
@@ -126,6 +128,24 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 - 本项目为**独立设计**：数据落在自己的 SQLite（`items` 表），靠 `pinned` / `inject_kind` 两个字段标记，与上述插件无代码关系
 - 参考的只有「常驻全文、最高优先级、独立成段」这一通用形态
+
+### 统一记忆召回与情景索引（设计参考，非运行依赖）
+
+`docs/设计文档/07-统一记忆召回与情景索引设计.md` 及其对应 Phase 1–4 实现为独立 Rust 实现，未引入新依赖或复制外部源码，仅在架构设计与算法模型层面参考了以下公开工程与文献：
+
+- **开源工程对照**：
+  - **NVIDIA NOOA**：参考主被动共用检索流水线、被动召回 `touch=False` 及分离“命中 / 注入 / 使用”反馈。
+  - **OpenClaw Active Memory**：参考显式触发线索与语义相似度分离、以硬门槛允许零召回。
+  - **Hindsight**：参考跨层去重（提炼观察与原始事实择优）与仅在新真实用户输入时触发。
+  - **Mem0**：参考前置去框架噪声与超时静默退回。
+  - **ai-companion**：参考区分「想起 → 相信 → 使用 → 表达」四阶段，后台仅提供回忆线索。
+  - **Minecraft AI / ZifaMem（反例对照）**：用作反面参考，避免把多维评分盲目揉为总分或让情绪状态机支配检索。
+- **认知科学与计算模型**：
+  - **非自主自传体记忆（Berntsen, 2009/2010/2021）与线索过载（Watkins, 1975）**：指导高区分度线索触发与泛化线索稀释。
+  - **ACT-R 激活方程（Anderson et al.）**：参考扇出效应（Fan Effect）与硬阈值 $\tau$ 零召回机制。
+  - **海马体索引理论（Teyler & Rudy, 2007）与 HippoRAG（NeurIPS 2024）**：参考不复制正文的稀疏事件锚点索引与轻量图扩散。
+  - **多源情境模型 CMR（Polyn et al., 2009）与事件边界 EST（Zacks et al.）**：参考滑动情境向量与话题突变重置机制。
+  - **情绪一致性记忆（MCM）元分析**：作为不把情绪当作主召回驱动力的依据。
 
 ### 学术与算法来源
 

@@ -439,12 +439,182 @@ export async function fetchMoodTextForTurn(cfg, sessionId) {
   })
 }
 
+/**
+ * Phase 3C 统一记忆被动召回：仅在开启且出现新的真实用户输入时调用 POST /recall/unified。
+ * - 工具续轮 / 同轮重复 PreInvocation / 同 invocationNum 重试直接跳过，不重发、不耗冷却。
+ * - fail-open：超时或异常返回空 text，不阻断主流程。
+ */
+export async function fetchUnifiedRecallForTurn(
+  cfg,
+  { sessionId, lastUserInput, workspace = '', invocationNum, turnId = '' } = {},
+  { fetchImpl = fetch } = {},
+) {
+  if (!cfg?.unifiedRecallEnabled) {
+    return { ok: false, skipped: 'disabled', text: '', turnId: '', itemKeys: [] }
+  }
+  if (!sessionId) {
+    return { ok: false, skipped: 'no-session-id', text: '', turnId: '', itemKeys: [] }
+  }
+  const trimmedInput = String(lastUserInput == null ? '' : lastUserInput).trim()
+  if (!trimmedInput) {
+    return { ok: false, skipped: 'empty-input', text: '', turnId: '', itemKeys: [] }
+  }
+
+  const inputHash = hashPromptText(trimmedInput)
+  if (!inputHash) {
+    return { ok: false, skipped: 'empty-input', text: '', turnId: '', itemKeys: [] }
+  }
+
+  const invNum = invocationNum != null && Number.isFinite(Number(invocationNum))
+    ? Number(invocationNum)
+    : null
+
+  const guard = await updateTurnSession(cfg, sessionId, (row) => {
+    const sameInput = row.unifiedRecallLastInputHash === inputHash
+    const sameTurnOpen = sameInput && row.unifiedRecallTurnOpen === true
+    const sameInvocation = sameInput
+      && invNum !== null
+      && row.unifiedRecallLastInvocationNum != null
+      && Number(row.unifiedRecallLastInvocationNum) === invNum
+    if (sameTurnOpen || sameInvocation) {
+      return {
+        skip: true,
+        reason: sameTurnOpen ? 'continuation-or-duplicate' : 'duplicate-invocation',
+        turnId: String(row.unifiedRecallLastTurnId || ''),
+      }
+    }
+    const epoch = Number(row.turnEpoch) || 0
+    const nextTurnId = turnId
+      ? String(turnId)
+      : `ag:${sessionId}:${epoch}:${inputHash}`
+    row.unifiedRecallLastInputHash = inputHash
+    row.unifiedRecallLastInvocationNum = invNum
+    row.unifiedRecallLastTurnId = nextTurnId
+    row.unifiedRecallTurnOpen = true
+    row.unifiedRecallLastAt = Date.now()
+    return { skip: false, turnId: nextTurnId }
+  })
+
+  if (guard.skip) {
+    logDiag(cfg, 'unified-recall-skipped', {
+      sessionId,
+      reason: guard.reason,
+      turnId: guard.turnId || undefined,
+    })
+    return { ok: false, skipped: guard.reason, text: '', turnId: guard.turnId || '', itemKeys: [] }
+  }
+
+  const timeoutMs = Math.max(200, Math.min(Number(cfg.unifiedRecallTimeoutMs) || 1200, 2500))
+  const body = {
+    mode: 'passive',
+    touch: false,
+    agentId: cfg.agentId,
+    workspaceKey: workspace || '',
+    sessionId,
+    turnId: guard.turnId,
+    text: trimmedInput,
+    confirmInjected: false,
+  }
+
+  try {
+    const r = await fetchImpl(`${cfg.memoryUrl}/recall/unified`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-mem3-agent': cfg.agentId,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!r.ok) {
+      logDiag(cfg, 'unified-recall-http-error', { sessionId, turnId: guard.turnId, status: r.status })
+      return { ok: false, status: r.status, text: '', turnId: guard.turnId, itemKeys: [] }
+    }
+    const data = await r.json().catch(() => null)
+    const text = data && typeof data.formattedInjection === 'string'
+      ? data.formattedInjection.trim()
+      : ''
+    const items = data && Array.isArray(data.items) ? data.items : []
+    const itemKeys = items.map((it) => String(it?.key || '')).filter(Boolean)
+    logDiag(cfg, 'unified-recall-ok', {
+      sessionId,
+      turnId: guard.turnId,
+      injected: Boolean(text),
+      itemCount: itemKeys.length,
+      skippedReason: data?.skippedReason || undefined,
+      latencyMs: data?.latencyMs ?? undefined,
+    })
+    return {
+      ok: data?.ok !== false,
+      text,
+      turnId: guard.turnId,
+      itemKeys,
+      skippedReason: data?.skippedReason || null,
+      latencyMs: data?.latencyMs ?? null,
+    }
+  } catch (e) {
+    logDiag(cfg, 'unified-recall-failed', {
+      sessionId,
+      turnId: guard.turnId,
+      error: String(e?.message || e),
+    })
+    return { ok: false, error: String(e?.message || e), text: '', turnId: guard.turnId, itemKeys: [] }
+  }
+}
+
+/**
+ * 确认被动召回块已真实附着到当前轮 injectSteps 后，best-effort 通知服务端提交冷却。
+ */
+export async function confirmUnifiedRecallInjection(
+  cfg,
+  { sessionId, turnId, itemKeys = [] } = {},
+  { fetchImpl = fetch } = {},
+) {
+  if (!cfg?.unifiedRecallEnabled || !sessionId || !turnId) {
+    return { ok: false, skipped: !cfg?.unifiedRecallEnabled ? 'disabled' : 'missing-args' }
+  }
+  const timeoutMs = Math.max(200, Math.min(Number(cfg.unifiedRecallConfirmTimeoutMs) || 1000, 2000))
+  const body = {
+    sessionId,
+    turnId: String(turnId),
+    itemKeys: Array.isArray(itemKeys) ? itemKeys.map(String).filter(Boolean) : [],
+  }
+  try {
+    const r = await fetchImpl(`${cfg.memoryUrl}/recall/unified/confirm`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-mem3-agent': cfg.agentId,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const data = await r.json().catch(() => null)
+    logDiag(cfg, 'unified-recall-confirm', {
+      sessionId,
+      turnId: String(turnId),
+      ok: r.ok && data?.ok !== false,
+      status: r.status,
+      committedCount: data?.committedCount ?? undefined,
+    })
+    return { ok: r.ok && data?.ok !== false, status: r.status, data }
+  } catch (e) {
+    logDiag(cfg, 'unified-recall-confirm-failed', {
+      sessionId,
+      turnId: String(turnId),
+      error: String(e?.message || e),
+    })
+    return { ok: false, error: String(e?.message || e) }
+  }
+}
+
 export async function flushEmotionRound(cfg, { sessionId, executionKey, workspace = '' } = {}) {
   if (!sessionId) return { ok: true, skipped: 'no-session' }
   const taken = await updateTurnSession(cfg, sessionId, (row) => {
     row.activeTurn = false
     row.activeUpdatedAt = Date.now()
     row.moodInjectedThisTurn = false
+    row.unifiedRecallTurnOpen = false
     if (!cfg.emotionReport) return { duplicate: false, acc: null, userText: '', disabled: true }
     const acc = row.acc && row.acc.toolCalls > 0 ? { ...row.acc } : null
     const userText = String(row.lastUserInput || '').trim()

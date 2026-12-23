@@ -15,23 +15,33 @@ sequenceDiagram
     end
 
     rect rgb(240, 255, 244)
-        Note over Host,ONNX: 2. 按需检索与召回
-        Host->>Mem: GET /recall?q=...&domain=memory&topK=5
-        Mem->>DB: 词面匹配 (revive_window 条目 ×1.2 加权)
-        alt 非事实式查询且 ONNX 就绪
-            Mem->>ONNX: encode(q) -> 512 维向量
-            Mem->>DB: 读 vectors 表 (排除 pool) 余弦排序 + RRF 融合
-        else 事实式查询或模型缺失
-            Note right of Mem: 跳过向量路, 仅用词面结果
+        Note over Host,ONNX: 2. 统一召回核心（主动与被动共用，touch=false）
+        alt 主动检索 (/recall / /scoped-recall / /find)
+            Host->>Mem: GET|POST /recall 或 /scoped-recall 或 /find (可选 domain=episodic/owner/includeOthers)
+            Mem->>DB: unified_recall (mode=active, touch=false) 查 episodic_items / event_anchors / 静态 / 竞争档
+            Mem->>ONNX: 语义编码与混合打分（按需）
+            Mem-->>Host: 统一候选列表与出处
+        else 被动唤起（三宿主钩子，默认关闭，append-only）
+            Host->>Mem: POST /recall/unified (mode=passive, touch=false, turnId)
+            Mem->>DB: 清洗/边界重置/扇出惩罚/双桶阈值(工作≤2、情景≤1)/冷却与幂等
+            Mem-->>Host: 空（零召回）或只读记忆块
+            opt 实际追加注入
+                Host->>Mem: POST /recall/unified/confirm (确认写入冷却环)
+            end
         end
-        Mem-->>Host: 命中列表 (按需再调 /get 读正文并记录曝光加热)
+    end
+
+    rect rgb(245, 242, 255)
+        Note over Host,DB: 3. 只读状态与桌面端查看
+        Host->>Mem: GET /events / GET /episodic / GET /recall/unified/status
+        Mem-->>Host: 事件锚点 / 个人情景 / 统一召回只读配置
     end
 
     rect rgb(255, 248, 235)
-        Note over Mem,Maint: 3. 生命周期沉降与维护/做梦任务
-        Mem->>DB: lifecycle::scan/apply (按有效活动小时衰减: dynamic->buffer / hot<->cold)
-        Maint->>Mem: POST /tasks/:id/claim (领取 30 分钟租约 token)
+        Note over Mem,Maint: 4. 生命周期沉降与维护/做梦任务
+        Mem->>DB: lifecycle::scan/apply + event_anchors 休眠/孤儿 event_links 清理
+        Maint->>Mem: POST /tasks/:id/claim (领取租约；extract 附活跃 event_anchors)
         Maint->>Mem: GET /get?id=...&noheat=1 (不加热读候选正文)
-        Maint->>Mem: POST /tasks/:id/submit (digest 分组提炼 或 dream 五词判定)
+        Maint->>Mem: POST /tasks/:id/submit (extract 可含 events/episodics; digest/dream)
         Maint->>Mem: POST /tasks/:id/apply (校验版本防 stale, 落库/开 7 天 revive_window)
     end

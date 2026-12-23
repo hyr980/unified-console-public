@@ -2,6 +2,15 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="unreleased-unified-recall"></a>
+
+## 未发布（Unreleased）· 统一记忆召回 Phase 1–4 与 `情景` 标签页
+
+- **Phase 1 · 数据层与维护增量（`console-memory`）**：`mem.db` 新增 `event_anchors`、`event_links`、`episodic_items`、`episodic_vectors` 4 张表；`RecallConfig` 接入 4 处动态成员/称呼泛词源；`maint_apply`（Extract）支持可选 `events`、`episodics` 与 `write` 项的 `eventId`；既有 `scheduler.rs` 巡检附带执行冷门事件锚点休眠（`dormant`）与孤儿 `event_links` 清理。
+- **Phase 2 · 统一召回核心与只读接口**：新增 `POST /recall/unified`（`touch=false`、双桶配额、硬阈值与冷却/幂等）、`POST /recall/unified/confirm`、只读 `GET /recall/unified/status`、`GET /events` 与 `GET /episodic`；个人情景独立于 `items` 热度、sightings、Digest 与 Dream。
+- **Phase 3 · 三端宿主被动召回钩子（默认关闭）**：Codex、DSH、Antigravity 均已接入 append-only 被动召回钩子（不改写系统提示词开头前缀），实际注入后经 `/recall/unified/confirm` 记入冷却环。
+- **Phase 4 · 主动入口统一与桌面端 `情景` 标签页**：`/recall`、`/scoped-recall`、`/find` 底层统一接入 `unified_recall` 核心；`console-mcp` 的 `memory_search` / `memory_get` 新增可选 `domain: "episodic"`、`owner`、`includeOthers`；桌面端 `MemoryPage` 新增第 4 个 `情景` 标签页、`uc-maint-panel` 只读 `统一召回` 配置折叠区与 `运行里程` 单行状态。
+
 <a id="0.1.7"></a>
 
 ## 0.1.7 · 2026-12-23

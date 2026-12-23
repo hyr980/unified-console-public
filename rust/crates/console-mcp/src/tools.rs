@@ -1023,16 +1023,18 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "memory_search",
-            "description": "检索知识或交接。续接当前工作区用 memory_call 的 resume。",
+            "description": "检索知识、情景记忆或交接。续接当前工作区用 memory_call 的 resume。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "查什么" },
                     "topK": { "type": "number", "description": "条数，默认 5 上限 20" },
                     "mode": { "type": "string", "enum": ["related", "diverse", "vector"], "description": "默认 related" },
-                    "domain": { "type": "string", "enum": ["memory", "handover", "all"], "description": "默认 memory" },
+                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic", "all"], "description": "默认 memory" },
                     "category": { "type": "string", "description": "可选类目过滤" },
                     "mine": { "type": "boolean", "description": "交接默认只查本人，false 仍受权限限制" },
+                    "owner": { "type": "string", "description": "可选：按归属 agent 过滤（episodic 跨看他人仅返回 shared_read）" },
+                    "includeOthers": { "type": "boolean", "description": "可选：是否纳入他人 shared_read 情景记忆（默认 false）" },
                     "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
                 },
                 "required": ["query"]
@@ -1040,13 +1042,15 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "memory_get",
-            "description": "按 id 或标题读记忆正文（计入阅读热度）。",
+            "description": "按 id 或标题读记忆正文（计入阅读热度；episodic 不计入 items 热度）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "number", "description": "条目 id" },
                     "title": { "type": "string", "description": "或者用标题找" },
-                    "domain": { "type": "string", "enum": ["memory", "handover"] },
+                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic"] },
+                    "owner": { "type": "string", "description": "可选：按归属 agent 过滤（episodic 跨看他人仅返回 shared_read）" },
+                    "includeOthers": { "type": "boolean", "description": "可选：是否纳入他人 shared_read 情景记忆（默认 false）" },
                     "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
                 },
                 "required": []

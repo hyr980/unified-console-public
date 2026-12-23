@@ -12,6 +12,7 @@ use crate::readonly;
 use crate::tasks;
 use crate::toolcalls;
 use crate::transcript;
+use crate::unified_recall;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -37,6 +38,7 @@ pub struct MemoryState {
     pub started_at: i64,
     pub internal_token_env: String,
     pub vector_graph_cache: Arc<Mutex<readonly::VectorGraphCache>>,
+    pub unified_recall_sessions: Arc<Mutex<unified_recall::UnifiedRecallSessionStore>>,
 }
 
 impl MemoryState {
@@ -55,6 +57,7 @@ impl MemoryState {
             started_at: Utc::now().timestamp_millis(),
             internal_token_env,
             vector_graph_cache: Arc::new(Mutex::new(readonly::VectorGraphCache::default())),
+            unified_recall_sessions: Arc::new(Mutex::new(unified_recall::UnifiedRecallSessionStore::new())),
         })
     }
 
@@ -240,6 +243,11 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/stats", get(stats))
         .route("/inject", get(handle_inject).post(handle_inject))
         .route("/recall", get(handle_recall).post(handle_recall))
+        .route("/recall/unified", post(handle_recall_unified))
+        .route("/recall/unified/confirm", post(handle_recall_unified_confirm))
+        .route("/recall/unified/status", get(handle_recall_unified_status))
+        .route("/events", get(handle_events_list))
+        .route("/episodic", get(handle_episodic_list))
         .route("/scoped-recall", get(handle_scoped_recall).post(handle_scoped_recall))
         // ⚠️ 2026-12-06 修（结构比对发现，真差异）：`/find` 原来**直接指向 handle_recall**。
         //    正本里它们是两套东西：
@@ -770,6 +778,26 @@ async fn handle_recall(
         .get("workspace")
         .cloned()
         .or_else(|| b.get("workspace").and_then(|v| v.as_str()).map(String::from));
+    let owner = q
+        .get("owner")
+        .cloned()
+        .or_else(|| b.get("owner").and_then(|v| v.as_str()).map(String::from))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let include_others = q
+        .get("includeOthers")
+        .or_else(|| q.get("include_others"))
+        .map(|s| matches!(s.as_str(), "1" | "true"))
+        .or_else(|| {
+            b.get("includeOthers")
+                .or_else(|| b.get("include_others"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false);
+    let session = q
+        .get("session")
+        .cloned()
+        .or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
 
     let (caller_id, _) = resolve_author(&headers);
     if mine && caller_id.is_none() {
@@ -783,13 +811,9 @@ async fn handle_recall(
 
     let mut rows: Vec<(f64, bool, Value)> = Vec::new();
     let mut vec_status: Value = json!({ "used": false });
-    if domain == "memory" || domain == "all" {
-        {
-            let db = st.main_db.lock().unwrap();
-            rows.extend(query_db_items(&db, &query, None, None, latest_only, false));
-        }
-
-        if !query.trim().is_empty() {
+    if domain == "memory" || domain == "episodic" || domain == "all" {
+        let mut query_vec: Option<Vec<f32>> = None;
+        if domain == "memory" || domain == "all" {
             let is_fact = crate::vector::is_fact_query(&query);
             if is_fact {
                 vec_status = json!({ "used": false, "reason": "事实式查询跳过向量路（实测融合反而更差）" });
@@ -808,168 +832,158 @@ async fn handle_recall(
                             let db = st.main_db.lock().unwrap();
                             crate::vector::load_vectors(&db).unwrap_or_default()
                         };
-                        let ok_count = vrows.len();
-                        let hits = crate::vector::rank_by_vector(&vrows, &qv, 40, latest_only);
-                        let n = hits.len();
-
-                        // ── 融合：**RRF（Reciprocal Rank Fusion）** ──────────────
-                        //
-                        // ⚠️⚠️ 2026-12-06 重写（第一版融合方式是错的）。
-                        //    第一版是把两种分数**相加**：词面分（10 量级）+ 向量分（≤6）。
-                        //    实测后果：只要词面命中，那条的分数就远高于纯向量命中，
-                        //    于是纯向量捞出来的条目**永远排在后面、翻不进 top-K** ——
-                        //    向量那一路等于白跑（严格验证只拿到 1/3）。
-                        //
-                        //    RRF 的做法是**丢掉绝对分数、只看名次**：
-                        //        score = Σ 1 / (k + rank_i)     （k 常取 60）
-                        //    这样两路各按各的名次贡献，量纲问题自动消失 ——
-                        //    这正是它被用来融合异构检索器（BM25 / 向量）的原因。
-                        //
-                        // ⚠️ 这里用 k=15 而不是论文里的 60：我们的候选池很小
-                        //    （向量只取 40 条、词面也就几十条），k 太大会把名次差异压平，
-                        //    变成"两路都命中就赢"的粗暴加成。
-                        const RRF_K: f64 = 15.0;
-
-                        // 词面那一路的既有名次：`rows` 现在已经是词面命中的列表，
-                        // 但还没排序（下一步才排），所以先按当前分数定名次。
-                        let mut lex_order: Vec<usize> = (0..rows.len()).collect();
-                        lex_order.sort_by(|&a, &b| {
-                            rows[b].0.partial_cmp(&rows[a].0).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        let mut lex_rank: std::collections::HashMap<i64, usize> =
-                            std::collections::HashMap::new();
-                        for (rank, &idx) in lex_order.iter().enumerate() {
-                            if let Some(id) = rows[idx].2.get("id").and_then(|v| v.as_i64()) {
-                                lex_rank.entry(id).or_insert(rank);
-                            }
-                        }
-
-                        // 向量那一路的名次（`rank_by_vector` 已经排好）
-                        let mut vec_rank: std::collections::HashMap<i64, usize> =
-                            std::collections::HashMap::new();
-                        let mut vec_meta: std::collections::HashMap<i64, Value> =
-                            std::collections::HashMap::new();
-                        for (rank, h) in hits.iter().enumerate() {
-                            let id = h.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                            vec_rank.entry(id).or_insert(rank);
-                            vec_meta.entry(id).or_insert_with(|| h.clone());
-                        }
-
-                        // 先把已有的词面条目改成分数=RRF、并标好它被哪几路命中（保留 revived 1.2x 复苏加权）
-                        for row in rows.iter_mut() {
-                            let id = match row.2.get("id").and_then(|v| v.as_i64()) {
-                                Some(i) => i,
-                                None => continue,
-                            };
-                            let mut score = 0.0;
-                            let mut vias: Vec<&str> = Vec::new();
-                            if let Some(&r) = lex_rank.get(&id) {
-                                score += 1.0 / (RRF_K + r as f64);
-                                vias.push("lexical");
-                            }
-                            if let Some(&r) = vec_rank.get(&id) {
-                                score += 1.0 / (RRF_K + r as f64);
-                                vias.push("vector");
-                            }
-                            if row.2.get("revived").and_then(|v| v.as_bool()).unwrap_or(false) {
-                                score *= 1.2;
-                            }
-                            row.0 = score;
-                            if let Some(obj) = row.2.as_object_mut() {
-                                obj.insert("score".into(), json!((score * 1000.0).round() / 1000.0));
-                                obj.insert("via".into(), json!(vias.join("+")));
-                            }
-                        }
-
-                        // 再把"只有向量命中"的条目补进来
-                        let mut added = 0usize;
-                        let existing_ids: std::collections::HashSet<i64> = rows
-                            .iter()
-                            .filter_map(|(_, _, v)| v.get("id").and_then(|x| x.as_i64()))
-                            .collect();
-                        for (id, rank) in vec_rank.iter() {
-                            if existing_ids.contains(id) {
-                                continue;
-                            }
-                            // ⚠️ 稀有度闸：纯向量命中只有在**余弦够高**时才并进来。
-                            //    余弦 0.5 以下基本是"沾点边但不对题"，并进来只会稀释结果。
-                            let raw = vec_meta
-                                .get(id)
-                                .and_then(|h| h.get("score"))
-                                .and_then(|v| v.as_f64())
-                                .unwrap_or(0.0);
-                            if raw < 0.55 {
-                                continue;
-                            }
-                            let score = 1.0 / (RRF_K + *rank as f64);
-                            let m = vec_meta.get(id).cloned().unwrap_or(json!({}));
-                            let mut item_obj = json!({
-                                "id": id,
-                                "title": m.get("title").cloned().unwrap_or(json!("")),
-                                "status": m.get("status").cloned().unwrap_or(json!("active")),
-                                "superseded": m.get("superseded").cloned().unwrap_or(json!(false)),
-                                "domain": "memory",
-                                "score": (score * 1000.0).round() / 1000.0,
-                                "via": "vector",
-                            });
-                            if let Ok(db) = st.main_db.lock() {
-                                let meta_row: Option<(String, String, String, String, String, i64)> = db
-                                    .query_row(
-                                        "SELECT COALESCE(category,''), COALESCE(summary,''), COALESCE(author_id,''), COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(indexed_at,0) FROM items WHERE id = ?1",
-                                        rusqlite::params![id],
-                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-                                    )
-                                    .ok();
-                                if let Some((cat, summary, by, ws, scope, updated_at)) = meta_row {
-                                    if let Some(want_author) = mine_author {
-                                        if !by.eq_ignore_ascii_case(want_author) {
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(ref want_ws) = workspace {
-                                        if !want_ws.is_empty() && !ws.is_empty() && ws != *want_ws {
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(obj) = item_obj.as_object_mut() {
-                                        obj.insert("category".into(), json!(cat));
-                                        obj.insert("summary".into(), json!(summary));
-                                        obj.insert("by".into(), json!(by));
-                                        obj.insert("workspace".into(), json!(ws));
-                                        obj.insert("scope".into(), json!(scope));
-                                        obj.insert("updatedAt".into(), json!(updated_at));
-                                    }
-                                }
-                            }
-                            rows.push((
-                                score,
-                                m.get("superseded").and_then(|v| v.as_bool()).unwrap_or(false),
-                                item_obj,
-                            ));
-                            added += 1;
-                        }
-
+                        let vec_pool_size = vrows.len();
+                        let vec_hits = crate::vector::rank_by_vector(&vrows, &qv, 40, latest_only).len();
+                        query_vec = Some(qv);
                         vec_status = json!({
                             "used": true,
-                            "poolSize": ok_count,
-                            "hits": n,
-                            "fusion": "rrf",
-                            "vectorOnlyAdded": added,
+                            "poolSize": vec_pool_size,
+                            "hits": vec_hits,
+                            "fusion": "unified_active",
                         });
                     }
                     Err(e) => {
-                        // ⚠️ 降级要**说出来**，不能假装"向量搜过了、就这些结果"。
-                        //    假成功比降级更坏：调用方会以为真的只有这么多。
                         vec_status = json!({ "used": false, "reason": e });
                     }
                 }
+            }
+        }
+
+        let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+        let ureq = unified_recall::UnifiedRecallRequest {
+            mode: unified_recall::RecallMode::Active,
+            touch: false,
+            agent_id: caller_id.clone().unwrap_or_default(),
+            owner: owner.clone(),
+            include_others,
+            workspace_key: workspace.clone().unwrap_or_default(),
+            session_id: session.clone(),
+            text: query.clone(),
+            query_vec,
+            limit: Some(top_k.max(20)),
+            ..Default::default()
+        };
+
+        let uresp = {
+            let db = st.main_db.lock().unwrap();
+            let mut sessions = st.unified_recall_sessions.lock().unwrap();
+            unified_recall::execute_unified_recall(
+                &db,
+                &st.paths.data_root,
+                &cfg,
+                &mut sessions,
+                &ureq,
+            )
+        };
+
+        if domain == "episodic" || domain == "all" {
+            for it in uresp.episodic_items {
+                let eid = it.episodic_id.unwrap_or(0);
+                let item_json = json!({
+                    "id": eid,
+                    "episodicId": eid,
+                    "domain": "episodic",
+                    "sourceLayer": "episodic",
+                    "channel": it.channel,
+                    "eventId": it.event_id,
+                    "ownerAgentId": it.owner_agent_id,
+                    "visibility": it.visibility,
+                    "title": it.title,
+                    "summary": compact_summary(&it.body, "", &it.body),
+                    "body": it.body,
+                    "score": (it.score * 1000.0).round() / 1000.0,
+                    "revived": false,
+                    "createdAt": it.created_at,
+                });
+                rows.push((it.score, false, item_json));
+            }
+        }
+
+        if domain == "memory" || domain == "all" {
+            let now_ms = Utc::now().timestamp_millis();
+            let db = st.main_db.lock().unwrap();
+            let revive_ids: std::collections::HashSet<i64> = db
+                .prepare("SELECT item_id FROM revive_window WHERE until > ?")
+                .ok()
+                .and_then(|mut s| {
+                    s.query_map(params![now_ms], |r| r.get::<_, i64>(0))
+                        .ok()
+                        .map(|it| it.flatten().collect())
+                })
+                .unwrap_or_default();
+            let space_expr = pool::space_col(&db);
+            let meta_sql = format!(
+                "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''),
+                        status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name,
+                        COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(agent_key,''), {space_expr}
+                   FROM items WHERE id = ?1"
+            );
+            for it in uresp.work_items {
+                let Some(item_id) = it.item_id else {
+                    continue;
+                };
+                let meta = db
+                    .query_row(&meta_sql, params![item_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, i64>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, String>(9)?,
+                            r.get::<_, Option<String>>(10)?,
+                            r.get::<_, Option<String>>(11)?,
+                            r.get::<_, String>(12)?,
+                            r.get::<_, String>(13)?,
+                            r.get::<_, String>(14)?,
+                            r.get::<_, Option<String>>(15)?,
+                        ))
+                    })
+                    .ok();
+                let Some(m) = meta else {
+                    continue;
+                };
+                let is_superseded = m.6 == "superseded";
+                if latest_only && is_superseded {
+                    continue;
+                }
+                if let Some(want_author) = mine_author {
+                    if m.10.as_deref() != Some(want_author) {
+                        continue;
+                    }
+                }
+                let revived = revive_ids.contains(&m.0);
+                let final_score = if revived { it.score * 1.2 } else { it.score };
+                let mut item_json = json!({
+                    "id": m.0,
+                    "title": m.1,
+                    "category": m.2,
+                    "summary": if m.3.is_empty() { m.4 } else { m.3 },
+                    "status": m.6,
+                    "version": m.7,
+                    "domain": m.8,
+                    "mtime": m.9,
+                    "authorId": m.10,
+                    "authorName": m.11,
+                    "workspace": Value::Null,
+                    "score": (final_score * 1000.0).round() / 1000.0,
+                    "revived": revived,
+                    "via": it.channel,
+                    "sourceLayer": it.source_layer,
+                });
+                let space = pool::space_of_row(m.15);
+                pool::attach_space(&mut item_json, space.as_deref());
+                rows.push((final_score, is_superseded, item_json));
             }
         }
     }
     if domain == "handover" || domain == "all" {
         let hdb = st.handover_db.lock().unwrap();
         let mut hrows = query_db_items(&hdb, &query, mine_author, workspace.as_deref(), latest_only, true);
-        // 当 memory 路已切换到 RRF 尺度时，将 handover 路也按名次映射到同一 RRF 尺度，避免 domain=all 量纲失衡
         if domain == "all" && vec_status.get("used").and_then(|v| v.as_bool()).unwrap_or(false) {
             const RRF_K: f64 = 15.0;
             hrows.sort_by(|a, b| {
@@ -995,21 +1009,21 @@ async fn handle_recall(
     rows.truncate(top_k);
 
     // ⚠️ 2026-12-06 加：**看见了就回血**（depth=2 ＝ 看了摘要）。
-    //
-    //    没有这一步，热度就只降不升 —— 所有条目迟早沉底，再也不会因为
-    //    "刚被用过"而回来。那是单向漏斗，不是记忆。
-    //
-    //    ⚠️ 只记前 10 条（`record_sightings` 内部截断）：一次检索回来几十条，
-    //       全记等于把整库刷一遍热度。
-    //    ⚠️ 只对主库做：交接库的生命周期不在这一层（交接是时间+关键词那套）。
+    //    ⚠️ 只对主库 items 做：episodic 和交接库的生命周期不在这一层。
     if domain == "memory" || domain == "all" {
         let sight_ids: Vec<i64> = rows
             .iter()
-            .filter_map(|(_, _, v)| v.get("id").and_then(|x| x.as_i64()))
+            .filter_map(|(_, _, v)| {
+                let dom = v.get("domain").and_then(|d| d.as_str()).unwrap_or("memory");
+                if dom == "episodic" || dom == "handover" {
+                    None
+                } else {
+                    v.get("id").and_then(|x| x.as_i64())
+                }
+            })
             .collect();
         if !sight_ids.is_empty() {
             if let Ok(db) = st.main_db.lock() {
-                let session = q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
                 crate::lifecycle::record_sightings(
                     &db,
                     &sight_ids,
@@ -1040,11 +1054,14 @@ async fn handle_recall(
     };
 
     // 活动流水（旧 Node：`logEventAs(db,'recall',{q,mode,topK,took,n,ids,session})`）。
-    // 这是「有效小时」的来源之一：events 里出现过的小时才算有效小时。
     if domain == "memory" || domain == "all" {
         if let Ok(db) = st.main_db.lock() {
-            let ids: Vec<i64> = items.iter().take(10).filter_map(|it| it["id"].as_i64()).collect();
-            let session = q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
+            let ids: Vec<i64> = items
+                .iter()
+                .filter(|it| it.get("domain").and_then(|d| d.as_str()) != Some("episodic"))
+                .take(10)
+                .filter_map(|it| it["id"].as_i64())
+                .collect();
             crate::lifecycle::log_activity(&db, "recall", json!({
                 "q": query.chars().take(60).collect::<String>(),
                 "mode": q.get("mode").cloned().unwrap_or_else(|| "hybrid".to_string()),
@@ -1184,130 +1201,135 @@ async fn handle_scoped_recall(
             .into_response()
     };
 
-    // 1. 主库（memory + pool）：先按 status/workspace_key/可见性筛出候选 id（不读正文），再仅按命中 id 取正文
+    // 1. 主库（memory + pool + episodic）：经统一召回核心（mode=Active, touch=false），再按 workspace_key 与可见性二次核验
     {
+        let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+        let ureq = unified_recall::UnifiedRecallRequest {
+            mode: unified_recall::RecallMode::Active,
+            touch: false,
+            agent_id: me.clone(),
+            workspace_key: want_ws.clone(),
+            text: query.clone(),
+            limit: Some(limit.max(20)),
+            ..Default::default()
+        };
         let db = st.main_db.lock().unwrap();
-        let meta_sql = "SELECT id, COALESCE(workspace_key,'') \
-                        FROM items \
-                        WHERE status = 'active' \
-                          AND workspace_key IS NOT NULL \
-                          AND TRIM(workspace_key) != '' \
-                          AND TRIM(workspace_key) != '*' \
-                          AND (COALESCE(scope,'user-global') = 'user-global' \
-                               OR COALESCE(agent_key,'') = '' \
-                               OR agent_key = ?1) \
-                        ORDER BY indexed_at DESC, id DESC";
-        let matched_ids: Result<Vec<i64>, rusqlite::Error> = (|| {
-            let mut stmt = db.prepare(meta_sql)?;
-            let rows = stmt.query_map(params![me], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
-            let mut ids = Vec::new();
-            for row in rows {
-                let (id, ws_raw) = row?;
-                if canonical_workspace_key(&ws_raw) == want_ws {
-                    ids.push(id);
-                }
-            }
-            Ok(ids)
-        })();
-        let matched_ids = match matched_ids {
-            Ok(ids) => ids,
-            Err(e) => return db_err_resp("主库候选筛选失败", e),
+        let uresp = {
+            let mut sessions = st.unified_recall_sessions.lock().unwrap();
+            unified_recall::execute_unified_recall(
+                &db,
+                &st.paths.data_root,
+                &cfg,
+                &mut sessions,
+                &ureq,
+            )
         };
 
+        for epi in uresp.episodic_items {
+            let eid = epi.episodic_id.unwrap_or(0);
+            let item = json!({
+                "id": eid,
+                "domain": "episodic",
+                "source": "episodic",
+                "status": "active",
+                "workspace": want_ws,
+                "title": epi.title,
+                "summary": compact_summary(&epi.body, "", &epi.body),
+                "ownerAgentId": epi.owner_agent_id,
+                "visibility": epi.visibility,
+                "eventId": epi.event_id,
+            });
+            candidates.push((epi.score, epi.created_at, eid, "episodic".to_string(), item));
+        }
+
         let space_expr = pool::space_col(&db);
-        for chunk in matched_ids.chunks(200) {
-            let placeholders = (1..=chunk.len())
-                .map(|i| format!("?{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            let body_sql = format!(
-                "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''), \
-                        status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name, \
-                        COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(origin,''), \
-                        COALESCE(event_kind,''), COALESCE(indexed_at,0), COALESCE(agent_key,''), {space_expr} \
-                 FROM items \
-                 WHERE id IN ({placeholders}) \
-                 ORDER BY indexed_at DESC, id DESC"
-            );
-            let batch_res: Result<(), rusqlite::Error> = (|| {
-                let mut stmt = db.prepare(&body_sql)?;
-                let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, String>(6)?,
-                        r.get::<_, i64>(7)?,
-                        r.get::<_, String>(8)?,
-                        r.get::<_, String>(9)?,
-                        r.get::<_, Option<String>>(10)?,
-                        r.get::<_, Option<String>>(11)?,
-                        r.get::<_, String>(12)?,
-                        r.get::<_, String>(13)?,
-                        r.get::<_, String>(14)?,
-                        r.get::<_, String>(15)?,
-                        r.get::<_, i64>(16)?,
-                        r.get::<_, String>(17)?,
-                        r.get::<_, Option<String>>(18)?,
-                    ))
-                })?;
-                for row in rows {
-                    let r = row?;
-                    let row_ws = canonical_workspace_key(&r.12);
-                    if row_ws != want_ws {
-                        continue;
-                    }
-                    let vis_probe = json!({ "scope": r.13, "agentKey": r.17 });
-                    if !item_visible_to(&vis_probe, &me) {
-                        continue;
-                    }
-                    let score = score_lexical(&query, &r.1, &r.3, &r.5, &r.2);
-                    if score <= 0.0 {
-                        continue;
-                    }
-                    let is_pool = r.14 == "pool" || !r.15.is_empty();
-                    let dom = if is_pool {
-                        "pool".to_string()
-                    } else {
-                        r.8.clone()
-                    };
-                    let source = if is_pool {
-                        if r.15.is_empty() {
-                            "pool".to_string()
-                        } else {
-                            format!("pool/{}", r.15)
-                        }
-                    } else if r.2.is_empty() {
-                        "memory".to_string()
-                    } else {
-                        r.2.clone()
-                    };
-                    let mut item = json!({
-                        "id": r.0,
-                        "domain": dom,
-                        "source": source,
-                        "status": r.6,
-                        "version": r.7,
-                        "workspace": row_ws,
-                        "date": r.9,
-                        "title": r.1,
-                        "summary": compact_summary(&r.3, &r.4, &r.5),
-                        "authorId": r.10,
-                    });
-                    let sp = pool::space_of_row(r.18);
-                    pool::attach_space(&mut item, sp.as_deref());
-                    candidates.push((score, r.16, r.0, dom, item));
-                }
-                Ok(())
-            })();
-            if let Err(e) = batch_res {
-                return db_err_resp("主库候选正文读取失败", e);
+        let body_sql = format!(
+            "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), COALESCE(body,''), \
+                    status, version, COALESCE(domain,'memory'), COALESCE(mtime,''), author_id, author_name, \
+                    COALESCE(workspace_key,''), COALESCE(scope,'user-global'), COALESCE(origin,''), \
+                    COALESCE(event_kind,''), COALESCE(indexed_at,0), COALESCE(agent_key,''), {space_expr} \
+             FROM items \
+             WHERE id = ?1"
+        );
+        for it in uresp.work_items {
+            let Some(item_id) = it.item_id else {
+                continue;
+            };
+            let row = db.query_row(&body_sql, params![item_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
+                    r.get::<_, String>(14)?,
+                    r.get::<_, String>(15)?,
+                    r.get::<_, i64>(16)?,
+                    r.get::<_, String>(17)?,
+                    r.get::<_, Option<String>>(18)?,
+                ))
+            });
+            let r = match row {
+                Ok(r) => r,
+                Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                Err(e) => return db_err_resp("主库候选正文读取失败", e),
+            };
+            if r.6 != "active" {
+                continue;
             }
+            let ws_trimmed = r.12.trim();
+            if ws_trimmed.is_empty() || ws_trimmed == pool::WS_ANY {
+                continue;
+            }
+            let row_ws = canonical_workspace_key(ws_trimmed);
+            if row_ws != want_ws {
+                continue;
+            }
+            let vis_probe = json!({ "scope": r.13, "agentKey": r.17 });
+            if !item_visible_to(&vis_probe, &me) {
+                continue;
+            }
+            let is_pool = r.14 == "pool" || !r.15.is_empty();
+            let dom = if is_pool {
+                "pool".to_string()
+            } else {
+                r.8.clone()
+            };
+            let source = if is_pool {
+                if r.15.is_empty() {
+                    "pool".to_string()
+                } else {
+                    format!("pool/{}", r.15)
+                }
+            } else if r.2.is_empty() {
+                "memory".to_string()
+            } else {
+                r.2.clone()
+            };
+            let mut item = json!({
+                "id": r.0,
+                "domain": dom,
+                "source": source,
+                "status": r.6,
+                "version": r.7,
+                "workspace": row_ws,
+                "date": r.9,
+                "title": r.1,
+                "summary": compact_summary(&r.3, &r.4, &r.5),
+                "authorId": r.10,
+            });
+            let sp = pool::space_of_row(r.18);
+            pool::attach_space(&mut item, sp.as_deref());
+            candidates.push((it.score, r.16, r.0, dom, item));
         }
     }
 
@@ -1579,6 +1601,61 @@ async fn handle_get(
             .into_response();
     }
 
+    let is_internal = st.verify_internal_token(&headers);
+
+    if domain == "episodic" {
+        let owner_filter = q
+            .get("owner")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let include_others = matches!(
+            q.get("includeOthers")
+                .or_else(|| q.get("include_others"))
+                .map(String::as_str),
+            Some("1" | "true")
+        );
+        let viewer = caller.as_deref().unwrap_or("");
+        let items = {
+            let db = st.main_db.lock().unwrap();
+            crate::episodic::query_episodic_items(&db, viewer, owner_filter, include_others, 500)
+        };
+        let found = items.into_iter().find(|it| {
+            if let Some(want_id) = id {
+                it.id == want_id
+            } else if let Some(want_title) = title {
+                it.title == want_title
+            } else {
+                false
+            }
+        });
+        return match found {
+            Some(it) => Json(json!({
+                "ok": true,
+                "id": it.id,
+                "domain": "episodic",
+                "ownerAgentId": it.owner_agent_id,
+                "visibility": it.visibility,
+                "workspaceKey": it.workspace_key,
+                "eventId": it.event_id,
+                "title": it.title,
+                "body": it.body,
+                "cues": it.cues,
+                "sourceTxRefs": it.source_tx_refs,
+                "emotionSource": it.emotion_source,
+                "emotionSnapshot": it.emotion_snapshot,
+                "status": it.status,
+                "createdAt": it.created_at,
+                "updatedAt": it.updated_at,
+            }))
+            .into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "条目不存在" })),
+            )
+                .into_response(),
+        };
+    }
+
     let hit = match domain {
         "handover" => find_in(&st.handover_db.lock().unwrap()),
         "memory" => find_in(&st.main_db.lock().unwrap()),
@@ -1589,7 +1666,6 @@ async fn handle_get(
     // - 带身份（x-mem3-agent 或 ?agent=）：严格按 item_visible_to(v, who) 隔离；
     // - 不带身份但持有有效内部凭条（x-console-internal，如受信任桌面 UI）：允许查看任意条目；
     // - 既不带身份又无有效内部凭条：仅允许查看全局/无主条目（item_visible_to(v, "")），禁止绕过私有隔离。
-    let is_internal = st.verify_internal_token(&headers);
     if let Some(v) = &hit {
         let allowed = match &caller {
             Some(who) => item_visible_to(v, who),
@@ -1702,19 +1778,61 @@ async fn handle_find(
         .unwrap_or(20);
     let t0 = std::time::Instant::now();
 
+    let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+    let ureq = unified_recall::UnifiedRecallRequest {
+        mode: unified_recall::RecallMode::Active,
+        touch: false,
+        text: query.clone(),
+        limit: Some(recall_n.clamp(1, 20)),
+        ..Default::default()
+    };
+
     let db = st.main_db.lock().unwrap();
 
-    // ① 先做词面召回（正本是 BM25 全表 + 向量全库 → RRF 融合；
-    //    这里的词面分就是那一路的来源。向量那一路见 `/recall` 的 RRF 实现）
-    let mut hits: Vec<Value> = crate::http_api::query_db_items(&db, &query, None, None, false, false)
+    // ① 经统一召回核心（mode=Active, touch=false）取候选种子
+    let uresp = {
+        let mut sessions = st.unified_recall_sessions.lock().unwrap();
+        unified_recall::execute_unified_recall(
+            &db,
+            &st.paths.data_root,
+            &cfg,
+            &mut sessions,
+            &ureq,
+        )
+    };
+    let space_expr = pool::space_col(&db);
+    let meta_sql = format!(
+        "SELECT id, title, category, COALESCE(summary,''), COALESCE(summary_head,''), {space_expr} \
+         FROM items WHERE id = ?1"
+    );
+    let mut hits: Vec<Value> = uresp
+        .work_items
         .into_iter()
-        .map(|(score, _superseded, v)| {
-            let mut h = v;
-            if let Some(o) = h.as_object_mut() {
-                o.insert("score".into(), json!(score));
-                o.insert("sources".into(), json!(["bm25"]));
-            }
-            h
+        .filter_map(|it| {
+            let item_id = it.item_id?;
+            let meta = db
+                .query_row(&meta_sql, params![item_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .ok()?;
+            let mut h = json!({
+                "id": meta.0,
+                "title": meta.1,
+                "category": meta.2,
+                "summary": if meta.3.is_empty() { meta.4 } else { meta.3 },
+                "score": it.score,
+                "sources": ["bm25"],
+            });
+            let sp = pool::space_of_row(meta.5);
+            pool::attach_space(&mut h, sp.as_deref());
+            Some(h)
         })
         .collect();
     hits.truncate(recall_n);
@@ -3421,9 +3539,15 @@ async fn handle_tasks_apply(
     } else {
         tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token)
     };
-    if !is_extract && out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-        if let Some(arr) = out.get("writtenIds").and_then(|v| v.as_array()) {
-            let models_root = models_root_of(&st);
+    if out.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let models_root = models_root_of(&st);
+        if is_extract {
+            if let Some(arr) = out.get("episodicIds").and_then(|v| v.as_array()) {
+                for eid in arr.iter().filter_map(|x| x.as_i64()) {
+                    let _ = crate::episodic::try_embed_episodic_item(&db, eid, &st.paths.data_root, &models_root);
+                }
+            }
+        } else if let Some(arr) = out.get("writtenIds").and_then(|v| v.as_array()) {
             for wid in arr.iter().filter_map(|x| x.as_i64()) {
                 let _ = crate::backfill::try_embed_static_item(&db, wid, &st.paths.data_root, &models_root);
             }
@@ -5520,6 +5644,7 @@ async fn handle_maint_claim(
             "prompt": bundle["prompt"],
             "transcripts": bundle["transcripts"],
             "existingMemories": bundle["existingMemories"],
+            "activeEvents": bundle["activeEvents"],
         }))
         .into_response();
     }
@@ -5690,8 +5815,24 @@ async fn handle_maint_apply(
         .unwrap_or(false);
 
     let out = if kind == "extract" {
-        let tdb = st.transcript_db.lock().unwrap();
-        transcript::apply_extract_task(&mdb, &tdb, task_id, reviewer, Some(result), Some(token))
+        let res = {
+            let tdb = st.transcript_db.lock().unwrap();
+            transcript::apply_extract_task(&mdb, &tdb, task_id, reviewer, Some(result), Some(token))
+        };
+        if res.get("ok").and_then(Value::as_bool) == Some(true) {
+            if let Some(arr) = res.get("episodicIds").and_then(Value::as_array) {
+                let models_root = models_root_of(&st);
+                for eid in arr.iter().filter_map(Value::as_i64) {
+                    let _ = crate::episodic::try_embed_episodic_item(
+                        &mdb,
+                        eid,
+                        &st.paths.data_root,
+                        &models_root,
+                    );
+                }
+            }
+        }
+        res
     } else {
         let res = tasks::apply_task(&mdb, task_id, reviewer, allow_archive, Some(result), Some(token));
         if res.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -5714,13 +5855,337 @@ async fn handle_maint_apply(
         StatusCode::OK
     } else if matches!(
         out.get("code").and_then(Value::as_str),
-        Some("invalid-result" | "invalid-workspace" | "ai-summary-as-user-quote" | "bad-args")
+        Some(
+            "invalid-result"
+                | "invalid-workspace"
+                | "ai-summary-as-user-quote"
+                | "shared-event-private-cue"
+                | "invalid-event-link"
+                | "invalid-emotion-source"
+                | "bad-args"
+        )
     ) {
         StatusCode::BAD_REQUEST
     } else {
         StatusCode::CONFLICT
     };
     (status_code, Json(out)).into_response()
+}
+
+async fn handle_recall_unified(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Json(mut req): Json<unified_recall::UnifiedRecallRequest>,
+) -> Response {
+    if req.agent_id.trim().is_empty() {
+        let (hdr_id, _) = resolve_author(&headers);
+        if let Some(id) = hdr_id {
+            req.agent_id = id;
+        }
+    }
+    let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+    if req.query_vec.is_none() {
+        let cleaned = crate::recall_config::clean_input_for_recall(&req.text, &cfg.strip_patterns);
+        let skip_encode = cleaned.trim().is_empty()
+            || (req.mode == unified_recall::RecallMode::Passive
+                && (cleaned.chars().count() > cfg.max_paste_chars
+                    || unified_recall::is_short_reply_or_noise(&cleaned)));
+        if !skip_encode {
+            let char_count = cleaned.chars().count();
+            let enc_text = if char_count > 400 {
+                let head: String = cleaned.chars().take(200).collect();
+                let tail: String = cleaned.chars().skip(char_count - 200).collect();
+                format!("{head}\n{tail}")
+            } else {
+                cleaned
+            };
+            let repo_root = st.paths.data_root.clone();
+            let models_root = models_root_of(&st);
+            if let Ok(Ok(qv)) = tokio::task::spawn_blocking(move || {
+                crate::encoder::encode(&repo_root, &models_root, &enc_text)
+            })
+            .await
+            {
+                req.query_vec = Some(qv);
+            }
+        }
+    }
+    let db = match st.main_db.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "main_db lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+    let mut sessions = match st.unified_recall_sessions.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "unified_recall_sessions lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+    let resp = unified_recall::execute_unified_recall(
+        &db,
+        &st.paths.data_root,
+        &cfg,
+        &mut sessions,
+        &req,
+    );
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+async fn handle_recall_unified_confirm(
+    State(st): State<MemoryState>,
+    Json(req): Json<unified_recall::ConfirmInjectionRequest>,
+) -> Response {
+    let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+    let now_sec = Utc::now().timestamp();
+    let mut sessions = match st.unified_recall_sessions.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "unified_recall_sessions lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+    let resp = sessions.confirm_injection(&req, now_sec, cfg.session_state_ttl_sec);
+    let status = if resp.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_REQUEST
+    };
+    (status, Json(resp)).into_response()
+}
+
+async fn handle_events_list(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (viewer_opt, _) = resolve_author(&headers);
+    let viewer = viewer_opt.unwrap_or_default();
+    let is_internal = st.verify_internal_token(&headers);
+    let scope_filter = q
+        .get("scope")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let status_filter = q
+        .get("status")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let ws_filter = q
+        .get("workspace")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let keyword = q
+        .get("q")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 500);
+
+    let db = match st.main_db.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "main_db lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+
+    let Ok(mut stmt) = db.prepare(
+        "SELECT id, title, scope, owner_agent_id, workspace_key, parent_event_id,
+                cues_json, heat_pct, last_active_at, first_ts, last_ts, status,
+                created_at, updated_at
+           FROM event_anchors
+          WHERE status IN ('active', 'dormant')
+          ORDER BY last_active_at DESC, updated_at DESC, id ASC",
+    ) else {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "events": [], "total": 0 })),
+        )
+            .into_response();
+    };
+
+    let mut events: Vec<crate::episodic::EventAnchor> = stmt
+        .query_map([], |r| {
+            let cues_raw: String = r.get(6)?;
+            let cues: Vec<String> = serde_json::from_str(&cues_raw).unwrap_or_default();
+            Ok(crate::episodic::EventAnchor {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                scope: r.get(2)?,
+                owner_agent_id: r.get(3)?,
+                workspace_key: r.get(4)?,
+                parent_event_id: r.get(5)?,
+                cues,
+                heat_pct: r.get(7)?,
+                last_active_at: r.get(8)?,
+                first_ts: r.get(9)?,
+                last_ts: r.get(10)?,
+                status: r.get(11)?,
+                created_at: r.get(12)?,
+                updated_at: r.get(13)?,
+            })
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter(|ev| {
+                    // Enforce personal anchor visibility: non-owners never see another agent's personal anchors
+                    // unless calling with valid local internal token and no viewer override.
+                    let visible = match ev.scope.as_str() {
+                        "shared" => true,
+                        "personal" => {
+                            if !viewer.is_empty() {
+                                ev.owner_agent_id == viewer
+                            } else {
+                                is_internal
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !visible {
+                        return false;
+                    }
+                    if let Some(ref sf) = scope_filter {
+                        if ev.scope != *sf {
+                            return false;
+                        }
+                    }
+                    if let Some(ref stf) = status_filter {
+                        if ev.status != *stf {
+                            return false;
+                        }
+                    }
+                    if let Some(ref wf) = ws_filter {
+                        if ev.workspace_key.to_lowercase() != *wf {
+                            return false;
+                        }
+                    }
+                    if let Some(ref kw) = keyword {
+                        let hit_title = ev.title.to_lowercase().contains(kw);
+                        let hit_ws = ev.workspace_key.to_lowercase().contains(kw);
+                        let hit_cue = ev.cues.iter().any(|c| c.to_lowercase().contains(kw));
+                        if !hit_title && !hit_ws && !hit_cue {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let total = events.len();
+    events.truncate(limit);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "events": events, "total": total })),
+    )
+        .into_response()
+}
+
+async fn handle_episodic_list(
+    State(st): State<MemoryState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let (viewer_opt, _) = resolve_author(&headers);
+    let viewer = viewer_opt.unwrap_or_default();
+    let owner_filter = q
+        .get("owner")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "all");
+    let include_others = q
+        .get("includeOthers")
+        .or_else(|| q.get("include_others"))
+        .map(|s| matches!(s.trim().to_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(viewer.is_empty());
+    let vis_filter = q
+        .get("visibility")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let keyword = q
+        .get("q")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 500);
+
+    let db = match st.main_db.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "main_db lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
+
+    // Always delegate to episodic::query_episodic_items so `private_only` items
+    // are strictly never returned to non-owners.
+    let mut items = crate::episodic::query_episodic_items(
+        &db,
+        &viewer,
+        owner_filter,
+        include_others,
+        limit.max(200),
+    );
+    if let Some(ref vf) = vis_filter {
+        items.retain(|it| it.visibility.to_lowercase() == *vf);
+    }
+    if let Some(ref kw) = keyword {
+        items.retain(|it| {
+            it.title.to_lowercase().contains(kw)
+                || it.body.to_lowercase().contains(kw)
+                || it.owner_agent_id.to_lowercase().contains(kw)
+                || it.workspace_key.to_lowercase().contains(kw)
+                || it.cues.iter().any(|c| c.to_lowercase().contains(kw))
+        });
+    }
+    let total = items.len();
+    items.truncate(limit);
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "items": items, "total": total })),
+    )
+        .into_response()
+}
+
+async fn handle_recall_unified_status(State(st): State<MemoryState>) -> Response {
+    let cfg = crate::recall_config::RecallConfig::load_from_dir(&st.paths.memory_dir);
+    let active_sessions = st
+        .unified_recall_sessions
+        .lock()
+        .map(|s| s.session_count())
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "activeSessions": active_sessions,
+            "config": cfg,
+        })),
+    )
+        .into_response()
 }
 
 

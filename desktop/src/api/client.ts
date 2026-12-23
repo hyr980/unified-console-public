@@ -2,6 +2,8 @@ import type {
   AgentWorkspaceGroup,
   AppSettings,
   DotWakeSettings,
+  EpisodicItem,
+  EventAnchorItem,
   ExtensionSummary,
   GitAttribution,
   GitBranchCheckoutResult,
@@ -50,6 +52,8 @@ import type {
   PoolMemoryItem,
   ServiceId,
   ServiceStatusItem,
+  UnifiedRecallConfig,
+  UnifiedRecallStatus,
 } from './types';
 import { cleanDotWakeTargets, compatDotWakeTo, normalizeDotWakeRead, type RawDotWakeConfig } from './dotWakeTargets.ts';
 
@@ -1828,6 +1832,107 @@ export async function fetchPoolItems(_limit = 100): Promise<{ live: boolean; ite
   }
 
   return { live: true, items };
+}
+
+export async function fetchEventAnchors(opts?: {
+  scope?: string;
+  status?: string;
+  workspace?: string;
+  q?: string;
+  limit?: number;
+}): Promise<{ live: boolean; events: EventAnchorItem[]; total: number }> {
+  const params = new URLSearchParams();
+  if (opts?.scope && opts.scope !== 'all') params.set('scope', opts.scope);
+  if (opts?.status && opts.status !== 'all') params.set('status', opts.status);
+  if (opts?.workspace && opts.workspace !== 'all') params.set('workspace', opts.workspace);
+  if (opts?.q?.trim()) params.set('q', opts.q.trim());
+  if (typeof opts?.limit === 'number' && opts.limit > 0) params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  const res = await requestBackend<{
+    ok?: boolean;
+    events?: EventAnchorItem[];
+    total?: number;
+  }>('memory', `/events${qs ? `?${qs}` : ''}`, {
+    withInternalToken: true,
+    timeoutMs: 5000,
+  });
+  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.events)) {
+    return { live: false, events: [], total: 0 };
+  }
+  const events = res.data.events;
+  return {
+    live: true,
+    events,
+    total: typeof res.data.total === 'number' ? res.data.total : events.length,
+  };
+}
+
+export async function fetchEpisodicItems(opts?: {
+  owner?: string;
+  includeOthers?: boolean;
+  visibility?: string;
+  q?: string;
+  limit?: number;
+}): Promise<{ live: boolean; items: EpisodicItem[]; total: number }> {
+  const params = new URLSearchParams();
+  if (opts?.owner && opts.owner !== 'all') params.set('owner', opts.owner);
+  if (opts?.includeOthers !== undefined) params.set('includeOthers', opts.includeOthers ? '1' : '0');
+  if (opts?.visibility && opts.visibility !== 'all') params.set('visibility', opts.visibility);
+  if (opts?.q?.trim()) params.set('q', opts.q.trim());
+  if (typeof opts?.limit === 'number' && opts.limit > 0) params.set('limit', String(opts.limit));
+  const qs = params.toString();
+  const res = await requestBackend<{
+    ok?: boolean;
+    items?: EpisodicItem[];
+    total?: number;
+  }>('memory', `/episodic${qs ? `?${qs}` : ''}`, {
+    withInternalToken: true,
+    timeoutMs: 5000,
+  });
+  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.items)) {
+    return { live: false, items: [], total: 0 };
+  }
+  const items = res.data.items;
+  return {
+    live: true,
+    items,
+    total: typeof res.data.total === 'number' ? res.data.total : items.length,
+  };
+}
+
+export async function fetchUnifiedRecallStatus(): Promise<{
+  live: boolean;
+  status: UnifiedRecallStatus | null;
+}> {
+  const res = await requestBackend<{
+    ok?: boolean;
+    activeSessions?: number;
+    config?: Partial<UnifiedRecallConfig>;
+  }>('memory', '/recall/unified/status', { timeoutMs: 4000 });
+  if (!res.ok || res.data?.ok === false || !res.data?.config) {
+    return { live: false, status: null };
+  }
+  const c = res.data.config;
+  return {
+    live: true,
+    status: {
+      activeSessions: typeof res.data.activeSessions === 'number' ? res.data.activeSessions : 0,
+      config: {
+        enabled: Boolean(c.enabled),
+        maxPasteChars: typeof c.maxPasteChars === 'number' ? c.maxPasteChars : 600,
+        sessionStateTtlSec: typeof c.sessionStateTtlSec === 'number' ? c.sessionStateTtlSec : 7200,
+        ultraRareDfRatio: typeof c.ultraRareDfRatio === 'number' ? c.ultraRareDfRatio : 0.006,
+        ultraRareMinDf: typeof c.ultraRareMinDf === 'number' ? c.ultraRareMinDf : 5,
+        workQuota: typeof c.workQuota === 'number' ? c.workQuota : 2,
+        episodicQuota: typeof c.episodicQuota === 'number' ? c.episodicQuota : 1,
+        tauEpisodic: typeof c.tauEpisodic === 'number' ? c.tauEpisodic : 0.66,
+        tauStatic: typeof c.tauStatic === 'number' ? c.tauStatic : 0.68,
+        tauPool: typeof c.tauPool === 'number' ? c.tauPool : 0.72,
+        cooldownTurns: typeof c.cooldownTurns === 'number' ? c.cooldownTurns : 6,
+        cooldownPenalty: typeof c.cooldownPenalty === 'number' ? c.cooldownPenalty : 0.2,
+      },
+    },
+  };
 }
 
 function inferHandoverAuthor(

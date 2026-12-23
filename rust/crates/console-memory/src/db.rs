@@ -266,6 +266,66 @@ CREATE INDEX IF NOT EXISTS idx_heat_review ON heat(last_review);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_attach_item ON attachments(item_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(started_at);
+
+-- 1. 轻量事件锚点（海马体索引，不存正文）
+CREATE TABLE IF NOT EXISTS event_anchors (
+  id              TEXT PRIMARY KEY,          -- 如 evt_20261224_a1b2
+  title           TEXT NOT NULL,
+  scope           TEXT NOT NULL DEFAULT 'shared', -- 'shared' | 'personal'
+  owner_agent_id  TEXT NOT NULL DEFAULT '',  -- personal 时填归属成员 ID
+  workspace_key   TEXT NOT NULL DEFAULT '',
+  parent_event_id TEXT,                      -- 可选：personal 单向指向 shared 事件
+  cues_json       TEXT NOT NULL DEFAULT '[]',-- 2~4 个高区分度唤起线索 JSON 数组
+  heat_pct        REAL NOT NULL DEFAULT 60.0,-- 与竞争档热度/有效运行小时挂钩，低于沉降线转 dormant
+  last_active_at  INTEGER NOT NULL,          -- 最近活跃时间戳（用于有效小时衰减）
+  first_ts        INTEGER NOT NULL,
+  last_ts         INTEGER NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'active', -- 'active' | 'dormant' | 'archived'
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+-- 2. 跨层事件指针表（连接原话 / 情景 / 竞争档 / 静态）
+-- target_id 混存 mem.db (items/episodic_items) 与 transcript.db (tx_id)，
+-- SQLite 不支持跨库外键级联。读取时须二次校验目标 status == 'active'，
+-- 并在既有低频巡检清理任务中附带清理孤儿 event_links。
+CREATE TABLE IF NOT EXISTS event_links (
+  event_id    TEXT NOT NULL REFERENCES event_anchors(id) ON DELETE CASCADE,
+  target_kind TEXT NOT NULL,                 -- 'item' | 'episodic' | 'transcript'
+  target_id   TEXT NOT NULL,                 -- item.id / episodic.id / tx_id
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (event_id, target_kind, target_id)
+);
+
+-- 3. 个人情景记忆层（不进热度/Digest/Dream）
+CREATE TABLE IF NOT EXISTS episodic_items (
+  id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_agent_id        TEXT NOT NULL,
+  visibility            TEXT NOT NULL DEFAULT 'shared_read', -- 'shared_read' | 'private_only'（预留）
+  workspace_key         TEXT NOT NULL DEFAULT '',
+  event_id              TEXT REFERENCES event_anchors(id) ON DELETE SET NULL,
+  title                 TEXT NOT NULL,
+  body                  TEXT NOT NULL,
+  cues_json             TEXT NOT NULL DEFAULT '[]',
+  source_tx_refs_json   TEXT NOT NULL DEFAULT '[]', -- 落库字段（TEXT JSON 数组）；对外 API 映射为 sourceTxRefs: number[]
+  emotion_source        TEXT NOT NULL DEFAULT 'none', -- 'none' | 'recorded' | 'inferred'
+  emotion_snapshot_json TEXT,                -- 可选：当时的情绪标签与诱因
+  status                TEXT NOT NULL DEFAULT 'active',
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL
+);
+
+-- 4. 个人情景向量表（独立主键，不污染静态层 items/vectors 判重）
+CREATE TABLE IF NOT EXISTS episodic_vectors (
+  episodic_id INTEGER PRIMARY KEY REFERENCES episodic_items(id) ON DELETE CASCADE,
+  dim         INTEGER NOT NULL,
+  vec         BLOB NOT NULL,
+  text_hash   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_event_anchors_status_active ON event_anchors(status, last_active_at);
+CREATE INDEX IF NOT EXISTS idx_event_links_target ON event_links(target_kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_episodic_items_owner_status ON episodic_items(owner_agent_id, status);
 "#;
 
 pub const HANDOVER_ID_FLOOR: i64 = 1_000_000;

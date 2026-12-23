@@ -23,7 +23,7 @@ import {
 } from './bili-auto-handover.mjs'
 // 称呼正本：与办公室后端读同一个 address.json（见 shared/address.mjs）
 import { addressTemplate } from '../../../shared/address.mjs'
-import { renderMoodText } from '../../../shared/emotion.mjs'
+import { hashWorkspaceKey, renderMoodText } from '../../../shared/emotion.mjs'
 // 本机 DSH 前端真实工作区与会话采集器（供 /console/workspaces 与主动上报使用）
 import { collectDshWorkspaces } from './workspaces.mjs'
 // 拆分的宿主插件子模块（保持行为与既有导出完全一致）
@@ -145,6 +145,15 @@ const DEFAULTS = {
   transcriptSessionsRoot: '',
   transcriptStateFile: '',
   transcriptScanMs: 30000,
+  /**
+   * 2026-12-23（Phase 3B，07-统一记忆召回与情景索引设计）：DSH 被动统一记忆召回开关。
+   * 默认关；仅在 cfg.unifiedRecallEnabled === true 或环境变量 CONSOLE_UNIFIED_RECALL=1|true 时启用。
+   */
+  unifiedRecallEnabled: false,
+  /** 统一召回动态上下文的 order：紧跟 console-mood（305）之后，只追加不改开头前缀 */
+  unifiedRecallOrder: 306,
+  /** 被动召回超时（毫秒），fail-open 不挡对话 */
+  unifiedRecallTimeoutMs: 1200,
   verbose: false,
 }
 
@@ -1490,6 +1499,245 @@ export function apply(ctx, rawConfig) {
     warn,
   })
 
+  // ─────────────── 统一记忆被动召回（Phase 3B：追加式动态上下文）───────────────
+
+  const UNIFIED_RECALL_CONTEXT_NAME = 'console-unified-recall'
+  const UNIFIED_RECALL_MAX_SESSIONS = 32
+  const unifiedRecallState = new Map() // sessionId -> { turnKey, text, itemKeys, turnId, messageId, confirmed, at }
+
+  const isUnifiedRecallEnabled = () => {
+    if (cfg.unifiedRecallEnabled === true) return true
+    const envVal = String(process.env.CONSOLE_UNIFIED_RECALL || '').trim().toLowerCase()
+    return envVal === '1' || envVal === 'true'
+  }
+
+  const textFromMessageContent = (content) => {
+    if (typeof content === 'string') return content.trim()
+    if (!Array.isArray(content)) return ''
+    const parts = []
+    for (const part of content) {
+      if (typeof part === 'string') {
+        if (part.trim()) parts.push(part.trim())
+      } else if (part && typeof part.text === 'string' && (!part.type || part.type === 'text')) {
+        if (part.text.trim()) parts.push(part.text.trim())
+      }
+    }
+    return parts.join('\n').trim()
+  }
+
+  const isToolContinuationContext = (context, latestMsg) => {
+    if (!context && !latestMsg) return false
+    if (context?.isToolContinuation === true || context?.toolContinuation === true) return true
+    const trigger = String(context?.trigger || context?.reason || context?.kind || '').toLowerCase()
+    if (trigger.includes('tool')) return true
+    if (latestMsg && typeof latestMsg === 'object') {
+      const role = String(latestMsg.role || latestMsg.type || '').toLowerCase()
+      if (role === 'tool' || role === 'function' || role === 'tool_result' || role === 'toolresult') return true
+    }
+    return false
+  }
+
+  const extractLatestUserTurn = (assembly, context, sid) => {
+    try {
+      // 1) 显式工具续轮信号：直接跳过
+      if (isToolContinuationContext(context, null)) return null
+
+      // 2) 若宿主直接给出最近一条用户输入文本
+      const directText = typeof context?.userInput === 'string'
+        ? context.userInput.trim()
+        : (typeof context?.lastUserInput === 'string' ? context.lastUserInput.trim() : '')
+      if (directText) {
+        const messageId = typeof context?.messageId === 'string' && context.messageId.trim()
+          ? context.messageId.trim()
+          : undefined
+        const turnId = context?.turnId != null && String(context.turnId).trim()
+          ? String(context.turnId).trim()
+          : (Number.isFinite(context?.turn) ? `turn-${context.turn}` : undefined)
+        const turnKey = messageId || turnId || `txt:${crypto.createHash('sha256').update(`${sid}|${directText}`).digest('hex').slice(0, 16)}`
+        return { text: directText, turnId, messageId, turnKey }
+      }
+
+      // 3) 从 context / assembly / sessions 里取消息数组
+      const ss = ctx.get('sessions')
+      const sessionObj = (sid && ss && typeof ss.get === 'function') ? ss.get(sid) : null
+      const candidates = [
+        Array.isArray(context?.messages) ? context.messages : null,
+        Array.isArray(assembly?.messages) ? assembly.messages : null,
+        Array.isArray(sessionObj?.messages) ? sessionObj.messages : null,
+        Array.isArray(sessionObj?.events) ? sessionObj.events : null,
+      ].filter(Boolean)
+
+      for (const msgs of candidates) {
+        if (!msgs.length) continue
+        const last = msgs[msgs.length - 1]
+        if (isToolContinuationContext(context, last)) return null
+        const role = String(last?.role || last?.type || '').toLowerCase()
+        if (role !== 'user' && role !== 'user_message' && role !== 'message.user') continue
+        const text = textFromMessageContent(last?.content ?? last?.text ?? last?.data?.content ?? last?.data?.text)
+        if (!text) continue
+        const messageId = typeof (last?.id ?? last?.messageId) === 'string' && String(last.id ?? last.messageId).trim()
+          ? String(last.id ?? last.messageId).trim()
+          : undefined
+        const turnId = context?.turnId != null && String(context.turnId).trim()
+          ? String(context.turnId).trim()
+          : (Number.isFinite(context?.turn) ? `turn-${context.turn}` : (messageId ? undefined : undefined))
+        const turnKey = messageId || turnId || `txt:${crypto.createHash('sha256').update(`${sid}|${text}`).digest('hex').slice(0, 16)}`
+        return { text, turnId, messageId, turnKey }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  const rememberUnifiedRecall = (sid, entry) => {
+    if (!sid) return
+    if (!unifiedRecallState.has(sid) && unifiedRecallState.size >= UNIFIED_RECALL_MAX_SESSIONS) {
+      const oldest = unifiedRecallState.keys().next().value
+      unifiedRecallState.delete(oldest)
+    }
+    unifiedRecallState.set(sid, entry)
+  }
+
+  const confirmUnifiedRecall = async (mb, sid, entry) => {
+    if (!mb || !sid || !entry || !entry.text || entry.confirmed) return
+    entry.confirmed = true
+    try {
+      const timeoutMs = Math.max(300, Math.min(3000, Number(cfg.unifiedRecallTimeoutMs) || 1200))
+      await fetch(`${mb}/recall/unified/confirm`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
+        body: JSON.stringify({
+          sessionId: sid,
+          turnId: entry.turnId,
+          messageId: entry.messageId,
+          itemKeys: Array.isArray(entry.itemKeys) ? entry.itemKeys : [],
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+    } catch { /* best-effort confirm, fail-open */ }
+  }
+
+  const registerUnifiedRecall = () => {
+    if (!isUnifiedRecallEnabled()) return null
+    if (typeof ctx.on !== 'function') return null
+    const sp = ctx.get('systemPrompt')
+    if (!sp || typeof sp.context !== 'function') return null
+
+    const offCtx = sp.context({
+      name: UNIFIED_RECALL_CONTEXT_NAME,
+      order: Number(cfg.unifiedRecallOrder) || 306,
+      text: (context) => {
+        if (!isUnifiedRecallEnabled()) return ''
+        const sid = sessionIdOf({ agent: context && (context.agent || context.scope) })
+        if (!sid) return ''
+        const entry = unifiedRecallState.get(sid)
+        return (entry && entry.text) ? entry.text : ''
+      },
+      interpolate: false,
+    })
+
+    const offAssembly = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+      if (!isUnifiedRecallEnabled() || context?.signal?.aborted) {
+        return typeof next === 'function' ? next() : assembly
+      }
+      const sid = sessionIdOf({ agent: context?.agent || context?.scope })
+      let mb = null
+      let entry = sid ? unifiedRecallState.get(sid) : null
+      let fetchedThisTurn = false
+
+      if (sid) {
+        const turn = extractLatestUserTurn(assembly, context, sid)
+        if (turn && (!entry || entry.turnKey !== turn.turnKey)) {
+          fetchedThisTurn = true
+          const timeoutMs = Math.max(300, Math.min(3000, Number(cfg.unifiedRecallTimeoutMs) || 1200))
+          try {
+            mb = await memoryBase()
+            if (mb && !context?.signal?.aborted) {
+              const wsKey = sessionCwd(sid) || ''
+              const r = await fetch(`${mb}/recall/unified`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
+                body: JSON.stringify({
+                  mode: 'passive',
+                  touch: false,
+                  agentId: cfg.agentId,
+                  workspaceKey: wsKey,
+                  sessionId: sid,
+                  turnId: turn.turnId,
+                  messageId: turn.messageId,
+                  text: turn.text,
+                }),
+                signal: AbortSignal.timeout(timeoutMs),
+              })
+              const j = r.ok ? await r.json().catch(() => null) : null
+              const injected = (j && j.ok === true && typeof j.formattedInjection === 'string')
+                ? j.formattedInjection.trim()
+                : ''
+              const itemKeys = (j && j.ok === true && Array.isArray(j.items))
+                ? j.items.map((it) => it && typeof it.key === 'string' ? it.key : '').filter(Boolean)
+                : []
+              entry = {
+                turnKey: turn.turnKey,
+                text: injected,
+                itemKeys,
+                turnId: turn.turnId,
+                messageId: turn.messageId,
+                confirmed: false,
+                at: Date.now(),
+              }
+              rememberUnifiedRecall(sid, entry)
+            }
+          } catch {
+            // fail-open：召回失败则本轮不附加、不确认
+            entry = {
+              turnKey: turn.turnKey,
+              text: '',
+              itemKeys: [],
+              turnId: turn.turnId,
+              messageId: turn.messageId,
+              confirmed: false,
+              at: Date.now(),
+            }
+            rememberUnifiedRecall(sid, entry)
+          }
+        }
+      }
+
+      const presentation = typeof next === 'function' ? await next() : assembly
+      if (!sid || !entry || !entry.text || context?.signal?.aborted) return presentation
+
+      let nextPresentation = presentation
+      let attached = false
+      if (Array.isArray(presentation?.contexts)) {
+        const idx = presentation.contexts.findIndex((c) => c && c.name === UNIFIED_RECALL_CONTEXT_NAME)
+        if (idx >= 0) {
+          attached = true
+          nextPresentation = {
+            ...presentation,
+            contexts: presentation.contexts.map((c, i) => i === idx
+              ? { ...c, text: entry.text, interpolate: false }
+              : c),
+          }
+        }
+      } else {
+        // 宿主未在 presentation 上透出 contexts 时，sp.context 已注册并同步读取 unifiedRecallState
+        attached = true
+      }
+
+      if (attached && (fetchedThisTurn || !entry.confirmed)) {
+        const confirmBase = mb || await memoryBase().catch(() => null)
+        if (confirmBase) void confirmUnifiedRecall(confirmBase, sid, entry)
+      }
+      return nextPresentation
+    })
+
+    return () => {
+      if (typeof offAssembly === 'function') offAssembly()
+      if (typeof offCtx === 'function') offCtx()
+    }
+  }
+
   // ─────────────── 装配 ───────────────
 
   const register = () => {
@@ -1592,6 +1840,10 @@ export function apply(ctx, rawConfig) {
     //    上报挂了不影响注入（注入读的是后端已算好的状态），反之亦然。
     const offMood = registerMood()
     if (typeof offMood === 'function') disposers.push(offMood)
+
+    // ③-c3 ⭐ 2026-12-23（Phase 3B）：统一记忆被动召回（默认关，仅追加式 sp.context，不动 console-memory 前缀）
+    const offUnifiedRecall = registerUnifiedRecall()
+    if (typeof offUnifiedRecall === 'function') disposers.push(offUnifiedRecall)
 
     // ③-d2 ⭐ 2026-12-23（fish）：对话记忆升级第一阶段——DSH 原生会话增量白名单采集。
     // ⚠️ 只在开关打开时启动；失败只记日志，绝不影响对话。采集器内部自带失败不推进游标。

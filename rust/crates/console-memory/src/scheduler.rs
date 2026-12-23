@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::episodic;
 use crate::lifecycle::{self, LifecycleCfg};
 use crate::tasks;
 
@@ -70,6 +71,10 @@ pub struct TickOutcome {
     pub dream_task: Option<String>,
     /// 本轮清掉的已失效做梦待办数
     pub dream_pending_cleared: usize,
+    /// 本轮转为 dormant 的冷门事件锚点数
+    pub event_dormant_moved: usize,
+    /// 本轮清理的孤儿 event_links 数
+    pub orphan_links_removed: usize,
     /// 消化候选条数（用于判断离阈值还有多远）
     pub digest_candidates: usize,
 }
@@ -77,7 +82,11 @@ pub struct TickOutcome {
 impl TickOutcome {
     /// 有没有真的干了活（日志分级用）。
     pub fn did_work(&self) -> bool {
-        self.digest_task.is_some() || self.dream_task.is_some() || self.sunk_moved > 0
+        self.digest_task.is_some()
+            || self.dream_task.is_some()
+            || self.sunk_moved > 0
+            || self.event_dormant_moved > 0
+            || self.orphan_links_removed > 0
     }
 
     pub fn to_json(&self) -> Value {
@@ -89,6 +98,8 @@ impl TickOutcome {
             "digestTask": self.digest_task,
             "dreamTask": self.dream_task,
             "dreamPendingCleared": self.dream_pending_cleared,
+            "eventDormantMoved": self.event_dormant_moved,
+            "orphanLinksRemoved": self.orphan_links_removed,
             "digestCandidates": self.digest_candidates,
         })
     }
@@ -156,6 +167,36 @@ pub fn run_tick(
     // 顺手清掉已失效的做梦待办（条目被改过/归档/删除）——不等下一次做梦落库，
     // 这样有人改完正文，待办清单当轮就收敛（旧版 sweepPending，2026-12-14 补回）。
     out.dream_pending_cleared = tasks::sweep_dream_pending(db).unwrap_or(0);
+
+    // 顺手执行事件锚点休眠评估与孤儿 event_links 清理（不另起新定时器）。
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        episodic::tick_event_dormancy(db, now_ms, cfg)
+    })) {
+        Ok(r) => out.event_dormant_moved = r.transitioned,
+        Err(e) => eprintln!(
+            "[memory3] 维护调度：子步骤 episodic::tick_event_dormancy panic 被捕获，本轮跳过：{}",
+            panic_message(&*e)
+        ),
+    }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let tx_path = data_root.join("memory").join("transcript.db");
+        let tdb = if tx_path.exists() {
+            rusqlite::Connection::open_with_flags(
+                &tx_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .ok()
+        } else {
+            None
+        };
+        episodic::cleanup_orphan_event_links(db, tdb.as_ref())
+    })) {
+        Ok(r) => out.orphan_links_removed = r.total_removed(),
+        Err(e) => eprintln!(
+            "[memory3] 维护调度：子步骤 episodic::cleanup_orphan_event_links panic 被捕获，本轮跳过：{}",
+            panic_message(&*e)
+        ),
+    }
 
     // In dedicated-maintainer mode only /maint/claim creates work; the scheduler's
     // lifecycle tick and lease/pending cleanup above are still required.

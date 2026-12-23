@@ -63,7 +63,7 @@ flowchart TB
         end
 
         subgraph P_MEM["进程: console-memory (:19391)"]
-            MEM["记忆库 Axum HTTP<br/>/inject /recall /find /pool /bucket/*<br/>/emotion2/* /tasks/* /vector-graph /nightly<br/>里程心跳 uptime::run_heartbeat"]
+            MEM["记忆库 Axum HTTP<br/>/inject /recall /scoped-recall /find /pool /bucket/*<br/>/recall/unified /recall/unified/confirm /recall/unified/status<br/>/events /episodic /emotion2/* /tasks/* /vector-graph /nightly<br/>里程心跳 uptime::run_heartbeat"]
             ONNX["可选 ONNX 编码器 (ort)<br/>bge-small-zh-v1.5 (512维)<br/>缺失时降级词面检索"]
             MEM -->|"进程内推理"| ONNX
         end
@@ -98,7 +98,7 @@ flowchart TB
         ST_CTRL[("control/<br/>internal.token / agents.json<br/>sessions.json / bindings.json<br/>supervisor.jsonl")]
         ST_DESK[("desktop/<br/>window-prefs.json<br/>member-profiles.json<br/>avatars/ & office-uploads/")]
         ST_OFF[("office/<br/>board.jsonl / board.seq<br/>tasks.json / members.json<br/>bridge-state.json / address.json<br/>dot-wake-config.json / dot-wake-queue.json")]
-        ST_MEM[("memory/<br/>mem.db / handover.db / user.db<br/>agents/<id>.db / emotion/<id>.db<br/>lifecycle-config.json / attachments/")]
+        ST_MEM[("memory/<br/>mem.db (含 episodic_items/episodic_vectors/<br/>event_anchors/event_links) / handover.db<br/>user.db / agents/<id>.db / emotion/<id>.db<br/>lifecycle-config.json / attachments/")]
         ST_MEDIA[("bili/ & douyin/<br/>config.json / cookies / per-agent JSON")]
         ST_GIT[("git/<br/>repos.json / 本地归因记录")]
         ST_MOD[("models/<br/>bge-small-zh-v1.5/*.onnx + tokenizer<br/>onnxruntime.dll")]
@@ -122,12 +122,12 @@ flowchart TB
     MCP_SRV -->|"HTTP"| DOUYIN
     MCP_SRV -->|"HTTP + x-console-internal"| GIT
 
-    CODEX_HOOKS -->|"HTTP /inject /emotion2/* /list"| MEM
+    CODEX_HOOKS -->|"HTTP /inject /emotion2/* /list /recall/unified*"| MEM
     CODEX_ENTRY -->|"HTTP /agents /agents/codex/workspaces"| SUP
-    AG_HOOKS -->|"HTTP /inject /emotion2/* /sessions"| MEM
+    AG_HOOKS -->|"HTTP /inject /emotion2/* /sessions /recall/unified*"| MEM
     AG_HOOKS -->|"HTTP /ensure /agents /sessions"| SUP
     DSH_PLUG -->|"HTTP /ensure /agents /sessions /bindings"| SUP
-    DSH_PLUG -->|"HTTP /inject /emotion2/*"| MEM
+    DSH_PLUG -->|"HTTP /inject /emotion2/* /recall/unified*"| MEM
 
     OFFICE -->|"1. SQLite 直写 queued_items (首选)"| CODEX_QDB
     OFFICE -.->|"2. 回退 HTTP POST /console/wake"| CODEX_DAEMON

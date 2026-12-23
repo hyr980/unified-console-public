@@ -5,8 +5,10 @@ import {
   checkServicesAndEnsure,
   claimQueuedWakesForSession,
   confirmHookDelivery,
+  confirmUnifiedRecallInjection,
   fetchAndFreezeSnapshot,
   fetchMoodTextForTurn,
+  fetchUnifiedRecallForTurn,
   flushEmotionRound,
   recordToolResult,
   registerAgent,
@@ -263,9 +265,17 @@ async function main() {
       })
     }
 
-    const [wakes, moodMsg] = await Promise.all([
+    const [wakes, moodMsg, recallRes] = await Promise.all([
       claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'PreInvocation', ...hookMeta }),
       fetchMoodTextForTurn(cfg, sessionId).catch(() => ''),
+      cfg.unifiedRecallEnabled && lastUserInput && lastUserInput.trim()
+        ? fetchUnifiedRecallForTurn(cfg, {
+          sessionId,
+          lastUserInput,
+          workspace,
+          invocationNum,
+        }).catch(() => null)
+        : Promise.resolve(null),
     ])
     if (wakes.length) {
       injectSteps.push({ systemMessage: { systemMessage: formatQueuedWakeMessage(wakes) } })
@@ -279,6 +289,14 @@ async function main() {
     } catch { /* 静默 */ }
     if (moodMsg) {
       injectSteps.push({ systemMessage: { systemMessage: moodMsg } })
+    }
+    if (recallRes && recallRes.text) {
+      injectSteps.push({ systemMessage: { systemMessage: recallRes.text } })
+      await confirmUnifiedRecallInjection(cfg, {
+        sessionId,
+        turnId: recallRes.turnId,
+        itemKeys: recallRes.itemKeys,
+      }).catch(() => {})
     }
 
     return out(injectSteps.length ? { injectSteps } : {})

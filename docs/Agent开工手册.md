@@ -33,7 +33,7 @@ memory_call({tool: "memory_list", args: {
 memory_get({domain: "handover", id})
 ```
 
-找不到就说明。老交接如果没存完整路径，不会自动归到当前工作区；需要接续时先人工确认，不拿同名目录或别人写的当自己的。跳过 `【作废】` 开头的条目，但读它指向的条目。背景知识用 `memory_search({domain: "memory", ...})`。
+找不到就说明。老交接如果没存完整路径，不会自动归到当前工作区；需要接续时先人工确认，不拿同名目录或别人写的当自己的。跳过 `【作废】` 开头的条目，但读它指向的条目。背景知识用 `memory_search({domain: "memory", ...})`。查询个人情景记忆时，可在 `memory_search` 与 `memory_get` 上传入可选 `domain: "episodic"`；默认仅查本人，显式跨看他人 `shared_read` 条目时可传 `owner` 或 `includeOthers: true`。
 
 ## 4. 绑定或读取办公室
 

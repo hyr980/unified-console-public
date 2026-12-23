@@ -392,8 +392,24 @@ button {
   }
 }
 
+@keyframes ucEnterTopCenteredOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -12px) scale(0.96);
+  }
+}
+
 .backdrop-in[data-closing="true"] {
   animation: ucBackdropOut 0.17s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.enter-top-center[data-closing="true"] {
+  animation: ucEnterTopCenteredOut 0.18s var(--ease-smooth) forwards;
   pointer-events: none;
 }
 

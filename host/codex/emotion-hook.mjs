@@ -103,6 +103,47 @@ async function postEmotionRound(memoryUrl, agentId, body, timeoutMs = 2000) {
   }
 }
 
+async function fetchUnifiedRecall(memoryUrl, agentId, body, timeoutMs = 1500) {
+  try {
+    const r = await fetch(`${memoryUrl}/recall/unified`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-mem3-agent': agentId,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!r.ok) return null
+    const data = await r.json()
+    if (!data || data.ok !== true) return null
+    const block = typeof data.formattedInjection === 'string' ? data.formattedInjection.trim() : ''
+    if (!block) return null
+    const itemKeys = Array.isArray(data.items)
+      ? data.items.map((it) => (it && typeof it.key === 'string' ? it.key : '')).filter(Boolean)
+      : []
+    return { block, itemKeys }
+  } catch {
+    return null
+  }
+}
+
+async function confirmUnifiedRecall(memoryUrl, agentId, body, timeoutMs = 800) {
+  try {
+    await fetch(`${memoryUrl}/recall/unified/confirm`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-mem3-agent': agentId,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch {
+    // 冷却确认失败绝不阻断 Codex 回合
+  }
+}
+
 async function handleHook(input) {
   const event = String(input?.hook_event_name || '')
   const session = input?.session_id ? String(input.session_id) : ''
@@ -132,7 +173,32 @@ async function handleHook(input) {
       ? '按永久层内置「开场与协作规矩」接手：核对身份，查当前工作区竞争档与自己最新一条交接（跳过【作废】），读完后用当前会话 ID 接管办公室并只拉近期 10 条消息。'
       : ''
     const sessionHint = renderSessionHint(session)
-    const additionalContext = [moodText, reminder, opening, sessionHint].filter(Boolean).join('\n\n')
+    const baseContext = [moodText, reminder, opening, sessionHint].filter(Boolean).join('\n\n')
+    let recalledBlock = ''
+    let recalledKeys = []
+    if (cfg.unifiedRecallEnabled && prompt && prompt !== '看交接（自动）') {
+      const recalled = await fetchUnifiedRecall(memoryUrl, cfg.agentId, {
+        mode: 'passive',
+        touch: false,
+        agentId: cfg.agentId,
+        sessionId: session,
+        turnId: turn || undefined,
+        workspaceKey: String(input.cwd || ''),
+        text: prompt,
+      })
+      if (recalled && recalled.block) {
+        recalledBlock = recalled.block
+        recalledKeys = recalled.itemKeys
+      }
+    }
+    const additionalContext = [baseContext, recalledBlock].filter(Boolean).join('\n\n')
+    if (recalledBlock && additionalContext.includes(recalledBlock)) {
+      await confirmUnifiedRecall(memoryUrl, cfg.agentId, {
+        sessionId: session,
+        turnId: turn || undefined,
+        itemKeys: recalledKeys,
+      })
+    }
     if (!additionalContext) return {}
     return {
       hookSpecificOutput: {

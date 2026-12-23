@@ -88,6 +88,8 @@ export const DEFAULTS = {
   biliAutoSwitch: true,
   // 2026-12-23 对话记忆升级：原生 rollout.jsonl 增量白名单采集开关（默认关）
   transcriptIngestEnabled: false,
+  // Phase 3A 统一记忆召回（被动唤起，默认关；可通过 CONSOLE_UNIFIED_RECALL=1|true 开启）
+  unifiedRecallEnabled: false,
 }
 
 function readJsonSafe(file) {
@@ -195,5 +197,8 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoThresholdPercent: intOr(m.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent),
     biliAutoSwitch: m.biliAutoSwitch !== false,
     transcriptIngestEnabled: m.transcriptIngestEnabled === true || env.CONSOLE_CODEX_TRANSCRIPT_INGEST === '1',
+    unifiedRecallEnabled: env.CONSOLE_UNIFIED_RECALL !== undefined && env.CONSOLE_UNIFIED_RECALL !== ''
+      ? /^(1|true)$/i.test(String(env.CONSOLE_UNIFIED_RECALL).trim())
+      : m.unifiedRecallEnabled === true,
   }
 }

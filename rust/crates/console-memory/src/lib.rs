@@ -12,6 +12,7 @@ pub mod domain;
 pub mod emotion;
 pub mod emotion_engine;
 pub mod encoder;
+pub mod episodic;
 // 热度与遗忘曲线（正本 `lib/heat.mjs`）—— /heat、/forgetting
 pub mod exports;
 pub mod find;
@@ -33,6 +34,7 @@ pub mod notices;
 pub mod pending;
 pub mod pool;
 pub mod readonly;
+pub mod recall_config;
 // 维护提醒（正本 `lib/remind.mjs`）—— /remind
 pub mod remind;
 // 真删／分类试算／域同步（正本 index.mjs + lib/items.mjs / lib/remember.mjs / lib/domain.mjs）
@@ -52,5 +54,6 @@ pub mod transcript;
 // 工具调用留痕 + 工具经验候选（正本 `lib/toolcalls.mjs` + `lib/lessons.mjs`）
 pub mod toolcalls;
 pub mod treeview;
+pub mod unified_recall;
 pub mod uptime;
 pub mod vector;

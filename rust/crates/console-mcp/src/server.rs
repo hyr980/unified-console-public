@@ -1851,6 +1851,12 @@ impl McpServer {
                 if let Some(m) = args.get("mode").and_then(|v| v.as_str()) {
                     qs.push_str(&format!("&mode={}", urlencoding::encode(m)));
                 }
+                if let Some(owner) = args.get("owner").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    qs.push_str(&format!("&owner={}", urlencoding::encode(owner)));
+                }
+                if let Some(inc) = args.get("includeOthers").and_then(|v| v.as_bool()) {
+                    qs.push_str(&format!("&includeOthers={inc}"));
+                }
                 // 可选：把调用方的会话标识透传给记忆服务，用于 heat.last_seen_session。
                 if let Some(sess) = args.get("session").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
                     qs.push_str(&format!("&session={}", urlencoding::encode(sess)));
@@ -1880,6 +1886,12 @@ impl McpServer {
                 }
                 if let Some(d) = args.get("domain").and_then(|v| v.as_str()) {
                     params.push(format!("domain={}", urlencoding::encode(d)));
+                }
+                if let Some(owner) = args.get("owner").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("owner={}", urlencoding::encode(owner)));
+                }
+                if let Some(inc) = args.get("includeOthers").and_then(|v| v.as_bool()) {
+                    params.push(format!("includeOthers={inc}"));
                 }
                 // 可选：把调用方的会话标识透传给记忆服务，用于 heat.last_seen_session。
                 if let Some(sess) = args.get("session").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {

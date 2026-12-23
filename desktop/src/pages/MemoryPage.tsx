@@ -17,15 +17,20 @@ import {
   X,
 } from 'lucide-react';
 import {
+  fetchEpisodicItems,
+  fetchEventAnchors,
   fetchMemoryItemDetail,
   fetchHandoverItems,
   fetchPoolItems,
+  fetchUnifiedRecallStatus,
   openExternalPath,
   requestBackend,
   saveMemoryLifecycleConfig,
   triggerMemoryMaintTask,
 } from '../api/client';
 import type {
+  EpisodicItem,
+  EventAnchorItem,
   GraphMemoryEdge,
   GraphMemoryNode,
   HandoverItem,
@@ -34,6 +39,7 @@ import type {
   PermanentMemo,
   PoolKind,
   PoolMemoryItem,
+  UnifiedRecallStatus,
 } from '../api/types';
 import { SidebarMemberList } from '../components/SidebarMemberList';
 import { VectorGraphView } from '../components/VectorGraphView';
@@ -177,9 +183,13 @@ export function MemoryPage({
   onUpdateRuntimeMetrics,
   onNotify,
 }: MemoryPageProps) {
-  const [subView, setSubView] = useState<'graph' | 'pool' | 'handover'>('graph');
+  const [subView, setSubView] = useState<'graph' | 'pool' | 'handover' | 'episodic'>('graph');
   const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
   const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
+  const [eventAnchors, setEventAnchors] = useState<EventAnchorItem[]>([]);
+  const [episodicItems, setEpisodicItems] = useState<EpisodicItem[]>([]);
+  const [recallStatus, setRecallStatus] = useState<UnifiedRecallStatus | null>(null);
+  const [recallCfgOpen, setRecallCfgOpen] = useState(false);
   // ⚠️ 2026-12-09：后端真实总数（/list?categories=1 的 n）。items 只拉了每类目 50 条，
   //    成员卡要显示真实总数而不是「已拉取条数」（实测 dsh-vrchatwork 146 条只返 50）。
   const [handoverTotals, setHandoverTotals] = useState<Record<string, number>>({});
@@ -201,12 +211,23 @@ export function MemoryPage({
           //    想真拿到 300 条得放开后端上限（那条留给老大定，没擅自改）。
           const result = await fetchPoolItems(200);
           if (!cancelled && result.live) setPoolItems(result.items);
-        } else {
+        } else if (subView === 'handover') {
           const result = await fetchHandoverItems();
           if (!cancelled && result.live) {
             setHandoverItems(result.items);
             setHandoverTotals(result.totals);
             setHandoverTotal(result.total);
+          }
+        } else if (subView === 'episodic') {
+          const [evRes, epRes, rcRes] = await Promise.all([
+            fetchEventAnchors({ limit: 200 }),
+            fetchEpisodicItems({ includeOthers: true, limit: 200 }),
+            fetchUnifiedRecallStatus(),
+          ]);
+          if (!cancelled) {
+            if (evRes.live) setEventAnchors(evRes.events);
+            if (epRes.live) setEpisodicItems(epRes.items);
+            if (rcRes.live && rcRes.status) setRecallStatus(rcRes.status);
           }
         }
       } finally {
@@ -289,6 +310,7 @@ export function MemoryPage({
   // ⚠️ 2026-12-09：存 uid（owner:id）不用裸 id，避免跨桶撞号
   const [historyMemoId, setHistoryMemoId] = useState<string | null>(null);
   const [maintOpen, setMaintOpen] = useState(false);
+  const maintPresence = usePresence(maintOpen, 180);
   const [activeReaderNode, setActiveReaderNode] = useState<GraphMemoryNode | null>(null);
   const readerPresence = usePresence(activeReaderNode, 175);
 
@@ -311,6 +333,18 @@ export function MemoryPage({
   //    裸 id 撞号时会把 A 桶的正文显示到 B 桶条目上。调后端仍用 memo.id（真 id）。
   //    version 允许 null：后端 restore 响应没带版本号时如实标「未知」，不猜一个数出来。
   const [memoOverrides, setMemoOverrides] = useState<Record<string, { content: string; version: number | null }>>({});
+
+  // 打开维护面板或展开运行仪表盘时拉取统一召回状态（只读）。
+  useEffect(() => {
+    if (!maintOpen && !metricsExpanded) return;
+    let cancelled = false;
+    void fetchUnifiedRecallStatus().then((r) => {
+      if (!cancelled && r.live && r.status) setRecallStatus(r.status);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [maintOpen, metricsExpanded]);
 
   // 打开维护面板时拉一次真实的维护任务列表（GET /tasks）。
   useEffect(() => {
@@ -423,6 +457,14 @@ export function MemoryPage({
   const [handoverWs, setHandoverWs] = useState<string>('all');
   const [handoverSearch, setHandoverSearch] = useState('');
 
+  // Episodic & Event Anchor filter state
+  const [episodicMode, setEpisodicMode] = useState<'events' | 'items'>('events');
+  const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'dormant'>('all');
+  const [episodicVisFilter, setEpisodicVisFilter] = useState<'all' | 'shared_read' | 'private_only'>('all');
+  const [episodicSearch, setEpisodicSearch] = useState('');
+  const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
+  const [expandedEpisodicId, setExpandedEpisodicId] = useState<number | null>(null);
+
   useEffect(() => {
     if (initialPermanentMember) {
       setPermOpen(true);
@@ -519,6 +561,40 @@ export function MemoryPage({
       .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.id - a.id));
   }, [handoverItems, handoverAgent, handoverWs, handoverSearch]);
 
+  const filteredEventAnchors = useMemo(() => {
+    const q = episodicSearch.trim().toLowerCase();
+    return eventAnchors.filter((ev) => {
+      if (eventStatusFilter !== 'all' && ev.status !== eventStatusFilter) return false;
+      if (
+        q &&
+        !ev.title.toLowerCase().includes(q) &&
+        !ev.workspaceKey.toLowerCase().includes(q) &&
+        !ev.cues.some((c) => c.toLowerCase().includes(q))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [eventAnchors, eventStatusFilter, episodicSearch]);
+
+  const filteredEpisodicItems = useMemo(() => {
+    const q = episodicSearch.trim().toLowerCase();
+    return episodicItems.filter((it) => {
+      if (episodicVisFilter !== 'all' && it.visibility !== episodicVisFilter) return false;
+      if (
+        q &&
+        !it.title.toLowerCase().includes(q) &&
+        !it.body.toLowerCase().includes(q) &&
+        !it.ownerAgentId.toLowerCase().includes(q) &&
+        !it.workspaceKey.toLowerCase().includes(q) &&
+        !it.cues.some((c) => c.toLowerCase().includes(q))
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [episodicItems, episodicVisFilter, episodicSearch]);
+
   async function openHandoverReader(h: HandoverItem) {
     const baseNode: GraphMemoryNode = {
       id: h.id,
@@ -587,8 +663,15 @@ export function MemoryPage({
               position: 'absolute',
               top: 0,
               bottom: 0,
-              left: subView === 'graph' ? '0%' : subView === 'pool' ? '33.333%' : '66.666%',
-              width: '33.333%',
+              left:
+                subView === 'graph'
+                  ? '0%'
+                  : subView === 'pool'
+                    ? '25%'
+                    : subView === 'handover'
+                      ? '50%'
+                      : '75%',
+              width: '25%',
               borderRadius: 'var(--radius-pill)',
               background: 'var(--surface-chip-active)',
               boxShadow: 'inset 0 1px 0 var(--specular-top)',
@@ -626,6 +709,16 @@ export function MemoryPage({
           >
             交接
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'episodic'}
+            className="segmented-btn composer-chip"
+            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'episodic' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            onClick={() => setSubView('episodic')}
+          >
+            情景
+          </button>
         </div>
 
         <button
@@ -643,10 +736,11 @@ export function MemoryPage({
       </div>
 
       {/* Compact Maintenance (Digestion & Dreaming) Popover */}
-      {maintOpen && (
+      {maintPresence.present && (
         <div
           id="uc-maint-panel"
           className="glass-island-strong enter-top-center"
+          data-closing={maintPresence.closing || undefined}
           style={{
             position: 'fixed',
             top: 96,
@@ -773,6 +867,87 @@ export function MemoryPage({
             >
               {savingCfg ? '保存中…' : '保存沉降与整理配置'}
             </button>
+          </div>
+          <div className="hairline" />
+          {/* 统一召回配置（只读摘要） */}
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <button
+              type="button"
+              aria-expanded={recallCfgOpen}
+              onClick={() => setRecallCfgOpen((v) => !v)}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                width: '100%',
+                padding: '2px 0',
+                fontSize: 12,
+                color: 'var(--text-secondary)',
+                background: 'transparent',
+                cursor: 'pointer',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <span>统一召回</span>
+                <span className="mono" style={{ fontSize: 11, color: recallStatus?.config.enabled ? 'var(--accent-green)' : 'var(--text-muted)' }}>
+                  {recallStatus ? (recallStatus.config.enabled ? '已开' : '未开') : '离线'}
+                </span>
+              </span>
+              <ChevronDown
+                size={12}
+                style={{
+                  transform: recallCfgOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                  transition: 'transform 0.24s var(--spring)',
+                }}
+              />
+            </button>
+            <div className="accordion-grid" data-open={recallCfgOpen}>
+              <div className="accordion-inner">
+                <div
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: 'var(--radius-control)',
+                    background: 'var(--surface-subtle)',
+                    border: '1px solid var(--hairline)',
+                    display: 'grid',
+                    gridTemplateColumns: '1fr auto',
+                    gap: '4px 10px',
+                    fontSize: 11,
+                  }}
+                >
+                  {recallStatus ? (
+                    <>
+                      <span style={{ color: 'var(--text-muted)' }}>active_sessions</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.activeSessions}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>max_paste_chars</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.config.maxPasteChars}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>session_state_ttl_sec</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.config.sessionStateTtlSec}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>ultra_rare_df_ratio</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.config.ultraRareDfRatio}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>work / episodic</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.config.workQuota} / {recallStatus.config.episodicQuota}
+                      </span>
+                      <span style={{ color: 'var(--text-muted)' }}>tau_episodic</span>
+                      <span className="mono" style={{ color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums', textAlign: 'right' }}>
+                        {recallStatus.config.tauEpisodic}
+                      </span>
+                    </>
+                  ) : (
+                    <span style={{ color: 'var(--text-muted)', gridColumn: '1 / -1' }}>离线</span>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
           <div className="hairline" />
           {/* 真实维护任务：数据源 GET /tasks（后端 tasks::list_tasks）。加载/空/错误三态都要说清楚。 */}
@@ -1492,6 +1667,491 @@ export function MemoryPage({
         </main>
       )}
 
+      {/* Sub-View 4: Episodic Memory & Event Anchors — 760px Single-Column Stream */}
+      {subView === 'episodic' && (
+        <main
+          className="enter-swap"
+          style={{
+            position: 'fixed',
+            top: 104,
+            bottom: 16,
+            left: navCollapsed ? 96 : 244,
+            right: permOpen ? 320 : 24,
+            display: 'flex',
+            justifyContent: 'center',
+            pointerEvents: 'none',
+            transition: 'left 0.26s var(--spring), right 0.26s var(--spring)',
+          }}
+        >
+          <div
+            style={{
+              width: 'min(760px, 100%)',
+              height: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+              pointerEvents: 'auto',
+            }}
+          >
+            {/* Compact Filter Bar */}
+            <div
+              className="glass-island enter-top"
+              style={{
+                padding: '10px 14px',
+                borderRadius: 'var(--radius-card)',
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="segmented" style={{ position: 'relative' }}>
+                  <div
+                    aria-hidden
+                    style={{
+                      position: 'absolute',
+                      top: 3,
+                      bottom: 3,
+                      left: episodicMode === 'events' ? 3 : 'calc(50% + 1px)',
+                      width: 'calc(50% - 4px)',
+                      borderRadius: 'var(--radius-pill)',
+                      background: 'var(--surface-chip-active)',
+                      boxShadow: 'inset 0 1px 0 var(--specular-top)',
+                      transition: 'left 0.24s var(--spring)',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="segmented-btn composer-chip"
+                    style={{
+                      minWidth: 74,
+                      position: 'relative',
+                      zIndex: 'var(--z-content)',
+                      background: 'transparent',
+                      color: episodicMode === 'events' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                    onClick={() => setEpisodicMode('events')}
+                  >
+                    事件锚点
+                  </button>
+                  <button
+                    type="button"
+                    className="segmented-btn composer-chip"
+                    style={{
+                      minWidth: 74,
+                      position: 'relative',
+                      zIndex: 'var(--z-content)',
+                      background: 'transparent',
+                      color: episodicMode === 'items' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    }}
+                    onClick={() => setEpisodicMode('items')}
+                  >
+                    情景条目
+                  </button>
+                </div>
+
+                <div key={episodicMode} className="enter-swap" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {episodicMode === 'events'
+                    ? (
+                        [
+                          { id: 'all', label: '全部' },
+                          { id: 'active', label: '活跃' },
+                          { id: 'dormant', label: '休眠' },
+                        ] as const
+                      ).map((chip) => {
+                        const active = eventStatusFilter === chip.id;
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            className="composer-chip"
+                            onClick={() => setEventStatusFilter(chip.id)}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: 'var(--radius-pill)',
+                              fontSize: 12,
+                              background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                              border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                              color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            }}
+                          >
+                            {chip.label}
+                          </button>
+                        );
+                      })
+                    : (
+                        [
+                          { id: 'all', label: '全部' },
+                          { id: 'shared_read', label: '共享' },
+                          { id: 'private_only', label: '私密' },
+                        ] as const
+                      ).map((chip) => {
+                        const active = episodicVisFilter === chip.id;
+                        return (
+                          <button
+                            key={chip.id}
+                            type="button"
+                            className="composer-chip"
+                            onClick={() => setEpisodicVisFilter(chip.id)}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: 'var(--radius-pill)',
+                              fontSize: 12,
+                              background: active ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                              border: active ? '1px solid var(--border-chip-active)' : '1px solid var(--border-glass)',
+                              color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                            }}
+                          >
+                            {chip.label}
+                          </button>
+                        );
+                      })}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '4px 10px',
+                  borderRadius: 'var(--radius-pill)',
+                  background: 'var(--surface-input)',
+                  border: '1px solid var(--border-glass)',
+                }}
+              >
+                <Search size={12} color="var(--text-muted)" />
+                <input
+                  value={episodicSearch}
+                  onChange={(e) => setEpisodicSearch(e.target.value)}
+                  placeholder="筛选…"
+                  style={{ width: 96, background: 'transparent', border: 'none', fontSize: 12 }}
+                />
+                {episodicSearch && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="清空筛选"
+                    onClick={() => setEpisodicSearch('')}
+                    style={{ width: 18, height: 18, padding: 0 }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Single-Column Episodic / Event Stream */}
+            <div
+              className="enter-bottom"
+              style={{
+                flex: 1,
+                overflowY: 'auto',
+                paddingRight: 4,
+              }}
+            >
+              <div
+                key={episodicMode}
+                className="enter-swap"
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+              {episodicMode === 'events' ? (
+                filteredEventAnchors.length === 0 ? (
+                  <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+                    暂无事件锚点
+                  </div>
+                ) : (
+                  filteredEventAnchors.map((ev) => {
+                    const expanded = expandedEventId === ev.id;
+                    const heat = Math.round(Math.min(100, Math.max(0, ev.heatPct)));
+                    return (
+                      <article
+                        key={ev.id}
+                        className="glass-island pool-card"
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={expanded}
+                        onClick={() => {
+                          if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                          setExpandedEventId(expanded ? null : ev.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setExpandedEventId(expanded ? null : ev.id);
+                          }
+                        }}
+                        style={{
+                          padding: '13px 16px',
+                          borderRadius: 'var(--radius-card)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+                                {ev.title}
+                              </span>
+                              <span
+                                style={{
+                                  padding: '1px 7px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  background: 'var(--surface-chip)',
+                                  fontSize: 11,
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                {ev.scope === 'shared' ? '共享' : '个人'}
+                              </span>
+                              <span
+                                style={{
+                                  padding: '1px 7px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  background: ev.status === 'active' ? 'var(--surface-chip-active)' : 'var(--surface-subtle)',
+                                  border: '1px solid var(--hairline)',
+                                  fontSize: 11,
+                                  color: ev.status === 'active' ? 'var(--text-primary)' : 'var(--text-muted)',
+                                }}
+                              >
+                                {ev.status === 'active' ? '活跃' : '休眠'}
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                              <div style={{ width: 44, height: 3, borderRadius: 'var(--radius-pill)', background: 'var(--surface-track)', overflow: 'hidden' }}>
+                                <div
+                                  style={{
+                                    width: `${heat}%`,
+                                    height: '100%',
+                                    background: ev.status === 'active' ? 'var(--accent-blue)' : 'var(--text-muted)',
+                                    transition: 'width 0.35s var(--spring)',
+                                  }}
+                                />
+                              </div>
+                              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                                {heat}%
+                              </span>
+                            </div>
+                          </div>
+
+                          {ev.cues.length > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {ev.cues.slice(0, 3).map((cue) => (
+                                <span
+                                  key={cue}
+                                  style={{
+                                    padding: '1px 8px',
+                                    borderRadius: 'var(--radius-pill)',
+                                    background: 'var(--surface-subtle)',
+                                    border: '1px solid var(--hairline)',
+                                    fontSize: 11,
+                                    color: 'var(--text-secondary)',
+                                  }}
+                                >
+                                  {cue}
+                                </span>
+                              ))}
+                              {ev.cues.length > 3 && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: 11,
+                                    color: 'var(--text-muted)',
+                                    opacity: expanded ? 0 : 1,
+                                    transition: 'opacity 0.2s ease',
+                                  }}
+                                >
+                                  +{ev.cues.length - 3}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="accordion-grid" data-open={expanded}>
+                          <div className="accordion-inner">
+                            <div
+                              style={{
+                                marginTop: 8,
+                                paddingTop: 8,
+                                borderTop: '1px solid var(--hairline)',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 6,
+                              }}
+                            >
+                              {ev.cues.length > 3 && (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  {ev.cues.slice(3).map((cue) => (
+                                    <span
+                                      key={cue}
+                                      style={{
+                                        padding: '1px 8px',
+                                        borderRadius: 'var(--radius-pill)',
+                                        background: 'var(--surface-subtle)',
+                                        border: '1px solid var(--hairline)',
+                                        fontSize: 11,
+                                        color: 'var(--text-secondary)',
+                                      }}
+                                    >
+                                      {cue}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              <div
+                                className="mono bubble-selectable"
+                                style={{
+                                  display: 'flex',
+                                  flexWrap: 'wrap',
+                                  gap: '4px 12px',
+                                  fontSize: 11,
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                <span>{ev.id}</span>
+                                {ev.workspaceKey && <span>{ev.workspaceKey}</span>}
+                                {ev.ownerAgentId && <span>{ev.ownerAgentId}</span>}
+                                {ev.parentEventId && <span>parent:{ev.parentEventId}</span>}
+                                <span>{formatMaintTime(ev.lastActiveAt)}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })
+                )
+              ) : filteredEpisodicItems.length === 0 ? (
+                <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+                  暂无情景条目
+                </div>
+              ) : (
+                filteredEpisodicItems.map((it) => {
+                  const expanded = expandedEpisodicId === it.id;
+                  const memberMatch = members.find((m) => m.id === it.ownerAgentId);
+                  return (
+                    <article
+                      key={it.id}
+                      className="glass-island pool-card"
+                      role="button"
+                      tabIndex={0}
+                      aria-expanded={expanded}
+                      onClick={() => {
+                        if ((window.getSelection()?.toString() ?? '').length > 0) return;
+                        setExpandedEpisodicId(expanded ? null : it.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setExpandedEpisodicId(expanded ? null : it.id);
+                        }
+                      }}
+                      style={{
+                        padding: '13px 16px',
+                        borderRadius: 'var(--radius-card)',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
+                              {memberMatch?.name ?? it.ownerAgentId}
+                            </span>
+                            <span
+                              style={{
+                                padding: '1px 7px',
+                                borderRadius: 'var(--radius-pill)',
+                                background: 'var(--surface-chip)',
+                                fontSize: 11,
+                                color: 'var(--text-secondary)',
+                              }}
+                            >
+                              {it.visibility === 'private_only' ? '私密' : '共享'}
+                            </span>
+                            {it.emotionSource !== 'none' && (
+                              <span
+                                style={{
+                                  padding: '1px 7px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  background: 'var(--surface-subtle)',
+                                  border: '1px solid var(--hairline)',
+                                  fontSize: 11,
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                {it.emotionSource === 'recorded' ? '记录情绪' : '推断情绪'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
+                            <span>{it.sourceTxRefs.length} 引用</span>
+                            <span>{formatMaintTime(it.updatedAt || it.createdAt)}</span>
+                          </div>
+                        </div>
+
+                        <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.45 }}>
+                          {it.title}
+                        </div>
+
+                        <div
+                          className="bubble-selectable"
+                          style={{
+                            fontSize: 13,
+                            lineHeight: 1.6,
+                            color: 'var(--text-secondary)',
+                            display: expanded ? 'block' : '-webkit-box',
+                            WebkitLineClamp: expanded ? undefined : 2,
+                            WebkitBoxOrient: 'vertical',
+                            overflow: 'hidden',
+                            whiteSpace: expanded ? 'pre-wrap' : undefined,
+                          }}
+                        >
+                          {it.body}
+                        </div>
+                      </div>
+
+                      {it.cues.length > 0 && (
+                        <div className="accordion-grid" data-open={expanded}>
+                          <div className="accordion-inner">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 8, paddingTop: 6, borderTop: '1px solid var(--hairline)' }}>
+                              {it.cues.map((cue) => (
+                                <span
+                                  key={cue}
+                                  style={{
+                                    padding: '1px 8px',
+                                    borderRadius: 'var(--radius-pill)',
+                                    background: 'var(--surface-subtle)',
+                                    border: '1px solid var(--hairline)',
+                                    fontSize: 11,
+                                    color: 'var(--text-secondary)',
+                                  }}
+                                >
+                                  {cue}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })
+              )}
+              </div>
+            </div>
+          </div>
+        </main>
+      )}
+
       {/* Right Collapsible Permanent-Layer Island with Smooth Accordion Drawers */}
       {!permOpen ? (
         <button
@@ -1980,6 +2640,25 @@ export function MemoryPage({
                     }}
                   />
                 </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  fontSize: 11,
+                  lineHeight: 1.3,
+                  color: 'var(--text-secondary)',
+                  paddingTop: 2,
+                }}
+              >
+                <span>
+                  召回：{recallStatus ? (recallStatus.config.enabled ? '已开' : '未开') : '—'}
+                </span>
+                <span className="mono" style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+                  {recallStatus ? `${recallStatus.activeSessions} 会话` : '离线'}
+                </span>
               </div>
             </div>
           </div>
