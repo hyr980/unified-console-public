@@ -1032,7 +1032,8 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                     "mode": { "type": "string", "enum": ["related", "diverse", "vector"], "description": "默认 related" },
                     "domain": { "type": "string", "enum": ["memory", "handover", "all"], "description": "默认 memory" },
                     "category": { "type": "string", "description": "可选类目过滤" },
-                    "mine": { "type": "boolean", "description": "交接默认只查本人，false 仍受权限限制" }
+                    "mine": { "type": "boolean", "description": "交接默认只查本人，false 仍受权限限制" },
+                    "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
                 },
                 "required": ["query"]
             }
@@ -1045,7 +1046,8 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                 "properties": {
                     "id": { "type": "number", "description": "条目 id" },
                     "title": { "type": "string", "description": "或者用标题找" },
-                    "domain": { "type": "string", "enum": ["memory", "handover"] }
+                    "domain": { "type": "string", "enum": ["memory", "handover"] },
+                    "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
                 },
                 "required": []
             }

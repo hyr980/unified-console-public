@@ -696,6 +696,7 @@ pub fn reinforce(
     cfg: &LifecycleCfg,
     heal_delta: Option<f64>,
     bump_hits: bool,
+    session: Option<&str>,
 ) -> Value {
     let d = depth.clamp(0, 3);
     if d == 0 {
@@ -734,8 +735,8 @@ pub fn reinforce(
         .unwrap_or(f64::INFINITY);
     if gap_min < cfg.same_session_min {
         let _ = db.execute(
-            "UPDATE heat SET last_review = ?1 WHERE item_id = ?2",
-            params![now, item_id],
+            "UPDATE heat SET last_review = ?1, last_seen_session = COALESCE(?2, last_seen_session) WHERE item_id = ?3",
+            params![now, session, item_id],
         );
         return json!({ "sameSession": true, "gapMin": gap_min.round() as i64 });
     }
@@ -760,15 +761,17 @@ pub fn reinforce(
     if bump_hits {
         let _ = db.execute(
             "UPDATE heat SET heat_pct = ?1, last_review = ?2, last_seen_depth = ?3,
-                            review_cnt = COALESCE(review_cnt,0) + 1, hits = COALESCE(hits,0) + 1
+                            review_cnt = COALESCE(review_cnt,0) + 1, hits = COALESCE(hits,0) + 1,
+                            last_seen_session = COALESCE(?5, last_seen_session)
              WHERE item_id = ?4",
-            params![next, now, d, item_id],
+            params![next, now, d, item_id, session],
         );
     } else {
         let _ = db.execute(
-            "UPDATE heat SET heat_pct = ?1, last_review = ?2, last_seen_depth = ?3
+            "UPDATE heat SET heat_pct = ?1, last_review = ?2, last_seen_depth = ?3,
+                            last_seen_session = COALESCE(?5, last_seen_session)
              WHERE item_id = ?4",
-            params![next, now, d, item_id],
+            params![next, now, d, item_id, session],
         );
     }
 
@@ -884,10 +887,17 @@ pub fn tick(db: &Connection, now: i64, cfg: &LifecycleCfg) -> Value {
 ///       1 = 只扫到标题（一眼）／2 = 看了摘要（`/find`、`/recall`）／3 = 读了正文（`/get`）；
 ///   ② **只记前 10 条**：一次检索回来几十条，全记等于把整库刷一遍热度；
 ///   ③ **失败不影响检索本身**：回血是加成，不是主路，不能因为它把检索带崩。
-pub fn record_sightings(db: &Connection, ids: &[i64], depth: i64, now: i64, cfg: &LifecycleCfg) {
+pub fn record_sightings(
+    db: &Connection,
+    ids: &[i64],
+    depth: i64,
+    now: i64,
+    cfg: &LifecycleCfg,
+    session: Option<&str>,
+) {
     for &id in ids.iter().take(10) {
         // 单条失败不影响其余（与旧 Node 的 try/catch 同义，只是范围更细）
-        let _ = reinforce(db, id, depth, now, cfg, None, true);
+        let _ = reinforce(db, id, depth, now, cfg, None, true, session);
     }
 }
 
@@ -907,7 +917,8 @@ mod tests {
             );
             CREATE TABLE heat (
                 item_id INTEGER PRIMARY KEY, heat_pct REAL, last_review INTEGER,
-                review_cnt INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, last_seen_depth INTEGER
+                review_cnt INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, last_seen_depth INTEGER,
+                last_seen_session TEXT
             );
             CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER);",
         )
@@ -1088,7 +1099,7 @@ mod tests {
         )
         .unwrap();
 
-        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true);
+        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true, None);
         assert_eq!(r["sameSession"], true, "同一会话内应当只刷新时间：{r}");
 
         // review_cnt 不该被加
@@ -1115,7 +1126,7 @@ mod tests {
         .unwrap();
 
         // depth=3 读正文 ⇒ 回满到上限 110
-        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true);
+        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true, None);
         let after = r["pctAfter"].as_f64().unwrap_or(0.0);
         assert!(after <= 110.0, "热度超过上限了：{after}");
         assert!(after >= 100.0, "读正文应当回血：{after}");
@@ -1141,7 +1152,7 @@ mod tests {
         let before: f64 = db
             .query_row("SELECT heat_pct FROM heat WHERE item_id=1", [], |r| r.get(0))
             .unwrap();
-        let r = reinforce(&db, 1, 2, now, &LifecycleCfg::default(), Some(5.0), false);
+        let r = reinforce(&db, 1, 2, now, &LifecycleCfg::default(), Some(5.0), false, None);
         let after = r["pctAfter"].as_f64().unwrap_or(0.0);
         assert!(
             after < 100.0,
@@ -1165,12 +1176,51 @@ mod tests {
         )
         .unwrap();
 
-        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true);
+        let r = reinforce(&db, 1, 3, now, &LifecycleCfg::default(), None, true, None);
         assert_eq!(r["promoted"], true, "回血后应当升级：{r}");
         let tier: String = db
             .query_row("SELECT tier FROM items WHERE id=1", [], |x| x.get(0))
             .unwrap();
         assert_eq!(tier, "dynamic", "buffer 应当升到 dynamic，实际 {tier}");
+    }
+
+    #[test]
+    fn 记住最后一次看见的会话() {
+        let db = memdb();
+        let now = chrono::Local::now().timestamp_millis();
+        seed_hours(&db, now - 20 * 3600 * 1000, 20);
+        db.execute(
+            "INSERT INTO items (id,title,event_kind,indexed_at) VALUES (1,'t','pool',?1)",
+            params![now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO heat (item_id,heat_pct,last_review) VALUES (1,40,?1)",
+            params![now - 20 * 3600 * 1000],
+        )
+        .unwrap();
+
+        // 首次看见：写入会话标识
+        reinforce(&db, 1, 2, now, &LifecycleCfg::default(), None, true, Some("sess-A"));
+        let got: Option<String> = db
+            .query_row("SELECT last_seen_session FROM heat WHERE item_id=1", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("sess-A"));
+
+        // 带 session 的同会话重复看见：仍然记下最后的会话（同会话分支也要写）
+        reinforce(&db, 1, 2, now + 1000, &LifecycleCfg::default(), None, true, Some("sess-B"));
+        let got: Option<String> = db
+            .query_row("SELECT last_seen_session FROM heat WHERE item_id=1", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("sess-B"), "同会话分支也要更新 last_seen_session");
+
+        // session=None 不覆盖：没传会话的调用（旧调用方）不能把已知会话抹掉
+        seed_hours(&db, now + 30 * 3600 * 1000, 20);
+        reinforce(&db, 1, 2, now + 31 * 3600 * 1000, &LifecycleCfg::default(), None, true, None);
+        let got: Option<String> = db
+            .query_row("SELECT last_seen_session FROM heat WHERE item_id=1", [], |x| x.get(0))
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("sess-B"), "session=None 不应覆盖已记录的会话");
     }
 
     #[test]

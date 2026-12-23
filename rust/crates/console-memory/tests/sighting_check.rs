@@ -48,7 +48,8 @@ async fn spawn() -> (TempDir, String) {
             );
             CREATE TABLE heat (
                 item_id INTEGER PRIMARY KEY, heat_pct REAL, last_review INTEGER,
-                review_cnt INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, last_seen_depth INTEGER
+                review_cnt INTEGER DEFAULT 0, hits INTEGER DEFAULT 0, last_seen_depth INTEGER,
+                last_seen_session TEXT
             );
             CREATE TABLE events (id INTEGER PRIMARY KEY, ts INTEGER);",
         )
@@ -157,7 +158,7 @@ async fn 检索命中会回血() {
     let db_path = tmp.path().join("memory/mem.db");
 
     let before = heat_of(&db_path, 3);
-    let r: Value = reqwest::get(format!("{base}/recall?q=回血测试条目&topK=5"))
+    let r: Value = reqwest::get(format!("{base}/recall?q=回血测试条目&topK=5&session=sess-recall"))
         .await
         .unwrap()
         .json()
@@ -169,6 +170,43 @@ async fn 检索命中会回血() {
     let after = heat_of(&db_path, 3);
     println!("检索前后：{before} → {after}");
     assert!(after > before, "检索命中了却没回血（{before} → {after}）");
+
+    // 检索时带的 session 应当落到 heat.last_seen_session
+    let c = Connection::open(&db_path).unwrap();
+    let seen: Option<String> = c
+        .query_row("SELECT last_seen_session FROM heat WHERE item_id = 3", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen.as_deref(), Some("sess-recall"), "检索命中后应记住最后看见的会话：{seen:?}");
+}
+
+#[tokio::test]
+async fn 读正文会记住最后看见的会话() {
+    let (tmp, base) = spawn().await;
+    let db_path = tmp.path().join("memory/mem.db");
+
+    let _: Value = reqwest::get(format!("{base}/get?id=1&domain=memory&session=sess-get"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c = Connection::open(&db_path).unwrap();
+    let seen: Option<String> = c
+        .query_row("SELECT last_seen_session FROM heat WHERE item_id = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen.as_deref(), Some("sess-get"), "读正文后应记住最后看见的会话：{seen:?}");
+
+    // noheat=1 只看不记：不能写 last_seen_session
+    let _: Value = reqwest::get(format!("{base}/get?id=2&domain=memory&noheat=1&session=sess-noheat"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seen2: Option<String> = c
+        .query_row("SELECT last_seen_session FROM heat WHERE item_id = 2", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seen2, None, "noheat=1 不该写 last_seen_session：{seen2:?}");
 }
 
 #[tokio::test]

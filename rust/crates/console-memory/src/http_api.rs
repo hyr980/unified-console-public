@@ -1009,12 +1009,14 @@ async fn handle_recall(
             .collect();
         if !sight_ids.is_empty() {
             if let Ok(db) = st.main_db.lock() {
+                let session = q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
                 crate::lifecycle::record_sightings(
                     &db,
                     &sight_ids,
                     2,
                     Utc::now().timestamp_millis(),
                     &crate::lifecycle::LifecycleCfg::default(),
+                    session.as_deref(),
                 );
             }
         }
@@ -1447,7 +1449,7 @@ fn models_root_of(st: &MemoryState) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("models"))
 }
 
-fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool) -> Option<Value> {
+fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool, session: Option<&str>) -> Option<Value> {
     // ⚠️ `source_space` 用 `pool::space_col` 而不是写死：极简 items 表的库
     //    （单元测试/工具造的那种）没有这一列，写死会让 `/get` 直接 404
     //    —— 一个可选标签不该让单条读取整条挂掉。缺列时它求值成 NULL。
@@ -1518,16 +1520,17 @@ fn fetch_row_by_id(db: &Connection, id: i64, noheat: bool) -> Option<Value> {
             3,
             now,
             &crate::lifecycle::LifecycleCfg::default(),
+            session,
         );
     }
     Some(row)
 }
 
-fn fetch_row_by_title(db: &Connection, title: &str, noheat: bool) -> Option<Value> {
+fn fetch_row_by_title(db: &Connection, title: &str, noheat: bool, session: Option<&str>) -> Option<Value> {
     let id: i64 = db
         .query_row("SELECT id FROM items WHERE title = ? LIMIT 1", params![title], |r| r.get(0))
         .ok()?;
-    fetch_row_by_id(db, id, noheat)
+    fetch_row_by_id(db, id, noheat, session)
 }
 
 async fn handle_get(
@@ -1537,6 +1540,7 @@ async fn handle_get(
 ) -> Response {
     let domain = q.get("domain").map(String::as_str).unwrap_or("");
     let noheat = matches!(q.get("noheat").map(String::as_str), Some("1" | "true"));
+    let session = q.get("session").map(String::as_str).filter(|s| !s.is_empty());
     let id = q.get("id").and_then(|s| s.parse::<i64>().ok());
     let title = q.get("title").map(String::as_str);
     // ⚠️ 调用者身份：优先认 `x-mem3-agent` 请求头（防止带头却靠省略或伪造 `?agent=` 绕过隔离），
@@ -1554,9 +1558,9 @@ async fn handle_get(
 
     let find_in = |db: &Connection| -> Option<Value> {
         if let Some(i) = id {
-            fetch_row_by_id(db, i, noheat)
+            fetch_row_by_id(db, i, noheat, session)
         } else if let Some(t) = title {
-            fetch_row_by_title(db, t, noheat)
+            fetch_row_by_title(db, t, noheat, session)
         } else {
             None
         }
@@ -1740,12 +1744,14 @@ async fn handle_find(
         .map(|h| h.get("id").and_then(|v| v.as_i64()).unwrap_or(0))
         .collect();
     if !sight_ids.is_empty() {
+        let session = q.get("session").cloned().or_else(|| b.get("session").and_then(|v| v.as_str()).map(String::from));
         crate::lifecycle::record_sightings(
             &db,
             &sight_ids,
             2,
             Utc::now().timestamp_millis(),
             &crate::lifecycle::LifecycleCfg::default(),
+            session.as_deref(),
         );
     }
 
@@ -5523,7 +5529,7 @@ async fn handle_maint_claim(
     if let Some(arr) = task.get("candidates").and_then(Value::as_array) {
         for c in arr {
             if let Some(cid) = c.get("id").or(Some(c)).and_then(Value::as_i64) {
-                if let Some(row) = fetch_row_by_id(&mdb, cid, true) {
+                if let Some(row) = fetch_row_by_id(&mdb, cid, true, None) {
                     if tasks::maintenance_item_visible(&mdb, cid, &owner) {
                         items.push(row);
                     }

@@ -1851,6 +1851,10 @@ impl McpServer {
                 if let Some(m) = args.get("mode").and_then(|v| v.as_str()) {
                     qs.push_str(&format!("&mode={}", urlencoding::encode(m)));
                 }
+                // 可选：把调用方的会话标识透传给记忆服务，用于 heat.last_seen_session。
+                if let Some(sess) = args.get("session").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    qs.push_str(&format!("&session={}", urlencoding::encode(sess)));
+                }
                 let mut r = self.http_call(&self.memory_base(), &qs, "GET", None, &self.mem_headers(), 20000).await?;
                 if let Some(cat) = category {
                     if let Some(items) = r.get("items").and_then(|v| v.as_array()) {
@@ -1876,6 +1880,10 @@ impl McpServer {
                 }
                 if let Some(d) = args.get("domain").and_then(|v| v.as_str()) {
                     params.push(format!("domain={}", urlencoding::encode(d)));
+                }
+                // 可选：把调用方的会话标识透传给记忆服务，用于 heat.last_seen_session。
+                if let Some(sess) = args.get("session").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    params.push(format!("session={}", urlencoding::encode(sess)));
                 }
                 let path = format!("/get?{}", params.join("&"));
                 self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
@@ -3720,6 +3728,10 @@ impl McpServer {
             urlencoding::encode(query),
             urlencoding::encode(&ws)
         );
+        let path = match inner.and_then(|o| o.get("session")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sess) => format!("{path}&session={}", urlencoding::encode(sess)),
+            None => path,
+        };
         self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000)
             .await
     }
