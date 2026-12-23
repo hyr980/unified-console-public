@@ -100,6 +100,10 @@ async fn http_transcript_ingest_search_context_and_dot_extract_e2e() {
     assert_eq!(bad_resp["code"], "bad-role");
 
     let user_raw = "  dot有自己的独立额度而且还用不完😆\n\n开搞，旧账就别搞了吧，有点多了  \n";
+    // ⚠️ 时间戳必须相对当前时间（2026-12-23 修）：原写死 1797966000000（12-22）
+    //    会让等待时长超过 EXTRACT_MAX_WAIT_MS（6 小时）兜底，门控按设计到点打开，
+    //    而下面断言 anyWorkDue=false。相对 now 才不会随日期漂移变红。
+    let msg_base_ts = chrono::Utc::now().timestamp_millis() - 10_000;
     let (ing1_code, ing1) = post_json(
         &base,
         "/transcript/ingest",
@@ -111,10 +115,10 @@ async fn http_transcript_ingest_search_context_and_dot_extract_e2e() {
             "workspace": r"D:\unified-console-public",
             "title": "UC 对话记忆升级",
             "messages": [
-                { "msgSeq": 10, "msgUid": "step:10", "role": "user", "body": "console-mcp 常驻还是 10 个不变对吧", "tsMs": 1797966000000i64 },
-                { "msgSeq": 11, "msgUid": "step:11", "role": "assistant", "body": "对，普通工作区常驻固定 10 个。", "tsMs": 1797966005000i64 },
-                { "msgSeq": 12, "msgUid": "step:12", "role": "user", "body": user_raw, "tsMs": 1797966158000i64 },
-                { "msgSeq": 13, "msgUid": "step:13", "role": "assistant", "body": "收到，定 Dot 执行后台维护，旧账不回填！", "tsMs": 1797966165000i64 }
+                { "msgSeq": 10, "msgUid": "step:10", "role": "user", "body": "console-mcp 常驻还是 10 个不变对吧", "tsMs": msg_base_ts },
+                { "msgSeq": 11, "msgUid": "step:11", "role": "assistant", "body": "对，普通工作区常驻固定 10 个。", "tsMs": msg_base_ts + 5_000 },
+                { "msgSeq": 12, "msgUid": "step:12", "role": "user", "body": user_raw, "tsMs": msg_base_ts + 158_000 },
+                { "msgSeq": 13, "msgUid": "step:13", "role": "assistant", "body": "收到，定 Dot 执行后台维护，旧账不回填！", "tsMs": msg_base_ts + 165_000 }
             ]
         }),
     )
