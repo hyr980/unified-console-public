@@ -1540,66 +1540,41 @@ export function apply(ctx, rawConfig) {
     return parts.join('\n').trim()
   }
 
-  const isToolContinuationContext = (context, latestMsg) => {
-    if (!context && !latestMsg) return false
-    if (context?.isToolContinuation === true || context?.toolContinuation === true) return true
-    const trigger = String(context?.trigger || context?.reason || context?.kind || '').toLowerCase()
-    if (trigger.includes('tool')) return true
-    if (latestMsg && typeof latestMsg === 'object') {
-      const role = String(latestMsg.role || latestMsg.type || '').toLowerCase()
-      if (role === 'tool' || role === 'function' || role === 'tool_result' || role === 'toolresult') return true
-    }
-    return false
-  }
-
-  const extractLatestUserTurn = (assembly, context, sid) => {
+  /**
+   * 从 `agent/pre-step` 的 payload.messages 取本步真实用户输入。
+   *
+   * 为什么不在 `system-prompt/assemble` 里取（旧实现就是栽在这）：
+   * DSH 0.3 的 assemble context 只有 `{agent, session, scope, signal}`，不带 messages，
+   * session 对象上也没有 `.messages` —— 旧 extractLatestUserTurn 三条路全落空、
+   * 每轮都返回 null ⇒ 被动召回从来没真正发过请求。
+   * `agent/pre-step` 的 payload.messages 就是本步刚 claimed 的输入（用户消息 + 上一步
+   * 直接塞进 inbox 的消息），是宿主亲手交到我们手上的那份，不再猜。
+   *
+   * 只认 `role === 'user'` 且 `source.kind === 'user'`：runtime-context /
+   * agent-instructions / time-context / skill-catalog 这些宿主自己拼的提醒不是用户原话，
+   * 拿它们当查询词会把被动召回污染成「拿时间戳去搜」。
+   */
+  const extractUserTurnFromPreStep = (messages, turn) => {
     try {
-      // 1) 显式工具续轮信号：直接跳过
-      if (isToolContinuationContext(context, null)) return null
-
-      // 2) 若宿主直接给出最近一条用户输入文本
-      const directText = typeof context?.userInput === 'string'
-        ? context.userInput.trim()
-        : (typeof context?.lastUserInput === 'string' ? context.lastUserInput.trim() : '')
-      if (directText) {
-        const messageId = typeof context?.messageId === 'string' && context.messageId.trim()
-          ? context.messageId.trim()
-          : undefined
-        const turnId = context?.turnId != null && String(context.turnId).trim()
-          ? String(context.turnId).trim()
-          : (Number.isFinite(context?.turn) ? `turn-${context.turn}` : undefined)
-        const turnKey = messageId || turnId || `txt:${crypto.createHash('sha256').update(`${sid}|${directText}`).digest('hex').slice(0, 16)}`
-        return { text: directText, turnId, messageId, turnKey }
-      }
-
-      // 3) 从 context / assembly / sessions 里取消息数组
-      const ss = ctx.get('sessions')
-      const sessionObj = (sid && ss && typeof ss.get === 'function') ? ss.get(sid) : null
-      const candidates = [
-        Array.isArray(context?.messages) ? context.messages : null,
-        Array.isArray(assembly?.messages) ? assembly.messages : null,
-        Array.isArray(sessionObj?.messages) ? sessionObj.messages : null,
-        Array.isArray(sessionObj?.events) ? sessionObj.events : null,
-      ].filter(Boolean)
-
-      for (const msgs of candidates) {
-        if (!msgs.length) continue
-        const last = msgs[msgs.length - 1]
-        if (isToolContinuationContext(context, last)) return null
-        const role = String(last?.role || last?.type || '').toLowerCase()
-        if (role !== 'user' && role !== 'user_message' && role !== 'message.user') continue
-        const text = textFromMessageContent(last?.content ?? last?.text ?? last?.data?.content ?? last?.data?.text)
+      if (!Array.isArray(messages) || messages.length === 0) return null
+      // 同一批里可能有多条（排队输入），取最后一条真实用户输入当查询。
+      let picked = null
+      for (const m of messages) {
+        if (!m || typeof m !== 'object') continue
+        const role = String(m.role || m.type || '').toLowerCase()
+        if (role !== 'user') continue
+        const kind = String((m.source && m.source.kind) || '').toLowerCase()
+        if (kind !== '' && kind !== 'user') continue
+        const text = textFromMessageContent(m.content ?? m.text)
         if (!text) continue
-        const messageId = typeof (last?.id ?? last?.messageId) === 'string' && String(last.id ?? last.messageId).trim()
-          ? String(last.id ?? last.messageId).trim()
-          : undefined
-        const turnId = context?.turnId != null && String(context.turnId).trim()
-          ? String(context.turnId).trim()
-          : (Number.isFinite(context?.turn) ? `turn-${context.turn}` : (messageId ? undefined : undefined))
-        const turnKey = messageId || turnId || `txt:${crypto.createHash('sha256').update(`${sid}|${text}`).digest('hex').slice(0, 16)}`
-        return { text, turnId, messageId, turnKey }
+        const id = typeof m.id === 'string' && m.id.trim() ? m.id.trim() : undefined
+        picked = { text, messageId: id }
       }
-      return null
+      if (!picked) return null
+      const messageId = picked.messageId
+      const turnId = Number.isFinite(turn) ? `turn-${turn}` : undefined
+      const turnKey = messageId || turnId || `txt:${crypto.createHash('sha256').update(picked.text).digest('hex').slice(0, 16)}`
+      return { text: picked.text, turnId, messageId, turnKey }
     } catch {
       return null
     }
@@ -1639,6 +1614,8 @@ export function apply(ctx, rawConfig) {
     const sp = ctx.get('systemPrompt')
     if (!sp || typeof sp.context !== 'function') return null
 
+    // 追加式上下文：宿主每次请求准入前（refreshContext）都会重读这里，
+    // 所以只要 pre-step 把结果写进 unifiedRecallState，本轮就能带出去。
     const offCtx = sp.context({
       name: UNIFIED_RECALL_CONTEXT_NAME,
       order: Number(cfg.unifiedRecallOrder) || 306,
@@ -1652,105 +1629,101 @@ export function apply(ctx, rawConfig) {
       interpolate: false,
     })
 
-    const offAssembly = ctx.on('system-prompt/assemble', async (assembly, context, next) => {
-      if (!context?.signal?.aborted) await ensureRecallDataRoot()
-      const sid = sessionIdOf({ agent: context?.agent || context?.scope })
-      if (!isUnifiedRecallEnabled() || context?.signal?.aborted) {
-        if (sid) unifiedRecallState.delete(sid)
-        return typeof next === 'function' ? next() : assembly
-      }
-      let mb = null
-      let entry = sid ? unifiedRecallState.get(sid) : null
-      let fetchedThisTurn = false
-
-      if (sid) {
-        const turn = extractLatestUserTurn(assembly, context, sid)
-        if (turn && (!entry || entry.turnKey !== turn.turnKey)) {
-          fetchedThisTurn = true
-          const timeoutMs = Math.max(300, Math.min(3000, Number(cfg.unifiedRecallTimeoutMs) || 1200))
-          try {
-            mb = await memoryBase()
-            if (mb && !context?.signal?.aborted) {
-              const wsKey = sessionCwd(sid) || ''
-              const r = await fetch(`${mb}/recall/unified`, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
-                body: JSON.stringify({
-                  mode: 'passive',
-                  touch: false,
-                  agentId: cfg.agentId,
-                  workspaceKey: wsKey,
-                  sessionId: sid,
-                  turnId: turn.turnId,
-                  messageId: turn.messageId,
-                  text: turn.text,
-                }),
-                signal: AbortSignal.timeout(timeoutMs),
-              })
-              const j = r.ok ? await r.json().catch(() => null) : null
-              const injected = (j && j.ok === true && typeof j.formattedInjection === 'string')
-                ? j.formattedInjection.trim()
-                : ''
-              const itemKeys = (j && j.ok === true && Array.isArray(j.items))
-                ? j.items.map((it) => it && typeof it.key === 'string' ? it.key : '').filter(Boolean)
-                : []
-              entry = {
-                turnKey: turn.turnKey,
-                text: injected,
-                itemKeys,
-                turnId: turn.turnId,
-                messageId: turn.messageId,
-                confirmed: false,
-                at: Date.now(),
+    // 触发时机：agent/pre-step 的 payload.messages 是本步刚领取的真实用户输入。
+    // 在这里同步等召回（短超时），决定本步是否追加记忆块；失败就本轮不加、不确认。
+    const offPreStep = ctx.on('agent/pre-step', async (payload, next) => {
+      const ctxObj = payload || {}
+      const agent = ctxObj.agent || ctxObj.scope
+      const sid = sessionIdOf({ agent })
+      const signal = ctxObj.signal
+      try {
+        if (sid && !signal?.aborted) {
+          await ensureRecallDataRoot()
+          if (isUnifiedRecallEnabled()) {
+            const turn = extractUserTurnFromPreStep(ctxObj.messages, ctxObj.turn)
+            if (turn) {
+              const existing = unifiedRecallState.get(sid)
+              if (!existing || existing.turnKey !== turn.turnKey) {
+                const timeoutMs = Math.max(300, Math.min(3000, Number(cfg.unifiedRecallTimeoutMs) || 1200))
+                let entry = null
+                try {
+                  const mb = await memoryBase()
+                  if (mb && !signal?.aborted) {
+                    const wsKey = sessionCwd(sid) || ''
+                    const r = await fetch(`${mb}/recall/unified`, {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
+                      body: JSON.stringify({
+                        mode: 'passive',
+                        touch: false,
+                        agentId: cfg.agentId,
+                        workspaceKey: wsKey,
+                        sessionId: sid,
+                        turnId: turn.turnId,
+                        messageId: turn.messageId,
+                        text: turn.text,
+                      }),
+                      signal: AbortSignal.timeout(timeoutMs),
+                    })
+                    const j = r.ok ? await r.json().catch(() => null) : null
+                    const injected = (j && j.ok === true && typeof j.formattedInjection === 'string')
+                      ? j.formattedInjection.trim()
+                      : ''
+                    const itemKeys = (j && j.ok === true && Array.isArray(j.items))
+                      ? j.items.map((it) => it && typeof it.key === 'string' ? it.key : '').filter(Boolean)
+                      : []
+                    entry = {
+                      turnKey: turn.turnKey,
+                      text: injected,
+                      itemKeys,
+                      turnId: turn.turnId,
+                      messageId: turn.messageId,
+                      confirmed: false,
+                      at: Date.now(),
+                    }
+                  }
+                } catch {
+                  // fail-open：召回失败则本轮不附加、不确认
+                }
+                if (entry) rememberUnifiedRecall(sid, entry)
               }
-              rememberUnifiedRecall(sid, entry)
             }
-          } catch {
-            // fail-open：召回失败则本轮不附加、不确认
-            entry = {
-              turnKey: turn.turnKey,
-              text: '',
-              itemKeys: [],
-              turnId: turn.turnId,
-              messageId: turn.messageId,
-              confirmed: false,
-              at: Date.now(),
-            }
-            rememberUnifiedRecall(sid, entry)
+          } else {
+            unifiedRecallState.delete(sid)
           }
         }
-      }
-
-      const presentation = typeof next === 'function' ? await next() : assembly
-      if (!isUnifiedRecallEnabled() || !sid || !entry || !entry.text || context?.signal?.aborted) return presentation
-
-      let nextPresentation = presentation
-      let attached = false
-      if (Array.isArray(presentation?.contexts)) {
-        const idx = presentation.contexts.findIndex((c) => c && c.name === UNIFIED_RECALL_CONTEXT_NAME)
-        if (idx >= 0) {
-          attached = true
-          nextPresentation = {
-            ...presentation,
-            contexts: presentation.contexts.map((c, i) => i === idx
-              ? { ...c, text: entry.text, interpolate: false }
-              : c),
-          }
-        }
-      } else {
-        // 宿主未在 presentation 上透出 contexts 时，sp.context 已注册并同步读取 unifiedRecallState
-        attached = true
-      }
-
-      if (attached && (fetchedThisTurn || !entry.confirmed)) {
-        const confirmBase = mb || await memoryBase().catch(() => null)
-        if (confirmBase) void confirmUnifiedRecall(confirmBase, sid, entry)
-      }
-      return nextPresentation
+      } catch { /* 观察失败绝不能挡住本轮 */ }
+      return typeof next === 'function' ? next() : undefined
     })
 
+    // 确认注入：宿主把追加块作为 runtime-context 用户消息真正写进会话后，
+    // 才告诉后端「已注入」去记冷却。看到块才算数，不靠猜。
+    const offSessionEvent = typeof ctx.on === 'function' ? ctx.on('session/event', (session, event) => {
+      try {
+        if (!event || event.type !== 'user/message') return
+        const data = event.data || {}
+        const source = data.source || {}
+        if (source.kind !== 'runtime-context') return
+        const text = textFromMessageContent(data.content)
+        if (!text || !text.includes('memory-recall-append')) return
+        const sid = session && typeof session.id === 'string' ? session.id : ''
+        if (!sid) return
+        const entry = unifiedRecallState.get(sid)
+        if (!entry || entry.confirmed || !entry.text) return
+        const squash = (s) => String(s).replace(/\s+/g, ' ').trim()
+        const head = squash(entry.text).slice(0, 60)
+        if (!head || !squash(text).includes(head)) return
+        // 注意：不要在这里先置 confirmed——confirmUnifiedRecall 自己会置，
+        // 提前置会让它开头那道 `entry.confirmed` 闸直接 return，确认就永远发不出去。
+        memoryBase().then((mb) => {
+          if (mb) void confirmUnifiedRecall(mb, sid, entry)
+        }).catch(() => {})
+      } catch { /* 确认失败不影响对话 */ }
+    }) : null
+
     return () => {
-      if (typeof offAssembly === 'function') offAssembly()
+      if (typeof offPreStep === 'function') offPreStep()
+      if (typeof offSessionEvent === 'function') offSessionEvent()
       if (typeof offCtx === 'function') offCtx()
     }
   }
