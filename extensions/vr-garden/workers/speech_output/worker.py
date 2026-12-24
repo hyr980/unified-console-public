@@ -15,10 +15,10 @@
   - 每个请求头带 `lane`（0 或 1），由线程池按 lane 并发执行；响应由写锁保护按帧写回。
   - 环境变量 GARDEN_WORKER_LANE 只表示父进程拉起本进程时的默认车道（0/1），
     真正路由以请求头的 lane 为准（缺省用默认车道）。
-  - ⚠️ 2026-12-18 评审 M1 实测：console-garden 的 `acquire(role, lane)` 按 `(SpeechOutput, lane)`
-    拉起的是**两个独立 OS 进程**，所以「共享一份 codec」只在单进程内成立；每进程各装一份
-    （实测 +123 MB 工作集 / 3.37 s）。已评估：改成单进程双 lane 收益不抵风险，不做。
-    本文件的 `codec_error`（共享 codec 失败，不重试）与 `lane_errors`（按车道记，可重试）是 L4 修复。
+  - 并发与错误隔离：当前按单进程多车道复用，同一 worker 进程内共享一份 codec，
+    按请求头 `lane`（0/1）路由到各自生成核。
+    本文件的 `codec_error`（共享 codec 失败，5s 冷却后允许重试）与 `lane_errors`（按车道记，可重试）
+    用于隔离单车道加载故障（见 L4 修复）。
 
 目录解析（零硬编码本机路径）：
   - 权重：GARDEN_MODELS_DIR/speech_output/MOSS-TTS-Nano-100M-ONNX 与 MOSS-Audio-Tokenizer-Nano-ONNX
