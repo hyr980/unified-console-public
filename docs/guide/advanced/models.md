@@ -24,7 +24,7 @@ $env:ORT_DYLIB_PATH = 'C:/your-local-models/onnxruntime.dll'
 
 DLL 从 [ONNX Runtime 官方发行页](https://github.com/microsoft/onnxruntime/releases)取得，架构与当前程序一致，须匹配项目锁定的运行时 API（当前 `api-23`）。程序按顺序查找 `$env:ORT_DYLIB_PATH`、`models_root\onnxruntime.dll`（如 `local/models/onnxruntime.dll` 或 `%LOCALAPPDATA%\UnifiedConsole\models\onnxruntime.dll`）及可执行文件同级目录；使用独立模型目录时，放在对应模型根或显式设置绝对路径均可。DLL 与模型都不随仓库分发。首次加载失败会在当前进程缓存失败，改好配置后重新启动自己的测试实例。
 
-启用 `onnx` 特性且模型与 DLL 就位后，向静态层新建、编辑、消化或合并条目（`/remember`、`/edit`、`/buffer/digested`、`/consolidate`、`/tasks/:id/apply`）会**同步补算该条向量**（仍严格跳过竞争档、永久层与交接）；`POST /embed/backfill` 用于批量补齐历史未编码静态条目或强制重算。验收可用隔离库写入合成静态条目或跑一次 `/embed/backfill`，再用非事实式的不同表述查 `/recall`。看响应里的 `vector.used` 与回执计数；若为 false，读 `vector.reason` 诊断加载失败或该查询按策略跳过。只看到关键词命中不算语义检索验收。
+启用 `onnx` 特性且模型与 DLL 就位后，静态条目的新建、正文编辑和消化会补算涉及条目的向量（仍严格跳过竞争档、永久层与交接）。指定维护者的 `/maint/static-merge` 仅在索引文本指纹变化时使目标旧向量失效并锁外异步补算；`/maint/static-reclassify` 仅改类目，不重算向量。严格维护模式不使用旧 `/consolidate`、`/buffer/digested` 或 `/tasks/:id/apply`。`POST /embed/backfill` 用于批量补齐历史未编码静态条目或强制重算。验收可用隔离库写入合成静态条目或跑一次 `/embed/backfill`，再用非事实式的不同表述查 `/recall`。看响应里的 `vector.used` 与回执计数；若为 false，读 `vector.reason` 诊断加载失败或该查询按策略跳过。只看到关键词命中不算语义检索验收。
 
 
 ## 自定义向量模型与 DirectML（0.2.1）

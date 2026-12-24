@@ -318,7 +318,7 @@ async fn dedicated_maintenance_auth_and_scope_are_enforced() {
     assert_eq!(post_json(&base,"/tasks/fake/apply","fish",json!({})).await.0,410);
     assert_eq!(post_json(&base,"/buffer/digested","fish",json!({"dryRun":false})).await.0,410);
     assert_eq!(get_json(&base,"/remind","fish").await.0,410);
-    assert_eq!(post_json(&base,"/consolidate","fish",json!({})).await.0,403);
+    assert_eq!(post_json(&base,"/consolidate","fish",json!({})).await.0,410);
     assert_eq!(post_json(&base,"/revive/set","fish",json!({})).await.0,403);
     assert_eq!(get_json(&base,"/dream/pending","fish").await.0,403);
     assert_eq!(post_json(&base,"/lifecycle/config","fish",json!({})).await.0,403);

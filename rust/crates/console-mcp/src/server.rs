@@ -1269,6 +1269,53 @@ impl McpServer {
         headers
     }
 
+    /// This is a local capability gate only; the memory service independently
+    /// checks the configured maintenance owner and dedicated credential.
+    fn has_private_maintenance_capability(&self) -> bool {
+        self.agent_id == "dot" && std::env::var("CONSOLE_MAINTENANCE_TOKEN")
+            .map(|token| !token.trim().is_empty()).unwrap_or(false)
+    }
+
+    async fn private_maintenance_call(&self, target: &str, args: &Value) -> Result<Value, ToolErr> {
+        if !self.has_private_maintenance_capability() {
+            return Ok(json!({"ok":false,"code":"maintenance-auth-required","error":"维护接口未获授权"}));
+        }
+        let Some(def) = crate::tools::private_maintenance_tool_def(target) else {
+            return Err(ToolErr::hard("unknown-tool", "未知维护操作"));
+        };
+        let schema = &def["inputSchema"];
+        let Some(obj) = args.as_object() else {
+            return Err(ToolErr::hard("bad-args", "维护参数必须是对象"));
+        };
+        // Do not forward arbitrary headers/identity/token overrides. Backend
+        // validates the full typed request and versions. Missing dryRun always
+        // uses the fail-safe preview default; writes require explicit false.
+        if obj.keys().any(|k| schema["properties"].get(k).is_none())
+            || schema["required"].as_array().into_iter().flatten().any(|k| {
+                k.as_str().map(|name| !obj.contains_key(name)).unwrap_or(true)
+            })
+            || args.get("dryRun").map(|v| !v.is_boolean()).unwrap_or(false)
+        {
+            return Err(ToolErr::hard("bad-args", "维护参数缺失或包含未知字段；dryRun 如提供必须为布尔值"));
+        }
+        let mut body = args.clone();
+        if body.get("dryRun").is_none() { body["dryRun"] = json!(true); }
+        let route = match target {
+            "maint_category_register" => "/maint/category-register",
+            "maint_static_reclassify" => "/maint/static-reclassify",
+            "maint_static_merge" => "/maint/static-merge",
+            _ => return Err(ToolErr::hard("unknown-tool", "未知维护操作")),
+        };
+        match self.http_call(&self.memory_base(), route, "POST", Some(body), &self.maintenance_headers(), 30_000).await {
+            Ok(v) => Ok(v),
+            Err(e) if e.status == Some(403) => Ok(json!({"ok":false,"code":"maintenance-auth-required","error":"维护接口未获授权"})),
+            Err(e) if matches!(e.status, Some(400 | 404 | 409 | 422)) => {
+                Ok(e.body.unwrap_or_else(|| json!({"ok":false,"code":"maintenance-failed","error":e.message})))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn send_heartbeat(&self) {
         if self.agent_id.is_empty() {
             return;
@@ -2252,6 +2299,10 @@ impl McpServer {
                         return self.memory_shortcut_schema_lookup(sub, gctx);
                     }
                     _ => {}
+                }
+                if crate::tools::PRIVATE_MAINTENANCE_NAMES.contains(&target) {
+                    let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+                    return self.private_maintenance_call(target, &inner_args).await;
                 }
                 let allowed = CATALOG_MEMORY_NAMES.contains(&target)
                     || (VISIBLE_CORE_ORDER.contains(&target)
@@ -3372,6 +3423,12 @@ impl McpServer {
             if gctx.in_garden_workspace() {
                 extended.push(json!({ "name": GARDEN_POOL_WRITE, "layer": "garden" }));
             }
+            if self.has_private_maintenance_capability() {
+                extended.extend(crate::tools::PRIVATE_MAINTENANCE_NAMES.iter().map(|name| {
+                    json!({"name":name,"layer":"maintenance-private"})
+                }));
+            }
+
             return Ok(json!({
                 "ok": true,
                 "shortcuts": shortcuts,
@@ -3386,6 +3443,11 @@ impl McpServer {
                 "layer": "mcp-shortcut",
                 "tool": def,
             }));
+        }
+        if self.has_private_maintenance_capability() {
+            if let Some(def) = crate::tools::private_maintenance_tool_def(sub) {
+                return Ok(json!({"ok":true,"name":sub,"layer":"maintenance-private","tool":def}));
+            }
         }
         let is_extended = CATALOG_MEMORY_NAMES.contains(&sub)
             || (sub == GARDEN_POOL_WRITE && gctx.in_garden_workspace());

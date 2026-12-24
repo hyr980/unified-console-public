@@ -229,7 +229,7 @@ pub fn pending(
         "minCluster": min_cluster,
         "clusters": clusters,
         "totalPending": total_pending,
-        "howto": "① 挑一个簇 → POST /export 或直接把 ids 喂给 Marvis 出压缩稿 → ② 人工审 → ③ POST /consolidate {ids, category, title, body, dryRun:false}",
+        "howto": "候选簇仅供人工核对；由指定维护者阅读同范围静态条目、核对版本和引用，再用 /maint/static-merge 预览，确认后显式提交。不得自动合并。",
         "note": "这一步不调模型；挑料是纯 SQL，抽规律才需要模型（7.5 / 7.0）",
     })
 }

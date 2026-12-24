@@ -279,7 +279,10 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/transcript/search", get(handle_transcript_search).post(handle_transcript_search))
         .route("/transcript/context", get(handle_transcript_context).post(handle_transcript_context))
         .route("/maint/status", get(handle_maint_status))
+        .route("/maint/category-register", post(handle_maint_category_register))
+        .route("/maint/static-reclassify", post(handle_maint_static_reclassify))
         .route("/maint/claim", post(handle_maint_claim))
+        .route("/maint/static-merge", post(handle_maint_static_merge))
         .route("/maint/apply", post(handle_maint_apply))
         .route("/nightly", get(handle_nightly).post(handle_nightly))
         // ⚠️ 2026-12-06 补：沉降机制（正本 `lib/protocol/lifecycle.mjs`）。
@@ -427,10 +430,10 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/tasks/:id/fail", post(handle_tasks_fail))
         .route("/tasks/:id/cancel", post(handle_tasks_cancel))
         .route("/buffer/digested", post(handle_buffer_digested))
+        .route("/consolidate", post(handle_consolidate))
         .route("/remind", any(handle_remind))
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), legacy_maintenance_guard)))
         .merge(Router::new()
-        .route("/consolidate", post(handle_consolidate))
         .route("/revive/set", post(handle_revive_set))
         .route("/revive/clear", post(handle_revive_clear))
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), maintenance_admin_guard)))
@@ -5447,6 +5450,45 @@ async fn handle_maint_status(State(st): State<MemoryState>, headers: HeaderMap) 
     )).into_response()
 }
 
+/// Category maintenance is intentionally strict even in dev mode: no missing
+/// policy-file fallback and no administrative-token shortcut.
+fn static_category_author(st: &MemoryState, headers: &HeaderMap) -> Result<String, Response> {
+    let denied = || (StatusCode::FORBIDDEN, Json(json!({"ok":false,
+        "code":"maintenance-auth-required","error":"维护接口未获授权"}))).into_response();
+    let agent = headers.get("x-mem3-agent").and_then(|v|v.to_str().ok()).unwrap_or("");
+    let token = headers.get("x-console-maintenance-token").and_then(|v|v.to_str().ok()).unwrap_or("");
+    match tasks::maintenance_auth(&st.paths.data_root) {
+        Ok(Some(auth)) if agent == "dot" && auth.agent_id == "dot"
+            && !token.is_empty() && constant_time_eq(token, &auth.token) => Ok(agent.to_owned()),
+        _ => Err(denied()),
+    }
+}
+
+fn static_category_reply(result: Result<Value, crate::static_categories::CategoryError>) -> Response {
+    match result {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), Json(e.message)).into_response(),
+    }
+}
+
+async fn handle_maint_category_register(
+    State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Response {
+    let actor = match static_category_author(&st, &headers) { Ok(v)=>v, Err(e)=>return e };
+    let mut db = st.main_db.lock().unwrap();
+    static_category_reply(crate::static_categories::register(&mut db, body, &actor, Utc::now().timestamp_millis()))
+}
+
+async fn handle_maint_static_reclassify(
+    State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>,
+) -> Response {
+    let actor = match static_category_author(&st, &headers) { Ok(v)=>v, Err(e)=>return e };
+    let mut db = st.main_db.lock().unwrap();
+    // Graph cache keys include sum(version); list/recall use live metadata.
+    // No encoder invocation is needed (index text excludes category).
+    static_category_reply(crate::static_categories::reclassify(&mut db, body, &actor, Utc::now().timestamp_millis()))
+}
+
 /// 一步建单（可选 `createIfDue` / `force`）+ 领取 + 打包全部候选材料（`noheat=1` 不刷热度）。
 async fn handle_maint_claim(
     State(st): State<MemoryState>,
@@ -5692,6 +5734,41 @@ async fn handle_maint_claim(
         "candidates": items,
     }))
     .into_response()
+}
+
+/// Dedicated, explicitly configured Dot-maintenance-only static merge. The
+/// legacy admin consolidate route is not used for this operation.
+async fn handle_maint_static_merge(
+    State(st):State<MemoryState>,
+    headers:HeaderMap,
+    Json(body):Json<Value>,
+) -> Response {
+    let actor=match static_category_author(&st,&headers) {
+        Ok(actor)=>actor,
+        Err(e)=>return e,
+    };
+    let mut db=st.main_db.lock().unwrap();
+    let result=crate::static_merge::execute(&mut db,&actor,&body,Utc::now().timestamp_millis());
+    match result {
+        Err(e)=>{
+            let code=match e.code {
+                "forbidden"=>StatusCode::FORBIDDEN,
+                "invalid-result"=>StatusCode::BAD_REQUEST,
+                "store-error"=>StatusCode::INTERNAL_SERVER_ERROR,
+                _=>StatusCode::CONFLICT,
+            };
+            (code,Json(json!({"ok":false,"code":e.code,"error":e.message}))).into_response()
+        },
+        Ok(r)=>{
+            if r["dryRun"]==false && r["vectorRefresh"]=="target-only" {
+                let id=r["target"]["id"].as_i64().unwrap();
+                let plan=crate::backfill::prepare_embed_static_item(&db,id);
+                drop(db);
+                spawn_embed_outside_lock(st.clone(),id,plan);
+            }
+            Json(r).into_response()
+        }
+    }
 }
 
 /// 一步完成 `submit + apply`（或 `op = "renew" | "fail"`），确保失败/冲突不推进检查点。

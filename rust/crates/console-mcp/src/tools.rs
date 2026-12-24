@@ -491,6 +491,55 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
     ]
 }
 
+/// Static maintenance tools are intentionally private memory_call subcommands.
+/// Never add these to the public catalog, is_known_tool, or resident tools.
+pub(crate) const PRIVATE_MAINTENANCE_NAMES: &[&str] = &[
+    "maint_category_register",
+    "maint_static_reclassify",
+    "maint_static_merge",
+];
+
+pub(crate) fn private_maintenance_tool_def(name: &str) -> Option<Value> {
+    let id_version = json!({
+        "type":"object", "additionalProperties":false,
+        "properties":{"id":{"type":"integer","minimum":1},"version":{"type":"integer","minimum":1}},
+        "required":["id","version"]
+    });
+    let (description, input_schema) = match name {
+        "maint_category_register" => ("仅供维护者登记新静态类目，默认只预览；不改变任何条目或共享范围。", json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "name":{"type":"string","minLength":1},
+                "description":{"type":"string"},
+                "dryRun":{"type":"boolean","default":true,"description":"true 只预览（默认），false 应用"}
+            },"required":["name","description"]
+        })),
+        "maint_static_reclassify" => ("仅供维护者批量调整静态条目类目；预览不写入，提交核对每条版本，不改变可见范围。", json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "items":{"type":"array","minItems":1,"maxItems":100,"items":{
+                    "type":"object","additionalProperties":false,
+                    "properties":{"id":{"type":"integer","minimum":1},"expectedVersion":{"type":"integer","minimum":1},"category":{"type":"string","minLength":1}},
+                    "required":["id","expectedVersion","category"]}},
+                "dryRun":{"type":"boolean","default":true,"description":"true 只预览（默认），false 应用"}
+            },"required":["items"]
+        })),
+        "maint_static_merge" => ("仅供维护者合并静态同范围条目；预览不写入，提交必须核验版本并保留历史、来源与权限边界。", json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "target":id_version.clone(),
+                "sources":{"type":"array","minItems":1,"maxItems":20,"items":id_version},
+                "title":{"type":"string","minLength":1},"body":{"type":"string","minLength":1},
+                "summary":{"type":"string"},"reason":{"type":"string","minLength":1},
+                "dryRun":{"type":"boolean","default":true,"description":"true 只预览（默认）；仅显式 false 应用"},
+                "allowCrossCategory":{"type":"boolean","description":"仅显式批准跨类目合并；不改变可见范围"}
+            },"required":["target","sources","title","body","summary","reason"]
+        })),
+        _ => return None,
+    };
+    Some(json!({"name":name,"description":description,"inputSchema":input_schema}))
+}
+
 pub fn extended_memory_tool_def(name: &str) -> Option<Value> {
     extended_memory_tool_defs()
         .into_iter()

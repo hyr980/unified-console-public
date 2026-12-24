@@ -50,7 +50,9 @@ pub mod sha256;
 // 冻结快照（正本 `lib/protocol/snapshot.mjs` + `lib/protocol/visibility.mjs`）—— /snapshot
 pub mod snapshot;
 pub mod statsmod;
+pub mod static_categories;
 pub mod stale;
+pub mod static_merge;
 pub mod tasks;
 // 对话原话库（transcript.db）与 Claude Auto-Dream 式增量提炼（extract）
 pub mod transcript;
