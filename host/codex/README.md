@@ -2,7 +2,7 @@
 
 ## 主动查办公室和记忆库
 
-先按 [Windows 部署指南](../../docs/deploy.md) 编译 Rust 后端并启动控制面。只需要主动调用 MCP 工具时，使用 [Codex MCP 配置示例](../../docs/4.0接入候选/codex.toml)，把端口和数据根改成目标实例的实际配置。默认数据根是仓库里的 `local/data`。
+先按 [Windows 部署指南](../../docs/guide/advanced/deploy.md) 编译 Rust 后端并启动控制面。只需要主动调用 MCP 工具时，使用 [Codex MCP 配置示例](../../docs/guide/host-templates/codex.toml)，把端口和数据根改成目标实例的实际配置。默认数据根是仓库里的 `local/data`。
 
 ## 普通新会话的开场
 

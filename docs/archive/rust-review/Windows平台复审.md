@@ -231,7 +231,7 @@ office-bridge listening on http://127.0.0.1:19501 data=D:\缁熶竴鎺у埗鍙?r
   messages.jsonl     218     ← 新消息写这里，seq 从 1 重新开始
   HTTP 200 {"data":{"seq":1,...},"ok":true}
   ```
-- **这不是缺陷**：`docs/rust-local-layout.md:12` 写明"不自行回退到旧版目录……以后在副本上验证迁移，再切换正式实例"，即全新 `local/data` 是有意设计。
+- **这不是缺陷**：`docs/design/rust-local-layout.md:12` 写明"不自行回退到旧版目录……以后在副本上验证迁移，再切换正式实例"，即全新 `local/data` 是有意设计。
 - 风险在于：Rust 版**不会**读旧 `board.jsonl`，也不会提示"你有 1229 条历史消息没迁过来"。切换后如果忘了迁移，历史消息在前端会直接"消失"，且 seq 从 1 重来会让"按 seq 增量"的下游误判。
 
 **R2. `synchronous` 设置两套不一致**

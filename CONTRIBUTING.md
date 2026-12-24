@@ -1,6 +1,6 @@
 # 参与开发
 
-当前 `main` 使用 Rust 后端和 Tauri 2 / React 桌面端。第一次来从 [README](README.md) 开始，环境准备和构建选项见 [Windows 部署](docs/deploy.md)。
+当前 `main` 使用 Rust 后端和 Tauri 2 / React 桌面端。第一次来从 [README](README.md) 开始，环境准备和构建选项见 [Windows 部署](docs/guide/advanced/deploy.md)。
 
 ## 验证改动
 
@@ -17,7 +17,7 @@ npm --prefix desktop run build
 
 只改后端可用 `-p console-memory` 或对应 crate；只改桌面 Web 部分可只跑两条 npm 命令。要验证原生桌面端，再跑 `npm run build:tauri`。锁文件使用 npm 官方包源，不需要为本项目更改系统或全局 npm 配置。
 
-联调使用 [独立端口和测试数据](docs/rust-integration.md#本地构建与隔离)。不要指向已有记忆库、办公室账本、登录态或会话。功能未实测就写明，不把成功编译当作宿主接入已通过。
+联调使用 [独立端口和测试数据](docs/guide/advanced/rust-integration.md#本地构建与隔离)。不要指向已有记忆库、办公室账本、登录态或会话。功能未实测就写明，不把成功编译当作宿主接入已通过。
 
 ## 提交
 

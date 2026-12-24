@@ -52,7 +52,7 @@
 
 ### B 站私信自动交接（2026-11-22 补）
 
-依据 `docs/B站私信自动交接/README.md`（用户确认的实现与验收要求）。判据全在
+依据 `docs/design/bili-handover/README.md`（用户确认的实现与验收要求）。判据全在
 `lib/bili-auto-handover.mjs`（纯函数），接线在 `lib/index.js`。
 
 **只对 B 站私信那一轮生效。**判据是事件 id 里有没有 `sys-im-`——那是

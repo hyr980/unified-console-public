@@ -19,4 +19,4 @@ npm --prefix desktop run tauri:build
 
 仅预览界面可用 `npm --prefix desktop run dev`；正式联调请关掉 Vite 再启动 `UC.exe`，核对它连接的控制面和数据根。
 
-前端源码在 `src/`，Tauri 原生桥在 `src-tauri/`。后端和隔离实例配置见[部署指南](../docs/deploy.md)和[联调说明](../docs/rust-integration.md)。
+前端源码在 `src/`，Tauri 原生桥在 `src-tauri/`。后端和隔离实例配置见[部署指南](../docs/guide/advanced/deploy.md)和[联调说明](../docs/guide/advanced/rust-integration.md)。

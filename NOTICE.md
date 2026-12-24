@@ -32,7 +32,7 @@
 | [tauri-plugin](https://github.com/tauri-apps/tauri) | 2.8.0 | 上面两个插件的构建期依赖（生成命令与权限清单），不随运行期接口暴露 | Apache-2.0 OR MIT |
 | [rfd](https://github.com/PolyMeilex/rfd)（Rusty File Dialog），Bartłomiej Maryńczak | 0.18.0 | dialog 插件底层的原生对话框实现；Windows 上走系统 Shell 对话框 | [MIT](third-party-licenses/rfd-0.18.0.txt) |
 
-核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/distribution.md)。
+核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/guide/advanced/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/design/distribution.md)。
 
 > **依赖变更核对（统一记忆召回与情景索引，Phase 1–4）**：该轮改动未向 `rust/Cargo.toml`、`rust/crates/console-memory/Cargo.toml`、`rust/crates/console-mcp/Cargo.toml`、`desktop/package.json` 或 `desktop/src-tauri/Cargo.toml` 新增任何 Cargo 或 npm 第三方依赖；新增模块（`episodic.rs`、`recall_config.rs`、`unified_recall.rs`）均仅复用既有工作区依赖与标准库实现。
 
@@ -56,11 +56,11 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 ## 可选外部工具
 
-- **抖音开放平台 `douyin-open-cli`**：外部命令行工具，由 [抖音开放平台](https://developer.open-douyin.com/forum/synthesize/post/6b11b48ad8bbe09fad62690b) 提供。UC 仅查找并调用用户自行安装的可执行文件，不随源码或安装包分发该工具。放置方法见 [Windows 部署](docs/deploy.md)。
+- **抖音开放平台 `douyin-open-cli`**：外部命令行工具，由 [抖音开放平台](https://developer.open-douyin.com/forum/synthesize/post/6b11b48ad8bbe09fad62690b) 提供。UC 仅查找并调用用户自行安装的可执行文件，不随源码或安装包分发该工具。放置方法见 [Windows 部署](docs/guide/advanced/deploy.md)。
 
 ## 可选模型与数据
 
-- **语义检索**：启用 `onnx` 构建选项并备齐本机分词器、BGE 模型文件和 ONNX Runtime 动态库后才可使用向量编码。未启用或加载失败时使用关键词检索，从结果里区分是否实际使用了向量。底座与转换产物见 [可选模型指南](docs/models.md)。
+- **语义检索**：启用 `onnx` 构建选项并备齐本机分词器、BGE 模型文件和 ONNX Runtime 动态库后才可使用向量编码。未启用或加载失败时使用关键词检索，从结果里区分是否实际使用了向量。底座与转换产物见 [可选模型指南](docs/guide/advanced/models.md)。
 - **情绪引擎**：现行 v3 情绪引擎使用结构化事实状态机，不读取 `emotion-word-vad.json`；旧版 v1/v2 情绪引擎已退役移除。项目不提供 [NRC-VAD](https://saifmohammad.com/WebPages/nrc-vad.html) 原始数据或其派生词表，也不把内容编译进程序。
 - **历史情绪模型**：[Horizon-Labs 的多语情绪模型](https://huggingface.co/Horizon-Labs/multilingual-emotions-small) 和来源链不完整的 `goemotions-v1` 是旧版记录，不列为当前 Rust 版的安装项，不随项目分发。
 
@@ -114,7 +114,7 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 ### AstrBot 插件生态
 
-[早期能力清单](docs/AstrBot插件移植清单.md)记录了从中筛选的能力范围，用于确定 B 站模块要覆盖什么。
+[早期能力清单](docs/archive/AstrBot插件移植清单.md)记录了从中筛选的能力范围，用于确定 B 站模块要覆盖什么。
 
 - 插件市场：https://github.com/AstrBotDevs/AstrBot_Plugins_Collection
 - 清单中逐个列了作者与仓库地址
@@ -131,7 +131,7 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 
 ### 统一记忆召回与情景索引（设计参考，非运行依赖）
 
-`docs/设计文档/07-统一记忆召回与情景索引设计.md` 及其对应 Phase 1–4 实现为独立 Rust 实现，未引入新依赖或复制外部源码，仅在架构设计与算法模型层面参考了以下公开工程与文献：
+`docs/design/architecture/07-统一记忆召回与情景索引设计.md` 及其对应 Phase 1–4 实现为独立 Rust 实现，未引入新依赖或复制外部源码，仅在架构设计与算法模型层面参考了以下公开工程与文献：
 
 - **开源工程对照**：
   - **NVIDIA NOOA**：参考主被动共用检索流水线、被动召回 `touch=False` 及分离“命中 / 注入 / 使用”反馈。

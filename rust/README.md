@@ -2,9 +2,9 @@
 
 本目录为统一控制台 4.0 的 Rust 后端重构实现，当前分支不再包含旧 Node.js 后端。请为迁移单独保留旧版源码或可运行安装和数据快照。
 
-> 源码不是可直接覆盖旧部署的安装包。先看 [验收范围、Tauri 联调和回退](../docs/rust-integration.md)。
+> 源码不是可直接覆盖旧部署的安装包。先看 [验收范围、Tauri 联调和回退](../docs/guide/advanced/rust-integration.md)。
 
-## 目录与数据布局（对齐 `docs/rust-local-layout.md`）
+## 目录与数据布局（对齐 `docs/design/rust-local-layout.md`）
 
 - 首次运行时从项目根自动创建：
   - `local/data/`：控制面状态（`control/`）、办公室账本（`office/`）、记忆库与物理分库的交接库（`memory/mem.db`、`memory/handover.db`、`memory/user.db`、`memory/agents/<id>.db`、`memory/emotion/<id>.db`、`memory/transcript.db`）、Git 登记表与归因（`git/`）、B 站（`bili/`）、抖音（`douyin/`）。
@@ -39,4 +39,4 @@ cargo test --workspace
 
 ## 回退说明
 
-旧版 Node.js 后端需由旧版本单独保留；本仓库仍包含宿主插件。切换之前留好可启动的旧版、原配置和数据快照；如果 Rust 已写入新数据，先备份再按 [回退步骤](../docs/rust-integration.md#正式切换与回退) 处理，不要用旧工具直接写新版数据目录。
+旧版 Node.js 后端需由旧版本单独保留；本仓库仍包含宿主插件。切换之前留好可启动的旧版、原配置和数据快照；如果 Rust 已写入新数据，先备份再按 [回退步骤](../docs/guide/advanced/rust-integration.md#正式切换与回退) 处理，不要用旧工具直接写新版数据目录。
