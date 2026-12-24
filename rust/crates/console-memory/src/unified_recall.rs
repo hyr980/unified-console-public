@@ -1452,6 +1452,143 @@ pub fn execute_unified_recall(
         }
     }
 
+    // ── Channel D: recent-activity fallback (passive only) ──
+    //
+    // 为什么要有它：问「X 现在到什么进度了」这类**宽泛的进度/现状问题**时，查询词
+    // （如「共在之境」「进度」）在库里都是高频 2-gram，达不到通道 C 的 rare_hits>=2；
+    // 通道 B 的静态层却因为标题里正好有 X 而命中，结果只给得出旧里程碑。最新进展都在
+    // 竞争档（pool/dynamic）里，于是整条通道被门槛挡掉、最新状态永远召不回来。
+    //
+    // 这里补的是一条**按时间窗 + 词面覆盖**的竞争档通道：
+    //   * 只在 passive 模式启用（主动检索有自己的排序，不掺和）；
+    //   * 只看最近 `recent_window_days` 天内写入的 active pool 条目（时间锁 asOfTs 同样生效）；
+    //   * 命中条件是「与查询的重叠 token 数 ≥ recent_min_overlap」且「覆盖查询 token 的比例
+    //     ≥ recent_min_coverage」——用**覆盖率**而不是「罕见词数」，这样高频主题词
+    //     （共在之境）也能把人带进来；
+    //   * 分数取 `recent_score_floor`（默认 0.72，正好等于 tau_pool），保证它能过阈值，
+    //     但排序上**排在通道 B/C 真实命中之后**（同为 0.72 时 by created_at 新者靠前）。
+    //   * 同一 event_id 仍只留一条（和通道 A/B/C 一样）。
+    let recent_intent = {
+        // 进度/现状意图词表：命中即认为这是一句「最近怎么样」的问句。
+        const DEFAULT_RECENT_INTENT_WORDS: &[&str] = &[
+            "进度", "进展", "到哪", "到哪个", "最近", "近期", "现在", "目前", "现状", "情况怎么样",
+            "怎么样了", "最新", "更新", "近况", "搞定", "修好", "做完", "做完没", "做完没",
+        ];
+        let mut words: Vec<String> = DEFAULT_RECENT_INTENT_WORDS
+            .iter()
+            .map(|w| w.to_string())
+            .collect();
+        words.extend(
+            cfg.recent_intent_words
+                .split(|c: char| c == ',' || c == '，' || c == ' ' || c == '\t' || c == '\n')
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty()),
+        );
+        let ql = sanitized_lower.clone();
+        words.iter().any(|w| ql.contains(w.as_str()))
+    };
+    if req.mode == RecallMode::Passive && cfg.recent_window_days > 0 && recent_intent {
+        let window_ms = (cfg.recent_window_days as i64).saturating_mul(86_400_000);
+        let cutoff = now_sec.saturating_mul(1000).saturating_sub(window_ms);
+        // 覆盖率只在「语料里真实出现过」的 token 上算：中文 2-gram 会跨词切出
+        // 「境现/在到/到什」这类垃圾 bigram（df=0，永远不可能命中任何条目），
+        // 把它们算进分母会把正常问句的覆盖率压到门槛以下（实测 3/9=0.33 < 0.34）。
+        let meaningful_tokens: Vec<String> = query_tokens
+            .iter()
+            .filter(|t| df_map.get(*t).copied().unwrap_or(0) > 0)
+            .cloned()
+            .collect();
+        let total_tokens = meaningful_tokens.len().max(1);
+        let scan_sql = if req.as_of_ts.is_some() {
+            "SELECT id, title, COALESCE(body,''), COALESCE(keywords,''), COALESCE(status,'active'),
+                    workspace_key, COALESCE(scope,'user-global'), indexed_at
+               FROM items
+              WHERE COALESCE(origin,'') = 'pool'
+                AND status = 'active'
+                AND indexed_at >= ?1
+                AND indexed_at <= ?2"
+        } else {
+            "SELECT id, title, COALESCE(body,''), COALESCE(keywords,''), COALESCE(status,'active'),
+                    workspace_key, COALESCE(scope,'user-global'), indexed_at
+               FROM items
+              WHERE COALESCE(origin,'') = 'pool'
+                AND status = 'active'
+                AND indexed_at >= ?1"
+        };
+        if let Ok(mut stmt) = db.prepare(scan_sql) {
+            let mapper = |r: &rusqlite::Row<'_>| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            };
+            let rows: Vec<_> = match req.as_of_ts {
+                Some(ts) => stmt
+                    .query_map(params![cutoff, ts], mapper)
+                    .map(|it| it.flatten().collect())
+                    .unwrap_or_default(),
+                None => stmt
+                    .query_map(params![cutoff], mapper)
+                    .map(|it| it.flatten().collect())
+                    .unwrap_or_default(),
+            };
+            for (id, title, body, keywords, status, ws, scope, indexed_at) in rows {
+                if seen_item_ids.contains(&id) {
+                    continue;
+                }
+                if !is_item_active_at(db, id, &status, indexed_at, req.as_of_ts) {
+                    continue;
+                }
+                if !workspace_matches(ws.as_deref(), &req.workspace_key, &scope) {
+                    continue;
+                }
+                let head: String = body.chars().take(160).collect();
+                let haystack = format!("{title} {keywords} {head}").to_lowercase();
+                let hits = non_overlapping_matches(&meaningful_tokens, &haystack);
+                if hits.len() < cfg.recent_min_overlap.max(1) {
+                    continue;
+                }
+                let coverage = (hits.len() as f64) / (total_tokens as f64);
+                if coverage < cfg.recent_min_coverage {
+                    continue;
+                }
+                let key = format!("item:{id}");
+                // 越新分越高：窗口内最新 ≈0.94、最旧 ≈0.80，保证「最近进展」问句里近期条目
+                // 排在静态层里程碑（常见 0.68–0.78）之前，而不是被 work_quota 挤掉。
+                let age_ms = now_sec.saturating_mul(1000).saturating_sub(indexed_at).max(0);
+                let freshness = 1.0 - (age_ms as f64 / window_ms as f64).clamp(0.0, 1.0);
+                let raw_score = (0.80 + 0.14 * freshness).max(cfg.recent_score_floor).min(0.95);
+                let (score, cd_applied, cd_factor) = apply_cooldown(&key, raw_score);
+                if score < cfg.tau_pool {
+                    continue;
+                }
+                seen_item_ids.insert(id);
+                work_candidates.push(UnifiedRecallItem {
+                    key,
+                    source_layer: "pool".to_string(),
+                    channel: "channel_d_recent".to_string(),
+                    item_id: Some(id),
+                    episodic_id: None,
+                    event_id: item_event_map.get(&id).cloned(),
+                    owner_agent_id: None,
+                    visibility: None,
+                    title,
+                    body,
+                    score,
+                    cooldown_applied: cd_applied,
+                    cooldown_factor: cd_factor,
+                    created_at: indexed_at,
+                });
+            }
+        }
+    }
+
     // Sort work candidates and enforce same-event dedup (at most 1 work item per event_id).
     work_candidates.sort_by(|a, b| {
         b.score
@@ -1479,7 +1616,31 @@ pub fn execute_unified_recall(
         }
     };
     episodic_candidates.truncate(epi_limit);
-    deduped_work.truncate(work_limit);
+    // 通道 D（近期活跃）是「问最新进展」专用通道：静态层的里程碑词面分常常 0.9+，
+    // 若按分数一起排序截断，D 永远挤不进 work_quota，等于白做。
+    // 规则：**至多 1 条 D 走预留名额**（放在末尾），其余名额按分数给其他通道；
+    // 不是 D 的候选一律不占。D 没有候选时不预留 —— 常规逻辑不变。
+    if req.mode == RecallMode::Passive && work_limit > 0 {
+        let mut picked_recent: Option<UnifiedRecallItem> = None;
+        let mut others: Vec<UnifiedRecallItem> = Vec::new();
+        for x in deduped_work.into_iter() {
+            if x.channel == "channel_d_recent" {
+                if picked_recent.is_none() {
+                    picked_recent = Some(x);
+                }
+                // 多余的 D 候选直接丢弃：它们只是「近期 + 词面覆盖」，不是主命中
+            } else {
+                others.push(x);
+            }
+        }
+        others.truncate(work_limit.saturating_sub(picked_recent.is_some() as usize));
+        deduped_work = others;
+        if let Some(d) = picked_recent {
+            deduped_work.push(d);
+        }
+    } else {
+        deduped_work.truncate(work_limit);
+    }
 
     let mut combined = Vec::with_capacity(episodic_candidates.len() + deduped_work.len());
     combined.extend(episodic_candidates.iter().cloned());

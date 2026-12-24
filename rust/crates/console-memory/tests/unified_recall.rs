@@ -1068,3 +1068,145 @@ fn static_passive_injection_outputs_title_only_and_blocks_low_sem() {
         "static passive injection must NOT dump full body"
     );
 }
+
+#[test]
+fn channel_d_recent_pool_picks_up_progress_question() {
+    // 场景：问「X 现在到什么进度了」——X 是高频主题词，静态层有旧里程碑，
+    // 竞争档里有最近写入的新进展。旧行为只召回静态层旧条目；通道 D 应把近期竞争档带进来。
+    let env = load_fixture_env();
+    let mut sessions = UnifiedRecallSessionStore::new();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // 一条 2 天前写入的竞争档进展（主题词高频、没有 ASCII 技术词，通道 C 的 rare_hits 过不了）
+    env.conn
+        .execute(
+            "INSERT INTO items (
+                rel, title, category, body, keywords, status, indexed_at, scope,
+                workspace_key, domain, tier, origin
+             ) VALUES ('fixture/recent_pool', '', '测试', ?1, '', 'active', ?2, 'workspace',
+                       'ws-core', 'memory', 'dynamic', 'pool')",
+            params![
+                "共在之境 最新进展：语音联调已修好，移动端待复测。",
+                now_ms - 2 * 86_400_000i64
+            ],
+        )
+        .unwrap();
+    let recent_id = env.conn.last_insert_rowid();
+
+    // 一条静态层旧里程碑（主题词完全相同，但没有「进度/最近」意图）
+    env.conn
+        .execute(
+            "INSERT INTO items (
+                rel, title, category, body, keywords, status, indexed_at, scope,
+                workspace_key, domain, tier, origin
+             ) VALUES ('fixture/old_static', '共在之境 阶段一封板', '测试', ?1, '', 'active', ?2,
+                       'workspace', 'ws-core', 'memory', 'static', 'static')",
+            params![
+                "共在之境 阶段一 2026-11 封板完成，pc-console 三块通过。",
+                now_ms - 40 * 86_400_000i64
+            ],
+        )
+        .unwrap();
+    let old_id = env.conn.last_insert_rowid();
+
+    // 抬高主题词「共在之境」的文档频率：让它变成高频词，通道 C 的 rare_hits 条件就不成立，
+    // 于是只有通道 D 能把它带进来（这正是线上那种"主题词太常见、罕见词通道失效"的情形）。
+    for i in 0..8 {
+        env.conn
+            .execute(
+                "INSERT INTO items (
+                    rel, title, category, body, keywords, status, indexed_at, scope,
+                    workspace_key, domain, tier, origin
+                 ) VALUES (?1, ?2, '测试', ?3, '', 'active', ?4, 'workspace',
+                           'ws-core', 'memory', 'static', 'static')",
+                params![
+                    format!("fixture/filler_{i}"),
+                    format!("共在之境 旧笔记 {i}"),
+                    "共在之境 立项期的旧记录，与进度无关。",
+                    now_ms - 60 * 86_400_000i64
+                ],
+            )
+            .unwrap();
+    }
+
+    // 问句含「进度」意图词 + 高频主题词「共在之境」
+    let resp = execute_unified_recall(
+        &env.conn,
+        env.root(),
+        &env.cfg,
+        &mut sessions,
+        &UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            touch: false,
+            agent_id: "alpha".to_string(),
+            workspace_key: "ws-core".to_string(),
+            session_id: Some("sess_recent_1".to_string()),
+            turn_id: Some("t_recent_1".to_string()),
+            text: "共在之境现在到什么进度了".to_string(),
+            ..Default::default()
+        },
+    );
+    let ids: Vec<i64> = resp
+        .work_items
+        .iter()
+        .filter_map(|x| x.item_id)
+        .collect();
+    assert!(
+        ids.contains(&recent_id),
+        "recent pool progress item must be recalled by channel D, got {ids:?}"
+    );
+    let recent_item = resp
+        .work_items
+        .iter()
+        .find(|x| x.item_id == Some(recent_id))
+        .unwrap();
+    assert_eq!(recent_item.channel, "channel_d_recent");
+    assert_eq!(recent_item.source_layer, "pool");
+    // 通道 D 名额是「预留 + 放末尾」，所以不要求它排在静态里程碑前，只要求它确实进来。
+    // （静态层里程碑按词面分仍保留在前面，历史锚点不丢。）
+
+    // 没有进度意图的普通问句不应走通道 D（只查静态层那条旧条目）
+    let plain = execute_unified_recall(
+        &env.conn,
+        env.root(),
+        &env.cfg,
+        &mut sessions,
+        &UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            touch: false,
+            agent_id: "alpha".to_string(),
+            workspace_key: "ws-core".to_string(),
+            session_id: Some("sess_recent_2".to_string()),
+            turn_id: Some("t_recent_2".to_string()),
+            text: "共在之境".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        plain.work_items.iter().all(|x| x.channel != "channel_d_recent"),
+        "plain topic query must not use channel D"
+    );
+
+    // 时间锁：asOfTs 之前的窗口才有效（asOfTs 早于近期条目时不应召回它）
+    let before = execute_unified_recall(
+        &env.conn,
+        env.root(),
+        &env.cfg,
+        &mut sessions,
+        &UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            touch: false,
+            agent_id: "alpha".to_string(),
+            workspace_key: "ws-core".to_string(),
+            session_id: Some("sess_recent_3".to_string()),
+            turn_id: Some("t_recent_3".to_string()),
+            as_of_ts: Some(now_ms - 10 * 86_400_000i64),
+            text: "共在之境现在到什么进度了".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        before.work_items.iter().all(|x| x.item_id != Some(recent_id)),
+        "asOfTs must lock channel D out of future items"
+    );
+}

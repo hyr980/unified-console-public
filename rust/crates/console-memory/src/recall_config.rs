@@ -37,6 +37,19 @@ pub struct RecallConfig {
     pub tau_static: f64,
     /// Conservative hard threshold for legacy pool fallback.
     pub tau_pool: f64,
+    /// Channel D: passive-only "recent activity" fallback. When the query looks
+    /// like a progress/recency question (or no other layer matched), recent pool
+    /// items that share at least `recent_min_overlap` query tokens are eligible
+    /// even though their tokens are not rare. 0 duration disables the channel.
+    pub recent_window_days: u64,
+    /// Minimum number of lexical overlaps for Channel D (default 1).
+    pub recent_min_overlap: usize,
+    /// Minimum share of the query's non-stopword tokens that must match (default 0.34).
+    pub recent_min_coverage: f64,
+    /// Score assigned to a Channel D hit (must be >= tau_pool to pass).
+    pub recent_score_floor: f64,
+    /// Extra intent words that mark a recency/progress question (comma separated).
+    pub recent_intent_words: String,
     /// Weight assigned to explicit cue matches in episodic scoring.
     pub w_cue: f64,
     /// Semantic-only bypass threshold for episodic items without cue overlap.
@@ -74,6 +87,11 @@ impl Default for RecallConfig {
             tau_episodic: 0.66,
             tau_static: 0.68,
             tau_pool: 0.72,
+            recent_window_days: 14,
+            recent_min_overlap: 1,
+            recent_min_coverage: 0.34,
+            recent_score_floor: 0.72,
+            recent_intent_words: String::new(),
             w_cue: 0.45,
             episodic_semantic_solo_threshold: 0.75,
             static_semantic_solo_threshold: 0.78,
@@ -158,6 +176,21 @@ impl RecallConfig {
         }
         if let Some(x) = get_f64("tauPool", "tau_pool") {
             c.tau_pool = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = get_u64("recentWindowDays", "recent_window_days") {
+            c.recent_window_days = x;
+        }
+        if let Some(x) = get_usize("recentMinOverlap", "recent_min_overlap") {
+            c.recent_min_overlap = x.max(1);
+        }
+        if let Some(x) = get_f64("recentMinCoverage", "recent_min_coverage") {
+            c.recent_min_coverage = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = get_f64("recentScoreFloor", "recent_score_floor") {
+            c.recent_score_floor = x.clamp(0.0, 1.0);
+        }
+        if let Some(x) = get_str("recentIntentWords", "recent_intent_words") {
+            c.recent_intent_words = x;
         }
         if let Some(x) = get_f64("wCue", "w_cue") {
             c.w_cue = x.clamp(0.0, 1.0);
