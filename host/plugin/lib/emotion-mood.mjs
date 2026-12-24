@@ -6,6 +6,7 @@
 
 import { sessionKeyOf } from './session-utils.mjs'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection } from '../../../shared/emotion.mjs'
+import { makeSubagentPromptFilter } from './prompt-scope.mjs'
 
 export function createEmotionMood({
   ctx,
@@ -108,11 +109,14 @@ export function createEmotionMood({
     //    但 `text()` 本身**只读缓存**、绝不发请求：宿主组装提示词时是同步调用，等不了网络。
     const offResult = () => {}
 
+    // 子代理不是「主人」：不给它注入主人的情绪（`console-mood`）。
+    const skipSubagent = makeSubagentPromptFilter(cfg)
     const offCtx = sp.context({
       name: 'console-mood',
       order: Number(cfg.moodOrder) || 305,
-      text: () => {
+      text: (context) => {
         if (cfg.injectMood === false) return ''
+        if (skipSubagent(context)) return ''
         // 过期就不给旧心境（见 setMoodCache 注释：闲置后首轮不许注入上一回的）
         if (!moodCacheFresh()) {
           refreshMoodCache()

@@ -13,6 +13,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 import { withSessionHint } from '../../../shared/session-hint.mjs'
+import { makeSubagentPromptFilter } from './prompt-scope.mjs'
 
 export function createInjectSection({
   ctx,
@@ -173,6 +174,9 @@ export function createInjectSection({
     //    服务缺失时后者会抛，把「注入做不到」升级成「插件整个加载不了」。
     const sp = ctx.get('systemPrompt')
     if (!sp || typeof sp.section !== 'function') return null
+    // 子代理不属于「主人」这个顶层身份：不给它塞永久层记忆（`console-memory`）。
+    // 单独开关默认开启；关闭它可恢复旧行为（子代理也拿记忆）。
+    const skipSubagent = makeSubagentPromptFilter(cfg)
     const offSection = sp.section({
       name: sectionName,
       // 负数＝排在系统提示词最前面。3.0 用 -100，保持一致，别让两套注入的顺序打架。
@@ -184,6 +188,7 @@ export function createInjectSection({
        */
       text: (context) => {
         if (cfg.injectSection === false) return ''
+        if (skipSubagent(context)) return ''
         const sid = sessionIdOf({ agent: context && (context.agent || context.scope) })
         return sid ? injectFrozen.get(sid)?.text ?? '' : injectBoot
       },
@@ -192,6 +197,8 @@ export function createInjectSection({
     // The host evaluates section providers synchronously, then awaits this presentation hook.
     const offAssembly = ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
       const presentation = await next()
+      // 子代理：不仅在 section.text 里返回空，连预热/兜底快照都不做，避免给它们写快照文件。
+      if (skipSubagent(context)) return presentation
       const section = presentation?.sections?.find((entry) => entry.name === sectionName)
       if (!section || context?.signal?.aborted) return presentation
       const sid = sessionIdOf({ agent: context?.agent || context?.scope })

@@ -49,6 +49,11 @@
 | `biliAutoHandover` | `true` | B 站私信自动交接总开关（只管"提醒/换会话"，不影响唤醒） |
 | `biliAutoThresholdPercent` | `70` | 触发阈值（已用百分比）。README 定的试跑起点 |
 | `biliAutoSwitch` | `true` | 是否真开新会话（关掉＝只提醒不换，最小可验版） |
+| `subagentPromptFilter` | `true` | 子代理提示词过滤：UC 的永久层记忆、情绪、被动召回、B 站提醒只给顶层主人会话，不灌进 DSH 子代理。设 `false` 恢复旧行为 |
+
+### 子代理提示词过滤（2026-12-25 补）
+
+DSH 的 `subagent` / `subagent_fork` 子代理有自己的简短身份（独立预设），不应该继承「主人」的永久层记忆、情绪、被动召回块和 B 站自动交接提醒。判据在 `lib/prompt-scope.mjs`：会话头 `origin === 'subagent'` 或 `delegationDepth > 0` 即视为子代理；普通 fork / rewind（只有 `parentSession`）不算。过滤在 `console-memory` section、`console-mood` context、`console-unified-recall` context 及 pre-step、`console-bili-auto` context 各自 `text(context)` 里同步判断，取不到上下文一律不过滤（不误伤顶层会话）。设 `subagentPromptFilter: false` 可恢复旧行为。回归：`node tools/test-subagent-prompt-filter.mjs`。
 
 ### B 站私信自动交接（2026-11-22 补）
 

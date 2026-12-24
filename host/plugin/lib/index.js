@@ -30,6 +30,7 @@ import { collectDshWorkspaces } from './workspaces.mjs'
 // 拆分的宿主插件子模块（保持行为与既有导出完全一致）
 import { createInjectSection } from './inject-section.mjs'
 import { createEmotionMood } from './emotion-mood.mjs'
+import { makeSubagentPromptFilter } from './prompt-scope.mjs'
 import { createToolsRegistrar } from './tools.mjs'
 // 对话记忆升级第一阶段：DSH 原生会话增量白名单采集器（2026-12-23 fish）
 import { createTranscriptCollector } from './transcript-collector.mjs'
@@ -155,6 +156,11 @@ const DEFAULTS = {
   unifiedRecallOrder: 306,
   /** 被动召回超时（毫秒），fail-open 不挡对话 */
   unifiedRecallTimeoutMs: 1200,
+  /**
+   * 子代理提示词过滤（默认开）：UC 的记忆/情绪/召回/B 站提醒只给主人这个顶层会话，
+   * 不灌进 DSH 子代理（会话头 origin=subagent 或 delegationDepth>0）。设 false 恢复旧行为。
+   */
+  subagentPromptFilter: true,
   verbose: false,
 }
 
@@ -754,6 +760,8 @@ export function apply(ctx, rawConfig) {
   const biliAutoContextText = (context) => {
     try {
       if (cfg.biliAutoHandover === false) return ''
+      // 子代理不是「主人」：不给它注入主人的用量提醒 / B 站自动交接提醒。
+      if (makeSubagentPromptFilter(cfg)(context)) return ''
       const key = handoverSessionKey(context)
       if (!key) return ''
       const a = biliAuto.armed.get(key)
@@ -1621,6 +1629,8 @@ export function apply(ctx, rawConfig) {
       order: Number(cfg.unifiedRecallOrder) || 306,
       text: (context) => {
         if (!isUnifiedRecallEnabled()) return ''
+        // 子代理不是「主人」：不给它注入主人的被动召回记忆块。
+        if (makeSubagentPromptFilter(cfg)(context)) return ''
         const sid = sessionIdOf({ agent: context && (context.agent || context.scope) })
         if (!sid) return ''
         const entry = unifiedRecallState.get(sid)
@@ -1637,6 +1647,8 @@ export function apply(ctx, rawConfig) {
       const sid = sessionIdOf({ agent })
       const signal = ctxObj.signal
       try {
+        // 子代理不是「主人」：既不查被动召回，也不记状态 / 确认（它们看不到那段文本）。
+        if (makeSubagentPromptFilter(cfg)({ agent })) return typeof next === 'function' ? next() : undefined
         if (sid && !signal?.aborted) {
           await ensureRecallDataRoot()
           if (isUnifiedRecallEnabled()) {
@@ -1871,7 +1883,10 @@ export function apply(ctx, rawConfig) {
         if (sid) {
           // ⭐ 预热这个会话的注入段：第一次工具调用时就把它拉进来，
           //    这样从下一步开始 section 就有内容了（而不是一直空到重启）。
-          fetchInjectText(sid).catch(() => {})
+          // 子代理不预热：它们的系统提示里不注入 UC 记忆，也无需为它们写快照。
+          if (!makeSubagentPromptFilter(cfg)({ agent: exec && exec.agent })) {
+            fetchInjectText(sid).catch(() => {})
+          }
           // 不等（不挡工具执行）
           reportSession(sid, 'tool-call').catch(() => {})
         }
