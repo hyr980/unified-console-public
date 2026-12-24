@@ -488,7 +488,7 @@ async fn private_draft_lease_visibility_and_promotion() {
     assert_eq!(post_json(&base,"/episodic/draft","fish",draft.clone()).await.1["draftId"],id);
     let mut update=draft.clone();update["draftId"]=json!(id);update["expectedVersion"]=json!(1);
     assert_eq!(post_json(&base,"/episodic/draft","fish",update.clone()).await.1["version"],2);
-    assert_eq!(post_json(&base,"/episodic/draft","fish",update).await.0,400);
+    assert_eq!(post_json(&base,"/episodic/draft","fish",update).await.0,409);
     let (http,other)=post_json(&base,"/episodic/draft","codex",json!({"title":"another draft","body":"other private","workspace":"D:/demo"})).await;
     assert_eq!(http,200);let other_id=other["draftId"].as_i64().unwrap();
     for owner in ["fish","codex","dot",""] {

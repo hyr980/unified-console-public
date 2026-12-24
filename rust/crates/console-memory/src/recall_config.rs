@@ -103,7 +103,12 @@ impl RecallConfig {
         };
 
         let get_bool = |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).and_then(Value::as_bool);
-        let get_f64 = |a: &str, b: &str| o.get(a).or_else(|| o.get(b)).and_then(Value::as_f64);
+        let get_f64 = |a: &str, b: &str| {
+            o.get(a)
+                .or_else(|| o.get(b))
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite())
+        };
         let get_usize = |a: &str, b: &str| {
             o.get(a)
                 .or_else(|| o.get(b))
@@ -146,13 +151,13 @@ impl RecallConfig {
             c.episodic_quota = x;
         }
         if let Some(x) = get_f64("tauEpisodic", "tau_episodic") {
-            c.tau_episodic = x;
+            c.tau_episodic = x.clamp(0.0, 1.0);
         }
         if let Some(x) = get_f64("tauStatic", "tau_static") {
-            c.tau_static = x;
+            c.tau_static = x.clamp(0.0, 1.0);
         }
         if let Some(x) = get_f64("tauPool", "tau_pool") {
-            c.tau_pool = x;
+            c.tau_pool = x.clamp(0.0, 1.0);
         }
         if let Some(x) = get_f64("wCue", "w_cue") {
             c.w_cue = x.clamp(0.0, 1.0);
@@ -161,13 +166,13 @@ impl RecallConfig {
             "episodicSemanticSoloThreshold",
             "episodic_semantic_solo_threshold",
         ) {
-            c.episodic_semantic_solo_threshold = x;
+            c.episodic_semantic_solo_threshold = x.clamp(0.0, 1.0);
         }
         if let Some(x) = get_f64(
             "staticSemanticSoloThreshold",
             "static_semantic_solo_threshold",
         ) {
-            c.static_semantic_solo_threshold = x;
+            c.static_semantic_solo_threshold = x.clamp(0.0, 1.0);
         }
         if let Some(x)=get_f64("staticSemanticFloor","static_semantic_floor") {c.static_semantic_floor=x.clamp(0.45,1.0);}
         if let Some(x) = get_usize("cooldownTurns", "cooldown_turns") {
@@ -230,6 +235,28 @@ fn extract_member_entry_terms(set: &mut BTreeSet<String>, val: &Value) {
     }
 }
 
+fn read_optional_file(path: &Path) -> Option<String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Some(raw),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            eprintln!("recall_config: failed to read {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn read_optional_json(path: &Path) -> Option<Value> {
+    let raw = read_optional_file(path)?;
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("recall_config: invalid JSON in {}: {e}", path.display());
+            None
+        }
+    }
+}
+
 /// Load dynamic member and address stopwords from all 4 runtime data sources:
 /// 1. `<data_root>/office/address.json` -> `term` (via `console_shared::address::address_label`)
 /// 2. `<data_root>/desktop/member-profiles.json` -> `[<id>].nick`
@@ -243,17 +270,17 @@ pub fn load_dynamic_stopwords(
     let mut out = BTreeSet::new();
 
     // 1. office/address.json -> term (reuse shared helper)
+    let address_path = data_root.join("office").join("address.json");
+    let _ = read_optional_json(&address_path);
     let addr = address_label(data_root);
     push_stopword(&mut out, &addr);
 
     // 2. desktop/member-profiles.json -> [<id>].nick
     let profiles_path = data_root.join("desktop").join("member-profiles.json");
-    if let Ok(raw) = fs::read_to_string(profiles_path) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-            for (_id, entry) in map {
-                if let Some(nick) = entry.get("nick").and_then(Value::as_str) {
-                    push_stopword(&mut out, nick);
-                }
+    if let Some(Value::Object(map)) = read_optional_json(&profiles_path) {
+        for (_id, entry) in map {
+            if let Some(nick) = entry.get("nick").and_then(Value::as_str) {
+                push_stopword(&mut out, nick);
             }
         }
     }
@@ -268,55 +295,51 @@ pub fn load_dynamic_stopwords(
     }
     // Also tolerate array-shaped `{ "agents": [{ "id", "nick", "name"? }] }` payloads.
     let agents_path = data_root.join("control").join("agents.json");
-    if let Ok(raw) = fs::read_to_string(agents_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = val.get("agents").and_then(Value::as_array) {
-                for entry in arr {
-                    extract_member_entry_terms(&mut out, entry);
-                }
+    if let Some(val) = read_optional_json(&agents_path) {
+        if let Some(arr) = val.get("agents").and_then(Value::as_array) {
+            for entry in arr {
+                extract_member_entry_terms(&mut out, entry);
             }
         }
     }
 
     // 4. office/members.json -> members[*].id, name, nick
     let members_path = data_root.join("office").join("members.json");
-    if let Ok(raw) = fs::read_to_string(members_path) {
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(inner) = val.get("members") {
-                match inner {
-                    Value::Object(map) => {
-                        for (k, entry) in map {
-                            push_stopword(&mut out, k);
-                            extract_member_entry_terms(&mut out, entry);
-                        }
+    if let Some(val) = read_optional_json(&members_path) {
+        if let Some(inner) = val.get("members") {
+            match inner {
+                Value::Object(map) => {
+                    for (k, entry) in map {
+                        push_stopword(&mut out, k);
+                        extract_member_entry_terms(&mut out, entry);
                     }
-                    Value::Array(arr) => {
-                        for entry in arr {
-                            extract_member_entry_terms(&mut out, entry);
-                        }
+                }
+                Value::Array(arr) => {
+                    for entry in arr {
+                        extract_member_entry_terms(&mut out, entry);
                     }
-                    _ => {}
                 }
-            } else if let Some(arr) = val.as_array() {
-                for entry in arr {
-                    extract_member_entry_terms(&mut out, entry);
+                _ => {}
+            }
+        } else if let Some(arr) = val.as_array() {
+            for entry in arr {
+                extract_member_entry_terms(&mut out, entry);
+            }
+        } else if let Some(map) = val.as_object() {
+            // Legacy flat map shape: { "<id>": { id?, name?, nick? } }
+            for (k, entry) in map {
+                if k == "savedAt" {
+                    continue;
                 }
-            } else if let Some(map) = val.as_object() {
-                // Legacy flat map shape: { "<id>": { id?, name?, nick? } }
-                for (k, entry) in map {
-                    if k == "savedAt" {
-                        continue;
-                    }
-                    push_stopword(&mut out, k);
-                    extract_member_entry_terms(&mut out, entry);
-                }
+                push_stopword(&mut out, k);
+                extract_member_entry_terms(&mut out, entry);
             }
         }
     }
 
     // Optional deployer-provided extra stopword file (one term per line; '#' comments ignored).
     if let Some(path_str) = extra_stopwords_path.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(raw) = fs::read_to_string(path_str) {
+        if let Some(raw) = read_optional_file(Path::new(path_str)) {
             for line in raw.lines() {
                 let t = line.trim();
                 if t.is_empty() || t.starts_with('#') {
@@ -591,5 +614,31 @@ mod tests {
         let raw = r#"请看 <image name="shot.png" path="D:\tmp\captures\shot.png"> 还有 /var/log/app/error.log [block]ignored[/block] 这个问题"#;
         let cleaned = clean_input_for_recall(raw, &["[block].*[/block]".to_string()]);
         assert_eq!(cleaned, "请看 还有 这个问题");
+    }
+
+    #[test]
+    fn from_value_clamps_thresholds_and_ignores_non_finite() {
+        let cfg = RecallConfig::from_value(&json!({
+            "tauEpisodic": 1.5,
+            "tauStatic": -0.25,
+            "tauPool": 2.0,
+            "episodicSemanticSoloThreshold": -1.0,
+            "staticSemanticSoloThreshold": 1.2
+        }));
+        assert_eq!(cfg.tau_episodic, 1.0);
+        assert_eq!(cfg.tau_static, 0.0);
+        assert_eq!(cfg.tau_pool, 1.0);
+        assert_eq!(cfg.episodic_semantic_solo_threshold, 0.0);
+        assert_eq!(cfg.static_semantic_solo_threshold, 1.0);
+
+        let fallback = RecallConfig::from_value(&json!({
+            "tauEpisodic": "NaN",
+            "tauStatic": null,
+            "tauPool": "Infinity"
+        }));
+        let defaults = RecallConfig::default();
+        assert_eq!(fallback.tau_episodic, defaults.tau_episodic);
+        assert_eq!(fallback.tau_static, defaults.tau_static);
+        assert_eq!(fallback.tau_pool, defaults.tau_pool);
     }
 }

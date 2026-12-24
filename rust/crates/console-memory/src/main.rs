@@ -27,9 +27,21 @@ async fn main() {
     let paths = MemoryPaths::new(mem_dir.clone(), layout.data_root.clone());
     let state = MemoryState::open(paths).expect("failed to open memory databases");
     // Guard before accepting any read/write traffic. A mismatched model never writes into the old index.
-    if let Err(e)=console_memory::embedding_migration::activate(&state.main_db.lock().unwrap(),&layout.models_root){
-        eprintln!("embedding unavailable: {e}");
-        console_memory::encoder::disable(e);
+    match console_memory::embedding_migration::activate(
+        &state.main_db.lock().unwrap(),
+        &layout.models_root,
+    ) {
+        Ok(()) => {}
+        Err(console_memory::embedding_migration::ActivateError::SnapshotMismatch(e)) => {
+            // The old index is intact, but the configured model is still the new one.
+            // Fail closed for this process; a fresh stage and restart can recover.
+            eprintln!("embedding stage skipped (live snapshot mismatch): {e}");
+            console_memory::encoder::disable(e);
+        }
+        Err(console_memory::embedding_migration::ActivateError::Fatal(e)) => {
+            eprintln!("embedding unavailable: {e}");
+            console_memory::encoder::disable(e);
+        }
     }
 
     // ⭐ 2026-12-09 接上里程心跳：uptime.rs 定义了 run_heartbeat 但全库零调用，

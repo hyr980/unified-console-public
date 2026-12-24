@@ -154,7 +154,7 @@ pub fn gate(db: &Connection, now: i64) -> (i64, bool) {
 
 /// Lease candidates contain only IDs/versions and scoped witness IDs, never draft text.
 pub fn candidates(db: &Connection, tdb: &Connection) -> Vec<Value> {
-    let Ok(mut st)=db.prepare("SELECT id,version,owner_agent_id,workspace_key,source_tx_refs_json,created_at
+    let Ok(mut st)=db.prepare("SELECT id,version,owner_agent_id,workspace_key,source_tx_refs_json
       FROM episodic_items WHERE status='draft' AND visibility='private_only' AND draft_review_after<=? ORDER BY updated_at,id LIMIT ?") else {return vec![]};
     let Ok(rows) = st.query_map(
         params![chrono::Utc::now().timestamp_millis(), MAX_DRAFTS],
@@ -165,37 +165,14 @@ pub fn candidates(db: &Connection, tdb: &Connection) -> Vec<Value> {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
             ))
         },
     ) else {
         return vec![];
     };
     rows.flatten()
-        .map(|(id, version, owner, ws, raw, created)| {
+        .map(|(id, version, owner, ws, raw)| {
             let mut ids: Vec<i64> = serde_json::from_str(&raw).unwrap_or_default();
-            if ids.is_empty() {
-                // Nearby original utterances only; explicit references are preferred.
-                if let Ok(mut q) = tdb.prepare(
-                    "SELECT m.id FROM transcript_messages m
-               LEFT JOIN transcript_sessions s ON s.session_key=m.session_key
-               WHERE m.agent_id=? AND m.workspace_key=? AND m.status='active'
-               AND COALESCE(s.status,'active')!='deleted' AND m.ts_ms BETWEEN ? AND ?
-               ORDER BY m.ts_ms DESC,m.id DESC LIMIT 12",
-                ) {
-                    if let Ok(it) = q.query_map(
-                        params![
-                            owner,
-                            ws,
-                            created - 24 * 60 * 60 * 1000,
-                            created + 60 * 60 * 1000
-                        ],
-                        |r| r.get(0),
-                    ) {
-                        ids = it.flatten().collect();
-                    }
-                }
-            }
             ids.retain(|x| source(tdb, *x, &owner, &ws).is_some());
             json!({"draftId":id,"expectedVersion":version,"sourceTxRefs":ids})
         })

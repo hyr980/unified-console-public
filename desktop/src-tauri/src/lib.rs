@@ -2437,9 +2437,137 @@ fn tray_icon_for(theme: &str) -> tauri::image::Image<'static> {
     Image::from_bytes(bytes).expect("bundled tray icon must decode")
 }
 
+/// 纯 `std` 流式 SHA-256（FIPS 180-4），零新增 Cargo 依赖，用于校验更新安装包完整性。
+fn sha256_hex_file(path: &std::path::Path) -> Result<String, String> {
+    use std::io::Read;
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开安装包校验失败：{e}"))?;
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut total_len: u64 = 0;
+    let mut buf = [0u8; 64];
+    let mut buf_len = 0usize;
+    let mut read_buf = [0u8; 65536];
+
+    loop {
+        let n = file.read(&mut read_buf).map_err(|e| format!("读取安装包校验失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_len += n as u64;
+        let mut offset = 0usize;
+        if buf_len > 0 {
+            let take = (64 - buf_len).min(n);
+            buf[buf_len..buf_len + take].copy_from_slice(&read_buf[..take]);
+            buf_len += take;
+            offset += take;
+            if buf_len == 64 {
+                compress(&mut state, &buf);
+                buf_len = 0;
+            }
+        }
+        while offset + 64 <= n {
+            let block: &[u8; 64] = read_buf[offset..offset + 64].try_into().unwrap();
+            compress(&mut state, block);
+            offset += 64;
+        }
+        if offset < n {
+            let rem = n - offset;
+            buf[..rem].copy_from_slice(&read_buf[offset..n]);
+            buf_len = rem;
+        }
+    }
+
+    buf[buf_len] = 0x80;
+    buf_len += 1;
+    if buf_len > 56 {
+        buf[buf_len..64].fill(0);
+        compress(&mut state, &buf);
+        buf_len = 0;
+    }
+    buf[buf_len..56].fill(0);
+    let bit_len = (total_len.wrapping_mul(8)).to_be_bytes();
+    buf[56..64].copy_from_slice(&bit_len);
+    compress(&mut state, &buf);
+
+    let mut hex = String::with_capacity(64);
+    for word in state {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{word:08x}");
+    }
+    Ok(hex)
+}
+
 /// 路子 A 更新能力：通过系统内置 curl 下载 HTTPS 安装包到临时目录 `uc-update/`（零新增 Cargo 依赖）。
 #[tauri::command]
-async fn download_update_installer(url: String, file_name: String) -> Result<String, String> {
+async fn download_update_installer(
+    url: String,
+    file_name: String,
+    expected_sha256: Option<String>,
+) -> Result<String, String> {
     let trimmed_url = url.trim().to_string();
     if !trimmed_url.starts_with("https://") {
         return Err("仅允许从 HTTPS 地址下载更新包".into());
@@ -2451,6 +2579,32 @@ async fn download_update_installer(url: String, file_name: String) -> Result<Str
         .collect();
     if safe_name.is_empty() || safe_name.starts_with('.') || safe_name.contains("..") {
         return Err("更新包文件名非法".into());
+    }
+    let lower_name = safe_name.to_ascii_lowercase();
+    if !(lower_name.ends_with(".exe") || lower_name.ends_with(".msi") || lower_name.ends_with(".zip")) {
+        return Err("仅允许下载 .exe、.msi 或 .zip 格式的安装包".into());
+    }
+    let normalized_sha256 = match expected_sha256 {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let hex = trimmed
+                    .strip_prefix("sha256:")
+                    .or_else(|| trimmed.strip_prefix("SHA256:"))
+                    .unwrap_or(trimmed);
+                if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err("更新包 SHA-256 校验值格式非法".into());
+                }
+                Some(hex.to_ascii_lowercase())
+            }
+        }
+        None => None,
+    };
+
+    if normalized_sha256.is_none() {
+        return Err("缺少可信 SHA-256 校验值，请通过官方发布页手动下载".into());
     }
 
     let update_dir = std::env::temp_dir().join("uc-update");
@@ -2472,6 +2626,8 @@ async fn download_update_installer(url: String, file_name: String) -> Result<Str
 
         cmd.args([
             "-fL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
             "--silent",
             "--show-error",
             "--connect-timeout",
@@ -2503,6 +2659,19 @@ async fn download_update_installer(url: String, file_name: String) -> Result<Str
         let _ = std::fs::remove_file(&dest_path);
         return Err("下载到的安装包为空文件".into());
     }
+
+    if let Some(expected) = normalized_sha256 {
+        let verify_path = dest_path.clone();
+        let actual = tauri::async_runtime::spawn_blocking(move || sha256_hex_file(&verify_path))
+            .await
+            .map_err(|e| format!("SHA-256 校验线程异常：{e}"))??;
+        if actual != expected {
+            let _ = std::fs::remove_file(&dest_path);
+            return Err(format!(
+                "安装包 SHA-256 校验失败（期望 {expected}，实际 {actual}），已删除文件"
+            ));
+        }
+    }
     Ok(dest_str)
 }
 
@@ -2520,6 +2689,13 @@ async fn install_update_and_quit(
     let canon_target = std::fs::canonicalize(&target).map_err(|e| format!("找不到安装包：{e}"))?;
     if !canon_target.starts_with(&canon_dir) || !canon_target.is_file() {
         return Err("仅允许拉起临时更新目录中的安装包".into());
+    }
+    let ext = canon_target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("exe") | Some("msi")) {
+        return Err("仅允许拉起 .exe 或 .msi 安装包".into());
     }
 
     // 1. 优雅停掉托管子进程，避免 Windows 文件占用导致覆盖安装失败

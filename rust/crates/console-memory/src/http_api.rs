@@ -6120,7 +6120,14 @@ async fn handle_episodic_draft(State(st): State<MemoryState>, headers: HeaderMap
     let tdb = st.transcript_db.lock().unwrap();
     match crate::episodic_draft::write(&db, &tdb, &owner, &body, chrono::Utc::now().timestamp_millis()) {
         Ok(v)=>Json(v).into_response(),
-        Err(e)=>(StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"draft-write-rejected","error":e}))).into_response(),
+        Err(e) => {
+            let status = if e.contains("版本已变化") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, Json(json!({"ok":false,"code":"draft-write-rejected","error":e}))).into_response()
+        }
     }
 }
 

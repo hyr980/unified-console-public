@@ -84,6 +84,88 @@ fn write_state(db: &Connection, f: &str, dim: i64) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivateError {
+    /// Live source snapshot diverged from the staged snapshot; old index was safely kept.
+    SnapshotMismatch(String),
+    /// Fatal configuration, model, or database error; embedding should be disabled.
+    Fatal(String),
+}
+
+impl std::fmt::Display for ActivateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SnapshotMismatch(msg) | Self::Fatal(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn validate_stage_path(models: &Path, stage: &Path) -> Result<std::path::PathBuf, String> {
+    if stage.as_os_str().is_empty() || stage.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err("migration_stage must not be empty".into());
+    }
+    if stage.is_absolute() {
+        return Err("migration_stage must be a relative path".into());
+    }
+    if let Some(s) = stage.to_str() {
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err("migration_stage must not contain a drive prefix".into());
+        }
+    }
+    let mut has_normal = false;
+    for comp in stage.components() {
+        match comp {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err("migration_stage must not escape models_root".into());
+            }
+        }
+    }
+    if !has_normal {
+        return Err("migration_stage must specify a file path".into());
+    }
+    let path = models.join(stage);
+    if path.exists() {
+        let root = models.canonicalize().map_err(|e| e.to_string())?;
+        let actual = path.canonicalize().map_err(|e| e.to_string())?;
+        if !actual.starts_with(&root) {
+            return Err("migration_stage must not escape models_root".into());
+        }
+    }
+    Ok(path)
+}
+
+fn stage_matches_snapshot(
+    stage: &Connection,
+    items: &BTreeMap<Key, Source>,
+    dim: i64,
+) -> Result<bool, String> {
+    let cnt: i64 = stage
+        .query_row("SELECT COUNT(*) FROM stage_vectors", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if cnt != items.len() as i64 {
+        return Ok(false);
+    }
+    for ((kind, id), src) in items {
+        let row: Option<(String, i64, Vec<u8>)> = stage
+            .query_row(
+                "SELECT hash,dim,vec FROM stage_vectors WHERE kind=? AND id=?",
+                params![kind, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if !row.is_some_and(|(h, d, v)| h == src.hash && d == dim && valid_vec(&v, dim)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn stage_exists(stage: &Path, source: &Path) -> Result<(), String> {
     if stage.exists()
         && stage.canonicalize().map_err(|e| e.to_string())?
@@ -129,6 +211,9 @@ pub fn prepare(
         return Err("invalid warm-up vector".into());
     }
     let mut stage = Connection::open(stage_path).map_err(|e| e.to_string())?;
+    stage
+        .busy_timeout(std::time::Duration::from_secs(15))
+        .map_err(|e| e.to_string())?;
     let tables: i64 = stage
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -147,19 +232,25 @@ pub fn prepare(
         return Err("refusing to overwrite a non-staging DB".into());
     }
     stage.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS stage_meta(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint TEXT,dim INTEGER,complete INTEGER);CREATE TABLE IF NOT EXISTS stage_vectors(kind TEXT,id INTEGER,hash TEXT,dim INTEGER,vec BLOB,PRIMARY KEY(kind,id));").map_err(|e|e.to_string())?;
-    let old: Option<(String, i64)> = stage
+    let old: Option<(String, i64, bool)> = stage
         .query_row(
-            "SELECT fingerprint,dim FROM stage_meta WHERE id=1",
+            "SELECT fingerprint,dim,complete FROM stage_meta WHERE id=1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(|e| e.to_string())?;
     if old
         .as_ref()
-        .is_some_and(|(f, d)| f != &fingerprint || *d != dim)
+        .is_some_and(|(f, d, _)| f != &fingerprint || *d != dim)
     {
         return Err("stage belongs to another model; use a new stage path".into());
+    }
+    if old.as_ref().is_some_and(|(_, _, c)| *c) && stage_matches_snapshot(&stage, &items, dim)? {
+        let count = items.len();
+        return Ok(
+            json!({"complete":true,"count":count,"reused":count,"dim":dim,"fingerprint":fingerprint,"runtime":encoder::status(repo,models)}),
+        );
     }
     stage
         .execute(
@@ -196,7 +287,7 @@ pub fn prepare(
         }
         done += 1;
         if done % 50 == 0 || done == total {
-            println!("reindex progress {done}/{total}, reused {reused}");
+            eprintln!("reindex progress {done}/{total}, reused {reused}");
         }
     }
     let keys: Vec<Key> = {
@@ -231,29 +322,39 @@ pub fn prepare(
 
 /// Called at startup before serving requests. No original memory or other tables are replaced.
 /// All current source hashes must match the staged snapshot, otherwise roll back entirely.
-fn apply_stage(db: &Connection, stage_path: &Path, fingerprint: &str) -> Result<i64, String> {
+fn apply_stage(
+    db: &Connection,
+    stage_path: &Path,
+    fingerprint: &str,
+) -> Result<i64, ActivateError> {
     let stage = Connection::open_with_flags(stage_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| e.to_string())?;
-    stage.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        .map_err(|e| ActivateError::Fatal(e.to_string()))?;
+    stage
+        .execute_batch("BEGIN")
+        .map_err(|e| ActivateError::Fatal(e.to_string()))?;
     let (f, dim, complete): (String, i64, bool) = stage
         .query_row(
             "SELECT fingerprint,dim,complete FROM stage_meta WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ActivateError::Fatal(e.to_string()))?;
     if f != fingerprint || !complete || dim <= 0 {
-        return Err("stage incomplete or model fingerprint mismatch".into());
+        return Err(ActivateError::Fatal(
+            "stage incomplete or model fingerprint mismatch".into(),
+        ));
     }
     db.execute_batch("BEGIN IMMEDIATE")
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ActivateError::Fatal(e.to_string()))?;
     let outcome = (|| {
-        let current = sources(db)?;
+        let current = sources(db).map_err(ActivateError::Fatal)?;
         let cnt: i64 = stage
             .query_row("SELECT COUNT(*) FROM stage_vectors", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActivateError::Fatal(e.to_string()))?;
         if cnt != current.len() as i64 {
-            return Err("live source set changed; refresh stage".into());
+            return Err(ActivateError::SnapshotMismatch(
+                "live source set changed; refresh stage".into(),
+            ));
         }
         // Validate all first so stale/missing rows never destroy old index.
         let mut rows = Vec::with_capacity(current.len());
@@ -264,14 +365,25 @@ fn apply_stage(db: &Connection, stage_path: &Path, fingerprint: &str) -> Result<
                     params![kind, id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
-                .map_err(|_| "source missing in stage; refresh stage".to_string())?;
-            if hash != src.hash || d != dim || !valid_vec(&blob, dim) {
-                return Err("live source changed or invalid vector; refresh stage".into());
+                .map_err(|_| {
+                    ActivateError::SnapshotMismatch(
+                        "source missing in stage; refresh stage".to_string(),
+                    )
+                })?;
+            if hash != src.hash {
+                return Err(ActivateError::SnapshotMismatch(
+                    "live source changed; refresh stage".into(),
+                ));
+            }
+            if d != dim || !valid_vec(&blob, dim) {
+                return Err(ActivateError::Fatal(
+                    "invalid vector in stage; refresh stage".into(),
+                ));
             }
             rows.push((kind, id, hash, blob));
         }
         db.execute_batch("DELETE FROM vectors; DELETE FROM episodic_vectors;")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActivateError::Fatal(e.to_string()))?;
         for (kind, id, hash, blob) in rows {
             let sql = if kind == "memory" {
                 "INSERT INTO vectors(item_id,dim,vec,text_hash) VALUES(?,?,?,?)"
@@ -279,10 +391,11 @@ fn apply_stage(db: &Connection, stage_path: &Path, fingerprint: &str) -> Result<
                 "INSERT INTO episodic_vectors(episodic_id,dim,vec,text_hash) VALUES(?,?,?,?)"
             };
             db.execute(sql, params![id, dim, blob, hash])
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ActivateError::Fatal(e.to_string()))?;
         }
-        write_state(db, fingerprint, dim)?;
-        db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+        write_state(db, fingerprint, dim).map_err(ActivateError::Fatal)?;
+        db.execute_batch("COMMIT")
+            .map_err(|e| ActivateError::Fatal(e.to_string()))?;
         Ok(dim)
     })();
     if outcome.is_err() {
@@ -291,34 +404,39 @@ fn apply_stage(db: &Connection, stage_path: &Path, fingerprint: &str) -> Result<
     outcome
 }
 
-pub fn activate(db: &Connection, models: &Path) -> Result<(), String> {
-    let cfg = EmbeddingConfig::load(models)?;
-    let fingerprint = encoder::model_fingerprint(models)?;
-    let dims = dimensions(db)?;
+pub fn activate(db: &Connection, models: &Path) -> Result<(), ActivateError> {
+    let cfg = EmbeddingConfig::load(models).map_err(ActivateError::Fatal)?;
+    let fingerprint = encoder::model_fingerprint(models).map_err(ActivateError::Fatal)?;
+    let dims = dimensions(db).map_err(ActivateError::Fatal)?;
     match index_state(db) {
         Some((f, dim)) if f == fingerprint => {
             if dims.len() > 1 || dims.iter().any(|d| dim > 0 && *d != dim) {
-                return Err("mixed dimensions in stored index; rebuild required".into());
+                return Err(ActivateError::Fatal(
+                    "mixed dimensions in stored index; rebuild required".into(),
+                ));
             }
             if dim == 0 && dims.len() == 1 {
-                write_state(db, &fingerprint, dims[0])?;
+                write_state(db, &fingerprint, dims[0]).map_err(ActivateError::Fatal)?;
             }
             return Ok(());
         }
         None if cfg.is_legacy_default(models) && dims.iter().all(|d| *d == 512) => {
-            write_state(db, &fingerprint, 512)?;
+            write_state(db, &fingerprint, 512).map_err(ActivateError::Fatal)?;
             return Ok(());
         }
         None if dims.is_empty() && cfg.migration_stage.is_none() => {
-            write_state(db, &fingerprint, 0)?;
+            write_state(db, &fingerprint, 0).map_err(ActivateError::Fatal)?;
             return Ok(());
         }
         _ => {}
     }
-    let stage = cfg
-        .migration_stage
-        .ok_or("model/index mismatch; prepare a complete reindex stage before switching")?;
-    apply_stage(db, &models.join(stage), &fingerprint)?;
+    let stage = cfg.migration_stage.ok_or_else(|| {
+        ActivateError::Fatal(
+            "model/index mismatch; prepare a complete reindex stage before switching".into(),
+        )
+    })?;
+    let stage_path = validate_stage_path(models, &stage).map_err(ActivateError::Fatal)?;
+    apply_stage(db, &stage_path, &fingerprint)?;
     Ok(())
 }
 
@@ -501,14 +619,20 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert!(apply_stage(&db, &stage_path, "new").is_err());
+        assert!(matches!(
+            apply_stage(&db, &stage_path, "new"),
+            Err(ActivateError::Fatal(_))
+        ));
         assert_eq!(dimensions(&db).unwrap(), vec![2]);
         assert_eq!(index_state(&db).unwrap(), ("old".into(), 2));
         let stage = Connection::open(&stage_path).unwrap();
         stage.execute("UPDATE stage_vectors SET dim=3", []).unwrap();
         db.execute("UPDATE items SET body='changed' WHERE id=1", [])
             .unwrap();
-        assert!(apply_stage(&db, &stage_path, "new").is_err());
+        assert!(matches!(
+            apply_stage(&db, &stage_path, "new"),
+            Err(ActivateError::SnapshotMismatch(_))
+        ));
         assert_eq!(index_state(&db).unwrap().0, "old");
         db.execute("UPDATE items SET body='body' WHERE id=1", [])
             .unwrap();
@@ -531,5 +655,52 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn validate_stage_path_rejects_escape_and_accepts_relative() {
+        let models = Path::new("/models");
+        assert!(validate_stage_path(models, Path::new("")).is_err());
+        assert!(validate_stage_path(models, Path::new("   ")).is_err());
+        assert!(validate_stage_path(models, Path::new(".")).is_err());
+        assert!(validate_stage_path(models, Path::new("../stage.db")).is_err());
+        assert!(validate_stage_path(models, Path::new("sub/../../stage.db")).is_err());
+        assert!(validate_stage_path(models, Path::new("/tmp/stage.db")).is_err());
+        assert!(validate_stage_path(models, Path::new(r"C:\tmp\stage.db")).is_err());
+        assert!(validate_stage_path(models, Path::new("C:stage.db")).is_err());
+        assert_eq!(
+            validate_stage_path(models, Path::new("stages/v2.db")).unwrap(),
+            models.join("stages/v2.db")
+        );
+    }
+
+    #[test]
+    fn stage_matches_snapshot_detects_matching_and_diverged_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = crate::db::open_sqlite(&tmp.path().join("mem.db")).unwrap();
+        db.execute(
+            "INSERT INTO items(id,rel,title,category,body,status,origin,inject_kind,domain,indexed_at) VALUES(1,'m:1','title','test','body','active','','none','memory',1)",
+            [],
+        )
+        .unwrap();
+        let items = sources(&db).unwrap();
+        let stage = Connection::open(tmp.path().join("stage.db")).unwrap();
+        stage
+            .execute_batch("CREATE TABLE stage_vectors(kind TEXT,id INTEGER,hash TEXT,dim INTEGER,vec BLOB,PRIMARY KEY(kind,id));")
+            .unwrap();
+        for ((kind, id), src) in &items {
+            stage
+                .execute(
+                    "INSERT INTO stage_vectors VALUES(?,?,?,?,?)",
+                    params![kind, id, src.hash, 2, pack(&[1.0, 0.0])],
+                )
+                .unwrap();
+        }
+        assert!(stage_matches_snapshot(&stage, &items, 2).unwrap());
+        assert!(!stage_matches_snapshot(&stage, &items, 3).unwrap());
+        db.execute("UPDATE items SET body='updated' WHERE id=1", [])
+            .unwrap();
+        let updated = sources(&db).unwrap();
+        assert!(!stage_matches_snapshot(&stage, &updated, 2).unwrap());
     }
 }
