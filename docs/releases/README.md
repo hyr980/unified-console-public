@@ -11,5 +11,6 @@
 - [0.1.6](release-notes-0.1.6.md)
 - [0.1.7](release-notes-0.1.7.md)
 - [0.2.0](release-notes-0.2.0.md)
+- [0.2.1](release-notes-0.2.1.md)
 - [2026-12-05](release-notes-2026-12-05.md)
 - [2026-12-06](release-notes-2026-12-06.md)

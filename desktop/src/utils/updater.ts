@@ -1,6 +1,6 @@
 import pkg from '../../package.json';
 
-export const APP_VERSION: string = typeof pkg.version === 'string' ? pkg.version : '0.2.0';
+export const APP_VERSION: string = typeof pkg.version === 'string' ? pkg.version : '0.2.1';
 const DEFAULT_RELEASE_REPO = 'hyr980/unified-console-public';
 const ALLOWED_RELEASE_REPOS = new Set<string>([DEFAULT_RELEASE_REPO]);
 const CACHE_KEY = 'uc.update.cache.v2';
