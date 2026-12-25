@@ -8,22 +8,262 @@
 use crate::{resolve_local_service_bin, BackendState, InstanceConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "windows")]
+use std::os::windows::io::AsRawHandle;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (M21).
+/// Ensures managed `uc-tsnet.exe` and `console-mcp.exe` children never survive an abrupt host crash.
+#[cfg(target_os = "windows")]
+struct KillOnCloseJob(isize);
+
+#[cfg(target_os = "windows")]
+impl KillOnCloseJob {
+    fn new() -> Option<Self> {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attrs: *mut std::ffi::c_void, name: *const u16) -> isize;
+            fn SetInformationJobObject(
+                job: isize,
+                class: u32,
+                info: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if h == 0 {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                h,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(h);
+                return None;
+            }
+            Some(Self(h))
+        }
+    }
+
+    fn assign(&self, child: &Child) -> Result<(), String> {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        }
+        let proc_handle = child.as_raw_handle() as isize;
+        if self.0 == 0 || proc_handle == 0 {
+            return Err("无效的 Job Object 或子进程句柄".into());
+        }
+        let ok = unsafe { AssignProcessToJobObject(self.0, proc_handle) };
+        if ok == 0 {
+            return Err(format!(
+                "AssignProcessToJobObject 失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 const DEFAULT_REMOTE_MCP_PORT: u16 = 19399;
 const DEFAULT_TSNET_READY_TIMEOUT: Duration = Duration::from_secs(6);
+const STDERR_RING_MAX_LINES: usize = 32;
+const STDERR_LINE_MAX_CHARS: usize = 240;
+
+#[derive(Clone, Default)]
+struct StderrRing {
+    lines: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl StderrRing {
+    fn clear(&self) {
+        if let Ok(mut g) = self.lines.lock() {
+            g.clear();
+        }
+    }
+
+    fn push_raw(&self, raw: &str) {
+        let clean = sanitize_stderr_line(raw);
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.lines.lock() {
+            while g.len() >= STDERR_RING_MAX_LINES {
+                g.pop_front();
+            }
+            g.push_back(clean);
+        }
+    }
+
+    fn recent_summary(&self, max_lines: usize) -> String {
+        let Ok(g) = self.lines.lock() else {
+            return String::new();
+        };
+        let n = max_lines.min(g.len());
+        if n == 0 {
+            return String::new();
+        }
+        g.iter()
+            .skip(g.len() - n)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+/// Sanitize a subprocess stderr line: strip control chars, redact Bearer/UC tokens/secrets
+/// and Windows user profile paths, and cap length to prevent pipe/log bloat or secret leaks.
+fn sanitize_stderr_line(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for part in trimmed.split_whitespace() {
+        if redact_next {
+            tokens.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        if lower == "bearer" || lower == "authorization:" {
+            tokens.push(part.to_string());
+            redact_next = true;
+            continue;
+        }
+        if lower.starts_with("ucm_")
+            || lower.starts_with("uc_at_")
+            || lower.starts_with("uc_rt_")
+            || lower.starts_with("uc_code_")
+        {
+            tokens.push("[REDACTED_TOKEN]".to_string());
+            continue;
+        }
+        if let Some((k, _)) = part.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("password")
+                || kl.contains("passwd")
+                || kl.contains("apikey")
+                || kl.ends_with("key")
+            {
+                tokens.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        // Redact Windows user profile paths like C:\Users\Alice\...
+        if let Some(pos) = lower.find(":\\users\\") {
+            let prefix = &part[..pos + ":\\users\\".len()];
+            tokens.push(format!("{prefix}[USER]"));
+            continue;
+        }
+        tokens.push(part.to_string());
+    }
+
+    let joined = tokens.join(" ");
+    let mut out: String = joined.chars().take(STDERR_LINE_MAX_CHARS).collect();
+    if joined.chars().count() > STDERR_LINE_MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+fn spawn_bounded_stderr_drainer(stderr: std::process::ChildStderr, ring: StderrRing) {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => ring.push_raw(&line),
+            }
+        }
+    });
+}
 
 struct TsnetProcess {
     child: Child,
@@ -68,6 +308,16 @@ pub struct TunnelState {
     tsnet: Mutex<Option<TsnetProcess>>,
     remote_mcp: Mutex<Option<RemoteMcpProcess>>,
     lifecycle_lock: tokio::sync::Mutex<()>,
+    /// Monotonically incremented whenever `stop_all` or `tunnel_emergency_stop` begins (H6/M12).
+    /// Any in-flight start/probe checks this epoch and immediately self-terminates its own child.
+    stop_epoch: AtomicU64,
+    /// Per-session CSPRNG shared secret injected into both `uc-tsnet` (`UC_TSNET_PROXY_SECRET`)
+    /// and `console-mcp --http` (`CONSOLE_TRUSTED_PROXY_SECRET`) to authenticate forwarded origin (M13).
+    proxy_secret: String,
+    tsnet_stderr: StderrRing,
+    remote_mcp_stderr: StderrRing,
+    #[cfg(target_os = "windows")]
+    job: Option<KillOnCloseJob>,
 }
 
 impl TunnelState {
@@ -76,11 +326,44 @@ impl TunnelState {
             tsnet: Mutex::new(None),
             remote_mcp: Mutex::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
+            stop_epoch: AtomicU64::new(0),
+            proxy_secret: random_hex(32),
+            tsnet_stderr: StderrRing::default(),
+            remote_mcp_stderr: StderrRing::default(),
+            #[cfg(target_os = "windows")]
+            job: KillOnCloseJob::new(),
         }
     }
 
-    /// Graceful async shutdown for `win_quit`.
+    pub fn current_stop_epoch(&self) -> u64 {
+        self.stop_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn bump_stop_epoch(&self) -> u64 {
+        self.stop_epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn attach_job(&self, child: &Child) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let job = self
+                .job
+                .as_ref()
+                .ok_or_else(|| "Windows KillOnClose Job Object 未就绪，拒绝放行无托管子进程".to_string())?;
+            job.assign(child)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = child;
+            Ok(())
+        }
+    }
+
+    /// Graceful async shutdown for `win_quit`, `install_update_and_quit`, and real close (H6).
+    /// Bumps `stop_epoch` immediately so in-flight starts abort, stops existing children, then
+    /// acquires `lifecycle_lock` to serialize with any unwinding start and performs a final sweep.
     pub async fn stop_all(&self, client: &reqwest::Client) {
+        self.bump_stop_epoch();
         let tsnet_info = {
             let guard = self.tsnet.lock().ok();
             guard
@@ -92,15 +375,24 @@ impl TunnelState {
             let _ = client
                 .post(format!("{base}/v1/shutdown"))
                 .bearer_auth(token)
-                .timeout(Duration::from_millis(800))
+                .timeout(Duration::from_millis(600))
                 .send()
                 .await;
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
         self.stop_all_blocking();
+
+        // Wait for any in-flight start (which now observes bumped stop_epoch and unwinds promptly)
+        // so we can perform a guaranteed serialized final sweep under `lifecycle_lock`.
+        if let Ok(_guard) =
+            tokio::time::timeout(Duration::from_millis(2500), self.lifecycle_lock.lock()).await
+        {
+            self.stop_all_blocking();
+        }
     }
 
-    /// Non-blocking shutdown trigger for UI-thread `CloseRequested`.
+    /// Non-blocking shutdown trigger for fallback teardown paths.
+    #[allow(dead_code)]
     pub fn signal_stop_detached(&self) {
         let tsnet = self.tsnet.lock().ok().and_then(|mut g| g.take());
         let remote = self.remote_mcp.lock().ok().and_then(|mut g| g.take());
@@ -326,16 +618,200 @@ fn resolve_tsnet_bin(workspace_root: &Path) -> (PathBuf, bool) {
 }
 
 fn blocked_ports_for(cfg: &InstanceConfig) -> Vec<u16> {
-    let mut ports = vec![cfg.control_port, cfg.office_port, cfg.memory_port];
+    let mut ports = vec![
+        cfg.control_port,
+        cfg.office_port,
+        cfg.memory_port,
+        cfg.git_port,
+        cfg.bili_port,
+        cfg.douyin_port,
+    ];
+    ports.retain(|&p| p > 0);
     ports.sort_unstable();
     ports.dedup();
     ports
+}
+
+fn current_remote_mcp_target_url(state: &TunnelState) -> Option<String> {
+    let mut guard = state.remote_mcp.lock().ok()?;
+    if let Some(proc) = guard.as_mut() {
+        if proc.is_alive() {
+            return Some(format!("http://{}", proc.bind_addr));
+        }
+        *guard = None;
+    }
+    None
+}
+
+fn normalize_expected_proof_target(target_url: Option<&str>) -> String {
+    let raw = target_url.map(str::trim).unwrap_or("");
+    if raw.is_empty() {
+        return String::new();
+    }
+    // Mirror `uc-tsnet` NormalizeLoopbackTargetOrigin (`localhost` -> `127.0.0.1`).
+    if let Some(rest) = raw.strip_prefix("http://localhost:") {
+        return format!("http://127.0.0.1:{rest}");
+    }
+    raw.to_string()
+}
+
+/// Strictly call `PUT /v1/proxy-proof-target` on a live `uc-tsnet` control endpoint and verify:
+/// 1) transport succeeds within `timeout`;
+/// 2) HTTP status is 2xx;
+/// 3) JSON response confirms `ok == true` and `targetUrl` matches the exact expected target/clear state.
+async fn sync_tsnet_proxy_proof_target_strict(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    target_url: Option<&str>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let expected = normalize_expected_proof_target(target_url);
+    let resp = client
+        .put(format!("{base}/v1/proxy-proof-target"))
+        .bearer_auth(token)
+        .timeout(timeout)
+        .json(&json!({ "targetUrl": expected }))
+        .send()
+        .await
+        .map_err(|e| format!("请求 uc-tsnet 受信目标接口失败：{e}"))?;
+    let status = resp.status();
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 uc-tsnet 受信目标响应失败（HTTP {}）：{e}", status.as_u16()))?;
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("控制接口拒绝请求");
+        return Err(format!("uc-tsnet 同步受信目标失败（HTTP {}）：{msg}", status.as_u16()));
+    }
+    let ok = body.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let confirmed = body
+        .get("targetUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("__missing__");
+    if !ok || confirmed != expected {
+        return Err(format!(
+            "uc-tsnet 受信目标回执不匹配（ok={ok}, expected={expected:?}, got={confirmed:?}）"
+        ));
+    }
+    Ok(())
+}
+
+/// Force-isolate and stop the currently running `uc-tsnet` child process when a fail-closed
+/// clear cannot be confirmed, ensuring no Funnel listener can forward `X-UC-Proxy-Secret` to
+/// a reused port.
+async fn isolate_tsnet_daemon(state: &TunnelState, client: &reqwest::Client) {
+    if let Some((base, token)) = current_daemon_endpoint(state) {
+        let _ = client
+            .post(format!("{base}/v1/stop"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(350))
+            .send()
+            .await;
+        let _ = client
+            .post(format!("{base}/v1/shutdown"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(350))
+            .send()
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if let Ok(mut g) = state.tsnet.lock() {
+        if let Some(mut p) = g.take() {
+            p.stop_blocking();
+        }
+    }
+}
+
+/// Confirm that `uc-tsnet` has cleared its trusted proxy proof target (fail-closed).
+/// If `uc-tsnet` is not running, returns `Ok(())`.
+/// If `isolate_on_failure` is true and clearing cannot be confirmed, forcefully terminates
+/// `uc-tsnet` so the old port can be safely stopped without risk of proof-header leakage, and
+/// still returns `Err(...)` so the failure is observable.
+async fn clear_tsnet_proof_target_checked(
+    state: &TunnelState,
+    client: &reqwest::Client,
+    isolate_on_failure: bool,
+) -> Result<(), String> {
+    let Some((base, token)) = current_daemon_endpoint(state) else {
+        return Ok(());
+    };
+    match sync_tsnet_proxy_proof_target_strict(
+        client,
+        &base,
+        &token,
+        None,
+        Duration::from_millis(1200),
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if isolate_on_failure {
+                isolate_tsnet_daemon(state, client).await;
+                Err(format!(
+                    "无法确认清空 uc-tsnet 受信目标（{e}），已强制停止隧道进程以防端口复用"
+                ))
+            } else {
+                Err(format!(
+                    "无法确认清空 uc-tsnet 受信目标（{e}），已拒绝替换并保留原网关"
+                ))
+            }
+        }
+    }
+}
+
+/// Bind `uc-tsnet` to a newly ready `remote_mcp` target.
+/// If binding fails, rolls back the newly started `child_pid` (when provided), persists
+/// `enabled = false`, and ensures `uc-tsnet` is cleared (or isolated if clear also fails).
+async fn bind_tsnet_proof_target_or_rollback(
+    state: &TunnelState,
+    client: &reqwest::Client,
+    target_url: &str,
+    rollback_pid: Option<u32>,
+    config_path: Option<(&Path, &mut RemoteGatewayConfigDto)>,
+) -> Result<(), String> {
+    let Some((base, token)) = current_daemon_endpoint(state) else {
+        return Ok(());
+    };
+    if let Err(bind_err) = sync_tsnet_proxy_proof_target_strict(
+        client,
+        &base,
+        &token,
+        Some(target_url),
+        Duration::from_millis(1200),
+    )
+    .await
+    {
+        if let Some(pid) = rollback_pid {
+            remove_remote_mcp_by_pid(state, pid);
+        }
+        if let Some((path, cfg)) = config_path {
+            cfg.enabled = false;
+            let _ = write_json_atomic_private(path, cfg);
+        }
+        // Ensure fail-closed: clear or isolate uc-tsnet so no stale binding remains.
+        let clear_note = match clear_tsnet_proof_target_checked(state, client, true).await {
+            Ok(()) => String::new(),
+            Err(ce) => format!("；{ce}"),
+        };
+        return Err(format!(
+            "绑定 uc-tsnet 受信目标失败（{bind_err}），已回滚且未置就绪{clear_note}"
+        ));
+    }
+    Ok(())
 }
 
 fn spawn_tsnet_daemon(
     workspace_root: &Path,
     cfg: &InstanceConfig,
     hostname: Option<&str>,
+    proxy_secret: &str,
+    initial_proof_target: Option<&str>,
+    stderr_ring: StderrRing,
 ) -> Result<TsnetProcess, String> {
     let (exe_path, found) = resolve_tsnet_bin(workspace_root);
     if !found {
@@ -356,19 +832,25 @@ fn spawn_tsnet_daemon(
         .collect::<Vec<_>>()
         .join(",");
     let token = random_hex(32);
+    stderr_ring.clear();
 
     let mut cmd = Command::new(&exe_path);
     cmd.arg("--state-dir")
         .arg(&state_dir)
         .arg("--control-addr")
         .arg("127.0.0.1:0")
-        .arg("--control-token")
-        .arg(&token)
         .arg("--blocked-ports")
         .arg(&blocked_arg)
+        .env("UC_TSNET_CONTROL_TOKEN", &token)
+        .env("UC_TSNET_PROXY_SECRET", proxy_secret)
+        .env_remove("UC_TSNET_PROXY_PROOF_TARGET")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdin(Stdio::null());
+
+    if let Some(target) = initial_proof_target.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("UC_TSNET_PROXY_PROOF_TARGET", target);
+    }
 
     if let Some(h) = hostname.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg("--hostname").arg(h);
@@ -380,6 +862,10 @@ fn spawn_tsnet_daemon(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 uc-tsnet 失败（{}）：{e}", exe_path.display()))?;
+
+    if let Some(stderr) = child.stderr.take() {
+        spawn_bounded_stderr_drainer(stderr, stderr_ring.clone());
+    }
 
     let stdout = child
         .stdout
@@ -408,12 +894,23 @@ fn spawn_tsnet_daemon(
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e);
+            std::thread::sleep(Duration::from_millis(30));
+            let tail = stderr_ring.recent_summary(2);
+            return Err(if tail.is_empty() {
+                e
+            } else {
+                format!("{e}（stderr：{tail}）")
+            });
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("等待 uc-tsnet 启动超时".into());
+            let tail = stderr_ring.recent_summary(2);
+            return Err(if tail.is_empty() {
+                "等待 uc-tsnet 启动超时".into()
+            } else {
+                format!("等待 uc-tsnet 启动超时（stderr：{tail}）")
+            });
         }
     };
 
@@ -453,26 +950,57 @@ fn current_daemon_endpoint(state: &TunnelState) -> Option<(String, String)> {
     None
 }
 
-async fn ensure_daemon(
+async fn ensure_daemon_locked(
     state: &TunnelState,
     backend: &BackendState,
     hostname: Option<&str>,
+    start_epoch: u64,
 ) -> Result<(String, String), String> {
-    let _guard = state.lifecycle_lock.lock().await;
+    if state.current_stop_epoch() != start_epoch {
+        return Err("隧道启动已被停止/急停取消".into());
+    }
     if let Some(ep) = current_daemon_endpoint(state) {
         return Ok(ep);
     }
     let cfg = backend.config.lock().map_err(|e| e.to_string())?.clone();
     let workspace_root = backend.workspace_root.clone();
     let host_owned = hostname.map(str::to_string);
-    let proc = tauri::async_runtime::spawn_blocking(move || {
-        spawn_tsnet_daemon(&workspace_root, &cfg, host_owned.as_deref())
+    let proxy_secret = state.proxy_secret.clone();
+    let initial_proof_target = current_remote_mcp_target_url(state);
+    let stderr_ring = state.tsnet_stderr.clone();
+    let mut proc = tauri::async_runtime::spawn_blocking(move || {
+        spawn_tsnet_daemon(
+            &workspace_root,
+            &cfg,
+            host_owned.as_deref(),
+            &proxy_secret,
+            initial_proof_target.as_deref(),
+            stderr_ring,
+        )
     })
     .await
     .map_err(|e| format!("启动 uc-tsnet 线程异常：{e}"))??;
+    if state.current_stop_epoch() != start_epoch {
+        proc.stop_blocking();
+        return Err("隧道启动已被停止/急停取消".into());
+    }
+    if let Err(e) = state.attach_job(&proc.child) {
+        proc.stop_blocking();
+        return Err(format!("绑定 uc-tsnet 到托管 Job Object 失败，已回滚停止：{e}"));
+    }
     let endpoint = (proc.base_url(), proc.control_token.clone());
     *state.tsnet.lock().map_err(|e| e.to_string())? = Some(proc);
     Ok(endpoint)
+}
+
+async fn ensure_daemon(
+    state: &TunnelState,
+    backend: &BackendState,
+    hostname: Option<&str>,
+) -> Result<(String, String), String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    let start_epoch = state.current_stop_epoch();
+    ensure_daemon_locked(state, backend, hostname, start_epoch).await
 }
 
 async fn call_tsnet_json(
@@ -560,8 +1088,10 @@ pub async fn tunnel_start(
     backend: tauri::State<'_, BackendState>,
     hostname: Option<String>,
 ) -> Result<Value, String> {
-    let (base, token) = ensure_daemon(&state, &backend, hostname.as_deref()).await?;
-    call_tsnet_json(
+    let _guard = state.lifecycle_lock.lock().await;
+    let start_epoch = state.current_stop_epoch();
+    let (base, token) = ensure_daemon_locked(&state, &backend, hostname.as_deref(), start_epoch).await?;
+    let res = call_tsnet_json(
         &backend.client,
         reqwest::Method::POST,
         &base,
@@ -569,7 +1099,19 @@ pub async fn tunnel_start(
         "/v1/start",
         None,
     )
-    .await
+    .await;
+    if state.current_stop_epoch() != start_epoch {
+        let _ = backend
+            .client
+            .post(format!("{base}/v1/stop"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await;
+        state.stop_all_blocking();
+        return Err("隧道启动已被停止/急停取消".into());
+    }
+    res
 }
 
 #[tauri::command]
@@ -577,6 +1119,7 @@ pub async fn tunnel_stop(
     state: tauri::State<'_, TunnelState>,
     backend: tauri::State<'_, BackendState>,
 ) -> Result<Value, String> {
+    let _guard = state.lifecycle_lock.lock().await;
     let Some((base, token)) = current_daemon_endpoint(&state) else {
         return Ok(json!({ "running": false, "daemonRunning": false }));
     };
@@ -596,29 +1139,44 @@ pub async fn tunnel_emergency_stop(
     state: tauri::State<'_, TunnelState>,
     backend: tauri::State<'_, BackendState>,
 ) -> Result<Value, String> {
-    let _guard = state.lifecycle_lock.lock().await;
+    // H6/M12: Bump stop_epoch immediately so any in-flight start/probe aborts and self-cleans;
+    // immediately cut active listeners/processes, then serialize under `lifecycle_lock` for a
+    // guaranteed final sweep and `enabled = false` persistence.
+    state.bump_stop_epoch();
+    if let Ok(cfg) = backend.config.lock() {
+        let mut rcfg = load_remote_config(&cfg.data_root);
+        rcfg.enabled = false;
+        let _ = write_json_atomic_private(&remote_mcp_config_path(&cfg.data_root), &rcfg);
+    }
     if let Some((base, token)) = current_daemon_endpoint(&state) {
-        let _ = call_tsnet_json(
-            &backend.client,
-            reqwest::Method::POST,
-            &base,
-            &token,
-            "/v1/stop",
-            None,
-        )
-        .await;
-        let _ = call_tsnet_json(
-            &backend.client,
-            reqwest::Method::POST,
-            &base,
-            &token,
-            "/v1/shutdown",
-            None,
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = backend
+            .client
+            .post(format!("{base}/v1/stop"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await;
+        let _ = backend
+            .client
+            .post(format!("{base}/v1/shutdown"))
+            .bearer_auth(&token)
+            .timeout(Duration::from_millis(400))
+            .send()
+            .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
     }
     state.stop_all_blocking();
+
+    if let Ok(_guard) =
+        tokio::time::timeout(Duration::from_millis(2500), state.lifecycle_lock.lock()).await
+    {
+        state.stop_all_blocking();
+        if let Ok(cfg) = backend.config.lock() {
+            let mut rcfg = load_remote_config(&cfg.data_root);
+            rcfg.enabled = false;
+            let _ = write_json_atomic_private(&remote_mcp_config_path(&cfg.data_root), &rcfg);
+        }
+    }
     Ok(json!({ "ok": true, "running": false, "daemonRunning": false, "remoteMcpRunning": false }))
 }
 
@@ -841,12 +1399,13 @@ fn write_json_atomic_private(path: &Path, val: &impl Serialize) -> Result<(), St
     fs::create_dir_all(parent).map_err(|e| format!("无法创建目录（{}）：{e}", parent.display()))?;
     let bytes = serde_json::to_vec_pretty(val).map_err(|e| e.to_string())?;
     let tmp = parent.join(format!(
-        "{}.tmp.{}",
+        "{}.tmp.{}.{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-        std::process::id()
+        std::process::id(),
+        random_hex(6),
     ));
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -859,8 +1418,304 @@ fn write_json_atomic_private(path: &Path, val: &impl Serialize) -> Result<(), St
         .map_err(|e| format!("无法写入文件内容：{e}"))?;
     let _ = file.sync_all();
     drop(file);
-    fs::rename(&tmp, path).map_err(|e| format!("无法原子更新文件（{}）：{e}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("无法原子更新文件（{}）：{e}", path.display()));
+    }
+    restrict_file_permissions(path);
     Ok(())
+}
+
+fn restrict_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        restrict_windows_dacl_owner_only(path);
+    }
+    let _ = path;
+}
+
+#[cfg(target_os = "windows")]
+fn restrict_windows_dacl_owner_only(path: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h: isize) -> i32;
+        fn LocalFree(h: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, out_str: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            rev: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            obj_name: *mut u16,
+            obj_type: u32,
+            sec_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    unsafe {
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 {
+            return;
+        }
+        let user_sid = (*(buf.as_ptr() as *const SidAndAttributes)).sid;
+        let mut sid_wptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user_sid, &mut sid_wptr) == 0 || sid_wptr.is_null() {
+            return;
+        }
+        let mut sid_len = 0usize;
+        while *sid_wptr.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wptr, sid_len));
+        let _ = LocalFree(sid_wptr.cast());
+
+        let sddl = format!("D:P(A;;FA;;;{sid_str})(A;;FA;;;SY)");
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return;
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) != 0
+            && dacl_present != 0
+            && !dacl.is_null()
+        {
+            let mut path_w: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            );
+        }
+        let _ = LocalFree(sd);
+    }
+}
+
+/// Cross-process OS exclusive file lock shared with `console-mcp::remote_gateway::TokenFileLock` (M10).
+/// Uses `<dataRoot>/remote-mcp/tokens.json.lock` so desktop UI and gateway RMW operations strictly serialize.
+struct TokenFileLock {
+    file: fs::File,
+}
+
+impl TokenFileLock {
+    fn acquire(data_root: &str) -> Result<Self, String> {
+        let dir = remote_mcp_dir(data_root);
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建 remote-mcp 目录：{e}"))?;
+        let lock_path = dir.join("tokens.json.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("无法打开令牌锁文件：{e}"))?;
+        restrict_file_permissions(&lock_path);
+        lock_file_exclusive(&file)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for TokenFileLock {
+    fn drop(&mut self) {
+        unlock_file_exclusive(&self.file);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), String> {
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: isize,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped::default();
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as isize,
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            u32::MAX,
+            u32::MAX,
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "获取 tokens.json 跨进程锁失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn unlock_file_exclusive(file: &fs::File) {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn UnlockFileEx(
+            h_file: isize,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped::default();
+    unsafe {
+        let _ = UnlockFileEx(file.as_raw_handle() as isize, 0, u32::MAX, u32::MAX, &mut ov);
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "获取 tokens.json 跨进程锁失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlock_file_exclusive(file: &fs::File) {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_UN: i32 = 8;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe {
+        let _ = flock(file.as_raw_fd(), LOCK_UN);
+    }
+}
+
+fn with_tokens_file_lock<T, F>(data_root: &str, f: F) -> Result<T, String>
+where
+    F: FnOnce(&mut TokenStoreFile) -> Result<(T, bool), String>,
+{
+    let _lock = TokenFileLock::acquire(data_root)?;
+    let mut store = load_token_store(data_root);
+    let (res, dirty) = f(&mut store)?;
+    if dirty {
+        write_json_atomic_private(&remote_mcp_tokens_path(data_root), &store)?;
+    }
+    Ok(res)
 }
 
 fn load_remote_config(data_root: &str) -> RemoteGatewayConfigDto {
@@ -967,16 +1822,42 @@ fn normalize_requested_scopes(scope: Option<String>) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
+/// Stop and remove `state.remote_mcp` ONLY if it still holds the exact `expected_pid` we spawned.
+fn remove_remote_mcp_by_pid(state: &TunnelState, expected_pid: u32) -> bool {
+    if let Ok(mut guard) = state.remote_mcp.lock() {
+        let matches = guard
+            .as_ref()
+            .map(|p| p.child.id() == expected_pid)
+            .unwrap_or(false);
+        if matches {
+            if let Some(mut proc) = guard.take() {
+                proc.stop_blocking();
+            }
+            return true;
+        }
+    }
+    false
+}
+
 async fn wait_remote_mcp_healthz(
     client: &reqwest::Client,
     state: &TunnelState,
     bind_addr: &str,
+    expected_pid: u32,
+    start_epoch: u64,
 ) -> Result<(), String> {
     let url = format!("http://{bind_addr}/healthz");
     for _ in 0..30 {
+        if state.current_stop_epoch() != start_epoch {
+            remove_remote_mcp_by_pid(state, expected_pid);
+            return Err("远程 MCP 网关启动已被停止/急停取消".into());
+        }
         {
             let mut guard = state.remote_mcp.lock().map_err(|e| e.to_string())?;
             if let Some(proc) = guard.as_mut() {
+                if proc.child.id() != expected_pid {
+                    return Err("远程 MCP 网关进程句柄已被替换，中止本次探活".into());
+                }
                 if !proc.is_alive() {
                     *guard = None;
                     return Err(format!(
@@ -994,16 +1875,16 @@ async fn wait_remote_mcp_healthz(
             .await
         {
             if resp.status().is_success() {
+                if state.current_stop_epoch() != start_epoch {
+                    remove_remote_mcp_by_pid(state, expected_pid);
+                    return Err("远程 MCP 网关启动已被停止/急停取消".into());
+                }
                 return Ok(());
             }
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    if let Ok(mut guard) = state.remote_mcp.lock() {
-        if let Some(mut proc) = guard.take() {
-            proc.stop_blocking();
-        }
-    }
+    remove_remote_mcp_by_pid(state, expected_pid);
     Err(format!("等待远程 MCP 网关就绪超时（http://{bind_addr}/healthz）"))
 }
 
@@ -1012,6 +1893,7 @@ async fn start_remote_mcp_locked(
     backend: &BackendState,
     force_restart: bool,
 ) -> Result<RemoteMcpStatusDto, String> {
+    let start_epoch = state.current_stop_epoch();
     let (exe_path, available) = resolve_local_service_bin(&backend.workspace_root, "console-mcp");
     if !available {
         return Err(format!("找不到 console-mcp 可执行文件（{exe_path}）"));
@@ -1021,31 +1903,48 @@ async fn start_remote_mcp_locked(
     let maint_auth = read_local_maint_auth(&inst.data_root);
 
     if force_restart {
+        // Fail-closed: MUST confirm uc-tsnet cleared the old proof target BEFORE stopping/replacing
+        // the old gateway; if clear cannot be confirmed, keep the old gateway intact and fail visibly.
+        clear_tsnet_proof_target_checked(state, &backend.client, false).await?;
         if let Ok(mut guard) = state.remote_mcp.lock() {
             if let Some(mut proc) = guard.take() {
                 proc.stop_blocking();
             }
         }
-    } else if let Ok(mut guard) = state.remote_mcp.lock() {
-        if let Some(proc) = guard.as_mut() {
-            if proc.is_alive() {
-                return Ok(RemoteMcpStatusDto {
-                    available: true,
-                    binary_path: proc.exe_path.clone(),
-                    running: true,
-                    bind_addr: Some(proc.bind_addr.clone()),
-                    started_at_ms: Some(proc.started_at_ms),
-                    maint_auth_configured: maint_auth.is_some(),
-                    maint_owner_agent_id: maint_auth.as_ref().map(|a| a.agent_id.clone()),
-                    config: cfg,
-                });
+    } else {
+        let existing_live = {
+            let mut found = None;
+            if let Ok(mut guard) = state.remote_mcp.lock() {
+                if let Some(proc) = guard.as_mut() {
+                    if proc.is_alive() {
+                        found = Some((
+                            proc.bind_addr.clone(),
+                            proc.exe_path.clone(),
+                            proc.started_at_ms,
+                        ));
+                    } else {
+                        *guard = None;
+                    }
+                }
             }
-            *guard = None;
+            found
+        };
+        if let Some((live_bind, live_exe, live_started)) = existing_live {
+            let target_url = format!("http://{live_bind}");
+            bind_tsnet_proof_target_or_rollback(state, &backend.client, &target_url, None, None)
+                .await?;
+            return Ok(RemoteMcpStatusDto {
+                available: true,
+                binary_path: live_exe,
+                running: true,
+                bind_addr: Some(live_bind),
+                started_at_ms: Some(live_started),
+                maint_auth_configured: maint_auth.is_some(),
+                maint_owner_agent_id: maint_auth.as_ref().map(|a| a.agent_id.clone()),
+                config: cfg,
+            });
         }
     }
-
-    cfg.enabled = true;
-    write_json_atomic_private(&remote_mcp_config_path(&inst.data_root), &cfg)?;
 
     let bind_addr = format!("{}:{}", cfg.bind_host, cfg.port);
     let std_agent = cfg
@@ -1068,11 +1967,12 @@ async fn start_remote_mcp_locked(
         .env("DOUYIN_PORT", inst.douyin_port.to_string())
         .env("GIT_PORT", inst.git_port.to_string())
         .env("CONSOLE_AGENT_ID", std_agent)
+        .env("CONSOLE_TRUSTED_PROXY_SECRET", &state.proxy_secret)
         .env_remove("CONSOLE_MAINTENANCE_TOKEN")
         .env_remove("CONSOLE_MAINT_AGENT_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     if let Some(pub_url) = cfg
         .public_base_url
@@ -1100,9 +2000,30 @@ async fn start_remote_mcp_locked(
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let child = cmd
+    if state.current_stop_epoch() != start_epoch {
+        return Err("远程 MCP 网关启动已被停止/急停取消".into());
+    }
+
+    state.remote_mcp_stderr.clear();
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 console-mcp --http 失败：{e}"))?;
+    if let Some(stderr) = child.stderr.take() {
+        spawn_bounded_stderr_drainer(stderr, state.remote_mcp_stderr.clone());
+    }
+    let child_pid = child.id();
+    if state.current_stop_epoch() != start_epoch {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("远程 MCP 网关启动已被停止/急停取消".into());
+    }
+    if let Err(e) = state.attach_job(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        cfg.enabled = false;
+        let _ = write_json_atomic_private(&remote_mcp_config_path(&inst.data_root), &cfg);
+        return Err(format!("绑定 console-mcp 到托管 Job Object 失败，已回滚停止：{e}"));
+    }
     let started_at_ms = now_ms();
     *state.remote_mcp.lock().map_err(|e| e.to_string())? = Some(RemoteMcpProcess {
         child,
@@ -1111,7 +2032,42 @@ async fn start_remote_mcp_locked(
         started_at_ms,
     });
 
-    wait_remote_mcp_healthz(&backend.client, state, &bind_addr).await?;
+    if let Err(e) =
+        wait_remote_mcp_healthz(&backend.client, state, &bind_addr, child_pid, start_epoch).await
+    {
+        remove_remote_mcp_by_pid(state, child_pid);
+        cfg.enabled = false;
+        let _ = write_json_atomic_private(&remote_mcp_config_path(&inst.data_root), &cfg);
+        let tail = state.remote_mcp_stderr.recent_summary(2);
+        return Err(if tail.is_empty() {
+            e
+        } else {
+            format!("{e}（stderr：{tail}）")
+        });
+    }
+
+    if state.current_stop_epoch() != start_epoch {
+        remove_remote_mcp_by_pid(state, child_pid);
+        cfg.enabled = false;
+        let _ = write_json_atomic_private(&remote_mcp_config_path(&inst.data_root), &cfg);
+        return Err("远程 MCP 网关启动已被停止/急停取消".into());
+    }
+
+    // M12: Bind uc-tsnet proof target FIRST (verifying exact 2xx confirmation) before marking ready;
+    // if binding fails, rolls back the newly spawned gateway and persists enabled=false.
+    let cfg_path = remote_mcp_config_path(&inst.data_root);
+    let target_url = format!("http://{bind_addr}");
+    bind_tsnet_proof_target_or_rollback(
+        state,
+        &backend.client,
+        &target_url,
+        Some(child_pid),
+        Some((&cfg_path, &mut cfg)),
+    )
+    .await?;
+
+    cfg.enabled = true;
+    write_json_atomic_private(&cfg_path, &cfg)?;
 
     Ok(RemoteMcpStatusDto {
         available: true,
@@ -1148,6 +2104,8 @@ pub async fn remote_mcp_config_set(
         .data_root
         .clone();
 
+    let prev_cfg = load_remote_config(&data_root);
+    let cfg_path = remote_mcp_config_path(&data_root);
     let is_running = state
         .remote_mcp
         .lock()
@@ -1156,11 +2114,25 @@ pub async fn remote_mcp_config_set(
         .unwrap_or(false);
     config.enabled = is_running;
 
-    write_json_atomic_private(&remote_mcp_config_path(&data_root), &config)?;
+    write_json_atomic_private(&cfg_path, &config)?;
     if is_running {
         // Restart child process so maintenance token injection/removal and toolkit flags take effect immediately.
-        let status = start_remote_mcp_locked(&state, &backend, true).await?;
-        return Ok(status.config);
+        // If fail-closed clear fails before stopping old gateway, restore previous config on disk.
+        match start_remote_mcp_locked(&state, &backend, true).await {
+            Ok(status) => return Ok(status.config),
+            Err(e) => {
+                let still_running = state
+                    .remote_mcp
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|p| p.is_alive()))
+                    .unwrap_or(false);
+                if still_running {
+                    let _ = write_json_atomic_private(&cfg_path, &prev_cfg);
+                }
+                return Err(e);
+            }
+        }
     }
     Ok(config)
 }
@@ -1227,6 +2199,13 @@ pub async fn remote_mcp_stop(
         .data_root
         .clone();
     let mut cfg = load_remote_config(&data_root);
+    // Fail-closed: MUST confirm uc-tsnet cleared the proof target BEFORE releasing the gateway port;
+    // if uc-tsnet cannot confirm clear, forcefully isolate/stop uc-tsnet first, then stop the gateway
+    // and surface the error visibly.
+    let clear_err = clear_tsnet_proof_target_checked(&state, &backend.client, true)
+        .await
+        .err();
+
     cfg.enabled = false;
     let _ = write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg);
 
@@ -1234,6 +2213,9 @@ pub async fn remote_mcp_stop(
         if let Some(mut proc) = guard.take() {
             proc.stop_blocking();
         }
+    }
+    if let Some(err) = clear_err {
+        return Err(err);
     }
     let (exe_path, available) = resolve_local_service_bin(&backend.workspace_root, "console-mcp");
     let maint_auth = read_local_maint_auth(&data_root);
@@ -1259,23 +2241,26 @@ pub fn remote_mcp_tokens_list(
         .map_err(|e| e.to_string())?
         .data_root
         .clone();
-    let store = load_token_store(&data_root);
-    Ok(store
-        .bearer_tokens
-        .into_iter()
-        .map(|e| BearerTokenSummaryDto {
-            id: e.id,
-            label: e.label,
-            scopes: if e.scopes.is_empty() {
-                default_standard_scopes()
-            } else {
-                e.scopes
-            },
-            created_at_ms: e.created_at_ms,
-            revoked: e.revoked_at_ms.is_some(),
-            revoked_at_ms: e.revoked_at_ms,
-        })
-        .collect())
+    with_tokens_file_lock(&data_root, |store| {
+        let list = store
+            .bearer_tokens
+            .iter()
+            .cloned()
+            .map(|e| BearerTokenSummaryDto {
+                id: e.id,
+                label: e.label,
+                scopes: if e.scopes.is_empty() {
+                    default_standard_scopes()
+                } else {
+                    e.scopes
+                },
+                created_at_ms: e.created_at_ms,
+                revoked: e.revoked_at_ms.is_some(),
+                revoked_at_ms: e.revoked_at_ms,
+            })
+            .collect();
+        Ok((list, false))
+    })
 }
 
 #[tauri::command]
@@ -1303,25 +2288,28 @@ pub fn remote_mcp_token_create(
             return Err("未启用维护工具包或未配置本机 maintenance-auth.json，拒绝签发维护专用令牌".into());
         }
     }
-    let mut store = load_token_store(&data_root);
-    let id = format!("bt_{}", random_hex(6));
-    let raw_token = format!("ucm_{}", random_hex(32));
-    let created_at_ms = now_ms();
-    store.bearer_tokens.push(BearerTokenEntry {
-        id: id.clone(),
-        label: clean_label.to_string(),
-        token_hash: sha256_hex(raw_token.as_bytes()),
-        scopes: scopes.clone(),
-        created_at_ms,
-        revoked_at_ms: None,
-    });
-    write_json_atomic_private(&remote_mcp_tokens_path(&data_root), &store)?;
-    Ok(CreatedBearerTokenDto {
-        id,
-        label: clean_label.to_string(),
-        scopes,
-        token: raw_token,
-        created_at_ms,
+    with_tokens_file_lock(&data_root, |store| {
+        let id = format!("bt_{}", random_hex(6));
+        let raw_token = format!("ucm_{}", random_hex(32));
+        let created_at_ms = now_ms();
+        store.bearer_tokens.push(BearerTokenEntry {
+            id: id.clone(),
+            label: clean_label.to_string(),
+            token_hash: sha256_hex(raw_token.as_bytes()),
+            scopes: scopes.clone(),
+            created_at_ms,
+            revoked_at_ms: None,
+        });
+        Ok((
+            CreatedBearerTokenDto {
+                id,
+                label: clean_label.to_string(),
+                scopes,
+                token: raw_token,
+                created_at_ms,
+            },
+            true,
+        ))
     })
 }
 
@@ -1340,18 +2328,16 @@ pub fn remote_mcp_token_revoke(
         .map_err(|e| e.to_string())?
         .data_root
         .clone();
-    let mut store = load_token_store(&data_root);
-    let mut found = false;
-    for entry in &mut store.bearer_tokens {
-        if entry.id == target && entry.revoked_at_ms.is_none() {
-            entry.revoked_at_ms = Some(now_ms());
-            found = true;
+    with_tokens_file_lock(&data_root, |store| {
+        let mut found = false;
+        for entry in &mut store.bearer_tokens {
+            if entry.id == target && entry.revoked_at_ms.is_none() {
+                entry.revoked_at_ms = Some(now_ms());
+                found = true;
+            }
         }
-    }
-    if found {
-        write_json_atomic_private(&remote_mcp_tokens_path(&data_root), &store)?;
-    }
-    Ok(found)
+        Ok((found, found))
+    })
 }
 
 #[tauri::command]
@@ -1369,41 +2355,464 @@ pub fn remote_mcp_token_rotate(
         .map_err(|e| e.to_string())?
         .data_root
         .clone();
-    let mut store = load_token_store(&data_root);
-    let Some(old) = store.bearer_tokens.iter_mut().find(|e| e.id == target) else {
-        return Err(format!("未找到令牌 `{target}`"));
-    };
-    let scopes = if old.scopes.is_empty() {
-        default_standard_scopes()
-    } else {
-        old.scopes.clone()
-    };
-    if scopes.iter().any(|s| s == "mcp:maint") {
-        let cfg = load_remote_config(&data_root);
-        if !cfg.enable_maint_toolkit || read_local_maint_auth(&data_root).is_none() {
-            return Err("未启用维护工具包或未配置本机 maintenance-auth.json，无法轮换为维护令牌".into());
+    with_tokens_file_lock(&data_root, |store| {
+        let Some(old) = store.bearer_tokens.iter_mut().find(|e| e.id == target) else {
+            return Err(format!("未找到令牌 `{target}`"));
+        };
+        let scopes = if old.scopes.is_empty() {
+            default_standard_scopes()
+        } else {
+            old.scopes.clone()
+        };
+        if scopes.iter().any(|s| s == "mcp:maint") {
+            let cfg = load_remote_config(&data_root);
+            if !cfg.enable_maint_toolkit || read_local_maint_auth(&data_root).is_none() {
+                return Err("未启用维护工具包或未配置本机 maintenance-auth.json，无法轮换为维护令牌".into());
+            }
+        }
+        old.revoked_at_ms = Some(now_ms());
+        let label = old.label.clone();
+
+        let new_id = format!("bt_{}", random_hex(6));
+        let raw_token = format!("ucm_{}", random_hex(32));
+        let created_at_ms = now_ms();
+        store.bearer_tokens.push(BearerTokenEntry {
+            id: new_id.clone(),
+            label: label.clone(),
+            token_hash: sha256_hex(raw_token.as_bytes()),
+            scopes: scopes.clone(),
+            created_at_ms,
+            revoked_at_ms: None,
+        });
+        Ok((
+            CreatedBearerTokenDto {
+                id: new_id,
+                label,
+                scopes,
+                token: raw_token,
+                created_at_ms,
+            },
+            true,
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "uc_tunnel_test_{tag}_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn blocked_ports_covers_all_internal_services() {
+        let cfg = InstanceConfig {
+            data_root: String::new(),
+            models_root: String::new(),
+            control_port: 19395,
+            office_port: 8787,
+            memory_port: 19391,
+            bili_port: 19392,
+            douyin_port: 19393,
+            git_port: 19394,
+        };
+        let blocked = blocked_ports_for(&cfg);
+        assert_eq!(blocked, vec![8787, 19391, 19392, 19393, 19394, 19395]);
+    }
+
+    #[test]
+    fn tokens_file_lock_serializes_concurrent_create_and_revoke() {
+        let dir = test_temp_dir("m10_lock");
+        let root = dir.to_string_lossy().to_string();
+
+        // Seed one token to revoke concurrently while other threads create tokens.
+        let seed_id = with_tokens_file_lock(&root, |store| {
+            store.bearer_tokens.push(BearerTokenEntry {
+                id: "bt_seed".into(),
+                label: "seed".into(),
+                token_hash: sha256_hex(b"seed-tok"),
+                scopes: default_standard_scopes(),
+                created_at_ms: 1,
+                revoked_at_ms: None,
+            });
+            Ok(("bt_seed".to_string(), true))
+        })
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let r = root.clone();
+            handles.push(std::thread::spawn(move || {
+                with_tokens_file_lock(&r, |store| {
+                    store.bearer_tokens.push(BearerTokenEntry {
+                        id: format!("bt_w_{i}"),
+                        label: format!("w{i}"),
+                        token_hash: sha256_hex(format!("tok-{i}").as_bytes()),
+                        scopes: default_standard_scopes(),
+                        created_at_ms: 10 + i,
+                        revoked_at_ms: None,
+                    });
+                    Ok(((), true))
+                })
+                .unwrap();
+            }));
+        }
+        {
+            let r = root.clone();
+            let sid = seed_id.clone();
+            handles.push(std::thread::spawn(move || {
+                with_tokens_file_lock(&r, |store| {
+                    for e in &mut store.bearer_tokens {
+                        if e.id == sid {
+                            e.revoked_at_ms = Some(999);
+                        }
+                    }
+                    Ok(((), true))
+                })
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let final_store = load_token_store(&root);
+        assert_eq!(final_store.bearer_tokens.len(), 9, "no concurrent create may be lost");
+        let seed = final_store
+            .bearer_tokens
+            .iter()
+            .find(|e| e.id == "bt_seed")
+            .unwrap();
+        assert_eq!(seed.revoked_at_ms, Some(999), "revocation must not be resurrected");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn healthz_abort_and_pid_scoped_rollback() {
+        tauri::async_runtime::block_on(async {
+            let state = TunnelState::new();
+            let initial_epoch = state.current_stop_epoch();
+
+            // Spawn a benign short-lived child process that will NOT serve /healthz.
+            #[cfg(target_os = "windows")]
+            let child = Command::new("cmd")
+                .args(["/C", "ping -n 6 127.0.0.1 >NUL"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            #[cfg(not(target_os = "windows"))]
+            let child = Command::new("sleep").arg("5").spawn().unwrap();
+
+            let pid = child.id();
+            *state.remote_mcp.lock().unwrap() = Some(RemoteMcpProcess {
+                child,
+                bind_addr: "127.0.0.1:1".into(),
+                exe_path: "dummy".into(),
+                started_at_ms: now_ms(),
+            });
+
+            // Wrong PID must NOT remove our active process.
+            assert!(!remove_remote_mcp_by_pid(&state, pid.wrapping_add(1)));
+            assert!(state.remote_mcp.lock().unwrap().is_some());
+
+            // Bumping stop_epoch immediately cancels wait_remote_mcp_healthz and cleans up our exact PID.
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            state.bump_stop_epoch();
+            let res =
+                wait_remote_mcp_healthz(&client, &state, "127.0.0.1:1", pid, initial_epoch).await;
+            assert!(res.is_err());
+            assert!(
+                state.remote_mcp.lock().unwrap().is_none(),
+                "cancelled probe must clean up its own child handle"
+            );
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn kill_on_close_job_terminates_child_on_drop() {
+        let job = KillOnCloseJob::new().expect("CreateJobObjectW must succeed");
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign(&child).expect("AssignProcessToJobObject must succeed");
+
+        // Simulate abrupt parent termination by closing the Job Object handle.
+        drop(job);
+
+        let mut exited = false;
+        for _ in 0..40 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "OS must terminate child when KillOnCloseJob handle closes");
+    }
+
+    #[test]
+    fn stderr_ring_sanitizes_secrets_and_stays_bounded() {
+        let ring = StderrRing::default();
+        for i in 0..50 {
+            ring.push_raw(&format!(
+                "line {i} Bearer supersecret123 ucm_abc999 token=xyz789 secret=topsecret C:\\Users\\Alice\\secret {}",
+                "a".repeat(300)
+            ));
+        }
+        let summary = ring.recent_summary(50);
+        assert!(!summary.contains("supersecret123"));
+        assert!(!summary.contains("ucm_abc999"));
+        assert!(!summary.contains("xyz789"));
+        assert!(!summary.contains("topsecret"));
+        assert!(!summary.contains("Alice"));
+        assert!(summary.contains("[REDACTED]"));
+        assert!(summary.contains("[REDACTED_TOKEN]"));
+        let count = ring.lines.lock().unwrap().len();
+        assert_eq!(count, STDERR_RING_MAX_LINES);
+        for line in ring.lines.lock().unwrap().iter() {
+            assert!(line.chars().count() <= STDERR_LINE_MAX_CHARS + 1);
         }
     }
-    old.revoked_at_ms = Some(now_ms());
-    let label = old.label.clone();
 
-    let new_id = format!("bt_{}", random_hex(6));
-    let raw_token = format!("ucm_{}", random_hex(32));
-    let created_at_ms = now_ms();
-    store.bearer_tokens.push(BearerTokenEntry {
-        id: new_id.clone(),
-        label: label.clone(),
-        token_hash: sha256_hex(raw_token.as_bytes()),
-        scopes: scopes.clone(),
-        created_at_ms,
-        revoked_at_ms: None,
-    });
-    write_json_atomic_private(&remote_mcp_tokens_path(&data_root), &store)?;
-    Ok(CreatedBearerTokenDto {
-        id: new_id,
-        label,
-        scopes,
-        token: raw_token,
-        created_at_ms,
-    })
+    fn spawn_mock_http_once(
+        status_line: &'static str,
+        body: &'static str,
+        delay: Duration,
+        max_conns: usize,
+    ) -> String {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for _ in 0..max_conns {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        addr
+    }
+
+    fn spawn_dummy_sleeper() -> Child {
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("cmd")
+                .args(["/C", "ping -n 15 127.0.0.1 >NUL"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Command::new("sleep").arg("15").spawn().unwrap()
+        }
+    }
+
+    #[test]
+    fn sync_proof_target_strict_checks_2xx_echo_non2xx_and_timeout() {
+        tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            // 1) 200 OK with exact confirmed targetUrl succeeds
+            let ok_addr = spawn_mock_http_once(
+                "200 OK",
+                r#"{"ok":true,"targetUrl":"http://127.0.0.1:19399"}"#,
+                Duration::ZERO,
+                1,
+            );
+            assert!(sync_tsnet_proxy_proof_target_strict(
+                &client,
+                &format!("http://{ok_addr}"),
+                "tok",
+                Some("http://127.0.0.1:19399"),
+                Duration::from_millis(800),
+            )
+            .await
+            .is_ok());
+
+            // 2) 200 OK with mismatched targetUrl MUST fail
+            let mismatch_addr = spawn_mock_http_once(
+                "200 OK",
+                r#"{"ok":true,"targetUrl":"http://127.0.0.1:18888"}"#,
+                Duration::ZERO,
+                1,
+            );
+            assert!(sync_tsnet_proxy_proof_target_strict(
+                &client,
+                &format!("http://{mismatch_addr}"),
+                "tok",
+                Some("http://127.0.0.1:19399"),
+                Duration::from_millis(800),
+            )
+            .await
+            .is_err());
+
+            // 3) Non-2xx (500 / 401) MUST fail
+            let err500_addr = spawn_mock_http_once(
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"reload failed"}"#,
+                Duration::ZERO,
+                1,
+            );
+            assert!(sync_tsnet_proxy_proof_target_strict(
+                &client,
+                &format!("http://{err500_addr}"),
+                "tok",
+                None,
+                Duration::from_millis(800),
+            )
+            .await
+            .is_err());
+
+            // 4) Timeout MUST fail
+            let slow_addr = spawn_mock_http_once(
+                "200 OK",
+                r#"{"ok":true,"targetUrl":""}"#,
+                Duration::from_millis(600),
+                1,
+            );
+            assert!(sync_tsnet_proxy_proof_target_strict(
+                &client,
+                &format!("http://{slow_addr}"),
+                "tok",
+                None,
+                Duration::from_millis(120),
+            )
+            .await
+            .is_err());
+        });
+    }
+
+    #[test]
+    fn clear_failure_isolates_or_preserves_and_bind_failure_rolls_back_gateway() {
+        tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+            // A) force_restart mode (isolate_on_failure=false): clear failure returns Err and keeps tsnet intact
+            //    so caller refuses replacement and preserves the running old gateway.
+            let err_addr1 = spawn_mock_http_once(
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"busy"}"#,
+                Duration::ZERO,
+                1,
+            );
+            let state1 = TunnelState::new();
+            *state1.tsnet.lock().unwrap() = Some(TsnetProcess {
+                child: spawn_dummy_sleeper(),
+                control_addr: err_addr1,
+                control_token: "tok".into(),
+            });
+            let res1 = clear_tsnet_proof_target_checked(&state1, &client, false).await;
+            assert!(res1.is_err());
+            assert!(
+                state1.tsnet.lock().unwrap().is_some(),
+                "preserve-old-gateway path must not silently destroy tunnel when caller aborts replace"
+            );
+            state1.stop_all_blocking();
+
+            // B) remote_mcp_stop mode (isolate_on_failure=true): clear failure forcefully terminates tsnet (fail-closed)
+            //    AND returns an observable Err so the freed port can never receive leaked proof headers.
+            let err_addr2 = spawn_mock_http_once(
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"stuck"}"#,
+                Duration::ZERO,
+                3,
+            );
+            let state2 = TunnelState::new();
+            *state2.tsnet.lock().unwrap() = Some(TsnetProcess {
+                child: spawn_dummy_sleeper(),
+                control_addr: err_addr2,
+                control_token: "tok".into(),
+            });
+            let res2 = clear_tsnet_proof_target_checked(&state2, &client, true).await;
+            assert!(res2.is_err());
+            assert!(
+                state2.tsnet.lock().unwrap().is_none(),
+                "unconfirmable clear on stop MUST isolate and kill tsnet daemon"
+            );
+
+            // C) bind failure rolls back newly started gateway PID, persists enabled=false, and isolates tsnet
+            let dir = test_temp_dir("bind_rollback");
+            let cfg_path = dir.join("config.json");
+            let mut cfg = RemoteGatewayConfigDto {
+                enabled: true,
+                ..RemoteGatewayConfigDto::default()
+            };
+            let err_addr3 = spawn_mock_http_once(
+                "500 Internal Server Error",
+                r#"{"ok":false,"error":"bind rejected"}"#,
+                Duration::ZERO,
+                4,
+            );
+            let state3 = TunnelState::new();
+            *state3.tsnet.lock().unwrap() = Some(TsnetProcess {
+                child: spawn_dummy_sleeper(),
+                control_addr: err_addr3,
+                control_token: "tok".into(),
+            });
+            let gw_child = spawn_dummy_sleeper();
+            let gw_pid = gw_child.id();
+            *state3.remote_mcp.lock().unwrap() = Some(RemoteMcpProcess {
+                child: gw_child,
+                bind_addr: "127.0.0.1:19399".into(),
+                exe_path: "dummy".into(),
+                started_at_ms: now_ms(),
+            });
+
+            let res3 = bind_tsnet_proof_target_or_rollback(
+                &state3,
+                &client,
+                "http://127.0.0.1:19399",
+                Some(gw_pid),
+                Some((&cfg_path, &mut cfg)),
+            )
+            .await;
+            assert!(res3.is_err());
+            assert!(
+                state3.remote_mcp.lock().unwrap().is_none(),
+                "bind failure must roll back newly spawned gateway"
+            );
+            assert!(
+                state3.tsnet.lock().unwrap().is_none(),
+                "bind failure with failed fallback clear must isolate tsnet"
+            );
+            assert!(!cfg.enabled);
+            let saved: RemoteGatewayConfigDto =
+                serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+            assert!(!saved.enabled, "persisted config must record enabled=false on rollback");
+            let _ = fs::remove_dir_all(&dir);
+        });
+    }
 }

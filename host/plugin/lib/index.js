@@ -574,6 +574,7 @@ export function apply(ctx, rawConfig) {
   const onBiliAutoToolResult = (exec) => {
     if (cfg.biliAutoHandover === false) return
     try {
+      if (makeSubagentPromptFilter(cfg)({ agent: exec && exec.agent })) return
       if (!isHandoverWrite(exec && exec.name, exec && exec.arguments)) return
       const sid = sessionKeyOf(exec)
       if (!sid) return
@@ -1937,13 +1938,12 @@ export function apply(ctx, rawConfig) {
     const offPre = ctx.on('tools/pre-execute', async (exec, next) => {
       try {
         const sid = sessionIdOf(exec)
-        if (sid) {
+        const isSub = makeSubagentPromptFilter(cfg)({ agent: exec && exec.agent })
+        if (sid && !isSub) {
           // ⭐ 预热这个会话的注入段：第一次工具调用时就把它拉进来，
           //    这样从下一步开始 section 就有内容了（而不是一直空到重启）。
-          // 子代理不预热：它们的系统提示里不注入 UC 记忆，也无需为它们写快照。
-          if (!makeSubagentPromptFilter(cfg)({ agent: exec && exec.agent })) {
-            fetchInjectText(sid).catch(() => {})
-          }
+          // 子代理不预热也不上报会话/上下文快照。
+          fetchInjectText(sid).catch(() => {})
           // 不等（不挡工具执行）
           reportSession(sid, 'tool-call').catch(() => {})
           reportSessionContext(sid, false).catch(() => {})

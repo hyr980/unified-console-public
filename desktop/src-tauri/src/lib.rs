@@ -2203,9 +2203,36 @@ fn win_show(app: tauri::AppHandle) -> Result<(), String> {
         }
         win.show().map_err(|e| e.to_string())?;
         win.set_focus().map_err(|e| e.to_string())?;
+        let _ = win.emit("uc-window-restored", ());
     }
     let _ = &app;
     Ok(())
+}
+
+/// 统一异步清理桌面端托管资源（H5/H7）：释放桌面租约、关闭隧道/远程网关、停音频采样、关子 WebView 与托盘菜单。
+async fn teardown_desktop_resources(app: &tauri::AppHandle) {
+    let state = app.state::<BackendState>();
+    let cfg = state.config.lock().ok().map(|g| g.clone());
+    if let Some(cfg) = cfg {
+        if matches!(probe_supervisor(&state.client, &cfg, &state.probe_cache).await, Ok(true)) {
+            let lease_id = format!("desktop:{}", std::process::id());
+            let url = format!("http://127.0.0.1:{}/lease/release", cfg.control_port);
+            let _ = state
+                .client
+                .post(&url)
+                .timeout(Duration::from_millis(800))
+                .json(&serde_json::json!({ "id": lease_id }))
+                .send()
+                .await;
+        }
+    }
+    app.state::<tunnel::TunnelState>().stop_all(&state.client).await;
+    app.state::<audio_reactive::AudioReactiveState>().stop_detached();
+    browser::close_child_webview(app);
+    #[cfg(desktop)]
+    if let Some(tray_win) = app.get_webview_window("tray-menu") {
+        let _ = tray_win.close();
+    }
 }
 
 /// 最小化主窗口（从主窗口标题栏或托盘菜单调用都统一作用于 `main`）。
@@ -2224,20 +2251,9 @@ fn win_minimize_main(app: tauri::AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn win_quit(
     app: tauri::AppHandle,
-    state: tauri::State<'_, BackendState>,
+    _state: tauri::State<'_, BackendState>,
 ) -> Result<(), String> {
-    let cfg = state.config.lock().ok().map(|g| g.clone());
-    if let Some(cfg) = cfg {
-        if matches!(probe_supervisor(&state.client, &cfg, &state.probe_cache).await, Ok(true)) {
-            let lease_id = format!("desktop:{}", std::process::id());
-            let url = format!("http://127.0.0.1:{}/lease/release", cfg.control_port);
-            let _ = state.client.post(&url).timeout(Duration::from_millis(800))
-                .json(&serde_json::json!({ "id": lease_id })).send().await;
-        }
-    }
-    app.state::<tunnel::TunnelState>().stop_all(&state.client).await;
-    app.state::<audio_reactive::AudioReactiveState>().stop_detached();
-    browser::close_child_webview(&app);
+    teardown_desktop_resources(&app).await;
     app.exit(0);
     Ok(())
 }
@@ -2253,7 +2269,7 @@ fn win_hide_tray_menu(app: tauri::AppHandle) {
 }
 
 // 托盘菜单改成独立的置顶小窗口后，不再需要 `app.emit` 把位置发给主窗口。
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// 托盘图标：任务栏右下角的常驻入口。
 ///
@@ -2702,7 +2718,10 @@ async fn install_update_and_quit(
         return Err("仅允许拉起 .exe 或 .msi 安装包".into());
     }
 
-    // 1. 优雅停掉托管子进程，避免 Windows 文件占用导致覆盖安装失败
+    // 1. 先清理桌面端托管子进程与租约（H5：释放 uc-tsnet.exe / console-mcp.exe / browser-view / 音频采样锁）
+    teardown_desktop_resources(&app).await;
+
+    // 2. 优雅停掉 supervisor 托管子进程，避免 Windows 文件占用导致覆盖安装失败
     let cfg = state.config.lock().ok().map(|g| g.clone());
     if let Some(cfg) = cfg {
         let stop_url = format!("http://127.0.0.1:{}/stop", cfg.control_port);
@@ -2792,6 +2811,7 @@ fn show_main_window(app: &tauri::AppHandle) {
         }
         let _ = win.show();
         let _ = win.set_focus();
+        let _ = win.emit("uc-window-restored", ());
     }
 }
 
@@ -2848,15 +2868,15 @@ pub fn run() {
                         browser::hide_child_webview(window.app_handle());
                         let _ = window.hide();
                     } else {
-                        // 关窗路径在 UI 线程上：只置退出标志，**不要 join**
-                        // （声卡驱动的 COM 调用卡住时会把主线程一起拖死，窗口关不掉）
-                        window.state::<audio_reactive::AudioReactiveState>().signal_stop();
-                        window.state::<tunnel::TunnelState>().signal_stop_detached();
-                        browser::close_child_webview(window.app_handle());
-                        #[cfg(desktop)]
-                        if let Some(tray_win) = window.app_handle().get_webview_window("tray-menu") {
-                            let _ = tray_win.close();
-                        }
+                        // H7: 拦截同步关闭，走统一异步清理（停 uc-tsnet/console-mcp、释放 desktop:<pid> 租约、关子 WebView）后再退出，
+                        // 既不阻塞 UI 线程，又确保子进程与租约不会泄漏。
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let app_handle = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            teardown_desktop_resources(&app_handle).await;
+                            app_handle.exit(0);
+                        });
                     }
                 }
             }
@@ -3005,6 +3025,7 @@ pub fn run() {
             set_audio_reactive,
             get_audio_spectrum,
             browser::browser_open_url,
+            browser::browser_get_state,
             browser::browser_navigate,
             browser::browser_set_bounds,
             browser::browser_set_visible,

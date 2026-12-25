@@ -151,25 +151,32 @@ fn check_pending(db: &Connection, row: &Row, now: i64) -> Result<(), MergeError>
     Ok(())
 }
 
+fn table_exists(db: &Connection, name: &str) -> Result<bool, MergeError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
 fn check_target_refs(db:&Connection,row:&Row)->Result<(),MergeError> {
     // Retaining a row ID is not enough if its rewritten body may now assert
     // facts the old citations do not support. Defer ambiguous dependencies.
-    for sql in [
-        "SELECT EXISTS(SELECT 1 FROM attachments WHERE item_id=?1)",
-        "SELECT EXISTS(SELECT 1 FROM transcript_refs WHERE item_id=?1)",
-        "SELECT EXISTS(SELECT 1 FROM event_links WHERE target_kind='item' AND target_id=CAST(?1 AS TEXT))",
-        "SELECT EXISTS(SELECT 1 FROM links WHERE dst=?1 OR (src=?1 AND kind<>'merged_into'))"
-    ] {
-        if has(db,sql,row.id)? {
+    let checks: &[(&str, &str)] = &[
+        ("attachments", "SELECT EXISTS(SELECT 1 FROM attachments WHERE item_id=?1)"),
+        ("transcript_refs", "SELECT EXISTS(SELECT 1 FROM transcript_refs WHERE item_id=?1)"),
+        ("event_links", "SELECT EXISTS(SELECT 1 FROM event_links WHERE target_kind='item' AND target_id=CAST(?1 AS TEXT))"),
+        ("links", "SELECT EXISTS(SELECT 1 FROM links WHERE dst=?1 OR (src=?1 AND kind<>'merged_into'))"),
+    ];
+    for (tbl, sql) in checks {
+        if table_exists(db, tbl)? && has(db, sql, row.id)? {
             return Err(MergeError::new("dependency-conflict",format!("目标 #{} 已有附件或证据关系，请人工复核",row.id)));
         }
     }
     if row.pinned!=0 || !row.file_path.is_empty() {
         return Err(MergeError::new("dependency-conflict",format!("目标 #{} 已置顶或有独立文件，请人工复核",row.id)));
     }
-    let lessons:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_lessons')",
-        [],|r|r.get(0))?;
-    if lessons && has(db,"SELECT EXISTS(SELECT 1 FROM tool_lessons WHERE item_id=?1)",row.id)? {
+    if table_exists(db, "tool_lessons")? && has(db,"SELECT EXISTS(SELECT 1 FROM tool_lessons WHERE item_id=?1)",row.id)? {
         return Err(MergeError::new("dependency-conflict",format!("目标 #{} 被工具经验引用",row.id)));
     }
     Ok(())
@@ -178,27 +185,24 @@ fn check_target_refs(db:&Connection,row:&Row)->Result<(),MergeError> {
 fn check_retire(db: &Connection, row: &Row, target: &Row) -> Result<(), MergeError> {
     // Keep the original rows, but do not make active lookup paths for a unique
     // external reference disappear. Do not guess how to transfer these links.
-    let deps=[
-        "SELECT EXISTS(SELECT 1 FROM attachments WHERE item_id=?1)",
-        "SELECT EXISTS(SELECT 1 FROM links WHERE src=?1 OR dst=?1)",
-        "SELECT EXISTS(SELECT 1 FROM transcript_refs WHERE item_id=?1)",
-        "SELECT EXISTS(SELECT 1 FROM event_links WHERE target_kind='item' AND target_id=CAST(?1 AS TEXT))",
+    let deps: &[(&str, &str)] = &[
+        ("attachments", "SELECT EXISTS(SELECT 1 FROM attachments WHERE item_id=?1)"),
+        ("links", "SELECT EXISTS(SELECT 1 FROM links WHERE src=?1 OR dst=?1)"),
+        ("transcript_refs", "SELECT EXISTS(SELECT 1 FROM transcript_refs WHERE item_id=?1)"),
+        ("event_links", "SELECT EXISTS(SELECT 1 FROM event_links WHERE target_kind='item' AND target_id=CAST(?1 AS TEXT))"),
         // Explicit references from other active text are ambiguous; even a
         // prefix collision is conservatively deferred instead of auto-retired.
-        "SELECT EXISTS(SELECT 1 FROM items WHERE id<>?1 AND status='active' AND
+        ("items", "SELECT EXISTS(SELECT 1 FROM items WHERE id<>?1 AND status='active' AND
              (instr(COALESCE(body,''),'#'||CAST(?1 AS TEXT))>0 OR
-              instr(COALESCE(title,''),'#'||CAST(?1 AS TEXT))>0))"
+              instr(COALESCE(title,''),'#'||CAST(?1 AS TEXT))>0))"),
     ];
-    for sql in deps {
-        if has(db,sql,row.id)? {
+    for (tbl, sql) in deps {
+        if table_exists(db, tbl)? && has(db, sql, row.id)? {
             return Err(MergeError::new("dependency-conflict",format!("来源 #{} 有附件或引用，保留待人工复核",row.id)));
         }
     }
     // Tool lesson table is initialized lazily in some installations.
-    let lessons:bool=db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_lessons')",
-        [],|r|r.get(0))?;
-    if lessons && has(db,"SELECT EXISTS(SELECT 1 FROM tool_lessons WHERE item_id=?1)",row.id)? {
+    if table_exists(db, "tool_lessons")? && has(db,"SELECT EXISTS(SELECT 1 FROM tool_lessons WHERE item_id=?1)",row.id)? {
         return Err(MergeError::new("dependency-conflict",format!("来源 #{} 被工具经验引用",row.id)));
     }
     if row.pinned != 0 || (!row.file_path.is_empty() && row.file_path != target.file_path) {
@@ -236,7 +240,9 @@ fn write_audit(db: &Connection, now: i64, actor: &str, row: &Row, target: i64,
 /// Run dry preview or commit with one SQLite IMMEDIATE transaction. Caller uses
 /// the dedicated maintenance auth and refreshes only the retained target vector.
 pub fn execute(db: &mut Connection, actor: &str, request: &Value, now:i64) -> Result<Value, MergeError> {
-    if actor!="dot" { return Err(MergeError::new("forbidden","静态整理仅由指定维护者执行")); }
+    if actor.trim().is_empty() || !console_shared::identity::is_valid_agent_id(actor.trim()) {
+        return Err(MergeError::new("forbidden","静态整理仅由指定维护者执行"));
+    }
     let req:Request=serde_json::from_value(request.clone()).map_err(|_|
         MergeError::new("invalid-result","需要 target{id,version}、sources[{id,version}]、title、body、summary、reason"))?;
     if req.sources.is_empty() || req.sources.len()>20 || req.target.id<=0 || req.target.version<=0 ||
@@ -276,6 +282,21 @@ pub fn execute(db: &mut Connection, actor: &str, request: &Value, now:i64) -> Re
         if row.title!=req.title && !aliases.contains(&row.title) { aliases.push(row.title.clone()); }
         sources.push(row);
     }
+    let truncate_meta = |v: Vec<String>| -> Vec<String> {
+        let mut out = Vec::with_capacity(v.len().min(64));
+        for s in v {
+            let trimmed: String = s.trim().chars().take(200).collect();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+                if out.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let aliases = truncate_meta(aliases);
+    let keywords = truncate_meta(keywords);
     let aliases_json=json!(aliases).to_string();
     let keywords_json=json!(keywords).to_string();
     let new_text=crate::backfill::build_item_index_text(&req.title,&req.body,&req.summary,&aliases_json);
@@ -301,7 +322,7 @@ pub fn execute(db: &mut Connection, actor: &str, request: &Value, now:i64) -> Re
     if refresh { tx.execute("DELETE FROM vectors WHERE item_id=?",params![target.id])?; }
     write_audit(&tx,now,actor,&target,target.id,&req.body,&req.summary,
         &["title","body","summary","summary_head","aliases","keywords","version"],
-        &format!("来源 {note_ids}；{}",req.reason))?;
+        &format!("原版本 v{}（{}）；来源 {note_ids}；{}",target.version,target.title,req.reason))?;
     for s in &sources {
         let n=tx.execute("UPDATE items SET status='superseded',version=version+1 WHERE id=? AND version=? AND status='active'",
             params![s.id,s.version])?;

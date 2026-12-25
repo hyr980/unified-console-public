@@ -102,12 +102,72 @@ if (!existsSync(manifestPath)) {
   const backends = new Set([
     ...['supervisor', 'mcp', 'office', 'memory', 'git', 'bili'].map((name) => 'console-' + name + '.exe'),
     'uc-tsnet.exe',
+    'uc-tsnet-build.json',
   ]);
   const extra = actual.filter((p) => p !== 'manifest.json' && !recorded.has(p) && !backends.has(p));
   if (extra.length > 0) fail(`暂存目录里有 manifest 没记的文件：${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ' …' : ''}`);
   ok(`manifest 记了 ${recorded.size} 个文件，逐个核对完毕`);
-  if (actual.includes('uc-tsnet.exe')) ok('uc-tsnet.exe 已在暂存目录里');
-  else note('暂存目录里没有 uc-tsnet.exe（隧道守护进程未暂存）');
+
+  // ── uc-tsnet.exe 存在性、源码新鲜度、来源哈希与路径防泄核对 ──
+  const tsnetDir = join(root, 'tools', 'uc-tsnet');
+  const tsnetBin = join(stage, 'uc-tsnet.exe');
+  const tsnetMetaPath = join(stage, 'uc-tsnet-build.json');
+  const reportTsnetIssue = (msg) => (strict ? fail(msg) : note(msg));
+  if (!actual.includes('uc-tsnet.exe')) {
+    reportTsnetIssue('暂存目录里缺少 uc-tsnet.exe（tauri.conf.json bundle.resources 必需）');
+  } else {
+    const srcFiles = existsSync(tsnetDir)
+      ? readdirSync(tsnetDir)
+          .filter((f) => f === 'go.mod' || f === 'go.sum' || (f.endsWith('.go') && !f.endsWith('_test.go')))
+          .sort()
+      : [];
+    const srcHash = createHash('sha256');
+    let latestSrcMtime = 0;
+    for (const f of srcFiles) {
+      const abs = join(tsnetDir, f);
+      const st = statSync(abs);
+      if (st.mtimeMs > latestSrcMtime) latestSrcMtime = st.mtimeMs;
+      srcHash.update(f);
+      srcHash.update('\0');
+      srcHash.update(readFileSync(abs));
+      srcHash.update('\0');
+    }
+    const wantSrcSha256 = srcHash.digest('hex');
+    const binStat = statSync(tsnetBin);
+    const binBuf = readFileSync(tsnetBin);
+    const gotBinSha256 = createHash('sha256').update(binBuf).digest('hex');
+
+    if (binStat.mtimeMs + 1000 < latestSrcMtime) {
+      reportTsnetIssue('暂存目录里的 uc-tsnet.exe 早于 tools/uc-tsnet 源码修改时间（旧产物），请先执行 stage-installer-bin.mjs 重新编译');
+    }
+    if (!existsSync(tsnetMetaPath)) {
+      reportTsnetIssue('缺少 desktop/src-tauri/bin/uc-tsnet-build.json（无法证明 uc-tsnet.exe 编自当前源码），请先执行 stage-installer-bin.mjs');
+    } else {
+      const meta = JSON.parse(readFileSync(tsnetMetaPath, 'utf8'));
+      if (meta.sha256 !== gotBinSha256) {
+        reportTsnetIssue('uc-tsnet.exe 哈希与 uc-tsnet-build.json 不一致（产物已被篡改或替换）');
+      }
+      if (meta.sourceSha256 !== wantSrcSha256) {
+        reportTsnetIssue('uc-tsnet.exe 对应的 Go 源码指纹已过期，请先执行 stage-installer-bin.mjs 重新编译');
+      }
+      if (meta.sha256 === gotBinSha256 && meta.sourceSha256 === wantSrcSha256) {
+        ok(`uc-tsnet.exe 源码新鲜度与来源哈希一致（sha256=${gotBinSha256.slice(0, 16)}…，${meta.goVersion || 'go'}）`);
+      }
+    }
+    // 校验 -trimpath 生效：二进制中不应出现作者机器路径
+    const leaked = [
+      'C:' + '\\Users\\',
+      'C:' + '/Users/',
+      'D:' + '\\unified-console',
+      'D:' + '/unified-console',
+      'DSH' + '-data',
+    ].find((needle) => binBuf.includes(Buffer.from(needle, 'utf8')));
+    if (leaked) {
+      fail(`uc-tsnet.exe 二进制包含作者机器路径（${leaked}），请确认使用 -trimpath 重新编译`);
+    } else {
+      ok('uc-tsnet.exe 二进制无作者机器路径泄漏');
+    }
+  }
 
   const hasGit = actual.some((p) => p === 'git/cmd/git.exe');
   const hasGh = actual.some((p) => p === 'gh.exe');
@@ -120,6 +180,7 @@ if (!existsSync(manifestPath)) {
   const licFiles = existsSync(licDir) ? readdirSync(licDir) : [];
   if (!licFiles.some((f) => f.startsWith('git-for-windows-'))) fail('third-party-licenses/ 里没有 git-for-windows-<版本>.txt');
   if (!licFiles.some((f) => f.startsWith('github-cli-'))) fail('third-party-licenses/ 里没有 github-cli-<版本>.txt');
+  if (!licFiles.includes('tauri-plugin-single-instance-2.5.5.txt')) fail('third-party-licenses/ 里缺少 tauri-plugin-single-instance-2.5.5.txt');
 }
 
 // ── 3. 不许出现作者机器路径 ────────────────────────────────────────────────

@@ -67,7 +67,7 @@ pub fn pending(
         "SELECT i.id, i.category, i.title, COALESCE(i.summary_head,'') AS head,
                 i.importance, i.tier, i.inject_kind AS kind
          FROM items i
-         WHERE i.status != 'archived'
+         WHERE i.status = 'active'
            AND i.inject_kind != 'always'
            AND COALESCE(i.domain,'memory') = 'memory'",
     );
@@ -167,11 +167,28 @@ pub fn pending(
         if want.is_empty() {
             return json!({ "ok": false, "error": "ids 解析为空" });
         }
+        let has_scope_col: bool = db
+            .prepare("PRAGMA table_info(items)")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(1))
+                    .ok()
+                    .map(|it| it.flatten().any(|name| name == "scope"))
+            })
+            .unwrap_or(false);
+        let scope_clause = if has_scope_col {
+            " AND COALESCE(scope,'user-global') != 'agent-private'"
+        } else {
+            ""
+        };
         let placeholders = vec!["?"; want.len()].join(",");
         let sql = format!(
             "SELECT id, title, category, COALESCE(summary,'') AS summary, COALESCE(body,'') AS body,
                     COALESCE(summary_head,'') AS head, importance
-             FROM items WHERE id IN ({placeholders})"
+             FROM items
+             WHERE id IN ({placeholders})
+               AND status = 'active'
+               AND COALESCE(domain,'memory') = 'memory'{scope_clause}"
         );
         let detail: Vec<Value> = db
             .prepare(&sql)

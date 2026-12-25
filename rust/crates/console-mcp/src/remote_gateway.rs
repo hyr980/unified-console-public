@@ -40,10 +40,18 @@ use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const DEFAULT_REMOTE_MCP_PORT: u16 = 19399;
 pub const MAX_AUDIT_ENTRIES: usize = 200;
+pub const MAX_OAUTH_CLIENTS: usize = 64;
+const MAX_ACCESS_TOKENS: usize = 256;
+const MAX_REFRESH_TOKENS: usize = 256;
+const MAX_PENDING_CONSENTS: usize = 128;
+const MAX_AUTH_CODES: usize = 128;
+const DCR_WINDOW_SECS: u64 = 60;
+const DCR_MAX_PER_WINDOW: usize = 20;
+const REVOKED_TOKEN_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 pub const SCOPE_STANDARD: &str = "mcp:standard";
 pub const SCOPE_MAINT: &str = "mcp:maint";
 
@@ -70,6 +78,39 @@ pub const REMOTE_STANDARD_TOOLS: &[&str] = &[
     "office_members",
     "office_send",
     "office_tools",
+];
+
+/// Strict sub-tool allowlist for `memory_call` over the remote standard toolkit.
+/// Blocks `transcript_search`, `transcript_context`, `console_switch_session`,
+/// `episodic_draft`, `memory_budget`, `feel`, and all maintenance/garden tools.
+pub const REMOTE_MEMORY_CALL_SUBTOOLS: &[&str] = &[
+    "resume",
+    "recall",
+    "remember",
+    "schema",
+    "memory_search",
+    "memory_get",
+    "memory_write",
+    "memory_list",
+    "memory_edit",
+    "pool_search",
+    "pool_write",
+];
+
+/// Strict sub-tool allowlist for `office_call` over the remote standard toolkit.
+/// Blocks administrative/session-binding/destructive operations on office-bridge.
+pub const REMOTE_OFFICE_CALL_SUBTOOLS: &[&str] = &[
+    "send",
+    "reply",
+    "read",
+    "schema",
+    "read_messages",
+    "get_members",
+    "heartbeat",
+    "list_tasks",
+    "get_task",
+    "ack_task",
+    "update_task_status",
 ];
 
 /// Validate that a bind address is strictly loopback (`127.0.0.1` or `::1`).
@@ -158,6 +199,10 @@ impl RemoteGatewayConfig {
         Self::dir(data_root).join("tokens.json")
     }
 
+    pub fn owner_consent_key_path(data_root: &Path) -> PathBuf {
+        Self::dir(data_root).join("owner-consent.key")
+    }
+
     pub fn load_or_default(data_root: &Path) -> Self {
         let path = Self::config_path(data_root);
         let Ok(raw) = fs::read_to_string(path) else {
@@ -187,6 +232,24 @@ impl RemoteGatewayConfig {
     }
 
     pub fn effective_base_url(&self, headers: Option<&HeaderMap>) -> String {
+        self.effective_base_url_with_proxy(headers, None)
+    }
+
+    /// Resolve the canonical public origin for OAuth metadata & `WWW-Authenticate` (M13).
+    ///
+    /// Security invariants (fail-closed):
+    /// 1. Configured `public_base_url` ALWAYS wins and ignores all request headers.
+    /// 2. `X-Forwarded-Host` is trusted ONLY when accompanied by a cryptographically verified
+    ///    `X-UC-Proxy-Secret` matching the process-local shared secret configured by the supervisor
+    ///    (`CONSOLE_TRUSTED_PROXY_SECRET`), and always forces `https://`.
+    /// 3. Arbitrary `.ts.net` hosts, self-asserted proxy headers, or spoofed `Host` headers are
+    ///    NEVER trusted; without pinned `public_base_url` or verified proxy proof, returns only
+    ///    the loopback bind address.
+    pub fn effective_base_url_with_proxy(
+        &self,
+        headers: Option<&HeaderMap>,
+        trusted_proxy_secret: Option<&str>,
+    ) -> String {
         if let Some(base) = self
             .public_base_url
             .as_deref()
@@ -196,24 +259,33 @@ impl RemoteGatewayConfig {
             return base.trim_end_matches('/').to_string();
         }
         if let Some(h) = headers {
-            let fwd_host = h
-                .get("x-forwarded-host")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.split(',').next().unwrap_or("").trim())
-                .filter(|host| is_safe_host_header(host));
-            let direct_host = h
-                .get("host")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|host| is_safe_host_header(host));
-            if let Some(host) = fwd_host.or(direct_host) {
-                let proto = h
-                    .get("x-forwarded-proto")
+            if let Some(expected_secret) = trusted_proxy_secret.map(str::trim).filter(|s| !s.is_empty()) {
+                let presented_secret = h
+                    .get("x-uc-proxy-secret")
                     .and_then(|v| v.to_str().ok())
-                    .map(|s| s.split(',').next().unwrap_or("").trim())
-                    .filter(|s| *s == "https" || *s == "http")
-                    .unwrap_or(if fwd_host.is_some() { "https" } else { "http" });
-                return format!("{proto}://{host}");
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !presented_secret.is_empty() && constant_time_eq(presented_secret, expected_secret) {
+                    if let Some(host) = h
+                        .get("x-forwarded-host")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.split(',').next().unwrap_or("").trim())
+                        .filter(|host| is_safe_host_header(host))
+                    {
+                        return format!("https://{host}");
+                    }
+                }
+            }
+            // Only allow loopback Host reflection when bound on ephemeral port 0 (e.g. local tests).
+            if self.port == 0 {
+                if let Some(host) = h
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|host| is_safe_host_header(host) && is_loopback_host_header(host))
+                {
+                    return format!("http://{host}");
+                }
             }
         }
         format!("http://{}:{}", self.bind_host, self.port)
@@ -235,14 +307,41 @@ impl RemoteGatewayConfig {
     }
 }
 
+fn is_loopback_host_header(host: &str) -> bool {
+    let hostname = match host.rsplit_once(':') {
+        Some((h, _)) if !h.contains(':') => h,
+        _ => host,
+    };
+    hostname.eq_ignore_ascii_case("localhost") || hostname == "127.0.0.1"
+}
+
 fn is_safe_host_header(host: &str) -> bool {
-    !host.is_empty()
-        && !host.contains('/')
-        && !host.contains('\\')
-        && !host.contains('\r')
-        && !host.contains('\n')
-        && !host.contains(' ')
-        && !host.contains('@')
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let (hostname, port_opt) = match host.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (host, None),
+    };
+    if hostname.is_empty()
+        || hostname.starts_with('.')
+        || hostname.ends_with('.')
+        || hostname.contains("..")
+        || !hostname
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    if let Some(p) = port_opt {
+        let Ok(num) = p.parse::<u16>() else {
+            return false;
+        };
+        if num == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,17 +410,45 @@ impl TokenStore {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut store: Self = serde_json::from_str(&raw).unwrap_or_default();
+        store.prune_expired(now_ms());
+        store
+    }
+
+    pub fn prune_expired(&mut self, now: i64) {
+        self.access_tokens.retain(|t| {
+            if t.revoked {
+                t.expires_at_ms > now - REVOKED_TOKEN_RETENTION_MS
+            } else {
+                t.expires_at_ms > now
+            }
+        });
+        self.refresh_tokens.retain(|t| {
+            if t.revoked {
+                t.expires_at_ms > now - REVOKED_TOKEN_RETENTION_MS
+            } else {
+                t.expires_at_ms > now
+            }
+        });
+        // M8: Enforce bounded in-memory & persisted token counts (evict revoked/oldest first).
+        enforce_token_cap(&mut self.access_tokens, MAX_ACCESS_TOKENS);
+        enforce_token_cap(&mut self.refresh_tokens, MAX_REFRESH_TOKENS);
     }
 
     pub fn save(&self, data_root: &Path) -> Result<(), String> {
         let dir = RemoteGatewayConfig::dir(data_root);
         fs::create_dir_all(&dir).map_err(|e| format!("无法创建 remote-mcp 目录：{e}"))?;
         let path = RemoteGatewayConfig::tokens_path(data_root);
-        let json_bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp_path = dir.join(format!("tokens.json.tmp.{}", std::process::id()));
+        let mut to_save = self.clone();
+        to_save.prune_expired(now_ms());
+        let json_bytes = serde_json::to_vec_pretty(&to_save).map_err(|e| e.to_string())?;
+        let tmp_path = dir.join(format!(
+            "tokens.json.tmp.{}.{}",
+            std::process::id(),
+            random_token_hex(6)
+        ));
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -334,9 +461,162 @@ impl TokenStore {
             .map_err(|e| format!("无法写入令牌文件：{e}"))?;
         let _ = file.sync_all();
         drop(file);
-        fs::rename(&tmp_path, &path).map_err(|e| format!("无法更新令牌文件：{e}"))?;
+        if let Err(e) = fs::rename(&tmp_path, &path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("无法更新令牌文件：{e}"));
+        }
         restrict_file_permissions(&path);
         Ok(())
+    }
+}
+
+fn enforce_token_cap(list: &mut Vec<IssuedToken>, cap: usize) {
+    if list.len() <= cap {
+        return;
+    }
+    // Keep newest active tokens first; evict revoked and earliest-expiring entries first.
+    let excess = list.len() - cap;
+    let mut order: Vec<(usize, bool, i64)> = list
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (i, !t.revoked, t.expires_at_ms))
+        .collect();
+    order.sort_by_key(|&(_, active, exp)| (active, exp));
+    let mut drop_idx: Vec<usize> = order.into_iter().take(excess).map(|(i, _, _)| i).collect();
+    drop_idx.sort_unstable_by(|a, b| b.cmp(a));
+    for i in drop_idx {
+        list.remove(i);
+    }
+}
+
+/// Cross-process OS exclusive file lock for `<dataRoot>/remote-mcp/tokens.json` (M10).
+/// Lock ordering invariant: ALWAYS acquire `TokenFileLock` BEFORE `RemoteGatewayState::store`.
+pub struct TokenFileLock {
+    file: fs::File,
+}
+
+impl TokenFileLock {
+    pub fn acquire(data_root: &Path) -> Result<Self, String> {
+        let dir = RemoteGatewayConfig::dir(data_root);
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建 remote-mcp 目录：{e}"))?;
+        let lock_path = dir.join("tokens.json.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("无法打开令牌锁文件：{e}"))?;
+        restrict_file_permissions(&lock_path);
+        lock_file_exclusive(&file)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for TokenFileLock {
+    fn drop(&mut self) {
+        unlock_file_exclusive(&self.file);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: isize,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped::default();
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as isize,
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            u32::MAX,
+            u32::MAX,
+            &mut ov,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "获取 tokens.json 跨进程锁失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn unlock_file_exclusive(file: &fs::File) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: isize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn UnlockFileEx(
+            h_file: isize,
+            dw_reserved: u32,
+            n_number_of_bytes_to_unlock_low: u32,
+            n_number_of_bytes_to_unlock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut ov = Overlapped::default();
+    unsafe {
+        let _ = UnlockFileEx(file.as_raw_handle() as isize, 0, u32::MAX, u32::MAX, &mut ov);
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &fs::File) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_EX: i32 = 2;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+    if rc != 0 {
+        return Err(format!(
+            "获取 tokens.json 跨进程锁失败：{}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn unlock_file_exclusive(file: &fs::File) {
+    use std::os::unix::io::AsRawFd;
+    const LOCK_UN: i32 = 8;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    unsafe {
+        let _ = flock(file.as_raw_fd(), LOCK_UN);
     }
 }
 
@@ -444,11 +724,51 @@ fn normalize_scopes(scopes: &[String]) -> Vec<String> {
     out
 }
 
+fn load_or_create_owner_consent_code(data_root: &Path) -> String {
+    let path = RemoteGatewayConfig::owner_consent_key_path(data_root);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if trimmed.len() >= 16 && trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+            return trimmed.to_string();
+        }
+    }
+    let code = random_token_hex(16);
+    let dir = RemoteGatewayConfig::dir(data_root);
+    if fs::create_dir_all(&dir).is_ok() {
+        let tmp = dir.join(format!(
+            "owner-consent.key.tmp.{}.{}",
+            std::process::id(),
+            random_token_hex(4)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&tmp) {
+            if f.write_all(code.as_bytes()).is_ok() {
+                let _ = f.sync_all();
+                drop(f);
+                if fs::rename(&tmp, &path).is_ok() {
+                    restrict_file_permissions(&path);
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+    code
+}
+
 #[derive(Clone)]
 pub struct RemoteGatewayState {
     standard_server: McpServer,
     maint_server: McpServer,
     data_root: PathBuf,
+    owner_consent_code: Arc<String>,
+    trusted_proxy_secret: Arc<Option<String>>,
     config: Arc<Mutex<RemoteGatewayConfig>>,
     store: Arc<Mutex<TokenStore>>,
     config_stamp: Arc<Mutex<Option<FileStamp>>>,
@@ -456,6 +776,7 @@ pub struct RemoteGatewayState {
     ephemeral_bearers: Arc<Mutex<Vec<EphemeralBearer>>>,
     pending_consents: Arc<Mutex<HashMap<String, ConsentPending>>>,
     auth_codes: Arc<Mutex<HashMap<String, AuthCodeEntry>>>,
+    dcr_timestamps: Arc<Mutex<VecDeque<Instant>>>,
     audit_log: Arc<Mutex<VecDeque<AuditEntry>>>,
 }
 
@@ -517,11 +838,20 @@ impl RemoteGatewayState {
         let store = TokenStore::load(&data_root);
         let cfg_stamp = read_file_stamp(&RemoteGatewayConfig::config_path(&data_root));
         let tok_stamp = read_file_stamp(&RemoteGatewayConfig::tokens_path(&data_root));
+        let owner_consent_code = Arc::new(load_or_create_owner_consent_code(&data_root));
+        let trusted_proxy_secret = Arc::new(
+            std::env::var("CONSOLE_TRUSTED_PROXY_SECRET")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
 
         Self {
             standard_server,
             maint_server,
             data_root,
+            owner_consent_code,
+            trusted_proxy_secret,
             config: Arc::new(Mutex::new(config)),
             store: Arc::new(Mutex::new(store)),
             config_stamp: Arc::new(Mutex::new(cfg_stamp)),
@@ -529,55 +859,128 @@ impl RemoteGatewayState {
             ephemeral_bearers: Arc::new(Mutex::new(Vec::new())),
             pending_consents: Arc::new(Mutex::new(HashMap::new())),
             auth_codes: Arc::new(Mutex::new(HashMap::new())),
+            dcr_timestamps: Arc::new(Mutex::new(VecDeque::new())),
             audit_log: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES))),
         }
     }
 
+    /// Local-only owner approval code persisted under `<dataRoot>/remote-mcp/owner-consent.key`.
+    /// Required on `POST /oauth/authorize/decision` so remote visitors cannot self-approve OAuth.
+    pub fn owner_consent_code(&self) -> &str {
+        &self.owner_consent_code
+    }
+
+    /// Bind an explicit process-local shared secret used to verify `X-UC-Proxy-Secret` from `uc-tsnet` (M13).
+    pub fn with_trusted_proxy_secret(mut self, secret: Option<String>) -> Self {
+        self.trusted_proxy_secret = Arc::new(
+            secret
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+        self
+    }
+
+    pub fn effective_base_url(&self, headers: Option<&HeaderMap>) -> String {
+        self.config()
+            .effective_base_url_with_proxy(headers, self.trusted_proxy_secret.as_deref())
+    }
+
+    /// Explicitly authorize a registered OAuth client ID for `mcp:maint` scope.
+    pub fn allow_maint_client_id(&self, client_id: impl Into<String>) {
+        let cid = client_id.into();
+        if cid.trim().is_empty() {
+            return;
+        }
+        let mut cfg = self.config.lock().unwrap();
+        if !cfg.allowed_maint_client_ids.iter().any(|c| c == &cid) {
+            cfg.allowed_maint_client_ids.push(cid);
+        }
+    }
+
     /// Reload `config.json` and `tokens.json` if modified externally (e.g. via desktop UI).
-    /// When files do not exist on disk (pure in-memory tests), keeps existing in-memory state.
+    /// When a previously observed file is removed on disk, resets to safe defaults instead of
+    /// retaining stale credentials/config.
     pub fn sync_from_disk_if_changed(&self) {
         let cfg_path = RemoteGatewayConfig::config_path(&self.data_root);
-        if let Some(stamp) = read_file_stamp(&cfg_path) {
+        let cfg_stamp_now = read_file_stamp(&cfg_path);
+        {
             let mut last = self.config_stamp.lock().unwrap();
-            if *last != Some(stamp) {
-                if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                    if let Ok(mut disk_cfg) = serde_json::from_str::<RemoteGatewayConfig>(&raw) {
-                        let mut cur = self.config.lock().unwrap();
-                        // Preserve active runtime bind host/port when disk omits them.
-                        if disk_cfg.port == 0 {
-                            disk_cfg.port = cur.port;
+            match cfg_stamp_now {
+                Some(stamp) if *last != Some(stamp) => {
+                    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+                        if let Ok(mut disk_cfg) = serde_json::from_str::<RemoteGatewayConfig>(&raw) {
+                            let mut cur = self.config.lock().unwrap();
+                            if disk_cfg.port == 0 {
+                                disk_cfg.port = cur.port;
+                            }
+                            if disk_cfg
+                                .bind_host
+                                .parse::<IpAddr>()
+                                .map(|ip| !ip.is_loopback())
+                                .unwrap_or(true)
+                            {
+                                disk_cfg.bind_host = cur.bind_host.clone();
+                            }
+                            *cur = disk_cfg;
+                            *last = Some(stamp);
                         }
-                        if disk_cfg
-                            .bind_host
-                            .parse::<IpAddr>()
-                            .map(|ip| !ip.is_loopback())
-                            .unwrap_or(true)
-                        {
-                            disk_cfg.bind_host = cur.bind_host.clone();
-                        }
-                        *cur = disk_cfg;
-                        *last = Some(stamp);
                     }
                 }
+                None if last.is_some() => {
+                    let mut cur = self.config.lock().unwrap();
+                    let keep_host = cur.bind_host.clone();
+                    let keep_port = cur.port;
+                    *cur = RemoteGatewayConfig {
+                        bind_host: keep_host,
+                        port: keep_port,
+                        ..RemoteGatewayConfig::default()
+                    };
+                    *last = None;
+                }
+                _ => {}
             }
         }
 
         let tok_path = RemoteGatewayConfig::tokens_path(&self.data_root);
-        if let Some(stamp) = read_file_stamp(&tok_path) {
+        let tok_stamp_now = read_file_stamp(&tok_path);
+        {
             let mut last = self.tokens_stamp.lock().unwrap();
-            if *last != Some(stamp) {
-                let disk_store = TokenStore::load(&self.data_root);
-                *self.store.lock().unwrap() = disk_store;
-                *last = Some(stamp);
+            match tok_stamp_now {
+                Some(stamp) if *last != Some(stamp) => {
+                    let disk_store = TokenStore::load(&self.data_root);
+                    *self.store.lock().unwrap() = disk_store;
+                    *last = Some(stamp);
+                }
+                None if last.is_some() => {
+                    *self.store.lock().unwrap() = TokenStore::default();
+                    *last = None;
+                }
+                _ => {}
             }
         }
     }
 
-    fn save_store_and_stamp(&self, store: &TokenStore) -> Result<(), String> {
-        store.save(&self.data_root)?;
+    /// Execute a cross-process locked read-modify-write transaction on `tokens.json` (M10).
+    /// Lock order: `TokenFileLock` (OS) -> `self.store` (in-process) -> `self.tokens_stamp`.
+    fn mutate_token_store<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&mut TokenStore) -> Result<(T, bool), String>,
+    {
+        let _file_lock = TokenFileLock::acquire(&self.data_root)?;
         let tok_path = RemoteGatewayConfig::tokens_path(&self.data_root);
-        *self.tokens_stamp.lock().unwrap() = read_file_stamp(&tok_path);
-        Ok(())
+        let mut store = self.store.lock().unwrap();
+        if tok_path.is_file() {
+            *store = TokenStore::load(&self.data_root);
+        } else {
+            store.prune_expired(now_ms());
+        }
+        let (out, dirty) = f(&mut store)?;
+        if dirty {
+            store.prune_expired(now_ms());
+            store.save(&self.data_root)?;
+            *self.tokens_stamp.lock().unwrap() = read_file_stamp(&tok_path);
+        }
+        Ok(out)
     }
 
     pub fn config(&self) -> RemoteGatewayConfig {
@@ -667,7 +1070,6 @@ impl RemoteGatewayState {
                 return Err("未启用维护工具包或未配置有效维护者专用身份/凭据，拒绝签发维护令牌".into());
             }
         }
-        self.sync_from_disk_if_changed();
         let id = format!("bt_{}", random_token_hex(6));
         let raw_token = format!("ucm_{}", random_token_hex(32));
         let entry = BearerTokenEntry {
@@ -678,71 +1080,79 @@ impl RemoteGatewayState {
             created_at_ms: now_ms(),
             revoked_at_ms: None,
         };
-        let mut store = self.store.lock().unwrap();
-        store.bearer_tokens.push(entry);
-        self.save_store_and_stamp(&store)?;
+        self.mutate_token_store(|store| {
+            store.bearer_tokens.push(entry);
+            Ok(((), true))
+        })?;
         Ok((id, raw_token))
     }
 
     /// Revoke an existing static Bearer token by ID.
     pub fn revoke_bearer_token(&self, id: &str) -> Result<bool, String> {
-        self.sync_from_disk_if_changed();
-        let mut store = self.store.lock().unwrap();
-        let mut found = false;
-        for entry in &mut store.bearer_tokens {
-            if entry.id == id && entry.revoked_at_ms.is_none() {
-                entry.revoked_at_ms = Some(now_ms());
-                found = true;
+        self.mutate_token_store(|store| {
+            let mut found = false;
+            for entry in &mut store.bearer_tokens {
+                if entry.id == id && entry.revoked_at_ms.is_none() {
+                    entry.revoked_at_ms = Some(now_ms());
+                    found = true;
+                }
             }
-        }
-        if found {
-            self.save_store_and_stamp(&store)?;
-        }
-        Ok(found)
+            Ok((found, found))
+        })
     }
 
     /// Revoke all OAuth access & refresh tokens issued to a given `client_id`.
     pub fn revoke_oauth_client_tokens(&self, client_id: &str) -> Result<usize, String> {
-        self.sync_from_disk_if_changed();
-        let mut store = self.store.lock().unwrap();
-        let mut count = 0usize;
-        for t in &mut store.access_tokens {
-            if t.client_id == client_id && !t.revoked {
-                t.revoked = true;
-                count += 1;
+        self.mutate_token_store(|store| {
+            let mut count = 0usize;
+            for t in &mut store.access_tokens {
+                if t.client_id == client_id && !t.revoked {
+                    t.revoked = true;
+                    count += 1;
+                }
             }
-        }
-        for t in &mut store.refresh_tokens {
-            if t.client_id == client_id && !t.revoked {
-                t.revoked = true;
-                count += 1;
+            for t in &mut store.refresh_tokens {
+                if t.client_id == client_id && !t.revoked {
+                    t.revoked = true;
+                    count += 1;
+                }
             }
-        }
-        if count > 0 {
-            self.save_store_and_stamp(&store)?;
-        }
-        Ok(count)
+            Ok((count, count > 0))
+        })
     }
 
-    /// Rotate an existing static Bearer token: revokes the old one and mints a replacement with the same label & scopes.
+    /// Rotate an existing static Bearer token atomically under `TokenFileLock`:
+    /// revokes the old token and mints a replacement with the same label & scopes.
     pub fn rotate_bearer_token(&self, id: &str) -> Result<(String, String), String> {
-        self.sync_from_disk_if_changed();
-        let (label, scopes) = {
-            let mut store = self.store.lock().unwrap();
+        let cfg = self.config();
+        let maint_ready = self.has_valid_maint_identity();
+        self.mutate_token_store(|store| {
             let Some(entry) = store.bearer_tokens.iter_mut().find(|e| e.id == id) else {
                 return Err(format!("未找到令牌 `{id}`"));
             };
-            entry.revoked_at_ms = Some(now_ms());
             let label = entry.label.clone();
             let scopes = if entry.scopes.is_empty() {
                 default_standard_scopes()
             } else {
                 entry.scopes.clone()
             };
-            self.save_store_and_stamp(&store)?;
-            (label, scopes)
-        };
-        self.generate_bearer_token_with_scopes(label, scopes)
+            if scopes.iter().any(|s| s == SCOPE_MAINT) && (!cfg.enable_maint_toolkit || !maint_ready)
+            {
+                return Err("未启用维护工具包或未配置有效维护者专用身份/凭据，拒绝轮换为维护令牌".into());
+            }
+            entry.revoked_at_ms = Some(now_ms());
+            let new_id = format!("bt_{}", random_token_hex(6));
+            let raw_token = format!("ucm_{}", random_token_hex(32));
+            store.bearer_tokens.push(BearerTokenEntry {
+                id: new_id.clone(),
+                label,
+                token_hash: sha256_hex(raw_token.as_bytes()),
+                scopes,
+                created_at_ms: now_ms(),
+                revoked_at_ms: None,
+            });
+            Ok(((new_id, raw_token), true))
+        })
     }
 
     pub fn list_bearer_tokens(&self) -> Vec<BearerTokenSummary> {
@@ -851,14 +1261,33 @@ impl RemoteGatewayState {
         if !cfg.enable_maint_toolkit || !self.has_valid_maint_identity() {
             return false;
         }
+        // Fail closed: maintenance OAuth clients MUST be explicitly allowlisted.
         if cfg.allowed_maint_client_ids.is_empty() {
-            return true;
+            return false;
         }
         cfg.allowed_maint_client_ids.iter().any(|id| id == client_id)
     }
 
+    fn check_dcr_rate_limit(&self) -> bool {
+        let now = Instant::now();
+        let window = Duration::from_secs(DCR_WINDOW_SECS);
+        let mut times = self.dcr_timestamps.lock().unwrap();
+        while let Some(&front) = times.front() {
+            if now.duration_since(front) > window {
+                times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if times.len() >= DCR_MAX_PER_WINDOW {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
     fn unauthorized_response(&self, headers: &HeaderMap, message: &str) -> Response {
-        let base = self.config().effective_base_url(Some(headers));
+        let base = self.effective_base_url(Some(headers));
         let challenge = format!(
             "Bearer realm=\"uc-remote-mcp\", resource_metadata=\"{base}/.well-known/oauth-protected-resource\""
         );
@@ -998,6 +1427,41 @@ impl RemoteGatewayState {
                     && auth.allow_standard
                     && REMOTE_STANDARD_TOOLS.contains(&name)
                 {
+                    if name == "memory_call" {
+                        let sub = params
+                            .get("arguments")
+                            .and_then(|a| a.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !REMOTE_MEMORY_CALL_SUBTOOLS.contains(&sub) {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": format!("远程标准工具包不允许 memory_call 子工具：{sub}")
+                                }
+                            }));
+                        }
+                    } else if name == "office_call" {
+                        let sub = params
+                            .get("arguments")
+                            .and_then(|a| a.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !REMOTE_OFFICE_CALL_SUBTOOLS.contains(&sub) {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32602,
+                                    "message": format!("远程标准工具包不允许 office_call 子工具：{sub}")
+                                }
+                            }));
+                        }
+                    }
                     return self.standard_server.handle_rpc(msg).await;
                 }
                 Some(json!({
@@ -1064,17 +1528,10 @@ pub async fn serve_remote_gateway(
 
 async fn handle_healthz(State(state): State<RemoteGatewayState>) -> impl IntoResponse {
     let cfg = state.config();
-    let maint_ready = state.has_valid_maint_identity();
     Json(json!({
         "ok": true,
         "service": "console-mcp-gateway",
-        "version": SERVER_VERSION,
         "enabled": cfg.enabled,
-        "standardToolkit": cfg.enable_standard_toolkit,
-        "maintToolkit": cfg.enable_maint_toolkit,
-        "maintAuthorized": maint_ready,
-        "standardAgentId": state.standard_agent_id(),
-        "maintAgentId": if maint_ready { Value::String(state.maint_agent_id().to_string()) } else { Value::Null },
     }))
 }
 
@@ -1083,7 +1540,7 @@ async fn handle_protected_resource_metadata(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let cfg = state.config();
-    let base = cfg.effective_base_url(Some(&headers));
+    let base = state.effective_base_url(Some(&headers));
     let scopes = cfg.supported_scopes_with_maint_ready(state.has_valid_maint_identity());
     Json(json!({
         "resource": format!("{base}/mcp"),
@@ -1098,7 +1555,7 @@ async fn handle_auth_server_metadata(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let cfg = state.config();
-    let base = cfg.effective_base_url(Some(&headers));
+    let base = state.effective_base_url(Some(&headers));
     let scopes = cfg.supported_scopes_with_maint_ready(state.has_valid_maint_identity());
     Json(json!({
         "issuer": base,
@@ -1132,18 +1589,24 @@ async fn handle_oauth_register(
         )
             .into_response();
     }
+    if !state.check_dcr_rate_limit() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate_limited", "error_description": "客户端注册过于频繁，请稍后重试" })),
+        )
+            .into_response();
+    }
     if req.redirect_uris.is_empty() || !req.redirect_uris.iter().all(|u| is_valid_redirect_uri(u)) {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "error": "invalid_redirect_uri",
-                "error_description": "redirect_uris 必须是非空数组且仅允许 https 或 localhost/127.0.0.1"
+                "error_description": "redirect_uris 必须是非空数组且仅允许合法 https 或 localhost/127.0.0.1 URL（禁止片段、凭据或路径穿越）"
             })),
         )
             .into_response();
     }
 
-    state.sync_from_disk_if_changed();
     let client_id = format!("uc_client_{}", random_token_hex(12));
     let client_name = if req.client_name.trim().is_empty() {
         "Remote MCP Client".to_string()
@@ -1157,16 +1620,32 @@ async fn handle_oauth_register(
         redirect_uris: req.redirect_uris.clone(),
         created_at_ms,
     };
-    {
-        let mut store = state.store.lock().unwrap();
+    let reg_res = state.mutate_token_store(|store| {
+        if store.oauth_clients.len() >= MAX_OAUTH_CLIENTS {
+            return Ok((false, false));
+        }
         store.oauth_clients.push(client);
-        if let Err(e) = state.save_store_and_stamp(&store) {
+        Ok((true, true))
+    });
+    match reg_res {
+        Ok(false) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": "too_many_clients",
+                    "error_description": "已注册 OAuth 客户端数量达到上限，请先清理旧客户端"
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "server_error", "error_description": e })),
             )
                 .into_response();
         }
+        Ok(true) => {}
     }
 
     (
@@ -1266,7 +1745,17 @@ async fn handle_oauth_authorize_get(
     let nonce = random_token_hex(16);
     {
         let mut pending = state.pending_consents.lock().unwrap();
-        pending.retain(|_, v| v.expires_at_ms > now_ms());
+        let now = now_ms();
+        pending.retain(|_, v| v.expires_at_ms > now);
+        if pending.len() >= MAX_PENDING_CONSENTS {
+            if let Some(oldest_key) = pending
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                pending.remove(&oldest_key);
+            }
+        }
         pending.insert(
             nonce.clone(),
             ConsentPending {
@@ -1276,7 +1765,7 @@ async fn handle_oauth_authorize_get(
                 requested_standard: requested_standard && cfg.enable_standard_toolkit,
                 requested_maint,
                 code_challenge: q.code_challenge.trim().to_string(),
-                expires_at_ms: now_ms() + AUTH_CODE_TTL_MS,
+                expires_at_ms: now + AUTH_CODE_TTL_MS,
             },
         );
     }
@@ -1302,7 +1791,7 @@ async fn handle_oauth_authorize_get(
         r#"<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>授权 UC 远程 MCP</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:480px;margin:60px auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px}}button{{padding:8px 16px;margin-right:8px;cursor:pointer}}</style>
+<style>body{{font-family:system-ui,sans-serif;max-width:480px;margin:60px auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px}}button{{padding:8px 16px;margin-right:8px;cursor:pointer}}input[type=password]{{width:100%;box-sizing:border-box;padding:8px 10px;margin:8px 0 14px;border:1px solid #cbd5e1;border-radius:6px}}</style>
 </head>
 <body>
   <h2>授权连接 UC 远程 MCP</h2>
@@ -1310,6 +1799,8 @@ async fn handle_oauth_authorize_get(
   <p>请求权限：<code>{safe_scope}</code></p>
   <form method="post" action="/oauth/authorize/decision">
     <input type="hidden" name="nonce" value="{safe_nonce}" />
+    <label for="owner_code">本机审批码（查看本机 <code>remote-mcp/owner-consent.key</code>）：</label>
+    <input id="owner_code" type="password" name="owner_code" autocomplete="off" required />
     {maint_checkbox}
     <button type="submit" name="decision" value="approve">允许连接</button>
     <button type="submit" name="decision" value="deny">拒绝</button>
@@ -1317,7 +1808,20 @@ async fn handle_oauth_authorize_get(
 </body>
 </html>"#
     );
-    Html(html).into_response()
+    let mut resp = Html(html).into_response();
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 async fn handle_oauth_authorize_decision(
@@ -1327,6 +1831,7 @@ async fn handle_oauth_authorize_decision(
     let params = parse_kv_body(&body);
     let nonce = params.get("nonce").map(String::as_str).unwrap_or("");
     let decision = params.get("decision").map(String::as_str).unwrap_or("deny");
+    let owner_code = params.get("owner_code").map(String::as_str).unwrap_or("").trim();
     let approve_maint = params
         .get("approve_maint")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
@@ -1352,6 +1857,15 @@ async fn handle_oauth_authorize_decision(
         return Redirect::to(&loc).into_response();
     }
 
+    // H1: Require local owner approval code so remote visitors over Funnel cannot self-approve.
+    if owner_code.is_empty() || !constant_time_eq(owner_code, state.owner_consent_code()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "owner_approval_required: invalid or missing local owner consent code",
+        )
+            .into_response();
+    }
+
     let mut granted = Vec::new();
     if entry.requested_standard {
         granted.push(SCOPE_STANDARD);
@@ -1371,7 +1885,17 @@ async fn handle_oauth_authorize_decision(
     let code = format!("uc_code_{}", random_token_hex(24));
     {
         let mut codes = state.auth_codes.lock().unwrap();
-        codes.retain(|_, v| v.expires_at_ms > now_ms());
+        let now = now_ms();
+        codes.retain(|_, v| v.expires_at_ms > now);
+        if codes.len() >= MAX_AUTH_CODES {
+            if let Some(oldest_key) = codes
+                .iter()
+                .min_by_key(|(_, v)| v.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                codes.remove(&oldest_key);
+            }
+        }
         codes.insert(
             code.clone(),
             AuthCodeEntry {
@@ -1379,7 +1903,7 @@ async fn handle_oauth_authorize_decision(
                 redirect_uri: entry.redirect_uri.clone(),
                 scope: granted_scope,
                 code_challenge: entry.code_challenge,
-                expires_at_ms: now_ms() + AUTH_CODE_TTL_MS,
+                expires_at_ms: now + AUTH_CODE_TTL_MS,
             },
         );
     }
@@ -1411,8 +1935,16 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
         "authorization_code" => {
             let code = params.get("code").map(String::as_str).unwrap_or("");
             let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
-            let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+            let client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
             let code_verifier = params.get("code_verifier").map(String::as_str).unwrap_or("");
+
+            if client_id.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_request", "error_description": "缺少 client_id" })),
+                )
+                    .into_response();
+            }
 
             let auth_entry = {
                 let mut codes = state.auth_codes.lock().unwrap();
@@ -1427,92 +1959,156 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
             };
             if entry.expires_at_ms <= now
                 || entry.redirect_uri != redirect_uri
-                || (!client_id.is_empty() && entry.client_id != client_id)
+                || entry.client_id != client_id
                 || !verify_pkce_s256(code_verifier, &entry.code_challenge)
             {
                 return (
                     StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "invalid_grant", "error_description": "授权码校验或 PKCE S256 验证失败" })),
+                    Json(json!({ "error": "invalid_grant", "error_description": "授权码校验、client_id 或 PKCE S256 验证失败" })),
                 )
                     .into_response();
             }
 
-            state.sync_from_disk_if_changed();
             let access_token = format!("uc_at_{}", random_token_hex(32));
             let refresh_token = format!("uc_rt_{}", random_token_hex(32));
-            {
-                let mut store = state.store.lock().unwrap();
+            let at_hash = sha256_hex(access_token.as_bytes());
+            let rt_hash = sha256_hex(refresh_token.as_bytes());
+            let scope_out = entry.scope.clone();
+            let cid = entry.client_id;
+            if let Err(e) = state.mutate_token_store(|store| {
                 store.access_tokens.push(IssuedToken {
-                    token_hash: sha256_hex(access_token.as_bytes()),
-                    client_id: entry.client_id.clone(),
-                    scope: entry.scope.clone(),
+                    token_hash: at_hash,
+                    client_id: cid.clone(),
+                    scope: scope_out.clone(),
                     expires_at_ms: now + ACCESS_TOKEN_TTL_MS,
                     revoked: false,
                 });
                 store.refresh_tokens.push(IssuedToken {
-                    token_hash: sha256_hex(refresh_token.as_bytes()),
-                    client_id: entry.client_id,
-                    scope: entry.scope.clone(),
+                    token_hash: rt_hash,
+                    client_id: cid,
+                    scope: scope_out.clone(),
                     expires_at_ms: now + REFRESH_TOKEN_TTL_MS,
                     revoked: false,
                 });
-                if let Err(e) = state.save_store_and_stamp(&store) {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": "server_error", "error_description": e })),
-                    )
-                        .into_response();
-                }
+                Ok(((), true))
+            }) {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "server_error", "error_description": e })),
+                )
+                    .into_response();
             }
 
-            Json(json!({
+            let mut resp = Json(json!({
                 "access_token": access_token,
                 "token_type": "Bearer",
                 "expires_in": ACCESS_TOKEN_TTL_MS / 1000,
                 "refresh_token": refresh_token,
-                "scope": entry.scope,
+                "scope": scope_out,
             }))
-            .into_response()
+            .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            resp
         }
         "refresh_token" => {
             let rt = params.get("refresh_token").map(String::as_str).unwrap_or("");
-            let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
+            let client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
             let requested_scope = params.get("scope").map(String::as_str).unwrap_or("");
+            if rt.is_empty() || client_id.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_request", "error_description": "refresh_token 与 client_id 均不可为空" })),
+                )
+                    .into_response();
+            }
             let rt_hash = sha256_hex(rt.as_bytes());
 
-            state.sync_from_disk_if_changed();
-            let (new_at, new_rt, scope) = {
-                let mut store = state.store.lock().unwrap();
-                let Some(idx) = store.refresh_tokens.iter().position(|t| {
-                    !t.revoked
-                        && t.expires_at_ms > now
-                        && constant_time_eq(&t.token_hash, &rt_hash)
-                        && (client_id.is_empty() || t.client_id == client_id)
-                }) else {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "invalid_grant", "error_description": "refresh_token 无效或已过期" })),
-                    )
-                        .into_response();
+            enum RefreshOutcome {
+                Issued(String, String, String),
+                InvalidGrant(&'static str),
+                InvalidScope(&'static str),
+                AccessDenied(&'static str),
+            }
+
+            let cfg = state.config();
+            let outcome = state.mutate_token_store(|store| {
+                let Some(idx) = store
+                    .refresh_tokens
+                    .iter()
+                    .position(|t| constant_time_eq(&t.token_hash, &rt_hash))
+                else {
+                    return Ok((RefreshOutcome::InvalidGrant("refresh_token 无效或已过期"), false));
                 };
+
+                // Detect reuse of an already-revoked refresh token and revoke all tokens for that client.
+                if store.refresh_tokens[idx].revoked {
+                    let compromised_cid = store.refresh_tokens[idx].client_id.clone();
+                    for t in &mut store.access_tokens {
+                        if t.client_id == compromised_cid {
+                            t.revoked = true;
+                        }
+                    }
+                    for t in &mut store.refresh_tokens {
+                        if t.client_id == compromised_cid {
+                            t.revoked = true;
+                        }
+                    }
+                    return Ok((
+                        RefreshOutcome::InvalidGrant("检测到 refresh_token 重复使用，已吊销该客户端全部令牌"),
+                        true,
+                    ));
+                }
+
+                if store.refresh_tokens[idx].expires_at_ms <= now
+                    || store.refresh_tokens[idx].client_id != client_id
+                {
+                    return Ok((RefreshOutcome::InvalidGrant("refresh_token 无效、已过期或 client_id 不匹配"), false));
+                }
+
+                let cid = store.refresh_tokens[idx].client_id.clone();
+                // Re-verify client registration & allowlist on every refresh.
+                if !store.oauth_clients.iter().any(|c| c.client_id == cid)
+                    || !state.is_client_allowed(&cid)
+                {
+                    return Ok((
+                        RefreshOutcome::AccessDenied("客户端已被移除或不在允许列表中"),
+                        false,
+                    ));
+                }
+
                 let orig_scopes = normalize_scopes(&[store.refresh_tokens[idx].scope.clone()]);
                 let next_scopes = if requested_scope.trim().is_empty() {
                     orig_scopes.clone()
                 } else {
                     let req = normalize_scopes(&[requested_scope.to_string()]);
-                    // Refresh may only narrow scope, never escalate beyond originally granted scopes.
                     if req.is_empty() || req.iter().any(|s| !orig_scopes.contains(s)) {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({ "error": "invalid_scope", "error_description": "刷新令牌不可超出原授权范围" })),
-                        )
-                            .into_response();
+                        return Ok((
+                            RefreshOutcome::InvalidScope("刷新令牌不可超出原授权范围"),
+                            false,
+                        ));
                     }
                     req
                 };
 
+                let wants_maint = next_scopes.iter().any(|s| s == SCOPE_MAINT);
+                let wants_std = next_scopes.iter().any(|s| s == SCOPE_STANDARD);
+                if wants_maint && !state.is_maint_client_allowed(&cid) {
+                    return Ok((
+                        RefreshOutcome::AccessDenied("维护权限已关闭或当前客户端不再具备维护白名单资格"),
+                        false,
+                    ));
+                }
+                if wants_std && !wants_maint && !cfg.enable_standard_toolkit {
+                    return Ok((
+                        RefreshOutcome::AccessDenied("标准工具包已关闭"),
+                        false,
+                    ));
+                }
+
                 store.refresh_tokens[idx].revoked = true;
-                let cid = store.refresh_tokens[idx].client_id.clone();
                 let scope = next_scopes.join(" ");
                 let new_at = format!("uc_at_{}", random_token_hex(32));
                 let new_rt = format!("uc_rt_{}", random_token_hex(32));
@@ -1530,24 +2126,54 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
                     expires_at_ms: now + REFRESH_TOKEN_TTL_MS,
                     revoked: false,
                 });
-                if let Err(e) = state.save_store_and_stamp(&store) {
+                Ok((RefreshOutcome::Issued(new_at, new_rt, scope), true))
+            });
+
+            let (new_at, new_rt, scope) = match outcome {
+                Ok(RefreshOutcome::Issued(a, r, s)) => (a, r, s),
+                Ok(RefreshOutcome::InvalidGrant(msg)) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid_grant", "error_description": msg })),
+                    )
+                        .into_response();
+                }
+                Ok(RefreshOutcome::InvalidScope(msg)) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "invalid_scope", "error_description": msg })),
+                    )
+                        .into_response();
+                }
+                Ok(RefreshOutcome::AccessDenied(msg)) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "access_denied", "error_description": msg })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(json!({ "error": "server_error", "error_description": e })),
                     )
                         .into_response();
                 }
-                (new_at, new_rt, scope)
             };
 
-            Json(json!({
+            let mut resp = Json(json!({
                 "access_token": new_at,
                 "token_type": "Bearer",
                 "expires_in": ACCESS_TOKEN_TTL_MS / 1000,
                 "refresh_token": new_rt,
                 "scope": scope,
             }))
-            .into_response()
+            .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+            resp
         }
         _ => (
             StatusCode::BAD_REQUEST,
@@ -1706,11 +2332,36 @@ fn verify_pkce_s256(verifier: &str, challenge: &str) -> bool {
 
 fn is_valid_redirect_uri(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.starts_with("https://")
-        || trimmed.starts_with("http://127.0.0.1:")
-        || trimmed.starts_with("http://127.0.0.1/")
-        || trimmed.starts_with("http://localhost:")
-        || trimmed.starts_with("http://localhost/")
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('#')
+        || trimmed.contains('\\')
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+    {
+        return false;
+    }
+    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path_and_query = &rest[authority_end..];
+    if authority.is_empty() || authority.contains('@') || !is_safe_host_header(authority) {
+        return false;
+    }
+    let host_only = authority.split(':').next().unwrap_or("");
+    if !is_https && host_only != "127.0.0.1" && host_only != "localhost" {
+        return false;
+    }
+    let path_only = path_and_query.split('?').next().unwrap_or("");
+    if path_only.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    true
 }
 
 fn parse_kv_body(body: &[u8]) -> HashMap<String, String> {
@@ -1754,7 +2405,146 @@ fn restrict_file_permissions(path: &Path) {
             let _ = fs::set_permissions(path, perms);
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        restrict_windows_dacl_owner_only(path);
+    }
     let _ = path;
+}
+
+/// Apply a protected Windows DACL (`D:P(A;;FA;;;<current_user_sid>)(A;;FA;;;SY)`) to sensitive
+/// credential files so other local users on the host cannot read `tokens.json` / `owner-consent.key`.
+#[cfg(target_os = "windows")]
+fn restrict_windows_dacl_owner_only(path: &Path) {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h: isize) -> i32;
+        fn LocalFree(h: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, out_str: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl: *const u16,
+            rev: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            obj_name: *mut u16,
+            obj_type: u32,
+            sec_info: u32,
+            owner: *mut c_void,
+            group: *mut c_void,
+            dacl: *mut c_void,
+            sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    unsafe {
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(token, TOKEN_USER_CLASS, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 {
+            return;
+        }
+        let user_sid = (*(buf.as_ptr() as *const SidAndAttributes)).sid;
+        let mut sid_wptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user_sid, &mut sid_wptr) == 0 || sid_wptr.is_null() {
+            return;
+        }
+        let mut sid_len = 0usize;
+        while *sid_wptr.add(sid_len) != 0 {
+            sid_len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wptr, sid_len));
+        let _ = LocalFree(sid_wptr.cast());
+
+        let sddl = format!("D:P(A;;FA;;;{sid_str})(A;;FA;;;SY)");
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) == 0
+            || sd.is_null()
+        {
+            return;
+        }
+        let mut dacl_present: i32 = 0;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        if GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) != 0
+            && dacl_present != 0
+            && !dacl.is_null()
+        {
+            let mut path_w: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = SetNamedSecurityInfoW(
+                path_w.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            );
+        }
+        let _ = LocalFree(sd);
+    }
 }
 
 /// SHA-256 (FIPS 180-4) — self-contained to avoid adding `sha2` to `rust/Cargo.lock`.

@@ -2,6 +2,17 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="0.3.1"></a>
+
+## 0.3.1 · 2026-12-26
+
+详见 [0.3.1 更新说明](release-notes-0.3.1.md)。
+
+- 远程 MCP 与 OAuth 2.1 全链路安全加固：本机审批码、维护白名单 fail-closed、子工具白名单、刷新客户端绑定与重放吊销、跨进程 `tokens.json` OS 文件锁与 Windows DACL、严格代理来源绑定（仅向受管标准网关精确回环目标注入证明头，控制端确认失败时拒绝替换或强制隔离隧道）。
+- 隧道与桌面生命周期加固：`uc-tsnet` 同 `state-dir` OS 排他锁、原子热重载与串行化、控制令牌环境变量化与空令牌 fail-closed；Windows Job Object 返回值强校验与失败回滚、统一异步退出清理、异步脱敏有界 `stderr` 消费；移除 `script-src 'unsafe-inline'`、Windows 原生 `ICoreWebView2` 前进/后退与原生 `SourceChanged`/`HistoryChanged` 地址栏实时同步（真实区分 `http`/`about`/`non_http`/`unknown` 源状态、不留存旧 HTTP 来源、外部打开仅用已提交 HTTP(S) 网址）、浏览器历史全链路串行锁与防复活代际。
+- 静态记忆、宿主与用量收口：解除静态维护硬编码维护者、补齐 `/pending` 过滤与重分类任务锁（保持零改表结构）；Antigravity/Codex 子代理过滤补 `SQLITE_BUSY` 未知态安全不注入与 DSH 完整钩子覆盖；用量与上下文接口补写鉴权、并发锁、7 天严格剪裁、512 上限与真日历日期校验。
+- 许可与构建门槛：补齐 `tauri-plugin-single-instance 2.5.5` 随包许可与 `NOTICE.md`，修正 `0.3.0` 发布说明断链，打包脚本强制源码新鲜编译与源码指纹校验。
+
 <a id="0.3.0"></a>
 
 ## 0.3.0 · 2026-12-25

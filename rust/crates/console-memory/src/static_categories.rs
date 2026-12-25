@@ -136,7 +136,7 @@ pub fn register(
     actor: &str,
     now: i64,
 ) -> Result<Value, CategoryError> {
-    if actor != "dot" {
+    if actor.trim().is_empty() || !console_shared::identity::is_valid_agent_id(actor.trim()) {
         return Err(error(403, "maintenance-auth-required", "维护接口未获授权"));
     }
     let req: RegisterRequest = parse(body)?;
@@ -204,7 +204,7 @@ pub fn reclassify(
     actor: &str,
     now: i64,
 ) -> Result<Value, CategoryError> {
-    if actor != "dot" {
+    if actor.trim().is_empty() || !console_shared::identity::is_valid_agent_id(actor.trim()) {
         return Err(error(403, "maintenance-auth-required", "维护接口未获授权"));
     }
     let req: ReclassifyRequest = parse(body)?;
@@ -229,6 +229,20 @@ pub fn reclassify(
             TransactionBehavior::Immediate
         })
         .map_err(storage_error)?;
+    let running: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM maint_tasks WHERE state IN ('in_progress','pending_apply'))",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if running {
+        return Err(error(
+            409,
+            "dependency-conflict",
+            "另一个维护任务正在执行，请结束后重试",
+        ));
+    }
     let mut changes = Vec::with_capacity(req.items.len());
     // No reads of body or summary: source rights are tested in SQL and an
     // inaccessible row cannot reveal its version/category or title.

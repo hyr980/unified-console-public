@@ -895,15 +895,25 @@ export interface BrowserRect {
   height: number;
 }
 
+export type BrowserUrlKind = 'none' | 'http' | 'about' | 'non_http' | 'unknown';
+
 export interface BrowserStateDto {
+  active?: boolean;
   url: string | null;
+  urlKind?: BrowserUrlKind;
   title: string | null;
   visible: boolean;
   proxy: string | null;
+  dataDir?: string | null;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  isLoading?: boolean;
+  instanceId?: number;
+  seq?: number;
 }
 
 export interface BrowserHistoryEntry {
   url: string;
   title: string;
-  visitedAt: string;
+  visitedAt: number | string;
 }

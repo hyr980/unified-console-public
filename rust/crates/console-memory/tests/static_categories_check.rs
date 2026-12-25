@@ -54,8 +54,20 @@ async fn static_categories_require_dedicated_dot_auth_and_register_idempotently(
         assert_eq!(post(&base, path, "dot", AUTH, body).await.0, 403); // absent policy
     }
     config(&tmp, "keeper");
+    // H4: Any designated maintainer in maintenance-auth.json is authorized (not hardcoded to "dot"),
+    // while non-designated callers (including "dot") are rejected.
+    let keeper_preview = post(
+        &base,
+        reg,
+        "keeper",
+        AUTH,
+        json!({"name":"项目\\规范","description":"工程规范类目","dryRun":true}),
+    )
+    .await;
+    assert_eq!(keeper_preview.0, 200);
+    assert_eq!(keeper_preview.1["wouldCreate"], true);
     assert_eq!(
-        post(&base, reg, "keeper", AUTH, register.clone()).await.0,
+        post(&base, reg, "dot", AUTH, register.clone()).await.0,
         403
     );
     config(&tmp, "dot");

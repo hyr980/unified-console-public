@@ -99,6 +99,12 @@ try {
     if (typeof old.unifiedRecallEnabled === 'boolean') {
       effectiveConfig.unifiedRecallEnabled = old.unifiedRecallEnabled
     }
+    if (typeof old.subagentPromptFilter === 'boolean') {
+      effectiveConfig.subagentPromptFilter = old.subagentPromptFilter
+    }
+    if (typeof old.summariesDbPath === 'string' && old.summariesDbPath.trim()) {
+      effectiveConfig.summariesDbPath = old.summariesDbPath.trim()
+    }
   }
 } catch { /* missing/invalid previous configuration: keep defaults */ }
 

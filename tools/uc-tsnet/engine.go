@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tailscale.com/tsnet"
 )
 
-const AppVersion = "0.3.0"
+const AppVersion = "0.3.1"
 
 // TunnelStatus is the sanitized status snapshot returned by GET /v1/status.
 type TunnelStatus struct {
@@ -35,21 +38,49 @@ type TunnelStatus struct {
 	UpdatedAt       time.Time `json:"updatedAt"`
 }
 
+type swapHandler struct {
+	ptr atomic.Pointer[http.Handler]
+}
+
+func newSwapHandler(h http.Handler) *swapHandler {
+	sh := &swapHandler{}
+	sh.Store(h)
+	return sh
+}
+
+func (sh *swapHandler) Store(h http.Handler) {
+	sh.ptr.Store(&h)
+}
+
+func (sh *swapHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if hp := sh.ptr.Load(); hp != nil && *hp != nil {
+		(*hp).ServeHTTP(w, r)
+		return
+	}
+	http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+}
+
 type activeListener struct {
 	port     int
 	listener net.Listener
 	server   *http.Server
+	handler  *swapHandler
 }
 
 // Engine manages the tsnet node lifecycle, Funnel listeners, routes, and audit log.
 type Engine struct {
-	hostname     string
-	stateDir     string
-	blockedPorts map[int]bool
-	audit        *AuditRing
+	hostname         string
+	stateDir         string
+	blockedPorts     map[int]bool
+	proxySecret      string
+	proxyProofTarget string
+	audit            *AuditRing
 
 	mu              sync.Mutex
+	reloadMu        sync.Mutex
+	reloadGen       uint64
 	running         bool
+	shuttingDown    bool
 	routes          []RouteRule
 	listeners       map[int]*activeListener
 	srv             *tsnet.Server
@@ -213,8 +244,9 @@ func (e *Engine) SetRoutes(routes []RouteRule) ([]PublicRouteRule, error) {
 
 	e.mu.Lock()
 	e.routes = validated
+	e.reloadGen++
 	e.updatedAt = time.Now().UTC()
-	isRunning := e.running
+	isRunning := e.running && !e.shuttingDown
 	e.mu.Unlock()
 
 	if isRunning {
@@ -238,6 +270,13 @@ func (e *Engine) ClearLogs() {
 
 // Start initializes tsnet (if needed) and opens Funnel listeners for enabled routes.
 func (e *Engine) Start() error {
+	e.mu.Lock()
+	if e.shuttingDown {
+		e.mu.Unlock()
+		return fmt.Errorf("engine is shutting down")
+	}
+	e.mu.Unlock()
+
 	srv, err := e.ensureServer()
 	if err != nil {
 		e.setLastError(err.Error())
@@ -245,6 +284,10 @@ func (e *Engine) Start() error {
 	}
 
 	e.mu.Lock()
+	if e.shuttingDown || e.srv != srv {
+		e.mu.Unlock()
+		return fmt.Errorf("engine stopped during startup")
+	}
 	e.running = true
 	e.lastError = ""
 	e.updatedAt = time.Now().UTC()
@@ -265,6 +308,7 @@ func (e *Engine) Start() error {
 func (e *Engine) Stop() {
 	e.mu.Lock()
 	e.running = false
+	e.reloadGen++
 	toClose := make([]*activeListener, 0, len(e.listeners))
 	for _, al := range e.listeners {
 		toClose = append(toClose, al)
@@ -284,6 +328,10 @@ func (e *Engine) Stop() {
 
 // Shutdown stops all listeners, cancels background polling, and closes tsnet.Server.
 func (e *Engine) Shutdown() {
+	e.mu.Lock()
+	e.shuttingDown = true
+	e.mu.Unlock()
+
 	e.Stop()
 
 	e.mu.Lock()
@@ -343,7 +391,7 @@ func (e *Engine) ensureServer() (*tsnet.Server, error) {
 
 func (e *Engine) startStatusWatcher(srv *tsnet.Server) {
 	e.mu.Lock()
-	if e.watchCancel != nil {
+	if e.watchCancel != nil || e.shuttingDown || e.srv != srv {
 		e.mu.Unlock()
 		return
 	}
@@ -373,6 +421,10 @@ func (e *Engine) startStatusWatcher(srv *tsnet.Server) {
 			}
 
 			e.mu.Lock()
+			if e.shuttingDown || e.srv != srv {
+				e.mu.Unlock()
+				return
+			}
 			e.tailscaleStatus = st.BackendState
 			e.authURL = st.AuthURL
 			e.fqdn = fqdn
@@ -393,17 +445,79 @@ func (e *Engine) startStatusWatcher(srv *tsnet.Server) {
 	}()
 }
 
-func (e *Engine) reloadListeners() error {
+// SetProxySecret sets an optional per-session secret stamped on `X-UC-Proxy-Secret`
+// strictly for the bound `proxyProofTarget` loopback origin (M13).
+func (e *Engine) SetProxySecret(secret string) {
 	e.mu.Lock()
-	srv := e.srv
-	running := e.running
-	routes := make([]RouteRule, len(e.routes))
-	copy(routes, e.routes)
+	e.proxySecret = strings.TrimSpace(secret)
+	e.mu.Unlock()
+}
+
+// SetProxyProofTarget binds (or clears, when empty) the exact loopback origin of the
+// UC-managed standard MCP gateway authorized to receive `X-UC-Proxy-Secret` (M13).
+// Hot-reloads active Funnel listeners immediately so gateway port changes or stops stay fail-closed.
+func (e *Engine) SetProxyProofTarget(rawTarget string) (string, error) {
+	norm, err := NormalizeLoopbackTargetOrigin(rawTarget)
+	if err != nil {
+		return "", err
+	}
+	if norm != "" {
+		if u, err := url.Parse(norm); err == nil {
+			if p, err := strconv.Atoi(u.Port()); err == nil && e.blockedPorts[p] {
+				return "", fmt.Errorf("target port %d is blocked", p)
+			}
+		}
+	}
+
+	e.mu.Lock()
+	e.proxyProofTarget = norm
+	e.reloadGen++
+	e.updatedAt = time.Now().UTC()
+	isRunning := e.running && !e.shuttingDown
 	e.mu.Unlock()
 
-	if !running || srv == nil {
+	if isRunning {
+		if err := e.reloadListeners(); err != nil {
+			e.setLastError(err.Error())
+			return "", err
+		}
+	}
+	return norm, nil
+}
+
+// ProxyProofTarget returns the currently bound trusted gateway origin (empty means fail-closed).
+func (e *Engine) ProxyProofTarget() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.proxyProofTarget
+}
+
+// currentFQDN returns the active Tailscale node DNS name (without trailing dot), if known.
+func (e *Engine) currentFQDN() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.fqdn
+}
+
+func (e *Engine) reloadListeners() error {
+	// Serialize listener reloads so a stale hot-reload can never overwrite a newer clear/stop.
+	e.reloadMu.Lock()
+	defer e.reloadMu.Unlock()
+
+	// Atomically read the freshest routes + proxyProofTarget and swap all existing listeners
+	// under the SAME mutex hold so an older target can never overwrite a concurrent clear.
+	e.mu.Lock()
+	srv := e.srv
+	running := e.running && !e.shuttingDown
+	if !running {
+		e.mu.Unlock()
 		return nil
 	}
+	snapGen := e.reloadGen
+	proxySecret := e.proxySecret
+	proxyProofTarget := e.proxyProofTarget
+	routes := make([]RouteRule, len(e.routes))
+	copy(routes, e.routes)
 
 	neededPorts := make(map[int]bool)
 	for _, r := range routes {
@@ -412,22 +526,22 @@ func (e *Engine) reloadListeners() error {
 		}
 	}
 
-	// Snapshot existing listeners to close those no longer needed.
-	e.mu.Lock()
 	var toClose []*activeListener
 	for port, al := range e.listeners {
 		if !neededPorts[port] {
 			toClose = append(toClose, al)
 			delete(e.listeners, port)
 		} else {
-			// Hot-swap handler atomically without dropping the Funnel listener.
-			al.server.Handler = NewPortHandler(port, routes, e.audit)
+			// Hot-swap handler atomically using the latest state read under e.mu.
+			al.handler.Store(NewPortHandlerWithOriginAndSecret(port, routes, e.audit, e.currentFQDN, proxySecret, proxyProofTarget))
 		}
 	}
 	missing := make([]int, 0)
-	for port := range neededPorts {
-		if _, exists := e.listeners[port]; !exists {
-			missing = append(missing, port)
+	if srv != nil {
+		for port := range neededPorts {
+			if _, exists := e.listeners[port]; !exists {
+				missing = append(missing, port)
+			}
 		}
 	}
 	e.mu.Unlock()
@@ -437,36 +551,68 @@ func (e *Engine) reloadListeners() error {
 		_ = al.listener.Close()
 	}
 
+	if srv == nil || len(missing) == 0 {
+		return nil
+	}
+
+	// Open all newly needed listeners first; roll back all newly opened ones on partial failure.
+	opened := make([]*activeListener, 0, len(missing))
+	rollbackOpened := func() {
+		for _, al := range opened {
+			_ = al.server.Close()
+			_ = al.listener.Close()
+		}
+	}
+
 	for _, port := range missing {
 		addr := fmt.Sprintf(":%d", port)
 		ln, err := srv.ListenFunnel("tcp", addr)
 		if err != nil {
+			rollbackOpened()
 			return fmt.Errorf("listen funnel on %s: %w", addr, err)
 		}
+		sh := newSwapHandler(NewPortHandlerWithOriginAndSecret(port, routes, e.audit, e.currentFQDN, proxySecret, proxyProofTarget))
 		httpSrv := &http.Server{
-			Handler:           NewPortHandler(port, routes, e.audit),
+			Handler:           sh,
 			ReadHeaderTimeout: 15 * time.Second,
 		}
-		al := &activeListener{
+		opened = append(opened, &activeListener{
 			port:     port,
 			listener: ln,
 			server:   httpSrv,
-		}
+			handler:  sh,
+		})
+	}
 
+	if len(opened) > 0 {
 		e.mu.Lock()
-		if !e.running {
+		if !e.running || e.shuttingDown || e.srv != srv {
 			e.mu.Unlock()
-			_ = httpSrv.Close()
-			_ = ln.Close()
+			rollbackOpened()
 			return nil
 		}
-		e.listeners[port] = al
+		// If routes or proxyProofTarget changed while ListenFunnel was in flight, refresh newly
+		// opened handlers with the latest state before serving so stale target can never leak.
+		if e.reloadGen != snapGen {
+			latestRoutes := make([]RouteRule, len(e.routes))
+			copy(latestRoutes, e.routes)
+			latestSecret := e.proxySecret
+			latestTarget := e.proxyProofTarget
+			for _, al := range opened {
+				al.handler.Store(NewPortHandlerWithOriginAndSecret(al.port, latestRoutes, e.audit, e.currentFQDN, latestSecret, latestTarget))
+			}
+		}
+		for _, al := range opened {
+			e.listeners[al.port] = al
+		}
 		e.updatedAt = time.Now().UTC()
 		e.mu.Unlock()
 
-		go func(s *http.Server, l net.Listener) {
-			_ = s.Serve(l)
-		}(httpSrv, ln)
+		for _, al := range opened {
+			go func(s *http.Server, l net.Listener) {
+				_ = s.Serve(l)
+			}(al.server, al.listener)
+		}
 	}
 
 	return nil

@@ -1,4 +1,4 @@
-UC — Unified Console 0.3.0
+UC — Unified Console 0.3.1
 =========================
 
 统一控制台：记忆库、办公室协作、Git 与媒体管理的桌面端。
@@ -74,7 +74,7 @@ UC 不会自动安装插件。让你的 AI 阅读对应插件目录的 README �
 
 Codex 桌面若要启用「忙时同轮插话」的原生代理：完全退出 Codex，双击安装目录下的 tools\Codex-UC-Install.cmd，再从原图标启动 Codex。升级 UC 后重跑一次即可换上新代理；不想要时双击 tools\Codex-UC-Remove.cmd 撤销。
 
-没有现成插件的宿主：让你的 AI 打开项目仓库 https://github.com/hyr980/unified-console-public ，在 docs/4.0插件标准包/ 阅读《新宿主接入指南》《接入契约》和《验收清单》，按文档编写并验证插件。
+没有现成插件的宿主：让你的 AI 打开项目仓库 https://github.com/hyr980/unified-console-public ，在 docs/design/host-plugin/ 阅读《新宿主接入指南》《接入契约》和《验收清单》，按文档编写并验证插件。
 
 不接插件也能用 UC 本身，只是没法让 AI 助手读写记忆库和办公室。
 

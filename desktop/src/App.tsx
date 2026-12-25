@@ -258,6 +258,7 @@ export function App() {
     updateInfo?.hasUpdate && updateInfo.latestVersion && updateInfo.latestVersion !== ignoredUpdateVersion,
   );
   const ghSeqRef = useRef(0);
+  const hydrateGenRef = useRef(0);
 
   useEffect(() => {
     profilesRef.current = memberProfiles;
@@ -418,8 +419,10 @@ export function App() {
   }, [notify, refreshGitHubStatus]);
 
   const hydrateFromBackend = useCallback(async (full = false) => {
+    const gen = ++hydrateGenRef.current;
     // Probe control /status FIRST so Tauri shell auto-syncs live dataRoot & internal.token before protected calls
     const probe = await probeBackendServices();
+    if (gen !== hydrateGenRef.current) return probe;
     setServices(probe.services);
     setExtensions(probe.extensions);
     setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });

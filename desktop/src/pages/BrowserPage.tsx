@@ -13,6 +13,12 @@ import {
 import { openExternalUrl } from '../api/client';
 import type { BrowserHistoryEntry, BrowserRect, BrowserStateDto } from '../api/types';
 import { usePresence } from '../hooks/usePresence';
+import {
+  INITIAL_BROWSER_NAV_SYNC_STATE,
+  exitAddressBarEdit,
+  reconcileBrowserState,
+  resolveExternalOpenUrl,
+} from './browserUrlSync';
 
 interface BrowserPageProps {
   active: boolean;
@@ -78,12 +84,21 @@ function saveProxyPrefs(prefs: ProxyPrefs): void {
   }
 }
 
-function formatHistoryTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
+function formatHistoryTime(raw: string | number): string {
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`;
+}
+
+function isValidProxyUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    return (u.protocol === 'http:' || u.protocol === 'socks5:') && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function readHost(url: string): string {
@@ -96,9 +111,15 @@ function readHost(url: string): string {
 
 export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: BrowserPageProps) {
   const desktopAvailable = isTauriDesktop();
-  const [inputUrl, setInputUrl] = useState('');
-  const [currentUrl, setCurrentUrl] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [navState, setNavState] = useState(INITIAL_BROWSER_NAV_SYNC_STATE);
+  const { active: browserActive, urlKind, inputUrl, canGoBack, canGoForward, loading } = navState;
+  const externalOpenUrl = resolveExternalOpenUrl(navState);
+  const addressPlaceholder =
+    urlKind === 'unknown'
+      ? '当前页面来源未知'
+      : urlKind === 'non_http'
+        ? '非 HTTP 页面（无网页地址）'
+        : '输入网址';
 
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>([]);
@@ -112,12 +133,17 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const addressInputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
   const historyPresence = usePresence(historyOpen, 145);
   const proxyPresence = usePresence(proxyOpen, 145);
 
-  const occluded = !active || overlayBlocked || historyOpen || proxyOpen;
+  const occluded = !active || overlayBlocked || historyPresence.present || proxyPresence.present;
+  const occludedRef = useRef(occluded);
+  occludedRef.current = occluded;
+  const browserActiveRef = useRef(browserActive);
+  browserActiveRef.current = browserActive;
 
   const measureBounds = useCallback((): BrowserRect => {
     const el = viewportRef.current;
@@ -133,7 +159,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   const syncBounds = useCallback(async () => {
     const invoke = getBrowserInvoke();
-    if (!invoke || !currentUrl) return;
+    if (!invoke || !browserActive) return;
     const bounds = measureBounds();
     if (bounds.width <= 0 || bounds.height <= 0) return;
     try {
@@ -141,7 +167,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     } catch {
       // backend may not be mounted yet in preview
     }
-  }, [currentUrl, measureBounds]);
+  }, [browserActive, measureBounds]);
 
   const setNativeVisible = useCallback(async (visible: boolean) => {
     const invoke = getBrowserInvoke();
@@ -188,17 +214,22 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       onNotify('网址无效');
       return;
     }
-    setInputUrl(normalized);
+    addressInputRef.current?.blur();
+    setNavState((prev) => ({
+      ...prev,
+      isEditing: false,
+      loading: true,
+    }));
     setHistoryOpen(false);
     setProxyOpen(false);
 
     const invoke = getBrowserInvoke();
     if (!invoke) {
+      setNavState((prev) => ({ ...prev, loading: false }));
       onNotify('当前为浏览器预览模式，请用系统浏览器打开');
       return;
     }
 
-    setLoading(true);
     try {
       const bounds = measureBounds();
       const proxy = proxyPrefs.enabled && proxyPrefs.url.trim() ? proxyPrefs.url.trim() : null;
@@ -207,46 +238,59 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         bounds,
         proxy,
       });
-      setCurrentUrl(state?.url || normalized);
-      if (state?.url) setInputUrl(state.url);
+      setNavState((prev) => reconcileBrowserState(prev, state));
+      // H9: If user opened an overlay or switched tab while IPC was in flight, hide immediately.
+      if (occludedRef.current) {
+        void setNativeVisible(false);
+      }
     } catch (e) {
+      setNavState((prev) => ({ ...exitAddressBarEdit(prev), loading: false }));
       onNotify(`加载失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setLoading(false);
     }
-  }, [measureBounds, onNotify, proxyPrefs.enabled, proxyPrefs.url]);
+  }, [measureBounds, onNotify, proxyPrefs.enabled, proxyPrefs.url, setNativeVisible]);
 
   const handleNavAction = useCallback(async (action: 'back' | 'forward' | 'reload') => {
     const invoke = getBrowserInvoke();
-    if (!invoke || !currentUrl) return;
+    if (!invoke || !browserActive) return;
+    // Exit edit mode before native back/forward/reload so authoritative WebView2 URL always reflects in address bar.
+    addressInputRef.current?.blur();
+    setNavState((prev) => exitAddressBarEdit(prev));
     try {
       await invoke('browser_navigate', { action });
     } catch (e) {
       onNotify(`操作失败：${e instanceof Error ? e.message : String(e)}`);
     }
-  }, [currentUrl, onNotify]);
+  }, [browserActive, onNotify]);
 
   const applyProxy = useCallback(async (next: ProxyPrefs) => {
     const cleanUrl = next.url.trim() || DEFAULT_PROXY_URL;
+    if (next.enabled && !isValidProxyUrl(cleanUrl)) {
+      onNotify('代理地址无效，仅支持 http:// 或 socks5://');
+      return;
+    }
     const saved: ProxyPrefs = { enabled: next.enabled, url: cleanUrl };
-    setProxyPrefs(saved);
-    setProxyDraftUrl(cleanUrl);
-    saveProxyPrefs(saved);
 
     const invoke = getBrowserInvoke();
-    if (!invoke || !currentUrl) {
+    if (!invoke || !browserActive) {
+      setProxyPrefs(saved);
+      setProxyDraftUrl(cleanUrl);
+      saveProxyPrefs(saved);
       onNotify(saved.enabled ? '已保存代理配置' : '已关闭独立代理');
       return;
     }
 
+    // H10: Persist proxy prefs to state & localStorage ONLY after IPC succeeds.
     setProxyBusy(true);
     try {
       const bounds = measureBounds();
       const proxy = saved.enabled ? saved.url : null;
       const state = await invoke<BrowserStateDto>('browser_apply_proxy', { proxy, bounds });
-      if (state?.url) {
-        setCurrentUrl(state.url);
-        setInputUrl(state.url);
+      setProxyPrefs(saved);
+      setProxyDraftUrl(cleanUrl);
+      saveProxyPrefs(saved);
+      setNavState((prev) => reconcileBrowserState(prev, state));
+      if (occludedRef.current) {
+        void setNativeVisible(false);
       }
       onNotify(saved.enabled ? '已应用代理' : '已切换直连');
     } catch (e) {
@@ -254,15 +298,19 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     } finally {
       setProxyBusy(false);
     }
-  }, [currentUrl, measureBounds, onNotify]);
+  }, [browserActive, measureBounds, onNotify, setNativeVisible]);
 
   const handleOpenExternal = useCallback(async () => {
-    const target = normalizeUrl(inputUrl) || currentUrl || GEMINI_URL;
+    const target = resolveExternalOpenUrl(navState);
+    if (!target) {
+      onNotify('当前页面没有可外部打开的 HTTP(S) 网址');
+      return;
+    }
     const ok = await openExternalUrl(target);
     if (!ok) {
       window.open(target, '_blank', 'noopener,noreferrer');
     }
-  }, [currentUrl, inputUrl]);
+  }, [navState, onNotify]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -305,15 +353,105 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   // Anti-occlusion: hide immediately on tab switch / overlay / popover / empty state, restore + resync when clear
   useEffect(() => {
     if (!desktopAvailable) return;
-    if (!currentUrl || occluded) {
+    if (!browserActive || occluded) {
       void setNativeVisible(false);
       return;
     }
+    let cancelled = false;
     const id = window.requestAnimationFrame(() => {
-      void syncBounds().then(() => setNativeVisible(true));
+      void syncBounds().then(() => {
+        // H9: Guard async completion against unmount or newly opened overlay.
+        if (!cancelled && !occludedRef.current && browserActiveRef.current) {
+          void setNativeVisible(true);
+        }
+      });
     });
-    return () => window.cancelAnimationFrame(id);
-  }, [active, currentUrl, desktopAvailable, occluded, setNativeVisible, syncBounds]);
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(id);
+    };
+  }, [active, browserActive, desktopAvailable, occluded, setNativeVisible, syncBounds]);
+
+  // #6082: Subscribe to authoritative WebView2 navigation/redirect/history state events
+  useEffect(() => {
+    if (!desktopAvailable) return;
+    let activeSub = true;
+    let unlistenNav: (() => void) | null = null;
+
+    const invoke = getBrowserInvoke();
+    if (invoke) {
+      void invoke<BrowserStateDto>('browser_get_state')
+        .then((dto) => {
+          if (activeSub && dto) {
+            setNavState((prev) => reconcileBrowserState(prev, dto));
+          }
+        })
+        .catch(() => {});
+    }
+
+    const tauriEvent = (window as unknown as {
+      __TAURI__?: {
+        event?: {
+          listen?: <T>(ev: string, cb: (event: { payload: T }) => void) => Promise<() => void>;
+        };
+      };
+    }).__TAURI__?.event;
+
+    if (tauriEvent?.listen) {
+      void tauriEvent
+        .listen<BrowserStateDto>('uc-browser-state', (ev) => {
+          if (!activeSub || !ev?.payload) return;
+          setNavState((prev) => reconcileBrowserState(prev, ev.payload));
+        })
+        .then((fn) => {
+          if (activeSub) unlistenNav = fn;
+          else fn();
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      activeSub = false;
+      unlistenNav?.();
+    };
+  }, [desktopAvailable]);
+
+  // H8: Restore native child WebView when main window is restored from system tray or regains visibility
+  useEffect(() => {
+    if (!desktopAvailable) return;
+    const tryRestore = () => {
+      if (document.hidden || occludedRef.current || !browserActiveRef.current) return;
+      void syncBounds().then(() => {
+        if (!document.hidden && !occludedRef.current && browserActiveRef.current) {
+          void setNativeVisible(true);
+        }
+      });
+      const invoke = getBrowserInvoke();
+      if (invoke) {
+        void invoke<BrowserStateDto>('browser_get_state')
+          .then((dto) => {
+            if (dto) setNavState((prev) => reconcileBrowserState(prev, dto));
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', tryRestore);
+    window.addEventListener('focus', tryRestore);
+    let unlisten: (() => void) | null = null;
+    const tauriEvent = (window as unknown as {
+      __TAURI__?: { event?: { listen?: (ev: string, cb: () => void) => Promise<() => void> } };
+    }).__TAURI__?.event;
+    if (tauriEvent?.listen) {
+      void tauriEvent.listen('uc-window-restored', tryRestore).then((fn) => {
+        unlisten = fn;
+      }).catch(() => {});
+    }
+    return () => {
+      document.removeEventListener('visibilitychange', tryRestore);
+      window.removeEventListener('focus', tryRestore);
+      unlisten?.();
+    };
+  }, [desktopAvailable, setNativeVisible, syncBounds]);
 
   // Always hide native child WebView when leaving the page
   useEffect(() => {
@@ -328,7 +466,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   // Throttled bounds sync via ResizeObserver + window resize
   useEffect(() => {
-    if (!desktopAvailable || !currentUrl || occluded) return;
+    if (!desktopAvailable || !browserActive || occluded) return;
     const el = viewportRef.current;
     if (!el) return;
 
@@ -353,7 +491,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         rafRef.current = null;
       }
     };
-  }, [currentUrl, desktopAvailable, occluded, syncBounds]);
+  }, [browserActive, desktopAvailable, occluded, syncBounds]);
 
   return (
     <section
@@ -392,7 +530,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           className="icon-btn"
           title="后退"
           aria-label="后退"
-          disabled={!currentUrl || !desktopAvailable}
+          disabled={!browserActive || !desktopAvailable || !canGoBack}
           onClick={() => void handleNavAction('back')}
         >
           <ArrowLeft size={15} />
@@ -402,7 +540,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           className="icon-btn"
           title="前进"
           aria-label="前进"
-          disabled={!currentUrl || !desktopAvailable}
+          disabled={!browserActive || !desktopAvailable || !canGoForward}
           onClick={() => void handleNavAction('forward')}
         >
           <ArrowRight size={15} />
@@ -412,7 +550,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           className="icon-btn"
           title="刷新"
           aria-label="刷新"
-          disabled={!currentUrl || !desktopAvailable}
+          disabled={!browserActive || !desktopAvailable}
           onClick={() => void handleNavAction('reload')}
         >
           <RotateCw size={14.5} className={loading ? 'uc-spin' : undefined} />
@@ -444,11 +582,21 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           >
             <Globe size={13.5} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
             <input
+              ref={addressInputRef}
               type="text"
               className="mono"
               value={inputUrl}
-              onChange={(e) => setInputUrl(e.target.value)}
-              placeholder="输入网址"
+              onFocus={() => setNavState((prev) => ({ ...prev, isEditing: true }))}
+              onBlur={() => setNavState((prev) => exitAddressBarEdit(prev))}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setNavState((prev) => exitAddressBarEdit(prev));
+                  addressInputRef.current?.blur();
+                }
+              }}
+              onChange={(e) => setNavState((prev) => ({ ...prev, isEditing: true, inputUrl: e.target.value }))}
+              placeholder={addressPlaceholder}
               aria-label="网址"
               style={{
                 flex: 1,
@@ -715,8 +863,9 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         <button
           type="button"
           className="icon-btn"
-          title="在系统浏览器中打开"
+          title={externalOpenUrl ? '在系统浏览器中打开' : '当前页面无有效 HTTP(S) 网址'}
           aria-label="在系统浏览器中打开"
+          disabled={!externalOpenUrl}
           onClick={() => void handleOpenExternal()}
         >
           <ExternalLink size={14.5} />
@@ -731,7 +880,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           minHeight: 0,
           position: 'relative',
           borderRadius: 'var(--radius-card)',
-          border: currentUrl ? '1px solid var(--border-glass)' : '1px solid transparent',
+          border: browserActive ? '1px solid var(--border-glass)' : '1px solid transparent',
           overflow: 'hidden',
           background: 'transparent',
           display: 'flex',
@@ -739,7 +888,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           justifyContent: 'center',
         }}
       >
-        {!currentUrl && (
+        {!browserActive && (
           <div
             key={`browser-empty-${enterTick}`}
             className="enter-pop"
@@ -768,7 +917,9 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
                 type="text"
                 className="mono"
                 value={inputUrl}
-                onChange={(e) => setInputUrl(e.target.value)}
+                onFocus={() => setNavState((prev) => ({ ...prev, isEditing: true }))}
+                onBlur={() => setNavState((prev) => exitAddressBarEdit(prev))}
+                onChange={(e) => setNavState((prev) => ({ ...prev, isEditing: true, inputUrl: e.target.value }))}
                 placeholder="https://gemini.google.com"
                 aria-label="输入网址"
                 style={{

@@ -13,6 +13,8 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 export interface ContextRingProps {
   /** Member classification (`local` renders ring, `remote` renders nothing). */
   memberKind: MemberKind;
+  /** Bound session key; resets in-memory frozen history when the member rebinds to a different session (M19). */
+  sessionKey?: string | null;
   /** Latest context-window snapshot from the member's office-bound session. */
   sample?: ContextRingSample | null;
   /** True when the latest refresh failed or disconnected; keeps last ring frozen grey. */
@@ -36,6 +38,7 @@ export interface ContextRingProps {
  */
 export function ContextRing({
   memberKind,
+  sessionKey,
   sample,
   readFailed = false,
   memberOffline = false,
@@ -43,7 +46,12 @@ export function ContextRing({
   showPlaceholderWhenEmpty = false,
   className,
 }: ContextRingProps) {
-  const prevStateRef = useRef<ContextRingState | null>(null);
+  const prevStateRef = useRef<{ key: string; state: ContextRingState } | null>(null);
+  const normKey = (sessionKey ?? '').trim();
+  const prevForSession =
+    prevStateRef.current && prevStateRef.current.key === normKey
+      ? prevStateRef.current.state
+      : null;
 
   const state = resolveContextRingState({
     memberKind,
@@ -51,7 +59,7 @@ export function ContextRing({
     readFailed,
     memberOffline,
     staleAfterMs,
-    previous: prevStateRef.current,
+    previous: prevForSession,
     showPlaceholderWhenEmpty,
   });
 
@@ -59,9 +67,11 @@ export function ContextRing({
     if (memberKind === 'remote') {
       prevStateRef.current = null;
     } else if (state.visible) {
-      prevStateRef.current = state;
+      prevStateRef.current = { key: normKey, state };
+    } else if (prevStateRef.current && prevStateRef.current.key !== normKey) {
+      prevStateRef.current = null;
     }
-  }, [memberKind, state.visible, state.frozen, state.freezeReason, state.ratio, state.percent, state.timestampMs]);
+  }, [memberKind, normKey, state.visible, state.frozen, state.freezeReason, state.ratio, state.percent, state.timestampMs]);
 
   if (!state.visible) {
     return null;

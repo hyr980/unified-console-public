@@ -44,6 +44,12 @@ func (r *AuditRing) Add(e AuditEntry) {
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now().UTC()
 	}
+	if len(e.Path) > 512 {
+		e.Path = e.Path[:512]
+	}
+	if len(e.RuleName) > 128 {
+		e.RuleName = e.RuleName[:128]
+	}
 	r.mu.Lock()
 	r.entries[r.next] = e
 	r.next = (r.next + 1) % r.cap
@@ -74,9 +80,10 @@ func (r *AuditRing) List(limit int) []AuditEntry {
 	return out
 }
 
-// Clear removes all recorded entries.
+// Clear removes all recorded entries and zeroes the backing slice.
 func (r *AuditRing) Clear() {
 	r.mu.Lock()
+	clear(r.entries)
 	r.next = 0
 	r.count = 0
 	r.mu.Unlock()

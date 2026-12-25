@@ -335,9 +335,10 @@ export function UsagePage({
       ) : (
         <div className="usage-card-list">
           {localMembers.map((member, idx) => {
+            const boundSid = (member.sessionId || '').trim();
             const ctxSample =
-              member.sessionId && contextSnapshots
-                ? contextSnapshots[member.sessionId] ?? null
+              boundSid && contextSnapshots
+                ? contextSnapshots[boundSid] ?? null
                 : null;
             return (
               <UsageMemberCard
@@ -516,6 +517,7 @@ function UsageMemberCard({
             <>
               <ContextRing
                 memberKind="local"
+                sessionKey={member.sessionId}
                 sample={contextSample}
                 readFailed={contextReadFailed}
                 memberOffline={!member.online}

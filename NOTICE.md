@@ -28,6 +28,7 @@
 | [faer](https://codeberg.org/sarah-quinones/faer) / [ndarray](https://github.com/rust-ndarray/ndarray) | 0.24.4 / 0.17.2 | 上述投影用到的线性代数与数组运算（连同上游 `gemm`、`nano-gemm`、`pulp`、`equator`，均为 MIT） | MIT / MIT OR Apache-2.0 |
 | [qrcode](https://github.com/kennytm/qrcode-rust)，kennytm | 0.15.0 | B 站扫码登录时把上游返回的二维码内容编成 SVG 图（后端 `/api/login/qr` 的 `qrDataUrl`）。只开 `svg` 特性，未启用会带入 `image` 库的默认特性。 | [MIT](third-party-licenses/qrcode-0.15.0.txt)（上游为 MIT OR Apache-2.0，按 MIT 用） |
 | [tauri-plugin-dialog](https://github.com/tauri-apps/plugins-workspace) | 2.9.0 | Git 板块「选择文件夹」用的系统原生文件夹选择器（`plugin:dialog\|open`，权限只放行 `dialog:allow-open`）。Windows 上关掉默认的 `gtk3` 特性，非 Windows 保留默认。 | [Apache-2.0 OR MIT](third-party-licenses/tauri-plugin-dialog-2.9.0.txt) |
+| [tauri-plugin-single-instance](https://github.com/tauri-apps/plugins-workspace) | 2.5.5 | Windows 桌面端单实例守护，防止同时打开多个 UC 桌面窗口并把二次启动唤回既有窗口；版权归属 `Copyright (c) 2017 - Present The Tauri Programme in the Commons Conservancy` | [Apache-2.0 OR MIT](third-party-licenses/tauri-plugin-single-instance-2.5.5.txt) |
 | [tauri-plugin-fs](https://github.com/tauri-apps/plugins-workspace) | 2.8.0 | dialog 插件的传递依赖（选择器拿到路径后登记目录范围），本项目自身不直接调用它的命令 | [Apache-2.0 OR MIT](third-party-licenses/tauri-plugin-fs-2.8.0.txt) |
 | [tauri-plugin](https://github.com/tauri-apps/tauri) | 2.8.0 | 上面两个插件的构建期依赖（生成命令与权限清单），不随运行期接口暴露 | Apache-2.0 OR MIT |
 | [rfd](https://github.com/PolyMeilex/rfd)（Rusty File Dialog），Bartłomiej Maryńczak | 0.18.0 | dialog 插件底层的原生对话框实现；Windows 上走系统 Shell 对话框 | [MIT](third-party-licenses/rfd-0.18.0.txt) |

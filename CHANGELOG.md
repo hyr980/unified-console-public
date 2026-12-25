@@ -2,6 +2,17 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+<a id="0.3.1"></a>
+
+## 0.3.1 · 2026-12-26
+
+- **远程 MCP 与 OAuth 2.1 安全加固**：OAuth 同意页新增本机审批码校验（`<dataRoot>/remote-mcp/owner-consent.key`）与点击劫持防护，维护客户端白名单默认 fail-closed；`memory_call`/`office_call` 启用严格子工具白名单；`refresh_token` 强制校验 `client_id`、启用重放检测（自动吊销该客户端全部令牌）并在刷新时复验白名单；`tokens.json` 跨进程操作统一加 OS 排他文件锁与 Windows DACL 权限收紧，内存令牌与注册速率均有界。
+- **公网隧道来源绑定与生命周期加固**：`X-UC-Proxy-Secret` 运行期共享密钥严格仅注入 UC 监管的标准 MCP 网关精确回环目标（默认 fail-closed、响应与重定向头强制剥离、控制端未确认清空时拒绝替换或强制隔离隧道）；`uc-tsnet` 新增同 `state-dir` 非阻塞 OS 排他锁防止孤儿/多实例竞争，热重载采用原子替换并串行化，控制令牌改环境变量传参且空令牌 fail-closed，封锁全部内部服务与自身控制端口；桌面端校验 Windows Job Object 绑定结果并实现异步有界脱敏 `stderr` 消费与完整退出清理。
+- **内嵌浏览器、桌面安全与用量边界修复**：移除主壳 `script-src 'unsafe-inline'`；Windows 浏览器前进/后退改用原生 `ICoreWebView2::GoBack()`/`GoForward()`，并从原生 `SourceChanged`/`HistoryChanged` 与页面加载事件实时同步外层地址栏真实 URL 及前进/后退可用态（保护编辑态、过滤旧实例事件，真实导航到 `about:blank`/非 HTTP/未知源时清除旧 HTTP 来源且不写入历史，外部打开仅用已提交 HTTP(S) 网址）；修复托盘恢复隐藏、异步遮挡、代理切换脏状态与历史并发清空复活；`/api/usage` 与 `/api/context` 补写鉴权、写锁、7 天严格剪裁、512 上限与真日历日期校验，修复时区与热力图/上下文环跨会话串用；宿主子代理检测新增 `SQLITE_BUSY` 安全未知态保护与完整钩子覆盖。
+- **静态记忆维护、许可与打包门槛**：解除静态分类/合并硬编码 `"dot"` 身份限制并补齐 `/pending` 与重分类活动任务保护（保持零改表结构）；补齐 `tauri-plugin-single-instance 2.5.5` 随包许可与 `NOTICE.md` 声明；修正 `0.3.0` 发布说明断链；安装打包卡口升级为强制源码编译与源码指纹/产物哈希新鲜度核验。
+
+[接入指南](docs/guide/advanced/web-gemini-and-tunnel.md) · [详细发布说明](docs/releases/release-notes-0.3.1.md)
+
 <a id="0.3.0"></a>
 
 ## 0.3.0 · 2026-12-25

@@ -2086,6 +2086,7 @@ export function OfficePage({
                     >
                       <ContextRing
                         memberKind={memberKind}
+                        sessionKey={member.sessionId}
                         sample={sample}
                         readFailed={contextReadFailed}
                         memberOffline={!member.online}

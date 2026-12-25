@@ -1,6 +1,6 @@
 [package]
 name = "uc-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "UC — Unified Console Desktop"
 edition = "2021"
 license = "GPL-3.0-only"
@@ -36,6 +36,7 @@ tokio = { version = "1", features = ["sync", "time"] }
 #    不在全平台一刀切 —— 所以这里用 target 段分成两条，而不是给整包写 default-features = false。
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-dialog = { version = "2", default-features = false }
+webview2-com = "0.39"
 
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-dialog = "2"

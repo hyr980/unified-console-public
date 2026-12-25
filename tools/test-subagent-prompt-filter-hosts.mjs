@@ -10,14 +10,17 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  classifySubagentSession as classifyAgy,
   isSubagentSession as isAgySubagent,
   shouldSkipSubagentPrompt as shouldSkipAgy,
 } from '../host/antigravity/lib/prompt-scope.mjs'
 import { loadConfig as loadAgyConfig } from '../host/antigravity/lib/config.mjs'
 import {
+  classifySubagentSession as classifyCodex,
   isSubagentSession as isCodexSubagent,
   shouldSkipSubagentPrompt as shouldSkipCodex,
 } from '../host/codex/lib/prompt-scope.mjs'
+import { isSubagentPromptContext as isDshSubagent } from '../host/plugin/lib/prompt-scope.mjs'
 import { loadConfig as loadCodexConfig } from '../host/codex/lib/codex-config.mjs'
 import { handleHandoverHook } from '../host/codex/handover-hook.mjs'
 
@@ -258,4 +261,80 @@ test('Codex opening-hook, emotion-hook, and handover-hook skip subagent sessions
   )
   assert.deepEqual(handRes, {})
   assert.equal(launched, false)
+})
+
+test('M4 & L-T2: SQLITE_BUSY returns unknown (safe no-inject) without blocking verified main sessions, >16KB rollout & DSH string depth work', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'uc-busy-sub-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // 1) Antigravity SQLITE_BUSY: verify top-conv first (cached main), then hold EXCLUSIVE lock
+  const agyDbPath = createAgySummariesDb(dir)
+  const agyCfg = { summariesDbPath: agyDbPath, subagentPromptFilter: true, sqliteBusyTimeoutMs: 20 }
+  assert.equal(classifyAgy({ conversationId: 'top-conv' }, agyCfg).status, 'main')
+  assert.equal(shouldSkipAgy({ conversationId: 'top-conv' }, agyCfg), false)
+
+  const agyLocker = new DatabaseSync(agyDbPath)
+  agyLocker.exec('BEGIN EXCLUSIVE')
+  try {
+    // Unverified session during DB lock -> unknown -> safe no-inject (true)
+    const unknownVerdict = classifyAgy({ conversationId: 'unverified-busy-conv' }, agyCfg)
+    assert.equal(unknownVerdict.status, 'unknown')
+    assert.equal(unknownVerdict.reason, 'sqlite-busy')
+    assert.equal(shouldSkipAgy({ conversationId: 'unverified-busy-conv' }, agyCfg), true)
+    // Previously verified normal main session is NOT blocked by transient lock
+    const cachedMain = classifyAgy({ conversationId: 'top-conv' }, agyCfg)
+    assert.equal(cachedMain.status, 'main')
+    assert.equal(shouldSkipAgy({ conversationId: 'top-conv' }, agyCfg), false)
+  } finally {
+    agyLocker.exec('ROLLBACK')
+    agyLocker.close()
+  }
+
+  // 2) Codex SQLITE_BUSY + >16KB rollout head fallback
+  const codexDbPath = createCodexStateDb(dir)
+  const codexCfg = { codexHome: dir, subagentPromptFilter: true, sqliteBusyTimeoutMs: 20 }
+  assert.equal(classifyCodex({ session_id: 'top-thread' }, codexCfg).status, 'main')
+
+  const bigRolloutSub = join(dir, 'rollout-big-sub.jsonl')
+  writeFileSync(bigRolloutSub, JSON.stringify({
+    type: 'session_meta',
+    payload: {
+      id: 'big-sub',
+      padding: 'x'.repeat(24000),
+      source: { subagent: { thread_spawn: { parent_thread_id: 'top-thread' } } },
+    },
+  }) + '\n')
+  assert.equal(isCodexSubagent({ session_id: 'big-sub', transcript_path: bigRolloutSub }, codexCfg), true)
+
+  const bigRolloutMain = join(dir, 'rollout-big-main.jsonl')
+  writeFileSync(bigRolloutMain, JSON.stringify({
+    type: 'session_meta',
+    payload: { id: 'big-main', padding: 'y'.repeat(24000), source: 'cli' },
+  }) + '\n')
+
+  const codexLocker = new DatabaseSync(codexDbPath)
+  codexLocker.exec('BEGIN EXCLUSIVE')
+  try {
+    // Unverified thread with no transcript during lock -> unknown -> safe no-inject
+    const lockedUnknown = classifyCodex({ session_id: 'unverified-busy-thread' }, codexCfg)
+    assert.equal(lockedUnknown.status, 'unknown')
+    assert.equal(shouldSkipCodex({ session_id: 'unverified-busy-thread' }, codexCfg), true)
+
+    // Verified normal main thread stays main even during transient lock
+    assert.equal(shouldSkipCodex({ session_id: 'top-thread' }, codexCfg), false)
+
+    // Main thread with readable rollout head resolves to main even while DB is locked
+    const byTranscript = classifyCodex({ session_id: 'big-main', transcript_path: bigRolloutMain }, codexCfg)
+    assert.equal(byTranscript.status, 'main')
+    assert.equal(shouldSkipCodex({ session_id: 'big-main', transcript_path: bigRolloutMain }, codexCfg), false)
+  } finally {
+    codexLocker.exec('ROLLBACK')
+    codexLocker.close()
+  }
+
+  // 3) DSH string delegationDepth and flattened origin
+  assert.equal(isDshSubagent({ origin: 'subagent' }), true)
+  assert.equal(isDshSubagent({ delegationDepth: '2' }), true)
+  assert.equal(isDshSubagent({ delegationDepth: '0' }), false)
+  assert.equal(isDshSubagent({ session: { header: { delegationDepth: '1' } } }), true)
 })

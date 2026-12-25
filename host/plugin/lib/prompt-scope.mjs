@@ -25,19 +25,32 @@ export function sessionHeaderOf(context) {
   }
 }
 
+function isPositiveDepth(v) {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v.trim())
+    return Number.isFinite(n) && n > 0
+  }
+  return false
+}
+
 /** 当前组装上下文是不是子代理会话。取不到信息时返回 false（保持既有行为）。 */
 export function isSubagentPromptContext(context) {
   try {
+    if (context && typeof context === 'object') {
+      if (context.origin === 'subagent') return true
+      if (isPositiveDepth(context.delegationDepth)) return true
+    }
     const agent = (context && (context.agent || context.scope)) || null
     // 有的调用方直接把 agent 传进来（例如 pre-step 的 { agent }）
     if (agent && typeof agent === 'object') {
       if (agent.origin === 'subagent') return true
-      if (typeof agent.delegationDepth === 'number' && agent.delegationDepth > 0) return true
+      if (isPositiveDepth(agent.delegationDepth)) return true
     }
     const header = sessionHeaderOf(context)
     if (!header) return false
     if (header.origin === 'subagent') return true
-    if (typeof header.delegationDepth === 'number' && header.delegationDepth > 0) return true
+    if (isPositiveDepth(header.delegationDepth)) return true
     return false
   } catch {
     return false

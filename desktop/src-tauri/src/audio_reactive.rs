@@ -109,6 +109,7 @@ impl AudioReactiveState {
     /// ⚠️ 2026-12-11 复审（L3）：`CloseRequested` 跑在 UI 线程，原来这里同步 `join()`。
     /// 采集线程每 33ms 转一圈，正常情况是瞬时的；但声卡驱动的 WASAPI COM 调用
     /// （`IAudioClient::Stop`、设备枚举）卡住时，主线程会跟着一起卡死，窗口关不掉。
+    #[allow(dead_code)]
     pub fn signal_stop(&self) {
         self.running.store(false, Ordering::SeqCst);
     }

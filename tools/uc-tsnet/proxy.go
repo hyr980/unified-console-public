@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/subtle"
+	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -35,6 +36,40 @@ func (sr *statusRecorder) Flush() {
 // Routes are matched by longest path prefix. Unmatched paths return 404.
 // Auth middleware runs before proxying; rejected requests return 401/403 without reaching upstream.
 func NewPortHandler(publicPort int, routes []RouteRule, audit *AuditRing) http.Handler {
+	return NewPortHandlerWithOriginAndSecret(publicPort, routes, audit, nil, "", "")
+}
+
+// NewPortHandlerWithOrigin binds forwarded host & WWW-Authenticate origin to the canonical
+// Tailscale node FQDN when available (M13), preventing Host-header spoofing.
+func NewPortHandlerWithOrigin(publicPort int, routes []RouteRule, audit *AuditRing, fqdnFn func() string) http.Handler {
+	return NewPortHandlerWithOriginAndSecret(publicPort, routes, audit, fqdnFn, "", "")
+}
+
+// NewPortHandlerWithOriginAndSecret binds forwarded host & WWW-Authenticate origin to the
+// canonical Tailscale node FQDN, and injects `X-UC-Proxy-Secret` ONLY for routes whose exact
+// loopback target origin matches `trustedProofTarget` (M13).
+// When `trustedProofTarget` is empty, fails closed (NO upstream receives `X-UC-Proxy-Secret`).
+func NewPortHandlerWithOriginAndSecret(publicPort int, routes []RouteRule, audit *AuditRing, fqdnFn func() string, proxySecret string, trustedProofTarget string) http.Handler {
+	proxySecret = strings.TrimSpace(proxySecret)
+	trustedOrigin, _ := NormalizeLoopbackTargetOrigin(trustedProofTarget)
+
+	canonicalHost := func(reqHost string) string {
+		if fqdnFn != nil {
+			// When bound to a live Engine, NEVER reflect untrusted request Host headers.
+			if fqdn := strings.TrimSpace(strings.TrimSuffix(fqdnFn(), ".")); fqdn != "" && isSafeRequestHost(fqdn) {
+				if publicPort == 443 {
+					return fqdn
+				}
+				return fmt.Sprintf("%s:%d", fqdn, publicPort)
+			}
+			return ""
+		}
+		if isSafeRequestHost(reqHost) {
+			return reqHost
+		}
+		return ""
+	}
+
 	compiled := make([]compiledRoute, 0, len(routes))
 	for _, rule := range routes {
 		if !rule.Enabled || rule.PublicPort != publicPort {
@@ -44,7 +79,15 @@ func NewPortHandler(publicPort int, routes []RouteRule, audit *AuditRing) http.H
 		if err != nil {
 			continue
 		}
-		proxy := newSSEReverseProxy(target, rule.StripPrefix, rule.PathPrefix)
+		// Inject proxySecret ONLY when this route's exact loopback target matches the
+		// UC-managed standard MCP gateway origin (never keyed on user-editable flags).
+		routeSecret := ""
+		if proxySecret != "" && trustedOrigin != "" {
+			if ruleOrigin, err := NormalizeLoopbackTargetOrigin(rule.TargetURL); err == nil && ruleOrigin == trustedOrigin {
+				routeSecret = proxySecret
+			}
+		}
+		proxy := newSSEReverseProxy(target, rule.StripPrefix, rule.PathPrefix, canonicalHost, routeSecret)
 		compiled = append(compiled, compiledRoute{
 			rule:  rule,
 			proxy: proxy,
@@ -60,6 +103,23 @@ func NewPortHandler(publicPort int, routes []RouteRule, audit *AuditRing) http.H
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		pathOnly := r.URL.Path
+
+		// M11: Reject path traversal segments or backslashes before prefix matching / stripPrefix.
+		if hasUnsafePathTraversal(pathOnly, r.URL.RawPath) {
+			http.Error(rec, "bad request", http.StatusBadRequest)
+			if audit != nil {
+				audit.Add(AuditEntry{
+					Timestamp:  start.UTC(),
+					PublicPort: publicPort,
+					Path:       pathOnly,
+					Method:     r.Method,
+					StatusCode: rec.status,
+					DurationMs: time.Since(start).Milliseconds(),
+					AuthResult: "denied",
+				})
+			}
+			return
+		}
 
 		matched := matchLongestPrefix(compiled, pathOnly)
 		if matched == nil && isOAuthProtocolPath(pathOnly, r.Method) {
@@ -100,10 +160,10 @@ func NewPortHandler(publicPort int, routes []RouteRule, audit *AuditRing) http.H
 		authOK, authStatus, authResult := checkRouteAuth(matched.rule, r)
 		if !authOK {
 			if authStatus == http.StatusUnauthorized {
-				if matched.rule.AuthMode == AuthModeOAuth2 && r.Host != "" {
+				if originHost := canonicalHost(r.Host); matched.rule.AuthMode == AuthModeOAuth2 && originHost != "" {
 					rec.Header().Set(
 						"WWW-Authenticate",
-						`Bearer realm="uc-tunnel", resource_metadata="https://`+r.Host+`/.well-known/oauth-protected-resource"`,
+						`Bearer realm="uc-tunnel", resource_metadata="https://`+originHost+`/.well-known/oauth-protected-resource"`,
 					)
 				} else {
 					rec.Header().Set("WWW-Authenticate", `Bearer realm="uc-tunnel"`)
@@ -262,6 +322,43 @@ func isOAuthProtocolPath(p string, method string) bool {
 	}
 }
 
+func hasUnsafePathTraversal(decodedPath, rawPath string) bool {
+	if strings.Contains(decodedPath, "\\") || strings.Contains(rawPath, "\\") {
+		return true
+	}
+	for _, seg := range strings.Split(decodedPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	if rawPath != "" {
+		lower := strings.ToLower(rawPath)
+		if strings.Contains(lower, "%2e%2e") || strings.Contains(lower, "%5c") {
+			return true
+		}
+		for _, seg := range strings.Split(rawPath, "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSafeRequestHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func extractBearerToken(authHeader string) (string, bool) {
 	authHeader = strings.TrimSpace(authHeader)
 	if len(authHeader) < 7 {
@@ -277,7 +374,40 @@ func extractBearerToken(authHeader string) (string, bool) {
 	return tok, true
 }
 
-func newSSEReverseProxy(target *url.URL, stripPrefix bool, prefix string) *httputil.ReverseProxy {
+// NormalizeLoopbackTargetOrigin strictly parses a plain loopback HTTP target origin
+// (`http://127.0.0.1:<port>` or `http://[::1]:<port>`) with no userinfo, path, query, or fragment.
+// Returns ("", nil) when raw is empty (fail-closed disabled state).
+func NormalizeLoopbackTargetOrigin(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid target url: %w", err)
+	}
+	if u.Scheme != "http" {
+		return "", fmt.Errorf("trusted proxy proof target must use http:// (got %q)", u.Scheme)
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("trusted proxy proof target must be a bare loopback origin without path/query/userinfo")
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		return "", fmt.Errorf("trusted proxy proof target must specify an explicit port")
+	}
+	switch host {
+	case "127.0.0.1", "localhost":
+		return fmt.Sprintf("http://127.0.0.1:%s", port), nil
+	case "::1":
+		return fmt.Sprintf("http://[::1]:%s", port), nil
+	default:
+		return "", fmt.Errorf("trusted proxy proof target must be loopback (got %q)", host)
+	}
+}
+
+func newSSEReverseProxy(target *url.URL, stripPrefix bool, prefix string, canonicalHost func(string) string, routeSecret string) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1, // Immediately flush SSE streams.
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -292,8 +422,25 @@ func newSSEReverseProxy(target *url.URL, stripPrefix bool, prefix string) *httpu
 				pr.Out.URL.Path = stripped
 				pr.Out.URL.RawPath = ""
 			}
-			pr.Out.Header.Set("X-Forwarded-Host", pr.In.Host)
-			pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			// Always strip attacker-supplied or legacy forwarding & proof headers (M13).
+			pr.Out.Header.Del("X-Forwarded-Host")
+			pr.Out.Header.Del("X-Forwarded-Proto")
+			pr.Out.Header.Del("X-UC-Forwarded-By")
+			pr.Out.Header.Del("X-UC-Proxy-Secret")
+			if host := canonicalHost(pr.In.Host); host != "" {
+				pr.Out.Header.Set("X-Forwarded-Host", host)
+				pr.Out.Header.Set("X-Forwarded-Proto", "https")
+				// Only injected for the exact UC-managed standard MCP gateway target.
+				if routeSecret != "" {
+					pr.Out.Header.Set("X-UC-Proxy-Secret", routeSecret)
+				}
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Never allow an upstream to echo/propagate proof headers into responses or redirects.
+			resp.Header.Del("X-UC-Proxy-Secret")
+			resp.Header.Del("X-UC-Forwarded-By")
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			http.Error(w, "upstream unavailable", http.StatusBadGateway)

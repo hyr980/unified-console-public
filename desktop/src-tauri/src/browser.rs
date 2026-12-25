@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(desktop)]
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
@@ -12,6 +15,7 @@ use tauri::{LogicalPosition, LogicalSize, WebviewUrl};
 use crate::BackendState;
 
 pub const BROWSER_WEBVIEW_LABEL: &str = "browser-view";
+pub const BROWSER_STATE_EVENT: &str = "uc-browser-state";
 const MAX_HISTORY_ENTRIES: usize = 200;
 const HISTORY_FILE_NAME: &str = "history.json";
 const WEBVIEW_DIR_NAME: &str = "browser-webview";
@@ -31,9 +35,17 @@ pub struct BrowserStateDto {
     pub active: bool,
     pub visible: bool,
     pub url: Option<String>,
+    /// Authoritative source classification of `url`:
+    /// `"none"` | `"http"` | `"about"` | `"non_http"` | `"unknown"`.
+    pub url_kind: String,
     pub title: Option<String>,
     pub proxy: Option<String>,
     pub data_dir: Option<String>,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+    pub instance_id: u64,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,15 +56,60 @@ pub struct BrowserHistoryEntry {
     pub visited_at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BrowserUrlKind {
+    #[default]
+    None,
+    Http,
+    About,
+    NonHttp,
+    Unknown,
+}
+
+impl BrowserUrlKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Http => "http",
+            Self::About => "about",
+            Self::NonHttp => "non_http",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Authoritative source observation from WebView2 callbacks (`SourceChanged` / `HistoryChanged` / `on_page_load`).
+/// Distinguishes native `core.Source()` failure (`Unknown`) from real non-HTTP documents (`About` / `NonHttp`)
+/// so a previous HTTP origin can NEVER linger after navigating away (#6084).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavSourceUpdate {
+    /// Callback did not report a URL change (e.g. title-only update).
+    Unchanged,
+    /// Real `http://` or `https://` document URL.
+    Http(String),
+    /// Real `about:*` document URL (e.g. `about:blank`) permitted by `on_navigation`.
+    About(String),
+    /// Real non-HTTP(S) document URL (e.g. `data:`, `blob:`, `edge://`, empty string).
+    NonHttp,
+    /// Native `core.Source()` read failed; current document origin is unknown.
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 struct BrowserInner {
     active: bool,
     visible: bool,
     url: Option<String>,
+    url_kind: BrowserUrlKind,
     title: Option<String>,
     proxy: Option<String>,
     data_dir: Option<PathBuf>,
     last_bounds: Option<BrowserRect>,
+    can_go_back: bool,
+    can_go_forward: bool,
+    is_loading: bool,
+    instance_id: u64,
+    nav_seq: u64,
 }
 
 pub struct BrowserState {
@@ -67,6 +124,38 @@ impl Default for BrowserState {
     }
 }
 
+fn is_displayable_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+fn is_displayable_about_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("about:") && trimmed.len() > "about:".len()
+}
+
+fn classify_observed_url(raw: &str) -> NavSourceUpdate {
+    let trimmed = raw.trim();
+    if is_displayable_http_url(trimmed) {
+        NavSourceUpdate::Http(trimmed.to_string())
+    } else if is_displayable_about_url(trimmed) {
+        NavSourceUpdate::About(trimmed.to_ascii_lowercase())
+    } else {
+        NavSourceUpdate::NonHttp
+    }
+}
+
 impl BrowserState {
     pub fn new() -> Self {
         Self {
@@ -75,25 +164,145 @@ impl BrowserState {
         }
     }
 
+    fn dto_from_inner(g: &BrowserInner) -> BrowserStateDto {
+        BrowserStateDto {
+            active: g.active,
+            visible: g.visible,
+            url: g.url.clone(),
+            url_kind: g.url_kind.as_str().to_string(),
+            title: g.title.clone(),
+            proxy: g.proxy.clone(),
+            data_dir: g.data_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            can_go_back: g.can_go_back,
+            can_go_forward: g.can_go_forward,
+            is_loading: g.is_loading,
+            instance_id: g.instance_id,
+            seq: g.nav_seq,
+        }
+    }
+
     fn snapshot(&self) -> BrowserStateDto {
         match self.inner.lock() {
-            Ok(g) => BrowserStateDto {
-                active: g.active,
-                visible: g.visible,
-                url: g.url.clone(),
-                title: g.title.clone(),
-                proxy: g.proxy.clone(),
-                data_dir: g.data_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
-            },
+            Ok(g) => Self::dto_from_inner(&g),
             Err(_) => BrowserStateDto {
                 active: false,
                 visible: false,
                 url: None,
+                url_kind: BrowserUrlKind::None.as_str().to_string(),
                 title: None,
                 proxy: None,
                 data_dir: None,
+                can_go_back: false,
+                can_go_forward: false,
+                is_loading: false,
+                instance_id: 0,
+                seq: 0,
             },
         }
+    }
+
+    /// Allocate a fresh monotonic `instance_id` whenever creating a new child WebView2
+    /// so delayed callbacks from any previously destroyed instance are strictly ignored.
+    fn begin_new_instance(&self, initial_url: String) -> u64 {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.instance_id = g.instance_id.saturating_add(1);
+        g.nav_seq = g.nav_seq.saturating_add(1);
+        g.active = true;
+        g.url = Some(initial_url);
+        g.url_kind = BrowserUrlKind::Http;
+        g.title = None;
+        g.can_go_back = false;
+        g.can_go_forward = false;
+        g.is_loading = true;
+        g.instance_id
+    }
+
+    /// Apply an authoritative navigation / history / title update from the active child WebView.
+    /// Returns `None` if `expected_instance_id` does not match the current active instance (stale event).
+    /// Always clears stale HTTP origin when real WebView2 navigates to `about:*`, other non-HTTP
+    /// documents, or when native `core.Source()` read fails (`Unknown`) (#6084).
+    fn apply_nav_update(
+        &self,
+        expected_instance_id: u64,
+        source: NavSourceUpdate,
+        title: Option<String>,
+        can_go_back: Option<bool>,
+        can_go_forward: Option<bool>,
+        is_loading: Option<bool>,
+    ) -> Option<BrowserStateDto> {
+        let mut g = self.inner.lock().ok()?;
+        if !g.active || g.instance_id != expected_instance_id {
+            return None;
+        }
+        let mut changed = false;
+        match source {
+            NavSourceUpdate::Unchanged => {}
+            NavSourceUpdate::Http(url) => {
+                if g.url.as_deref() != Some(url.as_str()) || g.url_kind != BrowserUrlKind::Http {
+                    if g.url.as_deref() != Some(url.as_str()) {
+                        g.title = None;
+                    }
+                    g.url = Some(url);
+                    g.url_kind = BrowserUrlKind::Http;
+                    changed = true;
+                }
+            }
+            NavSourceUpdate::About(about_url) => {
+                if g.url.as_deref() != Some(about_url.as_str())
+                    || g.url_kind != BrowserUrlKind::About
+                {
+                    g.url = Some(about_url);
+                    g.url_kind = BrowserUrlKind::About;
+                    g.title = None;
+                    changed = true;
+                }
+            }
+            NavSourceUpdate::NonHttp => {
+                if g.url.is_some() || g.url_kind != BrowserUrlKind::NonHttp {
+                    g.url = None;
+                    g.url_kind = BrowserUrlKind::NonHttp;
+                    g.title = None;
+                    changed = true;
+                }
+            }
+            NavSourceUpdate::Unknown => {
+                if g.url.is_some() || g.url_kind != BrowserUrlKind::Unknown {
+                    g.url = None;
+                    g.url_kind = BrowserUrlKind::Unknown;
+                    g.title = None;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(raw_title) = title {
+            let trimmed = raw_title.trim().to_string();
+            if !trimmed.is_empty() && g.title.as_deref() != Some(trimmed.as_str()) {
+                g.title = Some(trimmed);
+                changed = true;
+            }
+        }
+        if let Some(back) = can_go_back {
+            if g.can_go_back != back {
+                g.can_go_back = back;
+                changed = true;
+            }
+        }
+        if let Some(fwd) = can_go_forward {
+            if g.can_go_forward != fwd {
+                g.can_go_forward = fwd;
+                changed = true;
+            }
+        }
+        if let Some(loading) = is_loading {
+            if g.is_loading != loading {
+                g.is_loading = loading;
+                changed = true;
+            }
+        }
+        if changed {
+            g.nav_seq = g.nav_seq.saturating_add(1);
+        }
+        Some(Self::dto_from_inner(&g))
     }
 
     pub fn mark_hidden(&self) {
@@ -102,12 +311,24 @@ impl BrowserState {
         }
     }
 
-    pub fn mark_closed(&self) {
-        if let Ok(mut g) = self.inner.lock() {
-            g.active = false;
-            g.visible = false;
-        }
+    pub fn mark_closed(&self) -> BrowserStateDto {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.instance_id = g.instance_id.saturating_add(1);
+        g.nav_seq = g.nav_seq.saturating_add(1);
+        g.active = false;
+        g.visible = false;
+        g.url = None;
+        g.url_kind = BrowserUrlKind::None;
+        g.title = None;
+        g.can_go_back = false;
+        g.can_go_forward = false;
+        g.is_loading = false;
+        Self::dto_from_inner(&g)
     }
+}
+
+fn emit_browser_state(app: &AppHandle, dto: &BrowserStateDto) {
+    let _ = app.emit_to("main", BROWSER_STATE_EVENT, dto);
 }
 
 fn now_millis() -> u64 {
@@ -144,30 +365,76 @@ fn history_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join(HISTORY_FILE_NAME)
 }
 
+fn history_io_lock() -> &'static Mutex<()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+static HISTORY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static HISTORY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn current_history_gen() -> u64 {
+    HISTORY_GENERATION.load(Ordering::SeqCst)
+}
+
 fn read_history_from_disk(data_dir: &Path) -> Vec<BrowserHistoryEntry> {
     let path = history_file_path(data_dir);
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Ok(raw) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
-    serde_json::from_str::<Vec<BrowserHistoryEntry>>(&raw).unwrap_or_default()
+    match serde_json::from_str::<Vec<BrowserHistoryEntry>>(&raw) {
+        Ok(list) => list,
+        Err(_) => {
+            // M15: Preserve corrupt file as backup instead of silently destroying it.
+            let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let backup = data_dir.join(format!(
+                "{HISTORY_FILE_NAME}.corrupt.{}.{seq}",
+                now_millis()
+            ));
+            let _ = std::fs::copy(&path, backup);
+            Vec::new()
+        }
+    }
 }
 
 fn write_history_atomic(data_dir: &Path, entries: &[BrowserHistoryEntry]) -> Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("创建历史目录失败：{e}"))?;
     let path = history_file_path(data_dir);
-    let tmp_path = data_dir.join(format!("{HISTORY_FILE_NAME}.tmp"));
+    let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = data_dir.join(format!(
+        "{HISTORY_FILE_NAME}.tmp.{}.{}.{seq}",
+        std::process::id(),
+        now_millis()
+    ));
     let json = serde_json::to_string_pretty(entries)
         .map_err(|e| format!("序列化浏览历史失败：{e}"))?;
-    std::fs::write(&tmp_path, json).map_err(|e| format!("写入历史临时文件失败：{e}"))?;
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("写入历史临时文件失败：{e}"))?;
+    f.write_all(json.as_bytes())
+        .map_err(|e| format!("写入历史临时文件失败：{e}"))?;
+    let _ = f.sync_all();
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("替换历史文件失败：{e}"));
     }
-    std::fs::rename(&tmp_path, &path).map_err(|e| format!("替换历史文件失败：{e}"))?;
     Ok(())
 }
 
-fn record_history_entry(data_dir: &Path, url: &str, title: Option<&str>) {
-    let trimmed_url = url.trim();
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn record_history_entry_with_gen(
+    data_dir: &Path,
+    url: &str,
+    title: Option<&str>,
+    expected_gen: Option<u64>,
+) {
+    let trimmed_url = truncate_chars(url.trim(), 2048);
     if trimmed_url.is_empty() {
         return;
     }
@@ -176,22 +443,29 @@ fn record_history_entry(data_dir: &Path, url: &str, title: Option<&str>) {
         return;
     }
 
+    let _guard = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gen) = expected_gen {
+        if current_history_gen() != gen {
+            // A concurrent `browser_history_clear` ran after this event was queued; do not resurrect.
+            return;
+        }
+    }
     let mut entries = read_history_from_disk(data_dir);
     let mut resolved_title = title
         .map(str::trim)
         .filter(|t| !t.is_empty())
-        .map(ToOwned::to_owned);
+        .map(|t| truncate_chars(t, 256));
 
     if let Some(pos) = entries.iter().position(|e| e.url == trimmed_url) {
         let existing = entries.remove(pos);
         if resolved_title.is_none() && !existing.title.trim().is_empty() {
-            resolved_title = Some(existing.title);
+            resolved_title = Some(truncate_chars(&existing.title, 256));
         }
     }
 
     let entry = BrowserHistoryEntry {
-        url: trimmed_url.to_string(),
-        title: resolved_title.unwrap_or_else(|| trimmed_url.to_string()),
+        url: trimmed_url.clone(),
+        title: resolved_title.unwrap_or_else(|| truncate_chars(&trimmed_url, 256)),
         visited_at: now_millis(),
     };
     entries.insert(0, entry);
@@ -202,18 +476,45 @@ fn record_history_entry(data_dir: &Path, url: &str, title: Option<&str>) {
     let _ = write_history_atomic(data_dir, &entries);
 }
 
-fn update_latest_history_title(data_dir: &Path, url: &str, title: &str) {
-    let trimmed_title = title.trim();
+#[cfg(test)]
+fn record_history_entry(data_dir: &Path, url: &str, title: Option<&str>) {
+    record_history_entry_with_gen(data_dir, url, title, None);
+}
+
+fn update_latest_history_title_with_gen(
+    data_dir: &Path,
+    url: &str,
+    title: &str,
+    expected_gen: Option<u64>,
+) {
+    let trimmed_title = truncate_chars(title.trim(), 256);
     if trimmed_title.is_empty() {
         return;
+    }
+    let _guard = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gen) = expected_gen {
+        if current_history_gen() != gen {
+            return;
+        }
     }
     let mut entries = read_history_from_disk(data_dir);
     if let Some(entry) = entries.iter_mut().find(|e| e.url == url) {
         if entry.title != trimmed_title {
-            entry.title = trimmed_title.to_string();
+            entry.title = trimmed_title;
             let _ = write_history_atomic(data_dir, &entries);
         }
     }
+}
+
+fn clear_history_serialized(data_dir: &Path) -> Result<(), String> {
+    let _guard = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    HISTORY_GENERATION.fetch_add(1, Ordering::SeqCst);
+    write_history_atomic(data_dir, &[])
+}
+
+fn read_history_serialized(data_dir: &Path) -> Vec<BrowserHistoryEntry> {
+    let _guard = history_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    read_history_from_disk(data_dir)
 }
 
 /// 校验并规范化目标 URL：仅放行 `http://` 与 `https://`，显式拦截 `javascript:`/`file:`/`data:` 等危险协议。
@@ -373,8 +674,163 @@ async fn destroy_child_if_exists(app: &AppHandle) {
     if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
         let _ = wv.hide();
         let _ = wv.close();
-        // 给 WebView2 留出异步释放 label/HWND 的时间窗口，避免立刻重建报已存在。
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // H10: Poll until Tauri unregisters the child webview instead of blind sleep(120ms).
+        for _ in 0..24 {
+            if app.get_webview(BROWSER_WEBVIEW_LABEL).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+#[cfg(all(desktop, target_os = "windows"))]
+unsafe fn read_core_nav_snapshot(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+) -> (NavSourceUpdate, Option<bool>, Option<bool>) {
+    let source = {
+        let mut pwstr = Default::default();
+        if core.Source(&mut pwstr).is_ok() {
+            let s = webview2_com::take_pwstr(pwstr);
+            classify_observed_url(&s)
+        } else {
+            NavSourceUpdate::Unknown
+        }
+    };
+    let can_back = {
+        let mut b = Default::default();
+        if core.CanGoBack(&mut b).is_ok() {
+            Some(b.as_bool())
+        } else {
+            None
+        }
+    };
+    let can_fwd = {
+        let mut f = Default::default();
+        if core.CanGoForward(&mut f).is_ok() {
+            Some(f.as_bool())
+        } else {
+            None
+        }
+    };
+    (source, can_back, can_fwd)
+}
+
+/// Register native WebView2 `SourceChanged` and `HistoryChanged` COM event handlers so every
+/// real URL change (link clicks, HTTP redirects, Back/Forward, `about:blank`, non-HTTP/unknown
+/// transitions, and same-document SPA history pushState/replaceState) updates the outer UC
+/// address bar & canGoBack/canGoForward without injecting any scripts or relaxing CSP (#6082/#6084).
+#[cfg(all(desktop, target_os = "windows"))]
+fn attach_windows_webview2_nav_listeners(
+    app: &AppHandle,
+    wv: &tauri::Webview,
+    instance_id: u64,
+    data_dir: PathBuf,
+) {
+    use webview2_com::{HistoryChangedEventHandler, SourceChangedEventHandler};
+
+    let app_for_src = app.clone();
+    let dir_for_src = data_dir;
+    let app_for_hist = app.clone();
+
+    let _ = wv.with_webview(move |platform| unsafe {
+        let Ok(core) = platform.controller().CoreWebView2() else {
+            return;
+        };
+
+        let mut src_token: i64 = 0;
+        let src_handler = SourceChangedEventHandler::create(Box::new(move |sender, args| {
+            let Some(core_wv) = sender else {
+                return Ok(());
+            };
+            let (source, can_back, can_fwd) = read_core_nav_snapshot(&core_wv);
+            let http_for_history = match &source {
+                NavSourceUpdate::Http(u) => Some(u.clone()),
+                _ => None,
+            };
+            let is_new_doc = args
+                .and_then(|a| {
+                    let mut b = Default::default();
+                    a.IsNewDocument(&mut b).ok().map(|_| b.as_bool())
+                })
+                .unwrap_or(true);
+            let st = app_for_src.state::<BrowserState>();
+            if let Some(dto) = st.apply_nav_update(
+                instance_id,
+                source,
+                None,
+                can_back,
+                can_fwd,
+                None,
+            ) {
+                emit_browser_state(&app_for_src, &dto);
+                // Record same-document SPA HTTP(S) history changes only (never about:/non-HTTP).
+                if !is_new_doc {
+                    if let Some(u) = http_for_history {
+                        let gen = current_history_gen();
+                        record_history_entry_with_gen(&dir_for_src, &u, None, Some(gen));
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let _ = core.add_SourceChanged(&src_handler, &mut src_token);
+
+        let mut hist_token: i64 = 0;
+        let hist_handler = HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(core_wv) = sender else {
+                return Ok(());
+            };
+            let (source, can_back, can_fwd) = read_core_nav_snapshot(&core_wv);
+            let st = app_for_hist.state::<BrowserState>();
+            if let Some(dto) = st.apply_nav_update(
+                instance_id,
+                source,
+                None,
+                can_back,
+                can_fwd,
+                None,
+            ) {
+                emit_browser_state(&app_for_hist, &dto);
+            }
+            Ok(())
+        }));
+        let _ = core.add_HistoryChanged(&hist_handler, &mut hist_token);
+    });
+}
+
+#[cfg(desktop)]
+fn sync_live_webview_nav_state(app: &AppHandle, wv: &tauri::Webview, instance_id: u64) {
+    #[cfg(target_os = "windows")]
+    {
+        let app_clone = app.clone();
+        let _ = wv.with_webview(move |platform| unsafe {
+            let Ok(core) = platform.controller().CoreWebView2() else {
+                let st = app_clone.state::<BrowserState>();
+                if let Some(dto) = st.apply_nav_update(
+                    instance_id,
+                    NavSourceUpdate::Unknown,
+                    None,
+                    None,
+                    None,
+                    None,
+                ) {
+                    emit_browser_state(&app_clone, &dto);
+                }
+                return;
+            };
+            let (source, can_back, can_fwd) = read_core_nav_snapshot(&core);
+            let st = app_clone.state::<BrowserState>();
+            if let Some(dto) =
+                st.apply_nav_update(instance_id, source, None, can_back, can_fwd, None)
+            {
+                emit_browser_state(&app_clone, &dto);
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, wv, instance_id);
     }
 }
 
@@ -385,6 +841,7 @@ fn create_child_webview(
     bounds: BrowserRect,
     data_dir: PathBuf,
     proxy_url: Option<tauri::Url>,
+    instance_id: u64,
 ) -> Result<(), String> {
     let main_win = app
         .get_webview_window("main")
@@ -396,41 +853,90 @@ fn create_child_webview(
     let dir_for_load = data_dir.clone();
     let app_for_title = app.clone();
     let dir_for_title = data_dir.clone();
+    let dir_for_win_listeners = data_dir.clone();
 
+    let app_for_new_win = app.clone();
     let mut builder = WebviewBuilder::new(BROWSER_WEBVIEW_LABEL, WebviewUrl::External(target_url))
         .data_directory(data_dir)
         .on_navigation(|url| {
             matches!(url.scheme(), "http" | "https" | "about")
         })
-        .on_page_load(move |_wv, payload| {
-            if payload.event() == PageLoadEvent::Finished {
-                let loaded_url = payload.url().to_string();
-                let low = loaded_url.to_ascii_lowercase();
-                if low.starts_with("http://") || low.starts_with("https://") {
-                    if let Ok(mut g) = app_for_load.state::<BrowserState>().inner.lock() {
-                        g.url = Some(loaded_url.clone());
+        .on_new_window(move |url, _features| {
+            // M17: Keep target=_blank links inside the embedded child webview instead of spawning untracked OS popups.
+            if matches!(url.scheme(), "http" | "https") {
+                if let Some(wv) = app_for_new_win.get_webview(BROWSER_WEBVIEW_LABEL) {
+                    let _ = wv.navigate(url);
+                }
+            }
+            tauri::webview::NewWindowResponse::Deny
+        })
+        .on_page_load(move |wv, payload| {
+            let loaded_url = payload.url().to_string();
+            let source_update = classify_observed_url(&loaded_url);
+            let http_for_history = match &source_update {
+                NavSourceUpdate::Http(u) => Some(u.clone()),
+                _ => None,
+            };
+            let st = app_for_load.state::<BrowserState>();
+            match payload.event() {
+                PageLoadEvent::Started => {
+                    if let Some(dto) = st.apply_nav_update(
+                        instance_id,
+                        source_update,
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                    ) {
+                        emit_browser_state(&app_for_load, &dto);
                     }
-                    record_history_entry(&dir_for_load, &loaded_url, None);
+                    sync_live_webview_nav_state(&app_for_load, &wv, instance_id);
+                }
+                PageLoadEvent::Finished => {
+                    let gen = current_history_gen();
+                    if let Some(dto) = st.apply_nav_update(
+                        instance_id,
+                        source_update,
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                    ) {
+                        emit_browser_state(&app_for_load, &dto);
+                        if let Some(u) = http_for_history {
+                            record_history_entry_with_gen(&dir_for_load, &u, None, Some(gen));
+                        }
+                    }
+                    sync_live_webview_nav_state(&app_for_load, &wv, instance_id);
                 }
             }
         })
         .on_document_title_changed(move |_wv, title| {
+            let gen = current_history_gen();
             let trimmed = title.trim().to_string();
-            let current_url = {
-                let st = app_for_title.state::<BrowserState>();
-                let url = match st.inner.lock() {
-                    Ok(mut g) => {
-                        if !trimmed.is_empty() {
-                            g.title = Some(trimmed.clone());
-                        }
-                        g.url.clone()
+            if trimmed.is_empty() {
+                return;
+            }
+            let st = app_for_title.state::<BrowserState>();
+            if let Some(dto) = st.apply_nav_update(
+                instance_id,
+                NavSourceUpdate::Unchanged,
+                Some(trimmed.clone()),
+                None,
+                None,
+                None,
+            ) {
+                emit_browser_state(&app_for_title, &dto);
+                if dto.url_kind == "http" {
+                    if let Some(url) = dto.url {
+                        update_latest_history_title_with_gen(
+                            &dir_for_title,
+                            &url,
+                            &trimmed,
+                            Some(gen),
+                        );
                     }
-                    Err(_) => None,
-                };
-                url
-            };
-            if let (Some(url), false) = (current_url, trimmed.is_empty()) {
-                update_latest_history_title(&dir_for_title, &url, &trimmed);
+                }
             }
         });
 
@@ -443,6 +949,10 @@ fn create_child_webview(
         .add_child(builder, pos, size)
         .map_err(|e| format!("创建内嵌浏览器子 WebView 失败：{e}"))?;
     apply_child_rounded_corners(app, &child_wv, bounds);
+    #[cfg(target_os = "windows")]
+    attach_windows_webview2_nav_listeners(app, &child_wv, instance_id, dir_for_win_listeners);
+    #[cfg(not(target_os = "windows"))]
+    let _ = dir_for_win_listeners;
     Ok(())
 }
 
@@ -462,10 +972,28 @@ pub fn close_child_webview(app: &AppHandle) {
         let _ = wv.hide();
         let _ = wv.close();
     }
-    app.state::<BrowserState>().mark_closed();
+    let dto = app.state::<BrowserState>().mark_closed();
+    emit_browser_state(app, &dto);
+}
+
+/// 读取当前权威浏览器状态（供前端挂载或窗口恢复时对齐真实 WebView2 URL 与前进/后退能力）。
+#[tauri::command]
+pub fn browser_get_state(
+    app: AppHandle,
+    state: tauri::State<'_, BrowserState>,
+) -> Result<BrowserStateDto, String> {
+    let snap = state.snapshot();
+    #[cfg(desktop)]
+    if snap.active {
+        if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
+            sync_live_webview_nav_state(&app, &wv, snap.instance_id);
+        }
+    }
+    Ok(state.snapshot())
 }
 
 /// 打开指定 URL；若子 WebView 尚未创建或代理发生变化，则以独立 `data_directory`（及新代理）异步创建/重建。
+/// 对已存在子 WebView 导航时，不提前把请求值冒充为已提交 URL，由真实 WebView2 导航/重定向事件回报最终地址。
 #[tauri::command]
 pub async fn browser_open_url(
     app: AppHandle,
@@ -483,46 +1011,73 @@ pub async fn browser_open_url(
 
     let _guard = state.lifecycle_lock.lock().await;
 
-    let (current_proxy, was_active) = {
+    let (current_proxy, current_dir, was_active) = {
         let g = state.inner.lock().map_err(|e| e.to_string())?;
-        (g.proxy.clone(), g.active)
+        (g.proxy.clone(), g.data_dir.clone(), g.active)
     };
     let proxy_changed = current_proxy != proxy_str;
+    let dir_changed = current_dir.as_ref() != Some(&data_dir);
+    let url_string = target_url.to_string();
 
     #[cfg(desktop)]
     {
         let existing = app.get_webview(BROWSER_WEBVIEW_LABEL);
-        if existing.is_some() && was_active && !proxy_changed {
+        if existing.is_some() && was_active && !proxy_changed && !dir_changed {
             let wv = existing.unwrap();
             let (pos, size) = sanitized_rect(bounds);
             wv.set_position(pos).map_err(|e| e.to_string())?;
             wv.set_size(size).map_err(|e| e.to_string())?;
             apply_child_rounded_corners(&app, &wv, bounds);
+            {
+                let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+                g.visible = true;
+                g.is_loading = true;
+                g.last_bounds = Some(bounds);
+                g.nav_seq = g.nav_seq.saturating_add(1);
+            }
             wv.navigate(target_url.clone()).map_err(|e| e.to_string())?;
             wv.show().map_err(|e| e.to_string())?;
         } else {
             destroy_child_if_exists(&app).await;
-            create_child_webview(&app, target_url.clone(), bounds, data_dir.clone(), proxy_url)?;
+            let new_instance_id = state.begin_new_instance(url_string.clone());
+            if let Err(e) = create_child_webview(
+                &app,
+                target_url.clone(),
+                bounds,
+                data_dir.clone(),
+                proxy_url,
+                new_instance_id,
+            ) {
+                let dto = state.mark_closed();
+                emit_browser_state(&app, &dto);
+                return Err(e);
+            }
+            let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+            g.visible = true;
+            g.proxy = proxy_str;
+            g.data_dir = Some(data_dir.clone());
+            g.last_bounds = Some(bounds);
         }
     }
 
-    let url_string = target_url.to_string();
-    record_history_entry(&data_dir, &url_string, None);
-
+    #[cfg(not(desktop))]
     {
+        let _ = state.begin_new_instance(url_string.clone());
         let mut g = state.inner.lock().map_err(|e| e.to_string())?;
-        g.active = true;
         g.visible = true;
-        g.url = Some(url_string);
         g.proxy = proxy_str;
-        g.data_dir = Some(data_dir);
+        g.data_dir = Some(data_dir.clone());
         g.last_bounds = Some(bounds);
     }
 
-    Ok(state.snapshot())
+    let dto = state.snapshot();
+    emit_browser_state(&app, &dto);
+    Ok(dto)
 }
 
 /// 导航控制：`back` | `forward` | `reload`。
+/// Windows 上直接调用原生 `ICoreWebView2::GoBack()` / `GoForward()`，不走 JS `eval`；
+/// 非 Windows 桌面端仅允许固定无插值字面量命令，不开放任意 eval 通道。
 #[tauri::command]
 pub fn browser_navigate(app: AppHandle, action: String) -> Result<(), String> {
     #[cfg(desktop)]
@@ -532,12 +1087,36 @@ pub fn browser_navigate(app: AppHandle, action: String) -> Result<(), String> {
             .ok_or_else(|| "内嵌浏览器尚未打开".to_string())?;
         match action.trim() {
             "back" => {
-                wv.eval("window.history.back();")
+                #[cfg(target_os = "windows")]
+                {
+                    wv.with_webview(|platform| unsafe {
+                        if let Ok(core) = platform.controller().CoreWebView2() {
+                            let _ = core.GoBack();
+                        }
+                    })
                     .map_err(|e| format!("后退失败：{e}"))?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    wv.eval("window.history.back();")
+                        .map_err(|e| format!("后退失败：{e}"))?;
+                }
             }
             "forward" => {
-                wv.eval("window.history.forward();")
+                #[cfg(target_os = "windows")]
+                {
+                    wv.with_webview(|platform| unsafe {
+                        if let Ok(core) = platform.controller().CoreWebView2() {
+                            let _ = core.GoForward();
+                        }
+                    })
                     .map_err(|e| format!("前进失败：{e}"))?;
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    wv.eval("window.history.forward();")
+                        .map_err(|e| format!("前进失败：{e}"))?;
+                }
             }
             "reload" => {
                 wv.reload().map_err(|e| format!("刷新失败：{e}"))?;
@@ -584,16 +1163,17 @@ pub fn browser_set_visible(
     state: tauri::State<'_, BrowserState>,
     visible: bool,
 ) -> Result<(), String> {
-    if let Ok(mut g) = state.inner.lock() {
+    // M16: Copy `last_bounds` and drop MutexGuard BEFORE invoking `with_webview`.
+    let last_bounds = {
+        let mut g = state.inner.lock().map_err(|e| e.to_string())?;
         g.visible = visible && g.active;
-    }
+        g.last_bounds
+    };
     #[cfg(desktop)]
     if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
         if visible {
-            if let Ok(g) = state.inner.lock() {
-                if let Some(b) = g.last_bounds {
-                    apply_child_rounded_corners(&app, &wv, b);
-                }
+            if let Some(b) = last_bounds {
+                apply_child_rounded_corners(&app, &wv, b);
             }
             wv.show().map_err(|e| e.to_string())?;
         } else {
@@ -619,43 +1199,68 @@ pub async fn browser_apply_proxy(
 
     let _guard = state.lifecycle_lock.lock().await;
 
-    let (last_url, was_active, was_visible) = {
-        let mut g = state.inner.lock().map_err(|e| e.to_string())?;
-        g.proxy = proxy_str.clone();
-        g.data_dir = Some(data_dir.clone());
-        g.last_bounds = Some(bounds);
-        (g.url.clone(), g.active, g.visible)
+    // H10: Snapshot current state first; commit `g.proxy` ONLY after recreation succeeds.
+    let (last_url, last_url_kind, was_active, was_visible) = {
+        let g = state.inner.lock().map_err(|e| e.to_string())?;
+        (g.url.clone(), g.url_kind, g.active, g.visible)
     };
 
     #[cfg(desktop)]
     if was_active {
-        if let Some(url_str) = last_url {
-            let target_url = validate_and_parse_url(&url_str)?;
-            destroy_child_if_exists(&app).await;
-            create_child_webview(&app, target_url, bounds, data_dir, proxy_url)?;
-            if !was_visible {
-                if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
-                    let _ = wv.hide();
+        if last_url_kind == BrowserUrlKind::Http {
+            if let Some(url_str) = last_url {
+                let target_url = validate_and_parse_url(&url_str)?;
+                destroy_child_if_exists(&app).await;
+                let new_instance_id = state.begin_new_instance(target_url.to_string());
+                if let Err(e) = create_child_webview(
+                    &app,
+                    target_url,
+                    bounds,
+                    data_dir.clone(),
+                    proxy_url,
+                    new_instance_id,
+                ) {
+                    let dto = state.mark_closed();
+                    emit_browser_state(&app, &dto);
+                    return Err(e);
+                }
+                if !was_visible {
+                    if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
+                        let _ = wv.hide();
+                    }
                 }
             }
+        } else {
+            // Current active page is non-HTTP / about:blank / unknown; close child cleanly
+            // instead of reopening a stale or non-HTTP URL under the new proxy.
+            destroy_child_if_exists(&app).await;
+            let _ = state.mark_closed();
         }
     }
 
-    Ok(state.snapshot())
+    {
+        let mut g = state.inner.lock().map_err(|e| e.to_string())?;
+        g.proxy = proxy_str;
+        g.data_dir = Some(data_dir);
+        g.last_bounds = Some(bounds);
+    }
+
+    let dto = state.snapshot();
+    emit_browser_state(&app, &dto);
+    Ok(dto)
 }
 
 /// 关闭并销毁子 WebView，保留独立 `data_directory` 中的 Cookie/登录态与历史记录。
 #[tauri::command]
-pub fn browser_close(
+pub async fn browser_close(
     app: AppHandle,
     state: tauri::State<'_, BrowserState>,
 ) -> Result<(), String> {
+    let _guard = state.lifecycle_lock.lock().await;
     #[cfg(desktop)]
-    if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
-        let _ = wv.hide();
-        wv.close().map_err(|e| e.to_string())?;
-    }
-    state.mark_closed();
+    destroy_child_if_exists(&app).await;
+    let dto = state.mark_closed();
+    emit_browser_state(&app, &dto);
     Ok(())
 }
 
@@ -670,10 +1275,10 @@ pub fn browser_history_list(
     if let Ok(mut g) = state.inner.lock() {
         g.data_dir = Some(data_dir.clone());
     }
-    Ok(read_history_from_disk(&data_dir))
+    Ok(read_history_serialized(&data_dir))
 }
 
-/// 清空本地浏览历史记录（原子写入空数组）。
+/// 清空本地浏览历史记录（与读写共用 `history_io_lock` 并递增代际，避免并发回写复活）。
 #[tauri::command]
 pub fn browser_history_clear(
     app: AppHandle,
@@ -684,5 +1289,272 @@ pub fn browser_history_clear(
     if let Ok(mut g) = state.inner.lock() {
         g.data_dir = Some(data_dir.clone());
     }
-    write_history_atomic(&data_dir, &[])
+    clear_history_serialized(&data_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_history_dir(tag: &str) -> PathBuf {
+        let seq = HISTORY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "uc_browser_hist_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn history_clear_cannot_be_resurrected_by_stale_queued_write() {
+        let dir = test_history_dir("clear_gen");
+        record_history_entry(&dir, "https://gemini.google.com/app", Some("Gemini"));
+        assert_eq!(read_history_serialized(&dir).len(), 1);
+
+        let gen_before_clear = current_history_gen();
+        clear_history_serialized(&dir).unwrap();
+        assert!(read_history_serialized(&dir).is_empty());
+
+        // Stale event captured prior to clear must be ignored and must not resurrect history.
+        record_history_entry_with_gen(
+            &dir,
+            "https://gemini.google.com/old",
+            Some("Old"),
+            Some(gen_before_clear),
+        );
+        update_latest_history_title_with_gen(
+            &dir,
+            "https://gemini.google.com/app",
+            "Resurrected",
+            Some(gen_before_clear),
+        );
+        assert!(
+            read_history_serialized(&dir).is_empty(),
+            "stale write must never resurrect cleared browser history"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_concurrent_writes_and_clear_do_not_corrupt_or_collide() {
+        let dir = test_history_dir("concurrent");
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for j in 0..10 {
+                    record_history_entry(
+                        &d,
+                        &format!("https://example.test/page/{i}/{j}"),
+                        Some(&format!("Title {i}-{j}")),
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let entries = read_history_serialized(&dir);
+        assert_eq!(entries.len(), 80);
+
+        clear_history_serialized(&dir).unwrap();
+        assert!(read_history_serialized(&dir).is_empty());
+
+        // Corrupt JSON triggers backup instead of silent loss.
+        std::fs::write(history_file_path(&dir), "{broken json").unwrap();
+        assert!(read_history_serialized(&dir).is_empty());
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "corrupt history.json must be backed up");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nav_state_tracks_redirect_back_forward_spa_and_rejects_stale_instance() {
+        let state = BrowserState::new();
+        let inst1 = state.begin_new_instance("https://example.com/".into());
+        let s0 = state.snapshot();
+        assert_eq!(s0.url.as_deref(), Some("https://example.com/"));
+        assert_eq!(s0.url_kind, "http");
+        assert!(!s0.can_go_back);
+        assert!(!s0.can_go_forward);
+
+        // Link click + HTTP redirect to IANA reserved page
+        let s1 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("https://www.iana.org/domains/reserved"),
+                Some("IANA-managed Reserved Domains".into()),
+                Some(true),
+                Some(false),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(s1.url.as_deref(), Some("https://www.iana.org/domains/reserved"));
+        assert_eq!(s1.url_kind, "http");
+        assert!(s1.can_go_back);
+        assert!(!s1.can_go_forward);
+        assert!(s1.seq > s0.seq);
+
+        // Back button returns to example.com (the exact #6082 bug scenario)
+        let s2 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("https://example.com/"),
+                None,
+                Some(false),
+                Some(true),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(s2.url.as_deref(), Some("https://example.com/"));
+        assert_eq!(s2.url_kind, "http");
+        assert!(!s2.can_go_back);
+        assert!(s2.can_go_forward);
+        assert!(s2.seq > s1.seq);
+
+        // Forward button returns to IANA
+        let s3 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("https://www.iana.org/domains/reserved"),
+                None,
+                Some(true),
+                Some(false),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(s3.url.as_deref(), Some("https://www.iana.org/domains/reserved"));
+        assert_eq!(s3.url_kind, "http");
+        assert!(s3.can_go_back);
+        assert!(!s3.can_go_forward);
+        assert!(s3.seq > s2.seq);
+
+        // Same-document SPA history.pushState / hash change
+        let s4 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("https://www.iana.org/domains/reserved#section-2"),
+                None,
+                Some(true),
+                Some(false),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            s4.url.as_deref(),
+            Some("https://www.iana.org/domains/reserved#section-2")
+        );
+        assert_eq!(s4.url_kind, "http");
+        assert!(s4.seq > s3.seq);
+
+        // #6084: Real navigation to about:blank MUST replace stale HTTP origin & clear old title
+        let s5 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("about:blank"),
+                None,
+                Some(true),
+                Some(false),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(s5.url.as_deref(), Some("about:blank"));
+        assert_eq!(s5.url_kind, "about");
+        assert!(s5.title.is_none());
+        assert!(s5.can_go_back);
+        assert!(s5.seq > s4.seq);
+
+        // #6084: Real non-HTTP source (e.g. data:/edge://) clears displayed URL and marks non_http
+        let s6 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("edge://settings"),
+                None,
+                Some(true),
+                Some(false),
+                Some(false),
+            )
+            .unwrap();
+        assert!(s6.url.is_none());
+        assert_eq!(s6.url_kind, "non_http");
+        assert!(s6.seq > s5.seq);
+
+        // #6084: Native core.Source() read failure is distinguishable as `unknown` and never keeps stale HTTP origin
+        let s7 = state
+            .apply_nav_update(
+                inst1,
+                classify_observed_url("https://example.com/before-unknown"),
+                Some("Before".into()),
+                Some(true),
+                Some(false),
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(s7.url.as_deref(), Some("https://example.com/before-unknown"));
+        assert_eq!(s7.url_kind, "http");
+        let s8 = state
+            .apply_nav_update(
+                inst1,
+                NavSourceUpdate::Unknown,
+                None,
+                Some(true),
+                Some(false),
+                None,
+            )
+            .unwrap();
+        assert!(s8.url.is_none());
+        assert_eq!(s8.url_kind, "unknown");
+        assert!(s8.title.is_none());
+        assert!(s8.seq > s7.seq);
+
+        // History recording strictly ignores about:blank and non-HTTP URLs
+        let dir = test_history_dir("non_http_history");
+        record_history_entry(&dir, "about:blank", Some("Blank"));
+        record_history_entry(&dir, "javascript:alert(1)", Some("Evil"));
+        assert!(read_history_serialized(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Rebuild webview (e.g. proxy change) allocates inst2 -> delayed event from inst1 MUST be dropped
+        let inst2 = state.begin_new_instance("https://gemini.google.com/app".into());
+        assert!(inst2 > inst1);
+        assert!(
+            state
+                .apply_nav_update(
+                    inst1,
+                    classify_observed_url("https://stale.example/"),
+                    None,
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                )
+                .is_none(),
+            "stale event from previous webview instance must be discarded"
+        );
+        assert_eq!(
+            state.snapshot().url.as_deref(),
+            Some("https://gemini.google.com/app")
+        );
+
+        // Closing webview bumps instance_id and clears url/url_kind so late events from inst2 are ignored
+        let closed = state.mark_closed();
+        assert!(!closed.active);
+        assert!(closed.url.is_none());
+        assert_eq!(closed.url_kind, "none");
+        assert!(state
+            .apply_nav_update(
+                inst2,
+                classify_observed_url("https://late.example/"),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_none());
+    }
 }

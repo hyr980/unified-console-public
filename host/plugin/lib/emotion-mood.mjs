@@ -264,9 +264,11 @@ export function createEmotionMood({
     const offs = []
 
     // ① 累计：只数，不结算（结算必须等真边界）
+    const isSubagent = makeSubagentPromptFilter(cfg)
     const offResult = ctx.on('tools/result', (exec, result) => {
       try {
         if (cfg.emotionReport === false) return
+        if (isSubagent({ agent: exec && exec.agent })) return
         const code = result && result.error && result.error.info && result.error.info.code
         if (code === 'ABORTED' || code === 'ABORTED_BEFORE_DISPATCH') return
 
@@ -327,6 +329,7 @@ export function createEmotionMood({
     const offStop = ctx.on('agent/turn-stopping', (payload) => {
       try {
         if (cfg.emotionReport === false) return
+        if (isSubagent(payload)) return
         const sid = sessionKeyOf(payload)
         if (!sid) return
         const t = emoTimers.get(sid)

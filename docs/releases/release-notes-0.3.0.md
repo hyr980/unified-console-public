@@ -15,8 +15,8 @@
 
 已完成隔离端到端测试、构建和安装包许可核对。首次接入实际外部宿主及全新 Windows 安装/卸载仍需要按实际环境验证。公网暴露前务必核对路由与授权。
 
-- [远程 MCP 接入指南](../guide/advanced/web-gemini-and-tunnel.md)
-- [记忆库指南](../guide/memory.md)
-- [第三方来源与致谢](../../NOTICE.md)
+- [远程 MCP 接入指南](https://github.com/hyr980/unified-console-public/blob/v0.3.0/docs/guide/advanced/web-gemini-and-tunnel.md)
+- [记忆库指南](https://github.com/hyr980/unified-console-public/blob/v0.3.0/docs/guide/memory.md)
+- [第三方来源与致谢](https://github.com/hyr980/unified-console-public/blob/v0.3.0/NOTICE.md)
 
 UC 本体采用 GPL-3.0-only；第三方组件各自遵循随附许可。Windows x64 安装包 SHA-256：D4A4A293B32493754D0EFE12FEE2C81329B6C1372B93338A37448C03A5555580。

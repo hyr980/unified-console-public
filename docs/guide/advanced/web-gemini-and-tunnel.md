@@ -1,6 +1,6 @@
 # 网页版 Gemini、公网隧道与远程记忆维护指南
 
-适用于 UC 0.3.0 开发版。UC 内嵌浏览器、通用公网隧道、自定义本地 MCP 与 UC 标准远程 MCP 网关是不同能力。**已经有可用的 OAuth MCP 服务时，可继续用自定义转发；UC 标准远程 MCP 网关的启停监管、OAuth 2.1 路径转发与每客户端权限隔离已完成实现与隔离端到端验收，首次接入外部云端宿主仍请按以下清单逐项核对。**
+适用于 UC 0.3.0+。UC 内嵌浏览器、通用公网隧道、自定义本地 MCP 与 UC 标准远程 MCP 网关是不同能力。**已经有可用的 OAuth MCP 服务时，可继续用自定义转发；UC 标准远程 MCP 网关的启停监管、OAuth 2.1 路径转发与每客户端权限隔离已完成实现与隔离端到端验收，首次接入外部云端宿主仍请按以下清单逐项核对。**
 
 - 隧道、远程网关默认关闭；仅暴露必要的服务，不暴露控制面、办公室或记忆库原生 HTTP 端口。
 - 公网 Funnel 并非仅 tailnet 内可访问的私网；后端自身必须核验授权。不要把账号密码、维护凭据、实际公网域名或登录状态提交到仓库。
@@ -42,7 +42,10 @@
 标准网关的本机缺省地址为 `http://127.0.0.1:19399`。在右侧网关面板先点击「启动网关」（等待状态点变为运行中，后端会校验 `http://127.0.0.1:19399/healthz` 就绪后再返回运行态，不会出现未监听假绿），再按需勾选工具包，并用「MCP 预设」将 `/mcp` 转发至该端口。若同时已挂载自定义 MCP，请使用不同公网端口（例如 `443` 跑自定义、`8443` 跑标准网关）。
 
 - **配置热生效与关闭拒绝**：运行中切换工具包或点击「停止网关」会立即重启或停止网关子进程并同步 `config.json`；禁用网关后 `/mcp` 返回 `503`，吊销令牌后下一次请求立即返回 `401`。
-- **OAuth 2.1 路径与 `X-Forwarded-Host`**：标准网关发布的 `/oauth/register`、`/oauth/authorize`（含 `/oauth/authorize/decision`）、`/oauth/token` 已与隧道精确对齐，并自动读取 `X-Forwarded-Host`/`X-Forwarded-Proto` 生成公网 discovery 元数据。不要将核心管理端口直接暴露或放宽路由为无鉴权。
+- **OAuth 2.1 路径、本机审批码与可信公网来源**：
+  - 标准网关发布的 `/oauth/register`、`/oauth/authorize`（含 `/oauth/authorize/decision`）、`/oauth/token` 已与隧道精确对齐。
+  - **本机所有者审批码（`owner-consent.key`）**：完成标准网关 OAuth 同意页批准时，必须在表单中输入本机 `<dataRoot>/remote-mcp/owner-consent.key` 内的随机审批码，防止公网访客绕过本机所有者自批授权；`refresh_token` 强制校验 `client_id`、启用重放检测（重复使用已轮换刷新令牌会立即吊销该客户端全部令牌）并在每次刷新时复验客户端白名单。
+  - **可信公网来源绑定**：配置 `publicBaseUrl` 时始终固定使用该公开地址；未配置时仅信任携带 UC 本机运行期共享代理密钥（`X-UC-Proxy-Secret`）且由本机 `uc-tsnet` 注入规范节点 FQDN 的 `X-Forwarded-Host`（强制 `https`），拒绝对外部伪造 `Host`、自称代理头或任意 `.ts.net` 后缀的盲信（未匹配时 fail-closed 仅返回回环监听地址）。`uc-tsnet` 仅向 UC 监管的当前标准网关精确回环目标注入该密钥，绝不向自定义/私人 MCP 或普通本地转发目标透传，并在响应与重定向头中强制剥离。不要将核心管理端口直接暴露或放宽路由为无鉴权。
 
 ### 4. 在 Gemini 中绑定自定义 MCP
 
@@ -68,7 +71,7 @@ https://uc-tunnel.example.ts.net/mcp
 
 - **后端维护者身份与进程内凭据隔离**：仅当本机 `<dataRoot>/maintenance-auth.json` 合法且明确启用维护工具包时，UC 桌面端监管器才将指定维护者 `CONSOLE_MAINT_AGENT_ID` 与 `CONSOLE_MAINTENANCE_TOKEN` 仅注入受信任的 `console-mcp --http` 子进程（绝不回传前端、网页或日志），且标准工具链强制剥离维护凭据；`console-memory` 后端会再次独立校验指定维护者与专用凭据。
 - **每客户端 Scope 门禁（`mcp:standard` vs `mcp:maint`）**：
-  - OAuth 默认（未显式声明 scope 时）仅授予 `mcp:standard`，且 `refresh_token` 严禁提权；请求 `mcp:maint` 必须在本机授权同意页由管理员显式勾选确认（默认不勾选），且仅在网关已启用维护工具包且持有有效维护身份时才允许批准。
+  - OAuth 默认（未显式声明 scope 时）仅授予 `mcp:standard`，且 `refresh_token` 严禁提权；请求 `mcp:maint` 必须同时满足四项条件：① 网关已启用维护工具包且持有有效本机维护身份；② 该 `client_id` 已显式加入 `<dataRoot>/remote-mcp/config.json` 的 `allowedMaintClientIds`（**白名单为空时默认拒绝 / fail-closed**）；③ 在同意页输入本机 `<dataRoot>/remote-mcp/owner-consent.key` 审批码；④ 显式勾选 `approve_maint` 确认框。
   - 静态 Bearer Token 明确区分「标准令牌（`mcp:standard`）」与「维护专用令牌（`mcp:maint`）」。
   - 即使维护工具包处于开启状态，**普通客户端（`mcp:standard`）在 `tools/list` 中看不到任何维护工具，直接调用也返回 `-32602` 拒绝**。
 

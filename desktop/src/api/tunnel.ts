@@ -469,7 +469,7 @@ function mapAuditLogs(raw: unknown): TunnelAuditEntry[] {
         : String(rawTime);
       const rawAuth = String(item.authResult ?? item.auth ?? item.authStatus ?? 'none').toLowerCase();
       const authResult: 'pass' | 'deny' | 'none' =
-        rawAuth === 'pass' || rawAuth === 'ok' || rawAuth === 'allow' || rawAuth === 'allowed'
+        rawAuth === 'pass' || rawAuth === 'passed' || rawAuth === 'ok' || rawAuth === 'allow' || rawAuth === 'allowed'
           ? 'pass'
           : rawAuth === 'deny' || rawAuth === 'denied' || rawAuth === 'reject' || rawAuth === 'rejected'
             ? 'deny'
@@ -664,7 +664,11 @@ export async function probeTunnelServiceStatus(): Promise<ServiceStatusItem> {
         : '无启用路由',
     };
   } catch {
-    return base;
+    return {
+      ...base,
+      phase: 'error',
+      statusLabel: '探活失败',
+    };
   }
 }
 

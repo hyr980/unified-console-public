@@ -6,6 +6,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_USAGE_AGENTS: usize = 64;
+const MAX_PER_DAY_ENTRIES: usize = 400;
+const MAX_CONTEXT_SNAPSHOTS: usize = 512;
+const CONTEXT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS: i64 = 60 * 1000;
+
+fn usage_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 /// Daily token aggregate entry (`YYYY-MM-DD`, local timezone `Asia/Shanghai`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,18 +116,32 @@ impl UsageStore {
             *day_map.entry(d.to_string()).or_insert(0) = day.tokens;
         }
 
-        report.agent_id = agent_id.clone();
-        report.per_day = day_map
+        let mut sorted_days: Vec<UsageDay> = day_map
             .into_iter()
             .map(|(date, tokens)| UsageDay { date, tokens })
             .collect();
-        if report.updated_at_ms <= 0 {
-            report.updated_at_ms = Utc::now().timestamp_millis();
+        if sorted_days.len() > MAX_PER_DAY_ENTRIES {
+            let keep_from = sorted_days.len() - MAX_PER_DAY_ENTRIES;
+            sorted_days = sorted_days.split_off(keep_from);
+        }
+        report.agent_id = agent_id.clone();
+        report.per_day = sorted_days;
+        let now = Utc::now().timestamp_millis();
+        if report.updated_at_ms <= 0 || report.updated_at_ms > now + MAX_FUTURE_SKEW_MS {
+            report.updated_at_ms = now;
         }
 
+        let _guard = usage_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_dir()?;
         let mut map = self.load_reports_map();
-        map.insert(agent_id.to_ascii_lowercase(), report.clone());
+        let key = agent_id.to_ascii_lowercase();
+        if !map.contains_key(&key) && map.len() >= MAX_USAGE_AGENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "usage agent limit reached",
+            ));
+        }
+        map.insert(key, report.clone());
         let val = serde_json::to_value(&map)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_json_atomic(&self.reports_file(), &val)?;
@@ -136,7 +162,15 @@ impl UsageStore {
 
     /// Upsert latest context snapshot per `sessionId`.
     /// Rejects empty `sessionId` or zero `window`. Older timestamps do not overwrite newer ones.
-    pub fn upsert_context_snapshot(&self, mut snap: ContextSnapshot) -> io::Result<ContextSnapshot> {
+    pub fn upsert_context_snapshot(&self, snap: ContextSnapshot) -> io::Result<ContextSnapshot> {
+        self.upsert_context_snapshot_at(snap, Utc::now().timestamp_millis())
+    }
+
+    pub fn upsert_context_snapshot_at(
+        &self,
+        mut snap: ContextSnapshot,
+        now: i64,
+    ) -> io::Result<ContextSnapshot> {
         let session_id = snap.session_id.trim().to_string();
         if session_id.is_empty() || session_id.len() > 256 {
             return Err(io::Error::new(
@@ -167,18 +201,58 @@ impl UsageStore {
 
         snap.session_id = session_id.clone();
         snap.ratio = (snap.used as f64 / snap.window as f64).clamp(0.0, 1.0);
-        if snap.timestamp_ms <= 0 {
-            snap.timestamp_ms = Utc::now().timestamp_millis();
+        // M18: Clamp non-positive or future timestamps to `now` so skewed/malicious writes cannot poison a session.
+        if snap.timestamp_ms <= 0 || snap.timestamp_ms > now + MAX_FUTURE_SKEW_MS {
+            snap.timestamp_ms = now;
         }
 
+        let _guard = usage_write_lock().lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_dir()?;
         let mut map = self.load_context_map();
+        let before_len = map.len();
+        // H11: Always prune invalid/expired snapshots (> 7 days) relative to `now`.
+        let cutoff = now.saturating_sub(CONTEXT_RETENTION_MS);
+        map.retain(|_, v| v.timestamp_ms > 0 && v.timestamp_ms >= cutoff);
+        let pruned_any = map.len() != before_len;
+
+        // If the incoming snapshot itself is already older than 7 days, do NOT insert it
+        // (still persist if older entries were pruned so disk stays clean).
+        if snap.timestamp_ms < cutoff {
+            if pruned_any {
+                let val = serde_json::to_value(&map)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                write_json_atomic(&self.context_file(), &val)?;
+            }
+            if let Some(existing) = map.get(&session_id) {
+                return Ok(existing.clone());
+            }
+            return Ok(snap);
+        }
+
         if let Some(existing) = map.get(&session_id) {
             if snap.timestamp_ms < existing.timestamp_ms {
+                if pruned_any {
+                    let val = serde_json::to_value(&map)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    write_json_atomic(&self.context_file(), &val)?;
+                }
                 return Ok(existing.clone());
             }
         }
-        map.insert(session_id, snap.clone());
+
+        map.insert(session_id.clone(), snap.clone());
+        // H11/M18: Strictly enforce MAX_CONTEXT_SNAPSHOTS even when the newly inserted key is the oldest.
+        if map.len() > MAX_CONTEXT_SNAPSHOTS {
+            let mut entries: Vec<(i64, String)> = map
+                .iter()
+                .map(|(k, v)| (v.timestamp_ms, k.clone()))
+                .collect();
+            entries.sort_unstable();
+            let excess = map.len() - MAX_CONTEXT_SNAPSHOTS;
+            for (_, old_key) in entries.into_iter().take(excess) {
+                map.remove(&old_key);
+            }
+        }
         let val = serde_json::to_value(&map)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         write_json_atomic(&self.context_file(), &val)?;
@@ -198,17 +272,21 @@ impl UsageStore {
     }
 }
 
-/// Validates strict `YYYY-MM-DD` format.
+/// Validates strict calendar `YYYY-MM-DD` format (rejects invalid dates like `2026-02-30`).
 pub fn is_valid_iso_date(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() != 10 {
         return false;
     }
-    bytes[4] == b'-'
+    if !(bytes[4] == b'-'
         && bytes[7] == b'-'
         && bytes[..4].iter().all(|b| b.is_ascii_digit())
         && bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
 
 #[cfg(test)]
@@ -217,8 +295,12 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn valid_iso_date_checks_format() {
+    fn valid_iso_date_checks_format_and_calendar() {
         assert!(is_valid_iso_date("2026-12-25"));
+        assert!(is_valid_iso_date("2024-02-29"));
+        assert!(!is_valid_iso_date("2026-02-29"));
+        assert!(!is_valid_iso_date("2026-02-30"));
+        assert!(!is_valid_iso_date("2026-13-01"));
         assert!(!is_valid_iso_date("20261225"));
         assert!(!is_valid_iso_date("2026-1-5"));
         assert!(!is_valid_iso_date(""));
@@ -276,41 +358,172 @@ mod tests {
     fn context_snapshot_clamps_ratio_and_ignores_stale() {
         let dir = tempdir().unwrap();
         let store = UsageStore::from_control_root(dir.path());
+        let now = 1_800_000_000_000i64;
         let first = store
-            .upsert_context_snapshot(ContextSnapshot {
-                session_id: "sess-1".to_string(),
-                agent_id: Some("codex".to_string()),
-                used: 150,
-                window: 100,
-                ratio: 0.0,
-                timestamp_ms: 2000,
-            })
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "sess-1".to_string(),
+                    agent_id: Some("codex".to_string()),
+                    used: 150,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now - 2000,
+                },
+                now,
+            )
             .unwrap();
         assert!((first.ratio - 1.0).abs() < f64::EPSILON);
 
         let stale = store
-            .upsert_context_snapshot(ContextSnapshot {
-                session_id: "sess-1".to_string(),
-                agent_id: Some("codex".to_string()),
-                used: 10,
-                window: 100,
-                ratio: 0.0,
-                timestamp_ms: 1000,
-            })
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "sess-1".to_string(),
+                    agent_id: Some("codex".to_string()),
+                    used: 10,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now - 3000,
+                },
+                now,
+            )
             .unwrap();
-        assert_eq!(stale.timestamp_ms, 2000);
+        assert_eq!(stale.timestamp_ms, now - 2000);
         assert_eq!(stale.used, 150);
 
         let newer = store
-            .upsert_context_snapshot(ContextSnapshot {
-                session_id: "sess-1".to_string(),
-                agent_id: Some("codex".to_string()),
-                used: 50,
-                window: 200,
-                ratio: 0.0,
-                timestamp_ms: 3000,
-            })
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "sess-1".to_string(),
+                    agent_id: Some("codex".to_string()),
+                    used: 50,
+                    window: 200,
+                    ratio: 0.0,
+                    timestamp_ms: now - 1000,
+                },
+                now,
+            )
             .unwrap();
         assert!((newer.ratio - 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn context_snapshot_prunes_expired_and_enforces_cap_when_incoming_is_oldest() {
+        let dir = tempdir().unwrap();
+        let store = UsageStore::from_control_root(dir.path());
+        let now = 1_800_000_000_000i64;
+
+        // 1) Expired incoming snapshot (> 7 days old) is not stored and does NOT disable pruning.
+        store
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "old-stored".into(),
+                    agent_id: Some("codex".into()),
+                    used: 10,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now - CONTEXT_RETENTION_MS - 5000,
+                },
+                now - CONTEXT_RETENTION_MS - 4000,
+            )
+            .unwrap();
+        assert!(store.get_context_snapshot("old-stored").is_some());
+
+        store
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "expired-incoming".into(),
+                    agent_id: Some("codex".into()),
+                    used: 20,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now - CONTEXT_RETENTION_MS - 1000,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            store.get_context_snapshot("old-stored").is_none(),
+            "expired existing snapshot must be pruned"
+        );
+        assert!(
+            store.get_context_snapshot("expired-incoming").is_none(),
+            "expired incoming snapshot must not be persisted"
+        );
+
+        // 2) Future timestamp is clamped to `now` so it cannot permanently poison the session.
+        let future = store
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "future-sess".into(),
+                    agent_id: Some("codex".into()),
+                    used: 50,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now + 999_999_999,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(future.timestamp_ms, now);
+
+        // 3) Fill to exact MAX_CONTEXT_SNAPSHOTS (512), then insert a 513th key that is OLDER than all 512.
+        let dir2 = tempdir().unwrap();
+        let store2 = UsageStore::from_control_root(dir2.path());
+        for i in 0..MAX_CONTEXT_SNAPSHOTS {
+            store2
+                .upsert_context_snapshot_at(
+                    ContextSnapshot {
+                        session_id: format!("s-{i:04}"),
+                        agent_id: Some("codex".into()),
+                        used: 10,
+                        window: 100,
+                        ratio: 0.0,
+                        timestamp_ms: now - 10_000 + (i as i64),
+                    },
+                    now,
+                )
+                .unwrap();
+        }
+        assert_eq!(store2.list_context_snapshots().len(), MAX_CONTEXT_SNAPSHOTS);
+
+        // Incoming 513th key has timestamp older than all 512 active keys -> cap MUST stay 512 and newer keys preserved.
+        store2
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "s-oldest-new".into(),
+                    agent_id: Some("codex".into()),
+                    used: 10,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now - 20_000,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            store2.list_context_snapshots().len(),
+            MAX_CONTEXT_SNAPSHOTS,
+            "cap must stay strictly <= 512 even when incoming key is the oldest"
+        );
+        assert!(store2.get_context_snapshot("s-oldest-new").is_none());
+        assert!(store2.get_context_snapshot("s-0000").is_some());
+
+        // Incoming 513th key with NEWER timestamp evicts `s-0000` (oldest) and keeps cap == 512.
+        store2
+            .upsert_context_snapshot_at(
+                ContextSnapshot {
+                    session_id: "s-newest-new".into(),
+                    agent_id: Some("codex".into()),
+                    used: 30,
+                    window: 100,
+                    ratio: 0.0,
+                    timestamp_ms: now,
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(store2.list_context_snapshots().len(), MAX_CONTEXT_SNAPSHOTS);
+        assert!(store2.get_context_snapshot("s-0000").is_none());
+        assert!(store2.get_context_snapshot("s-newest-new").is_some());
     }
 }

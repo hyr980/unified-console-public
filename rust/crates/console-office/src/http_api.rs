@@ -52,7 +52,7 @@ fn with_cors(mut resp: Response, cors: Option<String>) -> Response {
         if let Ok(v) = HeaderValue::from_str(&origin) {
             h.insert("access-control-allow-origin", v);
             h.insert("access-control-allow-methods", HeaderValue::from_static("GET, POST, OPTIONS"));
-            h.insert("access-control-allow-headers", HeaderValue::from_static("Content-Type, X-Office-UI"));
+            h.insert("access-control-allow-headers", HeaderValue::from_static("Content-Type, X-Office-UI, X-Console-Internal"));
         }
     }
     resp
@@ -358,6 +358,13 @@ async fn api_usage_upsert(
         Ok(c) => c,
         Err(e) => return e,
     };
+    let opts = extract_opts(&headers);
+    if !st.bridge.is_usage_write_authorized(&opts) {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "需要有效的本机内部凭据（X-Console-Internal / X-Office-UI）" }))).into_response(),
+            cors,
+        );
+    }
     let resp = match UsageStore::from_data_layer(&st.bridge.dl).upsert_report(report) {
         Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "report": saved }))).into_response(),
         Err(e) => {
@@ -390,6 +397,13 @@ async fn api_context_upsert(
         Ok(c) => c,
         Err(e) => return e,
     };
+    let opts = extract_opts(&headers);
+    if !st.bridge.is_usage_write_authorized(&opts) {
+        return with_cors(
+            (StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "error": "需要有效的本机内部凭据（X-Console-Internal / X-Office-UI）" }))).into_response(),
+            cors,
+        );
+    }
     let resp = match UsageStore::from_data_layer(&st.bridge.dl).upsert_context_snapshot(snap) {
         Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": saved }))).into_response(),
         Err(e) => {

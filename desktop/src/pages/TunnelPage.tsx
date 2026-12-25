@@ -373,7 +373,6 @@ export function TunnelPage({
   }, [busy, onNotify, onTunnelStateChange, state]);
 
   const handleEmergencyStop = useCallback(async () => {
-    if (busy) return;
     setBusy(true);
     try {
       const next = await emergencyStopTunnel();
@@ -385,7 +384,7 @@ export function TunnelPage({
     } finally {
       setBusy(false);
     }
-  }, [busy, onNotify, onTunnelStateChange]);
+  }, [onNotify, onTunnelStateChange]);
 
   const handleSelectPort = useCallback(async (port: TunnelPublicPort) => {
     if (!state || busy || state.publicPort === port) return;
@@ -859,7 +858,7 @@ export function TunnelPage({
 
           <button
             type="button"
-            disabled={busy || !state}
+            disabled={!state}
             onClick={() => void handleEmergencyStop()}
             style={{
               height: 32,
@@ -873,8 +872,8 @@ export function TunnelPage({
               color: 'var(--text-danger-strong)',
               background: 'var(--accent-red-bg)',
               border: '1px solid var(--accent-red-border)',
-              cursor: busy || !state ? 'not-allowed' : 'pointer',
-              opacity: busy || !state ? 0.55 : 1,
+              cursor: !state ? 'not-allowed' : 'pointer',
+              opacity: !state ? 0.55 : 1,
             }}
           >
             <OctagonX size={14} />

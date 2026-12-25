@@ -17,15 +17,21 @@ func NewControlHandler(engine *Engine, controlToken string, onShutdown func()) h
 
 	requireAuth := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if controlToken != "" {
-				tok, ok := extractBearerToken(r.Header.Get("Authorization"))
-				if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(controlToken)) != 1 {
-					writeJSON(w, http.StatusUnauthorized, map[string]any{
-						"ok":    false,
-						"error": "unauthorized",
-					})
-					return
-				}
+			// Fail closed when controlToken is missing or does not match.
+			if controlToken == "" {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":    false,
+					"error": "control token not configured",
+				})
+				return
+			}
+			tok, ok := extractBearerToken(r.Header.Get("Authorization"))
+			if !ok || subtle.ConstantTimeCompare([]byte(tok), []byte(controlToken)) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"ok":    false,
+					"error": "unauthorized",
+				})
+				return
 			}
 			next(w, r)
 		}
@@ -90,6 +96,34 @@ func NewControlHandler(engine *Engine, controlToken string, onShutdown func()) h
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":     true,
 			"routes": updated,
+		})
+	}))
+
+	mux.HandleFunc("PUT /v1/proxy-proof-target", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			TargetURL string `json:"targetUrl"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": "invalid request body: " + err.Error(),
+			})
+			return
+		}
+		bound, err := engine.SetProxyProofTarget(payload.TargetURL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":    false,
+				"error": err.Error(),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"targetUrl": bound,
 		})
 	}))
 

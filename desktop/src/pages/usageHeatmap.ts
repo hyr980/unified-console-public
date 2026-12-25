@@ -56,10 +56,19 @@ function formatIsoDateUtc(dt: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-/** Return local YYYY-MM-DD in Asia/Shanghai (UTC+8) without relying on Intl locale quirks. */
+/** Return local-timezone `YYYY-MM-DD`, aligned with `shared/usage-client.mjs#toLocalIsoDate` (M20). */
+export function todayIsoLocal(nowMs: number = Date.now()): string {
+  const d = new Date(nowMs);
+  if (Number.isNaN(d.getTime())) return formatIsoDateUtc(new Date());
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** Backwards-compatible alias for `todayIsoLocal`. */
 export function todayIsoShanghai(nowMs: number = Date.now()): string {
-  const shifted = new Date(nowMs + 8 * 3_600_000);
-  return formatIsoDateUtc(shifted);
+  return todayIsoLocal(nowMs);
 }
 
 /** Map a day's token count into level 0..4 using quartile-style thresholds over positive days. */

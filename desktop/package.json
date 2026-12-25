@@ -1,7 +1,7 @@
 {
   "name": "uc-desktop",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "tauri:build": "npm run build && cargo build --locked --release --features custom-protocol --manifest-path src-tauri/Cargo.toml",
     "installer:stage": "node ../scripts/bundle/stage-installer-bin.mjs",
-    "installer:build": "node ../scripts/bundle/check-bundle.mjs --strict && npm run installer:stage && tauri build"
+    "installer:build": "npm run installer:stage && node ../scripts/bundle/check-bundle.mjs --strict && tauri build"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",

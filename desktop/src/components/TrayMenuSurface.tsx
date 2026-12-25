@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { LogOut, Minus, PanelTopOpen } from 'lucide-react';
 import { applyThemeToDom, loadSavedTheme } from '../styles/theme';
 
@@ -29,6 +29,7 @@ function hideMenuWindow() {
 
 export function TrayMenuSurface() {
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [quitting, setQuitting] = useState(false);
 
   // ⚠️ 不能用 `blur` 来自动收起菜单。
   //    实测：窗口 `show()` 后焦点还没落稳（或被托盘弹层抢走）就会立刻触发 blur，
@@ -129,13 +130,20 @@ export function TrayMenuSurface() {
         type="button"
         role="menuitem"
         className="uc-menu-item"
-        style={itemStyle}
+        disabled={quitting}
+        style={{ ...itemStyle, opacity: quitting ? 0.55 : 1, cursor: quitting ? 'default' : 'pointer' }}
         onClick={async () => {
-          await invokeTauri('win_quit');
+          if (quitting) return;
+          setQuitting(true);
+          try {
+            await invokeTauri('win_quit');
+          } finally {
+            setQuitting(false);
+          }
         }}
       >
         <LogOut size={13} />
-        退出 UC
+        {quitting ? '正在退出…' : '退出 UC'}
       </button>
     </div>
   );

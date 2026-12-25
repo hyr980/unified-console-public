@@ -32,7 +32,9 @@ async fn static_merge_route_requires_dedicated_dot_auth_and_atomic_versions() {
     };
     assert_eq!(call("dot",TOKEN,&request).await.unwrap().status(),403); // config absent
     std::fs::write(&auth_path,json!({"agentId":"fish","token":TOKEN}).to_string()).unwrap();
-    assert_eq!(call("fish",TOKEN,&request).await.unwrap().status(),403); // wrong maintenance owner
+    // H4: Designated maintainer ("fish") is authorized for dryRun, while non-designated ("dot") is rejected.
+    assert_eq!(call("fish",TOKEN,&request).await.unwrap().status(),200);
+    assert_eq!(call("dot",TOKEN,&request).await.unwrap().status(),403);
     std::fs::write(&auth_path,json!({"agentId":"dot","token":TOKEN}).to_string()).unwrap();
     assert_eq!(call("fish",TOKEN,&request).await.unwrap().status(),403);
     assert_eq!(call("dot","wrong",&request).await.unwrap().status(),403); // internal token not sufficient

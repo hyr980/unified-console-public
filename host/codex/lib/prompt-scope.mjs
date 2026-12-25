@@ -25,10 +25,23 @@ function isSubagentSourceValue(src) {
   if (!src) return false
   if (typeof src === 'string') {
     const s = src.trim()
-    return s === 'subagent' || s.startsWith('{"subagent"') || s.startsWith('{ "subagent"')
+    if (!s) return false
+    if (s === 'subagent' || s === 'guardian_review') return true
+    if (s.startsWith('{') && s.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(s)
+        if (parsed && typeof parsed === 'object' && ('subagent' in parsed || parsed.kind === 'subagent')) {
+          return true
+        }
+      } catch {
+        // fallback for truncated JSON prefix
+        if (s.startsWith('{"subagent"') || s.startsWith('{ "subagent"')) return true
+      }
+    }
+    return false
   }
   if (typeof src === 'object') {
-    return 'subagent' in src
+    return 'subagent' in src || src.kind === 'subagent'
   }
   return false
 }
@@ -45,16 +58,56 @@ export function isSubagentInput(input) {
   return false
 }
 
-function readFirstLine(filePath, maxBytes = 16384) {
+const knownMainThreads = new Set()
+const MAX_KNOWN_MAIN_CACHE = 256
+
+function rememberKnownMain(sid) {
+  if (!sid) return
+  if (knownMainThreads.size >= MAX_KNOWN_MAIN_CACHE) {
+    const first = knownMainThreads.values().next().value
+    if (first) knownMainThreads.delete(first)
+  }
+  knownMainThreads.add(sid)
+}
+
+function isSqliteBusyError(err) {
+  if (!err) return false
+  const code = String(err.errcode ?? err.code ?? '').toUpperCase()
+  const msg = String(err.message || err).toLowerCase()
+  return (
+    code === '5' ||
+    code === '6' ||
+    code.includes('SQLITE_BUSY') ||
+    code.includes('SQLITE_LOCKED') ||
+    msg.includes('database is locked') ||
+    msg.includes('database table is locked') ||
+    msg.includes('sqlite_busy') ||
+    msg.includes('sqlite_locked')
+  )
+}
+
+function readFirstLine(filePath, maxBytes = 256 * 1024) {
   let fd = null
   try {
     fd = openSync(filePath, 'r')
-    const buf = Buffer.allocUnsafe(maxBytes)
-    const n = readSync(fd, buf, 0, maxBytes, 0)
-    if (n <= 0) return ''
-    const text = buf.subarray(0, n).toString('utf8')
-    const nl = text.indexOf('\n')
-    return (nl >= 0 ? text.slice(0, nl) : text).trim()
+    const chunkSize = 16384
+    const buf = Buffer.allocUnsafe(chunkSize)
+    const chunks = []
+    let total = 0
+    while (total < maxBytes) {
+      const toRead = Math.min(chunkSize, maxBytes - total)
+      const n = readSync(fd, buf, 0, toRead, total)
+      if (n <= 0) break
+      const nlIdx = buf.subarray(0, n).indexOf(0x0a)
+      if (nlIdx >= 0) {
+        chunks.push(Buffer.from(buf.subarray(0, nlIdx)))
+        break
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)))
+      total += n
+    }
+    if (!chunks.length) return ''
+    return Buffer.concat(chunks).toString('utf8').trim()
   } catch {
     return ''
   } finally {
@@ -64,36 +117,42 @@ function readFirstLine(filePath, maxBytes = 16384) {
   }
 }
 
-export function isSubagentInTranscriptHead(transcriptPath) {
+export function classifyTranscriptHead(transcriptPath) {
   const p = String(transcriptPath || '').trim()
-  if (!p || !existsSync(p)) return false
+  if (!p || !existsSync(p)) return { status: 'missing', reason: 'no-file' }
   try {
     const first = readFirstLine(p)
-    if (!first) return false
+    if (!first) return { status: 'missing', reason: 'empty' }
     const parsed = JSON.parse(first)
     const meta = parsed && parsed.type === 'session_meta' ? parsed.payload : parsed
-    if (!meta || typeof meta !== 'object') return false
-    if (isSubagentSourceValue(meta.source)) return true
+    if (!meta || typeof meta !== 'object') return { status: 'missing', reason: 'invalid-meta' }
+    if (isSubagentSourceValue(meta.source)) return { status: 'subagent', reason: 'transcript-source' }
     const ts = String(meta.thread_source || '').trim()
-    if (ts === 'subagent' || ts === 'guardian_review') return true
-    if (String(meta.attached_thread_parent_id || '').trim() !== '') return true
-    return false
+    if (ts === 'subagent' || ts === 'guardian_review') return { status: 'subagent', reason: 'transcript-thread-source' }
+    if (String(meta.attached_thread_parent_id || '').trim() !== '') return { status: 'subagent', reason: 'transcript-parent' }
+    return { status: 'main', reason: 'transcript-main' }
   } catch {
-    return false
+    return { status: 'missing', reason: 'parse-error' }
   }
 }
 
-export function isSubagentInStateDb(sessionId, codexHome) {
+export function isSubagentInTranscriptHead(transcriptPath) {
+  return classifyTranscriptHead(transcriptPath).status === 'subagent'
+}
+
+export function classifySubagentInStateDb(sessionId, codexHome, busyTimeoutMs = 1500) {
   const sid = String(sessionId || '').trim()
   const home = String(codexHome || '').trim()
-  if (!sid || !home) return false
+  if (!sid || !home) return { status: 'main', reason: 'no-home' }
   const dbPath = join(home, 'state_5.sqlite')
-  if (!existsSync(dbPath)) return false
+  if (!existsSync(dbPath)) return { status: 'main', reason: 'no-db' }
   let db = null
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
+    const timeout = Number.isFinite(busyTimeoutMs) && busyTimeoutMs >= 0 ? Math.floor(busyTimeoutMs) : 1500
+    try { db.exec(`PRAGMA busy_timeout = ${timeout}`) } catch { /* ignore */ }
     const cols = db.prepare('PRAGMA table_info(threads)').all().map((c) => c.name)
-    if (!cols.length || !cols.includes('id')) return false
+    if (!cols.length || !cols.includes('id')) return { status: 'main', reason: 'no-threads-table' }
     const has = (c) => cols.includes(c)
     const selectCols = [
       has('source') ? "COALESCE(source, '') AS source" : "'' AS source",
@@ -101,38 +160,66 @@ export function isSubagentInStateDb(sessionId, codexHome) {
       has('attached_thread_parent_id') ? "COALESCE(attached_thread_parent_id, '') AS attached_parent" : "'' AS attached_parent",
     ].join(', ')
     const row = db.prepare(`SELECT ${selectCols} FROM threads WHERE id = ? LIMIT 1`).get(sid)
-    if (!row) return false
-    if (String(row.attached_parent || '').trim() !== '') return true
-    if (isSubagentSourceValue(row.source)) return true
+    if (!row) return { status: 'main', reason: 'db-not-found' }
+    if (String(row.attached_parent || '').trim() !== '') return { status: 'subagent', reason: 'db-parent' }
+    if (isSubagentSourceValue(row.source)) return { status: 'subagent', reason: 'db-source' }
     const ts = String(row.thread_source || '').trim()
-    if (ts === 'subagent' || ts === 'guardian_review') return true
-    return false
-  } catch {
-    return false
+    if (ts === 'subagent' || ts === 'guardian_review') return { status: 'subagent', reason: 'db-thread-source' }
+    rememberKnownMain(sid)
+    return { status: 'main', reason: 'db-main' }
+  } catch (err) {
+    if (isSqliteBusyError(err)) {
+      if (knownMainThreads.has(sid)) return { status: 'main', reason: 'cached-main' }
+      return { status: 'unknown', reason: 'sqlite-busy' }
+    }
+    return { status: 'main', reason: 'db-open-fallback' }
   } finally {
     try { if (db) db.close() } catch { /* ignore */ }
   }
 }
 
-export function isSubagentSession(input, cfg = {}) {
+export function isSubagentInStateDb(sessionId, codexHome) {
+  return classifySubagentInStateDb(sessionId, codexHome).status === 'subagent'
+}
+
+export function classifySubagentSession(input, cfg = {}) {
   try {
-    if (isSubagentInput(input)) return true
+    if (isSubagentInput(input)) return { status: 'subagent', reason: 'payload' }
     const sid = input && (input.session_id || input.sessionId)
     const codexHome = (cfg && cfg.codexHome) || process.env.CODEX_HOME || ''
-    if (sid && isSubagentInStateDb(sid, codexHome)) return true
+    const busyMs = typeof cfg?.sqliteBusyTimeoutMs === 'number' ? cfg.sqliteBusyTimeoutMs : 1500
+    const dbVerdict = sid ? classifySubagentInStateDb(sid, codexHome, busyMs) : { status: 'main', reason: 'no-id' }
+    if (dbVerdict.status === 'subagent') return dbVerdict
+
     const tp = input && (input.transcript_path || input.transcriptPath)
-    if (tp && isSubagentInTranscriptHead(tp)) return true
-    return false
+    if (tp) {
+      const th = classifyTranscriptHead(tp)
+      if (th.status === 'subagent') return th
+      if (th.status === 'main' && dbVerdict.status === 'unknown') {
+        if (sid) rememberKnownMain(String(sid).trim())
+        return th
+      }
+    }
+    return dbVerdict
   } catch {
-    return false
+    return { status: 'main', reason: 'error-fallback' }
   }
 }
 
-/** 默认开启（仅 cfg.subagentPromptFilter === false 时关闭）。 */
+export function isSubagentSession(input, cfg = {}) {
+  return classifySubagentSession(input, cfg).status === 'subagent'
+}
+
+/**
+ * 默认开启（仅 cfg.subagentPromptFilter === false 时关闭）。
+ * 当 state_5.sqlite 持续锁死且无法由 transcript 首行或已验证主会话缓存证实为主会话时，
+ * 返回 true（安全不注入），避免锁竞争窗口误注入子代理。
+ */
 export function shouldSkipSubagentPrompt(input, cfg = {}) {
   try {
     if (cfg && cfg.subagentPromptFilter === false) return false
-    return isSubagentSession(input, cfg)
+    const verdict = classifySubagentSession(input, cfg)
+    return verdict.status === 'subagent' || verdict.status === 'unknown'
   } catch {
     return false
   }

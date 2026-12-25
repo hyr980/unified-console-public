@@ -44,7 +44,7 @@ pub struct MemoryState {
 impl MemoryState {
     pub fn open(paths: MemoryPaths) -> rusqlite::Result<Self> {
         let main_db = open_sqlite(&paths.main_db())?;
-        let _ = transcript::ensure_transcript_refs_table(&main_db);
+        transcript::ensure_transcript_refs_table(&main_db)?;
         let handover_db = open_sqlite(&paths.handover_db())?;
         let transcript_db = transcript::open_transcript_sqlite(&paths.transcript_db())?;
         ensure_handover_id_floor(&handover_db, HANDOVER_ID_FLOOR);
@@ -303,7 +303,13 @@ pub fn build_router(state: MemoryState) -> Router {
         // ⚠️ 2026-12-06 补：待提炼候选簇（正本 `index.mjs` 的 `/pending`）。
         //    ⚠️ 类目 ≠ 簇：类目内还要按标题 bigram Jaccard 贪心聚类。
         //       实测「项目流水」926 条会被当成一个簇，但它们讲的是互不相干的事。
-        .route("/pending", get(handle_pending))
+        .route(
+            "/pending",
+            get(handle_pending).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                maintenance_material_guard,
+            )),
+        )
         // ⚠️ 2026-12-06 补：合并（正本 `lib/items.mjs` 的 `consolidateItems`）。
         //    源条目只改 status 不真删，可以 /edit 改回。默认 dryRun。
         // ⚠️ 2026-12-06 补：附件（正本 `lib/attachments.mjs`）。
@@ -5455,10 +5461,13 @@ async fn handle_maint_status(State(st): State<MemoryState>, headers: HeaderMap) 
 fn static_category_author(st: &MemoryState, headers: &HeaderMap) -> Result<String, Response> {
     let denied = || (StatusCode::FORBIDDEN, Json(json!({"ok":false,
         "code":"maintenance-auth-required","error":"维护接口未获授权"}))).into_response();
-    let agent = headers.get("x-mem3-agent").and_then(|v|v.to_str().ok()).unwrap_or("");
+    let agent = headers.get("x-mem3-agent").and_then(|v|v.to_str().ok()).unwrap_or("").trim();
     let token = headers.get("x-console-maintenance-token").and_then(|v|v.to_str().ok()).unwrap_or("");
+    if !is_valid_agent_id(agent) {
+        return Err(denied());
+    }
     match tasks::maintenance_auth(&st.paths.data_root) {
-        Ok(Some(auth)) if agent == "dot" && auth.agent_id == "dot"
+        Ok(Some(auth)) if agent == auth.agent_id
             && !token.is_empty() && constant_time_eq(token, &auth.token) => Ok(agent.to_owned()),
         _ => Err(denied()),
     }

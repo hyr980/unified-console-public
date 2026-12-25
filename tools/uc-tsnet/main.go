@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -18,9 +19,19 @@ func main() {
 	hostname := flag.String("hostname", DefaultHostname, "Tailscale node hostname")
 	stateDir := flag.String("state-dir", "", "Persistent directory for tsnet login state")
 	controlAddr := flag.String("control-addr", "127.0.0.1:0", "Localhost-only control API bind address")
-	controlToken := flag.String("control-token", "", "Optional bearer token for local control API requests")
+	controlTokenFlag := flag.String("control-token", "", "Bearer token for local control API requests (prefer UC_TSNET_CONTROL_TOKEN env)")
 	blockedPortsRaw := flag.String("blocked-ports", "", "Comma-separated UC core service ports that routes may never target")
 	flag.Parse()
+
+	// Prefer environment variable so the control token is not exposed in process command-line arguments.
+	controlToken := strings.TrimSpace(os.Getenv("UC_TSNET_CONTROL_TOKEN"))
+	if controlToken == "" {
+		controlToken = strings.TrimSpace(*controlTokenFlag)
+	}
+	if controlToken == "" {
+		fmt.Fprintln(os.Stderr, "control token is required via UC_TSNET_CONTROL_TOKEN or --control-token")
+		os.Exit(2)
+	}
 
 	host, _, err := net.SplitHostPort(*controlAddr)
 	if err != nil {
@@ -38,26 +49,44 @@ func main() {
 		os.Exit(2)
 	}
 
+	// Enforce single active uc-tsnet process per state-dir (prevents orphan/duplicate node competition).
+	// Isolated test/dev directories lock their own independent `<stateDir>/uc-tsnet.lock`.
+	dirLock, err := acquireStateDirLock(*stateDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(3)
+	}
+	defer dirLock.Release()
+
 	ln, err := net.Listen("tcp", *controlAddr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to listen on %q: %v\n", *controlAddr, err)
 		os.Exit(1)
 	}
 
+	// Never allow a Funnel route to proxy back into uc-tsnet's own control port.
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		blockedPorts[tcpAddr.Port] = true
+	}
+
 	engine := NewEngine(*hostname, *stateDir, blockedPorts)
-	done := make(chan struct{})
-	var closeOnce func()
-	closed := false
-	shutdown := func() {
-		if !closed {
-			closed = true
-			close(done)
+	engine.SetProxySecret(os.Getenv("UC_TSNET_PROXY_SECRET"))
+	if initialTarget := strings.TrimSpace(os.Getenv("UC_TSNET_PROXY_PROOF_TARGET")); initialTarget != "" {
+		if _, err := engine.SetProxyProofTarget(initialTarget); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid UC_TSNET_PROXY_PROOF_TARGET: %v\n", err)
+			os.Exit(2)
 		}
 	}
-	closeOnce = shutdown
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	shutdown := func() {
+		closeOnce.Do(func() {
+			close(done)
+		})
+	}
 
 	httpSrv := &http.Server{
-		Handler:           NewControlHandler(engine, *controlToken, closeOnce),
+		Handler:           NewControlHandler(engine, controlToken, shutdown),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

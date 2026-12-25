@@ -8,7 +8,28 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
+
+function resolveInternalToken(opts = {}) {
+  const explicit = String(opts.internalToken || process.env.CONSOLE_INTERNAL_TOKEN || '').trim()
+  if (explicit) return explicit
+  const candidates = []
+  if (opts.dataRoot) candidates.push(join(String(opts.dataRoot), 'internal-token'))
+  if (process.env.CONSOLE_DATA_ROOT) candidates.push(join(process.env.CONSOLE_DATA_ROOT, 'internal-token'))
+  try {
+    const repoRoot = dirname(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')))
+    candidates.push(join(repoRoot, 'local', 'data', 'internal-token'))
+  } catch { /* ignore */ }
+  for (const p of candidates) {
+    try {
+      if (existsSync(p)) {
+        const tok = readFileSync(p, 'utf8').trim()
+        if (tok) return tok
+      }
+    } catch { /* ignore */ }
+  }
+  return ''
+}
 
 /** Convert epoch milliseconds to local-timezone `YYYY-MM-DD`. */
 export function toLocalIsoDate(ms) {
@@ -98,10 +119,13 @@ export async function postUsageReport(officeUrl, report, opts = {}) {
     perDay: Array.isArray(report.perDay) ? report.perDay : [],
     updatedAtMs: Number(report.updatedAtMs) || Date.now(),
   }
+  const internalToken = resolveInternalToken(opts)
+  const headers = { 'content-type': 'application/json' }
+  if (internalToken) headers['x-console-internal'] = internalToken
   try {
     const r = await fetchFn(`${base}/api/usage`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
     })
@@ -131,10 +155,13 @@ export async function postContextSnapshot(officeUrl, snap, opts = {}) {
     ratio,
     timestampMs: Number(snap.timestampMs) || Date.now(),
   }
+  const internalToken = resolveInternalToken(opts)
+  const headers = { 'content-type': 'application/json' }
+  if (internalToken) headers['x-console-internal'] = internalToken
   try {
     const r = await fetchFn(`${base}/api/context`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
     })

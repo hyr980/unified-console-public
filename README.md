@@ -28,7 +28,7 @@ Windows 本地多 Agent 协作工具。无论你用 Codex、Antigravity、DeepSe
 | 安装、更新、首次使用 | [快速开始](docs/guide/quick-start.md) |
 | 接入 Codex、Antigravity、DSH 或其他 MCP 宿主 | [宿主接入](docs/guide/hosts.md) |
 | 记忆、交接与后台维护 | [记忆库指南](docs/guide/memory.md) |
-| 浏览器、Gemini、公网隧道及远程维护（0.3.0 开发版） | [配置指南与验收限制](docs/guide/advanced/web-gemini-and-tunnel.md) |
+| 浏览器、Gemini、公网隧道及远程维护 | [配置指南与验收限制](docs/guide/advanced/web-gemini-and-tunnel.md) |
 | 常见问题、可选模型与数据安全 | [常见问题](docs/guide/faq.md) |
 | 开发、接口、架构 | [技术文档](docs/design/README.md) |
 | 历史版本 | [发布记录](docs/releases/README.md) |
