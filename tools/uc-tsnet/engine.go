@@ -153,14 +153,32 @@ func (e *Engine) persistRoutes(routes []RouteRule) error {
 	if err != nil {
 		return fmt.Errorf("marshal routes: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(e.stateDir, "routes-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create routes temp file: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("chmod routes temp file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("write routes temp file: %w", err)
 	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close routes temp file: %w", err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("commit routes file: %w", err)
 	}
+	cleanup = false
 	return nil
 }
 
@@ -238,11 +256,11 @@ func (e *Engine) SetRoutes(routes []RouteRule) ([]PublicRouteRule, error) {
 		return nil, err
 	}
 
+	e.mu.Lock()
 	if err := e.persistRoutes(validated); err != nil {
+		e.mu.Unlock()
 		return nil, err
 	}
-
-	e.mu.Lock()
 	e.routes = validated
 	e.reloadGen++
 	e.updatedAt = time.Now().UTC()

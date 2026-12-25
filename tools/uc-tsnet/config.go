@@ -190,6 +190,9 @@ func normalizePathPrefix(raw string) (string, error) {
 	if strings.Contains(p, "..") {
 		return "", fmt.Errorf("pathPrefix must not contain '..'")
 	}
+	if strings.Contains(p, `\`) {
+		return "", fmt.Errorf("pathPrefix must not contain '\\\\'")
+	}
 	for len(p) > 1 && strings.HasSuffix(p, "/") {
 		p = strings.TrimSuffix(p, "/")
 	}

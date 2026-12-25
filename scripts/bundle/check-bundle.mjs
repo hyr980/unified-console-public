@@ -16,9 +16,10 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const strict = process.argv.includes('--strict');
-const root = resolve(new URL('../..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
 let failures = 0;
 let notes = 0;

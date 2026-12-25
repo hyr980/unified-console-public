@@ -14,11 +14,17 @@ function resolveInternalToken(opts = {}) {
   const explicit = String(opts.internalToken || process.env.CONSOLE_INTERNAL_TOKEN || '').trim()
   if (explicit) return explicit
   const candidates = []
-  if (opts.dataRoot) candidates.push(join(String(opts.dataRoot), 'internal-token'))
-  if (process.env.CONSOLE_DATA_ROOT) candidates.push(join(process.env.CONSOLE_DATA_ROOT, 'internal-token'))
+  const pushRoot = (root) => {
+    const r = String(root || '').trim()
+    if (!r) return
+    candidates.push(join(r, 'control', 'internal.token'))
+    candidates.push(join(r, 'internal-token'))
+  }
+  if (opts.dataRoot) pushRoot(opts.dataRoot)
+  if (process.env.CONSOLE_DATA_ROOT) pushRoot(process.env.CONSOLE_DATA_ROOT)
   try {
     const repoRoot = dirname(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')))
-    candidates.push(join(repoRoot, 'local', 'data', 'internal-token'))
+    pushRoot(join(repoRoot, 'local', 'data'))
   } catch { /* ignore */ }
   for (const p of candidates) {
     try {

@@ -2,11 +2,17 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## 未发布 · 审查修复
+
+- 安全加固远程 MCP：OAuth 客户端移除或权限变更后拒绝陈旧授权；授权确认与换取令牌复查网关及权限；JSON-RPC 批处理最多 64 项。外部 Stdio 过滤网关敏感环境变量、限制消息体并校验子进程托管；回环 HTTP 禁止重定向。
+- 强化隧道与本机服务：探测限时、校验端口和路径，串行保存路由与 OAuth 配置；用量写入无有效凭据时拒绝，宿主优先读取控制面凭据。
+- 数据库管理和历史恢复的阻塞操作移出异步执行线程，快照校验改流式读取，失败返回可恢复信息；修复界面加载与探测状态收尾。
+
 <a id="0.3.2"></a>
 
 ## 0.3.2 · 2026-12-26
 
-- **模块化远程 MCP 聚合网关与懒加载折叠**：将「公网隧道」页面主次重构为左侧主区 **MCP 聚合网关** + 右侧紧凑 **路由规则**；内置能力拆分为 `uc.console`、`uc.memory`、`uc.office`、`uc.maint`、`uc.git`、`uc.bili`、`uc.douyin`（及动态检测扩展）按模块与逐工具勾选，支持 `uc.git`/`uc.bili`/`uc.douyin` 只读/读写切换；支持挂载自定义外部 Stdio 子进程（Windows Job Object 托管）与本机回环 HTTP（自动绕过系统代理）MCP、粘贴标准 `mcpServers` JSON 一键导入与一键探测工具；支持每模块 `常驻 / 折叠` 懒加载（折叠模块统一收进受全部门禁保护的 `hub_tools` 元入口）；顶栏支持按办公室成员卡选择调用身份，「令牌与授权」页支持一键复制本机审批码及按令牌/OAuth 客户端分配模块白名单；点「应用并封装」零中断热重载。
+- **模块化远程 MCP 聚合网关与懒加载折叠**：将「公网隧道」页面主次重构为左侧主区 **MCP 聚合网关** + 右侧紧凑 **路由规则**；内置能力拆分为 `uc.console`、`uc.memory`、`uc.office`、`uc.maint`、`uc.git`、`uc.bili`、`uc.douyin`按模块与逐工具勾选，支持 `uc.git`/`uc.bili`/`uc.douyin` 只读/读写切换；支持挂载自定义外部 Stdio 子进程（Windows Job Object 托管）与本机回环 HTTP（自动绕过系统代理）MCP、粘贴标准 `mcpServers` JSON 一键导入与一键探测工具；支持每模块 `常驻 / 折叠` 懒加载（折叠模块统一收进受全部门禁保护的 `hub_tools` 元入口）；顶栏支持按办公室成员卡选择调用身份，「令牌与授权」页支持一键复制本机审批码及按令牌/OAuth 客户端分配模块白名单；点「应用并封装」零中断热重载。
 - **网页版 Gemini 真实 OAuth 2.1 联调修复**：移除 OAuth 同意页中拦截多跳回调重定向链的 `form-action`（保留 `default-src 'none'`、`frame-ancestors 'none'` 与 `X-Frame-Options: DENY`），审批码输错不再提前消耗 `nonce`；`/oauth/token` 兼容 `Authorization: Basic` 与表单 `client_id`；补齐 `memory_list`/`memory_edit`/`pool_search`/`pool_write` 等内置工具完整 schema；外网实测网页版 Gemini 授权、成员身份与工具调用全链路通过。
 - **记忆库数据库管理、在线快照与单条版本回滚**：记忆库新增「数据库」面板（原生玻璃组件与无废话极简交互），支持多库动态发现与体检（`integrity_check` / WAL checkpoint / `VACUUM` / `ANALYZE`）、`VACUUM INTO` 在线一致性快照与带 SHA-256 校验和恢复前热备的在线还原、默认试算（`dryRun: true`）的表/日志/旧残留清理，以及 `item_history` 单条记忆版本历史与一键回滚（支持还原静态合并来源）。
 - **手册整合与第三方致谢清理**：将分散的用户指南整合为单一 [完整使用手册](docs/guide/README.md)；更新网页版 Gemini 与本机 Dot 维护接入教程并补充实测边界说明；全面清理 `NOTICE.md` 中的历史旧称呼与失效路径，逐项对齐当前锁文件与代码。

@@ -269,14 +269,13 @@ impl OfficeBridge {
     }
 
     /// Authorize writes to `/api/usage` and `/api/context` (H11).
-    /// Requires a matching `X-Console-Internal` or `X-Office-UI` token whenever either
-    /// token is configured for this instance; allows isolated dev/test instances with no tokens.
+    /// Fails closed whenever neither `X-Console-Internal` nor `X-Office-UI` token is configured.
     pub fn is_usage_write_authorized(&self, opts: &CallOpts) -> bool {
         let expected_internal = self.expected_internal_token();
         let has_internal_policy = !expected_internal.is_empty();
         let has_ui_policy = !self.ui_token_env.is_empty();
         if !has_internal_policy && !has_ui_policy {
-            return true;
+            return false;
         }
         if has_internal_policy {
             let got = opts.internal_token.as_deref().unwrap_or("").trim();

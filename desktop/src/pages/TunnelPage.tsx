@@ -385,7 +385,7 @@ export function TunnelPage({
     }
     if (!url) return;
     const ok = await openExternalUrl(url);
-    if (!ok) {
+    if (!ok && /^https:\/\//i.test(url)) {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
   }, [busy, onNotify, onTunnelStateChange, state]);

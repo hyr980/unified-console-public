@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -65,13 +66,6 @@ pub fn is_valid_snapshot_id(id: &str) -> bool {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("读取文件失败: {e}"))?;
-    Ok(sha256_bytes(&bytes))
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    // Reuse crate::sha256 logic directly over raw bytes.
-    // Note: crate::sha256::sha256_hex takes &str; for binary files we compute SHA-256 directly.
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -82,18 +76,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let bit_len = (bytes.len() as u64).wrapping_mul(8);
-    let mut msg = bytes.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    let compress = |h: &mut [u32; 8], chunk: &[u8]| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -111,7 +94,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
@@ -140,9 +123,41 @@ fn sha256_bytes(bytes: &[u8]) -> String {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    let file = fs::File::open(path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut total_bytes: u64 = 0;
+    let mut rem = Vec::with_capacity(64);
+    let mut read_buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut read_buf).map_err(|e| format!("读取文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        rem.extend_from_slice(&read_buf[..n]);
+        let full_len = (rem.len() / 64) * 64;
+        for chunk in rem[..full_len].chunks_exact(64) {
+            compress(&mut h, chunk);
+        }
+        rem.drain(..full_len);
+    }
+    let bit_len = total_bytes.wrapping_mul(8);
+    rem.push(0x80);
+    while (rem.len() % 64) != 56 {
+        rem.push(0);
+    }
+    rem.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in rem.chunks_exact(64) {
+        compress(&mut h, chunk);
     }
     let _ = sha256_hex; // keep module linkage clear
-    h.iter().map(|v| format!("{v:08x}")).collect()
+    Ok(h.iter().map(|v| format!("{v:08x}")).collect())
 }
 
 fn file_size_or_zero(path: &Path) -> u64 {
@@ -952,20 +967,28 @@ pub fn restore_snapshot(
     let managed = discover_managed_dbs(paths);
     let mut restored_ids = Vec::with_capacity(to_restore.len());
 
+    let with_pre_snap = |msg: String| -> String {
+        if pre_snap_id.is_empty() {
+            msg
+        } else {
+            format!("{msg}（preRestoreSnapshotId: {pre_snap_id}，可用于回退）")
+        }
+    };
+
     for entry in &to_restore {
         let src_path = snap_dir.join(&entry.file_name);
         let src_conn = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("打开快照 {} 失败: {e}", entry.file_name))?;
+            .map_err(|e| with_pre_snap(format!("打开快照 {} 失败: {e}", entry.file_name)))?;
 
         let target_db = managed.iter().find(|d| d.id == entry.db_id).cloned();
         match target_db {
             Some(db) => {
                 with_db_connection(&db, main_db, handover_db, transcript_db, |dst_conn| {
                     let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
-                        .map_err(|e| format!("初始化在线恢复 {} 失败: {e}", db.id))?;
+                        .map_err(|e| with_pre_snap(format!("初始化在线恢复 {} 失败: {e}", db.id)))?;
                     backup
                         .run_to_completion(256, Duration::from_millis(5), None)
-                        .map_err(|e| format!("执行在线恢复 {} 失败: {e}", db.id))?;
+                        .map_err(|e| with_pre_snap(format!("执行在线恢复 {} 失败: {e}", db.id)))?;
                     drop(backup);
                     let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                     Ok(())
@@ -975,17 +998,17 @@ pub fn restore_snapshot(
             None => {
                 // Target agent/emotion DB may have been deleted after snapshot; recreate safely if id valid.
                 let dst_path = resolve_recreate_target_path(paths, &entry.db_id)
-                    .ok_or_else(|| format!("不支持恢复未知数据库 ID: {}", entry.db_id))?;
+                    .ok_or_else(|| with_pre_snap(format!("不支持恢复未知数据库 ID: {}", entry.db_id)))?;
                 if let Some(parent) = dst_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    fs::create_dir_all(parent).map_err(|e| with_pre_snap(e.to_string()))?;
                 }
-                let mut dst_conn = Connection::open(&dst_path).map_err(|e| e.to_string())?;
+                let mut dst_conn = Connection::open(&dst_path).map_err(|e| with_pre_snap(e.to_string()))?;
                 let _ = dst_conn.busy_timeout(Duration::from_millis(5000));
                 let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .map_err(|e| format!("初始化恢复 {} 失败: {e}", entry.db_id))?;
+                    .map_err(|e| with_pre_snap(format!("初始化恢复 {} 失败: {e}", entry.db_id)))?;
                 backup
                     .run_to_completion(256, Duration::from_millis(5), None)
-                    .map_err(|e| format!("执行恢复 {} 失败: {e}", entry.db_id))?;
+                    .map_err(|e| with_pre_snap(format!("执行恢复 {} 失败: {e}", entry.db_id)))?;
                 drop(backup);
                 let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
                 restored_ids.push(entry.db_id.clone());
@@ -1100,11 +1123,9 @@ pub fn run_cleanup(
     let mut tool_calls_would_delete: i64 = 0;
     if let Some(tc) = &req.tool_calls {
         if table_exists(main_db, "tool_calls") {
-            let mut ids_clause_parts: Vec<String> = Vec::new();
             if let Some(days) = tc.keep_days {
                 let cutoff = now_ms - days * 86_400_000;
                 tool_calls_cutoff_ts = Some(cutoff);
-                ids_clause_parts.push(format!("ts < {cutoff}"));
             }
             if let Some(max_rows) = tc.keep_max_rows {
                 let total: i64 = main_db
@@ -1120,20 +1141,30 @@ pub fn run_cleanup(
                         .ok();
                     if let Some(tid) = threshold_id {
                         tool_calls_cutoff_id = Some(tid);
-                        ids_clause_parts.push(format!("id <= {tid}"));
                     }
                 }
             }
-            if !ids_clause_parts.is_empty() {
-                let where_sql = ids_clause_parts.join(" OR ");
-                tool_calls_would_delete = main_db
-                    .query_row(&format!("SELECT COUNT(*) FROM tool_calls WHERE {where_sql}"), [], |r| {
-                        r.get(0)
-                    })
-                    .unwrap_or(0);
-                if tool_calls_would_delete > 0 {
-                    will_mutate_db = true;
-                }
+            tool_calls_would_delete = match (tool_calls_cutoff_ts, tool_calls_cutoff_id) {
+                (Some(ts), Some(id)) => main_db.query_row(
+                    "SELECT COUNT(*) FROM tool_calls WHERE ts < ?1 OR id <= ?2",
+                    params![ts, id],
+                    |r| r.get(0),
+                ),
+                (Some(ts), None) => main_db.query_row(
+                    "SELECT COUNT(*) FROM tool_calls WHERE ts < ?1",
+                    params![ts],
+                    |r| r.get(0),
+                ),
+                (None, Some(id)) => main_db.query_row(
+                    "SELECT COUNT(*) FROM tool_calls WHERE id <= ?1",
+                    params![id],
+                    |r| r.get(0),
+                ),
+                (None, None) => Ok(0),
+            }
+            .unwrap_or(0);
+            if tool_calls_would_delete > 0 {
+                will_mutate_db = true;
             }
             plan_items.push(json!({
                 "key": "toolCalls",
@@ -1343,22 +1374,33 @@ pub fn run_cleanup(
 
     let mut deleted_files = 0usize;
     let mut freed_file_bytes = 0u64;
+    let mut failed_files: Vec<Value> = Vec::new();
 
     for (_, p, bytes) in &logs_to_delete {
-        if fs::remove_file(p).is_ok() {
-            deleted_files += 1;
-            freed_file_bytes = freed_file_bytes.saturating_add(*bytes);
+        match fs::remove_file(p) {
+            Ok(()) => {
+                deleted_files += 1;
+                freed_file_bytes = freed_file_bytes.saturating_add(*bytes);
+            }
+            Err(e) => {
+                failed_files.push(json!({ "path": p.to_string_lossy(), "error": e.to_string() }));
+            }
         }
     }
     for r in &residuals_to_delete {
-        let ok = if r.is_dir {
-            fs::remove_dir_all(&r.abs_path).is_ok()
+        let res = if r.is_dir {
+            fs::remove_dir_all(&r.abs_path)
         } else {
-            fs::remove_file(&r.abs_path).is_ok()
+            fs::remove_file(&r.abs_path)
         };
-        if ok {
-            deleted_files += 1;
-            freed_file_bytes = freed_file_bytes.saturating_add(r.bytes);
+        match res {
+            Ok(()) => {
+                deleted_files += 1;
+                freed_file_bytes = freed_file_bytes.saturating_add(r.bytes);
+            }
+            Err(e) => {
+                failed_files.push(json!({ "path": r.abs_path.to_string_lossy(), "error": e.to_string() }));
+            }
         }
     }
 
@@ -1372,6 +1414,7 @@ pub fn run_cleanup(
         "preSnapshotId": pre_snapshot_id,
         "deletedRows": deleted_rows,
         "deletedFiles": deleted_files,
+        "failedFiles": failed_files,
         "freedFileBytes": freed_file_bytes,
         "dbFreedBytes": db_freed_bytes,
         "items": plan_items,

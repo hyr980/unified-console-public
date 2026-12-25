@@ -3,7 +3,18 @@ package main
 import (
 	"sync"
 	"time"
+	"unicode/utf8"
 )
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
+}
 
 // AuditEntry records a sanitized summary of one external tunnel request.
 // Sensitive data (Authorization headers, Cookies, query strings, bodies) is never stored.
@@ -44,12 +55,8 @@ func (r *AuditRing) Add(e AuditEntry) {
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now().UTC()
 	}
-	if len(e.Path) > 512 {
-		e.Path = e.Path[:512]
-	}
-	if len(e.RuleName) > 128 {
-		e.RuleName = e.RuleName[:128]
-	}
+	e.Path = truncateUTF8Bytes(e.Path, 512)
+	e.RuleName = truncateUTF8Bytes(e.RuleName, 128)
 	r.mu.Lock()
 	r.entries[r.next] = e
 	r.next = (r.next + 1) % r.cap

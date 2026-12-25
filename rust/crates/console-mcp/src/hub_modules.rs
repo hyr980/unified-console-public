@@ -43,6 +43,42 @@ const DEFAULT_EXTERNAL_TIMEOUT_MS: u64 = 30_000;
 const MIN_EXTERNAL_TIMEOUT_MS: u64 = 2_000;
 const MAX_EXTERNAL_TIMEOUT_MS: u64 = 120_000;
 const MAX_TOOLS_PAGES: usize = 10;
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_HEADER_LINES: usize = 64;
+
+const STRIPPED_GATEWAY_ENV_VARS: &[&str] = &[
+    "CONSOLE_MAINTENANCE_TOKEN",
+    "CONSOLE_GATEWAY_ADMIN_TOKEN",
+    "CONSOLE_TRUSTED_PROXY_SECRET",
+    "CONSOLE_INTERNAL_TOKEN",
+    "CONSOLE_REMOTE_MCP_TOKEN",
+    "CONSOLE_REMOTE_MCP_MAINT_TOKEN",
+    "CONSOLE_GIT_ASKPASS",
+    "CONSOLE_OFFICE_UI_TOKEN",
+    "UC_TSNET_CONTROL_TOKEN",
+];
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    if STRIPPED_GATEWAY_ENV_VARS.iter().any(|k| *k == upper) {
+        return true;
+    }
+    (upper.starts_with("CONSOLE_") || upper.starts_with("UC_"))
+        && (upper.ends_with("_TOKEN")
+            || upper.ends_with("_SECRET")
+            || upper.ends_with("_KEY")
+            || upper.ends_with("_PASSWORD"))
+}
+
+fn is_dangerous_loader_env_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    matches!(upper.as_str(), "PATH" | "LD_PRELOAD" | "LD_LIBRARY_PATH") || upper.starts_with("DYLD_")
+}
+
+fn is_blocked_custom_env_key(key: &str) -> bool {
+    is_sensitive_env_key(key) || is_dangerous_loader_env_key(key)
+}
 
 pub const CONSOLE_DEFAULT_TOOLS: &[&str] = &["now", "console_status", "console_whoami"];
 pub const CONSOLE_ALL_TOOLS: &[&str] = &[
@@ -949,6 +985,19 @@ pub fn validate_custom_module(
         .timeout_ms
         .clamp(MIN_EXTERNAL_TIMEOUT_MS, MAX_EXTERNAL_TIMEOUT_MS);
 
+    for k in cfg.env.keys() {
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if is_blocked_custom_env_key(key) {
+            return Err(format!(
+                "安全限制：自定义模块 `{}` 禁止覆盖环境变量 `{key}`",
+                cfg.id
+            ));
+        }
+    }
+
     match cfg.transport {
         CustomTransport::Stdio => {
             let cmd = cfg
@@ -1104,16 +1153,19 @@ impl KillOnCloseJob {
         }
     }
 
-    fn assign_raw_handle(&self, raw_handle: isize) {
+    fn assign_raw_handle(&self, raw_handle: isize) -> Result<(), String> {
         #[link(name = "kernel32")]
         extern "system" {
             fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
         }
-        if self.0 != 0 && raw_handle != 0 {
-            unsafe {
-                let _ = AssignProcessToJobObject(self.0, raw_handle);
-            }
+        if self.0 == 0 || raw_handle == 0 {
+            return Err("Job Object 或子进程句柄无效".to_string());
         }
+        let ok = unsafe { AssignProcessToJobObject(self.0, raw_handle) };
+        if ok == 0 {
+            return Err("AssignProcessToJobObject 失败".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -1199,9 +1251,19 @@ impl StdioConn {
         if let Some(cwd) = cfg.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.current_dir(cwd);
         }
+        for var in STRIPPED_GATEWAY_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        for (k, _) in std::env::vars_os() {
+            if let Some(ks) = k.to_str() {
+                if is_sensitive_env_key(ks) {
+                    cmd.env_remove(ks);
+                }
+            }
+        }
         for (k, v) in &cfg.env {
             let key = k.trim();
-            if !key.is_empty() {
+            if !key.is_empty() && !is_blocked_custom_env_key(key) {
                 cmd.env(key, v);
             }
         }
@@ -1218,7 +1280,11 @@ impl StdioConn {
         #[cfg(target_os = "windows")]
         if let Some(j) = job {
             if let Some(h) = child.raw_handle() {
-                j.assign_raw_handle(h as isize);
+                if let Err(e) = j.assign_raw_handle(h as isize) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(format!("将子进程 `{cmd_name}` 绑定到 Job Object 失败：{e}"));
+                }
             }
         }
 
@@ -1253,57 +1319,7 @@ impl StdioConn {
     }
 
     async fn read_next_json(&mut self) -> Result<Value, String> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = self
-                .stdout
-                .read_line(&mut line)
-                .await
-                .map_err(|e| format!("读取子进程 stdout 失败：{e}"))?;
-            if n == 0 {
-                return Err("子进程已关闭 stdout".into());
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Support LSP-style Content-Length framing if a server uses it
-            if let Some(rest) = trimmed
-                .strip_prefix("Content-Length:")
-                .or_else(|| trimmed.strip_prefix("content-length:"))
-            {
-                let content_len: usize = rest
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("非法 Content-Length 头：{trimmed}"))?;
-                // Consume remaining headers until empty line
-                loop {
-                    let mut hdr = String::new();
-                    let hn = self
-                        .stdout
-                        .read_line(&mut hdr)
-                        .await
-                        .map_err(|e| format!("读取子进程消息头失败：{e}"))?;
-                    if hn == 0 || hdr.trim().is_empty() {
-                        break;
-                    }
-                }
-                let mut buf = vec![0u8; content_len];
-                self.stdout
-                    .read_exact(&mut buf)
-                    .await
-                    .map_err(|e| format!("读取子进程消息体失败：{e}"))?;
-                if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                    return Ok(v);
-                }
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                return Ok(v);
-            }
-            // Ignore non-JSON log lines printed to stdout by noisy MCP servers
-        }
+        read_next_json_from_reader(&mut self.stdout).await
     }
 
     async fn request(
@@ -1376,6 +1392,7 @@ impl HttpConn {
             .to_string();
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(cfg.effective_timeout())
             .build()
             .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
@@ -1483,6 +1500,99 @@ impl HttpConn {
             }
         }
         let _ = req.json(&body).send().await;
+    }
+}
+
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("读取子进程 stdout 失败：{e}"))?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(format!("子进程单行输出超过上限（{max_bytes} bytes）"));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(format!("子进程单行输出超过上限（{max_bytes} bytes）"));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("子进程 stdout 不是合法 UTF-8：{e}"))
+}
+
+async fn read_next_json_from_reader<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> Result<Value, String> {
+    loop {
+        let Some(line) = read_line_bounded(reader, MAX_BODY_BYTES).await? else {
+            return Err("子进程已关闭 stdout".into());
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Support LSP-style Content-Length framing if a server uses it
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
+            let content_len: usize = rest
+                .trim()
+                .parse()
+                .map_err(|_| format!("非法 Content-Length 头：{trimmed}"))?;
+            if content_len > MAX_BODY_BYTES {
+                return Err(format!(
+                    "子进程 Content-Length ({content_len}) 超过上限（{MAX_BODY_BYTES} bytes）"
+                ));
+            }
+            // Consume remaining headers until empty line (bounded)
+            let mut header_count = 0usize;
+            loop {
+                header_count += 1;
+                if header_count > MAX_HEADER_LINES {
+                    return Err("子进程消息头行数超过上限".into());
+                }
+                let Some(hdr) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES).await? else {
+                    break;
+                };
+                if hdr.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut buf = vec![0u8; content_len];
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("读取子进程消息体失败：{e}"))?;
+            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                return Ok(v);
+            }
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            return Ok(v);
+        }
+        // Ignore non-JSON log lines printed to stdout by noisy MCP servers
     }
 }
 
@@ -2138,5 +2248,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_module_rejects_sensitive_and_loader_env_keys() {
+        for key in [
+            "CONSOLE_MAINTENANCE_TOKEN",
+            "CONSOLE_GATEWAY_ADMIN_TOKEN",
+            "CONSOLE_TRUSTED_PROXY_SECRET",
+            "CONSOLE_INTERNAL_TOKEN",
+            "UC_TSNET_CONTROL_TOKEN",
+            "PATH",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "path",
+        ] {
+            let mut cfg = CustomModuleConfig {
+                id: "demo".into(),
+                name: "Demo".into(),
+                enabled: true,
+                transport: CustomTransport::Stdio,
+                command: Some("node".into()),
+                args: vec![],
+                env: BTreeMap::from([(key.to_string(), "x".to_string())]),
+                cwd: None,
+                url: None,
+                headers: BTreeMap::new(),
+                tool_prefix: None,
+                disabled_tools: vec![],
+                timeout_ms: 10000,
+                lazy: true,
+            };
+            assert!(
+                validate_custom_module(&mut cfg, Some(19399)).is_err(),
+                "expected key `{key}` to be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_reader_rejects_oversized_content_length() {
+        let oversized = format!("Content-Length: {}\r\n\r\n{{}}", MAX_BODY_BYTES + 1);
+        let mut reader = BufReader::new(std::io::Cursor::new(oversized.into_bytes()));
+        let err = read_next_json_from_reader(&mut reader).await.unwrap_err();
+        assert!(err.contains("超过上限"), "unexpected error: {err}");
     }
 }

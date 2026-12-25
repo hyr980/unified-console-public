@@ -1372,16 +1372,17 @@ impl RemoteGatewayState {
         if let Some(tok) = store.access_tokens.iter().find(|t| {
             !t.revoked && t.expires_at_ms > now && constant_time_eq(&t.token_hash, &hash)
         }) {
-            let client_allowed = store
+            let Some(client) = store
                 .oauth_clients
                 .iter()
                 .find(|c| c.client_id == tok.client_id)
-                .map(|c| c.allowed_modules.as_slice())
-                .unwrap_or(&[]);
+            else {
+                return None;
+            };
             return Some(AuthContext::from_scopes_and_modules(
                 format!("oauth:{}", tok.client_id),
                 &[tok.scope.clone()],
-                client_allowed,
+                client.allowed_modules.as_slice(),
             ));
         }
 
@@ -2417,8 +2418,24 @@ async fn handle_oauth_authorize_decision(
             .into_response();
     }
 
+    if !state.config().enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gateway_disabled: remote MCP gateway is currently disabled",
+        )
+            .into_response();
+    }
+    if !state.is_client_allowed(&entry.client_id) {
+        let mut loc = format!("{}{sep}error=access_denied", entry.redirect_uri);
+        if !entry.state.is_empty() {
+            loc.push_str(&format!("&state={}", urlencoding::encode(&entry.state)));
+        }
+        return Redirect::to(&loc).into_response();
+    }
+
+    let cfg = state.config();
     let mut granted = Vec::new();
-    if entry.requested_standard {
+    if entry.requested_standard && cfg.is_standard_active() {
         granted.push(SCOPE_STANDARD);
     }
     if entry.requested_maint && approve_maint && state.is_maint_client_allowed(&entry.client_id) {
@@ -2549,13 +2566,49 @@ async fn handle_oauth_token(
                     .into_response();
             }
 
+            let cfg = state.config();
+            if !cfg.enabled {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "gateway_disabled", "error_description": "远程 MCP 网关当前已关闭" })),
+                )
+                    .into_response();
+            }
+            if !state.is_client_allowed(&entry.client_id) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "access_denied", "error_description": "客户端不在允许列表中" })),
+                )
+                    .into_response();
+            }
+            let granted_scopes = normalize_scopes(&[entry.scope.clone()]);
+            let wants_maint = granted_scopes.iter().any(|s| s == SCOPE_MAINT);
+            let wants_std = granted_scopes.iter().any(|s| s == SCOPE_STANDARD);
+            if wants_maint && !state.is_maint_client_allowed(&entry.client_id) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "access_denied", "error_description": "维护权限已关闭或当前客户端不再具备维护白名单资格" })),
+                )
+                    .into_response();
+            }
+            if wants_std && !wants_maint && !cfg.is_standard_active() {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "access_denied", "error_description": "标准工具包已关闭" })),
+                )
+                    .into_response();
+            }
+
             let access_token = format!("uc_at_{}", random_token_hex(32));
             let refresh_token = format!("uc_rt_{}", random_token_hex(32));
             let at_hash = sha256_hex(access_token.as_bytes());
             let rt_hash = sha256_hex(refresh_token.as_bytes());
-            let scope_out = entry.scope.clone();
+            let scope_out = granted_scopes.join(" ");
             let cid = entry.client_id;
-            if let Err(e) = state.mutate_token_store(|store| {
+            match state.mutate_token_store(|store| {
+                if !store.oauth_clients.iter().any(|c| c.client_id == cid) {
+                    return Ok((false, false));
+                }
                 store.access_tokens.push(IssuedToken {
                     token_hash: at_hash,
                     client_id: cid.clone(),
@@ -2570,13 +2623,23 @@ async fn handle_oauth_token(
                     expires_at_ms: now + REFRESH_TOKEN_TTL_MS,
                     revoked: false,
                 });
-                Ok(((), true))
+                Ok((true, true))
             }) {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "server_error", "error_description": e })),
-                )
-                    .into_response();
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "access_denied", "error_description": "客户端已被移除" })),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "server_error", "error_description": e })),
+                    )
+                        .into_response();
+                }
             }
 
             let mut resp = Json(json!({
@@ -2806,7 +2869,16 @@ async fn handle_mcp_post(
         }
     };
 
+    const MAX_BATCH_SIZE: usize = 64;
     if let Some(batch) = msg.as_array() {
+        if batch.len() > MAX_BATCH_SIZE {
+            state.record_audit(&Method::POST, "/mcp", StatusCode::BAD_REQUEST, started, "passed");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": format!("批处理请求数超过上限（最多 {MAX_BATCH_SIZE}）") } })),
+            )
+                .into_response();
+        }
         let mut replies = Vec::with_capacity(batch.len());
         for item in batch {
             if let Some(r) = state.handle_rpc_msg_for(item, &auth).await {

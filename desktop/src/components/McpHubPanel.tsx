@@ -252,6 +252,11 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
   const [showConsentKey, setShowConsentKey] = useState(false);
   const [expandedAuthId, setExpandedAuthId] = useState<string | null>(null);
   const dirtyRef = useRef(false);
+  const timersRef = useRef<number[]>([]);
+  useEffect(() => () => {
+    for (const id of timersRef.current) window.clearTimeout(id);
+    timersRef.current = [];
+  }, []);
 
   const isDirty = useMemo(() => {
     if (!snapshot || !draftConfig) return false;
@@ -438,7 +443,11 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
   const removeCustomModule = (id: string) => {
     if (armedDeleteId !== id) {
       setArmedDeleteId(id);
-      window.setTimeout(() => setArmedDeleteId((cur) => (cur === id ? null : cur)), 3000);
+      const tid = window.setTimeout(() => {
+        timersRef.current = timersRef.current.filter((x) => x !== tid);
+        setArmedDeleteId((cur) => (cur === id ? null : cur));
+      }, 3000);
+      timersRef.current.push(tid);
       return;
     }
     setArmedDeleteId(null);
@@ -641,7 +650,11 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
     try {
       await copyText(text);
       setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((c) => (c === key ? null : c)), 1500);
+      const tid = window.setTimeout(() => {
+        timersRef.current = timersRef.current.filter((x) => x !== tid);
+        setCopiedKey((c) => (c === key ? null : c));
+      }, 1500);
+      timersRef.current.push(tid);
       onNotify(`已复制${label}`);
     } catch {
       onNotify('复制失败');
@@ -1752,7 +1765,9 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
                     {snapshot.ownerConsentCode
                       ? showConsentKey
                         ? snapshot.ownerConsentCode
-                        : `${snapshot.ownerConsentCode.slice(0, 4)}••••••••${snapshot.ownerConsentCode.slice(-4)}`
+                        : snapshot.ownerConsentCode.length <= 8
+                          ? '••••••••'
+                          : `${snapshot.ownerConsentCode.slice(0, 4)}••••••••${snapshot.ownerConsentCode.slice(-4)}`
                       : '首次启动网关自动生成'}
                   </span>
                 </div>

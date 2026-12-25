@@ -25,11 +25,11 @@ UC 内置了独立内嵌浏览器、用户态公网隧道（`uc-tsnet`）与 **�
 
 1. **绑定成员卡身份**：在网关顶栏「成员」下拉菜单中选择对外调用 UC 后端时使用的办公室成员卡（例如 `gemini`）。`console_whoami`、记忆写入、办公室发消息与 Git 提交归属均跟随所选成员卡。
 2. **勾选 UC 内置模块与工具**：
-   - 内置模块按功能拆分为：`uc.console`、`uc.memory`、`uc.office`、`uc.maint`（记忆维护专用，默认关）、`uc.git`、`uc.bili`、`uc.douyin`（及本机已安装扩展时动态出现的扩展模块）。
+   - 内置模块按功能拆分为：`uc.console`、`uc.memory`、`uc.office`、`uc.maint`（记忆维护专用，默认关）、`uc.git`、`uc.bili`、`uc.douyin`。
    - 点击任意模块卡片展开，可按**单个工具**细粒度勾选/取消；`uc.git`、`uc.bili`、`uc.douyin` 默认开启 **只读** 模式（拦截提交/推送/写入等写 op），可按需切换为读写。
 3. **挂载自定义外部 MCP 模块**：
-   - 点击 **「+ 外部模块」**，可新增本机 **Stdio 子进程**（由 Windows Job Object 托管，停用或关网关自动连根清理）或 **本机回环 HTTP**（仅限 `127.0.0.1` / `localhost` / `::1`，自动绕过系统代理并禁止指向网关自身端口）。
-   - 支持切换 **「粘贴 JSON」** 直接导入标准 `mcpServers` 配置，也支持随时点击 **「探测工具」** 现场拉取该外部模块的全部工具表；外部工具自动加前缀（如 `blender__look`）防重名，展开后可逐个禁用高危工具。
+   - 点击 **「+ 外部模块」**，可新增本机 **Stdio 子进程**（由 Windows Job Object 托管，停用或关网关自动连根清理）或 **本机回环 HTTP**（仅限 `127.0.0.1` / `localhost` / `::1`，自动绕过系统代理，禁止指向网关自身及受保护内部端口；不跟随 HTTP 重定向）。
+   - 支持切换 **「粘贴 JSON」** 直接导入标准 `mcpServers` 配置，也支持随时点击 **「探测工具」** 现场拉取该外部模块的全部工具表；Stdio 模块不应覆盖 PATH 或动态加载器环境变量，也不会继承 UC 网关敏感凭据；消息体和输出行限制为 4 MiB。外部工具自动加前缀（如 `blender__look`）防重名，展开后可逐个禁用高危工具。
 4. **懒加载折叠（`常驻 / 折叠`）**：
    - 每个模块右侧可一键切换 `常驻` 或 `折叠`（常用内置模块默认常驻，低频内置模块和外部模块默认折叠）。
    - 折叠模块不会把完整 schema 塞进顶层 `tools/list`，而是统一收进 1 个极瘦的元入口工具 `hub_tools`（`action: list | schema | call`，支持按 `module` / `query` 过滤），既省上下文又严格执行全部模块/工具/只读权限门禁。
@@ -40,7 +40,7 @@ UC 内置了独立内嵌浏览器、用户态公网隧道（`uc-tsnet`）与 **�
 
 - **OAuth 2.1、本机审批码与客户端模块隔离**：
   - 网关发布的 `/oauth/register`、`/oauth/authorize`（含 `/oauth/authorize/decision`）、`/oauth/token` 与 `uc-tsnet` 精确对齐；同意页保留 `default-src 'none'`、`frame-ancestors 'none'` 与 `X-Frame-Options: DENY` 防护，同时兼容多跳 OAuth 回调重定向（如 `oauth-redirect.googleusercontent.com → gemini.google.com`）。
-  - **本机审批码（`owner-consent.key`）**：首次启动网关自动生成，可在网关 **「令牌与授权」** 标签页顶部一键复制，在 OAuth 同意页粘贴后才允许通过授权（审批码输错不会提前消耗本次会话，可直接重试）；`refresh_token` 强制校验 `client_id`、启用重放检测并在刷新时复验白名单。
+  - **本机审批码（`owner-consent.key`）**：首次启动网关自动生成，可在网关 **「令牌与授权」** 标签页顶部一键复制，在 OAuth 同意页粘贴后才允许通过授权（审批码输错不会提前消耗本次会话，可直接重试）；`refresh_token` 强制校验 `client_id`、启用重放检测并在刷新时复验白名单；同意确认及换取令牌时亦重新检查网关启用状态与客户端授权。移除客户端后其访问令牌拒绝使用。
   - **按令牌 / 客户端隔离模块**：在 **「令牌与授权」** 页可管理静态 Bearer 令牌与已注册 OAuth 客户端，展开任意条目即可限定其允许访问的模块子集（默认继承全部已启用的非维护模块；`uc.maint` 始终独立受四重隔离保护）。
   - **可信公网来源绑定**：配置 `publicBaseUrl` 时固定使用该地址；未配置时仅信任携带 UC 运行期共享密钥（`X-UC-Proxy-Secret`）且由 `uc-tsnet` 注入规范节点 FQDN 的 `X-Forwarded-Host`（强制 `https`），拒绝对伪造头的盲信。
 

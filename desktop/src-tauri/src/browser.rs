@@ -1035,7 +1035,12 @@ pub async fn browser_open_url(
                 g.last_bounds = Some(bounds);
                 g.nav_seq = g.nav_seq.saturating_add(1);
             }
-            wv.navigate(target_url.clone()).map_err(|e| e.to_string())?;
+            if let Err(e) = wv.navigate(target_url.clone()) {
+                if let Ok(mut g) = state.inner.lock() {
+                    g.is_loading = false;
+                }
+                return Err(e.to_string());
+            }
             wv.show().map_err(|e| e.to_string())?;
         } else {
             destroy_child_if_exists(&app).await;

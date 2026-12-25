@@ -7,6 +7,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -393,15 +394,19 @@ func NormalizeLoopbackTargetOrigin(raw string) (string, error) {
 		return "", fmt.Errorf("trusted proxy proof target must be a bare loopback origin without path/query/userinfo")
 	}
 	host := strings.ToLower(u.Hostname())
-	port := u.Port()
-	if port == "" {
+	portStr := u.Port()
+	if portStr == "" {
 		return "", fmt.Errorf("trusted proxy proof target must specify an explicit port")
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return "", fmt.Errorf("trusted proxy proof target port %q is invalid", portStr)
 	}
 	switch host {
 	case "127.0.0.1", "localhost":
-		return fmt.Sprintf("http://127.0.0.1:%s", port), nil
+		return fmt.Sprintf("http://127.0.0.1:%d", portNum), nil
 	case "::1":
-		return fmt.Sprintf("http://[::1]:%s", port), nil
+		return fmt.Sprintf("http://[::1]:%d", portNum), nil
 	default:
 		return "", fmt.Errorf("trusted proxy proof target must be loopback (got %q)", host)
 	}

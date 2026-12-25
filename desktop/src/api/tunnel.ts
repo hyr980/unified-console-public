@@ -201,30 +201,36 @@ export function parseTargetUrl(raw: string): URL | null {
 export function isValidLoopbackTarget(raw: string): boolean {
   const u = parseTargetUrl(raw);
   if (!u) return false;
+  if (u.protocol !== 'http:') return false;
   const host = u.hostname.toLowerCase();
   if (host !== '127.0.0.1' && host !== 'localhost') return false;
-  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  if (!u.port) return false;
+  const port = Number(u.port);
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
-export function isBlockedCorePort(raw: string): boolean {
+export function isBlockedCorePort(raw: string, blockedPorts?: number[]): boolean {
   const u = parseTargetUrl(raw);
   if (!u) return false;
-  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-  return BLOCKED_CORE_PORTS.includes(port);
+  if (!u.port) return false;
+  const port = Number(u.port);
+  const blocked = blockedPorts && blockedPorts.length > 0 ? blockedPorts : BLOCKED_CORE_PORTS;
+  return blocked.includes(port);
 }
 
 export function validateRouteDraft(
   route: Pick<TunnelRouteRule, 'name' | 'pathPrefix' | 'targetUrl' | 'authMode' | 'isPresetMcp'>,
+  blockedPorts?: number[],
 ): string | null {
   if (!route.name.trim()) return '请输入规则名称';
   const prefix = normalizePathPrefix(route.pathPrefix);
   if (!prefix.startsWith('/')) return '路径前缀需以 / 开头';
   if (!isValidLoopbackTarget(route.targetUrl)) {
-    return '仅允许 127.0.0.1 或 localhost 回环地址';
+    return '仅允许带显式端口的 http://127.0.0.1:<port> 或 http://localhost:<port> 回环地址';
   }
-  if (isBlockedCorePort(route.targetUrl)) {
-    return '禁止直连核心端口 (19395 / 8787 / 19391)';
+  if (isBlockedCorePort(route.targetUrl, blockedPorts)) {
+    const list = (blockedPorts && blockedPorts.length > 0 ? blockedPorts : BLOCKED_CORE_PORTS).join(' / ');
+    return `禁止直连核心端口 (${list})`;
   }
   if (route.isPresetMcp && route.authMode === 'none') {
     return '预设 MCP 路由禁止无鉴权';

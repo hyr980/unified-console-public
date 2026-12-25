@@ -2620,7 +2620,113 @@ fn read_owner_consent_key(data_root: &str) -> Option<String> {
     }
 }
 
-fn validate_and_sync_modules(cfg: &mut RemoteGatewayConfigDto) -> Result<(), String> {
+const RESERVED_TOOL_PREFIXES: &[&str] = &[
+    "uc.", "uc_", "uc-", "console_", "memory_", "office_", "maint_", "git_", "bili_", "douyin_",
+    "garden_", "pool_", "hub_",
+];
+
+fn validate_single_custom_module(m: &mut serde_json::Map<String, Value>, self_port: u16, blocked_ports: &[u16]) -> Result<(String, String), String> {
+    let id = m
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if id.is_empty()
+        || id.len() > 32
+        || id == "uc"
+        || id.starts_with("uc.")
+        || !id
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || (i > 0 && (b == b'-' || b == b'_'))
+            })
+    {
+        return Err(format!("自定义模块 ID `{id}` 非法（仅允许小写字母/数字/-/_，且不可用 uc 前缀）"));
+    }
+    m.insert("id".into(), json!(id));
+
+    let prefix = m
+        .get("toolPrefix")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{id}__"));
+    if prefix.len() > 40
+        || !prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err(format!("工具前缀 `{prefix}` 包含非法字符或过长"));
+    }
+    let lower_prefix = prefix.to_ascii_lowercase();
+    if RESERVED_TOOL_PREFIXES
+        .iter()
+        .any(|res| lower_prefix.starts_with(res) || lower_prefix == res.trim_end_matches(&['_', '-', '.'][..]))
+    {
+        return Err(format!("工具前缀 `{prefix}` 与内置保留前缀冲突"));
+    }
+    m.insert("toolPrefix".into(), json!(prefix));
+
+    let transport = m
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match transport.as_str() {
+        "stdio" => {
+            let cmd = m
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if cmd.is_empty() {
+                return Err(format!("Stdio 模块 `{id}` 必须填写启动命令"));
+            }
+        }
+        "http" => {
+            let url_str = m.get("url").and_then(Value::as_str).unwrap_or("").trim();
+            let parsed = reqwest::Url::parse(url_str)
+                .map_err(|e| format!("HTTP 模块 `{id}` URL 无效：{e}"))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err(format!("HTTP 模块 `{id}` 仅支持 http/https"));
+            }
+            let host = parsed.host_str().unwrap_or("");
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host == "::1";
+            if !loopback {
+                return Err(format!(
+                    "HTTP 外部模块 `{id}` 仅允许连接本机回环地址，拒绝 `{host}`"
+                ));
+            }
+            let target_port = parsed.port_or_known_default().unwrap_or(80);
+            if self_port != 0 && target_port == self_port {
+                return Err(format!(
+                    "HTTP 外部模块 `{id}` 不能指向网关自身端口 {self_port}"
+                ));
+            }
+            if blocked_ports.contains(&target_port) {
+                return Err(format!(
+                    "HTTP 外部模块 `{id}` 不能指向受保护的内部服务端口 {target_port}"
+                ));
+            }
+        }
+        other => return Err(format!("模块 `{id}` 传输协议无效：`{other}`")),
+    }
+    Ok((id, prefix))
+}
+
+fn validate_and_sync_modules(
+    cfg: &mut RemoteGatewayConfigDto,
+    blocked_ports: &[u16],
+) -> Result<(), String> {
     let Some(mods) = cfg.modules.as_mut() else {
         return Ok(());
     };
@@ -2659,85 +2765,12 @@ fn validate_and_sync_modules(cfg: &mut RemoteGatewayConfigDto) -> Result<(), Str
             let Some(m) = item.as_object_mut() else {
                 return Err("自定义模块项格式无效".into());
             };
-            let id = m
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            if id.is_empty()
-                || id.len() > 32
-                || id == "uc"
-                || id.starts_with("uc.")
-                || !id
-                    .bytes()
-                    .enumerate()
-                    .all(|(i, b)| {
-                        b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || (i > 0 && (b == b'-' || b == b'_'))
-                    })
-            {
-                return Err(format!("自定义模块 ID `{id}` 非法（仅允许小写字母/数字/-/_，且不可用 uc 前缀）"));
-            }
+            let (id, prefix) = validate_single_custom_module(m, cfg.port, blocked_ports)?;
             if !seen_ids.insert(id.clone()) {
                 return Err(format!("存在重复的自定义模块 ID：`{id}`"));
             }
-            m.insert("id".into(), json!(id));
-
-            let prefix = m
-                .get("toolPrefix")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("{id}__"));
             if !seen_prefixes.insert(prefix.clone()) {
                 return Err(format!("工具前缀 `{prefix}` 重复"));
-            }
-
-            let transport = m
-                .get("transport")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_ascii_lowercase();
-            match transport.as_str() {
-                "stdio" => {
-                    let cmd = m
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim();
-                    if cmd.is_empty() {
-                        return Err(format!("Stdio 模块 `{id}` 必须填写启动命令"));
-                    }
-                }
-                "http" => {
-                    let url_str = m.get("url").and_then(Value::as_str).unwrap_or("").trim();
-                    let parsed = reqwest::Url::parse(url_str)
-                        .map_err(|e| format!("HTTP 模块 `{id}` URL 无效：{e}"))?;
-                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-                        return Err(format!("HTTP 模块 `{id}` 仅支持 http/https"));
-                    }
-                    let host = parsed.host_str().unwrap_or("");
-                    let loopback = host.eq_ignore_ascii_case("localhost")
-                        || host == "127.0.0.1"
-                        || host == "[::1]"
-                        || host == "::1";
-                    if !loopback {
-                        return Err(format!(
-                            "HTTP 外部模块 `{id}` 仅允许连接本机回环地址，拒绝 `{host}`"
-                        ));
-                    }
-                    if parsed.port_or_known_default().unwrap_or(80) == cfg.port {
-                        return Err(format!(
-                            "HTTP 外部模块 `{id}` 不能指向网关自身端口 {}",
-                            cfg.port
-                        ));
-                    }
-                }
-                other => return Err(format!("模块 `{id}` 传输协议无效：`{other}`")),
             }
 
             if m.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
@@ -3050,14 +3083,11 @@ pub async fn remote_mcp_hub_apply(
 ) -> Result<Value, String> {
     let _guard = state.lifecycle_lock.lock().await;
     validate_remote_config(&mut config)?;
-    validate_and_sync_modules(&mut config)?;
-
-    let data_root = backend
-        .config
-        .lock()
-        .map_err(|e| e.to_string())?
-        .data_root
-        .clone();
+    let (data_root, blocked_ports) = {
+        let inst = backend.config.lock().map_err(|e| e.to_string())?;
+        (inst.data_root.clone(), blocked_ports_for(&inst))
+    };
+    validate_and_sync_modules(&mut config, &blocked_ports)?;
     let prev_cfg = load_remote_config(&data_root);
     let cfg_path = remote_mcp_config_path(&data_root);
 
@@ -3115,8 +3145,17 @@ pub async fn remote_mcp_hub_apply(
 pub async fn remote_mcp_hub_probe(
     state: tauri::State<'_, TunnelState>,
     backend: tauri::State<'_, BackendState>,
-    module: Value,
+    mut module: Value,
 ) -> Result<Value, String> {
+    let blocked_ports = {
+        let inst = backend.config.lock().map_err(|e| e.to_string())?;
+        blocked_ports_for(&inst)
+    };
+    let Some(obj) = module.as_object_mut() else {
+        return Err("module 配置必须是 JSON 对象".into());
+    };
+    validate_single_custom_module(obj, 0, &blocked_ports)?;
+
     let live_bind = state
         .remote_mcp
         .lock()
@@ -3157,10 +3196,38 @@ pub async fn remote_mcp_hub_probe(
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(&payload);
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("等待探测结果失败：{e}"))?;
-        let text = String::from_utf8_lossy(&output.stdout);
+        let stdout_pipe = child.stdout.take();
+        let reader_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut s) = stdout_pipe {
+                use std::io::Read;
+                let _ = s.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_status)) => break,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader_handle.join();
+                        return Err("探测子进程超时（30s）".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return Err(format!("等待探测结果失败：{e}"));
+                }
+            }
+        }
+        let stdout_bytes = reader_handle.join().unwrap_or_default();
+        let text = String::from_utf8_lossy(&stdout_bytes);
         serde_json::from_str::<Value>(text.trim())
             .map_err(|e| format!("解析探测结果失败：{e}"))
     })
@@ -3201,13 +3268,14 @@ pub fn remote_mcp_token_set_modules(
 }
 
 #[tauri::command]
-pub fn remote_mcp_oauth_client_set_modules(
+pub async fn remote_mcp_oauth_client_set_modules(
+    state: tauri::State<'_, TunnelState>,
     backend: tauri::State<'_, BackendState>,
     client_id: String,
     allowed_modules: Vec<String>,
     allow_maint: Option<bool>,
 ) -> Result<bool, String> {
-    let target = client_id.trim();
+    let target = client_id.trim().to_string();
     if target.is_empty() {
         return Err("客户端 ID 不能为空".into());
     }
@@ -3216,6 +3284,7 @@ pub fn remote_mcp_oauth_client_set_modules(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let _guard = state.lifecycle_lock.lock().await;
     let data_root = backend
         .config
         .lock()
@@ -3226,7 +3295,7 @@ pub fn remote_mcp_oauth_client_set_modules(
     let updated = with_tokens_file_lock(&data_root, |store| {
         let mut found = false;
         for c in &mut store.oauth_clients {
-            if c.get("clientId").and_then(Value::as_str) == Some(target) {
+            if c.get("clientId").and_then(Value::as_str) == Some(target.as_str()) {
                 if let Some(obj) = c.as_object_mut() {
                     obj.insert("allowedModules".into(), json!(cleaned));
                     found = true;
@@ -3238,12 +3307,12 @@ pub fn remote_mcp_oauth_client_set_modules(
 
     if let Some(allow_m) = allow_maint {
         let mut cfg = load_remote_config(&data_root);
-        let exists = cfg.allowed_maint_client_ids.iter().any(|x| x == target);
+        let exists = cfg.allowed_maint_client_ids.iter().any(|x| x == &target);
         if allow_m && !exists {
-            cfg.allowed_maint_client_ids.push(target.to_string());
+            cfg.allowed_maint_client_ids.push(target);
             write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg)?;
         } else if !allow_m && exists {
-            cfg.allowed_maint_client_ids.retain(|x| x != target);
+            cfg.allowed_maint_client_ids.retain(|x| x != &target);
             write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg)?;
         }
     }
@@ -3252,15 +3321,17 @@ pub fn remote_mcp_oauth_client_set_modules(
 }
 
 #[tauri::command]
-pub fn remote_mcp_oauth_client_revoke(
+pub async fn remote_mcp_oauth_client_revoke(
+    state: tauri::State<'_, TunnelState>,
     backend: tauri::State<'_, BackendState>,
     client_id: String,
     remove_client: Option<bool>,
 ) -> Result<usize, String> {
-    let target = client_id.trim();
+    let target = client_id.trim().to_string();
     if target.is_empty() {
         return Err("客户端 ID 不能为空".into());
     }
+    let _guard = state.lifecycle_lock.lock().await;
     let data_root = backend
         .config
         .lock()
@@ -3271,7 +3342,7 @@ pub fn remote_mcp_oauth_client_revoke(
     let revoked_cnt = with_tokens_file_lock(&data_root, |store| {
         let mut cnt = 0usize;
         for t in &mut store.access_tokens {
-            if t.get("clientId").and_then(Value::as_str) == Some(target)
+            if t.get("clientId").and_then(Value::as_str) == Some(target.as_str())
                 && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
             {
                 if let Some(obj) = t.as_object_mut() {
@@ -3281,7 +3352,7 @@ pub fn remote_mcp_oauth_client_revoke(
             }
         }
         for t in &mut store.refresh_tokens {
-            if t.get("clientId").and_then(Value::as_str) == Some(target)
+            if t.get("clientId").and_then(Value::as_str) == Some(target.as_str())
                 && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
             {
                 if let Some(obj) = t.as_object_mut() {
@@ -3295,7 +3366,7 @@ pub fn remote_mcp_oauth_client_revoke(
             let before = store.oauth_clients.len();
             store
                 .oauth_clients
-                .retain(|c| c.get("clientId").and_then(Value::as_str) != Some(target));
+                .retain(|c| c.get("clientId").and_then(Value::as_str) != Some(target.as_str()));
             if store.oauth_clients.len() != before {
                 changed = true;
             }
@@ -3305,7 +3376,7 @@ pub fn remote_mcp_oauth_client_revoke(
     if remove {
         let mut cfg = load_remote_config(&data_root);
         let before = cfg.allowed_maint_client_ids.len();
-        cfg.allowed_maint_client_ids.retain(|x| x != target);
+        cfg.allowed_maint_client_ids.retain(|x| x != &target);
         if cfg.allowed_maint_client_ids.len() != before {
             let _ = write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg);
         }

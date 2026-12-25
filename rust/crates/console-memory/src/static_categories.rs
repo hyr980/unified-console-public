@@ -235,7 +235,7 @@ pub fn reclassify(
             [],
             |r| r.get(0),
         )
-        .unwrap_or(false);
+        .map_err(storage_error)?;
     if running {
         return Err(error(
             409,

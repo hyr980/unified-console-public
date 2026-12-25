@@ -884,3 +884,40 @@ func TestConcurrentHotReloadAndClearNeverResurrectsStaleTarget(t *testing.T) {
 		t.Fatalf("stale hot-reload resurrected X-UC-Proxy-Secret after clear: got %q", afterClear)
 	}
 }
+
+func TestNormalizePathPrefixAndAuditUTF8(t *testing.T) {
+	if _, err := normalizePathPrefix(`/api\evil`); err == nil {
+		t.Fatal("expected backslash in pathPrefix to be rejected")
+	}
+	if _, err := NormalizeLoopbackTargetOrigin("http://127.0.0.1:99999"); err == nil {
+		t.Fatal("expected out-of-range port to be rejected")
+	}
+	if _, err := NormalizeLoopbackTargetOrigin("http://127.0.0.1:0"); err == nil {
+		t.Fatal("expected port 0 to be rejected")
+	}
+	ring := NewAuditRing(2)
+	ring.Add(AuditEntry{
+		Path:     "/" + strings.Repeat("中", 200),
+		RuleName: strings.Repeat("测", 60),
+		Method:   "GET",
+	})
+	entries := ring.List(1)
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 audit entry, got %d", len(entries))
+	}
+	if len(entries[0].Path) > 512 || !isValidUTF8(entries[0].Path) {
+		t.Fatalf("audit Path must be <=512 bytes and valid UTF-8, got len=%d", len(entries[0].Path))
+	}
+	if len(entries[0].RuleName) > 128 || !isValidUTF8(entries[0].RuleName) {
+		t.Fatalf("audit RuleName must be <=128 bytes and valid UTF-8, got len=%d", len(entries[0].RuleName))
+	}
+}
+
+func isValidUTF8(s string) bool {
+	for _, r := range s {
+		if r == '\uFFFD' {
+			return false
+		}
+	}
+	return true
+}

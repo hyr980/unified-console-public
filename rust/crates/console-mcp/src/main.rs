@@ -93,8 +93,17 @@ fn parse_cli_options() -> CliOptions {
 #[tokio::main]
 async fn main() {
     if std::env::args().any(|a| a == "--probe-module") {
-        let mut raw = String::new();
-        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw);
+        let raw: String;
+        const MAX_PROBE_STDIN_BYTES: u64 = 256 * 1024;
+        let mut raw_bytes = Vec::new();
+        let mut limited = std::io::Read::take(std::io::stdin(), MAX_PROBE_STDIN_BYTES + 1);
+        let read_err = std::io::Read::read_to_end(&mut limited, &mut raw_bytes).is_err();
+        let too_large = raw_bytes.len() as u64 > MAX_PROBE_STDIN_BYTES;
+        if read_err || too_large {
+            println!("{}", json!({ "ok": false, "latencyMs": 0, "error": "模块配置超出大小上限（256KB）", "tools": [] }));
+            return;
+        }
+        raw = String::from_utf8_lossy(&raw_bytes).into_owned();
         let mgr = console_mcp::hub_modules::ExternalModuleManager::new();
         let out = match serde_json::from_str::<console_mcp::hub_modules::CustomModuleConfig>(&raw) {
             Ok(cfg) => serde_json::to_value(mgr.probe_module(&cfg).await).unwrap_or_else(|_| json!({ "ok": false, "error": "序列化失败" })),
@@ -148,12 +157,17 @@ async fn main() {
         if opts.disable_standard {
             cfg.enable_standard_toolkit = false;
             if let Some(ref mut m) = cfg.modules {
-                for id in [
-                    console_mcp::hub_modules::MOD_CONSOLE,
-                    console_mcp::hub_modules::MOD_MEMORY,
-                    console_mcp::hub_modules::MOD_OFFICE,
-                ] {
-                    if let Some(b) = m.builtins.get_mut(id) {
+                for c in &mut m.custom {
+                    c.enabled = false;
+                }
+            }
+            if let Some(ref mut m) = cfg.modules {
+                for (id, b) in m.builtins.iter_mut() {
+                    if id != console_mcp::hub_modules::MOD_MAINT {
+
+
+
+
                         b.enabled = false;
                     }
                 }

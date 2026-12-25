@@ -310,7 +310,7 @@ pub fn restore_item_history(
         snap_status,
         snap_aliases,
         snap_keywords,
-        _snap_tier,
+        snap_tier,
         snap_related_raw,
     ) = snap;
 
@@ -402,8 +402,8 @@ pub fn restore_item_history(
             "UPDATE items
                 SET title = ?1, summary = ?2, summary_head = ?3, body = ?4,
                     category = ?5, status = ?6, aliases = ?7, keywords = ?8,
-                    version = version + 1
-              WHERE id = ?9 AND version = ?10",
+                    tier = ?9, version = version + 1
+              WHERE id = ?10 AND version = ?11",
             params![
                 snap_title,
                 snap_summary,
@@ -413,6 +413,7 @@ pub fn restore_item_history(
                 snap_status,
                 snap_aliases,
                 snap_keywords,
+                snap_tier,
                 item_id,
                 cur_ver,
             ],
@@ -428,11 +429,15 @@ pub fn restore_item_history(
         });
     }
 
-    let _ = tx.execute("DELETE FROM vectors WHERE item_id = ?1", params![item_id]);
+    tx.execute("DELETE FROM vectors WHERE item_id = ?1", params![item_id])
+        .map_err(|e| RestoreError {
+            code: "store-error",
+            message: format!("清理旧向量失败: {e}"),
+        })?;
 
     let hash_short = |s: &str| -> String { sha256_hex(s).chars().take(16).collect() };
     let cut = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
-    let _ = tx.execute(
+    tx.execute(
         "INSERT INTO audit(ts,actor,item_id,action,fields,before_hash,after_hash,before_len,after_len,
                            summary_before,summary_after,version,note)
          VALUES (?1,?2,?3,'history-restore',?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -440,7 +445,7 @@ pub fn restore_item_history(
             now_ms,
             actor,
             item_id,
-            json!(["title", "summary", "body", "category", "status", "aliases", "keywords", "version"]).to_string(),
+            json!(["title", "summary", "body", "category", "status", "aliases", "keywords", "tier", "version"]).to_string(),
             hash_short(&cur_body),
             hash_short(&snap_body),
             cur_body.chars().count() as i64,
@@ -450,7 +455,11 @@ pub fn restore_item_history(
             cur_ver + 1,
             cut(&note, 300),
         ],
-    );
+    )
+    .map_err(|e| RestoreError {
+        code: "store-error",
+        message: format!("写入回滚审计失败: {e}"),
+    })?;
 
     // Optionally revive merged sources that are still superseded.
     let mut revived_sources: Vec<i64> = Vec::new();
@@ -488,7 +497,7 @@ pub fn restore_item_history(
                     .flatten();
                 if let Some((sv, stitle, ssum, sbody, scat, sstat, saliases, skeys, stier)) = src_row {
                     if sstat == "superseded" {
-                        let _ = record_snapshot(
+                        record_snapshot(
                             &tx,
                             &HistorySnapshot {
                                 item_id: src_id,
@@ -507,20 +516,31 @@ pub fn restore_item_history(
                                 related_ids_json: &json!([{ "id": item_id }]).to_string(),
                                 archived_at: now_ms,
                             },
-                        );
+                        )
+                        .map_err(|e| RestoreError {
+                            code: "store-error",
+                            message: format!("归档源条目 #{src_id} 快照失败: {e}"),
+                        })?;
                         let changed = tx
                             .execute(
                                 "UPDATE items SET status = 'active', version = version + 1
                                   WHERE id = ?1 AND version = ?2 AND status = 'superseded'",
                                 params![src_id, sv],
                             )
-                            .unwrap_or(0);
+                            .map_err(|e| RestoreError {
+                                code: "store-error",
+                                message: format!("恢复源条目 #{src_id} 状态失败: {e}"),
+                            })?;
                         if changed == 1 {
-                            let _ = tx.execute(
+                            tx.execute(
                                 "DELETE FROM links WHERE src = ?1 AND dst = ?2 AND kind = 'merged_into'",
                                 params![item_id, src_id],
-                            );
-                            let _ = tx.execute(
+                            )
+                            .map_err(|e| RestoreError {
+                                code: "store-error",
+                                message: format!("清理合并链接 #{item_id}->#{src_id} 失败: {e}"),
+                            })?;
+                            tx.execute(
                                 "INSERT INTO audit(ts,actor,item_id,action,fields,before_hash,after_hash,before_len,after_len,
                                                    summary_before,summary_after,version,note)
                                  VALUES (?1,?2,?3,'history-restore-source',?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -538,7 +558,11 @@ pub fn restore_item_history(
                                     sv + 1,
                                     format!("随 #{item_id} 回滚恢复 active"),
                                 ],
-                            );
+                            )
+                            .map_err(|e| RestoreError {
+                                code: "store-error",
+                                message: format!("写入源条目 #{src_id} 审计失败: {e}"),
+                            })?;
                             revived_sources.push(src_id);
                         }
                     }

@@ -3003,7 +3003,7 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
     } else {
         edit_reason
     };
-    let _ = crate::item_history::record_snapshot(
+    if let Err(e) = crate::item_history::record_snapshot(
         &db,
         &crate::item_history::HistorySnapshot {
             item_id: id,
@@ -3022,7 +3022,9 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
             related_ids_json: "[]",
             archived_at: now,
         },
-    );
+    ) {
+        eprintln!("[console-memory] record_snapshot failed for item #{id}: {e}");
+    }
     // 变更审计（旧 editItem：status-only 记 'status'，其余记 'update'）
     let audit_action = if changed.len() == 1 && changed[0].starts_with("status→") {
         "status"
@@ -6410,16 +6412,31 @@ async fn handle_recall_unified_status(State(st): State<MemoryState>) -> Response
 // ───────────────────── 数据库管理与库内历史快照（internal-token 强制鉴权）─────────────────────
 
 async fn handle_db_overview(State(st): State<MemoryState>) -> Response {
-    let mut main_db = st.main_db.lock().unwrap();
-    let mut handover_db = st.handover_db.lock().unwrap();
-    let mut transcript_db = st.transcript_db.lock().unwrap();
-    let overview = crate::db_admin::build_overview(
-        &st.paths,
-        &mut main_db,
-        &mut handover_db,
-        &mut transcript_db,
-    );
-    Json(overview).into_response()
+    match tokio::task::spawn_blocking(move || {
+        let mut main_db = st.main_db.lock().map_err(|_| "main_db lock poisoned")?;
+        let mut handover_db = st.handover_db.lock().map_err(|_| "handover_db lock poisoned")?;
+        let mut transcript_db = st.transcript_db.lock().map_err(|_| "transcript_db lock poisoned")?;
+        Ok::<_, &'static str>(crate::db_admin::build_overview(
+            &st.paths,
+            &mut main_db,
+            &mut handover_db,
+            &mut transcript_db,
+        ))
+    })
+    .await
+    {
+        Ok(Ok(overview)) => Json(overview).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_db_check(
@@ -6430,21 +6447,32 @@ async fn handle_db_check(
         .get("action")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .unwrap_or("integrity");
-    let db_id = body.get("dbId").and_then(|v| v.as_str());
-    let mut main_db = st.main_db.lock().unwrap();
-    let mut handover_db = st.handover_db.lock().unwrap();
-    let mut transcript_db = st.transcript_db.lock().unwrap();
-    match crate::db_admin::run_db_maintenance(
-        &st.paths,
-        &mut main_db,
-        &mut handover_db,
-        &mut transcript_db,
-        action,
-        db_id,
-    ) {
-        Ok(res) => Json(res).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+        .unwrap_or("integrity")
+        .to_string();
+    let db_id = body.get("dbId").and_then(|v| v.as_str()).map(str::to_string);
+    match tokio::task::spawn_blocking(move || {
+        let mut main_db = st.main_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "main_db lock poisoned".to_string()))?;
+        let mut handover_db = st.handover_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "handover_db lock poisoned".to_string()))?;
+        let mut transcript_db = st.transcript_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "transcript_db lock poisoned".to_string()))?;
+        crate::db_admin::run_db_maintenance(
+            &st.paths,
+            &mut main_db,
+            &mut handover_db,
+            &mut transcript_db,
+            &action,
+            db_id.as_deref(),
+        )
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -6467,40 +6495,53 @@ async fn handle_db_snapshots_create(
     let label = body
         .get("label")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let scope = body
         .get("scope")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("core");
+        .unwrap_or("core")
+        .to_string();
     let reason = body
         .get("reason")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("manual");
+        .unwrap_or("manual")
+        .to_string();
     let max_keep = body
         .get("maxKeep")
         .and_then(|v| v.as_u64())
         .filter(|n| *n >= 1 && *n <= 100)
         .map(|n| n as usize);
 
-    let mut main_db = st.main_db.lock().unwrap();
-    let mut handover_db = st.handover_db.lock().unwrap();
-    let mut transcript_db = st.transcript_db.lock().unwrap();
-    match crate::db_admin::create_snapshot(
-        &st.paths,
-        &mut main_db,
-        &mut handover_db,
-        &mut transcript_db,
-        reason,
-        label,
-        scope,
-        max_keep,
-    ) {
-        Ok(res) => Json(res).into_response(),
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let mut main_db = st.main_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "main_db lock poisoned".to_string()))?;
+        let mut handover_db = st.handover_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "handover_db lock poisoned".to_string()))?;
+        let mut transcript_db = st.transcript_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "transcript_db lock poisoned".to_string()))?;
+        crate::db_admin::create_snapshot(
+            &st.paths,
+            &mut main_db,
+            &mut handover_db,
+            &mut transcript_db,
+            &reason,
+            &label,
+            &scope,
+            max_keep,
+        )
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -6515,7 +6556,7 @@ async fn handle_db_snapshots_restore(
         )
             .into_response();
     }
-    let Some(snapshot_id) = body.get("snapshotId").and_then(|v| v.as_str()) else {
+    let Some(snapshot_id) = body.get("snapshotId").and_then(|v| v.as_str()).map(str::to_string) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "snapshotId 必填" })),
@@ -6532,24 +6573,33 @@ async fn handle_db_snapshots_restore(
         })
         .filter(|v| !v.is_empty());
 
-    let mut main_db = st.main_db.lock().unwrap();
-    let mut handover_db = st.handover_db.lock().unwrap();
-    let mut transcript_db = st.transcript_db.lock().unwrap();
-    match crate::db_admin::restore_snapshot(
-        &st.paths,
-        &mut main_db,
-        &mut handover_db,
-        &mut transcript_db,
-        snapshot_id,
-        only_dbs.as_deref(),
-    ) {
-        Ok(res) => {
-            if let Ok(mut cache) = st.vector_graph_cache.lock() {
-                *cache = crate::readonly::VectorGraphCache::default();
-            }
-            Json(res).into_response()
+    match tokio::task::spawn_blocking(move || {
+        let mut main_db = st.main_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "main_db lock poisoned".to_string()))?;
+        let mut handover_db = st.handover_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "handover_db lock poisoned".to_string()))?;
+        let mut transcript_db = st.transcript_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "transcript_db lock poisoned".to_string()))?;
+        let res = crate::db_admin::restore_snapshot(
+            &st.paths,
+            &mut main_db,
+            &mut handover_db,
+            &mut transcript_db,
+            &snapshot_id,
+            only_dbs.as_deref(),
+        )
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+        if let Ok(mut cache) = st.vector_graph_cache.lock() {
+            *cache = crate::readonly::VectorGraphCache::default();
         }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Ok::<_, (StatusCode, String)>(res)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -6584,25 +6634,34 @@ async fn handle_db_cleanup(
                 .into_response();
         }
     };
-    let mut main_db = st.main_db.lock().unwrap();
-    let mut handover_db = st.handover_db.lock().unwrap();
-    let mut transcript_db = st.transcript_db.lock().unwrap();
-    match crate::db_admin::run_cleanup(
-        &st.paths,
-        &mut main_db,
-        &mut handover_db,
-        &mut transcript_db,
-        &req,
-    ) {
-        Ok(res) => {
-            if !req.dry_run {
-                if let Ok(mut cache) = st.vector_graph_cache.lock() {
-                    *cache = crate::readonly::VectorGraphCache::default();
-                }
+    match tokio::task::spawn_blocking(move || {
+        let mut main_db = st.main_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "main_db lock poisoned".to_string()))?;
+        let mut handover_db = st.handover_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "handover_db lock poisoned".to_string()))?;
+        let mut transcript_db = st.transcript_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "transcript_db lock poisoned".to_string()))?;
+        let res = crate::db_admin::run_cleanup(
+            &st.paths,
+            &mut main_db,
+            &mut handover_db,
+            &mut transcript_db,
+            &req,
+        )
+        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+        if !req.dry_run {
+            if let Ok(mut cache) = st.vector_graph_cache.lock() {
+                *cache = crate::readonly::VectorGraphCache::default();
             }
-            Json(res).into_response()
         }
-        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Ok::<_, (StatusCode, String)>(res)
+    })
+    .await
+    {
+        Ok(Ok(res)) => Json(res).into_response(),
+        Ok(Err((status, err))) => (status, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -6616,14 +6675,24 @@ async fn handle_db_history_recent(
         .unwrap_or(50);
     let action = q
         .get("action")
-        .map(|s| s.trim())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let db = st.main_db.lock().unwrap();
-    match crate::item_history::list_recent_history(&db, limit, action) {
-        Ok(v) => Json(v).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let db = st.main_db.lock().map_err(|_| "main_db lock poisoned".to_string())?;
+        crate::item_history::list_recent_history(&db, limit, action.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
         )
             .into_response(),
     }
@@ -6640,16 +6709,25 @@ async fn handle_item_history_list(
         .unwrap_or(30);
     let domain = q.get("domain").map(String::as_str).unwrap_or("memory");
     let use_handover = domain == "handover" || id >= HANDOVER_ID_FLOOR;
-    let db = if use_handover {
-        st.handover_db.lock().unwrap()
-    } else {
-        st.main_db.lock().unwrap()
-    };
-    match crate::item_history::list_item_history(&db, id, limit) {
-        Ok(v) => Json(v).into_response(),
+    match tokio::task::spawn_blocking(move || {
+        let db = if use_handover {
+            st.handover_db.lock().map_err(|_| "handover_db lock poisoned".to_string())?
+        } else {
+            st.main_db.lock().map_err(|_| "main_db lock poisoned".to_string())?
+        };
+        crate::item_history::list_item_history(&db, id, limit).map_err(|e| e.to_string())
+    })
+    .await
+    {
+        Ok(Ok(v)) => Json(v).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
         )
             .into_response(),
     }
@@ -6677,53 +6755,74 @@ async fn handle_item_history_restore(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("desktop");
+        .unwrap_or("desktop")
+        .to_string();
     let reason = body
         .get("reason")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("memory");
     let use_handover = domain == "handover" || id >= HANDOVER_ID_FLOOR;
     let now_ms = Utc::now().timestamp_millis();
 
-    let mut db = if use_handover {
-        st.handover_db.lock().unwrap()
-    } else {
-        st.main_db.lock().unwrap()
-    };
-    match crate::item_history::restore_item_history(
-        &mut db,
-        id,
-        history_id,
-        expected_version,
-        restore_merged_sources,
-        actor,
-        reason,
-        now_ms,
-    ) {
-        Ok(res) => {
-            let plan = if !use_handover {
-                crate::backfill::prepare_embed_static_item(&db, id)
-            } else {
-                None
-            };
-            drop(db);
-            if !use_handover {
-                if let Ok(mut cache) = st.vector_graph_cache.lock() {
-                    *cache = crate::readonly::VectorGraphCache::default();
+    let st_bg = st.clone();
+    match tokio::task::spawn_blocking(move || {
+        let mut db = if use_handover {
+            st_bg.handover_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock-poisoned", "handover_db lock poisoned".to_string()))?
+        } else {
+            st_bg.main_db.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "lock-poisoned", "main_db lock poisoned".to_string()))?
+        };
+        match crate::item_history::restore_item_history(
+            &mut db,
+            id,
+            history_id,
+            expected_version,
+            restore_merged_sources,
+            &actor,
+            &reason,
+            now_ms,
+        ) {
+            Ok(res) => {
+                let plan = if !use_handover {
+                    crate::backfill::prepare_embed_static_item(&db, id)
+                } else {
+                    None
+                };
+                drop(db);
+                if !use_handover {
+                    if let Ok(mut cache) = st_bg.vector_graph_cache.lock() {
+                        *cache = crate::readonly::VectorGraphCache::default();
+                    }
                 }
+                Ok((res, plan))
+            }
+            Err(e) => {
+                let status = match e.code {
+                    "not-found" => StatusCode::NOT_FOUND,
+                    "version-conflict" => StatusCode::CONFLICT,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                Err((status, e.code, e.message))
+            }
+        }
+    })
+    .await
+    {
+        Ok(Ok((res, plan))) => {
+            if !use_handover {
                 spawn_embed_outside_lock(st.clone(), id, plan);
             }
             Json(res).into_response()
         }
-        Err(e) => {
-            let status = match e.code {
-                "not-found" => StatusCode::NOT_FOUND,
-                "version-conflict" => StatusCode::CONFLICT,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            (status, Json(json!({ "ok": false, "code": e.code, "error": e.message }))).into_response()
+        Ok(Err((status, code, message))) => {
+            (status, Json(json!({ "ok": false, "code": code, "error": message }))).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("blocking task failed: {e}") })),
+        )
+            .into_response(),
     }
 }
 
