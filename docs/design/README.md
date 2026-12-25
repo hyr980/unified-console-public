@@ -10,6 +10,8 @@
 | Agent 操作规约 | [开工手册](../Agent开工手册.md) |
 | 宿主插件开发 | [接入契约](host-plugin/接入契约.md) · [验收清单](host-plugin/验收清单.md) |
 | Git 与媒体实现 | [Git 设计](Git板块设计说明.md) · [内置 Git/gh](../内置Git与gh.md) · [交接设计](bili-handover/README.md) |
+| 内嵌浏览器与公网隧道（0.3.0 预发版验证） | [内嵌浏览器与公网隧道设计说明](内嵌浏览器与公网隧道设计说明.md) |
+| 用量总览、上下文圆环与成员判定（0.3.0 已实现，待验收） | [用量总览与上下文显示设计说明](用量总览与上下文显示设计说明.md) |
 | 部署、模型、迁移 | [源码部署](../guide/advanced/deploy.md) · [模型](../guide/advanced/models.md) · [本地布局](rust-local-layout.md) |
 | 分发与许可 | [分发清单](distribution.md) |
 

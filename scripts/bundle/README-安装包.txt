@@ -1,4 +1,4 @@
-UC — Unified Console 0.2.1
+UC — Unified Console 0.3.0
 =========================
 
 统一控制台：记忆库、办公室协作、Git 与媒体管理的桌面端。
@@ -50,7 +50,7 @@ UC — Unified Console 0.2.1
 ------------------
 
   uc-desktop.exe        桌面端主程序
-  bin\                  后端服务、内置 Git 与 gh
+  bin\                  后端服务、公网隧道守护进程（uc-tsnet）、内置 Git 与 gh
   host\                 宿主插件源码（见第四节）
   shared\               插件共用模块
   tools\                宿主一键接入脚本（install-host-plugin.mjs / .cmd、Codex-UC-Install.cmd、Codex-UC-Remove.cmd）

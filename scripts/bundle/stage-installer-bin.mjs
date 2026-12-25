@@ -9,7 +9,7 @@
 //
 // 先从当前工作树构建到独立目标目录，避免捡到开发版或旧打包目录里的二进制。
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -56,3 +56,34 @@ for (const name of REQUIRED) {
   console.log(`  ${name}  ${mb} MB`)
 }
 console.log(`[stage-installer-bin] 已就位 ${REQUIRED.length} 个，合计 ${(total / 1024 / 1024).toFixed(1)} MB`)
+
+// 可选：暂存 uc-tsnet.exe（若已预编译则直接复制；否则尝试调用 go build；均不可用时仅告警不中断既有流程）。
+const tsnetDir = join(root, 'tools', 'uc-tsnet')
+const tsnetSrc = join(tsnetDir, 'uc-tsnet.exe')
+const tsnetDest = join(destDir, 'uc-tsnet.exe')
+if (!existsSync(tsnetSrc) && existsSync(join(tsnetDir, 'go.mod'))) {
+  const goBuild = spawnSync('go', ['build', '-trimpath', '-ldflags=-s -w', '-o', 'uc-tsnet.exe', '.'], {
+    cwd: tsnetDir,
+    stdio: 'inherit',
+  })
+  if (goBuild.error) {
+    console.warn(`[stage-installer-bin] 跳过构建 uc-tsnet.exe（未检测到 Go）：${goBuild.error.message}`)
+  } else if (goBuild.status !== 0) {
+    console.warn(`[stage-installer-bin] 构建 uc-tsnet.exe 失败（退出码 ${goBuild.status}），跳过暂存`)
+  }
+}
+if (existsSync(tsnetSrc)) {
+  try {
+    copyFileSync(tsnetSrc, tsnetDest)
+    const mb = (statSync(tsnetDest).size / 1024 / 1024).toFixed(1)
+    console.log(`  uc-tsnet.exe  ${mb} MB`)
+  } catch (e) {
+    if (e.code === 'EBUSY' || e.code === 'EPERM') {
+      console.error(`[stage-installer-bin] 复制失败：${tsnetDest} 正被占用（可能正在运行）。`)
+      process.exit(1)
+    }
+    throw e
+  }
+} else {
+  console.warn('[stage-installer-bin] 未找到 tools/uc-tsnet/uc-tsnet.exe，跳过暂存（需在安装包中携带隧道功能时请先编译）。')
+}

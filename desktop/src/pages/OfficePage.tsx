@@ -49,6 +49,12 @@ import type {
   OfficeTask,
 } from '../api/types';
 import { SidebarMemberList } from '../components/SidebarMemberList';
+import { ContextRing } from '../components/ContextRing';
+import type { ContextRingSample } from '../components/contextRingState';
+import {
+  classifyMemberById,
+  type MemberClassificationEvidence,
+} from '../utils/memberClassification';
 import { copyText } from '../utils/clipboard';
 
 function formatSessionTime(ts?: number): string {
@@ -282,6 +288,12 @@ interface OfficePageProps {
   bossAvatarFallbackUrl?: string;
   bossAvatarFromGitHub?: boolean;
   members: OfficeMember[];
+  memberEvidence?:
+    | Map<string, MemberClassificationEvidence>
+    | Record<string, MemberClassificationEvidence>
+    | null;
+  contextSnapshots?: Record<string, ContextRingSample>;
+  contextReadFailed?: boolean;
   messages: OfficeMessage[];
   tasks: OfficeTask[];
   alerts: OfficeAlert[];
@@ -314,6 +326,9 @@ export function OfficePage({
   bossAvatarFallbackUrl,
   bossAvatarFromGitHub = false,
   members,
+  memberEvidence,
+  contextSnapshots,
+  contextReadFailed = false,
   messages,
   tasks,
   alerts,
@@ -2054,6 +2069,35 @@ export function OfficePage({
                 members={members}
                 selectedId={selectedMemberId}
                 onSelect={setSelectedMemberId}
+                renderTrailing={(member) => {
+                  const memberKind = classifyMemberById(member.id, memberEvidence);
+                  const sample =
+                    member.sessionId && contextSnapshots
+                      ? contextSnapshots[member.sessionId] ?? null
+                      : null;
+                  return (
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <ContextRing
+                        memberKind={memberKind}
+                        sample={sample}
+                        readFailed={contextReadFailed}
+                        memberOffline={!member.online}
+                      />
+                      <span
+                        className={member.online ? 'status-dot online' : 'status-dot'}
+                        role="img"
+                        aria-label={member.online ? '在线' : '离线'}
+                      />
+                    </span>
+                  );
+                }}
               />
 
               <div className="accordion-grid" data-open={Boolean(selectedMember)}>

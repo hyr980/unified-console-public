@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ackOfficeAlert,
   clearMemberAvatar,
@@ -28,6 +28,7 @@ import {
   readMemberProfiles,
   readWindowPrefs,
   reassignOfficeTask,
+  requestBackend,
   restartService,
   saveMemberAvatar,
   saveOfficeAddress,
@@ -37,6 +38,7 @@ import {
   setOfficeBinding,
   setOfficeDebug,
   stopAllServices,
+  stopService,
   updateAgentNick,
   wakeOfficeMember,
   writeDotWakeConfig,
@@ -44,6 +46,7 @@ import {
   writeWindowPrefs,
 } from './api/client';
 import { controlGardenExtension } from './api/garden';
+import { probeTunnelServiceStatus, setTunnelEnabled } from './api/tunnel';
 import type {
   AppSettings,
   ExtensionSummary,
@@ -72,13 +75,19 @@ import { UpdateModal } from './components/UpdateModal';
 import { UcSplashAndDots } from './components/UcSplashAndDots';
 import { WindowTitlebar } from './components/WindowTitlebar';
 import { LogsPage } from './pages/LogsPage';
+import { BrowserPage } from './pages/BrowserPage';
 import { GitPage } from './pages/GitPage';
 import { PageErrorBoundary } from './components/PageErrorBoundary';
 import { MediaPage } from './pages/MediaPage';
 import { MemoryPage } from './pages/MemoryPage';
 import { OfficePage, type TaskAssignPayload } from './pages/OfficePage';
 import { SettingsPage } from './pages/SettingsPage';
+import { TunnelPage } from './pages/TunnelPage';
+import { UsagePage } from './pages/UsagePage';
+import type { ContextRingSample } from './components/contextRingState';
+import type { AgentUsageSummary } from './pages/usageHeatmap';
 import { VrGardenPage } from './pages/VrGardenPage';
+import { buildMemberEvidenceMap } from './utils/memberClassification';
 import { applyThemeToDom, loadSavedTheme, saveAndApplyTheme, type ThemePreference } from './styles/theme';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from './styles/animations';
 import {
@@ -96,7 +105,16 @@ import {
 
 export function App() {
   const [activePage, setActivePage] = useState<NavPage>('office');
+  const [browserMounted, setBrowserMounted] = useState(false);
+
+  useEffect(() => {
+    if (activePage === 'browser' && !browserMounted) {
+      setBrowserMounted(true);
+    }
+  }, [activePage, browserMounted]);
   const [navCollapsed, setNavCollapsed] = useState(false);
+  const [navOverlayOpen, setNavOverlayOpen] = useState(false);
+  const [ctxMenuOpen, setCtxMenuOpen] = useState(false);
 
   // Splash & Boot Progress State (dual white beams act as real backend boot progress)
   const [bootProgress, setBootProgress] = useState(0);
@@ -124,6 +142,17 @@ export function App() {
     { id: 'douyin', label: '抖音', phase: 'stopped', port: 19396 },
     { id: 'git', label: 'Git', phase: 'starting', port: 19398 },
   ]);
+  // 独立 Go 辅助进程 uc-tsnet 状态（纯只读 tunnel_status，默认关闭、绝不随「全部拉起」自动开放公网）
+  const [tunnelService, setTunnelService] = useState<ServiceStatusItem>({
+    id: 'tunnel',
+    label: '公网隧道',
+    phase: 'stopped',
+    port: 443,
+    portText: 'tsnet',
+    statusLabel: '已停止',
+    isExtension: true,
+  });
+  const [tunnelSyncSeq, setTunnelSyncSeq] = useState(0);
   const [extensions, setExtensions] = useState<ExtensionSummary[]>([]);
   const [backendLive, setBackendLive] = useState(false);
   const [liveInstanceInfo, setLiveInstanceInfo] = useState<{ instanceId?: string; dataRoot?: string }>({});
@@ -144,6 +173,19 @@ export function App() {
     }>;
     officeOnlineIds: string[];
   }>({ agents: [], officeOnlineIds: [] });
+  const [contextSnapshots, setContextSnapshots] = useState<Record<string, ContextRingSample>>(() => {
+    try {
+      const raw = window.localStorage.getItem('uc.contextSnapshots.cache.v1');
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, ContextRingSample>)
+        : {};
+    } catch {
+      return {};
+    }
+  });
+  const [contextReadFailed, setContextReadFailed] = useState(false);
   const [messages, setMessages] = useState<OfficeMessage[]>([]);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [tasks, setTasks] = useState<OfficeTask[]>([]);
@@ -175,6 +217,7 @@ export function App() {
   );
   const [settingsFocus, setSettingsFocus] = useState<'dotWake' | null>(null);
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
+  const [usageByAgent, setUsageByAgent] = useState<AgentUsageSummary[]>([]);
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'err' } | null>(null);
   const toastSeqRef = useRef(0);
 
@@ -263,6 +306,27 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'));
+      const hasSelection = Boolean(window.getSelection()?.toString().trim());
+      setCtxMenuOpen(isEditable || hasSelection);
+    };
+    const closeCtx = () => setCtxMenuOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenuOpen(false);
+    };
+    window.addEventListener('contextmenu', onContextMenu);
+    window.addEventListener('pointerdown', closeCtx);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu);
+      window.removeEventListener('pointerdown', closeCtx);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  useEffect(() => {
     const onVis = () => setWindowVisible(!document.hidden);
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
@@ -305,6 +369,11 @@ export function App() {
     // 上面那个 [settings.theme] effect 也会跑一次 saveAndApplyTheme(不带 animate)，
     // 但 applyThemeToDom 里有「主题真的变了才播」的保护，所以第二次不会重复闪。
     setResolvedTheme(saveAndApplyTheme(nextTheme, true));
+  }, []);
+
+  const refreshTunnelServiceStatus = useCallback(async () => {
+    const next = await probeTunnelServiceStatus();
+    setTunnelService(next);
   }, []);
 
   const toastId = toast?.id;
@@ -360,14 +429,48 @@ export function App() {
     // —— profilesRef.current 那时还是空 ⇒ 界面先渲染默认头像，
     // 等 profiles 读完再硬切成自定义头像（老大反馈的「闪一下」）。
     // 现在把 readMemberProfiles 并进这批 Promise，members 落地时头像已就位。
-    const [msgRes, memRes, taskRes, alertRes, logRes, profs] = await Promise.all([
+    const [msgRes, memRes, taskRes, alertRes, logRes, profs, ctxRes] = await Promise.all([
       fetchOfficeMessages(40),
       fetchOfficeMembers(),
       fetchOfficeTasks(),
       fetchOfficeAlerts(),
       fetchControlLogs(full ? 0 : lastLogSeqRef.current, 200),
       readMemberProfiles(),
+      requestBackend<{
+        ok?: boolean;
+        snapshots?: Array<{
+          sessionId?: string;
+          used?: number;
+          window?: number;
+          ratio?: number;
+          timestampMs?: number;
+        }>;
+      }>('office', '/api/context', { timeoutMs: 2500 }).catch(() => ({ ok: false as const, data: null })),
     ]);
+
+    if (ctxRes.ok && Array.isArray(ctxRes.data?.snapshots)) {
+      const nextCtx: Record<string, ContextRingSample> = {};
+      for (const s of ctxRes.data.snapshots) {
+        const sid = typeof s?.sessionId === 'string' ? s.sessionId.trim() : '';
+        if (!sid) continue;
+        nextCtx[sid] = {
+          used: typeof s.used === 'number' ? s.used : undefined,
+          window: typeof s.window === 'number' ? s.window : undefined,
+          ratio: typeof s.ratio === 'number' ? s.ratio : undefined,
+          timestampMs: typeof s.timestampMs === 'number' ? s.timestampMs : undefined,
+        };
+      }
+      setContextSnapshots(nextCtx);
+      setContextReadFailed(false);
+      try {
+        window.localStorage.setItem('uc.contextSnapshots.cache.v1', JSON.stringify(nextCtx));
+      } catch {
+        /* ignore quota / storage errors */
+      }
+    } else {
+      // Keep last known snapshots frozen grey while disconnected/read-failed
+      setContextReadFailed(true);
+    }
 
     setBackendLive(probe.live || msgRes.live);
 
@@ -476,8 +579,11 @@ export function App() {
       }));
     }
 
+    // 同步探活独立公网隧道 uc-tsnet（纯只读 tunnel_status，不拉起进程）
+    void refreshTunnelServiceStatus();
+
     return probe;
-  }, [applyProfilesToMembers]);
+  }, [applyProfilesToMembers, refreshTunnelServiceStatus]);
 
   // 开屏两条光束就是核心服务的真实进度；媒体不参与启动等待。
   const bootStart = useRef<{ replayKey: number; promise: ReturnType<typeof ensureDesktopServices> } | null>(null);
@@ -542,6 +648,22 @@ export function App() {
 
   const handleRestartService = useCallback(
     async (id: ServiceId) => {
+      if (id === 'tunnel') {
+        const starting = tunnelService.phase === 'stopped';
+        notify(starting ? '正在开启公网隧道…' : '正在重启公网隧道…');
+        try {
+          if (!starting) {
+            await setTunnelEnabled(false);
+          }
+          await setTunnelEnabled(true);
+          await refreshTunnelServiceStatus();
+          setTunnelSyncSeq((n) => n + 1);
+          notify(starting ? '已开启公网隧道' : '已重启公网隧道');
+        } catch (e) {
+          notify(`公网隧道操作失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+        return;
+      }
       const label = id === 'vr-garden' ? 'VR 花园' : id;
       notify(`正在${id === 'vr-garden' ? '启动/重启' : '重启'} ${label}…`);
       const res = await restartService(id);
@@ -552,25 +674,44 @@ export function App() {
         notify(res.error || `${label} 操作失败（请确认控制面已启动）`);
       }
     },
-    [notify, hydrateFromBackend],
+    [notify, hydrateFromBackend, refreshTunnelServiceStatus, tunnelService.phase],
   );
 
   const handleStopService = useCallback(
     async (id: ServiceId) => {
-      if (id !== 'vr-garden') return;
-      notify('正在关闭 VR 花园…');
-      const res = await controlGardenExtension('stop');
+      if (id === 'control') {
+        notify('控制面不可单独关闭');
+        return;
+      }
+      if (id === 'tunnel') {
+        notify('正在关闭公网隧道…');
+        try {
+          await setTunnelEnabled(false);
+          await refreshTunnelServiceStatus();
+          setTunnelSyncSeq((n) => n + 1);
+          notify('已关闭公网隧道');
+        } catch (e) {
+          notify(`关闭公网隧道失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+        return;
+      }
+      const label = services.find((s) => s.id === id)?.label ?? (id === 'vr-garden' ? 'VR 花园' : id);
+      notify(`正在停止 ${label}…`);
+      const res = id === 'vr-garden'
+        ? await controlGardenExtension('stop')
+        : await stopService(id);
       if (res.ok) {
-        notify('VR 花园已关闭');
+        notify(`${label} 已停止`);
         void hydrateFromBackend(false);
       } else {
-        notify(res.error || '关闭 VR 花园失败');
+        notify(res.error || `停止 ${label} 失败`);
       }
     },
-    [notify, hydrateFromBackend],
+    [notify, hydrateFromBackend, refreshTunnelServiceStatus, services],
   );
 
   const handleEnsureAllServices = useCallback(async () => {
+    // ⚠️ 不自动拉起公网隧道 uc-tsnet，避免扩大公网暴露。
     notify('正在拉起托管服务…');
     const res = await ensureAllServices();
     if (res.ok) {
@@ -583,6 +724,15 @@ export function App() {
 
   const handleStopAllServices = useCallback(async () => {
     notify('正在停止托管服务…');
+    if (tunnelService.phase !== 'stopped') {
+      try {
+        await setTunnelEnabled(false);
+        await refreshTunnelServiceStatus();
+        setTunnelSyncSeq((n) => n + 1);
+      } catch {
+        // ignore tunnel stop error and continue stopping core services
+      }
+    }
     const res = await stopAllServices();
     if (res.ok) {
       notify('已停止托管服务');
@@ -590,7 +740,7 @@ export function App() {
     } else {
       notify(res.error || '停止服务失败（请确认控制面在线）');
     }
-  }, [notify, hydrateFromBackend]);
+  }, [notify, hydrateFromBackend, refreshTunnelServiceStatus, tunnelService.phase]);
 
   const handleSendMessage = useCallback(
     // 乐观追加本机消息，消除发送延迟感；成功由 hydrateFromBackend 无缝替换为后端真 seq，
@@ -872,6 +1022,36 @@ export function App() {
     [hydrateFromBackend, liveGitPort],
   );
 
+  const memberEvidence = useMemo(
+    () =>
+      buildMemberEvidenceMap(
+        memberWakeEvidence.agents,
+        members.map((m) => ({ id: m.id, online: m.online, wakeMethods: m.wakeMethods })),
+        settings.dotWake.targets ?? [],
+      ),
+    [memberWakeEvidence.agents, members, settings.dotWake.targets],
+  );
+
+  const fetchUsageReports = useCallback(async () => {
+    try {
+      const res = await requestBackend<{ ok?: boolean; reports?: AgentUsageSummary[] }>(
+        'office',
+        '/api/usage',
+        { timeoutMs: 3000 },
+      );
+      if (res.ok && Array.isArray(res.data?.reports)) {
+        setUsageByAgent(res.data.reports);
+      }
+    } catch {
+      /* keep previous usage reports */
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activePage !== 'usage') return;
+    void fetchUsageReports();
+  }, [activePage, fetchUsageReports]);
+
   const vrExtension = extensions.find((e) => e.id === 'vr-garden' && e.installed);
   const hasVrGarden = Boolean(vrExtension);
   const vrService = services.find((s) => s.id === 'vr-garden');
@@ -881,6 +1061,8 @@ export function App() {
       setActivePage('office');
     }
   }, [hasVrGarden, activePage]);
+
+  const navServices = useMemo(() => [...services, tunnelService], [services, tunnelService]);
 
   return (
     <div className={workspaceEntered ? 'workspace-entered' : ''} style={{ width: '100%', height: '100%' }}>
@@ -918,7 +1100,7 @@ export function App() {
         onToggleCollapse={() => setNavCollapsed((v) => !v)}
         logoVisible={logoLanded}
         onReplaySplash={handleReplaySplash}
-        services={services}
+        services={navServices}
         hasVrGarden={hasVrGarden}
         instanceId={liveInstanceInfo.instanceId}
         dataRoot={liveInstanceInfo.dataRoot}
@@ -933,6 +1115,7 @@ export function App() {
         updateAvailable={updateAvailable}
         updateVersion={updateInfo?.latestVersion}
         onOpenUpdate={() => setUpdateModalOpen(true)}
+        onOverlayOpenChange={setNavOverlayOpen}
       />
 
       {activePage === 'office' && (
@@ -948,6 +1131,9 @@ export function App() {
           bossAvatarFallbackUrl={memberProfiles.boss?.avatarDataUrl}
           bossAvatarFromGitHub={Boolean(ghStatus?.loggedIn && ghStatus.login)}
           members={members}
+          memberEvidence={memberEvidence}
+          contextSnapshots={contextSnapshots}
+          contextReadFailed={contextReadFailed}
           messages={messages}
           tasks={tasks}
           alerts={alerts}
@@ -997,6 +1183,52 @@ export function App() {
         />
       )}
 
+      {browserMounted && (
+        <PageErrorBoundary label="浏览器">
+          <BrowserPage
+            active={activePage === 'browser'}
+            navCollapsed={navCollapsed}
+            overlayBlocked={
+              quickStartOpen ||
+              ghLoginOpen ||
+              updateModalOpen ||
+              navOverlayOpen ||
+              !workspaceEntered ||
+              ctxMenuOpen
+            }
+            onNotify={notify}
+          />
+        </PageErrorBoundary>
+      )}
+
+      {activePage === 'tunnel' && (
+        <PageErrorBoundary label="公网隧道">
+          <TunnelPage
+            navCollapsed={navCollapsed}
+            syncSeq={tunnelSyncSeq}
+            onTunnelStateChange={() => void refreshTunnelServiceStatus()}
+            onNotify={notify}
+          />
+        </PageErrorBoundary>
+      )}
+
+      {activePage === 'usage' && (
+        <PageErrorBoundary label="用量">
+          <UsagePage
+            navCollapsed={navCollapsed}
+            members={members}
+            memberEvidence={memberEvidence}
+            usageByAgent={usageByAgent}
+            contextSnapshots={contextSnapshots}
+            contextReadFailed={contextReadFailed}
+            onRefreshUsage={async () => {
+              await Promise.all([fetchUsageReports(), hydrateFromBackend(false)]);
+            }}
+            onNotify={notify}
+          />
+        </PageErrorBoundary>
+      )}
+
       {activePage === 'git' && (
         <PageErrorBoundary label="Git 画布">
           <GitPage
@@ -1019,8 +1251,7 @@ export function App() {
             resolvedTheme={resolvedTheme}
             vrService={vrService}
             vrExtension={vrExtension}
-            dotWakeTargets={settings.dotWake.targets ?? []}
-            memberWakeEvidence={memberWakeEvidence}
+            memberEvidence={memberEvidence}
             ghStatus={ghStatus}
             onRefreshServices={async () => {
               await hydrateFromBackend(false);

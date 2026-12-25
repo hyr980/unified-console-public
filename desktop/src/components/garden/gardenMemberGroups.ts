@@ -7,40 +7,47 @@
  *   需要邮件兜底唤醒，没有本机直连能力）。把两类混在同一列表里，会让用户误点
  *   「呼叫进场」，甚至把邮箱成员的模型名错配到本机模型上。
  *
- * 判定（全部来自运行时数据，绝不出现具体成员 id 或模型名字面量）：
- *   1. 成员的唤醒方式由控制面 /overview 的 agents 证据动态推断：
- *      - 本机直连证据：agents[].hosts 非空；或 agents[].officeBinding.sessionId 非空；
- *        或 office /api/members 报告其 online 为真（有活着的本机宿主进程）。
- *      - 邮件远程唤醒：命中 dot-wake targets 的 id，且没有上述本机直连证据。
+ * 判定（全部来自运行时数据，绝不出现具体成员 id 或模型名字面量，与办公室/用量页共用统一判据）：
+ *   1. 成员的唤醒方式由运行时证据动态推断：
+ *      - 本机直连证据：控制面 /overview `agents[].hosts` 非空；或 office `/api/members` 的
+ *        `wakeMethods` 包含 `plugin`。
+ *      - 邮件远程唤醒：命中 dot-wake targets 的 id，且没有上述本机直连证据（无论当前是否在线）。
  *   2. 两边证据都没有的成员（例如刚登记、尚未连过任何宿主）默认放本机直连主列表，
  *      保持向后兼容：没有被 dot-wake 登记的成员不需要被藏起来。
  */
 
-export type MemberWakeMode = 'local' | 'remote';
+import {
+  classifyMember,
+  normalizeDotWakeTargetIds,
+  type MemberKind,
+} from '../../utils/memberClassification.ts';
+
+export type MemberWakeMode = MemberKind;
 
 export interface WakeEvidence {
   /** 控制面 /overview 里 agents[].hosts 是否有至少一个 host 记录 */
   hasHosts?: boolean;
-  /** 控制面 /overview 里 agents[].officeBinding.sessionId 是否非空 */
+  /** office /api/members 里 wakeMethods 是否包含 plugin */
+  hasPluginWakeMethod?: boolean;
+  /** @deprecated 保留向后兼容字段，不再单独作为本地直连证据（避免 supervisor any_bind 误判） */
   hasOfficeBinding?: boolean;
-  /** office /api/members 里该成员 online 是否为真 */
+  /** @deprecated 保留向后兼容字段，不再单独作为本地直连证据（避免远程心跳误判） */
   officeOnline?: boolean;
-  /** 控制面 /overview 里 agents[].sessions > 0（有历史会话也算本机直连过） */
+  /** @deprecated 保留向后兼容字段，不再单独作为本地直连证据 */
   hasSessions?: boolean;
   /** 该成员 id 是否出现在 dot-wake targets 里（按 id 大小写不敏感匹配） */
   isDotWakeTarget?: boolean;
 }
 
-/** 单个成员的唤醒方式。零硬编码：只看证据字段。 */
+/** 单个成员的唤醒方式。与办公室、用量页共用 memberClassification 统一判据，零硬编码。 */
 export function classifyWakeMode(ev: WakeEvidence | null | undefined): MemberWakeMode {
   if (!ev) return 'local';
-  const hasDirect =
-    ev.hasHosts === true ||
-    ev.hasOfficeBinding === true ||
-    ev.officeOnline === true ||
-    ev.hasSessions === true;
-  if (ev.isDotWakeTarget === true && !hasDirect) return 'remote';
-  return 'local';
+  return classifyMember({
+    hasHosts: ev.hasHosts,
+    hasPluginWakeMethod: ev.hasPluginWakeMethod,
+    online: ev.officeOnline,
+    isDotWakeTarget: ev.isDotWakeTarget,
+  });
 }
 
 export interface GroupedMembers<T extends { id: string }> {
@@ -83,13 +90,7 @@ export function groupMembersByWakeMode<T extends { id: string }>(
 
 /** 把 dot-wake targets 的 id 列表整理成小写集合（空/空白项忽略）。 */
 export function dotWakeTargetIdSet(targets: Array<{ id?: string | null }> | null | undefined): Set<string> {
-  const set = new Set<string>();
-  if (!Array.isArray(targets)) return set;
-  for (const t of targets) {
-    const id = typeof t?.id === 'string' ? t.id.trim().toLowerCase() : '';
-    if (id) set.add(id);
-  }
-  return set;
+  return normalizeDotWakeTargetIds(targets);
 }
 
 /**
@@ -130,8 +131,6 @@ export function buildWakeEvidenceMap(
     const lower = id.toLowerCase();
     map.set(id, {
       hasHosts,
-      hasOfficeBinding: Boolean(a?.officeBinding?.sessionId),
-      hasSessions: typeof a?.sessions === 'number' && a.sessions > 0,
       officeOnline: onlineSet.has(lower),
       isDotWakeTarget: targetSet.has(lower),
     });

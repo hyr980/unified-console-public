@@ -1,12 +1,14 @@
-export type NavPage = 'office' | 'memory' | 'media' | 'logs' | 'settings' | 'git' | 'vr-garden';
+export type NavPage = 'office' | 'memory' | 'media' | 'browser' | 'tunnel' | 'usage' | 'logs' | 'settings' | 'git' | 'vr-garden';
 
-export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git' | 'vr-garden';
+export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git' | 'vr-garden' | 'tunnel';
 
 export interface ServiceStatusItem {
   id: ServiceId;
   label: string;
   phase: 'ready' | 'starting' | 'stopped' | 'error';
   port: number;
+  portText?: string;
+  statusLabel?: string;
   pid?: number | null;
   enabled?: boolean;
   isExtension?: boolean;
@@ -43,6 +45,7 @@ export interface OfficeMember {
   avatarUrl?: string;
   online: boolean;
   busy?: boolean;
+  wakeMethods?: string[];
   workspace: string;
   sessionId: string;
   mood: AgentMood;
@@ -881,4 +884,26 @@ export interface AppSettings {
   mcpAliveMin: number;
   dataRoot: string;
   dotWake: DotWakeSettings;
+}
+
+// ── 内嵌极简浏览器（Phase 1）──────────────────────────────────────────────
+
+export interface BrowserRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserStateDto {
+  url: string | null;
+  title: string | null;
+  visible: boolean;
+  proxy: string | null;
+}
+
+export interface BrowserHistoryEntry {
+  url: string;
+  title: string;
+  visitedAt: string;
 }

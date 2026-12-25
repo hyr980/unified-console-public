@@ -9,6 +9,7 @@ name = "console-mcp"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 console-shared = { path = "../console-shared" }
@@ -20,7 +21,6 @@ tokio.workspace = true
 urlencoding.workspace = true
 
 [dev-dependencies]
-axum.workspace = true
 console-bili = { path = "../console-bili" }
 console-douyin = { path = "../console-douyin" }
 console-memory = { path = "../console-memory" }

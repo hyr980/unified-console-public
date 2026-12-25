@@ -845,6 +845,27 @@ export async function stopAllServices(): Promise<{ ok: boolean; error?: string }
   return { ok: res.ok, error: res.error ?? undefined };
 }
 
+export async function stopService(id: ServiceId): Promise<{ ok: boolean; error?: string }> {
+  if (id === 'control') return { ok: false, error: '控制面不可单独关闭' };
+  if (id === 'vr-garden') {
+    const res = await requestBackend<{ ok?: boolean; error?: string }>('control', '/extensions/vr-garden/stop', {
+      method: 'POST',
+      timeoutMs: 15000,
+      withInternalToken: true,
+    });
+    return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
+  }
+  const res = await requestBackend<{ ok?: boolean; error?: string }>('control', '/stop', {
+    method: 'POST',
+    body: { service: id },
+    timeoutMs: 10000,
+  });
+  return {
+    ok: res.ok && res.data?.ok !== false,
+    error: res.data?.error ?? res.error ?? undefined,
+  };
+}
+
 export async function restartService(id: ServiceId): Promise<{ ok: boolean; error?: string }> {
   if (id === 'control') return { ok: false, error: '控制面不可自我重启' };
   if (id === 'vr-garden') {
@@ -1153,6 +1174,7 @@ export async function fetchOfficeMembers(): Promise<{
         alive?: boolean;
         assignable?: boolean;
         busy?: boolean | string;
+        wakeMethods?: string[];
         workspace?: string;
         cwd?: string;
       }>;
@@ -1165,9 +1187,10 @@ export async function fetchOfficeMembers(): Promise<{
         alive?: boolean;
         assignable?: boolean;
         busy?: boolean | string;
+        wakeMethods?: string[];
         workspace?: string;
         cwd?: string;
-      }> | Record<string, { name?: string; nick?: string; online?: boolean; alive?: boolean; busy?: boolean | string; workspace?: string }>;
+      }> | Record<string, { name?: string; nick?: string; online?: boolean; alive?: boolean; busy?: boolean | string; wakeMethods?: string[]; workspace?: string }>;
     }>('office', '/api/members', { timeoutMs: 3000 }),
     requestBackend<{
       agents?: Array<{
@@ -1198,12 +1221,29 @@ export async function fetchOfficeMembers(): Promise<{
     }
   }
 
-  const rawMap = new Map<string, { online: boolean; busy: boolean; workspace: string; name?: string }>();
+  const rawMap = new Map<string, { online: boolean; busy: boolean; wakeMethods?: string[]; workspace: string; name?: string }>();
+  const rawDataObj = memRes.data?.data && !Array.isArray(memRes.data.data) && typeof memRes.data.data === 'object'
+    ? (memRes.data.data as { members?: unknown })
+    : null;
   const rawList = Array.isArray(memRes.data?.data)
     ? memRes.data!.data
-    : Array.isArray(memRes.data?.members)
-      ? memRes.data!.members
-      : null;
+    : Array.isArray(rawDataObj?.members)
+      ? (rawDataObj!.members as Array<{
+          id?: string;
+          memberId?: string;
+          name?: string | null;
+          nick?: string | null;
+          online?: boolean;
+          alive?: boolean;
+          assignable?: boolean;
+          busy?: boolean | string;
+          wakeMethods?: string[];
+          workspace?: string;
+          cwd?: string;
+        }>)
+      : Array.isArray(memRes.data?.members)
+        ? memRes.data!.members
+        : null;
 
   if (rawList) {
     for (const m of rawList) {
@@ -1213,6 +1253,7 @@ export async function fetchOfficeMembers(): Promise<{
       rawMap.set(id, {
         online: Boolean(m.online ?? m.alive ?? m.assignable),
         busy: isBusy,
+        wakeMethods: Array.isArray(m.wakeMethods) ? m.wakeMethods.filter((x): x is string => typeof x === 'string') : undefined,
         workspace: String(m.workspace ?? m.cwd ?? ''),
         name: (m.nick || m.name || undefined) ?? undefined,
       });
@@ -1223,6 +1264,7 @@ export async function fetchOfficeMembers(): Promise<{
       rawMap.set(id, {
         online: Boolean(m?.online ?? m?.alive),
         busy: isBusy,
+        wakeMethods: Array.isArray(m?.wakeMethods) ? m.wakeMethods.filter((x): x is string => typeof x === 'string') : undefined,
         workspace: String(m?.workspace ?? ''),
         name: m?.nick || m?.name,
       });
@@ -1257,6 +1299,7 @@ export async function fetchOfficeMembers(): Promise<{
       short: resolvedName.slice(0, 1).toUpperCase() || id.slice(0, 1).toUpperCase(),
       online: liveInfo ? liveInfo.online : Boolean(sessionId),
       busy: liveInfo?.busy ?? false,
+      wakeMethods: liveInfo?.wakeMethods,
       workspace: liveInfo?.workspace || (sessionId ? `已绑定 ${sessionId.slice(0, 8)}` : '未绑定'),
       sessionId,
       mood: emo ?? emptyMood,

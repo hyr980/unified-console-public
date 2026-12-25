@@ -98,12 +98,16 @@ if (!existsSync(manifestPath)) {
       else actual.push(relative(stage, p).split(sep).join('/'));
     }
   })(stage);
-  // 这份 manifest 只校验第三方 Git/gh；本项目的默认后端由安装打包脚本从当前源码编出（不含 console-douyin）。
-  const backends = new Set(['supervisor', 'mcp', 'office', 'memory', 'git', 'bili']
-    .map((name) => 'console-' + name + '.exe'));
+  // 这份 manifest 只校验第三方 Git/gh；本项目的默认后端与 uc-tsnet 守护进程由安装打包脚本从当前源码编出（不含 console-douyin）。
+  const backends = new Set([
+    ...['supervisor', 'mcp', 'office', 'memory', 'git', 'bili'].map((name) => 'console-' + name + '.exe'),
+    'uc-tsnet.exe',
+  ]);
   const extra = actual.filter((p) => p !== 'manifest.json' && !recorded.has(p) && !backends.has(p));
   if (extra.length > 0) fail(`暂存目录里有 manifest 没记的文件：${extra.slice(0, 5).join(', ')}${extra.length > 5 ? ' …' : ''}`);
   ok(`manifest 记了 ${recorded.size} 个文件，逐个核对完毕`);
+  if (actual.includes('uc-tsnet.exe')) ok('uc-tsnet.exe 已在暂存目录里');
+  else note('暂存目录里没有 uc-tsnet.exe（隧道守护进程未暂存）');
 
   const hasGit = actual.some((p) => p === 'git/cmd/git.exe');
   const hasGh = actual.some((p) => p === 'gh.exe');

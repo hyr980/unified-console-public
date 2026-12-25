@@ -789,6 +789,9 @@ pub struct McpServer {
     pub client: reqwest::Client,
     cached_name: Arc<Mutex<String>>,
     token_cache: Arc<Mutex<(String, String)>>,
+    /// 远程网关隔离用：`None` 沿用进程 `CONSOLE_MAINTENANCE_TOKEN`；
+    /// `Some(None)` 强制禁用维护凭据；`Some(Some(tok))` 仅此实例携带指定维护凭据。
+    maintenance_token_override: Option<Option<String>>,
     /// supervisor 报的花园工作区路径缓存（`(取的时刻, 值)`，1 秒 TTL）。
     ///
     /// ⚠️ 为什么要缓存：`tools/list` / `tools/call` 每次都要判「在不在花园」，
@@ -816,6 +819,32 @@ impl McpServer {
         self
     }
 
+    pub fn with_agent_id(mut self, raw_agent_id: impl Into<String>) -> Self {
+        let raw = raw_agent_id.into();
+        self.agent_id = normalize_agent_id(&raw);
+        self.raw_agent_id = raw;
+        self.cached_name = Arc::new(Mutex::new(String::new()));
+        self
+    }
+
+    pub fn with_maintenance_token(mut self, token: Option<String>) -> Self {
+        let clean = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.maintenance_token_override = Some(clean);
+        self
+    }
+
+    pub(crate) fn effective_maintenance_token(&self) -> Option<String> {
+        match &self.maintenance_token_override {
+            Some(explicit) => explicit.clone(),
+            None => std::env::var("CONSOLE_MAINTENANCE_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        }
+    }
+
     pub fn new(
         agent_id: String,
         raw_agent_id: String,
@@ -836,6 +865,7 @@ impl McpServer {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             cached_name: Arc::new(Mutex::new(String::new())),
             token_cache: Arc::new(Mutex::new((String::new(), String::new()))),
+            maintenance_token_override: None,
             garden_ws_cache: Arc::new(Mutex::new(None)),
             heartbeat_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1286,23 +1316,21 @@ impl McpServer {
 
     fn maintenance_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = self.mem_headers();
-        // Only a dedicated maintenance process receives this credential; do not
-        // load it from shared disk or reuse the broader internal service token.
-        if let Ok(token) = std::env::var("CONSOLE_MAINTENANCE_TOKEN") {
-            if !token.is_empty() { headers.push(("x-console-maintenance-token", token)); }
+        // Only a dedicated maintenance process / instance receives this credential;
+        // do not load it from shared disk or reuse the broader internal service token.
+        if let Some(token) = self.effective_maintenance_token() {
+            headers.push(("x-console-maintenance-token", token));
         }
         headers
     }
 
     /// This is a local capability gate only; the memory service independently
     /// checks the configured maintenance owner and dedicated credential.
-    fn has_private_maintenance_capability(&self) -> bool {
+    pub(crate) fn has_private_maintenance_capability(&self) -> bool {
         if self.profile != McpProfile::Maintenance || self.agent_id.is_empty() {
             return false;
         }
-        std::env::var("CONSOLE_MAINTENANCE_TOKEN")
-            .map(|token| !token.trim().is_empty())
-            .unwrap_or(false)
+        self.effective_maintenance_token().is_some()
     }
 
     async fn private_maintenance_call(&self, target: &str, args: &Value) -> Result<Value, ToolErr> {

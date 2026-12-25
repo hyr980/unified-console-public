@@ -34,6 +34,7 @@ import { makeSubagentPromptFilter } from './prompt-scope.mjs'
 import { createToolsRegistrar } from './tools.mjs'
 // 对话记忆升级第一阶段：DSH 原生会话增量白名单采集器（2026-12-23 fish）
 import { createTranscriptCollector } from './transcript-collector.mjs'
+import { reportDshContext, reportDshUsage } from './usage-reporter.mjs'
 
 export const name = 'console-host'
 
@@ -501,6 +502,30 @@ export function apply(ctx, rawConfig) {
     if (typeof r?.data?.dataRoot === 'string') st.recallDataRoot = r.data.dataRoot
     if (p) { st.memoryPort = Number(p); return `http://127.0.0.1:${st.memoryPort}` }
     return null
+  }
+
+  async function officeBase() {
+    if (st.officePort) return `http://127.0.0.1:${st.officePort}`
+    const r = await call('/ensure', { method: 'POST', timeoutMs: 20000 })
+    const p = r && r.data && r.data.services && r.data.services.office && r.data.services.office.port
+    if (p) { st.officePort = Number(p); return `http://127.0.0.1:${st.officePort}` }
+    return null
+  }
+
+  const lastContextReportAt = new Map()
+  async function reportSessionContext(sessionId, force = false) {
+    try {
+      const sid = String(sessionId || '').trim()
+      if (!sid) return
+      const now = Date.now()
+      if (!force && now - (lastContextReportAt.get(sid) || 0) < 5000) return
+      const pressure = sessionPressure(sid)
+      if (!pressure) return
+      const ob = await officeBase()
+      if (!ob) return
+      lastContextReportAt.set(sid, now)
+      await reportDshContext(ob, { sessionId: sid, agentId: cfg.agentId, pressure }, { timeoutMs: 1200 })
+    } catch { /* 上报失败绝不影响对话 */ }
   }
 
   const isRealHost = !!derivedId && derivedId !== 'node'
@@ -1871,6 +1896,38 @@ export function apply(ctx, rawConfig) {
       }
     }
 
+    // ③-d3 ⭐ 2026-12-25：离线增量用量统计 + 实时上下文圆环上报（纯离线原生日志，失败静默）
+    const runDshUsageReport = async () => {
+      try {
+        if (st.stopped) return
+        const ob = await officeBase()
+        if (!ob) return
+        const cacheFile = cfg.usageCacheFile || path.join(os.homedir(), '.dsh', 'uc-usage-cache.json')
+        await reportDshUsage(ob, {
+          agentId: cfg.agentId,
+          sessionsRoot: cfg.transcriptSessionsRoot || '',
+          cacheFile,
+        })
+      } catch { /* 静默 */ }
+    }
+    const usageBootTimer = setTimeout(() => { void runDshUsageReport() }, 8000)
+    usageBootTimer.unref?.()
+    const usagePollTimer = setInterval(() => { void runDshUsageReport() }, 5 * 60 * 1000)
+    usagePollTimer.unref?.()
+    disposers.push(() => {
+      try { clearTimeout(usageBootTimer) } catch { /* ignore */ }
+      try { clearInterval(usagePollTimer) } catch { /* ignore */ }
+    })
+
+    const offUsageSessionEv = typeof ctx.on === 'function' ? ctx.on('session/event', (session, event) => {
+      try {
+        if (!event || (event.type !== 'assistant/message' && event.type !== 'compaction/summary')) return
+        const sid = session && typeof session.id === 'string' ? session.id : ''
+        if (sid) void reportSessionContext(sid, event.type === 'compaction/summary')
+      } catch { /* 静默 */ }
+    }) : null
+    if (typeof offUsageSessionEv === 'function') disposers.push(offUsageSessionEv)
+
     // ③-e ⭐ B 站私信自动交接的提醒段（2026-11-22）。
     // B 站交接是换会话机制，与后台记忆维护无关。
     const offBiliAuto = registerBiliAutoContext()
@@ -1889,6 +1946,7 @@ export function apply(ctx, rawConfig) {
           }
           // 不等（不挡工具执行）
           reportSession(sid, 'tool-call').catch(() => {})
+          reportSessionContext(sid, false).catch(() => {})
         }
       } catch { /* 观察失败绝不影响工具执行 */ }
       // ⚠️⚠️ 这一行是**必须的**，注释留在这里当纪念碑（2026-11-18 血案）：

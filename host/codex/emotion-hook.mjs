@@ -5,6 +5,7 @@ import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection, MOOD_CLEARE
 import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
 import { shouldSkipSubagentPrompt } from './lib/prompt-scope.mjs'
 import { promptReminder } from './lib/bili-auto.mjs'
+import { reportCodexContext } from './lib/usage-reporter.mjs'
 import { renderSessionHint } from '../../shared/session-hint.mjs'
 
 function resolveStateDir(cfg) {
@@ -281,6 +282,13 @@ async function handleHook(input) {
         toolEvents,
       }
       await postEmotionRound(memoryUrl, cfg.agentId, payload)
+    }
+    if (session && input?.transcript_path) {
+      await reportCodexContext(
+        cfg,
+        { sessionId: session, transcriptPath: input.transcript_path },
+        { timeoutMs: 800 },
+      ).catch(() => {})
     }
     return {}
   }

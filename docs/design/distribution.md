@@ -35,3 +35,18 @@ cargo metadata --format-version 1 --manifest-path rust/Cargo.toml --features con
 - 前端 `package-lock.json` 里 8 个 `license=NONE` 实测全是宽松许可（`three`、`fflate`、`meshoptimizer`、`@tweenjs/tween.js`、`@types/three`、`@types/webxr`、`@types/stats.js` 为 MIT，`@dimforge/rapier3d-compat` 为 Apache-2.0）；`caniuse-lite` 为 CC-BY-4.0（browserslist 数据表，仅需署名）。
 - `three` 的可选依赖（`rapier3d-compat` 物理引擎、`tween.js`、`meshoptimizer`、`fflate`）会被 npm 自动装进 `node_modules`，但源码零引用、不进 Vite 构建产物——按上文口径「不因为某个依赖出现在锁文件就断言它被打进二进制」，不影响分发。
 
+**WebView2 安装与分发：** 当前 `desktop/src-tauri/tauri.conf.json` 没有覆盖 `webviewInstallMode`；Tauri 默认使用官方下载引导程序补装 Evergreen Runtime，不随应用固定嵌入微软运行时。见 [Tauri 安装器选项](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options) 与 [Microsoft WebView2 分发指南](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)。若安装模式改变，必须重新核验实际包含的微软分发组件、适用条款与声明。
+
+**怎么核对 Go 辅助进程（`tools/uc-tsnet`）的许可：**用 `go list -deps` 只看实际编入目标平台的模块（不把仅用于测试或其他操作系统的间接包混进来）：
+
+```powershell
+cd tools/uc-tsnet
+go list -f '{{if and .Module (not .Module.Main)}}{{.Module.Path}}@{{.Module.Version}} {{.Module.Dir}}{{end}}' -deps . | Sort-Object -Unique
+```
+
+**2026-12-25 `uc-tsnet.exe` 实测核查结果**（`tools/uc-tsnet`，Go 1.27.5 windows/amd64）：
+- 直接依赖仅 `tailscale.com v1.78.1`（BSD-3-Clause），许可正本已归档至 `third-party-licenses/tailscale-v1.78.1.txt`。
+- 实际二进制用 `go version -m <uc-tsnet.exe>` 复核为 **43 个**第三方 Go 模块（含 Tailscale），其根 LICENSE/COPYING 均已核对并归档；版权、专利、NOTICE（如有）及 Go 运行时声明见 [Windows amd64 Go 依赖许可清单](../../third-party-licenses/uc-tsnet-go-dependencies-windows-amd64.txt)。根许可为宽松许可，无缺失。锁文件与根许可证不足以判定所有嵌入资产均可分发；发布前复核具体文件、第三方嵌入资源及许可义务。
+- 额外检查：实际 exe 逐字节包含 `web-client-prebuilt` 所带 HTML、CSS/JS gzip 与 Inter 3.019 WOFF2；已归档 [Inter OFL 1.1](../../third-party-licenses/inter-3.019-OFL.txt)。JS 内有 React、scheduler、classnames 等 MIT 声明。已依据上游锁定提交的父版本取得精确 `package.json`/`yarn.lock`，核对 50 个运行时包与 2 个可能生成嵌入代码/样式的构建包；52 份 npm tarball 均通过锁定哈希，元数据仅 MIT、ISC 或 0BSD。完整 [前端物料许可清单](../../third-party-licenses/tailscale-web-client-prebuilt-20240226-notices.txt) 包含原始或历史共同许可、后补文本及 wouter/client-only 两项没有原始全文的明确证据局限、作者归属和标准文本参考。未发现禁止分发项；不把声明缺失冒充完整原件，也不把保守依赖闭包冒充逐字节的完整构建证明。发版前复核这一边界的处理及最终安装包是否包含全部归档。
+- 当前 Tauri 资源配置包含整个 `third-party-licenses/` 目录；打包后必须实际解包确认该清单、Tailscale 原始许可和其他相关声明全部存在，不能把源码已归档等同安装包已验收。Go 依赖、目标平台或构建参数变化时重新生成清单，以最终二进制为准。
+

@@ -47,10 +47,9 @@ import {
 } from '../components/garden/GardenModals';
 import { GardenRightColumn } from '../components/garden/GardenRightColumn';
 import {
-  buildWakeEvidenceMap,
-  dotWakeTargetIdSet,
-  groupMembersByWakeMode,
-} from '../components/garden/gardenMemberGroups';
+  partitionMembersByKind,
+  type MemberClassificationEvidence,
+} from '../utils/memberClassification';
 import '../components/garden/gardenStyles.css';
 
 interface VrGardenPageProps {
@@ -60,18 +59,11 @@ interface VrGardenPageProps {
   resolvedTheme: 'dark' | 'light';
   vrService?: ServiceStatusItem;
   vrExtension?: ExtensionSummary;
-  /** 邮件/远程唤醒（dot-wake）目标清单：只用于判定「哪些成员属于远程唤醒分组」，零硬编码 */
-  dotWakeTargets?: Array<{ id?: string }>;
-  /** 控制面 /overview agents 的 hosts/sessions/officeBinding 证据 + office 在线 id */
-  memberWakeEvidence?: {
-    agents: Array<{
-      id: string;
-      hosts?: unknown;
-      sessions?: number;
-      officeBinding?: { sessionId?: string | null; purpose?: string } | null;
-    }>;
-    officeOnlineIds: string[];
-  };
+  /** App.tsx 统一计算的本地/远程成员分类证据（与办公室、用量页共用） */
+  memberEvidence?:
+    | Map<string, MemberClassificationEvidence>
+    | Record<string, MemberClassificationEvidence>
+    | null;
   /** UC 当前 GitHub 登录态：画布玩家标记优先用其账号头像，未登录/失败回退蓝底「我」 */
   ghStatus?: GitHubStatus | null;
   onRefreshServices: () => Promise<void>;
@@ -92,8 +84,7 @@ export function VrGardenPage({
   resolvedTheme,
   vrService,
   vrExtension,
-  dotWakeTargets,
-  memberWakeEvidence,
+  memberEvidence,
   ghStatus,
   onRefreshServices,
   onNotify,
@@ -153,20 +144,11 @@ export function VrGardenPage({
     return map;
   }, [members]);
 
-  // 按唤醒方式动态分组（零硬编码成员名）：
-  //   本机直连成员进主列表；命中 dot-wake 且无任何本机直连证据的进「邮件远程唤醒」折叠组。
-  const wakeEvidences = useMemo(
-    () =>
-      buildWakeEvidenceMap(
-        memberWakeEvidence?.agents ?? [],
-        memberWakeEvidence?.officeOnlineIds ?? [],
-        dotWakeTargetIdSet(dotWakeTargets ?? []),
-      ),
-    [memberWakeEvidence, dotWakeTargets],
-  );
-  const { localMembers, remoteWakeMembers } = useMemo(
-    () => groupMembersByWakeMode(members, wakeEvidences),
-    [members, wakeEvidences],
+  // 复用 App.tsx 统一计算的成员分类证据（零硬编码成员名，与办公室、用量页保持一致）：
+  //   本地成员进主列表；仅在远程唤醒名单且无本地证据的进「邮件远程唤醒」折叠组。
+  const { local: localMembers, remote: remoteWakeMembers } = useMemo(
+    () => partitionMembersByKind(members, memberEvidence),
+    [members, memberEvidence],
   );
   const localMemberIds = useMemo(() => new Set(localMembers.map((m) => m.id)), [localMembers]);
   const isRemoteWakeMember = useCallback(

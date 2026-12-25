@@ -23,6 +23,7 @@ import { defaultTurnsState, logDiag, readJson } from '../lib/state.mjs'
 //    用量读取是本宿主独有的（没有 tokenMeter，只能读会话库的 protobuf）。
 import { biliAutoReminderText, handoverLabelFor, isHandoverWrite, judgeThreshold, pickBiliImWakes } from '../lib/bili-auto-handover.mjs'
 import { readContextUsage } from '../lib/ctx-usage.mjs'
+import { reportAntigravityContext } from '../lib/usage-reporter.mjs'
 // ⚠️ 落盘状态（连续计数 + 武装标记）走单独一个模块：
 //    钩子和换会话端点都要读写同一份，各写一套必然漂。
 import { bumpChain, clearArmed, getArmed, readChain, setArmed } from '../lib/bili-auto-state.mjs'
@@ -352,6 +353,9 @@ async function main() {
 
   if (event === 'PostInvocation') {
     await confirmHookDelivery(cfg, sessionId, { hookEvent: 'PostInvocation', ...hookMeta }).catch(() => {})
+    if (sessionId) {
+      await reportAntigravityContext(cfg, sessionId, { timeoutMs: 800 }).catch(() => {})
+    }
     await updateTurnSession(cfg, sessionId, (row) => {
       row.activeTurn = true
       row.activeUpdatedAt = Date.now()
@@ -382,6 +386,9 @@ async function main() {
     }).catch(() => {})
 
     await flushEmotionRound(cfg, { sessionId, workspace })
+    if (sessionId) {
+      await reportAntigravityContext(cfg, sessionId, { timeoutMs: 800 }).catch(() => {})
+    }
     if (!continuationActive && reason === 'NO_TOOL_CALL') {
       const wakes = await claimQueuedWakesForSession(cfg, sessionId, { hookEvent: 'Stop', ...hookMeta })
       if (wakes.length) {

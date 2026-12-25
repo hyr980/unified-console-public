@@ -28,11 +28,12 @@ function check(name: string, cond: boolean, detail: unknown = '') {
   }
 }
 
-// 1) 纯证据分类
+// 1) 纯证据分类（与 memberClassification 统一判据对齐）
 check('hosts 非空判定本机直连', classifyWakeMode({ hasHosts: true }) === 'local');
-check('officeBinding 判定本机直连', classifyWakeMode({ hasOfficeBinding: true }) === 'local');
-check('office online 判定本机直连', classifyWakeMode({ officeOnline: true }) === 'local');
-check('有 sessions 历史判定本机直连', classifyWakeMode({ hasSessions: true }) === 'local');
+check('plugin wakeMethod 判定本机直连', classifyWakeMode({ isDotWakeTarget: true, hasPluginWakeMethod: true }) === 'local');
+check('仅 office online（无 hosts/plugin）不再抵消 dot-wake（避免在线远程成员误判本地）', classifyWakeMode({ isDotWakeTarget: true, officeOnline: true }) === 'remote');
+check('仅 officeBinding 不再单独抵消 dot-wake（避免 any_bind 误判）', classifyWakeMode({ isDotWakeTarget: true, hasOfficeBinding: true }) === 'remote');
+check('仅历史 sessions 不再单独抵消 dot-wake', classifyWakeMode({ isDotWakeTarget: true, hasSessions: true }) === 'remote');
 check('命中 dot-wake 且无任何本机证据 → remote', classifyWakeMode({ isDotWakeTarget: true }) === 'remote');
 check(
   '命中 dot-wake 但本机有 hosts → 仍 local（不误藏活着的成员）',

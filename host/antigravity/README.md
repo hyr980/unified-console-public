@@ -67,3 +67,8 @@
 ### 子代理提示词过滤（2026-12-25 补）
 
 Antigravity 派出的子代理会话应保持自身轻量上下文，不继承顶层主会话的永久层记忆、办公室状态行、唤醒排队、情绪注入、统一被动召回与 B 站自动交接提醒，也不触发会话登记或情绪上报。判据在 `lib/prompt-scope.mjs`：优先识别 payload 显式子代理字段，再只读查询 `conversation_summaries.db`（`conversation_summaries.parent_conversation_id` 非空或 `conversation_parents` 表命中）；缺库/缺表一律不过滤（不误伤顶层会话）。设 `subagentPromptFilter: false` 或 `CONSOLE_SUBAGENT_PROMPT_FILTER=0` 可恢复旧行为。回归：`node --test tools/test-subagent-prompt-filter-hosts.mjs`。
+
+### 离线用量与上下文上报
+
+- `lib/usage-reporter.mjs` 仅以只读方式增量扫描本地 `~/.gemini/antigravity/conversations/*.db`（按文件 mtime/size 缓存于 `usage-cache.json`，含子代理会话），从 `gen_metadata` 与 `steps.metadata` 提取用量与本地日期汇总，由 `mcp-entry.mjs` 周期上报至办公室 `POST /api/usage`。
+- `hooks/hook.mjs` 在 `PostInvocation` / `Stop` 时复用 `lib/ctx-usage.mjs` 向 `POST /api/context` 上报当前会话上下文占用，供桌面端成员列表圆环展示（失败静默，不阻塞对话）。回归：`node tools/test-host-usage-reporters.mjs`。

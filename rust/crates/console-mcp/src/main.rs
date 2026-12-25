@@ -1,33 +1,168 @@
 use console_mcp::lifecycle::{
     ensure_supervisor_running, host_lease_id, release_host_lease, send_lease_acquire,
 };
+use console_mcp::remote_gateway::{
+    parse_loopback_bind, serve_remote_gateway, RemoteGatewayConfig, RemoteGatewayState,
+    DEFAULT_REMOTE_MCP_PORT, SCOPE_MAINT, SCOPE_STANDARD,
+};
 use console_mcp::server::{McpProfile, McpServer};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-fn parse_cli_profile() -> Option<McpProfile> {
+struct CliOptions {
+    profile: Option<McpProfile>,
+    http_mode: bool,
+    bind: Option<String>,
+    port: Option<u16>,
+    public_url: Option<String>,
+    enable_maint: bool,
+    disable_standard: bool,
+    maint_agent_id: Option<String>,
+    bearer_token: Option<String>,
+    maint_bearer_token: Option<String>,
+}
+
+fn parse_cli_options() -> CliOptions {
+    let mut opts = CliOptions {
+        profile: None,
+        http_mode: false,
+        bind: None,
+        port: None,
+        public_url: None,
+        enable_maint: false,
+        disable_standard: false,
+        maint_agent_id: None,
+        bearer_token: None,
+        maint_bearer_token: None,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--maint" || arg == "--maintenance" {
-            return Some(McpProfile::Maintenance);
-        }
-        if arg == "--profile" {
+            opts.profile = Some(McpProfile::Maintenance);
+            opts.enable_maint = true;
+        } else if arg == "--profile" {
             if let Some(val) = args.next() {
-                return Some(McpProfile::from_str_lossy(&val));
+                let p = McpProfile::from_str_lossy(&val);
+                if p == McpProfile::Maintenance {
+                    opts.enable_maint = true;
+                }
+                opts.profile = Some(p);
             }
         } else if let Some(val) = arg.strip_prefix("--profile=") {
-            return Some(McpProfile::from_str_lossy(val));
+            let p = McpProfile::from_str_lossy(val);
+            if p == McpProfile::Maintenance {
+                opts.enable_maint = true;
+            }
+            opts.profile = Some(p);
+        } else if arg == "--http" || arg == "--serve-http" || arg == "--remote-gateway" {
+            opts.http_mode = true;
+        } else if arg == "--bind" {
+            opts.bind = args.next();
+        } else if let Some(val) = arg.strip_prefix("--bind=") {
+            opts.bind = Some(val.to_string());
+        } else if arg == "--port" {
+            opts.port = args.next().and_then(|v| v.parse::<u16>().ok());
+        } else if let Some(val) = arg.strip_prefix("--port=") {
+            opts.port = val.parse::<u16>().ok();
+        } else if arg == "--public-url" {
+            opts.public_url = args.next();
+        } else if let Some(val) = arg.strip_prefix("--public-url=") {
+            opts.public_url = Some(val.to_string());
+        } else if arg == "--enable-maint" {
+            opts.enable_maint = true;
+        } else if arg == "--disable-standard" {
+            opts.disable_standard = true;
+        } else if arg == "--maint-agent-id" {
+            opts.maint_agent_id = args.next();
+        } else if let Some(val) = arg.strip_prefix("--maint-agent-id=") {
+            opts.maint_agent_id = Some(val.to_string());
+        } else if arg == "--bearer-token" {
+            opts.bearer_token = args.next();
+        } else if let Some(val) = arg.strip_prefix("--bearer-token=") {
+            opts.bearer_token = Some(val.to_string());
+        } else if arg == "--maint-bearer-token" {
+            opts.maint_bearer_token = args.next();
+        } else if let Some(val) = arg.strip_prefix("--maint-bearer-token=") {
+            opts.maint_bearer_token = Some(val.to_string());
         }
     }
-    None
+    opts
 }
 
 #[tokio::main]
 async fn main() {
+    let opts = parse_cli_options();
     let mut server = McpServer::from_env();
-    if let Some(profile) = parse_cli_profile() {
+    if let Some(profile) = opts.profile {
         server = server.with_profile(profile);
+    }
+
+    if opts.http_mode {
+        let mut cfg = RemoteGatewayConfig::load_or_default(&server.layout.data_root);
+        // CLI `--http` explicitly opts into starting the gateway; persisted config defaults to false.
+        cfg.enabled = true;
+        if let Some(port) = opts.port {
+            cfg.port = port;
+        } else if cfg.port == 0 {
+            cfg.port = DEFAULT_REMOTE_MCP_PORT;
+        }
+        let bind_raw = opts
+            .bind
+            .unwrap_or_else(|| format!("{}:{}", cfg.bind_host, cfg.port));
+        let addr = match parse_loopback_bind(&bind_raw) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("[remote-mcp] 拒绝启动：{e}");
+                std::process::exit(2);
+            }
+        };
+        cfg.bind_host = addr.ip().to_string();
+        cfg.port = addr.port();
+        if let Some(pub_url) = opts.public_url {
+            let trimmed = pub_url.trim().trim_end_matches('/').to_string();
+            if !trimmed.is_empty() {
+                cfg.public_base_url = Some(trimmed);
+            }
+        }
+        if opts.enable_maint {
+            cfg.enable_maint_toolkit = true;
+        }
+        if opts.disable_standard {
+            cfg.enable_standard_toolkit = false;
+        }
+        if let Some(mid) = opts.maint_agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.maint_agent_id = Some(mid.to_string());
+        }
+
+        let state = RemoteGatewayState::new(server, cfg);
+        let env_token = opts
+            .bearer_token
+            .or_else(|| std::env::var("CONSOLE_REMOTE_MCP_TOKEN").ok())
+            .filter(|t| !t.trim().is_empty());
+        if let Some(tok) = env_token {
+            // Least privilege: standard bearer token only gets `mcp:standard`.
+            state.register_ephemeral_bearer_token_with_scopes(&tok, vec![SCOPE_STANDARD.to_string()]);
+        }
+        let maint_env_token = opts
+            .maint_bearer_token
+            .or_else(|| std::env::var("CONSOLE_REMOTE_MCP_MAINT_TOKEN").ok())
+            .filter(|t| !t.trim().is_empty());
+        if let Some(tok) = maint_env_token {
+            state.register_ephemeral_bearer_token_with_scopes(&tok, vec![SCOPE_MAINT.to_string()]);
+        }
+
+        eprintln!(
+            "[remote-mcp] 监听 http://{addr}/mcp (standard={}, maint={}, maintAuthorized={})",
+            state.config().enable_standard_toolkit,
+            state.config().enable_maint_toolkit,
+            state.has_valid_maint_identity(),
+        );
+        if let Err(e) = serve_remote_gateway(addr, state).await {
+            eprintln!("[remote-mcp] 服务异常退出：{e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let lease_id = host_lease_id(&server.agent_id);
     let bg_client = server.client.clone();

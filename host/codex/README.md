@@ -137,3 +137,8 @@ Codex 使用提示提交、工具结束和 Stop 交接换会话钩子。新安�
 旧会话回复私信后写交接并结束本轮。Stop 钩子只对本轮已成功写交接的自动触发执行续接。用户明确要求手动换会话时，写完交接后在本轮最后一行加上「【Codex 换会话】」。Stop 钩子用独立工作进程执行换会话，并在状态目录的 switch-after-stop.jsonl 记录结果。该进程通过本机 App Server 在同一工作区创建新会话，登记后投递「看交接（自动）」，并确认开场进入会话历史。新会话读开场说明、竞争档和自己的交接后，再自行绑定办公室。Windows 下，开场回合结束且独立 App Server 退出后，通过 Codex 桌面链接打开接续会话，使桌面端加载已绑定的会话并消费队列。正常唤醒继续使用桌面队列。
 
 已运行中的旧版 MCP 需要重新加载才会提供新版 memory_call 路由。实机验收包括压缩前提醒、实际私信回复、新会话接管和后续办公消息送达。
+
+## 离线用量与上下文上报
+
+- `lib/usage-reporter.mjs` 离线增量扫描 `$CODEX_HOME/sessions/` 与 `$CODEX_HOME/archived_sessions/` 的原生 rollout `.jsonl`（按 `mtime/size` 缓存于 `codex-usage-cache.json`，按 `session_meta.id` 跨续文件去重取 max 并按天算增量，含子代理 rollout），由 `wake-daemon.mjs` 周期上报至办公室 `POST /api/usage`。
+- `emotion-hook.mjs` 在 `Stop` 钩子复用 `lib/bili-auto.mjs` 的 `readContextUsage` 向 `POST /api/context` 上报当前会话上下文占用（失败静默，不阻断回合）。回归：`node tools/test-host-usage-reporters.mjs`。

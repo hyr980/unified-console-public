@@ -13,6 +13,7 @@
 import { loadConfig } from './lib/codex-config.mjs'
 import { registerSessionWithConsole, registerWithConsole, startWakeServer } from './lib/wake-endpoint.mjs'
 import { collectCodexWorkspaces } from './lib/workspaces.mjs'
+import { reportCodexBoundContext, reportCodexUsage } from './lib/usage-reporter.mjs'
 
 const cfg = loadConfig()
 const claimed = new Set()
@@ -54,11 +55,18 @@ if (srv.hostPort) {
     } catch { /* 上报失败不影响主流程 */ }
   }
   pushWorkspaces().catch(() => {})
+  reportCodexUsage(cfg).catch(() => {})
+  reportCodexBoundContext(cfg).catch(() => {})
   // 定期重报门牌号：控制面会记 lastSeenAt，办公室按时间挑最新的那个
   setInterval(() => {
     registerWithConsole(cfg, srv.hostPort).catch(() => {})
     pushWorkspaces().catch(() => {})
+    reportCodexBoundContext(cfg).catch(() => {})
   }, 60000).unref?.()
+  // 定期离线增量上报本机 Codex rollout 用量（每 5 分钟）
+  setInterval(() => {
+    reportCodexUsage(cfg).catch(() => {})
+  }, 5 * 60 * 1000).unref?.()
 
   // 此守护仅负责办公室兼容唤醒；后台记忆维护由统一维护端管理。
 } else {

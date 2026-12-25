@@ -16,7 +16,7 @@
 
 | 组件 | 已锁定版本 | 在统一控制台里做什么 | 上游声明 |
 | --- | --- | --- | --- |
-| [Tauri](https://v2.tauri.app/) / [tauri-build](https://github.com/tauri-apps/tauri) | 2.13.0 / 2.8.0 | Windows 桌面外壳、原生桥接及构建 | Apache-2.0 OR MIT |
+| [Tauri](https://v2.tauri.app/) / [tauri-build](https://github.com/tauri-apps/tauri) | 2.13.0 / 2.8.0 | Windows 桌面外壳、原生桥接、内嵌多视口浏览器（启用 `unstable` 特性，复用系统 WebView2）及构建 | Apache-2.0 OR MIT |
 | [React / React DOM](https://react.dev/) | 19.3.1 | 桌面界面及渲染 | MIT |
 | [Lucide](https://lucide.dev/)（`lucide-react`） | 0.511.0 | 桌面图标 | npm 包声明 ISC；图标来源见[上游许可](https://lucide.dev/license) |
 | [Three.js](https://threejs.org/)（`three` / `@types/three`） | 0.187.0 / 0.187.0 | 桌面端「向量图谱」3D WebGL 视图的按需渲染与交互 | [MIT](third-party-licenses/three-0.187.0.txt) |
@@ -32,11 +32,17 @@
 | [tauri-plugin](https://github.com/tauri-apps/tauri) | 2.8.0 | 上面两个插件的构建期依赖（生成命令与权限清单），不随运行期接口暴露 | Apache-2.0 OR MIT |
 | [rfd](https://github.com/PolyMeilex/rfd)（Rusty File Dialog），Bartłomiej Maryńczak | 0.18.0 | dialog 插件底层的原生对话框实现；Windows 上走系统 Shell 对话框 | [MIT](third-party-licenses/rfd-0.18.0.txt) |
 
-核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是系统运行时，不是本项目自有组件。ONNX Runtime 动态库需按 [可选模型指南](docs/guide/advanced/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/design/distribution.md)。
+核对入口：[后端 Cargo.lock](rust/Cargo.lock)、[桌面壳 Cargo.lock](desktop/src-tauri/Cargo.lock)、[桌面界面 package-lock.json](desktop/package-lock.json)、[隧道辅助进程 go.mod](tools/uc-tsnet/go.mod) / [go.sum](tools/uc-tsnet/go.sum)。Windows 上的 [WebView2](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 是微软独立运行时，不是本项目自有组件或 GPL 授权代码。当前 Tauri 配置未覆盖 `webviewInstallMode`，按 [Tauri Windows 安装器默认模式](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options) 使用系统 Evergreen Runtime；缺失时下载微软官方引导程序，不固定内置 Chromium/WebView2 运行时包。最终安装包仍需核对构建实际配置；若以后改为内置固定运行时或离线安装器，另按微软的分发说明、适用条款和第三方声明核对。ONNX Runtime 动态库需按 [可选模型指南](docs/guide/advanced/models.md) 自备。分发时按实际产物逐项核对上游许可与声明，见 [分发清单](docs/design/distribution.md)。
 
 > **依赖变更核对（统一记忆召回与情景索引，Phase 1–4）**：该轮改动未向 `rust/Cargo.toml`、`rust/crates/console-memory/Cargo.toml`、`rust/crates/console-mcp/Cargo.toml`、`desktop/package.json` 或 `desktop/src-tauri/Cargo.toml` 新增任何 Cargo 或 npm 第三方依赖；新增模块（`episodic.rs`、`recall_config.rs`、`unified_recall.rs`）均仅复用既有工作区依赖与标准库实现。
+>
+> **依赖变更核对（UC 0.3.0：内嵌浏览器、公网隧道 / 远程 MCP 网关与用量总览）**：
+> - Rust / npm 零新增第三方包：`rust/Cargo.lock`、`desktop/src-tauri/Cargo.lock`、`desktop/package-lock.json` 均无新增依赖（`console-mcp` 复用工作区既有 `axum` 0.7.9 提供可选本机 `/mcp` HTTP 网关，`uc-desktop` 仅启用 Tauri 既有 `unstable` 特性实现多视口子 WebView2，三家宿主离线用量与上下文上报均使用 Node.js 标准库与 `node:sqlite` / `node:zlib` 零依赖实现）。
+> - 独立 Go 辅助进程 `tools/uc-tsnet`（产出 `uc-tsnet.exe`）：直接依赖仅 `tailscale.com v1.78.1`（[BSD-3-Clause](third-party-licenses/tailscale-v1.78.1.txt)）；2026-12-25 以 `go version -m` 复核实际 Windows amd64 二进制，确认含 43 个第三方 Go 模块（包含 Tailscale 本身）；根许可核查为 BSD / MIT / Apache-2.0 等宽松许可。逐模块的上游 LICENSE、COPYING、COPYRIGHT、PATENTS、NOTICE（如有）与 Go 1.27.5 运行时声明已汇总到 [Windows amd64 Go 依赖许可清单](third-party-licenses/uc-tsnet-go-dependencies-windows-amd64.txt)。这不是对嵌入资源或最终安装包的完整权利审计，发版须按实际物料复核。
 
 ### 内置运行时（安装包随包，不是源码依赖）
+
+**Tailscale 内嵌网页资产（传递物料）**：2026-12-25 已在实际 `uc-tsnet.exe` 中逐字节确认 `github.com/tailscale/web-client-prebuilt` v0.0.0-20240226180453-5db17b287bf1 的 HTML、gzip CSS/JS 和 Inter WOFF2 均被内嵌。网页 JS 保留 React、React DOM、scheduler、use-sync-external-store 及 classnames 的 MIT 版权提示，亦含 Tailscale BSD-3-Clause 声明。Inter 字体名表确认 Version 3.019; git-0a5106e0b，单独适用 [SIL OFL 1.1 正本](third-party-licenses/inter-3.019-OFL.txt)（[对应上游版本](https://github.com/rsms/inter/blob/0a5106e0b/LICENSE.txt)）；不将该字体重新许可为 GPL 或单独销售。根 Go 模块许可不等于网页打包的全部前端物料许可。已循预构建提交 [5db17b2](https://github.com/tailscale/web-client-prebuilt/commit/5db17b287bf192ca9dbe1e4613c41be88b889413) 与上游锁定提交 [82c569a](https://github.com/tailscale/tailscale/commit/82c569a83a8cca619da6a85c8f1b9a5d81b08d92)，使用其父提交 [95f2656 的 package.json](https://github.com/tailscale/tailscale/blob/95f26565dba852dcc5ab8e77dad66d672dbe7e58/client/web/package.json) 与 [yarn.lock](https://github.com/tailscale/tailscale/blob/95f26565dba852dcc5ab8e77dad66d672dbe7e58/client/web/yarn.lock) 做保守依赖闭包（未发现独立构建签名，不宣称每个包均实际进入 bundle）。50 个运行时包及可能产生嵌入代码/样式的 Vite、Tailwind CSS 共 52 个精确 npm 包均通过锁定哈希核对，声明 MIT、ISC 或 0BSD。见 [网页传递物料许可与证据清单](third-party-licenses/tailscale-web-client-prebuilt-20240226-notices.txt)：25 个包附精确包内原始声明，23 个 Radix 包补历史共同 MIT 正本，另外两项 MIT 包补上游后来添加的文本并标识日期；wouter 2.12.1（ISC、署名 Alexey Taktarov）及 client-only 0.0.1（MIT、浏览器入口为空，未发现非空诊断字符串在 JS 中）原包及可追溯版本未附完整原始版权声明，已保存准确版本的许可声明、可确认归属和 SPDX 标准文本参考，不伪造版权年份或将后续改许可套回旧版。未发现禁止再分发的新增许可，但以上缺失原始声明属于披露的验收边界，最终分发需核对并随包保留所有相应声明。
 
 Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（定案 #4720 / #4768③）。两者的版本与 SHA256 固定在一个清单里，打包脚本按清单取官方资产、校验后解进安装包；两者的许可文本在打包时从官方包里复制出来一起分发。
 
@@ -44,8 +50,9 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 | --- | --- | --- | --- |
 | [Git for Windows](https://gitforwindows.org/) | [scripts/bundle/git-gh-pins.json](scripts/bundle/git-gh-pins.json) 固定 tag / 资产名 / SHA256；`scripts/bundle/bundle-git-gh.ps1` 校验后才使用 | Git 板块的一切本地读写（提交图、提交、合并、推送）都用随包 git，不去找系统 PATH | GPL-2.0；随包附 `third-party-licenses/git-for-windows-<版本>.txt`（取自官方包 `COPYING`） |
 | [GitHub CLI](https://cli.github.com/)（`gh`） | 同上 | GitHub 登录、仓库/搜索/PR/Issue、Star、Fork 全部经它，UC 不直连 API、不存令牌 | MIT；随包附 `third-party-licenses/github-cli-<版本>.txt`（取自官方包 `LICENSE`） |
+| [Tailscale `tsnet`](https://pkg.go.dev/tailscale.com/tsnet)（`tailscale.com` v1.78.1） | [tools/uc-tsnet/go.mod](tools/uc-tsnet/go.mod) / [go.sum](tools/uc-tsnet/go.sum) 锁定版本，编译为 `uc-tsnet.exe` 随包携带 | 默认关闭的本机隧道守护进程，用于按路由将受控回环服务经 Tailscale Funnel 安全暴露（拦截核心管理端口） | [BSD-3-Clause](third-party-licenses/tailscale-v1.78.1.txt)；另见 [实际链接 Go 模块与运行时许可](third-party-licenses/uc-tsnet-go-dependencies-windows-amd64.txt) |
 
-本文只列来源与许可归属；具体版本号以 `git-gh-pins.json` 的实际内容为准（空值表示尚未固定）。核对工具：`node scripts/bundle/check-bundle.mjs --strict`（逐个复算哈希、检查是否绑定了作者机器路径）。细节见 [内置 Git 与 gh](docs/内置Git与gh.md)。
+本文只列来源与许可归属；Git 与 gh 的具体版本号以 `git-gh-pins.json` 的实际内容为准（空值表示尚未固定）。核对工具：`node scripts/bundle/check-bundle.mjs --strict`（逐个复算哈希、检查是否绑定了作者机器路径）。细节见 [内置 Git 与 gh](docs/内置Git与gh.md)。
 
 ## 当前源码保留的移植或兼容实现
 
@@ -129,6 +136,13 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 - 本项目为**独立设计**：数据落在自己的 SQLite（`items` 表），靠 `pinned` / `inject_kind` 两个字段标记，与上述插件无代码关系
 - 参考的只有「常驻全文、最高优先级、独立成段」这一通用形态
 
+### 内嵌浏览器、公网隧道与用量总览（设计参考，非运行依赖）
+
+以下条目仅作为界面交互与架构参考；实际使用的 Tauri、Windows WebView2 系统运行时及 Tailscale 依赖另见上文：
+
+- **内嵌多视口浏览器**：参考 [Tauri v2 官方 multiwebview 示例](https://github.com/tauri-apps/tauri/blob/dev/examples/multiwebview/main.rs) 与 [WebViewer2](https://github.com/SomewhatCls/WebViewer2) 的子 WebView 隔离与布局思路；UC 直接复用 Windows 系统 WebView2，独立实现透明初始态、独立 `data_directory` 与 `proxy_url` 切换及原生 HWND 防遮挡逻辑。
+- **用量总览与上下文圆环**：各宿主适配器均严格离线只读解析各自原生本地日志（不依赖也不读取任何第三方统计插件数据）；按天热力图矩阵参考常见的年度方格热力图展示形态，上下文圆环参考 Antigravity 客户端用量圆环视觉风格并改为展示已用比例及断读冻结态。
+
 ### 统一记忆召回与情景索引（设计参考，非运行依赖）
 
 `docs/design/architecture/07-统一记忆召回与情景索引设计.md` 及其对应 Phase 1–4 实现为独立 Rust 实现，未引入新依赖或复制外部源码，仅在架构设计与算法模型层面参考了以下公开工程与文献：
@@ -176,7 +190,9 @@ Git 板块**不依赖用户机器预装** Git 与 gh，发行时随包携带（�
 本项目自有代码按 [GPL-3.0-only](LICENSE)「原样」提供；第三方部分适用各自的条款。
 
 - B 站相关代码依赖其网页接口的现行行为，接口调整后可能失效。使用前请自行确认符合《哔哩哔哩用户协议》与服务条款；频次限制、账号风险由使用者承担。
-- 本项目与哔哩哔哩官方无任何关联，未获其授权或认可。
+- 本项目与哔哩哔哩官方、Tailscale Inc. 或任何第三方 AI 平台均无隶属或官方合作关系，未获其授权或认可。
+- 公网隧道（Tailscale Funnel）与远程 MCP 网关均默认关闭；启用后的公网暴露范围、账号授权、访问令牌保管及对上游服务条款的遵守由使用者自行负责。
+- 内嵌浏览器仅提供本机隔离的 WebView2 浏览视口与可选代理端口配置，不绕过或修改第三方站点认证机制；访问第三方网页服务请遵守对应平台条款。
 - 情绪模型输出仅为程序内部状态，不构成心理学或医学判断。
 - 记忆库与办公室存储的是使用者自己的数据，请自行备份。
 - 若上述来源方认为本项目的使用方式不当，请联系删除或调整。

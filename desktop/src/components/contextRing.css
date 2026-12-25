@@ -1,0 +1,54 @@
+/* Context Ring tokens (dark / light parity matching design spec §3) */
+:root {
+  --ctx-ring-green: #4e7c3d;
+  --ctx-ring-track: var(--text-muted);
+  --ctx-ring-frozen: var(--text-muted);
+}
+
+:root[data-theme="light"] {
+  --ctx-ring-green: #63984f;
+}
+
+.ctx-ring-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  transition: color 0.18s var(--ease-smooth), opacity 0.18s var(--ease-smooth);
+}
+
+.ctx-ring-wrap[data-frozen="true"] {
+  color: var(--ctx-ring-frozen);
+  opacity: 0.72;
+}
+
+.ctx-ring-svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+  flex-shrink: 0;
+}
+
+.ctx-ring-track {
+  stroke: var(--ctx-ring-track);
+  stroke-opacity: 0.4;
+}
+
+.ctx-ring-progress {
+  stroke: var(--ctx-ring-green);
+  transition: stroke-dashoffset 0.28s var(--ease-smooth), stroke 0.2s var(--ease-smooth);
+}
+
+.ctx-ring-wrap[data-frozen="true"] .ctx-ring-progress {
+  stroke: var(--ctx-ring-frozen);
+}
+
+.ctx-ring-pct {
+  min-width: 28px;
+  text-align: right;
+}

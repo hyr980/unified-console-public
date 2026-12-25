@@ -1,4 +1,5 @@
 use crate::bridge::{CallOpts, InvokeError, OfficeBridge};
+use crate::usage::{ContextSnapshot, UsageReport, UsageStore};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -68,6 +69,8 @@ pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
         .route("/api/call", post(api_call).options(api_options))
         .route("/api/message", post(api_message).options(api_options))
         .route("/api/members", get(api_members).options(api_options))
+        .route("/api/usage", get(api_usage_list).post(api_usage_upsert).options(api_options))
+        .route("/api/context", get(api_context_list).post(api_context_upsert).options(api_options))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(state)
 }
@@ -100,6 +103,10 @@ async fn root_info(State(st): State<AppState>, headers: HeaderMap) -> Response {
                 "POST /api/call        { memberId, tool, args }",
                 "POST /api/message     { memberId, envelope }",
                 "GET  /api/members?availableOnly=false&byMemberId=",
+                "GET  /api/usage",
+                "POST /api/usage",
+                "GET  /api/context",
+                "POST /api/context",
             ],
             "tools": tools,
         }))
@@ -328,6 +335,70 @@ async fn api_members(
         }
         Err(InvokeError::StaleInternalToken(payload)) => {
             (StatusCode::UNAUTHORIZED, Json(payload)).into_response()
+        }
+    };
+    with_cors(resp, cors)
+}
+
+async fn api_usage_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let reports = UsageStore::from_data_layer(&st.bridge.dl).list_reports();
+    with_cors(Json(json!({ "ok": true, "reports": reports })).into_response(), cors)
+}
+
+async fn api_usage_upsert(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(report): Json<UsageReport>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let resp = match UsageStore::from_data_layer(&st.bridge.dl).upsert_report(report) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "report": saved }))).into_response(),
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::InvalidInput {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "ok": false, "error": e.to_string() }))).into_response()
+        }
+    };
+    with_cors(resp, cors)
+}
+
+async fn api_context_list(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let snapshots = UsageStore::from_data_layer(&st.bridge.dl).list_context_snapshots();
+    with_cors(Json(json!({ "ok": true, "snapshots": snapshots })).into_response(), cors)
+}
+
+async fn api_context_upsert(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(snap): Json<ContextSnapshot>,
+) -> Response {
+    let cors = match check_cors(&headers, st.port) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    let resp = match UsageStore::from_data_layer(&st.bridge.dl).upsert_context_snapshot(snap) {
+        Ok(saved) => (StatusCode::OK, Json(json!({ "ok": true, "snapshot": saved }))).into_response(),
+        Err(e) => {
+            let code = if e.kind() == std::io::ErrorKind::InvalidInput {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (code, Json(json!({ "ok": false, "error": e.to_string() }))).into_response()
         }
     };
     with_cors(resp, cors)

@@ -1,20 +1,23 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  BarChart3,
   Box,
   BrainCircuit,
   ExternalLink,
   FolderGit2,
   Github,
+  Globe,
   LogOut,
   MessageSquare,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
-  Power,
   Radio,
   RotateCw,
   Settings,
+  Square,
   Terminal,
 } from 'lucide-react';
 import { openExternalUrl } from '../api/client';
@@ -44,6 +47,7 @@ interface LeftNavIslandProps {
   updateAvailable?: boolean;
   updateVersion?: string;
   onOpenUpdate?: () => void;
+  onOverlayOpenChange?: (open: boolean) => void;
 }
 
 const STATUS_CLASSES: Record<ServiceStatusItem['phase'], string> = {
@@ -64,6 +68,9 @@ const BASE_NAV_ITEMS: Array<{ id: NavPage; label: string; icon: typeof MessageSq
   { id: 'memory', label: '记忆库', icon: BrainCircuit },
   { id: 'git', label: 'Git', icon: FolderGit2 },
   { id: 'media', label: '媒体账号', icon: Radio },
+  { id: 'browser', label: '浏览器', icon: Globe },
+  { id: 'tunnel', label: '公网隧道', icon: Network },
+  { id: 'usage', label: '用量', icon: BarChart3 },
   { id: 'logs', label: '日志与终端', icon: Terminal },
 ];
 
@@ -89,6 +96,7 @@ export function LeftNavIsland({
   updateAvailable = false,
   updateVersion,
   onOpenUpdate,
+  onOverlayOpenChange,
 }: LeftNavIslandProps) {
   const [statusOpen, setStatusOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -116,6 +124,10 @@ export function LeftNavIsland({
     accountOpen && ghLoggedIn ? { login: ghLogin, avatarUrl: ghAvatarUrl } : null,
     145,
   );
+
+  useEffect(() => {
+    onOverlayOpenChange?.(statusOpen || accountOpen);
+  }, [statusOpen, accountOpen, onOverlayOpenChange]);
 
   useEffect(() => {
     if (!statusOpen && !accountOpen) {
@@ -337,7 +349,7 @@ export function LeftNavIsland({
             setStatusOpen((v) => !v);
           }}
           aria-expanded={statusOpen}
-          aria-label={services.map((svc) => svc.label + ' ' + STATUS_LABELS[svc.phase]).join('、')}
+          aria-label={services.map((svc) => svc.label + ' ' + (svc.statusLabel ?? STATUS_LABELS[svc.phase])).join('、')}
           style={{
             display: 'flex',
             flexWrap: collapsed ? 'wrap' : 'nowrap',
@@ -350,7 +362,7 @@ export function LeftNavIsland({
         >
           {services.map((svc) => (
             <span key={svc.id} className={STATUS_CLASSES[svc.phase]}
-              title={svc.label + ' · ' + STATUS_LABELS[svc.phase]} aria-hidden="true" />
+              title={svc.label + ' · ' + (svc.statusLabel ?? STATUS_LABELS[svc.phase])} aria-hidden="true" />
           ))}
         </button>
 
@@ -463,39 +475,63 @@ export function LeftNavIsland({
                   borderRadius: 'var(--radius-sm)',
                 }}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                   <span className={STATUS_CLASSES[svc.phase]}
-                    role="img" aria-label={STATUS_LABELS[svc.phase]} title={STATUS_LABELS[svc.phase]} />
+                    role="img"
+                    aria-label={svc.statusLabel ?? STATUS_LABELS[svc.phase]}
+                    title={svc.statusLabel ?? STATUS_LABELS[svc.phase]} />
                   <span style={{ fontSize: 13 }}>{svc.label}</span>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    :{svc.port}
+                  <span
+                    className="mono"
+                    title={svc.statusLabel ?? STATUS_LABELS[svc.phase]}
+                    style={{
+                      fontSize: 11,
+                      color: 'var(--text-muted)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {svc.portText ?? `:${svc.port}`}
                   </span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
-                  <button
-                    className="icon-btn"
-                    title={
-                      svc.isExtension && svc.phase === 'stopped'
-                        ? `启动 ${svc.label}`
-                        : `重启 ${svc.label}`
-                    }
-                    onClick={() => onRestartService(svc.id)}
-                  >
-                    {svc.isExtension && svc.phase === 'stopped' ? (
-                      <Play size={12.5} />
+                  {svc.id !== 'control' && (
+                    svc.phase === 'stopped' ? (
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={`启动 ${svc.label}`}
+                        aria-label={`启动 ${svc.label}`}
+                        onClick={() => onRestartService(svc.id)}
+                      >
+                        <Play size={12.5} />
+                      </button>
                     ) : (
-                      <RotateCw size={13} />
-                    )}
-                  </button>
-                  {svc.isExtension && svc.phase !== 'stopped' && onStopService && (
-                    <button
-                      className="icon-btn"
-                      title={`关闭 ${svc.label}`}
-                      style={{ color: 'var(--accent-red)' }}
-                      onClick={() => onStopService(svc.id)}
-                    >
-                      <Power size={13} />
-                    </button>
+                      <>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={`重启 ${svc.label}`}
+                          aria-label={`重启 ${svc.label}`}
+                          onClick={() => onRestartService(svc.id)}
+                        >
+                          <RotateCw size={13} />
+                        </button>
+                        {onStopService && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title={`停止 ${svc.label}`}
+                            aria-label={`停止 ${svc.label}`}
+                            style={{ color: 'var(--accent-red)' }}
+                            onClick={() => onStopService(svc.id)}
+                          >
+                            <Square size={11} fill="currentColor" strokeWidth={1.6} />
+                          </button>
+                        )}
+                      </>
+                    )
                   )}
                 </div>
               </div>

@@ -102,6 +102,11 @@ docs/README-repair-handoff-*.md
 # 编译产物：根目录的桌面端 exe（由 scripts/copy-desktop-exe.mjs 从 target 复制过来）
 /UC.exe
 
+# 内置隧道守护进程构建产物（desktop/src-tauri/bin/ 已在上方整体忽略）
+tools/uc-tsnet/uc-tsnet.exe
+tools/uc-tsnet/uc-tsnet.exe.old.*
+tools/uc-tsnet/uc-tsnet.exe~
+
 # ═══════════════════════════════════════════════════════════
 # 《共在之境》VR 花园扩展（extensions/vr-garden/）—— 2026-12-13 加
 #

@@ -1752,9 +1752,62 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
     Json(snap).into_response()
 }
 
-async fn stop(State(st): State<SupervisorState>) -> Json<Value> {
+async fn has_active_maintenance_work(st: &SupervisorState) -> bool {
+    let url = format!("http://{HOST}:{}/maint/status", st.ports.memory);
+    let Ok(resp) = st
+        .client
+        .get(&url)
+        .timeout(Duration::from_millis(900))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let Ok(val) = resp.json::<Value>().await else {
+        return false;
+    };
+    let active_in = |section: &str| {
+        let s = &val[section];
+        s["inProgress"].as_i64().unwrap_or(0) > 0
+            || s["activeLeases"].as_i64().unwrap_or(0) > 0
+            || s["running"].as_bool().unwrap_or(false)
+    };
+    active_in("extract")
+        || active_in("digest")
+        || active_in("dream")
+        || val["activeTasks"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+}
+
+async fn stop(State(st): State<SupervisorState>, body: axum::body::Bytes) -> Response {
+    if !body.is_empty() {
+        if let Ok(val) = serde_json::from_slice::<Value>(&body) {
+            if let Some(svc) = val.get("service").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                if !ALL_SERVICES.contains(&svc) {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": format!("未知服务：{svc}") })),
+                    )
+                        .into_response();
+                }
+                if svc == "memory" && has_active_maintenance_work(&st).await {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "ok": false,
+                            "code": "active-maintenance",
+                            "error": "记忆库当前存在活动维护任务，请待任务结束后再关闭"
+                        })),
+                    )
+                        .into_response();
+                }
+                st.logs.info(svc, "收到单服务停止请求");
+                st.stop_service(svc).await;
+                return Json(st.snapshot(false).await).into_response();
+            }
+        }
+    }
     st.stop_all("api").await;
-    Json(st.snapshot(false).await)
+    Json(st.snapshot(false).await).into_response()
 }
 
 /**

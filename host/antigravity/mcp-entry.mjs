@@ -5,6 +5,7 @@ import { REPO_ROOT, loadConfig, statePaths } from './lib/config.mjs'
 import { checkServicesAndEnsure, registerAgent, registerSession, startCallbackServer } from './lib/core.mjs'
 import { defaultTurnsState, logDiag, readJson } from './lib/state.mjs'
 import { createAgyTranscriptCollector } from './lib/transcript-collector.mjs'
+import { reportAntigravityUsage } from './lib/usage-reporter.mjs'
 
 const cfg = loadConfig()
 const mcpBin = resolveServiceBin(REPO_ROOT, 'console-mcp')
@@ -53,9 +54,15 @@ const cb = await startCallbackServer(cfg)
   } else {
     await registerAgent(cfg, '')
   }
+  await reportAntigravityUsage(cfg).catch(() => {})
 })().catch((e) => {
   logDiag(cfg, 'mcp-boot-error', { error: String(e?.message || e) })
 })
+
+const usageTimer = setInterval(() => {
+  reportAntigravityUsage(cfg).catch(() => {})
+}, 5 * 60 * 1000)
+usageTimer.unref?.()
 
 const childEnv = {
   ...process.env,
@@ -86,6 +93,7 @@ let shuttingDown = false
 async function shutdown(code = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  try { clearInterval(usageTimer) } catch { /* ignore */ }
   try { agyTranscriptCollector?.stop() } catch { /* ignore */ }
   try { child.stdin.end() } catch { /* ignore */ }
   try { await cb.close() } catch { /* ignore */ }

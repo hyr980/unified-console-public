@@ -113,3 +113,8 @@ DSH 的 `subagent` / `subagent_fork` 子代理有自己的简短身份（独立�
 后台提炼、归纳、整理由统一维护成员通过维护任务接口处理。宿主不再轮询维护通知、另开维护会话或催促本轮补竞争档；普通记忆读写、显式写交接、办公室、情绪与 B 站自动交接不变。
 
 旧配置中的维护轮询和收尾提醒开关不再触发任何维护行为。升级时可删这些旧配置；旧正数 `maintenancePollMs` 仅用于兼容工作区快照的刷新周期，旧 0 恢复为 60 秒快照刷新，若需要主动关闭周期快照则明确设置 `workspaceSnapshotPollMs: 0`。
+
+### 离线用量与上下文上报
+
+- `lib/usage-reporter.mjs` 离线增量扫描 `$DSH_HOME/sessions/.../session.v4.jsonl.zstd`（严格按 RFC 8878 帧结构切分多帧 zstd，按最后一条 `inherited:true` 的 `session/end-seed` 截断 fork 历史，对 `assistant/message` 与 `compaction/summary` 求 `input + output + cacheRead + cacheWrite` 四项和，含子代理会话），由插件周期上报至办公室 `POST /api/usage`。
+- 插件在助手消息落库、上下文压缩及工具调用处节流读取 `tokenMeter.contextPressure(session)`，向 `POST /api/context` 上报实时上下文占用（失败静默，不影响对话）。回归：`node tools/test-host-usage-reporters.mjs`。

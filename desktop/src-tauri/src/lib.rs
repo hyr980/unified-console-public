@@ -1,4 +1,6 @@
 mod audio_reactive;
+mod browser;
+mod tunnel;
 
 // Keep Windows setup and the independently built backends on the same lookup rules.
 #[path = "../../../rust/crates/console-shared/src/douyin_cli.rs"]
@@ -2233,7 +2235,9 @@ async fn win_quit(
                 .json(&serde_json::json!({ "id": lease_id })).send().await;
         }
     }
+    app.state::<tunnel::TunnelState>().stop_all(&state.client).await;
     app.state::<audio_reactive::AudioReactiveState>().stop_detached();
+    browser::close_child_webview(&app);
     app.exit(0);
     Ok(())
 }
@@ -2825,6 +2829,8 @@ pub fn run() {
             ext_port_cache: Mutex::new(HashMap::new()),
         })
         .manage(audio_reactive::AudioReactiveState::new())
+        .manage(browser::BrowserState::new())
+        .manage(tunnel::TunnelState::new())
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -2839,11 +2845,14 @@ pub fn run() {
                     let keep = true;
                     if keep {
                         api.prevent_close();
+                        browser::hide_child_webview(window.app_handle());
                         let _ = window.hide();
                     } else {
                         // 关窗路径在 UI 线程上：只置退出标志，**不要 join**
                         // （声卡驱动的 COM 调用卡住时会把主线程一起拖死，窗口关不掉）
                         window.state::<audio_reactive::AudioReactiveState>().signal_stop();
+                        window.state::<tunnel::TunnelState>().signal_stop_detached();
+                        browser::close_child_webview(window.app_handle());
                         #[cfg(desktop)]
                         if let Some(tray_win) = window.app_handle().get_webview_window("tray-menu") {
                             let _ = tray_win.close();
@@ -2994,7 +3003,32 @@ pub fn run() {
             download_update_installer,
             install_update_and_quit,
             set_audio_reactive,
-            get_audio_spectrum
+            get_audio_spectrum,
+            browser::browser_open_url,
+            browser::browser_navigate,
+            browser::browser_set_bounds,
+            browser::browser_set_visible,
+            browser::browser_apply_proxy,
+            browser::browser_close,
+            browser::browser_history_list,
+            browser::browser_history_clear,
+            tunnel::tunnel_status,
+            tunnel::tunnel_start,
+            tunnel::tunnel_stop,
+            tunnel::tunnel_emergency_stop,
+            tunnel::tunnel_routes_get,
+            tunnel::tunnel_routes_set,
+            tunnel::tunnel_logs_list,
+            tunnel::tunnel_logs_clear,
+            tunnel::remote_mcp_config_get,
+            tunnel::remote_mcp_config_set,
+            tunnel::remote_mcp_status,
+            tunnel::remote_mcp_start,
+            tunnel::remote_mcp_stop,
+            tunnel::remote_mcp_tokens_list,
+            tunnel::remote_mcp_token_create,
+            tunnel::remote_mcp_token_revoke,
+            tunnel::remote_mcp_token_rotate
         ])
         .run(tauri::generate_context!())
         .expect("error while running UC desktop application");
