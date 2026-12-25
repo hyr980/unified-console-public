@@ -917,3 +917,231 @@ export interface BrowserHistoryEntry {
   title: string;
   visitedAt: number | string;
 }
+
+// ── 数据库管理与库内历史快照 ──────────────────────────────────────────────────
+
+export interface DbTableMetric {
+  name: string;
+  rows: number;
+}
+
+export interface ManagedDbMetric {
+  id: string;
+  label: string;
+  group: 'core' | 'memo' | 'emotion' | string;
+  relPath: string;
+  exists: boolean;
+  sizeBytes?: number;
+  walBytes?: number;
+  shmBytes?: number;
+  totalDiskBytes?: number;
+  pageSize?: number;
+  pageCount?: number;
+  freelistCount?: number;
+  reclaimableBytes?: number;
+  journalMode?: string;
+  tableCount?: number;
+  totalRows?: number;
+  tables?: DbTableMetric[];
+  error?: string;
+}
+
+export interface LegacyResidualItem {
+  kind: string;
+  relPath: string;
+  isDir: boolean;
+  bytes: number;
+  fileCount: number;
+}
+
+export interface DbOverviewResponse {
+  ok: boolean;
+  generatedAt: number;
+  dataRoot: string;
+  summary: {
+    dbCount: number;
+    totalDbBytes: number;
+    totalWalBytes: number;
+    totalReclaimableBytes: number;
+    logsBytes: number;
+    logsFiles: number;
+    snapshotsCount: number;
+    snapshotsBytes: number;
+    residualsCount: number;
+    residualsBytes: number;
+    exportsFiles: number;
+    exportsBytes: number;
+    legacyEmoRowsInMem: number;
+    itemHistoryRows: number;
+  };
+  databases: ManagedDbMetric[];
+  storage: {
+    logs: {
+      relPath: string;
+      fileCount: number;
+      bytes: number;
+      oldestDate: string | null;
+      newestDate: string | null;
+    };
+    snapshots: {
+      relPath: string;
+      count: number;
+      bytes: number;
+    };
+    exports: {
+      relPath: string;
+      fileCount: number;
+      bytes: number;
+    };
+    legacyResiduals: LegacyResidualItem[];
+  };
+}
+
+export type DbMaintenanceAction = 'integrity' | 'checkpoint' | 'vacuum' | 'analyze';
+
+export interface DbMaintenanceResultItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  elapsedMs: number;
+  beforeBytes?: number;
+  afterBytes?: number;
+  freedBytes?: number;
+  detail?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface DbMaintenanceResponse {
+  ok: boolean;
+  action: DbMaintenanceAction;
+  elapsedMs: number;
+  results: DbMaintenanceResultItem[];
+  error?: string;
+}
+
+export interface DbSnapshotFileEntry {
+  dbId: string;
+  label: string;
+  group: string;
+  fileName: string;
+  relTarget: string;
+  bytes: number;
+  sha256: string;
+}
+
+export interface DbSnapshotManifest {
+  id: string;
+  createdAt: number;
+  reason: string;
+  label: string;
+  scope: string;
+  totalBytes: number;
+  files: DbSnapshotFileEntry[];
+}
+
+export interface DbSnapshotsResponse {
+  ok: boolean;
+  count: number;
+  totalBytes: number;
+  snapshots: DbSnapshotManifest[];
+}
+
+export interface DbCleanupPayload {
+  dryRun: boolean;
+  snapshotBefore?: boolean;
+  vacuumAfter?: boolean;
+  toolCalls?: {
+    keepDays?: number;
+    keepMaxRows?: number;
+  };
+  eventsKeepDays?: number;
+  auditKeepDays?: number;
+  purgeLegacyEmoInMem?: boolean;
+  logsKeepDays?: number;
+  purgeLegacyResiduals?: boolean;
+}
+
+export interface DbCleanupPlanItem {
+  key: string;
+  label: string;
+  rows?: number;
+  files?: number;
+  bytes: number;
+}
+
+export interface DbCleanupResponse {
+  ok: boolean;
+  dryRun: boolean;
+  estimatedRows?: number;
+  estimatedFileBytes?: number;
+  preSnapshotId?: string | null;
+  deletedRows?: number;
+  deletedFiles?: number;
+  freedFileBytes?: number;
+  dbFreedBytes?: number;
+  items: DbCleanupPlanItem[];
+  error?: string;
+}
+
+export interface ItemHistoryRelatedRef {
+  id: number;
+  version?: number;
+  title?: string;
+}
+
+export interface ItemHistoryEntry {
+  historyId: number;
+  itemId: number;
+  version: number;
+  action: string;
+  actor: string;
+  reason: string;
+  title: string;
+  summary: string;
+  body: string;
+  category: string;
+  status: string;
+  aliases?: string;
+  keywords?: string;
+  tier: string;
+  relatedIds: ItemHistoryRelatedRef[];
+  bodySha256: string;
+  archivedAt: number;
+  currentVersion?: number | null;
+  currentTitle?: string | null;
+  currentStatus?: string | null;
+}
+
+export interface ItemHistoryListResponse {
+  ok: boolean;
+  itemId: number;
+  current: {
+    id: number;
+    version: number;
+    title: string;
+    summary: string;
+    body: string;
+    category: string;
+    status: string;
+    tier: string;
+  } | null;
+  count: number;
+  versions: ItemHistoryEntry[];
+}
+
+export interface RecentHistoryResponse {
+  ok: boolean;
+  count: number;
+  items: ItemHistoryEntry[];
+}
+
+export interface ItemHistoryRestoreResponse {
+  ok: boolean;
+  itemId?: number;
+  restoredFromHistoryId?: number;
+  restoredFromVersion?: number;
+  newVersion?: number;
+  revivedSources?: number[];
+  error?: string;
+  code?: string;
+}

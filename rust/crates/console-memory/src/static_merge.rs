@@ -311,6 +311,29 @@ pub fn execute(db: &mut Connection, actor: &str, request: &Value, now:i64) -> Re
             "wouldReduceActive":sources.len(),"vectorRefresh":vector_refresh}));
     }
     let note_ids=sources.iter().map(|r|format!("#{}v{}",r.id,r.version)).collect::<Vec<_>>().join(",");
+    let related_sources_json = json!(
+        sources.iter().map(|r| json!({ "id": r.id, "version": r.version, "title": r.title })).collect::<Vec<_>>()
+    ).to_string();
+    crate::item_history::record_snapshot(
+        &tx,
+        &crate::item_history::HistorySnapshot {
+            item_id: target.id,
+            version: target.version,
+            action: "static-merge",
+            actor,
+            reason: &format!("合并来源 {note_ids} 前留存；{}", req.reason),
+            title: &target.title,
+            summary: &target.summary,
+            body: &target.body,
+            category: &target.category,
+            status: &target.status,
+            aliases: &target.aliases,
+            keywords: &target.keywords,
+            tier: &target.tier,
+            related_ids_json: &related_sources_json,
+            archived_at: now,
+        },
+    )?;
     let head:String=req.body.chars().take(60).collect();
     let n=tx.execute(
         "UPDATE items SET title=?,body=?,summary=?,summary_head=?,aliases=?,keywords=?,version=version+1
@@ -323,7 +346,28 @@ pub fn execute(db: &mut Connection, actor: &str, request: &Value, now:i64) -> Re
     write_audit(&tx,now,actor,&target,target.id,&req.body,&req.summary,
         &["title","body","summary","summary_head","aliases","keywords","version"],
         &format!("原版本 v{}（{}）；来源 {note_ids}；{}",target.version,target.title,req.reason))?;
+    let related_target_json = json!([{ "id": target.id, "version": target.version, "title": target.title }]).to_string();
     for s in &sources {
+        crate::item_history::record_snapshot(
+            &tx,
+            &crate::item_history::HistorySnapshot {
+                item_id: s.id,
+                version: s.version,
+                action: "static-merge-source",
+                actor,
+                reason: &format!("并入 #{}v{} 前留存；{}", target.id, target.version + 1, req.reason),
+                title: &s.title,
+                summary: &s.summary,
+                body: &s.body,
+                category: &s.category,
+                status: &s.status,
+                aliases: &s.aliases,
+                keywords: &s.keywords,
+                tier: &s.tier,
+                related_ids_json: &related_target_json,
+                archived_at: now,
+            },
+        )?;
         let n=tx.execute("UPDATE items SET status='superseded',version=version+1 WHERE id=? AND version=? AND status='active'",
             params![s.id,s.version])?;
         if n!=1 {return Err(MergeError::new("stale","来源已变化，未提交"));}

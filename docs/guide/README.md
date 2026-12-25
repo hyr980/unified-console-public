@@ -1,10 +1,239 @@
-# 用户指南
+# 统一控制台（UC）完整使用手册
 
-首次安装 UC，不需要先读内部架构与测试记录。
+> 本文整合了 UC 面向普通用户与宿主插件作者的全部常用说明：**安装上手、接入 Agent、开发新宿主插件、办公室协作、记忆库与后台维护、数据库管理与版本回滚、Git / 浏览器 / 公网隧道 / 用量、可选模型、源码部署与常见问题**。平时只需看这一份文档即可。
 
-1. [快速开始](quick-start.md)：安装、更新、第一次协作。
-2. [接入 Agent](hosts.md)：选宿主、接工具、绑定会话。
-3. [记忆库](memory.md)：记忆分层、交接、维护与情景。
-4. [常见问题](faq.md)：模型、连接、数据与迁移。
+## 目录
 
-高级使用： [源码部署](advanced/deploy.md) · [模型配置](advanced/models.md) · [网页版 Gemini 与公网隧道](advanced/web-gemini-and-tunnel.md) · [远程通知](advanced/remote-member-wake.md) · [B 站私信](advanced/B站私信.md) · [隔离与迁移](advanced/rust-integration.md)。
+1. [一、快速上手](#一快速上手)
+2. [二、接入 Agent 与宿主](#二接入-agent-与宿主)
+3. [三、自己写一个新宿主插件](#三自己写一个新宿主插件)
+4. [四、办公室与日常协作](#四办公室与日常协作)
+5. [五、记忆库与后台维护](#五记忆库与后台维护)
+6. [六、数据库管理与版本回滚](#六数据库管理与版本回滚)
+7. [七、Git、内嵌浏览器、公网隧道与用量](#七git内嵌浏览器公网隧道与用量)
+8. [八、可选向量模型与本地数据布局](#八可选向量模型与本地数据布局)
+9. [九、源码部署、隔离联调与迁移](#九源码部署隔离联调与迁移)
+10. [十、常见问题与排障](#十常见问题与排障)
+11. [附录：专题长文档与技术文档索引](#附录专题长文档与技术文档索引)
+
+---
+
+## 一、快速上手
+
+### 1. 安装与首次启动
+1. 在 [GitHub Releases](https://github.com/hyr980/unified-console-public/releases/latest) 下载 Windows 安装包并安装。
+2. 启动 `UC.exe`，首次运行会自动打开「快速开始」三步引导（准备可选向量模型、接入宿主 MCP、按需配置媒体组件）。不装模型也能直接打开办公室、基础记忆检索、交接和 Git。
+3. 之后随时可在 **设置 → 常规与外观 → 快速开始引导** 重新打开引导。
+
+### 2. 第一次协作验证
+1. 给两位成员接入同一个 UC 实例（同一套端口与数据根），确保成员 ID 不同。
+2. 让成员 A 在办公室发一条定向消息，成员 B 主动读取；收到一致内容即说明基本通信打通。
+3. 若需要「收到消息自动叫醒指定会话」，再按下一节安装对应宿主适配器并在成员卡绑定真实会话。开发者也可使用[隔离测试办公室教程](advanced/第一次协作.md)，不接触日常实例。
+
+### 3. 更新与数据保护
+- 安装版有更新时，左下设置旁会提示更新入口；更新前建议先在 **记忆库 → 数据库 → 在线快照** 留一份备份，不要手工覆盖正在运行的后端二进制。
+- 源码版与安装版**不要共用同一份运行数据目录**。
+
+---
+
+## 二、接入 Agent 与宿主
+
+**先接 MCP 工具，再决定是否要自动唤醒。** 基本 stdio MCP 连接即可主动查记忆、写交接、读写办公室消息；自动发现会话列表与反向叫醒需要对应宿主适配器。
+
+| 宿主 | 接入方式 |
+| --- | --- |
+| **Codex（桌面端 / CLI）** | [安装与配置](../../host/codex/README.md) |
+| **Antigravity** | [安装与配置](../../host/antigravity/README.md) |
+| **DeepSeek Harness** | [安装与配置](../../host/plugin/README.md) |
+| **Cursor、Claude Code 等支持 stdio MCP 的宿主** | [通用 MCP 配置模板](host-templates/README.md) |
+| **网页版 Gemini / 云端远程 MCP（免装 Tailscale）** | 见本文 [公网隧道与网页版 Gemini](#3-内置公网隧道与网页版-gemini-远程-mcp) 及[专题详解](advanced/web-gemini-and-tunnel.md) |
+| **远程成员邮件唤醒** | [邮件唤醒逐步配置](advanced/remote-member-wake.md) |
+
+接入后按顺序核对三步：**能查到同一实例和成员身份（`console_status` / `console_whoami`）→ 能读办公室消息 →（如装了适配器）能选会话绑定并收到唤醒**。
+
+- 原话采集默认关闭，须用户明确授权后启用。
+- 不要把控制面、办公室、记忆库的本机内部端口或内部凭条暴露到公网。
+
+---
+
+## 三、自己写一个新宿主插件
+
+想让其他任意 AI 宿主接入 UC，不需要一次性写全，可以按 **L1 → L2 → L3** 分档实现（完整字段定义见[插件接入契约](../design/host-plugin/接入契约.md)与[验收清单](../design/host-plugin/验收清单.md)）。
+
+### 1. 分三档接入
+
+- **L1（零代码，stdio MCP 即刻可用）**
+  1. 让宿主通过 stdio 启动 `console-mcp.exe`（stdout 仅输出 JSON-RPC 2.0，日志走 stderr，不依赖 Node.js）。
+  2. 设置稳定的环境变量 `CONSOLE_AGENT_ID`（小写字母开头，仅含 `[a-z0-9_-]`，≤48 位，如 `cursor-main`、`claude-work`）。
+  3. **自动拉起与租约**：`console-mcp.exe` 启动后自动探测控制面 `:19395`，未启动时自动 detached 拉起 `console-supervisor.exe` 并续租 `kind: "host"`；所有宿主与 `UC.exe` 关闭后，控制面在宽限期（默认 45s）后自动停服。
+  4. **工具瘦目录**：`tools/list` 默认仅返回普通工作区常驻工具的完整 schema，其余工具通过 `console_tools({ name })` 按需查询（不传 `name` 列出全部工具名），不依赖宿主侧懒加载插件。
+
+- **L2（登记会话与工作区，支持在 UC 成员卡下拉选会话）**
+  - 控制面（默认 `:19395`）核心接口：
+    - `POST /agents`：登记 `id`、昵称、可选 `hostName` 与回调 `host`（登记不自动绑定）。
+    - `POST /sessions`：上报 `agentId`、真实 `sessionId`、`workspace`（切窗口不抢绑）。
+    - `GET /bindings`、`POST /bindings`、`DELETE /bindings`：读写绑定（`office` / `maintenance` 独立），改绑带 `expectedVersion` 防并发覆盖。
+  - 提供工作区与未归档会话列表（供 UC 绑定弹窗展示）：本机暴露 `GET /console/workspaces`，或主动 `POST /agents/:id/workspaces`（过滤子代理和已归档会话，时间戳为 Unix 毫秒，按最近活动倒序）。
+
+- **L3（反向唤醒、首轮注入、被动召回与用量上报）**
+  - **反向唤醒**：本机监听回调端口实现 `POST /console/wake`（兼容旧路径 `/dsh-office/wake`）：
+    1. 核对 `memberId` 与当前绑定 `sessionId` 是否一致，用 `eventId` 去重；
+    2. 调宿主官方/授权会话入口唤醒，**确认接收后才返回 HTTP 2xx + `{"ok":true}`**（只排队未确认不能报成功）；
+    3. 收到提醒后由 Agent 调 `office_call(tool="read_messages", args={limit: 10})` 核对 `seq` 读原文。
+  - **首轮注入**：`GET /inject`（带 `x-mem3-agent`），用返回的 `version` 作为下次 `since` 避免重复注入。
+  - **情绪与被动召回**：`POST /emotion2/round` 上报轮次；被动召回 `unifiedRecallEnabled` 默认关闭，开启后通过 `POST /recall/unified`（`touch=false`）追加召回并用 `/recall/unified/confirm` 控制冷却。
+  - **离线用量与上下文环**：离线只读宿主本地日志，向办公室 `POST /api/usage` 与 `POST /api/context` 上报脱敏汇总。
+
+### 2. 最小验收要点（只用隔离测试实例）
+- `console-mcp.exe` 能自拉起控制面，`console_whoami` 返回配置的 `CONSOLE_AGENT_ID`；
+- 成员改昵称后新写记忆按新昵称署名，作者 ID 不变、不改写旧条目；
+- 相同 `eventId` 发两次唤醒只触发一轮，改绑后旧会话不再收到唤醒；
+- 关闭所有宿主和 `UC.exe` 后，控制面在宽限期满后自动退出。
+
+---
+
+## 四、办公室与日常协作
+
+- **办公室消息**：支持定向发给指定成员或任务协作，所有消息先入账（带单调 `seq`）再通知对应宿主；可在成员卡查看在线状态、修改显示昵称、管理会话绑定与手动唤醒。
+- **任务与提醒**：支持指派、转派与关闭协作任务；未绑定自动唤醒的宿主可通过 `office_call(tool="read_messages")` 随时拉取最近消息。
+- **远程成员邮件唤醒**：支持通过本机配置的邮箱通知云端成员并回传状态，详细 OAuth 申请与配置步骤见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
+- **B 站私信自动交接（可选媒体服务）**：可在「媒体账号」按需启停 B 站后端，规则与边界见[B 站私信指南](advanced/B站私信.md)。
+
+---
+
+## 五、记忆库与后台维护
+
+### 1. 四层记忆结构
+
+| 层级 | 用途 |
+| --- | --- |
+| **永久层** | 长期规则、成员职责与做事习惯（每轮首屏必给，未经授权不自动改写） |
+| **竞争档** | 近期工作进展、踩坑经验和待整理记录（按热度自然沉降或回血） |
+| **静态层** | 长期有效、经过提炼沉淀的结构化知识（参与向量图谱与语义检索） |
+| **情景层** | 成员第一视角的共同经历与线索，按归属和可见范围隔离保存 |
+
+- **主动查找与被动召回**：成员随时可通过 `memory_search` / `memory_get` / `memory_call` 检索或续接本工作区交接；被动召回按宿主开关启用。
+- **向量图谱**：启用可选语义模型后，可在 **记忆库 → 向量图谱** 切换 2D / 3D 视图查看静态记忆聚类关系，双击节点阅读全文与版本历史；未装模型时仍可正常关键词检索。
+- **私有情景草稿**：成员可按需记录轻量草稿（不直接进正式召回），由指定维护者核对原话后整理转正。
+
+### 2. 后台维护（指定维护者）
+- 提炼（extract）、消化（digest）、做梦（dream）与静态整理（分类 / 合并）统一由**唯一指定维护者**执行，普通工作会话不领后台维护任务。
+- 本机管理员在 `<dataRoot>/maintenance-auth.json` 指定维护者 ID 与专用随机凭据后，维护者通过专用入口 `console-mcp --profile maint`（或远程网关 `mcp:maint` 作用域）走 `maint_status` → `maint_claim` → `maint_apply` 闭环；未到期不写入、不物理删除历史。
+- 详细协议与配置见[后台维护任务](../后台维护任务.md)及[记忆维护机制](../design/记忆维护机制.md)。
+
+---
+
+## 六、数据库管理与版本回滚
+
+入口：**记忆库 → 数据库**（单条记忆也可在阅读弹窗右上角点 **「版本历史」**）。
+
+UC 的所有记忆、交接、原话、永久备忘和情绪记录都以 SQLite 数据库存在 `<dataRoot>/memory/`。你可以在不关软件的前提下完成体检、热备、清理和单条回滚。
+
+### 1. 四个分区怎么用
+
+| 分区 | 干什么用 | 什么时候点它 |
+| --- | --- | --- |
+| **库表体检** | 看所有受管 `.db` 大小、WAL 缓存和各表行数排行 | 想知道什么占空间，或担心异常断电后库有没有坏 |
+| **在线快照** | 给整套数据库在线拍一份“存档”并校验恢复 | 大规模整理、升版前留后路；或需要整库回退 |
+| **清理与归档** | 按天数/条数裁剪高频流水、过期日志和旧残留 | 长期使用后磁盘占用变大，想安全瘦身 |
+| **版本历史** | 看单条记忆编辑或静态合并前的完整原文并复原 | 某条记忆改坏了，或静态合并后想一键撤销 |
+
+### 2. 按钮的大白话含义（都不会删你的记忆）
+- **体检**（`PRAGMA integrity_check`）：只读扫描数据库文件是否损坏，返回 `OK` 即健康。
+- **WAL 落盘**（`wal_checkpoint(TRUNCATE)`）：SQLite 平时先把新写入暂存在 `.db-wal` 缓存文件，点它等于把暂存账本合进主 `.db` 文件，立刻收拢体积。
+- **瘦身**（`VACUUM`）：删除旧记录后磁盘文件不会自动变小，点“瘦身”会在线重组碎片把空洞还给硬盘。
+
+> **多宿主自动发现**：列表里的 `memory/agents/*.db` 与 `memory/emotion/*.db` 按目录动态扫描，无论接入什么宿主或自定义什么合法 `agentId`，都会自动出现并纳入体检与快照。
+
+### 3. 三个常见操作步骤
+1. **想安全瘦身**：切到 **清理与归档** → 勾选要裁剪的流水项（`tool_calls` 工具调用明细、`events` 事件流水、`audit` 久远审计、`mem.db` 旧版 `emo2_*` 冗余表、`日志/YYYYMMDD.jsonl` 过期按天日志、历史 `.bak` / 空壳残留；**绝不删正式记忆、交接或永久层**）→ 保持「清理前自动快照」和「清理后自动 VACUUM」开启 → 先点 **试算预估** 确认行数和体积 → 点 **确认执行清理**。
+2. **改前留整库快照 / 恢复**：切到 **在线快照** → 选「核心库」或「全量（含情绪库）」→ 点 **立即创建快照**（基于 `VACUUM INTO` 在线热备，写入 `dataRoot/db-snapshots/` 并带 SHA-256 清单）。需要回退时点 **安全恢复**，系统会先校验全部文件 SHA-256 与完整性、自动先拍一份 `pre-restore` 兜底快照，再用 SQLite 在线备份 API 直接写回运行连接，无需重启且随时可反悔。
+3. **单条记忆或静态合并后悔药**：每次正文编辑或静态合并前，旧版完整原文会自动写入 `item_history`（每条最多自动保留 50 版）。在 **版本历史** 或阅读弹窗右上角点 **版本历史** 展开原文并点 **回滚到此版**；回滚本身也会先留档当前内容（可再撤销）。若回滚的是静态合并，打开 **「恢复源记忆」** 开关还能把被合并退役（`superseded`）的源条目一并恢复回 `active`。
+
+### 4. 权限与接口速查
+以下接口均挂在记忆服务（默认 `127.0.0.1:19391`），强制要求 `x-console-internal` 内部凭条（无合法凭条一律返回 `403`）：
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `GET /db/overview` | 受管库大小 / WAL / 各表行数、日志、快照、残留与历史统计 |
+| `POST /db/check` | 执行 `action`: `integrity` / `checkpoint` / `vacuum` / `analyze`（可选 `dbId`） |
+| `GET /db/snapshots` / `POST /db/snapshots` | 列出或在线创建一致性快照（`label`、`scope`: `core\|all`、`maxKeep`） |
+| `POST /db/snapshots/restore` / `delete` | 校验并在线恢复（必须传 `confirm: true`）或删除指定快照 |
+| `POST /db/cleanup` | 表级/日志/残留清理（默认 `dryRun: true` 仅试算，传 `false` 执行） |
+| `GET /db/history/recent` / `GET /items/:id/history` | 查询全库近期或单条记忆的历史快照列表 |
+| `POST /items/:id/history/restore` | 带乐观锁回滚单条记忆（支持 `restoreMergedSources`） |
+
+---
+
+## 七、Git、内嵌浏览器、公网隧道与用量
+
+### 1. 内置 Git 与 GitHub
+- 左侧 **Git** 板块提供本地仓库扫描、可视化提交图、分支切换/合并冲突处理、Diff 查看、暂存提交与推送；Windows 安装包内置最小 Git 与 `gh` 支持（登录 GitHub 后可看 PR / Issue / 远端提交图），写操作与推送均保留明确确认。详参[内置 Git 与 gh](../内置Git与gh.md)。
+
+### 2. 独立内嵌浏览器
+- 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/browser-webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）和原生前进/后退与真实地址栏同步；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
+
+### 3. 内置公网隧道与网页版 Gemini 远程 MCP
+- 左侧 **公网隧道** 内置独立用户态 `uc-tsnet`（无需预装系统 Tailscale），**默认冷启动关闭**，绝不暴露控制面/办公室/记忆库原生端口。
+- 支持两种接入方式：
+  - **自定义 HTTP MCP 转发**：在隧道规则里把 `/mcp` 转发到你自有的本机回环 HTTP MCP 服务（选 `OAuth 2.1` 或 `Bearer`）。
+  - **UC 标准远程 MCP 网关**（默认 `127.0.0.1:19399`）：支持 OAuth 2.1（批准时须输入本机 `<dataRoot>/remote-mcp/owner-consent.key` 审批码）、静态 Bearer 令牌，以及标准与维护工具集的严格客户端 Scope 隔离（`mcp:standard` vs `mcp:maint`，白名单默认拒绝）。
+- 逐步操作与网页版 Gemini 接管定时维护清单见[网页版 Gemini 与公网隧道指南](advanced/web-gemini-and-tunnel.md)。
+
+### 4. 用量统计与上下文环
+- 左侧 **用量** 展示各本地成员的离线累计 Token 与按天热力图；成员列表本地成员头像外圈显示实时上下文占比圆环（断读时变灰冻结，不造假值），远程成员不显示本地环。
+
+---
+
+## 八、可选向量模型与本地数据布局
+
+### 1. 模型目录与可选启用
+- 默认不装模型也能完整运行基础功能（关键词检索）。需要语义检索与向量图谱时，按目录优先级将模型放入程序根目录下的 `local/models/`（或 `%LOCALAPPDATA%\UnifiedConsole\models`，可用 `CONSOLE_MODELS_ROOT` 覆盖）。
+- **默认轻量中文模型**：[Xenova/bge-small-zh-v1.5](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/main) 的 `tokenizer.json` 与 `onnx/model_quantized.onnx` 放到 `local/models/bge-small-zh-v1.5/`，并备齐匹配 API 版本的 `onnxruntime.dll`。
+- **自定义模型与 DirectML GPU**：支持通过本机私有 `embedding-config.json` 切换模型（如 `bge-large-zh-v1.5`）与 DirectML 加速；**跨模型换索引不可直接普通 backfill**，须用 `--reindex-prepare` 生成暂存索引后原子切换。详细命令见[模型配置专题](advanced/models.md)。
+
+### 2. 本机数据布局与安全边界
+- 默认运行数据保存在 `<dataRoot>`（源码/便携版为 `local/data/`，孤立安装兜底 `%LOCALAPPDATA%\UnifiedConsole\data/`）：
+  - `memory/`：`mem.db`、`handover.db`、`transcript.db`、`user.db`、`agents/*.db`、`emotion/*.db`
+  - `db-snapshots/`：在线一致性快照目录（外接云备份脚本应排除此目录避免重复套娃）
+  - `control/`、`office/`、`desktop/`、`remote-mcp/`、`tsnet-state/`、`browser-webview/`、`日志/`
+- **严禁提交或公开**：`local/`、数据库文件、内部凭条 `internal.token`、`maintenance-auth.json`、`owner-consent.key`、`tsnet-state/`、`browser-webview/` 及模型权重。
+
+---
+
+## 九、源码部署、隔离联调与迁移
+
+1. **环境**：Rust stable + MSVC Build Tools + Windows SDK；桌面端需 Node.js 22.19+ 与 WebView2。
+2. **编译与测试**：
+   ```powershell
+   # 后端（需语义向量检索时追加 --features console-memory/onnx）
+   cargo build --locked --release --workspace --manifest-path rust/Cargo.toml
+   cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
+
+   # 桌面端（自动同步产物到仓库根 UC.exe）
+   npm --prefix desktop ci
+   npm run build:tauri
+   ```
+   > 单独用 `cargo build` 编桌面壳时务必带 `--features custom-protocol`，否则会走开发模式尝试连 `localhost:1420`。
+3. **隔离联调与旧版迁移**：开发调试必须使用独立端口与临时 `CONSOLE_DATA_ROOT`，不要指向日用库；旧版升级前先建快照再切换，详见[Windows 部署](advanced/deploy.md)与[隔离与迁移回退](advanced/rust-integration.md)。
+
+---
+
+## 十、常见问题与排障
+
+| 问题 | 处理方式 |
+| --- | --- |
+| **不装模型能用吗？** | 能。办公室、基础记忆检索、交接、Git、数据库管理均不依赖模型；装模型后再开启语义检索与向量图谱。 |
+| **MCP 接上了却叫不醒 Agent？** | 普通 stdio MCP 只提供主动工具；自动唤醒需要安装对应宿主适配器、绑定当前真实会话，并实测一次定向消息。 |
+| **找不到成员或会话？** | 核对控制面端口、实例 ID（`console_status`）和 `CONSOLE_DATA_ROOT` 是否指向同一实例；不同实例消息不互通。 |
+| **单编 `UC.exe` 后打开界面提示拒绝连接？** | 缺少 `--features custom-protocol` 导致没打入前端静态资源，改用 `npm run build:tauri` 或补上该特性重编即可。 |
+| **公网隧道返回 502 / 401？** | `502` 检查转发目标本机服务是否已启动及端口是否正确；未授权 `401` 属正常安全门禁，需完成 OAuth 或带有效令牌。 |
+| **旧版迁移或换电脑怎么办？** | 在 **记忆库 → 数据库 → 在线快照** 留一份完整热备，新旧实例隔离验证后再切换。 |
+
+---
+
+## 附录：专题长文档与技术文档索引
+
+- **进阶配置专题**：[Windows 源码部署](advanced/deploy.md) · [交给 Agent 一键部署](advanced/agent-deploy.md) · [可选模型与 DirectML 迁移](advanced/models.md) · [网页版 Gemini 与公网隧道](advanced/web-gemini-and-tunnel.md) · [远程成员邮件唤醒](advanced/remote-member-wake.md) · [B 站私信自动交接](advanced/B站私信.md) · [隔离联调与迁移回退](advanced/rust-integration.md) · [隔离测试第一次协作](advanced/第一次协作.md)
+- **宿主插件标准包**：[接入契约](../design/host-plugin/接入契约.md) · [新宿主接入指南](../design/host-plugin/新宿主接入指南.md) · [验收清单](../design/host-plugin/验收清单.md) · [通用 MCP 模板](host-templates/README.md)
+- **维护与设计文档**：[后台维护任务](../后台维护任务.md) · [记忆维护机制](../design/记忆维护机制.md) · [内置 Git 与 gh](../内置Git与gh.md) · [技术文档总索引](../design/README.md)

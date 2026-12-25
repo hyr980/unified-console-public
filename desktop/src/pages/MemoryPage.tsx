@@ -11,6 +11,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
   Paperclip,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Sparkles,
@@ -19,11 +20,13 @@ import {
 import {
   fetchEpisodicItems,
   fetchEventAnchors,
+  fetchItemHistory,
   fetchMemoryItemDetail,
   fetchHandoverItems,
   fetchPoolItems,
   fetchUnifiedRecallStatus,
   fetchRecallHostSettings,
+  restoreItemHistory,
   saveRecallHostSetting,
   openExternalPath,
   requestBackend,
@@ -36,6 +39,7 @@ import type {
   GraphMemoryEdge,
   GraphMemoryNode,
   HandoverItem,
+  ItemHistoryEntry,
   MemoryRuntimeMetrics,
   OfficeMember,
   PermanentMemo,
@@ -43,6 +47,7 @@ import type {
   PoolMemoryItem,
   UnifiedRecallStatus,
 } from '../api/types';
+import { DatabaseManagerPanel } from '../components/DatabaseManagerPanel';
 import { SidebarMemberList } from '../components/SidebarMemberList';
 import { VectorGraphView } from '../components/VectorGraphView';
 
@@ -189,7 +194,7 @@ export function MemoryPage({
   onUpdateRuntimeMetrics,
   onNotify,
 }: MemoryPageProps) {
-  const [subView, setSubView] = useState<'graph' | 'pool' | 'handover' | 'episodic'>('graph');
+  const [subView, setSubView] = useState<'graph' | 'pool' | 'handover' | 'episodic' | 'database'>('graph');
   const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
   const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
   const [eventAnchors, setEventAnchors] = useState<EventAnchorItem[]>([]);
@@ -204,7 +209,7 @@ export function MemoryPage({
   // Refresh only the visible list, not the graph projection. Do not replace
   // previous results on a temporary outage or after leaving the tab.
   useEffect(() => {
-    if (subView === 'graph') return;
+    if (subView === 'graph' || subView === 'database') return;
     let cancelled = false;
     let inFlight = false;
     const refresh = async () => {
@@ -359,6 +364,65 @@ export function MemoryPage({
   const maintPresence = usePresence(maintOpen, 180);
   const [activeReaderNode, setActiveReaderNode] = useState<GraphMemoryNode | null>(null);
   const readerPresence = usePresence(activeReaderNode, 175);
+  const [readerHistoryOpen, setReaderHistoryOpen] = useState(false);
+  const [readerHistoryLoading, setReaderHistoryLoading] = useState(false);
+  const [readerHistoryError, setReaderHistoryError] = useState<string | null>(null);
+  const [readerHistoryVersions, setReaderHistoryVersions] = useState<ItemHistoryEntry[]>([]);
+  const [readerHistoryCurrentVer, setReaderHistoryCurrentVer] = useState<number | null>(null);
+  const [readerHistoryExpandedId, setReaderHistoryExpandedId] = useState<number | null>(null);
+  const [readerRestoringId, setReaderRestoringId] = useState<number | null>(null);
+
+  useEffect(() => {
+    setReaderHistoryOpen(false);
+    setReaderHistoryVersions([]);
+    setReaderHistoryError(null);
+    setReaderHistoryCurrentVer(null);
+    setReaderHistoryExpandedId(null);
+  }, [activeReaderNode?.id]);
+
+  async function loadReaderItemHistory(itemId: number) {
+    setReaderHistoryLoading(true);
+    setReaderHistoryError(null);
+    const domain = itemId >= 1_000_000 ? 'handover' : 'memory';
+    const res = await fetchItemHistory(itemId, domain, 30);
+    setReaderHistoryLoading(false);
+    if (res.ok && res.data?.ok) {
+      setReaderHistoryVersions(res.data.versions ?? []);
+      setReaderHistoryCurrentVer(res.data.current?.version ?? null);
+    } else {
+      setReaderHistoryError(res.error || '历史版本加载失败');
+    }
+  }
+
+  async function handleRestoreReaderHistory(entry: ItemHistoryEntry, restoreMergedSources: boolean) {
+    setReaderRestoringId(entry.historyId);
+    try {
+      const domain = entry.itemId >= 1_000_000 ? 'handover' : 'memory';
+      const res = await restoreItemHistory(entry.itemId, {
+        historyId: entry.historyId,
+        expectedVersion: readerHistoryCurrentVer ?? undefined,
+        restoreMergedSources,
+        domain,
+        reason: `从记忆阅读弹窗回滚至历史快照 #${entry.historyId} (v${entry.version})`,
+      });
+      if (res.ok && res.data?.ok) {
+        const revived = res.data.revivedSources?.length ?? 0;
+        onNotify(
+          `#${entry.itemId} 已恢复至旧 v${entry.version} 内容（现 v${res.data.newVersion}${revived > 0 ? `，同时恢复 ${revived} 条源记忆` : ''}）`,
+        );
+        setActiveReaderNode((prev) =>
+          prev && prev.id === entry.itemId
+            ? { ...prev, title: entry.title, markdown: entry.body, category: entry.category || prev.category }
+            : prev,
+        );
+        await loadReaderItemHistory(entry.itemId);
+      } else {
+        onNotify(`回滚失败：${res.error || res.data?.error || '版本可能已变化'}`);
+      }
+    } finally {
+      setReaderRestoringId(null);
+    }
+  }
 
   // 维护任务列表：真实数据来自 GET /tasks，不再有硬编码演示记录。
   const [maintTasks, setMaintTasks] = useState<MaintTask[]>([]);
@@ -715,11 +779,13 @@ export function MemoryPage({
                 subView === 'graph'
                   ? '0%'
                   : subView === 'pool'
-                    ? '25%'
+                    ? '20%'
                     : subView === 'handover'
-                      ? '50%'
-                      : '75%',
-              width: '25%',
+                      ? '40%'
+                      : subView === 'episodic'
+                        ? '60%'
+                        : '80%',
+              width: '20%',
               borderRadius: 'var(--radius-pill)',
               background: 'var(--surface-chip-active)',
               boxShadow: 'inset 0 1px 0 var(--specular-top)',
@@ -732,7 +798,7 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'graph'}
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('graph')}
           >
             向量图谱
@@ -742,7 +808,7 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'pool'}
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('pool')}
           >
             竞争档
@@ -752,7 +818,7 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'handover'}
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('handover')}
           >
             交接
@@ -762,10 +828,20 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'episodic'}
             className="segmented-btn composer-chip"
-            style={{ width: 82, position: 'relative', zIndex: 'var(--z-content)', color: subView === 'episodic' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'episodic' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
             onClick={() => setSubView('episodic')}
           >
             情景
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={subView === 'database'}
+            className="segmented-btn composer-chip"
+            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'database' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            onClick={() => setSubView('database')}
+          >
+            数据库
           </button>
         </div>
 
@@ -2262,6 +2338,14 @@ export function MemoryPage({
         </main>
       )}
 
+      {subView === 'database' && (
+        <DatabaseManagerPanel
+          navCollapsed={navCollapsed}
+          permOpen={permOpen}
+          onNotify={onNotify}
+        />
+      )}
+
       {/* Right Collapsible Permanent-Layer Island with Smooth Accordion Drawers */}
       {!permOpen ? (
         <button
@@ -2589,9 +2673,26 @@ export function MemoryPage({
                   {readerPresence.value.date ? ` · ${readerPresence.value.date}` : ''}
                 </div>
               </div>
-              <button type="button" className="icon-btn" aria-label="关闭阅读弹窗" onClick={() => setActiveReaderNode(null)}>
-                <X size={16} />
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="ghost-btn composer-chip"
+                  style={{ fontSize: 12, padding: '4px 10px' }}
+                  onClick={() => {
+                    const next = !readerHistoryOpen;
+                    setReaderHistoryOpen(next);
+                    if (next && readerPresence.value) {
+                      void loadReaderItemHistory(readerPresence.value.id);
+                    }
+                  }}
+                >
+                  <History size={13} />
+                  {readerHistoryOpen ? '返回正文' : '版本历史'}
+                </button>
+                <button type="button" className="icon-btn" aria-label="关闭阅读弹窗" onClick={() => setActiveReaderNode(null)}>
+                  <X size={16} />
+                </button>
+              </div>
             </div>
 
             {/* Conditional Attachment Strip: ONLY rendered when attachments exist; completely omitted when empty */}
@@ -2614,19 +2715,113 @@ export function MemoryPage({
 
             <div className="hairline" />
 
-            <div
-              className="bubble-selectable"
-              style={{
-                padding: '18px 22px 24px',
-                overflowY: 'auto',
-                whiteSpace: 'pre-wrap',
-                lineHeight: 1.75,
-                fontSize: 14,
-                color: 'var(--text-primary)',
-              }}
-            >
-              {readerPresence.value.markdown}
-            </div>
+            {readerHistoryOpen ? (
+              <div style={{ padding: '16px 22px 22px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {readerHistoryLoading && (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读取该条目的库内版本历史…</div>
+                )}
+                {!readerHistoryLoading && readerHistoryError && (
+                  <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{readerHistoryError}</div>
+                )}
+                {!readerHistoryLoading && !readerHistoryError && readerHistoryVersions.length === 0 && (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                    暂无历史版本（当前 v{readerHistoryCurrentVer ?? 1}）
+                  </div>
+                )}
+                {!readerHistoryLoading &&
+                  !readerHistoryError &&
+                  readerHistoryVersions.map((ver) => {
+                    const expanded = readerHistoryExpandedId === ver.historyId;
+                    const isStaticMerge = ver.action === 'static-merge';
+                    return (
+                      <div
+                        key={ver.historyId}
+                        style={{
+                          padding: 0,
+                          borderRadius: 'var(--radius-control)',
+                          background: 'var(--surface-subtle)',
+                          border: `1px solid ${expanded ? 'var(--border-strong)' : 'var(--hairline)'}`,
+                          overflow: 'hidden',
+                          transition: 'border-color 0.18s ease',
+                        }}
+                      >
+                        <div style={{ padding: '10px 13px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <div>
+                            <div className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                              v{ver.version} · {ver.action} · {ver.actor || 'system'}
+                            </div>
+                            <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                              {formatMaintTime(ver.archivedAt)}
+                              {ver.reason ? ` · ${ver.reason}` : ''}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              style={{ fontSize: 11.5, padding: '4px 9px' }}
+                              onClick={() => setReaderHistoryExpandedId(expanded ? null : ver.historyId)}
+                            >
+                              {expanded ? '收起原文' : '预览原文'}
+                            </button>
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              style={{ fontSize: 11.5, padding: '4px 9px' }}
+                              disabled={readerRestoringId !== null}
+                              onClick={() => void handleRestoreReaderHistory(ver, isStaticMerge)}
+                            >
+                              <RotateCcw size={11} />
+                              {readerRestoringId === ver.historyId
+                                ? '恢复中…'
+                                : isStaticMerge && ver.relatedIds.length > 0
+                                  ? `回滚并恢复 ${ver.relatedIds.length} 条源记忆`
+                                  : '恢复此版'}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="accordion-grid" data-open={expanded}>
+                          <div className="accordion-inner">
+                            <div style={{ padding: '0 13px 12px' }}>
+                              <pre
+                                className="bubble-selectable mono"
+                                style={{
+                                  margin: 0,
+                                  padding: 11,
+                                  borderRadius: 'var(--radius-sm)',
+                                  background: 'var(--bg-terminal)',
+                                  border: '1px solid var(--hairline)',
+                                  fontSize: 12,
+                                  lineHeight: 1.65,
+                                  whiteSpace: 'pre-wrap',
+                                  maxHeight: 240,
+                                  overflowY: 'auto',
+                                }}
+                              >
+                                {ver.body || '(空正文)'}
+                              </pre>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            ) : (
+              <div
+                className="bubble-selectable"
+                style={{
+                  padding: '18px 22px 24px',
+                  overflowY: 'auto',
+                  whiteSpace: 'pre-wrap',
+                  lineHeight: 1.75,
+                  fontSize: 14,
+                  color: 'var(--text-primary)',
+                }}
+              >
+                {readerPresence.value.markdown}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -328,6 +328,29 @@ CREATE TABLE IF NOT EXISTS episodic_vectors (
 CREATE INDEX IF NOT EXISTS idx_event_anchors_status_active ON event_anchors(status, last_active_at);
 CREATE INDEX IF NOT EXISTS idx_event_links_target ON event_links(target_kind, target_id);
 CREATE INDEX IF NOT EXISTS idx_episodic_items_owner_status ON episodic_items(owner_agent_id, status);
+
+-- 5. 条目版本历史快照表（静态记忆合并 / 编辑 / 回滚前自动落盘完整原文，支持库内追溯与一键还原）
+CREATE TABLE IF NOT EXISTS item_history (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id          INTEGER NOT NULL,
+  version          INTEGER NOT NULL,
+  action           TEXT NOT NULL,
+  actor            TEXT NOT NULL DEFAULT '',
+  reason           TEXT NOT NULL DEFAULT '',
+  title            TEXT NOT NULL,
+  summary          TEXT NOT NULL DEFAULT '',
+  body             TEXT NOT NULL DEFAULT '',
+  category         TEXT NOT NULL DEFAULT '',
+  status           TEXT NOT NULL DEFAULT 'active',
+  aliases          TEXT NOT NULL DEFAULT '[]',
+  keywords         TEXT NOT NULL DEFAULT '[]',
+  tier             TEXT NOT NULL DEFAULT 'dynamic',
+  related_ids_json TEXT NOT NULL DEFAULT '[]',
+  body_sha256      TEXT NOT NULL DEFAULT '',
+  archived_at      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_item_history_item ON item_history(item_id, archived_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_item_history_recent ON item_history(archived_at DESC, id DESC);
 "#;
 
 pub const HANDOVER_ID_FLOOR: i64 = 1_000_000;
@@ -569,6 +592,14 @@ impl MemoryPaths {
 
     pub fn transcript_db(&self) -> PathBuf {
         self.memory_dir.join("transcript.db")
+    }
+
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_root.join("db-snapshots")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_root.join("日志")
     }
 }
 

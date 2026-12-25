@@ -1,6 +1,13 @@
 import type {
   AgentWorkspaceGroup,
   AppSettings,
+  DbCleanupPayload,
+  DbCleanupResponse,
+  DbMaintenanceAction,
+  DbMaintenanceResponse,
+  DbOverviewResponse,
+  DbSnapshotManifest,
+  DbSnapshotsResponse,
   DotWakeSettings,
   EpisodicItem,
   EventAnchorItem,
@@ -38,6 +45,8 @@ import type {
   GraphMemoryEdge,
   GraphMemoryNode,
   HandoverItem,
+  ItemHistoryListResponse,
+  ItemHistoryRestoreResponse,
   LogEntry,
   MediaState,
   MemberProfileMap,
@@ -50,6 +59,7 @@ import type {
   PermanentMemo,
   PoolKind,
   PoolMemoryItem,
+  RecentHistoryResponse,
   ServiceId,
   ServiceStatusItem,
   UnifiedRecallConfig,
@@ -4260,3 +4270,127 @@ export const INITIAL_SETTINGS: AppSettings = {
     proxy: '',
   },
 };
+
+// ── 数据库管理与库内历史快照 API ─────────────────────────────────────────────
+
+export async function fetchDbOverview(): Promise<ProxyResponse<DbOverviewResponse>> {
+  return requestBackend<DbOverviewResponse>('memory', '/db/overview', {
+    withInternalToken: true,
+    timeoutMs: 15000,
+  });
+}
+
+export async function runDbMaintenance(
+  action: DbMaintenanceAction,
+  dbId?: string,
+): Promise<ProxyResponse<DbMaintenanceResponse>> {
+  return requestBackend<DbMaintenanceResponse>('memory', '/db/check', {
+    method: 'POST',
+    body: dbId ? { action, dbId } : { action },
+    withInternalToken: true,
+    timeoutMs: 60000,
+  });
+}
+
+export async function fetchDbSnapshots(): Promise<ProxyResponse<DbSnapshotsResponse>> {
+  return requestBackend<DbSnapshotsResponse>('memory', '/db/snapshots', {
+    withInternalToken: true,
+    timeoutMs: 10000,
+  });
+}
+
+export async function createDbSnapshot(opts: {
+  label?: string;
+  scope?: 'core' | 'all';
+  maxKeep?: number;
+}): Promise<ProxyResponse<{ ok: boolean; snapshot?: DbSnapshotManifest; prunedSnapshotIds?: string[]; error?: string }>> {
+  return requestBackend('memory', '/db/snapshots', {
+    method: 'POST',
+    body: {
+      reason: 'manual',
+      label: opts.label ?? '',
+      scope: opts.scope ?? 'core',
+      ...(opts.maxKeep && opts.maxKeep >= 1 ? { maxKeep: opts.maxKeep } : {}),
+    },
+    withInternalToken: true,
+    timeoutMs: 60000,
+  });
+}
+
+export async function restoreDbSnapshot(
+  snapshotId: string,
+  dbs?: string[],
+): Promise<ProxyResponse<{ ok: boolean; snapshotId?: string; preRestoreSnapshotId?: string; restoredDbs?: string[]; error?: string }>> {
+  return requestBackend('memory', '/db/snapshots/restore', {
+    method: 'POST',
+    body: {
+      snapshotId,
+      confirm: true,
+      ...(dbs && dbs.length > 0 ? { dbs } : {}),
+    },
+    withInternalToken: true,
+    timeoutMs: 60000,
+  });
+}
+
+export async function deleteDbSnapshot(
+  snapshotId: string,
+): Promise<ProxyResponse<{ ok: boolean; deletedId?: string; freedBytes?: number; error?: string }>> {
+  return requestBackend('memory', '/db/snapshots/delete', {
+    method: 'POST',
+    body: { snapshotId },
+    withInternalToken: true,
+    timeoutMs: 15000,
+  });
+}
+
+export async function runDbCleanup(payload: DbCleanupPayload): Promise<ProxyResponse<DbCleanupResponse>> {
+  return requestBackend<DbCleanupResponse>('memory', '/db/cleanup', {
+    method: 'POST',
+    body: payload,
+    withInternalToken: true,
+    timeoutMs: 60000,
+  });
+}
+
+export async function fetchRecentItemHistory(
+  limit = 50,
+  action?: string,
+): Promise<ProxyResponse<RecentHistoryResponse>> {
+  const qs = new URLSearchParams({ limit: String(limit) });
+  if (action) qs.set('action', action);
+  return requestBackend<RecentHistoryResponse>('memory', `/db/history/recent?${qs.toString()}`, {
+    withInternalToken: true,
+    timeoutMs: 10000,
+  });
+}
+
+export async function fetchItemHistory(
+  itemId: number,
+  domain: 'memory' | 'handover' = 'memory',
+  limit = 30,
+): Promise<ProxyResponse<ItemHistoryListResponse>> {
+  const qs = new URLSearchParams({ domain, limit: String(limit) });
+  return requestBackend<ItemHistoryListResponse>('memory', `/items/${itemId}/history?${qs.toString()}`, {
+    withInternalToken: true,
+    timeoutMs: 10000,
+  });
+}
+
+export async function restoreItemHistory(
+  itemId: number,
+  payload: {
+    historyId: number;
+    expectedVersion?: number;
+    restoreMergedSources?: boolean;
+    reason?: string;
+    domain?: 'memory' | 'handover';
+  },
+): Promise<ProxyResponse<ItemHistoryRestoreResponse>> {
+  return requestBackend<ItemHistoryRestoreResponse>('memory', `/items/${itemId}/history/restore`, {
+    method: 'POST',
+    body: payload,
+    withInternalToken: true,
+    timeoutMs: 15000,
+  });
+}

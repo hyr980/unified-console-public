@@ -230,6 +230,24 @@ async fn maintenance_material_guard(
     }
 }
 
+async fn internal_token_guard(
+    State(st): State<MemoryState>, req: axum::extract::Request, next: axum::middleware::Next,
+) -> Response {
+    if st.verify_internal_token(req.headers()) {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "code": "internal-token-required",
+                "error": "数据库管理与历史回滚接口需要内部管理凭条（x-console-internal）",
+            })),
+        )
+            .into_response()
+    }
+}
+
 // Public task dashboard shows progress, not private task material/results.
 fn redact_task_material(task: &mut Value) {
     if let Some(o) = task.as_object_mut() {
@@ -447,6 +465,17 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/dream/pending", get(handle_dream_pending))
         .route("/revive", get(handle_revive_list))
             .route_layer(axum::middleware::from_fn_with_state(state.clone(), maintenance_material_guard)))
+        .merge(Router::new()
+        .route("/db/overview", get(handle_db_overview))
+        .route("/db/check", post(handle_db_check))
+        .route("/db/snapshots", get(handle_db_snapshots_list).post(handle_db_snapshots_create))
+        .route("/db/snapshots/restore", post(handle_db_snapshots_restore))
+        .route("/db/snapshots/delete", post(handle_db_snapshots_delete))
+        .route("/db/cleanup", post(handle_db_cleanup))
+        .route("/db/history/recent", get(handle_db_history_recent))
+        .route("/items/:id/history", get(handle_item_history_list))
+        .route("/items/:id/history/restore", post(handle_item_history_restore))
+            .route_layer(axum::middleware::from_fn_with_state(state.clone(), internal_token_guard)))
         .with_state(state)
 }
 
@@ -2731,7 +2760,14 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         st.handover_db.lock().unwrap()
     };
 
-    // 读整行能改的列（旧 editItem 支持这些字段透传）
+    // 读整行能改的列（旧 editItem 支持这些字段透传；顺手取 keywords/tier 供 item_history 留档）
+    let (cur_keywords, cur_tier): (String, String) = db
+        .query_row(
+            "SELECT COALESCE(keywords,'[]'), COALESCE(tier,'dynamic') FROM items WHERE id = ?",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_else(|_| ("[]".to_string(), "dynamic".to_string()));
     type Row = (
         String, String, String, String, String, i64,        // title, summary, body, category, status, version
         String, String, Option<i64>, String, String, i64,   // aliases, origin, verified_at, track, scope, pinned
@@ -2956,6 +2992,37 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         None
     };
     let by_actor = body.get("by").and_then(|v| v.as_str()).unwrap_or("api");
+    let edit_reason = body
+        .get("reason")
+        .or_else(|| body.get("note"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let fallback_reason = changed.join(", ");
+    let history_reason = if edit_reason.trim().is_empty() {
+        fallback_reason.as_str()
+    } else {
+        edit_reason
+    };
+    let _ = crate::item_history::record_snapshot(
+        &db,
+        &crate::item_history::HistorySnapshot {
+            item_id: id,
+            version: cur_ver,
+            action: "edit",
+            actor: by_actor,
+            reason: history_reason,
+            title: &cur_title,
+            summary: &cur_summary,
+            body: &cur_body,
+            category: &cur_cat,
+            status: &cur_status,
+            aliases: &cur_aliases,
+            keywords: &cur_keywords,
+            tier: &cur_tier,
+            related_ids_json: "[]",
+            archived_at: now,
+        },
+    );
     // 变更审计（旧 editItem：status-only 记 'status'，其余记 'update'）
     let audit_action = if changed.len() == 1 && changed[0].starts_with("status→") {
         "status"
@@ -6338,6 +6405,326 @@ async fn handle_recall_unified_status(State(st): State<MemoryState>) -> Response
         })),
     )
         .into_response()
+}
+
+// ───────────────────── 数据库管理与库内历史快照（internal-token 强制鉴权）─────────────────────
+
+async fn handle_db_overview(State(st): State<MemoryState>) -> Response {
+    let mut main_db = st.main_db.lock().unwrap();
+    let mut handover_db = st.handover_db.lock().unwrap();
+    let mut transcript_db = st.transcript_db.lock().unwrap();
+    let overview = crate::db_admin::build_overview(
+        &st.paths,
+        &mut main_db,
+        &mut handover_db,
+        &mut transcript_db,
+    );
+    Json(overview).into_response()
+}
+
+async fn handle_db_check(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let action = body
+        .get("action")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("integrity");
+    let db_id = body.get("dbId").and_then(|v| v.as_str());
+    let mut main_db = st.main_db.lock().unwrap();
+    let mut handover_db = st.handover_db.lock().unwrap();
+    let mut transcript_db = st.transcript_db.lock().unwrap();
+    match crate::db_admin::run_db_maintenance(
+        &st.paths,
+        &mut main_db,
+        &mut handover_db,
+        &mut transcript_db,
+        action,
+        db_id,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_db_snapshots_list(State(st): State<MemoryState>) -> Response {
+    let snaps = crate::db_admin::list_snapshots(&st.paths);
+    let total_bytes: u64 = snaps.iter().map(|s| s.total_bytes).sum();
+    Json(json!({
+        "ok": true,
+        "count": snaps.len(),
+        "totalBytes": total_bytes,
+        "snapshots": snaps,
+    }))
+    .into_response()
+}
+
+async fn handle_db_snapshots_create(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let label = body
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let scope = body
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("core");
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let max_keep = body
+        .get("maxKeep")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n >= 1 && *n <= 100)
+        .map(|n| n as usize);
+
+    let mut main_db = st.main_db.lock().unwrap();
+    let mut handover_db = st.handover_db.lock().unwrap();
+    let mut transcript_db = st.transcript_db.lock().unwrap();
+    match crate::db_admin::create_snapshot(
+        &st.paths,
+        &mut main_db,
+        &mut handover_db,
+        &mut transcript_db,
+        reason,
+        label,
+        scope,
+        max_keep,
+    ) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_db_snapshots_restore(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    if body.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "恢复快照是覆盖写操作，需要显式传入 confirm: true" })),
+        )
+            .into_response();
+    }
+    let Some(snapshot_id) = body.get("snapshotId").and_then(|v| v.as_str()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "snapshotId 必填" })),
+        )
+            .into_response();
+    };
+    let only_dbs: Option<Vec<String>> = body
+        .get("dbs")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
+    let mut main_db = st.main_db.lock().unwrap();
+    let mut handover_db = st.handover_db.lock().unwrap();
+    let mut transcript_db = st.transcript_db.lock().unwrap();
+    match crate::db_admin::restore_snapshot(
+        &st.paths,
+        &mut main_db,
+        &mut handover_db,
+        &mut transcript_db,
+        snapshot_id,
+        only_dbs.as_deref(),
+    ) {
+        Ok(res) => {
+            if let Ok(mut cache) = st.vector_graph_cache.lock() {
+                *cache = crate::readonly::VectorGraphCache::default();
+            }
+            Json(res).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_db_snapshots_delete(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(snapshot_id) = body.get("snapshotId").and_then(|v| v.as_str()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "snapshotId 必填" })),
+        )
+            .into_response();
+    };
+    match crate::db_admin::delete_snapshot(&st.paths, snapshot_id) {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_db_cleanup(
+    State(st): State<MemoryState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let req: crate::db_admin::CleanupRequest = match serde_json::from_value(body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("清理参数格式错误: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let mut main_db = st.main_db.lock().unwrap();
+    let mut handover_db = st.handover_db.lock().unwrap();
+    let mut transcript_db = st.transcript_db.lock().unwrap();
+    match crate::db_admin::run_cleanup(
+        &st.paths,
+        &mut main_db,
+        &mut handover_db,
+        &mut transcript_db,
+        &req,
+    ) {
+        Ok(res) => {
+            if !req.dry_run {
+                if let Ok(mut cache) = st.vector_graph_cache.lock() {
+                    *cache = crate::readonly::VectorGraphCache::default();
+                }
+            }
+            Json(res).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+async fn handle_db_history_recent(
+    State(st): State<MemoryState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(50);
+    let action = q
+        .get("action")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let db = st.main_db.lock().unwrap();
+    match crate::item_history::list_recent_history(&db, limit, action) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_item_history_list(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(30);
+    let domain = q.get("domain").map(String::as_str).unwrap_or("memory");
+    let use_handover = domain == "handover" || id >= HANDOVER_ID_FLOOR;
+    let db = if use_handover {
+        st.handover_db.lock().unwrap()
+    } else {
+        st.main_db.lock().unwrap()
+    };
+    match crate::item_history::list_item_history(&db, id, limit) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_item_history_restore(
+    State(st): State<MemoryState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(history_id) = body.get("historyId").and_then(|v| v.as_i64()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "historyId 必填" })),
+        )
+            .into_response();
+    };
+    let expected_version = body.get("expectedVersion").and_then(|v| v.as_i64());
+    let restore_merged_sources = body
+        .get("restoreMergedSources")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let actor = body
+        .get("actor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop");
+    let reason = body
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let domain = body.get("domain").and_then(|v| v.as_str()).unwrap_or("memory");
+    let use_handover = domain == "handover" || id >= HANDOVER_ID_FLOOR;
+    let now_ms = Utc::now().timestamp_millis();
+
+    let mut db = if use_handover {
+        st.handover_db.lock().unwrap()
+    } else {
+        st.main_db.lock().unwrap()
+    };
+    match crate::item_history::restore_item_history(
+        &mut db,
+        id,
+        history_id,
+        expected_version,
+        restore_merged_sources,
+        actor,
+        reason,
+        now_ms,
+    ) {
+        Ok(res) => {
+            let plan = if !use_handover {
+                crate::backfill::prepare_embed_static_item(&db, id)
+            } else {
+                None
+            };
+            drop(db);
+            if !use_handover {
+                if let Ok(mut cache) = st.vector_graph_cache.lock() {
+                    *cache = crate::readonly::VectorGraphCache::default();
+                }
+                spawn_embed_outside_lock(st.clone(), id, plan);
+            }
+            Json(res).into_response()
+        }
+        Err(e) => {
+            let status = match e.code {
+                "not-found" => StatusCode::NOT_FOUND,
+                "version-conflict" => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(json!({ "ok": false, "code": e.code, "error": e.message }))).into_response()
+        }
+    }
 }
 
 
