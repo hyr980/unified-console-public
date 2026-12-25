@@ -3049,7 +3049,13 @@ pub fn run() {
             tunnel::remote_mcp_tokens_list,
             tunnel::remote_mcp_token_create,
             tunnel::remote_mcp_token_revoke,
-            tunnel::remote_mcp_token_rotate
+            tunnel::remote_mcp_token_rotate,
+            tunnel::remote_mcp_hub_snapshot,
+            tunnel::remote_mcp_hub_apply,
+            tunnel::remote_mcp_hub_probe,
+            tunnel::remote_mcp_token_set_modules,
+            tunnel::remote_mcp_oauth_client_set_modules,
+            tunnel::remote_mcp_oauth_client_revoke
         ])
         .run(tauri::generate_context!())
         .expect("error while running UC desktop application");

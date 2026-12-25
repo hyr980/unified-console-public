@@ -14,11 +14,15 @@
 //!     maintenance tools even when the maintenance toolkit is enabled.
 //! - In-memory audit ring buffer (never stores Authorization headers, cookies, or request bodies)
 
-use crate::garden::GardenCtx;
+use crate::hub_modules::{
+    builtin_module_catalog, builtin_module_display_name, hub_tools_def, resolve_builtin_tool_def,
+    validate_hub_modules, CustomModuleConfig, ExternalModuleManager, HubModulesConfig,
+    HUB_TOOLS_NAME, MOD_BILI, MOD_CONSOLE, MOD_DOUYIN, MOD_GARDEN, MOD_GIT, MOD_MAINT, MOD_MEMORY,
+    MOD_OFFICE,
+};
 use crate::server::{McpProfile, McpServer};
 use crate::tools::{
-    extended_memory_tool_def, is_allowed_maint_tool, maint_profile_tools_list,
-    visible_tools_with_garden, CATALOG_OFFICE_BRIEFS, PROTOCOL_VERSION, SERVER_VERSION,
+    is_allowed_maint_tool, maint_profile_tools_list, PROTOCOL_VERSION, SERVER_VERSION,
 };
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -151,6 +155,10 @@ pub struct RemoteGatewayConfig {
     pub allowed_client_ids: Vec<String>,
     #[serde(default)]
     pub allowed_maint_client_ids: Vec<String>,
+    /// Modular hub configuration. When omitted (legacy config.json), derived automatically
+    /// from `enable_standard_toolkit` and `enable_maint_toolkit`.
+    #[serde(default)]
+    pub modules: Option<HubModulesConfig>,
 }
 
 fn default_bind_host() -> String {
@@ -182,6 +190,7 @@ impl Default for RemoteGatewayConfig {
             maint_agent_id: None,
             allowed_client_ids: Vec::new(),
             allowed_maint_client_ids: Vec::new(),
+            modules: None,
         }
     }
 }
@@ -293,13 +302,43 @@ impl RemoteGatewayConfig {
 
     pub fn supported_scopes_with_maint_ready(&self, maint_ready: bool) -> Vec<&'static str> {
         let mut scopes = Vec::new();
-        if self.enable_standard_toolkit {
+        if self.is_standard_active() {
             scopes.push(SCOPE_STANDARD);
         }
-        if self.enable_maint_toolkit && maint_ready {
+        if self.is_maint_active() && maint_ready {
             scopes.push(SCOPE_MAINT);
         }
         scopes
+    }
+
+    pub fn is_standard_active(&self) -> bool {
+        self.effective_modules().has_any_non_maint_enabled()
+    }
+
+    pub fn is_maint_active(&self) -> bool {
+        self.effective_modules().is_maint_enabled()
+    }
+
+    pub fn effective_modules(&self) -> HubModulesConfig {
+        match &self.modules {
+            Some(m) => {
+                let mut cloned = m.clone();
+                cloned.normalize();
+                cloned
+            }
+            None => HubModulesConfig::default_with_legacy(
+                self.enable_standard_toolkit,
+                self.enable_maint_toolkit,
+            ),
+        }
+    }
+
+    pub fn sync_legacy_flags_from_modules(&mut self) {
+        if let Some(ref mut m) = self.modules {
+            m.normalize();
+            self.enable_maint_toolkit = m.is_maint_enabled();
+            self.enable_standard_toolkit = m.has_any_non_maint_enabled();
+        }
     }
 
     pub fn supported_scopes(&self) -> Vec<&'static str> {
@@ -352,6 +391,9 @@ pub struct BearerTokenEntry {
     pub token_hash: String,
     #[serde(default = "default_standard_scopes")]
     pub scopes: Vec<String>,
+    /// Optional per-token module allowlist (empty = all enabled non-maint modules).
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
     pub created_at_ms: i64,
     #[serde(default)]
     pub revoked_at_ms: Option<i64>,
@@ -363,6 +405,8 @@ pub struct BearerTokenSummary {
     pub id: String,
     pub label: String,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
     pub created_at_ms: i64,
     pub revoked: bool,
     pub revoked_at_ms: Option<i64>,
@@ -376,6 +420,9 @@ pub struct OAuthClient {
     pub client_name: String,
     #[serde(default)]
     pub redirect_uris: Vec<String>,
+    /// Optional per-client module allowlist (empty = all enabled non-maint modules).
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
     pub created_at_ms: i64,
 }
 
@@ -627,6 +674,8 @@ pub struct AuthContext {
     pub subject: String,
     pub allow_standard: bool,
     pub allow_maint: bool,
+    /// Optional per-client/per-token module allowlist (`None` = all enabled non-maint modules).
+    pub allowed_modules: Option<HashSet<String>>,
 }
 
 impl AuthContext {
@@ -635,10 +684,19 @@ impl AuthContext {
             subject: subject.into(),
             allow_standard: true,
             allow_maint: false,
+            allowed_modules: None,
         }
     }
 
     pub fn from_scopes(subject: impl Into<String>, scopes: &[String]) -> Self {
+        Self::from_scopes_and_modules(subject, scopes, &[])
+    }
+
+    pub fn from_scopes_and_modules(
+        subject: impl Into<String>,
+        scopes: &[String],
+        allowed_modules: &[String],
+    ) -> Self {
         let mut allow_standard = false;
         let mut allow_maint = false;
         for raw in scopes {
@@ -650,10 +708,27 @@ impl AuthContext {
                 }
             }
         }
+        let cleaned: HashSet<String> = allowed_modules
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         Self {
             subject: subject.into(),
             allow_standard,
             allow_maint,
+            allowed_modules: if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            },
+        }
+    }
+
+    pub fn is_module_allowed(&self, module_id: &str) -> bool {
+        match &self.allowed_modules {
+            None => true,
+            Some(set) => set.contains(module_id),
         }
     }
 }
@@ -769,6 +844,7 @@ pub struct RemoteGatewayState {
     data_root: PathBuf,
     owner_consent_code: Arc<String>,
     trusted_proxy_secret: Arc<Option<String>>,
+    admin_token: Arc<Option<String>>,
     config: Arc<Mutex<RemoteGatewayConfig>>,
     store: Arc<Mutex<TokenStore>>,
     config_stamp: Arc<Mutex<Option<FileStamp>>>,
@@ -778,6 +854,7 @@ pub struct RemoteGatewayState {
     auth_codes: Arc<Mutex<HashMap<String, AuthCodeEntry>>>,
     dcr_timestamps: Arc<Mutex<VecDeque<Instant>>>,
     audit_log: Arc<Mutex<VecDeque<AuditEntry>>>,
+    external_manager: Arc<ExternalModuleManager>,
 }
 
 impl RemoteGatewayState {
@@ -845,6 +922,12 @@ impl RemoteGatewayState {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
         );
+        let admin_token = Arc::new(
+            std::env::var("CONSOLE_GATEWAY_ADMIN_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
 
         Self {
             standard_server,
@@ -852,6 +935,7 @@ impl RemoteGatewayState {
             data_root,
             owner_consent_code,
             trusted_proxy_secret,
+            admin_token,
             config: Arc::new(Mutex::new(config)),
             store: Arc::new(Mutex::new(store)),
             config_stamp: Arc::new(Mutex::new(cfg_stamp)),
@@ -861,7 +945,38 @@ impl RemoteGatewayState {
             auth_codes: Arc::new(Mutex::new(HashMap::new())),
             dcr_timestamps: Arc::new(Mutex::new(VecDeque::new())),
             audit_log: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_AUDIT_ENTRIES))),
+            external_manager: Arc::new(ExternalModuleManager::new()),
         }
+    }
+
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = Arc::new(
+            token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        );
+        self
+    }
+
+    pub async fn sync_external_modules(&self, force_reload: bool) {
+        let cfg = self.config();
+        let mods = cfg.effective_modules();
+        self.external_manager
+            .sync_with_config(&mods.custom, force_reload)
+            .await;
+    }
+
+    pub async fn shutdown_external_modules(&self) {
+        self.external_manager.shutdown_all().await;
+    }
+
+    pub fn set_modules(&self, mut modules: HubModulesConfig) -> Result<(), String> {
+        let port = self.config.lock().unwrap().port;
+        validate_hub_modules(&mut modules, Some(port))?;
+        let mut cfg = self.config.lock().unwrap();
+        cfg.modules = Some(modules);
+        cfg.sync_legacy_flags_from_modules();
+        Ok(())
     }
 
     /// Local-only owner approval code persisted under `<dataRoot>/remote-mcp/owner-consent.key`.
@@ -1008,6 +1123,16 @@ impl RemoteGatewayState {
         let mut cfg = self.config.lock().unwrap();
         cfg.enable_standard_toolkit = enable_standard;
         cfg.enable_maint_toolkit = enable_maint;
+        if let Some(ref mut m) = cfg.modules {
+            for mod_id in [MOD_CONSOLE, MOD_MEMORY, MOD_OFFICE] {
+                if let Some(b) = m.builtins.get_mut(mod_id) {
+                    b.enabled = enable_standard;
+                }
+            }
+            if let Some(b) = m.builtins.get_mut(MOD_MAINT) {
+                b.enabled = enable_maint;
+            }
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -1066,7 +1191,7 @@ impl RemoteGatewayState {
         let wants_maint = norm_scopes.iter().any(|s| s == SCOPE_MAINT);
         if wants_maint {
             let cfg = self.config();
-            if !cfg.enable_maint_toolkit || !self.has_valid_maint_identity() {
+            if !cfg.is_maint_active() || !self.has_valid_maint_identity() {
                 return Err("未启用维护工具包或未配置有效维护者专用身份/凭据，拒绝签发维护令牌".into());
             }
         }
@@ -1077,6 +1202,7 @@ impl RemoteGatewayState {
             label: label.into(),
             token_hash: sha256_hex(raw_token.as_bytes()),
             scopes: norm_scopes,
+            allowed_modules: Vec::new(),
             created_at_ms: now_ms(),
             revoked_at_ms: None,
         };
@@ -1136,10 +1262,11 @@ impl RemoteGatewayState {
             } else {
                 entry.scopes.clone()
             };
-            if scopes.iter().any(|s| s == SCOPE_MAINT) && (!cfg.enable_maint_toolkit || !maint_ready)
+            if scopes.iter().any(|s| s == SCOPE_MAINT) && (!cfg.is_maint_active() || !maint_ready)
             {
                 return Err("未启用维护工具包或未配置有效维护者专用身份/凭据，拒绝轮换为维护令牌".into());
             }
+            let allowed_modules = entry.allowed_modules.clone();
             entry.revoked_at_ms = Some(now_ms());
             let new_id = format!("bt_{}", random_token_hex(6));
             let raw_token = format!("ucm_{}", random_token_hex(32));
@@ -1148,6 +1275,7 @@ impl RemoteGatewayState {
                 label,
                 token_hash: sha256_hex(raw_token.as_bytes()),
                 scopes,
+                allowed_modules,
                 created_at_ms: now_ms(),
                 revoked_at_ms: None,
             });
@@ -1169,6 +1297,7 @@ impl RemoteGatewayState {
                 } else {
                     e.scopes.clone()
                 },
+                allowed_modules: e.allowed_modules.clone(),
                 created_at_ms: e.created_at_ms,
                 revoked: e.revoked_at_ms.is_some(),
                 revoked_at_ms: e.revoked_at_ms,
@@ -1233,15 +1362,26 @@ impl RemoteGatewayState {
             } else {
                 entry.scopes.clone()
             };
-            return Some(AuthContext::from_scopes(format!("bearer:{}", entry.id), &scopes));
+            return Some(AuthContext::from_scopes_and_modules(
+                format!("bearer:{}", entry.id),
+                &scopes,
+                &entry.allowed_modules,
+            ));
         }
 
         if let Some(tok) = store.access_tokens.iter().find(|t| {
             !t.revoked && t.expires_at_ms > now && constant_time_eq(&t.token_hash, &hash)
         }) {
-            return Some(AuthContext::from_scopes(
+            let client_allowed = store
+                .oauth_clients
+                .iter()
+                .find(|c| c.client_id == tok.client_id)
+                .map(|c| c.allowed_modules.as_slice())
+                .unwrap_or(&[]);
+            return Some(AuthContext::from_scopes_and_modules(
                 format!("oauth:{}", tok.client_id),
                 &[tok.scope.clone()],
+                client_allowed,
             ));
         }
 
@@ -1258,7 +1398,7 @@ impl RemoteGatewayState {
 
     fn is_maint_client_allowed(&self, client_id: &str) -> bool {
         let cfg = self.config();
-        if !cfg.enable_maint_toolkit || !self.has_valid_maint_identity() {
+        if !cfg.is_maint_active() || !self.has_valid_maint_identity() {
             return false;
         }
         // Fail closed: maintenance OAuth clients MUST be explicitly allowlisted.
@@ -1302,66 +1442,417 @@ impl RemoteGatewayState {
         resp
     }
 
-    async fn remote_tools_list(&self, auth: &AuthContext) -> Vec<Value> {
+    async fn collect_authorized_tools(
+        &self,
+        auth: &AuthContext,
+    ) -> Vec<(String, String, bool, Value)> {
         let cfg = self.config();
         if !cfg.enabled {
             return Vec::new();
         }
-        let mut out: Vec<Value> = Vec::new();
+        let modules = cfg.effective_modules();
+        let garden_ctx = crate::garden::scan_cached();
+        let mut out: Vec<(String, String, bool, Value)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        if cfg.enable_standard_toolkit && auth.allow_standard {
-            let gctx = GardenCtx::absent();
-            let visible = visible_tools_with_garden(
-                &self.standard_server.agent_id,
-                &self.standard_server.layout.data_root,
-                &gctx,
-            );
-            for &name in REMOTE_STANDARD_TOOLS {
-                if seen.contains(name) {
+        if auth.allow_standard {
+            let builtin_order: &[&str] = &[
+                MOD_CONSOLE,
+                MOD_MEMORY,
+                MOD_OFFICE,
+                MOD_GIT,
+                MOD_BILI,
+                MOD_DOUYIN,
+                MOD_GARDEN,
+            ];
+            for &mod_id in builtin_order {
+                if mod_id == MOD_GARDEN && !garden_ctx.installed {
                     continue;
                 }
-                let def = visible
-                    .iter()
-                    .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
-                    .cloned()
-                    .or_else(|| extended_memory_tool_def(name))
-                    .or_else(|| {
-                        CATALOG_OFFICE_BRIEFS
-                            .iter()
-                            .find(|b| b.name == name)
-                            .map(|b| {
-                                json!({
-                                    "name": b.name,
-                                    "description": b.what,
-                                    "inputSchema": { "type": "object", "properties": {} }
-                                })
-                            })
-                    });
-                if let Some(d) = def {
-                    if d.get("name").and_then(Value::as_str) == Some(name) {
-                        seen.insert(name.to_string());
-                        out.push(d);
+                if !auth.is_module_allowed(mod_id) {
+                    continue;
+                }
+                let Some(mcfg) = modules.builtin(mod_id) else {
+                    continue;
+                };
+                if !mcfg.enabled {
+                    continue;
+                }
+                let mod_name = builtin_module_display_name(mod_id).to_string();
+                for name in &mcfg.enabled_tools {
+                    if seen.contains(name) {
+                        continue;
+                    }
+                    if let Some(def) = resolve_builtin_tool_def(
+                        &self.standard_server.agent_id,
+                        &self.standard_server.layout.data_root,
+                        name,
+                        &garden_ctx,
+                    ) {
+                        if def.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                            seen.insert(name.clone());
+                            out.push((mod_id.to_string(), mod_name.clone(), mcfg.lazy, def));
+                        }
+                    }
+                }
+            }
+
+            // Append enabled custom external module tools
+            let ext_tools = self
+                .external_manager
+                .exposed_tools_with_meta(&modules.custom, auth.allowed_modules.as_ref())
+                .await;
+            for (mod_id, mod_name, lazy, def) in ext_tools {
+                if let Some(name) = def.get("name").and_then(Value::as_str) {
+                    if seen.insert(name.to_string()) {
+                        out.push((mod_id, mod_name, lazy, def));
                     }
                 }
             }
         }
 
-        if cfg.enable_maint_toolkit && auth.allow_maint && self.has_valid_maint_identity() {
+        if cfg.is_maint_active()
+            && modules.is_maint_enabled()
+            && auth.allow_maint
+            && self.has_valid_maint_identity()
+        {
+            let maint_lazy = modules.builtin(MOD_MAINT).map(|m| m.lazy).unwrap_or(false);
+            let mod_name = builtin_module_display_name(MOD_MAINT).to_string();
             for def in maint_profile_tools_list(
                 &self.maint_server.agent_id,
                 &self.maint_server.layout.data_root,
                 true,
             ) {
                 if let Some(name) = def.get("name").and_then(Value::as_str) {
-                    if seen.insert(name.to_string()) {
-                        out.push(def);
+                    if modules.is_builtin_tool_enabled(MOD_MAINT, name)
+                        && seen.insert(name.to_string())
+                    {
+                        out.push((MOD_MAINT.to_string(), mod_name.clone(), maint_lazy, def));
                     }
                 }
             }
         }
 
         out
+    }
+
+    async fn remote_tools_list(&self, auth: &AuthContext) -> Vec<Value> {
+        let all = self.collect_authorized_tools(auth).await;
+        let mut out: Vec<Value> = Vec::new();
+        let mut folded_counts: Vec<(String, String, usize)> = Vec::new();
+        let mut folded_index: HashMap<String, usize> = HashMap::new();
+
+        for (mod_id, mod_name, lazy, def) in all {
+            if !lazy {
+                out.push(def);
+            } else if let Some(&idx) = folded_index.get(&mod_id) {
+                folded_counts[idx].2 += 1;
+            } else {
+                folded_index.insert(mod_id.clone(), folded_counts.len());
+                folded_counts.push((mod_id, mod_name, 1));
+            }
+        }
+
+        if !folded_counts.is_empty() {
+            out.push(hub_tools_def(&folded_counts));
+        }
+
+        out
+    }
+
+    async fn dispatch_single_tool(
+        &self,
+        req_id: &Value,
+        name: &str,
+        arguments: Value,
+        auth: &AuthContext,
+    ) -> Option<Value> {
+        let cfg = self.config();
+        if !cfg.enabled {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32000,
+                    "message": "远程 MCP 网关当前已关闭"
+                }
+            }));
+        }
+
+        let rpc_msg = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        });
+        let modules = cfg.effective_modules();
+        if cfg.is_maint_active()
+            && modules.is_maint_enabled()
+            && auth.allow_maint
+            && self.has_valid_maint_identity()
+            && is_allowed_maint_tool(name, true)
+            && modules.is_builtin_tool_enabled(MOD_MAINT, name)
+        {
+            return self.maint_server.handle_rpc(&rpc_msg).await;
+        }
+        if auth.allow_standard {
+            let garden_installed = crate::garden::scan_cached().installed;
+            if let Some(mod_id) = modules.resolve_enabled_builtin_owner(name, garden_installed) {
+                if !auth.is_module_allowed(mod_id) {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": format!("当前凭据无权调用模块 `{mod_id}` 的工具：{name}")
+                        }
+                    }));
+                }
+                if name == "memory_call" {
+                    let sub = rpc_msg["params"]["arguments"]
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !REMOTE_MEMORY_CALL_SUBTOOLS.contains(&sub) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!("远程标准工具包不允许 memory_call 子工具：{sub}")
+                            }
+                        }));
+                    }
+                } else if name == "office_call" {
+                    let sub = rpc_msg["params"]["arguments"]
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if !REMOTE_OFFICE_CALL_SUBTOOLS.contains(&sub) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": format!("远程标准工具包不允许 office_call 子工具：{sub}")
+                            }
+                        }));
+                    }
+                } else if matches!(name, "git_call" | "bili_call" | "douyin_call") {
+                    let op = rpc_msg["params"]["arguments"]
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if let Err(err_msg) = modules.check_builtin_op_allowed(mod_id, op) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": err_msg
+                            }
+                        }));
+                    }
+                }
+                return self.standard_server.handle_rpc(&rpc_msg).await;
+            }
+
+            let args_val = rpc_msg["params"]["arguments"].clone();
+            match self
+                .external_manager
+                .call_tool(&modules.custom, name, args_val, auth.allowed_modules.as_ref())
+                .await
+            {
+                Ok(Some(res)) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": res
+                    }));
+                }
+                Err(err_msg) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32001,
+                            "message": err_msg
+                        }
+                    }));
+                }
+                Ok(None) => {}
+            }
+        }
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": format!("远程 MCP 网关未启用或当前凭据无权调用此工具：{name}")
+            }
+        }))
+    }
+
+    async fn handle_hub_tools_meta(
+        &self,
+        req_id: &Value,
+        arguments: &Value,
+        auth: &AuthContext,
+    ) -> Value {
+        let all = self.collect_authorized_tools(auth).await;
+        let has_folded = all.iter().any(|(_, _, lazy, _)| *lazy);
+        if !has_folded {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "当前凭据没有已折叠的模块工具，无需调用 hub_tools"
+                }
+            });
+        }
+
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("list");
+
+        match action {
+            "list" => {
+                let mod_filter = arguments
+                    .get("module")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let query_filter = arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                let mut modules_map: Vec<(String, String, bool, usize)> = Vec::new();
+                let mut mod_idx: HashMap<String, usize> = HashMap::new();
+                let mut tools_list: Vec<Value> = Vec::new();
+
+                for (mod_id, mod_name, lazy, def) in &all {
+                    if let Some(&idx) = mod_idx.get(mod_id) {
+                        modules_map[idx].3 += 1;
+                    } else {
+                        mod_idx.insert(mod_id.clone(), modules_map.len());
+                        modules_map.push((mod_id.clone(), mod_name.clone(), *lazy, 1));
+                    }
+
+                    // By default list folded tools unless a specific module/query filter is given
+                    if mod_filter.is_none() && query_filter.is_none() && !*lazy {
+                        continue;
+                    }
+                    if let Some(ref mf) = mod_filter {
+                        if !mod_id.to_ascii_lowercase().contains(mf)
+                            && !mod_name.to_ascii_lowercase().contains(mf)
+                        {
+                            continue;
+                        }
+                    }
+                    let tname = def.get("name").and_then(Value::as_str).unwrap_or("");
+                    let tdesc = def.get("description").and_then(Value::as_str).unwrap_or("");
+                    if let Some(ref qf) = query_filter {
+                        if !tname.to_ascii_lowercase().contains(qf)
+                            && !tdesc.to_ascii_lowercase().contains(qf)
+                        {
+                            continue;
+                        }
+                    }
+                    let brief: String = tdesc.chars().take(120).collect();
+                    tools_list.push(json!({
+                        "module": mod_id,
+                        "name": tname,
+                        "summary": brief,
+                        "folded": lazy,
+                    }));
+                }
+
+                let payload = json!({
+                    "modules": modules_map
+                        .into_iter()
+                        .map(|(id, name, folded, count)| json!({ "id": id, "name": name, "folded": folded, "count": count }))
+                        .collect::<Vec<_>>(),
+                    "tools": tools_list,
+                });
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }]
+                    }
+                })
+            }
+            "schema" => {
+                let target = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if target.is_empty() {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": "action=schema 必须提供工具 name" }
+                    });
+                }
+                if let Some((mod_id, _, _, def)) = all
+                    .iter()
+                    .find(|(_, _, _, d)| d.get("name").and_then(Value::as_str) == Some(target))
+                {
+                    let payload = json!({ "module": mod_id, "tool": def });
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": format!("未找到或无权查看工具 schema：{target}") }
+                    })
+                }
+            }
+            "call" => {
+                let target = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if target.is_empty() || target == HUB_TOOLS_NAME {
+                    return json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": { "code": -32602, "message": "action=call 必须提供合法的目标工具 name" }
+                    });
+                }
+                let call_args = arguments
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                self.dispatch_single_tool(req_id, target, call_args, auth)
+                    .await
+                    .unwrap_or_else(|| json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }))
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32602, "message": format!("不支持的 hub_tools action：{other}") }
+            }),
+        }
     }
 
     /// Backwards-compatible RPC entry (least privilege: standard scope only, never grants maint).
@@ -1404,74 +1895,14 @@ impl RemoteGatewayState {
             }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let cfg = self.config();
-                if !cfg.enabled {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32000,
-                            "message": "远程 MCP 网关当前已关闭"
-                        }
-                    }));
+                let args_val = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                if name == HUB_TOOLS_NAME {
+                    return Some(self.handle_hub_tools_meta(&req_id, &args_val, auth).await);
                 }
-
-                if cfg.enable_maint_toolkit
-                    && auth.allow_maint
-                    && self.has_valid_maint_identity()
-                    && is_allowed_maint_tool(name, true)
-                {
-                    return self.maint_server.handle_rpc(msg).await;
-                }
-                if cfg.enable_standard_toolkit
-                    && auth.allow_standard
-                    && REMOTE_STANDARD_TOOLS.contains(&name)
-                {
-                    if name == "memory_call" {
-                        let sub = params
-                            .get("arguments")
-                            .and_then(|a| a.get("tool"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if !REMOTE_MEMORY_CALL_SUBTOOLS.contains(&sub) {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32602,
-                                    "message": format!("远程标准工具包不允许 memory_call 子工具：{sub}")
-                                }
-                            }));
-                        }
-                    } else if name == "office_call" {
-                        let sub = params
-                            .get("arguments")
-                            .and_then(|a| a.get("tool"))
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .unwrap_or("");
-                        if !REMOTE_OFFICE_CALL_SUBTOOLS.contains(&sub) {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {
-                                    "code": -32602,
-                                    "message": format!("远程标准工具包不允许 office_call 子工具：{sub}")
-                                }
-                            }));
-                        }
-                    }
-                    return self.standard_server.handle_rpc(msg).await;
-                }
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {
-                        "code": -32602,
-                        "message": format!("远程 MCP 网关未启用或当前凭据无权调用此工具：{name}")
-                    }
-                }))
+                self.dispatch_single_tool(&req_id, name, args_val, auth).await
             }
             _ => Some(json!({
                 "jsonrpc": "2.0",
@@ -1514,8 +1945,117 @@ pub fn build_router(state: RemoteGatewayState) -> Router {
                 .get(handle_mcp_get)
                 .delete(handle_mcp_delete),
         )
+        .route("/_admin/modules/status", get(handle_admin_modules_status))
+        .route("/_admin/modules/reload", post(handle_admin_modules_reload))
+        .route("/_admin/modules/probe", post(handle_admin_modules_probe))
         .fallback(handle_not_found)
         .with_state(state)
+}
+
+fn check_admin_token(state: &RemoteGatewayState, headers: &HeaderMap) -> bool {
+    let Some(expected) = state.admin_token.as_deref() else {
+        return false;
+    };
+    let presented = headers
+        .get("x-uc-admin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    !presented.is_empty() && constant_time_eq(presented, expected)
+}
+
+async fn build_admin_modules_snapshot(state: &RemoteGatewayState) -> Value {
+    let cfg = state.config();
+    let modules = cfg.effective_modules();
+    let builtin_catalog = builtin_module_catalog(&state.data_root);
+    let ordered_ids: Vec<String> = modules.custom.iter().map(|c| c.id.clone()).collect();
+    let external_statuses = state.external_manager.statuses(&ordered_ids).await;
+    let std_all = state
+        .collect_authorized_tools(&AuthContext::standard_only("admin-preview"))
+        .await;
+    let resident_tools_count = std_all.iter().filter(|(_, _, lazy, _)| !*lazy).count();
+    let folded_tools_count = std_all.iter().filter(|(_, _, lazy, _)| *lazy).count();
+    let maint_tools_count = if modules.is_maint_enabled() && state.has_valid_maint_identity() {
+        modules
+            .builtin(MOD_MAINT)
+            .map(|b| b.enabled_tools.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    json!({
+        "ok": true,
+        "enabled": cfg.enabled,
+        "maintAuthReady": state.has_valid_maint_identity(),
+        "builtinCatalog": builtin_catalog,
+        "modules": modules,
+        "externalStatuses": external_statuses,
+        "standardToolsCount": std_all.len(),
+        "residentToolsCount": resident_tools_count,
+        "foldedToolsCount": folded_tools_count,
+        "maintToolsCount": maint_tools_count,
+    })
+}
+
+async fn handle_admin_modules_status(
+    State(state): State<RemoteGatewayState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_admin_token(&state, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response();
+    }
+    Json(build_admin_modules_snapshot(&state).await).into_response()
+}
+
+async fn handle_admin_modules_reload(
+    State(state): State<RemoteGatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_admin_token(&state, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response();
+    }
+    let force = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("force").and_then(Value::as_bool))
+        .unwrap_or(false);
+    state.sync_from_disk_if_changed();
+    state.sync_external_modules(force).await;
+    Json(build_admin_modules_snapshot(&state).await).into_response()
+}
+
+async fn handle_admin_modules_probe(
+    State(state): State<RemoteGatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_admin_token(&state, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "forbidden" })),
+        )
+            .into_response();
+    }
+    let cfg: CustomModuleConfig = match serde_json::from_slice(&body) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("模块配置 JSON 无效：{e}") })),
+            )
+                .into_response();
+        }
+    };
+    let res = state.external_manager.probe_module(&cfg).await;
+    Json(res).into_response()
 }
 
 pub async fn serve_remote_gateway(
@@ -1618,6 +2158,7 @@ async fn handle_oauth_register(
         client_id: client_id.clone(),
         client_name: client_name.clone(),
         redirect_uris: req.redirect_uris.clone(),
+        allowed_modules: Vec::new(),
         created_at_ms,
     };
     let reg_res = state.mutate_token_store(|store| {
@@ -1731,7 +2272,7 @@ async fn handle_oauth_authorize_get(
     let requested_standard = requested_tokens.iter().any(|s| s == SCOPE_STANDARD);
     let requested_maint = requested_tokens.iter().any(|s| s == SCOPE_MAINT);
 
-    if requested_standard && !cfg.enable_standard_toolkit && !requested_maint {
+    if requested_standard && !cfg.is_standard_active() && !requested_maint {
         return (StatusCode::FORBIDDEN, "standard_toolkit_disabled").into_response();
     }
     if requested_maint && !state.is_maint_client_allowed(&client.client_id) {
@@ -1762,7 +2303,7 @@ async fn handle_oauth_authorize_get(
                 client_id: client.client_id.clone(),
                 redirect_uri: q.redirect_uri,
                 state: q.state,
-                requested_standard: requested_standard && cfg.enable_standard_toolkit,
+                requested_standard: requested_standard && cfg.is_standard_active(),
                 requested_maint,
                 code_challenge: q.code_challenge.trim().to_string(),
                 expires_at_ms: now + AUTH_CODE_TTL_MS,
@@ -1813,9 +2354,13 @@ async fn handle_oauth_authorize_get(
         header::HeaderName::from_static("x-frame-options"),
         HeaderValue::from_static("DENY"),
     );
+    // Omit `form-action` intentionally: Chromium enforces `form-action` across the ENTIRE
+    // post-redirect chain (e.g. oauth-redirect.googleusercontent.com -> gemini.google.com),
+    // which blocks legitimate OAuth 2.1 multi-hop callbacks. `default-src 'none'` +
+    // `frame-ancestors 'none'` + `X-Frame-Options: DENY` still prevent XSS and clickjacking.
     resp.headers_mut().insert(
         header::HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"),
     );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1858,7 +2403,13 @@ async fn handle_oauth_authorize_decision(
     }
 
     // H1: Require local owner approval code so remote visitors over Funnel cannot self-approve.
+    // Keep the nonce intact on typo so the owner can retry without restarting the OAuth flow.
     if owner_code.is_empty() || !constant_time_eq(owner_code, state.owner_consent_code()) {
+        state
+            .pending_consents
+            .lock()
+            .unwrap()
+            .insert(nonce.to_string(), entry);
         return (
             StatusCode::FORBIDDEN,
             "owner_approval_required: invalid or missing local owner consent code",
@@ -1919,7 +2470,30 @@ async fn handle_oauth_authorize_decision(
     Redirect::to(&loc).into_response()
 }
 
-async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes) -> Response {
+fn extract_basic_auth_client_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    let b64 = raw
+        .strip_prefix("Basic ")
+        .or_else(|| raw.strip_prefix("basic "))?
+        .trim();
+    use base64::engine::general_purpose::STANDARD;
+    let decoded = STANDARD.decode(b64).ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let (cid_enc, _) = text.split_once(':')?;
+    let cid = urlencoding::decode(cid_enc)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| cid_enc.to_string());
+    let trimmed = cid.trim().to_string();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+async fn handle_oauth_token(
+    State(state): State<RemoteGatewayState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !state.config().enabled {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1930,12 +2504,18 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
     let params = parse_kv_body(&body);
     let grant_type = params.get("grant_type").map(String::as_str).unwrap_or("");
     let now = now_ms();
+    let header_client_id = extract_basic_auth_client_id(&headers);
 
     match grant_type {
         "authorization_code" => {
             let code = params.get("code").map(String::as_str).unwrap_or("");
             let redirect_uri = params.get("redirect_uri").map(String::as_str).unwrap_or("");
-            let client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
+            let body_client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
+            let client_id = if !body_client_id.is_empty() {
+                body_client_id.to_string()
+            } else {
+                header_client_id.unwrap_or_default()
+            };
             let code_verifier = params.get("code_verifier").map(String::as_str).unwrap_or("");
 
             if client_id.is_empty() {
@@ -2015,7 +2595,12 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
         }
         "refresh_token" => {
             let rt = params.get("refresh_token").map(String::as_str).unwrap_or("");
-            let client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
+            let body_client_id = params.get("client_id").map(String::as_str).unwrap_or("").trim();
+            let client_id = if !body_client_id.is_empty() {
+                body_client_id.to_string()
+            } else {
+                header_client_id.unwrap_or_default()
+            };
             let requested_scope = params.get("scope").map(String::as_str).unwrap_or("");
             if rt.is_empty() || client_id.is_empty() {
                 return (
@@ -2101,7 +2686,7 @@ async fn handle_oauth_token(State(state): State<RemoteGatewayState>, body: Bytes
                         false,
                     ));
                 }
-                if wants_std && !wants_maint && !cfg.enable_standard_toolkit {
+                if wants_std && !wants_maint && !cfg.is_standard_active() {
                     return Ok((
                         RefreshOutcome::AccessDenied("标准工具包已关闭"),
                         false,

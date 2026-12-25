@@ -92,6 +92,18 @@ fn parse_cli_options() -> CliOptions {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().any(|a| a == "--probe-module") {
+        let mut raw = String::new();
+        let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw);
+        let mgr = console_mcp::hub_modules::ExternalModuleManager::new();
+        let out = match serde_json::from_str::<console_mcp::hub_modules::CustomModuleConfig>(&raw) {
+            Ok(cfg) => serde_json::to_value(mgr.probe_module(&cfg).await).unwrap_or_else(|_| json!({ "ok": false, "error": "序列化失败" })),
+            Err(e) => json!({ "ok": false, "latencyMs": 0, "error": format!("模块配置 JSON 无效：{e}"), "tools": [] }),
+        };
+        println!("{out}");
+        return;
+    }
+
     let opts = parse_cli_options();
     let mut server = McpServer::from_env();
     if let Some(profile) = opts.profile {
@@ -127,15 +139,32 @@ async fn main() {
         }
         if opts.enable_maint {
             cfg.enable_maint_toolkit = true;
+            if let Some(ref mut m) = cfg.modules {
+                if let Some(b) = m.builtins.get_mut(console_mcp::hub_modules::MOD_MAINT) {
+                    b.enabled = true;
+                }
+            }
         }
         if opts.disable_standard {
             cfg.enable_standard_toolkit = false;
+            if let Some(ref mut m) = cfg.modules {
+                for id in [
+                    console_mcp::hub_modules::MOD_CONSOLE,
+                    console_mcp::hub_modules::MOD_MEMORY,
+                    console_mcp::hub_modules::MOD_OFFICE,
+                ] {
+                    if let Some(b) = m.builtins.get_mut(id) {
+                        b.enabled = false;
+                    }
+                }
+            }
         }
         if let Some(mid) = opts.maint_agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cfg.maint_agent_id = Some(mid.to_string());
         }
 
         let state = RemoteGatewayState::new(server, cfg);
+        state.sync_external_modules(false).await;
         let env_token = opts
             .bearer_token
             .or_else(|| std::env::var("CONSOLE_REMOTE_MCP_TOKEN").ok())

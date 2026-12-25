@@ -46,7 +46,7 @@
 | **Antigravity** | [安装与配置](../../host/antigravity/README.md) |
 | **DeepSeek Harness** | [安装与配置](../../host/plugin/README.md) |
 | **Cursor、Claude Code 等支持 stdio MCP 的宿主** | [通用 MCP 配置模板](host-templates/README.md) |
-| **网页版 Gemini / 云端远程 MCP（免装 Tailscale）** | 见本文 [公网隧道与网页版 Gemini](#3-内置公网隧道与网页版-gemini-远程-mcp) 及[专题详解](advanced/web-gemini-and-tunnel.md) |
+| **网页版 Gemini / 云端远程 MCP（免装 Tailscale）** | 见本文 [公网隧道与模块化远程 MCP 网关](#3-内置公网隧道与模块化远程-mcp-网关) 及[专题详解](advanced/web-gemini-and-tunnel.md) |
 | **远程成员邮件唤醒** | [邮件唤醒逐步配置](advanced/remote-member-wake.md) |
 
 接入后按顺序核对三步：**能查到同一实例和成员身份（`console_status` / `console_whoami`）→ 能读办公室消息 →（如装了适配器）能选会话绑定并收到唤醒**。
@@ -118,8 +118,10 @@
 
 ### 2. 后台维护（指定维护者）
 - 提炼（extract）、消化（digest）、做梦（dream）与静态整理（分类 / 合并）统一由**唯一指定维护者**执行，普通工作会话不领后台维护任务。
-- 本机管理员在 `<dataRoot>/maintenance-auth.json` 指定维护者 ID 与专用随机凭据后，维护者通过专用入口 `console-mcp --profile maint`（或远程网关 `mcp:maint` 作用域）走 `maint_status` → `maint_claim` → `maint_apply` 闭环；未到期不写入、不物理删除历史。
-- 详细协议与配置见[后台维护任务](../后台维护任务.md)及[记忆维护机制](../design/记忆维护机制.md)。
+- 本机管理员在 `<dataRoot>/maintenance-auth.json` 指定维护者 ID 与专用随机凭据后，维护者通过专用入口 `console-mcp --profile maint`（本机维护者，如 Dot）或远程网关 `uc.maint`（`mcp:maint` 作用域）走 `maint_status` → `maint_claim` → `maint_apply` 闭环；未到期不写入、不物理删除历史。
+- 本机 Dot 与网页版 Gemini 两种维护接入步骤（含模板提示词）见[记忆维护接入指南](advanced/web-gemini-and-tunnel.md#三记忆库后台维护接入本机-dot--网页版-gemini)；详细协议见[后台维护任务](../后台维护任务.md)及[记忆维护机制](../design/记忆维护机制.md)。
+
+> **P.S.** 我们自己日常用的是 **Dot（本机 `--profile maint`）** 维护记忆，**网页版 Gemini 定时维护** 目前没有做过真实线上实测，文档中相关步骤可能存在疏漏或随平台变化不再准确，若遇到问题欢迎直接提 **Issue** 反馈。
 
 ---
 
@@ -173,12 +175,14 @@ UC 的所有记忆、交接、原话、永久备忘和情绪记录都以 SQLite 
 ### 2. 独立内嵌浏览器
 - 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/browser-webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）和原生前进/后退与真实地址栏同步；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
 
-### 3. 内置公网隧道与网页版 Gemini 远程 MCP
-- 左侧 **公网隧道** 内置独立用户态 `uc-tsnet`（无需预装系统 Tailscale），**默认冷启动关闭**，绝不暴露控制面/办公室/记忆库原生端口。
-- 支持两种接入方式：
-  - **自定义 HTTP MCP 转发**：在隧道规则里把 `/mcp` 转发到你自有的本机回环 HTTP MCP 服务（选 `OAuth 2.1` 或 `Bearer`）。
-  - **UC 标准远程 MCP 网关**（默认 `127.0.0.1:19399`）：支持 OAuth 2.1（批准时须输入本机 `<dataRoot>/remote-mcp/owner-consent.key` 审批码）、静态 Bearer 令牌，以及标准与维护工具集的严格客户端 Scope 隔离（`mcp:standard` vs `mcp:maint`，白名单默认拒绝）。
-- 逐步操作与网页版 Gemini 接管定时维护清单见[网页版 Gemini 与公网隧道指南](advanced/web-gemini-and-tunnel.md)。
+### 3. 内置公网隧道与模块化远程 MCP 网关
+- 左侧 **公网隧道** 页面分为三块：顶栏为独立用户态 `uc-tsnet` 隧道总开关（无需预装系统 Tailscale，**默认冷启动关闭**，绝不暴露控制面/办公室/记忆库原生端口）、审计日志与急停；**左侧主区**为 **MCP 聚合网关**（默认 `127.0.0.1:19399`）；**右侧副栏**为 **公网路由规则**。
+- **模块化 MCP 聚合网关**（不影响本机宿主的 stdio `console-mcp`）：
+  - **UC 内置模块**：拆分为 `uc.console`、`uc.memory`、`uc.office`、`uc.maint`（默认关，强隔离）、`uc.git`、`uc.bili`、`uc.douyin`（及已安装扩展时动态出现的扩展模块），支持独立总开关、展开逐工具勾选，以及 `uc.git` / `uc.bili` / `uc.douyin` 的**只读 / 读写**切换。
+  - **自定义外部 MCP 模块**：支持挂载本机 **Stdio 子进程**（Windows Job Object 自动随网关启停清理）或 **本机回环 HTTP** MCP（自动绕过系统代理并禁止非回环/自环路），支持粘贴标准 `mcpServers` JSON 一键导入、离线/在线探测工具表、自动工具前缀隔离与逐工具禁用。
+  - **懒加载折叠（`常驻 / 折叠`）**：每个模块可单独切换 `常驻` 或 `折叠`；折叠模块统一收进 1 个极瘦的 `hub_tools` 元入口（`list` / `schema` / `call`，同样走全部权限与只读门禁），避免挂大量外部工具撑爆远程模型上下文。
+  - **统一权限与热封装**：顶栏按办公室成员卡选择调用身份；「令牌与授权」页支持一键复制 OAuth 2.1 本机审批码（`<dataRoot>/remote-mcp/owner-consent.key`）、管理静态 Bearer 令牌与 OAuth 客户端，并按令牌/客户端勾选允许访问的模块白名单；修改后点 **「应用并封装」** 即可热重载生效。
+- 也可以在右侧路由规则里转发你自有的本机回环 HTTP MCP 服务（选 `OAuth 2.1` 或 `Bearer`）。逐步配置与网页版 Gemini 接管维护清单见[网页版 Gemini 与公网隧道指南](advanced/web-gemini-and-tunnel.md)。
 
 ### 4. 用量统计与上下文环
 - 左侧 **用量** 展示各本地成员的离线累计 Token 与按天热力图；成员列表本地成员头像外圈显示实时上下文占比圆环（断读时变灰冻结，不造假值），远程成员不显示本地环。

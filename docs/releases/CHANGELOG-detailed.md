@@ -2,6 +2,17 @@
 
 记录 UC（Unified Console）面向使用者的主要变化。功能状态以对应版本源码和验收记录为准，不把源码入仓等同于安装包已发布。
 
+<a id="0.3.2"></a>
+
+## 0.3.2 · 2026-12-26
+
+详见 [0.3.2 更新说明](release-notes-0.3.2.md)。
+
+- 模块化远程 MCP 聚合网关：将 `19399` 网关升级为模块与外部 MCP 聚合中心（不影响本机宿主 stdio `console-mcp`），支持 UC 内置 8 模块逐工具勾选、Git/B 站/抖音只读模式、外部 Stdio/回环 HTTP 模块挂载与 JSON 导入/探测、每模块 `常驻/折叠` 懒加载（`hub_tools`）、按成员卡绑定身份、按令牌/客户端分配模块白名单及热重载封装；「公网隧道」页面主次翻转为左网关主区、右路由副栏。
+- 网页版 Gemini 真实 OAuth 2.1 联调修复：修复 Chromium `form-action` 拦截多跳 OAuth 回调链的问题，审批码输错保留 `nonce` 可重试，`/oauth/token` 兼容 Basic Auth 与表单 `client_id`，补齐 `CATALOG_MEMORY_BRIEFS` 工具 schema 并加全覆盖单测。
+- 数据库管理与记忆版本回滚：新增 `item_history` 表、`db_admin` 体检/在线快照/在线还原/试算清理及记忆阅读弹窗「版本历史」一键回滚，全部 `/db/*` 与 `/items/:id/history*` 路由受内部口令门禁保护。
+- 文档与第三方致谢：整合统一使用手册 `docs/guide/README.md`，合并整理本机 Dot 与网页版 Gemini 记忆维护教程，按锁文件与源码重写清理 `NOTICE.md`。
+
 <a id="0.3.1"></a>
 
 ## 0.3.1 · 2026-12-26

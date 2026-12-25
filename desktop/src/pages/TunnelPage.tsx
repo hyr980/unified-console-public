@@ -5,14 +5,10 @@ import {
   ChevronDown,
   Copy,
   ExternalLink,
-  KeyRound,
-  Lock,
   OctagonX,
   Pencil,
   Plus,
-  RefreshCw,
   ScrollText,
-  Server,
   ShieldAlert,
   Trash2,
   X,
@@ -23,26 +19,21 @@ import {
   MAX_AUDIT_LOGS,
   clearTunnelAuditLogs,
   emergencyStopTunnel,
-  generateTunnelBearerToken,
   getTunnelState,
   isTauriDesktop,
   normalizePathPrefix,
-  revokeTunnelBearerToken,
-  rotateTunnelBearerToken,
   saveTunnelRoutes,
   setTunnelEnabled,
   setTunnelPublicPort,
-  startRemoteMcpGateway,
   startTunnelLogin,
-  stopRemoteMcpGateway,
   type TunnelAuthMode,
   type TunnelLoginState,
   type TunnelPublicPort,
   type TunnelRouteRule,
   type TunnelStateDto,
-  updateTunnelMcpConfig,
   validateRouteDraft,
 } from '../api/tunnel';
+import { McpHubPanel } from '../components/McpHubPanel';
 import { usePresence } from '../hooks/usePresence';
 import { copyText } from '../utils/clipboard';
 
@@ -120,36 +111,12 @@ function ToggleSwitch({
       type="button"
       role="switch"
       aria-checked={checked}
+      data-checked={checked ? 'true' : 'false'}
       aria-label={label}
       disabled={disabled}
       onClick={onToggle}
-      style={{
-        width: 34,
-        height: 18,
-        borderRadius: 'var(--radius-pill)',
-        background: checked ? 'var(--accent-green)' : 'var(--surface-track)',
-        border: '1px solid var(--border-glass)',
-        position: 'relative',
-        padding: 0,
-        flexShrink: 0,
-        opacity: disabled ? 0.5 : 1,
-        cursor: disabled ? 'not-allowed' : 'pointer',
-      }}
-    >
-      <span
-        aria-hidden="true"
-        style={{
-          position: 'absolute',
-          top: 2,
-          left: checked ? 17 : 2,
-          width: 12,
-          height: 12,
-          borderRadius: 'var(--radius-pill)',
-          background: 'var(--accent-white)',
-          transition: 'left 0.16s var(--ease-smooth)',
-        }}
-      />
-    </button>
+      className="toggle-switch"
+    />
   );
 }
 
@@ -312,10 +279,7 @@ export function TunnelPage({
   const [state, setState] = useState<TunnelStateDto | null>(null);
   const [busy, setBusy] = useState(false);
   const [copiedFqdn, setCopiedFqdn] = useState(false);
-  const [freshToken, setFreshToken] = useState<string | null>(null);
-  const [copiedToken, setCopiedToken] = useState(false);
-  const [freshMaintToken, setFreshMaintToken] = useState<string | null>(null);
-  const [copiedMaintToken, setCopiedMaintToken] = useState(false);
+  const [hubSyncSeq, setHubSyncSeq] = useState(0);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [draft, setDraft] = useState<RouteDraft | null>(null);
@@ -377,6 +341,7 @@ export function TunnelPage({
     try {
       const next = await emergencyStopTunnel();
       setState(next);
+      setHubSyncSeq((n) => n + 1);
       onTunnelStateChange?.();
       onNotify('已急停，外部监听已断开');
     } catch (e) {
@@ -562,120 +527,6 @@ export function TunnelPage({
       setBusy(false);
     }
   }, [busy, onNotify, onTunnelStateChange, state]);
-
-  const handleToggleMcpGateway = useCallback(async () => {
-    if (!state || busy) return;
-    setBusy(true);
-    try {
-      const next = state.mcp.running
-        ? await stopRemoteMcpGateway()
-        : await startRemoteMcpGateway();
-      setState(next);
-      onNotify(next.mcp.running ? `已启动远程 MCP 网关（${next.mcp.bindAddr}）` : '已停止远程 MCP 网关');
-    } catch (e) {
-      onNotify(`网关操作失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onNotify, state]);
-
-  const handleToggleMcpToolkit = useCallback(async (key: 'standardToolkit' | 'maintToolkit') => {
-    if (!state || busy) return;
-    setBusy(true);
-    try {
-      const next = await updateTunnelMcpConfig({ [key]: !state.mcp[key] });
-      setState(next);
-      onNotify(next.mcp.running ? '已更新并热生效 MCP 工具包' : '已保存配置（网关未启动）');
-    } catch (e) {
-      onNotify(`更新失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onNotify, state]);
-
-  const handleGenerateToken = useCallback(async (kind: 'standard' | 'maint' = 'standard') => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const { state: next, token } = await generateTunnelBearerToken(kind);
-      setState(next);
-      if (kind === 'maint') {
-        setFreshMaintToken(token);
-        setCopiedMaintToken(false);
-        onNotify('已生成维护专用 Bearer Token');
-      } else {
-        setFreshToken(token);
-        setCopiedToken(false);
-        onNotify('已生成标准 Bearer Token');
-      }
-    } catch (e) {
-      onNotify(`生成失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onNotify]);
-
-  const handleRotateToken = useCallback(async (kind: 'standard' | 'maint' = 'standard') => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const { state: next, token } = await rotateTunnelBearerToken(kind);
-      setState(next);
-      if (kind === 'maint') {
-        setFreshMaintToken(token);
-        setCopiedMaintToken(false);
-        onNotify('已轮换维护专用 Bearer Token');
-      } else {
-        setFreshToken(token);
-        setCopiedToken(false);
-        onNotify('已轮换标准 Bearer Token');
-      }
-    } catch (e) {
-      onNotify(`轮换失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onNotify]);
-
-  const handleRevokeToken = useCallback(async (kind: 'standard' | 'maint' = 'standard') => {
-    if (busy) return;
-    setBusy(true);
-    try {
-      const next = await revokeTunnelBearerToken(kind);
-      setState(next);
-      if (kind === 'maint') {
-        setFreshMaintToken(null);
-        setCopiedMaintToken(false);
-        onNotify('已吊销维护专用 Bearer Token');
-      } else {
-        setFreshToken(null);
-        setCopiedToken(false);
-        onNotify('已吊销标准 Bearer Token');
-      }
-    } catch (e) {
-      onNotify(`吊销失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      setBusy(false);
-    }
-  }, [busy, onNotify]);
-
-  const handleCopyToken = useCallback(async (kind: 'standard' | 'maint' = 'standard') => {
-    const val = kind === 'maint' ? freshMaintToken : freshToken;
-    if (!val) return;
-    try {
-      await copyText(val);
-      if (kind === 'maint') {
-        setCopiedMaintToken(true);
-        window.setTimeout(() => setCopiedMaintToken(false), 1600);
-      } else {
-        setCopiedToken(true);
-        window.setTimeout(() => setCopiedToken(false), 1600);
-      }
-      onNotify('已复制 Bearer Token');
-    } catch {
-      onNotify('复制失败');
-    }
-  }, [freshMaintToken, freshToken, onNotify]);
 
   const handleClearAudit = useCallback(async () => {
     if (busy) return;
@@ -888,13 +739,23 @@ export function TunnelPage({
           flex: 1,
           minHeight: 0,
           display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1.45fr) minmax(300px, 0.95fr)',
+          gridTemplateColumns: 'minmax(0, 1.85fr) minmax(300px, 0.9fr)',
           gap: 12,
         }}
       >
-        {/* Left: Funnel Port & Route Rules */}
+        {/* Left (Primary): Modular MCP Aggregator Gateway */}
+        <McpHubPanel
+          onNotify={onNotify}
+          syncSeq={syncSeq + hubSyncSeq}
+          onGatewayChange={() => {
+            void loadState();
+            onTunnelStateChange?.();
+          }}
+        />
+
+        {/* Right (Secondary): Funnel Port & Route Rules */}
         <div
-          className="glass-island enter-left"
+          className="glass-island enter-right"
           style={{
             minHeight: 0,
             borderRadius: 'var(--radius-island)',
@@ -909,11 +770,11 @@ export function TunnelPage({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
-              gap: 10,
+              gap: 8,
               flexWrap: 'wrap',
             }}
           >
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
                 路由规则
               </span>
@@ -927,7 +788,7 @@ export function TunnelPage({
                       className={`segmented-btn mono${active ? ' active' : ''}`}
                       disabled={busy || !state}
                       onClick={() => void handleSelectPort(port)}
-                      style={{ fontSize: 11.5, padding: '3px 9px' }}
+                      style={{ fontSize: 11, padding: '2px 8px' }}
                     >
                       {port}
                     </button>
@@ -943,10 +804,10 @@ export function TunnelPage({
                 disabled={!state}
                 onClick={() => openNewRoute('mcp')}
                 style={{
-                  height: 28,
-                  padding: '0 9px',
+                  height: 26,
+                  padding: '0 8px',
                   borderRadius: 'var(--radius-control)',
-                  fontSize: 12,
+                  fontSize: 11.5,
                 }}
               >
                 MCP 预设
@@ -957,10 +818,10 @@ export function TunnelPage({
                 disabled={!state}
                 onClick={() => openNewRoute('local')}
                 style={{
-                  height: 28,
-                  padding: '0 9px',
+                  height: 26,
+                  padding: '0 8px',
                   borderRadius: 'var(--radius-control)',
-                  fontSize: 12,
+                  fontSize: 11.5,
                 }}
               >
                 本地模板
@@ -971,16 +832,16 @@ export function TunnelPage({
                 disabled={!state}
                 onClick={() => openNewRoute()}
                 style={{
-                  height: 28,
-                  padding: '0 10px',
+                  height: 26,
+                  padding: '0 9px',
                   borderRadius: 'var(--radius-control)',
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
-                  fontSize: 12,
+                  fontSize: 11.5,
                 }}
               >
-                <Plus size={13} />
+                <Plus size={12.5} />
                 新增
               </button>
             </div>
@@ -1017,8 +878,8 @@ export function TunnelPage({
                     display: 'grid',
                     gridTemplateColumns: 'auto minmax(0, 1fr) auto',
                     alignItems: 'center',
-                    gap: 12,
-                    padding: '10px 12px',
+                    gap: 10,
+                    padding: '10px 11px',
                     borderRadius: 'var(--radius-card)',
                     background: 'var(--surface-subtle)',
                     border: '1px solid var(--border-glass)',
@@ -1032,10 +893,10 @@ export function TunnelPage({
                   />
 
                   <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
                       <span
                         style={{
-                          fontSize: 13,
+                          fontSize: 12.5,
                           fontWeight: 500,
                           color: 'var(--text-primary)',
                           overflow: 'hidden',
@@ -1048,9 +909,9 @@ export function TunnelPage({
                       <span
                         className="mono"
                         style={{
-                          fontSize: 11,
+                          fontSize: 10.5,
                           color: rule.authMode === 'none' ? 'var(--accent-amber)' : 'var(--text-secondary)',
-                          padding: '1px 7px',
+                          padding: '1px 6px',
                           borderRadius: 'var(--radius-pill)',
                           background: rule.authMode === 'none' ? 'var(--accent-amber-soft)' : 'var(--surface-chip)',
                           border: '1px solid var(--border-glass)',
@@ -1063,7 +924,7 @@ export function TunnelPage({
                         <span
                           className="mono"
                           style={{
-                            fontSize: 10.5,
+                            fontSize: 10,
                             color: 'var(--text-muted)',
                             flexShrink: 0,
                           }}
@@ -1076,7 +937,7 @@ export function TunnelPage({
                     <div
                       className="mono"
                       style={{
-                        fontSize: 11.5,
+                        fontSize: 11,
                         color: 'var(--text-muted)',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
@@ -1087,7 +948,7 @@ export function TunnelPage({
                     </div>
                   </div>
 
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                     <button
                       type="button"
                       className="icon-btn"
@@ -1095,7 +956,7 @@ export function TunnelPage({
                       aria-label={`编辑 ${rule.name}`}
                       onClick={() => openEditRoute(rule)}
                     >
-                      <Pencil size={13.5} />
+                      <Pencil size={13} />
                     </button>
                     <button
                       type="button"
@@ -1105,401 +966,32 @@ export function TunnelPage({
                       disabled={busy}
                       onClick={() => void handleDeleteRoute(rule.id)}
                     >
-                      <Trash2 size={13.5} />
+                      <Trash2 size={13} />
                     </button>
                   </div>
                 </div>
               ))
             )}
           </div>
-        </div>
 
-        {/* Right: Remote /mcp Gateway */}
-        <div
-          className="glass-island enter-right"
-          style={{
-            minHeight: 0,
-            borderRadius: 'var(--radius-island)',
-            padding: 16,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 14,
-            overflowY: 'auto',
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <Server size={15} style={{ color: 'var(--text-secondary)' }} />
-              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
-                远程 /mcp 网关
-              </span>
-              <span
-                className={state?.mcp.running ? 'status-dot online' : 'status-dot'}
-                title={state?.mcp.running ? '网关运行中' : '网关已停止'}
-                aria-label={state?.mcp.running ? '网关运行中' : '网关已停止'}
-              />
-            </div>
-            <button
-              type="button"
-              className={state?.mcp.running ? 'ghost-btn danger' : 'primary-btn'}
-              disabled={!state || busy}
-              onClick={() => void handleToggleMcpGateway()}
-              style={{
-                height: 26,
-                padding: '0 10px',
-                borderRadius: 'var(--radius-control)',
-                fontSize: 11.5,
-              }}
-            >
-              {state?.mcp.running ? '停止网关' : '启动网关'}
-            </button>
-          </div>
-
-          <div
-            className="mono"
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              fontSize: 11,
-              color: 'var(--text-muted)',
-              marginTop: -6,
-            }}
-          >
-            <span>{state?.mcp.bindAddr ?? `127.0.0.1:${state?.mcp.localPort ?? 19399}`}</span>
-            <span>{state?.mcp.running ? '运行中' : '未启动'}</span>
-          </div>
-
-          <div className="hairline" />
-
-          {/* Toolkit Toggles */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {state?.lastError && (
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-card)',
-                background: 'var(--surface-subtle)',
-                border: '1px solid var(--border-glass)',
+                gap: 6,
+                padding: '8px 10px',
+                borderRadius: 'var(--radius-sm)',
+                background: 'var(--accent-red-bg)',
+                border: '1px solid var(--accent-red-border)',
+                fontSize: 12,
+                color: 'var(--text-danger-soft)',
               }}
             >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  标准工具包
-                </span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  mcp:standard · memory / office
-                </span>
-              </div>
-              <ToggleSwitch
-                checked={Boolean(state?.mcp.standardToolkit)}
-                disabled={!state || busy}
-                label="标准工具包"
-                onToggle={() => void handleToggleMcpToolkit('standardToolkit')}
-              />
+              <AlertTriangle size={13} style={{ flexShrink: 0 }} />
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{state.lastError}</span>
             </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                padding: '10px 12px',
-                borderRadius: 'var(--radius-card)',
-                background: 'var(--surface-subtle)',
-                border: '1px solid var(--border-glass)',
-              }}
-            >
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  维护工具包
-                </span>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {state?.mcp.maintAuthConfigured
-                    ? `mcp:maint · 指定维护者：${state.mcp.maintOwnerAgentId ?? '已配置'}`
-                    : '需先配置本机 maintenance-auth.json'}
-                </span>
-              </div>
-              <ToggleSwitch
-                checked={Boolean(state?.mcp.maintToolkit)}
-                disabled={!state || busy}
-                label="维护工具包"
-                onToggle={() => void handleToggleMcpToolkit('maintToolkit')}
-              />
-            </div>
-          </div>
-
-          <div className="hairline" />
-
-          {/* Static Bearer Token Controls (Standard Scope Only) */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <KeyRound size={13.5} style={{ color: 'var(--text-secondary)' }} />
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  标准 Bearer Token
-                </span>
-              </div>
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                {state?.mcp.hasBearerToken ? 'mcp:standard' : '未签发'}
-              </span>
-            </div>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 8,
-                minHeight: 36,
-                padding: '6px 10px',
-                borderRadius: 'var(--radius-control)',
-                background: 'var(--surface-input)',
-                border: '1px solid var(--border-glass)',
-              }}
-            >
-              <span
-                className="mono"
-                style={{
-                  fontSize: 11.5,
-                  color: freshToken ? 'var(--text-primary)' : 'var(--text-muted)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  flex: 1,
-                  minWidth: 0,
-                  userSelect: freshToken ? 'text' : 'none',
-                }}
-              >
-                {freshToken || state?.mcp.tokenPreview || '—'}
-              </span>
-              {freshToken && (
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="复制 Token"
-                  aria-label="复制 Token"
-                  onClick={() => void handleCopyToken('standard')}
-                  style={{ width: 24, height: 24, flexShrink: 0 }}
-                >
-                  {copiedToken ? <Check size={12.5} style={{ color: 'var(--accent-green)' }} /> : <Copy size={12.5} />}
-                </button>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              {!state?.mcp.hasBearerToken ? (
-                <button
-                  type="button"
-                  className="primary-btn"
-                  disabled={!state || busy}
-                  onClick={() => void handleGenerateToken('standard')}
-                  style={{
-                    flex: 1,
-                    height: 30,
-                    borderRadius: 'var(--radius-control)',
-                    fontSize: 12,
-                  }}
-                >
-                  生成
-                </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    disabled={busy}
-                    onClick={() => void handleRotateToken('standard')}
-                    style={{
-                      flex: 1,
-                      height: 30,
-                      borderRadius: 'var(--radius-control)',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 5,
-                      fontSize: 12,
-                    }}
-                  >
-                    <RefreshCw size={12} />
-                    轮换
-                  </button>
-                  <button
-                    type="button"
-                    className="ghost-btn danger"
-                    disabled={busy}
-                    onClick={() => void handleRevokeToken('standard')}
-                    style={{
-                      flex: 1,
-                      height: 30,
-                      borderRadius: 'var(--radius-control)',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 5,
-                      fontSize: 12,
-                    }}
-                  >
-                    <Trash2 size={12} />
-                    吊销
-                  </button>
-                </>
-              )}
-            </div>
-
-            {/* Dedicated Maintenance Bearer Token Controls (Strictly Isolated from Standard Token) */}
-            {state?.mcp.maintToolkit && (
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                  paddingTop: 8,
-                  borderTop: '1px solid var(--hairline)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)' }}>
-                    维护专用 Token
-                  </span>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    {state.mcp.hasMaintBearerToken ? 'mcp:maint' : '未签发'}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    minHeight: 32,
-                    padding: '4px 10px',
-                    borderRadius: 'var(--radius-control)',
-                    background: 'var(--surface-input)',
-                    border: '1px solid var(--border-glass)',
-                  }}
-                >
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: 11,
-                      color: freshMaintToken ? 'var(--text-primary)' : 'var(--text-muted)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      flex: 1,
-                      minWidth: 0,
-                      userSelect: freshMaintToken ? 'text' : 'none',
-                    }}
-                  >
-                    {freshMaintToken || state.mcp.maintTokenPreview || '—'}
-                  </span>
-                  {freshMaintToken && (
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title="复制维护 Token"
-                      aria-label="复制维护 Token"
-                      onClick={() => void handleCopyToken('maint')}
-                      style={{ width: 22, height: 22, flexShrink: 0 }}
-                    >
-                      {copiedMaintToken ? <Check size={12} style={{ color: 'var(--accent-green)' }} /> : <Copy size={12} />}
-                    </button>
-                  )}
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  {!state.mcp.hasMaintBearerToken ? (
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      disabled={busy || !state.mcp.maintAuthConfigured}
-                      title={!state.mcp.maintAuthConfigured ? '需先配置本机 maintenance-auth.json' : undefined}
-                      onClick={() => void handleGenerateToken('maint')}
-                      style={{
-                        flex: 1,
-                        height: 28,
-                        borderRadius: 'var(--radius-control)',
-                        fontSize: 11.5,
-                      }}
-                    >
-                      生成维护令牌
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        disabled={busy || !state.mcp.maintAuthConfigured}
-                        onClick={() => void handleRotateToken('maint')}
-                        style={{
-                          flex: 1,
-                          height: 28,
-                          borderRadius: 'var(--radius-control)',
-                          fontSize: 11.5,
-                        }}
-                      >
-                        轮换
-                      </button>
-                      <button
-                        type="button"
-                        className="ghost-btn danger"
-                        disabled={busy}
-                        onClick={() => void handleRevokeToken('maint')}
-                        style={{
-                          flex: 1,
-                          height: 28,
-                          borderRadius: 'var(--radius-control)',
-                          fontSize: 11.5,
-                        }}
-                      >
-                        吊销
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {state?.lastError && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--accent-red-bg)',
-                  border: '1px solid var(--accent-red-border)',
-                  fontSize: 12,
-                  color: 'var(--text-danger-soft)',
-                }}
-              >
-                <AlertTriangle size={13} style={{ flexShrink: 0 }} />
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{state.lastError}</span>
-              </div>
-            )}
-          </div>
-
-          <div
-            style={{
-              marginTop: 'auto',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingTop: 6,
-            }}
-          >
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--text-muted)' }}>
-              <Lock size={12} />
-              Deny-by-default
-            </span>
-            <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              OAuth 2.1 + PKCE
-            </span>
-          </div>
+          )}
         </div>
       </div>
 

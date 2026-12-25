@@ -314,6 +314,9 @@ pub struct TunnelState {
     /// Per-session CSPRNG shared secret injected into both `uc-tsnet` (`UC_TSNET_PROXY_SECRET`)
     /// and `console-mcp --http` (`CONSOLE_TRUSTED_PROXY_SECRET`) to authenticate forwarded origin (M13).
     proxy_secret: String,
+    /// Per-session CSPRNG admin token injected into `console-mcp --http` (`CONSOLE_GATEWAY_ADMIN_TOKEN`)
+    /// for loopback-only `/_admin/modules/*` hot-reload and probe calls. Never exposed to web/public.
+    gateway_admin_token: String,
     tsnet_stderr: StderrRing,
     remote_mcp_stderr: StderrRing,
     #[cfg(target_os = "windows")]
@@ -328,6 +331,7 @@ impl TunnelState {
             lifecycle_lock: tokio::sync::Mutex::new(()),
             stop_epoch: AtomicU64::new(0),
             proxy_secret: random_hex(32),
+            gateway_admin_token: random_hex(32),
             tsnet_stderr: StderrRing::default(),
             remote_mcp_stderr: StderrRing::default(),
             #[cfg(target_os = "windows")]
@@ -1285,6 +1289,8 @@ pub struct RemoteGatewayConfigDto {
     pub allowed_client_ids: Vec<String>,
     #[serde(default)]
     pub allowed_maint_client_ids: Vec<String>,
+    #[serde(default)]
+    pub modules: Option<Value>,
 }
 
 fn default_bind_host() -> String {
@@ -1316,6 +1322,7 @@ impl Default for RemoteGatewayConfigDto {
             maint_agent_id: None,
             allowed_client_ids: Vec::new(),
             allowed_maint_client_ids: Vec::new(),
+            modules: None,
         }
     }
 }
@@ -1328,6 +1335,8 @@ pub struct BearerTokenEntry {
     pub token_hash: String,
     #[serde(default = "default_standard_scopes")]
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
     pub created_at_ms: i64,
     #[serde(default)]
     pub revoked_at_ms: Option<i64>,
@@ -1339,6 +1348,8 @@ pub struct BearerTokenSummaryDto {
     pub id: String,
     pub label: String,
     pub scopes: Vec<String>,
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
     pub created_at_ms: i64,
     pub revoked: bool,
     pub revoked_at_ms: Option<i64>,
@@ -1968,6 +1979,7 @@ async fn start_remote_mcp_locked(
         .env("GIT_PORT", inst.git_port.to_string())
         .env("CONSOLE_AGENT_ID", std_agent)
         .env("CONSOLE_TRUSTED_PROXY_SECRET", &state.proxy_secret)
+        .env("CONSOLE_GATEWAY_ADMIN_TOKEN", &state.gateway_admin_token)
         .env_remove("CONSOLE_MAINTENANCE_TOKEN")
         .env_remove("CONSOLE_MAINT_AGENT_ID")
         .stdin(Stdio::null())
@@ -2254,6 +2266,7 @@ pub fn remote_mcp_tokens_list(
                 } else {
                     e.scopes
                 },
+                allowed_modules: e.allowed_modules,
                 created_at_ms: e.created_at_ms,
                 revoked: e.revoked_at_ms.is_some(),
                 revoked_at_ms: e.revoked_at_ms,
@@ -2297,6 +2310,7 @@ pub fn remote_mcp_token_create(
             label: clean_label.to_string(),
             token_hash: sha256_hex(raw_token.as_bytes()),
             scopes: scopes.clone(),
+            allowed_modules: Vec::new(),
             created_at_ms,
             revoked_at_ms: None,
         });
@@ -2370,6 +2384,7 @@ pub fn remote_mcp_token_rotate(
                 return Err("未启用维护工具包或未配置本机 maintenance-auth.json，无法轮换为维护令牌".into());
             }
         }
+        let allowed_modules = old.allowed_modules.clone();
         old.revoked_at_ms = Some(now_ms());
         let label = old.label.clone();
 
@@ -2381,6 +2396,7 @@ pub fn remote_mcp_token_rotate(
             label: label.clone(),
             token_hash: sha256_hex(raw_token.as_bytes()),
             scopes: scopes.clone(),
+            allowed_modules,
             created_at_ms,
             revoked_at_ms: None,
         });
@@ -2395,6 +2411,906 @@ pub fn remote_mcp_token_rotate(
             true,
         ))
     })
+}
+
+// ── Modular Remote MCP Hub Commands (Catalog, Apply/Reload, Probe, Client Permissions) ──
+
+fn default_modules_value(enable_standard: bool, enable_maint: bool) -> Value {
+    json!({
+        "builtins": {
+            "uc.console": {
+                "enabled": enable_standard,
+                "enabledTools": ["now", "console_status", "console_whoami"],
+                "readOnly": false,
+                "lazy": false
+            },
+            "uc.memory": {
+                "enabled": enable_standard,
+                "enabledTools": ["memory_search", "memory_get", "memory_list", "memory_write", "memory_edit", "pool_search", "pool_write", "memory_call"],
+                "readOnly": false,
+                "lazy": false
+            },
+            "uc.office": {
+                "enabled": enable_standard,
+                "enabledTools": ["office_call", "office_members", "office_send", "office_tools"],
+                "readOnly": false,
+                "lazy": false
+            },
+            "uc.maint": {
+                "enabled": enable_maint,
+                "enabledTools": ["maint_status", "maint_claim", "maint_apply", "maint_category_register", "maint_static_reclassify", "maint_static_merge", "transcript_search", "transcript_context", "memory_get", "memory_search"],
+                "readOnly": false,
+                "lazy": false
+            },
+            "uc.git": {
+                "enabled": false,
+                "enabledTools": ["git_ops", "git_call"],
+                "readOnly": true,
+                "lazy": true
+            },
+            "uc.bili": {
+                "enabled": false,
+                "enabledTools": ["bili_ops", "bili_call"],
+                "readOnly": true,
+                "lazy": true
+            },
+            "uc.douyin": {
+                "enabled": false,
+                "enabledTools": ["douyin_ops", "douyin_call"],
+                "readOnly": true,
+                "lazy": true
+            },
+            "uc.garden": {
+                "enabled": false,
+                "enabledTools": ["garden_read", "garden_write", "garden_presence"],
+                "readOnly": false,
+                "lazy": true
+            }
+        },
+        "custom": []
+    })
+}
+
+fn is_garden_extension_installed(workspace_root: &Path) -> bool {
+    let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("UC_EXTENSIONS_DIR") {
+        let t = env_dir.trim();
+        if !t.is_empty() {
+            candidates.push(PathBuf::from(t).join("vr-garden").join("extension.json"));
+        }
+    }
+    candidates.push(
+        workspace_root
+            .join("extensions")
+            .join("vr-garden")
+            .join("extension.json"),
+    );
+    candidates.iter().any(|p| p.is_file())
+}
+
+fn offline_builtin_catalog(workspace_root: &Path) -> Value {
+    let mut items = vec![
+        json!({
+            "id": "uc.console",
+            "name": "控制台与身份",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": false,
+            "tools": [
+                { "name": "now", "defaultEnabled": true, "highRisk": false, "summary": "当前时间" },
+                { "name": "console_status", "defaultEnabled": true, "highRisk": false, "summary": "控制台与子服务状态" },
+                { "name": "console_whoami", "defaultEnabled": true, "highRisk": false, "summary": "当前成员身份与绑定" },
+                { "name": "console_list_agents", "defaultEnabled": false, "highRisk": false, "summary": "列出已注册成员" },
+                { "name": "console_list_sessions", "defaultEnabled": false, "highRisk": false, "summary": "列出已登记会话" },
+                { "name": "console_ensure", "defaultEnabled": false, "highRisk": true, "summary": "拉起控制台后端服务" },
+                { "name": "open_account", "defaultEnabled": false, "highRisk": true, "summary": "创建新成员账号与记忆层" },
+                { "name": "console_register_session", "defaultEnabled": false, "highRisk": true, "summary": "登记宿主会话" },
+                { "name": "console_bind_session", "defaultEnabled": false, "highRisk": true, "summary": "绑定会话到办公室/扩展" },
+                { "name": "console_unbind_session", "defaultEnabled": false, "highRisk": true, "summary": "解除会话绑定" },
+                { "name": "console_switch_session", "defaultEnabled": false, "highRisk": true, "summary": "请求宿主切换会话" },
+                { "name": "console_remove_agent", "defaultEnabled": false, "highRisk": true, "summary": "删除成员身份卡与绑定" }
+            ]
+        }),
+        json!({
+            "id": "uc.memory",
+            "name": "记忆库",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": false,
+            "tools": [
+                { "name": "memory_search", "defaultEnabled": true, "highRisk": false, "summary": "语义与关键词检索记忆" },
+                { "name": "memory_get", "defaultEnabled": true, "highRisk": false, "summary": "读取单条记忆全文" },
+                { "name": "memory_list", "defaultEnabled": true, "highRisk": false, "summary": "列举类目或记忆清单" },
+                { "name": "memory_write", "defaultEnabled": true, "highRisk": false, "summary": "写入新记忆条目" },
+                { "name": "memory_edit", "defaultEnabled": true, "highRisk": false, "summary": "编辑已有记忆条目" },
+                { "name": "pool_search", "defaultEnabled": true, "highRisk": false, "summary": "检索短期竞争档" },
+                { "name": "pool_write", "defaultEnabled": true, "highRisk": false, "summary": "写入短期竞争档" },
+                { "name": "memory_call", "defaultEnabled": true, "highRisk": false, "summary": "记忆快捷操作（白名单）" },
+                { "name": "transcript_search", "defaultEnabled": false, "highRisk": true, "summary": "检索对话原话记录" },
+                { "name": "transcript_context", "defaultEnabled": false, "highRisk": true, "summary": "读取原话前后文" },
+                { "name": "episodic_draft", "defaultEnabled": false, "highRisk": false, "summary": "写入私有情景草稿" },
+                { "name": "memory_budget", "defaultEnabled": false, "highRisk": false, "summary": "查看或调整注入预算" },
+                { "name": "feel", "defaultEnabled": false, "highRisk": false, "summary": "上报成员情绪事件" }
+            ]
+        }),
+        json!({
+            "id": "uc.office",
+            "name": "办公室",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": false,
+            "tools": [
+                { "name": "office_call", "defaultEnabled": true, "highRisk": false, "summary": "办公室快捷操作（白名单）" },
+                { "name": "office_members", "defaultEnabled": true, "highRisk": false, "summary": "列办公室成员与状态" },
+                { "name": "office_send", "defaultEnabled": true, "highRisk": false, "summary": "发送办公室消息" },
+                { "name": "office_tools", "defaultEnabled": true, "highRisk": false, "summary": "查办公室支持的工具" },
+                { "name": "office_send_image", "defaultEnabled": false, "highRisk": true, "summary": "发送图片附件到办公室" }
+            ]
+        }),
+        json!({
+            "id": "uc.maint",
+            "name": "记忆维护（专用）",
+            "requiresMaintAuth": true,
+            "supportsReadOnly": false,
+            "tools": [
+                { "name": "maint_status", "defaultEnabled": true, "highRisk": false, "summary": "巡检维护队列与闸门" },
+                { "name": "maint_claim", "defaultEnabled": true, "highRisk": true, "summary": "领取维护任务租约" },
+                { "name": "maint_apply", "defaultEnabled": true, "highRisk": true, "summary": "提交维护整理结果" },
+                { "name": "maint_category_register", "defaultEnabled": true, "highRisk": true, "summary": "登记正式静态记忆类目" },
+                { "name": "maint_static_reclassify", "defaultEnabled": true, "highRisk": true, "summary": "批量调整静态记忆分类" },
+                { "name": "maint_static_merge", "defaultEnabled": true, "highRisk": true, "summary": "同范围原子合并静态记忆" },
+                { "name": "transcript_search", "defaultEnabled": true, "highRisk": true, "summary": "检索对话原话记录" },
+                { "name": "transcript_context", "defaultEnabled": true, "highRisk": true, "summary": "读取原话前后文" },
+                { "name": "memory_get", "defaultEnabled": true, "highRisk": false, "summary": "读取单条记忆全文" },
+                { "name": "memory_search", "defaultEnabled": true, "highRisk": false, "summary": "语义与关键词检索记忆" }
+            ]
+        }),
+        json!({
+            "id": "uc.git",
+            "name": "Git 仓库",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": true,
+            "tools": [
+                { "name": "git_ops", "defaultEnabled": true, "highRisk": false, "summary": "查看 Git 支持的操作表" },
+                { "name": "git_call", "defaultEnabled": true, "highRisk": true, "summary": "执行 Git 查询或提交推送" }
+            ]
+        }),
+        json!({
+            "id": "uc.bili",
+            "name": "B 站",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": true,
+            "tools": [
+                { "name": "bili_ops", "defaultEnabled": true, "highRisk": false, "summary": "查看 B 站支持的操作表" },
+                { "name": "bili_call", "defaultEnabled": true, "highRisk": true, "summary": "执行 B 站查询或互动" }
+            ]
+        }),
+        json!({
+            "id": "uc.douyin",
+            "name": "抖音",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": true,
+            "tools": [
+                { "name": "douyin_ops", "defaultEnabled": true, "highRisk": false, "summary": "查看抖音支持的操作表" },
+                { "name": "douyin_call", "defaultEnabled": true, "highRisk": true, "summary": "执行抖音查询或互动" }
+            ]
+        }),
+    ];
+    if is_garden_extension_installed(workspace_root) {
+        items.push(json!({
+            "id": "uc.garden",
+            "name": "场景扩展",
+            "requiresMaintAuth": false,
+            "supportsReadOnly": false,
+            "tools": [
+                { "name": "garden_read", "defaultEnabled": true, "highRisk": false, "summary": "读取场景状态" },
+                { "name": "garden_write", "defaultEnabled": true, "highRisk": false, "summary": "执行场景动作" },
+                { "name": "garden_presence", "defaultEnabled": true, "highRisk": false, "summary": "进入或离开场景" }
+            ]
+        }));
+    }
+    Value::Array(items)
+}
+
+fn read_owner_consent_key(data_root: &str) -> Option<String> {
+    let path = remote_mcp_dir(data_root).join("owner-consent.key");
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() >= 16 {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn validate_and_sync_modules(cfg: &mut RemoteGatewayConfigDto) -> Result<(), String> {
+    let Some(mods) = cfg.modules.as_mut() else {
+        return Ok(());
+    };
+    let Some(obj) = mods.as_object_mut() else {
+        return Err("modules 配置必须是 JSON 对象".into());
+    };
+    let mut maint_enabled = false;
+    let mut non_maint_enabled = false;
+
+    if let Some(builtins) = obj.get("builtins").and_then(Value::as_object) {
+        for (id, entry) in builtins {
+            let enabled = entry
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tools_non_empty = entry
+                .get("enabledTools")
+                .and_then(Value::as_array)
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            if id == "uc.maint" {
+                maint_enabled = enabled;
+            } else if enabled && tools_non_empty {
+                non_maint_enabled = true;
+            }
+        }
+    }
+
+    if let Some(custom_arr) = obj.get_mut("custom").and_then(Value::as_array_mut) {
+        if custom_arr.len() > 32 {
+            return Err("自定义外部模块数量不能超过 32 个".into());
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_prefixes = std::collections::HashSet::new();
+        for item in custom_arr.iter_mut() {
+            let Some(m) = item.as_object_mut() else {
+                return Err("自定义模块项格式无效".into());
+            };
+            let id = m
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if id.is_empty()
+                || id.len() > 32
+                || id == "uc"
+                || id.starts_with("uc.")
+                || !id
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || (i > 0 && (b == b'-' || b == b'_'))
+                    })
+            {
+                return Err(format!("自定义模块 ID `{id}` 非法（仅允许小写字母/数字/-/_，且不可用 uc 前缀）"));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(format!("存在重复的自定义模块 ID：`{id}`"));
+            }
+            m.insert("id".into(), json!(id));
+
+            let prefix = m
+                .get("toolPrefix")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{id}__"));
+            if !seen_prefixes.insert(prefix.clone()) {
+                return Err(format!("工具前缀 `{prefix}` 重复"));
+            }
+
+            let transport = m
+                .get("transport")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match transport.as_str() {
+                "stdio" => {
+                    let cmd = m
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if cmd.is_empty() {
+                        return Err(format!("Stdio 模块 `{id}` 必须填写启动命令"));
+                    }
+                }
+                "http" => {
+                    let url_str = m.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let parsed = reqwest::Url::parse(url_str)
+                        .map_err(|e| format!("HTTP 模块 `{id}` URL 无效：{e}"))?;
+                    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                        return Err(format!("HTTP 模块 `{id}` 仅支持 http/https"));
+                    }
+                    let host = parsed.host_str().unwrap_or("");
+                    let loopback = host.eq_ignore_ascii_case("localhost")
+                        || host == "127.0.0.1"
+                        || host == "[::1]"
+                        || host == "::1";
+                    if !loopback {
+                        return Err(format!(
+                            "HTTP 外部模块 `{id}` 仅允许连接本机回环地址，拒绝 `{host}`"
+                        ));
+                    }
+                    if parsed.port_or_known_default().unwrap_or(80) == cfg.port {
+                        return Err(format!(
+                            "HTTP 外部模块 `{id}` 不能指向网关自身端口 {}",
+                            cfg.port
+                        ));
+                    }
+                }
+                other => return Err(format!("模块 `{id}` 传输协议无效：`{other}`")),
+            }
+
+            if m.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                non_maint_enabled = true;
+            }
+        }
+    }
+
+    cfg.enable_maint_toolkit = maint_enabled;
+    cfg.enable_standard_toolkit = non_maint_enabled;
+    Ok(())
+}
+
+fn summarize_oauth_clients(data_root: &str, cfg: &RemoteGatewayConfigDto) -> Vec<Value> {
+    let store = load_token_store(data_root);
+    let now = now_ms();
+    store
+        .oauth_clients
+        .iter()
+        .filter_map(|c| {
+            let cid = c.get("clientId").and_then(Value::as_str)?;
+            let name = c
+                .get("clientName")
+                .and_then(Value::as_str)
+                .unwrap_or("Remote MCP Client");
+            let created_at_ms = c.get("createdAtMs").and_then(Value::as_i64).unwrap_or(0);
+            let allowed_modules = c
+                .get("allowedModules")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let active_tokens = store
+                .access_tokens
+                .iter()
+                .filter(|t| {
+                    t.get("clientId").and_then(Value::as_str) == Some(cid)
+                        && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+                        && t.get("expiresAtMs").and_then(Value::as_i64).unwrap_or(0) > now
+                })
+                .count();
+            let active_refresh = store
+                .refresh_tokens
+                .iter()
+                .filter(|t| {
+                    t.get("clientId").and_then(Value::as_str) == Some(cid)
+                        && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+                        && t.get("expiresAtMs").and_then(Value::as_i64).unwrap_or(0) > now
+                })
+                .count();
+            let allow_maint = cfg.allowed_maint_client_ids.iter().any(|x| x == cid);
+            Some(json!({
+                "clientId": cid,
+                "clientName": name,
+                "createdAtMs": created_at_ms,
+                "allowedModules": allowed_modules,
+                "allowMaint": allow_maint,
+                "activeAccessTokens": active_tokens,
+                "activeRefreshTokens": active_refresh,
+            }))
+        })
+        .collect()
+}
+
+fn list_bearer_summaries(data_root: &str) -> Vec<BearerTokenSummaryDto> {
+    let store = load_token_store(data_root);
+    store
+        .bearer_tokens
+        .into_iter()
+        .map(|e| BearerTokenSummaryDto {
+            id: e.id,
+            label: e.label,
+            scopes: if e.scopes.is_empty() {
+                default_standard_scopes()
+            } else {
+                e.scopes
+            },
+            allowed_modules: e.allowed_modules,
+            created_at_ms: e.created_at_ms,
+            revoked: e.revoked_at_ms.is_some(),
+            revoked_at_ms: e.revoked_at_ms,
+        })
+        .collect()
+}
+
+async fn fetch_gateway_admin_json(
+    client: &reqwest::Client,
+    bind_addr: &str,
+    admin_token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    let url = format!("http://{bind_addr}{path}");
+    let mut req = client
+        .request(method, &url)
+        .timeout(Duration::from_secs(35))
+        .header("X-UC-Admin-Token", admin_token);
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("连接远程网关管理接口失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("网关管理接口返回 {}：{text}", status.as_u16()));
+    }
+    serde_json::from_str(&text).map_err(|e| format!("解析网关管理响应失败：{e}"))
+}
+
+async fn build_hub_snapshot(
+    state: &TunnelState,
+    backend: &BackendState,
+) -> Result<Value, String> {
+    let (exe_path, available) = resolve_local_service_bin(&backend.workspace_root, "console-mcp");
+    let data_root = backend
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .data_root
+        .clone();
+    let mut cfg = load_remote_config(&data_root);
+    if cfg.modules.is_none() {
+        cfg.modules = Some(default_modules_value(
+            cfg.enable_standard_toolkit,
+            cfg.enable_maint_toolkit,
+        ));
+    }
+    let maint_auth = read_local_maint_auth(&data_root);
+
+    let (running, bind_addr, started_at_ms) = {
+        let mut r = false;
+        let mut addr = None;
+        let mut started = None;
+        if let Ok(mut guard) = state.remote_mcp.lock() {
+            if let Some(proc) = guard.as_mut() {
+                if proc.is_alive() {
+                    r = true;
+                    addr = Some(proc.bind_addr.clone());
+                    started = Some(proc.started_at_ms);
+                } else {
+                    *guard = None;
+                }
+            }
+        }
+        (r, addr, started)
+    };
+
+    let live_admin = if let Some(ref addr) = bind_addr {
+        fetch_gateway_admin_json(
+            &backend.client,
+            addr,
+            &state.gateway_admin_token,
+            reqwest::Method::GET,
+            "/_admin/modules/status",
+            None,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+
+    let builtin_catalog = live_admin
+        .as_ref()
+        .and_then(|v| v.get("builtinCatalog").cloned())
+        .unwrap_or_else(|| offline_builtin_catalog(&backend.workspace_root));
+
+    let external_statuses = live_admin
+        .as_ref()
+        .and_then(|v| v.get("externalStatuses").cloned())
+        .unwrap_or_else(|| {
+            let custom = cfg
+                .modules
+                .as_ref()
+                .and_then(|m| m.get("custom"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let list: Vec<Value> = custom
+                .into_iter()
+                .map(|c| {
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let prefix = c
+                        .get("toolPrefix")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{id}__"));
+                    json!({
+                        "id": id,
+                        "name": c.get("name").and_then(Value::as_str).unwrap_or(""),
+                        "enabled": c.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        "transport": c.get("transport").and_then(Value::as_str).unwrap_or("stdio"),
+                        "status": "stopped",
+                        "error": Value::Null,
+                        "toolPrefix": prefix,
+                        "totalTools": 0,
+                        "enabledTools": 0,
+                        "tools": [],
+                        "lastSyncMs": 0
+                    })
+                })
+                .collect();
+            Value::Array(list)
+        });
+
+    let (resident_tools_count, folded_tools_count) = match (
+        live_admin
+            .as_ref()
+            .and_then(|v| v.get("residentToolsCount").and_then(Value::as_u64)),
+        live_admin
+            .as_ref()
+            .and_then(|v| v.get("foldedToolsCount").and_then(Value::as_u64)),
+    ) {
+        (Some(r), Some(f)) => (r, f),
+        _ => {
+            let mut r = 0u64;
+            let mut f = 0u64;
+            if let Some(builtins) = cfg
+                .modules
+                .as_ref()
+                .and_then(|m| m.get("builtins"))
+                .and_then(Value::as_object)
+            {
+                for (id, b) in builtins {
+                    if id != "uc.maint"
+                        && b.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                    {
+                        let cnt = b
+                            .get("enabledTools")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len() as u64)
+                            .unwrap_or(0);
+                        if b.get("lazy").and_then(Value::as_bool).unwrap_or(false) {
+                            f += cnt;
+                        } else {
+                            r += cnt;
+                        }
+                    }
+                }
+            }
+            (r, f)
+        }
+    };
+    let std_tools_count = live_admin
+        .as_ref()
+        .and_then(|v| v.get("standardToolsCount").and_then(Value::as_u64))
+        .unwrap_or(resident_tools_count + folded_tools_count);
+
+    let maint_tools_count = live_admin
+        .as_ref()
+        .and_then(|v| v.get("maintToolsCount").and_then(Value::as_u64))
+        .unwrap_or_else(|| {
+            if cfg.enable_maint_toolkit && maint_auth.is_some() {
+                cfg.modules
+                    .as_ref()
+                    .and_then(|m| m.get("builtins"))
+                    .and_then(|b| b.get("uc.maint"))
+                    .and_then(|m| m.get("enabledTools"))
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        });
+
+    let bearer_tokens = list_bearer_summaries(&data_root);
+    let oauth_clients = summarize_oauth_clients(&data_root, &cfg);
+    let owner_consent_code = read_owner_consent_key(&data_root);
+
+    Ok(json!({
+        "available": available,
+        "binaryPath": exe_path,
+        "running": running,
+        "bindAddr": bind_addr,
+        "startedAtMs": started_at_ms,
+        "maintAuthConfigured": maint_auth.is_some(),
+        "maintOwnerAgentId": maint_auth.map(|a| a.agent_id),
+        "ownerConsentCode": owner_consent_code,
+        "config": cfg,
+        "builtinCatalog": builtin_catalog,
+        "externalStatuses": external_statuses,
+        "standardToolsCount": std_tools_count,
+        "residentToolsCount": resident_tools_count,
+        "foldedToolsCount": folded_tools_count,
+        "maintToolsCount": maint_tools_count,
+        "bearerTokens": bearer_tokens,
+        "oauthClients": oauth_clients,
+    }))
+}
+
+#[tauri::command]
+pub async fn remote_mcp_hub_snapshot(
+    state: tauri::State<'_, TunnelState>,
+    backend: tauri::State<'_, BackendState>,
+) -> Result<Value, String> {
+    build_hub_snapshot(&state, &backend).await
+}
+
+#[tauri::command]
+pub async fn remote_mcp_hub_apply(
+    state: tauri::State<'_, TunnelState>,
+    backend: tauri::State<'_, BackendState>,
+    mut config: RemoteGatewayConfigDto,
+    force_reload: Option<bool>,
+) -> Result<Value, String> {
+    let _guard = state.lifecycle_lock.lock().await;
+    validate_remote_config(&mut config)?;
+    validate_and_sync_modules(&mut config)?;
+
+    let data_root = backend
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .data_root
+        .clone();
+    let prev_cfg = load_remote_config(&data_root);
+    let cfg_path = remote_mcp_config_path(&data_root);
+
+    let live_bind = state
+        .remote_mcp
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            g.as_mut()
+                .and_then(|p| if p.is_alive() { Some(p.bind_addr.clone()) } else { None })
+        });
+    let is_running = live_bind.is_some();
+    config.enabled = is_running;
+    write_json_atomic_private(&cfg_path, &config)?;
+
+    if let Some(bind_addr) = live_bind {
+        let needs_restart = prev_cfg.enable_maint_toolkit != config.enable_maint_toolkit
+            || prev_cfg.bind_host != config.bind_host
+            || prev_cfg.port != config.port
+            || prev_cfg.public_base_url != config.public_base_url
+            || prev_cfg.standard_agent_id != config.standard_agent_id
+            || prev_cfg.maint_agent_id != config.maint_agent_id;
+
+        if needs_restart {
+            if let Err(e) = start_remote_mcp_locked(&state, &backend, true).await {
+                let still_running = state
+                    .remote_mcp
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().map(|p| p.is_alive()))
+                    .unwrap_or(false);
+                if still_running {
+                    let _ = write_json_atomic_private(&cfg_path, &prev_cfg);
+                }
+                return Err(e);
+            }
+        } else {
+            let _ = fetch_gateway_admin_json(
+                &backend.client,
+                &bind_addr,
+                &state.gateway_admin_token,
+                reqwest::Method::POST,
+                "/_admin/modules/reload",
+                Some(json!({ "force": force_reload.unwrap_or(false) })),
+            )
+            .await?;
+        }
+    }
+
+    drop(_guard);
+    build_hub_snapshot(&state, &backend).await
+}
+
+#[tauri::command]
+pub async fn remote_mcp_hub_probe(
+    state: tauri::State<'_, TunnelState>,
+    backend: tauri::State<'_, BackendState>,
+    module: Value,
+) -> Result<Value, String> {
+    let live_bind = state
+        .remote_mcp
+        .lock()
+        .ok()
+        .and_then(|mut g| {
+            g.as_mut()
+                .and_then(|p| if p.is_alive() { Some(p.bind_addr.clone()) } else { None })
+        });
+    if let Some(bind_addr) = live_bind {
+        return fetch_gateway_admin_json(
+            &backend.client,
+            &bind_addr,
+            &state.gateway_admin_token,
+            reqwest::Method::POST,
+            "/_admin/modules/probe",
+            Some(module),
+        )
+        .await;
+    }
+
+    // Offline fallback: run `console-mcp --probe-module` directly so users can probe before starting gateway.
+    let (exe_path, available) = resolve_local_service_bin(&backend.workspace_root, "console-mcp");
+    if !available {
+        return Err(format!("找不到 console-mcp 可执行文件（{exe_path}）"));
+    }
+    let payload = serde_json::to_vec(&module).map_err(|e| e.to_string())?;
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let mut cmd = Command::new(&exe_path);
+        cmd.arg("--probe-module")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动探测进程失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&payload);
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("等待探测结果失败：{e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        serde_json::from_str::<Value>(text.trim())
+            .map_err(|e| format!("解析探测结果失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("探测任务异常：{e}"))??;
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn remote_mcp_token_set_modules(
+    backend: tauri::State<'_, BackendState>,
+    id: String,
+    allowed_modules: Vec<String>,
+) -> Result<bool, String> {
+    let target = id.trim();
+    if target.is_empty() {
+        return Err("令牌 ID 不能为空".into());
+    }
+    let cleaned: Vec<String> = allowed_modules
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let data_root = backend
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .data_root
+        .clone();
+    with_tokens_file_lock(&data_root, |store| {
+        if let Some(entry) = store.bearer_tokens.iter_mut().find(|e| e.id == target) {
+            entry.allowed_modules = cleaned;
+            Ok((true, true))
+        } else {
+            Ok((false, false))
+        }
+    })
+}
+
+#[tauri::command]
+pub fn remote_mcp_oauth_client_set_modules(
+    backend: tauri::State<'_, BackendState>,
+    client_id: String,
+    allowed_modules: Vec<String>,
+    allow_maint: Option<bool>,
+) -> Result<bool, String> {
+    let target = client_id.trim();
+    if target.is_empty() {
+        return Err("客户端 ID 不能为空".into());
+    }
+    let cleaned: Vec<String> = allowed_modules
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let data_root = backend
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .data_root
+        .clone();
+
+    let updated = with_tokens_file_lock(&data_root, |store| {
+        let mut found = false;
+        for c in &mut store.oauth_clients {
+            if c.get("clientId").and_then(Value::as_str) == Some(target) {
+                if let Some(obj) = c.as_object_mut() {
+                    obj.insert("allowedModules".into(), json!(cleaned));
+                    found = true;
+                }
+            }
+        }
+        Ok((found, found))
+    })?;
+
+    if let Some(allow_m) = allow_maint {
+        let mut cfg = load_remote_config(&data_root);
+        let exists = cfg.allowed_maint_client_ids.iter().any(|x| x == target);
+        if allow_m && !exists {
+            cfg.allowed_maint_client_ids.push(target.to_string());
+            write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg)?;
+        } else if !allow_m && exists {
+            cfg.allowed_maint_client_ids.retain(|x| x != target);
+            write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg)?;
+        }
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn remote_mcp_oauth_client_revoke(
+    backend: tauri::State<'_, BackendState>,
+    client_id: String,
+    remove_client: Option<bool>,
+) -> Result<usize, String> {
+    let target = client_id.trim();
+    if target.is_empty() {
+        return Err("客户端 ID 不能为空".into());
+    }
+    let data_root = backend
+        .config
+        .lock()
+        .map_err(|e| e.to_string())?
+        .data_root
+        .clone();
+    let remove = remove_client.unwrap_or(false);
+    let revoked_cnt = with_tokens_file_lock(&data_root, |store| {
+        let mut cnt = 0usize;
+        for t in &mut store.access_tokens {
+            if t.get("clientId").and_then(Value::as_str) == Some(target)
+                && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+            {
+                if let Some(obj) = t.as_object_mut() {
+                    obj.insert("revoked".into(), json!(true));
+                    cnt += 1;
+                }
+            }
+        }
+        for t in &mut store.refresh_tokens {
+            if t.get("clientId").and_then(Value::as_str) == Some(target)
+                && !t.get("revoked").and_then(Value::as_bool).unwrap_or(false)
+            {
+                if let Some(obj) = t.as_object_mut() {
+                    obj.insert("revoked".into(), json!(true));
+                    cnt += 1;
+                }
+            }
+        }
+        let mut changed = cnt > 0;
+        if remove {
+            let before = store.oauth_clients.len();
+            store
+                .oauth_clients
+                .retain(|c| c.get("clientId").and_then(Value::as_str) != Some(target));
+            if store.oauth_clients.len() != before {
+                changed = true;
+            }
+        }
+        Ok((cnt, changed))
+    })?;
+    if remove {
+        let mut cfg = load_remote_config(&data_root);
+        let before = cfg.allowed_maint_client_ids.len();
+        cfg.allowed_maint_client_ids.retain(|x| x != target);
+        if cfg.allowed_maint_client_ids.len() != before {
+            let _ = write_json_atomic_private(&remote_mcp_config_path(&data_root), &cfg);
+        }
+    }
+    Ok(revoked_cnt)
 }
 
 #[cfg(test)]
@@ -2439,6 +3355,7 @@ mod tests {
                 label: "seed".into(),
                 token_hash: sha256_hex(b"seed-tok"),
                 scopes: default_standard_scopes(),
+                allowed_modules: Vec::new(),
                 created_at_ms: 1,
                 revoked_at_ms: None,
             });
@@ -2456,6 +3373,7 @@ mod tests {
                         label: format!("w{i}"),
                         token_hash: sha256_hex(format!("tok-{i}").as_bytes()),
                         scopes: default_standard_scopes(),
+                        allowed_modules: Vec::new(),
                         created_at_ms: 10 + i,
                         revoked_at_ms: None,
                     });

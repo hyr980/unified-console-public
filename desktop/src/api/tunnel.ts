@@ -951,3 +951,420 @@ export async function clearTunnelAuditLogs(): Promise<TunnelStateDto> {
   await invoke('tunnel_logs_clear');
   return fetchLiveTunnelState();
 }
+
+// ── Modular Remote MCP Hub Types & IPC API ────────────────────────────────────
+
+export interface BuiltinModuleConfig {
+  enabled: boolean;
+  enabledTools: string[];
+  readOnly: boolean;
+  lazy?: boolean;
+}
+
+export type CustomModuleTransport = 'stdio' | 'http';
+
+export interface CustomModuleConfig {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: CustomModuleTransport;
+  command?: string | null;
+  args: string[];
+  env: Record<string, string>;
+  cwd?: string | null;
+  url?: string | null;
+  headers: Record<string, string>;
+  toolPrefix?: string | null;
+  disabledTools: string[];
+  timeoutMs: number;
+  lazy?: boolean;
+}
+
+export interface HubModulesConfig {
+  builtins: Record<string, BuiltinModuleConfig>;
+  custom: CustomModuleConfig[];
+}
+
+export interface BuiltinToolMeta {
+  name: string;
+  defaultEnabled: boolean;
+  highRisk: boolean;
+  summary: string;
+}
+
+export interface BuiltinModuleMeta {
+  id: string;
+  name: string;
+  requiresMaintAuth: boolean;
+  supportsReadOnly: boolean;
+  tools: BuiltinToolMeta[];
+}
+
+export interface DiscoveredExternalTool {
+  rawName: string;
+  exposedName: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  enabled: boolean;
+}
+
+export interface ExternalModuleStatus {
+  id: string;
+  name: string;
+  enabled: boolean;
+  transport: CustomModuleTransport;
+  status: 'running' | 'stopped' | 'error' | string;
+  error: string | null;
+  toolPrefix: string;
+  totalTools: number;
+  enabledTools: number;
+  tools: DiscoveredExternalTool[];
+  lastSyncMs: number;
+}
+
+export interface HubBearerTokenSummary {
+  id: string;
+  label: string;
+  scopes: string[];
+  allowedModules: string[];
+  createdAtMs: number;
+  revoked: boolean;
+  revokedAtMs: number | null;
+}
+
+export interface HubOAuthClientSummary {
+  clientId: string;
+  clientName: string;
+  createdAtMs: number;
+  allowedModules: string[];
+  allowMaint: boolean;
+  activeAccessTokens: number;
+  activeRefreshTokens: number;
+}
+
+export interface HubGatewayConfig {
+  enabled: boolean;
+  bindHost: string;
+  port: number;
+  publicBaseUrl: string | null;
+  enableStandardToolkit: boolean;
+  enableMaintToolkit: boolean;
+  standardAgentId?: string | null;
+  maintAgentId?: string | null;
+  allowedClientIds: string[];
+  allowedMaintClientIds: string[];
+  modules: HubModulesConfig;
+}
+
+export interface HubSnapshotDto {
+  available: boolean;
+  binaryPath: string;
+  running: boolean;
+  bindAddr: string | null;
+  startedAtMs: number | null;
+  maintAuthConfigured: boolean;
+  maintOwnerAgentId: string | null;
+  ownerConsentCode: string | null;
+  config: HubGatewayConfig;
+  builtinCatalog: BuiltinModuleMeta[];
+  externalStatuses: ExternalModuleStatus[];
+  standardToolsCount: number;
+  residentToolsCount?: number;
+  foldedToolsCount?: number;
+  maintToolsCount: number;
+  bearerTokens: HubBearerTokenSummary[];
+  oauthClients: HubOAuthClientSummary[];
+}
+
+export interface ProbeModuleResult {
+  ok: boolean;
+  latencyMs: number;
+  error: string | null;
+  tools: DiscoveredExternalTool[];
+}
+
+const PREVIEW_HUB_KEY = 'uc.tunnel.hub.preview.v1';
+
+function defaultPreviewHubSnapshot(): HubSnapshotDto {
+  const builtinCatalog: BuiltinModuleMeta[] = [
+    {
+      id: 'uc.console',
+      name: '控制台与身份',
+      requiresMaintAuth: false,
+      supportsReadOnly: false,
+      tools: [
+        { name: 'now', defaultEnabled: true, highRisk: false, summary: '当前时间' },
+        { name: 'console_status', defaultEnabled: true, highRisk: false, summary: '控制台与子服务状态' },
+        { name: 'console_whoami', defaultEnabled: true, highRisk: false, summary: '当前成员身份与绑定' },
+      ],
+    },
+    {
+      id: 'uc.memory',
+      name: '记忆库',
+      requiresMaintAuth: false,
+      supportsReadOnly: false,
+      tools: [
+        { name: 'memory_search', defaultEnabled: true, highRisk: false, summary: '语义与关键词检索记忆' },
+        { name: 'memory_get', defaultEnabled: true, highRisk: false, summary: '读取单条记忆全文' },
+        { name: 'memory_write', defaultEnabled: true, highRisk: false, summary: '写入新记忆条目' },
+      ],
+    },
+    {
+      id: 'uc.office',
+      name: '办公室',
+      requiresMaintAuth: false,
+      supportsReadOnly: false,
+      tools: [
+        { name: 'office_call', defaultEnabled: true, highRisk: false, summary: '办公室快捷操作（白名单）' },
+        { name: 'office_members', defaultEnabled: true, highRisk: false, summary: '列办公室成员与状态' },
+        { name: 'office_send', defaultEnabled: true, highRisk: false, summary: '发送办公室消息' },
+      ],
+    },
+    {
+      id: 'uc.maint',
+      name: '记忆维护（专用）',
+      requiresMaintAuth: true,
+      supportsReadOnly: false,
+      tools: [
+        { name: 'maint_status', defaultEnabled: true, highRisk: false, summary: '巡检维护队列与闸门' },
+        { name: 'maint_claim', defaultEnabled: true, highRisk: true, summary: '领取维护任务租约' },
+        { name: 'maint_apply', defaultEnabled: true, highRisk: true, summary: '提交维护整理结果' },
+      ],
+    },
+    {
+      id: 'uc.git',
+      name: 'Git 仓库',
+      requiresMaintAuth: false,
+      supportsReadOnly: true,
+      tools: [
+        { name: 'git_ops', defaultEnabled: true, highRisk: false, summary: '查看 Git 支持的操作表' },
+        { name: 'git_call', defaultEnabled: true, highRisk: true, summary: '执行 Git 查询或提交推送' },
+      ],
+    },
+  ];
+  const modules: HubModulesConfig = {
+    builtins: Object.fromEntries(
+      builtinCatalog.map((m) => [
+        m.id,
+        {
+          enabled: m.id === 'uc.console' || m.id === 'uc.memory' || m.id === 'uc.office',
+          enabledTools: m.tools.filter((t) => t.defaultEnabled).map((t) => t.name),
+          readOnly: m.supportsReadOnly,
+        },
+      ]),
+    ),
+    custom: [],
+  };
+  return {
+    available: true,
+    binaryPath: 'console-mcp.exe',
+    running: false,
+    bindAddr: null,
+    startedAtMs: null,
+    maintAuthConfigured: false,
+    maintOwnerAgentId: null,
+    ownerConsentCode: null,
+    config: {
+      enabled: false,
+      bindHost: '127.0.0.1',
+      port: 19399,
+      publicBaseUrl: null,
+      enableStandardToolkit: true,
+      enableMaintToolkit: false,
+      allowedClientIds: [],
+      allowedMaintClientIds: [],
+      modules,
+    },
+    builtinCatalog,
+    externalStatuses: [],
+    standardToolsCount: 9,
+    maintToolsCount: 0,
+    bearerTokens: [],
+    oauthClients: [],
+  };
+}
+
+export async function getRemoteMcpHubSnapshot(): Promise<HubSnapshotDto> {
+  if (!isTauriDesktop()) {
+    try {
+      const raw = window.localStorage.getItem(PREVIEW_HUB_KEY);
+      if (raw) return JSON.parse(raw) as HubSnapshotDto;
+    } catch {
+      // ignore
+    }
+    return defaultPreviewHubSnapshot();
+  }
+  const invoke = requireInvoke();
+  return invoke<HubSnapshotDto>('remote_mcp_hub_snapshot');
+}
+
+export async function applyRemoteMcpHubConfig(
+  config: HubGatewayConfig,
+  forceReload = false,
+): Promise<HubSnapshotDto> {
+  if (!isTauriDesktop()) {
+    const snap = await getRemoteMcpHubSnapshot();
+    const next: HubSnapshotDto = { ...snap, config };
+    try {
+      window.localStorage.setItem(PREVIEW_HUB_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+    return next;
+  }
+  const invoke = requireInvoke();
+  return invoke<HubSnapshotDto>('remote_mcp_hub_apply', { config, forceReload });
+}
+
+export async function probeRemoteMcpModule(
+  module: CustomModuleConfig,
+): Promise<ProbeModuleResult> {
+  if (!isTauriDesktop()) {
+    return {
+      ok: false,
+      latencyMs: 0,
+      error: '仅桌面端支持真实探测外部 MCP 模块',
+      tools: [],
+    };
+  }
+  const invoke = requireInvoke();
+  return invoke<ProbeModuleResult>('remote_mcp_hub_probe', { module });
+}
+
+export async function createHubBearerToken(
+  label: string,
+  scope: 'mcp:standard' | 'mcp:maint',
+): Promise<{ id: string; label: string; scopes: string[]; token: string; createdAtMs: number }> {
+  const invoke = requireInvoke();
+  return invoke('remote_mcp_token_create', { label, scope });
+}
+
+export async function revokeHubBearerTokenById(id: string): Promise<boolean> {
+  const invoke = requireInvoke();
+  return invoke<boolean>('remote_mcp_token_revoke', { id });
+}
+
+export async function rotateHubBearerTokenById(
+  id: string,
+): Promise<{ id: string; label: string; scopes: string[]; token: string; createdAtMs: number }> {
+  const invoke = requireInvoke();
+  return invoke('remote_mcp_token_rotate', { id });
+}
+
+export async function setHubBearerTokenModules(
+  id: string,
+  allowedModules: string[],
+): Promise<boolean> {
+  const invoke = requireInvoke();
+  return invoke<boolean>('remote_mcp_token_set_modules', { id, allowedModules });
+}
+
+export async function setHubOAuthClientModules(
+  clientId: string,
+  allowedModules: string[],
+  allowMaint?: boolean,
+): Promise<boolean> {
+  const invoke = requireInvoke();
+  return invoke<boolean>('remote_mcp_oauth_client_set_modules', {
+    clientId,
+    allowedModules,
+    allowMaint,
+  });
+}
+
+export async function revokeHubOAuthClient(
+  clientId: string,
+  removeClient = false,
+): Promise<number> {
+  const invoke = requireInvoke();
+  return invoke<number>('remote_mcp_oauth_client_revoke', { clientId, removeClient });
+}
+
+/**
+ * Parse standard MCP JSON snippets (e.g. `{ "mcpServers": { "blender": { "command": "...", "args": [...] } } }`
+ * or `{ "command": "...", "args": [...] }` or `{ "url": "http://127.0.0.1:..." }`) into `CustomModuleConfig[]`.
+ */
+export function parseExternalMcpJson(raw: string): CustomModuleConfig[] {
+  const parsed = JSON.parse(raw) as Record<string, unknown>;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('请输入合法的 JSON 对象');
+  }
+
+  const normalizeId = (seed: string, idx: number): string => {
+    const clean = seed
+      .toLowerCase()
+      .replace(/^uc[._-]*/i, '')
+      .replace(/[^a-z0-9_-]+/g, '_')
+      .replace(/^[^a-z0-9]+/, '')
+      .slice(0, 28);
+    return clean || `ext_${idx + 1}`;
+  };
+
+  const toModule = (nameKey: string, obj: Record<string, unknown>, idx: number): CustomModuleConfig => {
+    const id = normalizeId(nameKey, idx);
+    const rawUrl = typeof obj.url === 'string' ? obj.url.trim() : typeof obj.serverUrl === 'string' ? obj.serverUrl.trim() : '';
+    const rawCmd = typeof obj.command === 'string' ? obj.command.trim() : '';
+    const transport: CustomModuleTransport = rawUrl && !rawCmd ? 'http' : 'stdio';
+    const args = Array.isArray(obj.args) ? obj.args.map((a) => String(a)) : [];
+    const env: Record<string, string> = {};
+    if (obj.env && typeof obj.env === 'object' && !Array.isArray(obj.env)) {
+      for (const [k, v] of Object.entries(obj.env as Record<string, unknown>)) {
+        if (k.trim()) env[k.trim()] = String(v ?? '');
+      }
+    }
+    const headers: Record<string, string> = {};
+    if (obj.headers && typeof obj.headers === 'object' && !Array.isArray(obj.headers)) {
+      for (const [k, v] of Object.entries(obj.headers as Record<string, unknown>)) {
+        if (k.trim()) headers[k.trim()] = String(v ?? '');
+      }
+    }
+    return {
+      id,
+      name: nameKey.trim() || id,
+      enabled: true,
+      transport,
+      command: transport === 'stdio' ? rawCmd : null,
+      args: transport === 'stdio' ? args : [],
+      env: transport === 'stdio' ? env : {},
+      cwd: typeof obj.cwd === 'string' && obj.cwd.trim() ? obj.cwd.trim() : null,
+      url: transport === 'http' ? rawUrl : null,
+      headers: transport === 'http' ? headers : {},
+      toolPrefix: `${id}__`,
+      disabledTools: [],
+      timeoutMs: 30000,
+      lazy: true,
+    };
+  };
+
+  const container =
+    parsed.mcpServers && typeof parsed.mcpServers === 'object' && !Array.isArray(parsed.mcpServers)
+      ? (parsed.mcpServers as Record<string, unknown>)
+      : parsed.servers && typeof parsed.servers === 'object' && !Array.isArray(parsed.servers)
+        ? (parsed.servers as Record<string, unknown>)
+        : null;
+
+  if (container) {
+    const entries = Object.entries(container).filter(
+      ([, v]) => v && typeof v === 'object' && !Array.isArray(v),
+    );
+    if (entries.length === 0) throw new Error('未在 mcpServers 中找到模块配置');
+    return entries.map(([k, v], i) => toModule(k, v as Record<string, unknown>, i));
+  }
+
+  if (typeof parsed.command === 'string' || typeof parsed.url === 'string' || typeof parsed.serverUrl === 'string') {
+    const label = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : 'custom_mcp';
+    return [toModule(label, parsed, 0)];
+  }
+
+  // Try flat map `{ "blender": { "command": ... } }`
+  const mapEntries = Object.entries(parsed).filter(([, v]) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    const o = v as Record<string, unknown>;
+    return typeof o.command === 'string' || typeof o.url === 'string' || typeof o.serverUrl === 'string';
+  });
+  if (mapEntries.length > 0) {
+    return mapEntries.map(([k, v], i) => toModule(k, v as Record<string, unknown>, i));
+  }
+
+  throw new Error('无法识别的 MCP JSON 结构，需要 command 或 url 字段');
+}

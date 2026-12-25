@@ -80,6 +80,7 @@ fn make_gateway(
         maint_agent_id: Some(maint_agent_id.to_string()),
         allowed_client_ids: Vec::new(),
         allowed_maint_client_ids: Vec::new(),
+        modules: None,
     };
     RemoteGatewayState::with_maint_identity(
         srv,
@@ -162,6 +163,15 @@ async fn run_oauth_pkce_handshake(
             .get("x-frame-options")
             .and_then(|v| v.to_str().ok()),
         Some("DENY")
+    );
+    let csp = auth_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        csp.contains("frame-ancestors 'none'") && !csp.contains("form-action"),
+        "CSP must keep frame-ancestors 'none' without blocking multi-hop OAuth form redirects: {csp}"
     );
     let html = auth_resp.text().await.unwrap();
     let nonce = extract_nonce(&html);
