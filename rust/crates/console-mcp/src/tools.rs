@@ -48,9 +48,6 @@ pub const CATALOG_MEMORY_NAMES: &[&str] = &[
     "transcript_search",
     "transcript_context",
     "episodic_draft",
-    "maint_status",
-    "maint_claim",
-    "maint_apply",
 ];
 
 pub const CATALOG_CONSOLE_NAMES: &[&str] = &[
@@ -451,6 +448,12 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
                 "expectedVersion":{"type":"integer","description":"修改时必填"}
             },"required":["title","body"]}
         }),
+    ]
+}
+
+/// 记忆维护核心工具定义（仅供 `--profile maint` 维护专用 MCP 暴露，不进入普通公开目录）。
+pub(crate) fn maint_core_tool_defs() -> Vec<Value> {
+    vec![
         json!({
             "name": "maint_status",
             "description": "记忆维护双门控看盘（供 Dot 定时巡检首步调用）：毫秒级查看原话增量提炼（extract）、竞争档消化（digest）、静态层做梦（dream）闸门是否开启及在途任务。anyWorkDue=false 时可直接结束本轮巡检。",
@@ -544,6 +547,61 @@ pub fn extended_memory_tool_def(name: &str) -> Option<Value> {
     extended_memory_tool_defs()
         .into_iter()
         .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// 记忆维护专用模式（`--profile maint`）的基础工具白名单：
+/// 只暴露巡检、领取、应用维护任务与只读核查所需的极瘦工具集，彻底隔离办公室、Git、媒体与普通写入。
+pub const MAINT_PROFILE_BASE_TOOLS: &[&str] = &[
+    "maint_status",
+    "maint_claim",
+    "maint_apply",
+    "transcript_search",
+    "transcript_context",
+    "memory_get",
+    "memory_search",
+];
+
+/// 判断工具名是否允许在维护专用模式（`--profile maint`）下调用。
+pub fn is_allowed_maint_tool(name: &str, include_private_static: bool) -> bool {
+    MAINT_PROFILE_BASE_TOOLS.contains(&name)
+        || (include_private_static && PRIVATE_MAINTENANCE_NAMES.contains(&name))
+}
+
+/// 维护专用模式（`--profile maint`）的 `tools/list` 返回：
+/// 仅包含维护基础工具，持有维护专用凭据时追加三个静态整理工具。
+pub fn maint_profile_tools_list(
+    agent_id: &str,
+    data_root: &Path,
+    include_private_static: bool,
+) -> Vec<Value> {
+    let public_defs = tools_list_response(agent_id, data_root);
+    let mut out = Vec::with_capacity(
+        MAINT_PROFILE_BASE_TOOLS.len()
+            + if include_private_static { PRIVATE_MAINTENANCE_NAMES.len() } else { 0 },
+    );
+    for &name in MAINT_PROFILE_BASE_TOOLS {
+        if let Some(def) = maint_core_tool_defs()
+            .into_iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+        {
+            out.push(def);
+        } else if let Some(def) = extended_memory_tool_def(name) {
+            out.push(def);
+        } else if let Some(def) = public_defs
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+        {
+            out.push(def.clone());
+        }
+    }
+    if include_private_static {
+        for &name in PRIVATE_MAINTENANCE_NAMES {
+            if let Some(def) = private_maintenance_tool_def(name) {
+                out.push(def);
+            }
+        }
+    }
+    out
 }
 
 /// `tool_schema` 的等价定义（只作兼容别名，由 `console_tools(action="schema")` 取代）。
@@ -668,9 +726,6 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "transcript_search", what: "检索清洗后的三端真实对话原话（附带同会话前后文与 tx:<id> 来源锚点）", args: "query? workspace? host? agentId? sessionId? role? sinceMs? untilMs? contextWindow? limit?" },
     CatalogBrief { name: "transcript_context", what: "按 txId 或 (host + sessionId + msgSeq) 精确拉取原话前后文", args: "txId? host? sessionId? msgSeq? window?" },
     CatalogBrief { name: "episodic_draft", what: "随缘记录自己的私有情景草稿，不参加召回，等待维护转正", args: "title body cues? sourceTxRefs? workspace? draftId? expectedVersion?" },
-    CatalogBrief { name: "maint_status", what: "记忆维护双门控看盘（extract 原话提炼 / digest 消化 / dream 做梦闸门与在途任务）", args: "" },
-    CatalogBrief { name: "maint_claim", what: "一步建单并领取记忆维护任务（带回租约 token、提示词与 noheat=1 候选材料包）", args: "kind? taskId? createIfDue? force? ttlMs?" },
-    CatalogBrief { name: "maint_apply", what: "提交并原子应用维护任务结果（成功后推进原话检查点），支持 renew 续租与 fail 报失败", args: "taskId token op? result? allowArchive? error? requeue?" },
 ];
 
 pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[

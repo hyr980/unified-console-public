@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "uc-memory-maint": {
+      "command": "D:/你的UC路径/bin/console-mcp.exe",
+      "args": ["--profile", "maint"],
+      "env": {
+        "CONSOLE_AGENT_ID": "dot",
+        "CONSOLE_DATA_ROOT": "D:/你的UC路径/local/data",
+        "CONSOLE_MAINTENANCE_TOKEN": "<替换为 maintenance-auth.json 中的专用凭据>"
+      }
+    }
+  }
+}

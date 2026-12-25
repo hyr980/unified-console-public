@@ -1,14 +1,34 @@
 use console_mcp::lifecycle::{
     ensure_supervisor_running, host_lease_id, release_host_lease, send_lease_acquire,
 };
-use console_mcp::server::McpServer;
+use console_mcp::server::{McpProfile, McpServer};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+fn parse_cli_profile() -> Option<McpProfile> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--maint" || arg == "--maintenance" {
+            return Some(McpProfile::Maintenance);
+        }
+        if arg == "--profile" {
+            if let Some(val) = args.next() {
+                return Some(McpProfile::from_str_lossy(&val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--profile=") {
+            return Some(McpProfile::from_str_lossy(val));
+        }
+    }
+    None
+}
+
 #[tokio::main]
 async fn main() {
-    let server = McpServer::from_env();
+    let mut server = McpServer::from_env();
+    if let Some(profile) = parse_cli_profile() {
+        server = server.with_profile(profile);
+    }
     let lease_id = host_lease_id(&server.agent_id);
     let bg_client = server.client.clone();
     let bg_ports = server.ports;

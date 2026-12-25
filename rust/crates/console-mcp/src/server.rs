@@ -763,11 +763,27 @@ fn garden_write_request(agent_id: &str, args: &Value) -> Result<(Value, String),
     Ok((body, request_id))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProfile {
+    Standard,
+    Maintenance,
+}
+
+impl McpProfile {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "maint" | "maintenance" => Self::Maintenance,
+            _ => Self::Standard,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct McpServer {
     pub agent_id: String,
     pub raw_agent_id: String,
     pub host_name: String,
+    pub profile: McpProfile,
     pub layout: LocalLayout,
     pub ports: Ports,
     pub client: reqwest::Client,
@@ -787,9 +803,17 @@ impl McpServer {
         let raw_agent_id = std::env::var("CONSOLE_AGENT_ID").unwrap_or_default();
         let agent_id = normalize_agent_id(&raw_agent_id);
         let host_name = std::env::var("CONSOLE_HOST_NAME").unwrap_or_default().trim().to_string();
+        let profile = std::env::var("CONSOLE_MCP_PROFILE")
+            .map(|v| McpProfile::from_str_lossy(&v))
+            .unwrap_or(McpProfile::Standard);
         let layout = LocalLayout::from_env();
         let ports = Ports::from_env();
-        Self::new(agent_id, raw_agent_id, host_name, layout, ports)
+        Self::new(agent_id, raw_agent_id, host_name, layout, ports).with_profile(profile)
+    }
+
+    pub fn with_profile(mut self, profile: McpProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     pub fn new(
@@ -803,6 +827,7 @@ impl McpServer {
             agent_id,
             raw_agent_id,
             host_name,
+            profile: McpProfile::Standard,
             layout,
             ports,
             client: reqwest::Client::builder()
@@ -1272,8 +1297,12 @@ impl McpServer {
     /// This is a local capability gate only; the memory service independently
     /// checks the configured maintenance owner and dedicated credential.
     fn has_private_maintenance_capability(&self) -> bool {
-        self.agent_id == "dot" && std::env::var("CONSOLE_MAINTENANCE_TOKEN")
-            .map(|token| !token.trim().is_empty()).unwrap_or(false)
+        if self.profile != McpProfile::Maintenance || self.agent_id.is_empty() {
+            return false;
+        }
+        std::env::var("CONSOLE_MAINTENANCE_TOKEN")
+            .map(|token| !token.trim().is_empty())
+            .unwrap_or(false)
     }
 
     async fn private_maintenance_call(&self, target: &str, args: &Value) -> Result<Value, ToolErr> {
@@ -1339,7 +1368,9 @@ impl McpServer {
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if method == "notifications/initialized" || method == "initialized" {
-            if !self.heartbeat_started.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if self.profile == McpProfile::Standard
+                && !self.heartbeat_started.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
                 let srv = self.clone();
                 tokio::spawn(async move {
                     srv.send_heartbeat().await;
@@ -1362,28 +1393,61 @@ impl McpServer {
             "initialize" => Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": true } },
-                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+                "serverInfo": {
+                    "name": if self.profile == McpProfile::Maintenance {
+                        "unified-console-maint"
+                    } else {
+                        SERVER_NAME
+                    },
+                    "version": SERVER_VERSION,
+                },
             })),
             "ping" => Ok(json!({})),
             "tools/list" => {
-                // ⚠️ 2026-12-13（块 3）：这里开始区分"装没装 VR 花园"。
-                //    花园上下文走 1 秒 TTL 缓存的扫描（`garden::scan_cached`），
-                //    未装时它返回 `GardenCtx::absent()`，下面的工具表**与改动前逐字一致**。
-                let gctx = self.garden_ctx().await;
-                Ok(json!({
-                    // ⚠️ 2026-12-09：改回瘦目录。驻留工具给完整 schema，其余只给一句话 + 参数名，
-                    // 完整 schema 走 tool_schema({name})。这样不依赖任何宿主的懒加载插件。
-                    "tools": tools_list_response_with_garden(&self.agent_id, &self.layout.data_root, &gctx)
-                }))
+                if self.profile == McpProfile::Maintenance {
+                    let include_private = self.has_private_maintenance_capability();
+                    Ok(json!({
+                        "tools": crate::tools::maint_profile_tools_list(
+                            &self.agent_id,
+                            &self.layout.data_root,
+                            include_private,
+                        )
+                    }))
+                } else {
+                    // ⚠️ 2026-12-13（块 3）：这里开始区分"装没装 VR 花园"。
+                    //    花园上下文走 1 秒 TTL 缓存的扫描（`garden::scan_cached`），
+                    //    未装时它返回 `GardenCtx::absent()`，下面的工具表**与改动前逐字一致**。
+                    let gctx = self.garden_ctx().await;
+                    Ok(json!({
+                        // ⚠️ 2026-12-09：改回瘦目录。驻留工具给完整 schema，其余只给一句话 + 参数名，
+                        // 完整 schema 走 tool_schema({name})。这样不依赖任何宿主的懒加载插件。
+                        "tools": tools_list_response_with_garden(&self.agent_id, &self.layout.data_root, &gctx)
+                    }))
+                }
             }
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let gctx = self.garden_ctx().await;
-                if !is_known_tool_gated(name, &gctx) {
-                    Err((-32602, format!("没有这个工具：{name}")))
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let call_outcome = if self.profile == McpProfile::Maintenance {
+                    let include_private = self.has_private_maintenance_capability();
+                    if !crate::tools::is_allowed_maint_tool(name, include_private) {
+                        Err((-32602, format!("维护专用 MCP 不允许调用此工具：{name}")))
+                    } else if crate::tools::PRIVATE_MAINTENANCE_NAMES.contains(&name) {
+                        Ok(self.private_maintenance_call(name, &args).await.map(VisibleResult::json))
+                    } else {
+                        Ok(self.dispatch_tool_result(name, &args, &GardenCtx::absent()).await)
+                    }
                 } else {
-                    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                    match self.dispatch_tool_result(name, &args, &gctx).await {
+                    let gctx = self.garden_ctx().await;
+                    if !is_known_tool_gated(name, &gctx) {
+                        Err((-32602, format!("没有这个工具：{name}")))
+                    } else {
+                        Ok(self.dispatch_tool_result(name, &args, &gctx).await)
+                    }
+                };
+                match call_outcome {
+                    Err(e) => Err(e),
+                    Ok(dispatch_res) => match dispatch_res {
                         Ok(res) => {
                             // ⚠️⚠️ 兼容硬点：**除了带图的花园读工具，所有工具都必须保持
                             //    原来的「单个 text 块」返回**。多块 content 虽然合法，
@@ -2158,6 +2222,9 @@ impl McpServer {
                 self.http_call(&self.memory_base(), "/episodic/draft", "POST", Some(body), &self.mem_headers(), 20000).await
             }
             "maint_status" => {
+                if self.profile != McpProfile::Maintenance {
+                    return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
+                }
                 self.http_call(
                     &self.memory_base(),
                     "/maint/status",
@@ -2169,6 +2236,9 @@ impl McpServer {
                 .await
             }
             "maint_claim" => {
+                if self.profile != McpProfile::Maintenance {
+                    return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
+                }
                 match self
                     .http_call(
                         &self.memory_base(),
@@ -2188,6 +2258,9 @@ impl McpServer {
                 }
             }
             "maint_apply" => {
+                if self.profile != McpProfile::Maintenance {
+                    return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
+                }
                 match self
                     .http_call(
                         &self.memory_base(),
@@ -2300,9 +2373,14 @@ impl McpServer {
                     }
                     _ => {}
                 }
-                if crate::tools::PRIVATE_MAINTENANCE_NAMES.contains(&target) {
-                    let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-                    return self.private_maintenance_call(target, &inner_args).await;
+                if matches!(target, "maint_status" | "maint_claim" | "maint_apply")
+                    || crate::tools::PRIVATE_MAINTENANCE_NAMES.contains(&target)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": "maintenance-profile-required",
+                        "error": "维护接口已从普通 MCP 拆分，请使用维护专用 MCP（console-mcp --profile maint）直接调用"
+                    }));
                 }
                 let allowed = CATALOG_MEMORY_NAMES.contains(&target)
                     || (VISIBLE_CORE_ORDER.contains(&target)
