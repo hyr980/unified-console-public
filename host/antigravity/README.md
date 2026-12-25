@@ -61,3 +61,9 @@
 | `nudgeWaitMs` | `8000` | 投递后等队列推进的上限 |
 | `lsExe` | 空＝本机标准安装位置 | `language_server.exe` 路径 |
 | `daemonDir` | 空＝`~/.gemini/antigravity/daemon` | hub 描述文件目录 |
+| `subagentPromptFilter` | `true` | 子代理提示词过滤（`CONSOLE_SUBAGENT_PROMPT_FILTER=0` 关闭）：UC 的永久层记忆、状态行、唤醒、情绪与被动召回只注入顶层主人会话，不灌进 Antigravity 子代理 |
+| `summariesDbPath` | 空＝`~/.gemini/antigravity/conversation_summaries.db` | 只读查询子代理归属的摘要库路径（`CONSOLE_ANTIGRAVITY_SUMMARIES_DB` 可覆盖） |
+
+### 子代理提示词过滤（2026-12-25 补）
+
+Antigravity 派出的子代理会话应保持自身轻量上下文，不继承顶层主会话的永久层记忆、办公室状态行、唤醒排队、情绪注入、统一被动召回与 B 站自动交接提醒，也不触发会话登记或情绪上报。判据在 `lib/prompt-scope.mjs`：优先识别 payload 显式子代理字段，再只读查询 `conversation_summaries.db`（`conversation_summaries.parent_conversation_id` 非空或 `conversation_parents` 表命中）；缺库/缺表一律不过滤（不误伤顶层会话）。设 `subagentPromptFilter: false` 或 `CONSOLE_SUBAGENT_PROMPT_FILTER=0` 可恢复旧行为。回归：`node --test tools/test-subagent-prompt-filter-hosts.mjs`。

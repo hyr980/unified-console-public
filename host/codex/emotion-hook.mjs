@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { buildToolCheckEvent, hashWorkspaceKey, renderMoodInjection, MOOD_CLEARED } from '../../shared/emotion.mjs'
 import { loadConfig, REPO_ROOT } from './lib/codex-config.mjs'
+import { shouldSkipSubagentPrompt } from './lib/prompt-scope.mjs'
 import { promptReminder } from './lib/bili-auto.mjs'
 import { renderSessionHint } from '../../shared/session-hint.mjs'
 
@@ -151,6 +152,7 @@ async function handleHook(input) {
   if (!event || !session) return {}
 
   const cfg = loadConfig()
+  if (shouldSkipSubagentPrompt(input, cfg)) return {}
   const memoryUrl = `http://${cfg.consoleHost}:${cfg.memoryPort}`
   const stateDir = resolveStateDir(cfg)
 

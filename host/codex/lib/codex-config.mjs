@@ -87,6 +87,8 @@ export const DEFAULTS = {
   biliAutoHandover: true,
   biliAutoThresholdPercent: 70,
   biliAutoSwitch: true,
+  // 子代理提示词过滤：默认开启，跳过子代理的 UC 记忆/情绪/召回/提醒注入
+  subagentPromptFilter: true,
   // 2026-12-23 对话记忆升级：原生 rollout.jsonl 增量白名单采集开关（默认关）
   transcriptIngestEnabled: false,
   // Phase 3A 统一记忆召回（被动唤起，默认关；可通过 CONSOLE_UNIFIED_RECALL=1|true 开启）
@@ -197,6 +199,9 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoHandover: m.biliAutoHandover !== false,
     biliAutoThresholdPercent: intOr(m.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent),
     biliAutoSwitch: m.biliAutoSwitch !== false,
+    subagentPromptFilter: env.CONSOLE_SUBAGENT_PROMPT_FILTER !== undefined && env.CONSOLE_SUBAGENT_PROMPT_FILTER !== ''
+      ? !/^(0|false|no)$/i.test(String(env.CONSOLE_SUBAGENT_PROMPT_FILTER).trim())
+      : m.subagentPromptFilter !== false,
     transcriptIngestEnabled: m.transcriptIngestEnabled === true || env.CONSOLE_CODEX_TRANSCRIPT_INGEST === '1',
     unifiedRecallEnabled: memberRecallEnabled(dataRoot, String(env.CONSOLE_AGENT_ID ?? m.agentId ?? DEFAULTS.agentId),
       env.CONSOLE_UNIFIED_RECALL !== undefined && env.CONSOLE_UNIFIED_RECALL !== ''

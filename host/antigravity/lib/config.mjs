@@ -64,6 +64,10 @@ export const DEFAULTS = {
   biliAutoSwitch: true,
   // 会话库目录（空＝用 ctx-usage.mjs 里的默认值 ~/.gemini/antigravity/conversations）
   conversationsDir: '',
+  // 摘要库路径（空＝默认 ~/.gemini/antigravity/conversation_summaries.db，供子代理识别）
+  summariesDbPath: '',
+  // 子代理提示词过滤：默认开启，跳过子代理的 UC 记忆/情绪/召回/提醒注入
+  subagentPromptFilter: true,
   // 2026-12-23 对话记忆升级：原生 transcript_full.jsonl 增量白名单采集开关（默认关）
   transcriptIngestEnabled: false,
   // 2026-12-23 Phase 3C 统一记忆被动召回开关（默认关，需 CONSOLE_UNIFIED_RECALL=1|true 或 config.json 显式开启）
@@ -198,6 +202,8 @@ export function loadConfig(overrides = {}, env = process.env) {
     biliAutoThresholdPercent: intOr(env.CONSOLE_ANTIGRAVITY_BILI_THRESHOLD, intOr(merged.biliAutoThresholdPercent, DEFAULTS.biliAutoThresholdPercent)),
     biliAutoSwitch: boolOr(env.CONSOLE_ANTIGRAVITY_BILI_SWITCH, boolOr(merged.biliAutoSwitch, DEFAULTS.biliAutoSwitch)),
     conversationsDir: String(env.CONSOLE_ANTIGRAVITY_CONVERSATIONS_DIR ?? merged.conversationsDir ?? DEFAULTS.conversationsDir),
+    summariesDbPath: String(env.CONSOLE_ANTIGRAVITY_SUMMARIES_DB ?? merged.summariesDbPath ?? DEFAULTS.summariesDbPath),
+    subagentPromptFilter: boolOr(env.CONSOLE_SUBAGENT_PROMPT_FILTER, boolOr(merged.subagentPromptFilter, DEFAULTS.subagentPromptFilter)),
     transcriptIngestEnabled: boolOr(env.CONSOLE_ANTIGRAVITY_TRANSCRIPT_INGEST, boolOr(merged.transcriptIngestEnabled, DEFAULTS.transcriptIngestEnabled)),
     unifiedRecallEnabled: memberRecallEnabled(dataRoot, agentId, boolOr(env.CONSOLE_UNIFIED_RECALL, boolOr(merged.unifiedRecallEnabled, DEFAULTS.unifiedRecallEnabled))),
     internalToken: env.CONSOLE_INTERNAL_TOKEN ? String(env.CONSOLE_INTERNAL_TOKEN).trim() : '',

@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs'
 import { OPENING_FALLBACK } from '../../shared/opening.mjs'
 import { withSessionHint } from '../../shared/session-hint.mjs'
 import { loadConfig } from './lib/codex-config.mjs'
+import { shouldSkipSubagentPrompt } from './lib/prompt-scope.mjs'
 
 export async function handleOpening(input, { cfg = loadConfig(), fetchImpl = fetch, timeoutMs = 1500 } = {}) {
   if (input?.hook_event_name !== 'SessionStart' || !input.session_id
       || !['startup', 'clear', 'fork'].includes(input.source)) return {}
+  if (shouldSkipSubagentPrompt(input, cfg)) return {}
   const sessionId = String(input.session_id).slice(0, 128)
   let text = withSessionHint(sessionId, OPENING_FALLBACK)
   try {

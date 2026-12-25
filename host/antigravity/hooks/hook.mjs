@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadConfig, snapshotFileFor, statePaths } from '../lib/config.mjs'
+import { shouldSkipSubagentPrompt } from '../lib/prompt-scope.mjs'
 import {
   checkServicesAndEnsure,
   claimQueuedWakesForSession,
@@ -181,6 +182,11 @@ async function main() {
   }
 
   if (!event || !sessionId) {
+    return out({})
+  }
+
+  // 子代理会话跳过全部 UC 提示词注入、会话登记与情绪上报（默认开启，可由 subagentPromptFilter:false 关闭）
+  if (shouldSkipSubagentPrompt(payload, cfg)) {
     return out({})
   }
 

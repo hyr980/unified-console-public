@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './lib/codex-config.mjs'
+import { shouldSkipSubagentPrompt } from './lib/prompt-scope.mjs'
 import { handoverRound, noteHandover } from './lib/bili-auto.mjs'
 
 function successfulHandover(input) {
@@ -34,6 +35,7 @@ export function handleHandoverHook(input, {
   if (typeof input?.cwd !== 'string' || !isAbsolute(input.cwd) ||
       !input.session_id || !input.turn_id) return {}
   const cfg = config()
+  if (shouldSkipSubagentPrompt(input, cfg)) return {}
   if (input.hook_event_name === 'PostToolUse' && input.tool_use_id) {
     const id = successfulHandover(input)
     if (id !== null) {

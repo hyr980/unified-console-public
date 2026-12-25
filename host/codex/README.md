@@ -30,6 +30,10 @@
 
 新会话从记忆服务取当前成员的开场；超时就给固定手册入口。恢复旧会话、压缩、普通发消息都不重新取开场；「看交接（自动）」只补接续指令，不塞交接原文。若 Codex 提示需要信任新增钩子，请先审核脚本，再在 Codex 里批准。
 
+### 子代理提示词过滤（2026-12-25 补）
+
+Codex 派出的子代理线程不继承顶层主会话的永久层开场（`opening-hook.mjs`）、情绪/被动召回/B 站提醒（`emotion-hook.mjs`）及自动换会话触发（`handover-hook.mjs`），也不参与情绪上报。判据在 `lib/prompt-scope.mjs`：优先识别 payload 显式字段，再只读查询 `<codexHome>/state_5.sqlite` 的 `threads` 表（`attached_thread_parent_id` 非空、`source` 含 `subagent`、`thread_source` 为 `subagent`/`guardian_review`，**不误伤** `codex exec`），并以 `transcript_path` 首行 `session_meta.payload.source` 兜底刚启动未落库的窗口；缺库/查不到行一律不过滤。默认开启，设 `subagentPromptFilter: false` 或 `CONSOLE_SUBAGENT_PROMPT_FILTER=0` 可关闭。回归：`node --test tools/test-subagent-prompt-filter-hosts.mjs`。
+
 ## 让办公室定向唤醒 Codex 桌面聊天
 
 1. 在 Codex 桌面端打开目标聊天，让桌面端初始化自己的队列库。启用唤醒需要办公室与 Codex 在同一台机器，且办公室进程能访问该库。
