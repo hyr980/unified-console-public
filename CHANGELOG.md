@@ -2,11 +2,15 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
-## 未发布 · 审查修复
+<a id="0.3.4"></a>
+
+## 0.3.4 · 2026-12-26
 
 - 安全加固远程 MCP：OAuth 客户端移除或权限变更后拒绝陈旧授权；授权确认与换取令牌复查网关及权限；JSON-RPC 批处理最多 64 项。外部 Stdio 过滤网关敏感环境变量、限制消息体并校验子进程托管；回环 HTTP 禁止重定向。
 - 强化隧道与本机服务：探测限时、校验端口和路径，串行保存路由与 OAuth 配置；用量写入无有效凭据时拒绝，宿主优先读取控制面凭据。
 - 数据库管理和历史恢复的阻塞操作移出异步执行线程，快照校验改流式读取，失败返回可恢复信息；修复界面加载与探测状态收尾。
+
+[详细发布说明](docs/releases/release-notes-0.3.4.md)
 
 <a id="0.3.2"></a>
 
