@@ -182,6 +182,13 @@ fn setup_extract_fixture() -> (TempDir, Connection, Connection, i64, i64, i64) {
     .unwrap();
     let tx_asst_alpha = tdb.last_insert_rowid();
 
+    // The extractor joins messages to non-deleted sessions. Exercise a real
+    // cross-workspace source rather than an orphaned message.
+    tdb.execute(
+        "INSERT INTO transcript_sessions (session_key, host, agent_id, session_id, workspace_key, workspace_raw, created_at, updated_at)
+         VALUES ('codex:s2', 'codex', 'a1', 's2', 'repo-beta', 'repo-beta', ?, ?)",
+        params![now, now],
+    ).unwrap();
     tdb.execute(
         "INSERT INTO transcript_messages (session_key, host, agent_id, session_id, workspace_key, msg_seq, msg_uid, role, body, body_sha256, ts_ms, status, ingested_at)
          VALUES ('codex:s2', 'codex', 'a1', 's2', 'repo-beta', 1, 'u2', 'user', '其他仓库的消息', 'h3', ?, 'active', ?)",

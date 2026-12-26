@@ -512,18 +512,37 @@ export async function startAppServerProxy(o = {}) {
     childPid: child.pid,
     startedAt,
   }
-  writeJsonAtomic(runtimeFile, runtime)
-
-  // A short-lived second app-server can replace and then remove the shared
-  // registration. Recover only an absent entry, never overwrite another owner.
-  const registrationTimer = setInterval(() => {
-    if (!childAlive || !server.listening || existsSync(runtimeFile)) return
-    const tmp = runtimeFile + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp'
+  // First live owner keeps the desktop endpoint. A helper app-server must
+  // neither replace it on startup nor remove it when the helper exits.
+  mkdirSync(stateDir, { recursive: true })
+  function registerIfVacant() {
+    if (!childAlive || !server.listening) return
     try {
+      if (existsSync(runtimeFile)) {
+        const old = JSON.parse(readFileSync(runtimeFile, 'utf8'))
+        if (old?.service !== PROXY_SERVICE || !Number.isSafeInteger(old.pid)
+            || old.pid <= 0 || old.pid === process.pid || !old.token) return
+        // Only a confirmed dead process permits takeover. Timeouts and
+        // permission errors are not evidence that an owner has exited.
+        try { process.kill(old.pid, 0); return } catch (e) {
+          if (e.code !== 'ESRCH') return
+        }
+        // Serialize contenders for this particular dead registration.
+        const claim = runtimeFile + '.' + old.pid + '.claim'
+        try { linkSync(runtimeFile, claim) } catch { return }
+        try {
+          const cur = JSON.parse(readFileSync(runtimeFile, 'utf8'))
+          if (cur.pid !== old.pid || cur.token !== old.token) return
+          unlinkSync(runtimeFile)
+        } finally { unlinkSync(claim) }
+      }
+      const tmp = runtimeFile + '.' + process.pid + '.' + randomBytes(8).toString('hex') + '.tmp'
       writeFileSync(tmp, JSON.stringify(runtime), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
       try { linkSync(tmp, runtimeFile) } finally { unlinkSync(tmp) }
-    } catch { /* Another owner won, or storage is unavailable. Retry next tick. */ }
-  }, 2000)
+    } catch { /* Registration changed concurrently or storage is temporarily busy. */ }
+  }
+  registerIfVacant()
+  const registrationTimer = setInterval(registerIfVacant, 2000)
   registrationTimer.unref()
 
   let cleaned = false

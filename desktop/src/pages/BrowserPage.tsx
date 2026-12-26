@@ -140,7 +140,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
-  const downloadsPanelRef = useRef<HTMLDivElement | null>(null);
+  const popupPanelRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
@@ -148,10 +148,18 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const downloadsPresence = usePresence(downloadsOpen, 145);
   const proxyPresence = usePresence(proxyOpen, 145);
 
-  // On Windows, the downloads menu clips only its own native-window overlap.
-  // Other platforms retain the existing full-occlusion fallback.
-  const occluded = !active || overlayBlocked || historyPresence.present || proxyPresence.present ||
-    (!nativePopupCutout && downloadsPresence.present);
+  // Windows has one native cutout. Switch panels atomically, without keeping
+  // the outgoing panel mounted over a different rectangle during its exit.
+  const nativePanel = !nativePopupCutout ? null :
+    historyOpen ? 'history' : downloadsOpen ? 'downloads' : proxyOpen ? 'proxy' : null;
+  const popupClass = nativePopupCutout
+    ? 'glass-island-strong browser-native-popover'
+    : 'glass-island-strong uc-menu-pop';
+  const popupBackground = nativePopupCutout
+    ? 'color-mix(in srgb, var(--bg-canvas) 94%, var(--text-primary))'
+    : undefined;
+  const occluded = !active || overlayBlocked || (!nativePopupCutout &&
+    (historyPresence.present || downloadsPresence.present || proxyPresence.present));
   const occludedRef = useRef(occluded);
   occludedRef.current = occluded;
   const browserActiveRef = useRef(browserActive);
@@ -175,7 +183,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     const bounds = measureBounds();
     if (bounds.width <= 0 || bounds.height <= 0) return;
     try {
-      const popup = nativePopupCutout ? downloadsPanelRef.current?.getBoundingClientRect() : null;
+      const popup = nativePopupCutout ? popupPanelRef.current?.getBoundingClientRect() : null;
       const overlay = popup && popup.width > 0 && popup.height > 0
         ? { x: popup.left, y: popup.top, width: popup.width, height: popup.height }
         : null;
@@ -386,7 +394,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     if (!historyOpen && !downloadsOpen && !proxyOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
-      if (toolbarRef.current && !toolbarRef.current.contains(target) && !downloadsPanelRef.current?.contains(target)) {
+      if (toolbarRef.current && !toolbarRef.current.contains(target) && !popupPanelRef.current?.contains(target)) {
         setHistoryOpen(false);
         setDownloadsOpen(false);
         setProxyOpen(false);
@@ -570,7 +578,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   // Apply/remove the cutout in the same layout cycle as the popup's mount/unmount.
   useLayoutEffect(() => {
     if (nativePopupCutout && browserActive && !occluded) void syncBounds();
-  }, [nativePopupCutout, browserActive, occluded, downloadsPresence.present, syncBounds]);
+  }, [nativePopupCutout, browserActive, occluded, nativePanel, syncBounds]);
 
   // Throttled bounds sync via ResizeObserver + window resize
   useEffect(() => {
@@ -588,7 +596,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(el);
-    if (nativePopupCutout && downloadsPanelRef.current) ro?.observe(downloadsPanelRef.current);
+    if (nativePopupCutout && popupPanelRef.current) ro?.observe(popupPanelRef.current);
     window.addEventListener('resize', scheduleSync);
     scheduleSync();
 
@@ -600,7 +608,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         rafRef.current = null;
       }
     };
-  }, [browserActive, desktopAvailable, occluded, nativePopupCutout, downloadsPresence.present, syncBounds]);
+  }, [browserActive, desktopAvailable, occluded, nativePopupCutout, nativePanel, syncBounds]);
 
   return (
     <section
@@ -760,13 +768,15 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             <History size={15} />
           </button>
 
-          {historyPresence.present && (
+          {(nativePopupCutout ? nativePanel === 'history' : historyPresence.present) && (
             <div
-              className="glass-island-strong uc-menu-pop"
-              data-closing={historyPresence.closing || undefined}
+              ref={popupPanelRef}
+              className={popupClass}
+              data-closing={(!nativePopupCutout && historyPresence.closing) || undefined}
               role="dialog"
               aria-label="历史记录"
               style={{
+                backgroundColor: popupBackground,
                 position: 'absolute',
                 top: 'calc(100% + 8px)',
                 right: 0,
@@ -864,7 +874,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             title="下载记录"
             aria-label="下载记录"
             aria-expanded={downloadsOpen}
-            aria-controls={downloadsPresence.present ? 'browser-downloads-panel' : undefined}
+            aria-controls={(nativePopupCutout ? nativePanel === 'downloads' : downloadsPresence.present) ? 'browser-downloads-panel' : undefined}
             style={{ position: 'relative' }}
             onClick={() => {
               const next = !downloadsOpen;
@@ -887,15 +897,16 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             )}
           </button>
 
-          {downloadsPresence.present && (
+          {(nativePopupCutout ? nativePanel === 'downloads' : downloadsPresence.present) && (
             <div
-              ref={downloadsPanelRef}
+              ref={popupPanelRef}
               id="browser-downloads-panel"
-              className={nativePopupCutout ? "glass-island-strong browser-native-popover" : "glass-island-strong uc-menu-pop"}
-              data-closing={downloadsPresence.closing || undefined}
+              className={popupClass}
+              data-closing={(!nativePopupCutout && downloadsPresence.closing) || undefined}
               role="dialog"
               aria-label="下载记录"
               style={{
+                backgroundColor: popupBackground,
                 position: 'absolute',
                 top: 'calc(100% + 8px)',
                 right: 0,
@@ -904,11 +915,6 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
                 boxSizing: 'border-box',
                 overflow: 'hidden',
                 zIndex: 'var(--z-dropdown)',
-                // Keep the existing glass gradient but make the base opaque so
-                // the browser cutout reveals no transparent desktop content.
-                backgroundColor: nativePopupCutout
-                  ? 'color-mix(in srgb, var(--bg-canvas) 94%, var(--text-primary))'
-                  : undefined,
                 padding: 8,
                 borderRadius: 'var(--radius-card)',
                 display: 'flex',
@@ -1046,13 +1052,15 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             )}
           </button>
 
-          {proxyPresence.present && (
+          {(nativePopupCutout ? nativePanel === 'proxy' : proxyPresence.present) && (
             <div
-              className="glass-island-strong uc-menu-pop"
-              data-closing={proxyPresence.closing || undefined}
+              ref={popupPanelRef}
+              className={popupClass}
+              data-closing={(!nativePopupCutout && proxyPresence.closing) || undefined}
               role="dialog"
               aria-label="独立代理"
               style={{
+                backgroundColor: popupBackground,
                 position: 'absolute',
                 top: 'calc(100% + 8px)',
                 right: 0,

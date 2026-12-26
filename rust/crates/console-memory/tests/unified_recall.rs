@@ -1210,3 +1210,212 @@ fn channel_d_recent_pool_picks_up_progress_question() {
         "asOfTs must lock channel D out of future items"
     );
 }
+
+#[test]
+fn passive_static_distinguishes_scattered_hits_from_semantic_recall() {
+    let mut env = load_fixture_env();
+    env.cfg.static_semantic_floor = 0.55;
+    env.cfg.static_semantic_solo_threshold = 0.78;
+    env.cfg.tau_static = 0.68;
+    env.conn.execute(
+        "INSERT INTO items (rel,title,category,body,status,indexed_at,scope,workspace_key,domain,tier,origin)
+         VALUES ('fixture/ui','办公室界面搬迁','测试','画布那一整天的改动。面板自动刷新。',
+                 'active',1700010000,'user-global','','memory','static','static')", [],
+    ).unwrap();
+    let id = env.conn.last_insert_rowid();
+    let blob: Vec<u8> = [1.0f32, 0., 0., 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    env.conn
+        .execute(
+            "INSERT INTO vectors (item_id,dim,vec,text_hash) VALUES (?1,4,?2,'ui')",
+            params![id, blob],
+        )
+        .unwrap();
+    let recalls = |text: &str, sim: Option<f32>| {
+        let req = UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            agent_id: "alpha".into(),
+            workspace_key: "ws-core".into(),
+            text: text.into(),
+            query_vec: sim.map(|s| vec![s, (1.0 - s * s).sqrt(), 0., 0.]),
+            ..Default::default()
+        };
+        execute_unified_recall(
+            &env.conn,
+            env.root(),
+            &env.cfg,
+            &mut UnifiedRecallSessionStore::new(),
+            &req,
+        )
+        .work_items
+        .iter()
+        .any(|x| x.item_id == Some(id))
+    };
+    assert!(recalls("办公室界面搬迁", Some(0.40)));
+    assert!(!recalls("办公室", Some(0.40)));
+    let unrelated = "毕设得等明天那一波，因为要等猫猫的额度刷新🤔";
+    assert!(!recalls(unrelated, Some(0.5573)));
+    assert!(!recalls(unrelated, Some(0.75)));
+    assert!(!recalls(unrelated, None));
+    assert!(!recalls("画布支持刷新吗", Some(0.60)));
+    assert!(recalls("办公室搬迁", Some(0.60)));
+    assert!(recalls("面板自动刷新", None));
+    assert!(!recalls("还记得工作台改版吗", Some(0.76)));
+    assert!(recalls("还记得工作台改版吗", Some(0.90)));
+    assert!(recalls("工作台刷新", Some(0.80)));
+
+    env.conn
+        .execute(
+            "UPDATE items SET title='毕设分工', body='留额度到下一阶段' WHERE id=?1",
+            [id],
+        )
+        .unwrap();
+    assert!(recalls(unrelated, Some(0.5578)));
+}
+
+#[test]
+fn passive_episodic_semantics_and_cue_conflicts() {
+    let env = load_fixture_env();
+    console_memory::episodic::upsert_episodic_vector(
+        &env.conn,
+        101,
+        &[0., 1., 0., 0.],
+        Some("e101"),
+    )
+    .unwrap();
+    let has = |q: &str, sim: f32| {
+        let req = UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            agent_id: "alpha".into(),
+            workspace_key: "ws-core".into(),
+            text: q.into(),
+            query_vec: Some(vec![0., sim, (1. - sim * sim).sqrt(), 0.]),
+            ..Default::default()
+        };
+        execute_unified_recall(
+            &env.conn,
+            env.root(),
+            &env.cfg,
+            &mut UnifiedRecallSessionStore::new(),
+            &req,
+        )
+        .episodic_items
+        .iter()
+        .any(|x| x.episodic_id == Some(101))
+    };
+    assert!(has("夜里一起排障", 0.9));
+    assert!(has("深夜复盘", 0.70));
+    assert!(!has("夜里一起排障", 0.70));
+    assert!(!has("深夜复盘检查点日志", 0.40));
+    assert!(has("深夜复盘检查点日志", 0.72));
+}
+
+#[test]
+fn passive_chinese_evidence_and_recent_intent() {
+    let env = load_fixture_env();
+    let now = chrono::Utc::now().timestamp_millis();
+    let add = |key: &str, title: &str, body: &str, origin: &str| {
+        env.conn.execute("INSERT INTO items(rel,title,body,category,status,indexed_at,workspace_key,scope,domain,tier,origin) VALUES (?1,?2,?3,'测试','active',?4,'ws-core','workspace','memory',?5,?5)",params![key,title,body,now,origin]).unwrap();
+        env.conn.last_insert_rowid()
+    };
+    let ui = add(
+        "fixture/comfy",
+        "ComfyUI 现状体检（这一套是什么）",
+        "",
+        "static",
+    );
+    let voice = add("fixture/voice", "", "移动端语音联调只修过一轮", "pool");
+    let fragments = add("fixture/fragments", "", "噪音联合测试，额度刷新", "pool");
+    let has = |q: &str, id: i64| {
+        let req = UnifiedRecallRequest {
+            mode: RecallMode::Passive,
+            agent_id: "alpha".into(),
+            workspace_key: "ws-core".into(),
+            text: q.into(),
+            ..Default::default()
+        };
+        execute_unified_recall(
+            &env.conn,
+            env.root(),
+            &env.cfg,
+            &mut UnifiedRecallSessionStore::new(),
+            &req,
+        )
+        .work_items
+        .iter()
+        .any(|x| x.item_id == Some(id))
+    };
+    assert!(!has(
+        "快修吧😭这一套当初是猫猫设计的好像，我让她去查论文",
+        ui
+    ));
+    assert!(has("ComfyUI 现状体检", ui));
+    assert!(has("语音联调", voice));
+    assert!(!has("语音联调", fragments));
+    assert!(!has("现在，额度", fragments));
+    assert!(!has("音联度刷", fragments));
+}
+
+#[test]
+fn passive_event_dedup_uses_sources_and_keeps_distinct_views() {
+    let env = load_fixture_env();
+    let db = &env.conn;
+    db.execute_batch(console_memory::transcript::MAIN_DB_TRANSCRIPT_REFS_SCHEMA)
+        .unwrap();
+    let id = env.item_id_map["item_wal_active"];
+    db.execute("UPDATE episodic_items SET body='移动端语音联调，当时尚未复测。',source_tx_refs_json='[51,52]' WHERE id=101",[]).unwrap();
+    db.execute(
+        "UPDATE items SET body='第一次移动端语音联调完成后尚未复测' WHERE id=?",
+        params![id],
+    )
+    .unwrap();
+    let query = |q: &str, mode: RecallMode| {
+        execute_unified_recall(
+            db,
+            env.root(),
+            &env.cfg,
+            &mut UnifiedRecallSessionStore::new(),
+            &UnifiedRecallRequest {
+                mode,
+                agent_id: "alpha".into(),
+                workspace_key: "ws-core".into(),
+                text: q.into(),
+                ..Default::default()
+            },
+        )
+    };
+    let q = "深夜复盘检查点日志";
+    let both = |r: &console_memory::unified_recall::UnifiedRecallResponse| {
+        r.work_items.iter().any(|x| x.item_id == Some(id))
+            && r.episodic_items.iter().any(|x| x.episodic_id == Some(101))
+    };
+    assert!(both(&query(q, RecallMode::Passive)));
+    for tx in [51, 53, 52] {
+        db.execute("INSERT INTO transcript_refs(item_id,tx_id,session_key,msg_uid,event_ts_ms,created_at) VALUES (?,?,'s','u',1,1)",params![id,tx]).unwrap();
+        if tx == 53 {
+            assert!(both(&query(q, RecallMode::Passive)));
+        }
+    }
+    let facts = query(q, RecallMode::Passive);
+    assert!(facts.episodic_items.is_empty());
+    assert!(facts.work_items.iter().any(|x| x.item_id == Some(id)));
+    let personal = query("还记得深夜复盘检查点日志吗", RecallMode::Passive);
+    assert_eq!(personal.episodic_items.len(), 1);
+    assert!(!personal.work_items.iter().any(|x| x.item_id == Some(id)));
+    assert!(both(&query(q, RecallMode::Active)));
+    db.execute("UPDATE items SET origin='static' WHERE id=?", params![id]).unwrap();
+    let title_only = query(q, RecallMode::Passive);
+    assert_eq!(title_only.episodic_items.len(), 1);
+    assert!(!title_only.work_items.iter().any(|x| x.item_id == Some(id)));
+    db.execute("UPDATE items SET origin='pool' WHERE id=?", params![id]).unwrap();
+    db.execute(
+        "UPDATE episodic_items SET body='当时特别感慨，第一次合作就成功了' WHERE id=101",
+        [],
+    )
+    .unwrap();
+    assert!(both(&query(q, RecallMode::Passive)));
+    let weak = query("深夜喝茶", RecallMode::Passive);
+    assert!(!weak.work_items.iter().any(|x| x.item_id == Some(id)));
+}

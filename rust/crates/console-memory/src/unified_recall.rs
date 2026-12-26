@@ -501,6 +501,84 @@ fn non_overlapping_matches(query_tokens: &[String], target_lower: &str) -> Vec<S
     kept
 }
 
+// Two unrelated Chinese bigrams in a long summary are weak evidence.
+// Require a topic hit or a contiguous phrase before giving them full credit.
+fn passive_static_hits(
+    hits: &[String],
+    query: &str,
+    title: &str,
+    keywords: &str,
+    haystack: &str,
+) -> usize {
+    if hits.len() < 2 || hits.iter().any(|h| h.is_ascii()) {
+        return hits.len();
+    }
+    let topic = format!("{title} {keywords}").to_lowercase();
+    if hits.iter().any(|h| topic.contains(h)) {
+        return hits.len();
+    }
+    // Adjacent matched bigrams must also occur together in the source.
+    for left in hits {
+        let Some(first) = left.chars().next() else { continue };
+        for (start, _) in query.match_indices(left) {
+            let mid = start + first.len_utf8();
+            if let Some(right) = hits.iter().find(|h| query[mid..].starts_with(h.as_str())) {
+                if haystack.contains(&query[start..mid + right.len()]) {
+                    return hits.len();
+                }
+            }
+        }
+    }
+    1
+}
+
+// Same parent alone does not mean same fact. Require full source coverage
+// in either direction and independent matching passages for paraphrases.
+fn overlaps_episode(
+    db: &Connection,
+    episode: &UnifiedRecallItem,
+    work: &UnifiedRecallItem,
+    parents: &BTreeMap<String, Option<String>>,
+    as_of: Option<i64>,
+) -> bool {
+    let (Some(personal), Some(shared), Some(ep), Some(item)) =
+        (&episode.event_id, &work.event_id, episode.episodic_id, work.item_id)
+    else { return false };
+    if parents.get(personal).and_then(Option::as_ref) != Some(shared) {
+        return false;
+    }
+    let left = episode.body.trim();
+    let right = work.body.trim();
+    if left.is_empty() || right.is_empty() { return false; }
+    if left == right { return true; }
+    let covered = db.query_row(
+        "WITH sources AS (SELECT DISTINCT j.value AS id FROM episodic_items e,
+                json_each(e.source_tx_refs_json) j WHERE e.id=?1 AND j.type='integer'),
+              facts AS (SELECT tx_id AS id FROM transcript_refs WHERE item_id=?2
+                AND (?3 IS NULL OR created_at<=?3))
+         SELECT COUNT(*)>0 AND COUNT(*)=min((SELECT COUNT(*) FROM sources),
+            (SELECT COUNT(*) FROM facts)) FROM sources JOIN facts USING(id)",
+        params![ep,item,as_of], |r| r.get::<_,bool>(0),
+    ).unwrap_or(false);
+    if !covered { return false; }
+    let mut passages = HashSet::new();
+    for run in left.split(|c| !is_cjk(c)) {
+        let mut chars = run.chars().peekable();
+        while chars.peek().is_some() {
+            let phrase: String = chars.clone().take(4).collect();
+            if phrase.chars().count() < 4 { break; }
+            if right.contains(&phrase) {
+                passages.insert(phrase);
+                if passages.len() >= 2 { return true; }
+                chars.nth(3);
+            } else {
+                chars.next();
+            }
+        }
+    }
+    false
+}
+
 fn cue_overlap_score(query_clean_lower: &str, query_tokens: &[String], cues: &[String]) -> f64 {
     if cues.is_empty() {
         return 0.0;
@@ -887,7 +965,11 @@ pub fn execute_unified_recall(
 
     // 2. Dynamic 4-source stopwords & tokenization (no CJK 3-grams).
     let stopwords = build_stopword_set(data_root, cfg);
-    let raw_tokens = tokenize_for_recall(&sanitized, &stopwords);
+    let mut raw_tokens = tokenize_for_recall(&sanitized, &stopwords);
+    if req.mode == RecallMode::Passive {
+        // Demonstratives and classifiers can create two hits from one filler phrase.
+        raw_tokens.retain(|t| !matches!(t.as_str(), "这一" | "那一" | "一套" | "一波"));
+    }
     let (doc_count, df_map) = compute_token_df(db, &raw_tokens, req.as_of_ts);
     let ultra_rare_max_df = cfg.ultra_rare_max_df(doc_count);
 
@@ -1000,6 +1082,7 @@ pub fn execute_unified_recall(
     let mut episodic_candidates: Vec<UnifiedRecallItem> = Vec::new();
     let mut epi_event_lookup: BTreeMap<String, Option<String>> = BTreeMap::new();
 
+    let mut shared_events = BTreeSet::new();
     // Preload event anchors visible to this caller (respecting `as_of_ts` and scope).
     if let Ok(mut stmt) = db.prepare(
         "SELECT id, scope, owner_agent_id, workspace_key, parent_event_id, cues_json, status, created_at
@@ -1040,10 +1123,24 @@ pub fn execute_unified_recall(
                 {
                     continue;
                 }
-                epi_event_lookup.insert(id.clone(), parent_id.clone());
+                if scope == "shared" {
+                    shared_events.insert(id.clone());
+                }
+                if scope == "personal" {
+                    epi_event_lookup.insert(id.clone(), parent_id.clone());
+                }
 
                 let cues = parse_json_str_vec(&cues_raw);
-                if cue_overlap_score(&sanitized_lower, &query_tokens, &cues) > 0.0 {
+                let cue_hit = if req.mode == RecallMode::Passive {
+                    // A partial match on one generic bigram must not fan out to a whole event.
+                    cues.iter().any(|cue| {
+                        let cue = cue.trim().to_lowercase();
+                        cue.chars().count() >= 2 && sanitized_lower.contains(&cue)
+                    })
+                } else {
+                    cue_overlap_score(&sanitized_lower, &query_tokens, &cues) > 0.0
+                };
+                if cue_hit {
                     matched_event_ids.insert(id);
                     if scope == "personal" {
                         if let Some(pid) = parent_id {
@@ -1085,6 +1182,8 @@ pub fn execute_unified_recall(
                 {
                     continue;
                 }
+                // An explicitly shared episode does not share its owner's private anchor.
+                let event_id = event_id.filter(|_| owner == viewer);
                 let cues = parse_json_str_vec(&cues_raw);
                 let cue_score = cue_overlap_score(&sanitized_lower, &query_tokens, &cues);
                 let sem_score = match (&active_ctx_vec, vec_blob.as_deref().and_then(blob_to_vec)) {
@@ -1099,8 +1198,33 @@ pub fn execute_unified_recall(
                     if cue_score == 0.0 && sem_score < cfg.episodic_semantic_solo_threshold {
                         continue;
                     }
-                    cfg.w_cue * cue_score + (1.0 - cfg.w_cue) * sem_score
-                } else if cue_score > 0.0 {
+                    let hybrid = cfg.w_cue * cue_score + (1.0 - cfg.w_cue) * sem_score;
+                    if req.mode == RecallMode::Passive {
+                        // A semantic match stands on its own. Multiple cues must still
+                        // agree with the embedding when one is available.
+                        if sem_score >= cfg.episodic_semantic_solo_threshold {
+                            hybrid.max(sem_score)
+                        } else if sem_score >= cfg.tau_episodic && cue_score > 0.0 {
+                            // A full cue should not lose to the same cue without a vector.
+                            if cues.iter().any(|c| {
+                                let cue = c.trim().to_lowercase();
+                                cue.chars().count() >= 2 && sanitized_lower.contains(&cue)
+                            }) {
+                                hybrid.max(sem_score)
+                            } else {
+                                hybrid
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        hybrid
+                    }
+                } else if cue_score > 0.0 && (req.mode == RecallMode::Active || cue_score >= 1.0
+                    || cues.iter().any(|c| {
+                        let cue = c.trim().to_lowercase();
+                        cue.chars().count() >= 2 && sanitized_lower.contains(&cue)
+                    })) {
                     // Without embeddings, explicit cue overlap must carry sufficient strength.
                     (0.50 + 0.50 * cue_score).min(1.0)
                 } else if req.mode == RecallMode::Active && lex_body_hit >= 1 {
@@ -1157,7 +1281,7 @@ pub fn execute_unified_recall(
     let mut seen_item_ids: HashSet<i64> = HashSet::new();
 
     // ── Channel A: event_anchors 1-hop expansion via event_links ──
-    for ev_id in &matched_event_ids {
+    for ev_id in matched_event_ids.intersection(&shared_events) {
         let link_sql = if req.as_of_ts.is_some() {
             "SELECT target_id FROM event_links
               WHERE event_id = ?1 AND target_kind = 'item' AND created_at <= ?2"
@@ -1246,12 +1370,14 @@ pub fn execute_unified_recall(
     // Load item -> event_id mapping for dedup across channels.
     let mut item_event_map: HashMap<i64, String> = HashMap::new();
     if let Ok(mut stmt) =
-        db.prepare("SELECT target_id, event_id FROM event_links WHERE target_kind = 'item'")
+        db.prepare("SELECT target_id, event_id FROM event_links WHERE target_kind = 'item'
+            AND (?1 IS NULL OR created_at<=?1) ORDER BY created_at DESC, event_id")
     {
-        if let Ok(rows) = stmt.query_map([], |r| {
+        if let Ok(rows) = stmt.query_map(params![req.as_of_ts], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }) {
             for (tid, eid) in rows.flatten() {
+                if !shared_events.contains(&eid) { continue; }
                 if let Ok(id) = tid.parse::<i64>() {
                     item_event_map.entry(id).or_insert(eid);
                 }
@@ -1312,19 +1438,45 @@ pub fn execute_unified_recall(
                     (Some(qv), Some(iv)) => cosine(qv, &iv).max(0.0) as f64,
                     _ => 0.0,
                 };
-                let lex_sat = ((lex_hits.len() as f64) / 2.0).min(1.0);
+                let hit_count = if req.mode == RecallMode::Passive {
+                    passive_static_hits(&lex_hits, &sanitized_lower, &title, &keywords, &haystack)
+                } else {
+                    lex_hits.len()
+                };
+                let lex_sat = ((hit_count as f64) / 2.0).min(1.0);
 
-                let raw_score = if req.query_vec.is_some() && vec_blob.is_some() {
-                    // 被动模式下按模型校准的硬语义底线（默认 0.65），防止低相似度无关长文靠词面拉高总分混过阈值
-                    if req.mode == RecallMode::Passive && sem_score < cfg.static_semantic_floor {
-                        continue;
+                // An explicit title (without an optional parenthetical subtitle)
+                // can be more precise than the embedding of a long document.
+                let heading = title.split(['（', '(']).next().unwrap_or("").trim();
+                let explicit_title = req.mode == RecallMode::Passive
+                    && heading.chars().count() >= 4
+                    && heading.to_lowercase() == sanitized_lower.trim()
+                    && (hit_count >= 2 || has_tech_hit);
+                let raw_score = if explicit_title {
+                    0.95
+                } else if req.query_vec.is_some() && vec_blob.is_some() {
+                    let hybrid = 0.55 * sem_score + 0.45 * lex_sat;
+                    if req.mode == RecallMode::Passive {
+                        if sem_score < cfg.static_semantic_floor {
+                            continue;
+                        }
+                        // Independent semantic path: the hybrid score alone is capped
+                        // at 0.55 without lexical evidence. Both paths still cool down.
+                        if sem_score >= cfg.static_semantic_solo_threshold {
+                            hybrid.max(sem_score)
+                        } else if hit_count > 0 {
+                            hybrid
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        if lex_hits.is_empty() && sem_score < cfg.static_semantic_solo_threshold {
+                            continue;
+                        }
+                        hybrid
                     }
-                    if lex_hits.is_empty() && sem_score < cfg.static_semantic_solo_threshold {
-                        continue;
-                    }
-                    0.55 * sem_score + 0.45 * lex_sat
-                } else if lex_hits.len() >= 2 || has_tech_hit {
-                    (0.55 + 0.20 * (lex_hits.len() as f64)).min(0.95)
+                } else if hit_count >= 2 || has_tech_hit {
+                    (0.55 + 0.20 * (hit_count as f64)).min(0.95)
                 } else if req.mode == RecallMode::Active && !lex_hits.is_empty() {
                     0.50
                 } else {
@@ -1358,6 +1510,34 @@ pub fn execute_unified_recall(
                     cooldown_factor: cd_factor,
                     created_at: indexed_at,
                 });
+            }
+        }
+    }
+
+    // Validate rare Chinese bigrams in context: a shared four-character span
+    // such as 语音联调 is meaningful even when only 音联 is rare.
+    let question = ["?", "？", "吗", "没", "如何", "怎样", "怎么", "哪", "什么", "多少"]
+        .iter().any(|w| sanitized_lower.contains(w));
+    let mut phrases = HashSet::new();
+    let mut standalone = HashSet::new();
+    if req.mode == RecallMode::Passive {
+        for run in sanitized_lower.split(|c| !is_cjk(c)) {
+            let chars: Vec<char> = run.chars().collect();
+            if chars.len() == 2 {
+                standalone.insert(run);
+            }
+            for span in chars.windows(4) {
+                let first: String = span[..2].iter().collect();
+                let last: String = span[2..].iter().collect();
+                if query_tokens.contains(&first) && query_tokens.contains(&last)
+                    && span.windows(2).any(|pair| {
+                        let token: String = pair.iter().collect();
+                        query_tokens.contains(&token)
+                            && df_map.get(&token).is_some_and(|&df| df <= ultra_rare_max_df)
+                    })
+                {
+                    phrases.insert(span.iter().collect::<String>());
+                }
             }
         }
     }
@@ -1408,7 +1588,14 @@ pub fn execute_unified_recall(
                 });
 
                 let eligible = if req.mode == RecallMode::Passive {
-                    rare_hits >= 2 || has_ultra_rare_ascii
+                    let distinct_terms = lex_hits.iter().filter(|t| {
+                        (t.is_ascii() || standalone.contains(t.as_str()))
+                            && df_map.get(*t).copied().unwrap_or(0) <= ultra_rare_max_df
+                    }).take(2).count();
+                    has_ultra_rare_ascii || distinct_terms >= 2
+                        || (rare_hits > 0
+                            && (rare_hits >= 2 || question || query_tokens.len() == lex_hits.len())
+                            && phrases.iter().any(|p| haystack.contains(p)))
                 } else {
                     !lex_hits.is_empty()
                 };
@@ -1419,7 +1606,8 @@ pub fn execute_unified_recall(
                 let raw_score = if has_ultra_rare_ascii {
                     (0.76 + 0.08 * (rare_hits.saturating_sub(1) as f64)).min(0.95)
                 } else {
-                    (0.56 + 0.12 * (rare_hits as f64)).min(0.92)
+                    let evidence = if req.mode == RecallMode::Passive { rare_hits.max(2) } else { rare_hits };
+                    (0.56 + 0.12 * (evidence as f64)).min(0.92)
                 };
                 let threshold = if req.mode == RecallMode::Passive {
                     cfg.tau_pool
@@ -1465,14 +1653,13 @@ pub fn execute_unified_recall(
     //   * 命中条件是「与查询的重叠 token 数 ≥ recent_min_overlap」且「覆盖查询 token 的比例
     //     ≥ recent_min_coverage」——用**覆盖率**而不是「罕见词数」，这样高频主题词
     //     （共在之境）也能把人带进来；
-    //   * 分数取 `recent_score_floor`（默认 0.72，正好等于 tau_pool），保证它能过阈值，
-    //     但排序上**排在通道 B/C 真实命中之后**（同为 0.72 时 by created_at 新者靠前）。
+    //   * 近期分随时间衰减，受 recent_score_floor 保护，最多预留一个名额。
     //   * 同一 event_id 仍只留一条（和通道 A/B/C 一样）。
     let recent_intent = {
         // 进度/现状意图词表：命中即认为这是一句「最近怎么样」的问句。
         const DEFAULT_RECENT_INTENT_WORDS: &[&str] = &[
-            "进度", "进展", "到哪", "到哪个", "最近", "近期", "现在", "目前", "现状", "情况怎么样",
-            "怎么样了", "最新", "更新", "近况", "搞定", "修好", "做完", "做完没", "做完没",
+            "进度", "进展", "到哪", "现状", "情况怎么样",
+            "怎么样了", "最新", "近况",
         ];
         let mut words: Vec<String> = DEFAULT_RECENT_INTENT_WORDS
             .iter()
@@ -1484,12 +1671,16 @@ pub fn execute_unified_recall(
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty()),
         );
-        let ql = sanitized_lower.clone();
+        let ql = &sanitized_lower;
+
         words.iter().any(|w| ql.contains(w.as_str()))
+            || (question && ["最近", "近期", "现在", "目前", "更新", "搞定", "修好", "做完"]
+                .iter().any(|w| ql.contains(w)))
     };
     if req.mode == RecallMode::Passive && cfg.recent_window_days > 0 && recent_intent {
         let window_ms = (cfg.recent_window_days as i64).saturating_mul(86_400_000);
-        let cutoff = now_sec.saturating_mul(1000).saturating_sub(window_ms);
+        let reference_ms = req.as_of_ts.unwrap_or_else(|| now_sec.saturating_mul(1000));
+        let cutoff = reference_ms.saturating_sub(window_ms);
         // 覆盖率只在「语料里真实出现过」的 token 上算：中文 2-gram 会跨词切出
         // 「境现/在到/到什」这类垃圾 bigram（df=0，永远不可能命中任何条目），
         // 把它们算进分母会把正常问句的覆盖率压到门槛以下（实测 3/9=0.33 < 0.34）。
@@ -1561,7 +1752,7 @@ pub fn execute_unified_recall(
                 let key = format!("item:{id}");
                 // 越新分越高：窗口内最新 ≈0.94、最旧 ≈0.80，保证「最近进展」问句里近期条目
                 // 排在静态层里程碑（常见 0.68–0.78）之前，而不是被 work_quota 挤掉。
-                let age_ms = now_sec.saturating_mul(1000).saturating_sub(indexed_at).max(0);
+                let age_ms = reference_ms.saturating_sub(indexed_at).max(0);
                 let freshness = 1.0 - (age_ms as f64 / window_ms as f64).clamp(0.0, 1.0);
                 let raw_score = (0.80 + 0.14 * freshness).max(cfg.recent_score_floor).min(0.95);
                 let (score, cd_applied, cd_factor) = apply_cooldown(&key, raw_score);
@@ -1640,6 +1831,24 @@ pub fn execute_unified_recall(
         }
     } else {
         deduped_work.truncate(work_limit);
+    }
+
+    // Only compare the candidates that would actually be injected. Do not
+    // backfill a removed duplicate with a lower-ranked, unrelated memory.
+    if req.mode == RecallMode::Passive && !episodic_candidates.is_empty() {
+        let personal_intent = ["感受", "心情", "当时的感觉", "怎么想的", "还记得", "一起经历"]
+            .iter().any(|word| sanitized_lower.contains(word));
+        // A title-only static reminder cannot replace a matching episode's content.
+        deduped_work.retain(|work| {
+            !(personal_intent || work.source_layer == "static")
+                || !episodic_candidates.iter().any(|ep|
+                    overlaps_episode(db, ep, work, &epi_event_lookup, req.as_of_ts))
+        });
+        if !personal_intent {
+            episodic_candidates.retain(|ep| !deduped_work.iter().any(|work|
+                work.source_layer == "pool"
+                && overlaps_episode(db, ep, work, &epi_event_lookup, req.as_of_ts)));
+        }
     }
 
     let mut combined = Vec::with_capacity(episodic_candidates.len() + deduped_work.len());

@@ -5616,12 +5616,18 @@ async fn handle_maint_claim(
             .into_response();
     }
 
-    if let Some(ids)=b.get("historicalEpisodicTxIds") {
+    if b.get("historicalEpisodicTxIds").is_some() || b.get("historicalLinkEpisodicId").is_some() {
         if kind_req!="extract" || target_id.is_some() || force || !create_if_due {
             return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"code":"bad-args","error":"historical episodic review requires extract, explicit source IDs, and no taskId or force"}))).into_response();
         }
         if let Err(e)=static_category_author(&st,&headers) {return e;}
-        let r=transcript::create_historical_episodic_task(&mdb,&tdb,ids);
+        let r = match (b.get("historicalEpisodicTxIds"), b.get("historicalLinkEpisodicId")) {
+            (Some(ids), None) => transcript::create_historical_episodic_task(&mdb,&tdb,ids),
+            (None, Some(id)) if id.as_i64().is_some_and(|v| v>0) =>
+                transcript::create_private_link_task(&mdb,&tdb,id.as_i64().unwrap()),
+            _ => return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"code":"bad-args",
+                "error":"历史补录与已有情景挂接必须分开申请"}))).into_response(),
+        };
         if r["ok"]!=true {
             let code=if r["code"]=="task-in-flight" {StatusCode::CONFLICT} else {StatusCode::BAD_REQUEST};
             return (code,Json(r)).into_response();
@@ -5789,6 +5795,7 @@ async fn handle_maint_claim(
             "episodicDrafts": bundle["episodicDrafts"],
             "existingEpisodics": bundle["existingEpisodics"],
             "historicalEpisodicReview": bundle["historicalEpisodicReview"],
+            "linkTarget": bundle["linkTarget"],
         }))
         .into_response();
     }

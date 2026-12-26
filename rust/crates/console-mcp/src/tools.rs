@@ -467,6 +467,7 @@ pub(crate) fn maint_core_tool_defs() -> Vec<Value> {
                 "properties": {
                     "kind": { "type": "string", "enum": ["extract", "digest", "dream"], "description": "任务类型（默认 extract）" },
                     "taskId": { "type": "string", "description": "可选：指定已有 claimable 任务 ID" },
+                    "historicalLinkEpisodicId": {"type":"integer","minimum":1,"description":"仅专用维护身份。按已有私有情景 ID 领取单条事件挂接作业，不能与 historicalEpisodicTxIds、taskId 或 force 同用。"},
                     "historicalEpisodicTxIds": { "type": "array", "items": {"type":"integer","minimum":1}, "minItems":1, "maxItems":60, "description":"仅严格授权维护者手动创建历史情景专项作业：指定同一会话、成员、工作区已提炼的活跃原话 ID。不重置检查点；不可同时传 taskId 或 force。" },
                     "createIfDue": { "type": "boolean", "description": "若无现成可领任务且闸门已开，是否自动建单并领取（默认 true）" },
                     "force": { "type": "boolean", "description": "是否无视门控阈值强制建单（默认 false，仅手动触发或测试时传 true）" },
@@ -484,7 +485,7 @@ pub(crate) fn maint_core_tool_defs() -> Vec<Value> {
                     "taskId": { "type": "string", "description": "任务 ID" },
                     "token": { "type": "string", "description": "maint_claim 返回的领取凭据 token" },
                     "op": { "type": "string", "enum": ["apply", "renew", "fail"], "description": "默认 apply（一步提交并应用）；长任务续租用 renew；放弃重排用 fail" },
-                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?, events?, episodics?, draftDecisions?}；历史情景专项只能提交私有 episodics，entries/events/draftDecisions 为空；digest 传 {groups}；dream 传 {items}" },
+                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?, events?, episodics?, draftDecisions?}；历史专项 entries/draftDecisions 为空，仅可为同归属私有情景引用或新建 personal 事件。已有情景挂接传 episodics:[] 和 linkEventId，复用时 events:[]；digest 传 {groups}；dream 传 {items}" },
                     "allowArchive": { "type": "boolean", "description": "可选：dream 任务是否直接归档而非仅记待办（默认 false）" },
                     "error": { "type": "string", "description": "op=fail 时的失败原因" },
                     "requeue": { "type": "boolean", "description": "op=fail 时是否放回可领队列（默认 true）" }

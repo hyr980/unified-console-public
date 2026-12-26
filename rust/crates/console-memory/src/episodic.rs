@@ -198,6 +198,20 @@ fn lookup_event_scope(db: &Connection, event_id: &str) -> Option<String> {
     .ok()
 }
 
+pub(crate) fn check_anchor(
+    db: &Connection, id: &str, scope: &str, owner: &str, workspace: &str,
+) -> Result<(), String> {
+    let ws = db.query_row(
+        "SELECT workspace_key FROM event_anchors WHERE id=? AND scope=? AND owner_agent_id=?
+         AND status IN ('active','dormant')",
+        params![id, scope, owner], |r| r.get::<_, String>(0),
+    ).map_err(|_| "事件不存在、已失效或归属不匹配".to_string())?;
+    if pool::norm_workspace(&ws) != pool::norm_workspace(workspace) {
+        return Err("事件与目标工作区不匹配".into());
+    }
+    Ok(())
+}
+
 /// Insert or update an event anchor. Updating an existing `dormant` anchor reactivates it
 /// back to `active` and refreshes `last_active_at` / `heat_pct`.
 ///
@@ -246,13 +260,7 @@ pub fn upsert_event_anchor(
             return Err("personal 事件锚点必须填写 ownerAgentId".to_string());
         }
         if let Some(pid) = parent_event_id {
-            if let Some(parent_scope) = lookup_event_scope(db, pid) {
-                if parent_scope != "shared" {
-                    return Err(format!(
-                        "personal 事件锚点的 parentEventId={pid:?} 必须指向 shared 事件（当前 scope={parent_scope}）"
-                    ));
-                }
-            }
+            check_anchor(db, pid, "shared", "", &input.workspace_key)?;
         }
     }
 
@@ -280,7 +288,10 @@ pub fn upsert_event_anchor(
         input.owner_agent_id.trim()
     };
 
-    db.execute(
+    if lookup_event_scope(db, &id).is_some() {
+        check_anchor(db, &id, &scope, owner, &input.workspace_key)?;
+    }
+    let changed = db.execute(
         "INSERT INTO event_anchors (
             id, title, scope, owner_agent_id, workspace_key, parent_event_id,
             cues_json, heat_pct, last_active_at, first_ts, last_ts, status, created_at, updated_at
@@ -297,7 +308,11 @@ pub fn upsert_event_anchor(
             first_ts = MIN(event_anchors.first_ts, excluded.first_ts),
             last_ts = MAX(event_anchors.last_ts, excluded.last_ts),
             status = CASE WHEN event_anchors.status = 'dormant' THEN 'active' ELSE event_anchors.status END,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+         WHERE event_anchors.scope = excluded.scope
+           AND event_anchors.owner_agent_id = excluded.owner_agent_id
+           AND event_anchors.workspace_key = excluded.workspace_key
+           AND event_anchors.status IN ('active','dormant')",
         params![
             id,
             title,
@@ -315,6 +330,7 @@ pub fn upsert_event_anchor(
         ],
     )
     .map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("事件归属或状态冲突".into()); }
     Ok(id)
 }
 
@@ -352,13 +368,15 @@ pub fn link_event_target(
         return Err(format!("非法 target_kind={target_kind:?}"));
     }
     if target_kind == "episodic" {
-        if let Some(scope) = lookup_event_scope(db, event_id) {
-            if scope == "shared" {
-                return Err(format!(
-                    "shared 事件锚点 ({event_id}) 禁止直接关联个人情景条目 (episodic={target_id})"
-                ));
-            }
-        }
+        let (owner, ws) = db.query_row(
+            "SELECT owner_agent_id, workspace_key FROM episodic_items WHERE id=? AND event_id=?",
+            params![target_id, event_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)),
+        ).map_err(|_| "情景目标或事件不匹配".to_string())?;
+        check_anchor(db, event_id, "personal", &owner, &ws)?;
+    } else if target_kind == "item" {
+        let ws = db.query_row("SELECT COALESCE(workspace_key,'') FROM items WHERE id=?",
+            params![target_id], |r| r.get::<_,String>(0)).map_err(|e| e.to_string())?;
+        check_anchor(db, event_id, "shared", "", &ws)?;
     }
     db.execute(
         "INSERT OR IGNORE INTO event_links (event_id, target_kind, target_id, created_at)
@@ -409,13 +427,7 @@ pub fn insert_episodic_item(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(eid) = ev_id {
-        if let Some(scope) = lookup_event_scope(db, eid) {
-            if scope == "shared" {
-                return Err(format!(
-                    "个人情景条目不得直接挂载到 shared 事件锚点 ({eid})；请使用 personal 事件并通过 parentEventId 单向指向"
-                ));
-            }
-        }
+        check_anchor(db, eid, "personal", owner, &input.workspace_key)?;
     }
 
     let cues_json = serde_json::to_string(&input.cues).map_err(|e| e.to_string())?;
@@ -640,7 +652,7 @@ pub fn query_episodic_items(
             owner_agent_id: r.get(1)?,
             visibility: r.get(2)?,
             workspace_key: r.get(3)?,
-            event_id: r.get(4)?,
+            event_id: if r.get::<_,String>(1)? == viewer { r.get(4)? } else { None },
             title: r.get(5)?,
             body: r.get(6)?,
             cues: parse_json_str_vec(&cues_raw),
@@ -1246,6 +1258,31 @@ mod tests {
     }
 
     #[test]
+    fn anchor_identity_is_immutable_and_parent_must_exist_in_same_workspace() {
+        let db = fresh_mem_db();
+        let mut ev = EventAnchorInput {
+            id: Some("shared-1".into()), title: "Project".into(), scope: "shared".into(),
+            owner_agent_id: String::new(), workspace_key: "ws".into(), parent_event_id: None,
+            cues: vec![], heat_pct: 60.0, event_ts: 1,
+        };
+        upsert_event_anchor(&db,&ev,1).unwrap();
+        ev.scope = "personal".into();
+        ev.owner_agent_id = "codex".into();
+        assert!(upsert_event_anchor(&db,&ev,2).is_err());
+        ev.id = Some("private-1".into());
+        ev.parent_event_id = Some("missing".into());
+        assert!(upsert_event_anchor(&db,&ev,2).is_err());
+        ev.parent_event_id = Some("shared-1".into());
+        ev.workspace_key = "elsewhere".into();
+        assert!(upsert_event_anchor(&db,&ev,2).is_err());
+        ev.workspace_key = "ws".into();
+        upsert_event_anchor(&db,&ev,2).unwrap();
+        ev.owner_agent_id = "fish".into();
+        assert!(upsert_event_anchor(&db,&ev,3).is_err());
+        assert!(check_anchor(&db,"private-1","personal","codex","ws").is_ok());
+    }
+
+    #[test]
     fn shared_event_rejects_private_and_emotional_cues() {
         assert!(validate_shared_event_cues("模块重构联调", &["接口对齐".into(), "超时修复".into()]).is_ok());
         assert!(validate_shared_event_cues("深夜聊天", &["焦虑".into()]).is_err());
@@ -1354,13 +1391,13 @@ mod tests {
         .unwrap();
 
         mdb.execute(
-            "INSERT INTO items (rel, title, category, status, indexed_at) VALUES ('k1','t1','c','active',?)",
+            "INSERT INTO items (rel, title, category, status, indexed_at, workspace_key) VALUES ('k1','t1','c','active',?,'ws')",
             params![now],
         )
         .unwrap();
         let live_item_id = mdb.last_insert_rowid();
         mdb.execute(
-            "INSERT INTO items (rel, title, category, status, indexed_at) VALUES ('k2','t2','c','archived',?)",
+            "INSERT INTO items (rel, title, category, status, indexed_at, workspace_key) VALUES ('k2','t2','c','archived',?,'ws')",
             params![now],
         )
         .unwrap();

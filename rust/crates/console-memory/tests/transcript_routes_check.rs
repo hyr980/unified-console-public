@@ -578,7 +578,10 @@ async fn historical_episodic_claim_requires_strict_auth_and_preserves_normal_cur
     let h:Value=r.json().await.unwrap();
     assert_eq!(h["historicalEpisodicReview"],true);
     assert_eq!(h["transcripts"].as_array().unwrap().len(),1);
-    let result=json!({"taskId":h["taskId"],"token":h["token"],"result":{"entries":[],"events":[],"draftDecisions":[],"episodics":[],"note":"no qualifying synthetic episode"}});
+    let result=json!({"taskId":h["taskId"],"token":h["token"],"result":{"entries":[],"events":[],"draftDecisions":[],"episodics":[{
+        "ownerAgentId":"codex","workspace":"D:/synthetic-history","visibility":"private_only",
+        "body":"Synthetic milestone","title":"Synthetic private episode","sourceTxRefs":[tx],"cues":["milestone"]
+    }]}});
     // Removing the policy cannot reopen an in-flight private historical task.
     std::fs::remove_file(&policy).unwrap();
     assert_eq!(post_json(&base,"/maint/apply","dot",result.clone()).await.0,403);
@@ -597,4 +600,26 @@ async fn historical_episodic_claim_requires_strict_auth_and_preserves_normal_cur
     let again:Value=r.json().await.unwrap();
     assert_eq!(again["claimed"],false);
     assert_eq!(again["historicalEpisodicReview"],true);
+    let ep = applied["episodicIds"][0].as_i64().unwrap();
+    let req = json!({"kind":"extract","historicalLinkEpisodicId":ep});
+    assert_eq!(post_json(&base,"/maint/claim","codex",req.clone()).await.0,403);
+    let claim:Value=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot")
+        .header("x-console-maintenance-token",AUTH).json(&req).send().await.unwrap().json().await.unwrap();
+    assert_eq!(claim["linkTarget"]["id"],ep,"{claim}");
+    let submission=json!({"taskId":claim["taskId"],"token":claim["token"],"result":{
+        "entries":[],"episodics":[],"linkEventId":"evt-private",
+        "events":[{"scope":"personal","ownerAgentId":"codex","workspace":"D:/synthetic-history",
+            "id":"evt-private","title":"Private milestone","cues":["milestone"]}]
+    }});
+    assert_eq!(post_json(&base,"/maint/apply","codex",submission.clone()).await.0,403);
+    let applied:Value=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot")
+        .header("x-console-maintenance-token",AUTH).json(&submission).send().await.unwrap().json().await.unwrap();
+    assert_eq!(applied["linkedEpisodicId"],ep,"{applied}");
+    assert_eq!(applied["checkpointedMessages"],0);
+    for path in ["/events","/episodic?owner=codex&includeOthers=true"] {
+        let (status, result) = get_json(&base,path,"fish").await;
+        assert_eq!(status,200,"{path} {result}");
+        assert!(!result.to_string().contains("evt-private"));
+        assert!(!result.to_string().contains("Synthetic private episode"));
+    }
 }

@@ -106,8 +106,8 @@ const fakePath = join(tmpBase, 'fake-app-server.mjs')
 writeFileSync(fakePath, FAKE_APP_SERVER_SRC, 'utf8')
 
 /** 真正从「外部客户端」角度起转发器子进程（走 CLI stdio 路径）。 */
-async function startRealStdio(mode = 'normal') {
-  const dir = mkdtempSync(join(tmpBase, 'stdio-'))
+async function startRealStdio(mode = 'normal', sharedDir) {
+  const dir = sharedDir || mkdtempSync(join(tmpBase, 'stdio-'))
   const child = spawn(process.execPath, [join(REPO, 'host', 'codex', 'app-server-proxy.mjs'), '--real', process.execPath, '--state-dir', dir, '--', fakePath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, FAKE_APP_SERVER_MODE: mode, NO_PROXY: '127.0.0.1,localhost', NO_PROXY_LIST: '' },
@@ -346,6 +346,34 @@ rl.on('line', (l) => { let m; try { m = JSON.parse(l) } catch { return }
 // ═══════════════════════════════════════════════════════════════
 // 三、与插件客户端（app-server-proxy-client.mjs）的对接
 // ═══════════════════════════════════════════════════════════════
+async function testMultipleOwners() {
+  const first = await startRealStdio()
+  const second = await startRealStdio('normal', first.dir)
+  const owner = () => {
+    try { return JSON.parse(readFileSync(first.runtimeFile, 'utf8')).pid } catch { return null }
+  }
+  try {
+    second.request('initialize', {})
+    await second.waitFor(line => line.includes('result'))
+    ok('第二个 app-server 不覆盖活动登记', owner() === first.child.pid)
+    first.child.kill('SIGKILL')
+    await first.exited
+    for (let i = 0; i < 60 && owner() !== second.child.pid; i++) await sleep(100)
+    ok('主实例异常退出后存活实例接管', owner() === second.child.pid)
+    const client = await import('../host/codex/lib/app-server-proxy-client.mjs')
+    const st = await client.proxyStatus({ proxyRuntimeFile: first.runtimeFile })
+    ok('接管后控制口可用', st.available && st.runtime.pid === second.child.pid)
+    const helper = await startRealStdio('normal', first.dir)
+    helper.child.stdin.end()
+    await Promise.race([helper.exited, sleep(3000)])
+    ok('短时实例退出不清除主登记', owner() === second.child.pid)
+  } finally {
+    first.child.kill()
+    second.child.stdin.end()
+    await Promise.race([second.exited, sleep(3000)])
+  }
+}
+
 async function testClientModule() {
   console.log('\n[3] 插件侧客户端模块 app-server-proxy-client.mjs')
   const client = await import(new URL('../host/codex/lib/app-server-proxy-client.mjs', import.meta.url).href)
@@ -397,6 +425,7 @@ async function testClientModule() {
 async function main() {
   try { await testTransparentStdio() } catch (e) { ok('透明转发测试未抛异常', false, String(e && e.stack || e)) }
   try { await testEdgeStates() } catch (e) { ok('边界状态测试未抛异常', false, String(e && e.stack || e)) }
+  try { await testMultipleOwners() } catch (e) { ok('多实例接管', false, String(e)) }
   try { await testClientModule() } catch (e) { ok('客户端模块测试未抛异常', false, String(e && e.stack || e)) }
   try { rmSync(tmpBase, { recursive: true, force: true }) } catch { /* ignore */ }
   console.log(`\n──── 汇总：PASS ${pass} / FAIL ${fail} ────`)
