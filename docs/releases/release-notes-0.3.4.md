@@ -15,6 +15,6 @@
 
 - 本轮安全修复已通过 Rust 单元测试（MCP 44、记忆库 330、办公室 21、桌面 26）、串行模块化网关/OAuth/数据库/记忆库/办公室集成测试、宿主用量 4 项、Go 普通测试及前端生产构建；Go race 测试未启用 CGO，未验证。
 - 日用开发版的核心服务、普通 MCP 鉴权和公网 OAuth 发现已实测；独立记忆维护及 1024 维 DirectML 缺失检查正常。未重复进行真实外部 OAuth 全流程或网页版 Gemini 定时记忆维护长期实测。
-- 第三方组件及许可说明见 [NOTICE.md](../../NOTICE.md)，配置说明见 [完整使用手册](../guide/README.md) 和 [网页版 Gemini、公网隧道与远程记忆维护](../guide/advanced/web-gemini-and-tunnel.md)。
+- 第三方组件及许可说明见 [NOTICE.md](https://github.com/hyr980/unified-console-public/blob/v0.3.4/NOTICE.md)，配置说明见 [完整使用手册](https://github.com/hyr980/unified-console-public/blob/v0.3.4/docs/guide/README.md) 和 [网页版 Gemini、公网隧道与远程记忆维护](https://github.com/hyr980/unified-console-public/blob/v0.3.4/docs/guide/advanced/web-gemini-and-tunnel.md)。
 
 UC 本体采用 GPL-3.0-only；第三方组件各自遵循随附许可。Windows x64 安装包 SHA-256：E05B464983ED9370D7BD30E615BE0B0549726D49E6EC01ACA59FD59F2CBD06F9。

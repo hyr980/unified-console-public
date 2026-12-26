@@ -203,6 +203,9 @@ fn maintenance_author(st: &MemoryState, headers: &HeaderMap) -> Result<String, R
 async fn legacy_maintenance_guard(
     State(st): State<MemoryState>, req: axum::extract::Request, next: axum::middleware::Next,
 ) -> Response {
+    if urlencoding::decode(req.uri().path()).is_ok_and(|path|path.contains("/tasks/extract-history-")) {
+        return (StatusCode::GONE,Json(json!({"ok":false,"code":"legacy-maintenance-retired","error":"historical episodic review requires strict /maint/*"}))).into_response();
+    }
     match tasks::maintenance_auth(&st.paths.data_root) {
         Ok(None) => next.run(req).await,
         _ => (StatusCode::GONE, Json(json!({"ok":false,"code":"legacy-maintenance-retired","error":"旧维护执行入口已停用，请使用 /maint/*"}))).into_response(),
@@ -3466,9 +3469,10 @@ async fn handle_bucket_action(
 async fn handle_tasks_list(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     let db = st.main_db.lock().unwrap();
     let mut out = tasks::list_tasks(&db, q.get("state").map(String::as_str), q.get("kind").map(String::as_str));
-    if !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) {
-        if let Some(arr) = out["tasks"].as_array_mut() { for t in arr { redact_task_material(t); } }
-    }
+    let strict=!matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None));
+    if let Some(arr)=out["tasks"].as_array_mut() {for t in arr {
+        if strict || t["id"].as_str().is_some_and(|id|id.starts_with("extract-history-")) {redact_task_material(t);}
+    }}
     Json(out)
 }
 
@@ -3476,7 +3480,7 @@ async fn handle_tasks_get(State(st): State<MemoryState>, AxumPath(id): AxumPath<
     let db = st.main_db.lock().unwrap();
     match tasks::get_task(&db, &id) {
         Some(mut t) => {
-            if !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) { redact_task_material(&mut t); }
+            if id.starts_with("extract-history-") || !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) { redact_task_material(&mut t); }
             Json(json!({ "ok": true, "task": t })).into_response()
         },
         None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "code": "not-found", "error": format!("任务不存在：{id}") }))).into_response(),
@@ -5612,6 +5616,22 @@ async fn handle_maint_claim(
             .into_response();
     }
 
+    if let Some(ids)=b.get("historicalEpisodicTxIds") {
+        if kind_req!="extract" || target_id.is_some() || force || !create_if_due {
+            return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"code":"bad-args","error":"historical episodic review requires extract, explicit source IDs, and no taskId or force"}))).into_response();
+        }
+        if let Err(e)=static_category_author(&st,&headers) {return e;}
+        let r=transcript::create_historical_episodic_task(&mdb,&tdb,ids);
+        if r["ok"]!=true {
+            let code=if r["code"]=="task-in-flight" {StatusCode::CONFLICT} else {StatusCode::BAD_REQUEST};
+            return (code,Json(r)).into_response();
+        }
+        if r["state"]=="done" {
+            return Json(json!({"ok":true,"claimed":false,"kind":"extract","historicalEpisodicReview":true,"reason":"already reviewed","taskId":r["id"]})).into_response();
+        }
+        target_id=r["id"].as_str().map(str::to_string);
+    }
+
     if target_id.is_none() {
         target_id = mdb
             .query_row(
@@ -5721,6 +5741,9 @@ async fn handle_maint_claim(
     };
 
     if let Some(mut task) = tasks::get_task(&mdb,&tid) {
+        if task["candidates"].as_array().is_some_and(|a|a.iter().any(|c|c["historicalEpisodicReview"]==true)) {
+            if let Err(e)=static_category_author(&st,&headers) {return e;}
+        }
         if task["kind"].as_str()!=Some(kind_req) {
             return (StatusCode::BAD_REQUEST,Json(json!({"ok":false,"code":"bad-kind","error":"taskId 的任务类型不匹配"}))).into_response();
         }
@@ -5764,6 +5787,8 @@ async fn handle_maint_claim(
             "existingMemories": bundle["existingMemories"],
             "activeEvents": bundle["activeEvents"],
             "episodicDrafts": bundle["episodicDrafts"],
+            "existingEpisodics": bundle["existingEpisodics"],
+            "historicalEpisodicReview": bundle["historicalEpisodicReview"],
         }))
         .into_response();
     }
@@ -5883,6 +5908,9 @@ async fn handle_maint_apply(
         .unwrap_or("apply");
     let mdb = st.main_db.lock().unwrap();
 
+    if task_id.starts_with("extract-history-") {
+        if let Err(e)=static_category_author(&st,&headers) {return e;}
+    }
     let task_owner = mdb.query_row("SELECT lease_owner FROM maint_tasks WHERE id=?", params![task_id], |r| r.get::<_,Option<String>>(0)).ok().flatten();
     if task_owner.as_deref() != Some(owner.as_str()) {
         return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"maintenance-owner-mismatch","error":"不可应用或续租其他维护者的任务"}))).into_response();

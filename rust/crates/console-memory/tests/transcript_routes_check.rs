@@ -546,3 +546,55 @@ async fn private_draft_lease_visibility_and_promotion() {
     let tdb=state.transcript_db.lock().unwrap();
     assert_eq!(tdb.query_row("SELECT extracted_task_id FROM transcript_messages WHERE id=?",params![txid],|r|r.get::<_,String>(0)).unwrap(),"old-task");
 }
+
+#[tokio::test]
+async fn historical_episodic_claim_requires_strict_auth_and_preserves_normal_cursor() {
+    let tmp=TempDir::new().unwrap();
+    const AUTH:&str="test-only-historical-episodic-0123456789";
+    let policy=tmp.path().join("maintenance-auth.json");
+    let base=spawn(&tmp).await;
+    let c=client();
+    let request=json!({"kind":"extract","historicalEpisodicTxIds":[1]});
+    // Dev compatibility does not grant historical review.
+    assert_eq!(post_json(&base,"/maint/claim","dot",request.clone()).await.0,403);
+    std::fs::write(&policy,json!({"agentId":"dot","token":AUTH}).to_string()).unwrap();
+    assert_eq!(post_json(&base,"/transcript/ingest","codex",json!({
+        "host":"codex","sessionId":"historical","workspace":"D:/synthetic-history",
+        "messages":[{"msgSeq":1,"msgUid":"u","role":"user","body":"Synthetic milestone"}]
+    })).await.0,200);
+    let r=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&json!({"kind":"extract","force":true})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+    let old:Value=r.json().await.unwrap();
+    let tx=old["transcripts"][0]["txId"].as_i64().unwrap();
+    let r=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&json!({"taskId":old["taskId"],"token":old["token"],"result":{"entries":[],"skippedCount":1}})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+    let request=json!({"kind":"extract","historicalEpisodicTxIds":[tx]});
+    assert_eq!(post_json(&base,"/maint/claim","codex",request.clone()).await.0,403);
+    let r=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&request).send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+    let h:Value=r.json().await.unwrap();
+    assert_eq!(h["historicalEpisodicReview"],true);
+    assert_eq!(h["transcripts"].as_array().unwrap().len(),1);
+    let result=json!({"taskId":h["taskId"],"token":h["token"],"result":{"entries":[],"events":[],"draftDecisions":[],"episodics":[],"note":"no qualifying synthetic episode"}});
+    // Removing the policy cannot reopen an in-flight private historical task.
+    std::fs::remove_file(&policy).unwrap();
+    assert_eq!(post_json(&base,"/maint/apply","dot",result.clone()).await.0,403);
+    assert_eq!(post_json(&base,&format!("/tasks/{}/apply",h["taskId"].as_str().unwrap()),"dot",result.clone()).await.0,410);
+    let (_,dash)=get_json(&base,"/tasks","codex").await;
+    let item=dash["tasks"].as_array().unwrap().iter().find(|t|t["id"]==h["taskId"]).unwrap();
+    assert!(item.get("result").is_none()&&item.get("candidates").is_none());
+    std::fs::write(&policy,json!({"agentId":"dot","token":AUTH}).to_string()).unwrap();
+    let r=c.post(format!("{base}/maint/apply")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&result).send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+    let applied:Value=r.json().await.unwrap();
+    assert_eq!(applied["checkpointedMessages"],0);
+    let r=c.post(format!("{base}/maint/claim")).header("x-mem3-agent","dot").header("x-console-maintenance-token",AUTH)
+        .json(&request).send().await.unwrap();
+    let again:Value=r.json().await.unwrap();
+    assert_eq!(again["claimed"],false);
+    assert_eq!(again["historicalEpisodicReview"],true);
+}

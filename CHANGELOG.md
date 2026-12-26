@@ -2,6 +2,10 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## 未发布（源码）
+
+- 记忆维护：每批提炼独立审查个人情景、事件及草稿；新增严格授权的历史情景专项复核，保留原话检查点和普通记忆，防止重复或跨成员补录。详见 [后台维护任务](docs/后台维护任务.md)。
+
 <a id="0.3.4"></a>
 
 ## 0.3.4 · 2026-12-26
