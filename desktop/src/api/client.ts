@@ -143,7 +143,8 @@ export async function requestBackend<T = Record<string, unknown>>(
         // ⚠️ 2026-12-11 复审（H1）：console-git 的写接口要 `x-console-internal` 凭条
         // （服务绑 127.0.0.1，同机其他用户进程也连得进来，登记表挡不住它们）。
         // Git 一律默认带；没凭条文件时后端自己走无凭条模式，不会因此挂掉。
-        withInternalToken: opts?.withInternalToken ?? service === 'git',
+        // media 服务的所有接口（配置/审计/状态/P2/P3/P4）都要求内部凭条；git 同理。其余服务按需显式传。
+        withInternalToken: opts?.withInternalToken ?? (service === 'git' || service === 'media'),
         binaryBase64: opts?.binaryBase64 ?? false,
         timeoutMs: opts?.timeoutMs ?? 10000,
       });
