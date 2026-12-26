@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[cfg(desktop)]
-use tauri::webview::{PageLoadEvent, WebviewBuilder};
+use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
 #[cfg(desktop)]
 use tauri::{LogicalPosition, LogicalSize, WebviewUrl};
 
@@ -16,7 +16,9 @@ use crate::BackendState;
 
 pub const BROWSER_WEBVIEW_LABEL: &str = "browser-view";
 pub const BROWSER_STATE_EVENT: &str = "uc-browser-state";
+pub const BROWSER_DOWNLOAD_EVENT: &str = "uc-browser-download";
 const MAX_HISTORY_ENTRIES: usize = 200;
+const MAX_DOWNLOAD_ENTRIES: usize = 50;
 const HISTORY_FILE_NAME: &str = "history.json";
 const WEBVIEW_DIR_NAME: &str = "browser-webview";
 
@@ -54,6 +56,19 @@ pub struct BrowserHistoryEntry {
     pub url: String,
     pub title: String,
     pub visited_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownloadEntry {
+    pub id: String,
+    pub file_name: String,
+    pub path: String,
+    pub url: String,
+    /// `"downloading"` | `"finished"` | `"failed"`
+    pub status: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,12 +120,16 @@ struct BrowserInner {
     proxy: Option<String>,
     data_dir: Option<PathBuf>,
     last_bounds: Option<BrowserRect>,
+    last_overlay: Option<BrowserRect>,
     can_go_back: bool,
     can_go_forward: bool,
     is_loading: bool,
     instance_id: u64,
     nav_seq: u64,
+    downloads: Vec<BrowserDownloadEntry>,
 }
+
+static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct BrowserState {
     inner: Mutex<BrowserInner>,
@@ -319,16 +338,286 @@ impl BrowserState {
         g.visible = false;
         g.url = None;
         g.url_kind = BrowserUrlKind::None;
+        g.last_overlay = None;
         g.title = None;
         g.can_go_back = false;
         g.can_go_forward = false;
         g.is_loading = false;
         Self::dto_from_inner(&g)
     }
+
+    fn record_download_started(
+        &self,
+        url: String,
+        file_name: String,
+        path: String,
+    ) -> BrowserDownloadEntry {
+        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = BrowserDownloadEntry {
+            id: format!("dl-{}-{seq}", now_millis()),
+            file_name,
+            path,
+            url,
+            status: "downloading".to_string(),
+            started_at: now_millis(),
+            finished_at: None,
+        };
+        if let Ok(mut g) = self.inner.lock() {
+            g.downloads.insert(0, entry.clone());
+            if g.downloads.len() > MAX_DOWNLOAD_ENTRIES {
+                g.downloads.truncate(MAX_DOWNLOAD_ENTRIES);
+            }
+        }
+        entry
+    }
+
+    fn record_download_finished(
+        &self,
+        url: &str,
+        path: Option<&Path>,
+        success: bool,
+    ) -> Option<BrowserDownloadEntry> {
+        let mut g = self.inner.lock().ok()?;
+        let path_str = path.map(|p| p.to_string_lossy().to_string());
+        let target_idx = g
+            .downloads
+            .iter()
+            .position(|d| {
+                d.status == "downloading"
+                    && path_str
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&d.path))
+            })
+            .or_else(|| {
+                g.downloads
+                    .iter()
+                    .position(|d| d.status == "downloading" && d.url == url)
+            })
+            .or_else(|| g.downloads.iter().position(|d| d.status == "downloading"));
+
+        if let Some(idx) = target_idx {
+            let entry = &mut g.downloads[idx];
+            if let Some(ref p) = path_str {
+                if !p.trim().is_empty() {
+                    entry.path = p.clone();
+                    if let Some(name) = Path::new(p).file_name().and_then(|n| n.to_str()) {
+                        if !name.trim().is_empty() {
+                            entry.file_name = name.to_string();
+                        }
+                    }
+                }
+            }
+            entry.status = if success {
+                "finished".to_string()
+            } else {
+                "failed".to_string()
+            };
+            entry.finished_at = Some(now_millis());
+            return Some(entry.clone());
+        }
+
+        // Fallback if Finished arrived without matching Requested entry
+        let resolved_path = path_str.unwrap_or_default();
+        let file_name = Path::new(&resolved_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("download")
+            .to_string();
+        let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = now_millis();
+        let entry = BrowserDownloadEntry {
+            id: format!("dl-{now}-{seq}"),
+            file_name,
+            path: resolved_path,
+            url: url.to_string(),
+            status: if success {
+                "finished".to_string()
+            } else {
+                "failed".to_string()
+            },
+            started_at: now,
+            finished_at: Some(now),
+        };
+        g.downloads.insert(0, entry.clone());
+        if g.downloads.len() > MAX_DOWNLOAD_ENTRIES {
+            g.downloads.truncate(MAX_DOWNLOAD_ENTRIES);
+        }
+        Some(entry)
+    }
+
+    fn list_downloads(&self) -> Vec<BrowserDownloadEntry> {
+        self.inner
+            .lock()
+            .map(|g| g.downloads.clone())
+            .unwrap_or_default()
+    }
+
+    fn find_download(&self, id: &str) -> Option<BrowserDownloadEntry> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.downloads.iter().find(|d| d.id == id).cloned())
+    }
+
+    fn clear_downloads(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.downloads.clear();
+        }
+    }
 }
 
 fn emit_browser_state(app: &AppHandle, dto: &BrowserStateDto) {
     let _ = app.emit_to("main", BROWSER_STATE_EVENT, dto);
+}
+
+fn emit_browser_download(app: &AppHandle, entry: &BrowserDownloadEntry) {
+    let _ = app.emit_to("main", BROWSER_DOWNLOAD_EVENT, entry);
+}
+
+/// 解析浏览器下载保存目录：优先系统「下载」目录（`download_dir`），兜底 `<browser_data_dir>/downloads`。
+fn resolve_browser_download_dir(app: &AppHandle, fallback_data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| fallback_data_dir.join("downloads"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    Ok(dir)
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.split('.').next().unwrap_or(stem).trim().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
+    )
+}
+
+/// 严格清洗浏览器下载建议文件名，拦截路径穿越、非法字符与 Windows 保留设备名。
+fn sanitize_download_filename(suggested: &Path, url: &tauri::Url) -> String {
+    let raw_name = suggested
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            url.path_segments()
+                .and_then(|mut segs| segs.next_back())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_default();
+
+    let cleaned: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return format!("download-{}", now_millis());
+    }
+
+    let p = Path::new(trimmed);
+    let raw_stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .trim_end_matches(|c| c == '.' || c == ' ');
+    let raw_ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && e.len() <= 16 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+
+    let mut stem = if raw_stem.is_empty() || raw_stem == "." || raw_stem == ".." {
+        format!("download-{}", now_millis())
+    } else {
+        truncate_chars(raw_stem, 140)
+    };
+    if is_windows_reserved_stem(&stem) {
+        stem = format!("_{stem}");
+    }
+
+    match raw_ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    }
+}
+
+/// 在目标目录下分配不覆盖已有文件的唯一路径：`name.ext` → `name (1).ext` → `name (2).ext`。
+fn allocate_unique_download_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(file_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = p.extension().and_then(|e| e.to_str());
+    for idx in 1..=999u32 {
+        let next = match ext {
+            Some(e) if !e.is_empty() => dir.join(format!("{stem} ({idx}).{e}")),
+            _ => dir.join(format!("{stem} ({idx})")),
+        };
+        if !next.exists() {
+            return next;
+        }
+    }
+    match ext {
+        Some(e) if !e.is_empty() => dir.join(format!("{stem}-{}.{e}", now_millis())),
+        _ => dir.join(format!("{stem}-{}", now_millis())),
+    }
+}
+
+/// 阻止直接执行下载的可执行/脚本文件；此类文件只允许在资源管理器中定位展示。
+fn is_safe_to_open_directly(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let low = ext.to_ascii_lowercase();
+    // Unknown shell associations may execute code even if their suffix is
+    // not on an executable denylist. Only common inert media/doc formats
+    // are opened directly; all other downloads can still be revealed.
+    matches!(
+        low.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
+            | "avif" | "heic" | "mp4" | "m4v" | "webm" | "mov" | "avi" | "mkv"
+            | "mp3" | "wav" | "flac" | "m4a" | "aac" | "ogg" | "opus"
+            | "pdf" | "txt" | "md" | "csv" | "docx" | "xlsx" | "pptx"
+    )
 }
 
 fn now_millis() -> u64 {
@@ -597,12 +886,61 @@ fn sanitized_rect(bounds: BrowserRect) -> (LogicalPosition<f64>, LogicalSize<f64
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
 }
 
+// Convert a DOM popup's client rectangle to physical child-window coordinates.
+ // Keep the original rounded outline even when the popup straddles a viewport edge.
+#[cfg(target_os = "windows")]
+fn popup_cutout_px(
+    bounds: BrowserRect,
+    overlay: BrowserRect,
+    scale: f64,
+) -> Option<(i32, i32, i32, i32)> {
+    if !scale.is_finite() || scale <= 0.0 ||
+        ![bounds.x, bounds.y, bounds.width, bounds.height,
+          overlay.x, overlay.y, overlay.width, overlay.height].iter().all(|v| v.is_finite()) ||
+        bounds.width <= 0.0 || bounds.height <= 0.0 || overlay.width <= 0.0 || overlay.height <= 0.0
+    {
+        return None;
+    }
+    let x = overlay.x - bounds.x;
+    let y = overlay.y - bounds.y;
+    let right = x + overlay.width;
+    let bottom = y + overlay.height;
+    if right <= 0.0 || bottom <= 0.0 || x >= bounds.width || y >= bounds.height {
+        return None;
+    }
+    // Coordinates are clipped by the window region operation, not by rounding
+    // the popup itself. Bound the GDI inputs to the practical window range.
+    let px = [x * scale, y * scale, right * scale, bottom * scale];
+    if px.iter().any(|v| !v.is_finite() || v.abs() > 1_000_000.0) { return None; }
+    Some((px[0].floor() as i32, px[1].floor() as i32, px[2].ceil() as i32, px[3].ceil() as i32))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod popup_cutout_tests {
+    use super::*;
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> BrowserRect {
+        BrowserRect { x, y, width, height }
+    }
+
+    #[test]
+    fn download_popup_cutout_does_not_change_viewport_and_accounts_for_dpi() {
+        let bounds = rect(240.0, 100.0, 900.0, 600.0);
+        let popup = rect(780.0, 92.0, 320.0, 100.0);
+        assert_eq!(popup_cutout_px(bounds, popup, 1.25), Some((675, -10, 1075, 115)));
+        assert_eq!(popup_cutout_px(bounds, rect(245.0, 101.0, 100.0, 80.0), 1.5), Some((7, 1, 158, 122)));
+        assert_eq!(popup_cutout_px(bounds, rect(0.0, 0.0, 50.0, 50.0), 1.0), None);
+        assert_eq!(popup_cutout_px(bounds, rect(780.0, 92.0, 0.0, 100.0), 1.0), None);
+        assert_eq!(popup_cutout_px(bounds, rect(f64::NAN, 92.0, 320.0, 100.0), 1.0), None);
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_rgn {
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         fn DeleteObject(obj: isize) -> i32;
+        fn CombineRgn(dest: isize, src1: isize, src2: isize, mode: i32) -> i32;
     }
 
     #[link(name = "user32")]
@@ -611,7 +949,7 @@ mod win_rgn {
     }
 
     /// Apply rounded corners to a child WebView2 container HWND.
-    pub fn apply_rounded_region(hwnd: isize, width_px: i32, height_px: i32, radius_px: i32) {
+    pub fn apply_rounded_region(hwnd: isize, width_px: i32, height_px: i32, radius_px: i32, overlay: Option<(i32, i32, i32, i32)>) {
         if hwnd == 0 || width_px <= 1 || height_px <= 1 || radius_px <= 0 {
             return;
         }
@@ -619,6 +957,24 @@ mod win_rgn {
         unsafe {
             let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, diam, diam);
             if rgn != 0 {
+                // The child WebView is native and sits above the React webview.
+                // Subtract ONLY the popup's rounded rectangle; all other page
+                // pixels remain live and the child's viewport never resizes.
+                if let Some((left, top, right, bottom)) = overlay {
+                    let overlay_diam = diam.min(right - left).min(bottom - top);
+                    if overlay_diam > 0 {
+                        let cut = CreateRoundRectRgn(left, top, right, bottom, overlay_diam, overlay_diam);
+                        if cut != 0 {
+                            const RGN_DIFF: i32 = 4;
+                            let result = CombineRgn(rgn, rgn, cut, RGN_DIFF);
+                            let _ = DeleteObject(cut);
+                            if result == 0 {
+                                let _ = DeleteObject(rgn);
+                                return;
+                            }
+                        }
+                    }
+                }
                 // On success, the OS takes ownership of `rgn`; only delete if SetWindowRgn fails.
                 if SetWindowRgn(hwnd, rgn, 1) == 0 {
                     let _ = DeleteObject(rgn);
@@ -651,6 +1007,9 @@ fn apply_child_rounded_corners(app: &AppHandle, wv: &tauri::Webview, bounds: Bro
         let height_px = (size.height * scale).round() as i32;
         // Align with UC CSS token `--radius-card: 18px`.
         let radius_px = (18.0 * scale).round() as i32;
+        let overlay = app.state::<BrowserState>().inner.lock().ok()
+            .and_then(|g| g.last_overlay)
+            .and_then(|popup| popup_cutout_px(bounds, popup, scale));
 
         let _ = wv.with_webview(move |platform| {
             let mut parent_hwnd = Default::default();
@@ -658,7 +1017,7 @@ fn apply_child_rounded_corners(app: &AppHandle, wv: &tauri::Webview, bounds: Bro
                 let child_raw = parent_hwnd.0 as isize;
                 // Strict guard: never clip the main window itself.
                 if child_raw != 0 && child_raw != main_hwnd_raw {
-                    win_rgn::apply_rounded_region(child_raw, width_px, height_px, radius_px);
+                    win_rgn::apply_rounded_region(child_raw, width_px, height_px, radius_px, overlay);
                 }
             }
         });
@@ -856,8 +1215,43 @@ fn create_child_webview(
     let dir_for_win_listeners = data_dir.clone();
 
     let app_for_new_win = app.clone();
+    let app_for_dl = app.clone();
+    let dir_for_dl = data_dir.clone();
     let mut builder = WebviewBuilder::new(BROWSER_WEBVIEW_LABEL, WebviewUrl::External(target_url))
         .data_directory(data_dir)
+        // 关闭 Tauri 宿主级拖拽拦截，让 WebView2 原生接管 Windows 文件拖放，支持直接拖图片/文件进网页输入框。
+        .disable_drag_drop_handler()
+        .on_download(move |_wv, event| match event {
+            DownloadEvent::Requested { url, destination } => {
+                let Ok(dl_dir) = resolve_browser_download_dir(&app_for_dl, &dir_for_dl) else {
+                    return false;
+                };
+                let safe_name = sanitize_download_filename(destination.as_path(), &url);
+                let target_path = allocate_unique_download_path(&dl_dir, &safe_name);
+                let final_name = target_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&safe_name)
+                    .to_string();
+                let target_str = target_path.to_string_lossy().to_string();
+                *destination = target_path;
+
+                let st = app_for_dl.state::<BrowserState>();
+                let entry = st.record_download_started(url.to_string(), final_name, target_str);
+                emit_browser_download(&app_for_dl, &entry);
+                true
+            }
+            DownloadEvent::Finished { url, path, success } => {
+                let st = app_for_dl.state::<BrowserState>();
+                if let Some(entry) =
+                    st.record_download_finished(url.as_str(), path.as_deref(), success)
+                {
+                    emit_browser_download(&app_for_dl, &entry);
+                }
+                true
+            }
+            _ => true,
+        })
         .on_navigation(|url| {
             matches!(url.scheme(), "http" | "https" | "about")
         })
@@ -1147,9 +1541,11 @@ pub fn browser_set_bounds(
     app: AppHandle,
     state: tauri::State<'_, BrowserState>,
     bounds: BrowserRect,
+    overlay: Option<BrowserRect>,
 ) -> Result<(), String> {
     if let Ok(mut g) = state.inner.lock() {
         g.last_bounds = Some(bounds);
+        g.last_overlay = overlay;
     }
     #[cfg(desktop)]
     if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
@@ -1295,6 +1691,129 @@ pub fn browser_history_clear(
         g.data_dir = Some(data_dir.clone());
     }
     clear_history_serialized(&data_dir)
+}
+
+/// 读取当前会话的内嵌浏览器下载记录（最多 50 条，按时间倒序）。
+#[tauri::command]
+pub fn browser_downloads_list(
+    state: tauri::State<'_, BrowserState>,
+) -> Result<Vec<BrowserDownloadEntry>, String> {
+    Ok(state.list_downloads())
+}
+
+/// 清空下载列表展示（仅清理内存记录，不删除硬盘已下载文件）。
+#[tauri::command]
+pub fn browser_downloads_clear(state: tauri::State<'_, BrowserState>) -> Result<(), String> {
+    state.clear_downloads();
+    Ok(())
+}
+
+/// 打开系统下载目录。
+#[tauri::command]
+pub fn browser_open_downloads_dir(
+    app: AppHandle,
+    backend: tauri::State<'_, BackendState>,
+) -> Result<(), String> {
+    let data_dir = resolve_browser_data_dir(&app, &backend)?;
+    let dl_dir = resolve_browser_download_dir(&app, &data_dir)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&dl_dir)
+            .spawn()
+            .map_err(|e| format!("打开下载目录失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dl_dir)
+            .spawn()
+            .map_err(|e| format!("打开下载目录失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dl_dir)
+            .spawn()
+            .map_err(|e| format!("打开下载目录失败：{e}"))?;
+        Ok(())
+    }
+}
+
+/// 安全打开或定位已记录的下载文件（仅允许按 `id` 打开本次会话下载目录内的真实文件；可执行文件仅定位不直接运行）。
+#[tauri::command]
+pub fn browser_open_download(
+    app: AppHandle,
+    backend: tauri::State<'_, BackendState>,
+    state: tauri::State<'_, BrowserState>,
+    id: String,
+    reveal: bool,
+) -> Result<(), String> {
+    let entry = state
+        .find_download(id.trim())
+        .ok_or_else(|| "未找到对应的下载记录".to_string())?;
+    if entry.status != "finished" {
+        return Err("该文件尚未下载完成".into());
+    }
+    let data_dir = resolve_browser_data_dir(&app, &backend)?;
+    let dl_dir = resolve_browser_download_dir(&app, &data_dir)?;
+    let canon_dir = std::fs::canonicalize(&dl_dir)
+        .map_err(|e| format!("解析下载目录失败：{e}"))?;
+    let canon_file = std::fs::canonicalize(Path::new(&entry.path))
+        .map_err(|_| "文件不存在或已被移走".to_string())?;
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return Err("安全限制：目标文件不在浏览器下载目录内".into());
+    }
+
+    let force_reveal = reveal || !is_safe_to_open_directly(&canon_file);
+
+    #[cfg(target_os = "windows")]
+    {
+        // Strip Windows `\\?\` extended-length prefix so Explorer `/select,` handles it reliably.
+        let clean_str = canon_file
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .map(ToString::to_string)
+            .unwrap_or_else(|| canon_file.to_string_lossy().to_string());
+        if force_reveal {
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{clean_str}"))
+                .spawn()
+                .map_err(|e| format!("定位文件失败：{e}"))?;
+        } else {
+            std::process::Command::new("explorer.exe")
+                .arg(&clean_str)
+                .spawn()
+                .map_err(|e| format!("打开文件失败：{e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if force_reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(&canon_file)
+            .spawn()
+            .map_err(|e| format!("打开文件失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = if force_reveal {
+            canon_file.parent().unwrap_or(&canon_dir)
+        } else {
+            canon_file.as_path()
+        };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("打开文件失败：{e}"))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1561,5 +2080,73 @@ mod tests {
                 None
             )
             .is_none());
+    }
+
+    #[test]
+    fn download_filename_sanitization_dedup_and_safety_checks() {
+        let base_url = tauri::Url::parse("https://gemini.google.com/img/out.png").unwrap();
+
+        // Strips traversal components & illegal Windows characters
+        let s1 = sanitize_download_filename(Path::new("../../evil:name*?.png"), &base_url);
+        assert_eq!(s1, "evil_name__.png");
+
+        // Protects Windows reserved device names
+        let s2 = sanitize_download_filename(Path::new("CON.png"), &base_url);
+        assert_eq!(s2, "_CON.png");
+        let s3 = sanitize_download_filename(Path::new("nul"), &base_url);
+        assert_eq!(s3, "_nul");
+        assert_eq!(sanitize_download_filename(Path::new("CON.foo.png"), &base_url), "_CON.foo.png");
+        assert_eq!(sanitize_download_filename(Path::new("COM¹.png"), &base_url), "_COM¹.png");
+
+        // Falls back to URL path segment when suggested filename is empty
+        let s4 = sanitize_download_filename(Path::new(""), &base_url);
+        assert_eq!(s4, "out.png");
+
+        // Deduplicates existing filenames without overwriting
+        let dir = test_history_dir("dl_dedup");
+        let p0 = allocate_unique_download_path(&dir, "gemini.png");
+        assert_eq!(p0.file_name().unwrap(), "gemini.png");
+        std::fs::write(&p0, b"a").unwrap();
+        let p1 = allocate_unique_download_path(&dir, "gemini.png");
+        assert_eq!(p1.file_name().unwrap(), "gemini (1).png");
+        std::fs::write(&p1, b"b").unwrap();
+        let p2 = allocate_unique_download_path(&dir, "gemini.png");
+        assert_eq!(p2.file_name().unwrap(), "gemini (2).png");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Direct open safety check allows media/docs and blocks executables/scripts
+        assert!(is_safe_to_open_directly(Path::new("gemini.png")));
+        assert!(is_safe_to_open_directly(Path::new("clip.mp4")));
+        assert!(is_safe_to_open_directly(Path::new("report.pdf")));
+        assert!(!is_safe_to_open_directly(Path::new("payload.exe")));
+        assert!(!is_safe_to_open_directly(Path::new("script.ps1")));
+        assert!(!is_safe_to_open_directly(Path::new("run.bat")));
+        assert!(!is_safe_to_open_directly(Path::new("shortcut.lnk")));
+        for name in ["shortcut.url", "config.inf", "console.msc", "installer.msix", "script.py", "document.docm", "unknown.zzz"] {
+            assert!(!is_safe_to_open_directly(Path::new(name)), "{name} must only be revealed");
+        }
+        assert!(!is_safe_to_open_directly(Path::new("no_ext")));
+
+        // Download state lifecycle
+        let st = BrowserState::new();
+        let started = st.record_download_started(
+            "https://gemini.google.com/img/a.png".into(),
+            "a.png".into(),
+            r"C:\Users\demo\Downloads\a.png".into(),
+        );
+        assert_eq!(started.status, "downloading");
+        assert_eq!(st.list_downloads().len(), 1);
+        let done = st
+            .record_download_finished(
+                "https://gemini.google.com/img/a.png",
+                Some(Path::new(r"C:\Users\demo\Downloads\a.png")),
+                true,
+            )
+            .unwrap();
+        assert_eq!(done.id, started.id);
+        assert_eq!(done.status, "finished");
+        assert!(done.finished_at.is_some());
+        st.clear_downloads();
+        assert!(st.list_downloads().is_empty());
     }
 }

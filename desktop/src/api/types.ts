@@ -918,6 +918,16 @@ export interface BrowserHistoryEntry {
   visitedAt: number | string;
 }
 
+export interface BrowserDownloadEntry {
+  id: string;
+  fileName: string;
+  path: string;
+  url: string;
+  status: 'downloading' | 'finished' | 'failed';
+  startedAt: number;
+  finishedAt?: number | null;
+}
+
 // ── 数据库管理与库内历史快照 ──────────────────────────────────────────────────
 
 export interface DbTableMetric {

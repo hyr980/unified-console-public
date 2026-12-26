@@ -1,8 +1,10 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Download,
   ExternalLink,
+  FolderOpen,
   Globe,
   History,
   RotateCw,
@@ -11,7 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { openExternalUrl } from '../api/client';
-import type { BrowserHistoryEntry, BrowserRect, BrowserStateDto } from '../api/types';
+import type { BrowserDownloadEntry, BrowserHistoryEntry, BrowserRect, BrowserStateDto } from '../api/types';
 import { usePresence } from '../hooks/usePresence';
 import {
   INITIAL_BROWSER_NAV_SYNC_STATE,
@@ -111,6 +113,7 @@ function readHost(url: string): string {
 
 export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: BrowserPageProps) {
   const desktopAvailable = isTauriDesktop();
+  const nativePopupCutout = desktopAvailable && /Windows/i.test(navigator.userAgent);
   const [navState, setNavState] = useState(INITIAL_BROWSER_NAV_SYNC_STATE);
   const { active: browserActive, urlKind, inputUrl, canGoBack, canGoForward, loading } = navState;
   const externalOpenUrl = resolveExternalOpenUrl(navState);
@@ -125,6 +128,10 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloadItems, setDownloadItems] = useState<BrowserDownloadEntry[]>([]);
+  const [downloadsUnread, setDownloadsUnread] = useState(false);
+
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyPrefs, setProxyPrefs] = useState<ProxyPrefs>(() => loadProxyPrefs());
   const [proxyDraftUrl, setProxyDraftUrl] = useState<string>(() => loadProxyPrefs().url);
@@ -133,13 +140,18 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const downloadsPanelRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
 
   const historyPresence = usePresence(historyOpen, 145);
+  const downloadsPresence = usePresence(downloadsOpen, 145);
   const proxyPresence = usePresence(proxyOpen, 145);
 
-  const occluded = !active || overlayBlocked || historyPresence.present || proxyPresence.present;
+  // On Windows, the downloads menu clips only its own native-window overlap.
+  // Other platforms retain the existing full-occlusion fallback.
+  const occluded = !active || overlayBlocked || historyPresence.present || proxyPresence.present ||
+    (!nativePopupCutout && downloadsPresence.present);
   const occludedRef = useRef(occluded);
   occludedRef.current = occluded;
   const browserActiveRef = useRef(browserActive);
@@ -163,11 +175,15 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     const bounds = measureBounds();
     if (bounds.width <= 0 || bounds.height <= 0) return;
     try {
-      await invoke('browser_set_bounds', { bounds });
+      const popup = nativePopupCutout ? downloadsPanelRef.current?.getBoundingClientRect() : null;
+      const overlay = popup && popup.width > 0 && popup.height > 0
+        ? { x: popup.left, y: popup.top, width: popup.width, height: popup.height }
+        : null;
+      await invoke('browser_set_bounds', { bounds, overlay });
     } catch {
       // backend may not be mounted yet in preview
     }
-  }, [browserActive, measureBounds]);
+  }, [browserActive, measureBounds, nativePopupCutout]);
 
   const setNativeVisible = useCallback(async (visible: boolean) => {
     const invoke = getBrowserInvoke();
@@ -208,6 +224,53 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     }
   }, [onNotify]);
 
+  const loadDownloads = useCallback(async () => {
+    const invoke = getBrowserInvoke();
+    if (!invoke) {
+      setDownloadItems([]);
+      return;
+    }
+    try {
+      const list = await invoke<BrowserDownloadEntry[]>('browser_downloads_list');
+      setDownloadItems(Array.isArray(list) ? list : []);
+    } catch {
+      setDownloadItems([]);
+    }
+  }, []);
+
+  const clearDownloads = useCallback(async () => {
+    const invoke = getBrowserInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('browser_downloads_clear');
+      setDownloadItems([]);
+      setDownloadsUnread(false);
+      onNotify('已清空下载列表');
+    } catch (e) {
+      onNotify(`清空失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [onNotify]);
+
+  const openDownloadItem = useCallback(async (id: string, reveal: boolean) => {
+    const invoke = getBrowserInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('browser_open_download', { id, reveal });
+    } catch (e) {
+      onNotify(`${reveal ? '定位' : '打开'}失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [onNotify]);
+
+  const openDownloadsFolder = useCallback(async () => {
+    const invoke = getBrowserInvoke();
+    if (!invoke) return;
+    try {
+      await invoke('browser_open_downloads_dir');
+    } catch (e) {
+      onNotify(`打开下载目录失败：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }, [onNotify]);
+
   const navigateTo = useCallback(async (raw: string) => {
     const normalized = normalizeUrl(raw);
     if (!normalized) {
@@ -221,6 +284,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       loading: true,
     }));
     setHistoryOpen(false);
+    setDownloadsOpen(false);
     setProxyOpen(false);
 
     const invoke = getBrowserInvoke();
@@ -319,16 +383,19 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   // Close popovers on outside click / Escape
   useEffect(() => {
-    if (!historyOpen && !proxyOpen) return;
+    if (!historyOpen && !downloadsOpen && !proxyOpen) return;
     const onDown = (e: MouseEvent) => {
-      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (toolbarRef.current && !toolbarRef.current.contains(target) && !downloadsPanelRef.current?.contains(target)) {
         setHistoryOpen(false);
+        setDownloadsOpen(false);
         setProxyOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setHistoryOpen(false);
+        setDownloadsOpen(false);
         setProxyOpen(false);
       }
     };
@@ -338,7 +405,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [historyOpen, proxyOpen]);
+  }, [downloadsOpen, historyOpen, proxyOpen]);
 
   // Replay spring enter animation when returning to the browser tab, and close page-local popovers when leaving
   useEffect(() => {
@@ -346,6 +413,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       setEnterTick((t) => t + 1);
     } else {
       setHistoryOpen(false);
+      setDownloadsOpen(false);
       setProxyOpen(false);
     }
   }, [active]);
@@ -377,6 +445,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     if (!desktopAvailable) return;
     let activeSub = true;
     let unlistenNav: (() => void) | null = null;
+    let unlistenDownload: (() => void) | null = null;
 
     const invoke = getBrowserInvoke();
     if (invoke) {
@@ -384,6 +453,13 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         .then((dto) => {
           if (activeSub && dto) {
             setNavState((prev) => reconcileBrowserState(prev, dto));
+          }
+        })
+        .catch(() => {});
+      void invoke<BrowserDownloadEntry[]>('browser_downloads_list')
+        .then((list) => {
+          if (activeSub && Array.isArray(list)) {
+            setDownloadItems(list);
           }
         })
         .catch(() => {});
@@ -408,13 +484,40 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           else fn();
         })
         .catch(() => {});
+
+      void tauriEvent
+        .listen<BrowserDownloadEntry>('uc-browser-download', (ev) => {
+          if (!activeSub || !ev?.payload) return;
+          const item = ev.payload;
+          setDownloadItems((prev) => {
+            const idx = prev.findIndex((d) => d.id === item.id);
+            if (idx >= 0) {
+              const next = prev.slice();
+              next[idx] = item;
+              return next;
+            }
+            return [item, ...prev].slice(0, 50);
+          });
+          if (item.status === 'finished') {
+            setDownloadsUnread(true);
+            onNotify(`已下载：${item.fileName}`);
+          } else if (item.status === 'failed') {
+            onNotify(`下载失败：${item.fileName}`);
+          }
+        })
+        .then((fn) => {
+          if (activeSub) unlistenDownload = fn;
+          else fn();
+        })
+        .catch(() => {});
     }
 
     return () => {
       activeSub = false;
       unlistenNav?.();
+      unlistenDownload?.();
     };
-  }, [desktopAvailable]);
+  }, [desktopAvailable, onNotify]);
 
   // H8: Restore native child WebView when main window is restored from system tray or regains visibility
   useEffect(() => {
@@ -464,6 +567,11 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     };
   }, [setNativeVisible]);
 
+  // Apply/remove the cutout in the same layout cycle as the popup's mount/unmount.
+  useLayoutEffect(() => {
+    if (nativePopupCutout && browserActive && !occluded) void syncBounds();
+  }, [nativePopupCutout, browserActive, occluded, downloadsPresence.present, syncBounds]);
+
   // Throttled bounds sync via ResizeObserver + window resize
   useEffect(() => {
     if (!desktopAvailable || !browserActive || occluded) return;
@@ -480,6 +588,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(el);
+    if (nativePopupCutout && downloadsPanelRef.current) ro?.observe(downloadsPanelRef.current);
     window.addEventListener('resize', scheduleSync);
     scheduleSync();
 
@@ -491,7 +600,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         rafRef.current = null;
       }
     };
-  }, [browserActive, desktopAvailable, occluded, syncBounds]);
+  }, [browserActive, desktopAvailable, occluded, nativePopupCutout, downloadsPresence.present, syncBounds]);
 
   return (
     <section
@@ -642,6 +751,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             aria-expanded={historyOpen}
             onClick={() => {
               const next = !historyOpen;
+              setDownloadsOpen(false);
               setProxyOpen(false);
               setHistoryOpen(next);
               if (next) void loadHistory();
@@ -746,6 +856,169 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           )}
         </div>
 
+        {/* Downloads button & dropdown */}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className={`icon-btn${downloadsOpen ? ' active' : ''}`}
+            title="下载记录"
+            aria-label="下载记录"
+            aria-expanded={downloadsOpen}
+            aria-controls={downloadsPresence.present ? 'browser-downloads-panel' : undefined}
+            style={{ position: 'relative' }}
+            onClick={() => {
+              const next = !downloadsOpen;
+              setHistoryOpen(false);
+              setProxyOpen(false);
+              setDownloadsOpen(next);
+              if (next) {
+                setDownloadsUnread(false);
+                void loadDownloads();
+              }
+            }}
+          >
+            <Download size={15} />
+            {(downloadsUnread || downloadItems.some((d) => d.status === 'downloading')) && (
+              <span
+                className="status-dot online"
+                aria-hidden="true"
+                style={{ position: 'absolute', top: 5, right: 5, width: 5, height: 5 }}
+              />
+            )}
+          </button>
+
+          {downloadsPresence.present && (
+            <div
+              ref={downloadsPanelRef}
+              id="browser-downloads-panel"
+              className={nativePopupCutout ? "glass-island-strong browser-native-popover" : "glass-island-strong uc-menu-pop"}
+              data-closing={downloadsPresence.closing || undefined}
+              role="dialog"
+              aria-label="下载记录"
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 8px)',
+                right: 0,
+                width: 'min(320px, calc(100vw - 32px))',
+                maxHeight: 340,
+                boxSizing: 'border-box',
+                overflow: 'hidden',
+                zIndex: 'var(--z-dropdown)',
+                // Keep the existing glass gradient but make the base opaque so
+                // the browser cutout reveals no transparent desktop content.
+                backgroundColor: nativePopupCutout
+                  ? 'color-mix(in srgb, var(--bg-canvas) 94%, var(--text-primary))'
+                  : undefined,
+                padding: 8,
+                borderRadius: 'var(--radius-card)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '2px 4px',
+                }}
+              >
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>下载记录</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="打开下载文件夹"
+                    aria-label="打开下载文件夹"
+                    disabled={!desktopAvailable}
+                    onClick={() => void openDownloadsFolder()}
+                  >
+                    <FolderOpen size={13.5} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="清空列表"
+                    aria-label="清空下载列表"
+                    disabled={downloadItems.length === 0 || !desktopAvailable}
+                    onClick={() => void clearDownloads()}
+                  >
+                    <Trash2 size={13.5} />
+                  </button>
+                </div>
+              </div>
+              <div className="hairline" />
+              <div style={{ minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                {downloadItems.length === 0 ? (
+                  <div style={{ padding: '14px 8px', textAlign: 'center', fontSize: 12, color: 'var(--text-muted)' }}>
+                    暂无下载
+                  </div>
+                ) : (
+                  downloadItems.map((item) => (
+                    <div
+                      key={item.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '7px 8px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--surface-input)',
+                      }}
+                    >
+                      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <span
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                            fontSize: 12.5,
+                            color: 'var(--text-primary)',
+                          }}
+                          title={item.path}
+                        >
+                          {item.fileName}
+                        </span>
+                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          {item.status === 'downloading'
+                            ? '下载中…'
+                            : item.status === 'failed'
+                              ? '下载失败'
+                              : formatHistoryTime(item.finishedAt ?? item.startedAt)}
+                        </span>
+                      </div>
+                      {item.status === 'finished' && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="在文件夹中显示"
+                            aria-label="在文件夹中显示"
+                            onClick={() => void openDownloadItem(item.id, true)}
+                          >
+                            <FolderOpen size={13} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="打开文件"
+                            aria-label="打开文件"
+                            onClick={() => void openDownloadItem(item.id, false)}
+                          >
+                            <ExternalLink size={13} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* Proxy toggle/popover */}
         <div style={{ position: 'relative' }}>
           <button
@@ -758,6 +1031,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
             onClick={() => {
               const next = !proxyOpen;
               setHistoryOpen(false);
+              setDownloadsOpen(false);
               setProxyDraftUrl(proxyPrefs.url);
               setProxyOpen(next);
             }}

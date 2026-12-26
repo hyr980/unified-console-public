@@ -25,7 +25,8 @@
  *      没推进就照样如实报 `queued`。
  */
 import { execFile } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import net from 'node:net'
 import { join } from 'node:path'
 import os from 'node:os'
 
@@ -40,86 +41,127 @@ export const DEFAULT_LS_EXE = process.platform === 'win32'
 export const DEFAULT_DAEMON_DIR = join(os.homedir(), '.gemini', 'antigravity', 'daemon')
 
 /**
+ * 探查进程是否存活，并区分「同用户进程」与「无权发信号（EPERM，如 Windows PID 被 svchost 复用）」。
+ *
  * @param {number} pid
- * @returns {boolean} 进程还在不在。`process.kill(pid, 0)` 不发信号、只探存在。
+ * @returns {{alive:boolean, sameUser:boolean}}
  */
-function pidAlive(pid) {
-  if (!Number.isFinite(pid) || pid <= 0) return false
+function probePid(pid) {
+  if (!Number.isFinite(pid) || pid <= 0) return { alive: false, sameUser: false }
   try {
     process.kill(pid, 0)
-    return true
+    return { alive: true, sameUser: true }
   } catch (e) {
-    // EPERM ＝ 进程在、只是没权限发信号 ⇒ 也算活着
-    return Boolean(e && e.code === 'EPERM')
+    // EPERM ＝ 进程存在但属于其他权限上下文（如 Windows PID 复用给了系统服务 svchost）
+    if (e && e.code === 'EPERM') return { alive: true, sameUser: false }
+    return { alive: false, sameUser: false }
   }
 }
 
 /**
- * 列出全部 hub 描述文件，并标出活着的那几个。
+ * 快速探查 127.0.0.1:<port> 是否真正在监听，防止 Windows PID 复用导致打到无关进程或死端口。
  *
- * ⚠️ 按 `pid` 判活，不按 `LastWriteTime`：实测（2026-11-18）目录里 6 个文件只有 1 个 pid 活着，
- *    而文件时间最新那个恰好是死的（宿主重启过、旧文件没清）。
- *
- * @param {string} daemonDir
- * @returns {Array<{file:string,pid:number,httpPort:number,httpsPort:number,csrfToken:string,alive:boolean}>}
+ * @param {number} port
+ * @param {number} [timeoutMs]
+ * @returns {Promise<boolean>}
  */
-export function listHubs(daemonDir = DEFAULT_DAEMON_DIR) {
-  if (!existsSync(daemonDir)) return []
+export function isPortListening(port, timeoutMs = 400) {
+  if (!Number.isFinite(port) || port <= 0 || port > 65535) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    let settled = false
+    const done = (ok) => {
+      if (settled) return
+      settled = true
+      try { sock.destroy() } catch { /* ignore */ }
+      resolve(ok)
+    }
+    const sock = net.createConnection({ host: '127.0.0.1', port })
+    sock.setTimeout(timeoutMs)
+    sock.once('connect', () => done(true))
+    sock.once('timeout', () => done(false))
+    sock.once('error', () => done(false))
+  })
+}
+
+/**
+ * 列出全部 hub 描述文件，并按可信度排序：
+ *   1. `alive` 存活优先；
+ *   2. `pid === currentPpid`（当前 mcp-entry 的父进程正是 language_server.exe）优先；
+ *   3. `sameUser`（同用户进程，排除 Windows PID 复用给系统服务 svchost 导致的 EPERM）优先；
+ *   4. `mtimeMs` 更新的优先（Windows PID 会回绕复用，绝不能用 `pid` 大小代表新旧）。
+ *
+ * @param {string} [daemonDir]
+ * @param {{currentPpid?:number, probePidFn?:(pid:number)=>{alive:boolean,sameUser:boolean}}} [opts]
+ * @returns {Array<{file:string,pid:number,httpPort:number,httpsPort:number,csrfToken:string,mtimeMs:number,alive:boolean,sameUser:boolean,isParent:boolean}>}
+ */
+export function listHubs(daemonDir = DEFAULT_DAEMON_DIR, opts = {}) {
+  const dir = daemonDir || DEFAULT_DAEMON_DIR
+  if (!existsSync(dir)) return []
+  const currentPpid = Number.isFinite(opts.currentPpid) ? opts.currentPpid : process.ppid
+  const probe = typeof opts.probePidFn === 'function' ? opts.probePidFn : probePid
   const out = []
-  for (const name of readdirSync(daemonDir)) {
+  for (const name of readdirSync(dir)) {
     if (!/^hub_\d+\.json$/.test(name)) continue
     try {
-      const j = JSON.parse(readFileSync(join(daemonDir, name), 'utf8'))
+      const fullPath = join(dir, name)
+      const j = JSON.parse(readFileSync(fullPath, 'utf8'))
       const pid = Number(j.pid)
+      let mtimeMs = 0
+      try { mtimeMs = Number(statSync(fullPath).mtimeMs) || 0 } catch { /* ignore */ }
+      const { alive, sameUser } = probe(pid)
       out.push({
         file: name,
         pid,
         httpPort: Number(j.httpPort),
         httpsPort: Number(j.httpsPort),
         csrfToken: String(j.csrfToken || ''),
-        alive: pidAlive(pid),
+        mtimeMs,
+        alive,
+        sameUser,
+        isParent: alive && pid === currentPpid,
       })
     } catch {
       // 坏文件跳过：宿主写到一半就退出过，不值得为此让整条唤醒链失败
     }
   }
-  // 活得排前面，同活的情况下按 pid 大（＝更晚起的那个）优先
-  out.sort((a, b) => (Number(b.alive) - Number(a.alive)) || (b.pid - a.pid))
+  out.sort((a, b) => (
+    (Number(b.alive) - Number(a.alive))
+    || (Number(b.isParent) - Number(a.isParent))
+    || (Number(b.sameUser) - Number(a.sameUser))
+    || (b.mtimeMs - a.mtimeMs)
+    || (b.pid - a.pid)
+  ))
   return out
 }
 
-/** 挑一个能用的 hub：活着的、端口与 csrf 都齐的 */
-export function pickLiveHub(daemonDir = DEFAULT_DAEMON_DIR) {
-  return listHubs(daemonDir).find((h) => h.alive && h.httpPort > 0 && h.csrfToken) || null
+/** 挑一个同步可见的存活 hub（兼容旧同步调用；异步场景优先用 `pickReachableHub`） */
+export function pickLiveHub(daemonDir = DEFAULT_DAEMON_DIR, opts = {}) {
+  return listHubs(daemonDir, opts).find((h) => h.alive && h.httpPort > 0 && h.csrfToken) || null
 }
 
 /**
- * 给某个会话投一条"有人找你"的消息，让宿主自己起新的一轮。
+ * 列出所有「进程存活且本地 httpPort 真正在监听」的候选 hub（按可信度排序）。
  *
- * @param {object} cfg  宿主配置（要 `lsExe` / `daemonDir`，见 config.mjs）
- * @param {string} sessionId 目标会话（＝控制面 office 绑定的那个）
- * @param {string} text 投递正文。**调用方负责保证里面不含办公室消息正文**，只放寻址提示。
- * @param {{timeoutMs?:number}} [opts]
- * @returns {Promise<{ok:boolean, hub?:object, stdout?:string, code?:string, error?:string}>}
+ * @param {string} [daemonDir]
+ * @param {{portTimeoutMs?:number, currentPpid?:number, probePidFn?:Function, checkPortFn?:(port:number)=>Promise<boolean>}} [opts]
  */
-export function nudgeSession(cfg, sessionId, text, { timeoutMs = 15000 } = {}) {
-  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
-  if (!sid) return Promise.resolve({ ok: false, code: 'no-session', error: '没有目标会话 id' })
+export async function listReachableHubs(daemonDir = DEFAULT_DAEMON_DIR, opts = {}) {
+  const candidates = listHubs(daemonDir, opts).filter((h) => h.alive && h.httpPort > 0 && h.csrfToken)
+  if (!candidates.length) return []
+  const checkPort = typeof opts.checkPortFn === 'function'
+    ? opts.checkPortFn
+    : (port) => isPortListening(port, opts.portTimeoutMs || 400)
+  const checks = await Promise.all(candidates.map(async (h) => ({ hub: h, listening: await checkPort(h.httpPort) })))
+  return checks.filter((c) => c.listening).map((c) => c.hub)
+}
 
-  const hub = pickLiveHub(cfg.daemonDir || DEFAULT_DAEMON_DIR)
-  if (!hub) {
-    return Promise.resolve({
-      ok: false,
-      code: 'no-live-hub',
-      error: '找不到活着的 Antigravity hub（语言服务器没在跑？）',
-    })
-  }
+/** 挑一个最可信且端口真正在监听的 hub */
+export async function pickReachableHub(daemonDir = DEFAULT_DAEMON_DIR, opts = {}) {
+  const list = await listReachableHubs(daemonDir, opts)
+  return list[0] || null
+}
 
-  const exe = cfg.lsExe || DEFAULT_LS_EXE
-  if (!existsSync(exe)) {
-    return Promise.resolve({ ok: false, hub, code: 'no-ls-exe', error: `找不到 language_server.exe：${exe}` })
-  }
-
+function sendViaHub(exe, hub, sid, text, timeoutMs) {
   const env = {
     ...process.env,
     ANTIGRAVITY_LS_ADDRESS: `127.0.0.1:${hub.httpPort}`,
@@ -147,8 +189,7 @@ export function nudgeSession(cfg, sessionId, text, { timeoutMs = 15000 } = {}) {
         return
       }
       // 成功时 agentapi 回一段 JSON：{ "response": { "sendMessage": { "recipientId": ..., "content": ... } } }
-      // ⚠️ 光看退出码不够：它也可能回 `{"error": "..."}` 而退出码仍是 0（实测过一次 rpc 错误是退出码 1，
-      //    但别指望它一直这样）⇒ 两个都看。
+      // ⚠️ 光看退出码不够：它也可能回 `{"error": "..."}` 而退出码仍是 0 ⇒ 两个都看。
       let echoed = null
       try { echoed = JSON.parse(out) } catch { echoed = null }
       if (echoed && echoed.error) {
@@ -167,4 +208,43 @@ export function nudgeSession(cfg, sessionId, text, { timeoutMs = 15000 } = {}) {
       resolve({ ok: true, hub, stdout: out.slice(0, 800) })
     })
   })
+}
+
+/**
+ * 给某个会话投一条"有人找你"的消息，让宿主自己起新的一轮。
+ *
+ * @param {object} cfg  宿主配置（要 `lsExe` / `daemonDir`，见 config.mjs）
+ * @param {string} sessionId 目标会话（＝控制面 office 绑定的那个）
+ * @param {string} text 投递正文。**调用方负责保证里面不含办公室消息正文**，只放寻址提示。
+ * @param {{timeoutMs?:number}} [opts]
+ * @returns {Promise<{ok:boolean, hub?:object, stdout?:string, code?:string, error?:string}>}
+ */
+export async function nudgeSession(cfg, sessionId, text, { timeoutMs = 15000 } = {}) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid) return { ok: false, code: 'no-session', error: '没有目标会话 id' }
+
+  const daemonDir = cfg.daemonDir || DEFAULT_DAEMON_DIR
+  const hubs = await listReachableHubs(daemonDir)
+  if (!hubs.length) {
+    return {
+      ok: false,
+      code: 'no-live-hub',
+      error: '找不到可连通的 Antigravity hub（语言服务器没在跑或历史 hub 端口未监听）',
+    }
+  }
+
+  const exe = cfg.lsExe || DEFAULT_LS_EXE
+  if (!existsSync(exe)) {
+    return { ok: false, hub: hubs[0], code: 'no-ls-exe', error: `找不到 language_server.exe：${exe}` }
+  }
+
+  let lastResult = null
+  for (const hub of hubs) {
+    const res = await sendViaHub(exe, hub, sid, text, timeoutMs)
+    if (res.ok) return res
+    lastResult = res
+    // 只有投递执行/连接级错误才继续尝试下一个可达 hub；会话不一致属于明确业务拒绝，不盲目重发
+    if (res.code === 'recipient-mismatch') return res
+  }
+  return lastResult
 }

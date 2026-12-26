@@ -162,6 +162,24 @@ button {
   animation: ucMenuPop 0.16s var(--ease-smooth) both;
 }
 
+/* A fixed popup box is required for the native WebView cutout; animate its content only. */
+@keyframes ucNativePopoverFade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.browser-native-popover > * {
+  animation: ucNativePopoverFade 0.16s var(--ease-smooth) both;
+}
+
+.browser-native-popover[data-closing="true"] {
+  pointer-events: none;
+}
+
+.browser-native-popover[data-closing="true"] > * {
+  animation: ucNativePopoverFade 0.14s var(--ease-smooth) reverse both;
+}
+
 .uc-menu-item {
   transition: background-color 0.14s ease, color 0.14s ease, transform 0.14s var(--ease-smooth);
 }

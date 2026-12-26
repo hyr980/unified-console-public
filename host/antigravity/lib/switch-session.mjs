@@ -33,7 +33,7 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import os from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
-import { DEFAULT_LS_EXE, DEFAULT_DAEMON_DIR, pickLiveHub } from './nudge.mjs'
+import { DEFAULT_LS_EXE, DEFAULT_DAEMON_DIR, pickReachableHub } from './nudge.mjs'
 import { BILI_AUTO_OPEN_PROMPT } from './bili-auto-handover.mjs'
 
 /** 会话摘要库（project 与工作区的对应关系在这里） */
@@ -107,7 +107,7 @@ export function findProjectForWorkspace(workspace, opts = {}) {
  * @param {{workspace: string, prompt?: string, title?: string, timeoutMs?: number}} opts
  * @returns {Promise<{ok:boolean, sessionId?:string, projectId?:string, steps?:object, error?:string, code?:string}>}
  */
-export function startNewConversation(cfg, opts = {}) {
+export async function startNewConversation(cfg, opts = {}) {
   const workspace = String(opts.workspace || '')
   const prompt = String(opts.prompt || BILI_AUTO_OPEN_PROMPT)
   const timeoutMs = Number(opts.timeoutMs) || 30000
@@ -126,13 +126,13 @@ export function startNewConversation(cfg, opts = {}) {
   }
   steps.projectResolved = true
 
-  // ② 挑活着的 hub（⚠️ 按 pid 判活，不按文件时间 —— 见 nudge.mjs 顶部那条实测）
-  const hub = pickLiveHub(cfg.daemonDir || DEFAULT_DAEMON_DIR)
+  // ② 挑真实可达的存活 hub（优先同用户/父进程/最新 mtime 且本地端口真正在监听，规避 Windows PID 复用）
+  const hub = await pickReachableHub(cfg.daemonDir || DEFAULT_DAEMON_DIR)
   if (!hub) {
-    return Promise.resolve({
+    return {
       ok: false, code: 'no-live-hub', projectId, steps,
-      error: '找不到活着的 Antigravity hub（语言服务器没在跑？）',
-    })
+      error: '找不到可连通的 Antigravity hub（语言服务器没在跑或历史 hub 端口未监听）',
+    }
   }
 
   const exe = cfg.lsExe || DEFAULT_LS_EXE
