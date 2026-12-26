@@ -108,8 +108,7 @@ const childEnv = {
   CONSOLE_PORT: String(cfg.consolePort),
   OFFICE_PORT: String(cfg.officePort),
   MEM3_PORT: String(cfg.memoryPort),
-  BILI_PORT: String(cfg.biliPort),
-  DOUYIN_PORT: String(cfg.douyinPort),
+  MEDIA_PORT: String(cfg.mediaPort),
   CONSOLE_DATA_ROOT: cfg.dataRoot,
 }
 

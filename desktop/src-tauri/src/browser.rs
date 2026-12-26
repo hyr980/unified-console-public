@@ -20,7 +20,6 @@ pub const BROWSER_DOWNLOAD_EVENT: &str = "uc-browser-download";
 const MAX_HISTORY_ENTRIES: usize = 200;
 const MAX_DOWNLOAD_ENTRIES: usize = 50;
 const HISTORY_FILE_NAME: &str = "history.json";
-const WEBVIEW_DIR_NAME: &str = "browser-webview";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -627,7 +626,9 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 解析隔离的 WebView2 数据目录：`<data_root>/browser-webview/`。
+/// 解析隔离的 WebView2 数据目录（v2 §9）：`<data_root>/media/gemini/webview/`。
+/// Gemini 页面完全由本文件管理，媒体控制工具无权访问（媒体模块用各自的 media/<platform>/webview）。
+/// 迁移（旧 `browser-webview/` → 新目录）由 `media::gemini_migration` 在创建实例前完成，并记录「上次有效路径」。
 /// 若 `data_root` 为空，回退到 Tauri 的 `app_local_data_dir()`（再兜底临时目录）。
 fn resolve_browser_data_dir(app: &AppHandle, backend: &BackendState) -> Result<PathBuf, String> {
     let from_cfg = backend
@@ -645,8 +646,16 @@ fn resolve_browser_data_dir(app: &AppHandle, backend: &BackendState) -> Result<P
         std::env::temp_dir().join("uc-desktop")
     };
 
-    let dir = base.join(WEBVIEW_DIR_NAME);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器隔离数据目录失败：{e}"))?;
+    // §9：统一数据布局 media/{gemini,bili,douyin}/webview 与 media/cache；Gemini 目录迁移/回退由迁移模块决定「本次有效路径」。
+    // 迁移在旧实例完全退出后、创建新实例前执行（browser_close/teardown 之后由前端或 win_show 触发一次尝试）。
+    let dir = crate::media::gemini_migration::effective_gemini_dir(&base);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        // 目录占用/复制失败/两边都有数据时：沿用上次有效路径并提示（§9），不覆盖
+        let fallback = crate::media::gemini_migration::legacy_gemini_dir(&base);
+        std::fs::create_dir_all(&fallback).map_err(|e2| format!("创建浏览器隔离数据目录失败：{e} / 回退也失败：{e2}"))?;
+        eprintln!("[uc-media] Gemini 数据目录切换被拒绝，沿用旧路径 {}：{e}", fallback.display());
+        return Ok(fallback);
+    }
     Ok(dir)
 }
 

@@ -1077,7 +1077,7 @@ async function resolveBindingForSession(cfg, sessionId) {
     const own = sid
       ? list.find((b) => b && b.agentId === cfg.agentId && String(b.sessionId || '') === sid) || null
       : null
-    if (own) return { ok: true, binding: own }
+    if (own) return { ok: true, binding: own, bindings: list.filter((b) => b && b.agentId === cfg.agentId && b.sessionId === sid) }
     // ② 认不出 ⇒ 与改动前一样回落 office 那条
     const office = list.find((b) => b && b.agentId === cfg.agentId && b.purpose === 'office') || null
     return { ok: true, binding: office }
@@ -1134,6 +1134,7 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
 
     if (!binding || binding.sessionId !== sessionId) {
       for (const item of st.items) {
+        if (wantPurpose && (item.purpose || 'office') !== wantPurpose) continue
         if (item.sessionId === sessionId && (item.stage === 'queued' || item.stage === 'hook_emitted')) {
           item.stage = 'superseded_by_rebind'
           item.supersededAt = nowIso
@@ -1162,7 +1163,11 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
     for (const item of st.items) {
       if (item.sessionId !== sessionId) continue
       if (item.stage !== 'queued' && item.stage !== 'hook_emitted') continue
-      if (item.bindingVersion != null && Number(item.bindingVersion) !== Number(binding.version)) {
+      const itemPurpose = item.purpose || 'office'
+      if (wantPurpose && itemPurpose !== wantPurpose) continue
+      // Multiple purposes can share a session, but revocation and versions are independent.
+      const actual = (bindingRes.bindings || [binding]).find(b => b.purpose === itemPurpose)
+      if (!actual || (item.bindingVersion != null && Number(item.bindingVersion) !== Number(actual.version))) {
         item.stage = 'superseded_by_rebind'
         item.supersededAt = nowIso
         changed = true
@@ -1208,7 +1213,7 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
         changed = true
         claimed.push({ ...item })
         if (item.eventId) {
-          const s = st.seen.find((x) => x.eventId === item.eventId && x.sessionId === item.sessionId && x.bindingVersion === item.bindingVersion)
+          const s = st.seen.find((x) => sameSeenAsItem(x, item))
           if (s) {
             s.stage = 'hook_emitted'
             s.emittedAt = nowIso
@@ -1309,6 +1314,9 @@ export function createCallbackHandler(cfg, runtime = {}) {
   async function processWake(body, { kind = 'wake', purpose = 'office' } = {}) {
     const eventId = body.eventId ? String(body.eventId).trim() : ''
     // ⚠️ 去重一律走这个键（下面所有 `inflight` / 判重都用它，不再直接用 eventId）
+    if (purpose === 'media' && (!eventId || !String(body.text || '').trim())) {
+      return { ok: false, code: 'invalid-media-wake' }
+    }
     const dedupeEventKey = wakeDedupeKey(purpose, eventId)
     const { wakeQueueFile } = statePaths(cfg)
 
@@ -1355,6 +1363,9 @@ export function createCallbackHandler(cfg, runtime = {}) {
         }
       }
 
+      if (purpose === 'media' && body.sessionId !== binding.sessionId) {
+        return { ok: false, code: 'stale-binding', recoverable: true }
+      }
       if (body.sessionId && String(body.sessionId) !== binding.sessionId) {
         logDiag(cfg, 'wake-readdressed-to-current-binding', {
           eventId,
@@ -1434,7 +1445,8 @@ export function createCallbackHandler(cfg, runtime = {}) {
         //    往返安全：它就是 item 上的一个字符串字段，`st.items` 整份 JSON 落盘/
         //    读出（`withFileLock` + `writeJsonAtomic` / `readJson`）天然带得回来，
         //    不需要任何额外序列化处理 —— `claimed` 出来的 item 一样带着它。
-        const directText = purpose === 'garden' && String(body.text || '').trim() !== ''
+        // media 用途（console-media 的引用型唤醒）同 garden 直塞：只带引用正文，由控制面可信调用方推来、办公室账本里没有可读正文
+        const directText = (purpose === 'garden' || purpose === 'media') && String(body.text || '').trim() !== ''
           ? String(body.text)
           : ''
         // 2026-12-17 花园忙时插话（Codex #1518）：

@@ -1,10 +1,7 @@
 mod audio_reactive;
 mod browser;
+mod media;
 mod tunnel;
-
-// Keep Windows setup and the independently built backends on the same lookup rules.
-#[path = "../../../rust/crates/console-shared/src/douyin_cli.rs"]
-mod douyin_cli;
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -27,8 +24,9 @@ pub struct InstanceConfig {
     pub control_port: u16,
     pub office_port: u16,
     pub memory_port: u16,
-    pub bili_port: u16,
-    pub douyin_port: u16,
+    /// 媒体模块单一服务（console-media）端口；P1 起取代旧 bili/douyin 两端口。老配置缺此字段时回落到默认 19394。
+    #[serde(default = "default_media_port")]
+    pub media_port: u16,
     /// Git 板块端口（2026-12-09 新增，默认 19398）。
     /// ⚠️ 用 `#[serde(default)]`：老版本写下的 instance 配置里没有这个字段，
     /// 反序列化时不能因为缺字段就整个失败。
@@ -40,6 +38,10 @@ pub struct InstanceConfig {
 
 fn default_git_port() -> u16 {
     19398
+}
+
+fn default_media_port() -> u16 {
+    19394
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -223,8 +225,7 @@ fn default_instance_config(workspace_root: &Path) -> InstanceConfig {
         control_port: env_port("CONSOLE_PORT", 19395),
         office_port: env_port("OFFICE_PORT", 8787),
         memory_port: env_port("MEM3_PORT", 19391),
-        bili_port: env_port("BILI_PORT", 19394),
-        douyin_port: env_port("DOUYIN_PORT", 19396),
+        media_port: env_port("MEDIA_PORT", 19394),
         git_port: env_port("GIT_PORT", 19398),
         data_root,
         models_root,
@@ -258,8 +259,7 @@ fn resolve_service_port(cfg: &InstanceConfig, service: &str) -> Result<u16, Stri
         "control" | "supervisor" => Ok(cfg.control_port),
         "office" => Ok(cfg.office_port),
         "memory" => Ok(cfg.memory_port),
-        "bili" => Ok(cfg.bili_port),
-        "douyin" => Ok(cfg.douyin_port),
+        "media" => Ok(cfg.media_port),
         "git" => Ok(cfg.git_port),
         _ => Err(format!("未知服务：{service}")),
     }
@@ -863,8 +863,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
             .env("CONSOLE_PORT", cfg.control_port.to_string())
             .env("OFFICE_PORT", cfg.office_port.to_string())
             .env("MEM3_PORT", cfg.memory_port.to_string())
-            .env("BILI_PORT", cfg.bili_port.to_string())
-            .env("DOUYIN_PORT", cfg.douyin_port.to_string())
+            .env("MEDIA_PORT", cfg.media_port.to_string())
             .env("GIT_PORT", cfg.git_port.to_string());
         if let Ok(out) = std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("supervisor.log")) {
             if let Ok(err) = out.try_clone() { cmd.stderr(err); }
@@ -1890,7 +1889,8 @@ struct QuickStartStatus {
     connected_hosts: u64,
     registered_agents: Vec<String>,
     host_connected: bool,
-    douyin_cli_found: bool,
+    /// 媒体模块是否就绪（console-media 在跑；可选能力）
+    media_ready: bool,
 }
 
 fn resolve_mcp_bin_for_ui(workspace_root: &Path) -> (String, bool) {
@@ -2040,7 +2040,7 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         .unwrap_or(false);
     let host_connected = connected_hosts > 0 || !registered_agents.is_empty();
 
-    let douyin_cli_found = douyin_cli::resolve_douyin_cli(Path::new(&cfg.data_root)).is_some();
+    let media_ready = state.client.get(format!("http://127.0.0.1:{}/health", cfg.media_port)).timeout(Duration::from_millis(300)).send().await.map(|r| r.status().is_success()).unwrap_or(false);
 
     Ok(QuickStartStatus {
         models_dir: cfg.models_root,
@@ -2057,7 +2057,7 @@ async fn get_quick_start_status(state: tauri::State<'_, BackendState>) -> Result
         connected_hosts,
         registered_agents,
         host_connected,
-        douyin_cli_found,
+        media_ready,
     })
 }
 
@@ -2228,6 +2228,8 @@ async fn teardown_desktop_resources(app: &tauri::AppHandle) {
     }
     app.state::<tunnel::TunnelState>().stop_all(&state.client).await;
     app.state::<audio_reactive::AudioReactiveState>().stop_detached();
+    // P1：桌面端完全退出前销毁媒体子 WebView（后端保留待处理记录，不另起浏览器）；Gemini 照旧关闭。
+    media::shutdown(app);
     browser::close_child_webview(app);
     #[cfg(desktop)]
     if let Some(tray_win) = app.get_webview_window("tray-menu") {
@@ -2838,6 +2840,8 @@ pub fn run() {
 
     // 先算好 WebView2 数据目录（要在 workspace_root 被 move 进 BackendState 之前取）。
     let webview_dir = webview_data_dir(&workspace_root);
+    // P1：媒体实例管理器需要 data_root（在 cfg 被 move 进 BackendState 之前留一份）。
+    let cfg_for_media = cfg.clone();
 
     builder
         .manage(BackendState {
@@ -2985,6 +2989,11 @@ pub fn run() {
                     std::thread::sleep(Duration::from_secs(15));
                 }
             });
+            // P1：媒体实例管理器（控制通道 + 运行时状态）。不主动创建任何媒体 WebView（启用后才按需创建）。
+            media::start(app.handle().clone(), cfg_for_media.data_root.clone());
+            // §9：Gemini 数据目录迁移（独立于媒体开关；此时 Gemini 实例尚未创建，可安全复制）。
+            let gemini_mig = media::gemini_migration::run_migration_api(app.handle(), std::path::Path::new(&cfg_for_media.data_root));
+            eprintln!("[uc-media] 媒体实例管理器已启动；Gemini 目录迁移结果：{}", serde_json::to_string(&gemini_mig).unwrap_or_default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3024,6 +3033,15 @@ pub fn run() {
             install_update_and_quit,
             set_audio_reactive,
             get_audio_spectrum,
+            media::media_status,
+            media::media_ensure,
+            media::media_destroy,
+            media::media_set_bounds,
+            media::media_set_muted,
+            media::media_navigate,
+            media::media_gemini_migrate,
+            media::media_gemini_rollback,
+            media::media_register_bridge,
             browser::browser_open_url,
             browser::browser_get_state,
             browser::browser_navigate,
@@ -3047,6 +3065,8 @@ pub fn run() {
             tunnel::tunnel_logs_clear,
             tunnel::remote_mcp_config_get,
             tunnel::remote_mcp_config_set,
+            tunnel::image_passthrough_get,
+            tunnel::image_passthrough_set,
             tunnel::remote_mcp_status,
             tunnel::remote_mcp_start,
             tunnel::remote_mcp_stop,

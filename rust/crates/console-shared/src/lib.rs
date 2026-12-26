@@ -1,5 +1,4 @@
 pub mod address;
-pub mod douyin_cli;
 pub mod env;
 pub mod identity;
 pub mod logs;

@@ -265,8 +265,7 @@ async fn garden_map_cards_card_action_and_error_classification() {
         control: ctrl_port,
         office: dead_port,
         memory: dead_port,
-        bili: dead_port,
-        douyin: dead_port,
+        media: dead_port,
         git: 0,
     };
 

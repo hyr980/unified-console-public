@@ -71,8 +71,7 @@ async fn spawn_supervisor_with_ext_port(
         control: 0,
         office: 1,
         memory: 2,
-        bili: 3,
-        douyin: 4,
+        media: 3,
         git: 5,
     };
     let state = SupervisorState::new_with_ext_port(layout, ports, None, ext_port_override);
@@ -178,7 +177,7 @@ async fn no_extensions_dir_scans_empty_and_starts_nothing() {
     assert_eq!(st["extensions"]["count"], 0);
     assert_eq!(st["extensions"]["runningCount"], 0);
     assert_eq!(st["required"], json!(["office", "memory", "git"]));
-    for name in ["office", "memory", "bili", "douyin", "git"] {
+    for name in ["office", "memory", "media", "git"] {
         assert!(st["services"][name].is_object(), "/status 不能少了 {name}");
     }
 

@@ -151,8 +151,7 @@ async fn borrowed_garden_binding_exposes_garden_tools_but_keeps_pool_write() {
         control: ctrl_port,
         office: dead_port,
         memory: dead_port,
-        bili: dead_port,
-        douyin: dead_port,
+        media: dead_port,
         git: 0,
     };
     let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout, ports);

@@ -17,8 +17,7 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
         control: 0,
         office: 1,
         memory: 2,
-        bili: 3,
-        douyin: 4,
+        media: 3,
         git: 5,
     };
     let state = SupervisorState::new(layout, ports, None);
@@ -34,7 +33,7 @@ async fn supervisor_overview_binding_precedence_hints_agent_validation_and_douyi
     // 1. Douyin is stopped by default
     let st: Value = client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
     assert_eq!(st["required"], json!(["office", "memory", "git"]));
-    for name in ["bili", "douyin"] {
+    for name in ["media"] {
         assert_eq!(st["services"][name]["phase"], "stopped");
         assert_eq!(st["services"][name]["enabled"], false);
         let retry = client.post(format!("{base}/retry")).json(&json!({"service": name})).send().await.unwrap();

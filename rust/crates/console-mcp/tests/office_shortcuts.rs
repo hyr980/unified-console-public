@@ -111,8 +111,7 @@ async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
         control: l_ctrl.local_addr().unwrap().port(),
         office: l_off.local_addr().unwrap().port(),
         memory: 0,
-        bili: 0,
-        douyin: 0,
+        media: 0,
         git: 0,
     };
 

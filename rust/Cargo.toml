@@ -4,11 +4,10 @@ members = [
     "crates/console-shared",
     "crates/console-office",
     "crates/console-memory",
-    "crates/console-bili",
-    "crates/console-douyin",
     "crates/console-supervisor",
     "crates/console-mcp",
     "crates/console-git",
+    "crates/console-media",
 ]
 
 [workspace.package]

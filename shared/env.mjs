@@ -66,10 +66,8 @@ export const PORTS = {
   office: Number(process.env.OFFICE_PORT || 8787),
   /** 记忆库后端 */
   memory: Number(process.env.MEM3_PORT || 19391),
-  /** B 站后端（2026-11-20 加；19394 实测空闲） */
-  bili: Number(process.env.BILI_PORT || 19394),
-  /** 抖音后端（2026-12-04 加；19396 实测空闲） */
-  douyin: Number(process.env.DOUYIN_PORT || 19396),
+  /** 媒体模块单一服务（console-media，P1 起取代 bili/douyin 两个后端；19394 空闲） */
+  media: Number(process.env.MEDIA_PORT || 19394),
 }
 
 export const HOST = '127.0.0.1'
@@ -78,16 +76,13 @@ export const HOST = '127.0.0.1'
 export const SERVICE_IDS = {
   office: 'office-bridge',
   memory: 'memory3',
-  bili: 'bili',
-  douyin: 'douyin',
+  media: 'media',
 }
 
 /** 后端代码位置（相对仓库） */
 export const BACKEND = {
   office: join(REPO_ROOT, 'backend', 'office', 'server.js'),
   memory: join(REPO_ROOT, 'backend', 'memory', 'service', 'index.mjs'),
-  bili: join(REPO_ROOT, 'backend', 'bili', 'server.mjs'),
-  douyin: join(REPO_ROOT, 'backend', 'douyin', 'server.mjs'),
 }
 
 /** 4.0 的生产与开发实例共享这份本地模型资产。 */
@@ -206,22 +201,12 @@ export function backendEnv(service) {
       MEM3_MODEL: MEMORY_MODEL,
     }
   }
-  if (service === 'bili') {
+  if (service === 'media') {
     return {
-      BILI_PORT: String(PORTS.bili),
-      // B 站后端自己拼 `<CONSOLE_DATA_ROOT>/bili`；这里显式给一份，
-      // 免得它拿到一个空的数据根（独立起时才是那样）。
-      BILI_DATA_DIR: join(DATA_ROOT, 'bili'),
+      MEDIA_PORT: String(PORTS.media),
+      // console-media 以 UC data_root 为根，自身再拼 media/<platform>/webview 与 media/config.json（§9）
+      MEDIA_DATA_DIR: DATA_ROOT,
       CONSOLE_DATA_ROOT: DATA_ROOT,
-    }
-  }
-  if (service === 'douyin') {
-    return {
-      DOUYIN_PORT: String(PORTS.douyin),
-      DOUYIN_DATA_DIR: join(DATA_ROOT, 'douyin'),
-      CONSOLE_DATA_ROOT: DATA_ROOT,
-      ...(process.env.DOUYIN_CLI_BIN ? { DOUYIN_CLI_BIN: process.env.DOUYIN_CLI_BIN } : {}),
-      ...(process.env.DOUYIN_OPEN_CLI_AUTH_DIR ? { DOUYIN_OPEN_CLI_AUTH_DIR: process.env.DOUYIN_OPEN_CLI_AUTH_DIR } : {}),
     }
   }
   throw new Error(`未知服务：${service}`)

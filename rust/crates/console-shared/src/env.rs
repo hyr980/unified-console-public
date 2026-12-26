@@ -68,9 +68,9 @@ pub struct Ports {
     pub control: u16,
     pub office: u16,
     pub memory: u16,
-    pub bili: u16,
-    pub douyin: u16,
-    /// Git 板块（2026-12-09 新增）。默认 19398，跟 bili 19394 / douyin 19396 同一段。
+    /// 媒体模块单一服务（P1 起取代旧 bili/douyin 两个后端）。默认 19394。
+    pub media: u16,
+    /// Git 板块（2026-12-09 新增）。默认 19398。
     pub git: u16,
 }
 
@@ -80,8 +80,7 @@ impl Ports {
             control: env_u16("CONSOLE_PORT", 19395),
             office: env_u16("OFFICE_PORT", 8787),
             memory: env_u16("MEM3_PORT", 19391),
-            bili: env_u16("BILI_PORT", 19394),
-            douyin: env_u16("DOUYIN_PORT", 19396),
+            media: env_u16("MEDIA_PORT", 19394),
             git: env_u16("GIT_PORT", 19398),
         }
     }
@@ -91,8 +90,7 @@ impl Ports {
             "control" => Some(self.control),
             "office" => Some(self.office),
             "memory" => Some(self.memory),
-            "bili" => Some(self.bili),
-            "douyin" => Some(self.douyin),
+            "media" => Some(self.media),
             "git" => Some(self.git),
             _ => None,
         }
@@ -108,8 +106,7 @@ pub fn service_id(service: &str) -> Option<&'static str> {
     match service {
         "office" => Some("office-bridge"),
         "memory" => Some("memory3"),
-        "bili" => Some("bili"),
-        "douyin" => Some("douyin"),
+        "media" => Some("media"),
         "git" => Some("git"),
         "control" => Some("console-supervisor"),
         _ => None,
@@ -403,22 +400,14 @@ impl LocalLayout {
             .unwrap_or_else(|| self.data_root.join("memory"))
     }
 
-    pub fn bili_dir(&self) -> PathBuf {
-        std::env::var("BILI_DATA_DIR")
+    /// 媒体模块单一服务的配置目录（`<data_root>/media`，§9：media/{gemini,bili,douyin}/webview、media/cache）。
+    pub fn media_dir(&self) -> PathBuf {
+        std::env::var("MEDIA_DATA_DIR")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.data_root.join("bili"))
-    }
-
-    pub fn douyin_dir(&self) -> PathBuf {
-        std::env::var("DOUYIN_DATA_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.data_root.join("douyin"))
+            .unwrap_or_else(|| self.data_root.join("media"))
     }
 
     pub fn internal_token_file(&self) -> PathBuf {

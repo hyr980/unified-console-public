@@ -58,8 +58,7 @@ fn make_gateway(
         control: 1,
         office: 1,
         memory: mem_port,
-        bili: 1,
-        douyin: 1,
+        media: 1,
         git: 1,
     };
     let srv = McpServer::new(

@@ -28,10 +28,9 @@ pub const VISIBLE_CORE_ORDER: &[&str] = &[
     "memory_call",
     "office_call",
     "office_tools",
-    "bili_call",
-    "bili_ops",
-    "douyin_call",
-    "douyin_ops",
+    "media_ops",
+    "media_call",
+    "browser_control",
     "git_call",
     "git_ops",
     "console_catalog",
@@ -690,7 +689,7 @@ pub fn console_tools_def() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "schema", "call"], "description": "list=列工具目录（可带 name 过滤）；schema=查完整定义（要 name）；call=调用（要 name，args 可选）" },
-                "name": { "type": "string", "description": "工具名，如 bili_call / douyin_call / git_call / now / office_tools / garden_read / console_register_session" },
+                "name": { "type": "string", "description": "工具名，如 media_call / media_ops / browser_control / git_call / now / office_tools / garden_read / console_register_session" },
                 "args": { "type": "object", "description": "action=call 时要传给该工具的参数对象" }
             },
             "required": ["action"]
@@ -919,44 +918,16 @@ pub struct OpSpec {
     pub self_sender: bool,
 }
 
-pub const BILI_OPS: &[OpSpec] = &[
-    OpSpec { op: "video", path: "/api/video", method: "POST", what: "视频基本信息（标题、UP、分P、cid）", args: "bvid? url?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "subtitle", path: "/api/subtitle", method: "POST", what: "字幕全文", args: "bvid? url? cid? part?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "subtitle_has", path: "/api/subtitle/has", method: "POST", what: "这个视频有没有字幕（硬判据：接口回 2 字节＝没有）", args: "bvid? url? part?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "search", path: "/api/search", method: "POST", what: "搜视频（按关键词）", args: "keyword page? limit?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "recommend", path: "/api/recommend", method: "POST", what: "B 站首页推荐流（账号级，要登录；连刷每次整批换新）", args: "limit? count? freshIdx?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "comments", path: "/api/comments", method: "POST", what: "评论（默认按热度）", args: "bvid? url? limit? sort?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "danmaku", path: "/api/danmaku", method: "POST", what: "弹幕（免登录）", args: "bvid? url? part? limit? maxChars?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "frames", path: "/api/frames", method: "POST", what: "抽帧看画面（靠本机 ffmpeg，慢）", args: "bvid? url? count? timestamps? part?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "im_sessions", path: "/api/im/sessions", method: "POST", what: "私信会话列表（最近谁找过我、有没有未读）", args: "size? unreadOnly?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "im_messages", path: "/api/im/messages", method: "POST", what: "某个人跟我的私信全文（从旧到新，可往前翻页）", args: "talkerId size? endSeqno?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "im_unread", path: "/api/im/unread", method: "POST", what: "只看未读几条（最轻的一次问）", args: "", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "im_inbox", path: "/api/im/inbox", method: "POST", what: "⭐ 未读私信 + 里面的 BV 号（一条命令拿\"他扔过来的视频\"）", args: "perSession? maxSessions?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "im_send", path: "/api/im/send", method: "POST", what: "回一条私信（末尾自动带「—— 昵称（agentId）」署名）", args: "talkerId text sign? dry?", needs_login: true, per_agent: false, self_sender: true },
-    OpSpec { op: "im_check", path: "/api/im/check", method: "POST", what: "立刻查一次有没有新私信（通常不用手动调，看守会自动跑）", args: "notify? force? targets?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "seen_mark", path: "/api/seen/mark", method: "POST", what: "记一条看片记录", args: "bvid title? score? note? tags? duration?", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "seen_list", path: "/api/seen/list", method: "POST", what: "列我看过的", args: "limit?", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "seen_has", path: "/api/seen/has", method: "POST", what: "我看过这个没有", args: "bvid", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "profile_get", path: "/api/profile/get", method: "POST", what: "读我的画像", args: "", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "profile_update", path: "/api/profile/update", method: "POST", what: "改我的画像（关键词、备注）", args: "keywords? note?", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "digest_write", path: "/api/digest/write", method: "POST", what: "写我的日报", args: "date? items? header?", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "digest_list", path: "/api/digest/list", method: "POST", what: "列我的日报", args: "", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "pick", path: "/api/pick", method: "POST", what: "挑一批我没看过的（按画像关键词）", args: "limit? pages?", needs_login: false, per_agent: true, self_sender: false },
-    OpSpec { op: "login_qr", path: "/api/login/qr", method: "POST", what: "拉登录二维码", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "login_poll", path: "/api/login/poll", method: "POST", what: "问一次扫了没（调用方自己隔 2 秒问一次）", args: "qrcodeKey", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "status", path: "/api/status", method: "GET", what: "后端在不在、登录态如何、开关状态", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "config_get", path: "/api/config", method: "GET", what: "读 B 站功能开关（总开关/推荐/搜索/看视频/登录）", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改 B 站功能开关（只给要改的那几个，值只能是 true/false）", args: "enabled? recommend? search? watch? im? login?", needs_login: false, per_agent: false, self_sender: false },
+/// P1 媒体模块的业务操作表（唯一一套协议，两个平台适配器共用；平台差异由适配器按 platform 处理）。
+/// 权限点决定每个成员能不能调：public_browse（P1 只读业务）；页面观察/动作走 browser_control。
+pub const MEDIA_OPS: &[OpSpec] = &[
+    OpSpec { op: "account_identity", path: "/api/media_call", method: "POST", what: "读取当前平台网页会话的账号身份（稳定 ID、昵称）", args: "platform", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "current_frame", path: "/api/media_call", method: "POST", what: "当前视频帧，需页面控制权限", args: "platform, bvid|itemId, maxWidth?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "current_subtitles", path: "/api/media_call", method: "POST", what: "当前视频已加载的原生字幕", args: "platform, bvid|itemId, language?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "video_detail", path: "/api/media_call", method: "POST", what: "作品详情：标题、作者、时长、简介、浏览/评论/点赞数、链接", args: "platform, bvid(bili) 或 itemId(douyin)", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "comments_list", path: "/api/media_call", method: "POST", what: "作品一级评论（分页游标；只读）", args: "platform, bvid|itemId, limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
 ];
 
-/// Git 板块的 op 表（2026-12-09 起，读 + 写；2026-12-10 补了新路由：repos_init / merge_state / merge_into_commit / cherry_pick / diff_between / branch_upstream）。
-///
-/// ⚠️ 跟 bili/douyin 的区别：Git 的 op 参数走 **query string**（GET），不是 JSON body
-/// —— 后端接口是 `GET /api/graph?repo=…&limit=…` 这种形状。
-/// 所以 `git_call` 的 args 会被拼进 query，不是塞进 body。
-///
-/// 第一版**没有任何写 op**：不提交、不推送、不切分支。
-/// 见 `docs/Git板块设计说明.md` 第 1 节与第 4 节。
 pub const GIT_OPS: &[OpSpec] = &[
     OpSpec { op: "version", path: "/api/version", method: "GET", what: "git 版本与可执行文件位置（判断能力位）", args: "", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "repos", path: "/api/repos", method: "GET", what: "已登记的本地仓库列表（含 origin 与归一化 URL）", args: "", needs_login: false, per_agent: false, self_sender: false },
@@ -987,51 +958,10 @@ pub const GIT_OPS: &[OpSpec] = &[
     OpSpec { op: "branch_status", path: "/api/branch/status", method: "GET", what: "某条分支自己的同步状态：upstream / upstreamBranch（异名上游时的远端分支名）/ ahead / behind / commitCount / current", args: "repo branch", needs_login: false, per_agent: false, self_sender: false },
 ];
 
-pub const DOUYIN_OPS: &[OpSpec] = &[
-    OpSpec { op: "auth_status", path: "/api/auth/status", method: "POST", what: "查抖音登录状态、有效期与缺失权限", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "auth_login_begin", path: "/api/auth/login/begin", method: "POST", what: "发起扫码登录（返回二维码 PNG 路径与有效期，不阻塞）", args: "force?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "auth_login_complete", path: "/api/auth/login/complete", method: "POST", what: "轮询扫码授权结果（后端自动串行防并发）", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "auth_logout", path: "/api/auth/logout", method: "POST", what: "退出当前抖音本地登录态", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "search_all", path: "/api/search/all", method: "POST", what: "V3 综合搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "search_video", path: "/api/search/video", method: "POST", what: "V3 视频搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "search_image_text", path: "/api/search/image-text", method: "POST", what: "V3 图文搜索", args: "keyword count? cursor? sortType? publishTime?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "search_users", path: "/api/search/users", method: "POST", what: "V3 用户搜索", args: "keyword count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_list", path: "/api/video/list", method: "POST", what: "查自己已发布的抖音作品列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_get", path: "/api/video/get", method: "POST", what: "查单个作品详情", args: "videoId? itemId?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_text", path: "/api/video/text", method: "POST", what: "获取作品文本/口播内容", args: "videoId? itemId?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_upload", path: "/api/video/upload", method: "POST", what: "上传本地视频文件（写操作，需开启 write 开关）", args: "file dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_upload_image", path: "/api/video/upload-image", method: "POST", what: "上传视频封面图（写操作，需开启 write 开关）", args: "file dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "video_publish", path: "/api/video/publish", method: "POST", what: "投稿发布抖音作品（写操作，需确认后开 write 并传 yes）", args: "videoId title? coverId? dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "comment_list", path: "/api/comment/list", method: "POST", what: "查作品评论列表", args: "itemId count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "comment_reply_list", path: "/api/comment/reply-list", method: "POST", what: "查某条评论的回复列表", args: "itemId commentId count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "comment_create", path: "/api/comment/create", method: "POST", what: "发表评论（写操作，需开启 write 开关）", args: "itemId content dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "comment_reply", path: "/api/comment/reply", method: "POST", what: "回复评论（写操作，需开启 write 开关）", args: "itemId commentId content dryRun? yes?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_profile", path: "/api/user/profile", method: "POST", what: "查当前授权账号资料与昵称", args: "", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_follower_count", path: "/api/user/follower-count", method: "POST", what: "查当前粉丝数", args: "", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_likes", path: "/api/user/likes", method: "POST", what: "查喜欢的作品", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_favorites", path: "/api/user/favorites", method: "POST", what: "查收藏的作品", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_following", path: "/api/user/following", method: "POST", what: "查关注列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "user_mutuals", path: "/api/user/mutuals", method: "POST", what: "查互关好友列表", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "history_video", path: "/api/history/video", method: "POST", what: "查视频观看历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "history_live", path: "/api/history/live", method: "POST", what: "查直播观看历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "history_comment", path: "/api/history/comment", method: "POST", what: "查评论历史", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "history_search", path: "/api/history/search", method: "POST", what: "查搜索历史词", args: "count? cursor?", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "avatar_call", path: "/api/avatar/call", method: "POST", what: "调 AI 分身子命令（args 数组以 avatar 或 high-code-avatar 开头）", args: "args", needs_login: true, per_agent: false, self_sender: false },
-    OpSpec { op: "status", path: "/api/status", method: "GET", what: "抖音后端状态、CLI 版本与当前开关", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "config_get", path: "/api/config", method: "GET", what: "读抖音功能开关", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "config_set", path: "/api/config", method: "POST", what: "改抖音功能开关（enabled / login / read / write / avatar）", args: "enabled? login? read? write? avatar?", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "cli_version", path: "/api/cli/version", method: "POST", what: "查看本地 douyin-open-cli 版本", args: "", needs_login: false, per_agent: false, self_sender: false },
-    OpSpec { op: "cli_check_update", path: "/api/cli/check-update", method: "POST", what: "检查官方 douyin-open-cli 是否有新版", args: "", needs_login: false, per_agent: false, self_sender: false },
-];
 
-pub fn find_bili_op(op: &str) -> Option<&'static OpSpec> {
-    BILI_OPS.iter().find(|x| x.op == op)
+pub fn find_media_op(op: &str) -> Option<&'static OpSpec> {
+    MEDIA_OPS.iter().find(|x| x.op == op)
 }
-
-pub fn find_douyin_op(op: &str) -> Option<&'static OpSpec> {
-    DOUYIN_OPS.iter().find(|x| x.op == op)
-}
-
 pub fn find_git_op(op: &str) -> Option<&'static OpSpec> {
     GIT_OPS.iter().find(|x| x.op == op)
 }
@@ -1133,7 +1063,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                     //    挡路的只有这个 enum —— 不放开的话，花园会话在真链路上根本绑不上，
                     //    块 1 的"双绑定互不串线"就无法落地（测试里是直接写 store 造出来的，
                     //    那不算真链路能绑）。
-                    "purpose": { "type": "string", "enum": ["office", "maintenance", "garden"], "description": "用途：office / maintenance / garden" },
+                    "purpose": { "type": "string", "enum": ["office", "maintenance", "garden", "media"], "description": "用途：office / maintenance / garden / media（媒体值班唤醒按 media 绑定投递，与办公室互不串线）" },
                     "workspace": { "type": "string", "description": "工作区标识；不传沿用原值，传 null 清空" },
                     "host": { "type": "string", "description": "宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空" },
                     "expectedVersion": { "type": "number", "description": "乐观锁版本号" }
@@ -1220,40 +1150,47 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
         json!({
-            "name": "bili_call",
-            "description": "调 B 站后端操作（video / search / im_inbox / im_send 等，清单见 bili_ops；身份字段由工具自动补全）。",
+            "name": "media_ops",
+            "description": "查询当前成员在某平台（bili/douyin）的能力、参数、限制与不可用原因（按成员×平台权限矩阵与实例状态动态给出）。P1 仅只读业务与受限页面操作。",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "op": { "type": "string", "description": "操作名，如 video / subtitle / search / comments / danmaku / frames / im_inbox / seen_mark / pick / login_qr" },
-                    "args": { "type": "object", "description": "该操作的参数（见 bili_ops 返回的 args）" }
-                },
-                "required": ["op"]
+                "properties": { "platform": { "type": "string", "enum": ["bili", "douyin"], "description": "可选；不传返回两个平台" } },
+                "required": []
             }
         }),
         json!({
-            "name": "bili_ops",
-            "description": "列 B 站后端可用 op 及参数（先查再调 bili_call）。",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
-        }),
-        json!({
-            "name": "douyin_call",
-            "description": "调抖音后端操作（auth_status / search_video / video_list / video_publish 等，清单见 douyin_ops；写操作和 AI 分身受开关保护）。",
+            "name": "media_call",
+            "description": "调用媒体模块的只读业务操作（账号、详情、评论、当前画面与字幕、已开放的查询），在已授权的平台网页会话内取数；身份由当前进程注入，权限由 UC 按成员×平台裁决。P1 不支持发送/发布/私信等写操作。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "description": "操作名，如 auth_status / auth_login_begin / search_video / video_list / user_profile / config_get" },
-                    "args": { "type": "object", "description": "该操作的参数（见 douyin_ops 返回的 args）" }
+                    "platform": { "type": "string", "enum": ["bili", "douyin"], "description": "目标平台" },
+                    "op": { "type": "string", "enum": ["account_identity", "video_detail", "comments_list", "current_subtitles", "current_frame", "p4:search", "p4:recommend_feed", "p4:danmaku"], "description": "业务操作名（先 media_ops 查可用性）" },
+                    "args": { "type": "object", "description": "该操作的参数：video_detail/comments_list 需要 bvid（B 站，BV+10 位）或 itemId（抖音纯数字作品 id）；comments_list 可带 limit(1..50)、cursor" },
+                    "leaseVersion": { "type": "number", "description": "可选：调用前实例快照里的租约版本；不传由服务端取当前值" },
+                    "pageEpoch": { "type": "number", "description": "可选：调用前实例快照里的页面版本" },
+                    "approvalId": { "type": "string", "description": "可选：成员权限为「每次询问」时，用户确认后得到的批准单 id" }
                 },
-                "required": ["op"]
+                "required": ["platform", "op"]
             }
         }),
         json!({
-            "name": "douyin_ops",
-            "description": "列抖音后端可用 op 及参数（先查再调 douyin_call）。",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
-        }),
-        json!({
+            "name": "browser_control",
+            "description": "操作指定媒体实例的受限页面能力：snapshot（可访问元素快照）、screenshot（当前画面）为只读观察；scroll/hover/click/type/press/drag 为页面动作，受成员×平台「页面控制/互动」权限及租约、页面版本约束。不提供脚本、任意网络请求或凭据导出；发送/发布/私信不在通用点击里。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "platform": { "type": "string", "enum": ["bili", "douyin"], "description": "目标平台（实例只能是该平台自己的实例）" },
+                    "instance": { "type": "string", "description": "可选：只允许等于 platform（禁止跨实例）" },
+                    "action": { "type": "string", "enum": ["snapshot", "screenshot", "scroll", "hover", "click", "type", "press", "drag"], "description": "动作名" },
+                    "args": { "type": "object", "description": "动作参数：snapshot/screenshot 无；scroll {deltaY}; hover/click {selector}; type {selector,text≤200}; press {key: Enter|Escape|Tab|Backspace}; drag {fromX,fromY,toX,toY}" },
+                    "leaseVersion": { "type": "number", "description": "可选：调用前实例快照里的租约版本" },
+                    "pageEpoch": { "type": "number", "description": "可选：调用前实例快照里的页面版本" },
+                    "approvalId": { "type": "string", "description": "可选：每次询问批准单 id" }
+                },
+                "required": ["platform", "action"]
+            }
+        }),        json!({
             "name": "git_call",
             "description": "调 Git 板块操作（只读：version / repos / graph / status / show；写：commit / branch_create / branch_checkout / merge* / fetch / pull / push，清单见 git_ops）。写操作身份由 MCP 注入。repo 必须是已登记的仓库路径。",
             "inputSchema": {
@@ -1342,7 +1279,7 @@ pub fn catalog_entries_with_garden(
 
 /// `console_catalog` 的 `group` 枚举值。未装花园时与改动前**逐字一致**。
 fn catalog_groups(garden: &GardenCtx) -> Vec<&'static str> {
-    let mut g = vec!["console", "memory", "office", "bili", "douyin", "git"];
+    let mut g = vec!["console", "memory", "office", "media", "git"];
     if garden.installed {
         g.push("garden");
     }
@@ -1418,8 +1355,7 @@ pub fn catalog_response_with_garden(
                 { "group": "console", "what": "控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡", "count": CATALOG_CONSOLE_NAMES.len() },
                 { "group": "memory", "what": "记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）", "count": CATALOG_MEMORY_NAMES.len() },
                 { "group": "office", "what": "办公室其余入口：成员卡、发消息、发图", "count": CATALOG_OFFICE_NAMES.len() },
-                { "group": "bili", "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）", "count": 0 },
-                { "group": "douyin", "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）", "count": 0 },
+                { "group": "media", "what": "媒体账号（B 站/抖音）：media_ops 查能力，media_call 调只读业务，browser_control 做受限页面操作；权限按成员×平台裁决", "count": 3 },
                 { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数（读 + 写）；清单用 git_ops 查", "count": 0 },
             ],
             "hint": "看某个域的具体工具：console_catalog({group:\"office\"})",
@@ -1457,23 +1393,17 @@ pub fn catalog_response_with_garden(
             "howToCall": "按名字直接调；参数见上面的 args（`?` 结尾的是可选）。",
             "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
         })),
-        "bili" => Ok(json!({
+        "media" => Ok(json!({
             "ok": true,
-            "group": "bili",
-            "what": "B 站全部操作走 bili_call 的 op 参数；清单用 bili_ops 查（不是一个个工具）",
-            "tools": [],
-            "seeAlso": ["bili_ops"],
-            "howToCall": "这个域没有独立工具：调 bili_ops 看清单，再按清单用 bili_call 的 op 参数走。",
-            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
-        })),
-        "douyin" => Ok(json!({
-            "ok": true,
-            "group": "douyin",
-            "what": "抖音全部操作走 douyin_call 的 op 参数；清单用 douyin_ops 查（写操作与 AI 分身受开关保护）",
-            "tools": [],
-            "seeAlso": ["douyin_ops"],
-            "howToCall": "这个域没有独立工具：调 douyin_ops 看清单，再按清单用 douyin_call 的 op 参数走。",
-            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+            "group": "media",
+            "what": "媒体账号（B 站/抖音）：media_ops / media_call / browser_control",
+            "tools": [
+                { "name": "media_ops", "what": "查当前成员在某平台的能力、参数、限制与不可用原因" },
+                { "name": "media_call", "what": "调只读业务：账号、详情、评论、当前画面与字幕、已开放的查询" },
+                { "name": "browser_control", "what": "受限页面操作：snapshot / screenshot / scroll / hover / click / type / press / drag" },
+            ],
+            "howToCall": "先 media_ops({platform}) 看哪些可用；只读业务 media_call({platform, op, args})；页面观察 media_control 同款参数走 browser_control({platform, action})。P1 不含私信/发送/发布。",
+            "note": "权限由 UC 按成员×平台裁决（禁止/每次询问/始终允许），不由模型自报。",
         })),
         "git" => Ok(json!({
             "ok": true,
@@ -1669,14 +1599,14 @@ mod tests {
         let list = tools_list_response("fish", &root());
         let names = names_of(&list);
         for banned in [
-            "bili_call", "bili_ops", "douyin_call", "douyin_ops", "git_call", "git_ops",
+            "media_call", "media_ops", "browser_control", "git_call", "git_ops",
             "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write",
             "garden_presence", "garden_pool_write",
         ] {
             assert!(!names.contains(&banned.to_string()), "{banned} 不该出现在 tools/list：{names:?}");
         }
         // 但它们仍然是可调用、可查 schema 的（隐藏 ≠ 删掉）
-        for hidden in ["bili_call", "douyin_ops", "git_call", "office_tools", "now"] {
+        for hidden in ["media_call", "media_ops", "browser_control", "git_call", "office_tools", "now"] {
             let def = full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), hidden);
             assert!(def.is_some(), "隐藏工具 {hidden} 应仍可按名调用/查 schema");
         }
@@ -1779,9 +1709,9 @@ mod tests {
         let absent = GardenCtx::absent();
         let entries = catalog_entries_with_garden("fish", &root(), &absent);
         let find = |n: &str| entries.iter().find(|e| e["name"] == n).cloned();
-        let bili = find("bili_call").expect("目录要有 bili_call");
-        assert_eq!(bili["resident"], false);
-        assert!(bili["params"].as_array().unwrap().iter().any(|p| p == "op"));
+        let mc = find("media_call").expect("目录要有 media_call");
+        assert_eq!(mc["resident"], false);
+        assert!(mc["params"].as_array().unwrap().iter().any(|p| p == "op"));
         let ct = find(CONSOLE_TOOLS).expect("目录要有 console_tools");
         assert_eq!(ct["resident"], true);
         let catalog = find("console_catalog").expect("目录要有 console_catalog");

@@ -1,6 +1,6 @@
 export type NavPage = 'office' | 'memory' | 'media' | 'browser' | 'tunnel' | 'usage' | 'logs' | 'settings' | 'git' | 'vr-garden';
 
-export type ServiceId = 'control' | 'office' | 'memory' | 'bili' | 'douyin' | 'git' | 'vr-garden' | 'tunnel';
+export type ServiceId = 'control' | 'office' | 'memory' | 'media' | 'git' | 'vr-garden' | 'tunnel';
 
 export interface ServiceStatusItem {
   id: ServiceId;
@@ -262,47 +262,6 @@ export interface UnifiedRecallConfig {
 export interface UnifiedRecallStatus {
   activeSessions: number;
   config: UnifiedRecallConfig;
-}
-
-export interface MediaState {
-  /**
-   * ⚠️ 2026-12-09 修：字段名对齐后端真实配置键。
-   * 原先是 `dmWatch` / `subtitleRead` / `publicWrite` 三个自造名，写的时候发
-   * `{switches:{dmWatch,subtitle,write}}` —— 后端 settings.rs 只认六个顶层布尔键
-   * （enabled/recommend/search/watch/im/login），`switches` 是未知键 ⇒ 直接 ok:false。
-   * 也就是说这三个开关**从来没存成功过**；读的时候靠 client.ts 里一串兜底才凑出值。
-   * `publicWrite`（对外回复与评论）后端根本没有这个能力（console-bili 全库零命中），
-   * 是个给不存在的能力做的 UI —— 已删掉，真要加得先定权限模型，不该是个随手开关。
-   */
-  bili: {
-    loggedIn: boolean;
-    nick: string;
-    uid: string;
-    /** B 站总开关：关掉后除 status 外全部不可用 */
-    enabled: boolean;
-    /** 刷首页推荐（耗风控额度最多） */
-    recommend: boolean;
-    /** 搜索视频 */
-    search: boolean;
-    /** 看视频：详情/字幕/评论/弹幕/抽帧（只读） */
-    watch: boolean;
-    /** 读私信（只读；不会替你把消息标成已读） */
-    im: boolean;
-    /** 扫码登录：重新登录同一个 B 站号 */
-    login: boolean;
-  };
-  douyin: {
-    isolatedEnabled: boolean;
-    authorized: boolean;
-    nick: string;
-    switches: {
-      enabled: boolean;
-      login: boolean;
-      read: boolean;
-      write: boolean;
-      avatar: boolean;
-    };
-  };
 }
 
 export interface LogEntry {
@@ -873,7 +832,7 @@ export interface GitHubCommitDetail {
  * 端口由环境变量 `GIT_PORT` 定，不该出现在设置页让用户手改 ——
  * 所以这里不用 `Record<ServiceId, number>`（那会把 git 一起拉进来）。
  */
-export type ConfigurablePort = 'control' | 'office' | 'memory' | 'bili' | 'douyin';
+export type ConfigurablePort = 'control' | 'office' | 'memory' | 'media';
 
 export interface AppSettings {
   address: string;

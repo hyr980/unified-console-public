@@ -1,5 +1,3 @@
-use console_bili::http_api::{build_router as build_bili, BiliState};
-use console_douyin::http_api::{build_router as build_douyin, DouyinState};
 use console_mcp::server::McpServer;
 use console_mcp::tools::{ORDINARY_RESIDENT, VISIBLE_CORE_ORDER};
 use console_memory::db::MemoryPaths;
@@ -43,15 +41,12 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     let l_ctrl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let l_off = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let l_mem = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let l_bili = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let l_dy = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
     let ports = Ports {
         control: l_ctrl.local_addr().unwrap().port(),
         office: l_off.local_addr().unwrap().port(),
         memory: l_mem.local_addr().unwrap().port(),
-        bili: l_bili.local_addr().unwrap().port(),
-        douyin: l_dy.local_addr().unwrap().port(),
+        media: 0, // 媒体单一服务在本条 e2e 不启动（P1 媒体另有 console-media 专属 e2e 覆盖）
         git: 0, // Git 板块不参与这条 e2e（默认不启）
     };
 
@@ -68,17 +63,6 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     mem_state.internal_token_env = token.clone();
     tokio::spawn(async move { axum::serve(l_mem, build_memory(mem_state)).await.unwrap(); });
 
-    let bili_state = BiliState::new(
-        data_root.join("bili"),
-        data_root.clone(),
-        format!("http://127.0.0.1:{}", ports.office),
-    );
-    tokio::spawn(async move { axum::serve(l_bili, build_bili(bili_state)).await.unwrap(); });
-
-    let mut dy_state = DouyinState::new(data_root.join("douyin"), data_root.clone());
-    dy_state.internal_token_env = token;
-    tokio::spawn(async move { axum::serve(l_dy, build_douyin(dy_state)).await.unwrap(); });
-
     let mcp_fish = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
 
     // 1. 任务 1（2026-12-16）：三端统一真懒加载——tools/list 只列 10 个常驻工具（完整 schema）。
@@ -87,7 +71,7 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     let names1: Vec<&str> = tools1.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names1, ORDINARY_RESIDENT, "普通工作区常驻表应是这 10 个（顺序稳定）");
     assert_eq!(names1.len(), 10);
-    for banned in ["bili_call", "bili_ops", "douyin_call", "douyin_ops", "git_call", "git_ops", "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write", "garden_presence"] {
+    for banned in ["media_call", "media_ops", "browser_control", "git_call", "git_ops", "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write", "garden_presence"] {
         assert!(!names1.contains(&banned), "{banned} 不该再出现在 tools/list：{names1:?}");
     }
     // 常驻工具全部带完整 schema（不再 slim）
@@ -105,20 +89,20 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
         );
     }
     // 旧 VISIBLE_CORE_ORDER 表仍在（供 console_catalog 等兼容用），但不再是 tools/list 的全集
-    assert!(VISIBLE_CORE_ORDER.contains(&"bili_call"));
+    assert!(VISIBLE_CORE_ORDER.contains(&"media_call"));
 
     // 1a. tool_schema 兼容别名：旧名直调仍能查到隐藏工具的完整 schema。
     let sch = mcp_fish
         .handle_rpc(&json!({
             "jsonrpc": "2.0", "id": 11, "method": "tools/call",
-            "params": { "name": "tool_schema", "arguments": { "name": "bili_call" } }
+            "params": { "name": "tool_schema", "arguments": { "name": "media_call" } }
         }))
         .await
         .unwrap();
     let sch_sc = &sch["result"]["structuredContent"];
     assert_eq!(sch_sc["ok"], true);
     assert_eq!(sch_sc["resident"], false);
-    assert_eq!(sch_sc["tool"]["name"], "bili_call");
+    assert_eq!(sch_sc["tool"]["name"], "media_call");
     assert!(sch_sc["tool"]["inputSchema"]["properties"]["op"].is_object());
 
     // 1b. console_tools 统一入口：list / schema / call
@@ -133,21 +117,21 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(ctl["ok"], true);
     let arr = ctl["tools"].as_array().unwrap();
     assert!(arr.len() >= 20, "目录应列出全部可调用工具（含隐藏的）：{}", arr.len());
-    assert!(arr.iter().any(|e| e["name"] == "bili_call" && e["resident"] == false));
+    assert!(arr.iter().any(|e| e["name"] == "media_call" && e["resident"] == false));
     assert!(arr.iter().any(|e| e["name"] == "console_status" && e["resident"] == true));
     assert!(arr.iter().any(|e| e["name"] == "console_tools" && e["resident"] == true));
 
     let ct_schema = mcp_fish
         .handle_rpc(&json!({
             "jsonrpc": "2.0", "id": 13, "method": "tools/call",
-            "params": { "name": "console_tools", "arguments": { "action": "schema", "name": "douyin_call" } }
+            "params": { "name": "console_tools", "arguments": { "action": "schema", "name": "browser_control" } }
         }))
         .await
         .unwrap();
     let cts = &ct_schema["result"]["structuredContent"];
     assert_eq!(cts["ok"], true);
-    assert_eq!(cts["tool"]["name"], "douyin_call");
-    assert!(cts["tool"]["inputSchema"]["properties"]["op"].is_object());
+    assert_eq!(cts["tool"]["name"], "browser_control");
+    assert!(cts["tool"]["inputSchema"]["properties"]["action"].is_object(), "browser_control schema 应有 action 参数");
 
     let ct_call = mcp_fish
         .handle_rpc(&json!({
@@ -223,13 +207,17 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
         serde_json::to_string(&list2["result"]).unwrap(),
     );
 
-    // 4. bili_ops & douyin_ops include `args` and `hint`
-    let bops = mcp_fish.dispatch_tool("bili_ops", &json!({})).await.unwrap();
-    assert!(bops["hint"].is_string());
-    assert!(bops["ops"].as_array().unwrap().iter().any(|o| o["op"] == "search" && o["args"].as_str().unwrap().contains("keyword")));
-    let dops = mcp_fish.dispatch_tool("douyin_ops", &json!({})).await.unwrap();
-    assert!(dops["hint"].is_string());
-    assert!(dops["ops"].as_array().unwrap().iter().any(|o| o["op"] == "search_video" && o["args"].as_str().unwrap().contains("keyword")));
+    // 4. P1 媒体工具：旧名彻底移除，新三工具可按名调用并在服务不可达时如实失败（不假成功）
+    for legacy in ["bili_ops", "bili_call", "douyin_ops", "douyin_call"] {
+        let e = mcp_fish.dispatch_tool(legacy, &json!({})).await;
+        assert!(e.is_err(), "旧媒体工具 {legacy} 必须已删除，不能再可调用");
+    }
+    let mc = mcp_fish.dispatch_tool("media_call", &json!({"platform": "bili", "op": "video_detail", "args": {"bvid": "BV1xx411c7mD"}})).await;
+    assert!(mc.is_err(), "本用例未起 console-media 服务：必须如实报错（连接失败），不能假成功");
+    let mo = mcp_fish.dispatch_tool("media_ops", &json!({})).await;
+    assert!(mo.is_err(), "媒体服务不在线时 media_ops 应报错（连接失败），不能返回假能力表");
+    let bc = mcp_fish.dispatch_tool("browser_control", &json!({"platform": "bili", "action": "snapshot"})).await;
+    assert!(bc.is_err(), "媒体服务不在线时 browser_control 必须如实报错");
 
     // 5. Invalid agentId on open_account writes ZERO bytes
     let mcp_invalid = McpServer::new("bad id".into(), "bad id".into(), "codex.exe".into(), layout.clone(), ports);
@@ -257,7 +245,7 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(rm_conflict["sessions"], 1);
     assert_eq!(rm_conflict["bindings"], 1);
 
-    // 7. Handover write + pool_write + feel + memory_budget + bili_call
+    // 7. Handover write + pool_write + feel + memory_budget
     let hw = mcp_fish
         .dispatch_tool("memory_write", &json!({
             "text": "本轮已完成 Rust 重构联调，下一步做 diff 自审",

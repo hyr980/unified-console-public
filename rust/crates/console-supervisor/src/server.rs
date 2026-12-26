@@ -11,7 +11,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use console_shared::douyin_cli::resolve_douyin_cli;
 use console_shared::env::{
     constant_time_eq, mint_internal_token, normalize_path_for_compare, resolve_binary, service_id,
     LocalLayout, Ports, HOST,
@@ -68,8 +67,9 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
 pub const REQUIRED_SERVICES: &[&str] = &["office", "memory", "git"];
-const MEDIA_SERVICES: &[&str] = &["bili", "douyin"];
-pub const ALL_SERVICES: &[&str] = &["office", "memory", "bili", "douyin", "git"];
+/// 媒体模块：单一服务 `media`（console-media）。默认不启用；由桌面端启用后才启动。
+const MEDIA_SERVICES: &[&str] = &["media"];
+pub const ALL_SERVICES: &[&str] = &["office", "memory", "media", "git"];
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 pub const RECONCILE_MISS_LIMIT: u32 = 3;
 pub const DEFAULT_LEASE_TTL_MS: i64 = 60_000;
@@ -1482,8 +1482,7 @@ impl SupervisorState {
             .env("CONSOLE_PORT", self.ports.control.to_string())
             .env("OFFICE_PORT", self.ports.office.to_string())
             .env("MEM3_PORT", self.ports.memory.to_string())
-            .env("BILI_PORT", self.ports.bili.to_string())
-            .env("DOUYIN_PORT", self.ports.douyin.to_string())
+            .env("MEDIA_PORT", self.ports.media.to_string())
             .env("GIT_PORT", self.ports.git.to_string())
             .env("CONSOLE_INTERNAL_TOKEN", &self.internal_token)
             .env("OFFICE_INTERNAL_TOKEN", &self.internal_token)
@@ -1497,8 +1496,8 @@ impl SupervisorState {
             //    ⇒ 四个服务目录变量全部显式钉死，父环境残留一律无效。
             .env("OFFICE_DATA_DIR", self.layout.data_root.join("office"))
             .env("MEM3_DATA_DIR", self.layout.data_root.join("memory"))
-            .env("BILI_DATA_DIR", self.layout.data_root.join("bili"))
-            .env("DOUYIN_DATA_DIR", self.layout.data_root.join("douyin"))
+            // console-media 以 UC 的 data_root 为根，自身再拼 media/<platform>/webview 与 media/config.json（§9）
+            .env("MEDIA_DATA_DIR", &self.layout.data_root)
             .env("GIT_DATA_DIR", self.layout.data_root.join("git"));
 
         match cmd.spawn() {
@@ -1691,16 +1690,11 @@ async fn set_media_service(
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "需要指定 B 站或抖音服务及开关状态" })),
+            Json(json!({ "error": "需要指定媒体服务名（media）及开关状态" })),
         )
             .into_response();
     };
     let _gate = st.media_gate.lock().await;
-    if enabled && name == "douyin" && resolve_douyin_cli(&st.layout.data_root).is_none() {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
-            "error": "找不到抖音 CLI。请按「快速开始」检查文件位置；如果改了环境变量，需要退出 UC 并重启控制面。"
-        }))).into_response();
-    }
     st.services.lock().unwrap().get_mut(name).unwrap().enabled = enabled;
     if enabled {
         st.start_service_inner(name, false).await;
@@ -2082,12 +2076,11 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
         })
         .collect();
 
-    // Probe all 5 backends concurrently
-    let (office, memory, bili, douyin, git) = tokio::join!(
+    // Probe the 4 built-in backends concurrently（媒体模块是可选单一服务，未启用时不启动、不探活）
+    let (office, memory, media, git) = tokio::join!(
         probe_backend_health(&st.client, st.ports.office),
         probe_backend_health(&st.client, st.ports.memory),
-        probe_backend_health(&st.client, st.ports.bili),
-        probe_backend_health(&st.client, st.ports.douyin),
+        probe_backend_health(&st.client, st.ports.media),
         probe_backend_health(&st.client, st.ports.git),
     );
 
@@ -2101,11 +2094,8 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
     if memory.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         hints.push("记忆库后端不可达");
     }
-    if bili.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        hints.push("B 站后端不可达（可选能力，不影响另两路）");
-    }
-    if douyin.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        hints.push("抖音后端不可达（可选能力，不影响另两路）");
+    if media.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        hints.push("媒体服务不可达（可选能力，不影响另三路；默认未启用时属正常）");
     }
     if git.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         hints.push("Git 后端不可达");
@@ -2121,8 +2111,7 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
         "backends": {
             "office": office,
             "memory": memory,
-            "bili": bili,
-            "douyin": douyin,
+            "media": media,
             "git": git,
         },
         "hints": hints,

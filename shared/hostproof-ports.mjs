@@ -1,6 +1,9 @@
 /**
  * hostproof（真实宿主联调）这一套实例的端口与「已知默认端口清单」—— **正本只在这里写一次**。
  *
+ * 注：P1 起 bili/douyin 两个后端已合并为单一 console-media（MEDIA_PORT；生产 19394、hostproof 19373），
+ * 原 BILI_PORT/DOUYIN_PORT 与 19374 不再使用；下面的历史说明只解释这套端口表为何存在。
+ *
  * ⚠️ 为什么单独拆出来（2026-12-05）：
  *   原来这几个端口写死在 `tools/hostproof.mjs` 的 ENV 里，而"这一套到底占了哪些号"
  *   这件事**没有任何地方能自证**。结果撞了两处硬碰（审查报告指出的就是这两条）：
@@ -31,14 +34,12 @@ export const KNOWN_DEFAULTS = [
   { port: 19395, name: '控制面（生产）', src: 'shared/env.mjs PORTS.control' },
   { port: 8787, name: '办公室后端（生产）', src: 'shared/env.mjs PORTS.office / backend/office/http-api.js DEFAULT_PORT' },
   { port: 19391, name: '记忆库后端（生产）', src: 'shared/env.mjs PORTS.memory / backend/memory/service/index.mjs' },
-  { port: 19394, name: 'B 站后端（生产）', src: 'shared/env.mjs PORTS.bili / backend/bili/server.mjs' },
-  { port: 19396, name: '抖音后端（生产）', src: 'shared/env.mjs PORTS.douyin / backend/douyin/server.mjs:14' },
+  { port: 19394, name: '媒体模块后端 console-media（生产）', src: 'shared/env.mjs PORTS.media / rust/crates/console-media' },
   // ── 开发实例（tools/dev.mjs 那套）──
   { port: 29395, name: '控制面（开发）', src: 'tools/dev.mjs ENV.CONSOLE_PORT' },
   { port: 27887, name: '办公室后端（开发）', src: 'tools/dev.mjs ENV.OFFICE_PORT' },
   { port: 29391, name: '记忆库后端（开发）', src: 'tools/dev.mjs ENV.MEM3_PORT' },
-  { port: 29394, name: 'B 站后端（开发）', src: 'tools/dev.mjs ENV.BILI_PORT' },
-  { port: 29396, name: '抖音后端（开发）', src: 'tools/dev.mjs ENV.DOUYIN_PORT' },
+  { port: 29394, name: '媒体模块后端 console-media（开发）', src: 'tools/dev.mjs ENV.MEDIA_PORT' },
   // ── 宿主插件／各 Agent 回调（门牌号）──
   { port: 19397, name: '宿主插件反向端点（门牌号）', src: 'host/plugin/lib/index.js:65 DEFAULTS.port' },
   { port: 19392, name: 'Antigravity 回调端口', src: 'host/antigravity/lib/config.mjs DEFAULTS.callbackPort' },
@@ -67,25 +68,15 @@ export const HOSTPROOF_PORTS = {
   OFFICE_PORT: 19371,
   /** 记忆库后端 */
   MEM3_PORT: 19372,
-  /** B 站后端 */
-  BILI_PORT: 19373,
-  /**
-   * 抖音后端 —— ⚠️ 这一条是本次修的**要害**：
-   *   原来 hostproof 根本没设它，于是 `shared/env.mjs` 的 `PORTS.douyin` 拿默认 19396，
-   *   而 19396 同时是 hostproof 的控制面 ⇒ supervisor 一拉抖音就 EADDRINUSE。
-   *   显式给一个自己的号，别再靠 fallback 兜 —— 只靠默认值兜的脚本，
-   *   等默认值一改就会**静默**改行为。
-   */
-  DOUYIN_PORT: 19374,
+  /** 媒体模块单一服务（console-media）；19374 原抖音后端端口已停用 */
+  MEDIA_PORT: 19373,
 }
-
 /** 端口键 → 语义（守卫报错时说人话用） */
 export const PORT_SERVICE = {
   CONSOLE_PORT: 'control',
   OFFICE_PORT: 'office',
   MEM3_PORT: 'memory',
-  BILI_PORT: 'bili',
-  DOUYIN_PORT: 'douyin',
+  MEDIA_PORT: 'media',
 }
 
 /**

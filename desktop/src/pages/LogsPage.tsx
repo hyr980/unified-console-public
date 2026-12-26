@@ -19,8 +19,7 @@ const BASE_SERVICE_FILTERS: Array<{ id: 'all' | ServiceId; label: string }> = [
   { id: 'office', label: '办公室' },
   { id: 'memory', label: '记忆库' },
   { id: 'git', label: 'Git' },
-  { id: 'bili', label: 'B站' },
-  { id: 'douyin', label: '抖音' },
+  { id: 'media', label: '媒体账号' },
 ];
 
 // 命中区扩展（2026-12-10）：共用的 `.hit-40` 已归并到 global.css，这里只留 LogsPage 独有的两条。

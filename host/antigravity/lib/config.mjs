@@ -28,8 +28,8 @@ export const DEFAULTS = {
   //    ⇒ 在猫猫这里调 bili_call / douyin_call 恒打**生产**默认 19394/19396，不是当前实例的。
   //    ⚠️ 这两个**必须跟 hostproof 那组对齐**：抖音尤其不能留 19396（那是生产的号，
   //       而且旧版 hostproof 的控制面曾经就是 19396）。
-  biliPort: HOSTPROOF_PORTS.BILI_PORT,
-  douyinPort: HOSTPROOF_PORTS.DOUYIN_PORT,
+  // 媒体模块单一服务（console-media）：hostproof 用 19373（原 B 站后端端口，抖音 19374 已不再使用）
+  mediaPort: HOSTPROOF_PORTS.MEDIA_PORT,
   // 数据根：默认 <仓库>/data（不写死盘符，发行版 clone 到任意路径都能用）
   dataRoot: join(REPO_ROOT, 'data'),
   callbackPort: 19392,

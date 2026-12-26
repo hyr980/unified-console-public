@@ -627,8 +627,7 @@ fn blocked_ports_for(cfg: &InstanceConfig) -> Vec<u16> {
         cfg.office_port,
         cfg.memory_port,
         cfg.git_port,
-        cfg.bili_port,
-        cfg.douyin_port,
+        cfg.media_port,
     ];
     ports.retain(|&p| p > 0);
     ports.sort_unstable();
@@ -1974,8 +1973,7 @@ async fn start_remote_mcp_locked(
         .env("CONSOLE_PORT", inst.control_port.to_string())
         .env("OFFICE_PORT", inst.office_port.to_string())
         .env("MEM3_PORT", inst.memory_port.to_string())
-        .env("BILI_PORT", inst.bili_port.to_string())
-        .env("DOUYIN_PORT", inst.douyin_port.to_string())
+        .env("MEDIA_PORT", inst.media_port.to_string())
         .env("GIT_PORT", inst.git_port.to_string())
         .env("CONSOLE_AGENT_ID", std_agent)
         .env("CONSOLE_TRUSTED_PROXY_SECRET", &state.proxy_secret)
@@ -2147,6 +2145,109 @@ pub async fn remote_mcp_config_set(
         }
     }
     Ok(config)
+}
+
+// ── 图片透传兼容（远程成员截图）：本地可信配置 <data_root>/remote-mcp/image-passthrough.json ──
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePassthroughPolicyDto {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_principals: Vec<String>,
+    #[serde(default)]
+    pub jpeg_text_fallback: bool,
+    #[serde(default = "img_default_max_bytes")]
+    pub max_bytes: usize,
+    #[serde(default = "img_default_quality")]
+    pub jpeg_quality: u8,
+    #[serde(default = "img_default_ttl")]
+    pub ttl_seconds: u64,
+    #[serde(default = "img_default_scale")]
+    pub max_scale: f64,
+    /// JPEG 回退长边上限（硬上限 1024）
+    #[serde(default = "img_default_long_edge")]
+    pub jpeg_max_long_edge: u32,
+    /// JPEG 回退 JPEG 字节上限（硬上限 72KiB）
+    #[serde(default = "img_default_jpeg_bytes")]
+    pub jpeg_max_bytes: usize,
+    /// JPEG 回退 Base64 文本长度上限（硬上限 96KiB）
+    #[serde(default = "img_default_b64_bytes")]
+    pub jpeg_max_base64_bytes: usize,
+}
+fn img_default_max_bytes() -> usize { 1_500_000 }
+fn img_default_quality() -> u8 { 72 }
+fn img_default_ttl() -> u64 { 120 }
+fn img_default_scale() -> f64 { 4.0 }
+fn img_default_long_edge() -> u32 { 1024 }
+fn img_default_jpeg_bytes() -> usize { 72 * 1024 }
+fn img_default_b64_bytes() -> usize { 96 * 1024 }
+impl Default for ImagePassthroughPolicyDto {
+    fn default() -> Self { Self { enabled: false, allowed_principals: Vec::new(), jpeg_text_fallback: false, max_bytes: img_default_max_bytes(), jpeg_quality: img_default_quality(), ttl_seconds: img_default_ttl(), max_scale: img_default_scale(), jpeg_max_long_edge: img_default_long_edge(), jpeg_max_bytes: img_default_jpeg_bytes(), jpeg_max_base64_bytes: img_default_b64_bytes() } }
+}
+impl ImagePassthroughPolicyDto {
+    fn normalize(&mut self) {
+        self.allowed_principals = self.allowed_principals.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        self.allowed_principals.sort();
+        self.allowed_principals.dedup();
+        self.max_bytes = self.max_bytes.clamp(16 * 1024, 8 * 1024 * 1024);
+        self.jpeg_quality = self.jpeg_quality.clamp(30, 95);
+        // 回退预算只能向下收紧（硬上限：长边 1024 / JPEG 72KiB / Base64 96KiB）
+        self.jpeg_max_long_edge = self.jpeg_max_long_edge.clamp(64, 1024);
+        self.jpeg_max_bytes = self.jpeg_max_bytes.clamp(8 * 1024, 72 * 1024);
+        self.jpeg_max_base64_bytes = self.jpeg_max_base64_bytes.clamp(12 * 1024, 96 * 1024);
+        self.ttl_seconds = self.ttl_seconds.clamp(5, 600);
+        if !(1.0..=8.0).contains(&self.max_scale) { self.max_scale = img_default_scale(); }
+    }
+}
+fn image_passthrough_path(data_root: &str) -> PathBuf {
+    remote_mcp_dir(data_root).join("image-passthrough.json")
+}
+fn load_image_passthrough(data_root: &str) -> ImagePassthroughPolicyDto {
+    let mut p: ImagePassthroughPolicyDto = fs::read_to_string(image_passthrough_path(data_root)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    p.normalize();
+    p
+}
+#[tauri::command]
+pub fn image_passthrough_get(backend: tauri::State<'_, BackendState>) -> Result<ImagePassthroughPolicyDto, String> {
+    let root = backend.config.lock().map_err(|e| e.to_string())?.data_root.clone();
+    Ok(load_image_passthrough(&root))
+}
+/// 设置页提交的补丁：只允许改白名单里的字段；主体标识必须是认证标识（bearer:<id>/oauth:<client>），不接受昵称。
+#[tauri::command]
+pub fn image_passthrough_set(backend: tauri::State<'_, BackendState>, patch: Value) -> Result<ImagePassthroughPolicyDto, String> {
+    let root = backend.config.lock().map_err(|e| e.to_string())?.data_root.clone();
+    let mut p = load_image_passthrough(&root);
+    let obj = patch.as_object().ok_or("patch 必须是对象")?;
+    for (k, v) in obj {
+        match k.as_str() {
+            "enabled" => p.enabled = v.as_bool().ok_or("enabled 必须是布尔值")?,
+            "jpegTextFallback" => p.jpeg_text_fallback = v.as_bool().ok_or("jpegTextFallback 必须是布尔值")?,
+            "allowedPrincipals" => {
+                let arr = v.as_array().ok_or("allowedPrincipals 必须是数组")?;
+                let mut out = Vec::new();
+                for x in arr {
+                    let s = x.as_str().ok_or("allowedPrincipals 必须是字符串数组")?.trim();
+                    if !(s.starts_with("bearer:") || s.starts_with("oauth:")) || s.len() < 8 { return Err(format!("主体标识不合法：{s}（须为认证凭据标识 bearer:<id> 或 oauth:<clientId>，不接受昵称）")); }
+                    out.push(s.to_string());
+                }
+                p.allowed_principals = out;
+            }
+            "maxBytes" => p.max_bytes = v.as_u64().ok_or("maxBytes 必须是整数")? as usize,
+            "jpegQuality" => p.jpeg_quality = v.as_u64().ok_or("jpegQuality 必须是整数")? as u8,
+            "ttlSeconds" => p.ttl_seconds = v.as_u64().ok_or("ttlSeconds 必须是整数")?,
+            "maxScale" => p.max_scale = v.as_f64().ok_or("maxScale 必须是数字")?,
+            "jpegMaxLongEdge" => p.jpeg_max_long_edge = v.as_u64().ok_or("jpegMaxLongEdge 必须是整数")? as u32,
+            "jpegMaxBytes" => p.jpeg_max_bytes = v.as_u64().ok_or("jpegMaxBytes 必须是整数")? as usize,
+            "jpegMaxBase64Bytes" => p.jpeg_max_base64_bytes = v.as_u64().ok_or("jpegMaxBase64Bytes 必须是整数")? as usize,
+            other => return Err(format!("未知字段：{other}")),
+        }
+    }
+    p.normalize();
+    let path = image_passthrough_path(&root);
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+    write_json_atomic_private(&path, &p)?;
+    Ok(p)
 }
 
 #[tauri::command]
@@ -2448,15 +2549,9 @@ fn default_modules_value(enable_standard: bool, enable_maint: bool) -> Value {
                 "readOnly": true,
                 "lazy": true
             },
-            "uc.bili": {
+            "uc.media": {
                 "enabled": false,
-                "enabledTools": ["bili_ops", "bili_call"],
-                "readOnly": true,
-                "lazy": true
-            },
-            "uc.douyin": {
-                "enabled": false,
-                "enabledTools": ["douyin_ops", "douyin_call"],
+                "enabledTools": ["media_ops", "media_call", "browser_control"],
                 "readOnly": true,
                 "lazy": true
             },
@@ -2573,23 +2668,14 @@ fn offline_builtin_catalog(workspace_root: &Path) -> Value {
             ]
         }),
         json!({
-            "id": "uc.bili",
-            "name": "B 站",
+            "id": "uc.media",
+            "name": "媒体账号（B 站/抖音）",
             "requiresMaintAuth": false,
             "supportsReadOnly": true,
             "tools": [
-                { "name": "bili_ops", "defaultEnabled": true, "highRisk": false, "summary": "查看 B 站支持的操作表" },
-                { "name": "bili_call", "defaultEnabled": true, "highRisk": true, "summary": "执行 B 站查询或互动" }
-            ]
-        }),
-        json!({
-            "id": "uc.douyin",
-            "name": "抖音",
-            "requiresMaintAuth": false,
-            "supportsReadOnly": true,
-            "tools": [
-                { "name": "douyin_ops", "defaultEnabled": true, "highRisk": false, "summary": "查看抖音支持的操作表" },
-                { "name": "douyin_call", "defaultEnabled": true, "highRisk": true, "summary": "执行抖音查询或互动" }
+                { "name": "media_ops", "defaultEnabled": true, "highRisk": false, "summary": "查询媒体模块在某平台的能力与限制" },
+                { "name": "media_call", "defaultEnabled": true, "highRisk": true, "summary": "调用媒体模块只读业务操作" },
+                { "name": "browser_control", "defaultEnabled": true, "highRisk": true, "summary": "媒体实例受限页面控制" }
             ]
         }),
     ];
@@ -2621,7 +2707,7 @@ fn read_owner_consent_key(data_root: &str) -> Option<String> {
 }
 
 const RESERVED_TOOL_PREFIXES: &[&str] = &[
-    "uc.", "uc_", "uc-", "console_", "memory_", "office_", "maint_", "git_", "bili_", "douyin_",
+    "uc.", "uc_", "uc-", "console_", "memory_", "office_", "maint_", "git_", "media_", "browser_control",
     "garden_", "pool_", "hub_",
 ];
 
@@ -3406,12 +3492,11 @@ mod tests {
             control_port: 19395,
             office_port: 8787,
             memory_port: 19391,
-            bili_port: 19392,
-            douyin_port: 19393,
+            media_port: 19394,
             git_port: 19394,
         };
         let blocked = blocked_ports_for(&cfg);
-        assert_eq!(blocked, vec![8787, 19391, 19392, 19393, 19394, 19395]);
+        assert_eq!(blocked, vec![8787, 19391, 19394, 19395]);
     }
 
     #[test]

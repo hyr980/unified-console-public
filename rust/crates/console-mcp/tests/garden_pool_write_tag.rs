@@ -85,8 +85,7 @@ async fn garden_pool_write_writes_are_tagged_as_vr_garden_by_real_backend() {
         control: 1,
         office: 1,
         memory: mem_port,
-        bili: 1,
-        douyin: 1,
+        media: 1,
         git: 0,
     };
     let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout, ports);
@@ -160,7 +159,7 @@ async fn garden_pool_write_writes_are_tagged_as_vr_garden_by_real_backend() {
         "fish".into(),
         String::new(),
         layout2,
-        Ports { control: 1, office: 1, memory: mem_port, bili: 1, douyin: 1, git: 0 },
+        Ports { control: 1, office: 1, memory: mem_port, media: 1, git: 0 },
     );
     let plain = srv2
         .dispatch_tool(
@@ -195,7 +194,7 @@ async fn garden_pool_write_writes_are_tagged_as_vr_garden_by_real_backend() {
         "fish".into(),
         String::new(),
         layout3,
-        Ports { control: 1, office: 1, memory: mem_port, bili: 1, douyin: 1, git: 0 },
+        Ports { control: 1, office: 1, memory: mem_port, media: 1, git: 0 },
     );
     let got = srv3
         .dispatch_tool("memory_call", &json!({ "tool": "pool_search", "args": {} }))

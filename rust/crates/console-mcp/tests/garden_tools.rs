@@ -184,8 +184,7 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
         control: ctrl_port,
         office: dead_port,
         memory: dead_port,
-        bili: dead_port,
-        douyin: dead_port,
+        media: dead_port,
         git: 0,
     };
 

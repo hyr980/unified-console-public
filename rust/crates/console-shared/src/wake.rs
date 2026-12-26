@@ -48,6 +48,41 @@ pub const DEFAULT_PUSH_TIMEOUT_MS: u64 = 8000;
 pub const OFFICE_PURPOSE: &str = "office";
 /// 花园用途（《共在之境》VR 空间，专用独立工作区）。
 pub const GARDEN_PURPOSE: &str = "garden";
+pub const MEDIA_PURPOSE: &str = "media";
+
+/// console_bind_session defaults to a session-only binding. Resolve only the
+/// matching member/session registration, never an office binding or last active agent.
+pub fn media_route(store: &ControlStore, member: &str) -> Option<crate::store::BindingRecord> {
+    if member.trim().is_empty() || member == "@all" {
+        return None;
+    }
+    let mut b = store.find_binding(member, MEDIA_PURPOSE)?;
+    if b.session_id.trim().is_empty() {
+        return None;
+    }
+    if b.host.trim().is_empty() {
+        b.host = store.load_sessions().into_iter()
+            .find(|s| s.agent_id == member && s.session_id == b.session_id)?.host;
+        if b.host.trim().is_empty() {
+            // Desktop listeners register at agent scope, not per thread.
+            // The destination session remains the explicitly bound media session.
+            b.host = store.get_agent(member)?.hosts.into_iter()
+                .max_by(|a, b| a.1.last_seen_at.cmp(&b.1.last_seen_at))?.0;
+        }
+    }
+    // This endpoint receives the local internal token. Remote members must
+    // register their local host bridge, never an arbitrary callback URL.
+    let host = b.host.trim().trim_end_matches('/');
+    let addr = host.strip_prefix("http://").unwrap_or(host);
+    let addr = addr.strip_prefix("localhost:").map(|p| format!("127.0.0.1:{p}"))
+        .unwrap_or_else(|| addr.to_owned());
+    let socket = addr.parse::<std::net::SocketAddr>().ok()?;
+    if !socket.ip().is_loopback() || socket.port() == 0 {
+        return None;
+    }
+    b.host = socket.to_string();
+    Some(b)
+}
 
 /// 用途规范化：空／纯空白一律回落到 `office`。
 ///
@@ -132,12 +167,26 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
     let purpose = d.purpose;
 
     // ① 绑定优先级最高：正本是控制面的 `bindings.json`，不用"最后上报的会话"。
-    let binding_session = d
-        .store
-        .find_binding(target_id, purpose)
-        .map(|b| b.session_id)
-        .filter(|s| !s.is_empty());
-    let session_id = binding_session.or_else(|| d.session_id.map(String::from));
+    let media = purpose == MEDIA_PURPOSE;
+    let reject = |reason: &str| DeliveryOutcome::Silent {
+        silent: silent_json(target_id, purpose, None, reason),
+    };
+    let (session_id, binding_version) = if media {
+        let Some(binding) = media_route(d.store, target_id) else {
+            return reject("media-binding-missing");
+        };
+        if d.session_id != Some(binding.session_id.as_str()) || binding.host != d.host {
+            return reject("media-binding-changed");
+        }
+        if d.text.trim().is_empty() || d.event_id.trim().is_empty() || d.internal_token.trim().is_empty() {
+            return reject("media-invalid-delivery");
+        }
+        (Some(binding.session_id), Some(binding.version))
+    } else {
+        let session = d.store.find_binding(target_id, purpose)
+            .map(|b| b.session_id).filter(|s| !s.is_empty());
+        (session.or_else(|| d.session_id.map(String::from)), None)
+    };
 
     // ② 2026-12-18（#1534/#1535）：**不再**因 `wakeQueueDb` 直写 `queued_items` 绕开插件。
     //    办公室与花园统一只走下面的 HTTP 插件判定：插件负责问转发器忙闲、忙时同轮 steer、空闲才写队列。
@@ -163,7 +212,7 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
         format!("http://{}", d.host)
     };
 
-    let payload = json!({
+    let mut payload = json!({
         "memberId": target_id,
         "agentId": target_id,
         "reason": "message",
@@ -175,6 +224,19 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
         "text": d.text,
     });
 
+    if let Some(version) = binding_version {
+        payload["bindingVersion"] = json!(version);
+    }
+    // No proxy or redirects for authenticated loopback media delivery.
+    let media_client;
+    let client = if media {
+        media_client = match reqwest::Client::builder().no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).build() {
+            Ok(c) => c,
+            Err(_) => return reject("media-client-unavailable"),
+        };
+        &media_client
+    } else { client };
     let mut last_resp = None;
     let mut last_err: Option<String> = None;
     for path in [PLUGIN_WAKE_PATH, LEGACY_PLUGIN_WAKE_PATH] {
@@ -187,7 +249,7 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
             .send()
             .await
         {
-            Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) && path == PLUGIN_WAKE_PATH => {
+            Ok(resp) if matches!(resp.status().as_u16(), 404 | 405) && !media && path == PLUGIN_WAKE_PATH => {
                 last_resp = Some(resp);
                 continue;
             }
@@ -208,6 +270,18 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
             let status = resp.status();
             let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if status.is_success() && body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                if media {
+                    for field in ["sessionId", "threadId"] {
+                        if let Some(actual) = body.get(field).and_then(Value::as_str) {
+                            if Some(actual) != session_id.as_deref() {
+                                return reject("media-wrong-session");
+                            }
+                        }
+                    }
+                    if ["delivered", "accepted"].iter().any(|key| body[*key] == false) {
+                        return reject("media-delivery-rejected");
+                    }
+                }
                 let who = body
                     .get("sessionId")
                     .and_then(|v| v.as_str())

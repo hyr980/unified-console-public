@@ -34,9 +34,13 @@ tokio = { version = "1", features = ["sync", "time"] }
 # ⚠️ 为什么分平台写（dot #4701）：插件默认 feature 带 `gtk3`，那只影响 Linux/BSD，
 #    Windows 上完全用不到。Windows 关掉它省一条 gtk 依赖链；**非 Windows 保留原默认**，
 #    不在全平台一刀切 —— 所以这里用 target 段分成两条，而不是给整包写 default-features = false。
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 tauri-plugin-dialog = { version = "2", default-features = false }
 webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(not(windows))'.dependencies]
 tauri-plugin-dialog = "2"

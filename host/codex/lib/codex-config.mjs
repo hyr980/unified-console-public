@@ -61,8 +61,8 @@ export const DEFAULTS = {
   //    原来这里只有前三个端口，而 control/mcp.mjs 里 biliBase/douyinBase 也读
   //    PORTS.bili / PORTS.douyin ⇒ 在 Codex 里调 bili_call / douyin_call 恒打默认
   //    19394/19396，不是当前这套实例的（开发实例会误打生产）。
-  biliPort: 19394,
-  douyinPort: 19396,
+  // 媒体模块单一服务（console-media），取代原 bili/douyin 两端口
+  mediaPort: 19394,
   dataRoot: DEFAULT_DATA_ROOT,
   callbackHost: '127.0.0.1',
   callbackPort: 19393,
@@ -182,8 +182,7 @@ export function loadConfig(overrides = {}, env = process.env) {
     officePort: intOr(env.OFFICE_PORT, intOr(m.officePort, DEFAULTS.officePort)),
     memoryPort,
     memoryUrl: `http://${consoleHost}:${memoryPort}`,
-    biliPort: intOr(env.BILI_PORT, intOr(m.biliPort, DEFAULTS.biliPort)),
-    douyinPort: intOr(env.DOUYIN_PORT, intOr(m.douyinPort, DEFAULTS.douyinPort)),
+    mediaPort: intOr(env.MEDIA_PORT, intOr(m.mediaPort, DEFAULTS.mediaPort)),
     dataRoot,
     callbackHost: String(env.CONSOLE_CALLBACK_HOST ?? m.callbackHost ?? DEFAULTS.callbackHost),
     callbackPort: intOr(env.CONSOLE_CALLBACK_PORT, intOr(m.callbackPort, DEFAULTS.callbackPort)),

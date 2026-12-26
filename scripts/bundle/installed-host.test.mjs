@@ -48,7 +48,7 @@ test('Codex and Antigravity start the bundled MCP without rust/target or user se
         CONSOLE_CODEX_CONFIG: '', CONSOLE_HOST: '127.0.0.1',
         CONSOLE_NO_AUTO_ENSURE: '1', CONSOLE_AUTO_ENSURE: 'false',
         CONSOLE_PORT: port, OFFICE_PORT: port, MEM3_PORT: port, GIT_PORT: port,
-        BILI_PORT: port, DOUYIN_PORT: port, CONSOLE_CALLBACK_PORT: '0',
+        MEDIA_PORT: port, CONSOLE_CALLBACK_PORT: '0',
         CONSOLE_DATA_ROOT: join(dir, 'local', 'data'),
       }
       const child = spawn(process.execPath, [join(dir, 'host', host, 'mcp-entry.mjs')], {

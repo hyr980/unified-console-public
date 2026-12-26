@@ -72,7 +72,7 @@
       "bin/console-office.exe": "bin/console-office.exe",
       "bin/console-memory.exe": "bin/console-memory.exe",
       "bin/console-git.exe": "bin/console-git.exe",
-      "bin/console-bili.exe": "bin/console-bili.exe",
+      "bin/console-media.exe": "bin/console-media.exe",
       "bin/uc-tsnet.exe": "bin/uc-tsnet.exe"
     },
     "windows": {

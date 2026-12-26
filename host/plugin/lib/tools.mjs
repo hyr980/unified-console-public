@@ -75,7 +75,7 @@ export function createToolsRegistrar({
           //    后端 `set_binding` 本来就收任意 purpose，挡路的只有这个 enum。
           //    ⚠️ 这行曾被并行写同一文件的子代理覆盖过一次（猫猫审查抓到"回报说改了、源码没改"），
           //       改完必须回读确认，别只看改成功。
-          purpose: { type: 'string', enum: ['office', 'maintenance', 'garden'], description: '默认 office' },
+          purpose: { type: 'string', enum: ['office', 'maintenance', 'garden', 'media'], description: '默认 office；media=媒体值班唤醒用途绑定' },
           workspace: { type: 'string', description: '可选：这个会话所在的工作区绝对路径。不传＝沿用原值，传空串＝清空' },
         },
       },

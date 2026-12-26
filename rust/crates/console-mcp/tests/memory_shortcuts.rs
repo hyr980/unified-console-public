@@ -77,8 +77,7 @@ fn make_server(agent_id: &str, tmp: &TempDir, mem_port: u16) -> McpServer {
         control: 1,
         office: 1,
         memory: mem_port,
-        bili: 1,
-        douyin: 1,
+        media: 1,
         git: 0,
     };
     McpServer::new(agent_id.into(), agent_id.into(), String::new(), layout, ports)
@@ -834,8 +833,7 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
         control: l_ctrl.local_addr().unwrap().port(),
         office: l_off.local_addr().unwrap().port(),
         memory: mem_port,
-        bili: 1,
-        douyin: 1,
+        media: 1,
         git: 0,
     };
 

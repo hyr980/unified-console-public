@@ -33,8 +33,7 @@ pub const MOD_MEMORY: &str = "uc.memory";
 pub const MOD_OFFICE: &str = "uc.office";
 pub const MOD_MAINT: &str = "uc.maint";
 pub const MOD_GIT: &str = "uc.git";
-pub const MOD_BILI: &str = "uc.bili";
-pub const MOD_DOUYIN: &str = "uc.douyin";
+pub const MOD_MEDIA: &str = "uc.media";
 pub const MOD_GARDEN: &str = "uc.garden";
 pub const HUB_TOOLS_NAME: &str = "hub_tools";
 
@@ -150,8 +149,7 @@ pub const MAINT_ALL_TOOLS: &[&str] = &[
 ];
 
 pub const GIT_ALL_TOOLS: &[&str] = &["git_ops", "git_call"];
-pub const BILI_ALL_TOOLS: &[&str] = &["bili_ops", "bili_call"];
-pub const DOUYIN_ALL_TOOLS: &[&str] = &["douyin_ops", "douyin_call"];
+pub const MEDIA_ALL_TOOLS: &[&str] = &["media_ops", "media_call", "browser_control"];
 pub const GARDEN_ALL_TOOLS: &[&str] = &[GARDEN_READ, GARDEN_WRITE, GARDEN_PRESENCE];
 
 /// Read-only ops allowed when `uc.git` has `readOnly = true`.
@@ -169,56 +167,8 @@ pub const GIT_READ_ONLY_OPS: &[&str] = &[
     "fetch",
 ];
 
-/// Read-only ops allowed when `uc.bili` has `readOnly = true`.
-pub const BILI_READ_ONLY_OPS: &[&str] = &[
-    "video",
-    "subtitle",
-    "subtitle_has",
-    "search",
-    "recommend",
-    "comments",
-    "danmaku",
-    "frames",
-    "im_sessions",
-    "im_messages",
-    "im_unread",
-    "im_inbox",
-    "seen_list",
-    "seen_has",
-    "profile_get",
-    "digest_list",
-    "pick",
-    "status",
-    "config_get",
-];
-
-/// Read-only ops allowed when `uc.douyin` has `readOnly = true`.
-pub const DOUYIN_READ_ONLY_OPS: &[&str] = &[
-    "auth_status",
-    "search_all",
-    "search_video",
-    "search_image_text",
-    "search_users",
-    "video_list",
-    "video_get",
-    "video_text",
-    "comment_list",
-    "comment_reply_list",
-    "user_profile",
-    "user_follower_count",
-    "user_likes",
-    "user_favorites",
-    "user_following",
-    "user_mutuals",
-    "history_video",
-    "history_live",
-    "history_comment",
-    "history_search",
-    "status",
-    "config_get",
-    "cli_version",
-    "cli_check_update",
-];
+/// Read-only business ops allowed when `uc.media` has `readOnly = true` (页面观察类只读动作同属只读)。
+pub const MEDIA_READ_ONLY_OPS: &[&str] = &["account_identity", "video_detail", "comments_list", "snapshot", "screenshot"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -378,20 +328,12 @@ impl HubModulesConfig {
                 lazy: true,
             },
         );
+        // uc.media：媒体模块（B 站/抖音）三工具。工具名过滤只是粗粒度只读闸；真正的成员×平台权限由 console-media 裁决。
         builtins.insert(
-            MOD_BILI.to_string(),
+            MOD_MEDIA.to_string(),
             BuiltinModuleConfig {
                 enabled: false,
-                enabled_tools: BILI_ALL_TOOLS.iter().map(|s| s.to_string()).collect(),
-                read_only: true,
-                lazy: true,
-            },
-        );
-        builtins.insert(
-            MOD_DOUYIN.to_string(),
-            BuiltinModuleConfig {
-                enabled: false,
-                enabled_tools: DOUYIN_ALL_TOOLS.iter().map(|s| s.to_string()).collect(),
+                enabled_tools: MEDIA_ALL_TOOLS.iter().map(|s| s.to_string()).collect(),
                 read_only: true,
                 lazy: true,
             },
@@ -472,8 +414,7 @@ impl HubModulesConfig {
             MOD_MEMORY,
             MOD_OFFICE,
             MOD_GIT,
-            MOD_BILI,
-            MOD_DOUYIN,
+            MOD_MEDIA,
             MOD_GARDEN,
         ];
         for &mod_id in candidates {
@@ -489,7 +430,7 @@ impl HubModulesConfig {
         None
     }
 
-    /// Check read-only op enforcement for `git_call`, `bili_call`, `douyin_call`.
+    /// Check read-only op enforcement for `git_call` / `media_call` / `browser_control`.
     pub fn check_builtin_op_allowed(&self, module_id: &str, op: &str) -> Result<(), String> {
         let Some(cfg) = self.builtins.get(module_id) else {
             return Err(format!("未知内置模块：{module_id}"));
@@ -499,8 +440,7 @@ impl HubModulesConfig {
         }
         let allowed = match module_id {
             MOD_GIT => GIT_READ_ONLY_OPS,
-            MOD_BILI => BILI_READ_ONLY_OPS,
-            MOD_DOUYIN => DOUYIN_READ_ONLY_OPS,
+            MOD_MEDIA => MEDIA_READ_ONLY_OPS,
             _ => return Ok(()),
         };
         if allowed.contains(&op) {
@@ -521,8 +461,7 @@ pub fn is_known_builtin_module(id: &str) -> bool {
             | MOD_OFFICE
             | MOD_MAINT
             | MOD_GIT
-            | MOD_BILI
-            | MOD_DOUYIN
+            | MOD_MEDIA
             | MOD_GARDEN
     )
 }
@@ -534,8 +473,7 @@ pub fn builtin_module_display_name(id: &str) -> &'static str {
         MOD_OFFICE => "办公室",
         MOD_MAINT => "记忆维护（专用）",
         MOD_GIT => "Git 仓库",
-        MOD_BILI => "B 站",
-        MOD_DOUYIN => "抖音",
+        MOD_MEDIA => "媒体账号（B 站/抖音）",
         MOD_GARDEN => "场景扩展",
         _ => "内置模块",
     }
@@ -595,8 +533,7 @@ pub fn builtin_all_tools(id: &str) -> &'static [&'static str] {
         MOD_OFFICE => OFFICE_ALL_TOOLS,
         MOD_MAINT => MAINT_ALL_TOOLS,
         MOD_GIT => GIT_ALL_TOOLS,
-        MOD_BILI => BILI_ALL_TOOLS,
-        MOD_DOUYIN => DOUYIN_ALL_TOOLS,
+        MOD_MEDIA => MEDIA_ALL_TOOLS,
         MOD_GARDEN => GARDEN_ALL_TOOLS,
         _ => &[],
     }
@@ -661,10 +598,9 @@ fn tool_brief_summary(name: &str) -> &'static str {
         "maint_static_merge" => "同范围原子合并静态记忆",
         "git_ops" => "查看 Git 支持的操作表",
         "git_call" => "执行 Git 查询或提交推送",
-        "bili_ops" => "查看 B 站支持的操作表",
-        "bili_call" => "执行 B 站查询或互动",
-        "douyin_ops" => "查看抖音支持的操作表",
-        "douyin_call" => "执行抖音查询或互动",
+        "media_ops" => "查询媒体模块在某平台的能力与限制",
+        "media_call" => "调用媒体模块只读业务操作",
+        "browser_control" => "媒体实例受限页面控制",
         "garden_read" => "读取场景状态",
         "garden_write" => "执行场景动作",
         "garden_presence" => "进入或离开场景",
@@ -691,8 +627,8 @@ fn is_high_risk_builtin_tool(name: &str) -> bool {
             | "maint_static_reclassify"
             | "maint_static_merge"
             | "git_call"
-            | "bili_call"
-            | "douyin_call"
+            | "media_call"
+            | "browser_control"
     )
 }
 
@@ -741,18 +677,10 @@ pub fn builtin_module_catalog(_data_root: &Path) -> Vec<BuiltinModuleMeta> {
             true,
         ),
         (
-            MOD_BILI,
-            "B 站",
-            BILI_ALL_TOOLS,
-            BILI_ALL_TOOLS,
-            false,
-            true,
-        ),
-        (
-            MOD_DOUYIN,
-            "抖音",
-            DOUYIN_ALL_TOOLS,
-            DOUYIN_ALL_TOOLS,
+            MOD_MEDIA,
+            "媒体账号（B 站/抖音）",
+            MEDIA_ALL_TOOLS,
+            MEDIA_ALL_TOOLS,
             false,
             true,
         ),
@@ -2237,8 +2165,7 @@ mod tests {
             MOD_OFFICE,
             MOD_MAINT,
             MOD_GIT,
-            MOD_BILI,
-            MOD_DOUYIN,
+            MOD_MEDIA,
         ] {
             for &tool_name in builtin_all_tools(mod_id) {
                 let def = resolve_builtin_tool_def("gemini", tmp.path(), tool_name, &garden);

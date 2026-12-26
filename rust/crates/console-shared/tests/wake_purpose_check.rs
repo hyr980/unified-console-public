@@ -476,3 +476,84 @@ async fn codex_with_wake_queue_db_still_goes_through_plugin_and_never_double_wri
     let rows = read_queued(&qdb);
     assert_eq!(rows.len(), 1, "插件不可达时也不得回落直写队列：{rows:?}");
 }
+
+#[tokio::test]
+async fn media_needs_exact_binding_and_registered_session() {
+    use console_shared::wake::media_route;
+    let tmp = TempDir::new().unwrap();
+    let store = ControlStore::new(tmp.path());
+    let token = "stub-token";
+    let (host, hits) = spawn_fake_plugin(token.to_owned()).await;
+    let client = reqwest::Client::new();
+    let request = || WakeDelivery {
+        store: &store, target_id: "alpha", purpose: "media", session_id: Some("actual"),
+        host: &host, text: "media eventId=media:one", codex_text: None,
+        msg_id: "one", seq: None, event_id: "media:one", push_timeout_ms: 3000,
+        internal_token: token,
+    };
+    let bind = |purpose: &str, session: &str, addr| store.set_binding(
+        "alpha", purpose, session, addr, FieldPatch::Keep, None,
+    ).unwrap().unwrap();
+    bind("office", "wrong", FieldPatch::Set(host.clone()));
+    store.register_session("alpha", "wrong", None, Some(&host)).unwrap();
+    store.register_session("beta", "actual", None, Some(&host)).unwrap();
+    assert!(matches!(deliver_wake(&client, request()).await, DeliveryOutcome::Silent {..}));
+    bind("media", "actual", FieldPatch::Keep);
+    assert!(media_route(&store, "alpha").is_none());
+    assert!(hits.lock().unwrap().is_empty());
+    // A desktop listener may register its host on the agent alone.
+    store.register_session("alpha", "actual", None, None).unwrap();
+    store.upsert_agent("alpha", None, None, Some(&host), None, None, None, None).unwrap();
+    assert_eq!(media_route(&store, "alpha").unwrap().host, host);
+    store.register_session("alpha", "actual", None, Some(&host)).unwrap();
+    assert_eq!(media_route(&store, "alpha").unwrap().host, host);
+    assert!(matches!(deliver_wake(&client, request()).await, DeliveryOutcome::Woke {..}));
+    bind("media", "other", FieldPatch::Set(host.clone()));
+    assert!(matches!(deliver_wake(&client, request()).await, DeliveryOutcome::Silent {..}));
+    for h in ["https://example.invalid:1234", "127.0.0.1:3456/other", "127.0.0.1:1@example.invalid:2"] {
+        bind("media", "actual", FieldPatch::Set(h.into()));
+        assert!(media_route(&store, "alpha").is_none());
+    }
+    let list = hits.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["agentId"], "alpha");
+    assert_eq!(list[0]["sessionId"], "actual");
+    assert_eq!(list[0]["bindingVersion"], 1);
+    assert_eq!(list[0]["purpose"], "media");
+}
+
+#[tokio::test]
+async fn media_refuses_wrong_session_and_never_posts_to_legacy_path() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = TempDir::new().unwrap();
+    let store = ControlStore::new(tmp.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let legacy_hits = hits.clone();
+    let app = Router::new()
+        .route("/console/wake", post(|Json(b): Json<Value>| async move {
+            if b["eventId"] == "missing" {
+                (StatusCode::NOT_FOUND, Json(json!({})))
+            } else {
+                (StatusCode::OK, Json(json!({"ok":true,"threadId":"wrong"})))
+            }
+        }))
+        .route("/dsh-office/wake", post(move || async move {
+            legacy_hits.fetch_add(1, Ordering::SeqCst);
+            Json(json!({"ok": true}))
+        }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    store.set_binding("alpha", "media", "expected", FieldPatch::Set(host.clone()),
+        FieldPatch::Keep, None).unwrap().unwrap();
+    for event_id in ["missing", "wrong"] {
+        let outcome = deliver_wake(&reqwest::Client::new(), WakeDelivery {
+            store: &store, target_id: "alpha", purpose: "media", session_id: Some("expected"),
+            host: &host, text: "media reference", codex_text: None,
+            msg_id: "one", seq: None, event_id, push_timeout_ms: 3000,
+            internal_token: "stub-token",
+        }).await;
+        assert!(matches!(outcome, DeliveryOutcome::Silent {..}));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}

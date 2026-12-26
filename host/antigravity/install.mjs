@@ -16,8 +16,7 @@ const PROFILES = {
     consolePort: HOSTPROOF_PORTS.CONSOLE_PORT,
     officePort: HOSTPROOF_PORTS.OFFICE_PORT,
     memoryPort: HOSTPROOF_PORTS.MEM3_PORT,
-    biliPort: HOSTPROOF_PORTS.BILI_PORT,
-    douyinPort: HOSTPROOF_PORTS.DOUYIN_PORT,
+    mediaPort: HOSTPROOF_PORTS.MEDIA_PORT,
     dataRoot: join(REPO_ROOT, '.dev', 'hostproof', 'data'),
     callbackPort: 19392,
     injectBudget: 8000,
@@ -37,8 +36,7 @@ const PROFILES = {
     // ⚠️ 这两个必须显式写：`effectiveConfig` 是 `{...DEFAULTS, ...profile}`，
     //    而 DEFAULTS 里的 bili/douyin 是**hostproof** 的号（跟 consolePort 一样是联调那组）。
     //    不写就会让 prod 继承联调端口 ⇒ 装成生产却在打 19373/19374，两套都连不上。
-    biliPort: 19394,
-    douyinPort: 19396,
+    mediaPort: 19394,
     dataRoot: join(REPO_ROOT, 'data'),
     callbackPort: 19392,
     injectBudget: 8000,

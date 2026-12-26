@@ -48,7 +48,6 @@ import type {
   ItemHistoryListResponse,
   ItemHistoryRestoreResponse,
   LogEntry,
-  MediaState,
   MemberProfileMap,
   MemoryRuntimeMetrics,
   OfficeAlert,
@@ -73,7 +72,7 @@ interface TauriInvoke {
   <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
 }
 
-function getTauriInvoke(): TauriInvoke | null {
+export function getTauriInvoke(): TauriInvoke | null {
   const w = window as unknown as {
     __TAURI__?: { core?: { invoke?: TauriInvoke } };
   };
@@ -84,8 +83,8 @@ export interface InstanceConfig {
   controlPort: number;
   officePort: number;
   memoryPort: number;
-  biliPort: number;
-  douyinPort: number;
+  /** 媒体模块单一服务（console-media）端口，默认 19394 */
+  mediaPort?: number;
   /**
    * Git 板块端口（2026-12-09 新增）。
    *
@@ -298,7 +297,8 @@ export interface QuickStartStatus {
   connectedHosts: number;
   registeredAgents: string[];
   hostConnected: boolean;
-  douyinCliFound: boolean;
+  /** 媒体模块（console-media）是否在跑；可选能力 */
+  mediaReady?: boolean;
 }
 
 export async function getQuickStartStatus(): Promise<QuickStartStatus | null> {
@@ -717,8 +717,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
     control: cfg?.controlPort ?? 19395,
     office: cfg?.officePort ?? 8787,
     memory: cfg?.memoryPort ?? 19391,
-    bili: cfg?.biliPort ?? 19394,
-    douyin: cfg?.douyinPort ?? 19396,
+    media: cfg?.mediaPort ?? 19394,
     git: cfg?.gitPort ?? 19398,
   };
 
@@ -767,20 +766,12 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
         pid: rawServices.memory?.pid,
       },
       {
-        id: 'bili',
-        label: 'B站',
-        phase: mapPhase(rawServices.bili?.phase),
-        port: rawServices.bili?.port ?? ports.bili,
-        pid: rawServices.bili?.pid,
-        enabled: rawServices.bili?.enabled ?? mapPhase(rawServices.bili?.phase) === 'ready',
-      },
-      {
-        id: 'douyin',
-        label: '抖音',
-        phase: mapPhase(rawServices.douyin?.phase),
-        port: rawServices.douyin?.port ?? ports.douyin,
-        pid: rawServices.douyin?.pid,
-        enabled: rawServices.douyin?.enabled ?? mapPhase(rawServices.douyin?.phase) === 'ready',
+        id: 'media',
+        label: '媒体账号',
+        phase: mapPhase(rawServices.media?.phase),
+        port: rawServices.media?.port ?? ports.media,
+        pid: rawServices.media?.pid,
+        enabled: rawServices.media?.enabled ?? mapPhase(rawServices.media?.phase) === 'ready',
       },
       {
         id: 'git',
@@ -817,8 +808,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
       { id: 'control', label: '控制面', phase: 'stopped', port: ports.control },
       { id: 'office', label: '办公室', phase: 'stopped', port: ports.office },
       { id: 'memory', label: '记忆库', phase: 'stopped', port: ports.memory },
-      { id: 'bili', label: 'B站', phase: 'stopped', port: ports.bili },
-      { id: 'douyin', label: '抖音', phase: 'stopped', port: ports.douyin },
+      { id: 'media', label: '媒体账号', phase: 'stopped', port: ports.media },
       { id: 'git', label: 'Git', phase: 'stopped', port: ports.git },
     ],
   };
@@ -838,16 +828,6 @@ export async function ensureDesktopServices(): Promise<{ ok: boolean; error?: st
   } catch (e) {
     return { ok: false, error: String(e) };
   }
-}
-
-export async function setMediaService(service: 'bili' | 'douyin', enabled: boolean): Promise<{ ok: boolean; error?: string }> {
-  const res = await requestBackend<{ error?: string }>('control', '/media/service', {
-    method: 'POST',
-    body: { service, enabled },
-    withInternalToken: true,
-    timeoutMs: 15000,
-  });
-  return { ok: res.ok, error: res.data?.error ?? res.error ?? undefined };
 }
 
 export async function stopAllServices(): Promise<{ ok: boolean; error?: string }> {
@@ -919,7 +899,7 @@ export async function fetchControlLogs(
   }
 
   const normalizeSvc = (s?: string): ServiceId => {
-    if (s === 'office' || s === 'memory' || s === 'bili' || s === 'douyin' || s === 'git' || s === 'control') return s;
+    if (s === 'office' || s === 'memory' || s === 'media' || s === 'git' || s === 'control') return s;
     if (s === 'vr-garden' || s === 'extensions' || s === 'garden') return 'vr-garden';
     return 'control';
   };
@@ -2556,120 +2536,170 @@ export async function saveMemoryLifecycleConfig(
   };
 }
 
-// ── Media (Bili + Douyin) API ────────────────────────────────────────────────
+// ── Media (console-media 统一服务，P1) ─────────────────────────────────────────
+// 桌面端 UI 通过 Tauri 后端转发到 console-media（内部凭条由桌面端补）；所有写操作都走后端裁决。
 
-export async function fetchMediaState(): Promise<{ live: boolean; media: Partial<MediaState> }> {
-  const [biliStat, biliCfg, dyStat, dyCfg] = await Promise.all([
-    requestBackend<{
-      ok?: boolean;
-      loggedIn?: boolean;
-      credential?: { loggedIn?: boolean; nick?: string; uid?: string };
-      watch?: { watching?: boolean };
-    }>('bili', '/api/status', { timeoutMs: 2500 }),
-    requestBackend<{
-      ok?: boolean;
-      config?: Record<string, boolean>;
-      switches?: Record<string, { label?: string; what?: string }>;
-    }>('bili', '/api/config', { timeoutMs: 2500 }),
-    requestBackend<{
-      ok?: boolean;
-      config?: { switches?: Record<string, boolean> };
-    }>('douyin', '/api/status', { timeoutMs: 2500 }),
-    requestBackend<{
-      ok?: boolean;
-      config?: { switches?: Record<string, boolean> };
-    }>('douyin', '/api/config', { timeoutMs: 2500 }),
-  ]);
-
-  if (!biliStat.ok && !biliCfg.ok && !dyStat.ok && !dyCfg.ok) {
-    return { live: false, media: {} };
-  }
-
-  const out: Partial<MediaState> = {};
-  if (biliStat.ok || biliCfg.ok) {
-    // ⚠️ 2026-12-09 修：直接读后端六个顶层键，不再猜字段名。
-    // `/api/config` 的 `config` 才是开关值（enabled/recommend/search/watch/im/login）；
-    // 同一响应里的 `switches` 是 switches_meta() 的**说明文字**（label/what），不是布尔值。
-    // 原先把 `switches` 当开关读、靠 sw.im ?? sw.dmWatch ?? config.dmWatch 一串兜底凑值，
-    // 写的时候又发 {switches:{dmWatch,subtitle,write}} ⇒ 后端认不出，一直存不进去。
-    const cfg = biliCfg.data?.config ?? (biliStat.data as { config?: Record<string, boolean> } | null)?.config ?? {};
-    const loggedIn = Boolean(biliStat.data?.credential?.loggedIn ?? biliStat.data?.loggedIn);
-    out.bili = {
-      loggedIn,
-      nick: biliStat.data?.credential?.nick ?? (loggedIn ? 'B站已登录' : ''),
-      uid: biliStat.data?.credential?.uid ?? '',
-      // 后端默认全开（settings.rs Default），所以缺键按 true 兜底
-      enabled: cfg.enabled !== false,
-      recommend: cfg.recommend !== false,
-      search: cfg.search !== false,
-      watch: cfg.watch !== false,
-      im: cfg.im !== false,
-      login: cfg.login !== false,
-    };
-  }
-  if (dyStat.ok || dyCfg.ok) {
-    const sw = dyCfg.data?.config?.switches ?? dyStat.data?.config?.switches ?? {};
-    out.douyin = {
-      isolatedEnabled: true,
-      authorized: false,
-      nick: '',
-      switches: {
-        enabled: sw.enabled !== false,
-        login: sw.login !== false,
-        read: sw.read !== false,
-        write: Boolean(sw.write),
-        avatar: Boolean(sw.avatar),
-      },
-    };
-  }
-
-  return { live: true, media: out };
+export interface MediaPlatformConfig {
+  enabled: boolean;
+  paused: boolean;
+  dutyMember: string | null;
+  members: Record<string, Partial<Record<MediaPermissionPoint, MediaPolicy>>>;
 }
 
-export async function saveBiliConfig(patch: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
-  const res = await requestBackend<{ ok?: boolean; error?: string }>('bili', '/api/config', {
-    method: 'POST',
-    body: patch,
-    withInternalToken: true,
-  });
-  return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
-}
+export type MediaPolicy = 'deny' | 'ask' | 'allow';
+export type MediaPermissionPoint = 'public_browse' | 'private_content' | 'page_control' | 'interact' | 'send_message' | 'publish' | 'delete' | 'consume';
 
-export async function startBiliQrLogin(): Promise<{
+export interface MediaConfigResponse {
   ok: boolean;
-  url?: string;
-  qrDataUrl?: string;
-  qrcodeKey?: string;
+  version: number;
+  platforms: Record<'bili' | 'douyin', MediaPlatformConfig>;
+  duties?: Record<'bili' | 'douyin', { member: string | null; configured?: string; reason: string | null }>;
+  approvals?: Array<{ id: string; member: string; platform: string; action: string; summary: string; status: string; createdAt: number }>;
+  instances?: Record<string, { alive: boolean; operator: string; leaseVersion: number; pageEpoch: number; account: string | null; accountConfirmed: boolean; zone: string; url: string }>;
+  desktopRegistered?: boolean;
   error?: string;
-}> {
-  const res = await requestBackend<{
-    ok?: boolean;
-    url?: string;
-    qrDataUrl?: string;
-    qrcode_key?: string;
-    qrcodeKey?: string;
-    error?: string;
-  }>('bili', '/api/login/qr', { method: 'POST', body: {} });
-  return {
-    ok: res.ok && res.data?.ok !== false,
-    url: res.data?.url,
-    qrDataUrl: res.data?.qrDataUrl,
-    qrcodeKey: res.data?.qrcodeKey ?? res.data?.qrcode_key,
-    error: res.data?.error ?? res.error ?? undefined,
-  };
 }
 
-export async function saveDouyinConfig(
-  switches: MediaState['douyin']['switches'],
-): Promise<{ ok: boolean; error?: string }> {
-  const res = await requestBackend<{ ok?: boolean; error?: string }>('douyin', '/api/config', {
-    method: 'POST',
-    body: { switches },
-    withInternalToken: true,
-  });
+export async function fetchMediaConfig(): Promise<MediaConfigResponse | null> {
+  const res = await requestBackend<MediaConfigResponse>('media', '/api/config', { timeoutMs: 6000 });
+  if (!res.ok || !res.data) return null;
+  return res.data;
+}
+
+export async function saveMediaConfig(patch: { platforms: Record<string, Record<string, unknown>> }): Promise<MediaConfigResponse> {
+  const res = await requestBackend<MediaConfigResponse>('media', '/api/config', { method: 'POST', body: patch, withInternalToken: true, timeoutMs: 15000 });
+  return res.data ?? { ok: false, version: 0, platforms: {} as never, error: res.error ?? '保存失败' };
+}
+
+/** 在实例当前页面内只读探测登录账号（由用户点「确认当前账号」前触发；不经成员权限）。 */
+export async function probeMediaAccount(platform: 'bili' | 'douyin'): Promise<{ ok: boolean; accountId?: string; name?: string; code?: string; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; accountId?: string; name?: string; code?: string; missing_reason?: string; error?: string }>('media', '/api/instance/probe_account', { method: 'POST', body: { platform }, withInternalToken: true, timeoutMs: 20000 });
+  return { ok: res.ok && res.data?.ok === true, accountId: res.data?.accountId, name: res.data?.name, code: res.data?.code, error: res.data?.missing_reason ?? res.data?.error ?? res.error ?? undefined };
+}
+
+export async function mediaInstanceAction(platform: 'bili' | 'douyin', action: 'start' | 'stop' | 'takeover' | 'give_back' | 'confirm_account'): Promise<{ ok: boolean; error?: string; code?: string }> {
+  const res = await requestBackend<{ ok?: boolean; error?: string; missing_reason?: string; code?: string }>('media', `/api/instance/${action}`, { method: 'POST', body: { platform }, withInternalToken: true, timeoutMs: 15000 });
+  return { ok: res.ok && res.data?.ok !== false, error: res.data?.missing_reason ?? res.data?.error ?? res.error ?? undefined, code: res.data?.code };
+}
+
+export async function decideMediaApproval(id: string, allow: boolean): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; error?: string }>('media', '/api/approval/decide', { method: 'POST', body: { id, allow }, withInternalToken: true, timeoutMs: 8000 });
   return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
 }
 
+// ── P2/P3/P4（仅引擎/登记表：合成事件与合成素材；真实站点适配器未接入）──────────────────
+
+export interface P2PlatformConfig {
+  watch: { dm: boolean; comments: boolean; mentions: boolean };
+  whitelist: Record<string, { notify?: boolean; relay?: boolean; reply?: boolean }>;
+  blacklist: string[];
+  commentRules: { works: string[]; triggers: string[]; maxPerHour: number; cooldownSec: number };
+  replyLimits: { perContactMax: number; windowSec: number; cooldownSec: number };
+  backupDuty: string | null;
+  /** 可被点名转交的 UC 成员 id（成员身份域，与外部发件人白名单无关） */
+  relayTargets: string[];
+  mergeWindowMs: number;
+}
+
+export interface P2View {
+  ok: boolean;
+  phase?: string;
+  source?: string;
+  platforms?: Record<'bili' | 'douyin', P2PlatformConfig>;
+  duties?: Record<'bili' | 'douyin', { duty: { member: string | null; configured?: string; reason?: string | null }; backupDuty: string | null }>;
+  tasks?: Array<Record<string, unknown>>;
+}
+
+export async function fetchP2Config(): Promise<P2View | null> {
+  const res = await requestBackend<P2View>('media', '/api/p2/config', { timeoutMs: 6000 });
+  return res.ok && res.data?.ok ? res.data : null;
+}
+
+export async function saveP2Config(platform: 'bili' | 'douyin', patch: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; error?: string; code?: string }>('media', '/api/p2/config', { method: 'POST', body: { platform, patch }, withInternalToken: true, timeoutMs: 8000 });
+  return { ok: res.ok && res.data?.ok === true, error: res.data?.error ?? res.data?.code ?? res.error ?? undefined };
+}
+
+export interface P3MaterialT {
+  platform: 'bili' | 'douyin'; contentId: string; title?: string; restricted?: boolean;
+  subtitles?: Array<{ from: number; to: number; text: string }> | null;
+  frames?: Array<{ at: number; label: string }>;
+  transcript?: Array<{ from: number; to: number; text: string }> | null;
+}
+
+/** 仅演示/联验：登记一份合成素材到 console-media 内存（真实站点素材适配器未接入）。 */
+export async function putP3Material(m: P3MaterialT): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; error?: string }>('media', '/api/p3/material', { method: 'POST', body: m, withInternalToken: true, timeoutMs: 6000 });
+  return { ok: res.ok && res.data?.ok === true, error: res.data?.error ?? res.error ?? undefined };
+}
+
+export async function p3Call(path: 'recognize' | 'subtitles' | 'frame' | 'transcript', body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await requestBackend<Record<string, unknown>>('media', '/api/p3/' + path, { method: 'POST', body, timeoutMs: 8000 });
+  return res.data ?? { ok: false, code: 'backend-unreachable', error: res.error ?? '媒体服务不可达' };
+}
+
+/** 管理页只读试用：以选定成员身份经 media_call 走一次已实测的只读查询（仍受成员权限/账号确认/实例在线约束）。 */
+export async function mediaReadonlyTrial(memberId: string, platform: 'bili' | 'douyin', op: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const res = await requestBackend<Record<string, unknown>>('media', '/api/media_call', {
+    method: 'POST', body: { platform, op, args }, headers: { 'x-console-member': memberId }, withInternalToken: true, timeoutMs: 30000,
+  });
+  return res.data ?? { ok: false, code: 'backend-unreachable', missing_reason: res.error ?? '媒体服务不可达' };
+}
+
+export interface P4Item { platform: string; id: string; permissionPoint: string; policy: string; scope: string; failureCode: string; verification: string; verifiedOnRealSite: boolean; available: boolean; unavailableReasons: string[]; note?: string; syntheticReady?: boolean; }
+
+export async function fetchP4Catalog(platform: 'bili' | 'douyin'): Promise<P4Item[] | null> {
+  // 管理页只持内部凭条、没有成员身份：只读取元数据（policy=deny / available=false）；实际调用仍须认证成员。
+  const res = await requestBackend<{ ok?: boolean; items?: P4Item[]; metaOnly?: boolean }>('media', '/api/p4/catalog', { method: 'POST', body: { platform }, withInternalToken: true, timeoutMs: 6000 });
+  return res.ok && res.data?.ok ? (res.data.items ?? []) : null;
+}
+
+export async function fetchMediaAudit(limit = 80): Promise<Array<Record<string, unknown>>> {
+  const res = await requestBackend<{ ok?: boolean; items?: Array<Record<string, unknown>> }>('media', `/api/audit?limit=${limit}`, { timeoutMs: 6000 });
+  return res.ok && res.data?.ok ? (res.data.items ?? []) : [];
+}
+
+/** 桌面端媒体实例状态（Tauri 侧，不经过 console-media） */
+export async function invokeMediaStatus(): Promise<Record<string, unknown> | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try { return await invoke<Record<string, unknown>>('media_status'); } catch { return null; }
+}
+
+export async function invokeMediaEnsure(platform: 'bili' | 'douyin'): Promise<{ ok: boolean; error?: string }> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return { ok: false, error: '桌面端不可用' };
+  try { await invoke('media_ensure', { platform }); return { ok: true }; } catch (e) { return { ok: false, error: String(e) }; }
+}
+
+export async function invokeMediaDestroy(platform: 'bili' | 'douyin'): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) { try { await invoke('media_destroy', { platform }); } catch { /* ignore */ } }
+}
+
+export async function invokeMediaSetBounds(platform: 'bili' | 'douyin', visible: boolean, x: number, y: number, width: number, height: number): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) { try { await invoke('media_set_bounds', { platform, visible, x, y, width, height }); } catch { /* ignore */ } }
+}
+
+export async function invokeMediaMute(platform: 'bili' | 'douyin', muted: boolean): Promise<{ ok: boolean; error?: string }> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return { ok: false, error: '桌面端不可用' };
+  try { await invoke('media_set_muted', { platform, muted }); return { ok: true }; } catch (e) { return { ok: false, error: String(e) }; }
+}
+
+/** 导航媒体实例到允许的平台页面（仅两平台首页/本人页；用于账号确认前打开正确的页面）。 */
+export async function invokeMediaNavigate(platform: 'bili' | 'douyin', url: string): Promise<{ ok: boolean; error?: string }> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return { ok: false, error: '桌面端不可用' };
+  try { await invoke('media_navigate', { platform, url }); return { ok: true }; } catch (e) { return { ok: false, error: String(e) }; }
+}
+
+/** 通知桌面端刷新注册到 console-media 的信息（通道地址/令牌只走 Tauri 内部，不暴露给页面）。 */
+export async function registerMediaBridge(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (invoke) { try { await invoke('media_register_bridge'); } catch { /* ignore */ } }
+}
 // ── Git 板块（2026-12-09，第一版只读）──────────────────────────────────────
 //
 // ⚠️ Git 板块默认不启动（CONSOLE_ENABLE_GIT=1 才启），所以每个调用都要处理
@@ -3916,34 +3946,6 @@ export async function forkGitHubRepo(
   return { ok: true, output: res.data?.output };
 }
 
-export async function startDouyinQrAuth(): Promise<{ ok: boolean; qrDataUrl?: string; error?: string }> {
-  const begin = await requestBackend<{ ok?: boolean; error?: string }>('douyin', '/api/auth/login/begin', {
-    method: 'POST',
-    body: {},
-    timeoutMs: 15000,
-  });
-  if (!begin.ok) {
-    return { ok: false, error: begin.data?.error ?? begin.error ?? '发起抖音授权失败' };
-  }
-  const qr = await requestBackend<{ dataUrl?: string }>('douyin', '/api/qr', {
-    method: 'GET',
-    binaryBase64: true,
-  });
-  return { ok: qr.ok, qrDataUrl: qr.data?.dataUrl, error: qr.error ?? undefined };
-}
-
-export async function runDouyinDoctor(): Promise<{ ok: boolean; summary: string }> {
-  const res = await requestBackend<{ ok?: boolean; error?: string; data?: unknown; stdout?: string }>(
-    'douyin',
-    '/api/doctor',
-    { method: 'POST', body: {}, timeoutMs: 15000 },
-  );
-  if (!res.ok) {
-    return { ok: false, summary: res.data?.error ?? res.error ?? '抖音服务未启动或 CLI 不可用' };
-  }
-  return { ok: true, summary: 'douyin-open-cli 自检通过' };
-}
-
 // ── Fallback / Initial Preview Data (used only when backend is offline) ──────
 
 export const INITIAL_MEMBERS: OfficeMember[] = [
@@ -4112,33 +4114,6 @@ export const INITIAL_POOL_ITEMS: PoolMemoryItem[] = [
 
 export const INITIAL_HANDOVER_ITEMS: HandoverItem[] = [];
 
-export const INITIAL_MEDIA: MediaState = {
-  bili: {
-    loggedIn: false,
-    nick: '',
-    uid: '',
-    // ⚠️ 2026-12-09：对齐后端六个顶层键（settings.rs Default 全开）
-    enabled: true,
-    recommend: true,
-    search: true,
-    watch: true,
-    im: true,
-    login: true,
-  },
-  douyin: {
-    isolatedEnabled: false,
-    authorized: false,
-    nick: '',
-    switches: {
-      enabled: true,
-      login: true,
-      read: true,
-      write: false,
-      avatar: false,
-    },
-  },
-};
-
 export const INITIAL_LOGS: LogEntry[] = [
   { seq: 1, ts: '20:00:00', service: 'control', level: 'INFO', message: 'UC 桌面端已就绪，正在探测本地控制面服务…' },
 ];
@@ -4254,8 +4229,7 @@ export const INITIAL_SETTINGS: AppSettings = {
     control: 19395,
     office: 8787,
     memory: 19391,
-    bili: 19394,
-    douyin: 19396,
+    media: 19394,
   },
   mcpAliveMin: 15,
   dataRoot: 'local/data',

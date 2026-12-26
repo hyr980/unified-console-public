@@ -17,7 +17,7 @@
 use crate::hub_modules::{
     builtin_module_catalog, builtin_module_display_name, hub_tools_def, resolve_builtin_tool_def,
     validate_hub_modules, CustomModuleConfig, ExternalModuleManager, HubModulesConfig,
-    HUB_TOOLS_NAME, MOD_BILI, MOD_CONSOLE, MOD_DOUYIN, MOD_GARDEN, MOD_GIT, MOD_MAINT, MOD_MEMORY,
+    HUB_TOOLS_NAME, MOD_CONSOLE, MOD_GARDEN, MOD_GIT, MOD_MAINT, MOD_MEDIA, MOD_MEMORY,
     MOD_OFFICE,
 };
 use crate::server::{McpProfile, McpServer};
@@ -676,6 +676,12 @@ pub struct AuthContext {
     pub allow_maint: bool,
     /// Optional per-client/per-token module allowlist (`None` = all enabled non-maint modules).
     pub allowed_modules: Option<HashSet<String>>,
+    /// 图片透传兼容层：本凭据的可信主体标识（bearer:<id> / oauth:<client>）；仅当本地可信配置
+    /// （remote-mcp/image-passthrough.json）把它列入白名单且总开关打开时，截图结果才附图片。
+    /// 默认为空 = 不属于任何获授权主体。绝不由请求参数决定。
+    pub passthrough_principal: Option<String>,
+    /// 该主体在截图记录里对应的 UC 成员 id（远程为网关配置的 standard 成员；没有则不能取图）。
+    pub passthrough_member: Option<String>,
 }
 
 impl AuthContext {
@@ -685,6 +691,8 @@ impl AuthContext {
             allow_standard: true,
             allow_maint: false,
             allowed_modules: None,
+            passthrough_principal: None,
+            passthrough_member: None,
         }
     }
 
@@ -722,6 +730,8 @@ impl AuthContext {
             } else {
                 Some(cleaned)
             },
+            passthrough_principal: None,
+            passthrough_member: None,
         }
     }
 
@@ -1344,10 +1354,20 @@ impl RemoteGatewayState {
         let hash = sha256_hex(token.as_bytes());
         let now = now_ms();
 
+        let std_member = || {
+            let c = self.config();
+            c.standard_agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+                .or_else(|| { let id = self.standard_agent_id().to_string(); if id.is_empty() || id == "remote" { None } else { Some(id) } })
+        };
+        // 远程会话标识（仅用于截图记录绑定；来自请求头 x-uc-session，缺失记 remote）
+        let _ = &std_member;
         {
             let eph = self.ephemeral_bearers.lock().unwrap();
             if let Some(entry) = eph.iter().find(|e| constant_time_eq(&e.token_hash, &hash)) {
-                return Some(AuthContext::from_scopes("ephemeral", &entry.scopes));
+                let mut c = AuthContext::from_scopes("ephemeral", &entry.scopes);
+                c.passthrough_principal = Some("bearer:ephemeral".to_string());
+                c.passthrough_member = std_member();
+                return Some(c);
             }
         }
 
@@ -1362,11 +1382,14 @@ impl RemoteGatewayState {
             } else {
                 entry.scopes.clone()
             };
-            return Some(AuthContext::from_scopes_and_modules(
+            let mut c = AuthContext::from_scopes_and_modules(
                 format!("bearer:{}", entry.id),
                 &scopes,
                 &entry.allowed_modules,
-            ));
+            );
+            c.passthrough_principal = Some(format!("bearer:{}", entry.id));
+            c.passthrough_member = std_member();
+            return Some(c);
         }
 
         if let Some(tok) = store.access_tokens.iter().find(|t| {
@@ -1379,11 +1402,14 @@ impl RemoteGatewayState {
             else {
                 return None;
             };
-            return Some(AuthContext::from_scopes_and_modules(
+            let mut c = AuthContext::from_scopes_and_modules(
                 format!("oauth:{}", tok.client_id),
                 &[tok.scope.clone()],
                 client.allowed_modules.as_slice(),
-            ));
+            );
+            c.passthrough_principal = Some(format!("oauth:{}", tok.client_id));
+            c.passthrough_member = std_member();
+            return Some(c);
         }
 
         None
@@ -1462,8 +1488,7 @@ impl RemoteGatewayState {
                 MOD_MEMORY,
                 MOD_OFFICE,
                 MOD_GIT,
-                MOD_BILI,
-                MOD_DOUYIN,
+                MOD_MEDIA,
                 MOD_GARDEN,
             ];
             for &mod_id in builtin_order {
@@ -1644,9 +1669,12 @@ impl RemoteGatewayState {
                             }
                         }));
                     }
-                } else if matches!(name, "git_call" | "bili_call" | "douyin_call") {
+                } else if matches!(name, "git_call" | "media_call" | "browser_control") {
+                    // 远程网关的只读粗闸：取 op（media_call）或 action（browser_control）对照模块只读表；
+                    // 真正的成员×平台权限仍由 console-media 依据被认证成员身份裁决（网关不绕过）。
                     let op = rpc_msg["params"]["arguments"]
                         .get("op")
+                        .or_else(|| rpc_msg["params"]["arguments"].get("action"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
@@ -1661,7 +1689,13 @@ impl RemoteGatewayState {
                         }));
                     }
                 }
-                return self.standard_server.handle_rpc(&rpc_msg).await;
+                let out = self.standard_server.handle_rpc(&rpc_msg).await;
+                if name == "browser_control" || (name == "media_call" && rpc_msg["params"]["arguments"]["op"]=="current_frame") {
+                    // 图片透传兼容层（仅网关内）：标准工具已按本地进程身份返回原结果；
+                    // 这里再按**本次请求的认证上下文**决定是否附图片（未授权 → 原样返回，字节级不变）。
+                    return self.apply_standard_screenshot_policy(auth, &rpc_msg, out).await;
+                }
+                return out;
             }
 
             let args_val = rpc_msg["params"]["arguments"].clone();
@@ -1671,6 +1705,9 @@ impl RemoteGatewayState {
                 .await
             {
                 Ok(Some(res)) => {
+                    // 图片透传兼容层：外部模块（含 hub_tools 折叠的本机桌面控制模块）只回元数据/标准图片块时，
+                    // 仅对本地可信配置授权、且由认证上下文确定的主体处理；未授权/开关关 → 原样转发（零额外编码）。
+                    let res = self.apply_external_image_policy(auth, name, res).await;
                     return Some(json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -1857,6 +1894,102 @@ impl RemoteGatewayState {
     }
 
     /// Backwards-compatible RPC entry (least privilege: standard scope only, never grants maint).
+    // ── 图片透传兼容层（网关内；本地可信配置 + 已认证主体；默认关）──────────────────────────
+    fn image_policy_for_gateway(&self) -> crate::image_passthrough::ImagePassthroughPolicy {
+        crate::image_passthrough::load_policy(&self.data_root)
+    }
+
+    /// 远程会话标识（仅用于截图记录绑定；取自 JSON-RPC 元数据，不用于身份判断）。
+    fn image_session_for(&self, rpc_msg: &Value) -> String {
+        rpc_msg["params"]["_meta"]["session"].as_str().or_else(|| rpc_msg["params"]["arguments"]["_session"].as_str())
+            .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| "remote".to_string())
+    }
+
+    async fn gateway_fetch_shot(&self, member: &str, sid: &str) -> Value {
+        // 远程成员取图：优先走环境变量覆盖的 base；否则按本地 verified 媒体端口。
+        // 身份头用**签发给同一成员**的调试/成员标识（远程主体 -> 成员映射由本地可信配置给出，取不到则用标准成员）。
+        let srv = &self.standard_server;
+        let mut hdrs: Vec<(&'static str, String)> = vec![("x-console-member", member.to_string())];
+        let tok = console_shared::env::read_internal_token(&self.data_root);
+        if !tok.is_empty() { hdrs.push(("x-console-internal", tok)); }
+        let base = std::env::var("CONSOLE_MEDIA_BASE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| srv.media_base());
+        match srv.http_call(&base, "/api/screenshot/fetch", "POST", Some(json!({"id": sid})), &hdrs, 8000).await {
+            Ok(v) => v,
+            Err(e) => json!({"ok": false, "code": "screenshot-fetch-failed", "missing_reason": e.message}),
+        }
+    }
+
+    /// 标准工具（browser_control 等）经网关的结果：只对「本地可信开关打开 + 本次认证主体在白名单」的请求附加图片；
+    /// 其余请求原样返回（同一 JSON，不重新编码、不加字段）。
+    async fn apply_standard_screenshot_policy(&self, auth: &AuthContext, rpc_msg: &Value, out: Option<Value>) -> Option<Value> {
+        let Some(mut resp) = out else { return None };
+        let policy = self.image_policy_for_gateway();
+        if !policy.enabled { return Some(resp); }
+        let Some(pr) = auth.passthrough_principal.as_deref() else { return Some(resp) };
+        if !policy.allows(pr) { return Some(resp); }
+        if resp.get("error").is_some() { return Some(resp); }
+        let Some(structured) = resp.pointer("/result/structuredContent").cloned() else { return Some(resp); };
+        if structured.get("action").and_then(|v| v.as_str()) != Some("screenshot") { return Some(resp); }
+        let default_text = |raw: &Value| json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(raw).unwrap_or_default()}], "structuredContent": raw});
+        if structured.get("ok").and_then(|v| v.as_bool()) != Some(true) { return Some(resp); }
+        let sid = structured.pointer("/data/screenshotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if sid.is_empty() {
+            let mut sv = structured.clone();
+            sv["imagePassthrough"] = json!({"ok": false, "code": "screenshot-id-missing", "error": "本次截图结果没有服务端签发的 screenshotId，拒绝透传"});
+            resp["result"] = default_text(&sv);
+            return Some(resp);
+        }
+        let member = auth.passthrough_member.clone().unwrap_or_else(|| self.standard_server.agent_id.clone());
+        let fetched = self.gateway_fetch_shot(&member, &sid).await;
+        let mut value = default_text(&structured);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("_meta".into(), json!({"ucSession": self.image_session_for(rpc_msg)}));
+        }
+        let enriched = crate::image_passthrough::enrich_screenshot_result(&policy, pr, &member, value, async { Ok(fetched) }).await;
+        if let Some(obj) = resp.get_mut("result").and_then(|r| r.as_object_mut()) {
+            *obj = enriched.as_object().cloned().unwrap_or_default();
+        }
+        Some(resp)
+    }
+
+    /// 外部模块结果（含 hub_tools 折叠模块与直接 tools/call）：只对获授权主体按策略处理。
+    async fn apply_external_image_policy(&self, auth: &AuthContext, tool_name: &str, res: Value) -> Value {
+        let policy = self.image_policy_for_gateway();
+        if !policy.enabled { return res; }
+        let Some(pr) = auth.passthrough_principal.as_deref() else { return res; };
+        if !policy.allows(pr) { return res; }
+        let normalized = crate::image_passthrough::normalize_external_image_result(&policy, pr, res.clone());
+        let had_image_block = res.get("content").and_then(|c| c.as_array()).map(|a| a.iter().any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))).unwrap_or(false);
+        if had_image_block { return normalized; }
+        // 没有标准图片块：看是否是「只有元数据」的截图类结果（不按模块名判断；不读路径）
+        let looks_meta = {
+            let s = res.get("structuredContent").unwrap_or(&res);
+            let has = |k: &str| s.get(k).map(|v| !v.is_null()).unwrap_or(false);
+            has("attachmentId") || (has("path") && (has("width") || has("height"))) || (has("screenshotPath"))
+        };
+        if looks_meta {
+            let mut out = res.clone();
+            let note = json!({"ok": false, "code": "image-unavailable-metadata-only",
+                "error": format!("外部工具 {tool_name} 的本次回包只含截图元数据（附件 ID/路径/宽高），没有标准 MCP image 内容块，因此未透传图片。只有把图像对象本身传给 inspect(...)（或由提供方等价地输出内联图片块）才会出图；序列化图像对象或只输出其字段不保证出图。UC 不会凭模块名、路径或自报 ID 读取文件；如需兼容请接入可信附件解析器后再试。" ),
+                "tool": tool_name});
+            if let Some(o) = out.as_object_mut() { o.insert("imagePassthrough".into(), note.clone()); }
+            if let Some(arr) = out.get_mut("content").and_then(|c| c.as_array_mut()) {
+                for b in arr.iter_mut() {
+                    if b.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(txt) = b.get("text").and_then(|v| v.as_str()) {
+                            if let Ok(mut parsed) = serde_json::from_str::<Value>(txt) {
+                                parsed["imagePassthrough"] = note.clone();
+                                b["text"] = json!(serde_json::to_string_pretty(&parsed).unwrap_or_default());
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        normalized
+    }
+
     pub async fn handle_rpc_msg(&self, msg: &Value) -> Option<Value> {
         self.handle_rpc_msg_for(msg, &AuthContext::standard_only("direct"))
             .await

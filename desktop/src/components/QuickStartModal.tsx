@@ -23,7 +23,7 @@ interface QuickStartModalProps {
   onNotify: (msg: string) => void;
 }
 
-type StepId = 0 | 1 | 2;
+type StepId = 0 | 1;
 
 export function QuickStartModal({
   open,
@@ -54,9 +54,7 @@ export function QuickStartModal({
         const nowDone =
           step === 0
             ? Boolean(res?.modelReady && res?.onnxRuntimePath)
-            : step === 1
-              ? Boolean(res?.mcpBinExists && res?.hostConnected)
-              : Boolean(res?.douyinCliFound);
+            : Boolean(res?.mcpBinExists && res?.hostConnected);
         if (nowDone) {
           setUnlockKey((k) => k + 1);
           onNotify('检测通过');
@@ -99,10 +97,8 @@ export function QuickStartModal({
 
   const step1Done = Boolean(status?.modelReady && status?.onnxRuntimePath);
   const step2Done = Boolean(status?.mcpBinExists && status?.hostConnected);
-  const step3Done = Boolean(status?.douyinCliFound);
 
-  const currentDone =
-    step === 0 ? step1Done : step === 1 ? step2Done : step3Done;
+  const currentDone = step === 0 ? step1Done : step2Done;
 
   useEffect(() => {
     if (currentDone && !prevDoneRef.current) {
@@ -144,22 +140,8 @@ export function QuickStartModal({
       `• 保存配置并重载 MCP 后，调用一次 console_status 确认已连上控制面（http://127.0.0.1:${controlPort}）。`,
     ].join('\n');
 
-    const douyinBin = status?.dataDir
-      ? `${status.dataDir.replace(/[\\/]+$/, '')}\\douyin\\bin\\douyin-open-cli.exe`
-      : null;
-    const p3 = [
-      '抖音 CLI 是可选工具。已检测到就不用重装；不用抖音可以跳过。',
-      '',
-      '• 没检测到时，把从官方渠道获取的 Windows 可执行文件 douyin-open-cli.exe 放到下面的位置：',
-      douyinBin ?? 'UC 数据目录 / douyin / bin / douyin-open-cli.exe',
-      '• 放好后点「刷新」。也可在 PowerShell 用完整路径检查版本：',
-      douyinBin ? `& '${douyinBin.replaceAll("'", "''")}' --version` : "& '抖音 CLI 的完整路径' --version",
-      '• 自定义位置可用 DOUYIN_CLI_BIN 指定绝对路径，它优先于数据目录和 PATH。旧路径失效时，先修正或清除这个变量。改过环境变量后，需要完全退出并重新启动 UC 和控制面（只点刷新不会读取新环境）。',
-      '• 抖音默认关闭。检测到文件后，到「媒体账号」手动开启「抖音 CLI」。',
-    ].join('\n');
-
-    return [p1, p2, p3] as const;
-  }, [modelsDir, mcpBinPath, controlPort, status?.dataDir]);
+    return [p1, p2] as const;
+  }, [modelsDir, mcpBinPath, controlPort]);
 
   const manualMcpJson = useMemo(
     () =>
@@ -228,11 +210,10 @@ export function QuickStartModal({
   const stepsMeta = [
     { index: 0 as StepId, short: '1 · 向量模型', title: '向量模型与推理引擎', done: step1Done },
     { index: 1 as StepId, short: '2 · 宿主接入', title: '宿主 MCP 接入', done: step2Done },
-    { index: 2 as StepId, short: '3 · 抖音 CLI', title: '抖音 CLI（可选）', done: step3Done },
   ];
 
   const activeMeta = stepsMeta[step];
-  const progressPct = ((step + 1) / 3) * 100;
+  const progressPct = ((step + 1) / 2) * 100;
 
   return (
     <div
@@ -404,9 +385,9 @@ export function QuickStartModal({
               >
                 <span className={`status-dot ${currentDone ? 'online dot-pulse' : ''}`} />
                 {currentDone
-                  ? step === 2 ? '已找到 CLI · 无需重装' : '检测成功 · 已就绪'
+                  ? '检测成功 · 已就绪'
                   : hasExplicitRefresh
-                    ? step === 2 ? '未找到 CLI · 可跳过' : '未检测到，装好后再点刷新'
+                    ? '未检测到，装好后再点刷新'
                     : '待配置'}
               </div>
             </div>
@@ -499,21 +480,6 @@ export function QuickStartModal({
                 </>
               )}
 
-              {step === 2 && (
-                <div className="mono" style={{ display: 'flex', alignItems: 'center', width: '100%', padding: '3px 0' }}>
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      color: step3Done ? 'var(--accent-green)' : 'var(--text-secondary)',
-                    }}
-                  >
-                    <span className={`status-dot ${step3Done ? 'online' : ''}`} />
-                    douyin-open-cli
-                  </span>
-                </div>
-              )}
             </div>
 
             {step === 1 && showManualJson && (
@@ -653,7 +619,7 @@ export function QuickStartModal({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {step < 2 ? (
+            {step < 1 ? (
               <>
                 <button
                   className="ghost-btn"

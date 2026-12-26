@@ -1124,6 +1124,10 @@ export function apply(ctx, rawConfig) {
     }
     // 推来的请求带了"它以为的"目标/版本 ⇒ **对一下**：对不上说明中途改过绑，
     // 这次照样投**当前**绑定（旧目标保持安静），并在日志里留一行差异。
+    if (opts.purpose === 'media' && (opts.expectSessionId !== target.sessionId ||
+        (opts.expectVersion != null && opts.expectVersion !== target.version))) {
+      return { ok: false, code: 'stale-binding', reason: 'media binding changed' }
+    }
     if (opts.expectSessionId && opts.expectSessionId !== target.sessionId) {
       warn(`请求指向 ${opts.expectSessionId}，当前绑定已是 ${target.sessionId}（改绑途中，按最新绑定投递）`)
     }
@@ -1213,6 +1217,9 @@ export function apply(ctx, rawConfig) {
     //       但优先信请求体：body 才是外部调用方真实意图的载体。
     const purpose = String(body.purpose || '').trim() || String(opts.purpose || '').trim() || 'office'
     const eventId = body.eventId ? String(body.eventId) : ''
+    if (purpose === 'media' && (!eventId.trim() || !String(body.text || '').trim())) {
+      return { ok: false, code: 'invalid-media-wake' }
+    }
     // ⚠️ 去重键按 purpose 分开（2026-12-13）：同一个 agent 现在可能同时收 office 与 garden
     //    两条投递，两边的 eventId 来自不同生产方、**不保证不撞**。若共用一个键，
     //    后到的那条会被当成"重复"直接丢掉，回执还是 ok:true —— 典型串线且看不出错。
@@ -1315,6 +1322,18 @@ export function apply(ctx, rawConfig) {
 
     // 只认发给我这个 agent 的推送：别人的唤醒送到这儿是配置错了，不是我要处理的
     const who = String(body.agentId || body.memberId || '')
+    if (String(body.purpose || '').trim() === 'media' && ['/console/wake', '/dsh-office/wake'].includes(url.pathname)) {
+      await ensureRecallDataRoot()
+      const root = st.recallDataRoot
+      let expected = ''
+      try { if (root) expected = fs.readFileSync(path.join(root, 'control', 'internal.token'), 'utf8').trim() } catch {}
+      const supplied = Buffer.from(String(req.headers['x-console-internal'] || '').trim())
+      const secret = Buffer.from(expected)
+      const { timingSafeEqual } = await import('node:crypto')
+      if (who !== cfg.agentId || !secret.length || supplied.length !== secret.length || !timingSafeEqual(supplied, secret)) {
+        return jsonRes(res, 403, { ok: false, code: 'invalid-media-sender' })
+      }
+    }
     if (who && who !== cfg.agentId) {
       return jsonRes(res, 200, { ok: false, error: `推来的 agent 与本插件不符（${who}）` })
     }

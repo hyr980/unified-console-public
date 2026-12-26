@@ -34,6 +34,7 @@ import {
   validateRouteDraft,
 } from '../api/tunnel';
 import { McpHubPanel } from '../components/McpHubPanel';
+import { ImagePassthroughPanel } from '../components/ImagePassthroughPanel';
 import { usePresence } from '../hooks/usePresence';
 import { copyText } from '../utils/clipboard';
 
@@ -744,14 +745,17 @@ export function TunnelPage({
         }}
       >
         {/* Left (Primary): Modular MCP Aggregator Gateway */}
-        <McpHubPanel
-          onNotify={onNotify}
-          syncSeq={syncSeq + hubSyncSeq}
-          onGatewayChange={() => {
-            void loadState();
-            onTunnelStateChange?.();
-          }}
-        />
+        <div style={{ minHeight: 0, display: 'grid', gap: 12, alignContent: 'start', overflowY: 'auto' }}>
+          <McpHubPanel
+            onNotify={onNotify}
+            syncSeq={syncSeq + hubSyncSeq}
+            onGatewayChange={() => {
+              void loadState();
+              onTunnelStateChange?.();
+            }}
+          />
+          <ImagePassthroughPanel onNotify={onNotify} />
+        </div>
 
         {/* Right (Secondary): Funnel Port & Route Rules */}
         <div

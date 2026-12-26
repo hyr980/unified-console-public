@@ -15,8 +15,7 @@ const PORT_FIELDS = [
   { id: 'control', label: '控制面' },
   { id: 'office', label: '办公室' },
   { id: 'memory', label: '记忆库' },
-  { id: 'bili', label: 'B 站' },
-  { id: 'douyin', label: '抖音' },
+  { id: 'media', label: '媒体服务' },
 ] as const;
 
 type PortId = (typeof PORT_FIELDS)[number]['id'];

@@ -8,7 +8,6 @@ import {
   ensureDesktopServices,
   fetchControlLogs,
   fetchGitHubStatus,
-  fetchMediaState,
   fetchMemoryGraph,
   fetchMemoryRuntimeMetrics,
   fetchOfficeAddress,
@@ -19,7 +18,6 @@ import {
   fetchPermanentMemos,
   getInstanceConfig,
   INITIAL_LOGS,
-  INITIAL_MEDIA,
   INITIAL_SETTINGS,
   kickOfficeMember,
   logoutGitHub,
@@ -54,7 +52,6 @@ import type {
   GraphMemoryEdge,
   GraphMemoryNode,
   LogEntry,
-  MediaState,
   MemberProfileMap,
   MemoryRuntimeMetrics,
   NavPage,
@@ -138,8 +135,7 @@ export function App() {
     { id: 'control', label: '控制面', phase: 'starting', port: 19395 },
     { id: 'office', label: '办公室', phase: 'starting', port: 8787 },
     { id: 'memory', label: '记忆库', phase: 'starting', port: 19391 },
-    { id: 'bili', label: 'B站', phase: 'starting', port: 19394 },
-    { id: 'douyin', label: '抖音', phase: 'stopped', port: 19396 },
+    { id: 'media', label: '媒体账号', phase: 'stopped', port: 19394 },
     { id: 'git', label: 'Git', phase: 'starting', port: 19398 },
   ]);
   // 独立 Go 辅助进程 uc-tsnet 状态（纯只读 tunnel_status，默认关闭、绝不随「全部拉起」自动开放公网）
@@ -201,7 +197,6 @@ export function App() {
     sinkPct: 30,
     refineNoteCount: 100,
   });
-  const [media, setMedia] = useState<MediaState>(INITIAL_MEDIA);
   const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...INITIAL_SETTINGS,
@@ -533,14 +528,13 @@ export function App() {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
       // ⚠️ 2026-12-09：readMemberProfiles 已挪到上面跟 members 一起拉（避免头像闪一下），
       // 这里不再重复读，profs 直接复用。
-      const [permRes, graphRes, mediaRes, instCfg, addr, dotCfg, winPrefs] = await Promise.all([
+      const [permRes, graphRes, instCfg, addr, dotCfg, winPrefs] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
         // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
         //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
         //    用户看到的就是"静态层怎么这么少"。现在传一个足够大的值让后端全给，
         //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
         fetchMemoryGraph(20000),
-        fetchMediaState(),
         getInstanceConfig(),
         fetchOfficeAddress(),
         readDotWakeConfig(),
@@ -554,12 +548,6 @@ export function App() {
         setGraphNodes(graphRes.nodes);
         setGraphEdges(graphRes.edges);
       }
-      if (mediaRes.live) {
-        setMedia((prev) => ({
-          bili: mediaRes.media.bili ?? prev.bili,
-          douyin: mediaRes.media.douyin ?? prev.douyin,
-        }));
-      }
 
       setSettings((prev) => ({
         ...prev,
@@ -569,8 +557,7 @@ export function App() {
                 control: instCfg.controlPort,
                 office: instCfg.officePort,
                 memory: instCfg.memoryPort,
-                bili: instCfg.biliPort,
-                douyin: instCfg.douyinPort,
+                media: instCfg.mediaPort ?? 19394,
               },
               dataRoot: instCfg.dataRoot || prev.dataRoot,
             }
@@ -994,8 +981,7 @@ export function App() {
         controlPort: next.ports.control,
         officePort: next.ports.office,
         memoryPort: next.ports.memory,
-        biliPort: next.ports.bili,
-        douyinPort: next.ports.douyin,
+        mediaPort: next.ports.media,
         // ⚠️ 2026-12-09：gitPort 必须原样带回。设置页不显示它（Git 板块默认启、端口由环境变量定），
         // 但这里若漏掉，set_instance_config 写回去的 config 就缺字段 ——
         // 后端 resolve_service_port("git") 拿不到端口，Git 页会空。
@@ -1178,10 +1164,7 @@ export function App() {
       {activePage === 'media' && (
         <MediaPage
           navCollapsed={navCollapsed}
-          media={media}
-          services={services}
-          onUpdateMedia={setMedia}
-          onRefreshServices={async () => { await hydrateFromBackend(true); }}
+          members={members}
           onNotify={notify}
         />
       )}

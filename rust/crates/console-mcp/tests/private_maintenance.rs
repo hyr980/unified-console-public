@@ -46,7 +46,7 @@ fn server(tmp: &TempDir, owner: &str, port: u16, profile: McpProfile) -> McpServ
     let layout = LocalLayout::from_roots(tmp.path().to_path_buf(), tmp.path().join("data"), tmp.path().join("models"));
     layout.ensure_dirs().unwrap();
     McpServer::new(owner.to_owned(), owner.to_owned(), String::new(), layout,
-        Ports {control:1,office:1,memory:port,bili:1,douyin:1,git:0}).with_profile(profile)
+        Ports {control:1,office:1,memory:port,media:1,git:0}).with_profile(profile)
 }
 async fn rpc(server: &McpServer, name: &str, args: Value) -> Value {
     server.handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).await.unwrap()

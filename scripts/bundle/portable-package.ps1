@@ -84,8 +84,7 @@ foreach ($base in @(18300, 18310, 18320, 18330, 18340, 18350, 18360, 18370, 1838
     CONSOLE_PORT = $base + 95
     OFFICE_PORT  = $base + 87
     MEM3_PORT    = $base + 91
-    BILI_PORT    = $base + 94
-    DOUYIN_PORT  = $base + 96
+    MEDIA_PORT   = $base + 94
     GIT_PORT     = $base + 98
   }
   if (-not $Port) {
@@ -102,7 +101,7 @@ foreach ($base in @(18300, 18310, 18320, 18330, 18340, 18350, 18360, 18370, 1838
 }
 if (-not $ports) { throw '找不到一整段空闲端口，用 -Port 指定控制面端口（其余按同段推导）' }
 $controlPort = $ports.CONSOLE_PORT
-Info ("端口段：控制面 $($ports.CONSOLE_PORT) / office $($ports.OFFICE_PORT) / memory $($ports.MEM3_PORT) / bili $($ports.BILI_PORT) / douyin $($ports.DOUYIN_PORT) / git $($ports.GIT_PORT)")
+Info ("端口段：控制面 $($ports.CONSOLE_PORT) / office $($ports.OFFICE_PORT) / memory $($ports.MEM3_PORT) / media $($ports.MEDIA_PORT) / git $($ports.GIT_PORT)")
 
 # ---------------------------------------------------------------- 目录与文件
 
@@ -115,7 +114,7 @@ New-Item -ItemType Directory -Path $binTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $dataTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $modelsTarget -Force | Out-Null
 
-foreach ($f in Get-ChildItem -File -Path $BinDir -Filter 'console-*.exe' | Where-Object { $_.Name -ne 'console-douyin.exe' }) {
+foreach ($f in Get-ChildItem -File -Path $BinDir -Filter 'console-*.exe' | Where-Object { $_.Name -ne 'console-douyin.exe' -and $_.Name -ne 'console-bili.exe' }) {
   Copy-Item $f.FullName (Join-Path $binTarget $f.Name) -Force
 }
 Copy-Item $DesktopExe (Join-Path $OutDir 'UC.exe') -Force
@@ -155,10 +154,8 @@ rem 撞上正在用的实例会以「数据根不匹配」拒启（实测 allRea
 set "CONSOLE_PORT=$($ports.CONSOLE_PORT)"
 set "OFFICE_PORT=$($ports.OFFICE_PORT)"
 set "MEM3_PORT=$($ports.MEM3_PORT)"
-set "BILI_PORT=$($ports.BILI_PORT)"
-set "DOUYIN_PORT=$($ports.DOUYIN_PORT)"
+set "MEDIA_PORT=$($ports.MEDIA_PORT)"
 set "GIT_PORT=$($ports.GIT_PORT)"
-set "CONSOLE_ENABLE_DOUYIN=0"
 set "OFFICE_DOT_WAKE_ENABLED=0"
 set "NO_PROXY=127.0.0.1,localhost"
 rem 验收不能借作者机器上已登录的 gh：配置目录指到包内空目录，并清掉可能继承的令牌
@@ -196,8 +193,7 @@ set "UC_HOME=%~dp0"
 set "CONSOLE_PORT=$($ports.CONSOLE_PORT)"
 set "OFFICE_PORT=$($ports.OFFICE_PORT)"
 set "MEM3_PORT=$($ports.MEM3_PORT)"
-set "BILI_PORT=$($ports.BILI_PORT)"
-set "DOUYIN_PORT=$($ports.DOUYIN_PORT)"
+set "MEDIA_PORT=$($ports.MEDIA_PORT)"
 set "GIT_PORT=$($ports.GIT_PORT)"
 set "CONSOLE_DATA_ROOT=%UC_HOME%local\data"
 set "CONSOLE_MODELS_ROOT=%UC_HOME%local\models"
