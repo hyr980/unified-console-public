@@ -2561,6 +2561,17 @@ export interface MediaConfigResponse {
   error?: string;
 }
 
+/** 确保媒体服务（console-media）已拉起。supervisor 默认不启动 media，经内部接口按需启用；幂等。 */
+export async function ensureMediaService(): Promise<{ ok: boolean; error?: string }> {
+  const res = await requestBackend<{ ok?: boolean; enabled?: boolean; error?: string }>('control', '/media/service', {
+    method: 'POST',
+    body: { service: 'media', enabled: true },
+    withInternalToken: true,
+    timeoutMs: 20000,
+  });
+  return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
+}
+
 export async function fetchMediaConfig(): Promise<MediaConfigResponse | null> {
   const res = await requestBackend<MediaConfigResponse>('media', '/api/config', { timeoutMs: 6000 });
   if (!res.ok || !res.data) return null;

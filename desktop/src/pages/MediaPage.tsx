@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   decideMediaApproval,
+  ensureMediaService,
   fetchMediaAudit,
   fetchMediaConfig,
   invokeMediaDestroy,
@@ -93,22 +94,34 @@ export function MediaPage({ navCollapsed, members, onNotify }: MediaPageProps) {
     if (c) {
       setCfg(c);
       setError(null);
+      // 媒体服务可能刚拉起或被巡检重拉：桌面注册丢失时补登记一次
+      if (c.desktopRegistered === false) void registerMediaBridge();
     } else {
-      setError('媒体服务（console-media）尚未就绪：请先在启动页确保服务已拉起，或在设置中启用控制面。');
+      setError('媒体服务（console-media）尚未就绪：请稍等自动拉起，或点「刷新」重试。');
     }
     if (st && typeof st === 'object') {
       const insts = ((st as Record<string, unknown>).instances ?? {}) as typeof live;
       setLive(insts);
     }
     setAudit(a);
+    return c;
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      await ensureMediaService();
+      if (cancelled) return;
       await registerMediaBridge();
       if (cancelled) return;
-      await refresh();
+      const c = await refresh();
+      // 配置里已启用的平台，重启后进入媒体页时自动拉回实例
+      if (c && !cancelled) {
+        for (const p of PLATFORMS) {
+          if (c.platforms?.[p.key]?.enabled) await invokeMediaEnsure(p.key);
+        }
+        await refresh();
+      }
       pollRef.current = window.setInterval(() => {
         void refresh();
       }, 3000);
@@ -252,6 +265,8 @@ export function MediaPage({ navCollapsed, members, onNotify }: MediaPageProps) {
                     if (armed) {
                       await patchPlatform(key, { enabled: false }, `${label} 已关闭（保留登录数据）`);
                     } else if (!alive) {
+                      const svc = await ensureMediaService();
+                      if (!svc.ok) { setError(`${label} 无法启用：媒体服务启动失败（${svc.error ?? '未知原因'}）`); return; }
                       const r = await invokeMediaEnsure(key);
                       if (!r.ok) { setError(`${label} 实例启动失败：${r.error ?? '未知原因'}`); return; }
                       await patchPlatform(key, { enabled: true }, `${label} 已启用并启动实例`);
@@ -395,7 +410,7 @@ export function MediaPage({ navCollapsed, members, onNotify }: MediaPageProps) {
         })}
 
         {/* P2/P3/P4：监听与回复规则（合成引擎）、媒体理解、只读试用、扩展能力登记表（已实测只读可用，其余未验证默认关闭） */}
-        <MediaListenPanel members={members} onNotify={onNotify} />
+        {cfg && <MediaListenPanel members={members} onNotify={onNotify} />}
 
         {/* 权限矩阵 + 成员卡 + 值班（复用办公室同一成员卡组件 SidebarMemberList） */}
         <div style={{ borderRadius: 14, border: '1px solid var(--border-glass)', background: 'var(--surface-island, rgba(255,255,255,0.03))', padding: 14, display: 'grid', gap: 12 }}>
