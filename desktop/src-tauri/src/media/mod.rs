@@ -963,31 +963,31 @@ pub fn media_status(app: tauri::AppHandle) -> Value {
 }
 
 #[tauri::command]
-pub fn media_ensure(app: tauri::AppHandle, state: tauri::State<'_, crate::BackendState>, platform: String) -> Result<Value, String> {
+pub async fn media_ensure(app: tauri::AppHandle, state: tauri::State<'_, crate::BackendState>, platform: String) -> Result<Value, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let info = ensure_instance(&app, std::path::Path::new(&cfg.data_root), &platform)?;
     Ok(json!({ "ok": true, "instance": info }))
 }
 
 #[tauri::command]
-pub fn media_destroy(app: tauri::AppHandle, platform: String) -> Result<Value, String> {
+pub async fn media_destroy(app: tauri::AppHandle, platform: String) -> Result<Value, String> {
     destroy_instance(&app, &platform)?;
     Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]
-pub fn media_set_bounds(app: tauri::AppHandle, platform: String, visible: bool, x: f64, y: f64, width: f64, height: f64) -> Result<Value, String> {
+pub async fn media_set_bounds(app: tauri::AppHandle, platform: String, visible: bool, x: f64, y: f64, width: f64, height: f64) -> Result<Value, String> {
     set_bounds(&app, &platform, visible, x, y, width, height)
 }
 
 #[tauri::command]
-pub fn media_set_muted(app: tauri::AppHandle, platform: String, muted: bool) -> Result<Value, String> {
+pub async fn media_set_muted(app: tauri::AppHandle, platform: String, muted: bool) -> Result<Value, String> {
     set_muted(&app, &platform, muted)?;
     Ok(json!({ "ok": true, "muted": muted }))
 }
 
 #[tauri::command]
-pub fn media_navigate(app: tauri::AppHandle, platform: String, url: String) -> Result<Value, String> {
+pub async fn media_navigate(app: tauri::AppHandle, platform: String, url: String) -> Result<Value, String> {
     navigate(&app, &platform, &url)?;
     Ok(json!({ "ok": true }))
 }
