@@ -1,8 +1,8 @@
-import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { UcGlassSelect } from '../components/UcGlassSelect';
+import { type FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
-  ChevronDown,
   Copy,
   ExternalLink,
   OctagonX,
@@ -34,7 +34,6 @@ import {
   validateRouteDraft,
 } from '../api/tunnel';
 import { McpHubPanel } from '../components/McpHubPanel';
-import { ImagePassthroughPanel } from '../components/ImagePassthroughPanel';
 import { usePresence } from '../hooks/usePresence';
 import { copyText } from '../utils/clipboard';
 
@@ -118,155 +117,6 @@ function ToggleSwitch({
       onClick={onToggle}
       className="toggle-switch"
     />
-  );
-}
-
-interface SelectOption<T extends string | number> {
-  value: T;
-  label: string;
-}
-
-function UcGlassSelect<T extends string | number>({
-  value,
-  options,
-  ariaLabel,
-  mono = false,
-  minWidth = 104,
-  onChange,
-}: {
-  value: T;
-  options: Array<SelectOption<T>>;
-  ariaLabel: string;
-  mono?: boolean;
-  minWidth?: number;
-  onChange: (next: T) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const menuPresence = usePresence(open, 140);
-  const selected = options.find((o) => o.value === value) ?? options[0];
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setOpen(false);
-      }
-    };
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [open]);
-
-  return (
-    <div ref={wrapRef} style={{ position: 'relative', minWidth }}>
-      <button
-        type="button"
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        className={mono ? 'mono' : undefined}
-        onClick={() => setOpen((v) => !v)}
-        style={{
-          width: '100%',
-          height: 32,
-          padding: '0 10px',
-          borderRadius: 'var(--radius-control)',
-          background: 'var(--surface-input)',
-          border: open ? '1px solid var(--border-strong)' : '1px solid var(--border-glass)',
-          color: 'var(--text-primary)',
-          fontSize: 12,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 8,
-          cursor: 'pointer',
-          transition: 'border-color 0.16s var(--ease-smooth)',
-        }}
-      >
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {selected?.label ?? String(value)}
-        </span>
-        <ChevronDown
-          size={13}
-          style={{
-            flexShrink: 0,
-            color: 'var(--text-muted)',
-            transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
-            transition: 'transform 0.16s var(--ease-smooth)',
-          }}
-        />
-      </button>
-
-      {menuPresence.present && (
-        <div
-          className="glass-island-strong uc-menu-pop"
-          data-closing={menuPresence.closing || undefined}
-          role="listbox"
-          aria-label={ariaLabel}
-          style={{
-            position: 'absolute',
-            top: 'calc(100% + 6px)',
-            left: 0,
-            right: 0,
-            minWidth: '100%',
-            padding: 4,
-            borderRadius: 'var(--radius-control)',
-            zIndex: 40,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 2,
-            boxShadow: 'var(--modal-shadow)',
-          }}
-        >
-          {options.map((opt) => {
-            const active = opt.value === value;
-            return (
-              <button
-                key={String(opt.value)}
-                type="button"
-                role="option"
-                aria-selected={active}
-                className={mono ? 'mono' : undefined}
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
-                style={{
-                  width: '100%',
-                  padding: '6px 8px',
-                  border: 'none',
-                  borderRadius: 'calc(var(--radius-control) - 3px)',
-                  background: active ? 'var(--surface-selected, rgba(255,255,255,0.09))' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  fontWeight: active ? 600 : 400,
-                  fontSize: 12,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6,
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                  transition: 'background 0.14s var(--ease-smooth), color 0.14s var(--ease-smooth)',
-                }}
-              >
-                <span>{opt.label}</span>
-                {active && <Check size={12} style={{ flexShrink: 0, color: 'var(--accent-green)' }} />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -745,17 +595,14 @@ export function TunnelPage({
         }}
       >
         {/* Left (Primary): Modular MCP Aggregator Gateway */}
-        <div style={{ minHeight: 0, display: 'grid', gap: 12, alignContent: 'start', overflowY: 'auto' }}>
-          <McpHubPanel
-            onNotify={onNotify}
-            syncSeq={syncSeq + hubSyncSeq}
-            onGatewayChange={() => {
-              void loadState();
-              onTunnelStateChange?.();
-            }}
-          />
-          <ImagePassthroughPanel onNotify={onNotify} />
-        </div>
+        <McpHubPanel
+          onNotify={onNotify}
+          syncSeq={syncSeq + hubSyncSeq}
+          onGatewayChange={() => {
+            void loadState();
+            onTunnelStateChange?.();
+          }}
+        />
 
         {/* Right (Secondary): Funnel Port & Route Rules */}
         <div

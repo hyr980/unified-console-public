@@ -1,324 +1,551 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  fetchP2Config,
-  fetchP4Catalog,
-  mediaReadonlyTrial,
-  p3Call,
-  putP3Material,
-  saveP2Config,
-  type P2PlatformConfig,
-  type P2View,
-  type P4Item,
-} from '../api/client';
+import { Owners } from './MediaOwners';
+import { MemberSelect, UcGlassSelect } from './UcGlassSelect';
+import { useEffect, useState } from 'react';
 import type { OfficeMember } from '../api/types';
-import { SidebarMemberList } from './SidebarMemberList';
+import type { P2GroupConfig, P2PlatformConfig, P2TaskRecord } from '../api/client';
+import { Toggle, type Draft } from './MediaWorkspace';
+import type { Platform } from './MediaBrowser';
 
-/**
- * P2 / P3 / P4 管理区（合成引擎与登记表）。
- *
- * 必须如实：这里管理的是 UC 自己的状态机/登记表；真实平台的私信事件、评论事件、字幕/取帧/转录素材仍没有接入事件源。
- * 只读试用区只调用已实测的只读能力（B 站搜索/推荐经真实网页会话实测；当前画面/字幕经本地 Chromium 实测）。
- */
-type PlatformKey = 'bili' | 'douyin';
-const PK: PlatformKey[] = ['bili', 'douyin'];
-const PLABEL: Record<PlatformKey, string> = { bili: 'B 站', douyin: '抖音' };
+type Props = {
+  platform: Platform;
+  ownerUids: string[];
+  ownerLabel: string;
+  ownerUnwired: boolean;
+  bindOwner: (ids: string[]) => Promise<boolean>;
+  contacts: boolean;
+  address: string;
+  members: OfficeMember[];
+  duty?: string | null;
+  effective?: string | null;
+  changeDuty: (v: string | null) => void;
+  pc?: P2PlatformConfig;
+  tasks: P2TaskRecord[];
+  inbound?: import('../api/client').InboundStatus | null;
+  pollInbox?: () => void;
+  reconcile?: (taskId:string,messageId:string)=>void;
+  queueOpen?: number;
+  queueSource?: string;
+  queueFallback?: boolean;
+  queueStatus: 'loading' | 'failed' | 'ready';
+  d: Draft;
+  busy: boolean;
+  save: (data: Record<string, unknown>) => void;
+  onOpenTask?: (task: P2TaskRecord) => void;
+};
 
-function emptyP2(): P2PlatformConfig {
-  return { watch: { dm: false, comments: false, mentions: false }, whitelist: {}, blacklist: [], commentRules: { works: [], triggers: [], maxPerHour: 0, cooldownSec: 30 }, replyLimits: { perContactMax: 0, windowSec: 3600, cooldownSec: 60 }, backupDuty: null, relayTargets: [], mergeWindowMs: 30000 };
-}
+const stateLabels: Record<string, string> = {
+  queued: '排队（未唤醒/无有效值班）',
+  woken: '已唤醒',
+  claimed: '已认领',
+  sending: '回复中',
+  replied: '已回复',
+  manual: '人工处理',
+  unknown: '结果未知（不重发）',
+  cancelled: '已取消',
+};
+const kindLabels: Record<string, string> = { dm: '私信', comment: '评论', group: '群聊' };
 
-function splitList(s: string): string[] {
-  return s.split(/[\s,，;；]+/).map((x) => x.trim()).filter(Boolean);
-}
+export function MediaListenPanel({
+  platform,
+  ownerUids,
+  ownerLabel,
+  ownerUnwired,
+  bindOwner,
+  contacts,
+  address,
+  members,
+  duty,
+  effective,
+  changeDuty,
+  pc,
+  tasks,
+  inbound,
+  pollInbox,
+  reconcile, queueOpen,
+  queueSource,
+  queueFallback,
+  queueStatus,
+  d,
+  busy,
+  save,
+  onOpenTask,
+}: Props) {
+  const [receipts,setReceipts] = useState<Record<string,string>>({});
+  const [kind, choose] = useState(0);
+  const [id, edit] = useState('');
+  const [search, find] = useState('');
+  const [group, select] = useState('');
+  const [changes, update] = useState<Record<string, string>>({});
+  const [status, setStatus] = useState('');
+  useEffect(() => { if (queueOpen && !contacts) {choose(3); setStatus('');} }, [queueOpen, contacts]);
+  const data = pc?.whitelist ?? {};
+  const blocked = pc?.blacklist ?? [];
+  const groups = pc?.groups ?? {};
+  const groupKeys = Object.keys(groups);
+  const keys = kind === 1 ? Object.keys(data) : kind === 2 ? groupKeys : blocked;
+  const target = id.trim();
+  const disabled = busy || !pc;
+  const labels = { dm: '私信', comments: '收到评论时唤醒', mentions: '提及' };
+  const flags = { notify: '收到消息时唤醒', relay: '允许转交', reply: '允许自动回复' };
+  const entry = data[target];
+  const groupCfg: P2GroupConfig | undefined = groups[group];
+  const commentEnabled = d.values['commentEnabled'] !== false;
 
-export function MediaListenPanel({ members, onNotify }: { members: OfficeMember[]; onNotify: (m: string) => void }) {
-  const [p2, setP2] = useState<P2View | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [platform, setPlatform] = useState<PlatformKey>('bili');
-  const [wlText, setWlText] = useState('');
-  const [wlFlags, setWlFlags] = useState({ notify: true, relay: false, reply: false });
-  const [blText, setBlText] = useState('');
-  const [worksText, setWorksText] = useState('');
-  const [triggersText, setTriggersText] = useState('');
-  const [perMax, setPerMax] = useState('0');
-  const [cooldown, setCooldown] = useState('60');
+  function field(key: string, label: string, v: number | string | null | undefined, min = 0) {
+    return (
+      <label className="mw-row">
+        {label}
+        <input
+          disabled={disabled}
+          type={typeof v === 'number' || v == null ? 'number' : 'text'}
+          min={min}
+          value={changes[key] ?? (v ?? '')}
+          placeholder={v == null ? '默认' : undefined}
+          onChange={(e) => update({ ...changes, [key]: e.target.value })}
+        />
+      </label>
+    );
+  }
+  function num(key: string, fallback: number) {
+    const raw = changes[key];
+    return raw === undefined ? fallback : Math.max(0, Math.floor(Number(raw) || 0));
+  }
+  function saveEntry(key: string, patch: Record<string, unknown>) {
+    save({ whitelist: { [key]: patch } });
+    update(Object.fromEntries(Object.entries(changes).filter(([k]) => k !== key)));
+  }
 
-  // P3 演示（合成素材）
-  const [p3Text, setP3Text] = useState('');
-  const [p3Out, setP3Out] = useState<Record<string, unknown> | null>(null);
-  const [p3Sid, setP3Sid] = useState('BV1xx411c7mD');
-  const [p3Sec, setP3Sec] = useState('37');
-  // P4 目录
-  const [p4, setP4] = useState<P4Item[] | null>(null);
-  // 只读试用（管理页选一名成员，按其真实权限走 media_call；仅只读查询，不发消息/不互动）
-  const [trialMember, setTrialMember] = useState<string>('');
-  const [trialOut, setTrialOut] = useState<Record<string, unknown> | null>(null);
-  const [trialKw, setTrialKw] = useState<string>('');
-
-  const refresh = useCallback(async () => {
-    const v = await fetchP2Config();
-    if (v) { setP2(v); setError(null); } else setError('P2 编排接口不可达（媒体服务未运行？）');
-    const c = await fetchP4Catalog(platform);
-    setP4(c);
-  }, [platform]);
-
-  useEffect(() => { void refresh(); }, [refresh]);
-
-  const pc: P2PlatformConfig = p2?.platforms?.[platform] ?? emptyP2();
-  const dutyInfo = p2?.duties?.[platform];
-
-  const run = useCallback(async (key: string, job: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(key);
-    try { await job(); } catch (e) { setError(String(e)); } finally { setBusy(null); }
-  }, [busy]);
-
-  const saveP2 = useCallback(async (patch: Record<string, unknown>, msg: string) => {
-    const r = await saveP2Config(platform, patch);
-    if (r.ok) { onNotify(msg); setError(null); } else { setError(r.error ?? '保存被拒绝'); onNotify(`保存失败：${r.error ?? ''}`); }
-    await refresh();
-  }, [platform, onNotify, refresh]);
-
-  const syncInputs = useCallback(() => {
-    setBlText(pc.blacklist.join(' '));
-    setWorksText(pc.commentRules.works.join(' '));
-    setTriggersText(pc.commentRules.triggers.join(' '));
-    setPerMax(String(pc.replyLimits.perContactMax));
-    setCooldown(String(pc.replyLimits.cooldownSec));
-  }, [pc]);
-
-  useEffect(() => { syncInputs(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [platform, p2 == null]);
-
-  const inRoster = (id: string) => members.some((m) => m.id === id);
-
-  return (
-    <div style={{ borderRadius: 14, border: '1px solid var(--border-glass)', padding: 14, display: 'grid', gap: 12, background: 'rgba(255,255,255,0.02)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-        <div style={{ fontSize: 15, fontWeight: 700 }}>消息监听与回复规则（P2 引擎）</div>
-        <span style={{ fontSize: 12, color: '#ffd666' }}>
-          仅状态机与编排，合成事件验证通过；真实平台的私信/评论事件源与发送适配器<b>未接入</b>，这里改的规则暂不会作用于真实消息。
-        </span>
-        <span style={{ flex: 1 }} />
-        <div style={{ display: 'inline-flex', gap: 4 }}>
-          {PK.map((k) => (
-            <button key={k} className="ghost-btn" onClick={() => setPlatform(k)} style={{ borderColor: platform === k ? 'var(--accent-green)' : undefined }} aria-pressed={platform === k}>{PLABEL[k]}</button>
+  if (!contacts) {
+    const queue = tasks.filter((t) => !status || t.state === status);
+    return (
+      <div className="mw-split">
+        <aside>
+          {['值班与唤醒', '回复与频率', '定向转交', '处理队列'].map((t, i) => (
+            <button key={t} aria-pressed={kind === i} onClick={() => choose(i)}>
+              {t}
+            </button>
           ))}
-        </div>
-        <button className="ghost-btn" onClick={() => void run('refresh', refresh)} disabled={!!busy}>刷新</button>
-      </div>
-      {error && <div role="alert" style={{ fontSize: 12, color: '#ffd666' }}>{error}</div>}
-      {!p2 && <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>读取中…</div>}
-      {p2 && (
-        <>
-          <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-            生效值班（来自媒体账号页的值班设置）：{dutyInfo?.duty?.member ?? '未指定/失效'}；显式备用：{dutyInfo?.backupDuty ?? '未配置'}。陌生人与空白名单默认不唤醒、不自动回复；黑名单优先；未指定值班或成员失效时只排队，不兜底、不广播。唤醒经媒体用途绑定（purpose=media）投给唯一值班员；无绑定只排队，不回退办公室。
-          </div>
-          <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', fontSize: 12.5, alignItems: 'center' }}>
-            <span>分别开关：</span>
-            {(['dm', 'comments', 'mentions'] as const).map((k) => (
-              <label key={k} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-                <input type="checkbox" disabled={!!busy} checked={pc.watch[k]} onChange={(e) => void saveP2({ watch: { [k]: e.target.checked } }, `${PLABEL[platform]} ${k === 'dm' ? '私信' : k === 'comments' ? '评论' : '提及'}${e.target.checked ? ' 监听已开' : ' 监听已关'}`)} />
-                {k === 'dm' ? '私信' : k === 'comments' ? '评论' : '提及'}
+        </aside>
+        <article key={kind} className="enter-swap">
+          {!pc && <h3>规则服务暂不可用</h3>}
+          {kind === 0 && (
+            <>
+              <div className="mw-line">
+                <h2>值班成员</h2>
+                <span className="mw-preview">{effective ? '值班中' : duty ? '待生效 / 排队' : '暂停分派'}</span>
+              </div>
+              <label className="mw-row">
+                当前值班
+                <MemberSelect
+                  ariaLabel="当前值班"
+                  disabled={disabled}
+                  members={members}
+                  value={duty ?? ''}
+                  omit={pc?.backupDuty}
+                  onChange={(v) => changeDuty(v || null)}
+                />
               </label>
-            ))}
-          </div>
-
-          {/* 私信白名单 */}
-          <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>私信白名单（按平台稳定发件人 ID；黑名单优先）</div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-              <input className="mono" placeholder="发件人稳定 ID（如 UID…）" value={wlText} onChange={(e) => setWlText(e.target.value)} style={{ minWidth: 200, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-              {(['notify', 'relay', 'reply'] as const).map((f) => (
-                <label key={f} style={{ display: 'inline-flex', gap: 4, alignItems: 'center' }}>
-                  <input type="checkbox" checked={wlFlags[f]} onChange={(e) => setWlFlags((s) => ({ ...s, [f]: e.target.checked }))} />
-                  {f === 'notify' ? '允许通知/唤醒值班' : f === 'relay' ? '点名时可转交' : '允许自动回复'}
-                </label>
+              <label className="mw-row">
+                离线备用
+                <MemberSelect
+                  ariaLabel="离线备用"
+                  disabled={disabled}
+                  members={members}
+                  value={pc?.backupDuty ?? ''}
+                  omit={duty}
+                  onChange={(v) => save({ backupDuty: v || null })}
+                />
+              </label>
+              <p className="mw-status">统一唤醒只叫一名值班员，不经办公室广播；无有效值班员时排队，不兜底、不换班重置额度与对话。</p>
+              <h3>监听规则</h3>
+              {(Object.keys(labels) as (keyof typeof labels)[]).map((k) => (
+                <Toggle
+                  key={k}
+                  label={labels[k]}
+                  value={!!pc?.watch[k]}
+                  disabled={disabled}
+                  set={(v) => save({ watch: { [k]: v } })}
+                />
               ))}
-              <button className="ghost-btn" disabled={!!busy || !wlText.trim()} onClick={() => void run('wl-add', async () => { await saveP2({ whitelist: { [wlText.trim()]: wlFlags } }, `已加入白名单：${wlText.trim()}`); setWlText(''); })}>加入/更新白名单</button>
-            </div>
-            {Object.keys(pc.whitelist).length === 0 && <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>白名单为空：任何来信都不会唤醒或自动回复。</div>}
-            {Object.entries(pc.whitelist).map(([id, e]) => (
-              <div key={id} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12.5 }}>
-                <span className="mono">{id}</span>
-                <span style={{ color: 'var(--text-secondary)' }}>通知 {e.notify ? '✓' : '✗'} · 转交 {e.relay ? '✓' : '✗'} · 回复 {e.reply ? '✓' : '✗'}</span>
-                <span style={{ flex: 1 }} />
-                <button className="ghost-btn" disabled={!!busy} onClick={() => void run(`wl-rm-${id}`, () => saveP2({ whitelist: { [id]: null } }, `已移出白名单：${id}`))}>移除</button>
-              </div>
-            ))}
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-              <input className="mono" placeholder="黑名单稳定 ID（空格分隔）" value={blText} onChange={(e) => setBlText(e.target.value)} style={{ minWidth: 260, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-              <button className="ghost-btn" disabled={!!busy} onClick={() => void run('bl-save', () => saveP2({ blacklist: splitList(blText) }, '黑名单已保存（优先于白名单）'))}>保存黑名单</button>
-            </div>
-          </div>
-
-          {/* 评论规则 */}
-          <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>公开评论触发规则（仅白名单内的指定作品 + 触发词 + 频率上限）</div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-              <input placeholder="作品范围（id 空格分隔，如 BV…）" value={worksText} onChange={(e) => setWorksText(e.target.value)} style={{ minWidth: 240, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-              <input placeholder="触发词（空格分隔）" value={triggersText} onChange={(e) => setTriggersText(e.target.value)} style={{ minWidth: 200, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-              <label>每小时上限 <input value={pc.commentRules.maxPerHour} disabled style={{ width: 40 }} /></label>
-              <button className="ghost-btn" disabled={!!busy} onClick={() => void run('cr-save', () => saveP2({ commentRules: { works: splitList(worksText), triggers: splitList(triggersText) } }, '评论触发范围与触发词已保存'))}>保存作品范围与触发词</button>
-            </div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>作品范围为空、触发词为空或每小时上限为 0 时一律不唤醒。</div>
-          </div>
-
-          {/* 自动回复限制与备用 */}
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-            <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-              每联系人自动回复上限
-              <input value={perMax} onChange={(e) => setPerMax(e.target.value.replace(/[^0-9]/g, ''))} style={{ width: 56, padding: '3px 6px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-            </label>
-            <label style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
-              冷却（秒）
-              <input value={cooldown} onChange={(e) => setCooldown(e.target.value.replace(/[^0-9]/g, ''))} style={{ width: 64, padding: '3px 6px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-            </label>
-            <button className="ghost-btn" disabled={!!busy} onClick={() => void run('lim-save', () => saveP2({ replyLimits: { perContactMax: Number(perMax) || 0, cooldownSec: Number(cooldown) || 0 } }, '自动回复上限已保存（上限 0 表示不自动回复）'))}>保存回复限制</button>
-            <span style={{ flex: 1 }} />
-          </div>
-
-          {/* 内部成员选择（成员卡）：只在办公室成员列表里点选，都是 UC 成员身份域；外部发件人白名单仍用上面的平台稳定 ID 输入，两者不混用 */}
-          <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>内部成员：显式备用值班 与 可被点名转交的成员（UC 成员卡，来自办公室成员列表）</div>
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              外部私信/评论的发件人白名单用的是平台稳定 ID（上面的输入框），不是这里的成员卡。只有内部值班、备用、点名转交对象才用成员卡选择。备用值班：{pc.backupDuty ? members.find((m) => m.id === pc.backupDuty)?.name ?? `${pc.backupDuty}（已不在成员列表）` : '未配置（主值班离线时只排队）'}
-            </div>
-            <SidebarMemberList
-              members={members}
-              selectedId={null}
-              onSelect={(id) => {
-                if (!id) return;
-                // 点成员卡 = 切换该成员的「显式备用值班」：已是备用 → 取消；否则设为备用（仅在主值班离线时接替，不广播）
-                void run('bk-' + id, () => saveP2({ backupDuty: pc.backupDuty === id ? null : id }, pc.backupDuty === id ? '已取消显式备用值班' : `备用值班已设为 ${id}（仅在值班离线时接替）`));
-              }}
-              renderTrailing={(m) => (
-                <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 11.5 }}>
-                  {pc.backupDuty === m.id && <span style={{ color: 'var(--accent-green)' }}>备用值班</span>}
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    className="ghost-btn"
-                    style={{ padding: '1px 6px', fontSize: 11, borderColor: (pc.relayTargets ?? []).includes(m.id) ? 'var(--accent-green)' : undefined }}
-                    onClick={(e) => { e.stopPropagation(); const cur = pc.relayTargets ?? []; const next = cur.includes(m.id) ? cur.filter((x) => x !== m.id) : [...cur, m.id]; void run('rt-' + m.id, () => saveP2({ relayTargets: next }, next.includes(m.id) ? `${m.id} 可被点名转交` : `${m.id} 不再接收点名转交`)); }}
-                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); (e.currentTarget as HTMLElement).click(); } }}
-                  >
-                    {(pc.relayTargets ?? []).includes(m.id) ? '可点名转交 ✓' : '允许被点名转交'}
-                  </span>
-                </span>
-              )}
-            />
-            {pc.backupDuty && !inRoster(pc.backupDuty) && (
-              <div style={{ fontSize: 12, color: '#ffd666', display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span>当前备用值班 {pc.backupDuty} 已不在成员列表（不会被接替）</span>
-                <button className="ghost-btn" disabled={!!busy} onClick={() => void run('bk-clear', () => saveP2({ backupDuty: null }, '已清除失效的备用值班'))}>清除</button>
-              </div>
-            )}
-            <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>可被点名转交：{((pc.relayTargets ?? []).length ? (pc.relayTargets ?? []).map((id) => members.find((m) => m.id === id)?.name ?? id).join('、') : '无（任何点名都不会转交，仍按值班员处理）')}</div>
-          </div>
-
-          {/* 任务/审计 */}
-          <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 6 }}>
-            <div style={{ fontSize: 13, fontWeight: 600 }}>值班任务与处理记录（仅引用，不含私信正文）</div>
-            {(p2.tasks ?? []).length === 0 && <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>还没有任务。真实平台的监听事件接入前，这里只会出现测试注入的合成任务。</div>}
-            <div style={{ display: 'grid', gap: 4, fontSize: 12, maxHeight: 200, overflowY: 'auto' }}>
-              {(p2.tasks ?? []).slice().reverse().map((t, i) => (
-                <div key={String(t.id ?? i)} className="mono">
-                  {String(t.platform)} · {String(t.kind)} · {String(t.state)} · 目标 {String(t.target ?? '—')} · 认领 {String(t.assignee ?? '—')} · 引用 {Array.isArray(t.references) ? t.references.join(',') : ''}{t.notice ? ` · ${String(t.notice)}` : ''}
+              <p className="mw-status">私信、评论唤醒分开；黑名单优先，陌生私信静默不进模型。主动查看由各宿主自动任务负责。</p>
+            </>
+          )}
+          {kind === 1 && pc && (
+            <>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  save({
+                    commentRules: {
+                      ...pc.commentRules,
+                      maxPerDay: num('maxPerDay', pc.commentRules?.maxPerDay ?? 20),
+                      perAuthorMaxRounds: num('perAuthorMaxRounds', pc.commentRules?.perAuthorMaxRounds ?? 3),
+                      cooldownSec: num('cooldownSec', pc.commentRules?.cooldownSec ?? 0),
+                    },
+                    replyLimits: {
+                      ...pc.replyLimits,
+                      perContactMax: num('perContactMax', pc.replyLimits.perContactMax),
+                      windowSec: num('windowSec', pc.replyLimits.windowSec),
+                      cooldownSec: num('replyCooldown', pc.replyLimits.cooldownSec),
+                    },
+                    mergeWindowMs: num('merge', pc.mergeWindowMs),
+                  });
+                }}
+              >
+                <h2>评论与联系人默认限制</h2>
+                <div className="mw-row">
+                  评论发言开关
+                  <Toggle label="允许评论发言" value={commentEnabled} set={(v) => d.update({ commentEnabled: v })} />
                 </div>
+                <p className="mw-status">评论发言开关与来评唤醒分开；作品 ID 与关键词不再必填，选填过滤见下方「可选过滤」。</p>
+                {field('maxPerDay', '每日来评唤醒上限（0=不唤醒）', pc.commentRules?.maxPerDay ?? 20)}
+                {field('perAuthorMaxRounds', '同一评论者每小时最多轮数（0=不限）', pc.commentRules?.perAuthorMaxRounds ?? 3)}
+                {field('cooldownSec', '评论冷却（秒）', pc.commentRules?.cooldownSec ?? 0)}
+                <h3>联系人默认限制</h3>
+                {field('perContactMax', '每人最多回复（条）', pc.replyLimits.perContactMax)}
+                {field('windowSec', '统计时长（秒，≥60）', pc.replyLimits.windowSec, 60)}
+                {field('replyCooldown', '冷却时间（秒）', pc.replyLimits.cooldownSec)}
+                {field('merge', '连发合并（毫秒）', pc.mergeWindowMs)}
+                <button className="mw-primary" disabled={busy}>
+                  保存限制
+                </button>
+              </form>
+              <details>
+                <summary>可选评论过滤（作品 ID / 触发词，留空即不过滤）</summary>
+                <label className="mw-row">
+                  作品 ID（逗号分隔）
+                  <input defaultValue={(pc.commentRules?.works ?? []).join(',')} disabled={disabled} onBlur={(e) => save({ commentRules: { works: e.target.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean) } })} />
+                </label>
+                <label className="mw-row">
+                  触发词（逗号分隔）
+                  <input defaultValue={(pc.commentRules?.triggers ?? []).join(',')} disabled={disabled} onBlur={(e) => save({ commentRules: { triggers: e.target.value.split(/[,，]/).map((x) => x.trim()).filter(Boolean) } })} />
+                </label>
+              </details>
+            </>
+          )}
+          {kind === 2 && pc && (
+            <>
+              <h2>允许转交给</h2>
+              <p className="mw-status">这里保存 UC 成员身份；与外部平台发件人白名单完全分开，不因白名单授予工具权限。</p>
+              {members.map((m) => (
+                <Toggle
+                  key={m.id}
+                  label={m.name}
+                  disabled={busy}
+                  value={pc.relayTargets.includes(m.id)}
+                  set={(v) =>
+                    save({
+                      relayTargets: v ? [...pc.relayTargets, m.id] : pc.relayTargets.filter((x) => x !== m.id),
+                    })
+                  }
+                />
               ))}
-            </div>
-          </div>
-        </>
-      )}
-
-      {/* P3 合成素材演示 */}
-      <div style={{ borderRadius: 10, border: '1px solid rgba(255,214,102,0.35)', padding: 10, display: 'grid', gap: 8 }}>
-        <div style={{ fontSize: 13, fontWeight: 600 }}>媒体理解（P3 合成素材演示；另可经 media_call 读当前页原生字幕/画面，见只读试用）</div>
-        <div style={{ fontSize: 12, color: '#ffd666' }}>真实平台的字幕、按时间取帧、音频转录适配器<b>未接入</b>。下面用一份页面内合成的素材（字幕/帧/转录都是测试数据）演示链接识别、字幕正文、取帧与转录的返回与降级。</div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-          <input placeholder="粘贴含链接的分享文本" value={p3Text} onChange={(e) => setP3Text(e.target.value)} style={{ flex: 1, minWidth: 240, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-          <button className="ghost-btn" disabled={!!busy} onClick={() => void run('p3-rec', async () => { setP3Out(await p3Call('recognize', { text: p3Text })); })}>识别链接</button>
-        </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-          <input value={p3Sid} onChange={(e) => setP3Sid(e.target.value)} style={{ width: 170, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-          <input value={p3Sec} onChange={(e) => setP3Sec(e.target.value.replace(/[^0-9.]/g, ''))} style={{ width: 56, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-          <button className="ghost-btn" disabled={!!busy} onClick={() => void run('p3-demo', async () => {
-            const r = await putP3Material({ platform: 'bili', contentId: p3Sid, title: '页面内合成素材（演示用）', restricted: false, subtitles: [{ from: 0, to: 4, text: '第一句合成字幕' }, { from: 34.5, to: 37.2, text: '第三十七秒这里出现了合成标记' }], frames: [{ at: 0, label: 'frame-0000' }, { at: 10, label: 'frame-0010' }, { at: 36.8, label: 'frame-0036.8' }], transcript: [{ from: 34, to: 38, text: '旁白：第三十七秒的合成标记' }] });
-            if (!r.ok) { onNotify(`登记合成素材失败：${r.error ?? ''}`); return; }
-            const [s, f, t] = await Promise.all([
-              p3Call('subtitles', { platform: 'bili', contentId: p3Sid, account: 'ui-demo' }),
-              p3Call('frame', { platform: 'bili', contentId: p3Sid, account: 'ui-demo', atSec: Number(p3Sec) || 0 }),
-              p3Call('transcript', { platform: 'bili', contentId: p3Sid, account: 'ui-demo' }),
-            ]);
-            setP3Out({ subtitles: s, frame: f, transcript: t });
-          })}>登记合成素材并试读</button>
-        </div>
-        {p3Out && <pre className="mono" style={{ margin: 0, fontSize: 11.5, color: 'var(--text-secondary)', maxHeight: 180, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{JSON.stringify(p3Out, null, 2)}</pre>}
-      </div>
-
-      {/* 只读试用（P4 + 当前画面/字幕）：只读查询，不改账号、不发消息、不互动 */}
-      <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 8 }}>
-        <div style={{ fontSize: 13, fontWeight: 600 }}>只读试用（以所选成员身份经 media_call 执行；严格只读）</div>
-        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>仅执行已实测的只读能力：B 站搜索/推荐（已真实实测）；当前画面/字幕（本地 Chromium 实测，线上未验）。仍需账号确认 + 成员对该权限点有 allow + 实例在线；默认拒绝、不写账号、不发消息、不互动。抖音未实测能力会明确返回 capability-unverified。</div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', fontSize: 12.5 }}>
-          <select value={trialMember} onChange={(e) => setTrialMember(e.target.value)} style={{ padding: '3px 6px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }}>
-            <option value="">选择成员（需已授权 public_browse）…</option>
-            {members.map((m) => <option key={m.id} value={m.id}>{m.name}（{m.id}）</option>)}
-          </select>
-          <input placeholder="搜索词（中文可）" value={trialKw} onChange={(e) => setTrialKw(e.target.value)} style={{ minWidth: 160, padding: '4px 8px', borderRadius: 8, background: 'var(--bg-terminal)', border: '1px solid var(--border-glass)', color: 'var(--text-primary)' }} />
-          {platform === 'bili' && (
-            <button className="ghost-btn" disabled={!!busy || !trialMember} onClick={() => void run('trial-search', async () => {
-              if (!trialMember) return;
-              const r = await mediaReadonlyTrial(trialMember, platform, 'p4:search', { keyword: trialKw || '动画' });
-              setTrialOut(r);
-              onNotify(r.ok === true ? `${PLABEL[platform]} 只读搜索完成（${Array.isArray((r.data as Record<string, unknown> | undefined)?.items) ? ((r.data as Record<string, unknown>).items as unknown[]).length : 0} 条）` : `搜索未成功：${String(r.code ?? r.missing_reason ?? '未知')}`);
-            })}>只读搜索</button>
+            </>
           )}
-          {platform === 'bili' && (
-            <button className="ghost-btn" disabled={!!busy || !trialMember} onClick={() => void run('trial-feed', async () => {
-              if (!trialMember) return;
-              const r = await mediaReadonlyTrial(trialMember, platform, 'p4:recommend_feed', {});
-              setTrialOut(r);
-              onNotify(r.ok === true ? 'B 站只读推荐完成' : `推荐未成功：${String(r.code ?? r.missing_reason ?? '未知')}`);
-            })}>只读推荐流</button>
-          )}
-          <span style={{ flex: 1 }} />
-          {trialOut && <button className="ghost-btn" onClick={() => setTrialOut(null)}>清空结果</button>}
-        </div>
-        {trialOut && (
-          <div style={{ fontSize: 12 }}>
-            <div style={{ color: trialOut.ok === true ? 'var(--accent-green)' : '#ffd666' }}>
-              结果：{trialOut.ok === true ? '成功（真实/只读）' : `未成功 · ${String(trialOut.code ?? '')}`}{trialOut.verifiedOnRealSite === true ? ' · 已真实站点实测' : ''}{trialOut.syntheticRegression === true ? ' · 合成回归' : ''}
-              {trialOut.missing_reason ? ` · ${String(trialOut.missing_reason)}` : ''}
-            </div>
-            <pre className="mono" style={{ margin: '4px 0 0', fontSize: 11, color: 'var(--text-secondary)', maxHeight: 160, overflow: 'auto', whiteSpace: 'pre-wrap' }}>{JSON.stringify(trialOut, null, 2).slice(0, 4000)}</pre>
-          </div>
-        )}
-      </div>
-
-      {/* P4 登记表 */}
-      <div style={{ borderRadius: 10, border: '1px solid var(--border-glass)', padding: 10, display: 'grid', gap: 6 }}>
-        <div style={{ fontSize: 13, fontWeight: 600 }}>扩展能力（P4 · {PLABEL[platform]}）：已实测的只读查询可经 media_call 调用；其余未验证默认关闭</div>
-        <div style={{ fontSize: 12, color: '#ffd666' }}>当前为管理页元数据视图（未认证成员）：policy 一律显示 deny、available 为 false；实际调用需认证成员 + 账号确认 + 成员授权 + 在线实例。B 站搜索/推荐已用真实网页会话实测；抖音与其余能力未实测、默认拒绝。</div>
-        {!p4 && <div style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>目录不可达</div>}
-        {p4 && (
-          <div style={{ display: 'grid', gap: 4, fontSize: 12 }}>
-            {p4.map((c) => (
-              <div key={c.id} style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-                <span className="mono" style={{ minWidth: 130 }}>{c.id}</span>
-                <span style={{ color: 'var(--text-secondary)', minWidth: 210 }}>{c.scope}</span>
-                <span style={{ color: 'var(--text-tertiary)' }}>权限点 {c.permissionPoint}（{c.policy}）</span>
-                {c.verifiedOnRealSite ? (
-                  <span style={{ color: 'var(--accent-green)' }}>已实测 · {c.available ? '可调用' : '当前未放行（需成员授权/账号确认/实例在线）'}</span>
-                ) : (
-                  <span style={{ color: '#ffd666' }}>未验证 · 默认关闭（隔离回归模式才执行合成端点）</span>
+          {kind === 3 && (
+            <>
+              <div className="mw-line">
+                <h2>处理队列</h2>
+                <span className="mw-grow" />
+                <UcGlassSelect
+                  ariaLabel="按状态筛选"
+                  minWidth={140}
+                  value={status}
+                  options={[
+                    { value: '', label: '全部状态' },
+                    ...Object.entries(stateLabels).map(([k, v]) => ({ value: k, label: v })),
+                  ]}
+                  onChange={setStatus}
+                />
+              </div>
+              <div className="mw-row">
+                <div className="mw-grow">
+                  <strong>{!inbound ? '采集状态不可用' : inbound.mode === 'disabled' ? '消息采集已关闭' : inbound.mode === 'synthetic' ? '模拟消息' : '当前网页采集 · 未实测'}</strong>
+                  <div className="mw-status">
+                    {inbound?.mode === 'synthetic' ? `仅处理测试数据，待采集 ${inbound.pendingSynthetic ?? 0} 条` :
+                      inbound?.mode === 'real' ? (inbound.pollIntervalMs ? `配置间隔 ${inbound.pollIntervalMs / 1000} 秒` : '只检查已打开的页面') :
+                        '保留已有队列记录，不表示正在监听。'}
+                  </div>
+                </div>
+                {inbound && inbound.mode !== 'disabled' && pollInbox && (
+                  <button disabled={busy} onClick={pollInbox}>{inbound.mode === 'synthetic' ? '检查模拟队列' : '检查当前页面'}</button>
                 )}
               </div>
-            ))}
-          </div>
-        )}
+              {inbound?.poller && <p className="mw-status" role="status">
+                {inbound.poller.running ? '轮询运行中' : '轮询已停止'} · {inbound.poller.rounds} 轮
+                {inbound.poller.lastError ? ' · 上次检查异常，请核对账号和当前页面' : ''}
+              </p>}
+              {queueStatus === 'ready' && (
+                <p className="mw-status" role="status">
+                  {queueSource === 'synthetic-events-only' ? '仅模拟事件' : queueSource === 'mixed' ? '混合来源，请逐条核对' : queueSource === 'real-page-dom' ? '网页采集 · 未实测' : queueSource ? `来源：${queueSource}` : '事件来源未标明'}
+                  {queueFallback ? ' · 来自配置快照' : ' · 最多显示 200 条'}
+                  {' · 当前显示 '}{queue.length} 条
+                </p>
+              )}
+              {queue.length ? (
+                queue.map((t) => (
+                  <details className="mw-task-row" key={t.id}>
+                    <summary>
+                      {String(t.id)} · {kindLabels[t.kind] ?? t.kind} · {stateLabels[t.state] ?? t.state}
+                      {t.source === 'synthetic-source' ? ' · 模拟' : t.source === 'real-page-dom' ? ' · 网页采集' : ''}
+                      {t.owner && ' · 本人'} {t.relay && ' · 点名转交'}
+                    </summary>
+                    <div className="mw-status">
+                      {noticeText(t)}
+                      {t.wakeDelivery && ` · 唤醒投递：${t.wakeDelivery}`}
+                      {t.replyAttempts ? ` · 回复尝试：${t.replyAttempts}` : ''}
+                      {t.sentMessageId ? ` · 平台消息：${t.sentMessageId}` : ''}
+                    </div>
+                    <div className="mw-status">引用：{(t.references ?? []).join(' | ') || '—'}</div>
+                    {t._ucOrigin && <div className="mw-status">来源：{String(t._ucOrigin.source ?? 'unknown')}</div>}
+                    {reconcile && t.kind==='dm' && ['unknown','sending'].includes(t.state) &&
+                      ((inbound?.mode==='real' && t.source==='real-page-dom') || (inbound?.mode==='synthetic' && t.source==='synthetic-source')) && (
+                      <div className="mw-line">
+                        <input aria-label="已发消息 ID" placeholder="核对原会话后输入已发消息 ID" disabled={busy}
+                          value={receipts[t.id]??''} onChange={e=>setReceipts({...receipts,[t.id]:e.target.value.trim()})}/>
+                        <button disabled={busy || !receipts[t.id]} onClick={()=>reconcile(t.id,receipts[t.id])}>核对送达 · 不重发</button>
+                      </div>)}
+                    {onOpenTask && <button onClick={() => onOpenTask(t)}>在原会话核对</button>}
+                  </details>
+                ))
+              ) : (
+                <div className="mw-empty" role="status">
+                  {queueStatus === 'failed' ? '队列读取失败，请刷新重试' : queueStatus === 'loading' ? '正在读取队列…' : status ? '没有符合当前筛选条件的任务' : '暂无任务'}
+                </div>
+              )}
+            </>
+          )}
+        </article>
       </div>
+    );
+  }
+
+  return (
+    <div className="mw-split">
+      <aside>
+        {['用户本人', '白名单', '群聊', '黑名单'].map((t, i) => (
+          <button
+            key={i}
+            aria-pressed={i === kind}
+            onClick={() => {
+              choose(i);
+              edit('');
+              find('');
+              select('');
+            }}
+          >
+            {t}
+          </button>
+        ))}
+        {kind > 0 && (
+          <>
+            <input placeholder="搜索 ID" value={search} onChange={(e) => find(e.target.value)} />
+            {keys
+              .filter((k) => k.includes(search))
+              .map((k) => (
+                <button
+                  key={k}
+                  aria-pressed={(kind === 2 ? group : target) === k}
+                  onClick={() => {
+                    edit(k);
+                    select(k);
+                  }}
+                >
+                  {k}
+                </button>
+              ))}
+          </>
+        )}
+      </aside>
+      <article className="enter-swap" key={kind}>
+        {kind === 0 ? (
+          <>
+            <div className="mw-line">
+              <h2>{ownerLabel || address || '用户本人'}</h2>
+            </div>
+            <Owners
+              platform={platform}
+              ownerUids={ownerUids}
+              label={ownerLabel}
+              bind={bindOwner}
+              busy={busy}
+              unwired={ownerUnwired}
+            />
+            <h3>互动规则</h3>
+            {['私信收发', '主动联系', '连续回复', '每日额度'].map((t) => (
+              <div key={t} className="mw-row">
+                {t}
+                <strong>不限</strong>
+              </div>
+            ))}
+            <p className="mw-status">本人私信可主动联系、自由回复、不占普通额度；直发正文免外部提示，引用/转发/图片/字幕及跨成员转交保留来源。</p>
+          </>
+        ) : (
+          <>
+            <div className="mw-line">
+              <input
+                className="mw-grow"
+                placeholder={kind === 2 ? '群 ID' : '平台稳定用户 ID'}
+                value={id}
+                onChange={(e) => edit(e.target.value)}
+              />
+              {kind === 2 ? (
+                <>
+                  <button
+                    disabled={disabled || !target}
+                    onClick={() => {
+                      select(target);
+                      edit(target);
+                    }}
+                  >
+                    选择群聊
+                  </button>
+                  {!!target && !groupKeys.includes(target) && (
+                    <button
+                      disabled={disabled || !target}
+                      onClick={() => {
+                        save({ groups: { [target]: { enabled: true, wake: true, reply: false, holdMinutes: 5 } } });
+                        select(target);
+                      }}
+                    >
+                      添加群聊
+                    </button>
+                  )}
+                </>
+              ) : kind === 1 ? (
+                <button
+                  disabled={disabled || !target || blocked.includes(target)}
+                  onClick={() =>
+                    save({ whitelist: { [target]: data[target] ? null : { notify: false, relay: false, reply: false } } })
+                  }
+                >
+                  {data[target] ? '移出白名单' : '加入白名单'}
+                </button>
+              ) : (
+                <button
+                  disabled={disabled || !target}
+                  onClick={() =>
+                    save({
+                      blacklist: blocked.includes(target)
+                        ? blocked.filter((k) => k !== target)
+                        : [...blocked, target],
+                    })
+                  }
+                >
+                  {blocked.includes(target) ? '解除拉黑' : '拉黑'}
+                </button>
+              )}
+            </div>
+            {kind === 1 && blocked.includes(target) && <h3>黑名单优先，已在黑名单中</h3>}
+            {kind === 1 && entry && (
+              <>
+                {(Object.keys(flags) as (keyof typeof flags)[]).map((k) => (
+                  <Toggle
+                    key={k}
+                    label={flags[k]}
+                    disabled={disabled || blocked.includes(target)}
+                    value={!!entry[k]}
+                    set={(v) => saveEntry(target, { [k]: v })}
+                  />
+                ))}
+                <h3>按人频率与轮数</h3>
+                {field('perWindowMax' + target, '每段时间最多回复（条，空=默认）', entry.perWindowMax)}
+                {field('windowSec' + target, '统计时长（秒，60..86400，空=默认）', entry.windowSec, 60)}
+                {field('maxRounds' + target, '连续轮数（空=默认）', entry.maxRounds)}
+                {field('cooldownSec' + target, '冷却（秒，空=默认）', entry.cooldownSec)}
+                <button
+                  disabled={disabled}
+                  onClick={() =>
+                    saveEntry(target, {
+                      perWindowMax: changes['perWindowMax' + target] === undefined ? entry.perWindowMax : num('perWindowMax' + target, 0),
+                      windowSec: changes['windowSec' + target] === undefined ? entry.windowSec : num('windowSec' + target, 3600),
+                      maxRounds: changes['maxRounds' + target] === undefined ? entry.maxRounds : num('maxRounds' + target, 5),
+                      cooldownSec: changes['cooldownSec' + target] === undefined ? entry.cooldownSec : num('cooldownSec' + target, 60),
+                    })
+                  }
+                >
+                  保存个人规则
+                </button>
+                <p className="mw-status">白名单只决定唤醒/转交/回复，不授予任何工具权限。</p>
+              </>
+            )}
+            {kind === 2 && group && (
+              <>
+                <div className="mw-row">
+                  <h2>{group}</h2>
+                  <button
+                    disabled={disabled}
+                    onClick={() => {
+                      save({ groups: { [group]: null } });
+                      select('');
+                      edit('');
+                    }}
+                  >
+                    移除群聊
+                  </button>
+                </div>
+                <div className="mw-row">
+                  首次唤醒<strong>仅明确 @ 本平台账号</strong>
+                </div>
+                <p className="mw-status">昵称关键词与 @全体 无效，本人也遵守；同群同发言人有效交互滑动续期，旁人不续期。</p>
+                {groupCfg ? (
+                  <>
+                    <Toggle
+                      label="启用本群"
+                      disabled={disabled}
+                      value={groupCfg.enabled}
+                      set={(v) => save({ groups: { [group]: { enabled: v } } })}
+                    />
+                    <Toggle
+                      label="本群唤醒"
+                      disabled={disabled}
+                      value={groupCfg.wake}
+                      set={(v) => save({ groups: { [group]: { wake: v } } })}
+                    />
+                    <div className="mw-row">
+                      对话保持时间（分钟）
+                      <input
+                        aria-label="对话保持时间"
+                        type="number"
+                        min={1}
+                        disabled={disabled}
+                        value={groupCfg.holdMinutes}
+                        onChange={(e) => save({ groups: { [group]: { holdMinutes: Math.max(1, Math.min(1440, +e.target.value || 5)) } } })}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="mw-empty">该群未配置，请点「添加群聊」</div>
+                )}
+              </>
+            )}
+            {!keys.length && <div className="mw-empty">暂无记录</div>}
+          </>
+        )}
+      </article>
     </div>
   );
+}
+
+function noticeText(t: P2TaskRecord): string {
+  const n = t.notice ?? t.reasonCode ?? '';
+  if (!n) return '暂无原因码';
+  const map: Record<string, string> = {
+    duplicate: '持久化去重',
+    'own-message': '防自回：本账号发出',
+    'phone-replied': '手机已回，取消自动发送',
+    'manual-self-replied': '人工已回复，取消自动发送',
+    'wake-unknown-after-restart': '重启前唤醒结果未知，需人工核对',
+    'send-result-unknown:restart': '重启前发送结果未知，禁止重复发送',
+    'late-delivery-confirmed': '迟到送达回执已确认',
+    'send-timeout-result-unknown': '发送超时结果不明，不重发',
+    'conversation-moved-on': '会话已更新，不重发',
+    'reply-limit-reached': '达到回复上限',
+    'reply-cooldown': '冷却中',
+    'owner-changed': '账号切换，作废旧任务',
+    'wake-failed': '唤醒投递失败',
+    'unknown-send': '发送结果不明，不重发',
+    'no-effective-duty': '无有效值班员，排队不广播',
+  };
+  return map[n] ?? n;
 }

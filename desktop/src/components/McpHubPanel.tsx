@@ -779,6 +779,7 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
       <div
         className="glass-island enter-left"
         style={{
+          minWidth: 0,
           minHeight: 0,
           borderRadius: 'var(--radius-island)',
           padding: 16,
@@ -797,7 +798,7 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
             flexWrap: 'wrap',
           }}
         >
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0, flexWrap: 'wrap' }}>
             <Server size={15} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
             <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
               MCP 聚合网关
@@ -1057,6 +1058,8 @@ export function McpHubPanel({ onNotify, onGatewayChange, syncSeq = 0 }: McpHubPa
             flex: 1,
             minHeight: 0,
             overflowY: 'auto',
+            overflowX: 'hidden',
+            minWidth: 0,
             display: 'flex',
             flexDirection: 'column',
             gap: 14,

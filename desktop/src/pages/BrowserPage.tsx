@@ -132,6 +132,29 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const [downloadItems, setDownloadItems] = useState<BrowserDownloadEntry[]>([]);
   const [downloadsUnread, setDownloadsUnread] = useState(false);
 
+  const [wakeMode, setWakeMode] = useState<'email'|'bridge'>('email');
+  const [wakeModeBusy, setWakeModeBusy] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    const invoke = getBrowserInvoke();
+    if (!invoke) return;
+    let alive = true;
+    void invoke<'email'|'bridge'>('gemini_wake_mode_get').then(v => {
+      if (alive) setWakeMode(v === 'bridge' ? 'bridge' : 'email');
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [active]);
+  async function switchWakeMode() {
+    const invoke = getBrowserInvoke();
+    if (!invoke || wakeModeBusy) return;
+    setWakeModeBusy(true);
+    try {
+      const v = await invoke<'email'|'bridge'>('gemini_wake_mode_set', { mode: wakeMode === 'email' ? 'bridge' : 'email' });
+      setWakeMode(v);
+    } catch (e) { onNotify('切换唤醒方式失败：' + String(e)); }
+    finally { setWakeModeBusy(false); }
+  }
+
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyPrefs, setProxyPrefs] = useState<ProxyPrefs>(() => loadProxyPrefs());
   const [proxyDraftUrl, setProxyDraftUrl] = useState<string>(() => loadProxyPrefs().url);
@@ -748,6 +771,17 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           <Sparkles size={13} />
           Gemini
         </button>
+
+        <button
+          type="button"
+          className="ghost-btn"
+          style={{ height: 32, padding: '0 9px', borderRadius: 'var(--radius-control)', fontSize: 12, whiteSpace: 'nowrap', flexShrink: 0 }}
+          title={wakeMode === 'bridge' ? '桥接唤醒；Gemini Agent 未打开时办公室回退邮件' : '邮件唤醒；点击切换桥接'}
+          aria-label={wakeMode === 'bridge' ? '桥接唤醒，切换为邮件' : '邮件唤醒，切换为桥接'}
+          disabled={!desktopAvailable || wakeModeBusy}
+          onClick={() => void switchWakeMode()}
+        >{wakeMode === 'bridge' ? '桥接唤醒' : '邮件唤醒'}</button>
+
 
         {/* History button & dropdown */}
         <div style={{ position: 'relative' }}>

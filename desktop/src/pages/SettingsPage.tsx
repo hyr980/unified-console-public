@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePresence } from '../hooks/usePresence';
-import { ChevronDown, ChevronUp, Eye, EyeOff, FolderOpen, Mail, Plus, ShieldAlert, Trash2 } from 'lucide-react';
-import { openExternalPath, resolveWorkspacePaths } from '../api/client';
+import { ChevronDown, ChevronUp, Download, Eye, EyeOff, FolderOpen, Mail, Mic, Plus, RefreshCw, ShieldAlert, Trash2 } from 'lucide-react';
+import {
+  fetchMediaAsrStatus,
+  installMediaAsr,
+  openExternalPath,
+  resolveWorkspacePaths,
+  uninstallMediaAsr,
+  type MediaAsrStatus,
+} from '../api/client';
 import { loadAnimationsEnabled, saveAnimationsEnabled } from '../styles/animations';
 import {
   loadAudioReactiveConfig,
@@ -97,6 +104,10 @@ export function SettingsPage({
     modelsDir: 'local/models',
     logsDir: 'local/data/logs',
   });
+  const [asrStatus, setAsrStatus] = useState<MediaAsrStatus | null>(null);
+  const [asrBusy, setAsrBusy] = useState(false);
+  const [asrConfirmRemove, setAsrConfirmRemove] = useState(false);
+  const asrWasRunningRef = useRef(false);
   const dotWakeRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -104,6 +115,95 @@ export function SettingsPage({
       if (p) setResolvedDirs({ dataDir: p.dataDir, modelsDir: p.modelsDir, logsDir: p.logsDir });
     });
   }, [settings.dataRoot]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = 0;
+    const poll = async (verify = false) => {
+      const st = await fetchMediaAsrStatus(verify).catch(() => null);
+      if (cancelled) return;
+      if (st) {
+        const wasRunning = asrWasRunningRef.current;
+        asrWasRunningRef.current = !!st.install?.running;
+        if (wasRunning && !st.install?.running) {
+          if (st.ready) onNotify('本地语音转写已安装就绪，无需重启 UC');
+          else if (st.install?.error) onNotify(`语音转写安装失败：${st.install.error}`);
+        }
+        setAsrStatus(st);
+        if (st.install?.running) {
+          timer = window.setTimeout(() => void poll(false), 1500);
+        }
+      }
+    };
+    void poll(false);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [onNotify]);
+
+  async function handleAsrCheck() {
+    if (asrBusy) return;
+    setAsrBusy(true);
+    try {
+      const st = await fetchMediaAsrStatus(true);
+      setAsrStatus(st);
+      if (!st) onNotify('无法连接媒体服务检测语音转写环境');
+      else if (st.ready) onNotify('检测通过：本地语音转写已就绪');
+      else onNotify('未检测到可用的本地语音转写组件');
+    } finally {
+      setAsrBusy(false);
+    }
+  }
+
+  async function handleAsrInstall() {
+    if (asrBusy || asrStatus?.install?.running) return;
+    setAsrBusy(true);
+    try {
+      const res = await installMediaAsr();
+      if (!res.ok) {
+        onNotify(res.error || '无法启动语音转写安装');
+        return;
+      }
+      onNotify('已开始后台安装本地语音转写组件…');
+      asrWasRunningRef.current = true;
+      const st = await fetchMediaAsrStatus(false);
+      if (st) setAsrStatus(st);
+      const tick = async () => {
+        const cur = await fetchMediaAsrStatus(false);
+        if (!cur) return;
+        setAsrStatus(cur);
+        if (cur.install?.running) {
+          window.setTimeout(() => void tick(), 1500);
+        } else {
+          asrWasRunningRef.current = false;
+          if (cur.ready) onNotify('本地语音转写已安装就绪，无需重启 UC');
+          else if (cur.install?.error) onNotify(`安装失败：${cur.install.error}`);
+        }
+      };
+      window.setTimeout(() => void tick(), 1200);
+    } finally {
+      setAsrBusy(false);
+    }
+  }
+
+  async function handleAsrUninstall() {
+    if (asrBusy || asrStatus?.install?.running) return;
+    setAsrBusy(true);
+    setAsrConfirmRemove(false);
+    try {
+      const res = await uninstallMediaAsr();
+      if (!res.ok) {
+        onNotify(res.error || '卸载失败');
+        return;
+      }
+      onNotify(res.removed ? '已卸载 UC 托管的本地语音转写组件' : '未安装托管组件');
+      const st = await fetchMediaAsrStatus(false);
+      setAsrStatus(st);
+    } finally {
+      setAsrBusy(false);
+    }
+  }
 
   // ⚠️ 2026-12-09 修：草稿不能被任意 settings 变化整份冲掉。
   // 原先依赖 [settings]：只要父组件 setSettings 产生新对象就 setDraft(settings)，
@@ -900,6 +1000,132 @@ export function SettingsPage({
             打开日志目录
           </button>
         </div>
+      </section>
+
+      {/* Card 4: Optional Component - Local Speech Recognition (SenseVoice) */}
+      <section className="glass-island enter-bottom" style={{ padding: '18px 22px', display: 'flex', flexDirection: 'column', gap: 12, animationDelay: '0.11s' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Mic size={15} strokeWidth={1.8} />
+            <span style={{ fontSize: 14, fontWeight: 600 }}>可选组件 · 本地语音转写</span>
+            <span
+              style={{
+                fontSize: 11.5,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-pill)',
+                background: asrStatus?.install?.running
+                  ? 'rgba(245, 158, 11, 0.16)'
+                  : asrStatus?.ready
+                    ? 'rgba(34, 197, 94, 0.16)'
+                    : 'var(--surface-subtle)',
+                color: asrStatus?.install?.running
+                  ? 'var(--accent-amber)'
+                  : asrStatus?.ready
+                    ? 'var(--accent-green)'
+                    : 'var(--text-secondary)',
+                border: '1px solid var(--hairline)',
+              }}
+            >
+              {asrStatus?.install?.running
+                ? '安装中'
+                : asrStatus?.ready
+                  ? asrStatus.source === 'env'
+                    ? '已就绪（环境变量）'
+                    : '已就绪（独立组件）'
+                  : asrStatus
+                    ? '未安装'
+                    : '检测中'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <button
+              type="button"
+              className="ghost-btn"
+              disabled={asrBusy || !!asrStatus?.install?.running}
+              onClick={() => void handleAsrCheck()}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            >
+              <RefreshCw size={13} strokeWidth={1.8} />
+              检测环境
+            </button>
+            {(!asrStatus?.ready || asrStatus.source === 'none') && (
+              <button
+                type="button"
+                className="primary-btn"
+                disabled={asrBusy || !!asrStatus?.install?.running || !asrStatus}
+                onClick={() => void handleAsrInstall()}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+              >
+                <Download size={13} strokeWidth={1.8} />
+                {asrStatus?.install?.running ? '安装中…' : '一键安装'}
+              </button>
+            )}
+            {asrStatus?.managedInstalled && !asrStatus.install?.running && (
+              asrConfirmRemove ? (
+                <>
+                  <button type="button" className="ghost-btn" disabled={asrBusy} onClick={() => setAsrConfirmRemove(false)}>
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={asrBusy}
+                    onClick={() => void handleAsrUninstall()}
+                    style={{ color: 'var(--accent-red)', borderColor: 'var(--accent-red)' }}
+                  >
+                    确认卸载
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={asrBusy}
+                  onClick={() => setAsrConfirmRemove(true)}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <Trash2 size={13} strokeWidth={1.8} />
+                  卸载
+                </button>
+              )
+            )}
+          </div>
+        </div>
+        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.6 }}>
+          用于视频理解与分段观看时在本地转写视频人声（SenseVoice Small INT8 + sherpa-onnx，约 160 MB 模型 + 独立 Python 环境），不访问麦克风、不上传云端。不需要可不装。
+        </div>
+        {asrStatus && (
+          <div
+            className="mono"
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '6px 16px',
+              padding: '8px 12px',
+              borderRadius: 'var(--radius-sm)',
+              background: 'var(--surface-subtle)',
+              border: '1px solid var(--hairline)',
+              fontSize: 11.5,
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <span>推理环境：{asrStatus.hasPython ? '已就绪' : asrStatus.hostTools.uv ? '待创建（检测到 uv）' : asrStatus.hostTools.python ? '待创建（检测到 Python）' : '缺少 Python / uv'}</span>
+            <span>模型文件：{asrStatus.hasModel ? '已就绪' : '未下载'}</span>
+            {asrStatus.diskBytes > 0 && (
+              <span>已占空间：{(asrStatus.diskBytes / (1024 * 1024)).toFixed(1)} MB</span>
+            )}
+          </div>
+        )}
+        {(asrStatus?.install?.running || asrStatus?.install?.error || asrStatus?.install?.message) && (
+          <div
+            style={{
+              fontSize: 12,
+              color: asrStatus.install.error ? 'var(--accent-red)' : 'var(--text-secondary)',
+            }}
+          >
+            {asrStatus.install.message}
+          </div>
+        )}
       </section>
 
       {/* Floating Save Bar (appears only when settings are modified) */}

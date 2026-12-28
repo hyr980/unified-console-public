@@ -34,11 +34,14 @@ import {
 } from 'lucide-react';
 import {
   fetchAgentWorkspaces,
+  fetchBindingsState,
   openExternalPath,
   readImageDataUrl,
   readOfficeMd,
   saveOfficeImage,
   saveOfficeMd,
+  setWakeSync,
+  type WakePurpose,
 } from '../api/client';
 import type {
   AgentWorkspaceGroup,
@@ -307,7 +310,12 @@ interface OfficePageProps {
   hasMoreMessages: boolean;
   onAckAlert: (subId: string) => void;
   onMemberAction: (memberId: OfficeMember['id'], action: 'wake' | 'status' | 'kick' | 'bind' | 'unbind') => void;
-  onBindSession: (memberId: OfficeMember['id'], sessionId: string, workspace?: string) => Promise<boolean>;
+  onBindSession: (
+    memberId: OfficeMember['id'],
+    sessionId: string,
+    workspace?: string,
+    purpose?: WakePurpose,
+  ) => Promise<boolean>;
   onUpdateMemberAvatar: (memberId: OfficeMember['id'] | 'boss', dataUrl: string | null) => void;
   onUpdateMemberNick: (memberId: OfficeMember['id'] | 'boss', nick: string) => void;
   onTaskAction: (taskId: string, action: 'reassign' | 'over', targetMemberId?: string) => void;
@@ -362,8 +370,30 @@ export function OfficePage({
   const [bindSearch, setBindSearch] = useState('');
   const [bindExpanded, setBindExpanded] = useState<Record<string, boolean>>({});
   const [bindingSessionId, setBindingSessionId] = useState<string | null>(null);
+  const [bindSyncEnabled, setBindSyncEnabled] = useState(true);
+  const [bindSyncBusy, setBindSyncBusy] = useState(false);
+  const [bindPurpose, setBindPurpose] = useState<WakePurpose>('office');
+  const [bindByPurpose, setBindByPurpose] = useState<Record<WakePurpose, string>>({
+    office: '',
+    garden: '',
+    media: '',
+  });
   // ⚠️ 2026-12-09：绑定弹窗的请求序号（见 loadMemberWorkspaces 的竞态说明）
   const bindReqIdRef = useRef(0);
+
+  const loadMemberBindings = async (agentId: string) => {
+    const res = await fetchBindingsState();
+    if (!res.ok) return;
+    const enabled = res.syncPurposes[agentId] !== false;
+    setBindSyncEnabled(enabled);
+    const next: Record<WakePurpose, string> = { office: '', garden: '', media: '' };
+    for (const b of res.bindings) {
+      if (b.agentId === agentId && (b.purpose === 'office' || b.purpose === 'garden' || b.purpose === 'media')) {
+        next[b.purpose] = b.sessionId || '';
+      }
+    }
+    setBindByPurpose(next);
+  };
 
   // ⚠️ 2026-12-09 修：关闭绑定弹窗要清理状态 + 作废在途请求。
   // 原先直接 setBindPickerMember(null)：bindError/bindSearch/bindWorkspaces/bindingSessionId
@@ -422,7 +452,10 @@ export function OfficePage({
   const openBindPicker = (member: OfficeMember) => {
     setBindPickerMember(member);
     setBindSearch('');
+    setBindPurpose('office');
+    setBindByPurpose({ office: member.sessionId || '', garden: '', media: '' });
     void loadMemberWorkspaces(member);
+    void loadMemberBindings(member.id);
   };
 
   const filteredBindWorkspaces = useMemo(() => {
@@ -2980,6 +3013,81 @@ export function OfficePage({
 
             <div className="hairline" />
 
+            {/* 三端唤醒同步开关 + 独立分项选择 */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 500 }}>
+                  同步绑定（办公室 · 花园 · 媒体）
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={bindSyncEnabled}
+                  disabled={bindSyncBusy}
+                  onClick={async () => {
+                    const id = bindPickerPresence.value!.id;
+                    const next = !bindSyncEnabled;
+                    setBindSyncBusy(true);
+                    const r = await setWakeSync(id, next);
+                    setBindSyncBusy(false);
+                    if (r.ok) setBindSyncEnabled(next);
+                  }}
+                  style={{
+                    padding: '3px 10px',
+                    borderRadius: 'var(--radius-pill)',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    border: '1px solid var(--hairline)',
+                    background: bindSyncEnabled ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
+                    color: bindSyncEnabled ? 'var(--accent-blue)' : 'var(--text-muted)',
+                    cursor: bindSyncBusy ? 'default' : 'pointer',
+                  }}
+                >
+                  {bindSyncEnabled ? '同步开' : '各自调'}
+                </button>
+              </div>
+              {!bindSyncEnabled && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+                  {([
+                    ['office', '办公室'],
+                    ['garden', '花园'],
+                    ['media', '媒体账号'],
+                  ] as const).map(([key, label]) => {
+                    const active = bindPurpose === key;
+                    const bound = Boolean(bindByPurpose[key]);
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setBindPurpose(key)}
+                        style={{
+                          padding: '5px 8px',
+                          borderRadius: 'var(--radius-control)',
+                          fontSize: 12,
+                          fontWeight: active ? 600 : 500,
+                          border: active ? '1px solid var(--accent-blue)' : '1px solid var(--hairline)',
+                          background: active ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
+                          color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 6,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <span
+                          className={`status-dot ${bound ? 'online' : ''}`}
+                          style={{ width: 6, height: 6, opacity: bound ? 1 : 0.25 }}
+                        />
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Pill Search */}
             <div style={{ position: 'relative' }}>
               <Search
@@ -3108,7 +3216,9 @@ export function OfficePage({
                       <div className="accordion-inner">
                         <div style={{ paddingLeft: 18, paddingBottom: 4, display: 'flex', flexDirection: 'column', gap: 2 }}>
                           {ws.sessions.map((s) => {
-                            const isBound = bindPickerPresence.value!.sessionId === s.sessionId;
+                            const activePurpose: WakePurpose = bindSyncEnabled ? 'office' : bindPurpose;
+                            const currentBoundId = bindByPurpose[activePurpose] || (activePurpose === 'office' ? bindPickerPresence.value!.sessionId : '');
+                            const isBound = currentBoundId === s.sessionId;
                             const isBusy = bindingSessionId === s.sessionId;
                             return (
                               <button
@@ -3118,9 +3228,16 @@ export function OfficePage({
                                 title={`${s.title}\n${s.sessionId}`}
                                 onClick={async () => {
                                   setBindingSessionId(s.sessionId);
-                                  const ok = await onBindSession(bindPickerPresence.value!.id, s.sessionId, ws.path);
+                                  const ok = await onBindSession(bindPickerPresence.value!.id, s.sessionId, ws.path, activePurpose);
                                   setBindingSessionId(null);
-                                  if (ok) closeBindPicker();
+                                  if (ok) {
+                                    if (bindSyncEnabled) {
+                                      setBindByPurpose({ office: s.sessionId, garden: s.sessionId, media: s.sessionId });
+                                      closeBindPicker();
+                                    } else {
+                                      setBindByPurpose((prev) => ({ ...prev, [activePurpose]: s.sessionId }));
+                                    }
+                                  }
                                 }}
                                 style={{
                                   width: '100%',

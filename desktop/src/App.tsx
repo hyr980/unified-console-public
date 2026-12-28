@@ -41,6 +41,7 @@ import {
   wakeOfficeMember,
   writeDotWakeConfig,
   writeMemberProfiles,
+  fetchMediaAudit, fetchP2Tasks, getTauriInvoke,
   writeWindowPrefs,
 } from './api/client';
 import { controlGardenExtension } from './api/garden';
@@ -385,6 +386,56 @@ export function App() {
     if (seq !== ghSeqRef.current) return;
     setGhStatus(r.ok && r.status ? r.status : null);
   }, []);
+
+  const mediaReady = services.some((s) => s.id === 'media' && s.phase === 'ready');
+  const mediaNoticeTimes = useRef(new Map<string, number>());
+  useEffect(() => {
+    if (!mediaReady) return;
+    let stopped = false;
+    let timer = 0;
+    const poll = async () => {
+      try {
+        const os = localStorage.getItem('uc.media.windows-notice') === '1';
+        const [rows, inbox] = await Promise.all([fetchMediaAudit(100), os ? fetchP2Tasks({limit:100}) : null]);
+        if (stopped) return;
+        const now = Date.now();
+        const seen = mediaNoticeTimes.current;
+        for (const [key, time] of seen) if (now - time >= 60000) seen.delete(key);
+        const alerts: string[] = [];
+        for (const row of rows.slice().reverse()) {
+          if (row.code !== 'quota-notified' && row.code !== 'quota-approval') continue;
+          const ts = Number(row.ts);
+          if (!Number.isFinite(ts) || now - ts >= 60000) continue;
+          const key = JSON.stringify([row.platform, row.member, row.action, row.code]);
+          if (seen.has(key)) continue;
+          seen.set(key, now);
+          const platform = row.platform === 'bili' ? 'B 站' : '抖音';
+          const status = row.code === 'quota-approval' ? '超限，待审批' : '额度或冷却受限，已拦截';
+          alerts.push(`${platform} · ${row.member} · ${row.action} ${status}`);
+        }
+        let newTask = false;
+        if (inbox && inbox.ok && 'tasks' in inbox) {
+          for (const task of inbox.tasks) {
+            if (task.source !== 'real-page-dom' || !['queued','woken','unknown'].includes(task.state) || now-task.updatedMs >= 60000) continue;
+            const key = JSON.stringify([task.platform,task.id,task.updatedMs]);
+            if (!seen.has(key)) { seen.set(key,now); newTask=true; }
+          }
+        }
+        if (os && (newTask || alerts.length) && !seen.has('os')) {
+          seen.set('os', now);
+          const invoke = getTauriInvoke();
+          if (invoke) void invoke('media_notice').catch(() => notify('Windows 通知不可用，请查看媒体账号'));
+        }
+        if (alerts.length) notify(alerts[0] + (alerts.length > 1 ? ` 等 ${alerts.length} 项` : '') + '，请查看媒体账号操作记录');
+      } catch {
+        // The media service can stop between the readiness probe and the request.
+      } finally {
+        if (!stopped) timer = window.setTimeout(poll, 5000);
+      }
+    };
+    void poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [mediaReady, notify]);
 
   const gitServiceReady = services.some((s) => s.id === 'git' && s.phase === 'ready');
 
@@ -910,12 +961,21 @@ export function App() {
   );
 
   const handleBindSession = useCallback(
-    async (memberId: OfficeMember['id'], sessionId: string, workspace?: string): Promise<boolean> => {
+    async (
+      memberId: OfficeMember['id'],
+      sessionId: string,
+      workspace?: string,
+      purpose: 'office' | 'garden' | 'media' = 'office',
+    ): Promise<boolean> => {
       const target = members.find((m) => m.id === memberId);
-      const res = await setOfficeBinding(memberId, sessionId, workspace);
+      const res = await setOfficeBinding(memberId, sessionId, workspace, purpose);
+      const labelMap = { office: '办公室', garden: '花园', media: '媒体' };
+      const synced = res.syncedPurposes && res.syncedPurposes.length > 1;
       notify(
         res.ok
-          ? `已为 ${target?.name || memberId} 绑定会话 ${sessionId.slice(0, 12)}`
+          ? synced
+            ? `已为 ${target?.name || memberId} 同步绑定办公室 / 花园 / 媒体会话 ${sessionId.slice(0, 12)}`
+            : `已为 ${target?.name || memberId} 绑定${labelMap[purpose]}会话 ${sessionId.slice(0, 12)}`
           : `绑定失败：${res.error || '离线'}`,
       );
       if (res.ok) void hydrateFromBackend(false);
@@ -1163,6 +1223,8 @@ export function App() {
 
       {activePage === 'media' && (
         <MediaPage
+          address={settings.address}
+          overlayBlocked={quickStartOpen || ghLoginOpen || updateModalOpen || !workspaceEntered}
           navCollapsed={navCollapsed}
           members={members}
           onNotify={notify}
