@@ -231,7 +231,7 @@ impl Harness {
         let exe = std::env::var("MEDIA_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_console-media").into());
         let data_root = self.data_dir.parent().unwrap().to_path_buf();
         let child = Command::new(&exe)
-            .env("MEDIA_PORT", port.to_string())
+            .env("UC_MEDIA_TEST_WAKE_RECEIVER", "1").env_remove("MEDIA_INBOUND_SYNTHETIC").env_remove("MEDIA_INBOUND_REAL").env("MEDIA_PORT", port.to_string())
             .env("MEDIA_DATA_DIR", &self.data_dir)
             .env("CONSOLE_DATA_ROOT", &data_root)
             .stdout(Stdio::null()).stderr(Stdio::null())
@@ -344,7 +344,10 @@ async fn setup_with(shot_ttl_ms: Option<&str>, _unused: Option<&str>, p4_synthet
             "eval" => {
                 let script = args["script"].as_str().unwrap_or("");
                 let result: Value = if script.contains("/x/web-interface/nav") {
-                    if s2.logged_in.load(Ordering::SeqCst) { json!({"ok": true, "data": {"accountId": "10001", "name": "合成B站号", "avatar": ""}}) } else { json!({"ok": false, "code": "not-logged-in", "missing_reason": "未登录或登录已失效"}) }
+                    if s2.logged_in.load(Ordering::SeqCst) {
+                        let acc = s2.accounts.lock().unwrap().get("bili").cloned().unwrap_or_else(|| "10001".into());
+                        json!({"ok": true, "data": {"accountId": acc, "name": "合成B站号", "avatar": ""}})
+                    } else { json!({"ok": false, "code": "not-logged-in", "missing_reason": "未登录或登录已失效"}) }
                 } else if script.contains("/x/v2/reply") {
                     let bvid = param(script, "bvid");
                     let limit = param(script, "limit").parse::<usize>().unwrap_or(10);
@@ -379,7 +382,8 @@ async fn setup_with(shot_ttl_ms: Option<&str>, _unused: Option<&str>, p4_synthet
                     if script.contains("search-empty-on-page") || script.contains("scroll-list") { json!({"ok": false, "code": "search-empty-on-page", "missing_reason": "当前页面没有可读的搜索结果（合成页面无搜索结果）", "keyword": param(script, "keyword")}) }
                     else { json!({"ok": false, "code": "feed-empty-on-page", "missing_reason": "当前页面没有可读的推荐内容"}) }
                 } else if script.contains("user-info") {
-                    json!({"ok": true, "data": {"accountId": "dy-7001", "name": "合成抖音号", "avatar": ""}})
+                    let acc = s2.accounts.lock().unwrap().get("douyin").cloned().unwrap_or_else(|| "dy-7001".into());
+                    json!({"ok": true, "data": {"accountId": acc, "name": "合成抖音号", "avatar": ""}})
                 } else if script.contains("video-detail") {
                     let id = param(script, "itemId");
                     if id == "7123456789012345678" { json!({"ok": true, "data": {"contentId": id, "title": "合成抖音作品", "owner": {"id": "dy-8001", "name": "合成抖音作者"}, "durationSec": 45, "desc": "合成抖音简介", "stat": {"view": 999, "reply": 2, "like": 88}, "url": "mock://video"}}) } else { json!({"ok": false, "code": "not-found-in-page", "missing_reason": "当前页面没有这个作品的详情"}) }
@@ -410,7 +414,7 @@ async fn setup_with(shot_ttl_ms: Option<&str>, _unused: Option<&str>, p4_synthet
     let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
     let exe = std::env::var("MEDIA_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_console-media").into());
     let child = Command::new(&exe)
-        .env("MEDIA_PORT", port.to_string())
+        .env("UC_MEDIA_TEST_WAKE_RECEIVER", "1").env_remove("MEDIA_INBOUND_SYNTHETIC").env_remove("MEDIA_INBOUND_REAL").env("MEDIA_PORT", port.to_string())
         .env("MEDIA_DATA_DIR", tmpdir.join("data"))
         .env("CONSOLE_DATA_ROOT", &tmpdir)
         .env("MEDIA_SHOT_TTL_MS", shot_ttl_ms.unwrap_or("120000"))
@@ -772,7 +776,7 @@ async fn p1_media_e2e() {
     let _ = h.child.wait();
     let port = { let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); l.local_addr().unwrap().port() };
     let exe = std::env::var("MEDIA_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_console-media").into());
-    let child = Command::new(&exe).env("MEDIA_PORT", port.to_string()).env("MEDIA_DATA_DIR", &data_dir).env("CONSOLE_DATA_ROOT", data_dir.parent().unwrap()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let child = Command::new(&exe).env("UC_MEDIA_TEST_WAKE_RECEIVER", "1").env_remove("MEDIA_INBOUND_SYNTHETIC").env_remove("MEDIA_INBOUND_REAL").env("MEDIA_PORT", port.to_string()).env("MEDIA_DATA_DIR", &data_dir).env("CONSOLE_DATA_ROOT", data_dir.parent().unwrap()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let new_base = format!("http://127.0.0.1:{port}");
     h.child = child;
     h.base = new_base;
@@ -804,8 +808,12 @@ async fn p1_media_e2e() {
     let cfg = h.config_get().await;
     assert_eq!(cfg["duties"]["bili"]["member"], "alpha");
     let v = h.call_as("beta", json!({"platform": "bili", "op": "video_detail", "args": {"bvid": "BV1xx411c7mD"}})).await;
-    // 重启后账号尚未确认 → account-unconfirmed（要求重新确认，不沿用上一次授权）
-    assert_eq!(v["code"], "account-unconfirmed", "重启后需重新确认账号授权：{v}");
+    // 同号重启：已持久化 confirmedAccount 与当前登录账号一致，自动恢复确认无需重复点确认
+    assert_eq!(v["ok"], true, "同号重启应自动恢复确认：{v}");
+    // 换号后依然严格拦截，必须重新人工确认
+    h.sim.accounts.lock().unwrap().insert("bili".into(), "999888".into());
+    let v = h.call_as("beta", json!({"platform": "bili", "op": "video_detail", "args": {"bvid": "BV1xx411c7mD"}})).await;
+    assert_eq!(v["code"], "account-unconfirmed", "换号后必须重新确认账号：{v}");
     let c = h.confirm("bili").await;
     assert_eq!(c["ok"], true, "{c}");
     let v = h.call_as("beta", json!({"platform": "bili", "op": "video_detail", "args": {"bvid": "BV1xx411c7mD"}})).await;
@@ -813,7 +821,7 @@ async fn p1_media_e2e() {
     drop(h);
 }
 
-/// 截图记录 + 图片透传取图边界（服务侧）：签发/归属/过期/自报身份/撤权/超限。
+/// 截图记录 + 内部取图边界（服务侧）：签发/归属/过期/自报身份/撤权/超限。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p1_screenshot_records_binding_and_fetch() {
     let h = setup().await;
@@ -1331,7 +1339,13 @@ async fn p4_readonly_queries_are_gated_and_only_run_in_synthetic_regression_mode
         assert!(op_ids.iter().any(|o| o == "p4:search"), "已实测搜索应在 ops：{op_ids:?}");
         assert!(op_ids.iter().any(|o| o == "p4:recommend_feed"), "已实测推荐应在 ops：{op_ids:?}");
         assert!(op_ids.iter().any(|o| o == "current_subtitles") && op_ids.iter().any(|o| o == "current_frame"), "{op_ids:?}");
-        assert!(!op_ids.iter().any(|o| o == "p4:danmaku"), "延后实测的弹幕不在 ops：{op_ids:?}");
+        // 新语义：未实测的 p4 模板（如 p4:danmaku）在 ops 里可见但当前不可用（capability-unverified），不再假装不存在。
+        let dm = ops["platforms"]["bili"]["ops"].as_array().unwrap().iter().find(|o| o["op"] == "p4:danmaku").cloned();
+        if let Some(dm) = dm {
+            assert_eq!(dm["available"], false, "未实测弹幕不得标可用：{dm}");
+            assert!(dm["unavailableReasons"].as_array().unwrap().iter().any(|r| r == "capability-unverified"), "{dm}");
+        }
+        assert!(op_ids.iter().any(|o| o == "user_videos") && op_ids.iter().any(|o| o == "comments_replies"), "{op_ids:?}");
         assert_eq!(ops["stages"]["P4"]["status"], "readonly-partial-verified", "阶段状态为真：{}", ops["stages"]["P4"]);
         assert!(ops["stages"]["P1"]["status"] != "synthetic-verified", "P1 已不是纯合成：{}", ops["stages"]["P1"]);
         drop(h);
@@ -1500,5 +1514,346 @@ async fn p2_media_wake_uses_shared_deliver_wake_single_duty_no_office_fallback()
     assert!(ts.iter().any(|t| t["wakeDelivery"] == "delivered"), "重启后投递结果保留：{cfg2}");
     assert!(ts.iter().any(|t| t["wakeDelivery"] == "failed:wake-silent"), "重启后失败记录保留");
     let _ = first;
+    drop(h);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 线二后端接通 e2e（合成数据）：本人账号/称呼、投稿任务状态机、p2 任务查询、
+// 新配置字段（ownerUids/coin/interaction/groups/白名单按人限额/评论规则）、换号与确认清理。
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_creation_and_policy_wiring_e2e() {
+    let h = setup().await;
+    let _ = http(&h.client, "POST", &format!("{}/internal/heartbeat", h.base), &h.intr(), Some(json!({"roster": MEMBERS}))).await;
+    let cfg = h.config(json!({"platforms": {
+        "bili": {
+            "enabled": true, "dutyMember": "alpha",
+            "coinEnabled": true, "coinDailyLimit": -1,
+            "interaction": {"policy/alpha/评论与回复/允许评论与回复": true, "policy/alpha/投币/每日额度": -1},
+            "members": {"alpha": {"permissions": {"public_browse": "allow", "send_message": "allow", "publish": "allow", "private_content": "allow"}}}
+        },
+        "douyin": {"enabled": true, "members": {"alpha": {"permissions": {"public_browse": "allow"}}}}
+    }})).await;
+    assert_eq!(cfg["ok"], true, "{cfg}");
+    // 0) 本人账号只能经服务端核验绑定：通用 /api/config 直接新增/替换被拒（未写入）；现有账号 10001 经 /api/owner/bind 核验后绑定。
+    let (st, bad) = http(&h.client, "POST", &format!("{}/api/config", h.base), &h.intr(), Some(json!({"platforms": {"bili": {"ownerUids": ["10001"]}}}))).await;
+    assert_eq!(st, 400, "通用配置不得直接新增本人账号：{bad}");
+    assert_eq!(h.config_get().await["platforms"]["bili"]["ownerUids"], json!([]), "被拒后不得写入");
+    let (_, ob) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10001", "10001"]}))).await;
+    assert_eq!(ob["ok"], true, "当前登录 10001 经核验后可绑定：{ob}");
+    assert_eq!(ob["ownerUids"], json!(["10001"]), "去重：{ob}");
+    // 1) 新配置字段落盘并回读
+    let g = h.config_get().await;
+    assert_eq!(g["platforms"]["bili"]["ownerUids"], json!(["10001"]));
+    assert_eq!(g["platforms"]["bili"]["ownerUid"], "10001", "旧单值字段兼容为首个");
+    assert_eq!(g["platforms"]["bili"]["coinEnabled"], true);
+    assert_eq!(g["platforms"]["bili"]["coinDailyLimit"], -1);
+    assert_eq!(g["platforms"]["bili"]["interaction"]["policy/alpha/评论与回复/允许评论与回复"], true);
+    // 非法值拒绝：抖音投币、非法 UID、未核验新增
+    let (st, bad) = http(&h.client, "POST", &format!("{}/api/config", h.base), &h.intr(), Some(json!({"platforms": {"douyin": {"coinEnabled": true}}}))).await;
+    assert_eq!(st, 400, "{bad}");
+    let (st, bad) = http(&h.client, "POST", &format!("{}/api/config", h.base), &h.intr(), Some(json!({"platforms": {"bili": {"ownerUids": ["0abc"]}}}))).await;
+    assert_eq!(st, 400, "{bad}");
+    let (st, bad) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10001", "0bad"]}))).await;
+    assert_eq!(st, 400, "非法 UID 格式必须拒绝：{bad}");
+    assert_eq!(h.config_get().await["platforms"]["bili"]["ownerUids"], json!(["10001"]), "被拒后绑定不得变化");
+    // 2) 称呼：读 office/address.json 的 term；没有则「用户」
+    std::fs::create_dir_all(h.data_dir.join("office")).unwrap();
+    let (_, l0) = http(&h.client, "GET", &format!("{}/api/owner/label", h.base), &h.intr(), None).await;
+    assert_eq!(l0["label"], "用户", "{l0}");
+    std::fs::write(h.data_dir.join("office").join("address.json"), r#"{"term":"老大"}"#).unwrap();
+    let (_, l1) = http(&h.client, "GET", &format!("{}/api/owner/label", h.base), &h.intr(), None).await;
+    assert_eq!(l1["label"], "老大", "{l1}");
+    // 3) 本人核验：只认平台稳定资料（假桌面 account_identity 返回 10001）；不符/未登录一律 verified:false
+    for p in ["bili", "douyin"] { let _ = h.confirm(p).await; }
+    let (_, v) = http(&h.client, "POST", &format!("{}/api/owner/verify", h.base), &h.intr(), Some(json!({"platform": "bili", "accountId": "10001"}))).await;
+    assert_eq!(v["verified"], true, "{v}");
+    assert_eq!(v["source"], "platform-profile");
+    let (_, v) = http(&h.client, "POST", &format!("{}/api/owner/verify", h.base), &h.intr(), Some(json!({"platform": "bili", "accountId": "99999"}))).await;
+    assert_eq!(v["verified"], false, "ID 不一致不得视为本人：{v}");
+    h.sim.logged_in.store(false, Ordering::SeqCst);
+    let (_, v) = http(&h.client, "POST", &format!("{}/api/owner/verify", h.base), &h.intr(), Some(json!({"platform": "bili", "accountId": "10001"}))).await;
+    assert_eq!(v["verified"], false, "未登录/无稳定 ID 不得视为本人：{v}");
+    h.sim.logged_in.store(true, Ordering::SeqCst);
+    // 4) 绑定本人账号列表 → 变化时作废旧未结束任务与待审批单；同值不重复作废
+    //    先建一条 p2 任务与一个待审批单
+    let base = format!("{}/api/p2", h.base);
+    for m in ["alpha"] { h.bind_media(m, &format!("sess-{m}-media")); }
+    let now = chrono::Utc::now().timestamp_millis();
+    let (_, _) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": []})).await; // 基线
+    let (_, pc) = p2post(&h, &base, "/config", None, json!({"platform": "bili", "patch": {"watch": {"dm": true}, "whitelist": {"wl": {"notify": true, "reply": true}}, "replyLimits": {"perContactMax": 2, "windowSec": 3600, "cooldownSec": 0}}})).await;
+    assert_eq!(pc["ok"], true, "{pc}");
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [{"type": "dm", "conversation_id": "c1", "message_id": "m1", "sender_id": "wl", "sender_name": "合成", "text": "在吗", "ts_ms": now}]})).await;
+    let tid = v["wakes"][0]["taskId"].as_str().unwrap().to_string();
+    // 本人账号 10001 发来的私信：免白名单、免外部提示，标记 owner=true
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [{"type": "dm", "conversation_id": "c-owner", "message_id": "o1", "sender_id": "10001", "sender_name": "合成本人", "text": "帮我看看", "ts_ms": now + 1000}]})).await;
+    let owner_task = v["tasks"].as_array().unwrap().iter().find(|t| t["conversationId"] == "c-owner").cloned().expect("本人私信应建任务");
+    assert_eq!(owner_task["owner"], true, "{owner_task}");
+    assert_eq!(owner_task["target"], "alpha");
+    // p2/tasks 查询：按平台/状态过滤
+    let (_, tasks) = http(&h.client, "GET", &format!("{}/api/p2/tasks?platform=bili&status=open", h.base), &h.intr(), None).await;
+    assert_eq!(tasks["ok"], true, "{tasks}");
+    let ids: Vec<&str> = tasks["tasks"].as_array().unwrap().iter().filter_map(|t| t["id"].as_str()).collect();
+    assert!(ids.contains(&tid.as_str()) && ids.iter().any(|x| *x == owner_task["id"].as_str().unwrap()), "{tasks}");
+    assert!(tasks["tasks"].as_array().unwrap().iter().all(|t| t["state"] != "replied" && t["state"] != "cancelled"), "status=open 只返回未结束任务");
+    // 待审批单：alpha 调 interact_like（interact=ask → 未授权）……这里用一条 pending 来验证撤销：直接调 browser_control click（interact 未授权→policy-deny 不产生单据）；
+    // 改为把 alpha interact 设为 ask 后产生一张单据。
+    let _ = h.config(json!({"platforms": {"bili": {"members": {"alpha": {"permissions": {"interact": "ask"}}}}}})).await;
+    let v = h.ctl_as("alpha", json!({"platform": "bili", "action": "click", "args": {"selector": "#x"}})).await;
+    assert_eq!(v["code"], "approval-required", "{v}");
+    let aid = v["approvalId"].as_str().unwrap().to_string();
+    // 换号：当前登录账号变为 10002（桌面端 instances/account_identity 随之返回 10002），再经 /api/owner/bind 核验替换
+    *h.sim.accounts.lock().unwrap().get_mut("bili").unwrap() = "10002".into();
+    let _ = h.instances().await; // 同步快照 → authz 撤销确认/租约
+    let (st, b) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10002"]}))).await;
+    assert_eq!(st, 200, "当前登录 10002 经核验后可替换：{b}");
+    assert_eq!(b["ok"], true, "{b}");
+    assert_eq!(b["previousOwnerUids"], json!(["10001"]));
+    assert_eq!(b["ownerUids"], json!(["10002"]));
+    assert_eq!(b["changed"], true);
+    assert!(b["invalidated"]["pendingTasks"].as_u64().unwrap() >= 2, "旧账号未结束任务被取消：{b}");
+    assert_eq!(b["invalidated"]["approvals"].as_u64().unwrap(), 1, "{b}");
+    let g = h.config_get().await;
+    let ap = g["approvals"].as_array().unwrap().iter().find(|a| a["id"] == aid.as_str()).cloned().unwrap();
+    assert_eq!(ap["status"], "revoked", "绑定变化后旧待审批单被撤销：{ap}");
+    let (_, tasks) = http(&h.client, "GET", &format!("{}/api/p2/tasks?platform=bili&status=cancelled", h.base), &h.intr(), None).await;
+    assert!(tasks["tasks"].as_array().unwrap().iter().any(|t| t["id"] == tid.as_str() && t["notice"] == "owner-changed"), "{tasks}");
+    // 同值再绑：不变更、不作废
+    let (_, b2) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10002"]}))).await;
+    assert_eq!(b2["changed"], false, "{b2}");
+    assert_eq!(b2["invalidated"]["pendingTasks"], 0);
+    // 再换号回到 10001（模拟用户切换登录账号），供后面造新数据与新投稿
+    *h.sim.accounts.lock().unwrap().get_mut("bili").unwrap() = "10001".into();
+    let _ = h.instances().await;
+    let (_, back) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10001"]}))).await;
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["ownerUids"], json!(["10001"]));
+    // 5) 投稿任务状态机：新建计划不默认批准；需显式 approve → submit（只到平台上传预审）→ stage 模拟推进；提交不等于发布
+    let (st, c) = http(&h.client, "POST", &format!("{}/api/creation/tasks", h.base), &h.intr(), Some(json!({"platform": "bili", "title": "合成投稿计划", "type": "视频", "member": "alpha"}))).await;
+    assert_eq!(st, 200, "{c}");
+    assert_eq!(c["task"]["stage"], "planned", "新建计划不能默认已批准：{c}");
+    assert_eq!(c["task"]["published"], false);
+    let cid = c["task"]["id"].as_str().unwrap().to_string();
+    let (_, s) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/submit", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid}))).await;
+    assert_eq!(s["ok"], false, "未批准不得进入上传预审：{s}");
+    let (_, a) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/approve", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid, "approve": true, "member": "alpha"}))).await;
+    assert_eq!(a["task"]["stage"], "uc-approved", "{a}");
+    let (_, s) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/submit", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid}))).await;
+    assert_eq!(s["task"]["stage"], "upload-precheck", "{s}");
+    assert_eq!(s["task"]["submitted"], false, "只进入平台上传预审，未正式提交：{s}");
+    assert_eq!(s["task"]["published"], false);
+    // 直接跳到 approved 被拒（只能逐级）
+    let (_, bad) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/stage", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid, "stage": "approved"}))).await;
+    assert_eq!(bad["ok"], false, "{bad}");
+    // 模拟推进：submitted → reviewing → returned（带回退原因）
+    let (_, s) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/stage", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid, "stage": "submitted"}))).await;
+    assert_eq!(s["task"]["submitted"], true);
+    assert_eq!(s["task"]["published"], false, "提交不等于发布：{s}");
+    let (_, s) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/stage", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid, "stage": "reviewing"}))).await;
+    assert_eq!(s["task"]["stage"], "reviewing");
+    let (_, s) = http(&h.client, "POST", &format!("{}/api/creation/tasks/{cid}/stage", h.base), &h.intr(), Some(json!({"platform": "bili", "taskId": cid, "stage": "returned", "note": "合成退回"}))).await;
+    assert_eq!(s["task"]["stage"], "returned");
+    assert_eq!(s["task"]["returnReason"], "合成退回");
+    // 列表与删除
+    let (_, l) = http(&h.client, "GET", &format!("{}/api/creation/tasks?platform=bili", h.base), &h.intr(), None).await;
+    assert!(l["items"].as_array().unwrap().iter().any(|t| t["id"] == cid.as_str()), "{l}");
+    let (code, d) = { let r = h.client.delete(format!("{}/api/creation/tasks/{cid}?platform=bili", h.base)).header("x-console-internal", TOKEN).send().await.unwrap(); let st = r.status().as_u16(); (st, r.json::<Value>().await.unwrap_or(json!({"__nonjson": true}))) };
+    assert_eq!(code, 200, "{d}"); assert_eq!(d["ok"], true, "{d}");
+    // sync 如实说明：不同步平台、不伪造结果
+    let (_, l) = http(&h.client, "GET", &format!("{}/api/creation/tasks?platform=bili", h.base), &h.intr(), None).await;
+    assert_eq!(l["items"].as_array().unwrap().len(), 0);
+    // 6) 非本人/未授权成员不能动用管理接口（需要内部凭条）
+    let (st, _) = http(&h.client, "GET", &format!("{}/api/owner/label", h.base), &[], None).await;
+    assert_eq!(st, 401);
+    drop(h);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_group_and_whitelist_override_http_e2e() {
+    let h = setup().await;
+    let _ = http(&h.client, "POST", &format!("{}/internal/heartbeat", h.base), &h.intr(), Some(json!({"roster": MEMBERS}))).await;
+    let cfg = h.config(json!({"platforms": {
+        "bili": {"enabled": true, "dutyMember": "alpha",
+            "members": {"alpha": {"permissions": {"public_browse": "allow", "send_message": "allow"}}}}
+    }})).await;
+    assert_eq!(cfg["ok"], true, "{cfg}");
+    // 本人账号 10001 经服务端核验绑定（通用 /api/config 直接写 ownerUids 会被拒）
+    let (_, ob) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10001"]}))).await;
+    assert_eq!(ob["ok"], true, "{ob}");
+    h.bind_media("alpha", "sess-alpha-media");
+    let base = format!("{}/api/p2", h.base);
+    // 基线
+    let (_, _) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": []})).await;
+    // 配置：全局 perContactMax=0（不自动回复）；白名单 wl 按人覆盖 perWindowMax=1、cooldownSec=0；打开群 g1
+    let (_, c) = p2post(&h, &base, "/config", None, json!({"platform": "bili", "patch": {
+        "watch": {"dm": true, "comments": true},
+        "whitelist": {"wl": {"notify": true, "reply": true, "perWindowMax": 1, "windowSec": 3600, "maxRounds": 1, "cooldownSec": 0}},
+        "replyLimits": {"perContactMax": 0, "windowSec": 3600, "cooldownSec": 60},
+        "groups": {"g1": {"enabled": true, "wake": true, "reply": false, "holdMinutes": 5}},
+        "commentRules": {"maxPerDay": 20, "perAuthorMaxRounds": 3, "cooldownSec": 0}
+    }})).await;
+    assert_eq!(c["ok"], true, "{c}");
+    assert_eq!(c["config"]["groups"]["g1"]["holdMinutes"], 5, "{c}");
+    // 回读配置含 groups
+    let (_, g) = http(&h.client, "GET", &format!("{}/api/p2/config", h.base), &h.intr(), None).await;
+    assert_eq!(g["platforms"]["bili"]["groups"]["g1"]["wake"], true, "{g}");
+    // 私信：全局 perContactMax=0 但 wl 按人覆盖 1 → 预检通过；第 2 条达到按人上限
+    let now = chrono::Utc::now().timestamp_millis();
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [
+        {"type": "dm", "conversation_id": "c1", "message_id": "m1", "sender_id": "wl", "sender_name": "合成", "text": "在吗", "ts_ms": now}
+    ]})).await;
+    let tid = v["wakes"][0]["taskId"].as_str().unwrap().to_string();
+    let (_, x) = p2post(&h, &base, "/claim", Some("alpha"), json!({"platform": "bili", "taskId": tid})).await;
+    assert_eq!(x["ok"], true, "{x}");
+    let (_, x) = p2post(&h, &base, "/prepare_reply", Some("alpha"), json!({"platform": "bili", "taskId": tid})).await;
+    assert_eq!(x["ok"], true, "按人覆盖应放行（全局 0）：{x}");
+    let (_, x) = p2post(&h, &base, "/complete_send", Some("alpha"), json!({"platform": "bili", "taskId": tid, "outcome": "sent", "messageId": "out-1", "rawText": "收到"})).await;
+    assert_eq!(x["ok"], true, "{x}");
+    // 群聊事件（serde snake_case 字段）：未配置群 g2 忽略；g1 未 @ 本账号忽略；g1 明确 @ 唤醒；同发言人窗口内免 @；超时需重新 @
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "selfAccount": "10001", "events": [
+        {"type": "group", "group_id": "g2", "message_id": "gm0", "sender_id": "u1", "sender_name": "甲", "text": "hi", "ts_ms": now + 1000, "mentions_account": true}
+    ]})).await;
+    assert_eq!(v["tasks"].as_array().map(|a| a.len()).unwrap_or(0), 0, "未配置的群不监听：{v}");
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "selfAccount": "10001", "events": [
+        {"type": "group", "group_id": "g1", "message_id": "gm1", "sender_id": "u1", "sender_name": "甲", "text": "@全体成员 看这里", "ts_ms": now + 2000, "mentions_account": false}
+    ]})).await;
+    assert_eq!(v["tasks"].as_array().map(|a| a.len()).unwrap_or(0), 0, "未明确 @ 本账号不唤醒：{v}");
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "selfAccount": "10001", "events": [
+        {"type": "group", "group_id": "g1", "message_id": "gm2", "sender_id": "u1", "sender_name": "甲", "text": "@本账号 看下", "ts_ms": now + 3000, "mentions_account": true}
+    ]})).await;
+    let gt = v["tasks"].as_array().and_then(|a| a.iter().find(|t| t["kind"] == "group")).cloned().expect("群聊明确 @ 应建任务");
+    assert_eq!(gt["target"], "alpha", "{gt}");
+    assert_eq!(gt["senderId"], "u1", "{gt}");
+    // 查询 /api/p2/tasks 可按平台检出群任务
+    let (_, q) = http(&h.client, "GET", &format!("{}/api/p2/tasks?platform=bili&status=open", h.base), &h.intr(), None).await;
+    assert!(q["tasks"].as_array().unwrap().iter().any(|t| t["kind"] == "group" && t["senderId"] == "u1"), "{q}");
+    // 同发言人 5 分钟内再来（不 @）→ 仍在保持窗口内：由于上一条任务已 woken 且在同一合并窗口（30s）内 → 合并进同一任务（引用增加）
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "selfAccount": "10001", "events": [
+        {"type": "group", "group_id": "g1", "message_id": "gm3", "sender_id": "u1", "sender_name": "甲", "text": "再补一句", "ts_ms": now + 4000, "mentions_account": false}
+    ]})).await;
+    let gt2 = v["tasks"].as_array().and_then(|a| a.iter().find(|t| t["kind"] == "group")).cloned();
+    assert!(gt2.is_some(), "保持窗口内免 @ 应命中：{v}");
+    let gt2 = gt2.unwrap();
+    assert!(gt2["references"].as_array().unwrap().iter().any(|r| r == "gm3") || gt2["references"].as_array().unwrap().iter().any(|r| r == "gm2"), "应并入同一群任务：{gt2}");
+    // 旁人的 @ 不给 u1 续期：u2 在窗口内 @ → 新建 u2 自己的任务；u1 超时（now+3000 + 6 分钟后）不 @ → 被拒
+    let (_, v) = p2post(&h, &base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "selfAccount": "10001", "events": [
+        {"type": "group", "group_id": "g1", "message_id": "gm4", "sender_id": "u2", "sender_name": "乙", "text": "@本账号 我也来", "ts_ms": now + 5000, "mentions_account": true},
+        {"type": "group", "group_id": "g1", "message_id": "gm5", "sender_id": "u1", "sender_name": "甲", "text": "过了很久没 @", "ts_ms": now + 3000 + 6 * 60_000, "mentions_account": false}
+    ]})).await;
+    let arr = v["tasks"].as_array().cloned().unwrap_or_default();
+    assert!(arr.iter().any(|t| t["senderId"] == "u2"), "u2 明确 @ 应放行：{v}");
+    assert!(!arr.iter().any(|t| t["senderId"] == "u1" && t["references"].as_array().map(|r| r.iter().any(|x| x == "gm5")).unwrap_or(false)), "u1 超时后未 @ 不得唤醒：{v}");
+    drop(h);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 换号 / 本人绑定变化：旧投稿批准退回 planned（须重新批准），已提交平台的保留；群 @ 保持清空（不沿用旧会话语境）；
+// 以及抖音本人账号 ID 长度提示（≤200 位，不是 ≤64）。
+// ─────────────────────────────────────────────────────────────────────────────
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_change_resets_creation_approval_and_group_hold_e2e() {
+    let h = setup().await;
+    let _ = http(&h.client, "POST", &format!("{}/internal/heartbeat", h.base), &h.intr(), Some(json!({"roster": MEMBERS}))).await;
+    let cfg = h.config(json!({"platforms": {
+        "bili": {"enabled": true, "dutyMember": "alpha", "members": {
+            "alpha": {"permissions": {"public_browse": "allow", "send_message": "allow", "publish": "allow", "page_control": "allow"}}
+        }},
+        "douyin": {"enabled": true, "members": {"alpha": {"permissions": {"public_browse": "allow"}}}}
+    }})).await;
+    assert_eq!(cfg["ok"], true, "{cfg}");
+
+    // 1) 抖音本人账号 ID 长度提示：201 位字母数字 ID 被拒，提示应为 ≤200 位，不得再出现 ≤64 位的旧文案
+    let too_long = "a".repeat(201);
+    let (st, v) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "douyin", "ownerUids": [too_long]}))).await;
+    assert_eq!(st, 400, "{v}");
+    assert!(v["error"].as_str().unwrap_or("").contains("≤200"), "抖音长度提示应为 ≤200：{v}");
+    assert!(!v.to_string().contains("≤64"), "不应再出现 ≤64 的旧提示：{v}");
+    let (_, v) = http(&h.client, "POST", &format!("{}/api/owner/verify", h.base), &h.intr(), Some(json!({"platform": "douyin", "accountId": too_long}))).await;
+    assert_eq!(v["ok"], false, "{v}");
+    assert!(v["missing_reason"].as_str().unwrap_or("").contains("≤200"), "抖音 verify 长度提示应为 ≤200：{v}");
+    assert!(!v.to_string().contains("≤64"), "verify 不应再出现 ≤64 的旧提示：{v}");
+    // 200 位以内合法格式（字母数字/下划线/连字符）通过格式校验（业务上仍会因不是当前登录账号被拒，但不是 bad-args）
+    let (st, v) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "douyin", "ownerUids": [format!("MS4w{}", "a".repeat(120))]}))).await;
+    assert_ne!(st, 400, "121 位抖音 sec_uid 格式应合法（不应 400）：{v}");
+
+    // 2) 绑定当前登录（bili 10001）：owner_bind 经服务端核验
+    let (st, ob) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10001"]}))).await;
+    assert_eq!(st, 200, "{ob}");
+    assert_eq!(ob["ownerUids"], json!(["10001"]));
+
+    // 3) 造群 @ 保持：g1 群配置 + 基线 + u1 明确 @ 唤醒
+    h.bind_media("alpha", "sess-alpha-media");
+    let p2base = format!("{}/api/p2", h.base);
+    let (_, _) = p2post(&h, &p2base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": []})).await;
+    let (_, pc) = p2post(&h, &p2base, "/config", None, json!({"platform": "bili", "patch": {"groups": {"g1": {"enabled": true, "wake": true, "reply": false, "holdMinutes": 5}}}})).await;
+    assert_eq!(pc["ok"], true, "{pc}");
+    let now = chrono::Utc::now().timestamp_millis();
+    let g = |mid: &str, at: bool, ts: i64| json!({"type": "group", "group_id": "g1", "message_id": mid, "sender_id": "u1", "sender_name": "甲", "text": "群消息", "ts_ms": ts, "mentions_account": at});
+    let (_, v) = p2post(&h, &p2base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [g("gh1", true, now + 1000)]})).await;
+    assert_eq!(v["wakes"].as_array().unwrap().len(), 1, "明确 @ 唤醒：{v}");
+    let (_, v) = p2post(&h, &p2base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [g("gh2", false, now + 2000)]})).await;
+    assert!(!v["report"]["tasksTouched"].as_array().map(|a| a.is_empty()).unwrap_or(true), "同发言人保持窗口内免 @（应命中并并入同一群任务）：{v}");
+
+    // 4) 造投稿任务：A 已 UC 批准（uc-approved）；B 已 UC 批准并进入平台上传预审（upload-precheck，尚未正式提交）；
+    //    C 已 UC 批准并模拟正式提交（submitted，已在平台，不能改写只读记录）
+    let post = |path: String, body: Value| { let url = format!("{}{path}", h.base); let client = h.client.clone(); async move { http(&client, "POST", &url, &[("x-console-internal", TOKEN.to_string())], Some(body)).await } };
+    let mk = |title: &str| (format!("{}/api/creation/tasks", h.base), json!({"platform": "bili", "title": title, "type": "视频", "member": "alpha"}));
+    let (u, bdy) = mk("换号测试A-已批准未提交"); let (_, a) = http(&h.client, "POST", &u, &h.intr(), Some(bdy)).await;
+    let aid = a["task"]["id"].as_str().unwrap().to_string();
+    let (_, _) = post(format!("/api/creation/tasks/{aid}/approve"), json!({"platform": "bili", "taskId": aid, "approve": true, "member": "alpha"})).await;
+    let (u, bdy) = mk("换号测试B-上传预审"); let (_, b) = http(&h.client, "POST", &u, &h.intr(), Some(bdy)).await;
+    let bid = b["task"]["id"].as_str().unwrap().to_string();
+    let (_, _) = post(format!("/api/creation/tasks/{bid}/approve"), json!({"platform": "bili", "taskId": bid, "approve": true, "member": "alpha"})).await;
+    let (_, s) = post(format!("/api/creation/tasks/{bid}/submit"), json!({"platform": "bili", "taskId": bid})).await;
+    assert_eq!(s["task"]["stage"], "upload-precheck", "{s}");
+    let (u, bdy) = mk("换号测试C-已提交平台"); let (_, c2) = http(&h.client, "POST", &u, &h.intr(), Some(bdy)).await;
+    let cid = c2["task"]["id"].as_str().unwrap().to_string();
+    let (_, _) = post(format!("/api/creation/tasks/{cid}/approve"), json!({"platform": "bili", "taskId": cid, "approve": true, "member": "alpha"})).await;
+    let (_, _) = post(format!("/api/creation/tasks/{cid}/submit"), json!({"platform": "bili", "taskId": cid})).await;
+    let (_, sc) = post(format!("/api/creation/tasks/{cid}/stage"), json!({"platform": "bili", "taskId": cid, "stage": "submitted"})).await;
+    assert_eq!(sc["task"]["submitted"], true, "{sc}");
+    let _ = &post;
+
+    // 5) 换号：当前登录切到 10002 → owner/bind 核验替换 → 清理生效
+    *h.sim.accounts.lock().unwrap().get_mut("bili").unwrap() = "10002".into();
+    let (st, b3) = http(&h.client, "POST", &format!("{}/api/owner/bind", h.base), &h.intr(), Some(json!({"platform": "bili", "ownerUids": ["10002"]}))).await;
+    assert_eq!(st, 200, "{b3}");
+    assert_eq!(b3["changed"], true, "{b3}");
+    assert!(b3["invalidated"]["creationApprovals"].as_u64().unwrap() >= 2, "未提交的旧投稿批准（A/B）应被作废并退回 planned：{b3}");
+    assert!(b3["invalidated"]["pendingTasks"].as_u64().unwrap() >= 1, "旧群任务被取消：{b3}");
+
+    // 6) 投稿：A/B 退回 planned、批准单与批准人清空、resultCode 标注；C 已提交平台的保留记录不动
+    let (_, l) = http(&h.client, "GET", &format!("{}/api/creation/tasks?platform=bili", h.base), &h.intr(), None).await;
+    let find = |id: &str| l["items"].as_array().unwrap().iter().find(|t| t["id"] == id).cloned().unwrap();
+    let ta = find(&aid);
+    assert_eq!(ta["stage"], "planned", "A 已批准未提交 → 退回 planned 须重新批准：{ta}");
+    assert!(ta.get("approvalId").map(|v| v.is_null()).unwrap_or(true) && ta.get("approvedBy").map(|v| v.is_null()).unwrap_or(true), "旧批准单/批准人应清空：{ta}");
+    assert_eq!(ta["resultCode"], "owner-changed-reapproval-required", "{ta}");
+    let tb = find(&bid);
+    assert_eq!(tb["stage"], "planned", "B 上传预审未提交 → 退回 planned：{tb}");
+    assert_eq!(tb["submitted"], false);
+    assert_eq!(tb["published"], false);
+    assert!(tb.get("approvalId").map(|v| v.is_null()).unwrap_or(true), "旧批准单应清空：{tb}");
+    let tc = find(&cid);
+    assert_eq!(tc["stage"], "submitted", "C 已提交平台的记录保留（只读，不改写）：{tc}");
+    assert_eq!(tc["submitted"], true, "{tc}");
+    // 退回后不重新批准不能提交（旧批准不沿用）
+    let (_, s) = post(format!("/api/creation/tasks/{bid}/submit"), json!({"platform": "bili", "taskId": bid})).await;
+    assert_eq!(s["ok"], false, "旧批准作废后必须重新 UC 批准才能提交：{s}");
+    let (_, s) = post(format!("/api/creation/tasks/{bid}/submit"), json!({"platform": "bili", "taskId": bid})).await;
+    assert_eq!(s["ok"], false);
+    // 重新批准后可再提交
+    let (_, ap) = post(format!("/api/creation/tasks/{bid}/approve"), json!({"platform": "bili", "taskId": bid, "approve": true, "member": "alpha"})).await;
+    assert_eq!(ap["task"]["stage"], "uc-approved", "{ap}");
+    let (_, s) = post(format!("/api/creation/tasks/{bid}/submit"), json!({"platform": "bili", "taskId": bid})).await;
+    assert_eq!(s["task"]["stage"], "upload-precheck", "{s}");
+
+    // 7) 群 @ 保持：换号后旧保持清空 → 同一发言人 u1 不 @ 再发言必须重新 @（不沿用旧账号语境）
+    let (_, v) = p2post(&h, &p2base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [g("gh3", false, now + 3000)]})).await;
+    assert!(v["tasks"].as_array().map(|a| a.is_empty()).unwrap_or(true), "换号后旧群 @ 保持不得沿用（需重新 @）：{v}");
+    assert!(v["report"]["ignored"].as_array().unwrap().iter().any(|i| i["reason"] == "group-mention-required"), "{v}");
+    // 重新明确 @ 本账号 → 才重新放行
+    let (_, v) = p2post(&h, &p2base, "/ingest", None, json!({"platform": "bili", "account": "acct-1", "online": ["alpha"], "events": [g("gh4", true, now + 4000)]})).await;
+    assert_eq!(v["wakes"].as_array().unwrap().len(), 1, "重新 @ 后放行：{v}");
     drop(h);
 }

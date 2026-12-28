@@ -8,16 +8,19 @@
 //! 本服务通过桌面端注册的受限回环 HTTP 通道（随机 token）请求创建/销毁/读取页面/输入/截图。
 
 pub mod adapters;
+pub mod creation;
 mod douyin;
 pub mod online;
 pub mod authz;
 pub mod config;
 pub mod desktop;
 pub mod http_api;
+pub mod inbound;
 pub mod media_wake;
 pub mod p2;
 pub mod p3;
 pub mod p4;
+mod outbound;
 pub mod service;
 pub mod shots;
 

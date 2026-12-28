@@ -1,5 +1,5 @@
 //! 截图记录（服务内存）：把一次已放行的 browser_control screenshot 绑定到成员/会话/目标/视口/缩放/DPI/偏移/有效期。
-//! 字节只在内存里保存，由 MCP 层按「图片透传兼容」策略凭截图 ID 向本服务取回；不落盘、不进日志、不放进审计。
+//! 字节只在内存里保存，可由内部受信调用方凭截图 ID 向本服务取回；不落盘、不进日志、不放进审计。
 
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -36,11 +36,16 @@ pub struct ShotRecord {
     pub expires_at_ms: i64,
     pub width: u32,
     pub height: u32,
+    pub mime_type: String,
     pub data_b64: String,
 }
 
 impl ShotRecord {
     pub fn new(id: String, bind: &ShotBind, expires_at_ms: i64, width: u32, height: u32, bytes: &[u8]) -> Self {
+        Self::new_with_mime(id, bind, expires_at_ms, width, height, "image/png", bytes)
+    }
+
+    pub fn new_with_mime(id: String, bind: &ShotBind, expires_at_ms: i64, width: u32, height: u32, mime_type: &str, bytes: &[u8]) -> Self {
         let v = &bind.view;
         let num = |k: &str, d: f64| v.get(k).and_then(|x| x.as_f64()).unwrap_or(d);
         Self {
@@ -60,6 +65,7 @@ impl ShotRecord {
             expires_at_ms,
             width,
             height,
+            mime_type: mime_type.to_string(),
             data_b64: b64_encode(bytes),
         }
     }
@@ -100,6 +106,26 @@ pub fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
     let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
     Some((w, h))
+}
+
+/// 音视频片段魔数与大小校验（仅支持 WebM / MP4 / WAV，上限 MAX_SHOT_BYTES）。
+pub fn validate_media_clip(mime: &str, b: &[u8]) -> Result<(), String> {
+    if b.len() < 16 {
+        return Err("音视频片段内容过短".into());
+    }
+    if b.len() > MAX_SHOT_BYTES {
+        return Err(format!("音视频片段 {} 字节超过服务上限 {}", b.len(), MAX_SHOT_BYTES));
+    }
+    let ok = match mime {
+        "video/webm" | "audio/webm" => b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "video/mp4" => b.len() >= 12 && &b[4..8] == b"ftyp",
+        "audio/wav" => b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WAVE",
+        _ => false,
+    };
+    if !ok {
+        return Err(format!("音视频片段类型或魔数不合法：{mime}"));
+    }
+    Ok(())
 }
 
 /// 仅用于测试/调试的摘要（不含字节）。

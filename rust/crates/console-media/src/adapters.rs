@@ -1,19 +1,28 @@
-//! 平台适配器：把「业务操作」翻成在该平台网页会话内执行的**固定只读脚本**（宿主内置模板）。
+//! 平台适配器：把「业务操作」翻成在该平台网页会话内执行的**固定脚本模板**（宿主内置模板）。
 //!
-//! 口径（如实标注，见 P1 汇报）：
+//! 口径（如实标注，见 P1 汇报与 §11）：
 //!   - B 站适配器：在已登录的 bili 网页会话内 `fetch` API 域名上的 web 端点（`/x/web-interface/nav`、
-//!     `/x/web-interface/view`、`/x/v2/reply`）并归一化字段。端点路径取自社区长期观测的 web 接口；
-//!     P1 只在本地模拟站点上验收，**未对真实 B 站实测**。
-//!   - 抖音适配器：仅做页面 DOM 提取（账号身份、作品详情、一级评论列表），选择器基于公开可见的
-//!     页面结构；P1 只在本地模拟页面验收，**未对真实抖音实测**，网页接口签名与风控均未涉及。
+//!     `/x/web-interface/view`、`/x/v2/reply` 等）并归一化字段。端点路径取自社区长期观测的 web 接口；
+//!     P1 只在本地模拟站点上验收，除 search / recommend_feed 外**未对真实 B 站实测**。
+//!   - 抖音适配器：仅做页面 DOM 提取（账号身份、作品详情、评论、主页作品、楼中楼等），选择器基于
+//!     公开可见的页面结构；P1 只在本地模拟页面验收，**未对真实抖音实测**，网页接口签名与风控均未涉及。
 //!   - 模型永远拿不到脚本：脚本只由本模块按 (平台, 操作) 从静态白名单里取，参数经 JSON 序列化注入。
 //!   - 任何"没拿到正文"的情况都回 `ok:false` + 缺失原因，绝不把标题/空数组当成功。
+//!   - 写操作（点赞/收藏/发送/投稿）不进 media_call 枚举：互动仅提供 build_interact_script 模板供
+//!     受控状态机调用；私信发送走 P2 受控路径；投稿走受限 browser_control 创作中心，不另造编辑器/API。
 
 use serde_json::{json, Value};
 
-/// 某个平台适配器支持的业务操作（P1）。
-pub const BILI_OPS: &[&str] = &["p4:search", "p4:recommend_feed", "account_identity", "video_detail", "comments_list", "current_subtitles", "current_frame"];
-pub const DOUYIN_OPS: &[&str] = &["account_identity", "video_detail", "comments_list", "current_subtitles", "current_frame"];
+/// 某个平台适配器支持的业务操作（P1 只读 + 已登记的受控查询）。
+/// `p4:*` 的白名单只代表「有固定脚本模板」，真实可用性另由 p4 闸门裁决。
+pub const BILI_OPS: &[&str] = &[
+    "p4:search", "p4:recommend_feed", "p4:user_videos", "p4:comments_replies", "p4:danmaku", "p4:messages_list", "p4:group_list",
+    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch", "video_seek",
+];
+pub const DOUYIN_OPS: &[&str] = &[
+    "p4:search", "p4:recommend_feed", "p4:user_videos", "p4:comments_replies", "p4:messages_list", "p4:group_list",
+    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch", "video_seek",
+];
 
 pub fn supports(platform: &str, op: &str) -> bool {
     match platform {
@@ -32,9 +41,9 @@ pub fn clean_keyword(s: &str) -> Option<String> {
 // 真实页面固定使用 API 域名；本机测试页只请求本机，不能误访线上。
 fn script_body(platform: &str, body: &str) -> String {
     let guard = match platform {
-        "bili" => r#"if (!local && location.origin !== 'https://www.bilibili.com') return {ok:false,code:'wrong-page-origin'};
+        "bili" => r#"if (!local && !['https://www.bilibili.com','https://message.bilibili.com','https://member.bilibili.com','https://space.bilibili.com','https://m.bilibili.com'].includes(location.origin)) return {ok:false,code:'wrong-page-origin'};
         const apiBase = local ? '' : 'https://api.bilibili.com';"#,
-        _ => r#"if (!local && location.origin !== 'https://www.douyin.com') return {ok:false,code:'wrong-page-origin'};"#,
+        _ => r#"if (!local && !['https://www.douyin.com','https://creator.douyin.com'].includes(location.origin)) return {ok:false,code:'wrong-page-origin'};"#,
     };
     format!("const local = ['127.0.0.1','localhost'].includes(location.hostname); {guard} {body}")
 }
@@ -62,10 +71,21 @@ pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, 
     if !supports(platform, op) {
         return Err(format!("unsupported-op: {platform}/{op}"));
     }
+    // 统一入口参数白名单：字符串型 ID 一律先过 clean_param（只允许字母数字与 . _ - :），
+    // 杜绝把引号/分号/空格等注入字符塞进脚本模板（模板里以 JSON 字面量注入，但仍以白名单为第一道闸）。
+    if let Some(obj) = params.as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                if clean_param(s).is_none() && !(k == "keyword" && clean_keyword(s).is_some()) {
+                    return Err(format!("参数 {k} 含非法字符或为空"));
+                }
+            }
+        }
+    }
     if let Some(cap) = op.strip_prefix("p4:") {
         return build_p4_script(platform,cap,params);
     }
-    if matches!(op, "current_frame" | "current_subtitles") {
+    if matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_clip" | "video_seek") {
         return crate::online::build_script(platform, op, params);
     }
     let body = match (platform, op) {
@@ -139,6 +159,50 @@ pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, 
         const next = start + limit < total ? String(cursor + 1) : null;
         return { ok: true, data: { contentId: id, items: slice, cursor: next, partial: false } };
         "#,
+        ("bili", "user_videos") => r#"
+        const p = __PARAMS__;
+        const mid = p.mid;
+        const limit = Math.min(Math.max(Number(p.limit) || 20, 1), 50);
+        const cursor = Number(p.cursor) || 0;
+        // B 站 web 端点（社区长期观测，未对真实站点实测）
+        const r = await fetch(apiBase + '/x/space/wbi/arc/search?mid=' + encodeURIComponent(mid) + '&ps=' + limit + '&pn=' + (cursor + 1), { credentials: 'include' });
+        if (!r.ok) return { ok: false, code: 'upstream-http-' + r.status, missing_reason: '主页作品接口 HTTP ' + r.status };
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data || !j.data.list) return { ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '主页作品不可见或被拒绝（code=' + (j && j.code) + '）' };
+        const list = (j.data.list.vlist || []).slice(0, limit);
+        const items = list.map(x => ({ bvid: x.bvid || '', title: x.title || '', play: x.play || 0, created: x.created || 0, url: 'https://www.bilibili.com/video/' + (x.bvid || '') }));
+        const count = Number(j.data.page && j.data.page.count) || items.length;
+        const next = (cursor + 1) * limit < count ? String(cursor + 1) : null;
+        if (!items.length) return { ok: false, code: 'user-videos-empty', missing_reason: '主页没有可读作品（可能需 wbi 签名或被风控）' };
+        return { ok: true, data: { mid, items, cursor: next, partial: next !== null } };
+        "#,
+        ("bili", "comments_replies") => r#"
+        const p = __PARAMS__;
+        const bvid = p.bvid;
+        const rootId = p.rootId;
+        const limit = Math.min(Math.max(Number(p.limit) || 20, 1), 50);
+        const cursor = Number(p.cursor) || 0;
+        // B 站 web 端点（社区长期观测，未对真实站点实测）
+        const vr = await fetch(apiBase + '/x/web-interface/view?bvid=' + encodeURIComponent(bvid), { credentials: 'include' });
+        const vj = await vr.json();
+        if (!vj || vj.code !== 0 || !vj.data || !vj.data.aid) return { ok: false, code: 'upstream-code-' + (vj && vj.code), missing_reason: '取不到作品 aid' };
+        const r = await fetch(apiBase + '/x/v2/reply/reply?type=1&oid=' + vj.data.aid + '&root=' + encodeURIComponent(rootId) + '&ps=' + limit + '&pn=' + (cursor + 1), { credentials: 'include' });
+        if (!r.ok) return { ok: false, code: 'upstream-http-' + r.status, missing_reason: '楼中楼接口 HTTP ' + r.status };
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data) return { ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '楼中楼不可见或被拒绝（code=' + (j && j.code) + '）' };
+        const replies = Array.isArray(j.data.replies) ? j.data.replies : [];
+        const items = replies.map(x => ({ id: String(x.rpid), rootId, author: { id: String(x.member && x.member.mid), name: (x.member && x.member.uname) || '' }, message: (x.content && x.content.message) || '', like: x.like || 0, ctime: x.ctime || 0 }));
+        const count = Number(j.data.page && j.data.page.count) || items.length;
+        const next = (cursor + 1) * limit < count ? String(cursor + 1) : null;
+        if (!items.length) return { ok: false, code: 'replies-empty', missing_reason: '该一级评论下没有可读回复' };
+        return { ok: true, data: { contentId: vj.data.bvid, rootId, items, cursor: next, partial: next !== null } };
+        "#,
+        ("douyin", "user_videos") | ("douyin", "comments_replies") => {
+            // 抖音真实网页 DOM 模板在 douyin.rs::live_body；本地合成页保留静态模板便于回归
+            r#"
+            return { ok: false, code: 'not-found-in-page', missing_reason: '当前页面没有已加载的对应内容（请在实例内打开目标主页或展开楼中楼）' };
+            "#
+        }
         _ => return Err("unsupported-op".into()),
     };
     // 参数以 JSON 字面量注入（已确保仅白名单字符）
@@ -210,6 +274,43 @@ mod tests {
         assert_eq!(bad["ok"], false);
         assert_eq!(bad["code"], "unparseable-result");
     }
+
+    #[test]
+    fn new_read_templates_are_static_and_sanitized() {
+        for (p, op, args) in [
+            ("bili", "user_videos", json!({"mid": "12345", "limit": 10})),
+            ("bili", "comments_replies", json!({"bvid": "BV1xx411c7mD", "rootId": "123456"})),
+            ("bili", "p4:danmaku", json!({"cid": "170001"})),
+            ("bili", "p4:messages_list", json!({"limit": 10})),
+            ("bili", "p4:group_list", json!({"limit": 10})),
+            ("douyin", "user_videos", json!({"userId": "MS4w12345678", "limit": 10})),
+            ("douyin", "comments_replies", json!({"itemId": "7123456789012345678", "rootId": "99"})),
+            ("douyin", "p4:messages_list", json!({"limit": 10})),
+            ("douyin", "p4:group_list", json!({"limit": 10})),
+        ] {
+            let s = build_script(p, op, &args).unwrap_or_else(|e| panic!("{p}/{op} 应生成固定模板：{e}"));
+            assert!(s.starts_with("(async () =>"), "{p}/{op}");
+            assert!(!s.contains("'; alert"), "{p}/{op}");
+        }
+        assert!(build_script("douyin", "p4:danmaku", &json!({"cid": "1"})).is_err());
+        assert!(build_script("bili", "user_videos", &json!({"mid": "1'; alert(1)"})).is_err());
+        assert!(build_script("bili", "comments_replies", &json!({"bvid": "BV1xx411c7mD", "rootId": "x\""})).is_err());
+        // 发送/投稿/互动写操作不进只读入口
+        for op in ["send_message", "publish", "interact_like", "interact_favorite"] {
+            assert!(build_script("bili", op, &json!({})).is_err(), "{op} 不能进 build_script");
+        }
+        for (p, op, key) in [
+            ("bili", "interact_like", "bvid"),
+            ("bili", "interact_favorite", "bvid"),
+            ("douyin", "interact_like", "itemId"),
+            ("douyin", "interact_favorite", "itemId"),
+        ] {
+            let s = build_interact_script(p, op, &json!({key: if key == "bvid" { "BV1xx411c7mD" } else { "7123456789012345678" }})).unwrap();
+            assert!(s.contains("el.click()"));
+            assert!(s.contains("unverified: true"));
+        }
+        assert!(build_interact_script("bili", "publish", &json!({})).is_err());
+    }
 }
 
 /// P4 可行性探索：固定只读查询脚本（不接真实站点实测；与 P1 同样的同源 fetch / DOM 提取模式）。
@@ -268,12 +369,216 @@ pub fn build_p4_script(platform: &str, cap: &str, args: &serde_json::Value) -> R
         if (cards.length === 0) return { ok: false, code: 'feed-empty-on-page', missing_reason: '当前页面没有可读的推荐内容（未打开推荐页或内容未加载）' };
         return { ok: true, data: { items: cards.map(c => ({ text: (c.textContent || '').trim().slice(0, 120) })) } };
         "#.to_string(),
+        // ── 主页作品 / 评论楼中楼：只读模板，未对真实站点实测 ──
+        ("bili", "user_videos") => {
+            let mid = args.get("mid").and_then(|v| v.as_str()).map(clean_param).ok_or("参数 mid 缺失或非数字")?;
+            format!(r#"
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        // B 站 web 端点（社区长期观测，未对真实站点实测；可能需要 wbi 签名）
+        const r = await fetch(apiBase + '/x/space/wbi/arc/search?mid=' + encodeURIComponent({mid_js}) + '&ps=' + limit + '&pn=' + (cursor + 1), {{ credentials: 'include' }});
+        if (!r.ok) return {{ ok: false, code: 'upstream-http-' + r.status, missing_reason: '主页作品接口 HTTP ' + r.status }};
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data || !j.data.list) return {{ ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '主页作品不可见或被拒绝（code=' + (j && j.code) + '）' }};
+        const list = (j.data.list.vlist || []).slice(0, limit);
+        const items = list.map(x => ({{ bvid: x.bvid || '', title: x.title || '', play: x.play || 0, created: x.created || 0, url: 'https://www.bilibili.com/video/' + (x.bvid || '') }}));
+        if (!items.length) return {{ ok: false, code: 'user-videos-empty', missing_reason: '主页没有可读作品（可能需 wbi 签名或被风控）' }};
+        const count = Number(j.data.page && j.data.page.count) || items.length;
+        const next = (cursor + 1) * limit < count ? String(cursor + 1) : null;
+        return {{ ok: true, data: {{ mid: {mid_js}, items, cursor: next, partial: next !== null }} }};
+            "#, mid_js = serde_json::to_string(&mid).unwrap_or_else(|_| "\"\"".to_string()))
+        }
+        ("bili", "comments_replies") => {
+            let bvid = args.get("bvid").and_then(|v| v.as_str()).map(clean_param).ok_or("参数 bvid 缺失或非法")?;
+            let root_id = args.get("rootId").and_then(|v| v.as_str()).map(clean_param).ok_or("参数 rootId 缺失或非法")?;
+            format!(r#"
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        // B 站 web 端点（社区长期观测，未对真实站点实测）
+        const vr = await fetch(apiBase + '/x/web-interface/view?bvid=' + encodeURIComponent({bvid_js}), {{ credentials: 'include' }});
+        const vj = await vr.json();
+        if (!vj || vj.code !== 0 || !vj.data || !vj.data.aid) return {{ ok: false, code: 'upstream-code-' + (vj && vj.code), missing_reason: '取不到作品 aid' }};
+        const r = await fetch(apiBase + '/x/v2/reply/reply?type=1&oid=' + vj.data.aid + '&root=' + encodeURIComponent({root_js}) + '&ps=' + limit + '&pn=' + (cursor + 1), {{ credentials: 'include' }});
+        if (!r.ok) return {{ ok: false, code: 'upstream-http-' + r.status, missing_reason: '楼中楼接口 HTTP ' + r.status }};
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data) return {{ ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '楼中楼不可见或被拒绝（code=' + (j && j.code) + '）' }};
+        const replies = Array.isArray(j.data.replies) ? j.data.replies : [];
+        const items = replies.map(x => ({{ id: String(x.rpid), rootId: {root_js}, author: {{ id: String(x.member && x.member.mid), name: (x.member && x.member.uname) || '' }}, message: (x.content && x.content.message) || '', like: x.like || 0, ctime: x.ctime || 0 }}));
+        if (!items.length) return {{ ok: false, code: 'replies-empty', missing_reason: '该一级评论下没有可读回复' }};
+        const count = Number(j.data.page && j.data.page.count) || items.length;
+        const next = (cursor + 1) * limit < count ? String(cursor + 1) : null;
+        return {{ ok: true, data: {{ contentId: {bvid_js}, rootId: {root_js}, items, cursor: next, partial: next !== null }} }};
+            "#, bvid_js = serde_json::to_string(&bvid).unwrap_or_else(|_| "\"\"".to_string()), root_js = serde_json::to_string(&root_id).unwrap_or_else(|_| "\"\"".to_string()))
+        }
+        ("douyin", "user_videos") => {
+            let uid = args.get("userId").and_then(|v| v.as_str()).map(clean_param).ok_or("参数 userId 缺失或非法")?;
+            format!(r#"
+        // 抖音：页面 DOM 提取（未对真实站点实测）；只读当前已打开的用户主页作品卡片
+        const uid = {uid_js};
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        const cards = Array.from(document.querySelectorAll('[data-e2e="user-post-list"] [data-aweme-id], [data-e2e="user-post-item"]')).slice(0, limit);
+        const items = cards.map(c => ({{ itemId: c.getAttribute('data-aweme-id') || c.getAttribute('data-item-id') || '', title: (c.textContent || '').trim().slice(0, 200) }}));
+        if (!items.length) return {{ ok: false, code: 'user-videos-empty', missing_reason: '当前主页没有已加载的作品列表', userId: uid }};
+        const start = cursor * limit;
+        const slice = items.slice(start, start + limit);
+        const next = start + limit < items.length ? String(cursor + 1) : null;
+        return {{ ok: true, data: {{ userId: uid, items: slice, cursor: next, partial: true, source: 'page-dom' }} }};
+            "#, uid_js = serde_json::to_string(&uid).unwrap_or_else(|_| "\"\"".to_string()))
+        }
+        ("douyin", "comments_replies") => {
+            let root_id = args.get("rootId").and_then(|v| v.as_str()).map(clean_param).ok_or("参数 rootId 缺失或非法")?;
+            format!(r#"
+        // 抖音：页面 DOM 提取（未对真实站点实测）；只读已展开的楼中楼回复
+        const rootId = {root_js};
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        const root = document.querySelector('[data-e2e="comment-item"][data-comment-id="' + rootId + '"], [data-e2e="comment-list-item"][data-id="' + rootId + '"]');
+        if (!root) return {{ ok: false, code: 'root-comment-not-found', missing_reason: '当前页面未找到该一级评论（需先展开楼中楼）' }};
+        const nodes = Array.from(root.querySelectorAll('[data-e2e="comment-reply-item"], [data-e2e="comment-list-item"]'));
+        const items = nodes.map(n => ({{ id: n.getAttribute('data-comment-id') || n.getAttribute('data-id') || '', author: {{ id: '', name: '' }}, message: (n.innerText || '').trim().slice(0, 500) }})).filter(x => x.message);
+        if (!items.length) return {{ ok: false, code: 'replies-not-loaded', missing_reason: '楼中楼回复尚未加载' }};
+        const start = cursor * limit;
+        const slice = items.slice(start, start + limit);
+        const next = start + limit < items.length ? String(cursor + 1) : null;
+        return {{ ok: true, data: {{ rootId, items: slice, cursor: next, partial: true, source: 'page-dom' }} }};
+            "#, root_js = serde_json::to_string(&root_id).unwrap_or_else(|_| "\"\"".to_string()))
+        }
+        // ── 私信会话列表 / 群聊列表：只读模板，绝不实现发送 ──
+        ("bili", "messages_list") => r#"
+        // B 站 web 端点（社区长期观测，未对真实站点实测）；只读私信会话列表，不读取/发送正文
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        const r = await fetch(apiBase + '/x/im/session/v2/msg/sessions?limit=' + limit + '&offset=' + (cursor * limit), { credentials: 'include' });
+        if (!r.ok) return { ok: false, code: 'upstream-http-' + r.status, missing_reason: '私信会话接口 HTTP ' + r.status };
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data) return { ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '私信会话不可见或被拒绝（code=' + (j && j.code) + '）' };
+        const items = Array.isArray(j.data.session_list) ? j.data.session_list.slice(0, limit).map(s => ({
+            conversationId: String(s.talker_id || s.peer_id || ''), kind: s.group_id ? 'group' : 'direct',
+            unread: Number(s.unread) || 0, lastTs: Number(s.last_msg && s.last_msg.timestamp) || 0
+        })) : [];
+        if (!items.length) return { ok: false, code: 'messages-empty', missing_reason: '没有可读私信会话列表' };
+        const next = items.length === limit ? String(cursor + 1) : null;
+        return { ok: true, data: { items, cursor: next, partial: next !== null, containsMessageBody: false } };
+        "#.to_string(),
+        ("bili", "group_list") => r#"
+        // B 站 web 端点（社区长期观测，未对真实站点实测）；只读群聊会话元信息，不含消息正文
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        const r = await fetch(apiBase + '/x/im/session/v2/msg/sessions?limit=' + limit + '&offset=' + (cursor * limit), { credentials: 'include' });
+        if (!r.ok) return { ok: false, code: 'upstream-http-' + r.status, missing_reason: '群聊列表接口 HTTP ' + r.status };
+        const j = await r.json();
+        if (!j || j.code !== 0 || !j.data) return { ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '群聊列表不可见或被拒绝（code=' + (j && j.code) + '）' };
+        const raw = Array.isArray(j.data.session_list) ? j.data.session_list : [];
+        const items = raw.filter(s => !!s.group_id).slice(0, limit).map(s => ({ conversationId: String(s.group_id), name: s.group_name || '', unread: Number(s.unread) || 0 }));
+        if (!items.length) return { ok: false, code: 'groups-empty', missing_reason: '没有可读群聊列表' };
+        const next = items.length === limit ? String(cursor + 1) : null;
+        return { ok: true, data: { items, cursor: next, partial: next !== null, containsMessageBody: false } };
+        "#.to_string(),
+        ("douyin", "messages_list") => r#"
+        // 抖音：页面 DOM 提取（未对真实站点实测）；只读当前已打开的私信会话列表，不含正文、不发送
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        if (location.origin !== 'https://www.douyin.com' || !/^\/im(?:\/|$)/.test(location.pathname))
+            return { ok: false, code: 'im-page-required', missing_reason: '请先在实例内打开抖音私信页' };
+        const nodes = Array.from(document.querySelectorAll('[data-e2e="im-conversation-list"] [data-conversation-id], [data-e2e="chat-list-item"]')).slice(0, limit);
+        const items = nodes.map(n => ({ conversationId: n.getAttribute('data-conversation-id') || n.getAttribute('data-id') || '', kind: 'direct', name: (n.innerText || '').trim().slice(0, 80) }));
+        if (!items.length) return { ok: false, code: 'messages-empty', missing_reason: '私信页没有已加载的会话列表' };
+        const start = cursor * limit;
+        const slice = items.slice(start, start + limit);
+        const next = start + limit < items.length ? String(cursor + 1) : null;
+        return { ok: true, data: { items: slice, cursor: next, partial: true, containsMessageBody: false, source: 'page-dom' } };
+        "#.to_string(),
+        ("douyin", "group_list") => r#"
+        // 抖音：页面 DOM 提取（未对真实站点实测）；只读当前已打开的群聊会话元信息，不含正文
+        const limit = Math.min(Math.max(Number(__PARAMS__.limit) || 20, 1), 50);
+        const cursor = Number(__PARAMS__.cursor) || 0;
+        if (location.origin !== 'https://www.douyin.com' || !/^\/im(?:\/|$)/.test(location.pathname))
+            return { ok: false, code: 'im-page-required', missing_reason: '请先在实例内打开抖音私信/群聊页' };
+        const nodes = Array.from(document.querySelectorAll('[data-e2e="im-group-list"] [data-conversation-id], [data-e2e="chat-list-item"][data-group-id]')).slice(0, limit);
+        const items = nodes.map(n => ({ conversationId: n.getAttribute('data-conversation-id') || n.getAttribute('data-group-id') || '', name: (n.innerText || '').trim().slice(0, 80) }));
+        if (!items.length) return { ok: false, code: 'groups-empty', missing_reason: '没有已加载的群聊列表（未打开群聊页或被风控）' };
+        const start = cursor * limit;
+        const slice = items.slice(start, start + limit);
+        const next = start + limit < items.length ? String(cursor + 1) : null;
+        return { ok: true, data: { items: slice, cursor: next, partial: true, containsMessageBody: false, source: 'page-dom' } };
+        "#.to_string(),
         _ => return Err("p4-not-implemented".into()),
     };
     let body = match (platform,crate::douyin::live_body(cap)) {
         ("douyin", Some(real)) => format!("if (!local) {{ {real} }} {body}"),
         _ => body,
     };
-    let body = script_body(platform, &body);
+    let body = script_body(platform, &body.replace("__PARAMS__", &js(args)));
     Ok(format!("(async () => {{ try {{ {body} }} catch (e) {{ return {{ ok: false, code: 'adapter-exception', missing_reason: String(e && e.message || e) }}; }} }})()"))
+}
+
+/// 写操作模板（点赞/收藏）仅供受控状态机在独立授权路径下调用：
+/// 不进 media_call 枚举、不自动执行；必须已有 interact 权限与用户确认，且只能在对应作品页点击目标按钮。
+/// 未对真实站点实测；返回点击后页面可见状态，不伪造平台回执。
+pub fn build_interact_script(platform: &str, op: &str, params: &Value) -> Result<String, String> {
+    let (key, selector) = match (platform, op) {
+        ("bili", "interact_like") => ("bvid", r#"[data-e2e="like-button"], .like-button, .video-like"#),
+        ("bili", "interact_favorite") => ("bvid", r#"[data-e2e="favorite-button"], .collect-button, .video-fav, .video-favorite"#),
+        ("douyin", "interact_like") => ("itemId", r#"[data-e2e="video-player-digg"], [data-e2e="video-like"], [data-e2e="like-button"]"#),
+        ("douyin", "interact_favorite") => ("itemId", r#"[data-e2e="video-player-collect"], [data-e2e="video-collect"], [data-e2e="favorite-button"]"#),
+        _ => return Err(format!("unsupported-interact-op: {platform}/{op}")),
+    };
+    let id = params.get(key).and_then(|v| v.as_str()).map(clean_param).ok_or("缺少作品 ID 或含非法字符")?;
+    let id_js = js(&json!(id));
+    let sel_js = js(&json!(selector));
+    let body = format!(r#"
+        const id = {id_js};
+        const sel = {sel_js};
+        const modalId = new URLSearchParams(location.search).get('modal_id');
+        if (modalId !== id && (location.pathname.split('/')[1] !== 'video' || location.pathname.split('/')[2] !== id))
+            return {{ok:false,code:'wrong-work'}};
+        const pickVisible = (root) => [...root.querySelectorAll(sel)].filter(node => node.getClientRects().length);
+        let targets = [];
+        const activeScope = document.querySelector('[data-e2e="detail-video-item"], [data-e2e="feed-active-video"]');
+        if (activeScope) targets = pickVisible(activeScope);
+        if (!targets.length) targets = pickVisible(document);
+        let el = targets.length === 1 ? targets[0] : null;
+        let stateNode = el;
+        // 抖音独立详情页：video-player-digg/collect 隐藏在 display:none 中但保留真实 data-e2e-state；
+        // 可见可点击按钮在 [data-e2e="detail-video-info"] 下的 4 个 div[tabindex="0"][data-popupid]（0=点赞, 2=收藏）。
+        if (!el && location.hostname === 'www.douyin.com') {{
+            const info = document.querySelector('[data-e2e="detail-video-info"]');
+            if (info) {{
+                const btns = [...info.querySelectorAll('div[tabindex="0"][data-popupid]')].filter(n => n.getClientRects().length);
+                const idx = {op_js} === 'interact_like' ? 0 : ({op_js} === 'interact_favorite' ? 2 : -1);
+                if (idx >= 0 && btns.length >= 3 && btns[idx]) {{
+                    el = btns[idx];
+                    const hiddenAttr = {op_js} === 'interact_like' ? '[data-e2e="video-player-digg"]' : '[data-e2e="video-player-collect"]';
+                    stateNode = document.querySelector(hiddenAttr) || el;
+                }}
+            }}
+        }}
+        if (!el || !el.getClientRects().length) return {{ ok: false, code: 'interact-target-missing', missing_reason: '当前页面未找到可确认的互动按钮（未打开对应作品页或元素不可见）' }};
+        const readState = () => (stateNode && stateNode.getAttribute('data-e2e-state')) || el.getAttribute('aria-pressed') || el.className || '';
+        const e2eState = (stateNode && stateNode.getAttribute('data-e2e-state')) || '';
+        const before = readState();
+        const beforeText = (el.parentElement?.textContent || el.textContent || '').trim();
+        const isActive = el.matches('[aria-pressed="true"],.active,.on,.liked,.collected,[data-state="active"]')
+            || e2eState === 'video-player-is-digged' || e2eState === 'video-player-is-collected';
+        if (isActive)
+            return {{ok:true,data:{{contentId:id,alreadyActive:true,unverified: true}}}};
+        const isKnownRealInactive = el.matches('.video-like, .video-fav')
+            || e2eState === 'video-player-no-digged' || e2eState === 'video-player-no-collect' || e2eState === 'video-player-no-collected'
+            || el.matches('[data-e2e="video-player-digg"], [data-e2e="video-player-collect"]')
+            || !!el.closest('[data-e2e="detail-video-info"]');
+        if (!isKnownRealInactive && el.getAttribute('aria-pressed') !== 'false' && !el.matches('[data-state="inactive"],.inactive,.off'))
+            return {{ok:false,code:'interaction-state-unknown'}};
+        el.click();
+        let after = before, afterText = beforeText;
+        for (let t = 0; t < 10; t++) {{
+            await new Promise(r => setTimeout(r, 100));
+            after = readState();
+            afterText = (el.parentElement?.textContent || el.textContent || '').trim();
+            if (after !== before || afterText !== beforeText) break;
+        }}
+        return {{ ok: true, data: {{ contentId: id, action: {op_js}, observedChange: after !== before || afterText !== beforeText, before, after, source: 'page-dom', unverified: true }} }};
+    "#, op_js = js(&json!(op)));
+    let body = script_body(platform, &body);
+    Ok(format!("(async () => {{ try {{ {body} }} catch (e) {{ return {{ ok: false, code: 'interact-exception', missing_reason: String(e && e.message || e) }}; }} }})()"))
 }

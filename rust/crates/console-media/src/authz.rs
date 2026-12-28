@@ -38,17 +38,67 @@ impl Platform {
 
 /// 依据用户意图把操作映射到权限点。P1 只实现只读业务 + 受限页面操作。
 pub fn required_point(action: &str) -> Option<&'static str> {
-    // P4 只读扩展查询（p4:search / p4:recommend_feed / p4:danmaku …）：同属公开内容浏览；是否放行另由 p4 闸门决定
+    // P4 扩展查询（p4:search / p4:recommend_feed / p4:danmaku …）与主业务操作按名字映射。
     if action.starts_with("p4:") { return Some("public_browse"); }
     match action {
         // 业务只读（网页会话内）
-        "account_identity" | "video_detail" | "comments_list" | "current_subtitles" | "media_ops_query" => Some("public_browse"),
+        "account_identity" | "video_detail" | "comments_list" | "current_subtitles" | "media_ops_query"
+        | "user_videos" | "comments_replies" | "danmaku" | "messages_list" | "group_list" | "search" => Some("public_browse"),
         // 页面观察类（不改变页面）
-        "snapshot" | "screenshot" | "current_frame" | "scroll" | "hover" => Some("page_control"),
-        // 页面上会产生副作用或输入的
-        "click" | "type" | "press" | "drag" => Some("interact"),
+        "snapshot" | "screenshot" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "scroll" | "hover" | "wait" => Some("page_control"),
+        // 页面上会产生副作用或输入的（受限浏览器控制；发送/发布/删除/消费另按各自权限点）
+        "click" | "type" | "press" | "drag" | "navigate" | "upload" | "video_seek" | "interact_like" | "interact_coin" | "interact_favorite" | "interact_share" => Some("interact"),
+        // 受控写操作：必须由更高权限点单独放行（通用点击不能绕过）
+        "assigned_tasks" | "dm_read" => Some("private_content"),
+        "dm_reply" | "chat_attachment" | "dm_send" | "group_send" | "send_message" | "send_group_message" => Some("send_message"),
+        "publish" | "creation_open" | "creation_draft" | "creation_save" | "creation_submit" | "comment_post" | "comment_reply" => Some("publish"),
+        "follow"|"unfollow"|"block_user"|"remove_follower"=>Some("interact"),
+        "delete_content" => Some("delete"),
+        "consume_pay" => Some("consume"),
         _ => None,
     }
+}
+
+/// 是否是「写/互动」类动作：平台暂停自动化时一律拒绝（只读观察与读取仍放行）。
+pub fn is_write_action(action: &str) -> bool {
+    if crate::outbound::OPS.contains(&action) {return true}
+    matches!(
+        action,
+        "click" | "type" | "press" | "drag" | "upload" | "navigate" | "video_seek" | "interact_like" | "interact_coin"
+            | "interact_favorite" | "interact_share" | "dm_reply" | "chat_attachment" | "dm_send" | "group_send" | "send_message" | "send_group_message" | "publish"
+            | "creation_open" | "creation_draft" | "creation_save" | "creation_submit" | "delete_content" | "consume_pay" | "comment_post" | "comment_reply"
+    ) || action.starts_with("p4:")
+}
+
+/// 某动作在指定平台上的权限点：p4:* 查 p4 登记表（如 p4:messages_list 属 private_content），其余按动作名映射。
+/// 查不到 p4 能力时回退 public_browse（随后由 p4 闸门报 capability-unknown）。
+pub fn required_point_on(platform: &str, action: &str) -> &'static str {
+    if let Some(cap) = action.strip_prefix("p4:") {
+        return crate::p4::find(platform, cap).map(|c| c.permission_point).unwrap_or("public_browse");
+    }
+    // 直接写操作（interact_like 等）按 authz 的静态映射；未知动作走 required_point 判 None 由调用方处理。
+    required_point(action).unwrap_or("public_browse")
+}
+
+/// 对外发送 / 发布 / 删除 / 消费：后果不可撤回，必须显式 allow，不能只靠「每次询问」。
+pub fn requires_explicit_allow(action: &str) -> bool {
+    matches!(
+        action,
+        "interact_coin" | "interact_share" | "dm_reply" | "chat_attachment" | "dm_send" | "group_send" | "send_message" | "send_group_message" | "publish" | "creation_open" | "creation_draft" | "creation_save"
+            | "creation_submit" | "delete_content" | "consume_pay" | "comment_post" | "comment_reply"
+    )
+}
+
+/// 是否走「业务操作」通路（网页会话内固定脚本，不占页面操作租约）：只读查询 + 受控业务写（send_message / interact_* / publish 等）。
+pub fn is_business_op(action: &str) -> bool {
+    if crate::outbound::OPS.contains(&action) || matches!(action,"assigned_tasks"|"dm_read") {return true}
+    matches!(
+        action,
+        "account_identity" | "video_detail" | "comments_list" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "current_subtitles" | "media_ops_query"
+            | "user_videos" | "comments_replies" | "danmaku" | "messages_list" | "group_list" | "search"
+            | "dm_reply" | "chat_attachment" | "dm_send" | "group_send" | "send_message" | "send_group_message" | "interact_like" | "interact_coin" | "interact_favorite" | "interact_share"
+            | "comment_post" | "comment_reply" | "publish" | "creation_draft" | "creation_save" | "creation_submit" | "delete_content" | "consume_pay"
+    ) || action.starts_with("p4:")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +136,10 @@ pub struct Instance {
     pub url: String,
     /// 该实例已知的"已授权账号"（用户确认过的账号 id）。None 表示尚未确认，读到账号后自动绑定。
     pub confirmed_account: Option<String>,
+    /// 最近一次被用户确认过的账号（即使之后账号变化/未确认也保留）：用于判断这次确认是否是「换号后重新确认」。
+    pub last_confirmed_account: Option<String>,
+    /// 账号变化时 report_page 是否刚刚作废过一个 AI 操作租约（供随后的 owner_bind / confirm_account 如实回报「作废会话」数）。
+    pub ai_revoked_on_account_change: bool,
 }
 
 impl Instance {
@@ -101,6 +155,8 @@ impl Instance {
             zone: "public".into(),
             url: String::new(),
             confirmed_account: None,
+            last_confirmed_account: None,
+            ai_revoked_on_account_change: false,
         }
     }
     pub fn public_json(&self) -> Value {
@@ -117,6 +173,8 @@ impl Instance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Approval {
+    #[serde(default)]
+    pub quota: bool,
     pub id: String,
     pub member: String,
     pub platform: Platform,
@@ -247,6 +305,7 @@ impl Authz {
             if matches!(inst.operator, Operator::Ai(_)) || inst.lease_version > 0 {
                 if let Operator::Ai(_) = inst.operator {
                     inst.operator = Operator::None;
+                    inst.ai_revoked_on_account_change = true;
                 }
                 inst.lease_version += 1;
             }
@@ -258,6 +317,11 @@ impl Authz {
             inst.page_epoch += 1;
             inst.url = url.to_string();
             inst.zone = zone.to_string();
+            for a in self.approvals.values_mut() {
+                if a.quota && a.instance == id && matches!(a.status.as_str(), "pending" | "approved") {
+                    a.status = "revoked".into();
+                }
+            }
             changed = true;
         }
         changed
@@ -270,6 +334,7 @@ impl Authz {
             return Err("account-unknown".into());
         }
         inst.confirmed_account = inst.account.clone();
+        inst.last_confirmed_account = inst.account.clone();
         inst.operator = Operator::None;
         inst.lease_version += 1;
         Ok(inst.confirmed_account.clone())
@@ -297,6 +362,11 @@ impl Authz {
     /// 配置变更后调用：任何权限点被降为 deny、或值班被取消都不会自动授予权限；
     /// 这里只负责把因撤权而失效的 AI 租约立即作废（v2："切换和撤权及时生效"）。
     pub fn on_config_changed(&mut self, cfg: &MediaConfig) {
+        for a in self.approvals.values_mut().filter(|a| a.quota && matches!(a.status.as_str(), "pending" | "approved")) {
+            if cfg.platforms.get(a.platform.as_str()).is_none_or(|pc| pc.interaction["interaction//通用限制/超限处理"] != "申请审批") {
+                a.status = "revoked".into();
+            }
+        }
         for inst in self.instances.values_mut() {
             if let Operator::Ai(member) = inst.operator.clone() {
                 let platform = inst.platform.as_str();
@@ -332,15 +402,20 @@ impl Authz {
     }
 
     /// 发出前登记一次"询问"（ask 策略命中时）。
-    pub fn open_approval(&mut self, cmd: &Command, status: &str) -> Approval {
+    pub fn open_approval(&mut self, cmd: &Command, _status: &str) -> Approval {
+        self.open_scoped(cmd, false)
+    }
+
+    pub fn open_scoped(&mut self, cmd: &Command, quota: bool) -> Approval {
         // 同一 (成员, 实例, 动作, 参数, epoch) 的 pending 单据复用，不刷屏
         if let Some(a) = self.approvals.values().find(|a| {
-            a.status == "pending" && a.member == cmd.member && a.instance == cmd.instance && a.action == cmd.action && a.params_hash == cmd.params_hash && a.epoch == cmd.page_epoch
+            a.quota == quota && (a.status == "pending" || (quota && a.status == "approved")) && a.member == cmd.member && a.instance == cmd.instance && a.action == cmd.action && a.params_hash == cmd.params_hash && a.epoch == cmd.page_epoch
         }) {
             return a.clone();
         }
         self.next_approval += 1;
         let a = Approval {
+            quota,
             id: format!("apr-{}", self.next_approval),
             member: cmd.member.clone(),
             platform: cmd.platform,
@@ -352,7 +427,7 @@ impl Authz {
             created_at: self.now(),
             decided_at: None,
             used_at: None,
-            summary: cmd.summary.clone(),
+            summary: if quota { format!("超限放行一次 · {} · {}", cmd.action, cmd.summary) } else { cmd.summary.clone() },
         };
         self.approvals.insert(a.id.clone(), a.clone());
         a
@@ -374,7 +449,7 @@ impl Authz {
         let d = self.decide_inner(cfg, cmd);
         let (point, epoch, lease) = {
             let inst = self.instances.get(&cmd.instance);
-            (required_point(&cmd.action).unwrap_or("unknown").to_string(), inst.map(|i| i.page_epoch).unwrap_or(0), inst.map(|i| i.lease_version).unwrap_or(0))
+            (required_point_on(cmd.platform.as_str(), &cmd.action).to_string(), inst.map(|i| i.page_epoch).unwrap_or(0), inst.map(|i| i.lease_version).unwrap_or(0))
         };
         self.audit.push(AuditEntry {
             ts: self.now(),
@@ -397,7 +472,8 @@ impl Authz {
     }
 
     fn decide_inner(&mut self, cfg: &MediaConfig, cmd: &Command) -> Decision {
-        let Some(point) = required_point(&cmd.action) else {
+        let mapped_point = if cmd.action.starts_with("p4:") { Some(required_point_on(cmd.platform.as_str(), &cmd.action)) } else { required_point(&cmd.action) };
+        let Some(point) = mapped_point else {
             return Decision::no("unsupported-action", "没有这个操作（P1 未定义）");
         };
         // ① 目标实例必须属于所选平台且 id 一致（P1 每平台一个实例，杜绝跨实例）
@@ -414,12 +490,74 @@ impl Authz {
         if !pc.enabled {
             return Decision::no("platform-disabled", "该平台已关闭模块");
         }
-        if pc.paused && (cmd.action.starts_with("p4:") || matches!(cmd.action.as_str(), "click" | "type" | "press" | "drag")) {
+        if pc.paused && is_write_action(&cmd.action) {
             // 暂停自动化：阻止新任务与未执行写入，保留登录与只读观察
             return Decision::no("paused", "平台已暂停自动化（保留登录与只读查看）");
         }
+        // 「评论发言开关」与「来评唤醒」分开：来评唤醒由 p2 watch.comments 控制（本裁决不介入只读业务），
+        // commentEnabled=false 只阻止公开发言/评论类写操作（comment_post/comment_reply 走 publish 权限点，仍需显式 allow）；
+        // 不阻止投稿/创建草稿等其它 publish 动作，也不影响只读查看。
+        let comment_speaking_off = pc.interaction.get("commentEnabled").and_then(|v| v.as_bool()) == Some(false);
+        if comment_speaking_off && matches!(cmd.action.as_str(), "comment_post" | "comment_reply") {
+            return Decision::no("comment-disabled", "评论发言开关已关闭（只阻止公开发言，不影响来评唤醒与只读查看）");
+        }
         // ③ 平台策略：默认 deny；ask 走一次性批准；allow 直接通过
         let policy = cfg.permissions(cmd.instance.as_str(), &cmd.member, point);
+        let mut needs_review = false;
+        let fields: &[&str] = match cmd.action.as_str() {
+            "follow"=>&["关注与粉丝/关注"],
+            "unfollow"=>&["关注与粉丝/取消关注"],
+            "block_user"=>&["关注与粉丝/拉黑"],
+            "remove_follower"=>&["关注与粉丝/移除粉丝"],
+            "interact_like" => &["点赞与收藏/点赞作品"],
+            "interact_favorite" => &["点赞与收藏/收藏作品"],
+            "interact_share" => &["点赞与收藏/转发作品"],
+            "dm_reply" => &["私信互动/回复私信"],
+            "dm_send" => &["私信互动/主动发起私信"],
+            "group_send" => &["群聊互动/主动发言"],
+            "creation_submit" => &["内容发布/发布作品"],
+            "upload" => &["内容发布/上传素材"],
+            "p4:search" => &["主动行为/搜索视频"],
+            "p4:recommend_feed" => &["主动行为/浏览推荐"],
+            "p4:danmaku" => &["主动行为/弹幕"],
+            _ => &[],
+        };
+        for field in fields {
+            for scope in ["",cmd.member.as_str()] {
+                let k=format!("interaction/{scope}/{field}");
+                match pc.interaction.get(&k).and_then(serde_json::Value::as_str) {
+                    Some("禁止") => return Decision::no("policy-deny","互动策略禁止此操作"),
+                    Some("询问") => needs_review=true,
+                    _=>{}
+                }
+            }
+        }
+        // 成员细分权限（member/<member>/<细分名>）：仅收紧（禁止/询问），不覆盖主权限 Deny。
+        let member_sub: Option<&str> = match cmd.action.as_str() {
+            "p4:search" | "p4:recommend_feed" => Some("搜索推荐"),
+            "video_detail" | "video_seek" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "p4:danmaku" => Some("观看视频"),
+            "current_subtitles" => Some("读取字幕"),
+            "screenshot" => Some("截图"),
+            "click" => Some("点击"),
+            "type" | "press" => Some("输入"),
+            "drag" => Some("拖动"),
+            "upload" | "chat_attachment" => Some("上传素材"),
+            "creation_submit" | "publish" => Some("发布作品"),
+            "delete_content" => Some("删除作品"),
+            _ => None,
+        };
+        if let Some(sub) = member_sub {
+            let mk = format!("member/{}/{sub}", cmd.member);
+            match pc.interaction.get(&mk).and_then(serde_json::Value::as_str) {
+                Some("禁止") => return Decision::no("policy-deny", "成员细分权限禁止此操作"),
+                Some("询问") => needs_review = true,
+                _ => {}
+            }
+        }
+        // A caller-supplied authorization flag is not a grant to disclose a local file.
+        let policy = if (needs_review || matches!(cmd.action.as_str(),"upload"|"chat_attachment"|"unfollow"|"block_user"|"remove_follower")) && policy == Policy::Allow { Policy::Ask } else { policy };
+        let quota = cmd.approval_id.as_ref().and_then(|id| self.approvals.get(id)).is_some_and(|a| a.quota);
+        let policy = if quota && policy == Policy::Allow { Policy::Ask } else { policy };
         let mut approval_to_use: Option<String> = None;
         match policy {
             Policy::Deny => return Decision::no("policy-deny", &format!("成员 {}({}) 在 {} 没有「{}」权限", cmd.member, cmd.platform.as_str(), cmd.instance, point)),
@@ -427,7 +565,7 @@ impl Authz {
                 let Some(aid) = &cmd.approval_id else {
                     // 同一 (成员, 实例, 动作, 参数, epoch) 已有待批准单 → 复用并告知"等待确认"；否则新建并报 approval-required
                     if let Some(existing) = self.approvals.values().find(|a| {
-                        a.status == "pending" && a.member == cmd.member && a.instance == cmd.instance && a.action == cmd.action && a.params_hash == cmd.params_hash && a.epoch == cmd.page_epoch
+                        !a.quota && a.status == "pending" && a.member == cmd.member && a.instance == cmd.instance && a.action == cmd.action && a.params_hash == cmd.params_hash && a.epoch == cmd.page_epoch
                     }) {
                         return Decision { allowed: false, code: "approval-pending".into(), message: Some("等待用户在媒体账号页确认".into()), approval_id: Some(existing.id.clone()) };
                     }
@@ -456,6 +594,11 @@ impl Authz {
                 }
             }
         }
+        // 受控写操作里的「对外发送 / 发布 / 删除 / 消费」必须显式 allow：每次询问不足以放行这些后果不可撤回的动作。
+        // 点赞/收藏属互动类，允许 ask 走一次性批准（仍需账号已确认、平台未暂停、不在人工接管中）。
+        if requires_explicit_allow(&cmd.action) && cfg.permissions(cmd.instance.as_str(), &cmd.member, point) != Policy::Allow {
+            return Decision::no("policy-needs-allow", &format!("{} 需要成员在 {} 上明确「允许」，每次询问不足以放行对外发送/发布/删除/消费", cmd.action, cmd.platform.as_str()));
+        }
         // ④ 实例必须在线且账号已确认（账号切换/登出 → 暂停并要求重新确认）
         let Some(inst) = self.instances.get(&cmd.instance) else {
             return Decision::no("instance-missing", "实例不存在");
@@ -476,7 +619,9 @@ impl Authz {
         // ⑥ 页面操作者租约：人工接管中一律拒绝 AI（含只读业务）；其他 AI 占用时，页面操作类指令拒绝。
         //    只读业务（public_browse：账号/作品/评论，经网页会话内的固定 fetch 取数）不占用页面操作租约，
         //    也不会改变正在使用的页面——它只受上面的权限/账号/分区检查与平台内串行队列约束。
-        let op_lease_action = cmd.action != "current_frame" && !(matches!(cmd.action.as_str(), "account_identity" | "video_detail" | "comments_list" | "current_subtitles" | "media_ops_query") || cmd.action.starts_with("p4:"));
+        let op_lease_action = !is_business_op(&cmd.action);
+        // 受控写操作（发送/发布/删除/消费/互动）同样要求当前账号已确认、不在人工接管中，但不占页面观察租约：
+        // 它们先经权限点裁决（send_message / publish / delete / consume / interact），再由固定脚本在授权网页会话内执行。
         match &inst.operator {
             Operator::Human => return Decision::no("human-has-control", "实例正由用户接管，AI 指令一律拒绝"),
             Operator::Ai(owner) if owner != &cmd.member && op_lease_action => return Decision::no("not-operator", "实例正由其他成员操作"),
@@ -527,6 +672,32 @@ impl Authz {
                 a.status = "revoked".into();
             }
         }
+    }
+
+    /// 作废某平台全部待批准单据（换号/重新确认/绑定本人账号变化时）；返回作废条数。
+    pub fn revoke_all_pending(&mut self, platform: &str) -> usize {
+        let now = self.now();
+        let mut n = 0;
+        for a in self.approvals.values_mut() {
+            if a.platform.as_str() == platform && (a.status == "pending" || (a.quota && a.status == "approved")) {
+                a.status = "revoked".into();
+                a.decided_at = Some(now);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// 清空某平台现有 AI 租约（换人或换号后旧会话作废）；返回作废的会话数（0 或 1）。
+    pub fn revoke_operator_lease(&mut self, platform: &str) -> usize {
+        let Some(inst) = self.instances.get_mut(platform) else { return 0 };
+        // 若账号变化时 report_page 已先撤销过 AI 租约，这里仍如实计入「作废会话」数（用户视角来自同一次换号）。
+        let had = matches!(inst.operator, Operator::Ai(_)) || inst.ai_revoked_on_account_change;
+        inst.ai_revoked_on_account_change = false;
+        inst.operator = Operator::None;
+        inst.lease_version += 1;
+        inst.page_epoch += 1;
+        usize::from(had)
     }
 }
 
@@ -694,5 +865,25 @@ mod tests {
         cfg2.platforms.get_mut("bili").unwrap().members.get_mut("beta").unwrap().permissions.insert("page_control".into(), Policy::Allow);
         let b2 = cmd(&az, "beta", "snapshot", "page");
         assert_eq!(az.decide(&cfg2, &b2).code, "not-operator");
+    }
+
+    #[test]
+    fn member_fine_grained_and_proactive_policies_are_enforced() {
+        let (mut cfg, mut az) = world();
+        let pc = cfg.platforms.get_mut("bili").unwrap();
+        pc.members.get_mut("alpha").unwrap().permissions.insert("interact".into(), Policy::Allow);
+        pc.interaction = serde_json::json!({
+            "member/alpha/截图": "禁止",
+            "member/alpha/点击": "询问",
+            "interaction//主动行为/搜索视频": "禁止"
+        });
+        // 细分权限禁止截图，但不影响 snapshot
+        assert_eq!(az.decide(&cfg, &cmd(&az, "alpha", "screenshot", "shot")).code, "policy-deny");
+        assert!(az.decide(&cfg, &cmd(&az, "alpha", "snapshot", "snap")).allowed);
+        // 细分权限询问点击 → 即使 interact=Allow 也降为 approval-required
+        assert_eq!(az.decide(&cfg, &cmd(&az, "alpha", "click", "btn")).code, "approval-required");
+        // 主动行为禁止搜索视频 → p4:search 被拒，但 video_detail 仍放行
+        assert_eq!(az.decide(&cfg, &cmd(&az, "alpha", "p4:search", "kw")).code, "policy-deny");
+        assert!(az.decide(&cfg, &cmd(&az, "alpha", "video_detail", "BV1")).allowed);
     }
 }

@@ -26,58 +26,50 @@ pub struct RecognizedLink {
 /// 从一段分享文本里识别平台链接。纯函数，不访问网络。
 pub fn recognize_links(text: &str) -> Vec<RecognizedLink> {
     let mut out: Vec<RecognizedLink> = Vec::new();
-    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '。' | '"' | '\'' | '<' | '>' | '）' | '）' | '【' | '】')) {
+    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '。' | '"' | '\'' | '<' | '>' | '（' | '）' | '：' | '(' | '【' | '】')) {
         let tok = raw.trim().trim_end_matches(|c: char| matches!(c, '.' | '!' | ')' | ']' | ';'));
         if tok.is_empty() { continue; }
         let lower = tok.to_ascii_lowercase();
-        let host_path = if lower.starts_with("http://") || lower.starts_with("https://") {
-            let after = lower.split_once("://").map(|x| x.1).unwrap_or("");
-            after.split('/').next().unwrap_or("").to_string()
-        } else { String::new() };
-        let _ = &host_path;
-        // B 站 BV 号：BV + 10 位（字母数字）
-        if let Some(pos) = tok.find("BV") {
-            let rest = &tok[pos + 2..];
-            let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-            if id.len() >= 10 && (lower.contains("bilibili.com") || lower.contains("b23.tv") || pos == 0 || lower.starts_with("www.bilibili")) {
-                let bv = format!("BV{}", id.chars().take(10).collect::<String>());
-                push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(bv.clone()), url: format!("https://www.bilibili.com/video/{bv}"), needs_resolve: false });
-                continue;
-            }
-        }
-        // B 站 av 号
-        if lower.contains("bilibili.com") {
-            if let Some(i) = lower.find("/video/av") {
-                let digits: String = lower[i + 9..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                if !digits.is_empty() {
-                    push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(digits.clone()), url: format!("https://www.bilibili.com/video/av{digits}"), needs_resolve: false });
-                    continue;
-                }
-            }
-        }
-        // b23.tv 短链：只识别域名，不解析
-        if lower.contains("b23.tv/") || lower.contains("b23.tv") {
-            push_unique(&mut out, RecognizedLink { platform: "bili", kind: "short-link", content_id: None, url: tok.to_string(), needs_resolve: true });
+        if (10..=22).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit()) {
+            push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(tok.into()), url: format!("https://www.douyin.com/video/{tok}"), needs_resolve: false });
             continue;
         }
-        // 抖音：/video/<19位数字> 或 modal_id=
-        if lower.contains("douyin.com") || lower.contains("iesdouyin.com") {
-            let digits_after = |key: &str| -> Option<String> {
-                lower.find(key).and_then(|i| { let d: String = lower[i + key.len()..].chars().take_while(|c| c.is_ascii_digit()).collect(); if d.len() >= 10 { Some(d) } else { None } })
+        let bare_bv = tok.starts_with("BV") && !tok.contains('/');
+        let parsed = if lower.starts_with("http://") || lower.starts_with("https://") {
+            reqwest::Url::parse(tok)
+        } else {
+            reqwest::Url::parse(&format!("https://{tok}"))
+        };
+        let Ok(url) = parsed else { continue };
+        if !url.username().is_empty() || url.password().is_some() || url.port().is_some() { continue; }
+        let host = url.host_str().unwrap_or("");
+        let path = url.path().trim_end_matches('/');
+        if matches!(host, "b23.tv" | "v.douyin.com") && !path.is_empty() {
+            let platform = if host == "b23.tv" { "bili" } else { "douyin" };
+            push_unique(&mut out, RecognizedLink { platform, kind: "short-link", content_id: None, url: url.to_string(), needs_resolve: true });
+            continue;
+        }
+        if bare_bv || host == "bilibili.com" || host.ends_with(".bilibili.com") {
+            let code = if bare_bv { tok } else { path.strip_prefix("/video/").unwrap_or("") };
+            let id = if code.starts_with("BV") && code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                Some(code)
+            } else {
+                code.strip_prefix("av").filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
             };
-            if let Some(id) = digits_after("/video/").or_else(|| digits_after("modal_id=")) {
-                push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(id.clone()), url: format!("https://www.douyin.com/video/{id}"), needs_resolve: false });
-                continue;
+            if let Some(id) = id {
+                push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(id.into()), url: format!("https://www.bilibili.com/video/{code}"), needs_resolve: false });
             }
-            if lower.contains("v.douyin.com") {
-                push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "short-link", content_id: None, url: tok.to_string(), needs_resolve: true });
-                continue;
+            continue;
+        }
+        if ["douyin.com", "iesdouyin.com"].iter().any(|d| host == *d || host.ends_with(&format!(".{d}"))) {
+            let modal = url.query_pairs().find(|(k, _)| k == "modal_id").map(|(_, v)| v.into_owned());
+            if let Some(id) = modal.as_deref().or_else(|| path.strip_prefix("/video/"))
+                .filter(|d| (10..=22).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())) {
+                push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(id.into()), url: format!("https://www.douyin.com/video/{id}"), needs_resolve: false });
             }
+            continue;
         }
-        // 纯数字（抖音作品 id）：至少 10 位数字且整词都是数字
-        if tok.len() >= 10 && tok.chars().all(|c| c.is_ascii_digit()) {
-            push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(tok.to_string()), url: format!("https://www.douyin.com/video/{tok}"), needs_resolve: false });
-        }
+
     }
     out
 }
@@ -148,11 +140,14 @@ pub struct Understanding {
 
 impl Understanding {
     pub fn new() -> Self { Self::default() }
-    pub fn put_material(&mut self, m: Material) { self.materials.insert((m.platform.clone(), m.content_id.clone()), m); }
+    pub fn put_material(&mut self, m: Material) {
+        self.cache.retain(|_, entry| entry.value["platform"] != m.platform || entry.value["contentId"] != m.content_id);
+        self.materials.insert((m.platform.clone(), m.content_id.clone()), m);
+    }
     pub fn material(&self, platform: &str, id: &str) -> Option<&Material> { self.materials.get(&(platform.to_string(), id.to_string())) }
 
     fn cache_key(kind: &str, platform: &str, id: &str, account: &str, authz: Authz, extra: &str) -> String {
-        format!("{kind}|{platform}|{id}|{account}|{}|{extra}", authz.label())
+        json!([kind, platform, id, account, authz.label(), extra]).to_string()
     }
     fn cache_get(&mut self, key: &str) -> Option<Value> {
         self.tick += 1;
@@ -167,12 +162,11 @@ impl Understanding {
         self.cache.insert(key, CacheEntry { value, used: self.tick });
     }
 
-    fn gate<'a>(&self, platform: &str, id: &str, account: &str, authz: Authz) -> Result<&'a Material, (String, &'static str)> {
+    fn gate<'a>(&'a self, platform: &str, id: &str, account: &str, authz: Authz) -> Result<&'a Material, (String, &'static str)> {
         if account.trim().is_empty() { return Err(("account-missing".into(), "缺少当前账号，不能读取缓存/素材")); }
         let Some(m) = self.materials.get(&(platform.to_string(), id.to_string())) else { return Err(("material-not-found".into(), "没有这个作品的可用素材（未准备或平台未给出）")); };
         if m.restricted && authz != Authz::Private { return Err(("material-restricted".into(), "该素材受限（仅部分可见/试看），需要私人内容权限")); }
-        // SAFETY: 从 self.materials 取出的引用与 self 生命周期一致；这里用裸指针规避借用冲突是因为调用方还需要 &mut self 写缓存
-        Ok(unsafe { &*(m as *const Material) })
+        Ok(m)
     }
 
     /// 字幕正文。返回值带 `source: "synthetic-material"`（真实站点适配器未接入）。
@@ -199,7 +193,7 @@ impl Understanding {
     /// 按时间取帧：取不晚于 seconds 的最近帧；距目标超过 FRAME_TOLERANCE_SEC → frame-missing。
     pub fn frame_at(&mut self, platform: &str, id: &str, seconds: f64, account: &str, authz: Authz) -> Value {
         if !seconds.is_finite() || seconds < 0.0 { return json!({"ok": false, "code": "bad-time", "missing_reason": "时间（秒）必须是非负数"}); }
-        let extra = format!("{:.3}", seconds);
+        let extra = seconds.to_bits().to_string();
         let key = Self::cache_key("frame", platform, id, account, authz, &extra);
         if let Some(hit) = self.cache_get(&key) { let mut v = hit; v["cached"] = json!(true); return v; }
         let m = match self.gate(platform, id, account, authz) { Ok(m) => m.clone(), Err((code, msg)) => return json!({"ok": false, "code": code, "missing_reason": msg, "platform": platform, "contentId": id, "atSec": seconds}) };
@@ -354,6 +348,8 @@ mod tests {
         let s = recognize_links("https://b23.tv/abc123 和 https://v.douyin.com/iXYZ/");
         assert!(s.iter().any(|l| l.platform == "bili" && l.kind == "short-link" && l.needs_resolve && l.content_id.is_none()));
         assert!(s.iter().any(|l| l.platform == "douyin" && l.kind == "short-link" && l.needs_resolve));
+        assert!(recognize_links("https://b23.tv.example.org/a https://example.org/?x=b23.tv/a https://notdouyin.com/video/7123456789012345678 BV1xx411c7mDextra").is_empty());
+        assert_eq!(recognize_links("链接：https://www.douyin.com/?modal_id=7123456789012345678").len(), 1);
         // 无关文本/无链接
         assert!(recognize_links("今天天气不错，聊聊天").is_empty());
         // 太短的数字不算作品 id
@@ -420,6 +416,21 @@ mod tests {
         assert_eq!(u.frame_at("bili", "BV1xx411c7mD", -1.0, "acct-1", Authz::Public)["code"], "bad-time");
         assert_eq!(u.frame_at("bili", "BV1xx411c7mD", 12.0, "", Authz::Public)["code"], "account-missing");
         assert_eq!(u.subtitles("bili", "BV1xx411c7mD", "  ", Authz::Public)["code"], "account-missing");
+    }
+
+    #[test]
+    fn replacing_material_revokes_cached_public_access() {
+        let mut u = Understanding::new();
+        let mut m = sample("bili", "id");
+        m.frames = vec![Frame { at: 1.0, label: "first".into() }];
+        u.put_material(m.clone());
+        assert_eq!(u.subtitles("bili", "id", "a", Authz::Public)["ok"], true);
+        assert_eq!(u.frame_at("bili", "id", 1.0, "a", Authz::Public)["ok"], true);
+        assert_eq!(u.frame_at("bili", "id", 0.9999, "a", Authz::Public)["code"], "frame-missing");
+        m.restricted = true;
+        u.put_material(m);
+        assert_eq!(u.subtitles("bili", "id", "a", Authz::Public)["code"], "material-restricted");
+        assert_eq!(u.cache_len(), 0);
     }
 
     #[test]

@@ -68,6 +68,57 @@ pub fn live_body(op: &str) -> Option<&'static str> {
         const next = start + limit < nodes.length ? String(cursor + 1) : null;
         return {ok:true,data:{ contentId:id, items:slice, cursor:next, partial:true, source:'page-dom' }};
         "#),
+        // 主页作品列表：只读当前已打开的用户主页 DOM（未对真实抖音实测；选择器基于常见 data-e2e 结构）
+        "user_videos" => Some(r#"
+        const p = __PARAMS__;
+        const uid = String(p.userId || '');
+        const limit = Math.min(Math.max(Number(p.limit) || 20, 1), 50);
+        const cursor = Math.max(Number(p.cursor) || 0, 0);
+        if (location.origin !== 'https://www.douyin.com' || !/^[\w-]{8,180}$/.test(uid))
+            return {ok:false,code:'invalid-user-id',missing_reason:'需要抖音用户的稳定 ID'};
+        const canonical = document.querySelector('link[rel="canonical"]')?.href || '';
+        const pageUid = location.pathname.match(/^\/user\/([\w-]+)\/?$/)?.[1] || canonical.match(/\/user\/([\w-]+)/)?.[1];
+        if (pageUid !== uid) return {ok:false,code:'wrong-user-page',missing_reason:'当前页面不是该用户主页，请先在实例内打开对应主页'};
+        const cards = [];
+        for (const n of document.querySelectorAll('[data-e2e="user-post-list"] [data-aweme-id], [data-e2e="user-post-item"]')) {
+            const id = n.getAttribute('data-aweme-id') || n.getAttribute('data-item-id') || '';
+            if (!/^\d{15,22}$/.test(id)) continue;
+            const title = (n.querySelector('[data-e2e="video-desc"], [data-e2e="user-post-item-desc"]')?.innerText || n.innerText || '').trim().slice(0,200);
+            cards.push({ itemId: id, title, url: location.origin + '/video/' + id });
+        }
+        if (!cards.length) return {ok:false,code:'user-videos-empty',missing_reason:'当前主页没有已加载的作品列表（未滚动或被风控）'};
+        const start = cursor * limit;
+        const slice = cards.slice(start, start + limit);
+        const next = start + limit < cards.length ? String(cursor + 1) : null;
+        return {ok:true,data:{ userId:uid, items:slice, cursor:next, partial:true, source:'page-dom' }};
+        "#),
+        // 评论楼中楼：只读当前作品页已展开的某条一级评论下的回复 DOM（未对真实抖音实测）
+        "comments_replies" => Some(r#"
+        const p = __PARAMS__;
+        const id = String(p.itemId || '');
+        const rootId = String(p.rootId || '');
+        const limit = Math.min(Math.max(Number(p.limit) || 20, 1), 50);
+        const cursor = Math.max(Number(p.cursor) || 0, 0);
+        if (location.origin !== 'https://www.douyin.com' || !/^\d{15,22}$/.test(id))
+            return {ok:false,code:'invalid-video-id',missing_reason:'需要抖音作品的数字 ID'};
+        if (!/^[\w-]{1,160}$/.test(rootId)) return {ok:false,code:'invalid-root-id',missing_reason:'rootId 不合法'};
+        const url = new URL(location.href);
+        const pageId = url.pathname.match(/^\/video\/(\d+)\/?$/)?.[1];
+        if (pageId !== id) return {ok:false,code:'not-found-in-page',missing_reason:'当前页面不是该作品的独立作品页'};
+        const root = document.querySelector('[data-e2e="comment-item"][data-comment-id="' + rootId + '"], [data-e2e="comment-list-item"][data-id="' + rootId + '"]');
+        if (!root) return {ok:false,code:'root-comment-not-found',missing_reason:'当前页面未找到该一级评论（需先展开楼中楼）'};
+        const nodes = [];
+        for (const n of root.querySelectorAll('[data-e2e="comment-item-content"], [data-e2e="comment-reply-item"], [data-e2e="comment-list-item"]')) {
+            const text = (n.innerText || '').trim().slice(0,500);
+            const rid = n.getAttribute('data-comment-id') || n.getAttribute('data-id') || '';
+            if (text) nodes.push({ id: String(rid), author: { id:'', name:'' }, message: text });
+        }
+        if (!nodes.length) return {ok:false,code:'replies-not-loaded',missing_reason:'楼中楼回复尚未加载（未展开或被风控）'};
+        const start = cursor * limit;
+        const slice = nodes.slice(start, start + limit);
+        const next = start + limit < nodes.length ? String(cursor + 1) : null;
+        return {ok:true,data:{ contentId:id, rootId, items:slice, cursor:next, partial:true, source:'page-dom' }};
+        "#),
         _ => None,
     }
 }

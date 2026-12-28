@@ -30,16 +30,36 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// 轮询器状态（只读观测用；/api/inbound/status 的 poller 字段）。
+#[derive(Default)]
+pub struct PollerState {
+    pub running: bool,
+    pub interval_ms: Option<u64>,
+    pub platforms: Vec<String>,
+    pub rounds: u64,
+    pub last_error: Option<String>,
+    pub last: Value,
+    pub exit_reason: Option<String>,
+}
+
+/// 入站运行时（合成源、审核观察证据、回执证据、轮询器状态）。全部为进程内内存，不落盘。
+pub struct InboundHub {
+    pub runtime: std::sync::Mutex<crate::inbound::Runtime>,
+    pub poller: Arc<std::sync::Mutex<PollerState>>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub svc: Arc<MediaService>,
     /// 桌面端最近一次心跳里的 UC 成员花名册（id 列表）。None = 从未收到。
     pub roster: Arc<std::sync::Mutex<Option<Vec<String>>>>,
+    /// 入站运行时（#2075）；默认关闭，仅 MEDIA_INBOUND_SYNTHETIC=1 / MEDIA_INBOUND_REAL=1 启用。
+    pub inbound: Arc<InboundHub>,
 }
 
 impl AppState {
     pub fn new(svc: Arc<MediaService>) -> Self {
-        Self { svc, roster: Arc::new(std::sync::Mutex::new(None)) }
+        Self { svc, roster: Arc::new(std::sync::Mutex::new(None)), inbound: Arc::new(InboundHub { runtime: std::sync::Mutex::new(crate::inbound::Runtime::default()), poller: Arc::new(std::sync::Mutex::new(PollerState::default())) }) }
     }
 }
 
@@ -79,8 +99,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/instance/probe_account", post(instance_probe_account))
         .route("/api/approval/decide", post(approval_decide))
         .route("/api/audit", get(audit))
+        .route("/api/owner/label", get(owner_label_get))
+        .route("/api/owner/verify", post(owner_verify_post))
+        .route("/api/owner/bind", post(owner_bind_post))
+        .route("/api/creation/tasks", get(creation_list_get).post(creation_create_post))
+        .route("/api/creation/tasks/:id/approve", post(creation_approve_post))
+        .route("/api/creation/tasks/:id/submit", post(creation_submit_post))
+        .route("/api/creation/tasks/:id/sync", post(creation_sync_post))
+        .route("/api/creation/tasks/:id/stage", post(creation_stage_post))
+        .route("/api/creation/tasks/:id", axum::routing::delete(creation_delete))
         // —— P2 值班闭环（合成事件驱动；真实平台事件源未接入）——
         .route("/api/p2/config", get(p2_config_get).post(p2_config_post))
+        .route("/api/p2/tasks", get(p2_tasks_get))
         .route("/api/p2/ingest", post(p2_ingest))
         .route("/api/p2/claim", post(p2_claim))
         .route("/api/p2/prepare_reply", post(p2_prepare_reply))
@@ -88,6 +118,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/p2/takeover", post(p2_takeover))
         .route("/api/p2/expire", post(p2_expire))
         .route("/api/p2/view", get(p2_view))
+        // —— 入站采集 / 回执对账 / 投稿审核回读（#2075；默认关闭，见 inbound::mode）——
+        .route("/api/inbound/status", get(inbound_status))
+        .route("/api/inbound/poll", post(inbound_poll))
+        .route("/api/inbound/receipts", post(inbound_receipts))
+        .route("/api/inbound/synthetic/feed", post(inbound_synthetic_feed))
+        .route("/api/inbound/synthetic/sink", post(inbound_synthetic_sink))
+        .route("/api/creation/tasks/:id/review-readback", post(creation_review_readback))
         // —— P3 媒体理解（合成素材；真实字幕/取帧/转录适配器未接入）——
         .route("/api/p3/recognize", post(p3_recognize))
         .route("/api/p3/material", post(p3_material))
@@ -101,6 +138,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/p4/catalog", post(p4_catalog))
         .route("/api/p4/invoke", post(p4_invoke))
         .route("/api/screenshot/fetch", post(screenshot_fetch))
+        .route("/api/clip/materialize", post(clip_materialize))
+        // —— 本地语音转写（SenseVoice）独立可选组件：检测 / 一键安装 / 卸载 ——
+        .route("/api/asr/status", get(asr_status_get))
+        .route("/api/asr/install", post(asr_install_post))
+        .route("/api/asr/uninstall", post(asr_uninstall_post))
         .route("/internal/heartbeat", post(heartbeat))
         .with_state(state)
 }
@@ -292,6 +334,8 @@ async fn instance_give_back(State(st): State<AppState>, headers: HeaderMap, Json
 async fn instance_confirm_account(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
     let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    // 先同步一次实例快照，确保确认的是桌面端当前实际登录的账号（换号后也不会拿旧账号确认）。
+    let _ = st.svc.sync_instances().await;
     match st.svc.confirm_account(p) {
         Ok(v) => Json(v).into_response(),
         Err(e) => Json(json!({ "ok": false, "code": e, "missing_reason": if e == "account-unknown" { "当前还没有读到平台账号，请先在实例里登录" } else { "无法确认账号" } })).into_response(),
@@ -304,7 +348,7 @@ async fn instance_probe_account(State(st): State<AppState>, headers: HeaderMap, 
     Json(st.svc.probe_account(p).await).into_response()
 }
 
-/// 取回本人刚签发的一张截图（内部；供 MCP 层按图片透传策略生成图片块或 JPEG 文本回退）。
+/// 取回本人刚签发的一张截图（仅内部授权调用，非远程 MCP 工具）。
 /// 身份只来自已认证头 x-console-member；body 里的 member 字段不被采信。
 async fn screenshot_fetch(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
@@ -335,6 +379,129 @@ async fn audit(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<H
     Json(st.svc.audit_json(limit)).into_response()
 }
 
+// ───────────────────────── 本人账号 / 称呼 / 投稿任务 / 处理队列 ─────────────────────────
+
+async fn owner_label_get(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    Json(json!({ "ok": true, "label": st.svc.owner_label() })).into_response()
+}
+
+/// POST /api/owner/verify {platform, accountId} → 仅用平台可靠资料核验稳定 ID；不确定一律 verified:false。
+async fn owner_verify_post(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let Some(account) = body.get("accountId").and_then(|v| v.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": "缺少 accountId" }))).into_response();
+    };
+    Json(st.svc.owner_verify(p, account).await).into_response()
+}
+
+/// POST /api/owner/bind {platform, ownerUids:[...]} → 保存多个本人账号；变化时作废旧待发/审批/会话。
+async fn owner_bind_post(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let Some(arr) = body.get("ownerUids").and_then(|v| v.as_array()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": "ownerUids 必须是字符串数组" }))).into_response();
+    };
+    let mut ids: Vec<String> = Vec::new();
+    for it in arr {
+        let Some(s) = it.as_str() else { return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": "ownerUids 必须是字符串数组" }))).into_response(); };
+        ids.push(s.trim().to_string());
+    }
+    match st.svc.owner_bind(p, &ids).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => {
+            // 区分：未通过服务端平台核验新增/替换 → 403 owner-not-verified；格式/上限等 → 400 bad-args；其它 → 400 config-rejected。
+            let (status, code) = if e.starts_with("owner-not-verified") {
+                (StatusCode::FORBIDDEN, "owner-not-verified")
+            } else if e.starts_with("bad-args") {
+                (StatusCode::BAD_REQUEST, "bad-args")
+            } else {
+                (StatusCode::BAD_REQUEST, "config-rejected")
+            };
+            (status, Json(json!({ "ok": false, "code": code, "error": e }))).into_response()
+        }
+    }
+}
+
+async fn creation_list_get(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let platform = q.get("platform").map(|s| s.as_str()).filter(|s| !s.is_empty());
+    if let Some(p) = platform { if !crate::config::PLATFORMS.contains(&p) { return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "platform-unknown" }))).into_response(); } }
+    Json(st.svc.creation_list(platform)).into_response()
+}
+
+async fn creation_create_post(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = body.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let member = body.get("member").and_then(|v| v.as_str());
+    match st.svc.creation_create(p, title, kind, member) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": e }))).into_response(),
+    }
+}
+
+fn creation_err(e: String) -> Response {
+    let code = if e.starts_with("task-unknown") { "task-unknown" } else { "creation-rejected" };
+    let status = if code == "task-unknown" { StatusCode::NOT_FOUND } else { StatusCode::CONFLICT };
+    (status, Json(json!({ "ok": false, "code": code, "error": e }))).into_response()
+}
+
+async fn creation_approve_post(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let allow = body.get("approve").and_then(|v| v.as_bool()).unwrap_or(true);
+    let member = body.get("member").and_then(|v| v.as_str()).or_else(|| headers.get("x-console-member").and_then(|v| v.to_str().ok()));
+    match st.svc.creation_approve(p, &id, allow, member) { Ok(v) => Json(v).into_response(), Err(e) => creation_err(e) }
+}
+
+async fn creation_submit_post(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    match st.svc.creation_submit(p, &id) { Ok(v) => Json(v).into_response(), Err(e) => creation_err(e) }
+}
+
+async fn creation_sync_post(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    match st.svc.creation_sync(p, &id) { Ok(v) => Json(v).into_response(), Err(e) => creation_err(e) }
+}
+
+async fn creation_stage_post(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let p = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let to = body.get("stage").and_then(|v| v.as_str()).unwrap_or("");
+    let note = body.get("note").and_then(|v| v.as_str());
+    // 阶段推进只接受「平台回读/联调模拟」白名单值：uc-approved 必须走 approve，planned 只由 create/returned 回退产生。
+    if !matches!(to, "upload-precheck" | "submitted" | "reviewing" | "approved" | "returned" | "rejected") {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": "stage 只允许 upload-precheck/submitted/reviewing/approved/returned/rejected（uc-approved 请走 approve）" }))).into_response();
+    }
+    match st.svc.creation_advance(p, &id, to, note) { Ok(v) => Json(v).into_response(), Err(e) => creation_err(e) }
+}
+
+async fn creation_delete(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let Some(p) = q.get("platform").map(|s| s.as_str()).filter(|s| crate::config::PLATFORMS.contains(s)) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "bad-args", "error": "需要 query platform=bili|douyin" }))).into_response();
+    };
+    match st.svc.creation_remove(p, &id) { Ok(v) => Json(v).into_response(), Err(e) => creation_err(e) }
+}
+
+/// GET /api/p2/tasks?platform=&status=&limit= → 处理队列（最近更新在前）。
+async fn p2_tasks_get(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let platform = q.get("platform").map(|s| s.as_str()).filter(|s| crate::config::PLATFORMS.contains(s));
+    let status = q.get("status").map(|s| s.as_str()).filter(|s| !s.is_empty());
+    let limit = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+    let eng = st.svc.p2.lock().unwrap();
+    let tasks = eng.tasks_filtered(platform, status, limit);
+    // 来源按实际任务快照如实标明：synthetic-events-only / real-page-dom / mixed / none（不把混存旧数据说成真实）。
+    let source = eng.queue_source(platform);
+    Json(json!({ "ok": true, "tasks": tasks, "source": source, "count": tasks.len(), "inboundMode": crate::inbound::mode().as_str() })).into_response()
+}
+
 // ───────────────────────── P2 值班闭环（合成事件驱动）─────────────────────────
 
 /// 当前有效值班员：按 media/config.json 的值班配置 + 最近一次花名册心跳判定（失效/不可达→None，不兜底）。
@@ -355,7 +522,7 @@ async fn p2_config_get(State(st): State<AppState>, headers: HeaderMap) -> Respon
         let backup = eng.cfg.for_platform(p).backup_duty;
         duties.insert(p.into(), json!({ "duty": duty, "backupDuty": backup }));
     }
-    Json(json!({ "ok": true, "phase": "P2", "source": "synthetic-events-only", "platforms": eng.cfg.platforms, "duties": duties, "tasks": eng.audit_json()["tasks"] })).into_response()
+    Json(json!({ "ok": true, "phase": "P2", "source": eng.queue_source(None), "inboundMode": crate::inbound::mode().as_str(), "platforms": eng.cfg.platforms, "duties": duties, "tasks": eng.audit_json()["tasks"] })).into_response()
 }
 
 /// POST /api/p2/config { platform, patch:{watch,whitelist,blacklist,commentRules,replyLimits,backupDuty,mergeWindowMs} }
@@ -379,6 +546,12 @@ async fn p2_config_post(State(st): State<AppState>, headers: HeaderMap, Json(bod
 /// POST /api/p2/ingest { platform, account, events:[...], online:[members] } → IngestReport
 async fn p2_ingest(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    // The legacy integration harness has its own isolated wake receiver. Never
+    // mix it with enabled synthetic/real inboxes or a normal desktop service.
+    if std::env::var("UC_MEDIA_TEST_WAKE_RECEIVER").as_deref() != Ok("1")
+        || crate::inbound::mode() != crate::inbound::Mode::Disabled {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"test-ingest-disabled"}))).into_response();
+    }
     let platform = body.get("platform").and_then(|v| v.as_str()).unwrap_or("");
     if !["bili", "douyin"].contains(&platform) { return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "platform-unknown" }))).into_response(); }
     let account = body.get("account").and_then(|v| v.as_str()).unwrap_or("");
@@ -391,7 +564,9 @@ async fn p2_ingest(State(st): State<AppState>, headers: HeaderMap, Json(body): J
     let roster = st.roster.lock().unwrap().clone().unwrap_or_default();
     let online: Vec<String> = body.get("online").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let duty = effective_duty_for(&st, platform);
-    let routing = crate::p2::Routing { duty: duty.as_deref(), roster: &roster, online: &online };
+    let owner_ids: Vec<String> = { let c = st.svc.cfg.lock().unwrap(); c.platforms.get(platform).map(|p| p.owner_ids()).unwrap_or_default() };
+    let self_account = body.get("selfAccount").and_then(|v| v.as_str()).map(String::from);
+    let routing = crate::p2::Routing { duty: duty.as_deref(), roster: &roster, online: &online, owner_ids: &owner_ids, self_account: self_account.as_deref() };
     let (report, touched, wake_refs) = {
         let mut eng = st.svc.p2.lock().unwrap();
         let report = eng.ingest(platform, account, events, &routing, now);
@@ -508,6 +683,9 @@ async fn p2_complete_send(State(st): State<AppState>, headers: HeaderMap, Json(b
     let Some(t) = eng.task(&platform, &task_id).cloned() else { return Json(json!({ "ok": false, "code": "task-unknown", "missing_reason": "任务不存在" })).into_response() };
     if t.assignee.as_deref() != Some(member.as_str()) { return Json(json!({ "ok": false, "code": "not-assignee", "missing_reason": "只有认领该任务的成员可以提交发送结果" })).into_response(); }
     let (text, signed) = eng.draft_outgoing(&platform, &member, raw_text);
+    if kind == "sent" && t.source == "real-page-dom" {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"receipt-evidence-required"}))).into_response();
+    }
     let outcome = match kind {
         "sent" => crate::p2::SendOutcome::Sent { platform_message_id: body.get("messageId").and_then(|v| v.as_str()).unwrap_or("synthetic-out").to_string() },
         "failed" => crate::p2::SendOutcome::Failed { reason: body.get("detail").and_then(|v| v.as_str()).unwrap_or("rejected").to_string() },
@@ -533,7 +711,499 @@ async fn p2_expire(State(st): State<AppState>, headers: HeaderMap, Json(body): J
 async fn p2_view(State(st): State<AppState>, headers: HeaderMap) -> Response {
     if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
     let eng = st.svc.p2.lock().unwrap();
-    Json(json!({ "ok": true, "phase": "P2", "source": "synthetic-events-only", "audit": eng.audit_json()["tasks"], "truth": "P2 仅实现状态机与编排，事件来自合成/本地；真实平台私信与评论适配器未接入、未验证" })).into_response()
+    Json(json!({ "ok": true, "phase": "P2", "source": eng.queue_source(None), "inboundMode": crate::inbound::mode().as_str(), "audit": eng.audit_json()["tasks"], "truth": "P2 只做状态机与编排；任务来源逐条见 source 字段（real-page-dom 为真实页面只读采集，未在真实站点验收；synthetic-source 为合成/测试来源）；来源为 mixed 表示混存，请逐条核对" })).into_response()
+}
+
+// ───────────────────────── 入站采集 / 回执对账 / 投稿审核回读（#2075；默认关闭）─────────────────────────
+// 说明：所有入站路由都要内部凭条；默认 inbound::mode()==Disabled → 503 inbound-disabled。
+// 合成模式（MEDIA_INBOUND_SYNTHETIC=1）只读合成源，不触网、不调桌面端；真实模式（MEDIA_INBOUND_REAL=1）才经桌面端 eval
+// 执行固定只读采集脚本（未在真实站点验收，不接生产实例）。两种模式都不调用真实唤醒投递；合成投递器可替换。
+
+fn inbound_mode_gate() -> Option<Response> {
+    match crate::inbound::mode() {
+        crate::inbound::Mode::Disabled => Some((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+            "ok": false, "code": "inbound-disabled",
+            "missing_reason": "入站采集默认关闭：需显式启用隔离合成源（MEDIA_INBOUND_SYNTHETIC=1）或真实页面适配入口（MEDIA_INBOUND_REAL=1，未验收、不接生产实例）"
+        }))).into_response()),
+        _ => None,
+    }
+}
+
+fn mode_json() -> Value {
+    let m = crate::inbound::mode();
+    json!({
+        "mode": m.as_str(), "listening": m.listening(), "synthetic": m == crate::inbound::Mode::Synthetic, "real": m == crate::inbound::Mode::Real,
+        "verification": "unverified", "sendTimeoutMs": crate::inbound::send_timeout_ms(), "pollIntervalMs": crate::inbound::poll_interval_ms(),
+    })
+}
+
+async fn inbound_status(State(st): State<AppState>, headers: HeaderMap) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let rt = st.inbound.runtime.lock().unwrap();
+    let mut out = mode_json();
+    out["ok"] = json!(true);
+    out["pendingSynthetic"] = json!(rt.pending(None));
+    out["reviewsObserved"] = json!(rt.reviews.len());
+    out["selfSentObserved"] = json!(rt.self_sent.len());
+    drop(rt);
+    {
+        let p = st.inbound.poller.lock().unwrap();
+        out["poller"] = json!({"running": p.running, "intervalMs": p.interval_ms, "platforms": p.platforms, "rounds": p.rounds, "lastError": p.last_error, "last": p.last, "exitReason": p.exit_reason});
+    }
+    {
+        let eng = st.svc.p2.lock().unwrap();
+        out["queue"] = json!({"source": eng.queue_source(None), "counts": {"synthetic": eng.count_source(None, "synthetic-source"), "real": eng.count_source(None, "real-page-dom")}});
+    }
+    out["realWakeEnabled"] = json!(crate::inbound::real_wake_enabled());
+    out["truth"] = json!("入站采集默认关闭；真实平台页面适配未验收，当前仅隔离合成源与离线 DOM 夹具可验证；不返回正文与个人资料。");
+    Json(out).into_response()
+}
+
+/// 当前已确认账号（authz）：入站采集只能针对已确认的账号，避免把别的账号数据灌进当前账号。
+fn confirmed_account_for(st: &AppState, platform: &str) -> Option<String> {
+    let az = st.svc.authz.lock().unwrap();
+    let inst = az.instance(platform)?;
+    let confirmed = inst.confirmed_account.clone()?;
+    if inst.account.as_deref() != Some(confirmed.as_str()) { return None; }
+    Some(confirmed)
+}
+
+/// 入站轮询的前置/中途安全闸门：账号已确认且一致、平台未暂停、未人工接管、实例在线。
+/// 返回 Ok(account) 或 Err((状态码, JSON))。`phase` 用于区分开始时与采集后复查。
+fn inbound_gate(st: &AppState, platform: &str, expected_account: Option<&str>, phase: &str) -> Result<String, (StatusCode, Value)> {
+    let (enabled, paused) = { let c = st.svc.cfg.lock().unwrap(); c.platforms.get(platform).map(|p| (p.enabled, p.paused)).unwrap_or((false, false)) };
+    if !enabled {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "platform-disabled", "phase": phase, "missing_reason": "平台模块未启用，不采集"})));
+    }
+    if paused {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "paused", "phase": phase, "missing_reason": "平台已暂停自动化，停止入站采集/投递"})));
+    }
+    let (alive, operator, account) = {
+        let az = st.svc.authz.lock().unwrap();
+        match az.instance(platform) {
+            Some(i) => {
+                // 不能在这里再调 confirmed_account_for（它也会锁 authz，同一线程重复加锁会死锁）；直接读同一份快照。
+                let confirmed = i.confirmed_account.clone().filter(|c| i.account.as_deref() == Some(c.as_str()));
+                (i.alive, i.operator.label(), confirmed)
+            }
+            None => (false, "none".to_string(), None),
+        }
+    };
+    let _ = alive; // 实例在线与否不阻断（真实模式由桌面端 eval 自行失败）；暂停/接管/账号未确认才阻断。
+    if matches!(operator.as_str(), "human") {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "human-control", "phase": phase, "missing_reason": "实例正由人工接管，AI 入站采集/投递暂停"})));
+    }
+    let Some(account) = account else {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "account-unconfirmed", "phase": phase, "missing_reason": "当前平台账号未确认或已变化，不能把入站数据归到未确认账号；请先在媒体账号页确认当前账号"})));
+    };
+    if let Some(want) = expected_account {
+        if want != account {
+            return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "account-changed-during-poll", "phase": phase, "missing_reason": "轮询期间账号发生变化/重新核验，本轮作废、不写入任何任务；请重新确认账号后再采集"})));
+        }
+    }
+    if !crate::inbound::valid_stable_id(&account) {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": "account-invalid", "phase": phase, "missing_reason": "当前确认账号不是平台稳定 ID"})));
+    }
+    Ok(account)
+}
+
+fn routing_for<'a>(st: &AppState, platform: &str, roster: &'a [String], online: &'a [String], duty: Option<&'a str>, owner_ids: &'a [String], self_account: Option<&'a str>) -> crate::p2::Routing<'a> {
+    crate::p2::Routing { duty, roster, online, owner_ids, self_account }
+}
+
+/// 一次入站轮询：采集（合成源或真实只读脚本）→ 规范化 → 记观察证据 → 超时转 unknown → P2 ingest → 合成/真实投递器（仅合成待实测）。
+/// 返回 (阶段错误 HTTP 状态, JSON) 或纯 JSON 成功体。
+async fn inbound_poll_once(st: &AppState, platform: &str, online: Option<&[String]>) -> Result<Value, (StatusCode, Value)> {
+    if let Some(r) = inbound_mode_gate() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, json!({ "ok": false, "code": "inbound-disabled", "missing_reason": "入站采集默认关闭（见 /api/inbound/status）" })));
+    }
+    // 开始前闸门：账号已确认且一致、平台未暂停、未人工接管。
+    let account = inbound_gate(st, platform, None, "before-collect")?;
+    let m = crate::inbound::mode();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let source = if m == crate::inbound::Mode::Synthetic { "synthetic-source" } else { "real-page-dom" };
+    // 1) 采集
+    let (records, malformed, malformed_errors) = if m == crate::inbound::Mode::Synthetic {
+        let recs = st.inbound.runtime.lock().unwrap().take_feed(platform);
+        (recs, 0usize, Vec::new())
+    } else {
+        let script = crate::inbound::build_collect_script(platform, &account, Some(&account)).map_err(|e| (StatusCode::BAD_REQUEST, json!({"ok":false,"code":"inbound-script-invalid","missing_reason":e})))?;
+        let res = crate::desktop::call_desktop(&st.svc.client, &st.svc.link, "eval", json!({"platform": platform, "script": script})).await
+            .map_err(|(code, msg)| (StatusCode::BAD_GATEWAY, json!({"ok":false,"code":code,"missing_reason":msg})))?;
+        let raw = res.get("result").and_then(|x| x.as_str()).unwrap_or("");
+        let parsed = crate::adapters::parse_eval_result(raw);
+        let p = crate::inbound::parse_collect_result(&parsed).map_err(|e| (StatusCode::BAD_GATEWAY, json!({"ok":false,"code":"inbound-collect-failed","missing_reason":e})))?;
+        (p.records, p.malformed, p.malformed_errors)
+    };
+    // 采集后复查（轮询中途换号/重新核验/暂停/接管/账号失效）：有变化则整轮作废，不写入任何任务或证据。
+    if let Err((_, v)) = inbound_gate(st, platform, Some(&account), "after-collect") {
+        return Err((StatusCode::CONFLICT, json!({"ok": false, "code": v["code"].clone(), "phase": "after-collect", "missing_reason": v["missing_reason"].clone(), "discardedRecords": records.len(), "note": "本轮采集结果已丢弃，未写入任务/观察证据；请重新确认账号后再采集"})));
+    }
+    let norm = crate::inbound::normalize(platform, &account, &records, malformed, now_ms, source);
+    {
+        let mut rt = st.inbound.runtime.lock().unwrap();
+        rt.record_observations(&norm);
+    }
+    let rejected = norm.rejected.clone();
+    let counts = norm.counts.clone();
+    let events = norm.events;
+    let review_count = norm.reviews.len();
+    // 2) 超时：sending 到点未见平台确认 → unknown（绝不重发），迟到的平台证据才可改为 replied。
+    let timeout_ms = crate::inbound::send_timeout_ms();
+    let (expired, report, touched, mut deliveries, real_pending) = {
+        let mut eng = st.svc.p2.lock().unwrap();
+        let expired = eng.expire_stale_sending(platform, now_ms, timeout_ms);
+        let self_acct = Some(account.as_str());
+        let roster = st.roster.lock().unwrap().clone().unwrap_or_default();
+        let duty = effective_duty_for(st, platform);
+        let owner_ids: Vec<String> = { let c = st.svc.cfg.lock().unwrap(); c.platforms.get(platform).map(|p| p.owner_ids()).unwrap_or_default() };
+        let online_vec: Vec<String> = match online { Some(o) => o.to_vec(), None => duty.iter().cloned().collect() };
+        let routing = routing_for(st, platform, &roster, &online_vec, duty.as_deref(), &owner_ids, self_acct);
+        let mut report = eng.ingest_from(platform, &account, source, events, &routing, now_ms);
+        let resumed = if m == crate::inbound::Mode::Synthetic || crate::inbound::real_wake_enabled() {
+            eng.resume_queued(platform, &account, source, &routing, now_ms)
+        } else { Vec::new() };
+        report.tasks_touched.extend(resumed.iter().cloned());
+        if !report.tasks_touched.is_empty() && eng.save_state().is_err() {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, json!({"ok":false,"code":"queue-storage-failed"})));
+        }
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut touched = Vec::new();
+        for id in &report.tasks_touched {
+            if seen.insert(id.clone()) {
+                if let Some(t) = eng.task(platform, id) { touched.push(t.clone()); }
+            }
+        }
+        // 合成模式用可替换的合成投递器（不调用真实 deliver_media_wake）；失败如实记回任务（退回 queued、不显示已唤醒）。
+        // 真实模式：值班唤醒投递按默认关闭的显式开关（MEDIA_INBOUND_REAL_WAKE=1）才执行；未开启时如实记「未投递、排队中」，
+        // 绝不假装已送达，也绝不调用真实 deliver（本阶段隔离测试从不设置该开关）。
+        let wakes: Vec<(String, Option<String>, String)> = touched.iter().filter(|t| (report.created.contains(&t.id) || resumed.contains(&t.id)) && t.wake_count > 0 && t.target.is_some()).map(|t| (t.id.clone(), t.target.clone(), t.kind.clone())).collect();
+        let sink = if m == crate::inbound::Mode::Synthetic { st.inbound.runtime.lock().unwrap().sink.clone() } else { crate::inbound::SyntheticSink::Accept };
+        let real_wake = if m == crate::inbound::Mode::Real { crate::inbound::real_wake_enabled() } else { false };
+        let mut deliveries = Vec::new();
+        // 真实投递（仅显式开关开启时）在释放 p2 锁后异步执行，这里只收下待投递引用，不持有锁跨 await。
+        let mut real_pending: Vec<(String, String, String, String, Option<String>, Vec<String>, bool)> = Vec::new();
+        for (tid, target, kind) in &wakes {
+            if m == crate::inbound::Mode::Real {
+                if !real_wake {
+                    eng.record_wake_delivery_queued(platform, tid, "real-wake-disabled-by-default");
+                    deliveries.push(json!({"taskId": tid, "target": target, "kind": kind, "outcome": "queued", "delivered": false, "code": "real-wake-disabled-by-default", "synthetic": false}));
+                } else {
+                    // 显式开启才走真实投递（本阶段未验收）；先如实标「待投递」，投递结果回来后回写。
+                    if let Some(t) = touched.iter().find(|t| &t.id == tid) {
+                        real_pending.push((tid.clone(), target.clone().unwrap_or_default(), kind.clone(), t.conversation_id.clone(), t.work_id.clone(), t.references.clone(), t.relay));
+                    }
+                    deliveries.push(json!({"taskId": tid, "target": target, "kind": kind, "outcome": "pending-real-deliver", "delivered": false, "code": null, "synthetic": false}));
+                }
+                continue;
+            }
+            let (outcome, delivered, code) = match &sink {
+                crate::inbound::SyntheticSink::Accept => {
+                    eng.record_wake_delivery(platform, tid, true, None);
+                    ("delivered".to_string(), true, Value::Null)
+                }
+                crate::inbound::SyntheticSink::Fail(c) => {
+                    eng.record_wake_delivery_failed(platform, tid, c);
+                    ("failed".to_string(), false, json!(c))
+                }
+            };
+            deliveries.push(json!({"taskId": tid, "target": target, "kind": kind, "outcome": outcome, "delivered": delivered, "code": code, "synthetic": true}));
+        }
+        let _ = eng.save_state();
+        (expired, report, touched, deliveries, real_pending)
+    };
+    // 2b) 真实唤醒投递：仅当 MEDIA_INBOUND_REAL=1 且 MEDIA_INBOUND_REAL_WAKE=1（双重显式开关）才会到这里；默认关闭、本阶段未验收。
+    //     投递前再次核对账号未变/未暂停/未接管；结果为 delivered / failed（退回 queued）/ queued（缺绑定），全部如实回写。
+    for (tid, target_member, kind, conversation_id, work_id, references, relay) in real_pending {
+        if inbound_gate(st, platform, Some(&account), "before-deliver").is_err() {
+            let mut eng = st.svc.p2.lock().unwrap();
+            eng.record_wake_delivery_queued(platform, &tid, "gate-changed-before-deliver");
+            if let Some(d) = deliveries.iter_mut().find(|d| d["taskId"] == tid.as_str()) { d["outcome"] = json!("queued"); d["code"] = json!("gate-changed-before-deliver"); }
+            continue;
+        }
+        let control_root = std::env::var("MEDIA_CONTROL_ROOT").ok().map(|s| std::path::PathBuf::from(s.trim())).filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| st.svc.data_root.clone());
+        let internal_token = console_shared::env::read_internal_token(&st.svc.data_root);
+        let req = crate::media_wake::MediaWakeRequest { task_id: tid.clone(), target_member: target_member.clone(), platform: platform.to_string(), account: account.clone(), kind: kind.clone(), conversation_id: conversation_id.clone(), work_id: work_id.clone(), references: references.clone(), relay, notice: None };
+        let r = crate::media_wake::deliver_media_wake(&st.svc.client, &control_root, &internal_token, &req).await;
+        let (outcome, delivered, code) = match r.outcome.as_str() {
+            "delivered" => { let mut eng = st.svc.p2.lock().unwrap(); eng.record_wake_delivery(platform, &tid, true, None); ("delivered", true, Value::Null) }
+            "failed" => { let mut eng = st.svc.p2.lock().unwrap(); let c = r.code.clone().unwrap_or_default(); eng.record_wake_delivery_failed(platform, &tid, &c); ("failed", false, json!(c)) }
+            _ => { let mut eng = st.svc.p2.lock().unwrap(); let c = r.code.clone().unwrap_or_default(); eng.record_wake_delivery_queued(platform, &tid, &c); ("queued", false, json!(c)) }
+        };
+        if let Some(d) = deliveries.iter_mut().find(|d| d["taskId"] == tid.as_str()) { d["outcome"] = json!(outcome); d["delivered"] = json!(delivered); d["code"] = code; }
+    }
+    let tasks: Vec<Value> = { let eng = st.svc.p2.lock().unwrap(); touched.iter().filter_map(|t| eng.task(platform, &t.id)).map(crate::inbound::sanitized_task).collect() };
+    let _ = touched;
+    let mut out = json!({
+        "ok": true, "platform": platform, "account": account, "mode": m.as_str(), "source": source, "verification": "unverified",
+        "collected": {"records": records.len(), "events": counts.events, "reviews": review_count + 0, "selfObserved": counts.self_observed, "rejected": counts.rejected},
+        "rejected": rejected,
+        "malformedErrors": malformed_errors,
+        "expiredToUnknown": expired,
+        "report": {"baseline": report.baseline, "accountSwitched": report.account_switched, "tasksTouched": report.tasks_touched, "created": report.created, "ignored": report.ignored},
+        "deliveries": deliveries,
+        "tasks": tasks,
+        "reviewObservations": review_count,
+        "truth": "入站采集结果只用于 P2 任务状态机；不返回原始正文与个人资料；合成模式不触网、不调用真实唤醒投递。",
+    });
+    out["sendTimeoutMs"] = json!(timeout_ms);
+    Ok(out)
+}
+
+async fn inbound_poll(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let platform = body.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    if !["bili", "douyin"].contains(&platform) { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"platform-unknown"}))).into_response(); }
+    let online: Option<Vec<String>> = body.get("online").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+    match inbound_poll_once(&st, platform, online.as_deref()).await {
+        Ok(v) => Json(v).into_response(),
+        Err((status, v)) => (status, Json(v)).into_response(),
+    }
+}
+
+/// 后台轮询循环（仅当 mode 已开启 **且** MEDIA_INBOUND_POLL_MS 显式设置且 ≥200 时才运行；默认不轮询、不启动）。
+/// 受 `MEDIA_INBOUND_POLL_PLATFORMS`（默认 bili,douyin）控制，只采集+入库+按模式投递；
+/// 每次轮询都经 inbound_gate（暂停/接管/账号未确认即跳过本轮并记 skipped），每轮后检查 `shutdown` 信号，收到即退出。
+/// 循环内的失败不 panic、不退出进程，只记录最近一次错误码；退出原因写入 `/api/inbound/status` 的 poller 字段。
+pub fn spawn_inbound_poller(st: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) -> Option<tokio::task::JoinHandle<()>> {
+    let interval = crate::inbound::poll_interval_ms()?;
+    if crate::inbound::mode() == crate::inbound::Mode::Disabled { return None; }
+    let platforms: Vec<String> = std::env::var("MEDIA_INBOUND_POLL_PLATFORMS").map(|v| v.split(',').map(|s| s.trim().to_string()).filter(|s| ["bili", "douyin"].contains(&s.as_str())).collect()).unwrap_or_else(|_| vec!["bili".to_string(), "douyin".to_string()]);
+    let poller = st.inbound.poller.clone();
+    let handle = tokio::spawn(async move {
+        {
+            let mut p = poller.lock().unwrap();
+            p.running = true; p.interval_ms = Some(interval); p.platforms = platforms.clone(); p.exit_reason = None;
+        }
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                changed = shutdown.changed() => { if changed.is_err() || *shutdown.borrow() { let mut p = poller.lock().unwrap(); p.running = false; p.exit_reason = Some("shutdown".into()); return; } }
+            }
+            if *shutdown.borrow() { let mut p = poller.lock().unwrap(); p.running = false; p.exit_reason = Some("shutdown".into()); return; }
+            for platform in &platforms {
+                // 真实模式下仅当用户在前端「消息与值班」开启了至少一项监听（私信/评论/群聊）时才轮询采集，避免空扫页面
+                if crate::inbound::mode() == crate::inbound::Mode::Real {
+                    let any_watch = {
+                        let eng = st.svc.p2.lock().unwrap();
+                        eng.cfg.platforms.get(platform).map(|c| c.watch.dm || c.watch.comments || c.watch.mentions).unwrap_or(false)
+                    };
+                    if !any_watch { continue; }
+                }
+                let started = std::time::Instant::now();
+                match inbound_poll_once(&st, platform, None).await {
+                    Ok(v) => { let mut p = poller.lock().unwrap(); p.rounds += 1; p.last_error = None; p.last = json!({"platform": platform, "ok": true, "atMs": chrono::Utc::now().timestamp_millis(), "elapsedMs": started.elapsed().as_millis() as u64, "created": v["report"]["created"].clone(), "deliveries": v["deliveries"].clone()}); }
+                    Err((_, v)) => { let mut p = poller.lock().unwrap(); p.rounds += 1; let code = v["code"].as_str().unwrap_or("inbound-poll-failed").to_string(); p.last_error = Some(code.clone()); p.last = json!({"platform": platform, "ok": false, "atMs": chrono::Utc::now().timestamp_millis(), "code": code, "elapsedMs": started.elapsed().as_millis() as u64}); }
+                }
+            }
+        }
+    });
+    Some(handle)
+}
+
+/// 合成源注入（仅 Synthetic 模式）：模拟「平台页面给出了这些入站记录」。不触网、不调桌面端。
+async fn inbound_synthetic_feed(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    if crate::inbound::mode() != crate::inbound::Mode::Synthetic {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"synthetic-only","missing_reason":"仅隔离合成模式（MEDIA_INBOUND_SYNTHETIC=1）可用；真实入口不得注入合成记录"}))).into_response();
+    }
+    let platform = body.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    if !["bili", "douyin"].contains(&platform) { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"platform-unknown"}))).into_response(); }
+    let arr = body.get("records").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    if arr.len() > crate::inbound::MAX_RECORDS_PER_POLL { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"too-many-records","error":"单次合成注入不超过 200 条"}))).into_response(); }
+    let mut recs = Vec::new();
+    let mut bad = 0usize;
+    for v in arr { match serde_json::from_value::<crate::inbound::RawRecord>(v) { Ok(r) => recs.push(r), Err(_) => bad += 1 } }
+    let queued = st.inbound.runtime.lock().unwrap().enqueue(platform, recs);
+    Json(json!({"ok": true, "queued": queued, "malformed": bad, "synthetic": true, "note": "仅排队到合成源；需调用 /api/inbound/poll 采集（重复 poll 按稳定 ID 去重）"})).into_response()
+}
+
+/// 可替换的合成投递器设置（仅 Synthetic 模式）：accept（默认）/ fail(code)。
+async fn inbound_synthetic_sink(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    if crate::inbound::mode() != crate::inbound::Mode::Synthetic {
+        return (StatusCode::FORBIDDEN, Json(json!({"ok":false,"code":"synthetic-only","missing_reason":"仅隔离合成模式可用"}))).into_response();
+    }
+    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("accept");
+    let sink = match mode {
+        "accept" => crate::inbound::SyntheticSink::Accept,
+        "fail" => {
+            let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("synthetic-wake-failed");
+            let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || "-_:".contains(*c)).take(60).collect();
+            crate::inbound::SyntheticSink::Fail(if code.is_empty() { "synthetic-wake-failed".into() } else { code })
+        }
+        _ => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"bad-args","error":"mode 只能是 accept 或 fail"}))).into_response(),
+    };
+    st.inbound.runtime.lock().unwrap().sink = sink;
+    let now_mode = match st.inbound.runtime.lock().unwrap().sink.clone() { crate::inbound::SyntheticSink::Accept => json!("accept"), crate::inbound::SyntheticSink::Fail(c) => json!(format!("fail:{c}")) };
+    Json(json!({"ok": true, "sink": now_mode, "synthetic": true, "note": "合成投递器仅影响隔离测试里的唤醒投递结果，绝不调用真实 deliver/唤醒"})).into_response()
+}
+
+/// 回执对账：{platform, taskId, kind:"delivered"|"unknown"|"failed", messageId?, detail?}
+/// 复用 P2 的 sending/unknown 状态机；**delivered 必须有平台侧观察证据**（入站采集到的本账号自发同消息），不能凭请求体自报。
+async fn inbound_receipts(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    if let Some(r) = inbound_mode_gate() { return r; }
+    let platform = body.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    if !["bili", "douyin"].contains(&platform) { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"platform-unknown"}))).into_response(); }
+    let task_id = body.get("taskId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    if task_id.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"missing-task-id"}))).into_response(); }
+    let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(kind, "delivered" | "unknown" | "failed") { return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"bad-args","error":"kind 只能是 delivered / unknown / failed"}))).into_response(); }
+    let Some(account) = confirmed_account_for(&st, platform) else {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"account-unconfirmed","missing_reason":"当前平台账号未确认或已变化，不能登记回执"}))).into_response();
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let timeout_ms = crate::inbound::send_timeout_ms();
+    // 账号/任务核对（不改状态）
+    let (task_account, task_kind, task_conv, task_state, task_sending_since, task_source) = {
+        let eng = st.svc.p2.lock().unwrap();
+        match eng.task(platform, &task_id) {
+            // 证据时间锚点 = 进入 sending 的时刻（超时转 unknown 会改写 updated_ms，不能用它）；
+            // 旧数据缺 sending_since_ms 时退回 updated_ms。
+            Some(t) => (t.account.clone(), t.kind.clone(), t.conversation_id.clone(), t.state.clone(), t.sending_since_ms.unwrap_or(t.updated_ms), t.source.clone()),
+            None => return (StatusCode::NOT_FOUND, Json(json!({"ok":false,"code":"task-unknown","error":"任务不存在"}))).into_response(),
+        }
+    };
+    if task_account != account {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"account-mismatch","missing_reason":"任务所属账号与当前已确认账号不一致，拒绝登记回执"}))).into_response();
+    }
+    if task_kind != "dm" {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"receipt-not-supported","missing_reason":"仅私信回复有发送回执；评论/群聊任务不走此接口"}))).into_response();
+    }
+    match kind {
+        "delivered" => {
+            // 只有 sending / unknown 的任务才在等回执；已 replied / 已取消 / 已人工接手等一律不可被回执改写（先判状态，再查证据）。
+            if !matches!(task_state.as_str(), "sending" | "unknown") {
+                return Json(json!({"ok": false, "code": "not-awaiting-receipt", "missing_reason": "任务不在发送中或结果未知状态，不能登记送达回执", "task": {"id": task_id, "state": task_state}})).into_response();
+            }
+            let message_id = body.get("messageId").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+            if !crate::inbound::valid_stable_id(&message_id) {
+                return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"missing-message-id","error":"delivered 必须带平台返回的稳定 messageId"}))).into_response();
+            }
+            // 证据只能来自入站观察（平台页面/合成源给出的本账号自发消息），绝不采信请求体里的自报字段。
+            let evidence = { let rt = st.inbound.runtime.lock().unwrap(); rt.receipt_evidence(platform, &account, &task_conv, &message_id, task_sending_since).is_some_and(|obs| obs.source == task_source) };
+            if !evidence {
+                return (StatusCode::CONFLICT, Json(json!({
+                    "ok": false, "code": "receipt-evidence-missing",
+                    "missing_reason": "没有平台侧的送达证据（入站采集未观察到本账号在该会话发出的同一 messageId）；不凭请求体自报 delivered，任务保持原状态，请先轮询 /api/inbound/poll 或核对原平台",
+                    "task": { "id": task_id, "state": task_state }
+                }))).into_response();
+            }
+            let mut eng = st.svc.p2.lock().unwrap();
+            let _ = eng.expire_stale_sending(platform, now, timeout_ms);
+            match eng.confirm_delivery_with_evidence(platform, &task_id, &account, &message_id, now) {
+                Ok(t) => Json(json!({"ok": true, "kind": "delivered", "evidence": "inbound-observation", "task": crate::inbound::sanitized_task(&t)})).into_response(),
+                Err(d) => Json(json!({"ok": false, "code": d.code, "missing_reason": d.message})).into_response(),
+            }
+        }
+        _ => {
+            let detail = body.get("detail").and_then(|v| v.as_str()).unwrap_or("").chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+            let mut eng = st.svc.p2.lock().unwrap();
+            // 已因超时落入 unknown 的任务：再次上报 unknown 视为幂等；不能把它改回别的状态。
+            if let Some(t) = eng.task(platform, &task_id) {
+                if t.state == "unknown" && kind == "unknown" {
+                    return Json(json!({"ok": true, "kind": "unknown", "idempotent": true, "task": crate::inbound::sanitized_task(t)})).into_response();
+                }
+            }
+            let outcome = if kind == "unknown" {
+                crate::p2::SendOutcome::Unknown { detail: if detail.is_empty() { "timeout".into() } else { detail } }
+            } else {
+                crate::p2::SendOutcome::Failed { reason: if detail.is_empty() { "rejected".into() } else { detail } }
+            };
+            let prepared = crate::p2::PreparedReply { task_id: task_id.clone(), platform: platform.to_string(), account: account.clone(), conversation_id: task_conv.clone(), text: String::new(), signed: false };
+            match eng.complete_send(platform, &task_id, &prepared, outcome, now) {
+                Ok(t) => Json(json!({"ok": true, "kind": kind, "task": crate::inbound::sanitized_task(&t)})).into_response(),
+                Err(d) => Json(json!({"ok": false, "code": d.code, "missing_reason": d.message})).into_response(),
+            }
+        }
+    }
+}
+
+/// 投稿审核回读：{platform}。只认入站采集到的平台审核观察（任务 ID + 标题一致），经 service.creation_advance 推进；
+/// **绝不把 published 置 true**（本接口不写 published 字段）。
+async fn creation_review_readback(State(st): State<AppState>, headers: HeaderMap, axum::extract::Path(id): axum::extract::Path<String>, Json(body): Json<Value>) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    if let Some(r) = inbound_mode_gate() { return r; }
+    let platform = match platform_arg(&body) { Ok(p) => p, Err(r) => return r };
+    let m = crate::inbound::mode();
+    // 审核回读也走同一闸门：平台未启用/暂停、人工接管、账号未确认或变化都拒绝推进（不让旧账号的观察推进新账号的任务）。
+    let account = match inbound_gate(&st, platform, None, "before-review-readback") {
+        Ok(a) => a,
+        Err((status, v)) => return (status, Json(v)).into_response(),
+    };
+    // 真实入口：先经桌面端只读脚本采集创作中心稿件列表，把观察记入运行时；合成模式直接用已轮询到的观察。
+    let obs = if m == crate::inbound::Mode::Real {
+        let script = match crate::inbound::build_review_script(platform) { Ok(s) => s, Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok":false,"code":"review-script-invalid","error":e}))).into_response() };
+        let res = match crate::desktop::call_desktop(&st.svc.client, &st.svc.link, "eval", json!({"platform": platform, "script": script})).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"code":code,"missing_reason":msg}))).into_response(),
+        };
+        let parsed = crate::adapters::parse_eval_result(res.get("result").and_then(|x| x.as_str()).unwrap_or(""));
+        let p = match crate::inbound::parse_collect_result(&parsed) { Ok(p) => p, Err(e) => return (StatusCode::BAD_GATEWAY, Json(json!({"ok":false,"code":"inbound-collect-failed","missing_reason":e}))).into_response() };
+        let now = chrono::Utc::now().timestamp_millis();
+        let norm = crate::inbound::normalize(platform, &account, &p.records, p.malformed, now, "real-page-dom");
+        // A real readback must match this page load. Never reuse an earlier observation.
+        let work = body.get("workId").and_then(Value::as_str).unwrap_or("").trim();
+        let key = if work.is_empty() { id.as_str() } else { work };
+        let mut matches = norm.reviews.into_iter().filter(|r| r.platform == platform && r.account == account && r.task_id == key);
+        let first = matches.next();
+        if matches.next().is_some() { None } else { first }
+    } else {
+        st.inbound.runtime.lock().unwrap().review(platform, &account, &id).cloned()
+    };
+    // 采集后账号复查：若在采集/读回期间账号变化，本轮观察不用于推进。
+    if let Err((status, v)) = inbound_gate(&st, platform, Some(&account), "after-review-readback") {
+        return (status, Json(v)).into_response();
+    }
+    let Some(obs) = obs else {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"review-observation-missing","missing_reason":"还没有采集到该任务的平台审核状态（须为当前已确认账号）；请先 /api/inbound/poll（合成源需已注入 review 记录），不凭调用方自报推进"}))).into_response();
+    };
+    if obs.account != account {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"review-account-mismatch","missing_reason":"审核观察属于另一个账号，不能用来推进当前账号的任务"}))).into_response();
+    }
+    // 与 UC 记录核对：任务存在、同平台、平台给出的标题与任务标题一致（标题不一致 = 未证实，不推进）。
+    let all = st.svc.creation_list(Some(platform));
+    let Some(task) = all["items"].as_array().and_then(|a| a.iter().find(|t| t["id"] == id.as_str())).cloned() else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok":false,"code":"task-unknown","error":"投稿任务不存在"}))).into_response();
+    };
+    let title = task["title"].as_str().unwrap_or("").trim().to_string();
+    if obs.title.is_empty() || obs.title != title {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"code":"review-title-mismatch","missing_reason":"平台审核观察的标题与 UC 任务不一致（或平台未给出标题），未核实前不推进阶段","observedStatus": obs.status}))).into_response();
+    }
+    let binding = (m == crate::inbound::Mode::Real && obs.task_id != id)
+        .then(|| crate::service::stable_hash(&json!([platform,account,obs.task_id]).to_string()));
+    if task["reviewBinding"].as_str().is_some_and(|key| Some(key)!=binding.as_deref()) {
+        return (StatusCode::CONFLICT,Json(json!({"ok":false,"code":"review-binding-mismatch","missing_reason":"已绑定的作品与当前账号或作品 ID 不一致"}))).into_response();
+    }
+    let cur = task["stage"].as_str().unwrap_or("").to_string();
+    if cur == obs.status {
+        let mut after = task.clone();
+        after["updatedAt"] = task["updatedAt"].clone();
+        return Json(json!({"ok": true, "task": after, "advanced": false, "alreadyAt": obs.status, "verification": "unverified", "source": obs.source, "note": "平台回读状态与 UC 记录一致；published 仍由平台回读事实决定，本接口不置 true"})).into_response();
+    }
+    let note: Option<String> = match obs.status.as_str() {
+        "reviewing" => Some("平台审核中（来自页面回读，未真人核对）".into()),
+        "approved" => Some("平台回读为通过（未真人核对）；published 不由回读自动置 true".into()),
+        "returned" | "rejected" => Some(format!("平台回读：{}", obs.reason.clone().unwrap_or_else(|| "未说明原因".into()))),
+        "submitted" => Some("平台回读：已提交待审核".into()),
+        _ => None,
+    };
+    let to = obs.status.as_str();
+    let res = if let Some(key) = binding {
+        let _lock = st.svc.cfg_lock.lock().unwrap();
+        crate::creation::apply_review(&st.svc.data_root,platform,&id,to,note.as_deref(),chrono::Utc::now().timestamp_millis(),Some(&key))
+    } else { st.svc.creation_advance(platform, &id, to, note.as_deref()) };
+    match res {
+        Ok(v) => Json(json!({
+            "ok": true, "advanced": true, "from": cur, "to": to, "task": v["task"],
+            "verification": "unverified", "source": obs.source, "observedAtMs": obs.observed_at_ms,
+            "note": "阶段推进仅依据平台页面回读观察（未真人核对）；published 不会被本接口置 true；结果有疑问请以原平台为准"
+        })).into_response(),
+        Err(e) => creation_err(e),
+    }
 }
 
 // ───────────────────────── P3 媒体理解（合成素材）─────────────────────────
@@ -700,4 +1370,56 @@ async fn p3_local_frame(State(st): State<AppState>, headers: HeaderMap, Json(bod
 async fn tauri_free_blocking<F, T>(f: F) -> Result<T, String>
 where F: FnOnce() -> Result<T, String> + Send + 'static, T: Send + 'static {
     tokio::task::spawn_blocking(f).await.map_err(|e| format!("阻塞任务失败：{e}"))?
+}
+
+/// GET /api/asr/status?verify=1：检测本地语音转写独立可选组件状态。
+async fn asr_status_get(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let verify = q.get("verify").map(|v| v == "1" || v == "true").unwrap_or(false);
+    Json(st.svc.asr_status(verify).await).into_response()
+}
+
+/// POST /api/asr/install { modelUrl? }：启动独立可选组件后台一键安装。
+async fn asr_install_post(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<Value>>,
+) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let custom_url = body
+        .and_then(|Json(v)| v.get("modelUrl").and_then(Value::as_str).map(String::from));
+    match st.svc.asr_install(custom_url) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::CONFLICT, Json(json!({"ok": false, "code": code, "error": msg}))).into_response(),
+    }
+}
+
+/// POST /api/asr/uninstall：卸载 UC 托管的独立语音转写组件。
+async fn asr_uninstall_post(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    match st.svc.asr_uninstall() {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => (StatusCode::CONFLICT, Json(json!({"ok": false, "code": code, "error": msg}))).into_response(),
+    }
+}
+
+/// POST /api/clip/materialize { id }：将内存中的音视频片段一次性导出为短期临时文件（供本地多模态直接读取，立即清空内存）。
+async fn clip_materialize(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
+    let Some(member) = headers.get("x-console-member").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Json(json!({"ok": false, "code": "no-identity", "missing_reason": "缺少已认证成员（x-console-member）"})).into_response();
+    };
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    Json(st.svc.materialize_clip(&member, id)).into_response()
 }

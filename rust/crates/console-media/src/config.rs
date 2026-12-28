@@ -83,6 +83,24 @@ pub struct PlatformConfig {
     /// 值班成员稳定 id 或 `null`；不硬编码、无默认。
     #[serde(default, rename = "dutyMember")]
     pub duty_member: Option<String>,
+    /// 本人绑定的平台稳定账号（可多个；显示设置里的称呼）。旧的单值字段继续读写兼容。
+    #[serde(default, rename = "ownerUid")]
+    pub owner_uid: Option<String>,
+    /// 本人可绑定多个 B 站 UID / 抖音号（稳定 ID，经平台资料核验后由用户确认绑定）。
+    #[serde(default, rename = "ownerUids")]
+    pub owner_uids: Vec<String>,
+    /// 用户曾亲手确认过的平台当前登录账号 ID（持久化用于重启后同号自动恢复确认；换号则必须重新人工确认）。
+    #[serde(default, rename = "confirmedAccount")]
+    pub confirmed_account: Option<String>,
+    /// B 站投币独立开关（默认关）；仅 B 站生效。
+    #[serde(default, rename = "coinEnabled")]
+    pub coin_enabled: bool,
+    /// 每日投币额度；`-1` 表示不限，`0` 表示不允许，默认 0。
+    #[serde(default, rename = "coinDailyLimit")]
+    pub coin_daily_limit: i64,
+    /// 互动策略等扩展设置（按「策略范围/分类」保存的草稿正本；可落盘回读）。
+    #[serde(default)]
+    pub interaction: Value,
     /// 成员 id → 权限点表。只体现用户显式配置过的成员。
     #[serde(default)]
     pub members: BTreeMap<String, MemberPermissions>,
@@ -90,7 +108,20 @@ pub struct PlatformConfig {
 
 impl Default for PlatformConfig {
     fn default() -> Self {
-        Self { enabled: false, paused: false, duty_member: None, members: BTreeMap::new() }
+        Self { enabled: false, paused: false, duty_member: None, owner_uid: None, owner_uids: Vec::new(), confirmed_account: None, coin_enabled: false, coin_daily_limit: 0, interaction: Value::Object(Default::default()), members: BTreeMap::new() }
+    }
+}
+
+impl PlatformConfig {
+    /// 去重后的全部本人账号（兼容旧的单值 ownerUid）。
+    pub fn owner_ids(&self) -> Vec<String> {
+        let mut out = self.owner_uids.clone();
+        if let Some(single) = &self.owner_uid {
+            if !out.contains(single) {
+                out.insert(0, single.clone());
+            }
+        }
+        out
     }
 }
 
@@ -147,11 +178,57 @@ impl MediaConfig {
                 "enabled": pc.enabled,
                 "paused": pc.paused,
                 "dutyMember": pc.duty_member,
+                "ownerUid": pc.owner_uid,
+                "ownerUids": pc.owner_ids(),
+                "confirmedAccount": pc.confirmed_account,
+                "coinEnabled": pc.coin_enabled,
+                "coinDailyLimit": pc.coin_daily_limit,
+                "interaction": pc.interaction,
                 "members": members,
             });
         }
         out
     }
+}
+
+pub fn valid_owner_uid(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 平台相关的本人账号稳定 ID 校验：B 站为纯数字 UID（旧规则）；抖音允许 sec_uid 等字母数字/下划线/连字符（≤200，MS4w… 约 8..185）。
+pub fn valid_owner_id_for(platform: &str, s: &str) -> bool {
+    if platform == "bili" {
+        valid_owner_uid(s)
+    } else {
+        !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+}
+
+/// 本人账号 ID 的格式错误提示（按平台给准确的规则描述，避免沿用旧「≤64 位」说法）。
+pub fn owner_id_format_hint(platform: &str) -> &'static str {
+    if platform == "bili" {
+        "B 站本人账号 ID 必须是纯数字 UID（1..20 位、不以 0 开头）"
+    } else {
+        "抖音本人账号 ID 必须是平台稳定账号 ID（字母数字/下划线/连字符，≤200 位，如 sec_uid）"
+    }
+}
+
+/// 校验并去重本人账号列表；非法格式返回错误提示（不修改任何状态）。全为空/去重后仍为空返回空列表。
+pub fn normalize_owner_ids(platform: &str, raw: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for it in raw {
+        let s = it.trim();
+        if !valid_owner_id_for(platform, s) {
+            return Err(format!("{}：{s}", owner_id_format_hint(platform)));
+        }
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    }
+    if out.len() > 32 {
+        return Err("本人绑定账号过多（上限 32）".into());
+    }
+    Ok(out)
 }
 
 pub fn media_dir(data_root: &Path) -> PathBuf {
@@ -175,6 +252,32 @@ pub fn load(data_root: &Path) -> Result<MediaConfig, String> {
             let pc = cfg.platforms.entry((*p).to_string()).or_default();
             pc.enabled = pv.get("enabled").and_then(|x| x.as_bool()).unwrap_or(false);
             pc.paused = pv.get("paused").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut owner_uids: Vec<String> = Vec::new();
+            if let Some(arr) = pv.get("ownerUids").and_then(|x| x.as_array()) {
+                for u in arr {
+                    if let Some(s) = u.as_str() {
+                        if valid_owner_id_for(*p, s) && !owner_uids.iter().any(|x| x == s) {
+                            owner_uids.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            let legacy = pv.get("ownerUid").and_then(Value::as_str).filter(|s| valid_owner_id_for(*p, s)).map(str::to_owned);
+            if let Some(single) = &legacy {
+                if !owner_uids.iter().any(|x| x == single) {
+                    owner_uids.insert(0, single.clone());
+                }
+            }
+            pc.owner_uids = owner_uids;
+            pc.owner_uid = legacy.or_else(|| pc.owner_uids.first().cloned());
+            pc.confirmed_account = pv
+                .get("confirmedAccount")
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s.len() <= 200);
+            pc.coin_enabled = pv.get("coinEnabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            pc.coin_daily_limit = pv.get("coinDailyLimit").and_then(|x| x.as_i64()).unwrap_or(0).clamp(-1, 100_000);
+            pc.interaction = pv.get("interaction").cloned().filter(|v| v.is_object()).unwrap_or_else(|| json!({}));
             pc.duty_member = pv.get("dutyMember").and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
             pc.members.clear();
             if let Some(ms) = pv.get("members").and_then(|m| m.as_object()) {
@@ -231,6 +334,8 @@ mod tests {
         let mut cfg = MediaConfig::default();
         let b = cfg.platforms.get_mut("bili").unwrap();
         b.duty_member = Some("alpha".into());
+        b.owner_uid = Some("123456".into());
+        b.confirmed_account = Some("998877".into());
         b.enabled = true;
         let mut mp = MemberPermissions::default();
         mp.permissions.insert("public_browse".into(), Policy::Allow);
@@ -238,6 +343,10 @@ mod tests {
         b.members.insert("alpha".into(), mp);
         save(tmp.path(), &cfg).unwrap();
         let loaded = load(tmp.path()).unwrap();
+        assert_eq!(loaded.platforms["bili"].owner_uid.as_deref(), Some("123456"));
+        assert_eq!(loaded.platforms["bili"].confirmed_account.as_deref(), Some("998877"));
+        assert!(loaded.platforms["douyin"].confirmed_account.is_none());
+        assert!(loaded.platforms["douyin"].owner_uid.is_none());
         assert_eq!(loaded.platforms["bili"].duty_member.as_deref(), Some("alpha"));
         assert_eq!(loaded.permissions("bili", "alpha", "public_browse"), Policy::Allow);
         assert_eq!(loaded.permissions("bili", "alpha", "page_control"), Policy::Ask);

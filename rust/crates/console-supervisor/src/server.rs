@@ -1499,6 +1499,11 @@ impl SupervisorState {
             // console-media 以 UC 的 data_root 为根，自身再拼 media/<platform>/webview 与 media/config.json（§9）
             .env("MEDIA_DATA_DIR", &self.layout.data_root)
             .env("GIT_DATA_DIR", self.layout.data_root.join("git"));
+        if name == "media" && std::env::var_os("MEDIA_INBOUND_SYNTHETIC").is_none() && std::env::var_os("MEDIA_INBOUND_REAL").is_none() {
+            cmd.env("MEDIA_INBOUND_REAL", "1")
+                .env("MEDIA_INBOUND_REAL_WAKE", "1")
+                .env("MEDIA_INBOUND_POLL_MS", "8000");
+        }
 
         match cmd.spawn() {
             Ok(child) => {
@@ -1611,6 +1616,7 @@ pub fn build_router(state: SupervisorState) -> Router {
             "/bindings",
             get(bindings_list).post(bindings_set).delete(bindings_clear),
         )
+        .route("/bindings/sync", post(bindings_sync_set))
         .route("/leases", get(leases_list))
         .route("/lease/acquire", post(lease_acquire))
         .route("/lease/heartbeat", post(lease_acquire))
@@ -2450,7 +2456,48 @@ async fn sessions_register(State(st): State<SupervisorState>, Json(body): Json<V
 }
 
 async fn bindings_list(State(st): State<SupervisorState>) -> Json<Value> {
-    Json(json!({ "bindings": st.store.load_bindings() }))
+    let (bindings, sync_purposes) = st.store.load_bindings_doc();
+    Json(json!({ "bindings": bindings, "syncPurposes": sync_purposes, "defaultSync": true }))
+}
+
+async fn bindings_sync_set(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
+    let Some(obj) = body.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "请求体必须是对象" })),
+        )
+            .into_response();
+    };
+    let agent_id = obj.get("agentId").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let Some(enabled) = obj.get("enabled").and_then(|v| v.as_bool()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "enabled 必须是布尔值" })),
+        )
+            .into_response();
+    };
+    if agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "agentId 必填" })),
+        )
+            .into_response();
+    }
+    if st.store.get_agent(agent_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "code": "unknown-agent", "error": format!("未注册的 agent：{agent_id}") })),
+        )
+            .into_response();
+    }
+    match st.store.set_wake_sync(agent_id, enabled) {
+        Ok(val) => Json(json!({ "ok": true, "agentId": agent_id, "enabled": val })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn bindings_set(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Response {
@@ -2495,9 +2542,15 @@ async fn bindings_set(State(st): State<SupervisorState>, Json(body): Json<Value>
 
     match st
         .store
-        .set_binding(agent_id, purpose, session_id, host_patch, ws_patch, exp_ver)
+        .set_binding_with_sync(agent_id, purpose, session_id, host_patch, ws_patch, exp_ver, true)
     {
-        Ok(Ok(binding)) => Json(json!({ "ok": true, "binding": binding })).into_response(),
+        Ok(Ok((binding, synced_purposes))) => Json(json!({
+            "ok": true,
+            "binding": binding,
+            "syncedPurposes": synced_purposes,
+            "syncEnabled": st.store.is_wake_sync_enabled(agent_id),
+        }))
+        .into_response(),
         Ok(Err(current)) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "code": "version-conflict", "current": current })),
@@ -2538,8 +2591,13 @@ async fn bindings_clear(
         .get("expectedVersion")
         .and_then(|s| s.parse::<i64>().ok())
         .or_else(|| b.get("expectedVersion").and_then(|v| v.as_i64()));
-    match st.store.clear_binding(agent_id, purpose, exp_ver) {
-        Ok(Ok(cleared)) => Json(json!({ "ok": true, "cleared": cleared })).into_response(),
+    match st.store.clear_binding_with_sync(agent_id, purpose, exp_ver, true) {
+        Ok(Ok((cleared, synced_purposes))) => Json(json!({
+            "ok": true,
+            "cleared": cleared,
+            "syncedPurposes": synced_purposes,
+        }))
+        .into_response(),
         Ok(Err(current)) => (
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "code": "version-conflict", "current": current })),

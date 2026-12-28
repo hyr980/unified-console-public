@@ -24,7 +24,7 @@ pub fn build_media_wake_text(task_id: &str, platform: &str, account: &str, kind:
     let refs = references.join(",");
     let work = work_id.unwrap_or("-");
     let head = if relay { "有人点名把一条媒体任务转交给你" } else { "有一条媒体任务由你值班处理" };
-    format!("[媒体值班] {head}（仅引用，正文请按权限回媒体工具读取，不要在办公室索要私信正文）。eventId={event_id} taskId={task_id} platform={platform} account={account} kind={kind} conversationId={conversation_id} workId={work} references={refs} 处理入口：console-media /api/p2/*（claim → prepare_reply → complete_send）")
+    format!("[媒体值班] {head}（仅引用，正文请按权限回媒体工具读取，不要在办公室索要私信正文）。eventId={event_id} taskId={task_id} platform={platform} account={account} kind={kind} conversationId={conversation_id} workId={work} references={refs} 处理入口：请用 MCP 工具 media_call（op=assigned_tasks / dm_read / dm_reply）查看并处理，不要重复发送。")
 }
 
 #[derive(Debug, Clone)]
@@ -61,12 +61,55 @@ pub fn media_binding_for(member: &str, control_root: &Path) -> Option<console_sh
 /// 缺绑定 / 无门牌号 → outcome=queued（不假称已唤醒，也不回退办公室、不投给其他人）。
 /// 发布 wake 投递（从不群发：一次只给 req.target_member 一人）。
 pub async fn deliver_media_wake(client: &reqwest::Client, control_root: &Path, internal_token: &str, req: &MediaWakeRequest) -> MediaWakeDelivery {
+    let event_id = format!("media:{}:{}", req.platform, req.task_id);
+    let text = build_media_wake_text(&req.task_id, &req.platform, &req.account, &req.kind, &req.conversation_id, req.work_id.as_deref(), &req.references, req.relay, &event_id);
+    // 网页版 Gemini（小猫猫）在桥接模式下走桌面内置浏览器 gemini_bridge 直推唤醒
+    if req.target_member == "gemini" {
+        // http_api 默认传入 data_root（local/data），部分调用方可能传入 local/data/control
+        let data_root = if control_root.file_name().and_then(|s| s.to_str()) == Some("control") {
+            control_root.parent().unwrap_or(control_root)
+        } else {
+            control_root
+        };
+        if console_shared::gemini_bridge::bridge_mode(data_root) {
+            if let Some(rt) = console_shared::gemini_bridge::read_runtime(data_root) {
+                let id_bg = event_id.clone();
+                let text_bg = text.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    console_shared::gemini_bridge::request(&rt, id_bg, "wake", text_bg, Vec::new())
+                })
+                .await
+                .unwrap_or(console_shared::gemini_bridge::Outcome::Uncertain);
+                return match outcome {
+                    console_shared::gemini_bridge::Outcome::Pending | console_shared::gemini_bridge::Outcome::Sent => MediaWakeDelivery {
+                        task_id: req.task_id.clone(),
+                        target: req.target_member.clone(),
+                        outcome: "delivered".into(),
+                        code: None,
+                        detail: Some(json!({"via": "gemini-bridge", "status": outcome})),
+                    },
+                    other => MediaWakeDelivery {
+                        task_id: req.task_id.clone(),
+                        target: req.target_member.clone(),
+                        outcome: "failed".into(),
+                        code: Some("gemini-bridge-unavailable".into()),
+                        detail: Some(json!({"via": "gemini-bridge", "status": other})),
+                    },
+                };
+            }
+            return MediaWakeDelivery {
+                task_id: req.task_id.clone(),
+                target: req.target_member.clone(),
+                outcome: "failed".into(),
+                code: Some("gemini-bridge-offline".into()),
+                detail: Some(json!({"via": "gemini-bridge", "reason": "bridge runtime descriptor missing"})),
+            };
+        }
+    }
     let binding = media_binding_for(&req.target_member, control_root);
     let Some(b) = binding else {
         return MediaWakeDelivery { task_id: req.task_id.clone(), target: req.target_member.clone(), outcome: "queued".into(), code: Some("media-binding-missing".into()), detail: Some(json!({"missing_reason": format!("成员 {} 没有 media 用途绑定（purpose=media），唤醒排队不投递；不回退办公室", req.target_member)})) };
     };
-    let event_id = format!("media:{}:{}", req.platform, req.task_id);
-    let text = build_media_wake_text(&req.task_id, &req.platform, &req.account, &req.kind, &req.conversation_id, req.work_id.as_deref(), &req.references, req.relay, &event_id);
     let msg_id = format!("media-wake-{}", req.task_id);
     let d = WakeDelivery {
         store: &ControlStore::new(control_root),

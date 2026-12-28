@@ -26,7 +26,7 @@ pub const MEDIA_LABELS: [&str; 2] = ["media-bili", "media-douyin"];
 pub fn zone_for_url(platform: &str, url: &str) -> &'static str {
     let u = url.to_ascii_lowercase();
     let sensitive = match platform {
-        "bili" => u.contains("/message") || u.contains("/im") || u.contains("/creation") || u.contains("/upload") || u.contains("/account"),
+        "bili" => u.contains("message.bilibili.com") || u.contains("member.bilibili.com") || u.contains("/message") || u.contains("/im") || u.contains("/creation") || u.contains("/upload") || u.contains("/account"),
         _ => u.contains("/message") || u.contains("/chat") || u.contains("/creator") || u.contains("/upload") || u.contains("/setting"),
     };
     if sensitive { "sensitive" } else { "public" }
@@ -295,12 +295,15 @@ pub fn ensure_instance(app: &tauri::AppHandle, data_root: &std::path::Path, plat
         Some(u) => tauri::Url::parse(u.trim()).map_err(|e| format!("UC_MEDIA_START_URL 不合法：{e}"))?,
         None => tauri::Url::parse("about:blank").unwrap(),
     };
-    let b = WebviewBuilder::new(label, WebviewUrl::External(url))
+    let mut b = WebviewBuilder::new(label, WebviewUrl::External(url))
         .data_directory(dir)
         .focused(false)
         .additional_browser_args("--autoplay-policy=no-user-gesture-required")
         .on_navigation(|u| matches!(u.scheme(), "http" | "https" | "about"))
         .on_new_window(|_u, _f| tauri::webview::NewWindowResponse::Deny);
+    if platform == "douyin" {
+        b = b.initialization_script(include_str!("douyin_ws_tap.js"));
+    }
     // 子视图以完整尺寸创建在主窗口左上（由前端上报的 bounds 决定是否移到屏幕外）；A2：绝不调用 hide()。
     main_win.add_child(b, LogicalPosition::new(0.0, 0.0), LogicalSize::new(960.0, 700.0)).map_err(|e| format!("创建媒体子 WebView 失败：{e}"))?;
     // 默认静音；若静音接口不可用则记录提示（不阻止创建）
@@ -342,18 +345,40 @@ pub fn set_bounds(app: &tauri::AppHandle, platform: &str, visible: bool, x: f64,
     Ok(json!({"alive": true, "visibleInUi": true}))
 }
 
-/// 导航当前平台实例到允许的地址。真实站点仅允许两平台首页/登录页；本地合成地址需设置 UC_MEDIA_ALLOW_SYNTHETIC=1。
+fn platform_page(platform: &str, u: &tauri::Url) -> bool {
+    if u.scheme() != "https" || u.port().is_some() || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    match platform {
+        "bili" => matches!(u.host_str(), Some("www.bilibili.com" | "space.bilibili.com" | "message.bilibili.com" | "passport.bilibili.com" | "m.bilibili.com" | "member.bilibili.com" | "b23.tv")),
+        "douyin" => matches!(u.host_str(), Some("www.douyin.com" | "creator.douyin.com" | "v.douyin.com")),
+        _ => false,
+    }
+}
+
+fn synthetic_page(u: &tauri::Url) -> bool {
+    (selftest_enabled() || std::env::var("UC_MEDIA_ALLOW_SYNTHETIC").as_deref() == Ok("1"))
+        && matches!(u.scheme(), "http" | "https") && u.username().is_empty() && u.password().is_none()
+        && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+}
+
+#[test]
+fn media_platform_origins_are_exact() {
+    let valid = |platform, url| platform_page(platform, &tauri::Url::parse(url).unwrap());
+    assert!(valid("bili", "https://member.bilibili.com/"));
+    assert!(valid("douyin", "https://www.douyin.com/video/123"));
+    for url in ["http://www.douyin.com/", "https://www.douyin.com:8080/", "https://www.douyin.com.example.org/", "https://user@www.douyin.com/", "https://www.bilibili.com/"] {
+        assert!(!valid("douyin", url));
+    }
+}
+
+/// 导航当前平台实例到允许的地址。真实站点仅允许两平台主页、登录及创作中心域名；本地合成地址需设置 UC_MEDIA_ALLOW_SYNTHETIC=1。
 pub fn navigate(app: &tauri::AppHandle, platform: &str, url: &str) -> Result<(), String> {
     let label = instance_label(platform)?;
     let w = app.get_webview(label).ok_or("instance-not-running")?;
     let u = tauri::Url::parse(url).map_err(|e| format!("地址不合法：{e}"))?;
     let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    let allowed = match platform {
-        "bili" => host == "www.bilibili.com" || host == "passport.bilibili.com" || host == "m.bilibili.com",
-        _ => host == "www.douyin.com" || host == "creator.douyin.com",
-    };
-    let synthetic = std::env::var("UC_MEDIA_ALLOW_SYNTHETIC").ok().as_deref() == Some("1") && (host == "127.0.0.1" || host == "localhost");
-    if !(allowed || synthetic) {
+    if !platform_page(platform, &u) && !synthetic_page(&u) {
         return Err(format!("P1 不允许导航到 {host}"));
     }
     w.navigate(u).map_err(|e| e.to_string())
@@ -810,6 +835,10 @@ mod control_server {
             "eval" => {
                 let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let label = match instance_label(&platform) { Ok(l) => l, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": e})) };
+                let current = current_url(&platform).unwrap_or_default();
+                if !tauri::Url::parse(&current).is_ok_and(|u| platform_page(&platform, &u) || synthetic_page(&u)) {
+                    return (200, json!({"ok":false,"code":"page-not-allowed","error":"页面不属于当前媒体平台"}));
+                }
                 // 用 CDP Runtime.evaluate + awaitPromise：平台只读适配器是 async IIFE（fetch），ExecuteScript 不等 Promise。
                 #[cfg(target_os = "windows")]
                 {
@@ -839,27 +868,45 @@ mod control_server {
             }
             "snapshot" => {
                 let label = match instance_label(&platform) { Ok(l) => l, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": e})) };
-                // 宿主内置固定只读模板：只列首屏已挂载的可交互/标题元素，不滚动、不点击、不派发事件。
-                // 注意：模板必须是「表达式」返回值；用 var 包裹避免 early-return 歧义，异常时显式返回 error 字符串。
-                let template = r#"(function(){var __r;try{var els=document.querySelectorAll('h1,h2,[role=heading],button,a,input,textarea,[role=textbox],[role=list]');var nodes=[];for(var i=0;i<els.length&&i<80;i++){var e=els[i];var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)continue;var role=e.getAttribute('role')||e.tagName.toLowerCase();var name=String(e.getAttribute('aria-label')||e.textContent||e.getAttribute('placeholder')||'').trim().slice(0,120);var sel=e.id?'#'+e.id:'';nodes.push({role:role,name:name,selector:sel,rect:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)]});}__r=JSON.stringify({url:location.href,title:document.title,state:document.readyState,nodes:nodes});}catch(e){__r=JSON.stringify({error:String(e)});}return __r;})()"#.to_string();
+                let ax_limit = args.get("axLimit").and_then(|v| v.as_u64()).unwrap_or(120).clamp(1, 200) as usize;
+                // 宿主内置固定只读模板：只列首屏已挂载的可交互/标题元素，不滚动、不点击、不派发事件；
+                // 并额外通过 CDP Accessibility.getFullAXTree 提取精简原生无障碍控件树（穿透 Shadow DOM，带 backendNodeId）。
+                let template = r#"(function(){var __r;try{var uniq=function(s){try{return document.querySelectorAll(s).length===1?s:'';}catch(_){return '';}};var pickSel=function(e){if(e.id){var s=uniq('#'+CSS.escape(e.id));if(s)return s;}var e2e=e.getAttribute('data-e2e');if(e2e){var s=uniq('[data-e2e='+JSON.stringify(e2e)+']');if(s)return s;}var tid=e.getAttribute('data-testid');if(tid){var s=uniq('[data-testid='+JSON.stringify(tid)+']');if(s)return s;}var nm=e.getAttribute('name');if(nm){var s=uniq(e.tagName.toLowerCase()+'[name='+JSON.stringify(nm)+']');if(s)return s;}return '';};var els=document.querySelectorAll('h1,h2,[role=heading],button,[role=button],[role=tab],a,input:not([type=file]),textarea,select,[role=textbox],[contenteditable="true"],[role=list]');var nodes=[];for(var i=0;i<els.length&&nodes.length<100;i++){var e=els[i];var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)continue;var role=e.getAttribute('role')||(e.isContentEditable?'textbox':e.tagName.toLowerCase());var name=String(e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.textContent||'').trim().slice(0,120);nodes.push({role:role,name:name,selector:pickSel(e),rect:[Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)],center:[Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)]});}var files=[];var fins=document.querySelectorAll('input[type=file]');for(var j=0;j<fins.length&&j<12;j++){var f=fins[j];files.push({accept:String(f.accept||'').slice(0,120),disabled:!!f.disabled,files:f.files?f.files.length:0,selector:pickSel(f)});}__r=JSON.stringify({url:location.href,title:document.title,state:document.readyState,viewport:[window.innerWidth,window.innerHeight],scrollY:Math.round(window.scrollY),nodes:nodes,fileInputs:files});}catch(e){__r=JSON.stringify({error:String(e)});}return __r;})()"#.to_string();
                 #[cfg(target_os = "windows")]
                 match platform_engine::eval_script(app, label, template) {
                     Ok(raw) => {
-                        let parsed = parse_script_json(&raw);
+                        let mut parsed = parse_script_json(&raw);
                         if parsed.get("error").is_some() {
                             (200, json!({"ok": false, "code": "snapshot-failed", "error": parsed["error"]}))
                         } else if parsed.is_null() {
-                            // 解析失败不能报 ok+null：如实返回失败并带原文开头便于排查
                             let excerpt: String = raw.chars().take(240).collect();
                             (200, json!({"ok": false, "code": "snapshot-parse-failed", "error": format!("快照脚本返回无法解析：{excerpt}")}))
                         } else {
+                            match platform_engine::cdp(app, label, "Accessibility.getFullAXTree", json!({})) {
+                                Ok(ax_raw) => {
+                                    let ax_v: Value = serde_json::from_str(&ax_raw).unwrap_or(Value::Null);
+                                    let raw_nodes = ax_v.get("nodes").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
+                                    let compact = compact_ax_tree(raw_nodes, ax_limit);
+                                    let count = compact.len();
+                                    if let Some(o) = parsed.as_object_mut() {
+                                        o.insert("axTree".into(), Value::Array(compact));
+                                        o.insert("axCount".into(), json!(count));
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(o) = parsed.as_object_mut() {
+                                        o.insert("axTree".into(), json!([]));
+                                        o.insert("axError".into(), json!(e));
+                                    }
+                                }
+                            }
                             (200, json!({"ok": true, "data": parsed}))
                         }
                     }
                     Err(e) => { let code = if e.starts_with("instance-not-running") { "instance-not-running" } else { "snapshot-failed" }; (200, json!({"ok": false, "code": code, "error": e})) }
                 }
                 #[cfg(not(target_os = "windows"))]
-                { let _ = template; (200, json!({"ok": false, "code": "unsupported", "error": "only windows in P1"})) }
+                { let _ = (template, ax_limit); (200, json!({"ok": false, "code": "unsupported", "error": "only windows in P1"})) }
             }
             "screenshot" => {
                 let label = match instance_label(&platform) { Ok(l) => l, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": e})) };
@@ -884,16 +931,20 @@ mod control_server {
                 { let _ = (label, path, file, now); (200, json!({"ok": false, "code": "unsupported", "error": "only windows in P1"})) }
             }
             "page_action" => {
-                // P1：页面动作只在**本地合成页面**上验证（URL 必须带 /__synthetic 且在回环地址）。
-                // 真实平台页面动作未在 P1 开放：一律如实拒绝，交人工接管。
                 let label = match instance_label(&platform) { Ok(l) => l, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": e})) };
                 let cur = current_url(&platform).unwrap_or_default();
-                let synthetic = (cur.starts_with("http://127.0.0.1:") || cur.starts_with("http://localhost:")) && cur.contains("/__synthetic");
-                if !synthetic {
-                    return (200, json!({"ok": false, "code": "real-page-action-disabled", "error": "P1 的页面点击/输入只在本地合成页面验证；真实平台页面动作未开放，请在接管后由用户手动操作"}));
-                }
+                let synthetic = tauri::Url::parse(&cur).is_ok_and(|u| synthetic_page(&u) && u.path().starts_with("/__synthetic/"));
                 let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
                 let params = args.get("params").cloned().unwrap_or(Value::Null);
+                // 受限真实页动作：只对已放行的媒体实例、且仅白名单动作生效（授权/分区/暂停/接管由 console-media 先裁决；
+                // 这里再兜一层：真实页面只接受本模块识别的动作与参数，绝不执行任意脚本）。
+                let real_allowed = matches!(action, "chat_attachment" | "click" | "type" | "press" | "scroll" | "hover" | "drag" | "wait" | "navigate" | "upload");
+                if !synthetic && !real_allowed {
+                    return (200, json!({"ok": false, "code": "real-page-action-disabled", "error": "P1 的页面点击/输入只在本地合成页面验证；真实平台页面动作未开放，请在接管后由用户手动操作"}));
+                }
+                if real_allowed && !synthetic {
+                    return real_page_action(app, &label, &platform, action, &params);
+                }
                 let sel = params.get("selector").and_then(|v| v.as_str()).unwrap_or("");
                 let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
                 let js = match action {
@@ -926,6 +977,396 @@ mod control_server {
 
     pub fn call_for_test(app: &tauri::AppHandle, data_root: &str, cmd: &str, args: &Value) -> (u16, Value) {
         dispatch(app, data_root, cmd, args)
+    }
+
+    fn sel_rect_script(sel: &str) -> String {
+        let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
+        format!(r#"(function(){{try{{var e=document.querySelector({sel_js});if(!e)return JSON.stringify({{ok:false,code:'selector-not-found'}});var r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)return JSON.stringify({{ok:false,code:'element-not-visible'}});if(r.top<0||r.bottom>window.innerHeight||r.left<0||r.right>window.innerWidth){{e.scrollIntoView({{block:'center',inline:'center',behavior:'instant'}});r=e.getBoundingClientRect();}}return JSON.stringify({{ok:true,x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),tag:e.tagName.toLowerCase(),disabled:!!e.disabled}});}}catch(e){{return JSON.stringify({{ok:false,code:'page-exception',error:String(e)}});}}}})()"#)
+    }
+
+    /// 裁剪 CDP Accessibility.getFullAXTree 原始节点为紧凑可交互控件树（穿透 Shadow DOM，带 backendNodeId）。
+    pub(crate) fn compact_ax_tree(raw_nodes: &[Value], limit: usize) -> Vec<Value> {
+        use std::collections::HashMap;
+        let mut parent_of: HashMap<&str, &str> = HashMap::with_capacity(raw_nodes.len());
+        for n in raw_nodes {
+            if let (Some(id), Some(pid)) = (n.get("nodeId").and_then(Value::as_str), n.get("parentId").and_then(Value::as_str)) {
+                parent_of.insert(id, pid);
+            }
+        }
+        let depth_of = |start: &str| -> usize {
+            let mut d = 0usize;
+            let mut cur = start;
+            while let Some(&p) = parent_of.get(cur) {
+                d += 1;
+                if d >= 24 { break; }
+                cur = p;
+            }
+            d
+        };
+        let mut out = Vec::new();
+        for n in raw_nodes {
+            if out.len() >= limit { break; }
+            if n.get("ignored").and_then(Value::as_bool) == Some(true) { continue; }
+            let role = n.pointer("/role/value").and_then(Value::as_str).unwrap_or("");
+            let keep = matches!(
+                role,
+                "button" | "link" | "textbox" | "searchbox" | "combobox" | "tab" | "tabpanel"
+                | "menuitem" | "menuitemcheckbox" | "menuitemradio" | "checkbox" | "radio"
+                | "switch" | "slider" | "spinbutton" | "option" | "listbox" | "heading"
+                | "dialog" | "alertdialog" | "treeitem"
+            );
+            if !keep { continue; }
+            let Some(bid) = n.get("backendDOMNodeId").and_then(Value::as_u64).filter(|x| *x > 0) else { continue; };
+            let name: String = n.pointer("/name/value").and_then(Value::as_str).unwrap_or("").trim().chars().take(120).collect();
+            let val: String = n.pointer("/value/value").and_then(Value::as_str).unwrap_or("").trim().chars().take(80).collect();
+            if name.is_empty() && val.is_empty() && !matches!(role, "textbox" | "searchbox" | "combobox" | "slider" | "spinbutton" | "checkbox" | "radio" | "switch") {
+                continue;
+            }
+            let mut states: Vec<&str> = Vec::new();
+            if let Some(props) = n.get("properties").and_then(Value::as_array) {
+                for p in props {
+                    let pname = p.get("name").and_then(Value::as_str).unwrap_or("");
+                    let pval = p.pointer("/value/value");
+                    let truthy = pval == Some(&Value::Bool(true)) || pval.and_then(Value::as_str) == Some("true");
+                    if truthy && matches!(pname, "disabled" | "focused" | "expanded" | "selected" | "checked" | "readonly" | "required") {
+                        states.push(pname);
+                    }
+                }
+            }
+            let depth = n.get("nodeId").and_then(Value::as_str).map(depth_of).unwrap_or(0);
+            let mut item = json!({ "backendNodeId": bid, "role": role, "name": name, "depth": depth });
+            if !val.is_empty() { item["value"] = json!(val); }
+            if !states.is_empty() { item["states"] = json!(states); }
+            out.push(item);
+        }
+        out
+    }
+
+    #[cfg(target_os = "windows")]
+    fn cdp_backend_node_center(app: &tauri::AppHandle, label: &str, backend_node_id: u64) -> Result<(f64, f64), (String, String)> {
+        let _ = platform_engine::cdp(app, label, "DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": backend_node_id}));
+        let quad_center = |q: &[Value]| -> Option<(f64, f64)> {
+            if q.len() < 8 { return None; }
+            let xs: Vec<f64> = [0, 2, 4, 6].iter().filter_map(|&i| q[i].as_f64()).collect();
+            let ys: Vec<f64> = [1, 3, 5, 7].iter().filter_map(|&i| q[i].as_f64()).collect();
+            if xs.len() != 4 || ys.len() != 4 { return None; }
+            let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.iter().cloned().fold(f64::INFINITY, f64::min);
+            let max_y = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            if max_x - min_x <= 0.5 || max_y - min_y <= 0.5 { return None; }
+            Some((((min_x + max_x) / 2.0).round(), ((min_y + max_y) / 2.0).round()))
+        };
+        if let Ok(raw) = platform_engine::cdp(app, label, "DOM.getBoxModel", json!({"backendNodeId": backend_node_id})) {
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if let Some(q) = v.pointer("/model/content").and_then(Value::as_array) {
+                if let Some(pt) = quad_center(q) { return Ok(pt); }
+            }
+        }
+        if let Ok(raw) = platform_engine::cdp(app, label, "DOM.getContentQuads", json!({"backendNodeId": backend_node_id})) {
+            let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            if let Some(q) = v.pointer("/quads/0").and_then(Value::as_array) {
+                if let Some(pt) = quad_center(q) { return Ok(pt); }
+            }
+        }
+        Err(("element-not-visible".into(), format!("控件 #{backend_node_id} 不可见或已失效，请重新 snapshot")))
+    }
+
+    /// 受限真实页动作：动作只限 click/type/press/scroll/hover/drag/wait/navigate/upload；
+    /// 其中需要真实指针的（click/hover/drag）通过 CDP Input.* 在页面坐标上派发；type 写入受控输入框并回读；
+    /// press 仅白名单按键；scroll 只滚页面；wait 只等待；navigate 由服务端先校验平台域名；upload 只接受已授权的本机文件。
+    /// 每个动作后都回读实际结果（URL/滚动位置/输入值/元素状态），不伪造成功。控制台 UI 层已由 console-media 裁决权限与接管状态。
+    fn real_page_action(app: &tauri::AppHandle, label: &str, platform: &str, action: &str, params: &Value) -> (u16, Value) {
+        let cur = current_url(platform).unwrap_or_default();
+        if !tauri::Url::parse(&cur).is_ok_and(|u| platform_page(platform, &u)) {
+            return (200, json!({"ok": false, "code": "page-not-allowed", "error": format!("当前页面不在该平台允许域名内：{cur}")}));
+        }
+        let sel = params.get("selector").and_then(|v| v.as_str()).unwrap_or("");
+        let eval_json = |script: String| -> Value {
+            #[cfg(target_os = "windows")]
+            {
+                match platform_engine::cdp(app, label, "Runtime.evaluate", json!({"expression": script, "awaitPromise": true, "returnByValue": true})) {
+                    Ok(raw) => {
+                        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                        if let Some(ex) = v.get("exceptionDetails") {
+                            let d = ex.pointer("/exception/description").and_then(|x| x.as_str()).unwrap_or("页面脚本异常").to_string();
+                            return json!({"ok": false, "code": "eval-failed", "error": d});
+                        }
+                        v.pointer("/result/value").cloned().unwrap_or(Value::Null)
+                    }
+                    Err(e) => json!({"ok": false, "code": if e.starts_with("instance-not-running") { "instance-not-running" } else { "eval-failed" }, "error": e}),
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            { let _ = script; json!({"ok": false, "code": "unsupported", "error": "only windows"}) }
+        };
+        match action {
+            "wait" => {
+                let ms = params.get("ms").and_then(|v| v.as_u64()).unwrap_or(500).min(10_000);
+                std::thread::sleep(Duration::from_millis(ms));
+                (200, json!({"ok": true, "data": {"performed": "wait", "ms": ms, "url": current_url(platform).unwrap_or_default(), "observed": true}}))
+            }
+            "click" | "hover" | "drag" => {
+                let bid = params.get("backendNodeId").and_then(|v| v.as_u64()).filter(|n| *n > 0);
+                let target = if action == "drag" {
+                    // 拖拽：从 (fromX,fromY) 到 (toX,toY) 的页面像素坐标（相对视口）。
+                    let fx = params.get("fromX").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let fy = params.get("fromY").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let tx = params.get("toX").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let ty = params.get("toY").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    if fx < 0.0 || fy < 0.0 || tx < 0.0 || ty < 0.0 { return (200, json!({"ok": false, "code": "bad-args", "error": "drag 需要非负 fromX/fromY/toX/toY（视口像素坐标）"})); }
+                    json!({"x": fx, "y": fy, "toX": tx, "toY": ty})
+                } else if let Some(node_id) = bid {
+                    #[cfg(target_os = "windows")]
+                    match cdp_backend_node_center(app, label, node_id) {
+                        Ok((cx, cy)) => json!({"x": cx, "y": cy, "byCoord": true, "backendNodeId": node_id}),
+                        Err((code, msg)) => return (200, json!({"ok": false, "code": code, "error": msg})),
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    return (200, json!({"ok": false, "code": "unsupported", "error": "only windows"}));
+                } else if !sel.trim().is_empty() {
+                    let r = eval_json(sel_rect_script(sel));
+                    if r.get("ok").and_then(|v| v.as_bool()) != Some(true) { return (200, json!({"ok": false, "code": r.get("code").cloned().unwrap_or(json!("selector-not-found")), "error": format!("目标不可操作：{r}")})); }
+                    if action == "click" && r.get("disabled").and_then(|v| v.as_bool()) == Some(true) { return (200, json!({"ok": false, "code": "element-disabled", "error": "目标元素处于禁用状态"})); }
+                    r
+                } else {
+                    let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+                        return (200, json!({"ok": false, "code": "bad-args", "error": format!("{action} 需要 backendNodeId、selector 或非负坐标 (x, y)")}));
+                    }
+                    json!({"x": x, "y": y, "byCoord": true})
+                };
+                let (x, y) = (target["x"].as_f64().unwrap_or(0.0), target["y"].as_f64().unwrap_or(0.0));
+                let by_coord = target.get("byCoord").and_then(|v| v.as_bool()).unwrap_or(false);
+                #[cfg(target_os = "windows")]
+                {
+                    let dispatch = |typ: &str, px: f64, py: f64, extra: Value| -> Result<(), String> {
+                        let mut p = json!({"type": typ, "x": px, "y": py, "button": "left", "clickCount": 1});
+                        if let Some(o) = p.as_object_mut() { if let Some(m) = extra.as_object() { for (k, v) in m { o.insert(k.clone(), v.clone()); } } }
+                        platform_engine::cdp(app, label, "Input.dispatchMouseEvent", p).map(|_| ())
+                    };
+                    let moved = dispatch("mouseMoved", x, y, json!({}));
+                    if let Err(e) = moved { return (200, json!({"ok": false, "code": "input-failed", "error": e})); }
+                    if action == "hover" {
+                        let observed = if by_coord { true } else { eval_json(sel_rect_script(sel)).get("ok").and_then(|v| v.as_bool()).unwrap_or(false) };
+                        return (200, json!({"ok": true, "data": {"performed": "hover", "selector": sel, "at": [x, y], "observed": observed, "url": current_url(platform).unwrap_or_default()}}));
+                    }
+                    if action == "click" {
+                        let _ = dispatch("mousePressed", x, y, json!({}));
+                        let _ = dispatch("mouseReleased", x, y, json!({}));
+                        std::thread::sleep(Duration::from_millis(180));
+                        // 动作后回读：元素仍在 / 当前焦点 / 页面地址是否变化；不判定业务后果（由具体业务结果回读）。
+                        let after = if by_coord {
+                            eval_json("JSON.stringify({ok:true,url:location.href,title:document.title,active:document.activeElement&&document.activeElement.tagName})".into())
+                        } else {
+                            eval_json(format!(r#"(function(){{try{{var e=document.querySelector({sel_js});return JSON.stringify({{ok:true,stillThere:!!e,url:location.href,title:document.title,active:document.activeElement&&document.activeElement.tagName}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e)}});}}}})()"#, sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into())))
+                        };
+                        return (200, json!({"ok": true, "data": {"performed": "click", "selector": sel, "at": [x, y], "readBack": after, "note": "仅回读页面可见状态；业务是否生效须以平台结果为准"}}));
+                    }
+                    // drag：按下 → 分步移动 → 抬起
+                    let (tx, ty) = (target["toX"].as_f64().unwrap_or(x), target["toY"].as_f64().unwrap_or(y));
+                    let _ = dispatch("mousePressed", x, y, json!({}));
+                    for i in 1..=6 {
+                        let t = i as f64 / 6.0;
+                        let _ = dispatch("mouseMoved", x + (tx - x) * t, y + (ty - y) * t, json!({"buttons": 1}));
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    let _ = dispatch("mouseReleased", tx, ty, json!({}));
+                    std::thread::sleep(Duration::from_millis(120));
+                    let after = eval_json("JSON.stringify({ok:true,url:location.href,title:document.title,active:document.activeElement&&document.activeElement.tagName})".into());
+                    return (200, json!({"ok": true, "data": {"performed": "drag", "from": [x, y], "to": [tx, ty], "readBack": after}}));
+                }
+                #[cfg(not(target_os = "windows"))]
+                { let _ = (x, y, target); (200, json!({"ok": false, "code": "unsupported", "error": "only windows"})) }
+            }
+            "type" => {
+                let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if text.chars().count() > 5000 { return (200, json!({"ok": false, "code": "bad-args", "error": "text 过长（上限 5000 字）"})); }
+                let clear = params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                let bid = params.get("backendNodeId").and_then(|v| v.as_u64()).filter(|n| *n > 0);
+                // 1) 传了 backendNodeId：走 CDP DOM.scrollIntoViewIfNeeded + DOM.focus（失败则点击中心聚焦）+ Input.insertText；
+                // 2) 传了 selector 且是标准 INPUT/TEXTAREA：用原生 value setter + input 事件（兼容 React/Vue 受控组件）；
+                // 3) 未传定位或目标是 contentEditable（如抖音 Slate / 富文本）：聚焦后走 CDP Input.insertText。
+                let mut use_cdp = bid.is_some() || sel.trim().is_empty();
+                if let Some(node_id) = bid {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = platform_engine::cdp(app, label, "DOM.scrollIntoViewIfNeeded", json!({"backendNodeId": node_id}));
+                        if platform_engine::cdp(app, label, "DOM.focus", json!({"backendNodeId": node_id})).is_err() {
+                            match cdp_backend_node_center(app, label, node_id) {
+                                Ok((cx, cy)) => {
+                                    let _ = platform_engine::cdp(app, label, "Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": cx, "y": cy, "button": "left", "clickCount": 1}));
+                                    let _ = platform_engine::cdp(app, label, "Input.dispatchMouseEvent", json!({"type": "mousePressed", "x": cx, "y": cy, "button": "left", "clickCount": 1}));
+                                    let _ = platform_engine::cdp(app, label, "Input.dispatchMouseEvent", json!({"type": "mouseReleased", "x": cx, "y": cy, "button": "left", "clickCount": 1}));
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                                Err((code, msg)) => return (200, json!({"ok": false, "code": code, "error": msg})),
+                            }
+                        }
+                    }
+                } else if !use_cdp {
+                    let sel_js = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
+                    let text_js = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+                    let probe = format!(r#"(function(){{try{{var e=document.querySelector({sel_js});if(!e)return JSON.stringify({{ok:false,code:'selector-not-found'}});var tag=e.tagName;if(tag==='INPUT'||tag==='TEXTAREA'){{e.focus();var next={text_js};var clear={clear};var proto=tag==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var d=Object.getOwnPropertyDescriptor(proto,'value');var cur=clear?'':String(e.value||'');if(d&&d.set){{d.set.call(e,cur+next);}}else{{e.value=cur+next;}}e.dispatchEvent(new Event('input',{{bubbles:true}}));var v=String(e.value||'');return JSON.stringify({{ok:true,performed:'type',readBackLen:v.length,readBackMasked:v.replace(/./g,'*')}});}}if(e.isContentEditable){{e.focus();return JSON.stringify({{ok:true,cdp:true}});}}return JSON.stringify({{ok:false,code:'not-editable'}});}}catch(e){{return JSON.stringify({{ok:false,code:'type-failed',error:String(e)}});}}}})()"#, clear = if clear { "true" } else { "false" });
+                    let r = eval_json(probe);
+                    if r.get("cdp").and_then(|v| v.as_bool()) == Some(true) {
+                        use_cdp = true;
+                    } else if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                        return (200, json!({"ok": true, "data": r}));
+                    } else {
+                        return (200, json!({"ok": false, "code": r.get("code").cloned().unwrap_or(json!("type-failed")), "error": r.get("error").cloned().unwrap_or(json!("输入未生效"))}));
+                    }
+                }
+                if use_cdp {
+                    #[cfg(target_os = "windows")]
+                    {
+                        if clear {
+                            let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}));
+                            let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}));
+                            let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}));
+                            let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8}));
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        if !text.is_empty() {
+                            if let Err(e) = platform_engine::cdp(app, label, "Input.insertText", json!({"text": text})) {
+                                return (200, json!({"ok": false, "code": "type-failed", "error": e}));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(80));
+                        let after = eval_json(r#"(function(){var e=document.activeElement;var v=e?String(e.value!==undefined?e.value:(e.textContent||'')):'';return JSON.stringify({ok:true,performed:'type',via:'cdp-insertText',active:e&&e.tagName,readBackLen:v.length});})()"#.into());
+                        return (200, json!({"ok": true, "data": after}));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    return (200, json!({"ok": false, "code": "unsupported", "error": "only windows"}));
+                }
+                (200, json!({"ok": false, "code": "type-failed", "error": "输入未生效"}))
+            }
+            "press" => {
+                let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let map: &[(&str, &str, &str, i64)] = &[("Enter", "Enter", "\r", 13), ("Escape", "Escape", "", 27), ("Tab", "Tab", "", 9), ("Backspace", "Backspace", "", 8), ("Delete", "Delete", "", 46), ("ArrowDown", "ArrowDown", "", 40), ("ArrowUp", "ArrowUp", "", 38), ("ArrowLeft", "ArrowLeft", "", 37), ("ArrowRight", "ArrowRight", "", 35)];
+                let Some((_, code, text, vk)) = map.iter().find(|(k, _, _, _)| *k == key) else {
+                    return (200, json!({"ok": false, "code": "bad-args", "error": "只允许 Enter/Escape/Tab/Backspace/Delete/ArrowUp/ArrowDown/ArrowLeft/ArrowRight"}));
+                };
+                #[cfg(target_os = "windows")]
+                {
+                    let mut down = json!({"type": "rawKeyDown", "key": key, "code": code, "windowsVirtualKeyCode": vk});
+                    if !text.is_empty() { down["text"] = json!(text); }
+                    let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", down);
+                    let _ = platform_engine::cdp(app, label, "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key, "code": code, "windowsVirtualKeyCode": vk}));
+                    std::thread::sleep(Duration::from_millis(120));
+                    let after = eval_json("JSON.stringify({ok:true,url:location.href,title:document.title})".into());
+                    return (200, json!({"ok": true, "data": {"performed": "press", "key": key, "readBack": after}}));
+                }
+                #[cfg(not(target_os = "windows"))]
+                { let _ = (code, text, vk); (200, json!({"ok": false, "code": "unsupported", "error": "only windows"})) }
+            }
+            "scroll" => {
+                let dy = params.get("deltaY").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-4000, 4000);
+                let r = eval_json(format!("(function(){{try{{window.scrollBy(0,{dy});return JSON.stringify({{ok:true,performed:'scroll',scrollY:Math.round(window.scrollY),scrollHeight:document.documentElement.scrollHeight}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e)}});}}}})()"));
+                if r.get("ok").and_then(|v| v.as_bool()) == Some(true) { (200, json!({"ok": true, "data": r})) } else { (200, json!({"ok": false, "code": "scroll-failed", "error": r.get("error").cloned().unwrap_or(json!("滚动失败"))})) }
+            }
+            "navigate" => {
+                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let u = match tauri::Url::parse(&url) { Ok(u) => u, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": format!("地址不合法：{e}")})) };
+                let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+                if !platform_page(platform, &u) {
+                    return (200, json!({"ok": false, "code": "navigate-not-allowed", "error": format!("只允许该平台 https 域名内的导航：{host}")}));
+                }
+                let wv = match app.get_webview(label) { Some(w) => w, None => return (200, json!({"ok": false, "code": "instance-not-running", "error": "实例未运行"})) };
+                match wv.navigate(u) { Ok(()) => (200, json!({"ok": true, "data": {"performed": "navigate", "url": url, "note": "已发起导航；页面就绪需再 wait/snapshot 确认"}})), Err(e) => (200, json!({"ok": false, "code": "navigate-failed", "error": e.to_string()})) }
+            }
+            "chat_attachment" | "upload" => {
+                // 授权文件上传：只接受用户显式给出的本机文件绝对路径（由上层批准单绑定），存在且为普通文件且大小受限。
+                // 不读取文件内容；通过 CDP DOM.setFileInputFiles 绑定到当前页面的文件输入框（需要 selector 指向 input[type=file]）。
+                let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if path.is_empty() || params.get("authorized").and_then(|v| v.as_bool()) != Some(true) {
+                    return (200, json!({"ok": false, "code": "upload-not-authorized", "error": "上传需要批准单绑定并在参数中标记 authorized:true"}));
+                }
+                #[cfg(not(target_os="windows"))]
+                return (200,json!({"ok":false,"code":"upload-unavailable"}));
+                #[cfg(target_os="windows")]
+                {
+                    let reject = |code:&str| (200,json!({"ok":false,"code":code}));
+                    let chat=action=="chat_attachment";
+                    let file=std::path::Path::new(&path);
+                    let ext=file.extension().and_then(|s|s.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let mime=match ext.as_str(){
+                        "mp4"=>"video/mp4","mov"=>"video/quicktime","webm"=>"video/webm",
+                        "png"=>"image/png","jpg"|"jpeg"=>"image/jpeg","webp"=>"image/webp",
+                        "pdf" if chat=>"application/pdf","txt" if chat=>"text/plain",
+                        _=>return reject("upload-media-path-required")
+                    };
+                    if !matches!(file.components().next(),Some(std::path::Component::Prefix(pre)) if matches!(pre.kind(),std::path::Prefix::Disk(_)))
+                        || !file.is_absolute() || path[2..].contains(':')
+                        {
+                        return reject("upload-media-path-required");
+                    }
+                    use std::os::windows::fs::MetadataExt;
+                    if file.ancestors().any(|a|std::fs::symlink_metadata(a).map_or(true,|m|m.file_attributes() & 0x400 != 0)) {
+                        return reject("upload-invalid-path");
+                    }
+                    let Ok(meta)=file.metadata() else {return reject("upload-file-missing")};
+                    if !meta.is_file() || meta.len()==0 || meta.len()>200*1024*1024 {return reject("upload-file-size")}
+                    let origin=if platform=="bili" {"https://member.bilibili.com"} else {"https://creator.douyin.com"};
+                    let chat_origin=if platform=="bili"{"https://message.bilibili.com"}else{"https://www.douyin.com"};
+                    let chat_expression=|target:&str,confirm:&str|format!("((origin,target,group,ext,mime,confirm)=>{{ {} }})({},{},{},{},{},{})",include_str!("chat_attachment.js"),json!(chat_origin),json!(target),params["targetType"]=="group",json!(ext),json!(mime),confirm);
+                    let expression=if chat {
+                        let Some(target)=params["targetId"].as_str() else{return reject("missing-target")};
+                        if !matches!(params["targetType"].as_str(),Some("dm"|"group")){return reject("invalid-target")}
+                        chat_expression(target,"null")
+                    }else{
+                        let want_sel = params.get("selector").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm");
+                        let accept_re = if is_video { "/video|mp4|mov|webm/i" } else { "/image|png|jpe?g|webp/i" };
+                        format!(r#"(()=>{{if(location.origin!=={} || window!==top)return null;
+                        const want={};
+                        if(want){{const bySel=[...document.querySelectorAll(want)].filter(e=>e.tagName==='INPUT'&&e.type==='file'&&!e.disabled);return bySel.length===1?bySel[0]:null;}}
+                        const all=[...document.querySelectorAll('input[type=file]')].filter(e=>!e.disabled && !e.files.length);
+                        const byKind=all.filter(e=>{accept_re}.test(e.accept||''));
+                        if(byKind.length===1)return byKind[0];
+                        const broad=all.filter(e=>/video|image|mp4/i.test(e.accept||''));
+                        return broad.length===1?broad[0]:null;}})()"#,json!(origin),json!(want_sel))
+                    };
+                    let cdp=|method:&str,args:Value|platform_engine::cdp(app,label,method,args).ok().and_then(|s|serde_json::from_str::<Value>(&s).ok());
+                    let bid = if !chat { params.get("backendNodeId").and_then(|v| v.as_u64()).filter(|n| *n > 0) } else { None };
+                    let node = if let Some(node_id) = bid {
+                        let same_origin = cdp("Runtime.evaluate", json!({"expression": format!("location.origin==={} && window===top", json!(origin)), "returnByValue": true}))
+                            .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool)) == Some(true);
+                        if !same_origin { return reject("upload-input-unavailable"); }
+                        let Some(resolved) = cdp("DOM.resolveNode", json!({"backendNodeId": node_id})) else { return reject("upload-input-unavailable"); };
+                        let Some(oid) = resolved.pointer("/object/objectId").and_then(Value::as_str) else { return reject("upload-input-ambiguous"); };
+                        let valid = cdp("Runtime.callFunctionOn", json!({"objectId": oid, "functionDeclaration": "function(){return this && this.tagName==='INPUT' && this.type==='file' && !this.disabled;}", "returnByValue": true}))
+                            .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool)) == Some(true);
+                        if !valid {
+                            let _ = cdp("Runtime.releaseObject", json!({"objectId": oid}));
+                            return reject("upload-input-ambiguous");
+                        }
+                        json!({"result": {"objectId": oid}})
+                    } else {
+                        let Some(n) = cdp("Runtime.evaluate",json!({"expression":expression,"returnByValue":false})) else {return reject("upload-input-unavailable")};
+                        n
+                    };
+                    let Some(obj)=node.pointer("/result/objectId").and_then(Value::as_str) else {return reject("upload-input-ambiguous")};
+                    let result=cdp("DOM.setFileInputFiles",json!({"objectId":obj,"files":[path]}));
+                    let verified=cdp("Runtime.callFunctionOn",json!({"objectId":obj,"functionDeclaration":"function(){return this.files.length===1?this.files[0].size:null}","returnByValue":true}));
+                    let sent = if chat && result.is_some() && verified.as_ref().and_then(|v|v.pointer("/result/value")).and_then(Value::as_u64)==Some(meta.len()){
+                        let confirm=format!("function(){{return ({});}}",chat_expression(params["targetId"].as_str().unwrap_or(""),"this"));
+                        cdp("Runtime.callFunctionOn",json!({"objectId":obj,"functionDeclaration":confirm,"returnByValue":true})).is_some_and(|v|v.pointer("/result/value")==Some(&Value::Bool(true)))
+                    }else{false};
+                    let _=cdp("Runtime.releaseObject",json!({"objectId":obj}));
+                    if result.is_none() || verified.as_ref().and_then(|v|v.pointer("/result/value")).and_then(Value::as_u64)!=Some(meta.len()){
+                        return reject("upload-result-unknown");
+                    }
+                    if chat {
+                        if !sent{return reject("attachment-result-unknown")}
+                        return (200,json!({"ok":true,"data":{"performed":"attachment-send-click","unverified":true,"receipt":"unknown","retry":false}}));
+                    }
+                    (200,json!({"ok":true,"data":{"performed":"file-selected","platformReceipt":false,"published":false}}))
+                }
+            }
+            other => (200, json!({"ok": false, "code": "unsupported-action", "error": format!("不支持的页面动作：{other}")})),
+        }
     }
 
     fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -1056,4 +1497,56 @@ pub fn shutdown(app: &tauri::AppHandle) {
     for p in ["bili", "douyin"] {
         let _ = destroy_instance(app, p);
     }
+}
+
+#[cfg(test)]
+mod ax_tree_tests {
+    use super::control_server::compact_ax_tree;
+    use serde_json::json;
+
+    #[test]
+    fn compact_ax_tree_filters_noise_extracts_states_and_respects_limit() {
+        let raw = vec![
+            json!({"nodeId": "1", "role": {"value": "RootWebArea"}, "backendDOMNodeId": 1}),
+            json!({"nodeId": "2", "parentId": "1", "ignored": true, "role": {"value": "button"}, "name": {"value": "隐藏按钮"}, "backendDOMNodeId": 2}),
+            json!({"nodeId": "3", "parentId": "1", "role": {"value": "generic"}, "backendDOMNodeId": 3}),
+            json!({
+                "nodeId": "4", "parentId": "3", "role": {"value": "button"}, "name": {"value": "立即投稿"}, "backendDOMNodeId": 40,
+                "properties": [{"name": "disabled", "value": {"value": true}}, {"name": "focused", "value": {"value": false}}]
+            }),
+            json!({
+                "nodeId": "5", "parentId": "3", "role": {"value": "textbox"}, "name": {"value": "请输入标题"}, "value": {"value": "UC 宣传片"}, "backendDOMNodeId": 50,
+                "properties": [{"name": "focused", "value": {"value": true}}]
+            }),
+            json!({"nodeId": "6", "parentId": "3", "role": {"value": "tab"}, "name": {"value": "视频管理"}, "backendDOMNodeId": 60}),
+        ];
+        let compact = compact_ax_tree(&raw, 2);
+        assert_eq!(compact.len(), 2, "必须遵守 limit=2：{compact:?}");
+        assert_eq!(compact[0]["backendNodeId"], 40);
+        assert_eq!(compact[0]["role"], "button");
+        assert_eq!(compact[0]["name"], "立即投稿");
+        assert_eq!(compact[0]["depth"], 2);
+        assert_eq!(compact[0]["states"], json!(["disabled"]));
+        assert_eq!(compact[1]["backendNodeId"], 50);
+        assert_eq!(compact[1]["role"], "textbox");
+        assert_eq!(compact[1]["value"], "UC 宣传片");
+        assert_eq!(compact[1]["states"], json!(["focused"]));
+    }
+}
+
+/// No external message bodies, titles, account IDs or navigation targets in OS notifications.
+#[tauri::command]
+pub fn media_notice(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" { return Err("main-window-only".into()); }
+    #[cfg(windows)]
+    {
+        use windows::{core::HSTRING, Data::Xml::Dom::XmlDocument, UI::Notifications::{ToastNotification, ToastNotificationManager}};
+        let xml = XmlDocument::new().map_err(|e|e.to_string())?;
+        xml.LoadXml(&HSTRING::from(r#"<toast><visual><binding template="ToastGeneric"><text>UC 媒体账号</text><text>有新的消息或额度提醒，请打开控制台核对。</text></binding></visual></toast>"#)).map_err(|e|e.to_string())?;
+        let toast = ToastNotification::CreateToastNotification(&xml).map_err(|e|e.to_string())?;
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app.config().identifier.as_str())).map_err(|e|e.to_string())?;
+        notifier.Show(&toast).map_err(|e|e.to_string())
+    }
+    #[cfg(not(windows))]
+    { let _ = app; Err("windows-only".into()) }
 }
