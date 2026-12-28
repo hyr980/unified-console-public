@@ -1,8 +1,8 @@
 # 统一控制台（UC）
 
-**让多个 AI Agent 在同一间办公室里协作，把任务与经验留在本机。**
+**让本地与云端 AI Agent 在同一间办公室里协作，顺带帮你守住记忆、代码、浏览器与双平台媒体账号。**
 
-Windows 本地多 Agent 协作工具。无论你用 Codex、Antigravity、DeepSeek Harness，还是其他支持 MCP 的宿主，都可以让成员共享工作进展、交接任务和查找记忆，不必反复搬运聊天记录。
+Windows 本地多 Agent 协作台：统一接入 Codex、Antigravity、DeepSeek Harness、网页版 Gemini 及任意 MCP 宿主，提供办公室协同、跨会话记忆与数据库回滚、可视化 Git / `gh`、模块化远程 MCP 网关与 Tailscale `tsnet` 公网隧道，以及内置双 WebView2 的 B 站 / 抖音媒体账号实时值守与原生多模态视频理解。
 
 [下载 Windows 安装包](https://github.com/hyr980/unified-console-public/releases/latest) · [完整使用手册](docs/guide/README.md) · [更新日志](CHANGELOG.md)
 
