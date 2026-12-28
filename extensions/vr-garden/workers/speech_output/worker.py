@@ -221,6 +221,16 @@ def main():
     lane_env = os.environ.get("GARDEN_WORKER_LANE", "0")
     log(f"speech_output worker started (pid={os.getpid()}, models_root={worker.models_root}, lane_env={lane_env}, lanes={worker.lanes})")
 
+    def _warmup():
+        try:
+            eng, err = worker._ensure_engine(0)
+            if eng is None:
+                log(f"speech_output warmup failed: {err}")
+        except Exception:
+            log("speech_output warmup exception: " + traceback.format_exc())
+
+    threading.Thread(target=_warmup, name="tts-warmup", daemon=True).start()
+
     def write_reply(header, payload):
         with write_lock:
             write_frame(stdout, header, payload)

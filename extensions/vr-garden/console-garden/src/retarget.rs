@@ -355,11 +355,12 @@ fn axis_quat(axis: &str, degrees: f64) -> Quat {
 
 /// 某关节在自己声明的 CHANNELS 顺序下的局部旋转。
 ///
-/// BVH 规范：CHANNELS 里先列的先进。对列向量约定，组合顺序是
-/// q = q_最后 × ... × q_先，即先列的在最右边——所以这里倒着遍历。
+/// BVH 规范为内旋（intrinsic）：先列的是外层旋转，后列的是内层旋转。
+/// 对列向量约定，组合顺序是 q = q_先 × q_中 × q_后（例如 `Zrotation Xrotation Yrotation`
+/// 对应 `Rz @ Rx @ Ry`，与 `ardy_engine.py` 导出一致），因此按声明正序右乘。
 pub fn joint_rotation_from_channels(joint: &Joint, row: &[f64], column_offset: usize) -> Quat {
     let mut q = IDENTITY;
-    for i in (0..joint.channels.len()).rev() {
+    for i in 0..joint.channels.len() {
         let ch = &joint.channels[i];
         if ch != "Xrotation" && ch != "Yrotation" && ch != "Zrotation" {
             continue; // X/Y/Zposition 不参与旋转
@@ -723,6 +724,27 @@ Frame Time: 0.03333333333333333
         for i in 0..4 {
             assert!((qa[i] - exp[i]).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn channel_order_multi_axis_is_intrinsic_forward_mul() {
+        // Zrotation Xrotation Yrotation 必须按 Rz * Rx * Ry（正序右乘）组合，
+        // 不能倒序成 Ry * Rx * Rz（否则肩/上臂等大角度多轴关节会歪 37~60°）。
+        let j = Joint {
+            name: "RightArm".into(),
+            parent: 0,
+            channels: vec!["Zrotation".into(), "Xrotation".into(), "Yrotation".into()],
+            offset: [0.0; 3],
+            index: 0,
+        };
+        let row = [53.3, 19.3, 64.1];
+        let got = joint_rotation_from_channels(&j, &row, 0);
+        let expected = quat_normalize(quat_mul(
+            quat_mul(axis_quat("Z", 53.3), axis_quat("X", 19.3)),
+            axis_quat("Y", 64.1),
+        ));
+        let dot: f64 = (0..4).map(|i| got[i] * expected[i]).sum::<f64>().abs();
+        assert!(dot > 0.999999999, "got={got:?} expected={expected:?} dot={dot}");
     }
 
     #[test]

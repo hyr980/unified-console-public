@@ -231,15 +231,15 @@ fn garden_step_properties() -> Value {
     json!({
         "text": { "type": "string", "description": "MOSS-TTS 口语，禁 Markdown 和舞台说明" },
         "to": {
-            "description": "角色 ID（支持单个字符串或非空字符串数组，省略则对全场说）",
+            "description": "角色 ID（支持单个字符串或非空字符串数组，省略则对全场说）。玩家叫多人时，用定向 @ 通知其余被叫到的人。",
             "oneOf": [
                 { "type": "string" },
                 { "type": "array", "items": { "type": "string" }, "minItems": 1 }
             ]
         },
         "voiceId": { "type": "string", "description": "默认用角色音色" },
-        "motion": { "type": "string", "description": "先查 motion_index，缺项再用 ARDY Mini。只写 A person 开头的第三人称英文陈述句，写清部位、动作和收势，禁中文或祈使句" },
-        "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "仅配合 motion，单位秒" },
+        "motion": { "type": "string", "description": "先查 motion_index，缺项再用 ARDY Mini（每窗 2s、默认 CFG=3.5、无根位移）。只写 A person 开头的简短第三人称英文陈述句，每步只描述一个单一动作（如挥手、点头、鼓掌）；复合多段动作拆成多个 steps 顺序播放，禁把走/跳/蹲/转身塞进同一句，禁中文或祈使句" },
+        "motionDurationSec": { "type": "number", "minimum": 0.2, "maximum": 20, "default": 4, "description": "仅配合 motion，单位秒（ARDY Mini 建议 2～4 秒，避免多窗续写失稳）" },
         "gesture": {
             "type": "object", "additionalProperties": false,
             "description": "至少一只手。默认1500ms，配 motion 时跟随其时长，手臂方向由 motion 控制",

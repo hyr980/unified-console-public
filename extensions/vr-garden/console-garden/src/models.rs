@@ -525,6 +525,11 @@ pub trait ModelAdapter: Send + Sync {
     /// 通道（析构杀子进程）并把监管表转 `Disabled`，收到 `true` 则把它恢复为可拉起。
     fn set_role_enabled(&self, _role: ModelRole, _enabled: bool) {}
 
+    /// 预热拉起某角色的常驻 worker（开启 VR 模式时后台调用，不阻塞请求）。
+    ///
+    /// 默认空实现，测试假适配器无需关心。
+    fn prewarm_role(&self, _role: ModelRole) {}
+
     /// 并发槽位数变化通知（2026-12-17 加）：1 = 只用主槽；2 = 允许第二套生成核。
     ///
     /// 默认空实现（测试假适配器无需关心）。`SubprocessAdapter` 会把 `active_slots`

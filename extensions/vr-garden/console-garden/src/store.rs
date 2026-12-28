@@ -219,6 +219,26 @@ impl Store {
         if version < 5 {
             self.migrate_v5_reply_targets()?;
         }
+        if version < 6 {
+            self.migrate_v6_random_wake()?;
+        }
+        Ok(())
+    }
+
+    /// 第六版（`seq=2168` 第 1 项）：持久化随机唤醒状态（按 `scene_run_id` 存储 `next_due_ms` 与 `recent_wakes_ms`）。
+    fn migrate_v6_random_wake(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS random_wake_state (
+                scene_run_id TEXT PRIMARY KEY,
+                state_json   TEXT NOT NULL,
+                updated_at   TEXT NOT NULL
+            );
+            PRAGMA user_version = 6;
+            "#,
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -623,6 +643,48 @@ impl Store {
             characters: serde_json::from_str(&chars)
                 .map_err(|e| StoreError::Corrupt(format!("characters 反序列化失败：{e}")))?,
         }))
+    }
+
+    // -- 随机唤醒持久化（seq=2168 第 1 项）---------------------------------
+
+    /// 保存某个场景实例的随机唤醒状态（幂等 upsert）。
+    pub fn save_random_wake_state(
+        &self,
+        scene_run_id: &str,
+        state: &crate::random_wake::RandomWakeState,
+    ) -> Result<()> {
+        let json = serde_json::to_string(state)
+            .map_err(|e| StoreError::Corrupt(format!("random_wake_state 序列化失败：{e}")))?;
+        self.conn.execute(
+            r#"INSERT INTO random_wake_state (scene_run_id, state_json, updated_at)
+               VALUES (?1, ?2, ?3)
+               ON CONFLICT(scene_run_id) DO UPDATE SET
+                 state_json=excluded.state_json,
+                 updated_at=excluded.updated_at"#,
+            params![scene_run_id, json, crate::protocol::now_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 按 `scene_run_id` 读回随机唤醒状态。没有就返回 `Ok(None)`。
+    pub fn load_random_wake_state(
+        &self,
+        scene_run_id: &str,
+    ) -> Result<Option<crate::random_wake::RandomWakeState>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state_json FROM random_wake_state WHERE scene_run_id = ?1",
+                params![scene_run_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(s) = raw else {
+            return Ok(None);
+        };
+        let state = serde_json::from_str(&s)
+            .map_err(|e| StoreError::Corrupt(format!("random_wake_state 反序列化失败：{e}")))?;
+        Ok(Some(state))
     }
 
     // -- 事件去重 ----------------------------------------------------------
@@ -1914,7 +1976,16 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5, "user_version 该升到 5");
+        assert_eq!(version, 6, "user_version 该升到 6");
+        let has_rw_table: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'random_wake_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_rw_table, 1, "迁移后 random_wake_state 表必须存在");
     }
 
     #[test]
@@ -1943,7 +2014,16 @@ mod tests {
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5, "新库也要直接是 v5，不能停在旧版本");
+        assert_eq!(version, 6, "新库也要直接是 v6，不能停在旧版本");
+        let has_rw_table: i64 = s
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'random_wake_state'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_rw_table, 1, "新库 random_wake_state 表必须存在");
     }
 
     #[test]

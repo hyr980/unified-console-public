@@ -108,6 +108,11 @@ pub async fn set_switches(
                             role.as_str(), was, now
                         );
                     }
+                    // VR 模式开启期间：刚打开的角色或 vrMode 从关→开时，后台预热拉起 worker。
+                    if next.vr_mode && now && (!was || !old_switches.vr_mode) && st.configured_roles.contains(&role) {
+                        let a = adapter.clone();
+                        tokio::task::spawn_blocking(move || a.prewarm_role(role));
+                    }
                 }
             }
             // 2026-12-17：并发开关切换要同步到适配器（lane1 放行 / 回收）。

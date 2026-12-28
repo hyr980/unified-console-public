@@ -320,7 +320,11 @@ class ArdyEngine:
         self.max_tokens = int(self.cfg.get("max_tokens", 20))
         self.hybrid_dim = int(self.cfg.get("hybrid_dim", 148))
         self.num_frames_per_token = int(self.cfg.get("num_frames_per_token", 4))
-        self.default_cfg_weight = float(self.cfg.get("default_cfg_weight", 2.0))
+        env_cfg = os.environ.get("GARDEN_MOTION_CFG_WEIGHT", "").strip()
+        if env_cfg:
+            self.default_cfg_weight = float(env_cfg)
+        else:
+            self.default_cfg_weight = float(self.cfg.get("default_cfg_weight", 3.5))
         self.timesteps = [int(t) for t in self.cfg.get("timesteps", [9, 8, 7, 6, 5, 4, 3, 2, 1, 0])]
         self.alphas_cumprod = _extract_alphas_cumprod(self.cfg, self.timesteps, self.log)
 

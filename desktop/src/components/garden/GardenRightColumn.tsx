@@ -788,7 +788,7 @@ export function GardenRightColumn({
                   aria-checked={vrMode}
                   data-checked={vrMode ? 'true' : 'false'}
                   disabled={!serviceRunning || busySwitch}
-                  onClick={() => void onPatchSwitches({ vrMode: !vrMode })}
+                  onClick={() => void onPatchSwitches({ vrMode: !vrMode }, !vrMode && Boolean(switches?.lanEnabled))}
                 />
                 <button
                   type="button"

@@ -541,11 +541,34 @@ class MossTtsEngine:
         all_wav = []
         total_frames = 0
         gen_diags = []
+        default_max_frames = int(max_new_frames or self.defaults.get("max_new_frames") or 375)
         for ci, chunk in enumerate(chunks):
             ids = self.encode_text(chunk)
             # 用 diag_out 拿到本次诊断（不依赖实例级 last_gen_diag 的并发覆盖问题）
             diag = {}
-            frames = self.generate_frames(prompt_codes, ids, max_new_frames=max_new_frames, seed=seed if ci == 0 else None, diag_out=diag)
+            visible_chars = sum(1 for ch in chunk if not ch.isspace())
+            est_units = max(len(ids), visible_chars)
+            cap_frames = min(default_max_frames, max(45, int(round(est_units * 8 + 30))))
+            first_seed = seed if ci == 0 else None
+            frames = self.generate_frames(prompt_codes, ids, max_new_frames=cap_frames, seed=first_seed, diag_out=diag)
+            if diag.get("stopReason") == "max_frames":
+                retry_seed = (int(first_seed) + 1) if first_seed is not None else None
+                retry_diag = {}
+                try:
+                    retry_frames = self.generate_frames(prompt_codes, ids, max_new_frames=cap_frames, seed=retry_seed, diag_out=retry_diag)
+                except Exception as e:
+                    raise RuntimeError(
+                        f"语音合成未正常结束（首轮触发 max_frames={cap_frames}，重试异常：{type(e).__name__}: {e}）"
+                    ) from e
+                if retry_frames and retry_diag.get("stopReason") == "eos":
+                    frames = retry_frames
+                    diag = retry_diag
+                    diag["retried"] = True
+                else:
+                    retry_stop = retry_diag.get("stopReason") or ("empty" if not retry_frames else "unknown")
+                    raise RuntimeError(
+                        f"语音合成未正常结束（首轮 max_frames={cap_frames}，重试 stopReason={retry_stop}，frames={len(retry_frames) if retry_frames else 0}）"
+                    )
             total_frames += len(frames)
             if diag:
                 gen_diags.append(dict(diag))

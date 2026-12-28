@@ -245,9 +245,25 @@ async fn main() -> std::process::ExitCode {
         );
     }
 
+    // 启动时如果 VR 模式已开启，后台异步预热所有已启用且已配置的模型 worker。
+    if sw.vr_mode {
+        if let Some(adapter) = state.adapter.as_ref() {
+            for role in &state.configured_roles {
+                if sw.model_enabled(*role) {
+                    let a = adapter.clone();
+                    let r = *role;
+                    tokio::task::spawn_blocking(move || a.prewarm_role(r));
+                }
+            }
+        }
+    }
+
     // 定期清旧数据。不跑的话 seen_event 与 host_history 只增不删，
     // 一场几小时的会话就能把库撑到几百 MB。
     spawn_pruner(state.clone());
+
+    // 随机唤醒（seq=2162 第 2 项）：5–15 分钟均匀抽样，全花园滚动 1 小时上限 3 次。
+    console_garden::random_wake::spawn_random_waker(state.clone());
 
     if let Err(e) = http::serve(state, &cfg.listen).await {
         eprintln!("监听失败：{e}");

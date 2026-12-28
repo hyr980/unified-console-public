@@ -225,12 +225,51 @@ impl GardenWake<'_> {
     }
 }
 
+/// 严格空闲门禁（`seq=2168` 第 3 项，供随机唤醒等禁 steer / 禁排队场景）：
+/// 只放行 [`BusyGate::Free`]；`SteerCapable`、`SameTurnHook`、`BusyNoSteer`、`Unknown` 一律跳过。
+pub fn idle_gate_allows_delivery(gate: &BusyGate) -> Result<(), String> {
+    match gate {
+        BusyGate::Free => Ok(()),
+        BusyGate::SteerCapable => Err("host_busy_steer_capable（严格空闲模式禁止 steer）".to_string()),
+        BusyGate::SameTurnHook => Err("host_busy_same_turn_hook（严格空闲模式禁止同轮注入）".to_string()),
+        BusyGate::BusyNoSteer { reason } => Err(format!("busy-no-steer：{reason}")),
+        BusyGate::Unknown { reason } => Err(format!("busy-state-unknown：{reason}")),
+    }
+}
+
+/// 严格空闲模式下允许的回执 `deliveryMode`：仅接受空闲通道，绝不接受 `steer` / `same-turn-hook` / `queue`。
+pub fn idle_mode_is_allowed(delivery_mode: &str) -> bool {
+    matches!(delivery_mode, "nudge-new-turn" | "idle-queue-start")
+}
+
+/// 把一份简报推到某个 agent 的花园会话（严格空闲模式：`seq=2168` 第 3 项）。
+///
+/// 与 [`deliver_garden_brief`] 的差别：
+/// - 写队列前只放行 `BusyGate::Free`，遇到 `SteerCapable` / `SameTurnHook` / `BusyNoSteer` / `Unknown`
+///   直接返回 `WakeReport::Silent`，绝不走 `steer` 或排队补发；
+/// - 即使预检到投递之间状态切换，若宿主回执不是空闲通道（`nudge-new-turn` / `idle-queue-start`），
+///   同样按未投递处理并返回 `WakeReport::Silent`。
+pub async fn deliver_garden_brief_idle_only(
+    client: &reqwest::Client,
+    w: GardenWake<'_>,
+) -> WakeReport {
+    deliver_garden_brief_inner(client, w, true).await
+}
+
 /// 把一份简报推到某个 agent 的花园会话。
 ///
 /// 返回 [`WakeReport`]——**不 panic、不返回 Err**：一次唤醒失败不该让
 /// 整条事件处理链断掉。它要能就地降级成「这一句没人听见」，
 /// 并且这个事实要能出现在上帝视角里。
 pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -> WakeReport {
+    deliver_garden_brief_inner(client, w, false).await
+}
+
+async fn deliver_garden_brief_inner(
+    client: &reqwest::Client,
+    w: GardenWake<'_>,
+    idle_only: bool,
+) -> WakeReport {
     // ① 先确认真有 garden 绑定。没有就当场如实回 silent，不去惊动投递器。
     //
     //    为什么不在这一步兜回 office：兜回去等于「花园没绑好，就投到开发会话里」，
@@ -251,7 +290,22 @@ pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -
     //  ⚠️ 2026-12-18（#1535）：`busy_now` 现在只在宿主**确实忙**（SteerCapable/SameTurnHook）时为 true；
     //     支持插话但空闲（Free）不再算忙 —— 否则 Codex 空闲队列回执 idle-queue-start 会被误判成忙转闲竞态。
     let mut busy_now = false;
-    if w.require_steer_when_busy {
+    if idle_only {
+        let gate = crate::wake_bridge::garden_busy_gate(
+            client,
+            w.store,
+            w.target_id,
+            w.internal_token,
+            &binding.session_id,
+            &binding.host,
+        )
+        .await;
+        if let Err(reason) = idle_gate_allows_delivery(&gate) {
+            return WakeReport::Silent {
+                reason: format!("idle-only-skip：{reason}"),
+            };
+        }
+    } else if w.require_steer_when_busy {
         match crate::wake_bridge::garden_busy_gate(client, w.store, w.target_id, w.internal_token,
                      &binding.session_id, &binding.host).await {
             BusyGate::Free => {}
@@ -312,6 +366,14 @@ pub async fn deliver_garden_brief(client: &reqwest::Client, w: GardenWake<'_>) -
                 .get("deliveryMode")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if idle_only && !idle_mode_is_allowed(delivery_mode) {
+                return WakeReport::Silent {
+                    reason: format!(
+                        "idle-only-mode-rejected：宿主回执 deliveryMode={:?}（严格空闲模式仅接受 nudge-new-turn / idle-queue-start，拒绝 steer / 注入 / 排队）",
+                        delivery_mode
+                    ),
+                };
+            }
             let acceptable = matches!(delivery_mode, "steer" | "same-turn-hook" | "nudge-new-turn" | "idle-queue-start");
             if w.require_steer_when_busy && !acceptable {
                 return WakeReport::Silent {
@@ -488,5 +550,27 @@ mod tests {
             }
             other => panic!("空凭条必须 silent，实际 {other:?}"),
         }
+    }
+
+    #[test]
+    fn idle_only_gate_rejects_busy_steer_and_same_turn_hook() {
+        assert!(idle_gate_allows_delivery(&BusyGate::Free).is_ok());
+        assert!(idle_gate_allows_delivery(&BusyGate::SteerCapable).is_err());
+        assert!(idle_gate_allows_delivery(&BusyGate::SameTurnHook).is_err());
+        assert!(idle_gate_allows_delivery(&BusyGate::BusyNoSteer {
+            reason: "busy".into(),
+        })
+        .is_err());
+        assert!(idle_gate_allows_delivery(&BusyGate::Unknown {
+            reason: "unreachable".into(),
+        })
+        .is_err());
+
+        assert!(idle_mode_is_allowed("nudge-new-turn"));
+        assert!(idle_mode_is_allowed("idle-queue-start"));
+        assert!(!idle_mode_is_allowed("steer"));
+        assert!(!idle_mode_is_allowed("same-turn-hook"));
+        assert!(!idle_mode_is_allowed("queue"));
+        assert!(!idle_mode_is_allowed(""));
     }
 }

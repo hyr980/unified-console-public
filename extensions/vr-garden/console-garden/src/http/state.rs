@@ -260,6 +260,8 @@ pub struct SceneRuntime {
     /// 2026-12-17 联调退修：本场景「近期对话对象」（角色 id, 记录时刻 ms）。
     /// 未点名时在注视对象之后、最近空闲之前沿用；超过 TTL 视为过期。由 `utterance` 在玩家发言时维护。
     pub recent_partner: Option<(String, u64)>,
+    /// 随机唤醒运行态（`seq=2162` 第 2 项）：重连保留，新会话重置。
+    pub random_wake: crate::random_wake::RandomWakeState,
 }
 
 impl SceneRuntime {
@@ -275,6 +277,7 @@ impl SceneRuntime {
             calling: HashMap::new(),
             active_look_at: HashMap::new(),
             recent_partner: None,
+            random_wake: crate::random_wake::RandomWakeState::new(crate::timeline::now_ms()),
         }
     }
 

@@ -126,6 +126,23 @@ pub async fn scene_connect(
             );
             // 2026-12-16：旧存档里可能还留着热改绑前的兜底模型名（新版本才会清理），
             // 重启恢复时按当前映射立即再清一遍，保证沙盘不因为重启短暂复活幽灵。
+            // seq=2168 第 1 项：重启恢复时按 sceneRunId 恢复随机唤醒计时与滚动计数（不重置）。
+            match store.load_random_wake_state(run_id) {
+                Ok(Some(saved_rw)) => {
+                    tracing::info!(
+                        "重启恢复随机唤醒状态：scene={run_id} next_due_ms={} recent_wakes={}",
+                        saved_rw.next_due_ms,
+                        saved_rw.recent_wakes_ms.len()
+                    );
+                    rt.random_wake = saved_rw;
+                }
+                Ok(None) => {
+                    if let Err(e) = store.save_random_wake_state(run_id, &rt.random_wake) {
+                        tracing::warn!("重启恢复初始化随机唤醒状态落盘失败：{e}");
+                    }
+                }
+                Err(e) => tracing::warn!("读取随机唤醒状态失败（沿用新初始化）：{e}"),
+            }
             let restore_models = st.members.lock().unwrap_or_else(|p| p.into_inner()).all();
             let pruned = rt.scene.prune_stale_model_aliases(&restore_models, true);
             if !pruned.is_empty() {
@@ -380,7 +397,13 @@ pub async fn scene_connect(
     }
     scenes.insert(
         run_id.clone(),
-        SceneRuntime::new(scene, st.limits.speech_queue, slots),
+        {
+            let rt = SceneRuntime::new(scene, st.limits.speech_queue, slots);
+            if let Err(e) = store.save_random_wake_state(&run_id, &rt.random_wake) {
+                tracing::warn!("新开花园实例保存初始随机唤醒状态失败：{e}");
+            }
+            rt
+        },
     );
     drop(scenes);
     drop(store);

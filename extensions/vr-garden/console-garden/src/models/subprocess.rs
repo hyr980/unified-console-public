@@ -582,6 +582,16 @@ impl ModelAdapter for SubprocessAdapter {
         }
     }
 
+    fn prewarm_role(&self, role: ModelRole) {
+        if self.gate_blocks(role) {
+            return;
+        }
+        match self.acquire(role, 0) {
+            Ok(_) => tracing::info!("模型 {} 预热进程已拉起", role.as_str()),
+            Err(fault) => tracing::warn!("模型 {} 预热拉起失败：{:?}", role.as_str(), fault),
+        }
+    }
+
     /// 2026-12-18：并发槽位数变化通知（单进程多车道模式下仅更新逻辑槽位上限，不销毁主进程）。
     fn set_active_slots(&self, slots: usize) {
         let slots = slots.clamp(1, 2);
