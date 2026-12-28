@@ -243,7 +243,8 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(rm_conflict["ok"], false);
     assert_eq!(rm_conflict["code"], "has-live-state");
     assert_eq!(rm_conflict["sessions"], 1);
-    assert_eq!(rm_conflict["bindings"], 1);
+    // 默认同步绑定 office、garden 和 media，maintenance 独立。
+    assert_eq!(rm_conflict["bindings"], 3);
 
     // 7. Handover write + pool_write + feel + memory_budget
     let hw = mcp_fish

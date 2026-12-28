@@ -67,13 +67,13 @@ async fn spawn_mock_http_mcp() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                     .and_then(|a| a.get("angle"))
                     .and_then(Value::as_str)
                     .unwrap_or("front");
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{ "type": "text", "text": format!("blender:{name}:{angle}") }]
-                    }
-                }))
+                let mut content = vec![json!({ "type": "text", "text": format!("blender:{name}:{angle}") })];
+                if angle == "side" {
+                    // MCP external results are opaque; preserve even image blocks byte-for-byte.
+                    content.push(json!({ "type": "image", "mimeType": "image/png", "data": "c3ludGhldGljLWltYWdlLWJsb2Nr" }));
+                    content.push(json!({ "type": "text", "text": "synthetic marker" }));
+                }
+                Json(json!({ "jsonrpc": "2.0", "id": id, "result": { "content": content } }))
             }
             _ => Json(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
         }
@@ -594,6 +594,8 @@ async fn modular_hub_lazy_folding_and_hub_tools_enforces_all_gates() {
         call_ok["result"]["content"][0]["text"].as_str(),
         Some("blender:look:side")
     );
+    assert_eq!(call_ok["result"]["content"][1], json!({"type":"image","mimeType":"image/png","data":"c3ludGhldGljLWltYWdlLWJsb2Nr"}));
+    assert_eq!(call_ok["result"]["content"][2]["text"], "synthetic marker");
 
     let call_ro_blocked = rpc_post(
         &client,

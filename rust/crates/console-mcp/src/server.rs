@@ -2,7 +2,7 @@ use crate::garden::{self, GardenCtx, ImageBlock};
 use crate::tools::{
     catalog_response_with_garden, find_git_op, find_media_op,
     is_known_tool_gated, is_resident_for, resident_names_for, sniff_image_ext,
-    tools_list_response_with_garden, CATALOG_MEMORY_NAMES, MEDIA_OPS,
+    tools_list_response_with_garden, CATALOG_MEMORY_NAMES,
     CONSOLE_TOOLS, GARDEN_POOL_WRITE, GARDEN_PRESENCE, GARDEN_READ, GARDEN_READ_FIELDS,
     GARDEN_WRITE, GIT_OPS, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
     VISIBLE_CORE_ORDER,
@@ -56,17 +56,18 @@ pub struct VisibleResult {
     pub value: Value,
     /// 额外要附的图片块（花园 read 的 view/board 才有）。
     pub images: Vec<ImageBlock>,
-    /// 已构建好的 content 数组（仅图片透传层用；None = 按 value/images 现拼）。
-    pub prebuilt_content: Option<Value>,
 }
+
+#[path = "media_origin.rs"]
+mod media_origin;
 
 impl VisibleResult {
     pub fn json(value: Value) -> Self {
-        Self { value, images: Vec::new(), prebuilt_content: None }
+        Self { value, images: Vec::new() }
     }
 
     pub fn json_with_images(value: Value, images: Vec<ImageBlock>) -> Self {
-        Self { value, images, prebuilt_content: None }
+        Self { value, images }
     }
 
     /// 是否要输出多块 content（有图才算）。
@@ -74,11 +75,6 @@ impl VisibleResult {
         !self.images.is_empty()
     }
 
-    /// 预构建的 MCP 结果（图片透传层用）：content 已按策略定好（可能含 image 块或 JPEG Base64 文本），
-    /// structuredContent 为给程序读的结构化结果。
-    pub fn prebuilt(content: Value, structured: Value) -> Self {
-        Self { value: structured, images: Vec::new(), prebuilt_content: Some(content) }
-    }
 }
 
 /// supervisor 视角下花园后端的状态。
@@ -807,10 +803,6 @@ pub struct McpServer {
     ///    `tools/list` 从毫秒级拖到秒级，宿主的握手就可能超时。
     garden_ws_cache: Arc<Mutex<Option<(std::time::Instant, Option<String>)>>>,
     heartbeat_started: Arc<std::sync::atomic::AtomicBool>,
-    /// 图片透传策略覆盖（仅测试/嵌入用）；None = 每次按 data_root 下的策略文件读取（改开关即时生效）。
-    image_policy_override: Arc<Mutex<Option<crate::image_passthrough::ImagePassthroughPolicy>>>,
-    /// 当前请求的可信会话标识（如远程会话）；None = 用 CONSOLE_SESSION_ID 或 "local"。
-    session_hint: Arc<Mutex<Option<String>>>,
 }
 
 impl McpServer {
@@ -880,99 +872,7 @@ impl McpServer {
             maintenance_token_override: None,
             garden_ws_cache: Arc::new(Mutex::new(None)),
             heartbeat_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            image_policy_override: Arc::new(Mutex::new(None)),
-            session_hint: Arc::new(Mutex::new(None)),
         }
-    }
-
-    /// 当前生效的图片透传策略（每次读取磁盘策略 → 设置页改开关/授权后立即生效）。
-    pub fn image_policy(&self) -> crate::image_passthrough::ImagePassthroughPolicy {
-        if let Ok(g) = self.image_policy_override.lock() {
-            if let Some(p) = g.clone() { return p; }
-        }
-        crate::image_passthrough::load_policy(&self.layout.data_root)
-    }
-
-    /// 把一次成功的 browser_control screenshot（原始 JSON）包成 MCP 结果：
-    ///   - 策略关 / 未授权主体：与原行为完全一致（单 text 块，值为原 JSON）；
-    ///   - 获授权主体：凭本次结果里的 screenshotId 取回签发给同一成员的截图，按策略附标准 image 块或 JPEG Base64 文本回退；
-    ///   - 取图失败/超限/类型不合法：明确写出 imagePassthrough.ok=false 与原因，不假称已透传。
-    async fn screenshot_visible_result(&self, raw: Value) -> Value {
-        let policy = self.image_policy();
-        let principal = self.trusted_principal();
-        let default_text = || json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&raw).unwrap_or_default() }], "structuredContent": raw });
-        if !policy.allows(&principal) {
-            return default_text();
-        }
-        let sid = raw.pointer("/data/screenshotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if raw.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return default_text();
-        }
-        if sid.is_empty() {
-            let mut struct_v = raw.clone();
-            struct_v["imagePassthrough"] = json!({"ok": false, "code": "screenshot-id-missing", "error": "本次截图结果没有服务端签发的 screenshotId，拒绝透传"});
-            return json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&struct_v).unwrap_or_default() }], "structuredContent": struct_v });
-        }
-        let mut hdrs: Vec<(&'static str, String)> = vec![("x-console-member", self.agent_id.clone())];
-        let tok = read_internal_token(&self.layout.data_root);
-        if !tok.is_empty() { hdrs.push(("x-console-internal", tok)); }
-        let base = self.screenshot_fetch_base();
-        let fetched = match self.http_call(&base, "/api/screenshot/fetch", "POST", Some(json!({"id": sid})), &hdrs, 8000).await {
-            Ok(v) => v,
-            Err(e) => json!({"ok": false, "code": "screenshot-fetch-failed", "missing_reason": e.message}),
-        };
-        crate::image_passthrough::enrich_screenshot_result(&policy, &principal, &self.agent_id, default_text(), async { Ok(fetched) }).await
-    }
-
-    /// 仅测试/嵌入用：直接指定策略（None 恢复读盘）。
-    pub fn with_image_policy_override(&self, p: Option<crate::image_passthrough::ImagePassthroughPolicy>) {
-        if let Ok(mut g) = self.image_policy_override.lock() { *g = p; }
-    }
-
-    /// 可信成员标识：本地 stdio 进程只来自 CONSOLE_AGENT_ID（环境注入，非请求参数）。
-    pub fn trusted_principal(&self) -> String {
-        format!("local:{}", self.agent_id)
-    }
-
-    /// 取回截图的接口地址（测试可覆盖）；默认取 console-media 单一服务的端口。
-    fn screenshot_fetch_base(&self) -> String {
-        std::env::var("CONSOLE_MEDIA_BASE").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| self.media_base())
-    }
-
-    fn current_session_id(&self) -> String {
-        if let Ok(g) = self.session_hint.lock() { if let Some(s) = g.clone() { return s; } }
-        std::env::var("CONSOLE_REMOTE_SESSION").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "local".to_string())
-    }
-
-    /// browser_control 的图片透传处理：仅当策略对当前可信主体开启时，凭本次结果里的 screenshotId
-    /// 向 console-media 取回**签发给同一成员**的截图；其余情况结果原样返回。
-    /// 只认已认证身份（local:<agentId>）；会话标识用于截图绑定。
-    pub async fn apply_image_passthrough(&self, value: Value, fetch_member: Option<&str>, fetch_principal: Option<&str>) -> Value {
-        let policy = self.image_policy();
-        let principal = self.trusted_principal();
-        if !policy.allows(&principal) {
-            return value;
-        }
-        let sid = value.pointer("/structuredContent/data/screenshotId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if value.pointer("/structuredContent/ok").and_then(|v| v.as_bool()) != Some(true) || value.pointer("/structuredContent/action").and_then(|v| v.as_str()) != Some("screenshot") {
-            return value;
-        }
-        if sid.is_empty() {
-            // 截图成功却没有签发 ID：不假称已透传
-            let mut out = value.clone();
-            out["structuredContent"]["imagePassthrough"] = json!({"ok": false, "code": "screenshot-id-missing", "error": "本次截图结果没有服务端签发的 screenshotId，无法透传"});
-            return out;
-        }
-        // 只允许当前成员取自己的截图：header 身份是本地已认证成员（远程时由网关注入成员映射）
-        let member_hdr = fetch_member.map(String::from).unwrap_or_else(|| self.agent_id.clone());
-        let mut hdrs: Vec<(&'static str, String)> = vec![("x-console-member", member_hdr)];
-        let tok = read_internal_token(&self.layout.data_root);
-        if !tok.is_empty() { hdrs.push(("x-console-internal", tok)); }
-        let base = self.screenshot_fetch_base();
-        let fetched = self.http_call(&base, "/api/screenshot/fetch", "POST", Some(json!({"id": sid})), &hdrs, 8000).await;
-        let fetched_v = match fetched { Ok(v) => v, Err(e) => json!({"ok": false, "code": "screenshot-fetch-failed", "missing_reason": e.message}) };
-        let _ = fetch_principal;
-        crate::image_passthrough::enrich_screenshot_result(&policy, &principal, &self.agent_id, value.clone(), async { Ok(fetched_v) }).await
     }
 
     fn control_base(&self) -> String {
@@ -1593,7 +1493,7 @@ impl McpServer {
                             //    但宿主对它的渲染路径不同（有的会把多块拼成一段、
                             //    有的逐块单独出），换掉就等于给每一个现有工具改行为。
                             //    所以只有 `images` 非空时才走多块分支。
-                            if res.prebuilt_content.is_none() && res.has_images() {
+                            if res.has_images() {
                                 let mut content: Vec<Value> = Vec::with_capacity(res.images.len() + 1);
                                 content.push(json!({
                                     "type": "text",
@@ -1611,7 +1511,7 @@ impl McpServer {
                                     "structuredContent": res.value,
                                 }))
                             } else {
-                                let content = res.prebuilt_content.clone().unwrap_or_else(|| json!([{ "type": "text", "text": serde_json::to_string_pretty(&res.value).unwrap_or_default() }]));
+                                let content = json!([{ "type": "text", "text": serde_json::to_string_pretty(&res.value).unwrap_or_default() }]);
                                 Ok(json!({
                                     "content": content,
                                     "structuredContent": res.value,
@@ -1768,13 +1668,70 @@ impl McpServer {
             };
         }
 
-        let value = self.dispatch_core_tool(name, args, gctx).await?;
-        // 图片透传兼容层：只有 browser_control screenshot 对已授权主体才会带出完整 MCP 结果（多块 content）；
-        // 其余工具、其余成员一律走原来的 VisibleResult::json（单 text 块，字节级不变）。
-        if let Some(inner) = value.get("__visibleMcpResult").and_then(|v| v.as_object()).cloned() {
-            let content = inner.get("content").cloned().unwrap_or_else(|| json!([]));
-            let structured = inner.get("structuredContent").cloned().unwrap_or(Value::Null);
-            return Ok(VisibleResult::prebuilt(content, structured));
+        let mut value = self.dispatch_core_tool(name, args, gctx).await?;
+        if matches!(name, "media_call" | "browser_control") {
+            media_origin::annotate(&self.layout.data_root, name, args, &mut value);
+            if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                // 原生音视频片段（video_clip）：网页版 Gemini 走桥接原生附件，本地多模态走一次性临时文件（阅后即焚/5分钟自动删）
+                if let Some(cid) = value.pointer("/data/clipId").and_then(Value::as_str).map(str::to_string) {
+                    let hdrs = self.media_headers();
+                    if self.agent_id == "gemini" {
+                        if let Ok(clip) = self.http_call(&self.media_base(), "/api/screenshot/fetch", "POST", Some(json!({"id": cid})), &hdrs, 20000).await {
+                            if let (Some(data), Some(mime)) = (
+                                clip.get("dataBase64").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                                clip.get("mimeType").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                            ) {
+                                return Ok(VisibleResult::json_with_images(value, vec![ImageBlock {
+                                    data: data.to_string(),
+                                    mime: mime.to_string(),
+                                }]));
+                            }
+                        }
+                    } else if let Ok(mat) = self.http_call(&self.media_base(), "/api/clip/materialize", "POST", Some(json!({"id": cid})), &hdrs, 15000).await {
+                        if mat.get("ok").and_then(Value::as_bool) == Some(true) {
+                            if let Some(obj) = value.get_mut("data").and_then(Value::as_object_mut) {
+                                if let Some(path) = mat.get("path") {
+                                    obj.insert("localTempPath".into(), path.clone());
+                                }
+                                obj.insert("localTempNote".into(), json!("一次性临时音视频文件（已释放内存，5 分钟后自动清理）；支持原生视频/音频的客户端可直接用 read_file 读取。"));
+                            }
+                        }
+                    }
+                }
+                let mut sids: Vec<String> = Vec::new();
+                if let Some(sid) = value.pointer("/data/screenshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    sids.push(sid.to_string());
+                }
+                if let Some(segs) = value.pointer("/data/segments").and_then(Value::as_array) {
+                    for seg in segs.iter().take(6) {
+                        if let Some(sid) = seg.get("screenshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            if !sids.iter().any(|x| x == sid) {
+                                sids.push(sid.to_string());
+                            }
+                        }
+                    }
+                }
+                if !sids.is_empty() {
+                    let hdrs = self.media_headers();
+                    let mut images = Vec::new();
+                    for sid in sids {
+                        if let Ok(shot) = self.http_call(&self.media_base(), "/api/screenshot/fetch", "POST", Some(json!({"id": sid})), &hdrs, 15000).await {
+                            if let (Some(data), Some(mime)) = (
+                                shot.get("dataBase64").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                                shot.get("mimeType").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                            ) {
+                                images.push(ImageBlock {
+                                    data: data.to_string(),
+                                    mime: mime.to_string(),
+                                });
+                            }
+                        }
+                    }
+                    if !images.is_empty() {
+                        return Ok(VisibleResult::json_with_images(value, images));
+                    }
+                }
+            }
         }
         Ok(VisibleResult::json(value))
     }
@@ -2810,7 +2767,7 @@ impl McpServer {
                 }
                 let Some(def) = find_media_op(op) else {
                     // 旧 op（video/subtitle/im_send/...）不再存在：明确告知，不假装兼容
-                    return Err(ToolErr::hard("bad-args", format!("P1/P4 media_call 没有这个操作：{op}（只读基础：account_identity / video_detail / comments_list；P4 只读扩展：p4:search / p4:recommend_feed / p4:danmaku）")));
+                    return Err(ToolErr::hard("bad-args", format!("media_call 没有这个操作：{op}。可用：account_identity / video_detail / comments_list / user_videos / comments_replies / current_subtitles / current_frame / video_seek / p4:search / p4:recommend_feed / p4:danmaku / p4:messages_list / p4:group_list（先 media_ops 查可用性；受控写入以 media_ops 列表为准）")));
                 };
                 // 只透传白名单参数；memberId/agentId 之类身份字段即使被塞进 args 也会被后端忽略（身份只认头）
                 let mut body = json!({ "platform": platform, "op": def.op, "args": args.get("args").cloned().unwrap_or_else(|| json!({})) });
@@ -2820,11 +2777,12 @@ impl McpServer {
                     }
                 }
                 let hdrs = self.media_headers();
-                let raw=self.http_call(&self.media_base(), "/api/media_call", "POST", Some(body), &hdrs, 30000).await?;
-                if op=="current_frame" {
-                    return Ok(json!({"__visibleMcpResult":self.screenshot_visible_result(raw).await}));
-                }
-                Ok(raw)
+                let timeout_ms = match def.op {
+                    "video_watch" => 120_000,
+                    "video_clip" => 45_000,
+                    _ => 30_000,
+                };
+                self.http_call(&self.media_base(), "/api/media_call", "POST", Some(body), &hdrs, timeout_ms).await
             }
             "browser_control" => {
                 if self.agent_id.is_empty() {
@@ -2845,12 +2803,7 @@ impl McpServer {
                     }
                 }
                 let hdrs = self.media_headers();
-                let raw = self.http_call(&self.media_base(), "/api/browser_control", "POST", Some(body), &hdrs, 30000).await?;
-                if action == "screenshot" {
-                    // 用包装标记把「这是截图结果」带给 VisibleResult 层（普通工具仍是单个 text 块）
-                    return Ok(json!({ "__visibleMcpResult": self.screenshot_visible_result(raw).await }));
-                }
-                Ok(raw)
+                self.http_call(&self.media_base(), "/api/browser_control", "POST", Some(body), &hdrs, 30000).await
             }
             "git_call" => {
                 let op = args.get("op").and_then(|v| v.as_str()).unwrap_or("");

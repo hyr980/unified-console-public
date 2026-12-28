@@ -12,9 +12,6 @@ path = "src/main.rs"
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
-# 图片透传兼容层：PNG 解码/校验 + JPEG 回退编码（均为 MIT/Apache 许可，见 NOTICE）
-jpeg-encoder = "0.7"
-png = "0.18"
 console-shared = { path = "../console-shared" }
 rand.workspace = true
 reqwest.workspace = true
