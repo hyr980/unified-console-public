@@ -3129,9 +3129,23 @@ export async function invokeMediaDestroy(platform: 'bili' | 'douyin'): Promise<v
   if (invoke) { try { await invoke('media_destroy', { platform }); } catch { /* ignore */ } }
 }
 
-export async function invokeMediaSetBounds(platform: 'bili' | 'douyin', visible: boolean, x: number, y: number, width: number, height: number): Promise<void> {
+export async function invokeMediaSetBounds(
+  platform: 'bili' | 'douyin',
+  visible: boolean,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  overlays: Array<{ x: number; y: number; width: number; height: number; radius?: number }> = [],
+): Promise<void> {
   const invoke = getTauriInvoke();
-  if (invoke) { try { await invoke('media_set_bounds', { platform, visible, x, y, width, height }); } catch { /* ignore */ } }
+  if (invoke) {
+    try {
+      await invoke('media_set_bounds', { platform, visible, x, y, width, height, overlays });
+    } catch {
+      /* ignore */
+    }
+  }
 }
 
 export async function invokeMediaMute(platform: 'bili' | 'douyin', muted: boolean): Promise<{ ok: boolean; error?: string }> {

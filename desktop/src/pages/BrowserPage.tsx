@@ -15,6 +15,7 @@ import {
 import { openExternalUrl } from '../api/client';
 import type { BrowserDownloadEntry, BrowserHistoryEntry, BrowserRect, BrowserStateDto } from '../api/types';
 import { usePresence } from '../hooks/usePresence';
+import { collectNativeOverlays, overlaySignature } from '../utils/nativeOverlays';
 import {
   INITIAL_BROWSER_NAV_SYNC_STATE,
   exitAddressBarEdit,
@@ -166,6 +167,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const popupPanelRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const lastBoundsSigRef = useRef<string>('');
 
   const historyPresence = usePresence(historyOpen, 145);
   const downloadsPresence = usePresence(downloadsOpen, 145);
@@ -193,30 +195,41 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     if (!el) return { x: 0, y: 0, width: 0, height: 0 };
     const r = el.getBoundingClientRect();
     return {
-      x: Math.round(r.left),
-      y: Math.round(r.top),
-      width: Math.max(0, Math.round(r.width)),
-      height: Math.max(0, Math.round(r.height)),
+      x: r.left,
+      y: r.top,
+      width: Math.max(0, r.width),
+      height: Math.max(0, r.height),
     };
   }, []);
 
-  const syncBounds = useCallback(async () => {
+  const syncBounds = useCallback(async (force = false) => {
     const invoke = getBrowserInvoke();
     if (!invoke || !browserActive) return;
-    const bounds = measureBounds();
+    const el = viewportRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const bounds: BrowserRect = {
+      x: r.left,
+      y: r.top,
+      width: Math.max(0, r.width),
+      height: Math.max(0, r.height),
+    };
     if (bounds.width <= 0 || bounds.height <= 0) return;
+    const overlays = nativePopupCutout
+      ? collectNativeOverlays(r, [popupPanelRef.current])
+      : [];
+    const sig = overlaySignature(bounds, overlays);
+    if (!force && lastBoundsSigRef.current === sig) return;
+    lastBoundsSigRef.current = sig;
     try {
-      const popup = nativePopupCutout ? popupPanelRef.current?.getBoundingClientRect() : null;
-      const overlay = popup && popup.width > 0 && popup.height > 0
-        ? { x: popup.left, y: popup.top, width: popup.width, height: popup.height }
-        : null;
-      await invoke('browser_set_bounds', { bounds, overlay });
+      await invoke('browser_set_bounds', { bounds, overlays });
     } catch {
       // backend may not be mounted yet in preview
     }
-  }, [browserActive, measureBounds, nativePopupCutout]);
+  }, [browserActive, nativePopupCutout]);
 
   const setNativeVisible = useCallback(async (visible: boolean) => {
+    if (!visible) lastBoundsSigRef.current = '';
     const invoke = getBrowserInvoke();
     if (!invoke) return;
     try {
@@ -458,7 +471,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     }
     let cancelled = false;
     const id = window.requestAnimationFrame(() => {
-      void syncBounds().then(() => {
+      void syncBounds(true).then(() => {
         // H9: Guard async completion against unmount or newly opened overlay.
         if (!cancelled && !occludedRef.current && browserActiveRef.current) {
           void setNativeVisible(true);
@@ -555,7 +568,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     if (!desktopAvailable) return;
     const tryRestore = () => {
       if (document.hidden || occludedRef.current || !browserActiveRef.current) return;
-      void syncBounds().then(() => {
+      void syncBounds(true).then(() => {
         if (!document.hidden && !occludedRef.current && browserActiveRef.current) {
           void setNativeVisible(true);
         }
@@ -598,40 +611,58 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     };
   }, [setNativeVisible]);
 
-  // Apply/remove the cutout in the same layout cycle as the popup's mount/unmount.
+  // Apply/remove cutouts in the same layout cycle as popup mount/unmount.
   useLayoutEffect(() => {
-    if (nativePopupCutout && browserActive && !occluded) void syncBounds();
+    if (nativePopupCutout && browserActive && !occluded) void syncBounds(true);
   }, [nativePopupCutout, browserActive, occluded, nativePanel, syncBounds]);
 
-  // Throttled bounds sync via ResizeObserver + window resize
+  // Sync bounds & floating-overlay cutouts across resizes, sidebar transitions,
+  // DOM popover/toast/menu mount/unmount, and spring animation frames.
   useEffect(() => {
     if (!desktopAvailable || !browserActive || occluded) return;
     const el = viewportRef.current;
     if (!el) return;
 
+    let until = 0;
+    const step = () => {
+      rafRef.current = null;
+      void syncBounds();
+      if (performance.now() < until) {
+        rafRef.current = window.requestAnimationFrame(step);
+      }
+    };
     const scheduleSync = () => {
+      until = performance.now() + 420;
       if (rafRef.current !== null) return;
-      rafRef.current = window.requestAnimationFrame(() => {
-        rafRef.current = null;
-        void syncBounds();
-      });
+      rafRef.current = window.requestAnimationFrame(step);
     };
 
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleSync) : null;
     ro?.observe(el);
     if (nativePopupCutout && popupPanelRef.current) ro?.observe(popupPanelRef.current);
+    const mo = nativePopupCutout && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(scheduleSync)
+      : null;
+    mo?.observe(document.body, { childList: true, subtree: true });
     window.addEventListener('resize', scheduleSync);
+    document.addEventListener('contextmenu', scheduleSync);
+    window.addEventListener('pointerdown', scheduleSync);
+    window.addEventListener('keydown', scheduleSync);
     scheduleSync();
 
     return () => {
       ro?.disconnect();
+      mo?.disconnect();
       window.removeEventListener('resize', scheduleSync);
+      document.removeEventListener('contextmenu', scheduleSync);
+      window.removeEventListener('pointerdown', scheduleSync);
+      window.removeEventListener('keydown', scheduleSync);
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
     };
-  }, [browserActive, desktopAvailable, occluded, nativePopupCutout, nativePanel, syncBounds]);
+  }, [browserActive, desktopAvailable, occluded, nativePopupCutout, nativePanel, navCollapsed, syncBounds]);
 
   return (
     <section

@@ -8,43 +8,35 @@ import {
   mediaInstanceAction,
   type MediaConfirmAccountResult,
 } from '../api/client';
+import {
+  collectNativeOverlays,
+  overlaySignature,
+  type NativeOverlayRect,
+} from '../utils/nativeOverlays';
 export type Platform = 'bili' | 'douyin';
 export function check<T extends { ok?: boolean; error?: string; code?: string }>(r: T): T {
   if (!r.ok) throw Error(r.error || r.code || '操作失败');
   return r;
 }
 
-// Serialize native bounds across unmount/reopen. Only the newest rectangle is useful.
+// Serialize native bounds across unmount/reopen. Only the newest placement is useful.
 let chain = Promise.resolve();
 const version = { bili: 0, douyin: 0 };
-function place(p: Platform, rect: number[] = []) {
+function place(
+  p: Platform,
+  bounds: { x: number; y: number; width: number; height: number } | null = null,
+  overlays: NativeOverlayRect[] = [],
+) {
   const n = ++version[p];
   chain = chain.then(async () => {
-    if (n === version[p])
-      await invokeMediaSetBounds(p, !!rect.length, rect[0] || 0, rect[1] || 0, rect[2] || 0, rect[3] || 0);
+    if (n === version[p]) {
+      if (!bounds || bounds.width < 24 || bounds.height < 24) {
+        await invokeMediaSetBounds(p, false, 0, 0, 0, 0, []);
+      } else {
+        await invokeMediaSetBounds(p, true, bounds.x, bounds.y, bounds.width, bounds.height, overlays);
+      }
+    }
   });
-}
-// Keep the largest usable rectangle beside native-shell popovers, including exit animations.
-function freeRect(node: HTMLElement) {
-  const r = node.getBoundingClientRect();
-  let left = Math.ceil(Math.max(0, r.left)),
-    top = Math.ceil(Math.max(0, r.top)),
-    right = Math.floor(Math.min(innerWidth, r.right)),
-    bottom = Math.floor(Math.min(innerHeight, r.bottom));
-  for (const el of document.querySelectorAll('.popover-up, .uc-menu-pop, .uc-toast, .browser-native-popover')) {
-    const b = el.getBoundingClientRect();
-    if (!b.width || !b.height || b.right <= left || b.bottom <= top || b.left >= right || b.top >= bottom)
-      continue;
-    const choices = [
-      [left, top, Math.floor(b.left) - 6, bottom],
-      [Math.ceil(b.right) + 6, top, right, bottom],
-      [left, top, right, Math.floor(b.top) - 6],
-      [left, Math.ceil(b.bottom) + 6, right, bottom],
-    ];
-    const area = ([x, y, endX, endY]: number[]) => Math.max(0, endX - x) * Math.max(0, endY - y);
-    [left, top, right, bottom] = choices.sort((a, b) => area(b) - area(a))[0];
-  }
-  return right - left < 24 || bottom - top < 24 ? [] : [left, top, right - left, bottom - top];
 }
 export function MediaBrowser({
   p,
@@ -82,12 +74,22 @@ export function MediaBrowser({
     let last = '',
       frame = 0;
     function sync() {
-      const box = blocked || !alive || document.hidden ? [] : freeRect(node);
-      if (last !== JSON.stringify(box)) {
-        last = JSON.stringify(box);
-        place(p, box);
+      if (blocked || !alive || document.hidden) {
+        if (last !== 'hidden') {
+          last = 'hidden';
+          place(p, null, []);
+        }
+        return;
       }
-      if (!blocked && !document.hidden && alive && performance.now() < until) frame = requestAnimationFrame(sync);
+      const r = node.getBoundingClientRect();
+      const bounds = { x: r.left, y: r.top, width: r.width, height: r.height };
+      const overlays = collectNativeOverlays(r);
+      const sig = overlaySignature(bounds, overlays);
+      if (last !== sig) {
+        last = sig;
+        place(p, bounds, overlays);
+      }
+      if (performance.now() < until) frame = requestAnimationFrame(sync);
     }
     let until = 0;
     function reset() {
@@ -101,6 +103,8 @@ export function MediaBrowser({
     mutations.observe(document.body, { childList: true, subtree: true });
     window.addEventListener('resize', reset);
     document.addEventListener('contextmenu', reset);
+    window.addEventListener('pointerdown', reset);
+    window.addEventListener('keydown', reset);
     reset();
     document.addEventListener('visibilitychange', reset);
     return () => {
@@ -109,8 +113,10 @@ export function MediaBrowser({
       mutations.disconnect();
       window.removeEventListener('resize', reset);
       document.removeEventListener('contextmenu', reset);
+      window.removeEventListener('pointerdown', reset);
+      window.removeEventListener('keydown', reset);
       document.removeEventListener('visibilitychange', reset);
-      place(p);
+      place(p, null, []);
     };
   }, [blocked, p, alive]);
   useLayoutEffect(

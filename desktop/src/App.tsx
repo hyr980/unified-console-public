@@ -1224,7 +1224,13 @@ export function App() {
       {activePage === 'media' && (
         <MediaPage
           address={settings.address}
-          overlayBlocked={quickStartOpen || ghLoginOpen || updateModalOpen || !workspaceEntered}
+          overlayBlocked={
+            quickStartOpen ||
+            ghLoginOpen ||
+            updateModalOpen ||
+            !workspaceEntered ||
+            (!/Windows/i.test(navigator.userAgent) && (navOverlayOpen || ctxMenuOpen))
+          }
           navCollapsed={navCollapsed}
           members={members}
           onNotify={notify}
@@ -1240,9 +1246,8 @@ export function App() {
               quickStartOpen ||
               ghLoginOpen ||
               updateModalOpen ||
-              navOverlayOpen ||
               !workspaceEntered ||
-              ctxMenuOpen
+              (!/Windows/i.test(navigator.userAgent) && (navOverlayOpen || ctxMenuOpen))
             }
             onNotify={notify}
           />

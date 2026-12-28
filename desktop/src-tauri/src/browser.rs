@@ -30,6 +30,29 @@ pub struct BrowserRect {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeOverlayRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub radius: Option<f64>,
+}
+
+impl From<BrowserRect> for NativeOverlayRect {
+    fn from(r: BrowserRect) -> Self {
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            radius: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserStateDto {
@@ -119,7 +142,7 @@ struct BrowserInner {
     proxy: Option<String>,
     data_dir: Option<PathBuf>,
     last_bounds: Option<BrowserRect>,
-    last_overlay: Option<BrowserRect>,
+    last_overlays: Vec<NativeOverlayRect>,
     can_go_back: bool,
     can_go_forward: bool,
     is_loading: bool,
@@ -337,7 +360,7 @@ impl BrowserState {
         g.visible = false;
         g.url = None;
         g.url_kind = BrowserUrlKind::None;
-        g.last_overlay = None;
+        g.last_overlays.clear();
         g.title = None;
         g.can_go_back = false;
         g.can_go_forward = false;
@@ -895,8 +918,11 @@ fn sanitized_rect(bounds: BrowserRect) -> (LogicalPosition<f64>, LogicalSize<f64
     (LogicalPosition::new(x, y), LogicalSize::new(w, h))
 }
 
+#[cfg(target_os = "windows")]
+static BROWSER_RGN_SEQ: AtomicU64 = AtomicU64::new(0);
+
 // Convert a DOM popup's client rectangle to physical child-window coordinates.
- // Keep the original rounded outline even when the popup straddles a viewport edge.
+// Keep the original rounded outline even when the popup straddles a viewport edge.
 #[cfg(target_os = "windows")]
 fn popup_cutout_px(
     bounds: BrowserRect,
@@ -924,6 +950,28 @@ fn popup_cutout_px(
     Some((px[0].floor() as i32, px[1].floor() as i32, px[2].ceil() as i32, px[3].ceil() as i32))
 }
 
+#[cfg(target_os = "windows")]
+fn popup_cutouts_px(
+    bounds: BrowserRect,
+    overlays: &[NativeOverlayRect],
+    scale: f64,
+    default_radius_logical: f64,
+) -> Vec<(i32, i32, i32, i32, i32)> {
+    let mut out = Vec::with_capacity(overlays.len());
+    for ov in overlays {
+        let rect = BrowserRect { x: ov.x, y: ov.y, width: ov.width, height: ov.height };
+        if let Some((l, t, r, b)) = popup_cutout_px(bounds, rect, scale) {
+            let radius_logical = ov
+                .radius
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(default_radius_logical);
+            let radius_px = (radius_logical * scale).round().max(0.0) as i32;
+            out.push((l, t, r, b, radius_px));
+        }
+    }
+    out
+}
+
 #[cfg(all(test, target_os = "windows"))]
 mod popup_cutout_tests {
     use super::*;
@@ -941,12 +989,29 @@ mod popup_cutout_tests {
         assert_eq!(popup_cutout_px(bounds, rect(780.0, 92.0, 0.0, 100.0), 1.0), None);
         assert_eq!(popup_cutout_px(bounds, rect(f64::NAN, 92.0, 320.0, 100.0), 1.0), None);
     }
+
+    #[test]
+    fn multi_overlay_cutouts_preserve_radii_and_filter_non_intersecting() {
+        let bounds = rect(240.0, 100.0, 900.0, 600.0);
+        let overlays = vec![
+            NativeOverlayRect { x: 200.0, y: 500.0, width: 220.0, height: 180.0, radius: Some(18.0) },
+            NativeOverlayRect { x: 800.0, y: 92.0, width: 200.0, height: 80.0, radius: Some(12.0) },
+            NativeOverlayRect { x: 10.0, y: 10.0, width: 50.0, height: 50.0, radius: Some(999.0) },
+            NativeOverlayRect { x: 500.0, y: 120.0, width: 120.0, height: 32.0, radius: None },
+        ];
+        let out = popup_cutouts_px(bounds, &overlays, 1.25, 18.0);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], (-50, 500, 225, 725, 23));
+        assert_eq!(out[1], (700, -10, 950, 90, 15));
+        assert_eq!(out[2], (325, 25, 475, 65, 23));
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod win_rgn {
     #[link(name = "gdi32")]
     extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
         fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         fn DeleteObject(obj: isize) -> i32;
         fn CombineRgn(dest: isize, src1: isize, src2: isize, mode: i32) -> i32;
@@ -957,30 +1022,50 @@ mod win_rgn {
         fn SetWindowRgn(hwnd: isize, hrgn: isize, redraw: i32) -> i32;
     }
 
-    /// Apply rounded corners to a child WebView2 container HWND.
-    pub fn apply_rounded_region(hwnd: isize, width_px: i32, height_px: i32, radius_px: i32, overlay: Option<(i32, i32, i32, i32)>) {
-        if hwnd == 0 || width_px <= 1 || height_px <= 1 || radius_px <= 0 {
+    /// Apply outer rounded corners (or rectangular frame when `radius_px == 0`)
+    /// and subtract every floating overlay cutout without resizing the WebView.
+    pub fn apply_rounded_region_multi(
+        hwnd: isize,
+        width_px: i32,
+        height_px: i32,
+        radius_px: i32,
+        overlays: &[(i32, i32, i32, i32, i32)],
+    ) {
+        if hwnd == 0 || width_px <= 1 || height_px <= 1 {
             return;
         }
-        let diam = (radius_px * 2).min(width_px).min(height_px);
         unsafe {
-            let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, diam, diam);
+            let rgn = if radius_px > 0 {
+                let diam = (radius_px * 2).min(width_px).min(height_px);
+                CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, diam, diam)
+            } else {
+                CreateRectRgn(0, 0, width_px + 1, height_px + 1)
+            };
             if rgn != 0 {
-                // The child WebView is native and sits above the React webview.
-                // Subtract ONLY the popup's rounded rectangle; all other page
-                // pixels remain live and the child's viewport never resizes.
-                if let Some((left, top, right, bottom)) = overlay {
-                    let overlay_diam = diam.min(right - left).min(bottom - top);
-                    if overlay_diam > 0 {
-                        let cut = CreateRoundRectRgn(left, top, right, bottom, overlay_diam, overlay_diam);
-                        if cut != 0 {
-                            const RGN_DIFF: i32 = 4;
-                            let result = CombineRgn(rgn, rgn, cut, RGN_DIFF);
-                            let _ = DeleteObject(cut);
-                            if result == 0 {
-                                let _ = DeleteObject(rgn);
-                                return;
-                            }
+                const RGN_DIFF: i32 = 4;
+                for &(left, top, right, bottom, cut_radius_px) in overlays {
+                    let w = right - left;
+                    let h = bottom - top;
+                    if w <= 0 || h <= 0 {
+                        continue;
+                    }
+                    // GDI right/bottom are exclusive; add +1 so cutouts match CSS borders cleanly.
+                    let cut = if cut_radius_px > 0 {
+                        let cut_diam = (cut_radius_px * 2).min(w).min(h);
+                        if cut_diam > 0 {
+                            CreateRoundRectRgn(left, top, right + 1, bottom + 1, cut_diam, cut_diam)
+                        } else {
+                            CreateRectRgn(left, top, right + 1, bottom + 1)
+                        }
+                    } else {
+                        CreateRectRgn(left, top, right + 1, bottom + 1)
+                    };
+                    if cut != 0 {
+                        let result = CombineRgn(rgn, rgn, cut, RGN_DIFF);
+                        let _ = DeleteObject(cut);
+                        if result == 0 {
+                            let _ = DeleteObject(rgn);
+                            return;
                         }
                     }
                 }
@@ -994,7 +1079,14 @@ mod win_rgn {
 }
 
 #[cfg(desktop)]
-fn apply_child_rounded_corners(app: &AppHandle, wv: &tauri::Webview, bounds: BrowserRect) {
+pub(crate) fn apply_webview_cutouts(
+    app: &AppHandle,
+    wv: &tauri::Webview,
+    bounds: BrowserRect,
+    outer_radius_logical: f64,
+    overlays: &[NativeOverlayRect],
+    seq_counter: &'static AtomicU64,
+) {
     #[cfg(target_os = "windows")]
     {
         let main_win = app
@@ -1014,22 +1106,47 @@ fn apply_child_rounded_corners(app: &AppHandle, wv: &tauri::Webview, bounds: Bro
         let (_pos, size) = sanitized_rect(bounds);
         let width_px = (size.width * scale).round() as i32;
         let height_px = (size.height * scale).round() as i32;
-        // Align with UC CSS token `--radius-card: 18px`.
-        let radius_px = (18.0 * scale).round() as i32;
-        let overlay = app.state::<BrowserState>().inner.lock().ok()
-            .and_then(|g| g.last_overlay)
-            .and_then(|popup| popup_cutout_px(bounds, popup, scale));
+        let radius_px = if outer_radius_logical > 0.0 {
+            (outer_radius_logical * scale).round() as i32
+        } else {
+            0
+        };
+        let cutouts = popup_cutouts_px(bounds, overlays, scale, 18.0);
+        let seq = seq_counter.fetch_add(1, Ordering::AcqRel).saturating_add(1);
 
         let _ = wv.with_webview(move |platform| {
+            // Skip stale async closures so closed popups never flash back as dead holes.
+            if seq_counter.load(Ordering::Acquire) != seq {
+                return;
+            }
             let mut parent_hwnd = Default::default();
             if unsafe { platform.controller().ParentWindow(&mut parent_hwnd) }.is_ok() {
                 let child_raw = parent_hwnd.0 as isize;
                 // Strict guard: never clip the main window itself.
                 if child_raw != 0 && child_raw != main_hwnd_raw {
-                    win_rgn::apply_rounded_region(child_raw, width_px, height_px, radius_px, overlay);
+                    win_rgn::apply_rounded_region_multi(child_raw, width_px, height_px, radius_px, &cutouts);
                 }
             }
         });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, wv, bounds, outer_radius_logical, overlays, seq_counter);
+    }
+}
+
+#[cfg(desktop)]
+fn apply_child_rounded_corners(app: &AppHandle, wv: &tauri::Webview, bounds: BrowserRect) {
+    #[cfg(target_os = "windows")]
+    {
+        let overlays = app
+            .state::<BrowserState>()
+            .inner
+            .lock()
+            .map(|g| g.last_overlays.clone())
+            .unwrap_or_default();
+        // Align with UC CSS token `--radius-card: 18px`.
+        apply_webview_cutouts(app, wv, bounds, 18.0, &overlays, &BROWSER_RGN_SEQ);
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1544,22 +1661,28 @@ pub fn browser_navigate(app: AppHandle, action: String) -> Result<(), String> {
     }
 }
 
-/// 同步子 WebView 位置与尺寸（逻辑像素）。
+/// 同步子 WebView 位置与尺寸（逻辑像素）以及浮层圆角抠洞。
 #[tauri::command]
 pub fn browser_set_bounds(
     app: AppHandle,
     state: tauri::State<'_, BrowserState>,
     bounds: BrowserRect,
     overlay: Option<BrowserRect>,
+    overlays: Option<Vec<NativeOverlayRect>>,
 ) -> Result<(), String> {
-    if let Ok(mut g) = state.inner.lock() {
+    let is_visible = {
+        let mut g = state.inner.lock().map_err(|e| e.to_string())?;
         g.last_bounds = Some(bounds);
-        g.last_overlay = overlay;
-    }
+        g.last_overlays = match (overlays, overlay) {
+            (Some(list), _) => list,
+            (None, Some(one)) => vec![one.into()],
+            (None, None) => Vec::new(),
+        };
+        g.visible
+    };
     #[cfg(desktop)]
-    if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
-        let snap=state.snapshot();
-        if snap.visible || snap.url.as_deref()!=Some("https://gemini.google.com/agent") {
+    if is_visible {
+        if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
             let (pos, size) = sanitized_rect(bounds);
             wv.set_position(pos).map_err(|e| e.to_string())?;
             wv.set_size(size).map_err(|e| e.to_string())?;
@@ -1592,11 +1715,15 @@ pub fn browser_set_visible(
                 apply_child_rounded_corners(&app, &wv, b);
             }
             wv.show().map_err(|e| e.to_string())?;
-        } else if state.snapshot().url.as_deref()==Some("https://gemini.google.com/agent") {
-            // Keep the authorized original Agent loaded, not overlaid on other UC pages.
-            wv.set_position(LogicalPosition::new(-100000.0,-100000.0)).map_err(|e|e.to_string())?;
         } else {
-            wv.hide().map_err(|e| e.to_string())?;
+            #[cfg(target_os = "windows")]
+            BROWSER_RGN_SEQ.fetch_add(1, Ordering::AcqRel);
+            if state.snapshot().url.as_deref()==Some("https://gemini.google.com/agent") {
+                // Keep the authorized original Agent loaded, not overlaid on other UC pages.
+                wv.set_position(LogicalPosition::new(-100000.0,-100000.0)).map_err(|e|e.to_string())?;
+            } else {
+                wv.hide().map_err(|e| e.to_string())?;
+            }
         }
     }
     Ok(())

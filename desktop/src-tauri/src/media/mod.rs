@@ -330,18 +330,44 @@ pub fn destroy_instance(app: &tauri::AppHandle, platform: &str) -> Result<(), St
 }
 
 /// 前端媒体页上报展示区位置与可见性。**只动位置/尺寸，不调用子视图 hide（A2）**。
-pub fn set_bounds(app: &tauri::AppHandle, platform: &str, visible: bool, x: f64, y: f64, width: f64, height: f64) -> Result<Value, String> {
+static MEDIA_BILI_RGN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MEDIA_DOUYIN_RGN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn media_rgn_seq(platform: &str) -> &'static std::sync::atomic::AtomicU64 {
+    if platform == "douyin" { &MEDIA_DOUYIN_RGN_SEQ } else { &MEDIA_BILI_RGN_SEQ }
+}
+
+pub fn set_bounds_with_overlays(
+    app: &tauri::AppHandle,
+    platform: &str,
+    visible: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    overlays: &[crate::browser::NativeOverlayRect],
+) -> Result<Value, String> {
     let label = instance_label(platform)?;
     let rt = runtime();
     if let Ok(mut g) = rt.bounds.lock() { g.insert(platform.to_string(), json!({"x": x, "y": y, "width": width, "height": height})); }
     if let Ok(mut g) = rt.shown.lock() { g.insert(platform.to_string(), visible); }
     let Some(w) = app.get_webview(label) else { return Ok(json!({"alive": false})); };
     if !visible || width < 24.0 || height < 24.0 {
+        media_rgn_seq(platform).fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let _ = w.set_position(LogicalPosition::new(-4000.0, -4000.0));
         return Ok(json!({"alive": true, "visibleInUi": false}));
     }
     let _ = w.set_position(LogicalPosition::new(x, y));
     let _ = w.set_size(LogicalSize::new(width, height));
+    #[cfg(desktop)]
+    crate::browser::apply_webview_cutouts(
+        app,
+        &w,
+        crate::browser::BrowserRect { x, y, width, height },
+        0.0,
+        overlays,
+        media_rgn_seq(platform),
+    );
     Ok(json!({"alive": true, "visibleInUi": true}))
 }
 
@@ -1417,8 +1443,17 @@ pub async fn media_destroy(app: tauri::AppHandle, platform: String) -> Result<Va
 }
 
 #[tauri::command]
-pub async fn media_set_bounds(app: tauri::AppHandle, platform: String, visible: bool, x: f64, y: f64, width: f64, height: f64) -> Result<Value, String> {
-    set_bounds(&app, &platform, visible, x, y, width, height)
+pub async fn media_set_bounds(
+    app: tauri::AppHandle,
+    platform: String,
+    visible: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    overlays: Option<Vec<crate::browser::NativeOverlayRect>>,
+) -> Result<Value, String> {
+    set_bounds_with_overlays(&app, &platform, visible, x, y, width, height, overlays.as_deref().unwrap_or(&[]))
 }
 
 #[tauri::command]
