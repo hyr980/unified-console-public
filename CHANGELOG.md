@@ -2,7 +2,7 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
-## 未发布
+## 0.4.0 · 2026-12-28
 
 - **Web Gemini 桥接与媒体值守唤醒**：Web Gemini 专用 MCP 增加原生附件续接（图片 / 短音视频）与 Office / 媒体值守桥接唤醒（支持 `office:` 与 `media:` 事件前缀），内置浏览器可切换邮件与桥接；修复 `media_wake` 中 `data_root` 路径多跳一层 `.parent()` 导致桥接模式未命中的问题。图片与片段仅内存短时投递，无离线补投，其他成员/宿主路由不变。
 - **双平台媒体入站、P2 值守与实机适配**：

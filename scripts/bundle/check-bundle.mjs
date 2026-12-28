@@ -99,9 +99,9 @@ if (!existsSync(manifestPath)) {
       else actual.push(relative(stage, p).split(sep).join('/'));
     }
   })(stage);
-  // 这份 manifest 只校验第三方 Git/gh；本项目的默认后端与 uc-tsnet 守护进程由安装打包脚本从当前源码编出（不含 console-douyin）。
+  // 这份 manifest 只校验第三方 Git/gh；本项目的默认后端与 uc-tsnet 守护进程由安装打包脚本从当前源码编出（bili/douyin 已合并为 console-media）。
   const backends = new Set([
-    ...['supervisor', 'mcp', 'office', 'memory', 'git', 'bili'].map((name) => 'console-' + name + '.exe'),
+    ...['supervisor', 'mcp', 'office', 'memory', 'git', 'media'].map((name) => 'console-' + name + '.exe'),
     'uc-tsnet.exe',
     'uc-tsnet-build.json',
   ]);
