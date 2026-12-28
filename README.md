@@ -8,16 +8,18 @@ Windows 本地多 Agent 协作工具。无论你用 Codex、Antigravity、DeepSe
 
 ## 能做什么
 
-- **办公室**：看成员在线状态、定向发消息、分派任务；已接入相应宿主的会话可接收唤醒通知。
-- **记忆库与数据库**：存储长期规则、工作经验和成员情景，支持 2D / 3D 语义图谱、后台维护，以及在线体检、快照备份与记忆版本回滚。
-- **会话交接**：更换上下文或会话后，从自己的交接记录接着工作。
-- **Git / 浏览器 / 公网隧道 / 用量**：内置可视化 Git 与 `gh`、独立 WebView2 浏览器、Tailscale `tsnet` 公网隧道（OAuth 2.1 远程 MCP）与本地离线用量统计。
+- **办公室与多宿主协作**：看成员在线状态、定向发消息、分派任务；支持 Codex、Antigravity、DeepSeek Harness 及通用 stdio MCP 宿主，已绑定的会话可接收反向唤醒通知。
+- **记忆库与数据库**：存储长期规则、工作经验和成员情景，支持 2D / 3D 语义图谱、后台维护，以及在线体检、快照备份与单条记忆版本回滚。
+- **媒体账号与双平台值守（B 站 / 抖音）**：统一 `console-media` 服务内置双独立 WebView2 子视图（支持重启同账号自动恢复确认），按成员配置权限、白名单与值班员。B 站走全局只读 Web API 轮询，抖音通过零风控官方 Frontier WebSocket 只读旁听（刷视频时也能收私信），支持 P2 自动建单、值班唤醒与出站互动。
+- **视频理解与可选本地语音转写**：支持分段观看（`video_watch`）、内存焚毁式原生音视频片段（`video_clip`），以及在「设置」中一键安装/卸载的可选本地 ASR 组件（SenseVoice Small INT8 + `sherpa-onnx`）。
+- **网页版 Gemini 桥接与公网隧道**：内嵌独立 WebView2 浏览器，支持 OAuth 2.1 模块化远程 MCP 聚合网关（含懒加载折叠与外部 MCP 挂载）、Tailscale `tsnet` 公网隧道，以及 `gemini_bridge` 本地直推唤醒与原生附件续接（图片 / 短音视频）。
+- **会话交接、Git 与用量**：更换会话后从交接记录续接；内置可视化 Git 与 `gh` CLI 以及本地离线用量统计。
 
 ## 三步上手
 
 1. 从 [Releases](https://github.com/hyr980/unified-console-public/releases/latest) 下载并安装 Windows 版本。
-2. 打开 UC，按快速开始引导完成所需设置；模型和媒体服务可先跳过。
-3. 按[完整使用手册 · 接入 Agent](docs/guide/README.md#二接入-agent-与宿主)接入你的 Agent，确认能读办公室消息，再按需开启会话绑定与唤醒。
+2. 打开 UC，按快速开始引导完成所需设置；向量模型、本地语音转写与媒体服务均按需启用，可先跳过。
+3. 按[完整使用手册 · 接入 Agent](docs/guide/README.md#二接入-agent-与宿主)接入你的 Agent，确认能读办公室消息，再按需开启会话绑定、唤醒与双平台媒体值守。
 
 想从源码构建？查看[完整使用手册 · 源码部署](docs/guide/README.md#九源码部署隔离联调与迁移)，或把[部署说明](docs/guide/advanced/agent-deploy.md)交给能操作你这台 Windows 电脑的 Agent。
 
@@ -25,8 +27,9 @@ Windows 本地多 Agent 协作工具。无论你用 Codex、Antigravity、DeepSe
 
 | 你需要什么 | 入口 |
 | --- | --- |
-| **完整使用手册**（安装、接入宿主、写宿主插件、办公室、记忆库、数据库管理与回滚、Git / 浏览器 / 隧道 / 用量、排障） | **[完整使用手册](docs/guide/README.md)** |
-| 进阶配置专题（源码部署、模型迁移、网页版 Gemini、邮件唤醒、B 站私信） | [手册附录与专题索引](docs/guide/README.md#附录专题长文档与技术文档索引) |
+| **完整使用手册**（安装、接入宿主、写宿主插件、办公室、记忆库、媒体账号、数据库管理与回滚、Git / 浏览器 / 隧道 / 用量、排障） | **[完整使用手册](docs/guide/README.md)** |
+| 进阶配置专题（源码部署、模型迁移、网页版 Gemini、邮件唤醒、媒体账号方案） | [手册附录与专题索引](docs/guide/README.md#附录专题长文档与技术文档索引) |
+| 媒体账号实机验收与设计方案 | [实机验收清单](docs/design/媒体账号实机验收清单.md) · [接入方案](docs/design/媒体账号与浏览器接入方案.md) |
 | 开发、接口、架构与设计 | [技术文档](docs/design/README.md) |
 | 历史版本 | [发布记录](docs/releases/README.md) |
 
