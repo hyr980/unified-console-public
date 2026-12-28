@@ -200,6 +200,7 @@ fn garden_read_def() -> Value {
                 "limit": { "type": "number", "description": "限制 places、motion_index 和未指定 historyLimit 的历史条数" },
                 "historyLimit": { "type": "number", "description": "历史条数，默认10" },
                 "sinceSeq": { "type": "number", "description": "仅取此序号之后的历史" },
+                "viewRequestId": { "type": "string", "description": "传入先前 view 返回的 requestId，读取这张视角照片" },
                 "query": { "type": "string", "description": "筛选动作词" }
             },
             "required": []

@@ -46,6 +46,7 @@ pub struct QueryArgs {
     pub history_limit: Option<u32>,
     pub since_seq: Option<u64>,
     pub query: Option<String>,
+    pub view_request_id: Option<String>,
 }
 
 /// 执行合并单查询，返回完整 `ReadResponse`（错误时返回 `(状态码类别, 文案)`）。
@@ -417,7 +418,22 @@ pub(super) fn run_query(
     }
 
     // ── view：下发 CaptureFrame 取景指令（图异步回来走资源表） ───────────
-    if requested.iter().any(|f| f == "view") {
+    if let Some(request_id) = &args.view_request_id {
+        match store.frame_result(run_id, character_id, request_id).map_err(|e| e.to_string())? {
+            Some((_, Some((asset_id, mime_type)))) => {
+                let (_, bytes) = store.get_asset(&asset_id, Some(character_id)).map_err(|e| e.to_string())?;
+                images.insert("view".into(), json!({
+                    "data": crate::map_render::to_base64(&bytes),
+                    "mimeType": mime_type,
+                }));
+            }
+            result => {
+                let status = result.map(|(status, _)| status).unwrap_or_else(|| "not_found".into());
+                let p = pending.get_or_insert_with(|| json!({}));
+                p["view"] = json!({ "requestId": request_id, "status": status });
+            }
+        }
+    } else if requested.iter().any(|f| f == "view") {
         // 需要 scenes 可变来追加指令；重新取。
         let id = super::tools::next_command_id(store, run_id);
         let request_id = format!("frame-{}", super::state::uuid_like());
@@ -439,7 +455,7 @@ pub(super) fn run_query(
             rt.append_command(cmd);
         }
         let mut p = pending.take().unwrap_or_else(|| json!({}));
-        p["view"] = json!({ "requestId": request_id, "commandId": id, "note": "取景指令已下发 Unity，对准后另投一帧" });
+        p["view"] = json!({ "requestId": request_id, "commandId": id, "note": "用 viewRequestId 读取这张照片" });
         pending = Some(p);
     }
 

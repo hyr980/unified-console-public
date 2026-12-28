@@ -589,7 +589,7 @@ pub async fn scene_events(
     // State 事件里据此清理热改绑遗留的旧兜底模型名别名（幽灵重影）。
     let model_names = st.members.lock().unwrap_or_else(|p| p.into_inner()).all();
     // ── 第 1 段：持锁，整批落库 + 应用状态 + 挑出待转写 ──────────────
-    let (accepted, duplicates, scene_seq, queued) = {
+    let (accepted, duplicates, scene_seq, queued, captured_frames) = {
         let mut scenes = st.scenes.lock().expect("scenes 锁");
         let mut store = st.store.lock().expect("store 锁");
 
@@ -707,12 +707,24 @@ pub async fn scene_events(
                     }
                     _ => {}
                 }
+                let frame = match &ev.body {
+                    SceneEventBody::FrameCaptured { request_id, command_id, asset_id, mime_type } => {
+                        Some(crate::store::FrameReceipt {
+                            request_id: request_id.clone(),
+                            command_id: command_id.clone(),
+                            asset_id: asset_id.clone(),
+                            mime_type: mime_type.clone(),
+                        })
+                    }
+                    _ => None,
+                };
                 inputs.push(crate::store::EventInput {
                     event_id: ev.id.clone(),
                     fingerprint: event_fingerprint(ev),
                     snapshot: snap,
                     // 重复事件在 commit_events 里会提前 continue，不会写这段历史。
                     history: history_rows,
+                    frame,
                 });
             }
         }
@@ -727,6 +739,7 @@ pub async fn scene_events(
                     format!("事件 {event_id} 复用了同一 ID 但内容不同（旧 {old}，新 {new}）"),
                 );
             }
+            Err(StoreError::InvalidFrame(message)) => return bad_request(message),
             Err(e) => {
                 // 数据库故障与内容冲突分开报，让调用方知道能不能重试。
                 return fail(
@@ -739,6 +752,9 @@ pub async fn scene_events(
 
         // 事务提交成功后才发布内存结果。
         let rt = scenes.get_mut(&batch.scene_run_id).expect("上面查过");
+        for (_, command_id, _) in &outcome.captured_frames {
+            rt.remove_command(command_id);
+        }
         let mut queued: Vec<AfterCommit> = Vec::new();
         for (ev, snap) in batch.events.iter().zip(snapshots) {
             if outcome.duplicates.contains(&ev.id) {
@@ -796,8 +812,36 @@ pub async fn scene_events(
         }
 
         let scene_seq = rt.scene.snapshot.scene_seq;
-        (outcome.applied, outcome.duplicates, scene_seq, queued)
+        (outcome.applied, outcome.duplicates, scene_seq, queued, outcome.captured_frames)
     };
+
+    if !captured_frames.is_empty() {
+        let st = st.clone();
+        let scene_run_id = batch.scene_run_id.clone();
+        tokio::spawn(async move {
+            for (target, command_id, request_id) in captured_frames {
+                let body = format!(
+                    "你的视角照片已就绪。用 garden_read({{\"fields\":[\"view\"],\"viewRequestId\":\"{request_id}\"}}) 看图。"
+                );
+                let event_id = format!("frame:{scene_run_id}:{command_id}");
+                let report = crate::wake_bridge::deliver_garden_brief(
+                    &st.http,
+                    crate::wake_bridge::GardenWake {
+                        store: &st.control,
+                        internal_token: &st.internal_token,
+                        target_id: &target,
+                        brief: &body,
+                        event_id: &event_id,
+                        msg_id: &event_id,
+                        seq: None,
+                        push_timeout_ms: 8_000,
+                        require_steer_when_busy: false,
+                    },
+                ).await;
+                st.god.push("wake", format!("取景回执通知 {target}"), report.to_json(&target));
+            }
+        });
+    }
 
     // ── 第 2 段：持锁处理非录音事件；录音攒起来 ──────────────────────
     let mut utterances: Vec<PendingUtterance> = Vec::new();
@@ -987,7 +1031,7 @@ fn handle_immediate(
     step_speech_terminal: &mut Vec<String>,
 ) {
     match body {
-        SceneEventBody::State { .. } | SceneEventBody::Utterance { .. } => {}
+        SceneEventBody::State { .. } | SceneEventBody::Utterance { .. } | SceneEventBody::FrameCaptured { .. } => {}
         SceneEventBody::Touch { character_id } => {
             // 被碰了一下：这条要立刻告诉它（VR 里那是有触感的时刻）。
             let time = crate::brief::now_hms();
@@ -1162,6 +1206,9 @@ fn event_fingerprint(ev: &crate::protocol::SceneEvent) -> String {
         SceneEventBody::CommandResult {
             request_id, status, ..
         } => feed(format!("result:{request_id}:{status:?}").as_bytes()),
+        SceneEventBody::FrameCaptured { request_id, command_id, asset_id, mime_type } => {
+            feed(format!("frame:{request_id}:{command_id}:{asset_id}:{mime_type}").as_bytes());
+        }
         SceneEventBody::SpeechProgress {
             reply_id,
             chunk_index,

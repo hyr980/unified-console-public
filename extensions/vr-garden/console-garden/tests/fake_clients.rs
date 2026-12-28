@@ -1274,6 +1274,61 @@ async fn other_view_emits_capture_frame_command() {
     );
 }
 
+#[tokio::test]
+async fn view_receipt_finishes_capture_and_returns_image_only_to_requester() {
+    let (st, _d) = state();
+    let run = connect(&st).await;
+    let (_, read) = post_json(
+        &st,
+        "/v1/read",
+        json!({"characterId": "fish", "query": {"kind": "query", "fields": ["view"]}}),
+    ).await;
+    let pending = &read["payload"]["pending"]["view"];
+    let command_id = pending["commandId"].as_str().expect("取景指令 ID");
+    let request_id = pending["requestId"].as_str().expect("取景请求 ID");
+    let receipt = json!({
+        "sceneRunId": run,
+        "sceneSeq": 0,
+        "events": [{"id": "frame-event", "time": "2026-12-29T00:00:00Z", "body": {
+            "kind": "frame_captured", "commandId": command_id, "requestId": request_id,
+            "assetId": "test-frame", "mimeType": "image/jpeg"
+        }}]
+    });
+    let lookup = |who: &str| json!({
+        "characterId": who,
+        "query": {"kind": "query", "fields": ["view"], "viewRequestId": request_id}
+    });
+
+    let (status, _) = post_json(&st, "/v1/scene/events", receipt.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, waiting) = post_json(&st, "/v1/read", lookup("fish")).await;
+    assert_eq!(waiting["payload"]["pending"]["view"]["status"], "pending");
+
+    let bytes = vec![0xff, 0xd8, 0xff, 0xd9];
+    let (status, _) = put_bytes(&st, "/v1/assets/test-frame", "image", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut mismatched = receipt.clone();
+    mismatched["events"][0]["body"]["requestId"] = json!("wrong-request");
+    let (status, _) = post_json(&st, "/v1/scene/events", mismatched).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, accepted) = post_json(&st, "/v1/scene/events", receipt.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    assert_eq!(accepted["accepted"], json!(["frame-event"]));
+    let (_, duplicate) = post_json(&st, "/v1/scene/events", receipt).await;
+    assert_eq!(duplicate["duplicates"], json!(["frame-event"]));
+    assert!(st.store.lock().unwrap().pending_commands(&run).unwrap()
+        .iter().all(|(id, _, _)| id != command_id));
+
+    let (_, photo) = post_json(&st, "/v1/read", lookup("fish")).await;
+    assert_eq!(photo["payload"]["images"]["view"], json!({
+        "mimeType": "image/jpeg", "data": "/9j/2Q=="
+    }));
+    let (_, denied) = post_json(&st, "/v1/read", lookup("cat")).await;
+    assert_eq!(denied["payload"]["pending"]["view"]["status"], "not_found");
+    assert!(denied["payload"]["images"].is_null());
+}
+
 /// 动作队列满了要回 busy，并且座位要退回去。
 #[tokio::test]
 async fn full_motion_queue_returns_busy_and_releases_seat() {

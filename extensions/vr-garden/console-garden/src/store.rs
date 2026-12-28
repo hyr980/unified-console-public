@@ -28,14 +28,14 @@ pub enum StoreError {
         old: String,
         new: String,
     },
+    #[error("取景回执无效：{0}")]
+    InvalidFrame(String),
     #[error("数据损坏：{0}")]
     Corrupt(String),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
-/// 一批事件的处理结果。
-#[derive(Debug, Default)]
 /// 一批事件里的一条，含它需要的持久化结果。
 pub struct EventInput {
     pub event_id: String,
@@ -47,6 +47,15 @@ pub struct EventInput {
     /// 为什么必须塞进同一个事务：历史写失败时若去重记录已提交，
     /// 客户端重试会被当重复跳过，那条历史永久缺失。
     pub history: Vec<(String, u64, String)>,
+    pub frame: Option<FrameReceipt>,
+}
+
+#[derive(Debug)]
+pub struct FrameReceipt {
+    pub request_id: String,
+    pub command_id: String,
+    pub asset_id: String,
+    pub mime_type: String,
 }
 
 /// 一批事件的处理结果。
@@ -54,6 +63,7 @@ pub struct EventInput {
 pub struct BatchOutcome {
     pub applied: Vec<String>,
     pub duplicates: Vec<String>,
+    pub captured_frames: Vec<(String, String, String)>, // (角色, commandId, requestId)
 }
 
 /// 一个写请求要落库的全套东西。**必须一个事务写完。**
@@ -783,11 +793,77 @@ impl Store {
                 )?;
             }
 
+            if let Some(frame) = &ev.frame {
+                if let Some(character_id) = Self::complete_frame(&tx, scene_run_id, frame)? {
+                    out.captured_frames.push((
+                        character_id,
+                        frame.command_id.clone(),
+                        frame.request_id.clone(),
+                    ));
+                }
+            }
             out.applied.push(ev.event_id.clone());
         }
 
         tx.commit()?;
         Ok(out)
+    }
+
+    fn complete_frame(
+        tx: &rusqlite::Transaction<'_>,
+        scene_run_id: &str,
+        frame: &FrameReceipt,
+    ) -> Result<Option<String>> {
+        let command: Option<(String, String)> = tx.query_row(
+            r#"SELECT json_extract(body_json, '$.body.characterId'), status
+               FROM command WHERE scene_run_id = ?1 AND command_id = ?2
+                 AND json_extract(body_json, '$.body.kind') = 'capture_frame'
+                 AND json_extract(body_json, '$.body.requestId') = ?3"#,
+            params![scene_run_id, frame.command_id, frame.request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((character_id, status)) = command else {
+            return Err(StoreError::InvalidFrame("找不到对应的取景指令".into()));
+        };
+        if !matches!(status.as_str(), "pending" | "accepted" | "started") {
+            return Ok(None);
+        }
+        if !matches!(frame.mime_type.as_str(), "image/jpeg" | "image/png") {
+            return Err(StoreError::InvalidFrame("不支持的图片类型".into()));
+        }
+        let asset_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM asset WHERE asset_id = ?1 AND scene_run_id = ?2 AND kind = 'image' AND bytes > 0)",
+            params![frame.asset_id, scene_run_id],
+            |row| row.get(0),
+        )?;
+        if !asset_exists {
+            return Err(StoreError::InvalidFrame("找不到本场景已上传的图片".into()));
+        }
+        tx.execute(
+            r#"UPDATE command SET status = 'done',
+                 body_json = json_set(body_json, '$.frame', json_object('assetId', ?3, 'mimeType', ?4))
+               WHERE scene_run_id = ?1 AND command_id = ?2"#,
+            params![scene_run_id, frame.command_id, frame.asset_id, frame.mime_type],
+        )?;
+        Ok(Some(character_id))
+    }
+
+    pub fn frame_result(
+        &self,
+        scene_run_id: &str,
+        character_id: &str,
+        request_id: &str,
+    ) -> Result<Option<(String, Option<(String, String)>)>> {
+        let row: Option<(String, Option<String>, Option<String>)> = self.conn.query_row(
+            r#"SELECT status, json_extract(body_json, '$.frame.assetId'), json_extract(body_json, '$.frame.mimeType')
+               FROM command WHERE scene_run_id = ?1
+                 AND json_extract(body_json, '$.body.kind') = 'capture_frame'
+                 AND json_extract(body_json, '$.body.characterId') = ?2
+                 AND json_extract(body_json, '$.body.requestId') = ?3"#,
+            params![scene_run_id, character_id, request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        Ok(row.map(|(status, asset_id, mime_type)| (status, asset_id.zip(mime_type))))
     }
 
     // -- 指令 --------------------------------------------------------------
@@ -1836,6 +1912,7 @@ mod tests {
             fingerprint: fp.into(),
             snapshot: None,
             history: Vec::new(),
+            frame: None,
         }
     }
 
@@ -1895,6 +1972,7 @@ mod tests {
             fingerprint: "fp".into(),
             snapshot: Some(snap.clone()),
             history: Vec::new(),
+            frame: None,
         };
         let out = s.commit_events("g", &[input]).unwrap();
         assert_eq!(out.applied, vec!["e1"]);
@@ -1909,6 +1987,7 @@ mod tests {
                     fingerprint: "fp".into(),
                     snapshot: Some(snap),
                     history: Vec::new(),
+                    frame: None,
                 }],
             )
             .unwrap();

@@ -31,7 +31,13 @@ pub(super) async fn put_asset(
     //    编译器仍判定 future 不是 Send（axum Handler 约束不满足），必须块作用域自然结束。
     let scene_run_id = {
         let scenes = st.scenes.lock().expect("scenes 锁");
-        active_scene_key(&scenes).unwrap_or_else(|| "service".to_string())
+        match headers.get("x-scene-id") {
+            Some(id) => match id.to_str() {
+                Ok(id) if scenes.contains_key(id) => id.to_owned(),
+                _ => return fail(StatusCode::NOT_FOUND, ErrorCode::NotFound, "上传资源的花园实例未连接"),
+            },
+            None => active_scene_key(&scenes).unwrap_or_else(|| "service".to_string()),
+        }
     };
 
     let meta = AssetMeta {

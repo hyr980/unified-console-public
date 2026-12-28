@@ -364,6 +364,9 @@ fn garden_read_body(agent_id: &str, args: &Value) -> Result<Value, ToolErr> {
     if let Some(s) = args.get("sinceSeq").and_then(Value::as_u64) {
         query.insert("sinceSeq".into(), json!(s));
     }
+    if let Some(id) = args.get("viewRequestId").and_then(Value::as_str) {
+        query.insert("viewRequestId".into(), json!(id.trim()));
+    }
     if let Some(q) = args
         .get("query")
         .and_then(Value::as_str)

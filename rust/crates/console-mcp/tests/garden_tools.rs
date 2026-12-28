@@ -309,12 +309,15 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
         // ── 2b. console_tools call(garden_read fields=[view]) → 多块 content：text + image ──
         //    （图片块经 console_tools 转发也不会丢，因为它在 VisibleResult 层分发）
         seen.lock().unwrap().clear();
-        let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": { "fields": ["view"] } })).await;
+        let r = call(&srv, "console_tools", json!({ "action": "call", "name": GARDEN_READ, "args": {
+            "fields": ["view"], "viewRequestId": "frame-test"
+        } })).await;
         {
             let got = seen.lock().unwrap();
             let (_, body) = got.iter().find(|(k, _)| *k == "read").expect("花园应收到 /v1/read");
             assert_eq!(body["query"]["kind"], "query");
             assert_eq!(body["query"]["fields"], json!(["view"]));
+            assert_eq!(body["query"]["viewRequestId"], "frame-test");
         }
         let content = r["result"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2, "带图时应是 [text, image] 两块：{content:?}");

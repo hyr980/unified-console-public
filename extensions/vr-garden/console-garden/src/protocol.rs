@@ -485,6 +485,13 @@ pub enum SceneEventBody {
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Unity 上传视角图片后的完成回执。
+    FrameCaptured {
+        request_id: String,
+        command_id: String,
+        asset_id: String,
+        mime_type: String,
+    },
     /// 语音播放进度。停在句中时按实际播放结果记录。
     SpeechProgress {
         reply_id: String,
@@ -846,6 +853,8 @@ pub enum ReadQuery {
         since_seq: Option<u64>,
         #[serde(default)]
         query: Option<String>,
+        #[serde(default)]
+        view_request_id: Option<String>,
     },
     /// 看**斗地主牌桌上发生了什么**（阶段 B，2026-12-14 加）。
     ///

@@ -52,6 +52,7 @@ pub(super) async fn tool_read(
             history_limit,
             since_seq,
             query,
+            view_request_id,
         } => {
             let args = super::read_query::QueryArgs {
                 fields,
@@ -60,6 +61,7 @@ pub(super) async fn tool_read(
                 history_limit,
                 since_seq,
                 query,
+                view_request_id,
             };
             match super::read_query::run_query(&st, &mut scenes, &mut store, &run_id, &req.character_id, &args) {
                 Ok(resp) => return Json(resp).into_response(),
