@@ -4,7 +4,13 @@
 
 ## 未发布
 
-- Web Gemini 专用 MCP 增加原生附件续接与 Office 桥接唤醒，内置浏览器可切换邮件与桥接；图片仅内存短时投递，无离线补投，其他成员/宿主路由不变。
+- **Web Gemini 桥接与媒体值守唤醒**：Web Gemini 专用 MCP 增加原生附件续接（图片 / 短音视频）与 Office / 媒体值守桥接唤醒（支持 `office:` 与 `media:` 事件前缀），内置浏览器可切换邮件与桥接；修复 `media_wake` 中 `data_root` 路径多跳一层 `.parent()` 导致桥接模式未命中的问题。图片与片段仅内存短时投递，无离线补投，其他成员/宿主路由不变。
+- **双平台媒体入站、P2 值守与实机适配**：
+  - **B 站**：`inbound.js` 新增全局只读 `get_sessions` / `msgfeed/reply` 8 秒轮询（停在首页也可发现新私信与回复），新增 `parseJsonBigIds()` 无损保留 19 位 int64 消息 ID；`outbound.js` 兼容倒序 `_MessageList_`（`column-reverse` / `BigInt` 比较首尾 `data-msg-key`）。
+  - **抖音**：新增零风控官方 Frontier WebSocket 只读旁听器（`douyin_ws_tap.js`，刷视频/停首页可收，内置轻量 `BigInt` Protobuf 解码与原生 `DecompressionStream('gzip')` 解压，16 KB 正文上限、不新建连接不发包不改帧）；`inbound.js` 补充 `RENDER_DATA` 数字 `selfUid` 提取并在 `selfUid` 未知时跳过 WS 记录避免误判方向；`outbound.js` / `inbound.js` 放行真实网页版 `aweType=700` 普通文本私信、支持 `BigInt(serverId)` 选取最新消息，并支持 `dm_read` 优先直读 WS 旁听缓冲。
+  - **通用修复**：`inbound.rs` 新增 `de_ts_ms` / `de_opt_ts_ms` 兼容 WebView2 回传的整值浮点数时间戳；`config.rs` 持久化 `confirmedAccount`，重启后同账号自动恢复确认态（换号仍需重新确认）；短链导航白名单补充 `v.douyin.com`、`b23.tv`。
+- **视频理解与可选本地语音转写**：分段观看迁入后端 MCP `media_call(op="video_watch")`，新增内存焚毁式原生音视频片段捕获 `media_call(op="video_clip")`；新增独立可选本地 ASR 组件（SenseVoice Small INT8 + `sherpa-onnx`），在桌面端「设置」提供环境检测、一键安装与卸载。
+- **桌面端媒体工作台重构**：重构媒体账号、监听与值守面板（新增 `MediaWorkspace`、`MediaBrowser`、`MediaOwners`、`MediaStudio`、`UcGlassSelect`），清理已废弃的 `ImagePassthroughPanel` 与后端 `image_passthrough` 模块。
 
 ## 0.3.5 · 2026-12-26
 
