@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
 const MAX_DRAFTS: i64 = 6;
+const MAX_PENDING_DRAFTS_PER_OWNER: i64 = 50;
 const MAX_REFS: usize = 12;
 const MAX_WAIT_MS: i64 = 6 * 60 * 60 * 1000;
 
@@ -134,6 +135,18 @@ pub fn write(
       WHERE owner_agent_id=? AND workspace_key=? AND status='draft' AND title=? AND body=? AND cues_json=? AND source_tx_refs_json=?",
       params![owner,ws,title,body,cues,ids], |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))) {
         return Ok(json!({"ok":true,"draftId":id,"version":ver,"status":"draft","deduplicated":true}));
+    }
+    let pending_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM episodic_items WHERE owner_agent_id=? AND workspace_key=? AND status='draft' AND visibility='private_only'",
+            params![owner, ws],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if pending_count >= MAX_PENDING_DRAFTS_PER_OWNER {
+        return Err(format!(
+            "待提炼情景草稿已达上限（{MAX_PENDING_DRAFTS_PER_OWNER} 条），请等待后台整理后再新增"
+        ));
     }
     db.execute(
         "INSERT INTO episodic_items(owner_agent_id,visibility,workspace_key,title,body,cues_json,

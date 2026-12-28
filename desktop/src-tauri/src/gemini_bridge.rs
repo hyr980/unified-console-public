@@ -9,12 +9,14 @@ use wire::{Outcome, Request};
 const TTL: Duration=Duration::from_secs(90);
 const MAX_JOBS:usize=8;
 const MAX_HISTORY:usize=512;
+const MAX_IPC_CONNS:usize=16;
+const BUSY_BACKOFF:Duration=Duration::from_secs(2);
 const SCRIPT:&str=include_str!("gemini_bridge.js");
 #[derive(Clone)]
-struct Job { req:Request, instance:u64, started:Instant }
-struct Queue { pending:VecDeque<Job>, status:HashMap<String,Outcome>, order:VecDeque<String>, active:Option<String> }
+struct Job { req:Request, instance:u64, started:Instant, next_try:Instant }
+struct Queue { pending:VecDeque<Job>, status:HashMap<String,Outcome>, order:VecDeque<String> }
 impl Queue {
-    fn new()->Self {Self{pending:VecDeque::new(),status:HashMap::new(),order:VecDeque::new(),active:None}}
+    fn new()->Self {Self{pending:VecDeque::new(),status:HashMap::new(),order:VecDeque::new()}}
     fn finish(&mut self,id:&str,out:Outcome) {
         self.status.insert(id.to_string(),out);
         self.order.push_back(id.to_string());
@@ -71,6 +73,7 @@ fn accept(queue:&mut Queue,app:&AppHandle,root:&Path,token:&str,mut req:Request)
                     "video/webm"|"audio/webm"=>b.starts_with(b"\x1a\x45\xdf\xa3"),
                     "video/mp4"=>b.len()>=12&& &b[4..8]==b"ftyp",
                     "audio/wav"=>b.len()>=12&& &b[0..4]==b"RIFF"&& &b[8..12]==b"WAVE",
+                    "audio/mpeg"=>b.starts_with(b"ID3") || (b.len()>=2 && b[0]==0xff && (b[1]&0xe0)==0xe0),
                     _=>false,
                 };
                 if !ok{return Outcome::Dropped}
@@ -82,7 +85,7 @@ fn accept(queue:&mut Queue,app:&AppHandle,root:&Path,token:&str,mut req:Request)
     }
     if queue.pending.len()>=MAX_JOBS{return Outcome::Busy;}
     queue.status.insert(req.id.clone(),Outcome::Pending);
-    let job=Job{req,instance:inst,started:Instant::now()};
+    let job=Job{req,instance:inst,started:Instant::now(),next_try:Instant::now()};
     // Visual continuation takes precedence over unrelated wake messages.
     if job.req.kind=="image"{let n=queue.pending.iter().take_while(|j|j.req.kind=="image").count();queue.pending.insert(n,job);}
     else{queue.pending.push_back(job);}
@@ -156,15 +159,25 @@ pub fn start(app:AppHandle,root:PathBuf){
     if crate::write_text_atomic(&wire::descriptor(&root),&serialized).is_err(){return;}
     let q=Arc::new(Mutex::new(Queue::new()));
     let (qa,aa,ra)=(q.clone(),app.clone(),root.clone());
+    let active_conns=Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _=std::thread::Builder::new().name("uc-gemini-bridge-ipc".into()).spawn(move||{
         for conn in listener.incoming(){
             let Ok(mut socket)=conn else{continue};
-            let _=socket.set_read_timeout(Some(Duration::from_secs(2)));
-            let _=socket.set_write_timeout(Some(Duration::from_secs(2)));
-            if let Ok(req)=wire::read_frame::<Request>(&mut socket){
-                let result=match qa.lock(){Ok(mut q)=>accept(&mut q,&aa,&ra,&token,req),Err(_)=>Outcome::Unavailable};
-                let _=wire::write_frame(&mut socket,&result);
+            if active_conns.load(std::sync::atomic::Ordering::Relaxed)>=MAX_IPC_CONNS {
+                let _=wire::write_frame(&mut socket,&Outcome::Busy);
+                continue;
             }
+            active_conns.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+            let (qa,aa,ra,tk,cc)=(qa.clone(),aa.clone(),ra.clone(),token.clone(),active_conns.clone());
+            let _=std::thread::Builder::new().name("uc-gemini-bridge-conn".into()).spawn(move||{
+                let _=socket.set_read_timeout(Some(Duration::from_secs(2)));
+                let _=socket.set_write_timeout(Some(Duration::from_secs(2)));
+                if let Ok(req)=wire::read_frame::<Request>(&mut socket){
+                    let result=match qa.lock(){Ok(mut q)=>accept(&mut q,&aa,&ra,&tk,req),Err(_)=>Outcome::Unavailable};
+                    let _=wire::write_frame(&mut socket,&result);
+                }
+                cc.fetch_sub(1,std::sync::atomic::Ordering::Relaxed);
+            });
         }
     });
     let _=std::thread::Builder::new().name("uc-gemini-bridge-delivery".into()).spawn(move||loop{
@@ -172,14 +185,17 @@ pub fn start(app:AppHandle,root:PathBuf){
         let job={
             let Ok(mut guard)=q.lock() else{return};
             guard.expire(instance(&app),wire::bridge_mode(&root));
-            let Some(j)=guard.pending.pop_front() else{continue};
-            guard.active=Some(j.req.id.clone());j
+            let now=Instant::now();
+            let Some(idx)=guard.pending.iter().position(|j| j.next_try<=now) else{continue};
+            let Some(j)=guard.pending.remove(idx) else{continue};
+            j
         };
         let result=deliver(&app,&root,&job);
         let Ok(mut guard)=q.lock() else{return};
-        guard.active=None;
         if result==Outcome::Busy && job.started.elapsed()<TTL && instance(&app)==Some(job.instance){
-            guard.pending.push_front(job);
+            let mut retry_job=job;
+            retry_job.next_try=Instant::now()+BUSY_BACKOFF;
+            guard.pending.push_back(retry_job);
         }else{
             guard.finish(&job.req.id,if result==Outcome::Unavailable && job.req.kind=="image"{Outcome::Dropped}else if result==Outcome::Busy{if job.req.kind=="wake"{Outcome::Unavailable}else{Outcome::Dropped}}else{result});
         }
