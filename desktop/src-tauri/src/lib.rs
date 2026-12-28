@@ -1,5 +1,6 @@
 mod audio_reactive;
 mod browser;
+mod gemini_bridge;
 mod media;
 mod tunnel;
 
@@ -2991,6 +2992,7 @@ pub fn run() {
             });
             // P1：媒体实例管理器（控制通道 + 运行时状态）。不主动创建任何媒体 WebView（启用后才按需创建）。
             media::start(app.handle().clone(), cfg_for_media.data_root.clone());
+            gemini_bridge::start(app.handle().clone(), PathBuf::from(&cfg_for_media.data_root));
             // §9：Gemini 数据目录迁移（独立于媒体开关；此时 Gemini 实例尚未创建，可安全复制）。
             let gemini_mig = media::gemini_migration::run_migration_api(app.handle(), std::path::Path::new(&cfg_for_media.data_root));
             eprintln!("[uc-media] 媒体实例管理器已启动；Gemini 目录迁移结果：{}", serde_json::to_string(&gemini_mig).unwrap_or_default());
@@ -3038,12 +3040,15 @@ pub fn run() {
             media::media_destroy,
             media::media_set_bounds,
             media::media_set_muted,
+            media::media_notice,
             media::media_navigate,
             media::media_gemini_migrate,
             media::media_gemini_rollback,
             media::media_register_bridge,
             browser::browser_open_url,
             browser::browser_get_state,
+            gemini_bridge::gemini_wake_mode_get,
+            gemini_bridge::gemini_wake_mode_set,
             browser::browser_navigate,
             browser::browser_set_bounds,
             browser::browser_set_visible,
@@ -3065,8 +3070,6 @@ pub fn run() {
             tunnel::tunnel_logs_clear,
             tunnel::remote_mcp_config_get,
             tunnel::remote_mcp_config_set,
-            tunnel::image_passthrough_get,
-            tunnel::image_passthrough_set,
             tunnel::remote_mcp_status,
             tunnel::remote_mcp_start,
             tunnel::remote_mcp_stop,

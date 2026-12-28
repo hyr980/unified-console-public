@@ -218,7 +218,7 @@ impl OfficeBridge {
                 }
             }
         }
-        let dot_wake = DotWakeQueue::new(dl.data_dir.clone());
+        let dot_wake = DotWakeQueue::new_with_root(dl.data_dir.clone(), dl.control_data_root.clone());
         Self {
             dl,
             dot_wake,

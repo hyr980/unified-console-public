@@ -5,3 +5,4 @@ pub mod logs;
 pub mod probe;
 pub mod store;
 pub mod wake;
+pub mod gemini_bridge;

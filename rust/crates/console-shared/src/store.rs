@@ -515,21 +515,62 @@ impl ControlStore {
             .any(|s| s.agent_id == agent_id && s.session_id == session_id)
     }
 
-    pub fn load_bindings(&self) -> Vec<BindingRecord> {
+    pub fn load_bindings_doc(&self) -> (Vec<BindingRecord>, BTreeMap<String, bool>) {
         let Some(v) = read_json_value(&self.bindings_file()) else {
-            return Vec::new();
+            return (Vec::new(), BTreeMap::new());
         };
-        v.get("bindings")
+        let list = v
+            .get("bindings")
             .and_then(|s| serde_json::from_value::<Vec<BindingRecord>>(s.clone()).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let sync = v
+            .get("syncPurposes")
+            .and_then(|s| serde_json::from_value::<BTreeMap<String, bool>>(s.clone()).ok())
+            .unwrap_or_default();
+        (list, sync)
     }
 
-    pub fn save_bindings(&self, list: &[BindingRecord]) -> std::io::Result<()> {
+    pub fn load_bindings(&self) -> Vec<BindingRecord> {
+        self.load_bindings_doc().0
+    }
+
+    pub fn load_wake_sync_map(&self) -> BTreeMap<String, bool> {
+        self.load_bindings_doc().1
+    }
+
+    /// 唤醒三端同步绑定（office / garden / media）默认开启（true）；显式设为 false 时各自独立调。
+    pub fn is_wake_sync_enabled(&self, agent_id: &str) -> bool {
+        self.load_bindings_doc()
+            .1
+            .get(agent_id)
+            .copied()
+            .unwrap_or(true)
+    }
+
+    pub fn save_bindings_doc(
+        &self,
+        list: &[BindingRecord],
+        sync: &BTreeMap<String, bool>,
+    ) -> std::io::Result<()> {
         let payload = json!({
             "savedAt": Utc::now().to_rfc3339(),
+            "syncPurposes": sync,
             "bindings": list,
         });
         write_json_atomic(&self.bindings_file(), &payload)
+    }
+
+    pub fn save_bindings(&self, list: &[BindingRecord]) -> std::io::Result<()> {
+        let sync = self.load_wake_sync_map();
+        self.save_bindings_doc(list, &sync)
+    }
+
+    pub fn set_wake_sync(&self, agent_id: &str, enabled: bool) -> std::io::Result<bool> {
+        let _lock = StoreLock::acquire_for(&self.bindings_file())?;
+        let (list, mut sync) = self.load_bindings_doc();
+        sync.insert(agent_id.to_string(), enabled);
+        self.save_bindings_doc(&list, &sync)?;
+        Ok(enabled)
     }
 
     pub fn find_binding(&self, agent_id: &str, purpose: &str) -> Option<BindingRecord> {
@@ -547,8 +588,25 @@ impl ControlStore {
         workspace: FieldPatch,
         expected_version: Option<i64>,
     ) -> std::io::Result<Result<BindingRecord, BindingRecord>> {
+        self.set_binding_with_sync(agent_id, purpose, session_id, host, workspace, expected_version, false)
+            .map(|r| r.map(|(b, _)| b))
+    }
+
+    /// 写入会话绑定；当 `allow_sync == true` 且 `purpose` 属于 `["office", "garden", "media"]`
+    /// 且该成员开启三端同步（默认开启）时，自动把三个用途一起同步切到同一会话（不碰 `maintenance`）。
+    pub fn set_binding_with_sync(
+        &self,
+        agent_id: &str,
+        purpose: &str,
+        session_id: &str,
+        host: FieldPatch,
+        workspace: FieldPatch,
+        expected_version: Option<i64>,
+        allow_sync: bool,
+    ) -> std::io::Result<Result<(BindingRecord, Vec<String>), BindingRecord>> {
+        const SYNC_GROUP: [&str; 3] = ["office", "garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
-        let mut list = self.load_bindings();
+        let (mut list, sync_map) = self.load_bindings_doc();
         let idx = list
             .iter()
             .position(|b| b.agent_id == agent_id && b.purpose == purpose);
@@ -559,7 +617,7 @@ impl ControlStore {
             }
         }
         let now = Utc::now().to_rfc3339();
-        let next = BindingRecord {
+        let primary = BindingRecord {
             agent_id: agent_id.to_string(),
             purpose: purpose.to_string(),
             session_id: session_id.to_string(),
@@ -571,15 +629,63 @@ impl ControlStore {
                 .map(|c| c.first_bound_at.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| now.clone()),
-            bound_at: now,
+            bound_at: now.clone(),
         };
         if let Some(i) = idx {
-            list[i] = next.clone();
+            list[i] = primary.clone();
         } else {
-            list.push(next.clone());
+            list.push(primary.clone());
         }
-        self.save_bindings(&list)?;
-        Ok(Ok(next))
+
+        let sync_enabled = sync_map.get(agent_id).copied().unwrap_or(true);
+        let mut synced = vec![purpose.to_string()];
+        if allow_sync && sync_enabled && SYNC_GROUP.contains(&purpose) {
+            for &other in &SYNC_GROUP {
+                if other == purpose {
+                    continue;
+                }
+                let oidx = list
+                    .iter()
+                    .position(|b| b.agent_id == agent_id && b.purpose == other);
+                let ocur = oidx.map(|i| list[i].clone());
+                let resolved_host = match &host {
+                    FieldPatch::Set(_) | FieldPatch::Clear => host.apply(ocur.as_ref().map(|c| c.host.as_str())),
+                    FieldPatch::Keep => {
+                        let existing = ocur.as_ref().map(|c| c.host.as_str()).unwrap_or("");
+                        if !existing.is_empty() { existing.to_string() } else { primary.host.clone() }
+                    }
+                };
+                let resolved_ws = match &workspace {
+                    FieldPatch::Set(_) | FieldPatch::Clear => workspace.apply(ocur.as_ref().map(|c| c.workspace.as_str())),
+                    FieldPatch::Keep => {
+                        let existing = ocur.as_ref().map(|c| c.workspace.as_str()).unwrap_or("");
+                        if !existing.is_empty() { existing.to_string() } else { primary.workspace.clone() }
+                    }
+                };
+                let next_other = BindingRecord {
+                    agent_id: agent_id.to_string(),
+                    purpose: other.to_string(),
+                    session_id: session_id.to_string(),
+                    host: resolved_host,
+                    workspace: resolved_ws,
+                    version: ocur.as_ref().map(|c| c.version + 1).unwrap_or(1),
+                    first_bound_at: ocur
+                        .as_ref()
+                        .map(|c| c.first_bound_at.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| now.clone()),
+                    bound_at: now.clone(),
+                };
+                if let Some(i) = oidx {
+                    list[i] = next_other;
+                } else {
+                    list.push(next_other);
+                }
+                synced.push(other.to_string());
+            }
+        }
+        self.save_bindings_doc(&list, &sync_map)?;
+        Ok(Ok((primary, synced)))
     }
 
     pub fn clear_binding(
@@ -588,23 +694,46 @@ impl ControlStore {
         purpose: &str,
         expected_version: Option<i64>,
     ) -> std::io::Result<Result<bool, BindingRecord>> {
+        self.clear_binding_with_sync(agent_id, purpose, expected_version, false)
+            .map(|r| r.map(|(cleared, _)| cleared))
+    }
+
+    pub fn clear_binding_with_sync(
+        &self,
+        agent_id: &str,
+        purpose: &str,
+        expected_version: Option<i64>,
+        allow_sync: bool,
+    ) -> std::io::Result<Result<(bool, Vec<String>), BindingRecord>> {
+        const SYNC_GROUP: [&str; 3] = ["office", "garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
-        let mut list = self.load_bindings();
-        let Some(idx) = list
-            .iter()
-            .position(|b| b.agent_id == agent_id && b.purpose == purpose)
-        else {
-            return Ok(Ok(false));
+        let (mut list, sync_map) = self.load_bindings_doc();
+        let sync_enabled = sync_map.get(agent_id).copied().unwrap_or(true);
+        let targets: Vec<&str> = if allow_sync && sync_enabled && SYNC_GROUP.contains(&purpose) {
+            SYNC_GROUP.to_vec()
+        } else {
+            vec![purpose]
         };
-        let cur = list[idx].clone();
         if let Some(exp) = expected_version {
-            if exp != cur.version {
-                return Ok(Err(cur));
+            if let Some(cur) = list.iter().find(|b| b.agent_id == agent_id && b.purpose == purpose) {
+                if exp != cur.version {
+                    return Ok(Err(cur.clone()));
+                }
             }
         }
-        list.remove(idx);
-        self.save_bindings(&list)?;
-        Ok(Ok(true))
+        let mut cleared_purposes = Vec::new();
+        for t in &targets {
+            let before = list.len();
+            list.retain(|b| !(b.agent_id == agent_id && b.purpose == *t));
+            if list.len() != before {
+                cleared_purposes.push((*t).to_string());
+            }
+        }
+        if cleared_purposes.is_empty() {
+            return Ok(Ok((false, Vec::new())));
+        }
+        self.save_bindings_doc(&list, &sync_map)?;
+        Ok(Ok((true, cleared_purposes)))
     }
 
     /// Remove an agent card along with its sessions and bindings (3-criteria check from shared/store.mjs).
@@ -813,5 +942,58 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn wake_sync_defaults_on_syncs_three_purposes_and_respects_toggle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let st = ControlStore::new(tmp.path());
+        // 默认开启三端同步（office / garden / media），不碰 maintenance
+        assert!(st.is_wake_sync_enabled("cat"));
+        let (_, synced) = st
+            .set_binding_with_sync(
+                "cat",
+                "office",
+                "sess-1",
+                FieldPatch::Set("127.0.0.1:19392".into()),
+                FieldPatch::Set("/ws".into()),
+                None,
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(synced, vec!["office", "garden", "media"]);
+        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
+        assert_eq!(st.find_binding("cat", "garden").unwrap().session_id, "sess-1");
+        assert_eq!(st.find_binding("cat", "media").unwrap().session_id, "sess-1");
+        assert_eq!(st.find_binding("cat", "media").unwrap().host, "127.0.0.1:19392");
+        assert!(st.find_binding("cat", "maintenance").is_none());
+
+        // maintenance 绑定绝不触发三端同步
+        let (_, m_synced) = st
+            .set_binding_with_sync("cat", "maintenance", "sess-maint", FieldPatch::Keep, FieldPatch::Keep, None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_synced, vec!["maintenance"]);
+        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
+
+        // 关掉同步开关后：各自独立调
+        st.set_wake_sync("cat", false).unwrap();
+        assert!(!st.is_wake_sync_enabled("cat"));
+        let (_, only_garden) = st
+            .set_binding_with_sync("cat", "garden", "sess-garden-only", FieldPatch::Keep, FieldPatch::Keep, None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(only_garden, vec!["garden"]);
+        assert_eq!(st.find_binding("cat", "garden").unwrap().session_id, "sess-garden-only");
+        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
+        assert_eq!(st.find_binding("cat", "media").unwrap().session_id, "sess-1");
+
+        // 关掉同步后单解绑 media 不影响 office/garden
+        let (cleared, cp) = st.clear_binding_with_sync("cat", "media", None, true).unwrap().unwrap();
+        assert!(cleared);
+        assert_eq!(cp, vec!["media"]);
+        assert!(st.find_binding("cat", "media").is_none());
+        assert!(st.find_binding("cat", "office").is_some());
     }
 }

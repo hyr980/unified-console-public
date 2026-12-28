@@ -170,6 +170,7 @@ impl DotWakeItem {
 pub struct DotWakeQueue {
     pub config_path: PathBuf,
     pub queue_path: PathBuf,
+    bridge_root: PathBuf,
     items: Arc<Mutex<Vec<DotWakeItem>>>,
     last_error: Arc<Mutex<String>>,
     queue_readable: bool,
@@ -177,6 +178,10 @@ pub struct DotWakeQueue {
 
 impl DotWakeQueue {
     pub fn new(office_dir: PathBuf) -> Self {
+        let root=office_dir.parent().unwrap_or(&office_dir).to_path_buf();
+        Self::new_with_root(office_dir,root)
+    }
+    pub fn new_with_root(office_dir: PathBuf, bridge_root: PathBuf) -> Self {
         let config_path = std::env::var("OFFICE_DOT_WAKE_CONFIG")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -190,6 +195,7 @@ impl DotWakeQueue {
         Self {
             config_path,
             queue_path,
+            bridge_root,
             items: Arc::new(Mutex::new(loaded.unwrap_or_default())),
             last_error: Arc::new(Mutex::new(if queue_readable {
                 String::new()
@@ -317,12 +323,12 @@ impl DotWakeQueue {
     fn save_locked(&self, list: &mut Vec<DotWakeItem>) -> std::io::Result<()> {
         let mut pending: Vec<DotWakeItem> = list
             .iter()
-            .filter(|i| i.status != "sent")
+            .filter(|i| i.status == "pending")
             .cloned()
             .collect();
         let mut sent: Vec<DotWakeItem> = list
             .iter()
-            .filter(|i| i.status == "sent")
+            .filter(|i| i.status != "pending")
             .cloned()
             .collect();
         if sent.len() > MAX_SENT_HISTORY {
@@ -482,6 +488,17 @@ impl DotWakeQueue {
         true
     }
 
+    fn record_bridge(&self,target:&str,seq:u64,status:&str,error:&str,delay:i64)->bool {
+        let mut g=self.items.lock().unwrap();
+        if let Some(item)=g.iter_mut().find(|i|i.seq==seq&&i.target_id()==target&&i.status=="pending"){
+            item.status=status.into();item.last_error=error.into();
+            item.next_retry_at=Utc::now().timestamp_millis().saturating_add(delay);
+        }
+        if status=="uncertain" {*self.last_error.lock().unwrap()=error.into();}
+        self.save_locked(&mut g).is_ok()
+    }
+
+
     /// Start exactly once for the bound office server, not for each message/router.
     pub fn start_worker(&self) -> tokio::task::JoinHandle<()> {
         self.start_worker_with(GmailSender::new)
@@ -538,6 +555,58 @@ impl DotWakeQueue {
                     }
                     continue;
                 };
+                // Gemini only: route the existing durable office wake item to the
+                // desktop bridge before considering the original sequence-only mail.
+                // An ambiguous submission is terminal rather than double-delivered.
+                if target_id == "gemini" {
+                    use console_shared::gemini_bridge as gb;
+                    let item = queue.items.lock().unwrap().iter()
+                        .find(|i|i.target_id()==target_id && i.seq==seq).cloned();
+                    if let Some(item)=item {
+                        let prior=item.last_error.strip_prefix("bridge-inflight:");
+                        if gb::bridge_mode(&queue.bridge_root) || prior.is_some() {
+                            let runtime=gb::read_runtime(&queue.bridge_root);
+                            if prior.is_some() && runtime.as_ref().map(|x|x.epoch.as_str())!=prior {
+                                persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","bridge-runtime-changed",0);
+                                continue;
+                            }
+                            if let Some(runtime)=runtime {
+                                let stamp=format!("bridge-inflight:{}",runtime.epoch);
+                                // Save the in-flight marker BEFORE external submission.
+                                if !queue.record_bridge(&target_id,seq,"pending",&stamp,0) {
+                                    persist_pending=true;continue;
+                                }
+                                let text=crate::wake::build_wake_text(
+                                    &json!({"source":item.source,"seq":seq}),
+                                    &format!("office-bridge-{seq}"));
+                                let outcome=tokio::task::spawn_blocking(move||
+                                    gb::request(&runtime,format!("office:{seq}"),"wake",text,Vec::new()))
+                                    .await.unwrap_or(gb::Outcome::Uncertain);
+                                match outcome {
+                                    gb::Outcome::Sent=>{
+                                        persist_pending=!queue.record_attempt(&target_id,seq,Utc::now().timestamp_millis(),Ok(()));continue;
+                                    },
+                                    gb::Outcome::Pending=>{
+                                        persist_pending=!queue.record_bridge(&target_id,seq,"pending",&stamp,2_000);continue;
+                                    },
+                                    gb::Outcome::Busy=>{
+                                        persist_pending=!queue.record_bridge(&target_id,seq,"pending","bridge-busy",2_000);continue;
+                                    },
+                                    gb::Outcome::Uncertain=>{
+                                        persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","bridge-delivery-uncertain",0);continue;
+                                    },
+                                    gb::Outcome::Offline if prior.is_some()=>{persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","bridge-offline-after-inflight",0);continue;}, gb::Outcome::Offline|gb::Outcome::Unavailable|gb::Outcome::Dropped=>{
+                                        // Confirmed not submitted: office may fall back to mail.
+                                        if !queue.record_bridge(&target_id,seq,"pending","",0) {
+                                            persist_pending=true;continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let Some(gmail_cfg) = gmail_cfg else {
                     senders.remove(&target_id);
                     if !queue.record_attempt(

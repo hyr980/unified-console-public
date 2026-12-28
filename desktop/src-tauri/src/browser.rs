@@ -199,7 +199,7 @@ impl BrowserState {
         }
     }
 
-    fn snapshot(&self) -> BrowserStateDto {
+    pub(crate) fn snapshot(&self) -> BrowserStateDto {
         match self.inner.lock() {
             Ok(g) => Self::dto_from_inner(&g),
             Err(_) => BrowserStateDto {
@@ -1558,10 +1558,13 @@ pub fn browser_set_bounds(
     }
     #[cfg(desktop)]
     if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
-        let (pos, size) = sanitized_rect(bounds);
-        wv.set_position(pos).map_err(|e| e.to_string())?;
-        wv.set_size(size).map_err(|e| e.to_string())?;
-        apply_child_rounded_corners(&app, &wv, bounds);
+        let snap=state.snapshot();
+        if snap.visible || snap.url.as_deref()!=Some("https://gemini.google.com/agent") {
+            let (pos, size) = sanitized_rect(bounds);
+            wv.set_position(pos).map_err(|e| e.to_string())?;
+            wv.set_size(size).map_err(|e| e.to_string())?;
+            apply_child_rounded_corners(&app, &wv, bounds);
+        }
     }
     Ok(())
 }
@@ -1583,9 +1586,15 @@ pub fn browser_set_visible(
     if let Some(wv) = app.get_webview(BROWSER_WEBVIEW_LABEL) {
         if visible {
             if let Some(b) = last_bounds {
+                let (pos,size)=sanitized_rect(b);
+                wv.set_position(pos).map_err(|e|e.to_string())?;
+                wv.set_size(size).map_err(|e|e.to_string())?;
                 apply_child_rounded_corners(&app, &wv, b);
             }
             wv.show().map_err(|e| e.to_string())?;
+        } else if state.snapshot().url.as_deref()==Some("https://gemini.google.com/agent") {
+            // Keep the authorized original Agent loaded, not overlaid on other UC pages.
+            wv.set_position(LogicalPosition::new(-100000.0,-100000.0)).map_err(|e|e.to_string())?;
         } else {
             wv.hide().map_err(|e| e.to_string())?;
         }
