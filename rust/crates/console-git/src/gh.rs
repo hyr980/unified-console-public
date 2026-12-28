@@ -1599,12 +1599,21 @@ mod tests {
     #[test]
     fn auth_status_reads_hosts_and_hides_token() {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("fake-gh.cmd");
-        std::fs::write(
-            &script,
-            "@echo off\r\necho {\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"host\":\"github.com\",\"login\":\"tester\",\"tokenSource\":\"keyring\",\"scopes\":\"repo\",\"gitProtocol\":\"https\"}]}}\r\n",
-        )
-        .unwrap();
+        let response = r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"tester","tokenSource":"keyring","scopes":"repo","gitProtocol":"https"}]}}"#;
+        #[cfg(windows)]
+        let script = {
+            let script = dir.path().join("fake-gh.cmd");
+            std::fs::write(&script, format!("@echo off\r\necho {response}\r\n")).unwrap();
+            script
+        };
+        #[cfg(unix)]
+        let script = {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.path().join("fake-gh");
+            std::fs::write(&script, format!("#!/bin/sh\ncat <<'JSON'\n{response}\nJSON\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            script
+        };
         let bin = script.to_string_lossy().to_string();
 
         // 直接验解析逻辑：hosts.github.com 有条目才算登录，且不外带 token 字段

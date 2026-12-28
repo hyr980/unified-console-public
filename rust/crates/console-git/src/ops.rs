@@ -3222,7 +3222,7 @@ mod tests {
 
         std::fs::write(p.join("a.txt"), "v2\n").unwrap();
         let out = std::process::Command::new("git")
-            .args(["commit", "-am", "second"])
+            .args(["-c", "commit.gpgsign=false", "commit", "-am", "second"])
             .current_dir(p)
             .output()
             .unwrap();
