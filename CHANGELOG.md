@@ -2,6 +2,10 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## 未发布
+
+- Web Gemini 专用 MCP 增加原生附件续接与 Office 桥接唤醒，内置浏览器可切换邮件与桥接；图片仅内存短时投递，无离线补投，其他成员/宿主路由不变。
+
 ## 0.3.5 · 2026-12-26
 
 - 新增内嵌网页下载记录：安全文件名与去重、下载状态反馈、打开下载目录/定位文件；仅常见媒体与文档可直接打开，清空记录不删除文件。
