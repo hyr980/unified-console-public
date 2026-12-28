@@ -1752,6 +1752,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn motion_by_id(&self, asset_id: &str) -> Result<Option<MotionIndexEntry>> {
+        Ok(self.conn.query_row(
+            "SELECT motion_asset_id, prompt, tags_json, posture, source_skeleton, duration_ms, model_config, created_at
+             FROM motion_index WHERE motion_asset_id = ?1",
+            params![asset_id],
+            row_to_motion,
+        ).optional()?)
+    }
+
     /// 按动作词与姿态筛已有动作。`tags` 为空表示不限。
     pub fn find_motions(
         &self,

@@ -15,7 +15,34 @@
 
 use std::sync::Arc;
 
+use crate::protocol::{CommandBody, Gesture, SceneCommand};
+use crate::store::Store;
+
 use super::state::AppState;
+
+pub(super) fn persist_motion_command(
+    store: &mut Store,
+    run_id: &str,
+    reply_id: Option<String>,
+    character_id: &str,
+    target: &str,
+    gesture: Option<Gesture>,
+) -> Result<SceneCommand, String> {
+    let cmd = SceneCommand {
+        id: super::tools::next_command_id(store, run_id),
+        reply_id,
+        time: crate::protocol::now_rfc3339(),
+        body: CommandBody::PlayMotion {
+            gesture,
+            character_id: character_id.to_owned(),
+            motion_asset_id: target.to_owned(),
+        },
+    };
+    let json = serde_json::to_string(&cmd).map_err(|err| err.to_string())?;
+    store.upsert_command(run_id, &cmd.id, cmd.reply_id.as_deref(), &json)
+        .map_err(|err| format!("动作指令 {} 落库失败：{err}", cmd.id))?;
+    Ok(cmd)
+}
 
 /// 源包落盘 + 索引登记的结果。
 #[derive(Debug, Clone)]
@@ -75,11 +102,16 @@ pub fn store_source_asset(
     })
 }
 
-/// 重定向目标资产 id：`<源 asset_id>@<角色>@rot-track-v<目标骨架版本>`
+/// 重定向轨道按源包、目标骨架版本和映射版本缓存。
 ///
 /// 用 `@` 分隔让源包与目标包一眼能分开；落盘文件名会被 `safe_file_name` 洗成 `_`。
-pub fn target_asset_id_for(source_asset_id: &str, character_id: &str, skeleton_version: u32) -> String {
-    format!("{source_asset_id}@{character_id}@rtv{skeleton_version}")
+pub fn target_asset_id_for(
+    source_asset_id: &str,
+    character_id: &str,
+    skeleton_version: u32,
+    mapping_version: u32,
+) -> String {
+    format!("{source_asset_id}@{character_id}@rtv{skeleton_version}-m{mapping_version}")
 }
 
 /// 按角色把源 BVH 重定向成 rot-track 并落盘为 `MotionTarget`；已存在则直接返回目标 id。
@@ -98,7 +130,12 @@ pub fn retarget_for_character(
     };
     spec.validate().map_err(|e| format!("角色 {character_id} 的重定向规格非法：{}", e.0))?;
 
-    let target_id = target_asset_id_for(source_asset_id, character_id, spec.target_skeleton_version);
+    let target_id = target_asset_id_for(
+        source_asset_id,
+        character_id,
+        spec.target_skeleton_version,
+        spec.mapping_version,
+    );
 
     // 已有同 id 目标包 ⇒ 缓存命中，不重复算。
     {
@@ -109,15 +146,27 @@ pub fn retarget_for_character(
     }
 
     // 读源包（同步读盘，~140KB）。
-    let source_bytes = {
+    let (source_bytes, contact) = {
         let store = st.store.lock().expect("store 锁");
+        use crate::retarget::HandContact;
+        let contact = store
+            .motion_by_id(source_asset_id)
+            .unwrap_or_else(|err| {
+                tracing::warn!("读动作 {source_asset_id} 的接触信息失败：{err}");
+                None
+            })
+            .filter(|entry| entry.source_skeleton == "ardy_core27" && spec.mapping_version >= 4)
+            .and_then(|entry| match HandContact::from_prompt(&entry.prompt) {
+                Some(HandContact::Hips) if entry.posture != crate::protocol::Posture::Standing => None,
+                mode => mode,
+            });
         match store.get_asset(source_asset_id, None) {
-            Ok((_, bytes)) => bytes,
+            Ok((_, bytes)) => (bytes, contact),
             Err(e) => return Err(format!("读取源动作包 {source_asset_id} 失败：{e}")),
         }
     };
 
-    let track = crate::retarget::retarget_bvh_to_rot_track(&source_bytes, spec)
+    let track = crate::retarget::retarget_with_contact(&source_bytes, spec, contact)
         .map_err(|e| format!("重定向失败（{source_asset_id} → {target_id}）：{}", e.0))?;
 
     let store = st.store.lock().expect("store 锁");
@@ -141,16 +190,44 @@ pub fn retarget_for_character(
     Ok(target_id)
 }
 
+/// Cached motion should start after Unity reports that the paired audio is
+/// audible. Failed or held speech releases the motion without blocking the step.
+pub(super) async fn wait_for_speech_start(
+    st: &AppState,
+    run_id: &str,
+    speech_id: Option<&str>,
+) -> Result<(), String> {
+    let Some(speech_id) = speech_id else { return Ok(()) };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        {
+            let scenes = st.scenes.lock().expect("scenes 锁");
+            let Some(rt) = scenes.get(run_id) else { return Ok(()) };
+            if rt.audible_speech_reply.as_deref() == Some(speech_id)
+                || rt.speech.get(speech_id).map_or(true, |reply| {
+                    reply.state.is_terminal() || reply.state == crate::protocol::ReplyState::Held
+                })
+            {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("等待同一步语音 {speech_id} 起播超时"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_id_encodes_source_character_and_skeleton_version() {
-        let id = target_asset_id_for("kimodo-soma77-l0_motion_0", "fish", 1);
-        assert_eq!(id, "kimodo-soma77-l0_motion_0@fish@rtv1");
-        // 不同角色 / 不同骨架版本不撞 id
-        assert_ne!(id, target_asset_id_for("kimodo-soma77-l0_motion_0", "codex", 1));
-        assert_ne!(id, target_asset_id_for("kimodo-soma77-l0_motion_0", "fish", 2));
+    fn target_id_encodes_source_character_and_versions() {
+        let id = target_asset_id_for("source", "fish", 1, 3);
+        assert_eq!(id, "source@fish@rtv1-m3");
+        assert_ne!(id, target_asset_id_for("source", "codex", 1, 3));
+        assert_ne!(id, target_asset_id_for("source", "fish", 2, 3));
+        assert_ne!(id, target_asset_id_for("source", "fish", 1, 4));
     }
 }

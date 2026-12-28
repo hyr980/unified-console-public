@@ -1126,10 +1126,14 @@ fn handle_immediate(
                         step_speech_terminal.push(reply_id.clone());
                     }
                     CommandStatus::Cancelled | CommandStatus::Expired => {
-                        rt.speech.cancel(reply_id);
+                        if rt.speech.cancel(reply_id).is_some() {
+                            step_speech_terminal.push(reply_id.clone());
+                        }
                     }
                     CommandStatus::Failed => {
-                        rt.speech.fail_synthesis(reply_id, "播放失败");
+                        if rt.speech.fail_synthesis(reply_id, "播放失败") {
+                            step_speech_terminal.push(reply_id.clone());
+                        }
                     }
                     CommandStatus::Accepted | CommandStatus::Started => {}
                 }
@@ -1155,6 +1159,9 @@ fn handle_immediate(
             state,
         } => match state {
             crate::protocol::SpeechPlaybackState::Started => {
+                if rt.speech.playing().is_some_and(|reply| reply.reply_id == reply_id) {
+                    rt.audible_speech_reply = Some(reply_id.clone());
+                }
                 tracing::debug!("{reply_id} 第 {chunk_index} 段开始播");
             }
             crate::protocol::SpeechPlaybackState::Completed => {
@@ -1164,6 +1171,7 @@ fn handle_immediate(
             crate::protocol::SpeechPlaybackState::Interrupted => {
                 tracing::info!("{reply_id} 在第 {chunk_index} 段被打断，后续段不再补播");
                 rt.speech.cancel(&reply_id);
+                step_speech_terminal.push(reply_id);
             }
         },
     }

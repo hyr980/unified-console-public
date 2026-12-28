@@ -150,7 +150,7 @@ async fn generated_motion_is_retargeted_to_rot_track_target_asset() {
         .expect("应下发 play_motion 指令");
     let asset_id = cmd["body"]["motionAssetId"].as_str().expect("有 motionAssetId").to_string();
     assert!(
-        asset_id.contains("@fish@rtv1"),
+        asset_id.contains("@fish@rtv1-m1"),
         "动作应指向按角色重定向后的目标资产，实得 {asset_id}"
     );
     assert_eq!(cmd["body"]["characterId"], "fish");
@@ -293,8 +293,48 @@ async fn reused_motion_entry_is_also_retargeted() {
     assert_eq!(code, StatusCode::OK, "{body}");
     let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("复用也应下发 play_motion");
     let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
-    assert_eq!(asset_id, "src-wave@fish@rtv1", "复用也要指向按角色重定向后的目标包");
+    assert_eq!(asset_id, "src-wave@fish@rtv1-m1", "复用也要指向按角色重定向后的目标包");
     assert_eq!(adapter.motion_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "复用不应再调模型");
+
+    // A reused action in a mixed step must wait even after PlaySpeech is queued.
+    st.switch_store().patch(&console_garden::settings::SwitchPatch {
+        speech_output: Some(true),
+        ..Default::default()
+    }).unwrap();
+    let (status, body) = post_json(&st, "/v1/write", json!({
+        "characterId": "fish", "requestId": "motion-with-speech",
+        "steps": [{"speech": {"text": "Let's wave."}, "motion": {"prompt": "wave hand", "durationSec": 2}}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let speech = wait_command(&st, &run, "play_speech", 4_000).await.expect("speech command");
+    let speech_id = speech["body"]["replyId"].as_str().unwrap();
+    let command_id = cmd["id"].as_str().unwrap();
+    let cutoff = std::time::Instant::now() + std::time::Duration::from_millis(150);
+    while std::time::Instant::now() < cutoff {
+        let scenes = st.scenes.lock().unwrap();
+        assert!(!scenes[&run].pending_commands.iter().any(|next| {
+            next.id != command_id && matches!(next.body, console_garden::protocol::CommandBody::PlayMotion { .. })
+        }), "motion appeared before playback started");
+        drop(scenes);
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let (status, body) = post_json(&st, "/v1/scene/events", json!({
+        "sceneRunId": run, "sceneSeq": 0,
+        "events": [{"id": "speech-started", "time": "2026-12-29T00:00:00Z", "body": {
+            "kind": "speech_progress", "replyId": speech_id, "chunkIndex": 0, "state": "started"
+        }}]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if st.store.lock().unwrap().pending_commands(&run).unwrap().iter().any(|(_, reply, json)| {
+                reply.as_deref() == Some("motion-with-speech") && json.contains("play_motion")
+            }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("motion must be persisted after audio start");
 
     // 同一提示词不填秒数应走 4 秒生成，不能命中刚才的 2 秒缓存。
     let (code, body) = post_json(&st, "/v1/write", json!({
@@ -367,7 +407,7 @@ async fn step_gesture_survives_motion_reuse() {
     let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("复用也应下发 play_motion");
     assert_eq!(cmd["body"]["gesture"]["left"],"point");
     let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
-    assert_eq!(asset_id, "src-wave@fish@rtv1", "复用也要指向按角色重定向后的目标包");
+    assert_eq!(asset_id, "src-wave@fish@rtv1-m1", "复用也要指向按角色重定向后的目标包");
     assert_eq!(adapter.motion_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "复用不应再调模型");
 }
 
@@ -417,7 +457,10 @@ async fn steps_generated_motion_success_path_still_delivers_target() {
     assert_eq!(code, StatusCode::OK, "{v}");
     let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("steps 生成路应下发 play_motion");
     let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
-    assert!(asset_id.ends_with("@fish@rtv1"), "steps 生成路也应指向目标轨道：{asset_id}");
+    assert!(asset_id.ends_with("@fish@rtv1-m1"), "steps 生成路也应指向目标轨道：{asset_id}");
+    assert!(st.store.lock().unwrap().pending_commands(&run).unwrap()
+        .iter().any(|(id, _, body)| cmd["id"] == id.as_str() && body.contains("play_motion")),
+        "首次生成的动作必须落库，供重连补拉");
     let (status, _bytes) = fetch_asset(&st, &asset_id).await;
     assert_eq!(status, StatusCode::OK, "目标资产应可下载");
 }
@@ -529,5 +572,5 @@ async fn write_generated_motion_success_path_still_delivers_target() {
     assert_eq!(code, StatusCode::OK, "{body}");
     let cmd = wait_command(&st, &run, "play_motion", 4000).await.expect("应下发 play_motion");
     let asset_id = cmd["body"]["motionAssetId"].as_str().unwrap().to_string();
-    assert!(asset_id.ends_with("@fish@rtv1"), "write 生成路也应指向目标轨道：{asset_id}");
+    assert!(asset_id.ends_with("@fish@rtv1-m1"), "write 生成路也应指向目标轨道：{asset_id}");
 }

@@ -222,6 +222,8 @@ impl AppState {
 pub struct SceneRuntime {
     pub scene: SceneInstance,
     pub speech: SpeechQueue,
+    /// The audio start reported by Unity for the current playback slot.
+    pub audible_speech_reply: Option<String>,
     /// 动作作业调度（索引复用判断 + 在途作业计数）。
     pub motion: crate::motion::MotionScheduler,
     /// Unity 待领的指令，按到达顺序。
@@ -269,6 +271,7 @@ impl SceneRuntime {
         Self {
             scene,
             speech: SpeechQueue::new(speech_capacity),
+            audible_speech_reply: None,
             motion: crate::motion::MotionScheduler::new(),
             pending_commands: Vec::new(),
             command_notify: Arc::new(tokio::sync::Notify::new()),
@@ -356,6 +359,7 @@ impl SceneRuntime {
         self.pending_commands
             .extend(outcome.commands.iter().cloned());
         if !outcome.commands.is_empty() {
+            self.audible_speech_reply = None;
             // 发言泵也会产出播放指令，同样要叫醒长轮询。
             self.command_notify.notify_waiters();
         }

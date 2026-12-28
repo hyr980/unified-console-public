@@ -3,7 +3,7 @@
     "codex": {
       "targetSkeleton": "vrm:chatgpt",
       "targetSkeletonVersion": 2,
-      "mappingVersion": 3,
+      "mappingVersion": 4,
       "rootMotion": "in_place",
       "jointMap": [
         ["Hips", "Hips"],
@@ -92,7 +92,7 @@
     "fish": {
       "targetSkeleton": "vrm:deepseek",
       "targetSkeletonVersion": 2,
-      "mappingVersion": 3,
+      "mappingVersion": 4,
       "rootMotion": "in_place",
       "jointMap": [
         ["Hips", "Hips"],
@@ -184,7 +184,7 @@
     "antigravity": {
       "targetSkeleton": "vrm:gemini",
       "targetSkeletonVersion": 2,
-      "mappingVersion": 3,
+      "mappingVersion": 4,
       "rootMotion": "in_place",
       "jointMap": [
         ["Hips", "Hips"],

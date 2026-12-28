@@ -93,6 +93,20 @@ pub struct MotionJob {
     pub error: Option<String>,
 }
 
+/// 归一化提示词（仅用于动作缓存精确复用判据）：小写、折叠连续空白、去首尾标点。
+/// 宁可多生成一次（ARDY-mini 约 115ms），绝不因单个公共词复用成无关动作。
+pub fn normalize_prompt_for_reuse(prompt: &str) -> String {
+    let folded: String = prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    folded
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '。' | '！' | '？' | '，' | '；' | '：'))
+        .trim()
+        .to_string()
+}
+
 /// 动作调度：索引查询 + 作业表。
 ///
 /// 索引本体在 [`crate::store`]；这里只放调度判断与作业状态，
@@ -109,18 +123,24 @@ impl MotionScheduler {
 
     /// 决定这次是复用还是生成。
     ///
-    /// 复用判据（架构稿）：按动作词 + 当前姿态筛，找到最新的一条就用。
-    /// 姿态不匹配的不复用——坐着的骨架起始姿势和站着不同，硬套会穿模。
+    /// 复用判据：姿态一致 **且** 归一化后的完整提示词相等。
+    /// 严禁再按单个标签重叠复用——否则 clap/hips 等共享 `both`/`arms`/`down`/`their`
+    /// 会被错复用成无关旧挥手，连带手部接触 IK 也读错 prompt。
     pub fn plan<'a>(
         prompt: &str,
         posture: Posture,
         index: &'a [MotionIndexEntry],
     ) -> MotionPlan<'a> {
         let tags = extract_tags(prompt);
-        let hit = index
-            .iter()
-            .filter(|e| e.posture == posture)
-            .find(|e| !tags.is_empty() && tags.iter().any(|t| e.tags.iter().any(|et| et == t)));
+        let want = normalize_prompt_for_reuse(prompt);
+        let hit = if want.is_empty() {
+            None
+        } else {
+            index
+                .iter()
+                .filter(|e| e.posture == posture)
+                .find(|e| normalize_prompt_for_reuse(&e.prompt) == want)
+        };
         match hit {
             Some(e) => MotionPlan::Reuse(e),
             None => MotionPlan::Generate { tags },
@@ -350,9 +370,9 @@ mod tests {
 
     #[test]
     fn reuse_requires_matching_posture() {
-        let idx = vec![entry("m1", &["wave"], Posture::Standing)];
+        let idx = vec![entry("m1", &["wave", "hand"], Posture::Standing)];
         assert!(matches!(
-            MotionScheduler::plan("wave hand", Posture::Standing, &idx),
+            MotionScheduler::plan("Wave hand.", Posture::Standing, &idx),
             MotionPlan::Reuse(e) if e.motion_asset_id == "m1"
         ));
         assert!(
@@ -362,6 +382,36 @@ mod tests {
             ),
             "坐着的不能复用站着的动作"
         );
+    }
+
+    #[test]
+    fn unrelated_prompts_sharing_common_word_never_reuse() {
+        let idx = vec![MotionIndexEntry {
+            motion_asset_id: "wave1".into(),
+            prompt: "A person raises the right hand above shoulder height, waves twice from side to side, then lowers the right arm back down to the side.".into(),
+            tags: extract_tags("A person raises the right hand above shoulder height, waves twice from side to side, then lowers the right arm back down to the side."),
+            posture: Posture::Standing,
+            source_skeleton: "ardy_core27".into(),
+            duration_ms: 4000,
+            model_config: None,
+            created_at: crate::protocol::now_rfc3339(),
+        }];
+        assert!(matches!(
+            MotionScheduler::plan(
+                "A person stands facing forward and claps their hands together rhythmically in front of their chest, then lowers both arms.",
+                Posture::Standing,
+                &idx,
+            ),
+            MotionPlan::Generate { .. }
+        ));
+        assert!(matches!(
+            MotionScheduler::plan(
+                "A person stands straight with both hands resting firmly on their hips and elbows bent outward, then relaxes both arms down.",
+                Posture::Standing,
+                &idx,
+            ),
+            MotionPlan::Generate { .. }
+        ));
     }
 
     #[test]

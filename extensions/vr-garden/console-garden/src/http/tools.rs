@@ -515,7 +515,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
         let mut motion_to_generate: Vec<(crate::motion::MotionJob, Vec<String>)> = Vec::new();
         // 2026-12-17：索引复用命中的动作（reply_id, character_id, 源资产 id）。
         // 源资产是 BVH，必须锁外重定向成 rot-track 才能下发。
-        let mut motion_reuse: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut motion_reuse = Vec::new();
 
         // 2026-12-16：旧扁平路径（steps 为空）同样守「新一轮未带 lookAt 自动停掉旧注视」的规矩。
         // ⚠️ `garden_presence(enter/leave)` 也走这条旧路径（只有 interaction、steps 为空）；
@@ -839,7 +839,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                 .unwrap_or(Posture::Standing);
             let tags = crate::motion::extract_tags(&prompt);
             let mut candidates = store
-                .find_motions(&tags, Some(posture), 5)
+                .find_motions(&tags, Some(posture), 50)
                 .unwrap_or_default();
             candidates.retain(|e| e.duration_ms == u64::from(frames) * 50);
             match crate::motion::MotionScheduler::plan(&prompt, posture, &candidates) {
@@ -857,6 +857,7 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
                         Some(reply_id.clone()),
                         req.character_id.clone(),
                         entry.motion_asset_id.clone(),
+                        new_replies.first().map(|reply| reply.reply_id.clone()),
                     ));
                 }
                 crate::motion::MotionPlan::Generate { tags } => {
@@ -1487,11 +1488,11 @@ pub(super) async fn write_core(st: Arc<AppState>, req: WriteRequest) -> Response
     dispatch_motion(st.clone(), run_id.clone(), motion_to_generate);
 
     // 2026-12-17：索引复用的动作在这里按目标角色重定向成 rot-track 再下发 PlayMotion。
-    for (reply_id, character_id, source_asset_id) in motion_reuse {
+    for (reply_id, character_id, source_asset_id, first_speech_reply_id) in motion_reuse {
         let st3 = st.clone();
         let run_id3 = run_id.clone();
         tokio::spawn(async move {
-            deliver_reused_motion(st3, run_id3, reply_id, character_id, source_asset_id).await;
+            deliver_reused_motion(st3, run_id3, reply_id, character_id, source_asset_id, first_speech_reply_id).await;
         });
     }
 
@@ -1760,32 +1761,27 @@ fn dispatch_motion(
                             return;
                         }
                     };
-                    // ③ 推进作业状态并下发 PlayMotion（motionAssetId 指向目标 rot-track）。
                     let mut scenes = st2.scenes.lock().expect("scenes 锁");
                     if let Some(rt) = scenes.get_mut(&run_id2) {
-                        rt.motion.mark_generated(&job.request_id, &m.asset_id);
-                        rt.motion.mark_retargeted(&job.request_id, &target);
-                        if let Some(cmd) = rt.motion.get(&job.request_id).and_then(|j| {
-                            j.target_asset_id
-                                .clone()
-                                .map(|asset| (j.character_id.clone(), asset, j.request_id.clone()))
+                        if !rt.motion.get(&job.request_id).is_some_and(|current| {
+                            current.state == crate::motion::MotionJobState::Generating
                         }) {
-                            let (character_id, asset, request_id) = cmd;
-                            // 发出播放指令，Unity 领到就能播。
-                            let id = match st2.store.lock() {
-                                Ok(mut store) => next_command_id(&mut store, &run_id2),
-                                Err(_) => format!("cmd-{}", uuid_like()),
-                            };
-                            rt.append_command(crate::protocol::SceneCommand {
-                                id,
-                                reply_id: Some(request_id),
-                                time: crate::protocol::now_rfc3339(),
-                                body: CommandBody::PlayMotion {
-                                    gesture: None,
-                                    character_id,
-                                    motion_asset_id: asset,
-                                },
-                            });
+                            return;
+                        }
+                        let mut store = st2.store.lock().expect("store 锁");
+                        match super::motion_delivery::persist_motion_command(
+                            &mut store, &run_id2, Some(job.request_id.clone()),
+                            &job.character_id, &target, None,
+                        ) {
+                            Ok(cmd) => {
+                                rt.motion.mark_generated(&job.request_id, &m.asset_id);
+                                rt.motion.mark_retargeted(&job.request_id, &target);
+                                rt.append_command(cmd);
+                            }
+                            Err(reason) => {
+                                tracing::error!("{reason}");
+                                rt.motion.fail(&job.request_id, &reason);
+                            }
                         }
                     }
                 }
@@ -1809,6 +1805,7 @@ pub(super) async fn deliver_reused_motion(
     reply_id: Option<String>,
     character_id: String,
     source_asset_id: String,
+    first_speech_reply_id: Option<String>,
 ) {
     let st2 = st.clone();
     let run2 = run_id.clone();
@@ -1834,24 +1831,23 @@ pub(super) async fn deliver_reused_motion(
             return;
         }
     };
+    if let Err(reason) = super::motion_delivery::wait_for_speech_start(
+        &st, &run_id, first_speech_reply_id.as_deref()
+    ).await {
+        tracing::warn!("复用动作 {source_asset_id} 未起播：{reason}");
+        return;
+    }
     let mut scenes = st.scenes.lock().expect("scenes 锁");
     let Some(rt) = scenes.get_mut(&run_id) else {
         return;
     };
-    let id = match st.store.lock() {
-        Ok(mut store) => next_command_id(&mut store, &run_id),
-        Err(_) => format!("cmd-{}", uuid_like()),
-    };
-    rt.append_command(crate::protocol::SceneCommand {
-        id,
-        reply_id,
-        time: crate::protocol::now_rfc3339(),
-        body: CommandBody::PlayMotion {
-            gesture: None,
-            character_id,
-            motion_asset_id: target,
-        },
-    });
+    let mut store = st.store.lock().expect("store 锁");
+    match super::motion_delivery::persist_motion_command(
+        &mut store, &run_id, reply_id, &character_id, &target, None,
+    ) {
+        Ok(cmd) => rt.append_command(cmd),
+        Err(reason) => tracing::error!("{reason}"),
+    }
 }
 
 /// 把一条动作作业标成失败并记原因。
@@ -2143,13 +2139,14 @@ async fn synthesize_one_job_inner(
                 other.error_code()
             );
             let follow_jobs: Vec<crate::speech_pump::SynthesisJob>;
+            let failed;
             {
                 let mut scenes = st.scenes.lock().expect("scenes 锁");
                 let mut store = st.store.lock().expect("store 锁");
                 let Some(rt) = scenes.get_mut(&run_id) else {
                     return;
                 };
-                rt.speech.fail_synthesis(&job.reply_id, "合成失败");
+                failed = rt.speech.fail_synthesis(&job.reply_id, "合成失败");
                 let (_d, jobs) = rt.pump_speech(&run_id, &mut store);
                 follow_jobs = jobs;
             }
@@ -2161,6 +2158,11 @@ async fn synthesize_one_job_inner(
                     steps: Vec::new(),
                 };
                 let _ = fill_response_with_synthesis(st.clone(), run_id.clone(), empty, follow_jobs).await;
+            }
+            if failed {
+                let continuation: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                    Box::pin(super::steps::on_speech_terminal(&st, &run_id, &job.reply_id));
+                continuation.await;
             }
         }
     }

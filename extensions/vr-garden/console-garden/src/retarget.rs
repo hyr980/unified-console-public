@@ -18,6 +18,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+mod contact;
+pub use contact::HandContact;
+
 // ── 规格文件加载 ──────────────────────────────────────────────────
 
 /// 规格文件的磁盘形态：`{ "characters": { "fish": { ...规格... } } }`。
@@ -393,6 +396,38 @@ pub fn retarget_rotation(source_rest: Quat, source_current: Quat, target_rest: Q
     quat_normalize(quat_mul(quat_normalize(target_rest), delta_t))
 }
 
+/// Core27 has two spine joints with no VRM slot on some characters. Fold only
+/// the known chain and only when no other output already uses the omitted joint.
+fn core27_spine_folds(src: &Bvh, spec: &CharacterRetarget) -> Vec<(usize, usize, bool)> {
+    let [Some(hips), Some(lower), Some(middle), Some(upper), Some(top)] =
+        ["Hips", "Spine", "Spine1", "Spine2", "Spine3"].map(|name| src.index_of(name))
+    else {
+        return Vec::new();
+    };
+    if src.joints[hips].parent != -1
+        || src.joints[lower].parent != hips as i32
+        || src.joints[middle].parent != lower as i32
+        || src.joints[upper].parent != middle as i32
+        || src.joints[top].parent != upper as i32
+    {
+        return Vec::new();
+    }
+
+    let mut folds = Vec::new();
+    for (from, to, missing, before) in [
+        ("Spine1", "Spine", lower, true),
+        ("Spine2", "Chest", top, false),
+    ] {
+        if spec.joint_map.iter().any(|(s, _)| s == &src.joints[missing].name) {
+            continue;
+        }
+        if let Some(slot) = spec.joint_map.iter().position(|(s, t)| s == from && t == to) {
+            folds.push((slot, missing, before));
+        }
+    }
+    folds
+}
+
 // ── 重定向规格与产物 ──────────────────────────────────────────────
 
 /// 一个角色的重定向规格（与旧 pc-console `[retarget.characters.<id>]` 同义）。
@@ -480,6 +515,14 @@ pub struct RotTrack {
 ///
 /// 与旧 worker.py::_retarget_reply 的校验、公式、头字段一一对应。
 pub fn retarget_bvh_to_rot_track(bvh_bytes: &[u8], spec: &CharacterRetarget) -> Result<RotTrack, RetargetError> {
+    retarget_with_contact(bvh_bytes, spec, None)
+}
+
+pub fn retarget_with_contact(
+    bvh_bytes: &[u8],
+    spec: &CharacterRetarget,
+    contact: Option<HandContact>,
+) -> Result<RotTrack, RetargetError> {
     spec.validate()?;
 
     if bvh_bytes.is_empty() {
@@ -505,11 +548,16 @@ pub fn retarget_bvh_to_rot_track(bvh_bytes: &[u8], spec: &CharacterRetarget) -> 
         .map(|(from, _)| src.index_of(from).unwrap())
         .collect();
     let joint_order: Vec<&str> = spec.joint_map.iter().map(|(_, to)| to.as_str()).collect();
+    let folds = core27_spine_folds(&src, spec);
 
     // 逐帧算目标骨骼局部旋转；先收集再写，避免头长度反复变化时重算。
     let mut per_frame: Vec<Vec<Quat>> = Vec::with_capacity(src.frame_count());
+    let mut contact_samples = contact.and_then(|mode| contact::Sampler::new(mode, &src, &spec.joint_map));
     for fi in 0..src.frame_count() {
         let rots = frame_rotations(&src, fi);
+        if let Some(sampler) = &mut contact_samples {
+            sampler.push_frame(&src, &rots);
+        }
         let mut row = Vec::with_capacity(src_indices.len());
         for (k, &idx) in src_indices.iter().enumerate() {
             let q = retarget_rotation(
@@ -519,6 +567,20 @@ pub fn retarget_bvh_to_rot_track(bvh_bytes: &[u8], spec: &CharacterRetarget) -> 
                 spec.basis[k],
             );
             row.push(q);
+        }
+        for &(slot, extra, before) in &folds {
+            let mapped = rots[src_indices[slot]];
+            let combined = if before {
+                quat_mul(rots[extra], mapped)
+            } else {
+                quat_mul(mapped, rots[extra])
+            };
+            row[slot] = retarget_rotation(
+                spec.source_rest[slot],
+                combined,
+                spec.target_rest[slot],
+                spec.basis[slot],
+            );
         }
         per_frame.push(row);
     }
@@ -531,6 +593,7 @@ pub fn retarget_bvh_to_rot_track(bvh_bytes: &[u8], spec: &CharacterRetarget) -> 
     let mut data_offset = 0usize;
     let mut head_line: Vec<u8>;
     let mut tries = 0;
+    let hand_contact = contact_samples.and_then(contact::Sampler::finish);
     loop {
         tries += 1;
         if tries > 8 {
@@ -551,6 +614,9 @@ pub fn retarget_bvh_to_rot_track(bvh_bytes: &[u8], spec: &CharacterRetarget) -> 
         map.insert("durationMs".into(), duration_ms.into());
         map.insert("dataOffset".into(), data_offset.into());
         map.insert("bytesPerJoint".into(), 16.into());
+        if let Some(contact) = &hand_contact {
+            map.insert("handContact".into(), contact.clone());
+        }
         let s = serde_json::to_string(&serde_json::Value::Object(map))
             .map_err(|e| RetargetError(format!("rot-track 头序列化失败：{e}")))?;
         head_line = s.into_bytes();
@@ -772,6 +838,53 @@ Frame Time: 0.03333333333333333
         let exp = axis_quat("Z", 30.0);
         for i in 0..4 {
             assert!((vals[i] as f64 - exp[i]).abs() < 1e-6, "{vals:?} vs {exp:?}");
+        }
+    }
+
+    #[test]
+    fn core27_folds_spine_in_chain_order_and_keeps_an_explicit_upper_chest() {
+        let bvh = br"HIERARCHY
+ROOT Hips { OFFSET 0 0 0 CHANNELS 3 Zrotation Xrotation Yrotation
+  JOINT Spine { OFFSET 0 1 0 CHANNELS 3 Zrotation Xrotation Yrotation
+    JOINT Spine1 { OFFSET 0 1 0 CHANNELS 3 Zrotation Xrotation Yrotation
+      JOINT Spine2 { OFFSET 0 1 0 CHANNELS 3 Zrotation Xrotation Yrotation
+        JOINT Spine3 { OFFSET 0 1 0 CHANNELS 3 Zrotation Xrotation Yrotation
+          End Site { OFFSET 0 1 0 }
+        }
+      }
+    }
+  }
+}
+MOTION
+Frames: 1
+Frame Time: 0.05
+0 0 0  40 0 0  0 30 0  10 0 0  0 0 20
+";
+        let mut pairs = vec![("Hips", "Hips"), ("Spine1", "Spine"), ("Spine2", "Chest")];
+        for with_upper_chest in [false, true] {
+            if with_upper_chest {
+                pairs.push(("Spine3", "UpperChest"));
+            }
+            let track = retarget_bvh_to_rot_track(bvh, &identity_spec(&pairs)).unwrap();
+            let got: Vec<Quat> = track.bytes[track.data_offset..]
+                .chunks_exact(16)
+                .map(|bytes| {
+                    std::array::from_fn(|i| {
+                        f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()) as f64
+                    })
+                })
+                .collect();
+            let lower = quat_mul(axis_quat("Z", 40.0), axis_quat("X", 30.0));
+            let chest = axis_quat("Z", 10.0);
+            let upper = axis_quat("Y", 20.0);
+            let expected = if with_upper_chest {
+                vec![IDENTITY, lower, chest, upper]
+            } else {
+                vec![IDENTITY, lower, quat_mul(chest, upper)]
+            };
+            for (got, expected) in got.iter().zip(expected) {
+                assert!(got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6));
+            }
         }
     }
 

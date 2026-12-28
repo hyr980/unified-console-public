@@ -19,7 +19,7 @@ fn isolated_core27_key_joint_rotations_reach_only_the_intended_slot() {
     ];
     for (id, n) in [("fish", 24), ("codex", 23), ("antigravity", 23)] {
         let spec = config.for_character(id).unwrap();
-        assert_eq!(spec.mapping_version, 3, "{id} mappingVersion 应为 3");
+        assert_eq!(spec.mapping_version, 4, "{id} mappingVersion 应为 4");
         assert_eq!(spec.joint_map.len(), n);
         let mut bvh = String::from(
             "HIERARCHY\nROOT Root { OFFSET 0 0 0 CHANNELS 3 Zrotation Xrotation Yrotation\n",
