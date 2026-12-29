@@ -22,6 +22,19 @@ use std::path::Path;
 pub const WRITE_TIMEOUT_SECS: u64 = 120;
 pub const NET_TIMEOUT_SECS: u64 = 180;
 
+// Git 通过 shell 调用 ! 开头的 helper，路径用带引号的变量传入，
+// 让带空格、单引号或 $ 的安装目录也只作为一个参数解析。
+fn github_credentials(cmd: &mut std::process::Command, gh: &str) {
+    #[cfg(windows)]
+    let gh = gh.replace('\\', "/");
+    cmd.arg("-c")
+        .arg(r#"credential.https://github.com.helper=!"$UC_GIT_GH" auth git-credential"#)
+        .env("UC_GIT_GH", gh)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_ASKPASS", "")
+        .env_remove("MEM3_TOKEN");
+}
+
 /// 跑 git，超时就杀掉进程。
 ///
 /// ⚠️ 并发排空 stdout / stderr 的实现在 `git::run_capture` 里 —— 这里只是把
@@ -35,19 +48,26 @@ fn run_with_timeout(cwd: &Path, args: &[String], timeout_secs: u64) -> Result<St
     cmd.arg("-c").arg("credential.helper=");
     // 跟 git::git 保持一致：不转义中文/空格文件名
     cmd.arg("-c").arg("core.quotepath=false");
-    cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // ⚠️ 仅联网子命令按需注入 `MEM3_TOKEN` + `GIT_ASKPASS`，本地提交/分支/合并等操作不再每次 spawn `gh auth token`。
-    let needs_net_token = matches!(
+    if matches!(
         args.first().map(|s| s.as_str()),
         Some("fetch" | "pull" | "push" | "clone" | "ls-remote")
-    );
-    if needs_net_token {
-        cmd.env("MEM3_TOKEN", git::gh_token());
-        cmd.env("GIT_ASKPASS", std::env::var("CONSOLE_GIT_ASKPASS").unwrap_or_default());
+    ) {
+        if let Some(askpass) = std::env::var("CONSOLE_GIT_ASKPASS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            // 兼容部署者显式配置的旧脚本，默认路径不预取令牌。
+            cmd.env("GIT_ASKPASS", askpass)
+                .env("MEM3_TOKEN", git::gh_token());
+        } else {
+            github_credentials(&mut cmd, &git::resolve_gh_bin());
+        }
     }
 
+    // -c 是 git 的全局选项，必须放在 push、fetch 等子命令之前。
+    cmd.args(args);
     match git::run_capture(&mut cmd, Duration::from_secs(timeout_secs)) {
         Ok((code, out, err)) => {
             if code == Some(0) {
@@ -1755,8 +1775,7 @@ fn check_clone_url(url: &str) -> Result<(), String> {
 /// ⚠️ 目标目录必须**不存在或为空** —— 往已有内容的目录里 clone 会把别人的文件搅乱，
 /// 所以这里直接拒，不替用户清理。
 ///
-/// 凭据走跟 fetch / pull / push 同一条路（`run_with_timeout` 里统一塞 `gh_token()`、
-/// `GIT_ASKPASS`、`GIT_TERMINAL_PROMPT=0`），不另起一套。
+/// 与 fetch、pull、push 共用 run_with_timeout 的非交互凭据配置。
 /// 不加 `--depth`：画布要完整历史才能连父子关系。
 ///
 /// ⚠️ 2026-12-11 复审（H1）：原来只挡 `-` 开头和控制字符，本地路径 / UNC / `file://`
@@ -3376,6 +3395,72 @@ pub fn worktree_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_helper_is_scoped_and_handles_bundled_paths() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let gh = tmp.path().join("UC 测试 ' $dir").join("gh");
+        std::fs::create_dir(gh.parent().unwrap()).unwrap();
+        std::fs::write(
+            &gh,
+            br#"#!/bin/sh
+test "$*" = "auth git-credential get" || exit 1
+test "$GH_PROMPT_DISABLED" = 1 && test -z "$MEM3_TOKEN" || exit 1
+echo called > "$MARKER"
+echo username=demo
+echo password=synthetic
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let marker = tmp.path().join("called");
+        let config = tmp.path().join("empty.gitconfig");
+        std::fs::write(&config, "").unwrap();
+        // 只使用临时目录、空配置和合成助手，全程不连接远端。
+        for (url, expected) in [
+            ("https://github.com/demo/project.git", true),
+            ("https://github.com.example.invalid/demo/project.git", false),
+            ("http://github.com/demo/project.git", false),
+        ] {
+            let mut cmd = Command::new(git::resolve_git_bin());
+            cmd.current_dir(tmp.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &config)
+                .env("GIT_CONFIG_COUNT", "0")
+                .env_remove("GIT_CONFIG_PARAMETERS")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("MEM3_TOKEN", "must-be-removed")
+                .env("MARKER", &marker)
+                .args(["-c", "credential.helper="]);
+            github_credentials(&mut cmd, gh.to_str().unwrap());
+            let mut child = cmd
+                .args(["credential", "fill"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "url={url}\n").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(
+                out.status.success(),
+                expected,
+                "{url}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(marker.exists(), expected, "{url}");
+            if expected {
+                std::fs::remove_file(&marker).unwrap();
+            }
+        }
+    }
 
     /// 克隆地址白名单：远端放行，本地/UNC/怪协议一律拒。
     #[test]

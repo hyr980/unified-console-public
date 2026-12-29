@@ -1,10 +1,7 @@
 //! Git 板块的 git 调用层。
 //!
-//! ⚠️ 第一版**只读**：这里没有任何会改仓库的函数（不提交、不推送、不切分支）。
-//! 写操作要等画布验证过、归因方案定了再开，见 `docs/Git板块设计说明.md` 第 1 节。
-//!
-//! 凭据与调用范式**照抄 `console-memory/src/cloudsync.rs`**（2026-12-09 设计说明第 2.2 节）：
-//! 两套凭据路径就是两个可能漏票的地方，所以这里不另起一套。
+//! 本地查询使用非交互 Git。联网命令由 ops::run_with_timeout 配置
+//! GitHub HTTPS 凭据助手和超时，复用这里的 git / gh 路径解析。
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -115,16 +112,7 @@ pub(crate) fn bundled_bin(exe: &Path, exe_name: &str) -> Option<PathBuf> {
 
 /// 跑一条 git 命令并拿 stdout。
 ///
-/// ⚠️ 三条铁律（照抄 cloudsync.rs:429 的 `git()`，都是实撞出来的）：
-///   1. **必须带 `-c credential.helper=`** —— 否则会回落到仓库里配的 gh 助手，
-///      唤起 GCM 的「Select a credential helper」弹窗，**进程就挂在那儿等人点**
-///      （2026-11-04 实撞，卡了两次）。
-///   2. **`GIT_TERMINAL_PROMPT=0`** —— 缺凭据时直接失败，不弹交互提示。
-///   3. 票只塞子进程环境（`MEM3_TOKEN` + `GIT_ASKPASS`），不写 .gitconfig、
-///      不落盘、不进命令行参数。
-///
-/// 第一版只读，所以不做「先走代理再直连」那套重试 —— 联网动作（fetch/ls-remote）
-/// 还没开；等远端视图做的时候再补。
+/// 禁用继承的凭据助手及终端提示，避免本地查询唤起交互窗口。
 pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     let bin = resolve_git_bin();
     let mut cmd = Command::new(&bin);
@@ -136,8 +124,6 @@ pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // ⚠️ 本地只读/状态命令不联网，绝不在这里每次同步 spawn `gh auth token`（Windows 下每次耗时 200~500ms 且访问凭据管理器）；
-    // 联网写/同步命令统一走 `ops::run_with_timeout` 按需注入 `MEM3_TOKEN` + `GIT_ASKPASS`。
 
     let out = cmd.output().map_err(|e| format!("跑 {bin} 失败：{e}"))?;
     if out.status.success() {
@@ -159,9 +145,6 @@ pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
 ///   2. `UC_BIN_DIR` / `CONSOLE_BIN_DIR` 下的 `gh[.exe]`（发行版平铺目录）
 ///   3. **可执行文件旁边**的 `bin/`、`resources/bin/`、`resources/`（安装包自带的）
 ///   4. 兜底 `gh`（交给系统 PATH）
-///
-/// ⚠️ 2026-12-09 补：原先 `gh_token()` 写死 `Command::new("gh")`，
-/// 跟「gh 随 UC 一起装、干净机器装完就能用」的定案对不上 —— 用户机器没装 gh 就静默拿不到票。
 pub fn resolve_gh_bin() -> String {
     if let Ok(explicit) = std::env::var("CONSOLE_GH_BIN") {
         let t = explicit.trim();
@@ -192,11 +175,7 @@ pub fn resolve_gh_bin() -> String {
     "gh".to_string()
 }
 
-/// `gh auth token` —— 票只在内存里活一次。没装 gh / 没登录就返回空串
-/// （本地只读操作不需要票；远端操作才要）。
-///
-/// ⚠️ `ops.rs` 的带超时调用也要用它，所以是 `pub(crate)`：
-/// 两条调用路径各自塞票就等于两个可能漏票的地方。
+/// 仅供显式配置 CONSOLE_GIT_ASKPASS 的旧部署使用。
 pub(crate) fn gh_token() -> String {
     let mut cmd = Command::new(resolve_gh_bin());
     hide_window(&mut cmd);

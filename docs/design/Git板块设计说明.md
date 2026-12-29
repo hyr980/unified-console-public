@@ -43,15 +43,13 @@
 
 **选 B。** 理由：交接要求「Git 和 gh 随包内置」，二进制本来就要内置，直接调它比再引一个进程内库省事；而且 `cloudsync.rs` 已经有一套踩过坑的调用范式（见 2.2），复用能省一轮。
 
-### 2.2 复用 cloudsync 的调用范式（别另起一套凭据处理）
+### 2.2 GitHub HTTPS 凭据
 
-`rust/crates/console-memory/src/cloudsync.rs:429` 的 `git()` 函数里有三条实撞出来的规矩，Git 板块必须照做：
+本地查询与写操作使用非交互 Git。UC 在单次命令内清空继承的凭据助手，并设置 `GIT_TERMINAL_PROMPT=0`，防止后台任务卡在登录窗口。
 
-1. **必须带 `-c credential.helper=`** —— 否则会回落到仓库里配的 gh 助手，唤起 GCM 的「Select a credential helper」弹窗，**进程就挂在那儿等人点**（2026-11-04 实撞，卡了两次）。
-2. **票只塞子进程环境** —— `gh auth token` 现取，通过 `MEM3_TOKEN` + `GIT_ASKPASS` 交给子进程，不写 `.gitconfig`、不落盘、不进命令行参数。
-3. **联网动作先走代理、失败再退回直连** —— 本机直连 github:443 时通时不通。
-
-⚠️ **两套凭据路径就是两个可能漏票的地方**，Git 板块不另起一套。
+- `fetch`、`pull`、`push`、`clone` 和 `ls-remote` 默认仅为 `https://github.com` 设置 `gh auth git-credential`。Git 需要认证时才调用助手。UC 只传递 gh 程序路径，不预取令牌，不修改用户或仓库的 Git 配置。
+- 如果部署者显式指定非空的 `CONSOLE_GIT_ASKPASS`，仍使用旧脚本和 `MEM3_TOKEN`。该模式用于兼容自定义部署，普通安装无需设置。
+- 排查认证失败时，核对 UC 实际选用的 gh、当前登录账号、远端 URL 和旧脚本设置。推送预览只计算本地提交范围，无法验证远端写权限。
 
 ### 2.3 版本探测
 
