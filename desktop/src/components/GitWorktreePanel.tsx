@@ -369,9 +369,9 @@ export function GitWorktreePanel({
             style={{
               padding: '8px 10px',
               borderRadius: 'var(--radius-sm)',
-              border: `1px solid ${notice.tone === 'amber' ? 'var(--accent-amber)' : 'var(--accent-red, #ef4444)'}`,
-              background: notice.tone === 'amber' ? 'var(--accent-amber-soft)' : 'rgba(239, 68, 68, 0.12)',
-              color: notice.tone === 'amber' ? 'var(--accent-amber)' : 'var(--accent-red, #ef4444)',
+              border: `1px solid ${notice.tone === 'amber' ? 'var(--accent-amber)' : 'var(--accent-red-border)'}`,
+              background: notice.tone === 'amber' ? 'var(--accent-amber-soft)' : 'var(--accent-red-bg)',
+              color: notice.tone === 'amber' ? 'var(--accent-amber)' : 'var(--accent-red)',
               fontSize: 11.5,
               wordBreak: 'break-word',
             }}
@@ -389,9 +389,9 @@ export function GitWorktreePanel({
                 style={{
                   padding: '8px 10px',
                   borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--accent-red, #ef4444)',
-                  background: 'rgba(239, 68, 68, 0.12)',
-                  color: 'var(--accent-red, #ef4444)',
+                  border: '1px solid var(--accent-red-border)',
+                  background: 'var(--accent-red-bg)',
+                  color: 'var(--accent-red)',
                   fontSize: 11.5,
                   wordBreak: 'break-word',
                 }}
@@ -714,26 +714,36 @@ export function GitWorktreePanel({
               </div>
             </div>
 
-            <label
-              className="mono"
+            <div
               style={{
-                display: 'inline-flex',
+                display: 'flex',
                 alignItems: 'center',
+                justifyContent: 'space-between',
                 gap: 8,
-                fontSize: 12,
-                color: force ? 'var(--accent-amber)' : 'var(--text-secondary)',
-                cursor: 'pointer',
-                userSelect: 'none',
+                padding: '4px 2px',
               }}
             >
-              <input
-                type="checkbox"
-                checked={force}
+              <span
+                id="uc-wt-force"
+                className="mono"
+                style={{
+                  fontSize: 12,
+                  color: force ? 'var(--accent-amber)' : 'var(--text-secondary)',
+                }}
+              >
+                force
+              </span>
+              <button
+                type="button"
+                className="toggle-switch"
+                role="switch"
+                aria-checked={force}
+                aria-labelledby="uc-wt-force"
+                data-checked={force}
                 disabled={submitting}
-                onChange={(e) => setForce(e.target.checked)}
+                onClick={() => setForce((prev) => !prev)}
               />
-              force
-            </label>
+            </div>
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
               <button

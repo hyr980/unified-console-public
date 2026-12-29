@@ -7,6 +7,7 @@ import {
   type GitHubReleasePreview,
 } from '../api/client';
 import { GitModal } from './GitPanels';
+import { UcGlassSelect } from './UcGlassSelect';
 
 function filename(path: string): string {
   return path.split(/[\\/]/).at(-1) || path;
@@ -133,12 +134,20 @@ export function GitHubReleaseModal({ owner, name, login, onClose }: {
           setError('');
           setPreview({ owner, name, login, tag, title: title.trim() || tag, notes, assets: [...assets] });
         }}>
-          <label className="git-tag-field">远端标签
-            <select value={tag} disabled={loading || !tags.length} onChange={(event) => setTag(event.target.value)}>
-              <option value="">{loading ? '加载中…' : tags.length ? '选择标签' : '暂无可用远端标签'}</option>
-              {tags.map((value) => <option key={value} value={value}>{value}</option>)}
-            </select>
-          </label>
+          <div className="git-tag-field">
+            <span>远端标签</span>
+            <UcGlassSelect
+              ariaLabel="远端标签"
+              mono
+              value={tag}
+              disabled={loading || !tags.length}
+              options={[
+                { value: '', label: loading ? '加载中…' : tags.length ? '选择标签' : '暂无可用远端标签' },
+                ...tags.map((value) => ({ value, label: value })),
+              ]}
+              onChange={setTag}
+            />
+          </div>
           {tags.length === 100 && <div className="git-release-limit">显示最近 100 个远端标签</div>}
           {error && <div role="alert" className="git-tag-error">{error}</div>}
           {!loading && !tags.length && <button type="button" className="ghost-btn" onClick={() => setRefresh((value) => value + 1)}>重新读取标签</button>}

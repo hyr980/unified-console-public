@@ -23,6 +23,7 @@ import {
   FileText,
   Filter,
   Folder,
+  FolderOpen,
   Hash,
   History,
   ImagePlus,
@@ -57,8 +58,10 @@ import {
   markOfficeV2RoomRead,
   officeV2RoomHandover,
   openExternalPath,
+  pickFolder,
   readImageDataUrl,
   readOfficeMd,
+  recheckOfficeV2Delivery,
   registerOfficeV2Workspace,
   removeOfficeV2RoomMember,
   saveOfficeImage,
@@ -163,13 +166,13 @@ const DELIVERY_BUCKET_META: Record<DeliveryBucket, { label: string; color: strin
     label: '投递中',
     color: 'var(--accent-blue)',
     bg: 'var(--accent-blue-soft)',
-    border: 'rgba(159,202,255,0.34)',
+    border: 'color-mix(in srgb, var(--accent-blue) 36%, transparent)',
   },
   delivered: {
     label: '已送达',
     color: 'var(--accent-green)',
-    bg: 'rgba(52,211,153,0.12)',
-    border: 'rgba(52,211,153,0.34)',
+    bg: 'color-mix(in srgb, var(--accent-green) 14%, transparent)',
+    border: 'color-mix(in srgb, var(--accent-green) 36%, transparent)',
   },
   failed: {
     label: '未送达',
@@ -624,6 +627,8 @@ export function OfficePage({
   const lightboxPresence = usePresence(lightboxImage, 175);
   const mdReaderPresence = usePresence(mdReader, 175);
   const pickerPresence = usePresence(pickerSlot, 175);
+  const addWsPresence = usePresence(addWsOpen, 175);
+  const [recheckingDeliveryId, setRecheckingDeliveryId] = useState<string | null>(null);
 
   const activeRoomIdRef = useRef(activeRoomId);
   activeRoomIdRef.current = activeRoomId;
@@ -1682,7 +1687,9 @@ export function OfficePage({
               borderRadius: 'var(--radius-control)',
               fontSize: 12,
               background: archiveMode ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
-              border: archiveMode ? '1px solid rgba(159,202,255,0.4)' : '1px solid var(--hairline)',
+              border: archiveMode
+                ? '1px solid color-mix(in srgb, var(--accent-blue) 42%, transparent)'
+                : '1px solid var(--hairline)',
               color: archiveMode ? 'var(--accent-blue)' : 'var(--text-secondary)',
             }}
           >
@@ -2105,8 +2112,51 @@ export function OfficePage({
                           }}
                         >
                           {msgDeliveries.map((d) => {
-                            const b = DELIVERY_BUCKET_META[mapDeliveryBucket(d.status)];
-                            return (
+                            const bucket = mapDeliveryBucket(d.status);
+                            const b = DELIVERY_BUCKET_META[bucket];
+                            const canRecheck = bucket === 'in_flight';
+                            const busyRecheck = recheckingDeliveryId === d.delivery_id;
+                            return canRecheck ? (
+                              <button
+                                key={`${d.agent_id}-${d.delivery_id}`}
+                                type="button"
+                                className="mono"
+                                disabled={busyRecheck}
+                                title="只读核对送达状态（不重发）"
+                                onClick={async () => {
+                                  setRecheckingDeliveryId(d.delivery_id);
+                                  try {
+                                    const r = await recheckOfficeV2Delivery(d.delivery_id);
+                                    const updated = r.data?.delivery;
+                                    if (r.ok && updated) {
+                                      setDeliveriesByMsgId((prev) => ({
+                                        ...prev,
+                                        [m.id]: (prev[m.id] ?? []).map((item) =>
+                                          item.delivery_id === updated.delivery_id ? updated : item,
+                                        ),
+                                      }));
+                                    }
+                                  } finally {
+                                    setRecheckingDeliveryId((cur) => (cur === d.delivery_id ? null : cur));
+                                  }
+                                }}
+                                style={{
+                                  fontSize: 10,
+                                  padding: '2px 6px',
+                                  borderRadius: 'var(--radius-pill)',
+                                  color: b.color,
+                                  background: b.bg,
+                                  border: `1px solid ${b.border}`,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  cursor: busyRecheck ? 'default' : 'pointer',
+                                }}
+                              >
+                                <span>{slotById.get(d.agent_id)?.name ?? d.agent_id} · {b.label}</span>
+                                <RefreshCw size={9} className={busyRecheck ? 'uc-spin' : undefined} />
+                              </button>
+                            ) : (
                               <span
                                 key={`${d.agent_id}-${d.delivery_id}`}
                                 className="mono"
@@ -2142,7 +2192,7 @@ export function OfficePage({
                               : '1px solid var(--border-bubble)',
                           backdropFilter: 'blur(20px)',
                           boxShadow: highlighted
-                            ? '0 0 24px rgba(159, 202, 255, 0.25)'
+                            ? '0 0 24px color-mix(in srgb, var(--accent-blue) 28%, transparent)'
                             : 'var(--shadow-bubble)',
                           whiteSpace: 'pre-wrap',
                           overflowWrap: 'anywhere',
@@ -2819,7 +2869,7 @@ export function OfficePage({
                         borderRadius: 'var(--radius-control)',
                         background: 'var(--surface-subtle)',
                         border: slot.handoverInProgress
-                          ? '1px solid rgba(159,202,255,0.45)'
+                          ? '1px solid color-mix(in srgb, var(--accent-blue) 45%, transparent)'
                           : '1px solid var(--hairline)',
                         display: 'flex',
                         flexDirection: 'column',
@@ -2860,11 +2910,11 @@ export function OfficePage({
                               inset: 0,
                               display: 'grid',
                               placeItems: 'center',
-                              background: 'rgba(0,0,0,0.5)',
+                              background: 'var(--backdrop-scrim-soft)',
                               opacity: 0,
                             }}
                           >
-                            <Camera size={11} color="#fff" />
+                            <Camera size={11} color="var(--accent-white)" />
                           </span>
                         </button>
 
@@ -3173,9 +3223,10 @@ export function OfficePage({
       />
 
       {/* Register Workspace Modal */}
-      {addWsOpen && (
+      {addWsPresence.present && (
         <div
           className="backdrop-in"
+          data-closing={addWsPresence.closing || undefined}
           role="dialog"
           aria-modal="true"
           onClick={(e) => {
@@ -3214,18 +3265,44 @@ export function OfficePage({
                 fontSize: 12.5,
               }}
             />
-            <input
-              value={addWsPath}
-              onChange={(e) => setAddWsPath(e.target.value)}
-              placeholder="路径"
-              style={{
-                padding: '7px 10px',
-                borderRadius: 'var(--radius-control)',
-                background: 'var(--surface-input)',
-                border: '1px solid var(--border-glass)',
-                fontSize: 12.5,
-              }}
-            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <input
+                value={addWsPath}
+                onChange={(e) => setAddWsPath(e.target.value)}
+                placeholder="路径"
+                style={{
+                  flex: 1,
+                  minWidth: 0,
+                  padding: '7px 10px',
+                  borderRadius: 'var(--radius-control)',
+                  background: 'var(--surface-input)',
+                  border: '1px solid var(--border-glass)',
+                  fontSize: 12.5,
+                }}
+              />
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ flexShrink: 0, fontSize: 12, padding: '6px 9px' }}
+                onClick={async () => {
+                  try {
+                    const picked = await pickFolder('工作区目录');
+                    if (picked) {
+                      setAddWsPath(picked);
+                      if (!addWsName.trim()) {
+                        const leaf = picked.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '';
+                        if (leaf) setAddWsName(leaf);
+                      }
+                    }
+                  } catch {
+                    onNotify('选择目录失败');
+                  }
+                }}
+              >
+                <FolderOpen size={12} />
+                选目录
+              </button>
+            </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
               <button type="button" className="ghost-btn" onClick={() => setAddWsOpen(false)}>
                 取消
@@ -3455,13 +3532,16 @@ export function OfficePage({
             {pickerMode === 'ext_sync' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)' }}>
+                  <span id="uc-sw-garden-media" style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)' }}>
                     花园 ↔ 媒体
                   </span>
                   <button
                     type="button"
+                    className="toggle-switch"
                     role="switch"
                     aria-checked={gardenMediaSync}
+                    aria-labelledby="uc-sw-garden-media"
+                    data-checked={gardenMediaSync}
                     disabled={syncBusy}
                     onClick={async () => {
                       const id = pickerPresence.value!.agentId;
@@ -3471,19 +3551,7 @@ export function OfficePage({
                       setSyncBusy(false);
                       if (r.ok) setGardenMediaSync(next);
                     }}
-                    style={{
-                      padding: '3px 10px',
-                      borderRadius: 'var(--radius-pill)',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      border: '1px solid var(--hairline)',
-                      background: gardenMediaSync ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
-                      color: gardenMediaSync ? 'var(--accent-blue)' : 'var(--text-muted)',
-                      cursor: syncBusy ? 'default' : 'pointer',
-                    }}
-                  >
-                    {gardenMediaSync ? '同步开' : '独立'}
-                  </button>
+                  />
                 </div>
                 {!gardenMediaSync && (
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
@@ -3643,7 +3711,9 @@ export function OfficePage({
                                   gap: 8,
                                   padding: '6px 9px',
                                   borderRadius: 'var(--radius-control)',
-                                  background: isBound ? 'rgba(52,211,153,0.08)' : undefined,
+                                  background: isBound
+                                    ? 'color-mix(in srgb, var(--accent-green) 10%, transparent)'
+                                    : undefined,
                                   textAlign: 'left',
                                 }}
                               >

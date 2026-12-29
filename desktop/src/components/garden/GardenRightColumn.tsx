@@ -25,6 +25,7 @@ import type {
 import type { OfficeMember } from '../../api/types';
 import { usePresence } from '../../hooks/usePresence';
 import { SidebarMemberList } from '../SidebarMemberList';
+import { UcGlassSelect } from '../UcGlassSelect';
 import { copyText } from '../../utils/clipboard';
 
 interface GardenRightColumnProps {
@@ -507,21 +508,20 @@ export function GardenRightColumn({
                                   </button>
                                 </div>
 
-                                <select
-                                  className="vg-select"
+                                <UcGlassSelect
+                                  ariaLabel="音色"
+                                  disabled={filteredVoices.length === 0}
                                   value={voiceDraft.voiceId}
-                                  onChange={(e) => setVoiceDraft((d) => ({ ...d, voiceId: e.target.value }))}
-                                >
-                                  {filteredVoices.length === 0 ? (
-                                    <option value="">无可用音色文件</option>
-                                  ) : (
-                                    filteredVoices.map((v) => (
-                                      <option key={`${v.mode}:${v.voiceId}`} value={v.voiceId}>
-                                        {v.voiceId}
-                                      </option>
-                                    ))
-                                  )}
-                                </select>
+                                  options={
+                                    filteredVoices.length === 0
+                                      ? [{ value: '', label: '无可用音色文件' }]
+                                      : filteredVoices.map((v) => ({
+                                          value: v.voiceId,
+                                          label: v.voiceId,
+                                        }))
+                                  }
+                                  onChange={(v) => setVoiceDraft((d) => ({ ...d, voiceId: v }))}
+                                />
 
                                 {resolvedVoice?.fellBack && (
                                   <div style={{ fontSize: 11, color: 'var(--accent-amber)' }}>

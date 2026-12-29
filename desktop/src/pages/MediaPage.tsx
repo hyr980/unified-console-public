@@ -65,7 +65,7 @@ import { SidebarMemberList } from '../components/SidebarMemberList';
 import { MediaBrowser, check, type Platform } from '../components/MediaBrowser';
 import { MediaListenPanel } from '../components/MediaListenPanel';
 import { Studio } from '../components/MediaStudio';
-import { Policy, Fields, OriginNote, useDraft } from '../components/MediaWorkspace';
+import { Policy, Fields, OriginNote, Toggle, useDraft } from '../components/MediaWorkspace';
 import './media.css';
 
 const platforms = ['bili', 'douyin'] as const;
@@ -710,10 +710,15 @@ export function MediaPage({
               )}
               {(tab === 2 || tab === 3) && (
                 <div className="mw-inbox-body"><div className="mw-line">
-                  <label><input type="checkbox" checked={osNotice} onChange={e=>{
-                    localStorage.setItem('uc.media.windows-notice', e.target.checked?'1':'0');
-                    setOsNotice(e.target.checked);
-                  }} /> Windows 通知（隐藏正文）</label>
+                  <Toggle
+                    label="Windows 通知（隐藏正文）"
+                    value={osNotice}
+                    set={(next) => {
+                      localStorage.setItem('uc.media.windows-notice', next ? '1' : '0');
+                      setOsNotice(next);
+                    }}
+                  />
+                  <span className="mw-grow" />
                   <button disabled={!unread.length} onClick={()=>{
                     const latest=Math.max(...unread.map(t=>t.updatedMs));
                     localStorage.setItem(readKey,String(latest));

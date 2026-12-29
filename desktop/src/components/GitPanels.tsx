@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Check, X } from 'lucide-react';
 import {
   abortGitMerge,
   checkoutGitBranch,
@@ -771,12 +771,32 @@ export function UncommittedDrawer({
                       padding: '6px 10px',
                     }}
                   >
-                    <input
-                      type="checkbox"
-                      checked={checked.has(f.path)}
-                      onChange={() => toggle(f.path)}
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked.has(f.path)}
                       aria-label={`勾选 ${f.path}`}
-                    />
+                      onClick={() => toggle(f.path)}
+                      style={{
+                        width: 16,
+                        height: 16,
+                        flexShrink: 0,
+                        borderRadius: 5,
+                        padding: 0,
+                        display: 'grid',
+                        placeItems: 'center',
+                        cursor: 'pointer',
+                        border: checked.has(f.path)
+                          ? '1px solid var(--accent-blue)'
+                          : '1px solid var(--border-strong)',
+                        background: checked.has(f.path)
+                          ? 'var(--accent-blue-soft)'
+                          : 'var(--surface-input)',
+                        color: 'var(--accent-blue)',
+                      }}
+                    >
+                      {checked.has(f.path) && <Check size={11} strokeWidth={2.6} aria-hidden />}
+                    </button>
                     <button
                       type="button"
                       className="ghost-btn"

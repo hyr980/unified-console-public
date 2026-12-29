@@ -5102,6 +5102,19 @@ export async function fetchOfficeV2MessageDeliveries(
   );
 }
 
+export async function recheckOfficeV2Delivery(
+  deliveryId: string,
+): Promise<ProxyResponse<{ ok: boolean; changed?: boolean; delivery?: import('./types').OfficeV2Delivery }>> {
+  return requestBackend(
+    'office',
+    `/api/v2/deliveries/${encodeURIComponent(deliveryId)}/recheck`,
+    {
+      method: 'POST',
+      withInternalToken: true,
+    },
+  );
+}
+
 export async function fetchOfficeV2ArchiveMessages(
   query?: OfficeV2ArchiveMessagesQuery,
 ): Promise<ProxyResponse<OfficeV2ArchiveMessagesResponse>> {
