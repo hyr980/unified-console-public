@@ -35,10 +35,12 @@ export function collectCodexWorkspaces(codexHome) {
   try {
     // 1. 读取 Codex 正式项目（前端侧栏的工作区列表）
     const projectMap = new Map() // project_id -> { id, name, path, position, updatedAt, sessions }
-    const rootMatchers = [] // { projectId, rootNorm }
+    const rootMatchers = [] // { projectId, rootNorm, legacy }
+    const legacyToProjectId = new Map() // legacy localProjectId -> sqlite project_id
+    const threadAssignments = new Map() // threadId -> sqlite project_id
     try {
       const projects = db.prepare(`
-        SELECT id, name, position, updated_at_ms FROM projects ORDER BY position ASC, updated_at_ms DESC
+        SELECT id, name, metadata, position, updated_at_ms FROM projects ORDER BY position ASC, updated_at_ms DESC
       `).all()
       const roots = db.prepare(`
         SELECT project_id, path, position FROM project_roots ORDER BY position ASC
@@ -49,10 +51,8 @@ export function collectCodexWorkspaces(codexHome) {
         const p = normalizeCwd(r.path)
         if (!pid || !p) continue
         if (!rootByProj.has(pid)) rootByProj.set(pid, p)
-        rootMatchers.push({ projectId: pid, rootNorm: normKey(p) })
+        rootMatchers.push({ projectId: pid, rootNorm: normKey(p), legacy: false })
       }
-      // 长路径优先匹配，避免父目录抢走子项目
-      rootMatchers.sort((a, b) => b.rootNorm.length - a.rootNorm.length)
       for (const p of projects) {
         const pid = String(p.id || '')
         const rootPath = rootByProj.get(pid) || ''
@@ -65,7 +65,60 @@ export function collectCodexWorkspaces(codexHome) {
           updatedAt: Number(p.updated_at_ms) || 0,
           sessions: [],
         })
+        try {
+          const meta = p.metadata ? JSON.parse(String(p.metadata)) : null
+          const localPid = String(meta?.['codex.localProjectId'] || '').trim()
+          if (localPid) legacyToProjectId.set(localPid, pid)
+        } catch { /* ignore */ }
       }
+
+      // 补充读取 .codex-global-state.json 里的手动归属与项目改根前的旧 rootPaths（对齐 Codex Desktop 侧栏）
+      try {
+        const gsPath = path.join(codexHome, '.codex-global-state.json')
+        if (fs.existsSync(gsPath)) {
+          const gs = JSON.parse(fs.readFileSync(gsPath, 'utf8'))
+          const byHost = gs?.['app-server-project-id-by-legacy-project-id-by-host']
+          if (byHost && typeof byHost === 'object') {
+            for (const mapObj of Object.values(byHost)) {
+              if (!mapObj || typeof mapObj !== 'object') continue
+              for (const [legacyId, sqlitePid] of Object.entries(mapObj)) {
+                if (projectMap.has(String(sqlitePid))) {
+                  legacyToProjectId.set(String(legacyId), String(sqlitePid))
+                }
+              }
+            }
+          }
+          const localProjects = gs?.['local-projects']
+          if (localProjects && typeof localProjects === 'object') {
+            for (const [legacyId, lp] of Object.entries(localProjects)) {
+              const sqlitePid = legacyToProjectId.get(String(legacyId))
+              if (!sqlitePid || !projectMap.has(sqlitePid)) continue
+              const lpRoots = Array.isArray(lp?.rootPaths) ? lp.rootPaths : []
+              for (const rawRoot of lpRoots) {
+                const rn = normKey(rawRoot)
+                if (!rn) continue
+                if (!rootMatchers.some((m) => m.rootNorm === rn)) {
+                  rootMatchers.push({ projectId: sqlitePid, rootNorm: rn, legacy: true })
+                }
+              }
+            }
+          }
+          const assignments = gs?.['thread-project-assignments']
+          if (assignments && typeof assignments === 'object') {
+            for (const [tid, info] of Object.entries(assignments)) {
+              const rawPid = String(info?.projectId || '').trim()
+              if (!rawPid) continue
+              const resolved = projectMap.has(rawPid) ? rawPid : legacyToProjectId.get(rawPid)
+              if (resolved && projectMap.has(resolved)) {
+                threadAssignments.set(String(tid), resolved)
+              }
+            }
+          }
+        }
+      } catch { /* ignore */ }
+
+      // 当前 project_roots 优先于旧 rootPaths，同类内长路径优先，避免父目录抢走子项目
+      rootMatchers.sort((a, b) => Number(a.legacy) - Number(b.legacy) || b.rootNorm.length - a.rootNorm.length)
     } catch { /* 老版本无 projects 表时降级按 cwd 分组 */ }
 
     // 2. 读取所有未归档、非子线程的真实会话
@@ -96,7 +149,9 @@ export function collectCodexWorkspaces(codexHome) {
       const sessionObj = { sessionId: sid, title, createdAt, updatedAt }
 
       if (projectMap.size > 0) {
-        let targetProj = r.project_id ? projectMap.get(String(r.project_id)) : null
+        const assignedPid = threadAssignments.get(sid)
+        let targetProj = (r.project_id ? projectMap.get(String(r.project_id)) : null)
+          || (assignedPid ? projectMap.get(assignedPid) : null)
         if (!targetProj && cwdNorm) {
           const hit = rootMatchers.find((m) => cwdNorm === m.rootNorm || cwdNorm.startsWith(m.rootNorm + '/'))
           if (hit) targetProj = projectMap.get(hit.projectId) || null
