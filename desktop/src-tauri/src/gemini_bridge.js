@@ -7,22 +7,50 @@
   const visible = el => !!el && (el.getClientRects().length > 0) &&
     getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
   const all = (s, root=document) => Array.from(root.querySelectorAll(s));
-  const confirmationCards = () => all('section[data-test-id="confirmation-action-card"]').filter(visible);
-  // The displayed connector / action are observational data, never permission.
-  // Only native-owner configuration authorizes an exact, restricted read-only pair.
+  const cardSelector = 'section[data-test-id="confirmation-action-card"]';
+  const decisionId = /^confirmation-(?:primary|secondary)-button-\d+$/;
   const clean = s => String(s ?? '').trim();
+  const enabledButton = b => !!b && b.isConnected && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && !b.closest('[inert]') && visible(b);
+  const rowsFor = card => all('[data-test-id="confirmation-buttons-row"]', card).filter(visible);
+  const decisionButtons = card => {
+    const rows = rowsFor(card);
+    if (rows.length !== 1) return [];
+    return all('button[type="button"]', rows[0]).filter(b=>visible(b) && decisionId.test(clean(b.getAttribute('data-test-id'))));
+  };
+  // Answered cards can remain visible forever; only unanswered or structurally
+  // uncertain cards block the composer. Disclosure and copy buttons are not decisions.
+  const confirmationCards = () => all(cardSelector).filter(visible).filter(card=>{
+    const buttons = decisionButtons(card);
+    return buttons.length === 0 || buttons.some(enabledButton);
+  });
+  const bounded = (str, max) => str.length <= max ? str : '';
   const snapshot = card => {
-    const titles = all('h3[tabindex="-1"]', card).filter(e => e.closest('section[data-test-id="confirmation-action-card"]') === card && visible(e));
+    const titles = all('h3[tabindex="-1"]', card).filter(e => e.closest(cardSelector) === card && visible(e));
     const disclosures = all('div[role="button"][data-test-id="confirmation-body-disclosure"]', card).filter(visible);
     const summaries = disclosures.length === 1 ? all('p > strong', disclosures[0]).filter(visible) : [];
-    const rows = all('[data-test-id="confirmation-buttons-row"]', card).filter(visible);
+    const rows = rowsFor(card);
     const buttons = rows.length === 1 ? all('button[type="button"]', rows[0]).filter(visible) : [];
-    // Never truncate a string and then use the truncated value as authorization.
-    const bounded = (str, max) => str.length <= max ? str : '';
     const connector = titles.length === 1 ? bounded(clean(titles[0].textContent), 120) : '';
     const summary = summaries.length === 1 ? bounded(clean(summaries[0].textContent), 160) : '';
-    const descriptors = buttons.map(b => ({id: bounded(clean(b.getAttribute('data-test-id')), 80), text: bounded(clean(b.textContent), 80)}));
-    return {connector, summary, buttons: descriptors.length <= 8 ? descriptors : []};
+    const descriptors = buttons.map(b => ({id: bounded(clean(b.getAttribute('data-test-id')), 80), text: bounded(clean(b.textContent), 80), enabled: enabledButton(b)}));
+    return {connector, summary, style:bounded(clean(card.getAttribute('data-card-style')), 80), buttons: descriptors.length <= 8 ? descriptors : []};
+  };
+  // Only explicit single-use consent and the observed two-button permission
+  // shape count. Index alone is never authorization; permanent grants are excluded.
+  const targetIdFor = card => {
+    const b = card.buttons;
+    if (!b.length || b.length > 8 || new Set(b.map(x=>x.id)).size !== b.length || b.some(x=>!decisionId.test(x.id) || !x.text)) return '';
+    const reject = b.filter(x=>['不允许',"Don't allow",'Deny'].includes(x.text));
+    if(reject.length !== 1 || !reject[0].enabled) return '';
+    const once = b.filter(x=>x.enabled && ['允许一次','Allow once'].includes(x.text));
+    if (once.length === 1 && once[0].id.startsWith('confirmation-secondary-button-')) return once[0].id;
+    // A plain Allow primary is accepted only in the exact two-button permission
+    // card shape; never use a primary ID as a generic fallback on richer cards.
+    if (card.style === 'permission' && b.length === 2 && reject[0].id === 'confirmation-secondary-button-0') {
+      const allow=b.filter(x=>x.enabled && x.id==='confirmation-primary-button-0' && ['允许','Allow'].includes(x.text));
+      if(allow.length===1) return allow[0].id;
+    }
+    return '';
   };
   if (req.op === 'observe_confirmation' || req.op === 'allow_confirmation') {
     if (location.href !== 'https://gemini.google.com/agent') return {state:'unavailable'};
@@ -31,25 +59,14 @@
     if (cards.length !== 1) return {state:'ambiguous'};
     const card = cards[0], observed = snapshot(card);
     if (req.op === 'observe_confirmation') return {state:'observed', card:observed};
-    // Re-read immediately before click. Any DOM drift, duplicate or unknown
-    // button is a hard stop, including a primary button disguised with safe text.
     const expected = req.expected;
-    const safeActions = ['查询状态','获取状态','查看状态','读取状态','查询工具列表','列出工具','Get status','Read status','Check status','List tools'];
-    if (!expected || !observed.connector || !safeActions.includes(observed.summary) ||
-        observed.connector !== expected.connector || observed.summary !== expected.summary ||
-        JSON.stringify(observed.buttons) !== JSON.stringify(expected.buttons)) return {state:'blocked'};
-    const targetId = 'confirmation-secondary-button-1';
-    const rows = all('[data-test-id="confirmation-buttons-row"]', card).filter(visible);
-    if (rows.length !== 1) return {state:'blocked'};
-    const buttons = all('button[type="button"]', rows[0]).filter(visible);
-    const targets = buttons.filter(b => b.getAttribute('data-test-id') === targetId);
-    if (targets.length !== 1) return {state:'blocked'};
-    const target = targets[0];
-    if (!target.isConnected || target.disabled || target.getAttribute('aria-disabled') === 'true' ||
-        target.closest('[inert]') || !visible(target) ||
-        !['允许一次','Allow once'].includes(clean(target.textContent)) ||
-        target.getAttribute('data-test-id') === 'confirmation-primary-button-0') return {state:'blocked'};
-    target.click();
+    // Never guess if card or button shape changed between observation and action.
+    if (!expected || observed.connector!==expected.connector || observed.summary!==expected.summary || observed.style!==expected.style || !Array.isArray(expected.buttons) || observed.buttons.length!==expected.buttons.length || observed.buttons.some((b,i)=>b.id!==expected.buttons[i]?.id || b.text!==expected.buttons[i]?.text || b.enabled!==expected.buttons[i]?.enabled)) return {state:'blocked'};
+    const id=targetIdFor(observed);
+    if(!id) return {state:'blocked'};
+    const targets=decisionButtons(card).filter(b=>b.getAttribute('data-test-id')===id);
+    if(targets.length!==1 || !enabledButton(targets[0]) || targets[0].getAttribute('aria-haspopup') || targets[0].getAttribute('aria-expanded')) return {state:'blocked'};
+    targets[0].click();
     return {state:'clicked'};
   }
   const editables = all('rich-textarea [contenteditable="true"], [contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]')

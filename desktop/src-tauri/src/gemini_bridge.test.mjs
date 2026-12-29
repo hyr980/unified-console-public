@@ -20,7 +20,7 @@ function element(text='', attrs={}) {
 function fixture({connector='Unified Console', action='查询状态', once='允许一次', buttonId='confirmation-secondary-button-1'}={}) {
   const document=element();
   document.readyState='complete';
-  const card=element();
+  const card=element('',{'data-card-style':'permission'});
   const title=element(connector);
   title.closest=s=>s===rootSelector ? card : null;
   const summary=element(action);
@@ -42,53 +42,39 @@ function fixture({connector='Unified Console', action='查询状态', once='允�
   return {run,document,location,card,title,summary,row,button,always,reject};
 }
 
-test('observes exact card, never clicks while observing; only exact once target clicks',()=>{
-  const f=fixture();
+test('observes without clicking; only exact once target, independent of action text',()=>{
+  const f=fixture({connector:'Synthetic connector',action:'Synthetic write'});
   const result=f.run('observe_confirmation');
-  assert.equal(result.state,'observed');
-  assert.equal(result.card.connector,'Unified Console');
-  assert.equal(result.card.summary,'查询状态');
-  assert.equal(f.button.clicks,0);
+  assert.equal(result.state,'observed'); assert.equal(f.button.clicks,0);
   assert.equal(f.run('allow_confirmation',{expected:result.card}).state,'clicked');
-  assert.equal(f.button.clicks,1);
-  assert.equal(f.always.clicks,0);
-  assert.equal(f.reject.clicks,0);
+  assert.equal(f.button.clicks,1); assert.equal(f.always.clicks,0); assert.equal(f.reject.clicks,0);
+  const g=fixture({connector:'',action:'',buttonId:'confirmation-secondary-button-2'});
+  assert.equal(g.run('allow_confirmation',{expected:g.run('observe_confirmation').card}).state,'clicked');
 });
-test('Google Tasks delete cannot be approved even with matching observed card',()=>{
-  const f=fixture({connector:'Google Tasks',action:'删除任务'});
-  const result=f.run('observe_confirmation');
-  assert.equal(result.state,'observed');
-  assert.equal(f.run('allow_confirmation',{expected:result.card}).state,'blocked');
-  assert.equal(f.button.clicks,0);
-});
-test('never accepts permanent or disguised primary button, unknown card identity, or DOM drift',()=>{
-  for (const args of [{once:'始终允许'},{buttonId:'confirmation-primary-button-0'},{connector:''},{action:''}]){
-    const f=fixture(args);
-    assert.equal(f.run('allow_confirmation',{expected:f.run('observe_confirmation').card}).state,'blocked');
-    assert.equal(f.button.clicks,0);
-  }
-  const f=fixture();
-  const expected=f.run('observe_confirmation').card;
-  f.title.textContent='Other';
-  assert.equal(f.run('allow_confirmation',{expected}).state,'blocked');
-  assert.equal(f.button.clicks,0);
-});
-test('reject duplicate, disabled, and ambiguous targets',()=>{
-  const f=fixture();
-  f.row.queries.get('button[type="button"]').push(f.button);
-  assert.equal(f.run('allow_confirmation',{expected:f.run('observe_confirmation').card}).state,'blocked');
-  const g=fixture(); g.button.disabled=true;
+test('plain Allow only in exact two-button permission shape; not permanent',()=>{
+  const f=fixture({once:'Allow',buttonId:'confirmation-primary-button-0'});
+  f.row.queries.set('button[type="button"]',[f.reject,f.button]);
+  assert.equal(f.run('allow_confirmation',{expected:f.run('observe_confirmation').card}).state,'clicked');
+  const g=fixture({once:'Allow',buttonId:'confirmation-primary-button-0'});
   assert.equal(g.run('allow_confirmation',{expected:g.run('observe_confirmation').card}).state,'blocked');
-  const h=fixture(); h.document.queries.get(rootSelector).push(h.card);
-  assert.equal(h.run('observe_confirmation').state,'ambiguous');
-  assert.equal(h.run('allow_confirmation',{expected:{}}).state,'ambiguous');
+  const h=fixture({once:'始终允许'});
+  assert.equal(h.run('allow_confirmation',{expected:h.run('observe_confirmation').card}).state,'blocked');
+  assert.equal(h.always.clicks,0); assert.equal(h.button.clicks,0);
 });
-test('exact web origin and path only; visible approval means busy even without editor',()=>{
-  const f=fixture(); const expected=f.run('observe_confirmation').card;
-  assert.equal(f.run('probe').state,'busy');
-  f.location.hash='#changed';
-  assert.equal(f.run('allow_confirmation',{expected}).state,'unavailable');
-  f.location.href='https://example.com/agent';
-  assert.equal(f.run('observe_confirmation').state,'unavailable');
-  assert.equal(f.button.clicks,0);
+test('never accepts unknown primary, multiple active cards, duplicate or disabled target, DOM drift',()=>{
+  const f=fixture({buttonId:'confirmation-primary-button-1'});assert.equal(f.run('allow_confirmation',{expected:f.run('observe_confirmation').card}).state,'blocked');
+  const g=fixture();g.row.queries.get('button[type="button"]').push(g.button);assert.equal(g.run('allow_confirmation',{expected:g.run('observe_confirmation').card}).state,'blocked');
+  const h=fixture();h.button.disabled=true;assert.equal(h.run('allow_confirmation',{expected:h.run('observe_confirmation').card}).state,'blocked');
+  const i=fixture();i.document.queries.get(rootSelector).push(i.card);assert.equal(i.run('observe_confirmation').state,'ambiguous');
+  const j=fixture();const exp=j.run('observe_confirmation').card;j.title.textContent='Drift';assert.equal(j.run('allow_confirmation',{expected:exp}).state,'blocked');
+});
+test('visible answered cards with disabled decision buttons do not block wake, disclosure remains enabled',()=>{
+  const f=fixture();assert.equal(f.run('probe').state,'busy');
+  for(const b of [f.reject,f.button,f.always]) b.disabled=true;
+  assert.equal(f.run('observe_confirmation').state,'none'); assert.equal(f.run('probe').state,'unavailable');
+  const g=fixture();g.card.queries.delete('[data-test-id="confirmation-buttons-row"]');assert.equal(g.run('probe').state,'busy');
+});
+test('exact origin and path only',()=>{
+  const f=fixture();const expected=f.run('observe_confirmation').card;f.location.hash='#changed';assert.equal(f.run('allow_confirmation',{expected}).state,'unavailable');
+  f.location.href='https://example.com/agent';assert.equal(f.run('observe_confirmation').state,'unavailable');assert.equal(f.button.clicks,0);
 });

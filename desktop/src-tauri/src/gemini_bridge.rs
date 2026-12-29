@@ -56,52 +56,43 @@ pub async fn gemini_wake_mode_set(state:tauri::State<'_,crate::BackendState>,web
 static CONFIRM_POLICY_LOCK:Mutex<()>=Mutex::new(());
 const CONFIRM_COOLDOWN:Duration=Duration::from_millis(1500);
 const CONFIRM_AUDIT_LIMIT:usize=200;
-const SAFE_CONFIRM_ACTIONS:&[&str]=&[
-    "查询状态","获取状态","查看状态","读取状态","查询工具列表","列出工具",
-    "Get status","Read status","Check status","List tools",
-];
 #[derive(Clone,Debug,Default,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfirmPolicy {
-    enabled:bool,
-    allowlist:Vec<ConfirmPair>,
-}
+struct ConfirmPolicy { enabled:bool }
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfirmPair {connector:String,summary:String}
+struct ConfirmButton {id:String,text:String,enabled:bool}
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfirmButton {id:String,text:String}
-#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmCard {connector:String,summary:String,buttons:Vec<ConfirmButton>}
-
-fn bounded_exact(s:&str,max:usize)->bool {
-    !s.is_empty() && s.chars().count()<=max && s.trim()==s &&
-    !s.chars().any(|c|c.is_control() || matches!(c,'*'|'?'|'\u{200b}'|'\u{202e}'|'\u{2066}'|'\u{2067}'|'\u{2068}'|'\u{2069}'))
-}
-fn valid_confirm_policy(policy:&ConfirmPolicy)->bool {
-    policy.allowlist.len()<=32 && (!policy.enabled || !policy.allowlist.is_empty()) &&
-    policy.allowlist.iter().enumerate().all(|(i,p)| bounded_exact(&p.connector,120) &&
-        SAFE_CONFIRM_ACTIONS.contains(&p.summary.as_str()) &&
-        !policy.allowlist[..i].contains(p))
-}
+struct ConfirmCard {connector:String,summary:String,style:String,buttons:Vec<ConfirmButton>}
 fn policy_path(root:&Path)->PathBuf{root.join("desktop").join("gemini-auto-allow.json")}
 fn confirm_audit_path(root:&Path)->PathBuf{root.join("desktop").join("gemini-auto-allow-audit.json")}
 fn read_confirm_policy(root:&Path)->ConfirmPolicy {
-    std::fs::read(policy_path(root)).ok().filter(|b|b.len()<=32*1024)
+    // Old whitelist schema must not silently migrate an enabled policy into
+    // the wider single-switch policy. Explicitly toggle the new switch first.
+    std::fs::read(policy_path(root)).ok().filter(|b|b.len()<=1024)
         .and_then(|b|serde_json::from_slice::<ConfirmPolicy>(&b).ok())
-        .filter(valid_confirm_policy).unwrap_or_default()
+        .unwrap_or_default()
 }
-fn allow_card(policy:&ConfirmPolicy,card:&ConfirmCard)->bool {
-    valid_confirm_policy(policy) && policy.enabled && bounded_exact(&card.connector,120) &&
-    SAFE_CONFIRM_ACTIONS.contains(&card.summary.as_str()) &&
-    policy.allowlist.iter().any(|p| p.connector==card.connector && p.summary==card.summary) &&
-    card.buttons.len()<=8 &&
-    card.buttons.iter().filter(|b| b.id=="confirmation-secondary-button-1").count()==1 &&
-    card.buttons.iter().any(|b| b.id=="confirmation-secondary-button-1" &&
-        matches!(b.text.as_str(),"允许一次"|"Allow once"))
+fn decision_id(id:&str)->bool {
+    let suffix=id.strip_prefix("confirmation-secondary-button-").or_else(||id.strip_prefix("confirmation-primary-button-"));
+    suffix.is_some_and(|v|!v.is_empty() && v.bytes().all(|c|c.is_ascii_digit()))
 }
+fn target_id(card:&ConfirmCard)->Option<&str> {
+    let buttons=&card.buttons;
+    if buttons.is_empty() || buttons.len()>8 || buttons.iter().enumerate().any(|(i,b)|
+        !decision_id(&b.id)||b.text.is_empty()||buttons[..i].iter().any(|prev|prev.id==b.id)) {return None;}
+    let reject:Vec<_>=buttons.iter().filter(|b|matches!(b.text.as_str(),"不允许"|"Don't allow"|"Deny")).collect();
+    if reject.len()!=1 || !reject[0].enabled{return None;}
+    let once:Vec<_>=buttons.iter().filter(|b|b.enabled && matches!(b.text.as_str(),"允许一次"|"Allow once")).collect();
+    if once.len()==1 && once[0].id.starts_with("confirmation-secondary-button-"){return Some(&once[0].id);}
+    if card.style=="permission" && buttons.len()==2 && reject[0].id=="confirmation-secondary-button-0" {
+        let allow:Vec<_>=buttons.iter().filter(|b|b.enabled && b.id=="confirmation-primary-button-0" && matches!(b.text.as_str(),"允许"|"Allow")).collect();
+        if allow.len()==1{return Some(&allow[0].id);}
+    }
+    None
+}
+fn allow_card(policy:&ConfirmPolicy,card:&ConfirmCard)->bool {policy.enabled && target_id(card).is_some()}
 fn write_confirm_audit(root:&Path,card:&ConfirmCard,outcome:&str)->Result<(),String>{
     // Bounded card metadata only: no page bodies, credentials, arguments or image bytes.
     let path=confirm_audit_path(root);
@@ -112,7 +103,7 @@ fn write_confirm_audit(root:&Path,card:&ConfirmCard,outcome:&str)->Result<(),Str
         Err(_)=>return Err("confirmation audit unavailable".into()),
     };
     let ts=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-    history.push(json!({"ts":ts,"connector":card.connector,"summary":card.summary,"buttons":card.buttons,"outcome":outcome}));
+    history.push(json!({"ts":ts,"connector":card.connector,"summary":card.summary,"style":card.style,"buttons":card.buttons,"outcome":outcome}));
     if history.len()>CONFIRM_AUDIT_LIMIT {history.drain(..history.len()-CONFIRM_AUDIT_LIMIT);}
     crate::write_text_atomic(&path,&serde_json::to_string(&history).map_err(|_|"invalid audit")?)
 }
@@ -124,14 +115,13 @@ pub fn gemini_auto_allow_get(state:tauri::State<'_,crate::BackendState>,webview:
     if !trusted_policy_shell(&webview){return Err("untrusted shell".into());}
     let root=PathBuf::from(&state.config.lock().map_err(|_|"config unavailable")?.data_root);
     let _guard=CONFIRM_POLICY_LOCK.try_lock().map_err(|_|"confirmation policy unavailable")?;
-    Ok(json!({"policy":read_confirm_policy(&root),"safeActions":SAFE_CONFIRM_ACTIONS}))
+    Ok(json!({"policy":read_confirm_policy(&root)}))
 }
 #[tauri::command]
 pub async fn gemini_auto_allow_set(state:tauri::State<'_,crate::BackendState>,webview:tauri::Webview,policy:Value)->Result<Value,String>{
     if !trusted_policy_shell(&webview){return Err("untrusted shell".into());}
     let root=PathBuf::from(&state.config.lock().map_err(|_|"config unavailable")?.data_root);
     let policy:ConfirmPolicy=serde_json::from_value(policy).map_err(|_|"invalid confirmation policy")?;
-    if !valid_confirm_policy(&policy){return Err("only exact read-only connector/action pairs are permitted".into());}
     // Serialize native policy edits with the final re-read and one-shot action.
     let _guard=CONFIRM_POLICY_LOCK.try_lock().map_err(|_|"confirmation policy unavailable")?;
     crate::write_text_atomic(&policy_path(&root),&serde_json::to_string_pretty(&policy).map_err(|_|"invalid policy")?)?;
@@ -167,12 +157,13 @@ fn monitor_confirmations(app:AppHandle,root:PathBuf){
             if observed.get("state").and_then(Value::as_str)==Some("none"){gate.observe_none();continue;}
             if observed.get("state").and_then(Value::as_str)!=Some("observed"){continue;}
             let Ok(card)=serde_json::from_value::<ConfirmCard>(observed.get("card").cloned().unwrap_or(Value::Null)) else{continue};
-            if card.connector.chars().count()>120 || card.summary.chars().count()>160 ||
+            if card.connector.chars().count()>120 || card.summary.chars().count()>160 || card.style.chars().count()>80 ||
                 card.buttons.len()>8 || card.buttons.iter().any(|b|b.id.chars().count()>80 || b.text.chars().count()>80){continue;}
-            if !gate.observe_new(inst,&card){continue;}
+            let newly_seen=gate.observe_new(inst,&card);
             let Ok(_guard)=CONFIRM_POLICY_LOCK.lock() else{continue};
-            // Always record before any consideration of a click, even disabled.
-            if write_confirm_audit(&root,&card,"observed").is_err(){continue;}
+            // Record first, even while disabled. Enabling with a still-pending
+            // card is allowed; a previous attempted click is never retried.
+            if newly_seen && write_confirm_audit(&root,&card,"observed").is_err(){gate.seen=None;continue;}
             if !allow_card(&read_confirm_policy(&root),&card) || instance(&app)!=Some(inst) ||
                 !gate.may_attempt(inst,Instant::now()){continue;}
             if write_confirm_audit(&root,&card,"attempted").is_err(){continue;}
@@ -346,49 +337,39 @@ pub fn start(app:AppHandle,root:PathBuf){
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
-    fn pair(connector:&str,summary:&str)->ConfirmPair{ConfirmPair{connector:connector.into(),summary:summary.into()}}
+    fn button(id:&str,text:&str)->ConfirmButton{ConfirmButton{id:id.into(),text:text.into(),enabled:true}}
     fn card(connector:&str,summary:&str,id:&str,text:&str)->ConfirmCard{
-        ConfirmCard{connector:connector.into(),summary:summary.into(),buttons:vec![ConfirmButton{id:id.into(),text:text.into()}]}
+        ConfirmCard{connector:connector.into(),summary:summary.into(),style:"permission".into(),buttons:vec![
+            button("confirmation-secondary-button-0","不允许"),button(id,text),button("confirmation-primary-button-0","始终允许")]}
     }
     #[test]
-    fn exact_read_only_allowlist_fails_closed(){
-        let c=card("Unified Console","查询状态","confirmation-secondary-button-1","允许一次");
-        let mut p=ConfirmPolicy{enabled:false,allowlist:vec![pair("Unified Console","查询状态")]};
-        assert!(!allow_card(&p,&c));p.enabled=true;assert!(allow_card(&p,&c));
-        for blocked in [
-            card("Google Tasks","删除任务","confirmation-secondary-button-1","允许一次"),
-            card("Other","查询状态","confirmation-secondary-button-1","允许一次"),
-            card("Unified Console","查询状态","confirmation-primary-button-0","允许一次"),
-            card("Unified Console","查询状态","confirmation-secondary-button-1","始终允许"),
-            card("","查询状态","confirmation-secondary-button-1","允许一次"),
-        ]{assert!(!allow_card(&p,&blocked));}
-        let mut duplicate=c.clone();duplicate.buttons.push(duplicate.buttons[0].clone());assert!(!allow_card(&p,&duplicate));
-        p.allowlist=vec![pair("Google Tasks","删除任务")];assert!(!valid_confirm_policy(&p));
-        p.allowlist=vec![pair("*","查询状态")];assert!(!valid_confirm_policy(&p));
+    fn single_switch_targets_explicit_consent_not_permanent(){
+        let c=card("Synthetic connector","Synthetic write","confirmation-secondary-button-1","允许一次");
+        let mut p=ConfirmPolicy{enabled:false};assert!(!allow_card(&p,&c));p.enabled=true;assert!(allow_card(&p,&c));
+        let d=card("","","confirmation-secondary-button-2","Allow once");assert!(allow_card(&p,&d));
+        for blocked in [card("A","B","confirmation-secondary-button-1","始终允许"),card("A","B","confirmation-primary-button-1","允许一次"),card("A","B","fake-id","允许一次")]{assert!(!allow_card(&p,&blocked));}
+        let mut duplicate=c.clone();duplicate.buttons.push(duplicate.buttons[1].clone());assert!(!allow_card(&p,&duplicate));
+        let mut disabled=c.clone(); for b in &mut disabled.buttons{b.enabled=false;} assert!(!allow_card(&p,&disabled));
+        let mut two=c.clone();two.buttons=vec![button("confirmation-secondary-button-0","Don't allow"),button("confirmation-primary-button-0","Allow")];assert!(allow_card(&p,&two));two.style="draftApproval".into();assert!(!allow_card(&p,&two));
+        two.style="permission".into();two.buttons[1].text="Always allow".into();assert!(!allow_card(&p,&two));
     }
     #[test]
     fn dedup_and_cooldown_do_not_retry_unknown_or_drift(){
         let mut gate=ConfirmationGate::default();let now=Instant::now();
-        let c=card("Unified Console","查询状态","confirmation-secondary-button-1","允许一次");
+        let c=card("A","B","confirmation-secondary-button-1","允许一次");
         assert!(gate.observe_new(1,&c));assert!(gate.may_attempt(1,now));
-        gate.attempted(1,now);
-        assert!(!gate.observe_new(1,&c));
-        let mut changed=c.clone();changed.summary="读取状态".into();
-        assert!(gate.observe_new(1,&changed));
-        assert!(!gate.may_attempt(1,now+Duration::from_secs(10)));
-        gate.observe_none();assert!(gate.observe_new(1,&c));
-        assert!(!gate.may_attempt(1,now+Duration::from_millis(1499)));
-        assert!(gate.may_attempt(1,now+Duration::from_millis(1500)));
+        assert!(!gate.observe_new(1,&c));assert!(gate.may_attempt(1,now)); // user may enable after observation
+        gate.attempted(1,now);assert!(!gate.may_attempt(1,now));
+        let mut changed=c.clone();changed.summary="C".into();assert!(gate.observe_new(1,&changed));assert!(!gate.may_attempt(1,now+Duration::from_secs(10)));
+        gate.observe_none();assert!(gate.observe_new(1,&c));assert!(!gate.may_attempt(1,now+Duration::from_millis(1499)));assert!(gate.may_attempt(1,now+Duration::from_millis(1500)));
     }
     #[test]
-    fn corrupt_or_missing_policy_disabled_and_audit_bounded(){
-        let root=tempfile::tempdir().unwrap();
-        assert!(!read_confirm_policy(root.path()).enabled);
-        crate::write_text_atomic(&policy_path(root.path()),r#"{"enabled":true,"allowlist":[{"connector":"Google Tasks","summary":"删除任务"}]}"#).unwrap();
-        assert!(!read_confirm_policy(root.path()).enabled);
-        let c=card("Unified Console","查询状态","confirmation-secondary-button-1","允许一次");
+    fn missing_corrupt_or_old_policy_disabled_and_audit_bounded(){
+        let root=tempfile::tempdir().unwrap();assert!(!read_confirm_policy(root.path()).enabled);
+        crate::write_text_atomic(&policy_path(root.path()),r#"{"enabled":true,"allowlist":[{"connector":"A","summary":"B"}]}"#).unwrap();assert!(!read_confirm_policy(root.path()).enabled);
+        crate::write_text_atomic(&policy_path(root.path()),r#"{"enabled":true}"#).unwrap();assert!(read_confirm_policy(root.path()).enabled);
+        let c=card("A","B","confirmation-secondary-button-1","允许一次");
         for _ in 0..201 {write_confirm_audit(root.path(),&c,"observed").unwrap();}
-        let entries:Vec<Value>=serde_json::from_slice(&std::fs::read(confirm_audit_path(root.path())).unwrap()).unwrap();
-        assert_eq!(entries.len(),200);assert_eq!(entries[0]["outcome"],"observed");
+        let entries:Vec<Value>=serde_json::from_slice(&std::fs::read(confirm_audit_path(root.path())).unwrap()).unwrap();assert_eq!(entries.len(),200);assert_eq!(entries[0]["outcome"],"observed");
     }
 }
