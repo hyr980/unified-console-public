@@ -12,7 +12,7 @@
 use crate::garden::GardenCtx;
 use crate::tools::{
     extended_memory_tool_def, maint_profile_tools_list, visible_tools_with_garden,
-    CATALOG_CONSOLE_BRIEFS, CATALOG_MEMORY_BRIEFS, CATALOG_OFFICE_BRIEFS, GARDEN_PRESENCE,
+    CATALOG_CONSOLE_BRIEFS, CATALOG_MEMORY_BRIEFS, GARDEN_PRESENCE,
     GARDEN_READ, GARDEN_WRITE, PROTOCOL_VERSION, SERVER_VERSION,
 };
 use reqwest::Client;
@@ -121,19 +121,8 @@ pub const MEMORY_ALL_TOOLS: &[&str] = &[
     "feel",
 ];
 
-pub const OFFICE_DEFAULT_TOOLS: &[&str] = &[
-    "office_call",
-    "office_members",
-    "office_send",
-    "office_tools",
-];
-pub const OFFICE_ALL_TOOLS: &[&str] = &[
-    "office_call",
-    "office_members",
-    "office_send",
-    "office_tools",
-    "office_send_image",
-];
+pub const OFFICE_DEFAULT_TOOLS: &[&str] = &["office_call"];
+pub const OFFICE_ALL_TOOLS: &[&str] = &["office_call"];
 
 pub const MAINT_ALL_TOOLS: &[&str] = &[
     "maint_status",
@@ -591,11 +580,7 @@ fn tool_brief_summary(name: &str) -> &'static str {
         "episodic_draft" => "写入私有情景草稿",
         "memory_budget" => "查看或调整注入预算",
         "feel" => "上报成员情绪事件",
-        "office_call" => "办公室快捷操作（白名单）",
-        "office_members" => "列办公室成员与状态",
-        "office_send" => "发送办公室消息",
-        "office_tools" => "查办公室支持的工具",
-        "office_send_image" => "发送图片附件到办公室",
+        "office_call" => "办公室 v2 统一入口（白名单）",
         "maint_status" => "巡检维护队列与闸门",
         "maint_claim" => "领取维护任务租约",
         "maint_apply" => "提交维护整理结果",
@@ -626,7 +611,6 @@ fn is_high_risk_builtin_tool(name: &str) -> bool {
             | "console_remove_agent"
             | "transcript_search"
             | "transcript_context"
-            | "office_send_image"
             | "maint_claim"
             | "maint_apply"
             | "maint_category_register"
@@ -742,12 +726,11 @@ pub fn resolve_builtin_tool_def(
     if let Some(d) = extended_memory_tool_def(name) {
         return Some(d);
     }
-    if let Some(d) = catalog_explicit_tool_def(name) {
+    if let Some(d) = crate::tools::catalog_console_tool_def(name) {
         return Some(d);
     }
     if let Some(b) = CATALOG_MEMORY_BRIEFS
         .iter()
-        .chain(CATALOG_OFFICE_BRIEFS.iter())
         .chain(CATALOG_CONSOLE_BRIEFS.iter())
         .find(|b| b.name == name)
     {
@@ -765,109 +748,6 @@ pub fn resolve_builtin_tool_def(
     maint_profile_tools_list(agent_id, data_root, true)
         .into_iter()
         .find(|d| d.get("name").and_then(Value::as_str) == Some(name))
-}
-
-fn catalog_explicit_tool_def(name: &str) -> Option<Value> {
-    match name {
-        "memory_list" => Some(json!({
-            "name": "memory_list",
-            "description": "列记忆库类目或条目清单（查本人交接：domain=handover + mine=true + workspace）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "categories": { "type": "boolean" },
-                    "category": { "type": "string" },
-                    "domain": { "type": "string" },
-                    "mine": { "type": "boolean" },
-                    "workspace": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        })),
-        "memory_edit" => Some(json!({
-            "name": "memory_edit",
-            "description": "改一条已有记忆（追加、片段替换或改标题/摘要/类目），支持 expectedVersion 乐观锁。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer" },
-                    "append": { "type": "string" },
-                    "replace": { "type": "object" },
-                    "body": { "type": "string" },
-                    "newTitle": { "type": "string" },
-                    "summary": { "type": "string" },
-                    "category": { "type": "string" },
-                    "status": { "type": "string" },
-                    "expectedVersion": { "type": "integer" },
-                    "note": { "type": "string" }
-                },
-                "required": ["id"]
-            }
-        })),
-        "pool_search" => Some(json!({
-            "name": "pool_search",
-            "description": "检索竞争档（短期记忆池）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "q": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }
-        })),
-        "pool_write" => Some(json!({
-            "name": "pool_write",
-            "description": "往竞争档（短期记忆池）记一条：工作区 + 事件类别 + 正文。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "workspace": { "type": "string" },
-                    "kind": { "type": "string" },
-                    "body": { "type": "string" },
-                    "dryRun": { "type": "boolean" }
-                },
-                "required": ["workspace", "kind", "body"]
-            }
-        })),
-        "office_send" => Some(json!({
-            "name": "office_send",
-            "description": "向办公室发送一条信封消息（入账 + 定向唤醒）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": { "description": "收件人 ID 或 ID 数组" },
-                    "type": { "type": "string" },
-                    "data": { "type": "object" },
-                    "inreplyto": { "type": "string" }
-                },
-                "required": ["to", "type", "data"]
-            }
-        })),
-        "office_members" => Some(json!({
-            "name": "office_members",
-            "description": "列办公室全体成员卡与在线/忙闲状态。",
-            "inputSchema": { "type": "object", "properties": {} }
-        })),
-        "office_send_image" => Some(json!({
-            "name": "office_send_image",
-            "description": "把本地图片/base64/图片链接存成办公室附件并发送消息。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": { "description": "收件人 ID 或 ID 数组" },
-                    "filePath": { "type": "string" },
-                    "base64": { "type": "string" },
-                    "imageUrl": { "type": "string" },
-                    "text": { "type": "string" },
-                    "type": { "type": "string" }
-                },
-                "required": ["to"]
-            }
-        })),
-        _ => None,
-    }
 }
 
 /// Validate a custom module configuration (strict loopback HTTP, safe ID & prefix).
@@ -2094,6 +1974,7 @@ mod tests {
         assert!(m.is_builtin_tool_enabled(MOD_MEMORY, "memory_search"));
         assert!(!m.is_builtin_tool_enabled(MOD_MEMORY, "transcript_search"));
         assert!(m.is_builtin_tool_enabled(MOD_OFFICE, "office_call"));
+        assert!(!m.is_builtin_tool_enabled(MOD_OFFICE, "office_send"));
         assert!(!m.is_builtin_tool_enabled(MOD_OFFICE, "office_send_image"));
         assert!(!m.is_maint_enabled());
         assert!(!m.builtin(MOD_GIT).unwrap().enabled);

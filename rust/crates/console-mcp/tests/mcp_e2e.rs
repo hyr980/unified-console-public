@@ -235,7 +235,7 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
         .await.unwrap();
     assert_eq!(reg["ok"], true);
     let bnd = mcp_fish
-        .dispatch_tool("console_bind_session", &json!({ "sessionId": "s1", "purpose": "office", "workspace": "/ws/u" }))
+        .dispatch_tool("console_bind_session", &json!({ "sessionId": "s1", "purpose": "maintenance", "workspace": "/ws/u" }))
         .await.unwrap();
     assert_eq!(bnd["ok"], true);
 
@@ -243,7 +243,7 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(rm_conflict["ok"], false);
     assert_eq!(rm_conflict["code"], "has-live-state");
     assert_eq!(rm_conflict["sessions"], 1);
-    // office 独立绑定，花园与媒体同步不会增加其绑定数。
+    // maintenance 独立写入控制面绑定表，计数为 1。
     assert_eq!(rm_conflict["bindings"], 1);
 
     // 7. Handover write + pool_write + feel + memory_budget

@@ -79,9 +79,6 @@ pub const REMOTE_STANDARD_TOOLS: &[&str] = &[
     "pool_search",
     "pool_write",
     "office_call",
-    "office_members",
-    "office_send",
-    "office_tools",
 ];
 
 /// Strict sub-tool allowlist for `memory_call` over the remote standard toolkit.
@@ -110,7 +107,6 @@ pub const REMOTE_OFFICE_CALL_SUBTOOLS: &[&str] = &[
     "schema",
     "read_message",
     "read_wake",
-    "read_messages",
     "list_messages",
     "list_rooms",
     "get_room",
@@ -119,10 +115,6 @@ pub const REMOTE_OFFICE_CALL_SUBTOOLS: &[&str] = &[
     "mark_read",
     "archive_read",
     "heartbeat",
-    "list_tasks",
-    "get_task",
-    "ack_task",
-    "update_task_status",
 ];
 
 /// Validate that a bind address is strictly loopback (`127.0.0.1` or `::1`).

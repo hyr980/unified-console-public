@@ -1,104 +1,39 @@
-//! Stage 1 (Office) 隔离验收测试：UC 办公室 MCP 快捷入口、精确读取、投递回执与懒加载 schema。
-//!
-//! 全部使用临时目录、合成身份与假投递器，绝不触碰真实用户数据。
+//! Office v2 & MCP Schema 隔离验收测试：
+//! - 验证常驻 12 工具、`office_call` 纯 Office v2 单轨入口、旧版 v1 工具彻底移除；
+//! - 验证 `office_call(tool="schema")` 与 `console_tools(action="schema", name="office_call.<x>")` 全部一致；
+//! - 验证 `memory_call(tool="schema")` 返回的全部 shortcuts & extendedTools（含 7 个折叠扩展记忆工具）
+//!   经 `memory_call(tool="schema", args={name})` 和 `console_tools(action="schema", name="memory_call.<x>")` 均返回完整 schema；
+//! - 验证 `console_bind_session(purpose="office")` 与 `office_call(tool="bind_session")` 全链路自绑与 CAS 交接。
 
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Json, Router};
 use console_mcp::server::McpServer;
 use console_mcp::tools::ORDINARY_RESIDENT;
 use console_office::bridge::OfficeBridge;
 use console_office::data::OfficeDataLayer;
 use console_office::http_api::build_router as build_office;
 use console_shared::env::{LocalLayout, Ports};
-use console_shared::store::{ControlStore, FieldPatch};
+use console_shared::store::ControlStore;
 use console_supervisor::server::{build_router as build_supervisor, SupervisorState};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as AsyncMutex;
 
-/// 2026-12-21 审查 L9：本文件改 UC_EXTENSIONS_DIR / CONSOLE_WORKSPACE 进程全局环境变量，
-/// 与同 crate 其他测试共享进程，必须与 memory_shortcuts.rs 同款进程内互斥锁串行。
 fn env_lock() -> &'static AsyncMutex<()> {
     static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| AsyncMutex::new(()))
 }
 
-#[derive(Clone)]
-struct FakeDelivererState {
-    token: String,
-    ok: bool,
-    delivery_mode: Option<String>,
-    hits: Arc<AtomicUsize>,
-}
-
-async fn spawn_fake_deliverer(
-    token: String,
-    ok: bool,
-    delivery_mode: Option<&str>,
-) -> (String, Arc<AtomicUsize>) {
-    let hits = Arc::new(AtomicUsize::new(0));
-    let st = FakeDelivererState {
-        token,
-        ok,
-        delivery_mode: delivery_mode.map(String::from),
-        hits: hits.clone(),
-    };
-    let app = Router::new()
-        .route(
-            "/dsh-office/wake",
-            post(
-                |State(st): State<FakeDelivererState>,
-                 headers: axum::http::HeaderMap,
-                 Json(_body): Json<Value>| async move {
-                    let got = headers
-                        .get("x-console-internal")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .trim();
-                    if got != st.token {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({ "ok": false, "error": "invalid-token" })),
-                        );
-                    }
-                    st.hits.fetch_add(1, Ordering::SeqCst);
-                    if st.ok {
-                        let mut resp = json!({ "ok": true, "sessionId": "sess-alice" });
-                        if let Some(m) = &st.delivery_mode {
-                            resp["deliveryMode"] = json!(m);
-                        }
-                        (StatusCode::OK, Json(resp))
-                    } else {
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({ "ok": false, "error": "deliverer-timeout" })),
-                        )
-                    }
-                },
-            ),
-        )
-        .with_state(st);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("127.0.0.1:{}", addr.port()), hits)
-}
-
 #[tokio::test]
-async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
+async fn office_v2_only_schemas_bind_session_and_memory_extended_schemas() {
     let _lock = env_lock().lock().await;
     let tmp = TempDir::new().unwrap();
     let empty_ext = tmp.path().join("no-ext");
     std::fs::create_dir_all(&empty_ext).unwrap();
+    let ws_dir = tmp.path().join("ws-office");
+    std::fs::create_dir_all(&ws_dir).unwrap();
     std::env::set_var("UC_EXTENSIONS_DIR", &empty_ext);
-    std::env::set_var("CONSOLE_WORKSPACE", tmp.path().join("ws-office"));
+    std::env::set_var("CONSOLE_WORKSPACE", &ws_dir);
 
     let data_root = tmp.path().join("local").join("data");
     let models_root = tmp.path().join("local").join("models");
@@ -124,46 +59,34 @@ async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
     let off_dl = OfficeDataLayer::new(data_root.join("office"), data_root.clone());
     let off_bridge = OfficeBridge::new(off_dl, token.clone(), String::new(), 1500);
     tokio::spawn(async move {
-        axum::serve(l_off, build_office(off_bridge, ports.office)).await.unwrap();
+        axum::serve(l_off, build_office(off_bridge, ports.office))
+            .await
+            .unwrap();
     });
 
-    // 启动两个假投递器：alice 成功（deliveryMode=steer），bob 失败（500 deliverer-timeout）
-    let (alice_host, alice_hits) = spawn_fake_deliverer(token.clone(), true, Some("steer")).await;
-    let (bob_host, bob_hits) = spawn_fake_deliverer(token.clone(), false, None).await;
-
-    // 登记合成身份（alice / bob / charlie / fish）并绑定宿主端点
     let store = ControlStore::new(&data_root);
-    for (id, host) in [
-        ("alice", Some(alice_host.as_str())),
-        ("bob", Some(bob_host.as_str())),
-        ("charlie", None),
-        ("fish", None),
-    ] {
+    let ws_str = ws_dir.to_string_lossy().to_string();
+    for id in ["alice", "charlie"] {
         store
             .upsert_agent(id, Some(id), Some("test-model"), None, None, None, None, None)
             .unwrap();
-        if let Some(h) = host {
-            store
-                .register_session(id, &format!("sess-{id}"), Some("/ws/test"), Some(h))
-                .unwrap();
-            store
-                .set_binding(
-                    id,
-                    "office",
-                    &format!("sess-{id}"),
-                    FieldPatch::Set(h.into()),
-                    FieldPatch::Set("/ws/test".into()),
-                    None,
-                )
-                .unwrap()
-                .unwrap();
-        }
     }
+    store
+        .register_session("charlie", "sess-charlie-1", Some(&ws_str), None)
+        .unwrap();
+    store
+        .register_session("charlie", "sess-charlie-2", Some(&ws_str), None)
+        .unwrap();
 
-    let mcp_charlie = McpServer::new("charlie".into(), "charlie".into(), String::new(), layout.clone(), ports);
-    let mcp_fish = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
+    let mcp_charlie = McpServer::new(
+        "charlie".into(),
+        "charlie".into(),
+        String::new(),
+        layout.clone(),
+        ports,
+    );
 
-    // 1. 常驻工具表仍为精确 10 项；office_call 不再指不存在的 office_tools 目录
+    // 1. 常驻工具表仍为精确 12 项；office_call 为纯粹 Office v2 单轨入口
     let list_res = mcp_charlie
         .handle_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
         .await
@@ -173,219 +96,180 @@ async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
     assert_eq!(names, ORDINARY_RESIDENT);
     let oc = tools.iter().find(|t| t["name"] == "office_call").unwrap();
     let oc_desc = oc["description"].as_str().unwrap();
-    assert!(!oc_desc.contains("office_tools"), "office_call 不应再指不存在的 office_tools：{oc_desc}");
-    assert!(oc_desc.contains("send") && oc_desc.contains("reply") && oc_desc.contains("read"));
+    assert!(!oc_desc.contains("office_tools"), "office_call 不应再提已删的 office_tools：{oc_desc}");
+    assert!(oc_desc.contains("bind_session"));
+    assert!(oc["inputSchema"]["properties"].get("to").is_none());
+    assert!(oc["inputSchema"]["properties"].get("text").is_none());
 
-    // 2. 后端 /api/tools 必须给真实 inputSchema，且后端绝不宣称执行 MCP 快捷别名
-    let backend_tools_res = mcp_charlie.dispatch_tool("office_tools", &json!({})).await.unwrap();
-    let backend_tools = backend_tools_res["tools"].as_array().unwrap();
-    let sm = backend_tools.iter().find(|t| t["name"] == "send_message").unwrap();
-    assert_eq!(sm["inputSchema"]["required"], json!(["envelope"]));
-    assert!(sm["inputSchema"]["properties"]["envelope"]["properties"]["to"].is_object());
-    let rm = backend_tools.iter().find(|t| t["name"] == "read_messages").unwrap();
-    assert!(rm["inputSchema"]["properties"]["seq"].is_object());
-    assert!(rm["inputSchema"]["properties"]["msgId"].is_object());
-    for mcp_only in ["send", "reply", "read"] {
-        assert!(
-            !backend_tools.iter().any(|t| t["name"] == mcp_only),
-            "后端 list_tools 不得宣称执行 MCP 层别名 {mcp_only}"
-        );
+    // 2. 纯旧版 v1 办公室工具彻底移除（不可直接调用，也不经 console_tools 放行）
+    for removed in ["office_tools", "office_send", "office_members", "office_send_image"] {
+        let direct = mcp_charlie.dispatch_tool(removed, &json!({})).await;
+        assert!(direct.is_err(), "旧版工具 {removed} 应已移除：{direct:?}");
+        let via_ct = mcp_charlie
+            .dispatch_tool("console_tools", &json!({ "action": "schema", "name": removed }))
+            .await;
+        assert!(via_ct.is_err(), "console_tools(schema) 不应再识别旧工具 {removed}：{via_ct:?}");
     }
 
-    // 3. 懒加载按子项查 schema（office_call tool=schema 与 console_tools action=schema）
-    let sch_send = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "schema", "args": { "name": "send" } }))
+    // 3. office_call(tool="schema") 与 console_tools(schema, office_call.<x>) 全部一致且含 bind_session
+    let off_schema_list = mcp_charlie
+        .dispatch_tool("office_call", &json!({ "tool": "schema", "args": {} }))
         .await
         .unwrap();
-    assert_eq!(sch_send["ok"], true);
-    assert_eq!(sch_send["layer"], "mcp-shortcut");
-    assert_eq!(sch_send["tool"]["inputSchema"]["properties"]["replyPolicy"]["enum"], json!(["none", "on_done", "needed"]));
-    assert!(sch_send["tool"]["inputSchema"]["properties"]["to"].is_object());
-    // 验：目录/schema 给出的示例可直接执行！
-    let send_example = sch_send["tool"]["example"].clone();
-    let ex_run = mcp_charlie.dispatch_tool("office_call", &send_example).await.unwrap();
-    assert_eq!(ex_run["ok"], true, "schema 示例必须可执行：{ex_run}");
+    assert_eq!(off_schema_list["ok"], true);
+    assert_eq!(off_schema_list["layer"], "office-v2");
+    let v2_tools = off_schema_list["v2Tools"].as_array().unwrap();
+    assert!(v2_tools.iter().any(|t| t["tool"] == "bind_session"));
+    for item in v2_tools {
+        let sub = item["tool"].as_str().unwrap();
+        let by_oc = mcp_charlie
+            .dispatch_tool("office_call", &json!({ "tool": "schema", "args": { "name": sub } }))
+            .await
+            .unwrap();
+        assert_eq!(by_oc["ok"], true, "office_call schema {sub} failed: {by_oc}");
+        assert_eq!(by_oc["layer"], "office-v2");
+        let by_ct = mcp_charlie
+            .dispatch_tool(
+                "console_tools",
+                &json!({ "action": "schema", "name": format!("office_call.{sub}") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_ct["ok"], true, "console_tools schema office_call.{sub} failed: {by_ct}");
+    }
 
-    let sch_rm = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "schema", "args": { "name": "read_messages" } }))
+    // 4. 遍历 memory_call(tool="schema") 返回的全部 shortcuts 和 extendedTools，
+    //    逐项验证 memory_call(schema) 与 console_tools(schema, memory_call.<x>) 均成功
+    let mem_schema_list = mcp_charlie
+        .dispatch_tool("memory_call", &json!({ "tool": "schema", "args": {} }))
         .await
         .unwrap();
-    assert_eq!(sch_rm["ok"], true);
-    assert_eq!(sch_rm["layer"], "office-backend");
-    assert!(sch_rm["tool"]["inputSchema"]["properties"]["seq"].is_object());
+    assert_eq!(mem_schema_list["ok"], true);
+    let mut mem_sub_names: Vec<String> = Vec::new();
+    for arr_key in ["shortcuts", "extendedTools"] {
+        for entry in mem_schema_list[arr_key].as_array().unwrap() {
+            mem_sub_names.push(entry["name"].as_str().unwrap().to_string());
+        }
+    }
+    for must_have in [
+        "memory_list",
+        "memory_edit",
+        "memory_budget",
+        "pool_search",
+        "pool_write",
+        "feel",
+        "console_switch_session",
+        "transcript_search",
+        "transcript_context",
+        "episodic_draft",
+    ] {
+        assert!(
+            mem_sub_names.iter().any(|n| n == must_have),
+            "memory_call(schema) 漏列 {must_have}: {mem_sub_names:?}"
+        );
+    }
+    for sub in &mem_sub_names {
+        let by_mc = mcp_charlie
+            .dispatch_tool("memory_call", &json!({ "tool": "schema", "args": { "name": sub } }))
+            .await
+            .unwrap();
+        assert_eq!(by_mc["ok"], true, "memory_call schema {sub} failed: {by_mc}");
+        assert!(by_mc["tool"]["inputSchema"]["properties"].is_object(), "{sub} 缺 properties: {by_mc}");
 
-    let ct_sub = mcp_charlie
-        .dispatch_tool("console_tools", &json!({ "action": "schema", "name": "office_call.reply" }))
-        .await
-        .unwrap();
-    assert_eq!(ct_sub["ok"], true);
-    assert_eq!(ct_sub["layer"], "mcp-shortcut");
-    assert_eq!(ct_sub["name"], "reply");
-    assert_eq!(ct_sub["tool"]["inputSchema"]["properties"]["replyPolicy"]["enum"], json!(["none", "on_done", "needed"]));
+        let by_ct = mcp_charlie
+            .dispatch_tool(
+                "console_tools",
+                &json!({ "action": "schema", "name": format!("memory_call.{sub}") }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            by_ct["ok"], true,
+            "console_tools schema memory_call.{sub} failed: {by_ct}"
+        );
+        assert!(by_ct["tool"]["inputSchema"]["properties"].is_object(), "{sub} 缺 properties: {by_ct}");
+    }
 
-    // 4. 快捷 send：数组去重 + 区分 投递器确认(steer) / 未确认(原原因不猜排队) / 跳过(回声保护) + 单次发送不重试
-    let alice_before = alice_hits.load(Ordering::SeqCst);
-    let bob_before = bob_hits.load(Ordering::SeqCst);
-    let send_res = mcp_charlie
+    // 5. console_bind_session(purpose="office") 打通 Office v2 房间槽位（空槽绑定 + 防误抢 + 显式交接）
+    let resolved = mcp_charlie
         .dispatch_tool(
             "office_call",
+            &json!({ "tool": "resolve_workspace", "args": { "path": &ws_str, "create": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    let room_id = resolved["room"]["id"].as_str().unwrap().to_string();
+
+    // 空槽直接用 console_bind_session(purpose="office") 按 workspace 绑定
+    let bind1 = mcp_charlie
+        .dispatch_tool(
+            "console_bind_session",
             &json!({
-                "tool": "send",
-                "args": { "to": ["alice", "bob", "alice", "charlie"], "text": "请分别回执" }
+                "purpose": "office",
+                "sessionId": "sess-charlie-1",
+                "workspace": &ws_str
             }),
         )
         .await
         .unwrap();
-    assert_eq!(send_res["ok"], true, "{send_res}");
-    let seq1 = send_res["seq"].as_u64().unwrap();
-    let id1 = send_res["id"].as_str().unwrap().to_string();
-    assert_eq!(send_res["ledgered"], true);
-    assert_eq!(send_res["ledgerStatus"], "入账");
-    assert_eq!(alice_hits.load(Ordering::SeqCst) - alice_before, 1, "单次发送不得重复投递");
-    assert_eq!(bob_hits.load(Ordering::SeqCst) - bob_before, 1, "投递失败不得自动重试");
+    assert_eq!(bind1["ok"], true, "{bind1}");
+    assert_eq!(bind1["roomId"], room_id);
+    assert_eq!(bind1["member"]["active_session_id"], "sess-charlie-1");
 
-    let recs = send_res["recipients"].as_array().unwrap();
-    let r_alice = recs.iter().find(|r| r["targetId"] == "alice").unwrap();
-    assert_eq!(r_alice["status"], "投递器确认");
-    assert_eq!(r_alice["deliveryMode"], "steer");
-    let r_bob = recs.iter().find(|r| r["targetId"] == "bob").unwrap();
-    assert_eq!(r_bob["status"], "未确认");
-    let bob_reason = r_bob["reason"].as_str().unwrap();
-    assert!(bob_reason.contains("deliverer-timeout"), "应保留原始失败原因：{bob_reason}");
-    assert!(!bob_reason.contains("已排队"), "不得把 silent 统一推断成已排队：{bob_reason}");
-    let r_self = recs.iter().find(|r| r["targetId"] == "charlie").unwrap();
-    assert_eq!(r_self["status"], "跳过");
-    assert!(r_self["reason"].as_str().unwrap().contains("回声保护"));
+    // 未传 expectedOldSession 直接换新会话必须被 409 拦截
+    let hijack = mcp_charlie
+        .dispatch_tool(
+            "console_bind_session",
+            &json!({
+                "purpose": "office",
+                "sessionId": "sess-charlie-2",
+                "roomId": &room_id
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hijack["ok"], false, "未传 expectedOldSession 不得覆盖活跃槽位：{hijack}");
+    assert_eq!(hijack["httpStatus"], 409, "{hijack}");
 
-    // 5. 参数校验失败：空目标、空正文、覆盖 source；报错带 field/error/example，且绝不回显敏感正文
-    let secret = "SENSITIVE_BODY_DO_NOT_ECHO_98765";
-    let err_src = mcp_charlie
+    // 显式传 expectedOldSession 原子交接到 sess-charlie-2
+    let handover = mcp_charlie
+        .dispatch_tool(
+            "console_bind_session",
+            &json!({
+                "purpose": "office",
+                "sessionId": "sess-charlie-2",
+                "roomId": &room_id,
+                "expectedOldSession": "sess-charlie-1"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(handover["ok"], true, "{handover}");
+    assert_eq!(handover["member"]["active_session_id"], "sess-charlie-2");
+
+    // 交接后可直接用新会话在房间发消息并精确读回
+    let sent = mcp_charlie
         .dispatch_tool(
             "office_call",
-            &json!({ "tool": "send", "args": { "to": "alice", "text": secret, "source": "boss" } }),
+            &json!({
+                "tool": "send",
+                "args": {
+                    "roomId": &room_id,
+                    "sessionId": "sess-charlie-2",
+                    "body": "v2 单轨验收消息",
+                    "mentions": []
+                }
+            }),
         )
         .await
         .unwrap();
-    assert_eq!(err_src["ok"], false);
-    assert_eq!(err_src["code"], "identity-override-forbidden");
-    assert_eq!(err_src["field"], "source");
-    assert!(err_src["example"].is_object());
-    assert!(!err_src.to_string().contains(secret), "报错不得回显消息正文：{err_src}");
-
-    let err_empty_to = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "send", "args": { "to": [], "text": secret } }))
+    assert_eq!(sent["ok"], true, "{sent}");
+    let msg_id = sent["message"]["id"].as_str().unwrap();
+    let read_back: Value = mcp_charlie
+        .dispatch_tool("office_call", &json!({ "tool": "read_message", "args": { "msgId": msg_id } }))
         .await
         .unwrap();
-    assert_eq!(err_empty_to["ok"], false);
-    assert_eq!(err_empty_to["field"], "to");
-    assert!(!err_empty_to.to_string().contains(secret));
-
-    let err_empty_text = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "send", "args": { "to": "alice", "text": "   " } }))
-        .await
-        .unwrap();
-    assert_eq!(err_empty_text["ok"], false);
-    assert_eq!(err_empty_text["field"], "text");
-    assert!(err_empty_text["example"].is_object());
-
-    // 6. 快捷 reply：透传 inreplyto、不自动抄送；兼容 fish 顶层 to/text 无 inreplyto
-    let reply_res = mcp_charlie
-        .dispatch_tool(
-            "office_call",
-            &json!({ "tool": "reply", "args": { "to": "alice", "text": "收到", "inreplyto": id1 } }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reply_res["ok"], true, "{reply_res}");
-    assert_eq!(reply_res["inreplyto"], id1);
-    let reply_seq = reply_res["seq"].as_u64().unwrap();
-    let reply_read = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "seq": reply_seq } }))
-        .await
-        .unwrap();
-    assert_eq!(reply_read["found"], true);
-    assert_eq!(reply_read["message"]["inreplyto"], id1);
-    assert_eq!(reply_read["message"]["to"], json!(["alice"]), "reply 不应自动抄送其他人");
-
-    let fish_legacy = mcp_fish
-        .dispatch_tool("office_call", &json!({ "tool": "reply", "to": "alice", "text": "大肥鱼旧版回信" }))
-        .await
-        .unwrap();
-    assert_eq!(fish_legacy["ok"], true, "fish 顶层 to/text 兼容失败：{fish_legacy}");
-    assert!(fish_legacy.get("inreplyto").is_none());
-
-    // 7. 精确 read：按 seq、按 msgId、seq+msgId 一致、seq+msgId 冲突、未命中不回退近期、拒绝 afterSeq
-    let r_by_seq = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "seq": seq1 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_by_seq["ok"], true);
-    assert_eq!(r_by_seq["found"], true);
-    assert_eq!(r_by_seq["message"]["id"], id1);
-
-    let r_by_id = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "msgId": id1 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_by_id["ok"], true);
-    assert_eq!(r_by_id["found"], true);
-    assert_eq!(r_by_id["message"]["seq"], seq1);
-
-    let r_both_ok = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "seq": seq1, "msgId": id1 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_both_ok["ok"], true);
-    assert_eq!(r_both_ok["found"], true);
-
-    let r_mismatch = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "seq": reply_seq, "msgId": id1 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_mismatch["ok"], false);
-    assert_eq!(r_mismatch["code"], "seq-msgid-mismatch");
-
-    let r_miss = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "seq": 999999 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_miss["ok"], true);
-    assert_eq!(r_miss["found"], false);
-    assert!(r_miss["message"].is_null(), "未命中绝不能回退近期消息：{r_miss}");
-
-    let r_after = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read", "args": { "afterSeq": 1 } }))
-        .await
-        .unwrap();
-    assert_eq!(r_after["ok"], false);
-    assert_eq!(r_after["field"], "afterSeq");
-
-    // 8. 旧路径兼容 + console_tools 转发
-    let legacy_send = mcp_charlie
-        .dispatch_tool(
-            "office_send",
-            &json!({ "to": ["alice"], "type": "chat.message", "data": { "text": "旧 office_send 兼容" } }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(legacy_send["ok"], true);
-    assert!(legacy_send["data"]["seq"].is_u64());
-
-    let legacy_read = mcp_charlie
-        .dispatch_tool("office_call", &json!({ "tool": "read_messages", "args": { "afterSeq": 0, "limit": 5 } }))
-        .await
-        .unwrap();
-    assert_eq!(legacy_read["ok"], true);
-    assert!(legacy_read["data"]["messages"].as_array().unwrap().len() >= 3);
-
-    let ct_fwd = mcp_charlie
-        .dispatch_tool(
-            "console_tools",
-            &json!({ "action": "call", "name": "office_call", "args": { "tool": "read", "args": { "seq": seq1 } } }),
-        )
-        .await
-        .unwrap();
-    assert_eq!(ct_fwd["ok"], true);
-    assert_eq!(ct_fwd["found"], true);
-    assert_eq!(ct_fwd["message"]["id"], id1);
+    assert_eq!(read_back["ok"], true, "{read_back}");
+    assert_eq!(read_back["message"]["body"], "v2 单轨验收消息");
 }

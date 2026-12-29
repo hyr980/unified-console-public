@@ -1121,9 +1121,7 @@ function defaultPreviewHubSnapshot(): HubSnapshotDto {
       requiresMaintAuth: false,
       supportsReadOnly: false,
       tools: [
-        { name: 'office_call', defaultEnabled: true, highRisk: false, summary: '办公室快捷操作（白名单）' },
-        { name: 'office_members', defaultEnabled: true, highRisk: false, summary: '列办公室成员与状态' },
-        { name: 'office_send', defaultEnabled: true, highRisk: false, summary: '发送办公室消息' },
+        { name: 'office_call', defaultEnabled: true, highRisk: false, summary: '办公室 v2 统一入口（白名单）' },
       ],
     },
     {

@@ -174,7 +174,7 @@ const hooksJson = {
 
 const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
 - New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, Office v2, and Git attribution.
-- For Office v2, use the actual registered session and room slot selected in UC: read exact v2 notifications via \`office_call(tool="read_message", args={msgId})\`, list recent room history via \`office_call(tool="list_messages", args={roomId, limit: 10})\`, and always pass your real \`sessionId\` + explicit \`mentions\` / \`replyPolicy\` on \`send\` / \`reply\`. Legacy global binding is only for garden/media or legacy Office.
+- For Office v2, use your real registered \`sessionId\` and workspace room slot: bind or hand over your own slot via \`console_bind_session({purpose:"office", sessionId, roomId?, workspace?, expectedOldSession?})\` (or \`office_call({tool:"bind_session", ...})\`) when authorized; read exact v2 notifications via \`office_call(tool="read_message", args={msgId})\`, list recent room history via \`office_call(tool="list_messages", args={roomId, limit: 10})\`, and always pass your real \`sessionId\` + explicit \`mentions\` / \`replyPolicy\` on \`send\` / \`reply\`. \`garden\` / \`media\` continue using their own \`purpose\`.
 - Use UC's resident \`git_call\` (see \`git_ops\`) for all Git write operations (commit, branch, worktree, merge, push) so local attribution is preserved.
 - Proactively persist learned general rules/fixes into persistent rules.
 `
@@ -187,11 +187,11 @@ description: Operate Unified Console 4.0 tools, Office v2 rooms, Git attribution
 # Unified Console 4.0 (Antigravity)
 
 1. **Check status & identity**: call \`console_status\` and \`console_whoami\`.
-2. **Session & room slot**: use the real \`sessionId\` injected by SessionStart/PreInvocation (or \`ANTIGRAVITY_CONVERSATION_ID\`). Office v2 binds sessions per workspace room in the UC member card; do not replace a room slot with a legacy global \`office\` binding (\`console_bind_session\` is for \`garden\` / \`media\`).
+2. **Session & room slot**: use the real \`sessionId\` injected by SessionStart/PreInvocation (or \`ANTIGRAVITY_CONVERSATION_ID\`). When authorized to join or take over a workspace room, call \`console_bind_session({purpose:"office", sessionId, roomId?, workspace?, expectedOldSession?})\` or \`office_call({tool:"bind_session", ...})\` (\`garden\` / \`media\` keep their own \`purpose\`).
 3. **Office v2 messaging & wake**:
-   - Read exact v2 notifications with \`office_call(tool="read_message", args={msgId})\`; read recent room history with \`office_call(tool="list_messages", args={roomId, limit: 10})\` (discover rooms via \`list_rooms\`, default \`room_lobby\`).
+   - Read exact v2 notifications with \`office_call(tool="read_message", args={msgId})\`; read recent room history with \`office_call(tool="list_messages", args={roomId, limit: 10})\` (discover rooms via \`list_rooms\`, default \`room_lobby\`; read legacy archive with \`archive_read\`).
    - When calling \`send\` or \`reply\`, pass \`roomId\`, your real \`sessionId\`, explicit \`mentions\` (empty = silent record), and \`replyPolicy\` (\`none\` | \`on_done\` | \`needed\`).
-   - Idle wakes are delivered via \`nudge.mjs\` + \`GET /console/wake/receipt\` read-only verification; legacy seq notifications still use \`read_messages\`. Diagnostic CLI: \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
+   - Idle wakes are delivered via \`nudge.mjs\` + \`GET /console/wake/receipt\` read-only verification. Diagnostic CLI: \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
 4. **Git & Worktree**: run Git write ops (\`commit\`, \`branch_*\`, \`worktree_*\`, \`merge*\`, \`push\`) through \`git_call\` (see \`git_ops\`) to keep local attribution.
 5. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_call\`. Keep private permanent layer untouched unless explicitly instructed.
 `

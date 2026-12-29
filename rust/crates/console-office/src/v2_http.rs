@@ -2548,6 +2548,165 @@ pub async fn dispatch_v2_office_call(
             })
         }
 
+        "bind_session" => {
+            if caller.is_empty() {
+                return V2ApiError::invalid_id_format("caller_agent", "").to_json();
+            }
+            let room = if let Some(rid) = str_field(&args, &["roomId", "room_id"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(err) = validate_id_or_lobby("room_id", rid, "room") {
+                    return err.to_json();
+                }
+                match state.store.get_room(rid) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return V2ApiError::room_not_found(rid).to_json(),
+                    Err(e) => return V2ApiError::from(e).to_json(),
+                }
+            } else if let Some(raw_ws) =
+                str_field(&args, &["workspace", "workspacePath", "workspace_path", "path"])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                if raw_ws.eq_ignore_ascii_case("lobby://")
+                    || raw_ws.eq_ignore_ascii_case(LOBBY_ROOM_ID)
+                {
+                    match state.store.get_room(LOBBY_ROOM_ID) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => return V2ApiError::room_not_found(LOBBY_ROOM_ID).to_json(),
+                        Err(e) => return V2ApiError::from(e).to_json(),
+                    }
+                } else {
+                    match state.store.get_workspace_by_path(raw_ws) {
+                        Ok(Some(ws)) => match state.store.get_room(&ws.room_id) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => return V2ApiError::room_not_found(&ws.room_id).to_json(),
+                            Err(e) => return V2ApiError::from(e).to_json(),
+                        },
+                        Ok(None) => return V2ApiError::workspace_not_found(raw_ws).to_json(),
+                        Err(e) => return V2ApiError::from(e).to_json(),
+                    }
+                }
+            } else if let Some(ws_id) = str_field(&args, &["workspaceId", "workspace_id", "wsId"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let found = if ws_id.eq_ignore_ascii_case("ws_lobby") {
+                    state.store.get_room(LOBBY_ROOM_ID)
+                } else {
+                    state.store.list_rooms(true).map(|rooms| {
+                        rooms.into_iter().find(|r| r.workspace_id == ws_id)
+                    })
+                };
+                match found {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return V2ApiError::workspace_not_found(ws_id).to_json(),
+                    Err(e) => return V2ApiError::from(e).to_json(),
+                }
+            } else {
+                return V2ApiError::new(
+                    "OFFICE_INVALID_ID_FORMAT",
+                    400,
+                    Some("room_id"),
+                    "bind_session requires `roomId` or `workspace`",
+                    false,
+                    None,
+                )
+                .to_json();
+            };
+
+            if room.archived {
+                return V2ApiError::archive_read_only("bind_session").to_json();
+            }
+
+            let kind = resolve_caller_kind(state, &room.id, caller);
+            if kind != MemberKind::Local {
+                return V2ApiError::new(
+                    "OFFICE_REMOTE_BIND_FORBIDDEN",
+                    403,
+                    Some("agent_id"),
+                    format!("remote member `{caller}` cannot bind a local session slot"),
+                    false,
+                    None,
+                )
+                .to_json();
+            }
+
+            let Some(new_session) = str_field(
+                &args,
+                &["sessionId", "session_id", "newSessionId", "new_session_id"],
+            )
+            .map(str::trim)
+            .filter(|s| !s.is_empty()) else {
+                return V2ApiError::invalid_id_format("session_id", "").to_json();
+            };
+
+            if let Some(resolver) = state.workspace_resolver.as_ref() {
+                if let Err(err) =
+                    resolver.validate_handover_target(caller, new_session, &room.workspace_id)
+                {
+                    return err.to_json();
+                }
+            }
+
+            let raw_expected_old = str_field(
+                &args,
+                &[
+                    "expectedOldSession",
+                    "expected_old_session",
+                    "oldSessionId",
+                    "old_session_id",
+                ],
+            )
+            .map(str::trim);
+
+            // Idempotent re-bind of the exact same session when expectedOldSession is omitted;
+            // replacing a *different* active session always requires explicit expectedOldSession.
+            let effective_expected_old = match raw_expected_old {
+                Some(v) => v.to_string(),
+                None => match state.store.get_room_member(&room.id, caller) {
+                    Ok(Some(m))
+                        if !m.handover_in_progress && m.active_session_id == new_session =>
+                    {
+                        new_session.to_string()
+                    }
+                    _ => String::new(),
+                },
+            };
+
+            match state.store.bind_local_session_atomic(
+                &room.id,
+                caller,
+                MemberKind::Local,
+                WakeMode::Auto,
+                &effective_expected_old,
+                new_session,
+            ) {
+                Ok(member) => {
+                    state.publish(V2Event::from_member(&member));
+                    spawn_dispatch(state, room.id.clone(), "v2_mcp_bind_session");
+                    json!({
+                        "ok": true,
+                        "roomId": room.id,
+                        "workspaceId": room.workspace_id,
+                        "member": {
+                            "room_id": member.room_id,
+                            "agent_id": member.agent_id,
+                            "kind": member.kind,
+                            "active_session_id": member.active_session_id,
+                            "handover_in_progress": member.handover_in_progress,
+                            "wake_mode": member.wake_mode,
+                            "last_read_cursor": member.last_read_cursor,
+                            "last_read_msg_id": member.last_read_msg_id,
+                            "joined_at": member.joined_at,
+                        }
+                    })
+                }
+                Err(e) => V2ApiError::from(e).to_json(),
+            }
+        }
+
         "archive_read" => {
             let Some(archive_dir) = &state.archive_dir else {
                 return json!({
@@ -4168,5 +4327,111 @@ mod tests {
         assert_eq!(joined_v["member"]["active_session_id"], "sess-n1");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_bind_session_atomic_handover_workspace_resolution_and_guards() {
+        let state = make_state(None, Some("int-secret"), Some("ui-secret"));
+        let store = state.store.clone();
+        let (_ws, room) = store
+            .ensure_workspace_and_room("BindWs", r"D:\bind-ws")
+            .unwrap();
+        // Add a remote peer to verify remote bind rejection.
+        store
+            .upsert_room_member(&room.id, "gemini", MemberKind::Remote, WakeMode::Auto)
+            .unwrap();
+        // Add a muted local peer with an empty slot.
+        store
+            .upsert_room_member(&room.id, "antigravity", MemberKind::Local, WakeMode::Mute)
+            .unwrap();
+
+        // 1. Remote member cannot bind a local session slot.
+        let remote_res = dispatch_v2_office_call(
+            &state,
+            "gemini",
+            "bind_session",
+            json!({ "roomId": room.id, "sessionId": "sess-remote" }),
+        )
+        .await;
+        assert_eq!(remote_res["ok"], false);
+        assert_eq!(remote_res["code"], "OFFICE_REMOTE_BIND_FORBIDDEN");
+
+        // 2. Identity override (trying to bind another agent) is rejected.
+        let spoof_res = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "bind_session",
+            json!({ "roomId": room.id, "agentId": "codex", "sessionId": "sess-1" }),
+        )
+        .await;
+        assert_eq!(spoof_res["ok"], false);
+        assert_eq!(spoof_res["code"], "OFFICE_IDENTITY_OVERRIDE_FORBIDDEN");
+
+        // 3. First bind by workspace path succeeds, preserves WakeMode::Mute, omits handover_token.
+        let first_res = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "bind_session",
+            json!({ "workspace": r"D:\bind-ws", "sessionId": "sess-old" }),
+        )
+        .await;
+        assert_eq!(first_res["ok"], true, "{first_res}");
+        assert_eq!(first_res["roomId"], room.id);
+        assert_eq!(first_res["member"]["active_session_id"], "sess-old");
+        assert_eq!(first_res["member"]["wake_mode"], "mute");
+        assert!(first_res["member"].get("handover_token").is_none());
+
+        // 4. Idempotent re-bind with the exact same sessionId succeeds without expectedOldSession.
+        let idem_res = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "bind_session",
+            json!({ "roomId": room.id, "sessionId": "sess-old" }),
+        )
+        .await;
+        assert_eq!(idem_res["ok"], true, "{idem_res}");
+        assert_eq!(idem_res["member"]["active_session_id"], "sess-old");
+
+        // 5. Replacing a different active session without expectedOldSession is rejected (409).
+        let hijack_res = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "bind_session",
+            json!({ "roomId": room.id, "sessionId": "sess-new" }),
+        )
+        .await;
+        assert_eq!(hijack_res["ok"], false);
+        assert_eq!(hijack_res["httpStatus"], 409, "{hijack_res}");
+        assert_eq!(
+            store.get_room_member(&room.id, "antigravity").unwrap().unwrap().active_session_id,
+            "sess-old"
+        );
+
+        // 6. Explicit expectedOldSession atomically hands over the slot while keeping mute.
+        let handover_res = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "bind_session",
+            json!({
+                "roomId": room.id,
+                "sessionId": "sess-new",
+                "expectedOldSession": "sess-old"
+            }),
+        )
+        .await;
+        assert_eq!(handover_res["ok"], true, "{handover_res}");
+        assert_eq!(handover_res["member"]["active_session_id"], "sess-new");
+        assert_eq!(handover_res["member"]["wake_mode"], "mute");
+
+        // 7. Absent local member can self-join + bind to room_lobby cleanly.
+        let lobby_res = dispatch_v2_office_call(
+            &state,
+            "codex",
+            "bind_session",
+            json!({ "roomId": LOBBY_ROOM_ID, "sessionId": "sess-codex-lobby" }),
+        )
+        .await;
+        assert_eq!(lobby_res["ok"], true, "{lobby_res}");
+        assert_eq!(lobby_res["member"]["active_session_id"], "sess-codex-lobby");
     }
 }

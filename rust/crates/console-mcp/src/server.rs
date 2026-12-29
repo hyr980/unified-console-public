@@ -1,7 +1,7 @@
 use crate::garden::{self, GardenCtx, ImageBlock};
 use crate::tools::{
     catalog_response_with_garden, find_git_op, find_media_op,
-    is_known_tool_gated, is_resident_for, resident_names_for, sniff_image_ext,
+    is_known_tool_gated, is_resident_for, resident_names_for,
     tools_list_response_with_garden, CATALOG_MEMORY_NAMES,
     CONSOLE_TOOLS, GARDEN_POOL_WRITE, GARDEN_PRESENCE, GARDEN_READ, GARDEN_READ_FIELDS,
     GARDEN_WRITE, GIT_OPS, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, TOOL_SCHEMA_NAME,
@@ -16,8 +16,6 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct ToolErr {
@@ -1801,7 +1799,7 @@ impl McpServer {
                     ));
                 }
                 if let Some(sub) = want.strip_prefix("office_call.") {
-                    let sub_res = self.office_shortcut_schema_lookup(sub.trim()).await?;
+                    let sub_res = self.office_v2_schema_lookup(sub.trim());
                     return Ok(VisibleResult::json(sub_res));
                 }
                 if let Some(sub) = want.strip_prefix("memory_call.") {
@@ -1994,6 +1992,55 @@ impl McpServer {
             "console_bind_session" => {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
+                }
+                let purpose = args
+                    .get("purpose")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if purpose.eq_ignore_ascii_case("office") {
+                    let mut v2_args = serde_json::Map::new();
+                    if let Some(sid) = args
+                        .get("sessionId")
+                        .or_else(|| args.get("session_id"))
+                        .or_else(|| args.get("newSessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        v2_args.insert("sessionId".into(), json!(sid));
+                    }
+                    if let Some(rid) = args
+                        .get("roomId")
+                        .or_else(|| args.get("room_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        v2_args.insert("roomId".into(), json!(rid));
+                    } else if let Some(ws) = args
+                        .get("workspace")
+                        .or_else(|| args.get("workspacePath"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        v2_args.insert("workspace".into(), json!(ws));
+                    } else if !gctx.current_workspace.trim().is_empty() {
+                        v2_args.insert("workspace".into(), json!(gctx.current_workspace.trim()));
+                    }
+                    if let Some(old) = args
+                        .get("expectedOldSession")
+                        .or_else(|| args.get("expected_old_session"))
+                        .or_else(|| args.get("oldSessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                    {
+                        v2_args.insert("expectedOldSession".into(), json!(old));
+                    }
+                    return self
+                        .office_call_v2("bind_session", &json!({ "args": Value::Object(v2_args) }))
+                        .await;
                 }
                 let mut body = args.clone();
                 if let Some(obj) = body.as_object_mut() {
@@ -2519,36 +2566,6 @@ impl McpServer {
                 let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
                 Box::pin(self.dispatch_core_tool(target, &inner_args, gctx)).await
             }
-            "office_members" => {
-                let caller = if self.agent_id.is_empty() { "boss" } else { &self.agent_id };
-                self.office_call_http("/api/call", "POST", Some(json!({ "memberId": caller, "tool": "get_members", "args": {} }))).await
-            }
-            "office_send" => {
-                if self.agent_id.is_empty() {
-                    return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID，不能发消息" }));
-                }
-                let rnd: u32 = rand::thread_rng().gen();
-                let mut env = json!({
-                    "id": format!("msg-{}-{rnd:06x}", chrono::Utc::now().timestamp_millis()),
-                    "source": self.agent_id,
-                    "specversion": "1.0",
-                    "type": args.get("type"),
-                    "to": args.get("to"),
-                    "time": chrono::Utc::now().to_rfc3339(),
-                    "data": args.get("data"),
-                });
-                if let Some(ir) = args
-                    .get("inreplyto")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some(obj) = env.as_object_mut() {
-                        obj.insert("inreplyto".to_string(), json!(ir));
-                    }
-                }
-                self.office_call_http("/api/message", "POST", Some(json!({ "memberId": self.agent_id, "envelope": env }))).await
-            }
             "office_call" => {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
@@ -2559,186 +2576,21 @@ impl McpServer {
                         "ok": false,
                         "code": "bad-args",
                         "field": "tool",
-                        "error": "必须指定 tool（快捷项 send / reply / read / schema，或后端工具名）",
-                        "example": { "tool": "send", "args": { "to": ["alice"], "text": "请回执" } }
+                        "error": "必须指定 Office v2 子操作 tool（如 send / reply / read_message / list_rooms / list_messages / list_members / bind_session / archive_read / schema）",
+                        "example": { "tool": "list_rooms", "args": {} }
                     }));
                 }
-                if Self::should_route_office_v2(tool, args) {
-                    return self.office_call_v2(tool, args).await;
+                if tool.eq_ignore_ascii_case("schema") {
+                    let sub = args
+                        .get("args")
+                        .and_then(|a| a.get("name"))
+                        .or_else(|| args.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    return Ok(self.office_v2_schema_lookup(sub));
                 }
-                match tool {
-                    "schema" => {
-                        let sub = args
-                            .get("args")
-                            .and_then(|a| a.get("name"))
-                            .or_else(|| args.get("name"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .unwrap_or("");
-                        self.office_shortcut_schema_lookup(sub).await
-                    }
-                    "send" => self.office_shortcut_send(false, args, gctx).await,
-                    "reply" => self.office_shortcut_send(true, args, gctx).await,
-                    "read" => self.office_shortcut_read(args).await,
-                    _ => {
-                        let inner_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
-                        self.office_call_http(
-                            "/api/call",
-                            "POST",
-                            Some(json!({ "memberId": self.agent_id, "tool": tool, "args": inner_args })),
-                        )
-                        .await
-                    }
-                }
-            }
-            "office_tools" => self.office_call_http("/api/tools", "GET", None).await,
-            "office_send_image" => {
-                if self.agent_id.is_empty() {
-                    return Err(ToolErr::hard("no-identity", "本进程没有配置 CONSOLE_AGENT_ID，不能发消息"));
-                }
-                let Some(to) = args.get("to").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else {
-                    return Err(ToolErr::hard("bad-args", "to 必须是非空数组（收件人 id，或 [\"@all\"]）"));
-                };
-                let fp = args.get("filePath").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
-                let b64 = args.get("base64").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
-                let iurl = args.get("imageUrl").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
-                let given = [fp.is_some(), b64.is_some(), iurl.is_some()].iter().filter(|&&b| b).count();
-                if given != 1 {
-                    return Err(ToolErr::hard("bad-args", "必须且只能给 filePath / base64 / imageUrl 三者之一"));
-                }
-                let bytes = if let Some(p) = fp {
-                    let trimmed = p.trim();
-                    let sym = std::fs::symlink_metadata(trimmed)
-                        .map_err(|e| ToolErr::hard("client-error", format!("读文件失败：{e}")))?;
-                    if sym.file_type().is_symlink() {
-                        return Err(ToolErr::hard("bad-args", "不允许发送符号链接文件"));
-                    }
-                    if !sym.is_file() {
-                        return Err(ToolErr::hard("bad-args", format!("不是文件：{p}")));
-                    }
-                    if sym.len() as usize > MAX_IMAGE_BYTES {
-                        return Err(ToolErr::hard("too-large", "图片超过 20MB 上限"));
-                    }
-                    let canon = std::fs::canonicalize(trimmed)
-                        .map_err(|e| ToolErr::hard("client-error", format!("路径解析失败：{e}")))?;
-                    let mut allowed_roots: Vec<PathBuf> = vec![
-                        self.layout.data_root.clone(),
-                        std::env::temp_dir(),
-                    ];
-                    if !gctx.current_workspace.trim().is_empty() {
-                        allowed_roots.push(PathBuf::from(gctx.current_workspace.trim()));
-                    }
-                    if let Some(ws) = gctx.workspace.as_ref() {
-                        allowed_roots.push(ws.clone());
-                    }
-                    if let Ok(cwd) = std::env::current_dir() {
-                        allowed_roots.push(cwd);
-                    }
-                    let allowed_canon: Vec<PathBuf> = allowed_roots
-                        .into_iter()
-                        .filter_map(|r| std::fs::canonicalize(r).ok())
-                        .collect();
-                    if !allowed_canon.iter().any(|root| canon.starts_with(root)) {
-                        return Err(ToolErr::hard(
-                            "forbidden-path",
-                            "filePath 超出允许范围（仅限当前工作区、UC 数据目录或临时目录内的图片）",
-                        ));
-                    }
-                    std::fs::read(&canon).map_err(|e| ToolErr::hard("client-error", e.to_string()))?
-                } else if let Some(raw) = b64 {
-                    let payload = if let Some(idx) = raw.find(',') {
-                        if raw.starts_with("data:") { &raw[idx + 1..] } else { raw }
-                    } else {
-                        raw
-                    };
-                    base64::engine::general_purpose::STANDARD
-                        .decode(payload.trim())
-                        .map_err(|e| ToolErr::hard("not-an-image", format!("base64 解码失败：{e}")))?
-                } else {
-                    let raw_url = iurl.unwrap().trim();
-                    let parsed = reqwest::Url::parse(raw_url)
-                        .map_err(|e| ToolErr::hard("bad-args", format!("imageUrl 不合法：{e}")))?;
-                    if !matches!(parsed.scheme(), "http" | "https") {
-                        return Err(ToolErr::hard("bad-args", "imageUrl 只允许 http/https 协议"));
-                    }
-                    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-                    if host.is_empty()
-                        || host == "localhost"
-                        || host.ends_with(".localhost")
-                        || host.ends_with(".local")
-                    {
-                        return Err(ToolErr::hard("forbidden-url", "imageUrl 禁止访问本机或内网域名"));
-                    }
-                    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
-                        let blocked = match ip {
-                            std::net::IpAddr::V4(v4) => {
-                                v4.is_loopback()
-                                    || v4.is_private()
-                                    || v4.is_link_local()
-                                    || v4.is_unspecified()
-                                    || v4.is_broadcast()
-                                    || v4.is_multicast()
-                            }
-                            std::net::IpAddr::V6(v6) => {
-                                v6.is_loopback()
-                                    || v6.is_unspecified()
-                                    || v6.is_multicast()
-                                    || (v6.segments()[0] & 0xfe00) == 0xfc00
-                                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-                            }
-                        };
-                        if blocked {
-                            return Err(ToolErr::hard("forbidden-url", "imageUrl 禁止访问环回、私网或链路本地地址"));
-                        }
-                    }
-                    let no_redir_client = reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(Duration::from_secs(15))
-                        .build()
-                        .map_err(|e| ToolErr::hard("client-error", format!("构造下载客户端失败：{e}")))?;
-                    let resp = no_redir_client
-                        .get(parsed)
-                        .send()
-                        .await
-                        .map_err(|e| ToolErr::hard("client-error", format!("下载失败：{e}")))?;
-                    if !resp.status().is_success() {
-                        return Err(ToolErr::hard("client-error", format!("下载失败 HTTP {}", resp.status().as_u16())));
-                    }
-                    resp.bytes().await.map_err(|e| ToolErr::hard("client-error", e.to_string()))?.to_vec()
-                };
-                if bytes.is_empty() {
-                    return Err(ToolErr::hard("bad-args", "图片内容为空"));
-                }
-                if bytes.len() > MAX_IMAGE_BYTES {
-                    return Err(ToolErr::hard("too-large", "图片超过 20MB 上限"));
-                }
-                let Some(ext) = sniff_image_ext(&bytes) else {
-                    return Err(ToolErr::hard("not-an-image", "这段字节不像 png/jpg/gif/bmp/webp（按文件头判断）"));
-                };
-                let root = self
-                    .http_call(&self.control_base(), "/status", "GET", None, &[], 3000)
-                    .await
-                    .ok()
-                    .and_then(|st| st.get("dataRoot").and_then(|v| v.as_str()).map(PathBuf::from))
-                    .unwrap_or_else(|| self.layout.data_root.clone());
-                let attach_dir = root.join("office").join("attachments");
-                std::fs::create_dir_all(&attach_dir).map_err(|e| ToolErr::hard("backend-error", e.to_string()))?;
-                let rnd: u32 = rand::thread_rng().gen();
-                let fname = format!("{}-{}-{rnd:06x}{ext}", self.agent_id, Local::now().format("%Y%m%d-%H%M%S"));
-                let dest = attach_dir.join(&fname);
-                std::fs::write(&dest, &bytes).map_err(|e| ToolErr::hard("backend-error", e.to_string()))?;
-                let dest_str = dest.to_string_lossy().to_string();
-                let header = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let body_text = if header.is_empty() { dest_str.clone() } else { format!("{header}\n{dest_str}") };
-                let mtype = args.get("type").and_then(|v| v.as_str()).unwrap_or("chat.message");
-                let mut r = Box::pin(self.dispatch_core_tool(
-                    "office_send",
-                    &json!({ "to": to, "type": mtype, "data": { "text": body_text } }),
-                    gctx,
-                ))
-                .await?;
-                r["image"] = json!({ "path": dest_str, "bytes": bytes.len(), "ext": ext });
-                Ok(r)
+                self.office_call_v2(tool, args).await
             }
             "media_ops" => {
                 // 成员身份只来自本进程的 CONSOLE_AGENT_ID；调用方参数里的 memberId 一律不看
@@ -3024,79 +2876,6 @@ impl McpServer {
         }
     }
 
-    fn should_route_office_v2(tool: &str, args: &Value) -> bool {
-        let op = tool.trim().to_ascii_lowercase();
-        if matches!(
-            op.as_str(),
-            "resolve_workspace"
-                | "list_workspaces"
-                | "list_rooms"
-                | "get_room"
-                | "list_members"
-                | "read_message"
-                | "read_wake"
-                | "list_messages"
-                | "mark_read"
-                | "archive_read"
-        ) {
-            return true;
-        }
-        if matches!(
-            std::env::var("CONSOLE_OFFICE_V2")
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-                .as_str(),
-            "1" | "true" | "yes" | "on"
-        ) && op != "schema"
-        {
-            return true;
-        }
-        if !matches!(
-            op.as_str(),
-            "send" | "reply" | "read" | "read_messages" | "heartbeat"
-        ) {
-            return false;
-        }
-        let inner = args.get("args").and_then(Value::as_object);
-        let top = args.as_object();
-        let has_key = |k: &str| {
-            inner.is_some_and(|o| o.contains_key(k)) || top.is_some_and(|o| o.contains_key(k))
-        };
-        const V2_KEYS: &[&str] = &[
-            "roomId",
-            "room_id",
-            "workspaceId",
-            "workspace_id",
-            "wsId",
-            "replyTo",
-            "reply_to",
-            "replyPolicy",
-            "reply_policy",
-            "sessionId",
-            "session_id",
-            "from_session",
-            "mentions",
-            "requestId",
-            "request_id",
-            "afterCursor",
-            "after_cursor",
-            "beforeCursor",
-            "before_cursor",
-            "archive",
-        ];
-        if V2_KEYS.iter().any(|k| has_key(k)) {
-            return true;
-        }
-        let msg_id = inner
-            .and_then(|o| o.get("msgId").or_else(|| o.get("msg_id")))
-            .or_else(|| top.and_then(|o| o.get("msgId").or_else(|| o.get("msg_id"))))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        msg_id.starts_with("msg_")
-    }
-
     async fn office_call_v2(&self, tool: &str, args: &Value) -> Result<Value, ToolErr> {
         let mut inner_map = match args.get("args") {
             Some(Value::Object(m)) => m.clone(),
@@ -3141,440 +2920,35 @@ impl McpServer {
         }
     }
 
-    async fn office_shortcut_schema_lookup(&self, sub: &str) -> Result<Value, ToolErr> {
+    fn office_v2_schema_lookup(&self, sub: &str) -> Value {
         let example = json!({ "tool": "schema", "args": { "name": "send" } });
+        let v2_tools = crate::tools::office_v2_schemas();
         if sub.is_empty() {
-            let shortcuts: Vec<Value> = crate::tools::office_shortcut_schemas()
-                .into_iter()
-                .map(|s| {
-                    json!({
-                        "name": s["name"],
-                        "layer": "mcp-shortcut",
-                        "description": s["description"],
-                        "example": s["example"],
-                    })
-                })
-                .collect();
-            let (backend_tools, backend_ok) = match self.office_call_http("/api/tools", "GET", None).await {
-                Ok(v) => {
-                    let list: Vec<Value> = v
-                        .get("tools")
-                        .and_then(|t| t.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|item| {
-                                    json!({
-                                        "name": item.get("name").cloned().unwrap_or(Value::Null),
-                                        "layer": "office-backend",
-                                        "description": item.get("description").cloned().unwrap_or(Value::Null),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    (list, true)
-                }
-                Err(_) => (Vec::new(), false),
-            };
-            return Ok(json!({
+            return json!({
                 "ok": true,
-                "shortcuts": shortcuts,
-                "v2Tools": crate::tools::office_v2_schemas(),
-                "backendTools": backend_tools,
-                "backendAvailable": backend_ok,
-                "hint": "查单个子项的完整 inputSchema 请传 office_call({tool:\"schema\", args:{name:\"<工具名>\"}}) 或 console_tools({action:\"schema\", name:\"office_call.<工具名>\"})。",
-            }));
+                "layer": "office-v2",
+                "v2Tools": v2_tools,
+                "hint": "查单个子项的完整 inputSchema 请传 office_call({tool:\"schema\", args:{name:\"<子操作名>\"}}) 或 console_tools({action:\"schema\", name:\"office_call.<子操作名>\"})。",
+            });
         }
-        if let Some(def)=crate::tools::office_v2_schemas().into_iter().find(|s|s["name"].as_str()==Some(sub)) {
-            return Ok(json!({"ok":true,"layer":"office-v2","name":sub,"tool":def}));
-        }
-        if let Some(def) = crate::tools::office_shortcut_schema(sub) {
-            return Ok(json!({
+        let normalized = sub.trim().strip_prefix("v2.").unwrap_or(sub.trim());
+        if let Some(def) = v2_tools.into_iter().find(|s| {
+            s["tool"].as_str() == Some(normalized) || s["name"].as_str() == Some(sub.trim())
+        }) {
+            return json!({
                 "ok": true,
-                "layer": "mcp-shortcut",
-                "name": sub,
+                "layer": "office-v2",
+                "name": normalized,
                 "tool": def,
-            }));
-        }
-        let resp = self.office_call_http("/api/tools", "GET", None).await?;
-        let found = resp
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|item| item.get("name").and_then(|v| v.as_str()) == Some(sub))
-                    .cloned()
             });
-        if let Some(def) = found {
-            Ok(json!({
-                "ok": true,
-                "layer": "office-backend",
-                "name": sub,
-                "tool": def,
-            }))
-        } else {
-            Ok(json!({
-                "ok": false,
-                "code": "unknown-office-tool",
-                "field": "name",
-                "error": format!("未找到办公室快捷项或后端工具：{sub}"),
-                "example": example,
-            }))
         }
-    }
-
-    async fn office_shortcut_send(
-        &self,
-        is_reply: bool,
-        args: &Value,
-        gctx: &GardenCtx,
-    ) -> Result<Value, ToolErr> {
-        let example = if is_reply {
-            json!({ "tool": "reply", "args": { "to": "alice", "text": "收到", "inreplyto": "msg-1" } })
-        } else {
-            json!({ "tool": "send", "args": { "to": ["alice", "bob"], "text": "请分别回执" } })
-        };
-        let raw_inner = args.get("args");
-        if let Some(v) = raw_inner {
-            if !v.is_null() && !v.is_object() {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "args",
-                    "error": "args 必须是对象",
-                    "example": example,
-                }));
-            }
-        }
-        let inner = raw_inner.and_then(|v| v.as_object());
-        if inner.and_then(|o| o.get("source")).is_some() || args.get("source").is_some() {
-            return Ok(json!({
-                "ok": false,
-                "code": "identity-override-forbidden",
-                "field": "source",
-                "error": "禁止覆盖发送者身份 source；发送者由受信任进程身份 CONSOLE_AGENT_ID 决定",
-                "example": example,
-            }));
-        }
-
-        let raw_to = inner
-            .and_then(|o| o.get("to"))
-            .or_else(|| if is_reply { args.get("to") } else { None });
-        let mut to_list: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        match raw_to {
-            Some(Value::String(s)) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "bad-args",
-                        "field": "to",
-                        "error": "to 不能为空字符串",
-                        "example": example,
-                    }));
-                }
-                to_list.push(t.to_string());
-            }
-            Some(Value::Array(arr)) => {
-                if arr.is_empty() {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "bad-args",
-                        "field": "to",
-                        "error": "to 数组不能为空",
-                        "example": example,
-                    }));
-                }
-                for item in arr {
-                    let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                        return Ok(json!({
-                            "ok": false,
-                            "code": "bad-args",
-                            "field": "to",
-                            "error": "to 数组中的每个元素都必须是非空字符串",
-                            "example": example,
-                        }));
-                    };
-                    if seen.insert(s.to_string()) {
-                        to_list.push(s.to_string());
-                    }
-                }
-            }
-            _ => {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "to",
-                    "error": "to 必须是非空收件人 id 字符串或非空字符串数组",
-                    "example": example,
-                }));
-            }
-        }
-
-        let raw_text = inner
-            .and_then(|o| o.get("text"))
-            .or_else(|| if is_reply { args.get("text") } else { None });
-        let Some(text) = raw_text.and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(json!({
-                "ok": false,
-                "code": "bad-args",
-                "field": "text",
-                "error": "text 必须是非空字符串",
-                "example": example,
-            }));
-        };
-
-        let raw_ir = inner
-            .and_then(|o| o.get("inreplyto"))
-            .or_else(|| if is_reply { args.get("inreplyto") } else { None });
-        let inreplyto = match raw_ir {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "bad-args",
-                        "field": "inreplyto",
-                        "error": "inreplyto 若提供必须是非空原消息 id",
-                        "example": example,
-                    }));
-                }
-                Some(t.to_string())
-            }
-            Some(_) => {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "inreplyto",
-                    "error": "inreplyto 必须是字符串",
-                    "example": example,
-                }));
-            }
-        };
-
-        let mut send_payload = json!({
-            "to": to_list,
-            "type": "chat.message",
-            "data": { "text": text },
-        });
-        if let Some(ref ir) = inreplyto {
-            send_payload["inreplyto"] = json!(ir);
-        }
-
-        let resp = Box::pin(self.dispatch_core_tool("office_send", &send_payload, gctx)).await?;
-        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Ok(resp);
-        }
-
-        let data = resp.get("data").unwrap_or(&Value::Null);
-        let delivered = data.get("delivered").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let silent = data.get("silent").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let skipped = data.get("skipped").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-
-        let mut recipients: Vec<Value> = Vec::new();
-        let mut accounted: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for item in &delivered {
-            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !tid.is_empty() {
-                accounted.insert(tid.clone());
-            }
-            let mut rec = json!({
-                "targetId": tid,
-                "ledgered": true,
-                "status": "投递器确认",
-                "statusCode": "deliverer_confirmed",
-            });
-            if let Some(mode) = item.get("deliveryMode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["deliveryMode"] = json!(mode);
-            }
-            if let Some(via) = item.get("via").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["via"] = json!(via);
-            }
-            if let Some(sid) = item.get("sessionId").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["sessionId"] = json!(sid);
-            }
-            recipients.push(rec);
-        }
-        for item in &silent {
-            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !tid.is_empty() {
-                accounted.insert(tid.clone());
-            }
-            let mut rec = json!({
-                "targetId": tid,
-                "ledgered": true,
-                "status": "未确认",
-                "statusCode": "unconfirmed",
-            });
-            if let Some(reason) = item.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["reason"] = json!(reason);
-            }
-            if let Some(mode) = item.get("deliveryMode").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["deliveryMode"] = json!(mode);
-            }
-            recipients.push(rec);
-        }
-        for item in &skipped {
-            let tid = item.get("targetId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if !tid.is_empty() {
-                accounted.insert(tid.clone());
-            }
-            let mut rec = json!({
-                "targetId": tid,
-                "ledgered": true,
-                "status": "跳过",
-                "statusCode": "skipped",
-            });
-            if let Some(reason) = item.get("reason").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                rec["reason"] = json!(reason);
-            }
-            recipients.push(rec);
-        }
-        for tid in &to_list {
-            if tid != "@all" && !accounted.contains(tid) {
-                recipients.push(json!({
-                    "targetId": tid,
-                    "ledgered": true,
-                    "status": "入账",
-                    "statusCode": "ledgered",
-                }));
-            }
-        }
-
-        let mut out = json!({
-            "ok": true,
-            "id": data.get("id").cloned().unwrap_or(Value::Null),
-            "seq": data.get("seq").cloned().unwrap_or(Value::Null),
-            "ledgered": true,
-            "ledgerStatus": "入账",
-            "recipients": recipients,
-            "delivered": delivered,
-            "silent": silent,
-            "skipped": skipped,
-            "note": "投递器确认仅表示已交给投递器，不代表对方已读或已开始处理；未确认不推断为已排队。",
-        });
-        if resp.get("duplicate").and_then(|v| v.as_bool()) == Some(true)
-            || data.get("duplicate").and_then(|v| v.as_bool()) == Some(true)
-        {
-            out["duplicate"] = json!(true);
-        }
-        if let Some(ir) = inreplyto {
-            out["inreplyto"] = json!(ir);
-        }
-        Ok(out)
-    }
-
-    async fn office_shortcut_read(&self, args: &Value) -> Result<Value, ToolErr> {
-        let example = json!({ "tool": "read", "args": { "seq": 42 } });
-        let raw_inner = args.get("args");
-        if let Some(v) = raw_inner {
-            if !v.is_null() && !v.is_object() {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "args",
-                    "error": "args 必须是对象",
-                    "example": example,
-                }));
-            }
-        }
-        let inner = raw_inner.and_then(|v| v.as_object());
-        let has_seq = inner.and_then(|o| o.get("seq")).map(|v| !v.is_null()).unwrap_or(false);
-        let has_msg_id = inner.and_then(|o| o.get("msgId")).map(|v| !v.is_null()).unwrap_or(false);
-        if !has_seq && !has_msg_id {
-            if inner
-                .and_then(|o| o.get("afterSeq").or_else(|| o.get("sinceSeq")))
-                .is_some()
-            {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "afterSeq",
-                    "error": "read 是精确查询，不把 afterSeq 当精确单条查询；请传 seq 或 msgId（增量范围拉取请用 read_messages）",
-                    "example": example,
-                }));
-            }
-            return Ok(json!({
-                "ok": false,
-                "code": "bad-args",
-                "field": "seq/msgId",
-                "error": "必须提供 seq 或 msgId 至少一项进行精确查询",
-                "example": example,
-            }));
-        }
-
-        let mut read_args = serde_json::Map::new();
-        if has_seq {
-            let Some(seq) = inner
-                .and_then(|o| o.get("seq"))
-                .and_then(|v| v.as_u64())
-                .filter(|&n| n >= 1)
-            else {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "seq",
-                    "error": "seq 必须是大于等于 1 的整数",
-                    "example": example,
-                }));
-            };
-            read_args.insert("seq".to_string(), json!(seq));
-        }
-        if has_msg_id {
-            let Some(msg_id) = inner
-                .and_then(|o| o.get("msgId"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Ok(json!({
-                    "ok": false,
-                    "code": "bad-args",
-                    "field": "msgId",
-                    "error": "msgId 必须是非空字符串",
-                    "example": { "tool": "read", "args": { "msgId": "msg-1" } },
-                }));
-            };
-            read_args.insert("msgId".to_string(), json!(msg_id));
-        }
-
-        let resp = self
-            .office_call_http(
-                "/api/call",
-                "POST",
-                Some(json!({
-                    "memberId": self.agent_id,
-                    "tool": "read_messages",
-                    "args": Value::Object(read_args),
-                })),
-            )
-            .await?;
-        if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            return Ok(resp);
-        }
-        let data = resp.get("data").unwrap_or(&Value::Null);
-        if data.get("mismatch").and_then(|v| v.as_bool()) == Some(true) {
-            return Ok(json!({
-                "ok": false,
-                "code": "seq-msgid-mismatch",
-                "field": "seq/msgId",
-                "error": "seq 与 msgId 不指向同一条消息",
-                "example": example,
-            }));
-        }
-        let msg = data
-            .get("messages")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .cloned();
-        Ok(json!({
-            "ok": true,
-            "found": msg.is_some(),
-            "message": msg.unwrap_or(Value::Null),
-        }))
+        json!({
+            "ok": false,
+            "code": "unknown-office-tool",
+            "field": "name",
+            "error": format!("未找到 Office v2 子操作：{sub}"),
+            "example": example,
+        })
     }
 
     fn is_absolute_workspace_path(raw: &str) -> bool {

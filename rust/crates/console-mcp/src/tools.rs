@@ -27,7 +27,6 @@ pub const VISIBLE_CORE_ORDER: &[&str] = &[
     "memory_write",
     "memory_call",
     "office_call",
-    "office_tools",
     "media_ops",
     "media_call",
     "browser_control",
@@ -58,17 +57,10 @@ pub const CATALOG_CONSOLE_NAMES: &[&str] = &[
     "console_remove_agent",
 ];
 
-pub const CATALOG_OFFICE_NAMES: &[&str] = &[
-    "office_members",
-    "office_send",
-    "office_send_image",
-];
-
 pub fn is_known_tool(name: &str) -> bool {
     VISIBLE_CORE_ORDER.contains(&name)
         || CATALOG_MEMORY_NAMES.contains(&name)
         || CATALOG_CONSOLE_NAMES.contains(&name)
-        || CATALOG_OFFICE_NAMES.contains(&name)
         || name == TOOL_SCHEMA_NAME
         || name == CONSOLE_TOOLS
 }
@@ -391,16 +383,200 @@ pub fn full_tool_def_with_garden(
         }
     }
     if let Some(ext) = extended_memory_tool_def(name) {
+        if name == "pool_write" && garden.in_garden_workspace() {
+            let mut blocked = ext;
+            if let Some(obj) = blocked.as_object_mut() {
+                obj.insert(
+                    "description".into(),
+                    json!(format!(
+                        "【花园工作区已屏蔽】请改用 {GARDEN_POOL_WRITE}（自动带 VR 来源标记）。"
+                    )),
+                );
+                obj.insert("blocked".into(), json!(true));
+                obj.insert("useInstead".into(), json!(GARDEN_POOL_WRITE));
+            }
+            return Some(blocked);
+        }
         return Some(ext);
+    }
+    if let Some(console_def) = catalog_console_tool_def(name) {
+        return Some(console_def);
     }
     visible_tools_with_garden(agent_id, data_root, garden)
         .into_iter()
         .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(name))
 }
 
-/// 对话原话检索与 Dot 后台维护扩展工具定义（走懒加载 `memory_call` 或 `console_tools`，不进常驻表）。
+/// 控制台目录里的低频工具完整定义（`console_tools(action="schema")` 与 `hub_modules` 共用）。
+pub fn catalog_console_tool_def(name: &str) -> Option<Value> {
+    match name {
+        "open_account" => Some(json!({
+            "name": "open_account",
+            "description": "创建新成员账号与记忆层。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "nick": { "type": "string", "description": "成员昵称" },
+                    "model": { "type": "string", "description": "可选：模型名" },
+                    "bio": { "type": "string", "description": "可选：简介" },
+                    "avatar": { "type": "string", "description": "可选：头像路径" }
+                },
+                "required": ["nick"]
+            }
+        })),
+        "console_ensure" => Some(json!({
+            "name": "console_ensure",
+            "description": "确保控制面与记忆库后端服务已就绪。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        })),
+        "console_list_agents" => Some(json!({
+            "name": "console_list_agents",
+            "description": "列出所有已注册成员与状态。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        })),
+        "console_list_sessions" => Some(json!({
+            "name": "console_list_sessions",
+            "description": "列出我自己的已登记会话。",
+            "inputSchema": { "type": "object", "properties": {}, "required": [] }
+        })),
+        "console_unbind_session" => Some(json!({
+            "name": "console_unbind_session",
+            "description": "解除我自己的非办公室会话绑定（garden / media / maintenance）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "purpose": { "type": "string", "enum": ["garden", "media", "maintenance", "office"], "description": "要解绑的用途" },
+                    "expectedVersion": { "type": "number", "description": "可选：乐观锁版本号" }
+                },
+                "required": ["purpose"]
+            }
+        })),
+        "console_remove_agent" => Some(json!({
+            "name": "console_remove_agent",
+            "description": "删除成员身份卡与绑定（存在活跃会话或绑定时需 force=true）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agentId": { "type": "string", "description": "要删除的成员 ID" },
+                    "force": { "type": "boolean", "description": "可选：是否强制清除活跃会话与绑定" }
+                },
+                "required": ["agentId"]
+            }
+        })),
+        _ => None,
+    }
+}
+
+/// 记忆扩展工具完整定义（走懒加载 `memory_call` 或 `console_tools`，不进常驻表）。
 pub fn extended_memory_tool_defs() -> Vec<Value> {
     vec![
+        json!({
+            "name": "memory_list",
+            "description": "列记忆库类目或条目清单（查本人交接：domain=handover + mine=true + 完整 workspace，不带 category）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "categories": { "type": "boolean", "description": "可选：为 true 时仅列类目清单" },
+                    "category": { "type": "string", "description": "可选：按类目过滤" },
+                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic", "all"], "description": "默认 memory" },
+                    "mine": { "type": "boolean", "description": "可选：交接查本人填 true" },
+                    "workspace": { "type": "string", "description": "可选：工作区绝对路径（查交接必填）" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "可选：条数上限" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "memory_edit",
+            "description": "改一条已有记忆（追加、片段替换或改标题/摘要/类目/状态），支持 expectedVersion 乐观锁。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "条目 ID" },
+                    "append": { "type": "string", "description": "可选：追加正文" },
+                    "replace": { "type": "object", "description": "可选：片段替换 {old, new}" },
+                    "body": { "type": "string", "description": "可选：整篇替换正文" },
+                    "newTitle": { "type": "string", "description": "可选：新标题" },
+                    "summary": { "type": "string", "description": "可选：新摘要" },
+                    "category": { "type": "string", "description": "可选：新类目" },
+                    "status": { "type": "string", "description": "可选：状态" },
+                    "expectedVersion": { "type": "integer", "description": "可选：乐观锁版本号" },
+                    "note": { "type": "string", "description": "可选：修改备注" }
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "memory_budget",
+            "description": "查看或调整当前成员的记忆注入字符预算（不传参数查看当前值）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "newChars": { "type": "integer", "description": "可选：新的预算字符数" },
+                    "reset": { "type": "boolean", "description": "可选：恢复默认预算" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "pool_search",
+            "description": "检索竞争档（短期记忆池），按工作区、类别或关键词筛选。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "可选：工作区绝对路径" },
+                    "kind": { "type": "string", "enum": ["rule", "pitfall", "fact", "todo", "work", "said"], "description": "可选：类别过滤" },
+                    "q": { "type": "string", "description": "可选：关键词" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "可选：条数上限" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "pool_write",
+            "description": "往竞争档（短期记忆池）记一条：工作区 + 类别 + 正文（花园工作区屏蔽，请改用 garden_pool_write）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "工作区绝对路径" },
+                    "kind": { "type": "string", "enum": ["rule", "pitfall", "fact", "todo", "work", "said"], "description": "事件类别" },
+                    "body": { "type": "string", "minLength": 1, "description": "正文内容" },
+                    "dryRun": { "type": "boolean", "description": "可选：仅校验不落库" }
+                },
+                "required": ["workspace", "kind", "body"]
+            }
+        }),
+        json!({
+            "name": "feel",
+            "description": "记录当前成员的一次情绪/体感事件（不阻塞业务，记入情绪引擎）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "emotion": { "type": "string", "description": "可选：明确情绪词" },
+                    "kind": { "type": "string", "description": "可选：事件类别（未给 emotion 时使用）" },
+                    "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "可选：强度 0..1（等价 intensity）" },
+                    "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "可选：强度 0..1" },
+                    "scope": { "type": "string", "enum": ["task", "relation", "self"], "description": "可选：作用域，默认 task" },
+                    "reason": { "type": "string", "description": "可选：触发原因说明（等价 causeZh）" },
+                    "causeZh": { "type": "string", "description": "可选：中文触发原因" },
+                    "checkKey": { "type": "string", "description": "可选：去重键（等价 taskKey）" }
+                },
+                "required": []
+            }
+        }),
+        json!({
+            "name": "console_switch_session",
+            "description": "请宿主切到新会话（花园满上下文换会话传 purpose=garden）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workspace": { "type": "string", "description": "可选：目标工作区路径" },
+                    "fromSessionId": { "type": "string", "description": "可选：原会话 ID" },
+                    "purpose": { "type": "string", "enum": ["garden", "media", "office"], "description": "可选：用途，花园传 garden" }
+                },
+                "required": []
+            }
+        }),
         json!({
             "name": "transcript_search",
             "description": "检索三端宿主清洗后的真实对话原话（用户原话 + AI 正式回复），自动附带同会话前后文与 tx:<id> 来源锚点。",
@@ -692,7 +868,7 @@ pub fn console_tools_def() -> Value {
             "type": "object",
             "properties": {
                 "action": { "type": "string", "enum": ["list", "schema", "call"], "description": "list=列工具目录（可带 name 过滤）；schema=查完整定义（要 name）；call=调用（要 name，args 可选）" },
-                "name": { "type": "string", "description": "工具名，如 media_call / media_ops / browser_control / git_call / now / office_tools / garden_read / console_register_session" },
+                "name": { "type": "string", "description": "工具名，如 media_call / media_ops / browser_control / git_call / now / garden_read / console_register_session" },
                 "args": { "type": "object", "description": "action=call 时要传给该工具的参数对象" }
             },
             "required": ["action"]
@@ -712,7 +888,7 @@ pub const CATALOG_CONSOLE_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "console_ensure", what: "确保办公室与记忆库后端已就绪", args: "" },
     CatalogBrief { name: "console_list_agents", what: "列所有已在控制面注册的 agent", args: "" },
     CatalogBrief { name: "console_list_sessions", what: "列我自己已登记的会话（绑定只能从这里面选）", args: "" },
-    CatalogBrief { name: "console_unbind_session", what: "解除我自己的某条会话绑定", args: "purpose expectedVersion?" },
+    CatalogBrief { name: "console_unbind_session", what: "解除我自己的非办公室会话绑定（garden / media / maintenance）", args: "purpose expectedVersion?" },
     CatalogBrief { name: "console_remove_agent", what: "抹掉一个 agent 的身份卡（连带它的会话登记与绑定）", args: "agentId force?" },
 ];
 
@@ -726,101 +902,15 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     // ⚠️ 2026-12-13：补 `purpose` 参数说明。宿主的 `/console/switch-session` 已支持
     //    按 purpose 换会话（花园满上下文换会话只动 garden 绑定），这里不写的话
     //    调用方根本不知道能传 —— 参数存在但没人知道，等于没做。
-    CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（交接链最后一步）；purpose 缺省 office，花园传 garden", args: "workspace? fromSessionId? purpose?" },
+    CatalogBrief { name: "console_switch_session", what: "请宿主切到新会话（花园满上下文换会话传 purpose=garden）", args: "workspace? fromSessionId? purpose?" },
     CatalogBrief { name: "transcript_search", what: "检索清洗后的三端真实对话原话（附带同会话前后文与 tx:<id> 来源锚点）", args: "query? workspace? host? agentId? sessionId? role? sinceMs? untilMs? contextWindow? limit?" },
     CatalogBrief { name: "transcript_context", what: "按 txId 或 (host + sessionId + msgSeq) 精确拉取原话前后文", args: "txId? host? sessionId? msgSeq? window?" },
     CatalogBrief { name: "episodic_draft", what: "随缘记录自己的私有情景草稿，不参加召回，等待维护转正", args: "title body cues? sourceTxRefs? workspace? draftId? expectedVersion?" },
 ];
 
-pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
-    CatalogBrief { name: "office_members", what: "列办公室全体成员卡与在线/忙闲状态", args: "" },
-    CatalogBrief { name: "office_send", what: "向办公室发送一条信封消息（入账＋定向唤醒）", args: "to type data inreplyto?" },
-    CatalogBrief { name: "office_send_image", what: "把本地图片/base64/图片链接存成办公室附件并发送消息", args: "to filePath? base64? imageUrl? text? type?" },
-];
-
 const OFFICE_REPLY_POLICY_DESC: &str = "replyPolicy：none = 纯知会或确认收齐，严禁回「收到」；on_done = 派活默认，完成后回复结果，开工前不回「收到」；needed = 需立即回复。";
 
-/// `office_call` MCP 层快捷操作（`send` / `reply` / `read` / `schema`）的按子项完整 schema 定义。
-///
-/// 这些快捷操作在 MCP 层解析并复用 `office_send` / `read_messages`，不属于 `office-bridge` 后端工具，
-/// 因此只在 MCP 层声明，不冒充后端工具。
-pub fn office_shortcut_schemas() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "send",
-            "layer": "mcp-shortcut",
-            "description": format!("{}{}", "快捷发送办公室普通聊天消息（chat.message）；单次发送不自动重试，返回 id、seq 与逐目标状态（入账/投递器确认/未确认/跳过）。禁止传 source 覆盖身份。", OFFICE_REPLY_POLICY_DESC),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": {
-                        "oneOf": [
-                            { "type": "string", "minLength": 1 },
-                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
-                        ],
-                        "description": "收件人 id（单个字符串或数组，自动去重），例如 \"alice\" 或 [\"alice\",\"bob\"]"
-                    },
-                    "text": { "type": "string", "minLength": 1, "description": "消息正文（非空）" },
-                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：回复的原消息 id" },
-                    "replyPolicy": { "type": "string", "enum": ["none", "on_done", "needed"], "description": OFFICE_REPLY_POLICY_DESC }
-                },
-                "required": ["to", "text"]
-            },
-            "example": { "tool": "send", "args": { "to": ["alice", "bob"], "text": "请分别回执" } }
-        }),
-        json!({
-            "name": "reply",
-            "layer": "mcp-shortcut",
-            "description": format!("{}{}", "快捷回复办公室消息（chat.message）；可带原消息 id（inreplyto），不自动抄送；兼容 fish 旧版顶层 to/text 与无 inreplyto 写法。", OFFICE_REPLY_POLICY_DESC),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "to": {
-                        "oneOf": [
-                            { "type": "string", "minLength": 1 },
-                            { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 }
-                        ],
-                        "description": "收件人 id（单个字符串或数组，自动去重）"
-                    },
-                    "text": { "type": "string", "minLength": 1, "description": "回复正文（非空）" },
-                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：原消息 id（不传也合法）" },
-                    "replyPolicy": { "type": "string", "enum": ["none", "on_done", "needed"], "description": OFFICE_REPLY_POLICY_DESC }
-                },
-                "required": ["to", "text"]
-            },
-            "example": { "tool": "reply", "args": { "to": "alice", "text": "收到", "inreplyto": "msg-1" } }
-        }),
-        json!({
-            "name": "read",
-            "layer": "mcp-shortcut",
-            "description": "按 seq 或 msgId 精确读取单条办公室原消息；同传两者时必须指向同一条；未命中返回 found=false，不回退近期消息。afterSeq 不是精确查询。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "seq": { "type": "integer", "minimum": 1, "description": "消息序号（>=1）" },
-                    "msgId": { "type": "string", "minLength": 1, "description": "消息 id" }
-                },
-                "required": []
-            },
-            "example": { "tool": "read", "args": { "seq": 42 } }
-        }),
-        json!({
-            "name": "schema",
-            "layer": "mcp-shortcut",
-            "description": "按需查看 office_call 单个快捷项或后端工具的完整参数 schema；不传 name 时返回精简工具清单。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "name": { "type": "string", "description": "可选：快捷项名（send/reply/read）或后端工具名（如 read_messages/send_message/list_tasks）" }
-                },
-                "required": []
-            },
-            "example": { "tool": "schema", "args": { "name": "send" } }
-        }),
-    ]
-}
-
-/// V2 is room-scoped; keep legacy schema available during staged migration.
+/// Office v2 子操作的完整 schema 定义（`office_call` 唯一轨道）。
 pub fn office_v2_schemas() -> Vec<Value> {
     let props = json!({
         "roomId":{"type":"string","description":"目标群 ULID 或 room_lobby"},
@@ -829,7 +919,7 @@ pub fn office_v2_schemas() -> Vec<Value> {
         "body":{"type":"string","minLength":1},
         "mentions":{"type":"array","items":{"type":"string"},"description":"仅明确 @ 的成员才会唤醒"},
         "replyTo":{"type":"string","description":"原消息 msg_ ULID"},
-        "replyPolicy":{"type":"string","enum":["none","on_done","needed"]},
+        "replyPolicy":{"type":"string","enum":["none","on_done","needed"],"description":OFFICE_REPLY_POLICY_DESC},
         "requestId":{"type":"string","description":"同次发送稳定幂等键"}
     });
     let room=json!({"roomId":{"type":"string"}});
@@ -843,19 +933,20 @@ pub fn office_v2_schemas() -> Vec<Value> {
     push("list_rooms","列出可见群",json!({"includeArchived":{"type":"boolean"}}),json!([]));
     push("get_room","读取群元数据",room.clone(),json!(["roomId"]));
     push("list_members","列出群成员及坑位",room,json!(["roomId"]));
+    push("bind_session","绑定或交接本人在目标房间的会话槽位（仅本机本地成员；替换已有旧会话须传 expectedOldSession）",json!({
+        "roomId":{"type":"string","description":"目标群 ULID 或 room_lobby（与 workspace 二选一）"},
+        "workspace":{"type":"string","description":"目标工作区绝对路径（与 roomId 二选一）"},
+        "sessionId":{"type":"string","minLength":1,"description":"本地宿主当前真实已注册会话 ID"},
+        "expectedOldSession":{"type":"string","description":"替换已有旧会话时必传当前旧会话 ID（防误抢）；空槽首次绑定可省略"}
+    }),json!(["sessionId"]));
     push("read_message","按 ULID 精确读取",json!({"msgId":{"type":"string"}}),json!(["msgId"]));
     push("read_wake","仅远程本人使用已验证的 V2 邮件唤醒编号精确读原文",json!({"wakeId":{"type":"integer","minimum":4503599627370497u64}}),json!(["wakeId"]));
     push("list_messages","按群和游标分页读取",json!({"roomId":{"type":"string"},"afterCursor":{"type":"integer"},"beforeCursor":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":200}}),json!(["roomId"]));
     push("resolve_workspace","查工作区",json!({"path":{"type":"string"},"create":{"type":"boolean"}}),json!(["path"]));
     push("mark_read","按消息 ID 和游标标记已读",json!({"roomId":{"type":"string"},"msgId":{"type":"string"},"cursor":{"type":"integer"}}),json!(["roomId","msgId","cursor"]));
-    push("archive_read","只读历史账本",json!({"seq":{"type":"integer"},"msgId":{"type":"string"},"afterSeq":{"type":"integer"},"limit":{"type":"integer"}}),json!([]));
+    push("archive_read","只读历史旧账本归档",json!({"seq":{"type":"integer"},"msgId":{"type":"string"},"afterSeq":{"type":"integer"},"limit":{"type":"integer"}}),json!([]));
+    push("schema","查看 office_call 单个子操作的参数 schema；不传 name 返回完整清单",json!({"name":{"type":"string","description":"子操作名，如 send / reply / bind_session / v2.send"}}),json!([]));
     list
-}
-
-pub fn office_shortcut_schema(name: &str) -> Option<Value> {
-    office_shortcut_schemas()
-        .into_iter()
-        .find(|s| s.get("name").and_then(|v| v.as_str()) == Some(name))
 }
 
 /// `memory_call` MCP 层快捷操作（`resume` / `recall` / `remember` / `schema`）的按子项完整 schema 定义。
@@ -1086,13 +1177,10 @@ fn memory_call_desc(garden: &GardenCtx) -> String {
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
     let _ = agent_id;
-    let office_call_desc = format!("办公室 v2：send/reply 按 roomId、sessionId、body、mentions、replyTo 操作；read_message 按 msgId 读，list_rooms/list_messages 查群；schema 可查 v2.*。旧 seq/inreplyto 仅旧账本兼容。{}", OFFICE_REPLY_POLICY_DESC);
-    // 2026-12-21 审查 M5：所有 agent 给同一份 schema；顶层 to/text 是 reply 的旧版兼容写法（可选）。
+    let office_call_desc = format!("办公室 v2：send/reply 按 roomId、sessionId、body、mentions、replyTo 操作；read_message 按 msgId 读，list_rooms/list_messages/list_members 查群，bind_session 绑或交接本人槽位，archive_read 只读旧归档；schema 可查各子项。{}", OFFICE_REPLY_POLICY_DESC);
     let office_call_props = json!({
-        "tool": { "type": "string", "description": "操作或后端工具名" },
-        "args": { "type": "object", "description": "v2 send/reply 用 {roomId,sessionId?,body,mentions?,replyTo?,replyPolicy?,requestId?}；schema 查 name=v2.send。旧 {to,text} 保留兼容。" },
-        "to": { "type": "string", "description": "可选：reply 的旧版顶层收件人（等价 args.to）" },
-        "text": { "type": "string", "description": "可选：reply 的旧版顶层正文（等价 args.text）" }
+        "tool": { "type": "string", "description": "Office v2 子操作名：send / reply / read_message / read_wake / list_rooms / get_room / list_members / list_messages / mark_read / bind_session / resolve_workspace / archive_read / heartbeat / schema" },
+        "args": { "type": "object", "description": "子操作参数对象，如 {roomId,sessionId?,body,mentions?,replyTo?,replyPolicy?,requestId?}；查详细参数用 tool=schema" }
     });
 
     vec![
@@ -1126,20 +1214,17 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "console_bind_session",
-            "description": "绑定当前会话为 office / maintenance / garden 入口。带 expectedVersion 作乐观锁；host/workspace 不传则沿用原值。",
+            "description": "绑定或交接当前会话。purpose=office 走 Office v2 房间槽位（传 roomId 或 workspace；换绑已有旧会话时传 expectedOldSession）；garden / media / maintenance 写控制面通道绑定（可带 expectedVersion）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string", "description": "要绑定的会话 id" },
-                    // ⚠️ 2026-12-13：加 `garden`（《共在之境》VR 花园专用工作区，purpose="garden"）。
-                    //    后端 `set_binding` 本来就接任意 purpose 字符串（不是白名单），
-                    //    挡路的只有这个 enum —— 不放开的话，花园会话在真链路上根本绑不上，
-                    //    块 1 的"双绑定互不串线"就无法落地（测试里是直接写 store 造出来的，
-                    //    那不算真链路能绑）。
-                    "purpose": { "type": "string", "enum": ["office", "maintenance", "garden", "media"], "description": "用途：office / maintenance / garden / media（媒体值班唤醒按 media 绑定投递，与办公室互不串线）" },
-                    "workspace": { "type": "string", "description": "工作区标识；不传沿用原值，传 null 清空" },
-                    "host": { "type": "string", "description": "宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空" },
-                    "expectedVersion": { "type": "number", "description": "乐观锁版本号" }
+                    "sessionId": { "type": "string", "description": "要绑定的当前真实已注册会话 ID" },
+                    "purpose": { "type": "string", "enum": ["office", "maintenance", "garden", "media"], "description": "用途：office（Office v2 房间槽位）/ maintenance / garden / media" },
+                    "roomId": { "type": "string", "description": "Office v2 目标房间 ID（如 room_lobby 或房间 ULID）；purpose=office 时与 workspace 二选一" },
+                    "expectedOldSession": { "type": "string", "description": "Office v2 替换已有旧会话时显式传入当前旧会话 ID（防误抢）；空槽首次绑定可省略" },
+                    "workspace": { "type": "string", "description": "工作区绝对路径（purpose=office 用于定位房间；其他 purpose 不传沿用原值，传 null 清空）" },
+                    "host": { "type": "string", "description": "仅非 office 用途：宿主 host:port（推送唤醒用）；不传沿用原值，传 null 清空" },
+                    "expectedVersion": { "type": "number", "description": "仅非 office 用途：控制面乐观锁版本号" }
                 },
                 "required": ["sessionId", "purpose"]
             }
@@ -1216,11 +1301,6 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                 "properties": office_call_props,
                 "required": ["tool"]
             }
-        }),
-        json!({
-            "name": "office_tools",
-            "description": "列办公室可用工具清单。",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
         json!({
             "name": "media_ops",
@@ -1427,7 +1507,7 @@ pub fn catalog_response_with_garden(
             "domains": [
                 { "group": "console", "what": "控制面其余入口：开户、确保服务、列 agent/会话、解绑、移除身份卡", "count": CATALOG_CONSOLE_NAMES.len() },
                 { "group": "memory", "what": "记忆库其余入口：列类目、改条目、注入预算、短期池、情绪上报、换会话（交接那条链的最后一步）", "count": CATALOG_MEMORY_NAMES.len() },
-                { "group": "office", "what": "办公室其余入口：成员卡、发消息、发图", "count": CATALOG_OFFICE_NAMES.len() },
+                { "group": "office", "what": "办公室 v2 全部操作走常驻 office_call（send/reply/read_message/list_rooms/list_messages/list_members/bind_session/archive_read 等），可用 office_call({tool:\"schema\"}) 查子项", "count": 0 },
                 { "group": "media", "what": "媒体账号（B 站/抖音）：media_ops 查七页签能力，media_call 调只读/受控业务，browser_control 做受限页面操作；权限按成员×平台裁决", "count": 3 },
                 { "group": "git", "what": "Git 板块全部操作走 git_call 的 op 参数（读 + 写）；清单用 git_ops 查", "count": 0 },
             ],
@@ -1461,10 +1541,10 @@ pub fn catalog_response_with_garden(
         "office" => Ok(json!({
             "ok": true,
             "group": "office",
-            "what": "办公室其余入口：成员卡、发消息、发图",
-            "tools": briefs_to_json(CATALOG_OFFICE_BRIEFS),
-            "howToCall": "按名字直接调；参数见上面的 args（`?` 结尾的是可选）。",
-            "note": "这些工具不在开机常驻集里（省钱：前部越小，每轮越便宜），但它们是活的，随时可调。",
+            "what": "办公室 v2 全部操作统一走常驻 office_call（已移除旧版 office_send/office_members/office_send_image/office_tools）",
+            "tools": office_v2_schemas(),
+            "howToCall": "统一调用 office_call({tool:\"<子操作>\", args:{...}})；查详细参数用 office_call({tool:\"schema\", args:{name:\"<子操作>\"}})。",
+            "note": "房间槽位绑定/交接可直接走 console_bind_session({purpose:\"office\", ...}) 或 office_call({tool:\"bind_session\", ...})。",
         })),
         "media" => Ok(json!({
             "ok": true,
@@ -1694,9 +1774,17 @@ mod tests {
             assert!(!names.contains(&banned.to_string()), "{banned} 不该出现在 tools/list：{names:?}");
         }
         // 但它们仍然是可调用、可查 schema 的（隐藏 ≠ 删掉）
-        for hidden in ["media_call", "media_ops", "browser_control", "office_tools", "now"] {
+        for hidden in ["media_call", "media_ops", "browser_control", "now"] {
             let def = full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), hidden);
             assert!(def.is_some(), "隐藏工具 {hidden} 应仍可按名调用/查 schema");
+        }
+        // 已彻底下线的旧版 v1 办公室工具不应再暴露或被识别
+        for removed in ["office_tools", "office_send", "office_members", "office_send_image"] {
+            assert!(!is_known_tool(removed), "旧版工具 {removed} 应已移除");
+            assert!(
+                full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), removed).is_none(),
+                "旧版工具 {removed} 不应再返回定义"
+            );
         }
     }
 

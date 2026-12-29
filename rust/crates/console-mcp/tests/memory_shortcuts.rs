@@ -850,16 +850,40 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
     });
 
     let store = ControlStore::new(&data_root);
+    let ws = r"D:\bench\uc-v1";
     for id in ["alice", "charlie"] {
         store
             .upsert_agent(id, Some(id), Some("test-model"), None, None, None, None, None)
             .unwrap();
     }
+    store
+        .register_session("charlie", "sess-charlie-bench", Some(ws), None)
+        .unwrap();
 
     let srv = McpServer::new("charlie".into(), "charlie".into(), String::new(), layout, ports);
-    let ws = r"D:\bench\uc-v1";
 
-    // 预置 1 条固定交接条目（不计入 4 路径回包）
+    // 预置工作区房间与 1 条固定交接条目（不计入 4 路径回包）
+    let resolved_room = srv
+        .dispatch_tool(
+            "office_call",
+            &json!({ "tool": "resolve_workspace", "args": { "path": ws, "create": true } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved_room["ok"], true, "{resolved_room}");
+    let room_id = resolved_room["room"]["id"].as_str().unwrap().to_string();
+    let bound = srv
+        .dispatch_tool(
+            "console_bind_session",
+            &json!({
+                "purpose": "office",
+                "roomId": &room_id,
+                "sessionId": "sess-charlie-bench"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound["ok"], true, "{bound}");
     let seed = srv
         .dispatch_tool(
             "memory_write",
@@ -874,22 +898,30 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
         .unwrap();
     assert_eq!(seed["ok"], true, "{seed}");
 
-    // 路径 1：发办公室消息（office_call send -> office_send -> POST /api/message）
+    // 路径 1：发办公室消息（Office v2 office_call send）
     let p1 = srv
         .dispatch_tool(
             "office_call",
-            &json!({ "tool": "send", "args": { "to": "alice", "text": "固定样例：请查收验收回执" } }),
+            &json!({
+                "tool": "send",
+                "args": {
+                    "roomId": &room_id,
+                    "sessionId": "sess-charlie-bench",
+                    "body": "固定样例：请查收验收回执",
+                    "mentions": []
+                }
+            }),
         )
         .await
         .unwrap();
     assert_eq!(p1["ok"], true, "{p1}");
-    let seq1 = p1["seq"].as_u64().unwrap();
+    let msg_id = p1["message"]["id"].as_str().unwrap().to_string();
 
-    // 路径 2：读办公室消息（office_call read -> POST /api/call read_messages，精确 seq=1）
+    // 路径 2：读办公室消息（Office v2 office_call read_message）
     let p2 = srv
         .dispatch_tool(
             "office_call",
-            &json!({ "tool": "read", "args": { "seq": seq1 } }),
+            &json!({ "tool": "read_message", "args": { "msgId": &msg_id } }),
         )
         .await
         .unwrap();
@@ -937,15 +969,12 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
 
     eprintln!(
         "FOUR_PATHS_COMPACT_JSON_BYTES (payload_only_no_jsonrpc_envelope): \
-         office_send={b1} office_read_seq={b2} memory_resume_summary={b3_summary} \
+         office_v2_send={b1} office_v2_read={b2} memory_resume_summary={b3_summary} \
          memory_resume_body={b3_body} memory_remember={b4}"
     );
 
-    // 防回归上限断言（固定样例紧凑 JSON，实测参考值：
-    // office_send=582B, office_read_seq=254B, memory_resume_summary=253B,
-    // memory_resume_body=568B, memory_remember=245B；均为工具返回对象紧凑 JSON，不含 JSON-RPC 协议封套）
-    assert!(b1 > 0 && b1 <= 640, "office_send={b1} json={p1}");
-    assert!(b2 > 0 && b2 <= 320, "office_read_seq={b2} json={p2}");
+    assert!(b1 > 0 && b1 <= 768, "office_v2_send={b1} json={p1}");
+    assert!(b2 > 0 && b2 <= 640, "office_v2_read={b2} json={p2}");
     assert!(b3_summary > 0 && b3_summary <= 320, "memory_resume_summary={b3_summary} json={p3_summary}");
     assert!(b3_body > b3_summary && b3_body <= 640, "memory_resume_body={b3_body} json={p3_body}");
     assert!(b4 > 0 && b4 <= 320, "memory_remember={b4} json={p4}");

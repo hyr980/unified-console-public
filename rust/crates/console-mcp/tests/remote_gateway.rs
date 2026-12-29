@@ -318,12 +318,15 @@ async fn metadata_x_forwarded_host_auth_gate_and_bearer_rotation() {
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
     assert!(names.contains(&"memory_search".to_string()));
-    assert!(names.contains(&"office_send".to_string()));
+    assert!(names.contains(&"office_call".to_string()));
+    assert!(!names.contains(&"office_send".to_string()));
+    assert!(!names.contains(&"office_members".to_string()));
+    assert!(!names.contains(&"office_tools".to_string()));
     assert!(!names.contains(&"maint_status".to_string()));
     assert!(!names.contains(&"git_call".to_string()));
     assert!(!names.contains(&"bili_call".to_string()));
 
-    for forbidden in ["maint_status", "maint_apply", "git_call", "bili_call"] {
+    for forbidden in ["maint_status", "maint_apply", "git_call", "bili_call", "office_send", "office_members", "office_tools"] {
         let resp: Value = client
             .post(format!("{base}/mcp"))
             .bearer_auth(&raw_tok)
