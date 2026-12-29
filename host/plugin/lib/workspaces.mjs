@@ -113,7 +113,30 @@ export function collectDshWorkspaces() {
       }
     }
   } catch { /* ignore */ }
-  // DSH 当前版本把已归档会话 ID 列表写在 ~/.dsh/storages/workspace.json 的 global.archivedSessionIds
+
+  const byWs = new Map()
+  const normWsKey = (p) => String(p || '').trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
+  const ensureGroup = (wsPath, preferredName = '', updatedAt = 0) => {
+    const cleanPath = String(wsPath || '').trim().replace(/[\\/]+$/, '')
+    if (!cleanPath) return null
+    const key = normWsKey(cleanPath)
+    let group = byWs.get(key)
+    if (!group) {
+      group = {
+        path: cleanPath,
+        name: String(preferredName || '').trim() || workspaceName(cleanPath),
+        updatedAt: 0,
+        sessions: [],
+      }
+      byWs.set(key, group)
+    } else if (preferredName && group.name === workspaceName(cleanPath)) {
+      group.name = String(preferredName).trim()
+    }
+    if (updatedAt > group.updatedAt) group.updatedAt = updatedAt
+    return group
+  }
+
+  // DSH 把侧栏正式工作区与已归档会话 ID 写在 ~/.dsh/storages/workspace.json
   try {
     const wsStorage = path.join(dshRoot, 'storages', 'workspace.json')
     if (fs.existsSync(wsStorage)) {
@@ -124,10 +147,22 @@ export function collectDshWorkspaces() {
           if (typeof id === 'string' && id.trim()) archivedIds.add(id.trim())
         }
       }
+      const wsIds = Array.isArray(parsed?.global?.workspaceIds) ? parsed.global.workspaceIds : []
+      const wsTable = parsed?.tables?.workspaces || {}
+      const envTable = parsed?.tables?.environments || {}
+      for (const wid of wsIds) {
+        const w = wsTable[wid]
+        if (!w || typeof w !== 'object') continue
+        const env = w.defaultEnvironmentId ? envTable[w.defaultEnvironmentId] : null
+        const resList = Array.isArray(env?.resources) ? env.resources : []
+        const dirRes = resList.find((r) => r && r.kind === 'dir' && typeof r.path === 'string' && r.path.trim())
+        if (!dirRes) continue
+        const ts = Date.parse(String(env?.updatedAt || env?.createdAt || '')) || 0
+        ensureGroup(dirRes.path, w.title, Number.isFinite(ts) ? ts : 0)
+      }
     }
   } catch { /* ignore */ }
 
-  const byWs = new Map()
   for (const wsEnt of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
     if (!wsEnt.isDirectory()) continue
     const wsDir = path.join(sessionsRoot, wsEnt.name)
@@ -140,24 +175,14 @@ export function collectDshWorkspaces() {
       if (!fs.existsSync(zstdFile)) continue
       const info = parseDshSessionFile(zstdFile, sEnt.name)
       if (!info || !info.workspace) continue
-      const key = info.workspace.toLowerCase()
-      let group = byWs.get(key)
-      if (!group) {
-        group = {
-          path: info.workspace,
-          name: workspaceName(info.workspace),
-          updatedAt: 0,
-          sessions: [],
-        }
-        byWs.set(key, group)
-      }
+      const group = ensureGroup(info.workspace, '', info.updatedAt)
+      if (!group) continue
       group.sessions.push({
         sessionId: info.sessionId,
         title: info.title,
         createdAt: info.createdAt,
         updatedAt: info.updatedAt,
       })
-      if (info.updatedAt > group.updatedAt) group.updatedAt = info.updatedAt
     }
   }
 
