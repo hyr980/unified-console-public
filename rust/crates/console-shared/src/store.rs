@@ -538,7 +538,7 @@ impl ControlStore {
         self.load_bindings_doc().1
     }
 
-    /// 唤醒三端同步绑定（office / garden / media）默认开启（true）；显式设为 false 时各自独立调。
+    /// 花园与媒体唤醒同步绑定默认开启（true）；显式设为 false 时各自独立调。
     pub fn is_wake_sync_enabled(&self, agent_id: &str) -> bool {
         self.load_bindings_doc()
             .1
@@ -592,8 +592,8 @@ impl ControlStore {
             .map(|r| r.map(|(b, _)| b))
     }
 
-    /// 写入会话绑定；当 `allow_sync == true` 且 `purpose` 属于 `["office", "garden", "media"]`
-    /// 且该成员开启三端同步（默认开启）时，自动把三个用途一起同步切到同一会话（不碰 `maintenance`）。
+    /// 写入会话绑定；当 `allow_sync == true` 且 `purpose` 属于 `["garden", "media"]`
+    /// 且该成员开启同步（默认开启）时，将花园和媒体切到同一会话。
     pub fn set_binding_with_sync(
         &self,
         agent_id: &str,
@@ -604,7 +604,7 @@ impl ControlStore {
         expected_version: Option<i64>,
         allow_sync: bool,
     ) -> std::io::Result<Result<(BindingRecord, Vec<String>), BindingRecord>> {
-        const SYNC_GROUP: [&str; 3] = ["office", "garden", "media"];
+        const SYNC_GROUP: [&str; 2] = ["garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
         let (mut list, sync_map) = self.load_bindings_doc();
         let idx = list
@@ -705,7 +705,7 @@ impl ControlStore {
         expected_version: Option<i64>,
         allow_sync: bool,
     ) -> std::io::Result<Result<(bool, Vec<String>), BindingRecord>> {
-        const SYNC_GROUP: [&str; 3] = ["office", "garden", "media"];
+        const SYNC_GROUP: [&str; 2] = ["garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
         let (mut list, sync_map) = self.load_bindings_doc();
         let sync_enabled = sync_map.get(agent_id).copied().unwrap_or(true);
@@ -945,55 +945,56 @@ mod tests {
     }
 
     #[test]
-    fn wake_sync_defaults_on_syncs_three_purposes_and_respects_toggle() {
+    fn wake_sync_only_links_garden_and_media() {
         let tmp = tempfile::tempdir().unwrap();
         let st = ControlStore::new(tmp.path());
-        // 默认开启三端同步（office / garden / media），不碰 maintenance
-        assert!(st.is_wake_sync_enabled("cat"));
-        let (_, synced) = st
-            .set_binding_with_sync(
+        let bind = |purpose, session_id| {
+            st.set_binding_with_sync(
                 "cat",
-                "office",
-                "sess-1",
+                purpose,
+                session_id,
                 FieldPatch::Set("127.0.0.1:19392".into()),
                 FieldPatch::Set("/ws".into()),
                 None,
                 true,
             )
             .unwrap()
-            .unwrap();
-        assert_eq!(synced, vec!["office", "garden", "media"]);
-        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
-        assert_eq!(st.find_binding("cat", "garden").unwrap().session_id, "sess-1");
-        assert_eq!(st.find_binding("cat", "media").unwrap().session_id, "sess-1");
-        assert_eq!(st.find_binding("cat", "media").unwrap().host, "127.0.0.1:19392");
-        assert!(st.find_binding("cat", "maintenance").is_none());
-
-        // maintenance 绑定绝不触发三端同步
-        let (_, m_synced) = st
-            .set_binding_with_sync("cat", "maintenance", "sess-maint", FieldPatch::Keep, FieldPatch::Keep, None, true)
             .unwrap()
-            .unwrap();
-        assert_eq!(m_synced, vec!["maintenance"]);
-        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
+            .1
+        };
+        let session = |purpose| st.find_binding("cat", purpose).map(|b| b.session_id);
 
-        // 关掉同步开关后：各自独立调
+        assert!(st.is_wake_sync_enabled("cat"));
+        assert_eq!(bind("office", "office-thread"), ["office"]);
+        assert_eq!(session("garden"), None);
+        assert_eq!(session("media"), None);
+
+        assert_eq!(bind("garden", "garden-thread"), ["garden", "media"]);
+        assert_eq!(session("media").as_deref(), Some("garden-thread"));
+        assert_eq!(st.find_binding("cat", "media").unwrap().host, "127.0.0.1:19392");
+        assert_eq!(session("office").as_deref(), Some("office-thread"));
+
+        assert_eq!(bind("media", "media-thread"), ["media", "garden"]);
+        assert_eq!(session("garden").as_deref(), Some("media-thread"));
+        assert_eq!(bind("office", "new-office-thread"), ["office"]);
+        assert_eq!(session("garden").as_deref(), Some("media-thread"));
+        assert_eq!(session("media").as_deref(), Some("media-thread"));
+
+        assert_eq!(bind("maintenance", "maint-thread"), ["maintenance"]);
+        let (_, cleared) = st.clear_binding_with_sync("cat", "garden", None, true).unwrap().unwrap();
+        assert_eq!(cleared, ["garden", "media"]);
+        assert_eq!(session("office").as_deref(), Some("new-office-thread"));
+        assert_eq!(session("maintenance").as_deref(), Some("maint-thread"));
+
         st.set_wake_sync("cat", false).unwrap();
         assert!(!st.is_wake_sync_enabled("cat"));
-        let (_, only_garden) = st
-            .set_binding_with_sync("cat", "garden", "sess-garden-only", FieldPatch::Keep, FieldPatch::Keep, None, true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(only_garden, vec!["garden"]);
-        assert_eq!(st.find_binding("cat", "garden").unwrap().session_id, "sess-garden-only");
-        assert_eq!(st.find_binding("cat", "office").unwrap().session_id, "sess-1");
-        assert_eq!(st.find_binding("cat", "media").unwrap().session_id, "sess-1");
-
-        // 关掉同步后单解绑 media 不影响 office/garden
-        let (cleared, cp) = st.clear_binding_with_sync("cat", "media", None, true).unwrap().unwrap();
-        assert!(cleared);
-        assert_eq!(cp, vec!["media"]);
-        assert!(st.find_binding("cat", "media").is_none());
-        assert!(st.find_binding("cat", "office").is_some());
+        assert_eq!(bind("garden", "new-office-thread"), ["garden"]);
+        assert_eq!(session("media"), None);
+        assert_eq!(bind("media", "media-only-thread"), ["media"]);
+        let (_, cleared) = st.clear_binding_with_sync("cat", "media", None, true).unwrap().unwrap();
+        assert_eq!(cleared, ["media"]);
+        assert_eq!(session("garden").as_deref(), Some("new-office-thread"));
+        assert_eq!(session("office").as_deref(), Some("new-office-thread"));
+        assert_eq!(session("media"), None);
     }
 }

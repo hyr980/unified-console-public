@@ -266,7 +266,7 @@ async fn garden_module_visibility_forwarding_image_blocks_and_pool_write_blockin
         let srv = McpServer::new("fish".into(), "fish".into(), String::new(), layout.clone(), ports);
         let names = tool_names(&srv).await;
         // 2026-12-16：非花园工作区 tools/list 只留普通常驻 10 个，不含任何 garden_*
-        assert_eq!(names.len(), 10, "非花园工作区 tools/list 应为 10 个常驻：{names:?}");
+        assert_eq!(names.len(), console_mcp::tools::ORDINARY_RESIDENT.len(), "非花园工作区 tools/list 应匹配普通常驻表：{names:?}");
         for banned in [GARDEN_READ, GARDEN_WRITE, "garden_presence", GARDEN_POOL_WRITE] {
             assert!(!names.contains(&banned.to_string()), "非花园工作区不该常驻 {banned}：{names:?}");
         }

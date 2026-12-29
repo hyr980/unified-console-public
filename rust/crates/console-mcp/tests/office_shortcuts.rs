@@ -199,6 +199,7 @@ async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
         .unwrap();
     assert_eq!(sch_send["ok"], true);
     assert_eq!(sch_send["layer"], "mcp-shortcut");
+    assert_eq!(sch_send["tool"]["inputSchema"]["properties"]["replyPolicy"]["enum"], json!(["none", "on_done", "needed"]));
     assert!(sch_send["tool"]["inputSchema"]["properties"]["to"].is_object());
     // 验：目录/schema 给出的示例可直接执行！
     let send_example = sch_send["tool"]["example"].clone();
@@ -220,6 +221,7 @@ async fn office_shortcuts_exact_read_delivery_status_schemas_and_compat() {
     assert_eq!(ct_sub["ok"], true);
     assert_eq!(ct_sub["layer"], "mcp-shortcut");
     assert_eq!(ct_sub["name"], "reply");
+    assert_eq!(ct_sub["tool"]["inputSchema"]["properties"]["replyPolicy"]["enum"], json!(["none", "on_done", "needed"]));
 
     // 4. 快捷 send：数组去重 + 区分 投递器确认(steer) / 未确认(原原因不猜排队) / 跳过(回声保护) + 单次发送不重试
     let alice_before = alice_hits.load(Ordering::SeqCst);

@@ -2983,6 +2983,396 @@ pub fn rollback_to_commit(
     }
 }
 
+// ================================================================ Worktree（Office v2）
+//
+// 口径（对齐 Office v2 P0 定稿）：
+//   · 列表只读 `git worktree list --porcelain`，不碰工作区；
+//   · 新建只接受**绝对路径**，且不得落在 UC 数据目录、已有 worktree 内部或主工作树内部；
+//   · 移除**绝不静默强删**：dirty 一律先拒（dirty-worktree），要删必须显式 `force:true`；
+//   · locked 的 worktree 拒绝移除（locked-worktree），不替用户解锁；
+//   · 不删分支、不动主工作树；写操作记本地署名（attribution::op_record），不改 git author。
+
+fn normalize_wt_path_str(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s
+        .strip_prefix("//?/UNC/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| s.strip_prefix("//?/").map(String::from))
+        .unwrap_or(s);
+    let s = s.trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// 把 worktree 路径规范成便于比较的键：绝对化、去尾分隔符、统一 `/`、Windows 小写。
+fn wt_path_key(p: &Path) -> String {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let canon = abs.canonicalize().unwrap_or(abs);
+    normalize_wt_path_str(&canon)
+}
+
+/// 剥离 Windows `\\?\` 扩展前缀，便于传给 git CLI 保持可读路径。
+fn strip_win_verbatim(p: &Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// 严格解析新建 worktree 的物理目标路径：
+/// - 必须绝对路径，拒绝 UNC/扩展前缀和 `.`/`..`/空末级组件；
+/// - 直接父目录必须已存在且是目录，对其 `canonicalize()` 消除 junction/符号链接/点段/8.3 别名；
+/// - 返回 `(物理目标路径, 规范化比较键, 规范化父目录)`。
+fn resolve_new_worktree_dest(dest: &Path) -> Result<(std::path::PathBuf, String, std::path::PathBuf), String> {
+    if dest.as_os_str().is_empty() {
+        return Err("bad-args\u{1f}要 path（新 worktree 的绝对路径）".to_string());
+    }
+    if !dest.is_absolute() {
+        return Err("bad-args\u{1f}worktree 路径必须是绝对路径".to_string());
+    }
+    let raw_s = dest.to_string_lossy();
+    if raw_s.starts_with(r"\\") || raw_s.starts_with("//") {
+        return Err("bad-args\u{1f}worktree 路径不支持 UNC 或扩展路径前缀".to_string());
+    }
+    // 校验末级组件必须是普通目录名（不能是 . / .. / 根目录）
+    let mut comps = dest.components();
+    let Some(last) = comps.next_back() else {
+        return Err("bad-args\u{1f}无效的 worktree 路径".to_string());
+    };
+    let leaf = match last {
+        std::path::Component::Normal(name) => {
+            let n = name.to_string_lossy();
+            let trimmed_end = n.trim_end_matches(|c| c == '.' || c == ' ');
+            if n.trim().is_empty()
+                || n == "."
+                || n == ".."
+                || n != trimmed_end
+                || trimmed_end.eq_ignore_ascii_case(".git")
+            {
+                return Err(format!("bad-args\u{1f}不合法的 worktree 目录名：{n}"));
+            }
+            name.to_os_string()
+        }
+        _ => return Err("bad-args\u{1f}worktree 路径末级必须是普通目录名".to_string()),
+    };
+    let Some(parent) = dest.parent() else {
+        return Err("bad-args\u{1f}worktree 路径缺少父目录".to_string());
+    };
+    if !parent.exists() || !parent.is_dir() {
+        return Err(format!(
+            "bad-args\u{1f}目标父目录不存在（不会自动创建中间目录）：{}",
+            parent.display()
+        ));
+    }
+    let canon_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("bad-args\u{1f}无法解析父目录真实路径：{e}"))?;
+    let clean_parent = strip_win_verbatim(&canon_parent);
+    let clean_parent_s = clean_parent.to_string_lossy();
+    if clean_parent_s.starts_with(r"\\") || clean_parent_s.starts_with("//") {
+        return Err("bad-args\u{1f}父目录真实路径解析到了 UNC 路径，已拒绝".to_string());
+    }
+    let clean_dest = clean_parent.join(&leaf);
+    let key = normalize_wt_path_str(&clean_dest);
+    Ok((clean_dest, key, clean_parent))
+}
+
+fn path_key_inside(child_key: &str, ancestor_key: &str) -> bool {
+    !ancestor_key.is_empty()
+        && (child_key == ancestor_key || child_key.starts_with(&format!("{ancestor_key}/")))
+}
+
+/// 解析 `git worktree list --porcelain` 的输出为对象数组。
+///
+/// 每条记录是一组 `key value` 行，空行分隔；`branch refs/heads/x` 归一成 `branch: "x"`。
+fn parse_worktree_porcelain(raw: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cur: Option<serde_json::Map<String, Value>> = None;
+    let flush = |out: &mut Vec<Value>, cur: &mut Option<serde_json::Map<String, Value>>| {
+        if let Some(m) = cur.take() {
+            out.push(Value::Object(m));
+        }
+    };
+    for line in raw.lines() {
+        let t = line.trim_end_matches('\r');
+        if t.is_empty() {
+            flush(&mut out, &mut cur);
+            continue;
+        }
+        // `locked` / `prunable` / `detached` / `bare` 可能是没有值的裸行
+        let (k, v) = t.split_once(' ').unwrap_or((t, ""));
+        let m = cur.get_or_insert_with(serde_json::Map::new);
+        match k {
+            "worktree" => {
+                m.insert("path".into(), json!(v));
+            }
+            "HEAD" => {
+                m.insert("sha".into(), json!(v));
+            }
+            "branch" => {
+                let name = v.strip_prefix("refs/heads/").unwrap_or(v);
+                m.insert("branch".into(), json!(name));
+            }
+            "detached" => {
+                m.insert("detached".into(), json!(true));
+            }
+            "bare" => {
+                m.insert("bare".into(), json!(true));
+            }
+            "locked" => {
+                m.insert("locked".into(), json!(if v.trim().is_empty() { "locked" } else { v }));
+            }
+            "prunable" => {
+                m.insert("prunable".into(), json!(if v.trim().is_empty() { "prunable" } else { v }));
+            }
+            _ => {}
+        }
+    }
+    flush(&mut out, &mut cur);
+    out
+}
+
+/// 列出仓库的全部 worktree（含主工作树）。第一项恒为主工作树。
+pub fn worktree_list(repo: &Path) -> Result<Value, String> {
+    let raw = git::git(repo, &[a("worktree"), a("list"), a("--porcelain")])?;
+    let mut items = parse_worktree_porcelain(&raw);
+    let repo_key = wt_path_key(repo);
+    for (i, it) in items.iter_mut().enumerate() {
+        if let Some(m) = it.as_object_mut() {
+            let is_main = i == 0;
+            m.insert("main".into(), json!(is_main));
+            let p = m.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            m.insert("current".into(), json!(wt_path_key(Path::new(p)) == repo_key));
+            m.insert("locked".into(), json!(m.contains_key("locked")));
+            m.insert("prunable".into(), json!(m.contains_key("prunable")));
+            m.entry("detached").or_insert(json!(false));
+            m.entry("bare").or_insert(json!(false));
+        }
+    }
+    Ok(json!({ "repo": repo.to_string_lossy(), "worktrees": items, "count": items.len() }))
+}
+
+/// 新建 worktree。
+///
+/// - `dest` 必须是绝对路径，且不得在 UC 数据目录（`guard`）、任何已有 worktree 内部、主工作树内部；
+/// - `branch` 给新分支名（`-b`）；已存在分支想检出则传 `branch` + `from_sha` 为空且 `reuse=true` 不在此实现——
+///   统一口径：始终 `-b <branch> <base>`，base 缺省 HEAD；分支已存在时由 git 明确报错，不偷偷复用；
+/// - 不创建中间目录（父目录必须已存在且目标目录不存在或为空）。
+pub fn worktree_add(
+    repo: &Path,
+    dest: &Path,
+    branch: &str,
+    from_sha: Option<&str>,
+    guards: &[&Path],
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    let (clean_dest, dest_key, clean_parent) = resolve_new_worktree_dest(dest)?;
+    check_branch_name(repo, branch)?;
+    let base = match from_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            if !is_sha(s) {
+                return Err(format!("fromSha 不是合法的提交号：{s}"));
+            }
+            resolve_commit(repo, s)?
+        }
+        None => resolve_commit(repo, "HEAD").map_err(|_| "空仓库尚无首次提交，无法新建 worktree".to_string())?,
+    };
+    // 已有分支不许被 -b 覆盖：git 自己也会拒，这里先给清楚的中文原因。
+    if ref_exists(repo, &format!("refs/heads/{}", branch.trim()))? {
+        return Err(format!("分支已存在：{}（不覆盖已有分支，请换名或先删除）", branch.trim()));
+    }
+
+    // ① 不得落在 UC 自己的数据目录里（用解析完父目录真实物理路径后的键比对）
+    for g in guards {
+        let gk = wt_path_key(g);
+        if path_key_inside(&dest_key, &gk) {
+            return Err(format!(
+                "forbidden-path\u{1f}worktree 不能建在 UC 自己的数据目录里：{}",
+                g.display()
+            ));
+        }
+    }
+    // ② 不得落在仓库真实 git common-dir（.git）内部（解析失败直接拒绝，不依赖 git 自己兜底）
+    let common_raw = git::git(repo, &[a("rev-parse"), a("--git-common-dir")])
+        .map_err(|e| format!("forbidden-path\u{1f}无法解析仓库 git common-dir，已拒绝新建：{e}"))?;
+    let common_trim = common_raw.trim();
+    if common_trim.is_empty() {
+        return Err("forbidden-path\u{1f}仓库 git common-dir 为空，已拒绝新建".to_string());
+    }
+    let common_p = Path::new(common_trim);
+    let common_abs = if common_p.is_absolute() {
+        common_p.to_path_buf()
+    } else {
+        repo.join(common_p)
+    };
+    let ck = wt_path_key(&common_abs);
+    if path_key_inside(&dest_key, &ck) {
+        return Err(format!(
+            "forbidden-path\u{1f}worktree 不能建在 .git 目录内：{}",
+            common_abs.display()
+        ));
+    }
+    // ③ 不得嵌在任何已有 worktree（含主工作树）内部，也不得等于已有 worktree
+    let existing = worktree_list(repo)?;
+    let items = existing["worktrees"].as_array().cloned().unwrap_or_default();
+    for it in &items {
+        let p = it["path"].as_str().unwrap_or("");
+        if p.is_empty() {
+            continue;
+        }
+        let k = wt_path_key(Path::new(p));
+        if path_key_inside(&dest_key, &k) {
+            return Err(format!(
+                "worktree-nested\u{1f}不能把 worktree 建在已有工作树内部或与它同路径：{p}"
+            ));
+        }
+    }
+    // ④ 不得嵌在其他任何 Git 仓库工作树内（向上检查规范化父链是否存在 .git）
+    for anc in clean_parent.ancestors() {
+        if anc.join(".git").exists() {
+            return Err(format!(
+                "worktree-nested\u{1f}不能把 worktree 建在其他 Git 仓库内部：{}",
+                anc.display()
+            ));
+        }
+    }
+    // ⑤ 目标目录必须不存在（不覆盖任何文件）
+    if clean_dest.exists() {
+        let empty = clean_dest
+            .read_dir()
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            return Err(format!("bad-args\u{1f}目标目录已存在且非空：{}", clean_dest.display()));
+        }
+        return Err(format!("bad-args\u{1f}目标目录已存在：{}", clean_dest.display()));
+    }
+
+    let dest_arg = clean_dest.to_string_lossy().to_string();
+    let args = vec![
+        a("worktree"),
+        a("add"),
+        a("-b"),
+        branch.trim().to_string(),
+        dest_arg.clone(),
+        base.clone(),
+    ];
+    run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+
+    let rec = attribution::op_record(
+        "worktree-add",
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        branch.trim(),
+        json!({ "path": dest_arg, "fromSha": base }),
+    );
+    let attr_error = attribution::append_for_repo(
+        attr_dir,
+        &repo.to_string_lossy(),
+        &attribution::attach_account(rec.clone(), &gh::current_login_cached()),
+    )
+    .err();
+
+    Ok(json!({
+        "path": dest_arg,
+        "branch": branch.trim(),
+        "fromSha": base,
+        "attribution": rec,
+        "attributionError": attr_error,
+    }))
+}
+
+/// 移除一个 worktree（不删分支、不动主工作树）。
+///
+/// - 主工作树 → `forbidden-path`；
+/// - locked → `locked-worktree`（不替用户解锁）；
+/// - dirty → `dirty-worktree`；只有显式 `force:true` 才 `--force`；
+/// - 不存在 → `not-found`。
+pub fn worktree_remove(
+    repo: &Path,
+    dest: &Path,
+    force: bool,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    if dest.as_os_str().is_empty() {
+        return Err("bad-args\u{1f}要 path（要移除的 worktree 路径）".to_string());
+    }
+    if !dest.is_absolute() {
+        return Err("bad-args\u{1f}worktree 路径必须是绝对路径".to_string());
+    }
+    let listed = worktree_list(repo)?;
+    let items = listed["worktrees"].as_array().cloned().unwrap_or_default();
+    let dest_key = wt_path_key(dest);
+    let found = items
+        .iter()
+        .find(|it| it["path"].as_str().map(|p| wt_path_key(Path::new(p)) == dest_key).unwrap_or(false));
+    let Some(item) = found else {
+        return Err(format!("not-found\u{1f}仓库里没有这个 worktree：{}", dest.display()));
+    };
+    if item["main"].as_bool() == Some(true) {
+        return Err("forbidden-path\u{1f}不能移除主工作树".to_string());
+    }
+    if item["locked"].as_bool() == Some(true) {
+        return Err("locked-worktree\u{1f}这个 worktree 被锁定了，先解锁再移除".to_string());
+    }
+    let wt_path = std::path::PathBuf::from(item["path"].as_str().unwrap_or(""));
+    if wt_path.exists() && is_dirty(&wt_path)? {
+        if !force {
+            return Err(
+                "dirty-worktree\u{1f}这个 worktree 有未提交改动，先提交或自己处理好再移除（显式 force 才会强删）"
+                    .to_string(),
+            );
+        }
+    }
+    let mut args = vec![a("worktree"), a("remove")];
+    if force {
+        args.push(a("--force"));
+    }
+    args.push(wt_path.to_string_lossy().to_string());
+    run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS)?;
+
+    let branch = item["branch"].as_str().unwrap_or("").to_string();
+    let rec = attribution::op_record(
+        "worktree-remove",
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        &branch,
+        json!({ "path": wt_path.to_string_lossy(), "forced": force, "sha": item["sha"] }),
+    );
+    let attr_error = attribution::append_for_repo(
+        attr_dir,
+        &repo.to_string_lossy(),
+        &attribution::attach_account(rec.clone(), &gh::current_login_cached()),
+    )
+    .err();
+
+    Ok(json!({
+        "removed": true,
+        "path": wt_path.to_string_lossy(),
+        "branch": branch,
+        "forced": force,
+        "attribution": rec,
+        "attributionError": attr_error,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3242,5 +3632,134 @@ mod tests {
         let rst = rollback_to_commit(p, &first_sha, "reset", "boss", "老大", attr.path()).unwrap();
         assert_eq!(rst["mode"], "reset");
         assert_eq!(resolve_commit(p, "HEAD").unwrap(), first_sha);
+    }
+
+    /// worktree 列表 / 新建 / 移除往返 + 本地署名；不删分支。
+    #[test]
+    fn worktree_add_list_remove_roundtrip() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let wt = p.parent().unwrap().join(format!("uc-wt-a-{uniq}"));
+        let wt2 = p.parent().unwrap().join(format!("uc-wt-b-{uniq}"));
+
+        let listed0 = worktree_list(p).unwrap();
+        assert_eq!(listed0["count"], 1);
+        assert_eq!(listed0["worktrees"][0]["main"], true);
+        assert_eq!(listed0["worktrees"][0]["current"], true);
+
+        let added = worktree_add(p, &wt, "feat-wt", None, &[], "fish", "大肥鱼", attr.path()).unwrap();
+        assert_eq!(added["branch"], "feat-wt");
+        assert_eq!(added["attribution"]["kind"], "worktree-add");
+        assert_eq!(added["attribution"]["agentId"], "fish");
+        assert!(wt.join("a.txt").exists(), "worktree 应检出仓库内容");
+
+        let listed1 = worktree_list(p).unwrap();
+        assert_eq!(listed1["count"], 2);
+        let feat = listed1["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["branch"] == "feat-wt")
+            .cloned()
+            .expect("列表应含 feat-wt");
+        assert_eq!(feat["main"], false);
+
+        // 分支已存在 → 拒绝新建
+        let e = worktree_add(p, &wt2, "feat-wt", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("分支已存在"), "{e}");
+
+        // 移除：干净 worktree 直接可删；分支保留
+        let removed = worktree_remove(p, &wt, false, "fish", "大肥鱼", attr.path()).unwrap();
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["forced"], false);
+        assert_eq!(removed["attribution"]["kind"], "worktree-remove");
+        assert!(!wt.exists(), "worktree 目录应已删除");
+        assert!(ref_exists(p, "refs/heads/feat-wt").unwrap(), "移除 worktree 不应删分支");
+        assert_eq!(worktree_list(p).unwrap()["count"], 1);
+    }
+
+    /// 安全闸门：嵌套路径 / 相对路径 / UC 数据目录 / 主工作树 / dirty / locked 一律拒。
+    #[test]
+    fn worktree_safety_gates() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let parent = p.parent().unwrap();
+
+        // 相对路径
+        let e = worktree_add(p, Path::new("rel-wt"), "feat-rel", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("绝对路径"), "{e}");
+        assert!(!p.join("rel-wt").exists());
+
+        // 主工作树内部（嵌套）
+        let inside = p.join("nested-wt");
+        let e = worktree_add(p, &inside, "feat-in", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("worktree-nested"), "{e}");
+        assert!(!inside.exists());
+
+        // UC 数据目录
+        let guard = tempfile::tempdir().unwrap();
+        let gpath = guard.path().join("wt-in-data");
+        let e = worktree_add(p, &gpath, "feat-g", None, &[guard.path()], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("forbidden-path"), "{e}");
+        assert!(!gpath.exists());
+
+        // 正常建一个
+        let wt = parent.join(format!("uc-wt-safe-{uniq}"));
+        worktree_add(p, &wt, "feat-safe", None, &[], "fish", "大肥鱼", attr.path()).unwrap();
+
+        // 另一个 worktree 内部再建 → 拒
+        let nested = wt.join("inner");
+        let e = worktree_add(p, &nested, "feat-n2", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("worktree-nested"), "{e}");
+
+        // 目标已存在（也是已有 worktree）→ 拒：先撞上嵌套/同路径闸门
+        let e = worktree_add(p, &wt, "feat-dup", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("worktree-nested"), "{e}");
+        // 目标已存在但不在任何 worktree 里 → 拒（不覆盖非空目录）
+        let plain = parent.join(format!("uc-wt-plain-{uniq}"));
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("keep.txt"), "x").unwrap();
+        let e = worktree_add(p, &plain, "feat-plain", None, &[], "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("bad-args"), "{e}");
+        assert!(!plain.join(".git").exists(), "被拒目录不该被改动");
+        std::fs::remove_dir_all(&plain).unwrap();
+
+        // 主工作树不能移除
+        let e = worktree_remove(p, p, false, "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("主工作树"), "{e}");
+
+        // 未登记路径 → not-found
+        let e = worktree_remove(p, &parent.join("nope"), false, "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("not-found"), "{e}");
+
+        // dirty：默认拒（dirty-worktree），force 才删
+        std::fs::write(wt.join("untracked.txt"), "dirty\n").unwrap();
+        let e = worktree_remove(p, &wt, false, "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("dirty-worktree"), "{e}");
+        assert!(wt.exists(), "dirty 被拒后目录必须还在");
+        let removed = worktree_remove(p, &wt, true, "fish", "大肥鱼", attr.path()).unwrap();
+        assert_eq!(removed["forced"], true);
+        assert!(!wt.exists());
+
+        // locked：即便 force 也拒（不替用户解锁）
+        let wtl = parent.join(format!("uc-wt-locked-{uniq}"));
+        worktree_add(p, &wtl, "feat-locked", None, &[], "fish", "大肥鱼", attr.path()).unwrap();
+        git::git(p, &[a("worktree"), a("lock"), wtl.to_string_lossy().to_string()]).unwrap();
+        let e = worktree_remove(p, &wtl, true, "fish", "大肥鱼", attr.path()).unwrap_err();
+        assert!(e.contains("locked-worktree"), "{e}");
+        assert!(wtl.exists());
+        git::git(p, &[a("worktree"), a("unlock"), wtl.to_string_lossy().to_string()]).unwrap();
+        worktree_remove(p, &wtl, false, "fish", "大肥鱼", attr.path()).unwrap();
+        assert!(!wtl.exists());
     }
 }

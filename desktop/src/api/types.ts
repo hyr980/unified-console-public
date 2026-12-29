@@ -1104,6 +1104,351 @@ export interface RecentHistoryResponse {
   items: ItemHistoryEntry[];
 }
 
+// ── Git Worktree（Office v2，对齐 console-git/src/http_api.rs & ops.rs）────────
+
+export interface GitWorktree {
+  path: string;
+  sha?: string;
+  /** 已去掉 `refs/heads/` 前缀；detached HEAD 时为空 */
+  branch?: string;
+  main: boolean;
+  current: boolean;
+  /** 后端 `worktree_list` 已归一化为布尔值 */
+  locked: boolean;
+  /** 后端 `worktree_list` 已归一化为布尔值 */
+  prunable: boolean;
+  detached: boolean;
+  bare: boolean;
+}
+
+export interface GitWorktreeListResult {
+  repo: string;
+  worktrees: GitWorktree[];
+  count: number;
+}
+
+export interface GitWorktreeAddResult {
+  path: string;
+  branch: string;
+  fromSha: string;
+  attribution: GitAttributionRecord;
+  /** Git 操作成功但归因写入失败时为错误文本，UI 应展示警告 */
+  attributionError: string | null;
+}
+
+export interface GitWorktreeRemoveResult {
+  removed: boolean;
+  path: string;
+  branch: string;
+  forced: boolean;
+  attribution: GitAttributionRecord;
+  /** Git 操作成功但归因写入失败时为错误文本，UI 应展示警告 */
+  attributionError: string | null;
+}
+
+// ── Office v2（对齐 console-office/src/v2_http.rs, v2_store.rs, v2_router.rs）─
+
+export type OfficeV2MemberKind = 'local' | 'remote';
+export type OfficeV2WakeMode = 'auto' | 'queue' | 'steer' | 'mute';
+export type OfficeV2ReplyPolicy = 'none' | 'on_done' | 'needed';
+export type OfficeV2DeliveryStatus =
+  | 'ledgered'
+  | 'accepted'
+  | 'delivered'
+  | 'queued'
+  | 'offline'
+  | 'skipped'
+  | 'unknown'
+  | 'failed';
+
+export type OfficeV2ErrorCode =
+  | 'OFFICE_UNAUTHORIZED'
+  | 'OFFICE_SESSION_ID_REQUIRED'
+  | 'OFFICE_WORKSPACE_REQUIRED'
+  | 'OFFICE_ROOM_NOT_FOUND'
+  | 'OFFICE_WORKSPACE_NOT_FOUND'
+  | 'OFFICE_MESSAGE_NOT_FOUND'
+  | 'OFFICE_REPLY_TARGET_NOT_FOUND'
+  | 'OFFICE_REPLY_ROOM_MISMATCH'
+  | 'OFFICE_LEGACY_PARAM_REJECTED'
+  | 'OFFICE_ARCHIVE_READ_ONLY'
+  | 'OFFICE_OP_DEPRECATED'
+  | 'OFFICE_INVALID_ID_FORMAT'
+  | 'OFFICE_INVALID_HANDOVER_ACTION'
+  | 'OFFICE_IDENTITY_OVERRIDE_FORBIDDEN'
+  | 'OFFICE_SUBTOOL_NOT_ALLOWED'
+  | 'OFFICE_LOBBY_PROTECTED'
+  | 'OFFICE_STORE_OP_UNAVAILABLE';
+
+export interface OfficeV2ApiError {
+  ok?: false;
+  code: OfficeV2ErrorCode | string;
+  httpStatus?: number;
+  field?: string;
+  message: string;
+  retryable?: boolean;
+  op?: string;
+  details?: Record<string, unknown>;
+}
+
+export interface OfficeV2Workspace {
+  id: string;
+  name: string;
+  path: string;
+  room_id: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfficeV2Room {
+  id: string;
+  workspace_id: string;
+  name: string;
+  topic: string;
+  archived: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OfficeV2RoomMember {
+  room_id: string;
+  agent_id: string;
+  kind: OfficeV2MemberKind;
+  active_session_id: string;
+  handover_in_progress: boolean;
+  handover_token: string;
+  handover_started_at: string;
+  wake_mode: OfficeV2WakeMode;
+  last_read_cursor: number;
+  last_read_msg_id: string;
+  joined_at: string;
+}
+
+export interface OfficeV2Message {
+  cursor: number;
+  id: string;
+  request_id: string;
+  room_id: string;
+  from_agent: string;
+  from_session: string;
+  mentions: string[];
+  reply_to: string;
+  reply_policy: OfficeV2ReplyPolicy;
+  body: string;
+  attachments: unknown[];
+  created_at: string;
+}
+
+export interface OfficeV2Delivery {
+  msg_id: string;
+  agent_id: string;
+  delivery_id: string;
+  target_session_snapshot: string;
+  driver: string;
+  status: OfficeV2DeliveryStatus;
+  detail: string;
+  updated_at: string;
+}
+
+export interface OfficeV2PlannedWake {
+  targetAgentId: string;
+  targetSessionId: string | null;
+  wakeMode: OfficeV2WakeMode;
+  deliveryId: string;
+  eventId: string;
+  wakeText: string;
+}
+
+export interface OfficeV2WorkspacesResponse {
+  ok: boolean;
+  workspaces: OfficeV2Workspace[];
+}
+
+export interface OfficeV2RegisterWorkspaceRequest {
+  name?: string;
+  path: string;
+}
+
+export interface OfficeV2RegisterWorkspaceResponse {
+  ok: boolean;
+  workspace: OfficeV2Workspace;
+  room: OfficeV2Room;
+}
+
+export interface OfficeV2RoomsResponse {
+  ok: boolean;
+  rooms: OfficeV2Room[];
+}
+
+export interface OfficeV2RoomMembersResponse {
+  ok: boolean;
+  roomId: string;
+  members: OfficeV2RoomMember[];
+}
+
+export interface OfficeV2UpsertMemberRequest {
+  agent_id: string;
+  kind: OfficeV2MemberKind;
+  wake_mode?: OfficeV2WakeMode;
+}
+
+export interface OfficeV2MemberResponse {
+  ok: boolean;
+  member: OfficeV2RoomMember;
+}
+
+export type OfficeV2HandoverAction = 'begin' | 'finish' | 'cancel' | 'recover';
+
+export interface OfficeV2HandoverRequest {
+  action: OfficeV2HandoverAction;
+  agent_id: string;
+  expected_old_session?: string;
+  token?: string;
+  new_session_id?: string;
+  max_age_secs?: number;
+}
+
+export interface OfficeV2HandoverResponse {
+  ok: boolean;
+  action: OfficeV2HandoverAction;
+  /** 仅 `action === 'begin'` 返回 */
+  token?: string;
+  /** 仅 `action === 'recover'` 返回 */
+  recovered?: boolean;
+  /** `action === 'recover'` 且 `recovered === false` 时缺省 */
+  member?: OfficeV2RoomMember;
+}
+
+export interface OfficeV2MessagesPageQuery {
+  after_cursor?: number;
+  before_cursor?: number;
+  limit?: number;
+}
+
+export interface OfficeV2MessagesPageResponse {
+  ok: boolean;
+  roomId: string;
+  items: OfficeV2Message[];
+  hasMore: boolean;
+  nextCursor: number | null;
+  prevCursor: number | null;
+}
+
+export interface OfficeV2SendMessageRequest {
+  from_agent: string;
+  body: string;
+  session_id?: string;
+  workspace_id?: string;
+  reply_to?: string;
+  reply_policy?: OfficeV2ReplyPolicy;
+  mentions?: string[];
+  attachments?: unknown[];
+  request_id?: string;
+  kind?: OfficeV2MemberKind;
+}
+
+export interface OfficeV2SendMessageResponse {
+  ok: boolean;
+  duplicate: boolean;
+  roomId: string;
+  roomName: string;
+  resolvedFromSession: string;
+  resolvedReplyTargetAgent: string | null;
+  resolvedReplyTargetSession: string | null;
+  replyPolicy: OfficeV2ReplyPolicy;
+  message: OfficeV2Message;
+  deliveries: OfficeV2Delivery[];
+  plannedWakes: OfficeV2PlannedWake[];
+  unreadIncrementedFor: string[];
+}
+
+export interface OfficeV2MarkReadRequest {
+  agent_id: string;
+  up_to_cursor: number;
+  msg_id: string;
+}
+
+export interface OfficeV2MarkReadResponse {
+  ok: boolean;
+  member: OfficeV2RoomMember;
+  unreadCount: number;
+}
+
+export interface OfficeV2MessageResponse {
+  ok: boolean;
+  message: OfficeV2Message;
+}
+
+export interface OfficeV2DeliveriesResponse {
+  ok: boolean;
+  msgId: string;
+  deliveries: OfficeV2Delivery[];
+}
+
+export interface OfficeV2ArchiveMessagesQuery {
+  seq?: number;
+  msg_id?: string;
+  after_seq?: number;
+  limit?: number;
+}
+
+export interface OfficeV2ArchiveMessagesResponse {
+  ok: boolean;
+  readOnly: true;
+  archiveConfigured: boolean;
+  items: Record<string, unknown>[];
+}
+
+export interface OfficeV2EventsTicketResponse {
+  ok: boolean;
+  ticket?: string;
+  expiresInSecs?: number;
+  code?: string;
+  message?: string;
+}
+
+export type OfficeV2Event =
+  | {
+      type: 'message_created';
+      room_id: string;
+      msg_id: string;
+      cursor: number;
+      from_agent: string;
+      created_at: string;
+    }
+  | {
+      type: 'delivery_updated';
+      room_id: string;
+      msg_id: string;
+      agent_id: string;
+      delivery_id: string;
+      status: OfficeV2DeliveryStatus;
+      detail: string;
+      updated_at: string;
+    }
+  | {
+      type: 'member_slot_updated';
+      room_id: string;
+      agent_id: string;
+      kind: OfficeV2MemberKind;
+      active_session_id: string;
+      handover_in_progress: boolean;
+      wake_mode: OfficeV2WakeMode;
+      last_read_cursor: number;
+    }
+  | {
+      type: 'room_updated';
+      room_id: string;
+      workspace_id: string;
+      name: string;
+      archived: boolean;
+    }
+  | {
+      type: 'lagged';
+      skipped: number;
+      timestamp: string;
+    };
+
 export interface ItemHistoryRestoreResponse {
   ok: boolean;
   itemId?: number;

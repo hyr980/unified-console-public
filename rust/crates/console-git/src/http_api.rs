@@ -221,6 +221,10 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/merge/into-commit", post(api_merge_into_commit))
         .route("/api/branch/upstream", get(api_branch_upstream))
         .route("/api/branch/status", get(api_branch_status))
+        // ---- Worktree（Office v2）----
+        .route("/api/worktree/list", get(api_worktree_list))
+        .route("/api/worktree/add", post(api_worktree_add))
+        .route("/api/worktree/remove", post(api_worktree_remove))
         .route("/api/diff-between", get(api_diff_between))
         .route("/api/cherry-pick", post(api_cherry_pick))
         .route("/api/merge/abort", post(api_merge_abort))
@@ -684,6 +688,7 @@ fn map_op_err(e: String) -> Response {
     let low = e.to_lowercase();
     if low.contains("不合法") || low.contains("不是合法的提交号") || low.contains("不能为空")
         || low.contains("至少要勾一个") || low.contains("路径") || low.contains("要 paths")
+        || low.contains("worktree 路径必须是绝对路径")
     {
         return err("bad-args", e);
     }
@@ -1142,6 +1147,111 @@ async fn api_branch_upstream(
         "branch": branch,
         "upstream": ops::branch_upstream(&root, branch),
     }))
+}
+
+// ================================================================ Worktree（Office v2）
+
+/// `GET /api/worktree/list?repo=` —— 列出仓库全部 worktree（只读）。
+async fn api_worktree_list(
+    State(st): State<GitState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(repo) = q.get("repo") else {
+        return err("bad-args", "要 repo");
+    };
+    let Some(root) = resolve_registered(&st, repo) else {
+        return err("not-registered", format!("这个仓库没登记过：{repo}"));
+    };
+    match run_git_blocking(move || ops::worktree_list(&root)).await {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/worktree/add {repo, path, branch, fromSha?, confirm, agentId, agentName}`
+///
+/// 新建一个 worktree（`git worktree add -b <branch> <path> <base>`）。
+/// 需要成员身份与二次确认；7 条安全校验在 `ops::worktree_add`。
+async fn api_worktree_add(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let path_raw = body_str(&body, "path").trim().to_string();
+    let branch = body_str(&body, "branch").trim().to_string();
+    if path_raw.is_empty() || branch.is_empty() {
+        return err("bad-args", "要 path（绝对路径）和 branch（新分支名）");
+    }
+    let from_sha = match body.get("fromSha") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t.to_string()) }
+        }
+        Some(_) => return err("bad-args", "fromSha 必须是字符串"),
+    };
+    let attr = attr_dir(&st);
+    let data_root = st.data_root.clone();
+    let git_dir = st.git_dir.clone();
+    match run_git_blocking(move || {
+        ops::worktree_add(
+            &root,
+            Path::new(&path_raw),
+            &branch,
+            from_sha.as_deref(),
+            &[&data_root, &git_dir],
+            &actor.id,
+            &actor.name,
+            &attr,
+        )
+    })
+    .await
+    {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
+}
+
+/// `POST /api/worktree/remove {repo, path, confirm, force?, agentId, agentName}`
+///
+/// 移除一个 worktree（不删分支、不动主工作树）。dirty 默认拒；只有显式 `force:true` 才强删。
+async fn api_worktree_remove(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
+    let actor = match require_actor(&body) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_confirm(&body) {
+        return r;
+    }
+    let root = match resolve_body_repo(&st, &body) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let path_raw = body_str(&body, "path").trim().to_string();
+    if path_raw.is_empty() {
+        return err("bad-args", "要 path（要移除的 worktree 路径）");
+    }
+    let force = match body.get("force") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return err("bad-args", "force 必须是布尔值"),
+    };
+    let attr = attr_dir(&st);
+    match run_git_blocking(move || {
+        ops::worktree_remove(&root, Path::new(&path_raw), force, &actor.id, &actor.name, &attr)
+    })
+    .await
+    {
+        Ok(v) => ok(v),
+        Err(e) => map_op_err(e),
+    }
 }
 /// `POST /api/merge/into-commit {repo, targetSha, source, agentId, agentName}`
 ///

@@ -58,9 +58,120 @@ fn with_cors(mut resp: Response, cors: Option<String>) -> Response {
     resp
 }
 
+fn resolve_v1_archive_dir(
+    office_data_dir: &std::path::Path,
+    control_data_root: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("OFFICE_V1_ARCHIVE_DIR") {
+        let p = std::path::PathBuf::from(explicit.trim());
+        if !explicit.trim().is_empty() && p.is_dir() {
+            return Some(p);
+        }
+    }
+    let find_latest = |root: &std::path::Path| -> Option<std::path::PathBuf> {
+        let arch = root.join("archive");
+        let entries = std::fs::read_dir(&arch).ok()?;
+        let mut dirs: Vec<std::path::PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("office-v1-"))
+            })
+            .collect();
+        dirs.sort();
+        dirs.pop()
+    };
+    if let Some(dir) = find_latest(office_data_dir).or_else(|| find_latest(control_data_root)) {
+        return Some(dir);
+    }
+    if std::env::var("OFFICE_V2_ARCHIVE_ON_START")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+        .unwrap_or(false)
+        && office_data_dir.join("messages.jsonl").is_file()
+    {
+        let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        if let Ok(report) =
+            crate::v2_store::OfficeV2Store::archive_legacy_v1(office_data_dir, &stamp)
+        {
+            return Some(report.archive_dir);
+        }
+    }
+    None
+}
+
 pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
+    let v2_db_path = bridge.dl.data_dir.join("office_v2.db");
+    let v2_router = crate::v2_store::OfficeV2Store::open(&v2_db_path)
+        .ok()
+        .map(|store| {
+            let store = std::sync::Arc::new(store);
+            let addr_book = crate::v2_router::AddressBook::load_from_data_root(&bridge.dl.control_data_root);
+            let v2_core_router = std::sync::Arc::new(crate::v2_router::OfficeV2Router::new(
+                store.clone(),
+                addr_book.clone(),
+            ));
+            let host_resolver = std::sync::Arc::new(crate::v2_dispatch::ControlStoreResolver::new(
+                console_shared::store::ControlStore::new(&bridge.dl.control_data_root),
+            ));
+            let remote_adapter = std::sync::Arc::new(
+                crate::v2_dispatch::LiveRemoteWakeAdapter::new(
+                    bridge.dot_wake.clone(),
+                    bridge.dl.control_data_root.clone(),
+                    store.clone(),
+                ),
+            );
+            let mut dispatcher = crate::v2_dispatch::V2Dispatcher::new(
+                store.clone(),
+                addr_book,
+                host_resolver,
+                remote_adapter,
+            )
+            .with_timeout(Duration::from_millis(bridge.push_timeout_ms));
+            if !bridge.internal_token_env.trim().is_empty() {
+                dispatcher = dispatcher.with_internal_token(bridge.internal_token_env.clone());
+            }
+            let ws_resolver = std::sync::Arc::new(
+                crate::v2_http::ControlStoreWorkspaceResolver::new(
+                    bridge.dl.control_data_root.clone(),
+                    store.clone(),
+                ),
+            );
+            let kind_resolver = std::sync::Arc::new(
+                crate::v2_http::ControlStoreKindResolver::new(
+                    bridge.dl.control_data_root.clone(),
+                    bridge.dl.data_dir.clone(),
+                ),
+            );
+            let archive_dir = resolve_v1_archive_dir(
+                &bridge.dl.data_dir,
+                &bridge.dl.control_data_root,
+            );
+            let v2_state = crate::v2_http::V2AppState::new(
+                store,
+                v2_core_router,
+                std::sync::Arc::new(dispatcher),
+                archive_dir,
+                if bridge.internal_token_env.trim().is_empty() {
+                    None
+                } else {
+                    Some(bridge.internal_token_env.clone())
+                },
+                if bridge.ui_token_env.trim().is_empty() {
+                    None
+                } else {
+                    Some(bridge.ui_token_env.clone())
+                },
+            )
+            .with_workspace_resolver(ws_resolver)
+            .with_kind_resolver(kind_resolver);
+            crate::v2_http::build_v2_router(v2_state)
+        });
+
     let state = AppState { bridge, port };
-    Router::new()
+    let base = Router::new()
         .route("/", get(root_info))
         .route("/health", get(health))
         .route("/api/tools", get(api_tools))
@@ -72,7 +183,12 @@ pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
         .route("/api/usage", get(api_usage_list).post(api_usage_upsert).options(api_options))
         .route("/api/context", get(api_context_list).post(api_context_upsert).options(api_options))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .with_state(state)
+        .with_state(state);
+    if let Some(v2) = v2_router {
+        base.merge(v2)
+    } else {
+        base
+    }
 }
 
 async fn api_options(State(st): State<AppState>, headers: HeaderMap) -> Response {

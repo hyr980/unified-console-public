@@ -248,3 +248,65 @@ export async function nudgeSession(cfg, sessionId, text, { timeoutMs = 15000 } =
   }
   return lastResult
 }
+
+/**
+ * 通过 Antigravity 官方本地 Connect HTTP+JSON 接口（`ConversationService/GetConversation`）
+ * 查询指定会话的实时 `runState`（`RUN_STATE_IDLE` / `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING`）。
+ *
+ * 仅在 Office v2 多会话直通唤醒路径中辅助判断忙闲与会话是否存在；
+ * 查询失败或无可达 hub 时绝不抛错，由调用方平滑降级到本地 `turns.json` 状态。
+ */
+export async function queryConversationRunState(cfg, sessionId, { timeoutMs = 1200 } = {}) {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
+  if (!sid) return { ok: false, code: 'no-session', running: false, idle: false, notFound: false }
+
+  const daemonDir = cfg.daemonDir || DEFAULT_DAEMON_DIR
+  const hubs = await listReachableHubs(daemonDir)
+  if (!hubs.length) {
+    return { ok: false, code: 'no-live-hub', running: false, idle: false, notFound: false }
+  }
+
+  let sawNotFound = false
+  for (const hub of hubs) {
+    if (!hub || !hub.httpPort || !hub.csrfToken) continue
+    try {
+      const res = await fetch(`http://127.0.0.1:${hub.httpPort}/product.v1.ConversationService/GetConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': hub.csrfToken,
+        },
+        body: JSON.stringify({ conversationId: sid }),
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      if (res.status === 404) {
+        sawNotFound = true
+        continue
+      }
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        if (data && /not[_ -]?found/i.test(String(data.code || data.message || ''))) {
+          sawNotFound = true
+        }
+        continue
+      }
+      const runState = String(data?.state?.runState || '')
+      return {
+        ok: true,
+        hub,
+        runState,
+        running: runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING',
+        idle: runState === 'RUN_STATE_IDLE',
+        notFound: false,
+        projectId: data?.metadata?.projectId ? String(data.metadata.projectId) : '',
+      }
+    } catch {
+      // Try next reachable hub
+    }
+  }
+  if (sawNotFound) {
+    return { ok: false, code: 'not-found', running: false, idle: false, notFound: true }
+  }
+  return { ok: false, code: 'unreachable', running: false, idle: false, notFound: false }
+}

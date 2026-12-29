@@ -69,9 +69,9 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     let list1 = mcp_fish.handle_rpc(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.unwrap();
     let tools1 = list1["result"]["tools"].as_array().unwrap();
     let names1: Vec<&str> = tools1.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names1, ORDINARY_RESIDENT, "普通工作区常驻表应是这 10 个（顺序稳定）");
-    assert_eq!(names1.len(), 10);
-    for banned in ["media_call", "media_ops", "browser_control", "git_call", "git_ops", "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write", "garden_presence"] {
+    assert_eq!(names1, ORDINARY_RESIDENT, "普通工作区常驻表应是定义的工具（顺序稳定）");
+    assert_eq!(names1.len(), console_mcp::tools::ORDINARY_RESIDENT.len());
+    for banned in ["media_call", "media_ops", "browser_control", "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write", "garden_presence"] {
         assert!(!names1.contains(&banned), "{banned} 不该再出现在 tools/list：{names1:?}");
     }
     // 常驻工具全部带完整 schema（不再 slim）
@@ -243,8 +243,8 @@ async fn mcp_fixed_prompt_cache_prefix_compat_errors_catalog_and_full_stack_e2e(
     assert_eq!(rm_conflict["ok"], false);
     assert_eq!(rm_conflict["code"], "has-live-state");
     assert_eq!(rm_conflict["sessions"], 1);
-    // 默认同步绑定 office、garden 和 media，maintenance 独立。
-    assert_eq!(rm_conflict["bindings"], 3);
+    // office 独立绑定，花园与媒体同步不会增加其绑定数。
+    assert_eq!(rm_conflict["bindings"], 1);
 
     // 7. Handover write + pool_write + feel + memory_budget
     let hw = mcp_fish

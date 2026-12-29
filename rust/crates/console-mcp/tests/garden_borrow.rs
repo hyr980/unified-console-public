@@ -174,7 +174,7 @@ async fn borrowed_garden_binding_exposes_garden_tools_but_keeps_pool_write() {
         assert!(n1.contains(&want.to_string()), "借绑命中应常驻 {want}：{n1:?}");
     }
     assert!(!n1.contains(&GARDEN_POOL_WRITE.to_string()), "借绑不加载 garden_pool_write：{n1:?}");
-    assert_eq!(n1.len(), ORDINARY_RESIDENT.len() + 3, "应为 10+3：{n1:?}");
+    assert_eq!(n1.len(), ORDINARY_RESIDENT.len() + 3, "普通常驻工具加 3 个花园工具：{n1:?}");
     for want in ["console_status", "console_whoami", "memory_call", "office_call", "console_tools"] {
         assert!(n1.contains(&want.to_string()), "借绑应保留普通常驻 {want}");
     }
@@ -198,21 +198,21 @@ async fn borrowed_garden_binding_exposes_garden_tools_but_keeps_pool_write() {
         "bindings": [{ "agentId": "codex", "purpose": "garden", "sessionId": "s", "workspace": dev_ws_str }]
     });
     let n2 = names(&srv).await;
-    assert_eq!(n2.len(), 10, "别人的绑定不该放行我：{n2:?}");
+    assert_eq!(n2.len(), ORDINARY_RESIDENT.len(), "别人的绑定不该放行我：{n2:?}");
 
     // ---- 3b. 自己的 office 绑定不生效 ----
     ctl_state.lock().unwrap().bindings = json!({
         "ok": true,
         "bindings": [{ "agentId": "fish", "purpose": "office", "sessionId": "s", "workspace": dev_ws_str }]
     });
-    assert_eq!(names(&srv).await.len(), 10, "office 绑定不是花园借绑");
+    assert_eq!(names(&srv).await.len(), console_mcp::tools::ORDINARY_RESIDENT.len(), "office 绑定不是花园借绑");
 
     // ---- 3c. 指向别的工作区的 garden 绑定不生效 ----
     ctl_state.lock().unwrap().bindings = json!({
         "ok": true,
         "bindings": [{ "agentId": "fish", "purpose": "garden", "sessionId": "s", "workspace": "/some/other/ws" }]
     });
-    assert_eq!(names(&srv).await.len(), 10, "别的工作区的 garden 绑定不该放行当前工作区");
+    assert_eq!(names(&srv).await.len(), console_mcp::tools::ORDINARY_RESIDENT.len(), "别的工作区的 garden 绑定不该放行当前工作区");
 
     // ---- 4. 借绑命中下：garden_presence / garden_write steps / garden_read 转发 ----
     ctl_state.lock().unwrap().bindings = json!({

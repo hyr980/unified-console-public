@@ -7,7 +7,7 @@ import { OPENING_FALLBACK } from '../../../shared/opening.mjs'
 import { withSessionHint } from '../../../shared/session-hint.mjs'
 import { collectAntigravityWorkspaces } from './workspaces.mjs'
 import { normalizeDataRoot, snapshotFileFor, statePaths } from './config.mjs'
-import { nudgeSession } from './nudge.mjs'
+import { nudgeSession, queryConversationRunState } from './nudge.mjs'
 // ⭐ 换会话（2026-11-22）：本宿主没有 sessionController，只能走 agentapi + project 反查
 import { startNewConversation } from './switch-session.mjs'
 import { BILI_AUTO_OPEN_PROMPT } from './bili-auto-handover.mjs'
@@ -1299,6 +1299,19 @@ export function createCallbackHandler(cfg, runtime = {}) {
     //    却把会话叫醒去读一个空东西。
     const direct = item && item.directText != null ? String(item.directText) : ''
     if (direct.trim() !== '') return direct
+    if (item && item.roomId) {
+      const policy = item.replyPolicy ? String(item.replyPolicy) : 'on_done'
+      const parts = [
+        '[Unified Console 办公室 v2] 有定向到你的消息，请处理：',
+        `调用 office_call(tool="read_messages", args={"roomId":"${item.roomId}"}) 读取正文。`,
+        `roomId=${item.roomId}`,
+        `msgId=${(item && item.msgId) || '-'}`,
+        `eventId=${(item && (item.eventId || item.id)) || '-'}`,
+        `sessionId=${sessionId}`,
+        `replyPolicy=${policy}`,
+      ]
+      return parts.join(' ')
+    }
     const parts = [
       '[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理：',
       `调用 office_call(tool="read_messages") 读取正文。`,
@@ -1311,68 +1324,93 @@ export function createCallbackHandler(cfg, runtime = {}) {
     return parts.join(' ')
   }
 
+  function isSafeTokenId(raw) {
+    return typeof raw === 'string' && raw.length >= 4 && raw.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(raw)
+  }
+
   async function processWake(body, { kind = 'wake', purpose = 'office' } = {}) {
     const eventId = body.eventId ? String(body.eventId).trim() : ''
     // ⚠️ 去重一律走这个键（下面所有 `inflight` / 判重都用它，不再直接用 eventId）
     if (purpose === 'media' && (!eventId || !String(body.text || '').trim())) {
       return { ok: false, code: 'invalid-media-wake' }
     }
-    const dedupeEventKey = wakeDedupeKey(purpose, eventId)
+    const roomId = body.roomId ? String(body.roomId).trim() : ''
+    const requestedSessionId = body.sessionId ? String(body.sessionId).trim() : ''
+    // Office v2 多会话直通模式：仅限 office 用途且带 roomId + sessionId（调用入口已通过 x-console-internal 凭条校验）。
+    // garden / media / 旧 office（无 roomId）100% 保持原单绑定校验路径不变。
+    const isOfficeV2Direct = purpose === 'office' && roomId !== '' && requestedSessionId !== ''
+    if (purpose === 'office' && roomId !== '' && (!isSafeTokenId(roomId) || !isSafeTokenId(requestedSessionId))) {
+      return {
+        ok: false,
+        code: 'invalid-office-v2-target',
+        deliveryStatus: 'failed',
+        error: 'Office v2 直通唤醒要求合法的 roomId 与 sessionId',
+      }
+    }
+
+    const dedupeEventKey = isOfficeV2Direct
+      ? (eventId ? `${purpose}:${requestedSessionId}:${eventId}` : '')
+      : wakeDedupeKey(purpose, eventId)
     const { wakeQueueFile } = statePaths(cfg)
 
     if (dedupeEventKey && inflight.has(dedupeEventKey)) {
-      return { ok: false, code: 'inflight', inflight: true, recoverable: true, error: '同一事件正在处理中（inflight）' }
+      return { ok: false, code: 'inflight', inflight: true, recoverable: true, deliveryStatus: 'queued', error: '同一事件正在处理中（inflight）' }
     }
     if (dedupeEventKey) inflight.add(dedupeEventKey)
 
     try {
-      const bindingRes = await resolveBinding(cfg, purpose)
-      if (!bindingRes.ok) {
-        return { ok: false, code: bindingRes.code || 'bindings-unavailable', recoverable: true, error: bindingRes.error }
-      }
-      const binding = bindingRes.binding
-      if (!binding || !binding.sessionId) {
-        logDiag(cfg, 'wake-rejected-unbound', { eventId, kind, purpose })
-        return {
-          ok: false,
-          code: 'no-binding',
-          wakeSupported: false,
-          deliveryCapability: 'queue-and-poll-only',
-          recoverable: true,
-          // ⚠️ 2026-12-13：话术里的 purpose 不能写死 office（猫猫审查指出）——
-          //    多绑定之后，garden 没绑上时回一句"暂无 office 绑定"会把人引到错的方向。
-          error: `没有有效绑定（antigravity 暂无 ${purpose} 绑定）；消息在账本中待绑定后主动读取`,
+      let binding
+      if (isOfficeV2Direct) {
+        binding = { sessionId: requestedSessionId, version: 0, roomId }
+      } else {
+        const bindingRes = await resolveBinding(cfg, purpose)
+        if (!bindingRes.ok) {
+          return { ok: false, code: bindingRes.code || 'bindings-unavailable', recoverable: true, error: bindingRes.error }
         }
-      }
-
-      if (body.bindingVersion != null && Number(body.bindingVersion) !== Number(binding.version)) {
-        logDiag(cfg, 'wake-rejected-stale-version', {
-          eventId,
-          expectVersion: Number(body.bindingVersion),
-          currentVersion: binding.version,
-          currentSessionId: binding.sessionId,
-        })
-        return {
-          ok: false,
-          code: 'stale-binding',
-          staleBinding: true,
-          recoverable: true,
-          currentSessionId: binding.sessionId,
-          currentVersion: binding.version,
-          error: `绑定版本已变更（期望 v${body.bindingVersion}，当前 v${binding.version}），请按最新绑定重新投递`,
+        binding = bindingRes.binding
+        if (!binding || !binding.sessionId) {
+          logDiag(cfg, 'wake-rejected-unbound', { eventId, kind, purpose })
+          return {
+            ok: false,
+            code: 'no-binding',
+            wakeSupported: false,
+            deliveryCapability: 'queue-and-poll-only',
+            recoverable: true,
+            // ⚠️ 2026-12-13：话术里的 purpose 不能写死 office（猫猫审查指出）——
+            //    多绑定之后，garden 没绑上时回一句"暂无 office 绑定"会把人引到错的方向。
+            error: `没有有效绑定（antigravity 暂无 ${purpose} 绑定）；消息在账本中待绑定后主动读取`,
+          }
         }
-      }
 
-      if (purpose === 'media' && body.sessionId !== binding.sessionId) {
-        return { ok: false, code: 'stale-binding', recoverable: true }
-      }
-      if (body.sessionId && String(body.sessionId) !== binding.sessionId) {
-        logDiag(cfg, 'wake-readdressed-to-current-binding', {
-          eventId,
-          staleSessionId: String(body.sessionId),
-          currentSessionId: binding.sessionId,
-          version: binding.version,
-        })
+        if (body.bindingVersion != null && Number(body.bindingVersion) !== Number(binding.version)) {
+          logDiag(cfg, 'wake-rejected-stale-version', {
+            eventId,
+            expectVersion: Number(body.bindingVersion),
+            currentVersion: binding.version,
+            currentSessionId: binding.sessionId,
+          })
+          return {
+            ok: false,
+            code: 'stale-binding',
+            staleBinding: true,
+            recoverable: true,
+            currentSessionId: binding.sessionId,
+            currentVersion: binding.version,
+            error: `绑定版本已变更（期望 v${body.bindingVersion}，当前 v${binding.version}），请按最新绑定重新投递`,
+          }
+        }
+
+        if (purpose === 'media' && body.sessionId !== binding.sessionId) {
+          return { ok: false, code: 'stale-binding', recoverable: true }
+        }
+        if (body.sessionId && String(body.sessionId) !== binding.sessionId) {
+          logDiag(cfg, 'wake-readdressed-to-current-binding', {
+            eventId,
+            staleSessionId: String(body.sessionId),
+            currentSessionId: binding.sessionId,
+            version: binding.version,
+          })
+        }
       }
 
       const queueResult = await withFileLock(wakeQueueFile, () => {
@@ -1396,25 +1434,30 @@ export function createCallbackHandler(cfg, runtime = {}) {
           //    "不同一条"从而漏判重（或反过来误删 `seen` 里的老记录）。
           //    口径与模块级 `sameSeenAsItem` 一致。
           const itemPurpose = (x) => String((x && x.purpose) || 'office')
-          for (const oldItem of st.items) {
-            if (
-              oldItem.eventId === eventId
-              && itemPurpose(oldItem) === purpose
-              && (oldItem.sessionId !== binding.sessionId || Number(oldItem.bindingVersion) !== Number(binding.version))
-              && (oldItem.stage === 'queued' || oldItem.stage === 'hook_emitted')
-            ) {
-              oldItem.stage = 'superseded_by_rebind'
-              oldItem.supersededAt = new Date().toISOString()
+          if (!isOfficeV2Direct) {
+            for (const oldItem of st.items) {
+              if (
+                oldItem.eventId === eventId
+                && itemPurpose(oldItem) === purpose
+                && !oldItem.officeV2
+                && (oldItem.sessionId !== binding.sessionId || Number(oldItem.bindingVersion) !== Number(binding.version))
+                && (oldItem.stage === 'queued' || oldItem.stage === 'hook_emitted')
+              ) {
+                oldItem.stage = 'superseded_by_rebind'
+                oldItem.supersededAt = new Date().toISOString()
+              }
             }
           }
 
           const sameBindingSeen = st.seen.find(
             (x) => x.eventId === eventId && itemPurpose(x) === purpose
-              && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+              && x.sessionId === binding.sessionId
+              && (isOfficeV2Direct ? Boolean(x.officeV2) : Number(x.bindingVersion) === Number(binding.version)),
           )
           const sameBindingItem = st.items.find(
             (x) => x.eventId === eventId && itemPurpose(x) === purpose
-              && x.sessionId === binding.sessionId && Number(x.bindingVersion) === Number(binding.version),
+              && x.sessionId === binding.sessionId
+              && (isOfficeV2Direct ? Boolean(x.officeV2) : Number(x.bindingVersion) === Number(binding.version)),
           )
           if (sameBindingSeen || sameBindingItem) {
             const curStage = (sameBindingItem && sameBindingItem.stage) || (sameBindingSeen && sameBindingSeen.stage) || 'queued'
@@ -1477,6 +1520,11 @@ export function createCallbackHandler(cfg, runtime = {}) {
           msgId: body.msgId ? String(body.msgId) : null,
           seq: body.seq != null ? Number(body.seq) : null,
           reason: body.reason ? String(body.reason) : null,
+          ...(isOfficeV2Direct ? {
+            officeV2: true,
+            roomId,
+            replyPolicy: body.replyPolicy ? String(body.replyPolicy) : 'on_done',
+          } : {}),
           // ⚠️ 只在有值时才挂上去：office 的 item 上连这个键都不出现（落盘形状不变）
           ...(directText ? { directText } : {}),
           ...(sameTurnOnly ? { sameTurnOnly: true, turnProof } : {}),
@@ -1488,22 +1536,19 @@ export function createCallbackHandler(cfg, runtime = {}) {
         st.items.push(item)
 
         if (eventId) {
-          // ⚠️ `st.seen` 里 kept 的是裸 eventId（落盘格式不动），但**比较时要带上 purpose**：
-          //    否则 garden 的 eventId 撞上 office 的同一个编号时，这里会把 office 那条
-          //    当成"已见过"直接判重（回 duplicate，消息丢掉）。见 `seenKey`。
-          //
-          // ⚠️⚠️ 老记录（无 `purpose` 字段）必须兜底成 `'office'`，不能兜成"当前 purpose"
-          //    （猫猫审查指出的第二条）：兜成当前 purpose 时，garden 入队会把
-          //    **老的 office seen 记录**当成"同一条"过滤删掉 —— 那条记录是办公室去重
-          //    的唯一凭据，删掉之后 office 重推会再投一遍。口径与 `sameSeenAsItem` 一致。
-          const seenKey = (x) => wakeDedupeKey(x && x.purpose ? x.purpose : 'office', x && x.eventId)
-          const mineKey = wakeDedupeKey(purpose, eventId)
+          const seenKey = (x) => {
+            const p = x && x.purpose ? x.purpose : 'office'
+            if (x && x.officeV2) return `${p}:${x.sessionId || ''}:${x.eventId || ''}`
+            return wakeDedupeKey(p, x && x.eventId)
+          }
+          const mineKey = isOfficeV2Direct
+            ? `${purpose}:${binding.sessionId}:${eventId}`
+            : wakeDedupeKey(purpose, eventId)
           st.seen = st.seen.filter((x) => seenKey(x) !== mineKey)
           st.seen.push({
             eventId,
-            // ⚠️ 新增字段：purpose。老记录没有它 ⇒ `seenKey` 按"当前 purpose"兜底，
-            //    对 office 那条路径刚好等价于裸 eventId 比较（旧行为不变）。
             purpose,
+            ...(isOfficeV2Direct ? { officeV2: true, roomId } : {}),
             stage: 'queued',
             sessionId: binding.sessionId,
             bindingVersion: binding.version,
@@ -1565,7 +1610,24 @@ export function createCallbackHandler(cfg, runtime = {}) {
       }
       logDiag(cfg, 'wake-queued', stats.lastWake)
 
-      if (isSessionActiveTurn(cfg, binding.sessionId) && cfg.activeWakeWaitMs > 0) {
+      const localActiveTurn = isSessionActiveTurn(cfg, binding.sessionId)
+      const lsRunState = isOfficeV2Direct
+        ? await queryConversationRunState(cfg, binding.sessionId, { timeoutMs: 1200 })
+        : null
+      if (isOfficeV2Direct && lsRunState && lsRunState.notFound && !localActiveTurn) {
+        return {
+          ok: false,
+          code: 'session-not-found',
+          deliveryStatus: 'offline',
+          sessionId: binding.sessionId,
+          roomId,
+          eventId,
+          error: `Antigravity 语言服务器中未找到目标会话 ${binding.sessionId}`,
+        }
+      }
+      const effectiveActiveTurn = localActiveTurn || Boolean(lsRunState && lsRunState.running)
+
+      if (effectiveActiveTurn && cfg.activeWakeWaitMs > 0) {
         const deadline = Date.now() + cfg.activeWakeWaitMs
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 80))
@@ -1577,6 +1639,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
               ok: true,
               accepted: true,
               delivered: true,
+              deliveryStatus: 'delivered',
               stage: found.stage,
               deliveryCapability: 'queue-and-poll-only',
               // 2026-12-17 花园忙时插话：花园条目由当前轮 PostInvocation（injectSteps+force_continue）领取并确认，
@@ -1584,6 +1647,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
               ...(purpose === 'garden' ? { deliveryMode: 'same-turn-hook' } : {}),
               sessionId: binding.sessionId,
               bindingVersion: binding.version,
+              ...(isOfficeV2Direct ? { roomId } : {}),
               eventId,
               wakes: stats.wakesReceived,
             }
@@ -1592,25 +1656,10 @@ export function createCallbackHandler(cfg, runtime = {}) {
       }
 
       // ─────────── 叫醒空闲会话（2026-11-18 新增，见 lib/nudge.mjs 顶部） ───────────
-      //
-      // ⚠️ 为什么要有这一步：上面那条 `activeTurn` 等待只在**会话正在跑**时有用。
-      //    会话空闲时，钩子压根不会被调用，通知就会一直躺在队列里等用户下次自己发消息
-      //    —— 实测（本机 2026-11-18 22:39:21 入队 → 22:46:14 才由一次手工触发的轮次领走）。
-      //
-      // 判据与顺序（三步都要，缺一步就是"假装叫醒了"）：
-      //   ① 只有空闲才叫：会话正在跑时不打扰它，它自己的钩子会领；
-      //   ② 叫完还要**等队列推进**：`agentapi send-message` 回的是"投进去了"，不是"跑起来了"；
-      //   ③ 推进了才回 `ok:true`，没推进就照旧如实回 `queued`（办公室据此记 `silent`）。
-      //
-      // ⚠️ 投递正文只放寻址提示，不含办公室消息正文（接入契约：正文走统一 MCP 读）。
       let nudgeResult = null
-      // 2026-12-17（codex #1523）：忙转闲竞态防线——凡入队时判定为忙的 garden 条目（sameTurnOnly），
-      // 等待窗口过后即便 isSessionActiveTurn 变 false 也**绝不**进入 nudge 分支：
-      // 忙时的通知只准当前轮 PostInvocation 注入，不允许“等一会儿变闲了再叫醒起新轮”（那也是事后补发/跨轮）。
-      // 判定收口在纯函数 canNudgeForWake（可单测断言零 nudge）。
       const canNudgeThisItem = (() => {
         if (purpose === 'garden' && queueResult.item && queueResult.item.sameTurnOnly === true) return false
-        return canNudgeForWake(purpose, queueResult.item, isSessionActiveTurn(cfg, binding.sessionId))
+        return canNudgeForWake(purpose, queueResult.item, effectiveActiveTurn || isSessionActiveTurn(cfg, binding.sessionId))
       })()
       if (cfg.nudgeEnabled && canNudgeThisItem) {
         // 总预算必须严格小于办公室的 pushTimeoutMs（8000ms），避免两段串行相加把办公室等超时
@@ -1665,11 +1714,13 @@ export function createCallbackHandler(cfg, runtime = {}) {
                 ok: true,
                 accepted: true,
                 delivered: true,
+                deliveryStatus: 'delivered',
                 stage: found.stage,
                 deliveryCapability: 'agentapi-nudge',
                 ...(purpose === 'garden' ? { deliveryMode: 'nudge-new-turn' } : {}),
                 sessionId: binding.sessionId,
                 bindingVersion: binding.version,
+                ...(isOfficeV2Direct ? { roomId } : {}),
                 eventId,
                 wakes: stats.wakesReceived,
                 nudged: true,
@@ -1686,29 +1737,35 @@ export function createCallbackHandler(cfg, runtime = {}) {
       //    也会照抄这句，读起来像"叫不到"，而实际上它会被钩子领走、只是没赶上我的等待窗口。
       //    实测撞过（前端 Agent 23:51 那条）：话术说"不支持外部唤醒"，实际 18 秒后就被 PostInvocation 确认了。
       //    ⇒ 按"为什么这次没确认"分三种说，别混成一句。
-      const inActiveTurn = isSessionActiveTurn(cfg, binding.sessionId)
+      const inActiveTurn = effectiveActiveTurn || isSessionActiveTurn(cfg, binding.sessionId)
       let whyNotConfirmed
+      let deliveryStatus = 'queued'
       if (nudgeResult && nudgeResult.ok) {
         whyNotConfirmed = '已通过 agentapi 叫醒会话，但在等待窗口内未确认会话已接收；通知仍在本地队列中。'
+        deliveryStatus = 'accepted'
       } else if (nudgeResult && !nudgeResult.ok) {
         whyNotConfirmed = `叫醒没成功（${String(nudgeResult.code || 'unknown')}）：${String(nudgeResult.error || '').slice(0, 200)}；通知仍在本地队列中。`
+        deliveryStatus = nudgeResult.code === 'no-live-hub' ? 'offline' : 'failed'
       } else if (inActiveTurn) {
-        // 会话正在跑：按设计**不去 nudge**（它自己的钩子会领），只是没赶上这个等待窗口
         whyNotConfirmed = '会话正在执行中，通知已入队等它的钩子领取（本轮等待窗口内未确认）。'
+        deliveryStatus = 'queued'
       } else {
         whyNotConfirmed = '叫醒未执行（开关关闭或状态判定跳过）；通知已按寻址入本地队列，等下次活跃钩子或主动查询。'
+        deliveryStatus = 'queued'
       }
 
       return {
         ok: false,
         accepted: true,
         queued: true,
+        deliveryStatus,
         wakeSupported: false,
         stage: currentStage,
         deliveryCapability: 'queue-and-poll-only',
         recoverable: true,
         sessionId: binding.sessionId,
         bindingVersion: binding.version,
+        ...(isOfficeV2Direct ? { roomId } : {}),
         eventId,
         wakes: stats.wakesReceived,
         // ⚠️ 叫过但没确认 ⇒ 原因要说清楚是哪一种，别让办公室以为"没叫"
@@ -1820,6 +1877,34 @@ export function createCallbackHandler(cfg, runtime = {}) {
       const sid = url.searchParams.get('sessionId') || undefined
       const q = await listQueueState(cfg, { sessionId: sid })
       return jsonRes(res, 200, { ok: true, agentId: cfg.agentId, ...q })
+    }
+
+    if (req.method === 'GET' && (p === '/console/wake/receipt' || p === '/dsh-office/wake/receipt')) {
+      const dlv = String(url.searchParams.get('deliveryId') || '').trim()
+      if (!dlv || dlv.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(dlv)) {
+        return jsonRes(res, 400, { ok: false, code: 'invalid-office-v2-target', error: 'invalid deliveryId' })
+      }
+      const q = await listQueueState(cfg)
+      const findIn = (arr) => (Array.isArray(arr) ? arr.find((it) => it && (it.deliveryId === dlv || it.id === dlv)) : null)
+      const ackHit = findIn(q.acked)
+      const recvHit = findIn(q.received)
+      const emitHit = findIn(q.emitted)
+      const queueHit = findIn(q.queued)
+      const hit = ackHit || recvHit || emitHit || queueHit
+      if (!hit) {
+        return jsonRes(res, 200, { ok: true, found: false, deliveryId: dlv })
+      }
+      const deliveryStatus = (ackHit || recvHit) ? 'delivered' : (emitHit ? 'accepted' : 'queued')
+      return jsonRes(res, 200, {
+        ok: true,
+        found: true,
+        deliveryId: dlv,
+        roomId: hit.roomId || undefined,
+        msgId: hit.msgId || undefined,
+        sessionId: hit.sessionId || '',
+        deliveryStatus,
+        reason: ackHit ? 'hook-acked' : (recvHit ? 'hook-received' : (emitHit ? 'hook-emitted' : 'queued-local')),
+      })
     }
 
     if (req.method !== 'POST') {

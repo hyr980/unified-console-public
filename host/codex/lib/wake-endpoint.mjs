@@ -28,6 +28,7 @@ import {
 } from './codex-queue.mjs'
 import { collectCodexWorkspaces } from './workspaces.mjs'
 import { proxyStatus, proxySteer } from './app-server-proxy-client.mjs'
+import { handleOfficeV2Wake, queryOfficeV2Receipt } from './office-v2-wake.mjs'
 
 function readJson(file, fallback) {
   try {
@@ -555,10 +556,21 @@ export async function startWakeServer(cfg) {
       })
     }
 
+    if (req.method === 'GET' && (p === '/console/wake/receipt' || p === '/dsh-office/wake/receipt')) {
+      const result = queryOfficeV2Receipt(cfg, url.searchParams.get('deliveryId'), req.headers)
+      return jsonRes(res, result.httpStatus, result.body)
+    }
+
     if (req.method !== 'POST') return jsonRes(res, 405, { ok: false, error: '只收 POST' })
 
     let body = {}
     try { body = await readBody(req) } catch (e) { return jsonRes(res, 400, { ok: false, error: String(e.message || e) }) }
+
+    if (purposeOf(body) === 'office' && body && Object.hasOwn(body, 'roomId') &&
+        (p === '/console/wake' || p === '/dsh-office/wake')) {
+      const result = await handleOfficeV2Wake(cfg, body, req.headers)
+      return jsonRes(res, result.httpStatus, result.body)
+    }
 
     const who = String(body.agentId || body.memberId || '')
     if (String(body.purpose || '').trim() === 'media' && ['/console/wake', '/dsh-office/wake'].includes(p)) {

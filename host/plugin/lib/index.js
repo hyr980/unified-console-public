@@ -265,6 +265,23 @@ export function resolveHostIdentity(requestedAgentId, hostName) {
   return { agentId, derivedId, hostName: reportedHost, hasHostProof: !!reportedHost }
 }
 
+/** Office v2 直投标识符校验（roomId / sessionId：非空、4..=128、仅允许 [A-Za-z0-9._:-]）。 */
+export function isValidOfficeV2Id(val) {
+  if (typeof val !== 'string') return false
+  const s = val.trim()
+  return s.length >= 4 && s.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(s)
+}
+
+/** 判定单个会话状态字符串是否明确表示忙/闲；无法判断时返回 null（不猜）。 */
+export function classifyAgentBusyStatus(status) {
+  if (typeof status !== 'string') return null
+  const s = status.trim().toLowerCase()
+  if (!s) return null
+  if (s === 'running' || s === 'busy' || s === 'active' || s === 'streaming' || s === 'thinking' || s === 'in_progress') return true
+  if (s === 'idle' || s === 'ready' || s === 'stopped' || s === 'completed' || s === 'waiting') return false
+  return null
+}
+
 export function apply(ctx, rawConfig) {
   const cfg = { ...DEFAULTS, ...(rawConfig || {}), workspaceSnapshotPollMs: workspaceSnapshotInterval(rawConfig || {}) }
   const base = String(cfg.consoleUrl).replace(/\/+$/, '')
@@ -1110,27 +1127,52 @@ export function apply(ctx, rawConfig) {
    *    不传宿主内部 `signal.throwIfAborted()` 会抛错 ⇒ 叫醒整个失败。
    */
   async function wake(why, opts = {}) {
+    const officeV2Requested = opts.purpose === 'office' && opts.officeV2Direct === true
+    const officeV2Direct = officeV2Requested
+      && opts.internalAuthed === true
+      && isValidOfficeV2Id(opts.roomId)
+      && isValidOfficeV2Id(opts.directSessionId)
+    if (officeV2Requested && !officeV2Direct) {
+      return {
+        ok: false,
+        officeV2: true,
+        code: opts.internalAuthed === true ? 'invalid-office-v2-target' : 'invalid-office-v2-sender',
+        reason: opts.internalAuthed === true ? 'invalid roomId or sessionId' : 'internal-token-required',
+        deliveryMode: '',
+        deliveryStatus: 'failed',
+      }
+    }
     const sc = ctx.get('sessionController')
     if (!sc || typeof sc.prompt !== 'function') {
       warn('拿不到 sessionController，叫不醒')
+      if (officeV2Direct) {
+        return { ok: false, officeV2: true, reason: 'no-session-controller', deliveryMode: '', deliveryStatus: 'offline', roomId: opts.roomId.trim(), sessionId: opts.directSessionId.trim() }
+      }
       return { ok: false, reason: 'no-session-controller', deliveryMode: '' }
     }
-    // ⚠️ 2026-12-13：`opts.purpose` 现在真的会带值（office / garden / maintenance），
-    //    同一个 agent 会同时存在多条绑定 ⇒ 必须按 purpose 各找各的，绝不能串线。
-    //    不传时仍回落 office（`resolveTarget` 里那层兜底没动），旧调用方行为不变。
-    const target = await resolveTarget(opts.purpose)
-    if (!target) {
-      warn('没有有效绑定 ⇒ 没人可叫；事件在账本里，等绑定后自己来读')
-      return { ok: false, reason: 'no-binding', deliveryMode: '' }
-    }
-    // 推来的请求带了"它以为的"目标/版本 ⇒ **对一下**：对不上说明中途改过绑，
-    // 这次照样投**当前**绑定（旧目标保持安静），并在日志里留一行差异。
-    if (opts.purpose === 'media' && (opts.expectSessionId !== target.sessionId ||
-        (opts.expectVersion != null && opts.expectVersion !== target.version))) {
-      return { ok: false, code: 'stale-binding', reason: 'media binding changed' }
-    }
-    if (opts.expectSessionId && opts.expectSessionId !== target.sessionId) {
-      warn(`请求指向 ${opts.expectSessionId}，当前绑定已是 ${target.sessionId}（改绑途中，按最新绑定投递）`)
+    // Office v2 经内部凭据验签且 roomId + sessionId 校验通过时直接投递到指定会话，跳过单绑定 resolveTarget。
+    // garden / media / 旧 office（无 roomId）完全保持原样。
+    let target = null
+    if (officeV2Direct) {
+      target = { sessionId: opts.directSessionId.trim(), version: 0 }
+    } else {
+      // ⚠️ 2026-12-13：`opts.purpose` 现在真的会带值（office / garden / maintenance），
+      //    同一个 agent 会同时存在多条绑定 ⇒ 必须按 purpose 各找各的，绝不能串线。
+      //    不传时仍回落 office（`resolveTarget` 里那层兜底没动），旧调用方行为不变。
+      target = await resolveTarget(opts.purpose)
+      if (!target) {
+        warn('没有有效绑定 ⇒ 没人可叫；事件在账本里，等绑定后自己来读')
+        return { ok: false, reason: 'no-binding', deliveryMode: '' }
+      }
+      // 推来的请求带了"它以为的"目标/版本 ⇒ **对一下**：对不上说明中途改过绑，
+      // 这次照样投**当前**绑定（旧目标保持安静），并在日志里留一行差异。
+      if (opts.purpose === 'media' && (opts.expectSessionId !== target.sessionId ||
+          (opts.expectVersion != null && opts.expectVersion !== target.version))) {
+        return { ok: false, code: 'stale-binding', reason: 'media binding changed' }
+      }
+      if (opts.expectSessionId && opts.expectSessionId !== target.sessionId) {
+        warn(`请求指向 ${opts.expectSessionId}，当前绑定已是 ${target.sessionId}（改绑途中，按最新绑定投递）`)
+      }
     }
     // ⭐ 2026-12-17 联调优化（硬要求）：花园唤醒（purpose='garden'）**必须插话进当前轮，禁止排队**：
     //    DSH 的 sessionController.prompt 支持 mode:'steer'（agent.steer → inbox.next-step，下一次
@@ -1138,9 +1180,13 @@ export function apply(ctx, rawConfig) {
     //    mode:'queue' 原样不动（办公室通路保持原样）。
     //    若宿主/控制器不认 steer（抛错或明确拒绝），回执写清 deliveryMode 与原因，由服务侧如实报阻塞。
     const mode = opts.purpose === 'garden' ? 'steer' : 'queue'
+    const busyBefore = officeV2Direct ? dshActiveTurn(target.sessionId) : null
+    const promptReqId = (officeV2Direct && opts.deliveryId)
+      ? `office-v2-${opts.deliveryId}`
+      : `console-wake-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     try {
       const r = await sc.prompt({
-        requestId: `console-wake-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        requestId: promptReqId,
         sessionId: target.sessionId,
         mode,
         content: [{ type: 'text', text: String(why) }],
@@ -1149,13 +1195,93 @@ export function apply(ctx, rawConfig) {
       // 2026-12-17 花园忙时插话（Codex #1518）：回执不能仅凭请求参数判成功——控制器明确拒收（accepted===false）
       // 时如实回 ok:false（服务侧按未投递记，不冒充已插话）。
       if (r && r.accepted === false) {
+        if (officeV2Direct) {
+          const errCode = String(r.errorCode || r.code || '')
+          const errDetail = String(r.reason || r.error || '')
+          const isNotFound = errCode === 'session/not-found' || errCode === 'SESSION_NOT_FOUND' || /session\/not-found|session not found/i.test(errDetail)
+          return {
+            ok: false,
+            officeV2: true,
+            roomId: opts.roomId.trim(),
+            sessionId: target.sessionId,
+            msgId: opts.msgId || undefined,
+            deliveryId: opts.deliveryId || undefined,
+            version: target.version,
+            deliveryMode: mode,
+            accepted: false,
+            deliveryStatus: isNotFound ? 'offline' : 'failed',
+            errorCode: errCode || (isNotFound ? 'session/not-found' : null),
+            reason: `wake-rejected: 控制器拒收 mode=${mode}`,
+          }
+        }
         return { ok: false, sessionId: target.sessionId, version: target.version, deliveryMode: mode, accepted: false, reason: `wake-rejected: 控制器拒收 mode=${mode}` }
+      }
+      if (officeV2Direct && (!r || r.accepted !== true)) {
+        return {
+          ok: false,
+          officeV2: true,
+          roomId: opts.roomId.trim(),
+          sessionId: target.sessionId,
+          msgId: opts.msgId || undefined,
+          deliveryId: opts.deliveryId || undefined,
+          version: target.version,
+          deliveryMode: mode,
+          accepted: false,
+          deliveryStatus: 'unknown',
+          reason: 'wake-ambiguous: 控制器未返回明确的 accepted:true',
+        }
       }
       st.wakes += 1
       st.lastWake = { sessionId: target.sessionId, version: target.version, at: new Date().toISOString(), mode }
+      if (officeV2Direct) {
+        const respSessionOk = !r.sessionId || String(r.sessionId) === target.sessionId
+        const hasWriteProof = Boolean(
+          respSessionOk && r && (
+            r.transcriptWritten === true
+            || (r.userMessageWritten === true && typeof r.itemId === 'string' && r.itemId.trim() !== '')
+          ),
+        )
+        const queuedHint = r.queued === true || busyBefore === true
+        const deliveryStatus = hasWriteProof ? 'delivered' : (queuedHint ? 'queued' : 'accepted')
+        return {
+          ok: true,
+          officeV2: true,
+          roomId: opts.roomId.trim(),
+          sessionId: target.sessionId,
+          msgId: opts.msgId || undefined,
+          deliveryId: opts.deliveryId || undefined,
+          itemId: typeof r.itemId === 'string' ? r.itemId : undefined,
+          queueId: r.queueId != null ? String(r.queueId) : undefined,
+          version: target.version,
+          deliveryMode: mode,
+          accepted: true,
+          deliveryStatus,
+        }
+      }
       return { ok: true, sessionId: target.sessionId, version: target.version, deliveryMode: mode, accepted: r?.accepted !== false }
     } catch (e) {
       warn('叫醒失败：', String((e && e.message) || e))
+      if (officeV2Direct) {
+        const errName = String((e && e.name) || '')
+        const errCode = String((e && e.code) || '')
+        const errMsg = String((e && e.message) || e || '')
+        const isNotFound = errCode === 'session/not-found' || errCode === 'SESSION_NOT_FOUND' || /session\/not-found|session not found/i.test(errMsg)
+        const isTimeout = errName === 'TimeoutError' || errName === 'AbortError' || errCode === 'ABORT_ERR' || errCode === 'ETIMEDOUT' || /timed?\s*out/i.test(errMsg)
+        const deliveryStatus = isNotFound ? 'offline' : (isTimeout ? 'unknown' : 'failed')
+        return {
+          ok: false,
+          officeV2: true,
+          roomId: opts.roomId.trim(),
+          sessionId: target.sessionId,
+          msgId: opts.msgId || undefined,
+          deliveryId: opts.deliveryId || undefined,
+          version: target.version,
+          reason: `wake-error: ${errMsg}`,
+          deliveryMode: mode,
+          deliveryStatus,
+          errorCode: errCode || (isNotFound ? 'session/not-found' : (isTimeout ? (errName || 'timeout') : null)),
+        }
+      }
       return { ok: false, reason: `wake-error: ${String((e && e.message) || e)}`, deliveryMode: mode, errorCode: e?.code || null }
     }
   }
@@ -1210,53 +1336,153 @@ export function apply(ctx, rawConfig) {
    *
    * ⚠️ 失败时**释放**占位而不是留着：这一轮失败的通知要能被对方重试（第 ①条）。
    */
+  function getV2ReceiptPath() {
+    if (cfg.v2ReceiptPath) return String(cfg.v2ReceiptPath)
+    if (st.recallDataRoot) {
+      const safeAgent = String(cfg.agentId || 'agent').replace(/[^A-Za-z0-9._-]/g, '_')
+      return path.join(st.recallDataRoot, 'control', `dsh-office-v2-receipts-${safeAgent}.json`)
+    }
+    return ''
+  }
+
+  function ensureV2ReceiptsLoaded() {
+    if (!st.officeV2Receipts) st.officeV2Receipts = new Map()
+    const filePath = getV2ReceiptPath()
+    if (!filePath || st.v2ReceiptsLoadedPath === filePath) return
+    st.v2ReceiptsLoadedPath = filePath
+    try {
+      if (!fs.existsSync(filePath)) return
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : []
+      for (const item of entries) {
+        if (item && typeof item.key === 'string' && item.value && typeof item.value === 'object') {
+          if (!st.officeV2Receipts.has(item.key)) {
+            st.officeV2Receipts.set(item.key, item.value)
+          }
+        }
+      }
+      const cap = Math.max(cfg.dedupeSize || 200, 200)
+      while (st.officeV2Receipts.size > cap) {
+        st.officeV2Receipts.delete(st.officeV2Receipts.keys().next().value)
+      }
+    } catch {}
+  }
+
+  function persistV2Receipts() {
+    const filePath = getV2ReceiptPath()
+    if (!filePath || !st.officeV2Receipts) return { ok: true, skipped: true }
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true })
+      const entries = Array.from(st.officeV2Receipts.entries()).map(([key, value]) => ({ key, value }))
+      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify({ version: 1, entries }), 'utf8')
+      fs.renameSync(tmp, filePath)
+      return { ok: true }
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) }
+    }
+  }
+
+  function prepareOfficeV2Wake(body, opts, purpose, eventId) {
+    const hasRoomId = Object.prototype.hasOwnProperty.call(body, 'roomId')
+    if (purpose !== 'office' || !hasRoomId) return { direct: false }
+    if (opts.internalAuthed !== true) {
+      return { direct: true, early: { ok: false, officeV2: true, code: 'invalid-office-v2-sender', reason: 'internal-token-required', deliveryStatus: 'failed' } }
+    }
+    if (!isValidOfficeV2Id(body.roomId) || !isValidOfficeV2Id(body.sessionId)) {
+      return { direct: true, early: { ok: false, officeV2: true, code: 'invalid-office-v2-target', reason: 'invalid roomId or sessionId', deliveryStatus: 'failed' } }
+    }
+    if (body.msgId !== undefined && body.msgId !== null && !isValidOfficeV2Id(body.msgId)) {
+      return { direct: true, early: { ok: false, officeV2: true, code: 'invalid-office-v2-target', reason: 'invalid msgId', deliveryStatus: 'failed' } }
+    }
+    if (body.deliveryId !== undefined && body.deliveryId !== null && !isValidOfficeV2Id(body.deliveryId)) {
+      return { direct: true, early: { ok: false, officeV2: true, code: 'invalid-office-v2-target', reason: 'invalid deliveryId', deliveryStatus: 'failed' } }
+    }
+    const directRoomId = body.roomId.trim()
+    const directSessionId = body.sessionId.trim()
+    const directMsgId = typeof body.msgId === 'string' ? body.msgId.trim() : ''
+    const directDeliveryId = typeof body.deliveryId === 'string' ? body.deliveryId.trim() : ''
+    ensureV2ReceiptsLoaded()
+    const v2ClaimKey = directDeliveryId ? `dlv:${directDeliveryId}` : (eventId ? `${purpose}:${directSessionId}:${eventId}` : '')
+    if (v2ClaimKey && st.officeV2Receipts.has(v2ClaimKey)) {
+      const prev = st.officeV2Receipts.get(v2ClaimKey)
+      if (prev.roomId !== directRoomId || prev.sessionId !== directSessionId || (directMsgId && prev.msgId && prev.msgId !== directMsgId)) {
+        return {
+          direct: true,
+          early: {
+            ok: false, officeV2: true, httpStatus: 409, code: 'delivery-target-mismatch',
+            reason: 'deliveryId already claimed for a different target',
+            roomId: directRoomId, sessionId: directSessionId, deliveryId: directDeliveryId || undefined, deliveryStatus: 'failed',
+          },
+        }
+      }
+      return { direct: true, early: { ...prev.receipt, duplicate: true } }
+    }
+    return { direct: true, directRoomId, directSessionId, directMsgId, directDeliveryId, v2ClaimKey }
+  }
+
   async function handleWake(body, opts = {}) {
-    // ⭐ 2026-12-13：purpose 从**请求体**读（调用方显式给），缺省回落 office。
-    //    统一规则（三个宿主一致）：`String(body.purpose || '').trim() || 'office'`。
-    //    ⚠️ 不传 purpose 的老调用方 ⇒ 恒为 'office' ⇒ 查的绑定、投的话术与改动前**完全一致**。
-    //    ⚠️ `opts.purpose` 仍然作为**兜底**保留（`/dsh-office/online` 这类内部调用会带它），
-    //       但优先信请求体：body 才是外部调用方真实意图的载体。
     const purpose = String(body.purpose || '').trim() || String(opts.purpose || '').trim() || 'office'
     const eventId = body.eventId ? String(body.eventId) : ''
     if (purpose === 'media' && (!eventId.trim() || !String(body.text || '').trim())) {
       return { ok: false, code: 'invalid-media-wake' }
     }
-    // ⚠️ 去重键按 purpose 分开（2026-12-13）：同一个 agent 现在可能同时收 office 与 garden
-    //    两条投递，两边的 eventId 来自不同生产方、**不保证不撞**。若共用一个键，
-    //    后到的那条会被当成"重复"直接丢掉，回执还是 ok:true —— 典型串线且看不出错。
-    //    office 保持裸 eventId 不变（`/console/steer` 等旧路径记的也是它，不能改口径）。
-    const dedupeKey = purpose === 'office' ? eventId : (eventId ? `${purpose}:${eventId}` : '')
-    // ① 已经叫醒过 ⇒ 直接回重复（这次不再叫）。**这一档才能回 ok:true**
-    if (dedupeKey && st.seen.has(dedupeKey)) return { ok: true, duplicate: true }
-    // ② 正在叫（另一个请求已经占位）⇒ **不能回 ok:true**（2026-11-17 gpt 第三轮第 2 条）
-    //
-    //    ⚠️⚠️ 原来这里回的是 `{ok:true, duplicate:true, inflight:true}`，
-    //    办公室把它记成 `delivered[].wake=true` + 防重表里记"这个目标叫过"。
-    //    而它**根本不知道**在途那一次成没成 —— 实测：第一个 `prompt` 等 250ms 后抛错，
-    //    第二个回执却是"成功" ⇒ 办公室以为叫过了，宿主恢复后重发被
-    //    「这个目标已经叫醒过」挡掉，**这条唤醒彻底丢掉**。
-    //
-    //    ⇒ 在途的正确答复是 **ok:false**（"这次没有替你叫，去重试"）：
-    //      办公室会记成 `silent`（该叫、这次没叫成），重发时照样会再推一次。
-    //      如果第一个最后成功了，它自己会把事件记进 `seen`，后来的重复会被第 ① 档挡住 ——
-    //      两个请求的结论因此**都对**。
+    const v2 = prepareOfficeV2Wake(body, opts, purpose, eventId)
+    if (v2.early) return v2.early
+    const officeV2Direct = v2.direct === true
+    const dedupeKey = officeV2Direct
+      ? v2.v2ClaimKey
+      : (purpose === 'office' ? eventId : (eventId ? `${purpose}:${eventId}` : ''))
+    if (!officeV2Direct && dedupeKey && st.seen.has(dedupeKey)) return { ok: true, duplicate: true }
     if (dedupeKey && st.inflight.has(dedupeKey)) {
+      if (officeV2Direct) {
+        return {
+          ok: false, officeV2: true, roomId: v2.directRoomId, sessionId: v2.directSessionId,
+          msgId: v2.directMsgId || undefined, deliveryId: v2.directDeliveryId || undefined,
+          reason: 'inflight', inflight: true, deliveryStatus: 'queued',
+        }
+      }
       return { ok: false, reason: 'inflight', inflight: true }
     }
-    // ③ 占位（同步，中间没有 await ⇒ 并发第二个一定看得见）
     if (dedupeKey) st.inflight.add(dedupeKey)
     try {
-      // ⚠️ 2026-11-19 用户报的：「有事情需要你看一眼」跟他说的话混在一起，分不清是谁发的。
-      //    这句是**办公室的唤醒话术**，不是用户的话 ⇒ 前面必须带来源标识。
-      //    `body.text`／`body.why` 是调用方明确写的正文，照原样用（那是它自己的意思）；
-      //    只有落到这句兜底话术时才加抬头。
-      //
-      // ⭐⭐ 2026-12-13 花园直塞：`purpose="garden"` 且 `body.text` 非空时，
-      //    投进会话的正文**直接用 body.text 原文**，一个字的模板都不套。
-      //    为什么：花园简报是 VR 花园模块自己写好的正文（"今天这株该浇水了"这类），
-      //    它跟办公室事件是两回事 —— 套上 `【办公室自动提醒｜不是{user}发的】` 的寻址话术
-      //    会把它变成"让你去 office_call 读消息"，花园会话照着做就读错地方了。
-      //    反过来，只要不是 garden、或 body.text 为空，就**整条走原来的逻辑**（含兜底话术）。
+      // Crash-window dedupe guard: durably claim `unknown` BEFORE calling `sc.prompt` so a
+      // process crash mid-dispatch leaves a persisted claim and restart never re-invokes prompt.
+      if (officeV2Direct && v2.v2ClaimKey) {
+        st.officeV2Receipts.set(v2.v2ClaimKey, {
+          roomId: v2.directRoomId,
+          sessionId: v2.directSessionId,
+          msgId: v2.directMsgId,
+          receipt: {
+            ok: false,
+            officeV2: true,
+            roomId: v2.directRoomId,
+            sessionId: v2.directSessionId,
+            msgId: v2.directMsgId || undefined,
+            deliveryId: v2.directDeliveryId || undefined,
+            reason: 'pre-dispatch-unconfirmed',
+            deliveryStatus: 'unknown',
+          },
+        })
+        while (st.officeV2Receipts.size > Math.max(cfg.dedupeSize || 200, 200)) {
+          st.officeV2Receipts.delete(st.officeV2Receipts.keys().next().value)
+        }
+        const preSave = persistV2Receipts()
+        if (!preSave.ok) {
+          st.officeV2Receipts.delete(v2.v2ClaimKey)
+          return {
+            ok: false,
+            officeV2: true,
+            roomId: v2.directRoomId,
+            sessionId: v2.directSessionId,
+            msgId: v2.directMsgId || undefined,
+            deliveryId: v2.directDeliveryId || undefined,
+            code: 'receipt-persist-failed',
+            reason: `receipt-persist-failed: ${preSave.error}`,
+            deliveryStatus: 'failed',
+          }
+        }
+      }
       const gardenDirect = purpose === 'garden' && String(body.text || '').trim() !== ''
       const why = gardenDirect
         ? String(body.text)
@@ -1269,20 +1495,35 @@ export function apply(ctx, rawConfig) {
         purpose,
         expectSessionId: body.sessionId ? String(body.sessionId) : '',
         expectVersion: body.bindingVersion != null ? Number(body.bindingVersion) : undefined,
+        ...(officeV2Direct ? {
+          officeV2Direct: true,
+          internalAuthed: true,
+          roomId: v2.directRoomId,
+          directSessionId: v2.directSessionId,
+          msgId: v2.directMsgId,
+          deliveryId: v2.directDeliveryId,
+        } : {}),
       })
-      if (r.ok) rememberEvent(dedupeKey)     // 只有真叫醒了才转进 seen
-      // ⭐ B 站私信自动交接：只在**这条唤醒真是 B 站私信**时才判用量（README §1）。
-      //    ⚠️ 放在 `wake` 成功之后：没叫醒就没有"这一轮"，提醒也无处武装。
-      //    ⚠️ **要 await**（2026-11-22 自查）：它内部可能要问一次绑定（会话记录里没 cwd 时），
-      //       不 await 的话武装动作会晚于唤醒回执 ⇒ 紧接着那次请求的上下文里还没有这句话，
-      //       等于“提醒晚了一轮”。代价最多一次 /bindings（4s 超时），而且只在缺 cwd 时才发。
-      //    失败静默（函数内部自己兜），绝不影响唤醒结论。
-      //    ⚠️ 2026-12-13：只在 office 唤醒上判（B 站私信只会走办公室那条绑定）。
-      //       garden 唤醒跟私信无关，别往花园会话身上挂办公室的自动交接提醒。
-      if (purpose === 'office' && r.ok && r.sessionId) await maybeArmBiliAuto(r.sessionId, eventId)
+      if (officeV2Direct && v2.v2ClaimKey) {
+        if (r.ok || r.deliveryStatus === 'unknown') {
+          st.officeV2Receipts.set(v2.v2ClaimKey, {
+            roomId: v2.directRoomId, sessionId: v2.directSessionId, msgId: v2.directMsgId, receipt: r,
+          })
+          while (st.officeV2Receipts.size > Math.max(cfg.dedupeSize || 200, 200)) {
+            st.officeV2Receipts.delete(st.officeV2Receipts.keys().next().value)
+          }
+          persistV2Receipts()
+        } else {
+          // Confirmed non-delivery (offline / explicit rejection): clear pre-claim so retry can proceed.
+          st.officeV2Receipts.delete(v2.v2ClaimKey)
+          persistV2Receipts()
+        }
+      } else if (r.ok) {
+        rememberEvent(dedupeKey)
+      }
+      if (purpose === 'office' && !officeV2Direct && r.ok && r.sessionId) await maybeArmBiliAuto(r.sessionId, eventId)
       return r
     } finally {
-      // 成功：已经进 seen（再留着 inflight 没意义）；失败：释放，让重试能进来
       if (dedupeKey) st.inflight.delete(dedupeKey)
     }
   }
@@ -1304,6 +1545,17 @@ export function apply(ctx, rawConfig) {
     res.end(b)
   }
 
+  async function verifyInternalToken(req) {
+    await ensureRecallDataRoot()
+    const root = st.recallDataRoot
+    let expected = ''
+    try { if (root) expected = fs.readFileSync(path.join(root, 'control', 'internal.token'), 'utf8').trim() } catch {}
+    const supplied = Buffer.from(String(req.headers['x-console-internal'] || '').trim())
+    const secret = Buffer.from(expected)
+    const { timingSafeEqual } = await import('node:crypto')
+    return Boolean(secret.length && supplied.length === secret.length && timingSafeEqual(supplied, secret))
+  }
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     if (req.method === 'GET' && url.pathname === '/console/status') {
@@ -1317,42 +1569,85 @@ export function apply(ctx, rawConfig) {
         return jsonRes(res, 500, { ok: false, error: String(e?.message || e), workspaces: [] })
       }
     }
+    if (req.method === 'GET' && ['/console/wake/receipt', '/dsh-office/wake/receipt'].includes(url.pathname)) {
+      const authed = await verifyInternalToken(req)
+      if (!authed) {
+        return jsonRes(res, 403, { ok: false, code: 'invalid-office-v2-sender' })
+      }
+      const dlv = String(url.searchParams.get('deliveryId') || '').trim()
+      if (!isValidOfficeV2Id(dlv)) {
+        return jsonRes(res, 400, { ok: false, code: 'invalid-office-v2-target', error: 'invalid deliveryId' })
+      }
+      ensureV2ReceiptsLoaded()
+      const hit = st.officeV2Receipts.get(`dlv:${dlv}`)
+      if (!hit) {
+        return jsonRes(res, 200, { ok: true, found: false, deliveryId: dlv })
+      }
+      return jsonRes(res, 200, {
+        ok: true,
+        found: true,
+        deliveryId: dlv,
+        roomId: hit.roomId,
+        sessionId: hit.sessionId,
+        msgId: hit.msgId || undefined,
+        deliveryStatus: hit.receipt?.deliveryStatus,
+        reason: hit.receipt?.reason,
+        itemId: hit.receipt?.itemId,
+        turnId: hit.receipt?.turnId,
+        queueId: hit.receipt?.queueId,
+      })
+    }
     if (req.method !== 'POST') return jsonRes(res, 405, { ok: false, error: '只收 POST' })
     let body = {}
     try { body = await readBody(req) } catch (e) { return jsonRes(res, 400, { ok: false, error: String(e.message || e) }) }
 
     // 只认发给我这个 agent 的推送：别人的唤醒送到这儿是配置错了，不是我要处理的
     const who = String(body.agentId || body.memberId || '')
-    if (String(body.purpose || '').trim() === 'media' && ['/console/wake', '/dsh-office/wake'].includes(url.pathname)) {
-      await ensureRecallDataRoot()
-      const root = st.recallDataRoot
-      let expected = ''
-      try { if (root) expected = fs.readFileSync(path.join(root, 'control', 'internal.token'), 'utf8').trim() } catch {}
-      const supplied = Buffer.from(String(req.headers['x-console-internal'] || '').trim())
-      const secret = Buffer.from(expected)
-      const { timingSafeEqual } = await import('node:crypto')
-      if (who !== cfg.agentId || !secret.length || supplied.length !== secret.length || !timingSafeEqual(supplied, secret)) {
+    const isWakePath = ['/console/wake', '/dsh-office/wake'].includes(url.pathname)
+    const reqPurpose = String(body.purpose || '').trim()
+    let internalAuthed = false
+    if (reqPurpose === 'media' && isWakePath) {
+      internalAuthed = await verifyInternalToken(req)
+      if (who !== cfg.agentId || !internalAuthed) {
         return jsonRes(res, 403, { ok: false, code: 'invalid-media-sender' })
       }
     }
     if (who && who !== cfg.agentId) {
       return jsonRes(res, 200, { ok: false, error: `推来的 agent 与本插件不符（${who}）` })
     }
+    if (reqPurpose === 'office' && isWakePath && Object.prototype.hasOwnProperty.call(body, 'roomId')) {
+      internalAuthed = await verifyInternalToken(req)
+      if (!internalAuthed || who !== cfg.agentId) {
+        return jsonRes(res, 403, { ok: false, code: 'invalid-office-v2-sender', deliveryStatus: 'failed' })
+      }
+      if (!isValidOfficeV2Id(body.roomId) || !isValidOfficeV2Id(body.sessionId)) {
+        return jsonRes(res, 400, { ok: false, code: 'invalid-office-v2-target', error: 'invalid roomId or sessionId', deliveryStatus: 'failed' })
+      }
+    }
 
     switch (url.pathname) {
-      // ⚠️⚠️ 两套前缀都得认（2026-11-17 gpt 验收第 2 条）：
-      //    办公室写死的推送路径是 `/dsh-office/wake`（`backend/office/bridge.js` 的
-      //    `PLUGIN_WAKE_PATH`），而本插件原来只认 `/console/wake` ⇒ 真链路上每个推送
-      //    都回 404，插件一次都没被叫过 —— 但办公室回执却记着"唤醒成功"，两边都看不出错。
-      //    `/dsh-office/*` 是既有规范（接入\01 §2.4）的名字，不能改办公室那边；
-      //    `/console/*` 是本插件自己起的名字。**两个都收**，谁在推都能接住。
       case '/console/wake':
       case '/dsh-office/wake': {
-        // ⚠️ 去重全在 `handleWake` 里做（含在途集合）—— 这里再判一次 `seen`
-        //    只能挡"已叫完"，挡不住并发（gpt 第二轮第 3 条就是这么来的）。
-        // ⭐ 2026-12-13：`body.purpose` 由 `handleWake` 自己读（`garden` 走直塞、缺省 office），
-        //    这里**原样透传整个 body**，不在这儿再解一次 purpose —— 解两处迟早会漂。
-        const r = await handleWake(body)
+        const r = await handleWake(body, { internalAuthed, purpose: reqPurpose || undefined })
+        if (r && r.officeV2) {
+          return jsonRes(res, r.httpStatus || 200, {
+            ok: r.ok,
+            wakes: st.wakes,
+            sessionId: r.sessionId,
+            roomId: r.roomId,
+            msgId: r.msgId,
+            deliveryId: r.deliveryId,
+            itemId: r.itemId,
+            queueId: r.queueId,
+            duplicate: r.duplicate,
+            deliveryMode: r.deliveryMode || '',
+            deliveryStatus: r.deliveryStatus,
+            accepted: r.accepted,
+            code: r.code || undefined,
+            errorCode: r.errorCode || undefined,
+            error: r.ok ? undefined : r.reason,
+          })
+        }
         return jsonRes(res, 200, { ok: r.ok, wakes: st.wakes, sessionId: r.sessionId, duplicate: r.duplicate, deliveryMode: r.deliveryMode || '', error: r.ok ? undefined : r.reason })
       }
       case '/console/steer':
@@ -1451,9 +1746,19 @@ export function apply(ctx, rawConfig) {
     }
   })
 
-  /** 当前绑定会话是否有对话在跑（DSH agent status；拿不到返回 null：调用方按未知拦截，不兜底成空闲）。 */
-  function dshActiveTurn() {
+  /** 当前绑定会话或指定会话是否有对话在跑（DSH agent status；拿不到返回 null：调用方按未知拦截，不兜底成空闲）。 */
+  function dshActiveTurn(targetSessionId) {
     try {
+      const hasTarget = targetSessionId !== undefined && targetSessionId !== null && String(targetSessionId).trim() !== ''
+      if (hasTarget) {
+        const sid = String(targetSessionId).trim()
+        if (st.turnRunning instanceof Map && st.turnRunning.has(sid)) {
+          return st.turnRunning.get(sid) === true
+        }
+        const agents = (typeof ctx.get === 'function' ? ctx.get('agents') : null) || ctx.agents
+        const agentStatus = agents && typeof agents.get === 'function' ? agents.get(sid)?.status : undefined
+        return classifyAgentBusyStatus(agentStatus)
+      }
       if (!(st.turnRunning instanceof Map)) return null
       const sid = st.sessionId || ''
       // 宿主广播里 agent/status 的键是 agent.id（= session id）；api-session/status 的键是 sessionId。
@@ -1464,6 +1769,18 @@ export function apply(ctx, rawConfig) {
       if (sid && st.turnRunning.size > 0 && !st.turnRunning.has(sid)) return null
       return null
     } catch { return null }
+  }
+
+  function buildSessionBusySummary() {
+    const summary = {}
+    try {
+      if (st.turnRunning instanceof Map) {
+        for (const [k, v] of st.turnRunning.entries()) {
+          if (k) summary[String(k)] = v === true
+        }
+      }
+    } catch { /* ignore */ }
+    return summary
   }
 
   // 2026-12-17：把宿主广播的运行状态缓存下来（只读观察，不影响会话）；保留 disposer 随插件卸载释放。
@@ -1505,6 +1822,7 @@ export function apply(ctx, rawConfig) {
       // DSH sessionController.prompt(mode:'steer') 支持插当前轮 → gardenSteerSupported=true。
       gardenSteerSupported: true,
       activeTurn: dshActiveTurn(),
+      sessionBusy: buildSessionBusySummary(),
       /** 最近一次真叫醒落到哪个会话（诊断用：能一眼看出"叫的是谁"） */
       lastWake: st.lastWake || null,
       /**

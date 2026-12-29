@@ -165,7 +165,7 @@ async fn media_tool_contract_and_cross_layer_identity_enforcement() {
     for folded in ["media_call", "media_ops", "browser_control"] {
         assert!(!names.contains(&folded), "{folded} 应被折叠，不出现在 tools/list");
     }
-    assert_eq!(names.len(), 10, "tools/list 应保持 10 个常驻工具：{names:?}");
+    assert_eq!(names.len(), console_mcp::tools::ORDINARY_RESIDENT.len(), "tools/list 应匹配普通常驻表：{names:?}");
 
     async fn tool_def(mcp: &McpServer, name: &str) -> Value {
         let r = mcp.handle_rpc(&json!({

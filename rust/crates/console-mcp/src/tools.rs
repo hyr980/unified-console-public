@@ -2,7 +2,7 @@
 //!
 //! 2026-12-18 评审 L3：旧注释还写着「必须恰好 16 个工具、顺序不可变，否则 prompt-cache 前缀失效」。
 //! 那套约束已被 2026-12-16 的懒加载/瘦目录取代：
-//! - `tools/list` 默认只回目录级摘要；完整 schema 只给常驻工具（见 [`ORDINARY_RESIDENT`] 10 个与
+//! - `tools/list` 默认只回目录级摘要；完整 schema 只给常驻工具（见 [`ORDINARY_RESIDENT`] 12 个与
 //!   [`GARDEN_RESIDENT`] 9 个），低频工具经 [`CONSOLE_TOOLS`]（`console_tools` 的 `action=list|schema|call`）发现与调用。
 //! - [`VISIBLE_CORE_ORDER`] 仅保留为历史顺序常量（勿再当契约引用它）；新增常驻工具放进上面的常驻表。
 
@@ -93,7 +93,7 @@ pub const TOOL_SCHEMA_NAME: &str = "tool_schema";
 /// 统一懒加载入口的工具名（任务 1，2026-12-16）。
 pub const CONSOLE_TOOLS: &str = "console_tools";
 
-/// 普通工作区的常驻表（10 个，完整 schema，顺序稳定）。
+/// 普通工作区的常驻表（12 个，完整 schema，顺序稳定）。
 ///
 /// 低频工具（bili_* / douyin_* / git_* / office_tools / now / tool_schema /
 /// console_catalog / 非花园工作区的 garden_*）都不再出现在 `tools/list`，
@@ -108,6 +108,8 @@ pub const ORDINARY_RESIDENT: &[&str] = &[
     "memory_write",
     "memory_call",
     "office_call",
+    "git_ops",
+    "git_call",
     CONSOLE_TOOLS,
 ];
 
@@ -736,6 +738,8 @@ pub const CATALOG_OFFICE_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "office_send_image", what: "把本地图片/base64/图片链接存成办公室附件并发送消息", args: "to filePath? base64? imageUrl? text? type?" },
 ];
 
+const OFFICE_REPLY_POLICY_DESC: &str = "replyPolicy：none = 纯知会或确认收齐，严禁回「收到」；on_done = 派活默认，完成后回复结果，开工前不回「收到」；needed = 需立即回复。";
+
 /// `office_call` MCP 层快捷操作（`send` / `reply` / `read` / `schema`）的按子项完整 schema 定义。
 ///
 /// 这些快捷操作在 MCP 层解析并复用 `office_send` / `read_messages`，不属于 `office-bridge` 后端工具，
@@ -745,7 +749,7 @@ pub fn office_shortcut_schemas() -> Vec<Value> {
         json!({
             "name": "send",
             "layer": "mcp-shortcut",
-            "description": "快捷发送办公室普通聊天消息（chat.message）；单次发送不自动重试，返回 id、seq 与逐目标状态（入账/投递器确认/未确认/跳过）。禁止传 source 覆盖身份。",
+            "description": format!("{}{}", "快捷发送办公室普通聊天消息（chat.message）；单次发送不自动重试，返回 id、seq 与逐目标状态（入账/投递器确认/未确认/跳过）。禁止传 source 覆盖身份。", OFFICE_REPLY_POLICY_DESC),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -757,7 +761,8 @@ pub fn office_shortcut_schemas() -> Vec<Value> {
                         "description": "收件人 id（单个字符串或数组，自动去重），例如 \"alice\" 或 [\"alice\",\"bob\"]"
                     },
                     "text": { "type": "string", "minLength": 1, "description": "消息正文（非空）" },
-                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：回复的原消息 id" }
+                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：回复的原消息 id" },
+                    "replyPolicy": { "type": "string", "enum": ["none", "on_done", "needed"], "description": OFFICE_REPLY_POLICY_DESC }
                 },
                 "required": ["to", "text"]
             },
@@ -766,7 +771,7 @@ pub fn office_shortcut_schemas() -> Vec<Value> {
         json!({
             "name": "reply",
             "layer": "mcp-shortcut",
-            "description": "快捷回复办公室消息（chat.message）；可带原消息 id（inreplyto），不自动抄送；兼容 fish 旧版顶层 to/text 与无 inreplyto 写法。",
+            "description": format!("{}{}", "快捷回复办公室消息（chat.message）；可带原消息 id（inreplyto），不自动抄送；兼容 fish 旧版顶层 to/text 与无 inreplyto 写法。", OFFICE_REPLY_POLICY_DESC),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -778,7 +783,8 @@ pub fn office_shortcut_schemas() -> Vec<Value> {
                         "description": "收件人 id（单个字符串或数组，自动去重）"
                     },
                     "text": { "type": "string", "minLength": 1, "description": "回复正文（非空）" },
-                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：原消息 id（不传也合法）" }
+                    "inreplyto": { "type": "string", "minLength": 1, "description": "可选：原消息 id（不传也合法）" },
+                    "replyPolicy": { "type": "string", "enum": ["none", "on_done", "needed"], "description": OFFICE_REPLY_POLICY_DESC }
                 },
                 "required": ["to", "text"]
             },
@@ -966,12 +972,15 @@ pub const GIT_OPS: &[OpSpec] = &[
     OpSpec { op: "graph", path: "/api/graph", method: "GET", what: "读提交图：commits（sha/parents/author/date/subject）+ branches 轨道", args: "repo limit?", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "status", path: "/api/status", method: "GET", what: "工作区状态：当前分支、upstream、ahead/behind、暂存/未暂存/未跟踪", args: "repo", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "show", path: "/api/show", method: "GET", what: "某次提交的改动内容（超 maxBytes 会截断并如实标 truncated；合并提交可用 parent 选看哪一边）", args: "repo sha maxBytes? parent?", needs_login: false, per_agent: false, self_sender: false },
+    OpSpec { op: "worktree_list", path: "/api/worktree/list", method: "GET", what: "列出仓库的工作树及其分支", args: "repo", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "repos_clone", path: "/api/repos/clone", method: "POST", what: "克隆远端仓库到本机并直接登记（dest 必须不存在或为空）", args: "url dest", needs_login: false, per_agent: false, self_sender: false },
     // ── 写操作（2026-12-09：老大定案「以后都走 UC」，Agent 的提交/推送默认走这里）──
     // 身份由 MCP 自己注入（agentId/agentName），调用方传的一律覆盖 —— 署名不能由调用方伪造。
     OpSpec { op: "commit", path: "/api/commit", method: "POST", what: "提交勾选的路径（写操作；身份由 MCP 注入）", args: "repo paths message", needs_login: false, per_agent: true, self_sender: false },
     OpSpec { op: "branch_create", path: "/api/branch/create", method: "POST", what: "从某笔提交建分支，可选建完就切过去（写操作）", args: "repo fromSha name checkout?", needs_login: false, per_agent: true, self_sender: false },
     OpSpec { op: "branch_checkout", path: "/api/branch/checkout", method: "POST", what: "切分支；未提交改动挡住时返 dirty-worktree，不替用户丢改动（写操作）", args: "repo name", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "worktree_add", path: "/api/worktree/add", method: "POST", what: "创建工作树和新分支；需显式 confirm:true，可选 fromSha，省略时从 HEAD 创建", args: "repo path branch fromSha? confirm", needs_login: false, per_agent: true, self_sender: false },
+    OpSpec { op: "worktree_remove", path: "/api/worktree/remove", method: "POST", what: "移除指定工作树；需显式 confirm:true，默认保留有未提交改动的工作树", args: "repo path confirm force?", needs_login: false, per_agent: true, self_sender: false },
     OpSpec { op: "merge_preview", path: "/api/merge/preview", method: "POST", what: "合并预览（只读，不执行合并）", args: "repo source target", needs_login: false, per_agent: false, self_sender: false },
     OpSpec { op: "merge", path: "/api/merge", method: "POST", what: "把 source 合进 target（target 是接收方；当前必须在 target 分支上；冲突时返 merge-conflict 且不自动回滚）", args: "repo source target", needs_login: false, per_agent: true, self_sender: false },
     OpSpec { op: "merge_resolve", path: "/api/merge/resolve", method: "POST", what: "逐文件解冲突：choice 必须是 ours / theirs / manual（不默认全选一边）", args: "repo file choice content?", needs_login: false, per_agent: false, self_sender: false },
@@ -1045,11 +1054,11 @@ fn memory_call_desc(garden: &GardenCtx) -> String {
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
     let _ = agent_id;
-    let office_call_desc = "办公室：send 发信，reply 回复（可带 inreplyto），read 按 seq 或 msgId 读原文。";
+    let office_call_desc = format!("办公室：send 发信，reply 回复（可带 inreplyto），read 按 seq 或 msgId 读原文。{}", OFFICE_REPLY_POLICY_DESC);
     // 2026-12-21 审查 M5：所有 agent 给同一份 schema；顶层 to/text 是 reply 的旧版兼容写法（可选）。
     let office_call_props = json!({
         "tool": { "type": "string", "description": "操作或后端工具名" },
-        "args": { "type": "object", "description": "send/reply 用 {to,text}，to 可为数组。查参数用 tool=schema、args={name}" },
+        "args": { "type": "object", "description": "send/reply 用 {to,text,replyPolicy?}，to 可为数组。查参数用 tool=schema、args={name}" },
         "to": { "type": "string", "description": "可选：reply 的旧版顶层收件人（等价 args.to）" },
         "text": { "type": "string", "description": "可选：reply 的旧版顶层正文（等价 args.text）" }
     });
@@ -1224,7 +1233,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
             }
         }),        json!({
             "name": "git_call",
-            "description": "调 Git 板块操作（只读：version / repos / graph / status / show；写：commit / branch_create / branch_checkout / merge* / fetch / pull / push，清单见 git_ops）。写操作身份由 MCP 注入。repo 必须是已登记的仓库路径。",
+            "description": "调 Git 板块操作（只读：version / repos / graph / status / show；写：commit / branch_create / branch_checkout / merge* / fetch / pull / push，清单见 git_ops）。Git 写操作（建切分支、worktree、commit、merge、push）统一走 UC git_call 留本地署名。写操作身份由 MCP 注入。repo 必须是已登记的仓库路径。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1236,7 +1245,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "git_ops",
-            "description": "列 Git 板块可用 op 及参数（先查再调 git_call）。",
+            "description": "列 Git 板块可用 op 及参数。Git 写操作（建切分支、worktree、commit、merge、push）统一走 UC git_call 留本地署名。",
             "inputSchema": { "type": "object", "properties": {}, "required": [] }
         }),
         json!({
@@ -1578,9 +1587,22 @@ mod tests {
         assert!(merge.what.contains("ambiguous-target"), "说明里要提多分支歧义的错误码：{}", merge.what);
     }
 
-    /// 任务 1 判据：普通工作区常驻表恰好 10 个、顺序稳定。
     #[test]
-    fn ordinary_resident_table_is_the_exact_ten() {
+    fn worktree_ops_match_backend_contract_and_read_only_scope() {
+        for (name, method, path, args, per_agent) in [
+            ("worktree_list", "GET", "/api/worktree/list", "repo", false),
+            ("worktree_add", "POST", "/api/worktree/add", "repo path branch fromSha? confirm", true),
+            ("worktree_remove", "POST", "/api/worktree/remove", "repo path confirm force?", true),
+        ] {
+            let op = find_git_op(name).expect(name);
+            assert_eq!((op.method, op.path, op.args, op.per_agent), (method, path, args, per_agent));
+            assert_eq!(crate::hub_modules::GIT_READ_ONLY_OPS.contains(&name), method == "GET");
+        }
+    }
+
+    /// 任务 1 判据：普通工作区常驻表恰好 12 个、顺序稳定。
+    #[test]
+    fn ordinary_resident_table_is_the_exact_twelve() {
         assert_eq!(
             ORDINARY_RESIDENT,
             &[
@@ -1593,13 +1615,15 @@ mod tests {
                 "memory_write",
                 "memory_call",
                 "office_call",
+                "git_ops",
+                "git_call",
                 "console_tools",
             ]
         );
         let absent = GardenCtx::absent();
         let list = tools_list_response("fish", &root());
         assert_eq!(names_of(&list), ORDINARY_RESIDENT.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(resident_names_for(&absent).len(), 10);
+        assert_eq!(resident_names_for(&absent).len(), 12);
     }
 
     /// 正式花园工作区常驻表恰好 9 个。
@@ -1631,14 +1655,14 @@ mod tests {
         let list = tools_list_response("fish", &root());
         let names = names_of(&list);
         for banned in [
-            "media_call", "media_ops", "browser_control", "git_call", "git_ops",
+            "media_call", "media_ops", "browser_control",
             "office_tools", "now", "tool_schema", "console_catalog", "garden_read", "garden_write",
             "garden_presence", "garden_pool_write",
         ] {
             assert!(!names.contains(&banned.to_string()), "{banned} 不该出现在 tools/list：{names:?}");
         }
         // 但它们仍然是可调用、可查 schema 的（隐藏 ≠ 删掉）
-        for hidden in ["media_call", "media_ops", "browser_control", "git_call", "office_tools", "now"] {
+        for hidden in ["media_call", "media_ops", "browser_control", "office_tools", "now"] {
             let def = full_tool_def_with_garden("fish", &root(), &GardenCtx::absent(), hidden);
             assert!(def.is_some(), "隐藏工具 {hidden} 应仍可按名调用/查 schema");
         }
@@ -1667,7 +1691,7 @@ mod tests {
     #[test]
     fn every_listed_tool_has_valid_input_schema() {
         let list = tools_list_response("fish", &root());
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), ORDINARY_RESIDENT.len());
         for t in &list {
             let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("<无 name>");
             let schema = t.get("inputSchema").unwrap_or_else(|| panic!("{name} 缺 inputSchema"));
@@ -1695,7 +1719,7 @@ mod tests {
         assert!(ct["inputSchema"]["properties"]["action"]["description"].is_string(), "常驻工具参数要带说明");
     }
 
-    /// 测试工作区借绑：已装 + garden_bound ⇒ 10 个普通常驻 + garden_presence/read/write；
+    /// 测试工作区借绑：已装 + garden_bound ⇒ 12 个普通常驻 + garden_presence/read/write；
     /// **不**含 garden_pool_write，`in_garden_workspace()` 仍为 false（不屏蔽 pool_write）。
     #[test]
     fn borrowed_garden_binding_exposes_garden_tools_without_blocking_pool_write() {
@@ -1732,7 +1756,7 @@ mod tests {
         for g in ["garden_presence", "garden_read", "garden_write", "garden_pool_write"] {
             assert!(!names.contains(&g.to_string()), "普通工作区不该见 {g}");
         }
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), ORDINARY_RESIDENT.len());
     }
 
     /// 目录查询（console_tools action=list）包含全部工具（含隐藏），且标注是否常驻。

@@ -2563,6 +2563,9 @@ impl McpServer {
                         "example": { "tool": "send", "args": { "to": ["alice"], "text": "请回执" } }
                     }));
                 }
+                if Self::should_route_office_v2(tool, args) {
+                    return self.office_call_v2(tool, args).await;
+                }
                 match tool {
                     "schema" => {
                         let sub = args
@@ -3018,6 +3021,122 @@ impl McpServer {
                 }
             }
             _ => Err(ToolErr::hard("unknown-tool", format!("没有这个工具：{name}"))),
+        }
+    }
+
+    fn should_route_office_v2(tool: &str, args: &Value) -> bool {
+        let op = tool.trim().to_ascii_lowercase();
+        if matches!(
+            op.as_str(),
+            "resolve_workspace"
+                | "list_workspaces"
+                | "list_rooms"
+                | "get_room"
+                | "list_members"
+                | "read_message"
+                | "list_messages"
+                | "mark_read"
+                | "archive_read"
+        ) {
+            return true;
+        }
+        if matches!(
+            std::env::var("CONSOLE_OFFICE_V2")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        ) && op != "schema"
+        {
+            return true;
+        }
+        if !matches!(
+            op.as_str(),
+            "send" | "reply" | "read" | "read_messages" | "heartbeat"
+        ) {
+            return false;
+        }
+        let inner = args.get("args").and_then(Value::as_object);
+        let top = args.as_object();
+        let has_key = |k: &str| {
+            inner.is_some_and(|o| o.contains_key(k)) || top.is_some_and(|o| o.contains_key(k))
+        };
+        const V2_KEYS: &[&str] = &[
+            "roomId",
+            "room_id",
+            "workspaceId",
+            "workspace_id",
+            "wsId",
+            "replyTo",
+            "reply_to",
+            "replyPolicy",
+            "reply_policy",
+            "sessionId",
+            "session_id",
+            "from_session",
+            "mentions",
+            "requestId",
+            "request_id",
+            "afterCursor",
+            "after_cursor",
+            "beforeCursor",
+            "before_cursor",
+            "archive",
+        ];
+        if V2_KEYS.iter().any(|k| has_key(k)) {
+            return true;
+        }
+        let msg_id = inner
+            .and_then(|o| o.get("msgId").or_else(|| o.get("msg_id")))
+            .or_else(|| top.and_then(|o| o.get("msgId").or_else(|| o.get("msg_id"))))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        msg_id.starts_with("msg_")
+    }
+
+    async fn office_call_v2(&self, tool: &str, args: &Value) -> Result<Value, ToolErr> {
+        let mut inner_map = match args.get("args") {
+            Some(Value::Object(m)) => m.clone(),
+            Some(Value::Null) | None => serde_json::Map::new(),
+            Some(_) => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "bad-args",
+                    "field": "args",
+                    "error": "args 必须是对象",
+                }));
+            }
+        };
+        // Also merge any top-level v2 convenience keys not nested inside `args`
+        // (excluding meta keys `tool`/`args`), without overriding explicit `args.*`.
+        if let Some(top) = args.as_object() {
+            for (k, v) in top {
+                if k == "tool" || k == "args" {
+                    continue;
+                }
+                inner_map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        let body = json!({
+            "callerAgent": self.agent_id,
+            "tool": tool,
+            "args": Value::Object(inner_map),
+        });
+        match self
+            .office_call_http("/api/v2/mcp/call", "POST", Some(body))
+            .await
+        {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                if let (Some(status), Some(err_body)) = (e.status, e.body.clone()) {
+                    if (400..500).contains(&status) {
+                        return Ok(err_body);
+                    }
+                }
+                Err(e)
+            }
         }
     }
 

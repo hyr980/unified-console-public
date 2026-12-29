@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderGit2, FolderOpen, FolderSearch, Github, RefreshCw, Upload } from 'lucide-react';
+import { FolderGit2, FolderOpen, FolderSearch, GitBranch, Github, RefreshCw, Upload } from 'lucide-react';
 import {
   addGitRepo,
   checkoutGitBranch,
@@ -36,6 +36,7 @@ import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../compo
 import { usePresence } from '../hooks/usePresence';
 import { GitHubRepoView } from '../components/GitHubRepoView';
 import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
+import { GitWorktreePanel } from '../components/GitWorktreePanel';
 import { layoutCanvas, type CanvasBranch, type CanvasCommit, type RepoOrigin } from '../components/gitCanvasLayout';
 import { decideDrop } from '../components/gitDropDecision';
 import { remoteLayerKey } from '../components/gitRemoteKey';
@@ -187,6 +188,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
   /** 锁定的仓库（定案第 1 节「选择此仓库」）。null = 没锁。 */
   const [lockedRepo, setLockedRepo] = useState<string | null>(null);
+  const [worktreeOpen, setWorktreeOpen] = useState(false);
   /**
    * 当前打开的冲突面板（用 ref 让 loadAll 读到最新值，又不必把它塞进依赖）。
    *
@@ -677,7 +679,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
     for (const path of layoutOrigins.current.keys()) {
       if (!parseRemotePath(path) && !registered.has(path)) layoutOrigins.current.delete(path);
     }
-    if (lockedRepo && !registered.has(lockedRepo)) setLockedRepo(null);
+    if (lockedRepo && !registered.has(lockedRepo)) {
+      setLockedRepo(null);
+      setWorktreeOpen(false);
+    }
     setSelected((current) => current && !registered.has(current.repo) ? null : current);
     setDetail((current) => current && !registered.has(current.repo) ? null : current);
   }, [blocks, live, lockedRepo, repos]);
@@ -841,7 +846,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
     [repoData],
   );
 
-  const anyDrawer = detail || uncommitted || sync || rollback;
+  const anyDrawer = detail || uncommitted || sync || rollback || (worktreeOpen && lockedRepo);
 
   return (
     <div
@@ -1274,13 +1279,25 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             <button type="button" className="ghost-btn" onClick={() => {
               setDetail(null);
               setSyncBranch(null);
+              setWorktreeOpen(false);
               setSync(lockedRepo);
             }}>
               <Upload size={14} strokeWidth={1.8} aria-hidden />
               同步
             </button>
           )}
-          <button type="button" className="ghost-btn" style={{ fontSize: 11.5, padding: '3px 10px' }} onClick={() => setLockedRepo(null)}>
+          <button type="button" className="ghost-btn" aria-pressed={worktreeOpen} onClick={() => {
+            setDetail(null);
+            setUncommitted(null);
+            setRollback(null);
+            setSync(null);
+            setSyncBranch(null);
+            setWorktreeOpen((v) => !v);
+          }}>
+            <GitBranch size={14} strokeWidth={1.8} aria-hidden />
+            Worktree
+          </button>
+          <button type="button" className="ghost-btn" style={{ fontSize: 11.5, padding: '3px 10px' }} onClick={() => { setWorktreeOpen(false); setLockedRepo(null); }}>
             退出选择
           </button>
         </div>
@@ -1323,6 +1340,16 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
                 actor={actorOf(rollback.repo)}
                 onClose={() => setRollback(null)}
                 onDone={() => void loadAll()}
+                onNotify={onNotify}
+              />
+            )}
+            {worktreeOpen && lockedRepo && (
+              <GitWorktreePanel
+                repo={lockedRepo}
+                repoName={repos.find((r) => r.path === lockedRepo)?.name ?? lockedRepo}
+                actor={actorOf(lockedRepo)}
+                onClose={() => setWorktreeOpen(false)}
+                onChanged={() => void loadAll()}
                 onNotify={onNotify}
               />
             )}

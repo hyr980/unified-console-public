@@ -161,6 +161,7 @@ pub const GIT_READ_ONLY_OPS: &[&str] = &[
     "show",
     "merge_preview",
     "merge_state",
+    "worktree_list",
     "diff_between",
     "branch_upstream",
     "branch_status",

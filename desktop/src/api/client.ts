@@ -42,6 +42,10 @@ import type {
   GitScanResult,
   GitShow,
   GitStatus,
+  GitWorktree,
+  GitWorktreeAddResult,
+  GitWorktreeListResult,
+  GitWorktreeRemoveResult,
   GraphMemoryEdge,
   GraphMemoryNode,
   HandoverItem,
@@ -55,6 +59,27 @@ import type {
   OfficeMember,
   OfficeMessage,
   OfficeTask,
+  OfficeV2ArchiveMessagesQuery,
+  OfficeV2ArchiveMessagesResponse,
+  OfficeV2DeliveriesResponse,
+  OfficeV2Event,
+  OfficeV2EventsTicketResponse,
+  OfficeV2HandoverRequest,
+  OfficeV2HandoverResponse,
+  OfficeV2MarkReadRequest,
+  OfficeV2MarkReadResponse,
+  OfficeV2MemberResponse,
+  OfficeV2MessageResponse,
+  OfficeV2MessagesPageQuery,
+  OfficeV2MessagesPageResponse,
+  OfficeV2RegisterWorkspaceRequest,
+  OfficeV2RegisterWorkspaceResponse,
+  OfficeV2RoomMembersResponse,
+  OfficeV2RoomsResponse,
+  OfficeV2SendMessageRequest,
+  OfficeV2SendMessageResponse,
+  OfficeV2UpsertMemberRequest,
+  OfficeV2WorkspacesResponse,
   PermanentMemo,
   PoolKind,
   PoolMemoryItem,
@@ -3361,6 +3386,10 @@ export type GitErrorCode =
   | 'merge-commit'
   /** 写接口缺本机凭条或凭条对不上（2026-12-11 复审 H1） */
   | 'need-internal'
+  /** worktree 目标嵌套在已有仓库/工作树内 */
+  | 'worktree-nested'
+  /** worktree 处于锁定状态，需先解锁 */
+  | 'locked-worktree'
   | 'unknown';
 
 /**
@@ -3404,6 +3433,8 @@ function gitError(res: { ok: boolean; data?: unknown; error?: string | null }): 
     'conflict-pending',
     'merge-commit',
     'need-internal',
+    'worktree-nested',
+    'locked-worktree',
   ];
   const code = (known.find((k) => k === raw) ?? 'unknown') as GitErrorCode;
   const error = (typeof data.error === 'string' ? data.error : null) ?? res.error ?? '未知错误';
@@ -4397,6 +4428,93 @@ export async function setGitHubStar(
  *
  * 不自动克隆、不加 remote；Fork 完前端回到本人画布刷新。
  */
+// ── Git Worktree（Office v2，对齐 console-git /api/worktree/{list,add,remove}）──
+
+/** 列出仓库全部 worktree（含主工作树；第一项恒为主工作树）。 */
+export async function fetchGitWorktrees(
+  repo: string,
+): Promise<{ ok: boolean; result?: GitWorktreeListResult; worktrees?: GitWorktree[]; code?: GitErrorCode; error?: string }> {
+  const res = await requestBackend<GitWorktreeListResult & { ok?: boolean }>(
+    'git',
+    `/api/worktree/list?repo=${encodeURIComponent(repo)}`,
+    { timeoutMs: 20000 },
+  );
+  if (!res.ok || res.data?.ok === false || !res.data) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data, worktrees: res.data.worktrees };
+}
+
+/**
+ * 新建 worktree（`git worktree add -b <branch> <path> <fromSha|HEAD>`）。
+ * ⚠️ 若 `result.attributionError` 非空，表示 Git 操作已成功但归因写入失败，UI 应显示警告。
+ */
+export async function addGitWorktree(
+  params: {
+    repo: string;
+    path: string;
+    branch: string;
+    fromSha?: string | null;
+    confirm: boolean;
+    agentId: string;
+    agentName: string;
+  },
+): Promise<{ ok: boolean; result?: GitWorktreeAddResult; code?: GitErrorCode; error?: string }> {
+  if (!params.confirm) {
+    return { ok: false, code: 'need-confirm', error: '创建 worktree 是写操作，要先确认。' };
+  }
+  const body: Record<string, unknown> = {
+    repo: params.repo,
+    path: params.path,
+    branch: params.branch,
+    confirm: params.confirm,
+    agentId: params.agentId,
+    agentName: params.agentName,
+  };
+  if (params.fromSha && params.fromSha.trim()) {
+    body.fromSha = params.fromSha.trim();
+  }
+  const res = await requestBackend<GitWorktreeAddResult & { ok?: boolean }>('git', '/api/worktree/add', {
+    method: 'POST',
+    body,
+    timeoutMs: 60000,
+  });
+  if (!res.ok || res.data?.ok === false || !res.data) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data };
+}
+
+/**
+ * 移除 worktree（不删分支、不动主工作树）。
+ * ⚠️ `force` 必须由调用方显式传入布尔值，永不默认设为 `true`。
+ * ⚠️ 若 `result.attributionError` 非空，表示 Git 操作已成功但归因写入失败，UI 应显示警告。
+ */
+export async function removeGitWorktree(
+  params: {
+    repo: string;
+    path: string;
+    force: boolean;
+    confirm: boolean;
+    agentId: string;
+    agentName: string;
+  },
+): Promise<{ ok: boolean; result?: GitWorktreeRemoveResult; code?: GitErrorCode; error?: string }> {
+  if (!params.confirm) {
+    return { ok: false, code: 'need-confirm', error: '移除 worktree 是写操作，要先确认。' };
+  }
+  const res = await requestBackend<GitWorktreeRemoveResult & { ok?: boolean }>('git', '/api/worktree/remove', {
+    method: 'POST',
+    body: {
+      repo: params.repo,
+      path: params.path,
+      force: Boolean(params.force),
+      confirm: params.confirm,
+      agentId: params.agentId,
+      agentName: params.agentName,
+    },
+    timeoutMs: 60000,
+  });
+  if (!res.ok || res.data?.ok === false || !res.data) return { ok: false, ...gitError(res) };
+  return { ok: true, result: res.data };
+}
+
 export async function forkGitHubRepo(
   owner: string,
   name: string,
@@ -4815,6 +4933,264 @@ export async function fetchItemHistory(
     withInternalToken: true,
     timeoutMs: 10000,
   });
+}
+
+// ── Office v2 API client（对齐 console-office/src/v2_http.rs）────────────────
+
+export async function fetchOfficeV2Workspaces(): Promise<ProxyResponse<OfficeV2WorkspacesResponse>> {
+  return requestBackend<OfficeV2WorkspacesResponse>('office', '/api/v2/workspaces', {
+    withInternalToken: true,
+  });
+}
+
+export async function registerOfficeV2Workspace(
+  payload: OfficeV2RegisterWorkspaceRequest,
+): Promise<ProxyResponse<OfficeV2RegisterWorkspaceResponse>> {
+  return requestBackend<OfficeV2RegisterWorkspaceResponse>('office', '/api/v2/workspaces', {
+    method: 'POST',
+    body: payload,
+    withInternalToken: true,
+  });
+}
+
+export async function fetchOfficeV2Rooms(
+  includeArchived = false,
+): Promise<ProxyResponse<OfficeV2RoomsResponse>> {
+  const qs = includeArchived ? '?include_archived=true' : '';
+  return requestBackend<OfficeV2RoomsResponse>('office', `/api/v2/rooms${qs}`, {
+    withInternalToken: true,
+  });
+}
+
+/**
+ * 归档房间（lobby 返 403 `OFFICE_LOBBY_PROTECTED`）。
+ */
+export async function archiveOfficeV2Room(
+  roomId: string,
+): Promise<ProxyResponse<{ ok: boolean; code?: string; message?: string }>> {
+  return requestBackend('office', `/api/v2/rooms/${encodeURIComponent(roomId)}/archive`, {
+    method: 'POST',
+    withInternalToken: true,
+  });
+}
+
+export async function fetchOfficeV2RoomMembers(
+  roomId: string,
+): Promise<ProxyResponse<OfficeV2RoomMembersResponse>> {
+  return requestBackend<OfficeV2RoomMembersResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/members`,
+    { withInternalToken: true },
+  );
+}
+
+export async function upsertOfficeV2RoomMember(
+  roomId: string,
+  payload: OfficeV2UpsertMemberRequest,
+): Promise<ProxyResponse<OfficeV2MemberResponse>> {
+  return requestBackend<OfficeV2MemberResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/members`,
+    {
+      method: 'POST',
+      body: payload,
+      withInternalToken: true,
+    },
+  );
+}
+
+/**
+ * 移除房间成员（路由：`DELETE /api/v2/rooms/:id/members/:agent_id`）。
+ * 按房间与 `agent_id` 移除对应成员槽位。
+ */
+export async function removeOfficeV2RoomMember(
+  roomId: string,
+  agentId: string,
+): Promise<ProxyResponse<{ ok: boolean; code?: string; message?: string }>> {
+  return requestBackend(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(agentId)}`,
+    {
+      method: 'DELETE',
+      withInternalToken: true,
+    },
+  );
+}
+
+/**
+ * 会话交接 CAS 流程：`action` 为 `'begin' | 'finish' | 'cancel' | 'recover'`。
+ * 注：后端 HTTP action 字符串为 `'recover'`（不是 `'recover_stale_handover'`）。
+ */
+export async function officeV2RoomHandover(
+  roomId: string,
+  payload: OfficeV2HandoverRequest,
+): Promise<ProxyResponse<OfficeV2HandoverResponse>> {
+  return requestBackend<OfficeV2HandoverResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/handover`,
+    {
+      method: 'POST',
+      body: payload,
+      withInternalToken: true,
+    },
+  );
+}
+
+export async function fetchOfficeV2RoomMessages(
+  roomId: string,
+  query?: OfficeV2MessagesPageQuery,
+): Promise<ProxyResponse<OfficeV2MessagesPageResponse>> {
+  const qs = new URLSearchParams();
+  if (query?.after_cursor !== undefined) qs.set('after_cursor', String(query.after_cursor));
+  if (query?.before_cursor !== undefined) qs.set('before_cursor', String(query.before_cursor));
+  if (query?.limit !== undefined) qs.set('limit', String(query.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestBackend<OfficeV2MessagesPageResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/messages${suffix}`,
+    { withInternalToken: true },
+  );
+}
+
+export async function sendOfficeV2RoomMessage(
+  roomId: string,
+  payload: OfficeV2SendMessageRequest,
+): Promise<ProxyResponse<OfficeV2SendMessageResponse>> {
+  return requestBackend<OfficeV2SendMessageResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/messages`,
+    {
+      method: 'POST',
+      body: payload,
+      withInternalToken: true,
+    },
+  );
+}
+
+export async function markOfficeV2RoomRead(
+  roomId: string,
+  payload: OfficeV2MarkReadRequest,
+): Promise<ProxyResponse<OfficeV2MarkReadResponse>> {
+  return requestBackend<OfficeV2MarkReadResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/read`,
+    {
+      method: 'POST',
+      body: payload,
+      withInternalToken: true,
+    },
+  );
+}
+
+export async function fetchOfficeV2Message(
+  msgId: string,
+): Promise<ProxyResponse<OfficeV2MessageResponse>> {
+  return requestBackend<OfficeV2MessageResponse>(
+    'office',
+    `/api/v2/messages/${encodeURIComponent(msgId)}`,
+    { withInternalToken: true },
+  );
+}
+
+export async function fetchOfficeV2MessageDeliveries(
+  msgId: string,
+): Promise<ProxyResponse<OfficeV2DeliveriesResponse>> {
+  return requestBackend<OfficeV2DeliveriesResponse>(
+    'office',
+    `/api/v2/messages/${encodeURIComponent(msgId)}/deliveries`,
+    { withInternalToken: true },
+  );
+}
+
+export async function fetchOfficeV2ArchiveMessages(
+  query?: OfficeV2ArchiveMessagesQuery,
+): Promise<ProxyResponse<OfficeV2ArchiveMessagesResponse>> {
+  const qs = new URLSearchParams();
+  if (query?.seq !== undefined) qs.set('seq', String(query.seq));
+  if (query?.msg_id !== undefined) qs.set('msg_id', query.msg_id);
+  if (query?.after_seq !== undefined) qs.set('after_seq', String(query.after_seq));
+  if (query?.limit !== undefined) qs.set('limit', String(query.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return requestBackend<OfficeV2ArchiveMessagesResponse>(
+    'office',
+    `/api/v2/archive/messages${suffix}`,
+    { withInternalToken: true },
+  );
+}
+
+/**
+
+ * 申请短期 SSE 票据（`POST /api/v2/events/ticket`，通过 `x-console-internal` 鉴权）。
+ * 绝不要把长期内部 token 放进 EventSource URL；拿不到票据时调用方应降级到无票据 URL 或 4s 轮询。
+ */
+export async function fetchOfficeV2EventsTicket(): Promise<ProxyResponse<OfficeV2EventsTicketResponse>> {
+  return requestBackend<OfficeV2EventsTicketResponse>('office', '/api/v2/events/ticket', {
+    method: 'POST',
+    withInternalToken: true,
+  });
+}
+
+/**
+ * 拼出 Office v2 SSE 事件流 URL。
+ * 浏览器预览模式走 `/proxy/office/api/v2/events`；直连本机时可传 `officePort`。
+ * 若传入短期 `ticket`，附加 `?ticket=...`；切勿传入长期内部 token。
+ */
+export function getOfficeV2EventsUrl(officePort?: number, ticket?: string): string {
+  const base = officePort && officePort > 0
+    ? `http://127.0.0.1:${officePort}/api/v2/events`
+    : '/proxy/office/api/v2/events';
+  const cleanTicket = ticket?.trim();
+  return cleanTicket ? `${base}?ticket=${encodeURIComponent(cleanTicket)}` : base;
+}
+
+const OFFICE_V2_SSE_EVENT_NAMES: OfficeV2Event['type'][] = [
+  'message_created',
+  'delivery_updated',
+  'member_slot_updated',
+  'room_updated',
+  'lagged',
+];
+
+/**
+ * 订阅 Office v2 SSE 事件流（`GET /api/v2/events`）。
+ * 返回取消订阅函数。注意：浏览器 `EventSource` 无法携带自定义鉴权头；
+ * 若后端启用了 `X-Office-UI` / `X-Console-Internal` 校验，可先调用 `fetchOfficeV2EventsTicket()` 获取短期票据并通过 `opts.ticket` 传入；无票据时降级到无票据 URL 或 4s 轮询。
+ */
+export function subscribeOfficeV2Events(
+  onEvent: (event: OfficeV2Event) => void,
+  opts?: {
+    officePort?: number;
+    ticket?: string;
+    url?: string;
+    onError?: (err: Event) => void;
+    onOpen?: () => void;
+  },
+): () => void {
+  const url = opts?.url ?? getOfficeV2EventsUrl(opts?.officePort, opts?.ticket);
+  const es = new EventSource(url);
+  if (opts?.onOpen) {
+    es.onopen = () => opts.onOpen?.();
+  }
+  if (opts?.onError) {
+    es.onerror = (err) => opts.onError?.(err);
+  }
+  const handle = (raw: MessageEvent<string>) => {
+    try {
+      const parsed = JSON.parse(raw.data) as OfficeV2Event;
+      onEvent(parsed);
+    } catch {
+      // ignore malformed event payload
+    }
+  };
+  for (const name of OFFICE_V2_SSE_EVENT_NAMES) {
+    es.addEventListener(name, handle as EventListener);
+  }
+  return () => {
+    for (const name of OFFICE_V2_SSE_EVENT_NAMES) {
+      es.removeEventListener(name, handle as EventListener);
+    }
+    es.close();
+  };
 }
 
 export async function restoreItemHistory(
