@@ -503,15 +503,15 @@ async fn fixed_opening_guides_all_hosts_through_memory_and_office() {
         assert_eq!(prompt["locked"], true);
         let content = prompt["content"].as_str().unwrap();
         assert!(result["text"].as_str().unwrap().contains(content));
-        // ⚠️ 提示词在 b49ff8a / f733ef5 被有意精简：工具名换成了中文口径，
-        //    这里不再逐个要求旧工具名出现，改查这版真正要交代的规矩。
+        // 核验内置开场自包含 Office v2、记忆接续、Git 署名与折叠工具速查
         for phrase in [
-            "console_status、console_whoami",
+            "直接干活优先",
             "pool_search",
-            "先登记再绑定",
-            "expectedVersion",
+            "read_message",
+            "list_messages",
+            "git_call",
+            "console_tools",
             "原话采集与后台提炼独立运行",
-            "不默认群发",
             "docs/Agent开工手册.md",
         ] {
             assert!(content.contains(phrase), "{agent}: missing {phrase}");
