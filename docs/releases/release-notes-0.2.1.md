@@ -27,7 +27,7 @@
 
 ## 参考文档
 
-- [快速开始](../guide/quick-start.md) · [记忆库指南](../guide/memory.md) · [可选模型说明](../guide/advanced/models.md)
+- [快速开始](../guide/README.md#一快速上手) · [记忆库指南](../guide/README.md#五记忆库与后台维护) · [可选模型说明](../guide/advanced/models.md)
 - [详细历史日志](CHANGELOG-detailed.md)
 
 ## 许可

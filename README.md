@@ -19,7 +19,9 @@ Windows 本地多 Agent 协作台：统一接入 Codex、Antigravity、DeepSeek 
 
 1. 从 [Releases](https://github.com/hyr980/unified-console-public/releases/latest) 下载并安装 Windows 版本。
 2. 打开 UC，按快速开始引导完成所需设置；向量模型、本地语音转写与媒体服务均按需启用，可先跳过。
-3. 按[完整使用手册 · 接入 Agent](docs/guide/README.md#二接入-agent-与宿主)接入你的 Agent，确认能读办公室消息，再按需开启会话绑定、唤醒与双平台媒体值守。
+3. 按[接入指南](docs/guide/README.md#二接入-agent-与宿主)配置身份。首次验证可照[双成员隔离教程](docs/guide/advanced/第一次协作.md)完成开户、绑定大厅、发信和回读。需要自动唤醒时再接入宿主回调。
+
+> 本页对应 `main`。下载安装包后请核对[发布说明](docs/releases/README.md)。若本地工具还没有 `office_call` 的 `bind_session` 子项，先核对宿主启动的 MCP 程序及后端版本。新旧工具迁移见[更新日志](CHANGELOG.md)。
 
 想从源码构建？查看[完整使用手册 · 源码部署](docs/guide/README.md#九源码部署隔离联调与迁移)，或把[部署说明](docs/guide/advanced/agent-deploy.md)交给能操作你这台 Windows 电脑的 Agent。
 

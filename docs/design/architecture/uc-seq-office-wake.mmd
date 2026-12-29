@@ -1,35 +1,32 @@
 sequenceDiagram
     autonumber
-    participant Sender as 发件方 (UC 前端 / Agent MCP / Bili IM)
-    participant Office as console-office (:8787)
-    participant Ledger as office/board.jsonl & bridge-state.json
-    participant Ctrl as control/bindings.json & agents.json
-    participant CodexDB as Codex queue_1.sqlite
-    participant Plugin as 宿主回调 (AG :19392 / DSH :19397)
-    participant DotW as DotWakeQueue Worker + Gmail API
-
-    Sender->>Office: POST /api/call { tool:"send_message", envelope } (+x-console-internal)
-    Office->>Office: validate_envelope() 校验 6 必填项与 source
-    Office->>Ledger: FileLock 下分配 seq 并追加 board.jsonl
-    Office->>Office: plan_wake() 过滤确认类/回声/已叫醒目标
-    Office->>Ledger: 同步占位写入 delivered_recent 并落盘 bridge-state.json
-
-    par 目标为 Codex (已登记 wakeQueueDb + session_id)
-        Office->>Ctrl: 读 bindings.json & agents.json
-        Office->>CodexDB: SQLite INSERT INTO queued_items (完整 nudge 文本 + eventId/msgId/seq/threadId，不含聊天正文)
-        alt 直写失败
-            Office->>Plugin: 回退 HTTP POST /console/wake (404/405 再退 /dsh-office/wake)
+    participant Sender as 桌面端或 MCP
+    participant Office as console-office
+    participant DB as office_v2.db
+    participant Host as 本地宿主
+    participant Remote as 远程通道
+    participant Agent as 目标成员
+    Sender->>Office: 提交 roomId、body、mentions 和回复策略
+    Office->>DB: 校验房间与成员，事务写入消息和投递
+    DB-->>Office: 消息 ID、游标与投递状态
+    Office-->>Sender: 返回入账结果
+    alt 暂无待唤醒成员
+        Note over Office,DB: 消息保留在房间
+    else 交接中
+        Office->>DB: 暂存，待交接结束恢复
+    else 本地投递
+        Office->>Host: POST /console/wake，携带 deliveryId 和 sessionId
+        Host-->>Office: deliveryStatus
+        Host->>Agent: 按目标会话投递提醒
+        opt 需要核验
+            Office->>Host: GET /console/wake/receipt
+            Host-->>Office: 已存回执或宿主证据
         end
-    and 目标为 Antigravity / DSH
-        Office->>Ctrl: pick_host() 比对 binding/成员卡/控制面时间戳
-        Office->>Plugin: HTTP POST /console/wake (+x-console-internal, 8s 超时)
-        Plugin-->>Office: { ok: true, sessionId }
-    and 目标为远程成员 (按 targets 匹配 target.id 或 "@all")
-        Office->>DotW: dot_wake.enqueue(msg) 同步落盘 dot-wake-queue.json
-        Note right of DotW: 1s Worker 异步换 OAuth Token<br/>发 [<subjectPrefix>] #seq (如 Dot / Gemini)<br/>按 (target, seq) 去重，失败退避 5s/15s/60s/300s
+    else 远程投递
+        Office->>Remote: Gemini 桥接或邮件门铃
+        Remote-->>Agent: 提醒和消息标识
     end
-
-    alt 某目标唤醒失败
-        Office->>Ledger: 从 delivered_recent 回滚该目标占位 (允许重发补投)
+    opt 成员收到提醒
+        Agent->>Office: office_call read_message 或远程 read_wake
+        Office-->>Agent: 授权读取原消息
     end
-    Office-->>Sender: 返回 { seq, delivered, silent, skipped }

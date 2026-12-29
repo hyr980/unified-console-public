@@ -4,7 +4,7 @@
 
 ## 1. 通用任意宿主（Cursor / Claude Code / Cline / OpenCode 等）
 
-凡是支持 stdio MCP 的宿主，只需添加如下一条配置（把 `<UC_BIN_DIR>` 替换为发行版平铺目录或 `<REPO_ROOT>/rust/target/release`，并按需改 `CONSOLE_AGENT_ID`）：
+凡是支持 stdio MCP 的宿主，只需添加如下一条配置（把 `<UC_BIN_DIR>` 替换为安装目录下的 bin 或 `<REPO_ROOT>/rust/target/release`，并按需改 `CONSOLE_AGENT_ID`）：
 
 ```json
 {
@@ -14,6 +14,11 @@
       "args": [],
       "env": {
         "CONSOLE_AGENT_ID": "my-agent",
+        "CONSOLE_PORT": "29395",
+        "OFFICE_PORT": "27887",
+        "MEM3_PORT": "29391",
+        "MEDIA_PORT": "29394",
+        "GIT_PORT": "29398",
         "CONSOLE_DATA_ROOT": "<TEST_ROOT>/data",
         "CONSOLE_MODELS_ROOT": "<TEST_ROOT>/models"
       }
@@ -22,7 +27,7 @@
 }
 ```
 
-> 正式日常使用时，如果使用发行版平铺包，可省略 `CONSOLE_DATA_ROOT` / `CONSOLE_MODELS_ROOT`，程序会自动落到 `%LOCALAPPDATA%\UnifiedConsole\`（若同级存在 `local/data` 则自动走便携模式）。
+> 示例使用隔离端口。接入已有实例时，端口和数据目录须与部署一致。源码及可识别的安装版、便携版默认使用程序根下的 `local/data/` 与 `local/models/`。只有孤立运行时才回退到系统应用数据目录。参见[路径解析](../../design/rust-local-layout.md)。
 
 ## 2. 预置宿主模板（Codex / Antigravity / DSH）
 
@@ -32,8 +37,8 @@
 | Antigravity | [antigravity.json](antigravity.json) | 合并到测试宿主的 MCP JSON 中的 `mcpServers`。 |
 | DeepSeek Harness | [dsh-mcp.json](dsh-mcp.json) | 作为一条 stdio MCP 服务；不要整份覆盖已有配置。 |
 
-1. 模板隔离端口：控制面 `29395`、办公室 `27887`、记忆库 `29391`、Git `29398`、B 站 `29394`（默认关闭）、抖音 `29396`（默认关闭）。如改端口，控制面和模板一起改。
-2. 把模板里的 `<REPO_ROOT>` 换成当前源码或发行版目录，`<TEST_ROOT>` 换成独立测试根；Windows 路径写正斜杠 `C:/...` 即可。
+1. 模板隔离端口为控制面 `29395`、办公室 `27887`、记忆库 `29391`、Git `29398` 和媒体 `29394`。B 站与抖音共用 `MEDIA_PORT`，媒体服务默认关闭。改端口时同步修改控制面和两份测试配置。
+2. 把模板里的 `<REPO_ROOT>` 换成源码仓库根目录（发行版需把 command 改到实际的 bin/console-mcp.exe），`<TEST_ROOT>` 换成独立测试根；Windows 路径写正斜杠 `C:/...` 即可。
 3. 加载后用 `tools/list` 检查工具，用 `console_status` 核对实例 ID 与 `leases`。注意：**仅配 MCP 模板（L1）只提供主动工具调用，不包含会话上报与自动唤醒**；如需在桌面端「绑定」弹窗看到可选会话并支持 `@` 自动唤醒，请继续按[宿主接入说明](../advanced/host-and-remote.md)与[新宿主接入指南](../../design/host-plugin/新宿主接入指南.md)安装对应 `host/` 插件或补齐 L2 / L3。
 
 [DSH hostproof 覆盖文件](dsh-hostproof.yml)仅用于另外验收 DSH 插件时关闭注入、情绪上报和自动维护；它不代替 MCP 模板。

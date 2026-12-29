@@ -28,9 +28,7 @@
 工具调用时才拿到会话 id（宿主在 `exec.agent` 里给）。所以上报挂在第一次工具调用上，
 而不是 apply 时。apply 时根本不知道用户要开哪个会话。
 
-**唤醒的幂等靠事件 id，不靠"记不记得"。**
-控制面每次推带 eventId，插件记最近 N 个已处理的 id。重复推同一件事只叫醒一次 ——
-否则网络重试会让同一个通知把人叫起来三次。
+**Office v2**。本地通过 `console_bind_session({purpose:"office",roomId,sessionId})` 绑定已登记的会话。替换已有会话还要传 `expectedOldSession`。适配器按 `deliveryId` 记录投递状态，回查不重复调用 `sessionController.prompt`。见[宿主接入契约](../../docs/design/host-plugin/接入契约.md)。
 
 ## 配置
 
@@ -60,10 +58,7 @@ DSH 的 `subagent` / `subagent_fork` 子代理有自己的简短身份（独立�
 依据 `docs/design/bili-handover/README.md`（用户确认的实现与验收要求）。判据全在
 `lib/bili-auto-handover.mjs`（纯函数），接线在 `lib/index.js`。
 
-**只对 B 站私信那一轮生效。**判据是事件 id 里有没有 `sys-im-`——那是
-`backend/bili/lib/im.mjs` 生成私信通知 id 时写死的固定前缀，比在正文里找关键词稳
-（话术改过好几次，id 的生成规则没改过）。⚠️ 别用 `source === 'system'` 判：办公室的
-系统通知还有上线提醒、维护任务，那样会把它们也拉进来。
+以下交接钩子识别旧通知中的 `sys-im-` 标识。现行媒体任务用 `media:<平台>:<任务 ID>`，不能假定会触发旧提醒。新任务按[B 站私信指南](../../docs/guide/advanced/B站私信.md)处理。
 
 **为什么提醒走 `systemPrompt.context` 而不是再 `prompt()`**：唤醒本身就是一次 prompt，
 再 prompt 等于插一轮，会把正在处理的那条私信挤到后面。context 是"这次请求顺带带上"。
@@ -79,11 +74,7 @@ DSH 的 `subagent` / `subagent_fork` 子代理有自己的简短身份（独立�
 但 `console_switch_session` 照常可用（人想手动换随时能换）。⚠️ 这个开关第一版写成
 "只定义、从没被读取"——死配置，验收脚本一开始也没压到它，补了 ④-g~④-m 才抓住。
 
-**换会话只做两步**（`console_switch_session`）：`ctx.sessions.create({cwd})` 开会话 →
-`sc.prompt` 投固定开场「看交接（自动）」。**插件不绑办公室**——README §2 第 5 步明确
-「新会话看完交接后，把办公室绑定到自己」。插件提前绑等于把办公室指向一个还没接手过的
-空壳：万一新会话读不通交接或压根没起来，办公消息就投进空壳，而旧会话又已经收不到了。
-回执里的 `next` 说明"还没绑、归新会话"。
+**换会话**。`console_switch_session` 调用 `ctx.sessions.create({cwd})`，再用 `sc.prompt` 投递「看交接（自动）」。新会话先读取本人交接，随后按授权核对、交接相应房间或媒体绑定。创建会话本身不代表完成改绑。
 
 **连续计数只在真写过交接时才 +1**：README §3 的范围是「连续自动交接」，落到实处是
 「真交接过」。没写交接直接换会话 ⇒ 计数不动（诊断里记 `bili_auto_switch_without_handover`）。

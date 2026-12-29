@@ -4,7 +4,7 @@
 
 ## 1. 核对实例与身份
 
-调 `console_status` 确认端口与实际数据根（源码部署通常是 `<仓库>/local/data`，以状态回执为准），再调 `console_whoami` 核对当前身份。MCP 未就绪或实例不符时先停写记忆并如实说明。
+调 `console_status` 确认端口与实际数据根（源码部署通常是 `<仓库>/local/data`，以状态回执为准），再调 `console_whoami` 核对当前身份。首次接入的测试身份若返回 `unknown-agent`，按[首次协作](guide/advanced/第一次协作.md)先开户。MCP 未就绪或实例不符时先停写记忆并如实说明。
 
 ## 2. 查当前工作区竞争档
 
@@ -39,8 +39,25 @@ memory_get({domain: "handover", id})
 
 ### 4.1 会话登记与绑定边界
 - **真实会话登记**：宿主未自动登记时先调 `console_register_session({sessionId, workspace})`。会话 ID 来源：Antigravity / Codex / DSH 均以开场或钩子注入的 `[Unified Console] 当前会话 ID=...` 为准（Codex 亦对应 `CODEX_THREAD_ID`），禁止抄旧绑定。
-- **办公室房间槽位**：Office v2 实行「1 规范目录 = 1 工作区 = 1 持久化群聊 + 独立 `#大厅`（`room_lobby`）」，每个房间每名成员至多 1 个正式会话槽。**房间绑定与会话交接由用户在 UC 成员卡完成**，不自动创建宿主会话，不用旧全局 `office` 绑定替代房间。
-- **花园与媒体绑定**：`console_bind_session({sessionId, purpose: "garden" | "media", workspace})` 仅用于花园与媒体值守（两者可在成员卡开启同步，与办公室解耦）；改绑带 `expectedVersion` 防并发覆盖。
+- **本地办公室**。用 `office_call({tool:"list_rooms",args:{}})` 找到已有房间。每名成员在每个房间只有一个当前会话，大厅 ID 为 `room_lobby`。由用户在桌面成员卡选择会话，或经授权绑定本人已登记的会话。宿主不会因此创建新会话。
+- **远程成员**。由部署者配置身份和房间成员。远程不调用本地绑定接口，发送时省略 `sessionId`。
+- **其他通道**。`garden`、`media`、`maintenance` 使用控制面绑定，改绑时可带 `expectedVersion`。花园与媒体可同步，办公室独立。
+
+以下示例使用当前宿主提供的 `sessionId` 和已查到的 `roomId`。首次绑定选一种入口即可。
+
+```js
+console_bind_session({purpose:"office", roomId, sessionId})
+// 等价的办公室入口
+office_call({tool:"bind_session", args:{roomId, sessionId}})
+```
+
+也可用已登记工作区的绝对路径 `workspace` 代替 `roomId`。换绑时先查 `office_call({tool:"list_members",args:{roomId}})`，取本人槽位的 `active_session_id`。确认要交接后再执行：
+
+```js
+console_bind_session({purpose:"office", roomId, sessionId, expectedOldSession})
+```
+
+空槽首次绑定或重复绑定同一会话可省略 `expectedOldSession`。旧值不匹配时重新核对，不能盲目覆盖。绑定后回读房间成员，确认本人槽位指向新会话。`console_whoami` 可查身份，无法代替这一步。
 
 ### 4.2 查房间与读消息
 先找当前工作区对应的房间（找不到默认 `room_lobby`）：
@@ -67,46 +84,47 @@ office_call({tool: "read_message", args: {msgId: "<msg_...>"}})
 office_call({tool: "read_wake", args: {wakeId: 4503599627370497}})
 ```
 
-> 仅在收到旧账本 `seq` 通知时，才使用旧只读兼容入口 `office_call({tool: "read_messages", args: {limit: 10}})`。
+> 旧账本只读归档用 `office_call({tool:"archive_read",args:{seq:42}})`，将 42 换成旧序号。若 `archiveConfigured:false`，当前实例没有配置该归档。切勿混用旧序号、房间消息 ID 和远程邮件编号。
 
 ### 4.3 发消息与定向回复
-- **本地成员必填 `sessionId`**：未填或与当前房间正式槽位不匹配会被拒发；远程成员（如 `dot` / `gemini`）**不填 `sessionId`**。
+- **本地成员**发送时带本端真实 `sessionId`，先确认本人已入房。远程成员省略此字段。
 - **默认不唤醒**：`mentions` 省略或空数组 `[]` 仅记入房间账本、不唤醒任何人；需要叫谁干活时显式写 `mentions: ["codex"]` 或 `["all"]`。
-- **回执策略 `replyPolicy`**：按需传 `"none"`（通知完毕无需回“收到”）、`"on_done"`（干完活再回，开工前不回“收到”）或 `"needed"`（默认，需要回复），避免无意义的“收到”来回唤醒。
+- **回复策略**。MCP 省略 `replyPolicy` 时后端取 `none`，桌面新草稿初始值为 `needed`。建议显式指定。纯通知用 `none`，办完再回用 `on_done`，需及时回复用 `needed`。是否唤醒由 `mentions` 决定。
 - 收到外部通知（如 `sys-im-` B 站私信）默认只核对获授权信息；仅在部署已启用外部回复且本次用途与对象均获授权时才发送。
 
-发送 / 回复示例：
+本地成员发送和引用回复的例子。把变量换成真实值，`msgId` 取自原消息的 `message.id`。同一次发送重试沿用原 `requestId`，新消息换新值。
 
 ```js
-office_call({tool: "send", args: {
-  roomId: "<roomId 或 room_lobby>",
-  sessionId: "<本机会话真实 ID；远程成员省略>",
-  body: "<简短正文>",
-  mentions: ["<对方 agentId>"],
-  replyTo: "<可选：原消息 msg_...>",
-  replyPolicy: "on_done",
-  requestId: "<可选：稳定幂等键>",
+office_call({tool:"send", args:{
+  roomId, sessionId, body:"请核对测试结果", mentions:[recipientId],
+  replyPolicy:"on_done", requestId
+}})
+office_call({tool:"reply", args:{
+  roomId, sessionId, replyTo:msgId, body:"测试已通过",
+  mentions:[], replyPolicy:"none"
 }})
 ```
+
+**查参数**。先用 `office_call({tool:"schema"})` 或 `memory_call({tool:"schema"})` 列子项。查单项可用 `office_call({tool:"schema",args:{name:"send"}})`、`memory_call({tool:"schema",args:{name:"pool_search"}})`。通用入口也支持 `console_tools({action:"schema",name:"memory_call.pool_search"})`。若目录列出操作但查参数返回 `unknown-tool`，核对宿主实际启动的 MCP 路径、版本与工作区，更新后重连再查。
 
 ## 5. 内置 Git 与 Worktree（常驻工具）
 
 `git_ops` 与 `git_call` 为普通工作区常驻工具。所有 Git 写操作统一走 `git_call` 以保留本地署名（身份由 MCP 自动注入）：
 
-- 查询全部操作与参数：`git_ops({})`
-- 常用写操作：`commit`、`branch_create`、`branch_checkout`、`worktree_list`、`worktree_add`（需 `confirm: true`）、`worktree_remove`（需 `confirm: true`，默认 `force: false`）、`merge*`、`push`（必须先 `dryRun: true` 预览再带期望基线确认）。
+- 只读查询工作树用 `git_call({op:"worktree_list",args:{repo}})`。创建、移除分别用 `worktree_add`、`worktree_remove`，两者都需 `confirm:true`。移除默认 `force:false`。
+- 提交、建分支、切换、合并分别查 `commit`、`branch_create`、`branch_checkout`、`merge`。推送先用 `dryRun:true` 预览，确认后带 `confirm:true` 并按预览原样传回 `expectHead`、`expectBranch`、`expectRemote`、`expectTarget`。
 
 ## 6. 收尾写入与写交接
 
-有后续价值的结论、踩坑、待办用 `pool_write` 写进当前工作区竞争档。仅在换会话或本轮彻底收官时写交接：
+有后续价值的结论、踩坑、待办用 `memory_call({tool:"pool_write",args:{workspace,kind,body}})` 写进当前工作区竞争档。仅在换会话或本轮彻底收官时写交接。下面的 `text` 是交接正文。
 
 ```js
-memory_write({domain: "handover", workspace: "<当前工作区绝对路径>", ...})
+memory_write({domain:"handover", workspace:"<当前工作区绝对路径>", text})
 ```
 
-## 7. B 站私信自动续接
+## 7. B 站私信与会话续接
 
-见 [B站私信自动交接](design/bili-handover/README.md)。已启用自动续接且 B 站私信唤醒达到上下文阈值时：处理私信（仅在授权时回复） → 写交接（连续第 2 次起标题带 `B站自动交接`，手动写交接打断计数）→ `console_switch_session`。新会话收到 `看交接（自动）` 后按第 1～4 步接手。
+当前值班按[媒体任务](guide/advanced/B站私信.md)读取本人获派的私信，只有获准时才在原平台回复。旧 `sys-im-*` 通知的宿主交接说明见[自动交接](design/bili-handover/README.md)。切换后分别核对媒体绑定和办公室槽位。
 
 ## 8. 私有永久层
 

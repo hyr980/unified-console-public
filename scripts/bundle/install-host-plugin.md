@@ -54,8 +54,7 @@ host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 | 控制面 | 19395 |
 | 办公室 | 8787 |
 | 记忆库 | 19391 |
-| B 站 | 19394 |
-| 抖音 | 19396 |
+| 媒体（B 站与抖音共用） | 19394 |
 | Git | 19398 |
 
 ---
@@ -97,7 +96,7 @@ DSH 那边是个 Junction，指向安装目录里的 `host\plugin`。
 ## 装完怎么确认
 
 **DSH**：重启后开一个新会话，让 Agent 调 `console_status`。
-能返回实例信息、`office` 与 `memory` 都是 ready 就算通。
+确认实例 ID 和数据根正确，`office`、`memory`、`git` 都为 ready。再单独验收会话登记与定向唤醒。
 
 **Codex**：重开 Codex，`/mcp` 里应该能看到 `unified_console_v4`。
 钩子生效后，当前会显示「注入当前情绪状态」状态提示（旧自动收尾提醒已于 0.1.7 移除，不再提示「检查本轮短期记忆」）。

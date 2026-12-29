@@ -5,12 +5,10 @@
     "CONSOLE_PORT": "29395",
     "OFFICE_PORT": "27887",
     "MEM3_PORT": "29391",
-    "BILI_PORT": "29394",
-    "DOUYIN_PORT": "29396",
+    "MEDIA_PORT": "29394",
     "GIT_PORT": "29398",
     "CONSOLE_DATA_ROOT": "<TEST_ROOT>/data",
     "CONSOLE_MODELS_ROOT": "<TEST_ROOT>/models",
-    "CONSOLE_ENABLE_DOUYIN": "0",
     "CONSOLE_AGENT_ID": "fish"
   }
 }

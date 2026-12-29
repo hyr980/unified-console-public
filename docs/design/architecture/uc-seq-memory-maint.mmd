@@ -8,7 +8,7 @@ sequenceDiagram
 
     rect rgb(235, 245, 255)
         Note over Host,DB: 1. 新会话开场注入 (首轮冻结)
-        Host->>Mem: GET /inject?budget=8000 (x-mem3-agent)
+        Host->>Mem: GET /inject?agent=&lt;id&gt; (x-mem3-agent)，预算取 agent 预算表（默认 8000）
         Mem->>DB: 读永久层(按 visible_to_agent 隔离) + 共享竞争档 + agent/user 桶
         Mem->>Mem: 拼入内置只读 prompts/opening.md (不占预算)
         Mem-->>Host: <memory-session> 文本 + 12位 SHA-1 version 指纹

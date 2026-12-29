@@ -1,32 +1,24 @@
 sequenceDiagram
     autonumber
-    participant Bili as console-bili (:19394)
-    participant Office as console-office (:8787)
-    participant HostPlug as 宿主插件 (Codex / AG / DSH)
-    participant Agent as 当前会话 Agent
-    participant Mem as console-memory (:19391)
-    participant NewSess as 新会话 Agent
-
-    Bili->>Office: send_message (id="sys-im-*", 通知新私信)
-    Office->>HostPlug: 定向唤醒当前绑定会话
-    HostPlug->>HostPlug: 识别 sys-im-* 并读取上下文用量 (阈值默认 70%)
-    alt 达到阈值且 biliAutoHandover=true
-        HostPlug->>Agent: 注入自动交接提醒 (带/不带连续交接标签)
+    participant Media as console-media
+    participant Host as 宿主适配器
+    participant Agent as 值班会话
+    participant Mem as console-memory
+    participant NewSess as 新会话
+    participant UC as UC 控制面与办公室
+    Media->>Host: 按 media 绑定通知任务引用
+    Host->>Agent: 提供 taskId 等标识
+    Agent->>Media: assigned_tasks 获取 lastMessageId
+    Agent->>Media: dm_read 读取授权内容
+    opt 已授权回复
+        Agent->>Media: dm_reply 按任务回复
     end
-    Agent->>Mem: memory_write(domain="handover", workspace, title, text)
-    Note right of Mem: 写入 handover.db (ID >= 1,000,000)<br/>记录 author_id 与完整 workspace_key
-    HostPlug->>HostPlug: 监听工具回执, 标记 handoverWritten=true
-
-    alt Codex 路径 (Stop 钩子触发)
-        HostPlug->>NewSess: switch-after-stop.mjs 调 App Server 创建同工作区新线程
-        HostPlug->>NewSess: 投递「看交接（自动）」并确认开场落盘
-    else Antigravity / DSH 路径 (MCP 工具触发)
-        Agent->>HostPlug: console_switch_session -> POST /console/switch-session
-        HostPlug->>NewSess: 创建新会话 (AG: language_server / DSH: ctx.sessions.create)
-        HostPlug->>NewSess: 投递固定开场「看交接（自动）」(不提前改绑办公室!)
+    opt 需要并获准更换会话
+        Agent->>Mem: memory_write 保存本人交接
+        Host->>NewSess: 按宿主能力开启接续会话
+        NewSess->>Mem: 按本人和工作区查交接并回读
+        NewSess->>UC: 登记真实 sessionId，核对 media 绑定
+        opt 还需接手办公室房间
+            NewSess->>UC: 核对旧槽位，按授权执行 bind_session
+        end
     end
-
-    NewSess->>Mem: memory_call(memory_list, domain="handover", mine=true, workspace)
-    Mem-->>NewSess: 按 author_id + 完整 workspace_key 精确返回最新交接
-    NewSess->>Mem: memory_get(domain="handover", id)
-    NewSess->>Office: console_bind_session(purpose="office") 接管办公室绑定

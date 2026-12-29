@@ -5,7 +5,7 @@
 - **二进制发现顺序**：`UC_BIN_DIR` / `CONSOLE_BIN_DIR` → 当前可执行文件同级目录 → 源码仓库 `rust/target/release` → `rust/target/debug`。
 - **数据与模型目录优先级**（显式设了 `CONSOLE_DATA_ROOT` / `CONSOLE_MODELS_ROOT` 时优先使用）：
   1. **源码仓库版**：向上找到 `package.json` + `rust/Cargo.toml`（或 `CONSOLE_REPO_ROOT`），使用 `<repo_root>/local/data/` 与 `local/models/`。
-  2. **安装版 / 绿色便携版**：程序根目录下检测到 `.uc-portable`、`bin/console-supervisor(.exe)`、`host/` 或 `tools/install-host-plugin.mjs` 时，统一使用程序根目录同级的 `<程序目录>/local/data/`、`local/models/`（桌面端安装版 WebView2 缓存落 `local/webview/`），不落到 `%LOCALAPPDATA%`。
+  2. **安装版 / 绿色便携版**：程序根目录下检测到 `.uc-portable`、`bin/console-supervisor(.exe)`、`host/` 或 `tools/install-host-plugin.mjs` 时，统一使用程序根目录下的 `<程序目录>/local/data/`、`local/models/`（桌面端安装版 WebView2 缓存落 `local/webview/`），不落到 `%LOCALAPPDATA%`。
   3. **其他孤立运行态兜底**：仅在既非源码仓库又非安装/便携形态时，回退系统应用数据目录（Windows `%LOCALAPPDATA%\UnifiedConsole`，其他系统 `$XDG_DATA_HOME/unified-console` 或 `~/.local/share/unified-console`）。
 
 ```text

@@ -4,10 +4,10 @@
 
 ## 先看验收范围
 
-| 项目 | 当前结论 |
+| 项目 | 验收范围与历史记录 |
 | --- | --- |
 | Rust 构建与测试 | 12 月 6 日后端验收记录：`cargo build` 无警告、workspace 426 项通过。它是该次报告的结果，不是每次构建的固定数量。 |
-| 办公室 | 已对照 30 项工具，覆核旧账本、任务数据和并发写入；桌面端真实会话绑定与端到端唤醒仍需验。 |
+| 办公室 | 用[双成员教程](第一次协作.md)验证工具发现、会话登记、房间绑定和原文回读。宿主自动唤醒、远程通道和旧版归档分别验收。 |
 | 记忆库 | 关键接口契约对照 31/31；路由覆盖不等于每项内部行为完全一样。静态层冷热策略及 FSRS 完整行为仍有差异。 |
 | B 站 | 弹幕仍等登录后的联合验收，空上游响应应显示失败而非「没有弹幕」；旧版抽帧也不算本轮通过。 |
 | 抖音 | 操作映射已对照，不等于使用真实账号验证了每个操作。联调默认不启用对外写入或 AI 分身。 |
@@ -33,8 +33,7 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 | 控制面 | `CONSOLE_PORT` | 19395 | 29395 |
 | 办公室 | `OFFICE_PORT` | 8787 | 27887 |
 | 记忆库 | `MEM3_PORT` | 19391 | 29391 |
-| B 站 | `BILI_PORT` | 19394 | 29394 |
-| 抖音（可选） | `DOUYIN_PORT` | 19396 | 29396 |
+| 媒体（B 站与抖音共用，按需启用） | `MEDIA_PORT` | 19394 | 29394 |
 | Git | `GIT_PORT` | 19398 | 29398 |
 
 在同一环境配置下启动 `rust/target/debug/console-supervisor.exe`，再查该实例的 `/health` 和 `/status`。控制面以 `CREATE_NO_WINDOW` 自动托管同目录的服务程序（不弹出命令行窗口）；只要从未收到过任何 `host`/`desktop` 租约，手工裸起的控制面会保持运行，一旦有过租约并在全数释放或过期后持续 45 秒无新租约则自动停服。联调时保持可选媒体服务默认关闭；需要验收启停或版本检测时，使用隔离实例和模拟 CLI，不沿用生产登录态、宿主绑定或通知目的地。核对进程和端口确属 `Rust`，不能只看绿灯：旧版也可能返回相同的服务名称。
@@ -55,7 +54,8 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 
 | 旧数据 | Rust 默认目标 | 验证 |
 | --- | --- | --- |
-| `data/office/board.jsonl` 与 `seq.txt` | `local/data/office/` 下同名文件 | 保留账本最大序号与计数器，两者不重置。 |
+| 旧账本及计数器 | 原样保留在独立归档副本 | `OFFICE_V1_ARCHIVE_DIR` 指向归档目录，按旧 `seq` 抽查。 |
+| Office v2 的 `office_v2.db` | `local/data/office/office_v2.db` | 保持 SQLite 数据与日志一致，核对工作区、房间、成员和投递状态。 |
 | `data/memory/mem.db`、`handover.db`、`user.db`（存在才迁移） | `local/data/memory/` 下同名文件 | 主记忆与交接分别读回，检查作者和可见范围；数据库及未合并日志要保持一致。 |
 | `data/control/agents.json`、`sessions.json`、`bindings.json` | `local/data/control/` 下同名文件 | 用测试宿主复核工作区与绑定，凭条由新控制面管理，不复用旧实例运行锁。 |
 | 旧 `data/` 下实际附件及子目录 | `local/data/` 下保留相对位置 | 抽查一条带附件的记录并打开副本。 |
@@ -67,7 +67,9 @@ cargo test --locked --workspace --manifest-path rust/Cargo.toml --lib --bins
 1. 先在 `local/data/` 内的独立测试目录验证办公室写入和记忆库写入；`/health` 成功不代表可写。如果旧数据目录报拒绝访问，检查部署进程的权限与数据根配置，不要为了恢复服务大范围放开 Windows 权限。
 2. 停止旧实例写入后再制作一致快照，包含 SQLite 尚未合并的日志（如有），保留现有备份与旧数据。把经过验证的副本按预定布局放好，不能覆盖另一套已经在用的数据。
 3. 给控制面、桌面端和会自动拉起后台的宿主统一配置 `CONSOLE_DATA_ROOT`、`CONSOLE_MODELS_ROOT`。部分旧宿主未传配置时仍默认用 `data/`，不要让它们误拉起第二套实例。
-4. 恢复写入前核对办公室账本最大序号和 `seq.txt`。新版首次分配取两者较大值继续编号，不修改旧消息；旧版运行产物不能假定有这个保护。
+4. 旧版序号不会转换为 v2 消息 ID。通过 `office_call({tool:"archive_read",args:{seq:42}})` 抽查一条已知旧消息。用新房间的 `list_messages` 单独确认 v2 数据。
+
+**归档发现顺序**。优先使用 `OFFICE_V1_ARCHIVE_DIR` 指向的现有目录，其次在办公室目录、控制面数据根下依次查找 `archive/office-v1-*`。读取器识别 `board.jsonl`、`messages.jsonl`、`ledger.jsonl`。没有现成归档时，只有显式启用 `OFFICE_V2_ARCHIVE_ON_START` 且办公室目录存在 `messages.jsonl` 才会尝试启动归档。该操作会移动文件，先在独立副本验证。见[目录选择](../../../rust/crates/console-office/src/http_api.rs)和[存储实现](../../../rust/crates/console-office/src/v2_store.rs)。
 
 
 - **切换前**：在副本上确认旧账本及附件、记忆条目可见性、交接署名与工作区、成员绑定、设置和日志；记录版本、端口与启动方式。为旧版留可启动的 Git 标签和本地数据快照，凭据按原系统保护方式处理，不放进 Git。

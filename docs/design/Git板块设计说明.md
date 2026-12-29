@@ -96,15 +96,17 @@
 
 ---
 
-## 4. MCP 挂法：加 `git_call` + `git_ops`
+## 4. Git 工具和工作树
 
-跟 `bili_call` / `bili_ops` 完全同构（`rust/crates/console-mcp/src/tools.rs:269` 的 `BILI_OPS` + `find_bili_op` 是范式）。
+普通工作区常驻 `git_ops` 和 `git_call`。先查 `git_ops({})` 获取当前操作名和参数。用 `git_call({op:"repos"})` 查已登记的仓库，以下 `repo` 表示选中的仓库路径。MCP 为写入注入署名。
 
-- 现行 `console-mcp` 已收口为按工作区分档的瘦目录（普通工作区 `ORDINARY_RESIDENT` 10 项），`git_call` / `git_ops` 按需通过 `console_tools`（兼容别名 `tool_schema`）查询完整参数，后续 Git 加多少 op 都不涨常驻体积
-- ⚠️ **每一项都必须有合法 `inputSchema`** —— 2026-12-09 实撞：缺了 `inputSchema` 会让 DSH 校验整份工具表时一条不合格整批不注册，UC 全部工具从宿主消失，而手喂 JSON 仍有回复。瘦目录瘦内容不瘦结构
-- 瘦目录下 `git_ops` 默认按需展开，完整参数说明走 `console_tools({name:"git_call"})`（旧名 `tool_schema` 兼容保留）
+| 操作 | 参数与行为 |
+| --- | --- |
+| `worktree_list` | `{repo}`，显示主树、当前树、分支、锁定等状态。 |
+| `worktree_add` | `{repo,path,branch,confirm:true}`，使用新的绝对路径与分支名。父目录须存在，不能嵌入现有工作树。可选 `fromSha`，省略从 HEAD 创建。 |
+| `worktree_remove` | `{repo,path,confirm:true}`，保留分支。主树和锁定树受保护。未提交改动默认阻止移除，显式 `force:true` 会丢失改动。 |
 
-**第一版只给读 op**：`git_status` / `git_log` / `git_diff`。
+调用示例 `git_call({op:"worktree_list",args:{repo}})`。写入前核对实际路径和授权。见 [MCP 操作表](../../rust/crates/console-mcp/src/tools.rs)、[后端操作](../../rust/crates/console-git/src/ops.rs) 和 [桌面工作树面板](../../desktop/src/components/GitWorktreePanel.tsx)。
 
 ---
 

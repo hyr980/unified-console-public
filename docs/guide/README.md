@@ -26,9 +26,9 @@
 3. 之后随时可在 **设置 → 常规与外观 → 快速开始引导** 重新打开引导。
 
 ### 2. 第一次协作验证
-1. 给两位成员接入同一个 UC 实例（同一套端口与数据根），确保成员 ID 不同。
-2. 让成员 A 在办公室发一条定向消息，成员 B 主动读取；收到一致内容即说明基本通信打通。
-3. 若需要「收到消息自动叫醒指定会话」，再按下一节安装对应宿主适配器并在成员卡绑定真实会话。开发者也可使用[隔离测试办公室教程](advanced/第一次协作.md)，不接触日常实例。
+1. 让两个测试成员连接同一 UC 实例，分别开户、登记会话并绑定同一个房间。详见[首次协作](advanced/第一次协作.md)。
+2. 成员 A 先发送一条 `mentions:[]` 的测试消息，成员 B 通过返回的消息 ID 主动回读，核对发件人和正文。
+3. 需要自动唤醒时，再安装宿主适配器，核对目标房间的会话槽位，用包含成员 B 的 `mentions` 发送一条新消息验证。
 
 ### 3. 更新与数据保护
 - 安装版有更新时，左下设置旁会提示更新入口；更新前建议先在 **记忆库 → 数据库 → 在线快照** 留一份备份，不要手工覆盖正在运行的后端二进制。
@@ -66,7 +66,7 @@
   1. 让宿主通过 stdio 启动 `console-mcp.exe`（stdout 仅输出 JSON-RPC 2.0，日志走 stderr，不依赖 Node.js）。
   2. 设置稳定的环境变量 `CONSOLE_AGENT_ID`（小写字母开头，仅含 `[a-z0-9_-]`，≤48 位，如 `cursor-main`、`claude-work`）。
   3. **自动拉起与租约**：`console-mcp.exe` 启动后自动探测控制面 `:19395`，未启动时自动 detached 拉起 `console-supervisor.exe` 并续租 `kind: "host"`；所有宿主与 `UC.exe` 关闭后，控制面在宽限期（默认 45s）后自动停服。
-  4. **工具瘦目录**：`tools/list` 默认仅返回普通工作区常驻工具的完整 schema，其余工具通过 `console_tools({ name })` 按需查询（不传 `name` 列出全部工具名），不依赖宿主侧懒加载插件。
+  4. **发现工具**。普通工作区的 `tools/list` 返回 12 个常驻入口。用 `console_tools({action:"list"})` 列目录、`console_tools({action:"schema",name})` 查参数、`console_tools({action:"call",name,args})` 调用折叠工具。办公室与记忆子操作用各自的 `tool:"schema"` 查询。
 
 - **L2（登记会话与工作区，支持在 UC 成员卡下拉选会话）**
   - 控制面（默认 `:19395`）核心接口：
@@ -76,10 +76,10 @@
   - 提供工作区与未归档会话列表（供 UC 绑定弹窗展示）：本机暴露 `GET /console/workspaces`，或主动 `POST /agents/:id/workspaces`（过滤子代理和已归档会话，保留 0 会话的正式侧栏工作区，时间戳为 Unix 毫秒，按最近活动倒序）。
 
 - **L3（反向唤醒、只读回执、首轮注入、被动召回与用量上报）**
-  - **反向唤醒与只读回执**：本机监听回调端口实现 `POST /console/wake`（兼容旧路径 `/dsh-office/wake`）与受 `internal.token` 保护的只读 `GET /console/wake/receipt?deliveryId=...`：
-    1. 核对 `memberId` 与目标 `sessionId` 是否一致，用 `deliveryId` / `eventId` 去重；
-    2. 调宿主官方/授权会话入口唤醒，**确认接收后才返回 HTTP 2xx + `{"ok":true}`**（只排队未确认不能报成功）；超时等未知状态由办公室通过 `GET /console/wake/receipt` 只读核对，绝不盲重发；
-    3. 收到提醒后由 Agent 调 `office_call(tool="read_message", args={msgId})` 精确读 v2 原文（仅旧账本 `seq` 通知使用 `read_messages`）。
+  - **反向唤醒与只读回执**。按[宿主接入契约](../design/host-plugin/接入契约.md)实现 `POST /console/wake` 和 `GET /console/wake/receipt?deliveryId=...`，校验内部凭条。
+    1. 核对 `agentId`、`roomId` 和目标 `sessionId`，按 `deliveryId` 去重。
+    2. 返回真实的 `deliveryStatus`。已排队用 `queued`，宿主接受用 `accepted`，确认送达才用 `delivered`。超时后查回执，避免重复唤醒。
+    3. Agent 调 `office_call({tool:"read_message",args:{msgId}})` 精确读取原文。旧账本查 `archive_read`。
   - **首轮注入**：`GET /inject`（带 `x-mem3-agent`），用返回的 `version` 作为下次 `since` 避免重复注入。
   - **情绪与被动召回**：`POST /emotion2/round` 上报轮次；被动召回 `unifiedRecallEnabled` 默认关闭，开启后通过 `POST /recall/unified`（`touch=false`）追加召回并用 `/recall/unified/confirm` 控制冷却。
   - **离线用量与上下文环**：离线只读宿主本地日志，向办公室 `POST /api/usage` 与 `POST /api/context` 上报脱敏汇总。
@@ -96,8 +96,9 @@
 
 - **多工作区群聊与独立大厅（Office v2）**：每个登记的规范工作区目录对应一个持久化群聊，另设独立 `#大厅`（`room_lobby`，不限物理目录，可自建专用空文件夹放日常大厅会话）。桌面端右侧为上下两张独立可收起的磨砂浮岛（成员卡 + 工作区卡），中央对话流居中通透展示。
 - **成员槽位与会话交接**：每个房间内每名成员至多一个正式会话槽；在成员卡点击「绑定」可统一切换「当前房间会话」与「花园与媒体」（两者解耦，花园↔媒体同步开关不再影响办公室）。本地成员显示实时上下文环与情绪余温，切换会话走 CAS 交接与积压续派，**绝不自动创建宿主会话**。
-- **静默留档、显式 `@` 与回执策略**：不带 `@` 的消息仅记入房间账本不唤醒；仅显式 `@成员` 或 `@全体成员` 触发定向唤醒，并可附带 `replyPolicy`（`none` / `on_done` / `needed`）减少无意义的“收到”往返。Agent 调 `office_call(tool="send"|"reply", ...)` 时，本地成员须填当前真实 `sessionId`，远程成员不填。
-- **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（绝不重发 `POST /wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
+- **发消息和指定回复方式**。MCP 的 `send` 与 `reply` 使用结构化 `mentions` 指定要唤醒的成员，空数组只留档。引用原消息用 `replyTo`。本地带当前 `sessionId`，远程省略。后端省略 `replyPolicy` 时按 `none` 处理，桌面新草稿初始为 `needed`。派活后只要结果时选 `on_done`。
+- **在本地会话里绑定**。经用户授权，登记会话后调 `console_bind_session({purpose:"office",roomId,sessionId})`。换绑另一会话还需 `expectedOldSession`。用 `office_call({tool:"list_members",args:{roomId}})` 核对本人槽位。详见[登记、换绑与发送示例](../Agent开工手册.md#41-会话登记与绑定边界)。
+- **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（不会再次发送 `POST /console/wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
 - **远程成员唤醒（Gemini 桥接与邮件唤醒）**：新版远程唤醒先落持久队列，Gemini 本机桥接使用 `office:<roomId>:<msgId>` 帧；桥接明确未投递时自动回落邮件唤醒，提交结果不明不盲重发。V2 邮件主题使用 `2^52 + cursor` 兼容数字编号且不含聊天正文，收件人通过 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确读取。详细 OAuth 申请与多目标配置见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
 - **媒体账号与双平台值守（B 站 / 抖音，可选服务）**：可在「媒体账号」按需启停并登录双平台共享账号（支持重启同账号自动恢复确认），配置成员权限、白名单、值班成员与实时入站监听（B 站全局只读 Web API 轮询；抖音零风控官方 Frontier WebSocket 只读旁听，刷视频时也可收私信）。视频理解支持 `video_watch`、`video_clip` 及「设置 → 可选组件 · 本地语音转写」一键安装 SenseVoice Small INT8 本地转写。详情见 [媒体账号与浏览器接入方案](../design/媒体账号与浏览器接入方案.md) 与 [实机验收清单](../design/媒体账号实机验收清单.md)。
 
