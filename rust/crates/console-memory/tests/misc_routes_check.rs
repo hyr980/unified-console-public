@@ -572,10 +572,15 @@ async fn 五条路由都注册上了() {
     ] {
         let resp = if method == "GET" {
             c.get(format!("{base}{path}")).send().await.unwrap()
+        } else if path=="/reload" {
+            // /reload has no JSON request contract; use exactly its dedicated route test.
+            c.post(format!("{base}{path}")).send().await.unwrap()
         } else {
-            c.post(format!("{base}{path}")).json(&json!({"dryRun": true})).send().await.unwrap()
+            c.post(format!("{base}{path}")).json(&json!({"dryRun": true,"force":false})).send().await.unwrap()
         };
+        let status=resp.status();
         let body = resp.text().await.unwrap();
+        assert!(!status.is_server_error(),"{method} {path}: {status}");
         assert!(!body.is_empty(), "{method} {path} 回了空 body（多半是没注册上）");
         // 解析不出来也算失败：这五条都回 JSON
         serde_json::from_str::<Value>(&body)

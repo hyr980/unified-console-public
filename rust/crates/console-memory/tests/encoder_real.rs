@@ -20,7 +20,7 @@
 //!
 //! 判据（正反都要）：
 //!   ① 同一个文本编码两次 ⇒ 必须完全一致（确定性）；
-//!   ② 向量长度必须是 512（与库里一致）；
+//!   ② 向量长度必须匹配实际配置模型的 hidden_size；
 //!   ③ 向量必须已 L2 归一化（模长≈1）；
 //!   ④ **语义相近的两句余弦要明显高于无关的两句** ← 这条才是"口径对不对"的实质判据。
 //!
@@ -61,9 +61,7 @@ fn models_root() -> String {
 fn ready() -> bool {
     let models = models_root();
     let repo = repo_root();
-    let ok_model = Path::new(&models)
-        .join("bge-small-zh-v1.5/onnx/model_quantized.onnx")
-        .exists();
+    let ok_model = encoder::model_files(Path::new(&models)).is_ok();
     // 动态库既可能在模型根，也可能在别处（两者查找口径不同，都要认）
     let dylib = encoder::find_onnxruntime_in(Path::new(&repo), Path::new(&models));
     if !ok_model {
@@ -112,8 +110,12 @@ fn 编码器能载入并产出向量() {
         Err(e) => panic!("编码失败：{e}"),
     };
 
-    // ② 长度必须 512（跟库里 2671 条一致）
-    assert_eq!(v.len(), 512, "向量维度不对：{}", v.len());
+    // Compare against independent model metadata, not the encoder's returned length.
+    let path=encoder::model_dir(models).join("config.json");
+    let cfg:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).expect("模型 config.json 缺失")).expect("模型 config.json 无效");
+    let expected=cfg["hidden_size"].as_u64().filter(|&n|n>0).expect("模型 hidden_size 缺失") as usize;
+    assert_eq!(v.len(),expected,"向量维度与实际配置模型不符");
+    assert_eq!(encoder::status(repo,models)["loaded"]["dimension"],expected);
 
     // ③ 必须已 L2 归一化
     let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
