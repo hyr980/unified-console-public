@@ -58,22 +58,35 @@ export function collectAntigravityWorkspaces() {
       }
     } catch { /* 表不存在时忽略 */ }
 
+    // Enumerate workspaces from ALL non-archived rows (no pre-filter LIMIT), so an
+    // older project with only old sessions is not dropped just because 300 newer
+    // sessions exist. Per-workspace session lists stay bounded below for UI sanity.
     const rows = db.prepare(`
       SELECT conversation_id, title, workspace_uris, last_modified_time, last_user_input_time
       FROM conversation_summaries
       WHERE COALESCE(parent_conversation_id, '') = '' AND COALESCE(killed, 0) = 0
       ORDER BY last_modified_time DESC
-      LIMIT 300
     `).all()
 
     const byWs = new Map()
+    // Unified path key: normalize separators to backslash, strip trailing
+    // separators, and lowercase on Windows (case-insensitive filesystem) so
+    // "/a/b/" , "\\a\\b" and "A\\B" land in the SAME workspace group.
+    const wsKey = (p) => String(p || '').trim().replace(/\//g, '\\').replace(/[\\]+$/, '').toLowerCase()
+    const displayPath = (p) => {
+      const raw = String(p || '').trim()
+      if (!raw) return ''
+      const cleaned = raw.replace(/\//g, '\\').replace(/\\+$/, '')
+      return cleaned || raw
+    }
     const ensureGroup = (wsPath, updatedAt = 0) => {
-      const key = wsPath.toLowerCase()
+      const key = wsKey(wsPath)
+      const shown = displayPath(wsPath)
       let group = byWs.get(key)
       if (!group) {
         group = {
-          path: wsPath,
-          name: workspaceName(wsPath),
+          path: shown,
+          name: workspaceName(shown),
           updatedAt: 0,
           sessions: [],
         }
@@ -120,6 +133,9 @@ export function collectAntigravityWorkspaces() {
     const workspaces = [...byWs.values()]
     for (const ws of workspaces) {
       ws.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+      // Bound per-workspace session lists (newest 300) without affecting which
+      // workspaces are enumerated at all.
+      if (ws.sessions.length > 300) ws.sessions = ws.sessions.slice(0, 300)
     }
     workspaces.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
     return workspaces

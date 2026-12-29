@@ -101,7 +101,6 @@ function parseDshSessionFile(filePath, fallbackId) {
 export function collectDshWorkspaces() {
   const dshRoot = path.join(os.homedir(), '.dsh')
   const sessionsRoot = process.env.DSH_SESSIONS_DIR || path.join(dshRoot, 'sessions')
-  if (!fs.existsSync(sessionsRoot)) return []
 
   const archivedIds = new Set()
   const archiveDir = path.join(dshRoot, 'dsh-session-archive')
@@ -163,27 +162,33 @@ export function collectDshWorkspaces() {
     }
   } catch { /* ignore */ }
 
-  for (const wsEnt of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
-    if (!wsEnt.isDirectory()) continue
-    const wsDir = path.join(sessionsRoot, wsEnt.name)
-    let sessionEnts
-    try { sessionEnts = fs.readdirSync(wsDir, { withFileTypes: true }) } catch { continue }
-    for (const sEnt of sessionEnts) {
-      if (!sEnt.isDirectory()) continue
-      if (archivedIds.has(sEnt.name)) continue
-      const zstdFile = path.join(wsDir, sEnt.name, 'session.v4.jsonl.zstd')
-      if (!fs.existsSync(zstdFile)) continue
-      const info = parseDshSessionFile(zstdFile, sEnt.name)
-      if (!info || !info.workspace) continue
-      const group = ensureGroup(info.workspace, '', info.updatedAt)
-      if (!group) continue
-      group.sessions.push({
-        sessionId: info.sessionId,
-        title: info.title,
-        createdAt: info.createdAt,
-        updatedAt: info.updatedAt,
-      })
-    }
+  // A missing sessions directory is normal before the first session is created:
+  // workspace.json still lists zero-session workspaces and must be read regardless.
+  if (fs.existsSync(sessionsRoot)) {
+    try {
+      for (const wsEnt of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+        if (!wsEnt.isDirectory()) continue
+        const wsDir = path.join(sessionsRoot, wsEnt.name)
+        let sessionEnts
+        try { sessionEnts = fs.readdirSync(wsDir, { withFileTypes: true }) } catch { continue }
+        for (const sEnt of sessionEnts) {
+          if (!sEnt.isDirectory()) continue
+          if (archivedIds.has(sEnt.name)) continue
+          const zstdFile = path.join(wsDir, sEnt.name, 'session.v4.jsonl.zstd')
+          if (!fs.existsSync(zstdFile)) continue
+          const info = parseDshSessionFile(zstdFile, sEnt.name)
+          if (!info || !info.workspace) continue
+          const group = ensureGroup(info.workspace, '', info.updatedAt)
+          if (!group) continue
+          group.sessions.push({
+            sessionId: info.sessionId,
+            title: info.title,
+            createdAt: info.createdAt,
+            updatedAt: info.updatedAt,
+          })
+        }
+      }
+    } catch { /* unreadable sessions root: keep workspace.json entries */ }
   }
 
   const workspaces = [...byWs.values()]

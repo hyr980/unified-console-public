@@ -222,8 +222,11 @@ pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
         _ => return Err("不支持的平台".into()),
     };
     let params = args.as_object().ok_or("参数必须是对象")?;
-    let allowed = [key, "seconds", "audioOnly", "page", "cid", "aid", "pageCount"];
-    if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && k == "page")) {
+    // `rawId` is produced by this same function when the input is a bare av id
+    // (`o["rawId"] = "av<digits>"`); `build_script` calls `prepare_clip` a second time
+    // on the already-normalized params, so the whitelist must accept it (validated below).
+    let allowed = [key, "seconds", "audioOnly", "page", "cid", "aid", "pageCount", "rawId"];
+    if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && k == "page") || (platform != "bili" && k == "rawId")) {
         return Err(format!("只接受 {key}、seconds、audioOnly（B 站另有 page）"));
     }
     let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
@@ -232,6 +235,22 @@ pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
         let (bvid, aid, page) = normalize_bili_video(id, page)?;
         let mut o = json!({ "bvid": bvid });
         if let (Some(a), true) = (&aid, id.trim().to_ascii_lowercase().starts_with("av")) { o["rawId"] = json!(format!("av{a}")); }
+        // Preserve a caller-supplied (already normalized) rawId only when it matches the
+        // av<digits> shape AND the aid derived from this bvid; it is a page-url alias,
+        // never an independent target (so a mismatched rawId cannot redirect verification).
+        if o.get("rawId").is_none() {
+            if let Some(v) = args.get("rawId") {
+                let raw = v
+                    .as_str()
+                    .filter(|s| s.starts_with("av") && s.len() <= 18 && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or("rawId 不合法")?;
+                let expected = aid.as_deref().map(|a| format!("av{a}"));
+                if expected.as_deref() != Some(raw) {
+                    return Err("rawId 与作品 ID 不一致".into());
+                }
+                o["rawId"] = v.clone();
+            }
+        }
         if let Some(p) = page { o["page"] = json!(p); }
         o
     } else {
@@ -318,8 +337,9 @@ try {
     const idMatches = pageId === contentId || (bili && rawId && pageId.toLowerCase() === rawId.toLowerCase());
     if (!idMatches)
         return fail('wrong-video','当前作品与请求的作品 ID 不符');
-    // 分集校验：请求带 page（≥2）时，页面 ?p= 必须一致，canonical 若带 p 也须一致；
-    // 请求不带 page 时，页面若是其他分集（?p 非空且非 1）同样视为不一致，避免读错分集。
+    // 分集校验：请求带 page（≥2）时，页面 ?p= 必须一致；
+    // canonical 仅在明确带 p 时才做分集号比较（缺省 p 不假定为首集 p=1），
+    // 其余分集一致性由页面 ?p= 与 cid（初始状态 / 播放器）核验保证。
     if (bili) {
         const reqPage = Number(p.page || 1);
         const urlP = new URLSearchParams(location.search).get('p');
@@ -329,10 +349,15 @@ try {
         const canonical = document.querySelector('link[rel="canonical"]')?.href;
         if (canonical) {
             const cu = new URL(canonical);
+            if (cu.origin !== expectedOrigin || cu.pathname.replace(/\/$/,'') !== '/video/' + contentId)
+                return fail('wrong-video','规范链接与目标作品 ID 不符');
             const cpRaw = cu.searchParams.get('p');
-            const cp = cpRaw === null || cpRaw === '' ? 1 : Number(cpRaw);
-            if (cu.origin !== expectedOrigin || cu.pathname.replace(/\/$/,'') !== '/video/' + contentId || cp !== reqPage)
-                return fail('wrong-video','规范链接与目标作品或分集 ID 不符');
+            // 仅当 canonical 明确带 p 时才比较分集号；未带 p 时不把它当首集 p=1。
+            if (cpRaw !== null && cpRaw !== '') {
+                const cp = Number(cpRaw);
+                if (!Number.isInteger(cp) || cp < 1 || cp !== reqPage)
+                    return fail('wrong-video','规范链接与目标分集 ID 不符（请求 p=' + reqPage + '，规范链接 p=' + cpRaw + '）');
+            }
         }
         // 分集 cid 一致性：页面自带 __INITIAL_STATE__ 时，按请求分集在 pages 中定位 cid，
         // 与当前播放 cid 比对；页面显式带 data-cid（播放器或分集项）时也比对。观察不到就只依赖 ?p=。
@@ -364,15 +389,19 @@ try {
             Math.min(innerHeight,r.bottom) <= Math.max(0,r.top)) return false;
         const keys = bili ? ['data-bvid'] : ['data-item-id','data-aweme-id'];
         const ids = keys.map(k => v.closest('['+k+']')?.getAttribute(k)).filter(Boolean);
-        // B 站分集：页面上播放器若带 data-cid（或分集项带 data-cid），须与请求分集定位后的 cid 一致。
+        // B 站分集 cid 校验：播放器显式带 data-cid 时以它为准，与目标分集 cid 冲突直接拒绝，
+        // 分集列表里的 cid 不能推翻播放器的明确冲突；只有播放器未显式给 cid 时，才用分集项 cid 辅助校验。
         if (bili && p.cid) {
-            const cids = [];
+            const targetCid = String(p.cid);
             const playerCid = v.closest('[data-cid]')?.getAttribute('data-cid');
-            if (playerCid) cids.push(String(playerCid));
-            const pageItems = Array.from(document.querySelectorAll('[data-page][data-cid]'));
-            const cur = pageItems.find(x => Number(x.getAttribute('data-page')) === Number(p.page || 1));
-            if (cur) cids.push(String(cur.getAttribute('data-cid')));
-            if (cids.length && cids.every(id => id !== String(p.cid))) return false;
+            if (playerCid) {
+                if (String(playerCid) !== targetCid) return false;
+            } else {
+                const pageItems = Array.from(document.querySelectorAll('[data-page][data-cid]'));
+                const cur = pageItems.find(x => Number(x.getAttribute('data-page')) === Number(p.page || 1));
+                const itemCid = cur ? cur.getAttribute('data-cid') : '';
+                if (itemCid && String(itemCid) !== targetCid) return false;
+            }
         }
         return (ids.length > 0 || !modal) && ids.every(id => id === contentId);
     });
@@ -541,6 +570,60 @@ mod tests {
         assert!(ok.contains("\"page\":2") && ok.contains("\"cid\":\"275431\""), "{ok}");
         assert!(build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "cid": "x';"})).is_err());
         assert!(build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "page": 2, "cid": "x';"})).is_err());
+    }
+
+    #[test]
+    fn bili_video_clip_av_with_page_roundtrips_through_prepare_and_build_script() {
+        // M5: bare `av` + page=2 through the whole video_clip path:
+        // first prepare_clip produces BV + page + rawId(av...); build_script calls
+        // prepare_clip a second time on that normalized output and must accept rawId.
+        let input = json!({"bvid": "av170001", "page": 2, "seconds": 6});
+        let prepared = prepare_clip("bili", &input).unwrap();
+        assert_eq!(prepared["bvid"], "BV17x411w7KC");
+        assert_eq!(prepared["page"], 2);
+        assert_eq!(prepared["rawId"], "av170001");
+        assert_eq!(prepared["seconds"], 6);
+        assert_eq!(prepared["audioOnly"], false);
+        // Second pass (as build_script does): whitelist must accept rawId from the first pass.
+        let script = build_script("bili", "video_clip", &prepared).expect("re-validating prepared clip params must succeed");
+        assert!(script.contains("\"bvid\":\"BV17x411w7KC\""), "{script}");
+        assert!(script.contains("\"page\":2"), "{script}");
+        assert!(script.contains("\"rawId\":\"av170001\""), "{script}");
+        // With hydrated cid from the service layer, the clip script still round-trips.
+        let hydrated = json!({"bvid": prepared["bvid"].clone(), "page": 2, "rawId": "av170001", "seconds": 6, "audioOnly": false, "cid": "275431", "pageCount": 2});
+        let script2 = build_script("bili", "video_clip", &hydrated).unwrap();
+        assert!(script2.contains("\"cid\":\"275431\""), "{script2}");
+        // Mismatched/hostile rawId is still rejected on the second pass.
+        let forged = json!({"bvid": "BV17x411w7KC", "rawId": "av999999"});
+        assert!(build_script("bili", "video_clip", &forged).is_err(), "rawId for another av must be rejected");
+        let hostile = json!({"bvid": "BV17x411w7KC", "rawId": "av';alert(1)//"});
+        assert!(build_script("bili", "video_clip", &hostile).is_err(), "non av<digits> rawId must be rejected");
+        // Douyin never accepts rawId.
+        assert!(prepare_clip("douyin", &json!({"itemId": "7123456789123456789", "rawId": "av1"})).is_err());
+    }
+
+    #[test]
+    fn bili_select_video_script_rejects_explicit_player_cid_conflict_and_pins_dates_only_when_present() {
+        // M4: static contract of the generated SELECT_VIDEO script:
+        // - explicit player data-cid mismatch is rejected directly (page-list cid cannot override it)
+        // - canonical `p` is only compared when explicitly present (absent p is NOT assumed to be 1)
+        let script = build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "page": 2, "cid": "275431"})).unwrap();
+        assert!(
+            script.contains("if (playerCid) {\n                if (String(playerCid) !== targetCid) return false;"),
+            "player cid conflict must reject directly: {script}"
+        );
+        assert!(
+            !script.contains("cids.every(id => id !== String(p.cid))"),
+            "old every() bypass must be gone"
+        );
+        assert!(
+            script.contains("if (cpRaw !== null && cpRaw !== '')"),
+            "canonical p must only be compared when explicitly present"
+        );
+        assert!(
+            !script.contains("const cp = cpRaw === null || cpRaw === '' ? 1 : Number(cpRaw)"),
+            "canonical missing p must not be coerced to first episode"
+        );
     }
 
     #[test]

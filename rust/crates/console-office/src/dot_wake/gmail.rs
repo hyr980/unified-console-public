@@ -246,21 +246,25 @@ impl GmailSender {
                 let id = &meta.msg_id;
                 let room = sanitize_header_token(&meta.room_id, 64);
                 let from_sid = sanitize_header_token(&meta.from_session, 128);
+                // Legacy/old queue items may lack `replyPolicy`; omit the field rather than
+                // hard-writing a fabricated `needed`. Remote readers must read the message
+                // (readback is authoritative) instead of trusting an inferred policy.
                 let policy = match meta.reply_policy.trim() {
-                    "none" => "none",
-                    "on_done" => "on_done",
-                    "needed" => "needed",
-                    _ => "needed",
+                    "none" => Some("none"),
+                    "on_done" => Some("on_done"),
+                    "needed" => Some("needed"),
+                    _ => None,
                 };
                 let mut extras = Vec::new();
                 if !room.is_empty() {
                     extras.push(format!("roomId={room}"));
                 }
-                extras.push(format!(
-                    "fromSession={}",
-                    if from_sid.is_empty() { "-" } else { &from_sid }
-                ));
-                extras.push(format!("replyPolicy={policy}"));
+                if !from_sid.is_empty() {
+                    extras.push(format!("fromSession={from_sid}"));
+                }
+                if let Some(policy) = policy {
+                    extras.push(format!("replyPolicy={policy}"));
+                }
                 format!(
                     "{body_label} #{seq}. Office v2 message ID: {id}. {}. Read using office_call(tool=read_message, args={{msgId: {id}}}).\r\n",
                     extras.join(" ")
@@ -601,6 +605,77 @@ mod tests {
             sender.send(4).await,
             Err("gmail-http-403:insufficientPermissions".into())
         );
+        server.abort();
+    }
+
+    /// S3: an old/legacy queue entry without `replyPolicy` must NOT be stamped with a
+    /// fabricated `needed` in the v2 wake mail. Readback is authoritative; the field is
+    /// simply omitted (and `fromSession` omitted when unknown too).
+    #[tokio::test]
+    async fn v2_mail_omits_missing_reply_policy_instead_of_forcing_needed() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap = captured.clone();
+        let router = Router::new()
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token":"fake","expires_in":3600})) }),
+            )
+            .route(
+                "/send",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap.clone();
+                    async move {
+                        let decoded = String::from_utf8(
+                            URL_SAFE_NO_PAD.decode(body["raw"].as_str().unwrap()).unwrap(),
+                        )
+                        .unwrap();
+                        cap.lock().unwrap().push(decoded);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut sender = GmailSender::with_endpoints(
+            GmailConfig::parse(&cfg(), |_| None).unwrap(),
+            &format!("{base}/token"),
+            &format!("{base}/send"),
+        )
+        .unwrap();
+        sender.client = Client::builder().no_proxy().build().unwrap();
+        let msg_id = crate::ulid::new_msg_id();
+        let wake_id = crate::dot_wake::v2_wake_seq(77).unwrap();
+        let meta = V2MailMeta {
+            msg_id: msg_id.clone(),
+            room_id: "room_legacy_missing_fields".into(),
+            from_session: String::new(),
+            reply_policy: String::new(),
+        };
+        assert_eq!(
+            sender.send_for_v2(wake_id, "[Gemini Office Wake]", "gemini", Some(&meta)).await,
+            Ok(())
+        );
+        let decoded = captured.lock().unwrap()[0].clone();
+        assert!(decoded.contains(&format!("Subject: [Gemini Office Wake] #{wake_id}\r\n")));
+        assert!(decoded.contains(&format!("Office v2 message ID: {msg_id}")));
+        assert!(decoded.contains("roomId=room_legacy_missing_fields"), "{decoded}");
+        assert!(!decoded.contains("replyPolicy="), "must not fabricate replyPolicy: {decoded}");
+        assert!(!decoded.contains("fromSession="), "must not fabricate fromSession: {decoded}");
+        assert!(!decoded.contains("needed"), "must not force needed: {decoded}");
+        // Explicit policy still carried through when present.
+        let meta2 = V2MailMeta {
+            reply_policy: "on_done".into(),
+            from_session: "remote:gemini".into(),
+            ..meta
+        };
+        assert_eq!(
+            sender.send_for_v2(wake_id, "[Gemini Office Wake]", "gemini", Some(&meta2)).await,
+            Ok(())
+        );
+        let decoded2 = captured.lock().unwrap()[1].clone();
+        assert!(decoded2.contains("replyPolicy=on_done"), "{decoded2}");
+        assert!(decoded2.contains("fromSession=remote:gemini"), "{decoded2}");
         server.abort();
     }
 }

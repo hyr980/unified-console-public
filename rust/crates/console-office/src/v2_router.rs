@@ -385,6 +385,24 @@ impl From<StoreError> for V2ApiError {
                 false,
                 None,
             ),
+            StoreError::RequestIdConflict {
+                request_id,
+                existing_msg_id,
+                existing_room_id,
+            } => Self::new(
+                "OFFICE_REQUEST_ID_CONFLICT",
+                409,
+                Some("requestId"),
+                format!(
+                    "request_id `{request_id}` already belongs to message {existing_msg_id} in room {existing_room_id} with different room/content"
+                ),
+                false,
+                Some(json!({
+                    "requestId": request_id,
+                    "existingMsgId": existing_msg_id,
+                    "existingRoomId": existing_room_id,
+                })),
+            ),
             other => Self::new(
                 "OFFICE_STORE_ERROR",
                 500,

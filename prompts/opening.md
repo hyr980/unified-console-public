@@ -3,7 +3,7 @@
 **直接干活优先**：{user} 已给明确任务就直接开始，**不要**开场机械连跑 status/whoami/查记忆/读办公室/翻手册；仅在真正需要或报错异常时按需调用（互不依赖的只读调用合并并行）。会话 ID 直接用上下文里注入的 `[Unified Console] 当前会话 ID=...`，禁抄旧绑定。
 
 1. **按需接续**：仅在需接续旧活或用户要求时，用 `memory_call({tool:"pool_search",args:{workspace}})` 与 `memory_call({tool:"memory_list",args:{domain:"handover",mine:true,workspace:"<绝对路径>",limit:5}})` + `memory_get({domain:"handover",id})` 查本人最新有效交接（核对署名、跳过【作废】并跟读替代，勿用他人交接顶替）。
-2. **办公室 v2**：按工作区房间与单成员槽运作（`list_rooms({})` 定位，缺省 `room_lobby`），槽位由用户在 UC 成员卡绑定/交接，绝不自动建会话；`console_bind_session` 仅用于 `garden`/`media`。
+2. **办公室 v2**：按工作区房间与单成员槽运作（`list_rooms({})` 定位，缺省 `room_lobby`），槽位由用户在 UC 成员卡绑定/交接，绝不自动建会话；**Office v2 约定**：`console_bind_session` 仅用于 `garden`/`media`（需兼容旧全局绑定的遗留模式除外），办公室换绑走房间成员槽的 begin/finish 交接，不改其他两端绑定。
    - 读：收到 `msgId` 用 `office_call({tool:"read_message",args:{msgId}})` 精确读（远程邮件 `wakeId` 用 `read_wake`）；按需查近况用 `list_messages({roomId,limit:10})`；仅旧 `seq` 通知用 `read_messages`。
    - 发：`office_call({tool:"send",args:{roomId,sessionId,body,mentions,replyTo?,replyPolicy?}})`；本地必填当前 `sessionId`（远程不填），无 `mentions` 仅留档不唤醒，按需设 `replyPolicy:"none"|"on_done"|"needed"` 避免无意义回“收到”。外部通知只查获授权信息，发送须已启用回复且用途、对象均获授权。
 3. **Git 与折叠工具**：Git 写操作（`commit`/`branch_*`/`worktree_*`/`merge*`/`push`）统一走常驻 `git_call`（参数见 `git_ops`）留本地署名。低频/扩展工具已折叠，按需走 `console_tools({action:"list"|"schema"|"call",...})`。

@@ -1,6 +1,6 @@
 # 远程成员邮件唤醒：怎么配
 
-**一句话：控制台发现办公室里有发给某个远程成员的消息，就往那个成员登记的收件邮箱寄一封只带序号的“门铃”邮件；远程成员连着自己的 Gmail，按发件人和主题过滤监听到信，再凭序号回读办公室正文。**
+**一句话：控制台发现办公室里有发给某个远程成员的消息，就往那个成员登记的收件邮箱寄一封只带序号与投递元数据的“门铃”邮件；远程成员连着自己的 Gmail，按发件人和主题过滤监听到信，再凭序号/消息 ID 回读办公室正文。**
 
 远程成员（如云端的 Dot、Gemini）不在本机宿主里运行，不能按本机宿主的方式绑定会话。这套机制只负责“叫醒”，邮件里不含聊天正文。
 
@@ -8,9 +8,9 @@
 办公室消息（to 含 dot / gemini / @all）
   → console-office 按目标入队 office/dot-wake-queue.json
   → 后台发信器用发件 Gmail 的 OAuth 凭据寄信
-  → 主题 [<前缀>] #<seq>，正文只有序号
+  → 主题 [<前缀>] #<seq>，正文只有序号，并附 v2 元数据（消息 ULID、roomId、fromSession、replyPolicy）
   → 远程成员连自己的 Gmail，按发件地址 + 主题过滤监听
-  → 命中即唤醒，凭序号回读办公室正文
+  → 命中即唤醒，凭消息 ID/序号回读办公室正文
 ```
 
 Rust 办公室已内置 [Gmail 发信器](../../../rust/crates/console-office/src/dot_wake/gmail.rs)，默认关闭，不需要另跑 Node。
@@ -104,7 +104,7 @@ Rust 办公室已内置 [Gmail 发信器](../../../rust/crates/console-office/sr
 
 | 场景 | 主题 | 正文与回读方式 |
 | --- | --- | --- |
-| **Office v2 远程唤醒** | `[前缀] #<wakeId>`（`2^52 + cursor` 数字兼容旧过滤器） | 附消息 ULID（`msg_...`）；收件人凭 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确核验读取，不混用旧账本 `seq`。 |
+| **Office v2 远程唤醒** | `[前缀] #<wakeId>`（`2^52 + cursor` 数字兼容旧过滤器） | 附消息 ULID（`msg_...`）及 v2 元数据 `roomId=<roomId>`、`fromSession=<发送会话>`、`replyPolicy=<none\|on_done\|needed>`；收件人凭 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确核验读取，不混用旧账本 `seq`。旧队列条目缺 `replyPolicy`/`fromSession` 时这两个字段省略不写，以实际回读消息为准，不凭空补 `needed`。 |
 | **旧版账本兼容** | `[Dot Office Wake] #<seq>` / `[前缀] #<seq>` | `Dot office wake signal #<seq>. Read details from unified console office.`（自定义前缀用中性措辞），凭旧 `read_messages` 读取。 |
 
 ## 6. 开关、热生效与验收入口

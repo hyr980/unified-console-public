@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import {
   archiveOfficeV2Room,
+  bindOfficeV2RoomMember,
   fetchAgentWorkspaces,
   fetchBindingsState,
   fetchOfficeV2ArchiveMessages,
@@ -835,11 +836,16 @@ export function OfficePage({
   }, [expandedAgent, inspectorMode, inspectorOpen]);
 
   // ── API Loaders ───────────────────────────────────────────────────────────
+  // M7: directory refresh requests are guarded by a monotonically increasing
+  // sequence so an older (slower) response can never overwrite a newer room list.
+  const directorySeqRef = useRef(0);
   const loadDirectory = useCallback(async () => {
+    const seq = ++directorySeqRef.current;
     const [wsRes, roomRes] = await Promise.all([
       fetchOfficeV2Workspaces(),
       fetchOfficeV2Rooms(false),
     ]);
+    if (seq !== directorySeqRef.current) return; // stale response: a newer refresh already ran
     if (wsRes.ok && wsRes.data?.ok) {
       setWorkspaces(wsRes.data.workspaces ?? []);
     }
@@ -1309,7 +1315,10 @@ export function OfficePage({
       return;
     }
     onNotify(`已归档 ${normalizeRoomName(room.name)}`);
-    if (activeRoomId === room.id) {
+    // M7: only fall back to the lobby when the *currently active* room (at response
+    // time, not request time) is the archived one. If the user switched to room B
+    // while archiving A was in flight, B must stay selected and localStorage untouched.
+    if (activeRoomIdRef.current === room.id) {
       setActiveRoomId(lobbyRoom.id);
     }
     await loadDirectory();
@@ -1356,54 +1365,43 @@ export function OfficePage({
   // ── Session Handover CAS Actions ──────────────────────────────────────────
   const handleHandoverSelect = async (slot: SlotRow, newSessionId: string) => {
     if (!newSessionId || bindingSessionId || slot.kind !== 'local') return;
-    const expectedOldSession = slot.activeSessionId ?? '';
+    // M6: never act on a stale slot snapshot. Require the active room's member
+    // list to have finished loading, and re-read the latest slot from the server
+    // right before submitting so the CAS guard and "already in room" decision are
+    // based on current state (a muted existing member must keep its wake_mode).
+    const roomId = activeRoom.id;
+    if (membersLoadedRoom !== roomId) {
+      onNotify('成员列表尚未加载完成，请稍后重试');
+      return;
+    }
     setBindingSessionId(newSessionId);
     try {
-      if (!slot.roomMember) {
-        const joinRes = await upsertOfficeV2RoomMember(activeRoom.id, {
-          agent_id: slot.agentId,
-          kind: slot.kind,
-          wake_mode: 'auto',
-        });
-        if (!joinRes.ok || !joinRes.data?.ok) {
-          onNotify(joinRes.error || '无法加入当前群聊');
-          return;
-        }
+      const latestRes = await fetchOfficeV2RoomMembers(roomId);
+      if (roomId !== activeRoomIdRef.current) return; // user switched room while loading
+      const latestMembers = latestRes.ok && latestRes.data?.ok ? (latestRes.data.members ?? []) : null;
+      if (latestMembers) {
+        setRoomMembers(latestMembers);
+        setMembersLoadedRoom(roomId);
       }
-      const beginRes = await officeV2RoomHandover(activeRoom.id, {
-        action: 'begin',
-        agent_id: slot.agentId,
+      const latest = latestMembers?.find((m) => m.agent_id === slot.agentId) ?? null;
+      const expectedOldSession = latest ? (latest.active_session_id || '') : '';
+      // Atomic server operation: join-if-absent + CAS bind. Existing members keep
+      // their kind/wake_mode; a failed first join/bind leaves no member row behind.
+      const bindRes = await bindOfficeV2RoomMember(roomId, slot.agentId, {
+        kind: slot.kind,
+        wake_mode: 'auto',
         expected_old_session: expectedOldSession,
-      });
-      if (!beginRes.ok || !beginRes.data?.ok || !beginRes.data.token) {
-        onNotify(beginRes.error || '无法启动会话交接');
-        return;
-      }
-      const token = beginRes.data.token;
-      const finishRes = await officeV2RoomHandover(activeRoom.id, {
-        action: 'finish',
-        agent_id: slot.agentId,
-        expected_old_session: expectedOldSession,
-        token,
         new_session_id: newSessionId,
       });
-      if (!finishRes.ok || !finishRes.data?.ok) {
-        const cancelRes = await officeV2RoomHandover(activeRoom.id, {
-          action: 'cancel',
-          agent_id: slot.agentId,
-          expected_old_session: expectedOldSession,
-          token,
-        });
-        if (cancelRes.ok && cancelRes.data?.ok) {
-          onNotify('交接失败，已恢复原会话');
-        } else {
-          onNotify('交接中断，请恢复会话');
-        }
+      if (!bindRes.ok || !bindRes.data?.ok) {
+        onNotify(bindRes.error || '绑定失败，已保留原设置');
+        // Conflict/race: refresh the real slot state so the UI does not keep a stale snapshot.
+        if (roomId === activeRoomIdRef.current) await loadRoomContent(roomId, { silent: true });
         return;
       }
       onNotify(`已切换 ${slot.name} 的会话`);
       closePicker();
-      await loadRoomContent(activeRoom.id, { silent: true });
+      if (roomId === activeRoomIdRef.current) await loadRoomContent(roomId, { silent: true });
     } finally {
       setBindingSessionId(null);
     }
@@ -2706,7 +2704,16 @@ export function OfficePage({
                               <button
                                 type="button"
                                 className="ghost-btn"
-                                disabled={slotHandoverBusy || slot.handoverInProgress}
+                                disabled={
+                                  slotHandoverBusy ||
+                                  slot.handoverInProgress ||
+                                  membersLoadedRoom !== activeRoom.id
+                                }
+                                title={
+                                  membersLoadedRoom !== activeRoom.id
+                                    ? '成员列表尚未加载完成'
+                                    : undefined
+                                }
                                 onClick={() =>
                                   openSlotPicker(
                                     slot,
@@ -3231,7 +3238,15 @@ export function OfficePage({
       )}
 
       {/* Session Handover / Garden↔Media Sync Picker Modal (NO office sync block!) */}
-      {pickerPresence.present && pickerPresence.value && (
+      {pickerPresence.present && pickerPresence.value && (() => {
+        // M6: the open picker must not trust the snapshot captured when it opened.
+        // Prefer the live slot for this agent from the latest loaded room members.
+        const slotForPicker = slotById.get(pickerPresence.value.agentId);
+        const pickerLive = slotForPicker ?? pickerPresence.value;
+        const pickerMembersReady =
+          pickerMode !== 'handover' ||
+          (membersLoadedRoom === activeRoom.id && slotById.has(pickerPresence.value.agentId));
+        return (
         <div
           className="backdrop-in"
           data-closing={pickerPresence.closing || undefined}
@@ -3271,7 +3286,7 @@ export function OfficePage({
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                 <span style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  {pickerPresence.value.name} · {pickerMode === 'handover' ? '选择会话' : '花园与媒体'}
+                  {pickerLive.name} · {pickerMode === 'handover' ? '选择会话' : '花园与媒体'}
                 </span>
                 {bindSource && (
                   <span
@@ -3292,7 +3307,7 @@ export function OfficePage({
                   type="button"
                   className="icon-btn"
                   title="刷新"
-                  onClick={() => void loadMemberWorkspaces(pickerPresence.value!.agentId, pickerPresence.value!.activeSessionId)}
+                  onClick={() => void loadMemberWorkspaces(pickerLive.agentId, pickerLive.activeSessionId)}
                 >
                   <RefreshCw size={13} className={bindLoading ? 'uc-spin' : undefined} />
                 </button>
@@ -3305,7 +3320,7 @@ export function OfficePage({
             <div className="hairline" />
 
             {/* Mode Switcher inside Binding Modal (Current Room Session vs Garden↔Media Sync) */}
-            {pickerPresence.value.kind === 'local' && (
+            {pickerLive.kind === 'local' && (
               <div className="office-btn-grid-2">
                 <button
                   type="button"
@@ -3331,7 +3346,7 @@ export function OfficePage({
                   }
                   onClick={() => {
                     setPickerMode('ext_sync');
-                    void loadExtBindings(pickerPresence.value!.agentId);
+                    void loadExtBindings(pickerLive.agentId);
                   }}
                 >
                   花园与媒体
@@ -3355,7 +3370,7 @@ export function OfficePage({
                     data-checked={gardenMediaSync}
                     disabled={syncBusy}
                     onClick={async () => {
-                      const id = pickerPresence.value!.agentId;
+                      const id = pickerLive.agentId;
                       const next = !gardenMediaSync;
                       setSyncBusy(true);
                       const r = await setWakeSync(id, next);
@@ -3489,7 +3504,7 @@ export function OfficePage({
                             const activePurpose: NonOfficePurpose = gardenMediaSync ? 'garden' : extPurpose;
                             const isBound =
                               pickerMode === 'handover'
-                                ? pickerPresence.value!.activeSessionId === s.sessionId
+                                ? pickerLive.activeSessionId === s.sessionId
                                 : extBindings[activePurpose] === s.sessionId;
                             const isBusy = bindingSessionId === s.sessionId;
                             return (
@@ -3497,15 +3512,26 @@ export function OfficePage({
                                 type="button"
                                 key={s.sessionId}
                                 className="composer-chip"
-                                disabled={Boolean(bindingSessionId) || (pickerMode === 'handover' && isBound)}
+                                disabled={
+                                  Boolean(bindingSessionId) ||
+                                  (pickerMode === 'handover' && (isBound || !pickerMembersReady))
+                                }
+                                title={
+                                  pickerMode === 'handover' && !pickerMembersReady
+                                    ? '当前房间成员尚未加载完成'
+                                    : undefined
+                                }
                                 onClick={async () => {
                                   if (pickerMode === 'handover') {
-                                    await handleHandoverSelect(pickerPresence.value!, s.sessionId);
+                                    // Submit the LIVE slot (latest loaded members), not the
+                                    // snapshot captured when the picker opened.
+                                    if (!pickerMembersReady) return;
+                                    await handleHandoverSelect(pickerLive, s.sessionId);
                                     return;
                                   }
                                   setBindingSessionId(s.sessionId);
                                   const ok = await onBindSession(
-                                    pickerPresence.value!.agentId,
+                                    pickerLive.agentId,
                                     s.sessionId,
                                     ws.path,
                                     activePurpose,
@@ -3670,7 +3696,8 @@ export function OfficePage({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

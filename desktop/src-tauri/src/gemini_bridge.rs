@@ -279,8 +279,7 @@ fn deliver(app:&AppHandle,root:&Path,j:&Job)->Outcome{
     }
     Outcome::Uncertain
 }
-pub fn start(app:AppHandle,root:PathBuf){
-    // Bind before publishing the descriptor. No HTTP/CORS surface or public port.
+pub fn start(app:AppHandle,root:PathBuf){    // Bind before publishing the descriptor. No HTTP/CORS surface or public port.
     let Ok(listener)=TcpListener::bind(("127.0.0.1",0)) else{return};
     let Ok(port)=listener.local_addr().map(|a|a.port()) else{return};
     let mut random=[0u8;32]; if getrandom::fill(&mut random).is_err(){return;}
@@ -293,22 +292,46 @@ pub fn start(app:AppHandle,root:PathBuf){
     let (qa,aa,ra)=(q.clone(),app.clone(),root.clone());
     let active_conns=Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _=std::thread::Builder::new().name("uc-gemini-bridge-ipc".into()).spawn(move||{
+        // RAII connection slot: the permit increments `active_conns` and its Drop
+        // decrements exactly once, so a failed spawn, an early panic, or any return
+        // path can never leak the IPC quota.
+        struct ActiveConnPermit(Arc<std::sync::atomic::AtomicUsize>);
+        impl ActiveConnPermit {
+            fn try_acquire(counter: &Arc<std::sync::atomic::AtomicUsize>, limit: usize) -> Option<Self> {
+                use std::sync::atomic::Ordering;
+                // Reserve a slot atomically so concurrent accepts cannot overshoot the cap.
+                let mut cur = counter.load(Ordering::Relaxed);
+                loop {
+                    if cur >= limit { return None; }
+                    match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+                        Ok(_) => return Some(Self(counter.clone())),
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+        impl Drop for ActiveConnPermit {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         for conn in listener.incoming(){
             let Ok(mut socket)=conn else{continue};
-            if active_conns.load(std::sync::atomic::Ordering::Relaxed)>=MAX_IPC_CONNS {
+            let Some(permit)=ActiveConnPermit::try_acquire(&active_conns,MAX_IPC_CONNS) else {
                 let _=wire::write_frame(&mut socket,&Outcome::Busy);
                 continue;
-            }
-            active_conns.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-            let (qa,aa,ra,tk,cc)=(qa.clone(),aa.clone(),ra.clone(),token.clone(),active_conns.clone());
+            };
+            let (qa,aa,ra,tk)=(qa.clone(),aa.clone(),ra.clone(),token.clone());
             let _=std::thread::Builder::new().name("uc-gemini-bridge-conn".into()).spawn(move||{
+                // Moving `permit` into the closure makes the spawned thread own the slot;
+                // if spawn fails the closure is dropped here and the permit is released.
+                let _permit=permit;
                 let _=socket.set_read_timeout(Some(Duration::from_secs(2)));
                 let _=socket.set_write_timeout(Some(Duration::from_secs(2)));
                 if let Ok(req)=wire::read_frame::<Request>(&mut socket){
                     let result=match qa.lock(){Ok(mut q)=>accept(&mut q,&aa,&ra,&tk,req),Err(_)=>Outcome::Unavailable};
                     let _=wire::write_frame(&mut socket,&result);
                 }
-                cc.fetch_sub(1,std::sync::atomic::Ordering::Relaxed);
             });
         }
     });

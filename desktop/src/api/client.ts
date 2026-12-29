@@ -72,6 +72,8 @@ import type {
   OfficeV2MessageResponse,
   OfficeV2MessagesPageQuery,
   OfficeV2MessagesPageResponse,
+  OfficeV2MemberKind,
+  OfficeV2WakeMode,
   OfficeV2RegisterWorkspaceRequest,
   OfficeV2RegisterWorkspaceResponse,
   OfficeV2RoomMembersResponse,
@@ -4991,6 +4993,32 @@ export async function upsertOfficeV2RoomMember(
   return requestBackend<OfficeV2MemberResponse>(
     'office',
     `/api/v2/rooms/${encodeURIComponent(roomId)}/members`,
+    {
+      method: 'POST',
+      body: payload,
+      withInternalToken: true,
+    },
+  );
+}
+
+/**
+ * 原子“首次入房 + CAS 绑定会话”（路由：`POST /api/v2/rooms/:id/members/:agent_id/bind`）。
+ * 新成员入房与绑定要么一起成功、要么都不发生（失败不留成员记录）；
+ * 已存在成员保留原 `kind`/`wake_mode`（静音仍是静音），只在 CAS 守卫匹配时更换会话。
+ */
+export async function bindOfficeV2RoomMember(
+  roomId: string,
+  agentId: string,
+  payload: {
+    kind: OfficeV2MemberKind;
+    wake_mode?: OfficeV2WakeMode;
+    expected_old_session?: string;
+    new_session_id: string;
+  },
+): Promise<ProxyResponse<OfficeV2MemberResponse>> {
+  return requestBackend<OfficeV2MemberResponse>(
+    'office',
+    `/api/v2/rooms/${encodeURIComponent(roomId)}/members/${encodeURIComponent(agentId)}/bind`,
     {
       method: 'POST',
       body: payload,

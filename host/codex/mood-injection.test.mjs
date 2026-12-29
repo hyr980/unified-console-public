@@ -68,7 +68,7 @@ test('Codex hook emits per session on change, clears once, retries after transpo
   }
   // ⚠️ 2026-12-23：UserPromptSubmit 现在总会带一行当前会话 ID 提示（session 参数用），
   //    所以原先「没变化就返回空串」的断言改为「没变化时只剩提示」。
-  const hintOf = (session) => `[Unified Console] 当前会话 ID=${session}；调 memory_search / memory_get 时把 session 参数填成这个 ID。`
+  const hintOf = (session) => `[Unified Console] 当前会话 ID=${session}；调 memory_search / memory_get 时把 session 填成这个 ID，调 office_call(send|reply) 时把 sessionId 填成这个 ID。`
   const withHint = (session, text) => [text, hintOf(session)].filter(Boolean).join('\n\n')
   assert.equal(await invoke(), withHint('s1', prefix + 'A'))
   ctx.set(agedA)

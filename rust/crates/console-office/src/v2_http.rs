@@ -44,6 +44,26 @@ const DEFAULT_DISPATCH_LIMIT: usize = 32;
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const SSE_TICKET_TTL_SECS: u64 = 60;
 const ERR_SESSION_UNREGISTERED: &str = "OFFICE_SESSION_UNREGISTERED";
+/// Cooldown starts when a background read-only recheck *finishes*; in-flight
+/// de-duplication handles anything slower than this (up to the request timeout).
+const RECHECK_COOLDOWN_SECS: u64 = 3;
+/// Upper bound on concurrent background delivery rechecks across all requests.
+const MAX_CONCURRENT_BACKGROUND_RECHECKS: usize = 8;
+
+/// RAII guard for a background recheck slot: releases the concurrency permit and
+/// switches the per-delivery slot from `in_flight` to cooldown when dropped (even on
+/// cancellation/panic).
+struct RecheckPermit {
+    app: V2AppState,
+    delivery_id: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for RecheckPermit {
+    fn drop(&mut self) {
+        self.app.finish_recheck_slot(&self.delivery_id);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. SSE Event types & Application State
@@ -356,7 +376,16 @@ pub struct V2AppState {
     pub workspace_resolver: Option<Arc<dyn TrustedWorkspaceResolver>>,
     pub kind_resolver: Option<Arc<dyn RuntimeKindResolver>>,
     sse_tickets: Arc<Mutex<HashMap<String, Instant>>>,
-    recheck_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Per-deliveryId in-flight guard for background read-only rechecks plus the
+    /// cooldown start time (set when a recheck *finishes*, not when it starts).
+    recheck_inflight: Arc<Mutex<HashMap<String, RecheckSlot>>>,
+    recheck_concurrency: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecheckSlot {
+    in_flight: bool,
+    cooldown_until: Option<Instant>,
 }
 
 impl V2AppState {
@@ -381,21 +410,54 @@ impl V2AppState {
             workspace_resolver: None,
             kind_resolver: None,
             sse_tickets: Arc::new(Mutex::new(HashMap::new())),
-            recheck_cooldown: Arc::new(Mutex::new(HashMap::new())),
+            recheck_inflight: Arc::new(Mutex::new(HashMap::new())),
+            recheck_concurrency: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BACKGROUND_RECHECKS)),
         }
     }
 
-    fn claim_recheck_slot(&self, delivery_id: &str) -> bool {
+    /// Try to reserve a background recheck slot for `delivery_id`.
+    ///
+    /// A recheck can take up to the default request timeout (8s), much longer than the
+    /// old 3s cooldown, so the guard is per-delivery **in-flight** plus a cooldown that
+    /// only starts after the recheck finishes. Bounded total concurrency prevents slow
+    /// hosts from piling up tasks. Returns `None` when busy/cooling or at capacity.
+    fn try_acquire_recheck_slot(&self, delivery_id: &str) -> Option<RecheckPermit> {
         let now = Instant::now();
-        if let Ok(mut map) = self.recheck_cooldown.lock() {
-            map.retain(|_, exp| *exp > now);
-            if map.get(delivery_id).is_some_and(|exp| *exp > now) {
-                return false;
-            }
-            map.insert(delivery_id.to_string(), now + Duration::from_secs(3));
-            return true;
+        let mut map = self.recheck_inflight.lock().ok()?;
+        map.retain(|_, slot| {
+            slot.in_flight || slot.cooldown_until.is_some_and(|until| until > now)
+        });
+        if map
+            .get(delivery_id)
+            .is_some_and(|slot| slot.in_flight || slot.cooldown_until.is_some_and(|until| until > now))
+        {
+            return None;
         }
-        false
+        let permit = self.recheck_concurrency.clone().try_acquire_owned().ok()?;
+        map.insert(
+            delivery_id.to_string(),
+            RecheckSlot {
+                in_flight: true,
+                cooldown_until: None,
+            },
+        );
+        Some(RecheckPermit {
+            app: self.clone(),
+            delivery_id: delivery_id.to_string(),
+            _permit: permit,
+        })
+    }
+
+    fn finish_recheck_slot(&self, delivery_id: &str) {
+        if let Ok(mut map) = self.recheck_inflight.lock() {
+            map.insert(
+                delivery_id.to_string(),
+                RecheckSlot {
+                    in_flight: false,
+                    cooldown_until: Some(Instant::now() + Duration::from_secs(RECHECK_COOLDOWN_SECS)),
+                },
+            );
+        }
     }
 
     pub fn issue_sse_ticket(&self) -> String {
@@ -653,6 +715,10 @@ pub fn build_v2_router(state: V2AppState) -> Router {
             "/api/v2/rooms/:id/members/:agent_id",
             axum::routing::delete(remove_room_member),
         )
+        .route(
+            "/api/v2/rooms/:id/members/:agent_id/bind",
+            post(bind_room_member),
+        )
         .route("/api/v2/rooms/:id/handover", post(room_handover))
         .route(
             "/api/v2/rooms/:id/messages",
@@ -690,9 +756,21 @@ fn store_error_response(err: StoreError) -> Response {
 fn spawn_dispatch(state: &V2AppState, room_id: String, worker_id: &'static str) {
     let dispatcher = state.dispatcher.clone();
     tokio::spawn(async move {
-        let _ = dispatcher
-            .dispatch_pending(Some(&room_id), worker_id, DEFAULT_DISPATCH_LIMIT)
-            .await;
+        // Bounded multi-batch drain: claim/dispatch DEFAULT_DISPATCH_LIMIT per batch and
+        // continue while the previous batch filled the limit, so backlog beyond 32 is
+        // delivered automatically without waiting for another trigger.
+        const MAX_BATCHES: usize = 64;
+        for _ in 0..MAX_BATCHES {
+            let Ok(report) = dispatcher
+                .dispatch_pending(Some(&room_id), worker_id, DEFAULT_DISPATCH_LIMIT)
+                .await
+            else {
+                break;
+            };
+            if report.claimed < DEFAULT_DISPATCH_LIMIT {
+                break;
+            }
+        }
     });
 }
 
@@ -903,6 +981,92 @@ async fn remove_room_member(
 }
 
 #[derive(Debug, Deserialize)]
+struct BindMemberBody {
+    kind: MemberKind,
+    #[serde(default = "default_wake_mode", alias = "wakeMode")]
+    wake_mode: WakeMode,
+    /// Current slot session the UI observed when it opened the picker (CAS guard).
+    #[serde(default, alias = "expectedOldSession", alias = "old_session_id", alias = "oldSessionId")]
+    expected_old_session: Option<String>,
+    #[serde(alias = "newSessionId")]
+    new_session_id: String,
+}
+
+/// Atomic "first join + CAS bind": for an absent member the join and the session
+/// bind succeed or fail together (no orphan member row); for an existing member
+/// its `kind` / `wake_mode` are preserved (e.g. muted stays muted) and only the
+/// session endpoint changes when the CAS guard matches.
+async fn bind_room_member(
+    State(st): State<V2AppState>,
+    AxumPath((room_id, agent_id)): AxumPath<(String, String)>,
+    Json(body): Json<BindMemberBody>,
+) -> Response {
+    if let Err(err) = validate_id_or_lobby("room_id", &room_id, "room") {
+        return api_error_response(err);
+    }
+    let room = match st.store.get_room(&room_id) {
+        Ok(Some(room)) if room.archived => {
+            return api_error_response(V2ApiError::archive_read_only("bind_room_member"));
+        }
+        Ok(Some(room)) => room,
+        Ok(None) => return api_error_response(V2ApiError::room_not_found(&room_id)),
+        Err(e) => return store_error_response(e),
+    };
+    let agent_id = agent_id.trim();
+    if agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "OFFICE_INVALID_ID_FORMAT",
+                "field": "agent_id",
+                "message": "agent_id cannot be empty",
+            })),
+        )
+            .into_response();
+    }
+    let new_session = body.new_session_id.trim();
+    if new_session.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "code": "OFFICE_INVALID_ID_FORMAT",
+                "field": "new_session_id",
+                "message": "new_session_id is required",
+            })),
+        )
+            .into_response();
+    }
+    let expected_old = body.expected_old_session.as_deref().map(str::trim).unwrap_or("");
+    // Same workspace/ownership validation as handover finish.
+    if let Some(resolver) = st.workspace_resolver.as_ref() {
+        if let Err(err) = resolver.validate_handover_target(agent_id, new_session, &room.workspace_id) {
+            return api_error_response(err);
+        }
+    }
+    match st.store.bind_local_session_atomic(
+        &room_id,
+        agent_id,
+        body.kind,
+        body.wake_mode,
+        expected_old,
+        new_session,
+    ) {
+        Ok(member) => {
+            st.publish(V2Event::from_member(&member));
+            spawn_dispatch(&st, room_id.clone(), "v2_member_bind");
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "roomId": room_id, "member": member })),
+            )
+                .into_response()
+        }
+        Err(e) => store_error_response(e),
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct HandoverBody {
     action: String,
     #[serde(alias = "agentId")]
@@ -1069,6 +1233,9 @@ async fn room_handover(
             {
                 Ok(member) => {
                     st.publish(V2Event::from_member(&member));
+                    // The store restored parked local deliveries to the still-active
+                    // original session in the same transaction; resume dispatch now.
+                    spawn_dispatch(&st, room_id.clone(), "v2_handover_cancel");
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -1090,6 +1257,9 @@ async fn room_handover(
             {
                 Ok(Some(member)) => {
                     st.publish(V2Event::from_member(&member));
+                    // Stale-lock recovery restored parked deliveries to the original
+                    // session in the store transaction; resume dispatch now.
+                    spawn_dispatch(&st, room_id.clone(), "v2_handover_recover");
                     (
                         StatusCode::OK,
                         Json(json!({
@@ -1513,23 +1683,26 @@ async fn get_message_deliveries(
                     updated_at: updated.updated_at,
                 });
             }
-        } else if dlv.driver == "plugin-http" && st.claim_recheck_slot(&dlv.delivery_id) {
-            let st_bg = st.clone();
-            let dlv_id = dlv.delivery_id.clone();
-            let room_bg = msg_room_id.clone();
-            tokio::spawn(async move {
-                if let Ok(Some((updated, true))) = st_bg.dispatcher.recheck_delivery(&dlv_id).await {
-                    st_bg.publish(V2Event::DeliveryUpdated {
-                        room_id: room_bg,
-                        msg_id: updated.msg_id,
-                        agent_id: updated.agent_id,
-                        delivery_id: updated.delivery_id,
-                        status: updated.status,
-                        detail: updated.detail,
-                        updated_at: updated.updated_at,
-                    });
-                }
-            });
+        } else if dlv.driver == "plugin-http" {
+            if let Some(permit) = st.try_acquire_recheck_slot(&dlv.delivery_id) {
+                let st_bg = st.clone();
+                let dlv_id = dlv.delivery_id.clone();
+                let room_bg = msg_room_id.clone();
+                tokio::spawn(async move {
+                    let _guard = permit;
+                    if let Ok(Some((updated, true))) = st_bg.dispatcher.recheck_delivery(&dlv_id).await {
+                        st_bg.publish(V2Event::DeliveryUpdated {
+                            room_id: room_bg,
+                            msg_id: updated.msg_id,
+                            agent_id: updated.agent_id,
+                            delivery_id: updated.delivery_id,
+                            status: updated.status,
+                            detail: updated.detail,
+                            updated_at: updated.updated_at,
+                        });
+                    }
+                });
+            }
         }
     }
     if remote_changed {
@@ -1964,8 +2137,59 @@ pub async fn dispatch_v2_office_call(
                 Ok(None) => return V2ApiError::room_not_found(room_id).to_json(),
                 Err(e) => return V2ApiError::from(e).to_json(),
             }
+            // Membership gate: only room members (or privileged human/system callers)
+            // may enumerate a room's slots. Remote agents must never harvest other
+            // rooms' session ids / handover tokens / read cursors.
+            let caller_member = state.store.get_room_member(room_id, caller).ok().flatten();
+            let privileged = is_privileged_reader(caller);
+            if !privileged && caller_member.is_none() {
+                return V2ApiError::new(
+                    "OFFICE_ROOM_FORBIDDEN",
+                    403,
+                    Some("room_id"),
+                    format!("caller `{caller}` is not a member of room `{room_id}`"),
+                    false,
+                    None,
+                )
+                .to_json();
+            }
             match state.store.list_room_members(room_id) {
-                Ok(members) => json!({ "ok": true, "roomId": room_id, "members": members }),
+                Ok(members) => {
+                    // The MCP/agent path never needs handover secrets. The desktop UI
+                    // reads the full shape via `GET /api/v2/rooms/:id/members`.
+                    //
+                    // Redaction rules for this dispatcher path:
+                    // - `handover_token` is NEVER returned to any caller.
+                    // - Remote callers additionally lose every other member's
+                    //   `active_session_id` and read cursors.
+                    // - Local/internal callers keep the rest (they may legitimately
+                    //   inspect slots while coordinating).
+                    let caller_is_remote = caller_member
+                        .as_ref()
+                        .is_some_and(|m| m.kind == MemberKind::Remote);
+                    let redact_others = caller_is_remote && !privileged;
+                    let members = members
+                        .into_iter()
+                        .map(|m| {
+                            let own = m.agent_id.eq_ignore_ascii_case(caller);
+                            let mut v = json!({
+                                "room_id": m.room_id,
+                                "agent_id": m.agent_id,
+                                "kind": m.kind,
+                                "handover_in_progress": m.handover_in_progress,
+                                "wake_mode": m.wake_mode,
+                                "joined_at": m.joined_at,
+                            });
+                            if own || !redact_others {
+                                v["active_session_id"] = json!(m.active_session_id);
+                                v["last_read_cursor"] = json!(m.last_read_cursor);
+                                v["last_read_msg_id"] = json!(m.last_read_msg_id);
+                            }
+                            v
+                        })
+                        .collect::<Vec<Value>>();
+                    json!({ "ok": true, "roomId": room_id, "members": members })
+                }
                 Err(e) => V2ApiError::from(e).to_json(),
             }
         }
@@ -2036,22 +2260,10 @@ pub async fn dispatch_v2_office_call(
                                 "acked:reply",
                             );
                         }
-                        if let Ok(recent) =
-                            state
-                                .store
-                                .list_messages_page(&outcome.room_id, None, Some(outcome.message.cursor), 12)
-                        {
-                            for prev in &recent.items {
-                                ack_caller_in_flight_delivery(
-                                    state,
-                                    &prev.id,
-                                    &outcome.room_id,
-                                    caller,
-                                    false,
-                                    "acked:room_send",
-                                );
-                            }
-                        }
+                        // Only the exact message referenced by `replyTo` is acknowledged.
+                        // Never batch-ack other in-flight deliveries from ordinary room sends:
+                        // during a handover an in-flight message (queued for the new session)
+                        // must stay unconfirmed until that session actually reads/replies to it.
                         state.publish(V2Event::MessageCreated {
                             room_id: outcome.room_id.clone(),
                             msg_id: outcome.message.id.clone(),
@@ -3515,5 +3727,446 @@ mod tests {
         let agy_dlv = store.get_delivery_by_id(&agy_id).unwrap().unwrap();
         assert_eq!(agy_dlv.status, DeliveryStatus::Unknown);
         assert_eq!(agy_dlv.detail, "handover_superseded");
+    }
+
+    /// M3: `list_members` must check room membership and redact remote callers:
+    /// no `handover_token` ever, and no other member's session id / read cursor.
+    #[tokio::test]
+    async fn list_members_requires_membership_and_redacts_remote_callers() {
+        let state = make_state(None, None, None);
+        let store = &state.store;
+        let (_ws, room) = store.ensure_workspace_and_room("MembersGate", r"D:\members-gate").unwrap();
+        store
+            .claim_or_handover_session(&room.id, "fish", MemberKind::Local, "sess-fish-secret", false, false)
+            .unwrap();
+        store
+            .claim_or_handover_session(&room.id, "codex", MemberKind::Local, "sess-codex-secret", false, false)
+            .unwrap();
+        store
+            .upsert_room_member(&room.id, "gemini", MemberKind::Remote, WakeMode::Auto)
+            .unwrap();
+        // Put codex in an in-progress handover so a real handover token exists.
+        let began = store.begin_handover_cas(&room.id, "codex", "sess-codex-secret").unwrap();
+        let secret_token = began.handover_token.clone();
+        assert!(!secret_token.is_empty());
+
+        // 1. Outsider (not a member of this room) is rejected.
+        let outsider = dispatch_v2_office_call(
+            &state,
+            "intruder",
+            "list_members",
+            json!({ "roomId": room.id }),
+        )
+        .await;
+        assert_eq!(outsider["ok"], false);
+        assert_eq!(outsider["code"], "OFFICE_ROOM_FORBIDDEN");
+        assert_eq!(outsider["httpStatus"], 403);
+
+        // 2. Remote member gets a redacted list: never any handover_token, and
+        //    only its own session/cursor (it has none bound -> empty).
+        let gemini_view = dispatch_v2_office_call(
+            &state,
+            "gemini",
+            "list_members",
+            json!({ "roomId": room.id }),
+        )
+        .await;
+        assert_eq!(gemini_view["ok"], true, "{gemini_view}");
+        let members = gemini_view["members"].as_array().unwrap();
+        assert_eq!(members.len(), 3);
+        let dumped = serde_json::to_string(members).unwrap();
+        assert!(!dumped.contains(&secret_token), "handover token leaked: {dumped}");
+        assert!(!dumped.contains("handover_token"), "handover_token key leaked: {dumped}");
+        assert!(!dumped.contains("sess-fish-secret"), "other session leaked: {dumped}");
+        assert!(!dumped.contains("sess-codex-secret"), "other session leaked: {dumped}");
+        let fish_row = members.iter().find(|m| m["agent_id"] == "fish").unwrap();
+        assert!(fish_row.get("active_session_id").is_none(), "remote must not see other's session: {fish_row}");
+        assert!(fish_row.get("last_read_cursor").is_none());
+        assert_eq!(fish_row["handover_in_progress"], false);
+
+        // 3. Local member keeps slot shape (minus handover_token) for coordination.
+        let fish_view = dispatch_v2_office_call(
+            &state,
+            "fish",
+            "list_members",
+            json!({ "roomId": room.id }),
+        )
+        .await;
+        assert_eq!(fish_view["ok"], true, "{fish_view}");
+        let fish_members = fish_view["members"].as_array().unwrap();
+        let fish_dump = serde_json::to_string(fish_members).unwrap();
+        assert!(!fish_dump.contains(&secret_token), "token leaked to local via MCP: {fish_dump}");
+        assert!(!fish_dump.contains("handover_token"));
+        let codex_row = fish_members.iter().find(|m| m["agent_id"] == "codex").unwrap();
+        assert_eq!(codex_row["active_session_id"], "sess-codex-secret");
+        assert_eq!(codex_row["handover_in_progress"], true);
+    }
+
+    /// B1 regression: an unread message A parked during handover must NOT be
+    /// acknowledged by an unrelated room-send B from the same (old) session.
+    /// After the handover finishes, A must still be pending for the new session.
+    #[tokio::test]
+    async fn unrelated_room_send_during_handover_does_not_ack_parked_message() {
+        let state = make_state(None, None, None);
+        let store = &state.store;
+        let (_ws, room) = store.ensure_workspace_and_room("AckPark", r"D:\ack-park").unwrap();
+        // fish has an old live session; other members keep the room usable.
+        store
+            .claim_or_handover_session(&room.id, "fish", MemberKind::Local, "sess-old", false, false)
+            .unwrap();
+        store
+            .claim_or_handover_session(&room.id, "antigravity", MemberKind::Local, "sess-agy", false, false)
+            .unwrap();
+
+        // Start CAS handover for fish: its slot is now handover_in_progress.
+        let began = store.begin_handover_cas(&room.id, "fish", "sess-old").unwrap();
+        let token = began.handover_token.clone();
+
+        // Message A from antigravity mentions fish while handover is in progress:
+        // delivery must be parked queued with empty target snapshot.
+        let sent_a = dispatch_v2_office_call(
+            &state,
+            "antigravity",
+            "send",
+            json!({
+                "roomId": room.id,
+                "sessionId": "sess-agy",
+                "body": "A: please handle this after handover",
+                "mentions": ["fish"],
+                "replyPolicy": "on_done",
+                "requestId": "req-a-1"
+            }),
+        )
+        .await;
+        assert_eq!(sent_a["ok"], true, "send A failed: {sent_a}");
+        let msg_a_id = sent_a["message"]["id"].as_str().unwrap().to_string();
+        let dlv_a = store
+            .list_deliveries_for_message(&msg_a_id)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.agent_id == "fish")
+            .unwrap();
+        assert_eq!(dlv_a.status, DeliveryStatus::Queued);
+        assert_eq!(dlv_a.target_session_snapshot, "");
+
+        // Old session fish sends an UNRELATED message B (no replyTo, mentions nobody).
+        // Before the fix this batch-acked the recent parked A as `acked:room_send`.
+        let sent_b = dispatch_v2_office_call(
+            &state,
+            "fish",
+            "send",
+            json!({
+                "roomId": room.id,
+                "sessionId": "sess-old",
+                "body": "B: unrelated chatter from old session",
+                "mentions": [],
+                "replyPolicy": "none",
+                "requestId": "req-b-1"
+            }),
+        )
+        .await;
+        assert_eq!(sent_b["ok"], true, "send B failed: {sent_b}");
+
+        // A must remain queued/unacked.
+        let dlv_a_after_b = store.get_delivery_by_id(&dlv_a.delivery_id).unwrap().unwrap();
+        assert_eq!(dlv_a_after_b.status, DeliveryStatus::Queued, "B must not ack parked A");
+        assert_eq!(dlv_a_after_b.target_session_snapshot, "");
+
+        // Finish handover onto a new session: A is backfilled to sess-new and remains claimable.
+        let finished = store
+            .finish_handover_cas(&room.id, "fish", &token, "sess-old", "sess-new")
+            .unwrap();
+        assert_eq!(finished.active_session_id, "sess-new");
+        let dlv_a_final = store.get_delivery_by_id(&dlv_a.delivery_id).unwrap().unwrap();
+        assert_eq!(dlv_a_final.status, DeliveryStatus::Queued);
+        assert_eq!(dlv_a_final.target_session_snapshot, "sess-new");
+        assert_eq!(dlv_a_final.detail, "handover_resumed");
+
+        // The parked A is claimable for the new session (dispatched to sess-new once).
+        let claimed = store
+            .claim_pending_deliveries("test-worker", Some(&room.id), DEFAULT_DISPATCH_LIMIT)
+            .unwrap();
+        let a_claims: Vec<_> = claimed.iter().filter(|d| d.msg_id == msg_a_id).collect();
+        assert_eq!(a_claims.len(), 1);
+        assert_eq!(a_claims[0].agent_id, "fish");
+        assert_eq!(a_claims[0].target_session_snapshot, "sess-new");
+        // A second claim finds nothing left for A (no duplicate delivery).
+        let claimed_again = store
+            .claim_pending_deliveries("test-worker", Some(&room.id), DEFAULT_DISPATCH_LIMIT)
+            .unwrap();
+        assert!(!claimed_again.iter().any(|d| d.msg_id == msg_a_id && d.agent_id == "fish"));
+    }
+
+    /// M1 regression: a handover backlog larger than one dispatch batch (> 32 parked
+    /// deliveries) must be drained automatically by bounded multi-batch dispatch after
+    /// `finish`, with every delivery reaching the new session exactly once.
+    #[tokio::test]
+    async fn handover_finish_drains_backlog_beyond_one_batch_without_duplicates() {
+        const TOTAL: usize = 33;
+        let store = Arc::new(OfficeV2Store::open_in_memory().unwrap());
+        let (_ws, room) = store.ensure_workspace_and_room("Backlog", r"D:\backlog").unwrap();
+
+        // Mock loopback host that records every wake delivered to the new session.
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rec = received.clone();
+        let mock_host = Router::new().route(
+            "/console/wake",
+            post(move |Json(body): Json<Value>| {
+                let rec = rec.clone();
+                async move {
+                    rec.lock().unwrap().push(
+                        body["deliveryId"].as_str().unwrap_or_default().to_string(),
+                    );
+                    Json(json!({
+                        "ok": true,
+                        "officeV2": true,
+                        "sessionId": body["sessionId"],
+                        "deliveryId": body["deliveryId"],
+                        "deliveryStatus": "delivered",
+                        "reason": "delivered-by-mock"
+                    }))
+                }
+            }),
+        );
+        let host_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host_listener.local_addr().unwrap();
+        let host_handle = tokio::spawn(async move {
+            axum::serve(host_listener, mock_host).await.unwrap();
+        });
+
+        struct NewSessionResolver(String);
+        impl HostEndpointResolver for NewSessionResolver {
+            fn resolve_loopback_endpoint(&self, _a: &str, session: &str) -> Option<(String, Option<String>)> {
+                if session == "sess-new" {
+                    Some((self.0.clone(), None))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let router = Arc::new(OfficeV2Router::new(store.clone(), AddressBook::default()));
+        let dispatcher = Arc::new(V2Dispatcher::new(
+            store.clone(),
+            AddressBook::default(),
+            Arc::new(NewSessionResolver(format!("127.0.0.1:{}", host_addr.port()))),
+            Arc::new(NoopOrLogRemoteAdapter),
+        ));
+        let state = V2AppState::new(store.clone(), router, dispatcher, None, None, None);
+
+        // fish has an old live session, then starts a handover (parking all deliveries).
+        store
+            .claim_or_handover_session(&room.id, "fish", MemberKind::Local, "sess-old", false, false)
+            .unwrap();
+        let began = store.begin_handover_cas(&room.id, "fish", "sess-old").unwrap();
+
+        let mut delivered_ids = Vec::new();
+        for i in 0..TOTAL {
+            let (msg, deliveries, _dup) = store
+                .send_message_atomic(
+                    &crate::v2_store::NewMessageInput {
+                        id: None,
+                        request_id: format!("backlog-{i}"),
+                        room_id: room.id.clone(),
+                        from_agent: "boss".into(),
+                        from_session: String::new(),
+                        body: format!("backlog message {i}"),
+                        mentions: vec!["fish".into()],
+                        reply_to: String::new(),
+                        reply_policy: ReplyPolicy::Needed,
+                        attachments: vec![],
+                    },
+                    &["fish".to_string()],
+                    |member| {
+                        Some(crate::v2_store::NewDeliveryIntent {
+                            agent_id: member.agent_id.clone(),
+                            delivery_id: format!("dlv-backlog-{i}"),
+                            target_session_snapshot: member.active_session_id.clone(),
+                            driver: "plugin-http".into(),
+                            status: DeliveryStatus::Ledgered,
+                            detail: String::new(),
+                        })
+                    },
+                )
+                .unwrap();
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].status, DeliveryStatus::Queued);
+            assert_eq!(deliveries[0].target_session_snapshot, "");
+            let _ = msg;
+            delivered_ids.push(deliveries[0].delivery_id.clone());
+        }
+
+        // Finish handover -> handler schedules spawn_dispatch (bounded multi-batch drain).
+        let finished = store
+            .finish_handover_cas(&room.id, "fish", &began.handover_token, "sess-old", "sess-new")
+            .unwrap();
+        assert_eq!(finished.active_session_id, "sess-new");
+        spawn_dispatch(&state, room.id.clone(), "test_handover_finish");
+
+        // Wait until all 33 wakes reached the mock host (or timeout).
+        let mut ok = false;
+        for _ in 0..200 {
+            if received.lock().unwrap().len() >= TOTAL {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ok, "only {} of {TOTAL} wakes delivered", received.lock().unwrap().len());
+
+        // Small grace period to catch any unintended duplicate wake.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let got = received.lock().unwrap().clone();
+        assert_eq!(got.len(), TOTAL, "expected exactly {TOTAL} wakes, got {got:?}");
+
+        // Every parked delivery is now Delivered and hit the host exactly once.
+        for id in &delivered_ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.status, DeliveryStatus::Delivered, "delivery {id} not delivered: {d:?}");
+            assert_eq!(d.target_session_snapshot, "sess-new");
+        }
+        let mut sorted = got.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), TOTAL, "duplicate wake sent for a delivery");
+
+        // Nothing remains claimable after the drain.
+        let leftover = store
+            .claim_pending_deliveries("worker-after", Some(&room.id), DEFAULT_DISPATCH_LIMIT)
+            .unwrap();
+        assert!(leftover.is_empty(), "leftover claimable deliveries: {}", leftover.len());
+
+        host_handle.abort();
+    }
+
+    /// S1: background recheck guard must de-duplicate per delivery while a recheck is
+    /// in flight (even longer than the old 3s cooldown), then allow one again only after
+    /// the cooldown that starts when the first finishes.
+    #[tokio::test]
+    async fn background_recheck_slot_is_inflight_guarded_then_cooldown_after_finish() {
+        let state = make_state(None, None, None);
+        // First claim succeeds.
+        let permit = state
+            .try_acquire_recheck_slot("dlv-guard-1")
+            .expect("first slot should be granted");
+        // While in flight (no cooldown yet), repeats for the same delivery are rejected.
+        assert!(state.try_acquire_recheck_slot("dlv-guard-1").is_none());
+        // A different delivery still gets its own slot while capacity remains.
+        let other = state
+            .try_acquire_recheck_slot("dlv-guard-2")
+            .expect("independent delivery should have its own slot");
+        // Dropping the permit ends the in-flight window and starts the cooldown.
+        drop(permit);
+        assert!(
+            state.try_acquire_recheck_slot("dlv-guard-1").is_none(),
+            "must still be cooling down right after finish"
+        );
+        drop(other);
+
+        // Concurrency cap: never more than MAX_CONCURRENT_BACKGROUND_RECHECKS in flight.
+        let mut held = Vec::new();
+        for i in 0..MAX_CONCURRENT_BACKGROUND_RECHECKS {
+            held.push(
+                state
+                    .try_acquire_recheck_slot(&format!("dlv-cap-{i}"))
+                    .unwrap_or_else(|| panic!("slot {i} should be granted within capacity")),
+            );
+        }
+        assert!(
+            state.try_acquire_recheck_slot("dlv-over-cap").is_none(),
+            "slots beyond the concurrency cap must be refused"
+        );
+        drop(held);
+        // After freeing capacity, a fresh delivery is accepted again.
+        let after = state
+            .try_acquire_recheck_slot("dlv-over-cap")
+            .expect("capacity released should allow a new slot");
+        drop(after);
+    }
+
+    /// M6 HTTP route: atomic join+bind — existing muted member keeps wake_mode,
+    /// stale CAS returns 409 and preserves the setting, absent member conflict leaves
+    /// no member row behind.
+    #[tokio::test]
+    async fn bind_member_route_is_atomic_and_preserves_existing_wake_mode() {
+        let state = make_state(None, Some("int-secret"), None);
+        let store = state.store.clone();
+        let (_ws, room) = store.ensure_workspace_and_room("BindRoute", r"D:\bind-route").unwrap();
+        // Existing muted member with no session yet.
+        store
+            .upsert_room_member(&room.id, "quiet", MemberKind::Local, WakeMode::Mute)
+            .unwrap();
+
+        let (base, handle) = spawn_server(state).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Existing muted member: wrong expected_old_session -> 409, mute preserved.
+        let stale = client
+            .post(format!("{base}/api/v2/rooms/{}/members/quiet/bind", room.id))
+            .header("x-console-internal", "int-secret")
+            .json(&json!({
+                "kind": "local",
+                "wake_mode": "auto",
+                "expected_old_session": "wrong-old",
+                "new_session_id": "sess-q-new"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let q = store.get_room_member(&room.id, "quiet").unwrap().unwrap();
+        assert_eq!(q.wake_mode, WakeMode::Mute, "conflict must not flip mute -> auto");
+        assert_eq!(q.active_session_id, "");
+
+        // 2. Existing muted member: correct expected_old_session ("") -> bound, still muted.
+        let ok = client
+            .post(format!("{base}/api/v2/rooms/{}/members/quiet/bind", room.id))
+            .header("x-console-internal", "int-secret")
+            .json(&json!({
+                "kind": "local",
+                "wake_mode": "auto",
+                "expected_old_session": "",
+                "new_session_id": "sess-q-new"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok_v: Value = ok.json().await.unwrap();
+        assert_eq!(ok_v["member"]["active_session_id"], "sess-q-new");
+        assert_eq!(ok_v["member"]["wake_mode"], "mute");
+
+        // 3. Absent member with non-empty expected_old_session -> 409 and NO member row.
+        let conflict = client
+            .post(format!("{base}/api/v2/rooms/{}/members/newbie/bind", room.id))
+            .header("x-console-internal", "int-secret")
+            .json(&json!({
+                "kind": "local",
+                "expected_old_session": "ghost",
+                "new_session_id": "sess-n1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert!(store.get_room_member(&room.id, "newbie").unwrap().is_none());
+
+        // 4. Absent member with empty expected_old_session -> atomic join + bind.
+        let joined = client
+            .post(format!("{base}/api/v2/rooms/{}/members/newbie/bind", room.id))
+            .header("x-console-internal", "int-secret")
+            .json(&json!({
+                "kind": "local",
+                "expected_old_session": "",
+                "new_session_id": "sess-n1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(joined.status(), StatusCode::OK);
+        let joined_v: Value = joined.json().await.unwrap();
+        assert_eq!(joined_v["member"]["active_session_id"], "sess-n1");
+
+        handle.abort();
     }
 }

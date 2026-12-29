@@ -82,6 +82,13 @@ pub enum StoreError {
         from: DeliveryStatus,
         to: DeliveryStatus,
     },
+    /// Same `(from_agent, request_id)` reused with a different room or different
+    /// message content. Never returns the old message under the new room id.
+    RequestIdConflict {
+        request_id: String,
+        existing_msg_id: String,
+        existing_room_id: String,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -123,6 +130,14 @@ impl fmt::Display for StoreError {
                 "invalid delivery status transition for {delivery_id}: {} -> {}",
                 from.as_str(),
                 to.as_str()
+            ),
+            Self::RequestIdConflict {
+                request_id,
+                existing_msg_id,
+                existing_room_id,
+            } => write!(
+                f,
+                "request_id `{request_id}` was already used for message {existing_msg_id} in room {existing_room_id} with different room/content; generate a new request_id"
             ),
         }
     }
@@ -847,6 +862,95 @@ impl OfficeV2Store {
         query_room_member(&conn, room_id, agent_id)
     }
 
+    /// Atomic "join if absent + CAS bind session" for a local member slot.
+    ///
+    /// - Member absent: inserted with `(kind, wake_mode)` inside the SAME IMMEDIATE
+    ///   transaction and bound to `new_session_id` iff `expected_old_session == ""`;
+    ///   any failure rolls back so no orphan member record remains.
+    /// - Member already present: its `kind` / `wake_mode` are **preserved** (a muted
+    ///   member is never silently switched back to `auto`); the slot is bound iff
+    ///   `active_session_id == expected_old_session` (and no handover is in progress).
+    /// - Never used to change an existing member's settings.
+    ///
+    /// On success the slot is left with the new session and any parked local
+    /// deliveries are resumed onto it (handover flags cleared).
+    pub fn bind_local_session_atomic(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        kind: MemberKind,
+        wake_mode: WakeMode,
+        expected_old_session: &str,
+        new_session_id: &str,
+    ) -> Result<RoomMemberRecord, StoreError> {
+        let new_session = new_session_id.trim();
+        let expected_old = expected_old_session.trim();
+        if room_id.trim().is_empty() || agent_id.trim().is_empty() {
+            return Err(StoreError::InvalidInput("room_id and agent_id are required".into()));
+        }
+        if new_session.is_empty() {
+            return Err(StoreError::InvalidInput("new_session_id cannot be empty".into()));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now = now_rfc3339();
+        let existing = query_room_member(&tx, room_id, agent_id)?;
+        match existing {
+            None => {
+                if !expected_old.is_empty() {
+                    return Err(StoreError::HandoverMismatch {
+                        room_id: room_id.to_string(),
+                        agent_id: agent_id.to_string(),
+                        reason: format!(
+                            "member does not exist yet; expected_old_session must be empty (got {expected_old})"
+                        ),
+                    });
+                }
+                tx.execute(
+                    "INSERT INTO room_members (room_id, agent_id, kind, active_session_id, handover_in_progress,
+                        handover_token, handover_started_at, wake_mode, last_read_cursor, last_read_msg_id, joined_at)
+                     VALUES (?1, ?2, ?3, ?4, 0, '', '', ?5, 0, '', ?6)",
+                    params![room_id, agent_id, kind.as_str(), new_session, wake_mode.as_str(), now],
+                )?;
+                backfill_parked_deliveries(&tx, room_id, agent_id, new_session, &now)?;
+            }
+            Some(member) => {
+                if member.handover_in_progress {
+                    return Err(StoreError::HandoverInProgress {
+                        room_id: room_id.to_string(),
+                        agent_id: agent_id.to_string(),
+                    });
+                }
+                if member.active_session_id != expected_old {
+                    return Err(StoreError::HandoverMismatch {
+                        room_id: room_id.to_string(),
+                        agent_id: agent_id.to_string(),
+                        reason: format!(
+                            "expected active_session_id={expected_old}, found {}",
+                            member.active_session_id
+                        ),
+                    });
+                }
+                if !member.active_session_id.is_empty() && member.active_session_id != new_session {
+                    supersede_unverified_deliveries(&tx, room_id, agent_id, &member.active_session_id, &now)?;
+                }
+                // Only the session endpoint changes; kind/wake_mode stay as configured.
+                tx.execute(
+                    "UPDATE room_members
+                     SET active_session_id = ?3, handover_in_progress = 0,
+                         handover_token = '', handover_started_at = ''
+                     WHERE room_id = ?1 AND agent_id = ?2",
+                    params![room_id, agent_id, new_session],
+                )?;
+                backfill_parked_deliveries(&tx, room_id, agent_id, new_session, &now)?;
+            }
+        }
+        let updated = query_room_member(&tx, room_id, agent_id)?
+            .ok_or_else(|| StoreError::NotFound(format!("room member {agent_id} in {room_id}")))?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn list_room_members(&self, room_id: &str) -> Result<Vec<RoomMemberRecord>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -936,6 +1040,12 @@ impl OfficeV2Store {
              WHERE room_id = ?1 AND agent_id = ?2",
             params![room_id, agent_id, kind.as_str(), new_session],
         )?;
+        // If the slot was empty/dead (first bind or replacing a dead session), any
+        // deliveries parked without a target session now resume on the new session.
+        // A forced live handover supersedes the old session's deliveries above instead.
+        if slot_empty_or_dead {
+            backfill_parked_deliveries(&tx, room_id, agent_id, new_session, &now)?;
+        }
         let updated = query_room_member(&tx, room_id, agent_id)?
             .ok_or_else(|| StoreError::NotFound(format!("room member {agent_id} in {room_id}")))?;
         tx.commit()?;
@@ -1044,15 +1154,7 @@ impl OfficeV2Store {
 
         // Backfill any queued deliveries parked during handover with the new session endpoint
         // so background dispatch immediately resumes them once handover finishes.
-        tx.execute(
-            "UPDATE deliveries
-             SET target_session_snapshot = ?3, detail = 'handover_resumed', updated_at = ?4
-             WHERE agent_id = ?2
-               AND status = 'queued'
-               AND target_session_snapshot = ''
-               AND msg_id IN (SELECT id FROM messages WHERE room_id = ?1)",
-            params![room_id, agent_id, new_session, now],
-        )?;
+        backfill_parked_deliveries(&tx, room_id, agent_id, new_session, &now)?;
 
         tx.execute(
             "UPDATE room_members
@@ -1106,12 +1208,18 @@ impl OfficeV2Store {
                 ),
             });
         }
+        let now = now_rfc3339();
         tx.execute(
             "UPDATE room_members
              SET handover_in_progress = 0, handover_token = '', handover_started_at = ''
              WHERE room_id = ?1 AND agent_id = ?2",
             params![room_id, agent_id],
         )?;
+        // Cancelled handover keeps the old active session: restore parked local
+        // deliveries to that session in the SAME transaction so they can be claimed.
+        // An empty active session (empty slot / pending first bind) stays parked
+        // until a session is actually bound (claim_or_handover_session backfills it).
+        backfill_parked_deliveries(&tx, room_id, agent_id, &member.active_session_id, &now)?;
         let updated = query_room_member(&tx, room_id, agent_id)?
             .ok_or_else(|| StoreError::NotFound(format!("room member {agent_id} in {room_id}")))?;
         tx.commit()?;
@@ -1154,12 +1262,16 @@ impl OfficeV2Store {
             return Ok(None);
         }
 
+        let now = now_rfc3339();
         tx.execute(
             "UPDATE room_members
              SET handover_in_progress = 0, handover_token = '', handover_started_at = ''
              WHERE room_id = ?1 AND agent_id = ?2",
             params![room_id, agent_id],
         )?;
+        // A recovered stale lock keeps the original session: restore parked local
+        // deliveries to it in the SAME transaction so the next dispatch can claim them.
+        backfill_parked_deliveries(&tx, room_id, agent_id, &member.active_session_id, &now)?;
         let updated = query_room_member(&tx, room_id, agent_id)?
             .ok_or_else(|| StoreError::NotFound(format!("room member {agent_id} in {room_id}")))?;
         tx.commit()?;
@@ -1232,6 +1344,8 @@ impl OfficeV2Store {
              WHERE room_id = ?1 AND agent_id = ?2",
             params![room_id, agent_id, new_session],
         )?;
+        // Resume local deliveries parked during handover onto the newly finished session.
+        backfill_parked_deliveries(&tx, room_id, agent_id, new_session, &now)?;
         let updated = query_room_member(&tx, room_id, agent_id)?
             .ok_or_else(|| StoreError::NotFound(format!("room member {agent_id} in {room_id}")))?;
         tx.commit()?;
@@ -1263,6 +1377,7 @@ impl OfficeV2Store {
         // 1. Request idempotency check by (from_agent, request_id)
         if !req_id.is_empty() {
             if let Some(existing_msg) = query_message_by_request_id(&tx, &input.from_agent, req_id)? {
+                ensure_request_id_matches(&existing_msg, input)?;
                 let existing_deliveries = query_deliveries_for_message(&tx, &existing_msg.id)?;
                 tx.commit()?;
                 return Ok((existing_msg, existing_deliveries, true));
@@ -1327,6 +1442,7 @@ impl OfficeV2Store {
         let req_id = input.request_id.trim();
         if !req_id.is_empty() {
             if let Some(existing_msg) = query_message_by_request_id(&tx, &input.from_agent, req_id)? {
+                ensure_request_id_matches(&existing_msg, input)?;
                 let existing_deliveries = query_deliveries_for_message(&tx, &existing_msg.id)?;
                 tx.commit()?;
                 return Ok((existing_msg, existing_deliveries));
@@ -2168,6 +2284,44 @@ fn supersede_unverified_deliveries(
     Ok(())
 }
 
+/// Restores local deliveries that were parked without a target session
+/// (`target_session_snapshot = ''`, status `queued` during handover or a still
+/// unclaimed `ledgered` row for a slot with no session yet) back to the member's
+/// live session, inside the caller's transaction.
+///
+/// - Cancel / stale-lock recovery: the original session is still active, so
+///   pass it here together with clearing `handover_in_progress`.
+/// - First bind of an empty slot: pass the newly bound session so parked
+///   deliveries for that agent are resumed once the slot has a session.
+/// - Empty `session_id` (no session bound yet) keeps them parked for a later bind.
+/// Only `local` members are backfilled (remote wake never targets a session).
+pub(crate) fn backfill_parked_deliveries(
+    tx: &Transaction<'_>,
+    room_id: &str,
+    agent_id: &str,
+    session_id: &str,
+    now: &str,
+) -> Result<u64, StoreError> {
+    let session = session_id.trim();
+    if session.is_empty() {
+        return Ok(0);
+    }
+    let changed = tx.execute(
+        "UPDATE deliveries
+         SET target_session_snapshot = ?3, detail = 'handover_resumed', updated_at = ?4
+         WHERE agent_id = ?2
+           AND status IN ('ledgered','queued')
+           AND target_session_snapshot = ''
+           AND msg_id IN (SELECT id FROM messages WHERE room_id = ?1)
+           AND EXISTS (
+               SELECT 1 FROM room_members rm
+               WHERE rm.room_id = ?1 AND rm.agent_id = ?2 AND rm.kind = 'local'
+           )",
+        params![room_id, agent_id, session, now],
+    )?;
+    Ok(changed as u64)
+}
+
 fn query_workspace_by_norm_path(
     conn: &Connection,
     norm_path: &str,
@@ -2222,6 +2376,41 @@ fn query_message_by_request_id(
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// A replay with the same `(from_agent, request_id)` is only idempotent when it
+/// refers to the same room and the same logical message (reply target, reply
+/// policy, body, mentions, attachments). Otherwise it is a conflict (409), never
+/// a silent success returning the old message under a new room id.
+fn ensure_request_id_matches(
+    existing: &MessageRecord,
+    incoming: &NewMessageInput,
+) -> Result<(), StoreError> {
+    let same_room = existing.room_id == incoming.room_id;
+    let same_content = existing.body == incoming.body
+        && existing.reply_to == incoming.reply_to
+        && existing.reply_policy == incoming.reply_policy
+        && existing.attachments == incoming.attachments
+        && same_string_set(&existing.mentions, &incoming.mentions);
+    if same_room && same_content {
+        return Ok(());
+    }
+    Err(StoreError::RequestIdConflict {
+        request_id: existing.request_id.clone(),
+        existing_msg_id: existing.id.clone(),
+        existing_room_id: existing.room_id.clone(),
+    })
+}
+
+fn same_string_set(a: &[String], b: &[String]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut x: Vec<&str> = a.iter().map(String::as_str).collect();
+    let mut y: Vec<&str> = b.iter().map(String::as_str).collect();
+    x.sort_unstable();
+    y.sort_unstable();
+    x == y
 }
 
 fn query_deliveries_for_message(
@@ -2823,5 +3012,271 @@ mod tests {
         assert_eq!(m3.active_session_id, "sess_c");
         assert_eq!(m3.last_read_cursor, msg1.cursor);
         assert_eq!(store.unread_count(&room.id, "gemini").unwrap(), 1);
+    }
+
+    fn local_delivery_input(room_id: &str, request_id: &str, mention: &str) -> NewMessageInput {
+        NewMessageInput {
+            id: None,
+            request_id: request_id.into(),
+            room_id: room_id.to_string(),
+            from_agent: "boss".into(),
+            from_session: String::new(),
+            mentions: vec![mention.into()],
+            reply_to: String::new(),
+            reply_policy: ReplyPolicy::OnDone,
+            body: "parked during handover".into(),
+            attachments: vec![],
+        }
+    }
+
+    /// Sends `count` messages to `agent` with unique request ids (`tag` disambiguates
+    /// batches); returns the created delivery ids. Callers assert the parked status.
+    fn send_during_handover(
+        store: &OfficeV2Store,
+        room_id: &str,
+        agent: &str,
+        tag: &str,
+        count: usize,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let input = local_delivery_input(room_id, &format!("req-{tag}-{agent}-{i}"), agent);
+            let (_m, deliveries, _dup) = store
+                .send_message_atomic(&input, &[agent.to_string()], |member| {
+                    Some(NewDeliveryIntent {
+                        agent_id: member.agent_id.clone(),
+                        delivery_id: format!("dlv-{tag}-{agent}-{i}"),
+                        target_session_snapshot: member.active_session_id.clone(),
+                        driver: "plugin-http".into(),
+                        status: DeliveryStatus::Ledgered,
+                        detail: String::new(),
+                    })
+                })
+                .unwrap();
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].target_session_snapshot, "");
+            ids.push(deliveries[0].delivery_id.clone());
+        }
+        ids
+    }
+
+    #[test]
+    fn cancel_and_stale_recovery_backfill_parked_local_deliveries_and_claim_them() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_ws, room) = store.ensure_workspace_and_room("Park", r"D:\park").unwrap();
+        store
+            .claim_or_handover_session(&room.id, "codex", MemberKind::Local, "sess-old", false, false)
+            .unwrap();
+
+        // --- cancel path ---
+        let began = store.begin_handover_cas(&room.id, "codex", "sess-old").unwrap();
+        let token = began.handover_token.clone();
+        let ids = send_during_handover(&store, &room.id, "codex", "cancel", 3);
+        // still parked while handover is in progress
+        for id in &ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.status, DeliveryStatus::Queued);
+            assert_eq!(d.target_session_snapshot, "");
+        }
+        let cancelled = store
+            .cancel_handover_cas(&room.id, "codex", &token, "sess-old")
+            .unwrap();
+        assert!(!cancelled.handover_in_progress);
+        assert_eq!(cancelled.active_session_id, "sess-old");
+        for id in &ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.target_session_snapshot, "sess-old", "cancel must backfill original session");
+            assert_eq!(d.status, DeliveryStatus::Queued);
+        }
+        let claimed = store.claim_pending_deliveries("w-cancel", Some(&room.id), 32).unwrap();
+        assert_eq!(claimed.len(), 3, "all parked deliveries must be claimable after cancel");
+        for d in &claimed {
+            assert_eq!(d.target_session_snapshot, "sess-old");
+        }
+
+        // --- stale recovery path ---
+        let began = store.begin_handover_cas(&room.id, "codex", "sess-old").unwrap();
+        let ids2 = send_during_handover(&store, &room.id, "codex", "recover", 2);
+        for id in &ids2 {
+            assert_eq!(store.get_delivery_by_id(id).unwrap().unwrap().status, DeliveryStatus::Queued);
+        }
+        let _ = began;
+        let recovered = store
+            .recover_stale_handover(&room.id, "codex", 0)
+            .unwrap()
+            .expect("stale lock should be cleared");
+        assert!(!recovered.handover_in_progress);
+        for id in &ids2 {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.target_session_snapshot, "sess-old", "recovery must backfill original session");
+        }
+        let claimed2 = store.claim_pending_deliveries("w-recover", Some(&room.id), 32).unwrap();
+        // cancelled ones were already claimed to Accepted; only the 2 newly parked ones remain
+        assert_eq!(claimed2.len(), 2);
+    }
+
+    #[test]
+    fn first_bind_after_handover_with_empty_slot_backfills_parked_deliveries() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_ws, room) = store.ensure_workspace_and_room("EmptySlot", r"D:\empty-slot").unwrap();
+        // Empty slot: an empty active session can begin handover ("") and park deliveries.
+        store
+            .upsert_room_member(&room.id, "codex", MemberKind::Local, WakeMode::Auto)
+            .unwrap();
+        let began = store.begin_handover_cas(&room.id, "codex", "").unwrap();
+        assert!(began.handover_in_progress);
+        let ids = send_during_handover(&store, &room.id, "codex", "first", 2);
+
+        // First bind of the empty slot via finish: the new session must get the parked ones.
+        store
+            .finish_handover_cas(&room.id, "codex", &began.handover_token, "", "sess-first")
+            .unwrap();
+        for id in &ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.target_session_snapshot, "sess-first");
+        }
+        let claimed = store.claim_pending_deliveries("w-first", Some(&room.id), 32).unwrap();
+        assert_eq!(claimed.len(), 2);
+    }
+
+    #[test]
+    fn reuse_request_id_in_other_room_or_with_different_content_conflicts() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_ws_a, room_a) = store.ensure_workspace_and_room("RoomA", r"D:\room-a").unwrap();
+        let (_ws_b, room_b) = store.ensure_workspace_and_room("RoomB", r"D:\room-b").unwrap();
+        for room in [&room_a, &room_b] {
+            store
+                .claim_or_handover_session(&room.id, "fish", MemberKind::Local, "sess-fish", false, false)
+                .unwrap();
+        }
+        let mut input = local_delivery_input(&room_a.id, "same-req-id", "fish");
+        input.from_agent = "fish".into();
+        input.from_session = "sess-fish".into();
+        input.mentions = vec![];
+        let (_msg_a, dels_a, dup_a) = store
+            .send_message_atomic(&input, &[], |_| None)
+            .unwrap();
+        assert!(!dup_a);
+        assert_eq!(dels_a.len(), 0);
+
+        // Same requestId in a DIFFERENT room must conflict (409), not return old message.
+        let mut cross = input.clone();
+        cross.room_id = room_b.id.clone();
+        let err = store
+            .send_message_atomic(&cross, &[], |_| None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::RequestIdConflict { .. }), "got {err:?}");
+        assert_eq!(
+            store
+                .list_messages_page(&room_b.id, None, None, 50)
+                .unwrap()
+                .items
+                .len(),
+            0,
+            "conflicting request must not be inserted into room B"
+        );
+
+        // Same requestId + same room but DIFFERENT content must also conflict.
+        let mut diff_body = input.clone();
+        diff_body.body = "changed body".into();
+        let err = store
+            .send_message_atomic(&diff_body, &[], |_| None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::RequestIdConflict { .. }), "got {err:?}");
+
+        // Same requestId + same room + same content is a true idempotent replay.
+        let (msg_replay, _dels, dup_replay) = store
+            .send_message_atomic(&input, &[], |_| None)
+            .unwrap();
+        assert!(dup_replay);
+        assert_eq!(msg_replay.id, _msg_a.id);
+        assert_eq!(msg_replay.room_id, room_a.id);
+
+        // insert_message_with_deliveries path also rejects cross-room reuse.
+        let err2 = store
+            .insert_message_with_deliveries(&cross, &[])
+            .unwrap_err();
+        assert!(matches!(err2, StoreError::RequestIdConflict { .. }), "got {err2:?}");
+    }
+
+    #[test]
+    fn bind_local_session_atomic_preserves_existing_settings_and_rolls_back_new_member_on_conflict() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_ws, room) = store.ensure_workspace_and_room("BindAtomic", r"D:\bind-atomic").unwrap();
+
+        // 1) Absent member + non-empty expected_old_session -> conflict, NO member row left.
+        let err = store
+            .bind_local_session_atomic(&room.id, "newbie", MemberKind::Local, WakeMode::Auto, "ghost", "sess-1")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::HandoverMismatch { .. }), "got {err:?}");
+        assert!(store.get_room_member(&room.id, "newbie").unwrap().is_none(), "failed bind must not leave a member row");
+
+        // 2) Absent member + empty expected_old_session -> atomic join+bind in one go.
+        let joined = store
+            .bind_local_session_atomic(&room.id, "newbie", MemberKind::Local, WakeMode::Auto, "", "sess-1")
+            .unwrap();
+        assert_eq!(joined.agent_id, "newbie");
+        assert_eq!(joined.active_session_id, "sess-1");
+        assert_eq!(joined.wake_mode, WakeMode::Auto);
+        assert!(!joined.handover_in_progress);
+
+        // 3) Existing muted member: bind with a stale expected_old_session must fail AND
+        //    must not flip wake_mode back to auto.
+        let muted = store
+            .upsert_room_member(&room.id, "quiet", MemberKind::Local, WakeMode::Mute)
+            .unwrap();
+        let err = store
+            .bind_local_session_atomic(&room.id, "quiet", MemberKind::Local, WakeMode::Auto, "stale-old", "sess-q1")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::HandoverMismatch { .. }), "got {err:?}");
+        let after_fail = store.get_room_member(&room.id, "quiet").unwrap().unwrap();
+        assert_eq!(after_fail.wake_mode, WakeMode::Mute, "failed bind must preserve mute setting");
+        assert_eq!(after_fail.active_session_id, "");
+        assert_eq!(after_fail.room_id, muted.room_id);
+
+        // 4) Correct CAS on the muted member: session binds, wake_mode stays Mute.
+        let rebound = store
+            .bind_local_session_atomic(&room.id, "quiet", MemberKind::Local, WakeMode::Auto, "", "sess-q1")
+            .unwrap();
+        assert_eq!(rebound.active_session_id, "sess-q1");
+        assert_eq!(rebound.wake_mode, WakeMode::Mute, "existing muted setting must never be overwritten to auto");
+
+        // 5) Active handover blocks binding (no silent steal).
+        store.begin_handover_cas(&room.id, "quiet", "sess-q1").unwrap();
+        let err = store
+            .bind_local_session_atomic(&room.id, "quiet", MemberKind::Local, WakeMode::Auto, "sess-q1", "sess-q2")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::HandoverInProgress { .. }), "got {err:?}");
+        let still = store.get_room_member(&room.id, "quiet").unwrap().unwrap();
+        assert_eq!(still.active_session_id, "sess-q1");
+        assert!(still.handover_in_progress);
+    }
+
+    #[test]
+    fn first_bind_via_claim_or_handover_backfills_deliveries_parked_without_session() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_ws, room) = store.ensure_workspace_and_room("NoSessionPark", r"D:\no-session-park").unwrap();
+        store
+            .upsert_room_member(&room.id, "codex", MemberKind::Local, WakeMode::Auto)
+            .unwrap();
+        // Slot has no active session; a message arrives before any session is bound
+        // (ledgered, empty target snapshot).
+        let ids = send_during_handover(&store, &room.id, "codex", "nosess", 2);
+        for id in &ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.status, DeliveryStatus::Ledgered);
+            assert_eq!(d.target_session_snapshot, "");
+        }
+        // First bind of the empty slot must backfill the pending deliveries.
+        store
+            .claim_or_handover_session(&room.id, "codex", MemberKind::Local, "sess-new", false, false)
+            .unwrap();
+        for id in &ids {
+            let d = store.get_delivery_by_id(id).unwrap().unwrap();
+            assert_eq!(d.target_session_snapshot, "sess-new");
+            assert_eq!(d.detail, "handover_resumed");
+        }
+        let claimed = store.claim_pending_deliveries("w-claim-bind", Some(&room.id), 32).unwrap();
+        assert_eq!(claimed.len(), 2);
     }
 }

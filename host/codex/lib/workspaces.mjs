@@ -39,12 +39,35 @@ export function collectCodexWorkspaces(codexHome) {
     const legacyToProjectId = new Map() // legacy localProjectId -> sqlite project_id
     const threadAssignments = new Map() // threadId -> sqlite project_id
     try {
-      const projects = db.prepare(`
-        SELECT id, name, metadata, position, updated_at_ms FROM projects ORDER BY position ASC, updated_at_ms DESC
-      `).all()
-      const roots = db.prepare(`
-        SELECT project_id, path, position FROM project_roots ORDER BY position ASC
-      `).all()
+      // Older Codex schemas may lack `metadata` (or newer columns). Probe the real
+      // column set first so one missing column never makes the whole query fail and
+      // wipe every zero-session project from the list.
+      const projectCols = new Set(
+        db.prepare(`PRAGMA table_info(projects)`).all().map((c) => String(c.name)),
+      )
+      if (projectCols.has('id')) {
+        const selectCols = [
+          'id',
+          projectCols.has('name') ? 'name' : 'NULL AS name',
+          projectCols.has('metadata') ? 'metadata' : 'NULL AS metadata',
+          projectCols.has('position') ? 'position' : '0 AS position',
+          projectCols.has('updated_at_ms') ? 'updated_at_ms' : '0 AS updated_at_ms',
+        ].join(', ')
+        let projects = []
+        try {
+          projects = db.prepare(`
+            SELECT ${selectCols} FROM projects ORDER BY position ASC, updated_at_ms DESC
+          `).all()
+        } catch {
+          // Extremely old schema without position/updated_at_ms: fall back to id/name only.
+          projects = db.prepare(`
+            SELECT id, ${projectCols.has('name') ? 'name' : 'NULL AS name'}, NULL AS metadata, 0 AS position, 0 AS updated_at_ms
+            FROM projects
+          `).all()
+        }
+        const roots = db.prepare(`
+          SELECT project_id, path, position FROM project_roots ORDER BY position ASC
+        `).all()
       const rootByProj = new Map()
       for (const r of roots) {
         const pid = String(r.project_id || '')
@@ -71,6 +94,7 @@ export function collectCodexWorkspaces(codexHome) {
           if (localPid) legacyToProjectId.set(localPid, pid)
         } catch { /* ignore */ }
       }
+      } // end if (projectCols.has('id'))
 
       // 补充读取 .codex-global-state.json 里的手动归属与项目改根前的旧 rootPaths（对齐 Codex Desktop 侧栏）
       try {
