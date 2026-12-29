@@ -3049,6 +3049,8 @@ pub fn run() {
             browser::browser_get_state,
             gemini_bridge::gemini_wake_mode_get,
             gemini_bridge::gemini_wake_mode_set,
+            gemini_bridge::gemini_auto_allow_get,
+            gemini_bridge::gemini_auto_allow_set,
             browser::browser_navigate,
             browser::browser_set_bounds,
             browser::browser_set_visible,

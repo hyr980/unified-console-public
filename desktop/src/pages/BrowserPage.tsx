@@ -35,6 +35,18 @@ interface ProxyPrefs {
   url: string;
 }
 
+interface ConfirmPair {
+  connector: string;
+  summary: string;
+}
+
+interface ConfirmPolicy {
+  enabled: boolean;
+  allowlist: ConfirmPair[];
+}
+
+const EMPTY_CONFIRM_POLICY: ConfirmPolicy = { enabled: false, allowlist: [] };
+
 interface TauriInvoke {
   <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
 }
@@ -156,6 +168,60 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     finally { setWakeModeBusy(false); }
   }
 
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmPolicy, setConfirmPolicy] = useState<ConfirmPolicy>(EMPTY_CONFIRM_POLICY);
+  const [confirmDraft, setConfirmDraft] = useState<ConfirmPolicy>(EMPTY_CONFIRM_POLICY);
+  const [confirmActions, setConfirmActions] = useState<string[]>([]);
+  const [confirmConnector, setConfirmConnector] = useState('');
+  const [confirmAction, setConfirmAction] = useState('');
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [confirmReady, setConfirmReady] = useState(false);
+
+  const loadConfirmPolicy = useCallback(async () => {
+    const invoke = getBrowserInvoke();
+    if (!invoke) return;
+    setConfirmBusy(true);
+    try {
+      const v = await invoke<{ policy: ConfirmPolicy; safeActions: string[] }>('gemini_auto_allow_get');
+      setConfirmReady(true);
+      setConfirmPolicy(v.policy);
+      setConfirmDraft(v.policy);
+      setConfirmActions(v.safeActions);
+      setConfirmConnector('');
+      setConfirmAction('');
+    } catch (e) {
+      setConfirmReady(false);
+      setConfirmPolicy(EMPTY_CONFIRM_POLICY);
+      setConfirmDraft(EMPTY_CONFIRM_POLICY);
+      setConfirmActions([]);
+      onNotify('读取自动允许配置失败：' + String(e));
+    } finally { setConfirmBusy(false); }
+  }, [onNotify]);
+  useEffect(() => {
+    if (active && desktopAvailable) void loadConfirmPolicy();
+  }, [active, desktopAvailable, loadConfirmPolicy]);
+  async function saveConfirmPolicy() {
+    const invoke = getBrowserInvoke();
+    if (!invoke || confirmBusy || !confirmReady) return;
+    setConfirmBusy(true);
+    try {
+      const v = await invoke<ConfirmPolicy>('gemini_auto_allow_set', { policy: confirmDraft });
+      setConfirmPolicy(v);
+      setConfirmDraft(v);
+      setConfirmOpen(false);
+    } catch (e) { onNotify('保存自动允许配置失败：' + String(e)); }
+    finally { setConfirmBusy(false); }
+  }
+  function addConfirmPair() {
+    const connector = confirmConnector.trim();
+    if (!connector || !confirmActions.includes(confirmAction) ||
+        confirmDraft.allowlist.length >= 32 ||
+        confirmDraft.allowlist.some(p => p.connector === connector && p.summary === confirmAction)) return;
+    setConfirmDraft(p => ({ ...p, allowlist: [...p.allowlist, { connector, summary: confirmAction }] }));
+    setConfirmConnector('');
+    setConfirmAction('');
+  }
+
   const [proxyOpen, setProxyOpen] = useState(false);
   const [proxyPrefs, setProxyPrefs] = useState<ProxyPrefs>(() => loadProxyPrefs());
   const [proxyDraftUrl, setProxyDraftUrl] = useState<string>(() => loadProxyPrefs().url);
@@ -172,11 +238,12 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const historyPresence = usePresence(historyOpen, 145);
   const downloadsPresence = usePresence(downloadsOpen, 145);
   const proxyPresence = usePresence(proxyOpen, 145);
+  const confirmPresence = usePresence(confirmOpen, 145);
 
   // Windows has one native cutout. Switch panels atomically, without keeping
   // the outgoing panel mounted over a different rectangle during its exit.
   const nativePanel = !nativePopupCutout ? null :
-    historyOpen ? 'history' : downloadsOpen ? 'downloads' : proxyOpen ? 'proxy' : null;
+    historyOpen ? 'history' : downloadsOpen ? 'downloads' : proxyOpen ? 'proxy' : confirmOpen ? 'confirm' : null;
   const popupClass = nativePopupCutout
     ? 'glass-island-strong browser-native-popover'
     : 'glass-island-strong uc-menu-pop';
@@ -184,7 +251,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     ? 'color-mix(in srgb, var(--bg-canvas) 94%, var(--text-primary))'
     : undefined;
   const occluded = !active || overlayBlocked || (!nativePopupCutout &&
-    (historyPresence.present || downloadsPresence.present || proxyPresence.present));
+    (historyPresence.present || downloadsPresence.present || proxyPresence.present || confirmPresence.present));
   const occludedRef = useRef(occluded);
   occludedRef.current = occluded;
   const browserActiveRef = useRef(browserActive);
@@ -330,6 +397,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     setHistoryOpen(false);
     setDownloadsOpen(false);
     setProxyOpen(false);
+    setConfirmOpen(false);
 
     const invoke = getBrowserInvoke();
     if (!invoke) {
@@ -427,13 +495,14 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   // Close popovers on outside click / Escape
   useEffect(() => {
-    if (!historyOpen && !downloadsOpen && !proxyOpen) return;
+    if (!historyOpen && !downloadsOpen && !proxyOpen && !confirmOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (toolbarRef.current && !toolbarRef.current.contains(target) && !popupPanelRef.current?.contains(target)) {
         setHistoryOpen(false);
         setDownloadsOpen(false);
         setProxyOpen(false);
+        setConfirmOpen(false);
       }
     };
     const onKey = (e: KeyboardEvent) => {
@@ -441,6 +510,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         setHistoryOpen(false);
         setDownloadsOpen(false);
         setProxyOpen(false);
+        setConfirmOpen(false);
       }
     };
     window.addEventListener('mousedown', onDown);
@@ -449,7 +519,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey);
     };
-  }, [downloadsOpen, historyOpen, proxyOpen]);
+  }, [downloadsOpen, historyOpen, proxyOpen, confirmOpen]);
 
   // Replay spring enter animation when returning to the browser tab, and close page-local popovers when leaving
   useEffect(() => {
@@ -459,6 +529,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
       setHistoryOpen(false);
       setDownloadsOpen(false);
       setProxyOpen(false);
+      setConfirmOpen(false);
     }
   }, [active]);
 
@@ -814,6 +885,70 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         >{wakeMode === 'bridge' ? '桥接唤醒' : '邮件唤醒'}</button>
 
 
+        {/* Local, read-only confirmation policy; no web-page setting is modified. */}
+        <div style={{ position: 'relative', flexShrink: 0 }}>
+          <button
+            type="button"
+            className="ghost-btn"
+            title="自动允许一次配置"
+            aria-label="自动允许一次配置"
+            aria-expanded={confirmOpen}
+            disabled={!desktopAvailable || confirmBusy}
+            style={{ height: 32, padding: '0 9px', borderRadius: 'var(--radius-control)', fontSize: 12, whiteSpace: 'nowrap' }}
+            onClick={() => {
+              const next = !confirmOpen;
+              setHistoryOpen(false);
+              setDownloadsOpen(false);
+              setProxyOpen(false);
+              setConfirmOpen(next);
+              if (next) void loadConfirmPolicy();
+            }}
+          >自动允许{!confirmReady ? ' · 未知' : confirmPolicy.enabled ? ' · 开' : ' · 关'}</button>
+          {(nativePopupCutout ? nativePanel === 'confirm' : confirmPresence.present) && (
+            <div
+              ref={popupPanelRef}
+              className={popupClass}
+              data-closing={(!nativePopupCutout && confirmPresence.closing) || undefined}
+              role="dialog"
+              aria-label="自动允许一次"
+              style={{ backgroundColor: popupBackground, position: 'absolute', top: 'calc(100% + 8px)', right: 0, width: 320, maxHeight: 420, overflowY: 'auto', padding: 12, borderRadius: 'var(--radius-card)', zIndex: 'var(--z-popover)', display: 'flex', flexDirection: 'column', gap: 10 }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 12.5, color: 'var(--text-primary)' }}>自动允许一次</span>
+                <button type="button" role="switch" aria-label="自动允许一次" aria-checked={confirmDraft.enabled}
+                  data-checked={confirmDraft.enabled ? 'true' : 'false'} className="toggle-switch"
+                  disabled={!confirmReady || confirmBusy || (!confirmDraft.enabled && !confirmDraft.allowlist.length)}
+                  onClick={() => setConfirmDraft(p => ({ ...p, enabled: !p.enabled }))}
+                />
+              </div>
+              <span style={{ fontSize: 12, color: 'var(--text-primary)' }}>只读动作白名单</span>
+              {confirmDraft.allowlist.map((p, i) => (
+                <div key={p.connector + '\u0000' + p.summary} style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  <span style={{ flex: 1, minWidth: 0, fontSize: 12, overflowWrap: 'anywhere' }}>{p.connector} · {p.summary}</span>
+                  <button type="button" className="icon-btn" aria-label={'移除 ' + p.connector + ' · ' + p.summary} disabled={confirmBusy}
+                    onClick={() => setConfirmDraft(d => ({ enabled: d.enabled && d.allowlist.length > 1, allowlist: d.allowlist.filter((_, idx) => idx !== i) }))}><Trash2 size={13} /></button>
+                </div>
+              ))}
+              <input type="text" aria-label="精确连接器名称" placeholder="连接器名称（精确匹配）" value={confirmConnector}
+                maxLength={120} disabled={confirmBusy}
+                onChange={e => setConfirmConnector(e.target.value)}
+                style={{ width: '100%', height: 32, padding: '0 10px', borderRadius: 'var(--radius-control)', background: 'var(--surface-input)', border: '1px solid var(--border-glass)', fontSize: 12, color: 'var(--text-primary)' }} />
+              <div role="group" aria-label="允许的只读动作" style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {confirmActions.map(action => (
+                  <button key={action} type="button" className={`ghost-btn${confirmAction === action ? ' active' : ''}`}
+                    aria-pressed={confirmAction === action} disabled={confirmBusy} onClick={() => setConfirmAction(action)}
+                    style={{ fontSize: 11, padding: '4px 7px', borderRadius: 'var(--radius-control)', border: confirmAction === action ? '1px solid var(--accent-green)' : '1px solid var(--border-glass)' }}>{action}</button>
+                ))}
+              </div>
+              <button type="button" className="ghost-btn" disabled={confirmBusy || !confirmConnector.trim() || !confirmAction || confirmDraft.allowlist.length >= 32 ||
+                confirmDraft.allowlist.some(p => p.connector === confirmConnector.trim() && p.summary === confirmAction)}
+                onClick={addConfirmPair}>添加</button>
+              <button type="button" className="ghost-btn" disabled={!confirmReady || confirmBusy || (confirmDraft.enabled && !confirmDraft.allowlist.length)}
+                onClick={() => void saveConfirmPolicy()}>{confirmBusy ? '应用中…' : '应用'}</button>
+            </div>
+          )}
+        </div>
+
         {/* History button & dropdown */}
         <div style={{ position: 'relative' }}>
           <button
@@ -826,6 +961,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
               const next = !historyOpen;
               setDownloadsOpen(false);
               setProxyOpen(false);
+              setConfirmOpen(false);
               setHistoryOpen(next);
               if (next) void loadHistory();
             }}
@@ -945,6 +1081,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
               const next = !downloadsOpen;
               setHistoryOpen(false);
               setProxyOpen(false);
+              setConfirmOpen(false);
               setDownloadsOpen(next);
               if (next) {
                 setDownloadsUnread(false);
@@ -1103,6 +1240,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
               const next = !proxyOpen;
               setHistoryOpen(false);
               setDownloadsOpen(false);
+              setConfirmOpen(false);
               setProxyDraftUrl(proxyPrefs.url);
               setProxyOpen(next);
             }}

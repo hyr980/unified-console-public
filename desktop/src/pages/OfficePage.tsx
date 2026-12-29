@@ -183,8 +183,8 @@ const DELIVERY_BUCKET_META: Record<DeliveryBucket, { label: string; color: strin
 };
 
 const LOBBY_FALLBACK: OfficeV2Room = {
-  id: 'lobby',
-  workspace_id: '',
+  id: 'room_lobby',
+  workspace_id: 'ws_lobby',
   name: '大厅',
   topic: '',
   archived: false,
@@ -218,8 +218,8 @@ function summarizeDeliveries(deliveries: OfficeV2Delivery[]): DeliveryBucket {
 }
 
 function isLobbyRoom(room: OfficeV2Room): boolean {
-  const n = room.name.replace(/^#/, '').trim();
-  return room.id === 'lobby' || n === '大厅' || n === 'lobby';
+  // Match the reserved backend identity, not a user-chosen workspace label.
+  return room.id === 'room_lobby' && room.workspace_id === 'ws_lobby';
 }
 
 function normalizeRoomName(name: string): string {
@@ -538,7 +538,7 @@ export function OfficePage({
   // ── Office v2 Rooms & Workspaces ──────────────────────────────────────────
   const [workspaces, setWorkspaces] = useState<OfficeV2Workspace[]>([]);
   const [rooms, setRooms] = useState<OfficeV2Room[]>([]);
-  const [activeRoomId, setActiveRoomId] = useState<string>('lobby');
+  const [activeRoomId, setActiveRoomId] = useState<string>(LOBBY_FALLBACK.id);
   const [archiveMode, setArchiveMode] = useState(false);
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
   const [lastCursorByRoom, setLastCursorByRoom] = useState<Record<string, number>>({});
@@ -661,7 +661,7 @@ export function OfficePage({
   }, [rooms]);
 
   const activeRoom = useMemo(() => {
-    if (activeRoomId === lobbyRoom.id || activeRoomId === 'lobby') return lobbyRoom;
+    if (activeRoomId === lobbyRoom.id) return lobbyRoom;
     return workspaceRooms.find((r) => r.id === activeRoomId) ?? lobbyRoom;
   }, [activeRoomId, lobbyRoom, workspaceRooms]);
 
@@ -730,7 +730,7 @@ export function OfficePage({
       const list = roomRes.data.rooms ?? [];
       setRooms(list);
       const foundLobby = list.find((r) => !r.archived && isLobbyRoom(r));
-      if (foundLobby && activeRoomIdRef.current === 'lobby') {
+      if (foundLobby && activeRoomIdRef.current === LOBBY_FALLBACK.id) {
         setActiveRoomId(foundLobby.id);
       }
     }
@@ -1755,7 +1755,7 @@ export function OfficePage({
                 ) : (
                   <>
                     <Hash size={12} color="var(--accent-blue)" />
-                    <span>{normalizeRoomName(activeRoom.name)}</span>
+                    <span>{isLobbyRoom(activeRoom) ? '大厅' : normalizeRoomName(activeRoom.name)}</span>
                   </>
                 )}
               </span>
@@ -2114,7 +2114,8 @@ export function OfficePage({
                           {msgDeliveries.map((d) => {
                             const bucket = mapDeliveryBucket(d.status);
                             const b = DELIVERY_BUCKET_META[bucket];
-                            const canRecheck = bucket === 'in_flight';
+                            const canRecheck = bucket === 'in_flight' ||
+                              (d.status === 'unknown' && d.driver === 'plugin-http' && d.detail.startsWith('http-timeout:'));
                             const busyRecheck = recheckingDeliveryId === d.delivery_id;
                             return canRecheck ? (
                               <button

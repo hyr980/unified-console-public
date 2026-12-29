@@ -13,6 +13,7 @@
 use crate::v2_router::{build_wake_text_v2, AddressBook, WakeTextV2Input};
 use crate::v2_store::{
     DeliveryRecord, DeliveryStatus, OfficeV2Store, ReplyPolicy, StoreError, WakeMode,
+    HTTP_TIMEOUT_DETAIL_PREFIX,
 };
 use console_shared::store::ControlStore;
 use console_shared::wake::{DEFAULT_PUSH_TIMEOUT_MS, OFFICE_PURPOSE, PLUGIN_WAKE_PATH};
@@ -131,7 +132,15 @@ impl RemoteDispatchOutcome {
             Self::Offline(d) => (DeliveryStatus::Offline, d),
             Self::Skipped(d) => (DeliveryStatus::Skipped, d),
             Self::Failed(d) => (DeliveryStatus::Failed, d),
-            Self::Uncertain(d) => (DeliveryStatus::Unknown, d),
+            Self::Uncertain(d) => {
+                // Reserve timeout eligibility for an actual local HTTP timeout.
+                let detail = if d.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX) {
+                    format!("remote_uncertain:{d}")
+                } else {
+                    d
+                };
+                (DeliveryStatus::Unknown, detail)
+            }
         }
     }
 }
@@ -784,7 +793,7 @@ impl V2Dispatcher {
             Ok(r) => r,
             Err(err) => {
                 if err.is_timeout() {
-                    return (DeliveryStatus::Unknown, format!("http-timeout:{err}"));
+                    return (DeliveryStatus::Unknown, format!("{HTTP_TIMEOUT_DETAIL_PREFIX}{err}"));
                 }
                 if is_connection_refused(&err) {
                     return (DeliveryStatus::Offline, format!("connection-refused:{err}"));
@@ -801,6 +810,9 @@ impl V2Dispatcher {
         let body_text = match resp.text().await {
             Ok(t) => t,
             Err(err) => {
+                if err.is_timeout() {
+                    return (DeliveryStatus::Unknown, format!("{HTTP_TIMEOUT_DETAIL_PREFIX}{err}"));
+                }
                 return (
                     DeliveryStatus::Unknown,
                     format!("response-read-error:{}:{}", status.as_u16(), err),
@@ -865,6 +877,11 @@ impl V2Dispatcher {
                     // Distinguish host HTTP `accepted` from local worker claim (`claimed:<worker_id>`).
                     let detail = if mapped == DeliveryStatus::Accepted {
                         format!("host_accepted:{with_ev}")
+                    } else if mapped == DeliveryStatus::Unknown
+                        && with_ev.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX)
+                    {
+                        // A host-provided detail cannot mint timeout eligibility.
+                        format!("host_unknown:{with_ev}")
                     } else {
                         with_ev
                     };
@@ -910,6 +927,8 @@ impl V2Dispatcher {
     }
 
     /// Read-only status recheck for an in-flight (`accepted` / `queued`) local delivery.
+    /// An unknown caused by a local HTTP timeout can also be checked, but only
+    /// matching positive native item/turn evidence may promote it to delivered.
     ///
     /// Queries `GET <loopback>/console/wake/receipt?deliveryId=<id>` without ever
     /// re-issuing a `POST /wake` (zero double-delivery risk).
@@ -920,9 +939,17 @@ impl V2Dispatcher {
         let Some(delivery) = self.store.get_delivery_by_id(delivery_id)? else {
             return Ok(None);
         };
-        if !matches!(delivery.status, DeliveryStatus::Accepted | DeliveryStatus::Queued) {
-            return Ok(Some((delivery, false)));
-        }
+        let timeout_room = if delivery.is_http_timeout_unknown() {
+            let Some(room) = self.store.timeout_receipt_room(&delivery)? else {
+                return Ok(Some((delivery, false)));
+            };
+            Some(room)
+        } else {
+            if !matches!(delivery.status, DeliveryStatus::Accepted | DeliveryStatus::Queued) {
+                return Ok(Some((delivery, false)));
+            }
+            None
+        };
         let target_session = delivery.target_session_snapshot.trim();
         if target_session.is_empty() {
             return Ok(Some((delivery, false)));
@@ -942,6 +969,11 @@ impl V2Dispatcher {
             .as_deref()
             .or(self.internal_token.as_deref())
             .unwrap_or("");
+        if timeout_room.is_some() && token.trim().is_empty() {
+            // The exceptional terminal-state promotion requires an authenticated
+            // local host query. Lack of a token is not evidence of delivery.
+            return Ok(Some((delivery, false)));
+        }
         let mut req = self.client.get(&receipt_url).timeout(self.timeout);
         if !token.is_empty() {
             req = req.header(INTERNAL_TOKEN_HEADER, token);
@@ -957,6 +989,14 @@ impl V2Dispatcher {
         };
         if val.get("found").and_then(Value::as_bool) != Some(true) {
             return Ok(Some((delivery, false)));
+        }
+        if let Some(room) = timeout_room {
+            let changed = match timeout_receipt_detail(&val, &delivery, &room) {
+                Some(detail) => self.store.promote_timeout_receipt(&delivery, &detail)?,
+                None => false,
+            };
+            let latest = self.store.get_delivery_by_id(&delivery.delivery_id)?.unwrap_or(delivery);
+            return Ok(Some((latest, changed)));
         }
         // Require explicit, matching `sessionId` (or `threadId`) AND `deliveryId` in receipt response.
         let Some(resp_sid) = val
@@ -1026,6 +1066,41 @@ impl V2Dispatcher {
     }
 }
 
+// The terminal-state exception is deliberately stricter than ordinary
+// in-flight status rechecks. Compare exact IDs (no normalization/aliases).
+// A status label, queueId, or unstructured success alone is not evidence of
+// receipt. Preserve only bounded, validated native evidence in local detail.
+fn timeout_receipt_detail(val: &Value, delivery: &DeliveryRecord, room: &str) -> Option<String> {
+    if val.get("ok").and_then(Value::as_bool) != Some(true)
+        || val.get("found").and_then(Value::as_bool) != Some(true)
+        || val.get("deliveryStatus").and_then(Value::as_str) != Some("delivered")
+        || val.get("sessionId").and_then(Value::as_str) != Some(delivery.target_session_snapshot.as_str())
+        || val.get("deliveryId").and_then(Value::as_str) != Some(delivery.delivery_id.as_str())
+    {
+        return None;
+    }
+    // If a host supplies additional identity fields, they must agree as well.
+    for (key, expected) in [
+        ("threadId", delivery.target_session_snapshot.as_str()),
+        ("msgId", delivery.msg_id.as_str()),
+        ("roomId", room),
+    ] {
+        if let Some(actual) = val.get(key) {
+            if actual.as_str() != Some(expected) {
+                return None;
+            }
+        }
+    }
+    let evidence: Vec<String> = ["itemId", "turnId"].iter().filter_map(|key| {
+        let id = val.get(*key)?.as_str()?;
+        is_valid_wake_id(id).then(|| format!("{key}={id}"))
+    }).collect();
+    if evidence.is_empty() {
+        return None;
+    }
+    Some(format!("recheck:timeout-delivered [{}]", evidence.join(",")))
+}
+
 fn normalize_loopback_receipt_url(raw: &str, delivery_id: &str) -> Option<String> {
     let wake_url = normalize_loopback_wake_url(raw)?;
     let parsed = reqwest::Url::parse(&wake_url).ok()?;
@@ -1062,7 +1137,7 @@ mod tests {
     use crate::ulid::new_msg_id;
     use crate::v2_router::classify_member_kind;
     use crate::v2_store::{MemberKind, NewDeliveryIntent, NewMessageInput};
-    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
+    use axum::{extract::{Query, State}, http::HeaderMap, routing::{get, post}, Json, Router};
     use console_shared::store::ControlStore;
     use serde_json::json;
     use std::collections::HashMap;
@@ -1191,6 +1266,50 @@ mod tests {
         });
 
         (format!("http://{addr}"), hits, received)
+    }
+
+    #[derive(Clone, Default)]
+    struct TimeoutReceiptHost {
+        posts: Arc<AtomicUsize>,
+        gets: Arc<AtomicUsize>,
+        receipt: Arc<Mutex<Value>>,
+        block_get: Arc<std::sync::atomic::AtomicBool>,
+        get_started: Arc<tokio::sync::Notify>,
+        release_get: Arc<tokio::sync::Notify>,
+    }
+
+    async fn spawn_timeout_receipt_host() -> (String, TimeoutReceiptHost) {
+        let state = TimeoutReceiptHost::default();
+        let app = Router::new()
+            .route(PLUGIN_WAKE_PATH, post(|State(st): State<TimeoutReceiptHost>| async move {
+                st.posts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Json(json!({"ok": true, "deliveryStatus": "accepted"}))
+            }))
+            .route("/console/wake/receipt", get(
+                |State(st): State<TimeoutReceiptHost>, headers: HeaderMap,
+                 Query(query): Query<HashMap<String, String>>| async move {
+                    st.gets.fetch_add(1, Ordering::SeqCst);
+                    let receipt = st.receipt.lock().unwrap().clone();
+                    if headers.get(INTERNAL_TOKEN_HEADER).and_then(|v| v.to_str().ok()) != Some("receipt-token")
+                        || query.get("deliveryId").map(String::as_str) != receipt.get("requested").and_then(Value::as_str)
+                    {
+                        return Json(json!({"ok": false, "found": false}));
+                    }
+                    if st.block_get.load(Ordering::SeqCst) {
+                        st.get_started.notify_one();
+                        st.release_get.notified().await;
+                    }
+                    Json(receipt)
+                }
+            ))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state)
     }
 
     fn setup_room_with_message(
@@ -1431,6 +1550,186 @@ mod tests {
             .unwrap();
         assert_eq!(report2.claimed, 0);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn timeout_unknown_can_only_promote_through_matching_read_only_native_evidence() {
+        let (url, host) = spawn_timeout_receipt_host().await;
+        let store = Arc::new(OfficeV2Store::open_in_memory().unwrap());
+        let (room_id, msg_id, deliveries) = setup_room_with_message(
+            &store, r"D:\ws	imeout-receipt", "sender",
+            &[("codex", MemberKind::Local, "sess-original")],
+            &[("codex", "sess-original", "plugin-http")],
+        );
+        let id = &deliveries[0].delivery_id;
+        let resolver = Arc::new(StaticResolver::new(HashMap::from([
+            (("codex".into(), "sess-original".into()), (url, Some("receipt-token".into()))),
+        ])));
+        let dispatcher = V2Dispatcher::new(
+            store.clone(), AddressBook::default(), resolver, Arc::new(NoopOrLogRemoteAdapter),
+        ).with_timeout(Duration::from_millis(100));
+        let report = dispatcher.dispatch_pending(Some(&room_id), "worker", 10).await.unwrap();
+        assert_eq!(report.unknown, 1);
+        let original = store.get_delivery_by_id(id).unwrap().unwrap();
+        assert!(original.is_http_timeout_unknown());
+        let dispatcher = dispatcher.with_timeout(Duration::from_secs(2));
+
+        let valid = json!({
+            "ok": true, "found": true, "deliveryId": id, "requested": id,
+            "sessionId": "sess-original", "deliveryStatus": "delivered",
+            "roomId": room_id, "msgId": msg_id, "itemId": "native-item-1"
+        });
+        // Unknown must never move through the generic state transition API.
+        assert!(matches!(
+            store.update_delivery_status_by_id(id, DeliveryStatus::Delivered, "unverified"),
+            Err(StoreError::InvalidStatusTransition { .. })
+        ));
+        for (key, value) in [
+            ("ok", json!(false)),
+            ("found", json!(false)),
+            ("sessionId", json!("other-session")),
+            ("sessionId", json!(" sess-original ")),
+            ("sessionId", Value::Null),
+            ("deliveryId", json!("other-delivery")),
+            ("deliveryStatus", json!("queued")),
+            ("roomId", json!("other-room")),
+            ("msgId", json!("other-message")),
+            ("threadId", json!("other-thread")),
+            ("itemId", Value::Null),
+            ("itemId", json!(" ")),
+        ] {
+            let mut reply = valid.clone();
+            reply[key] = value;
+            // Extra thread alias/queue evidence cannot substitute required fields.
+            if key == "sessionId" && reply[key].is_null() {
+                reply["threadId"] = json!("sess-original");
+            }
+            if key == "itemId" {
+                reply["queueId"] = json!("queue-only");
+            }
+            *host.receipt.lock().unwrap() = reply;
+            let (record, changed) = dispatcher.recheck_delivery(id).await.unwrap().unwrap();
+            assert!(!changed, "unexpected promotion on {key}");
+            assert_eq!(record, original);
+        }
+        // Wrong causes/remote or superseded rows must not even resolve/GET.
+        let other = setup_room_with_message(
+            &store, r"D:\ws	imeout-receipt-other", "sender",
+            &[("codex", MemberKind::Local, "sess-original"),
+              ("remote", MemberKind::Remote, "remote:gemini")],
+            &[("codex", "sess-original", "plugin-http"),
+              ("remote", "remote:gemini", "remote-wake")],
+        );
+        for delivery in other.2 {
+            let detail = if delivery.agent_id == "codex" { "handover_superseded" } else { "http-timeout:fake" };
+            store.update_delivery_status_by_id(&delivery.delivery_id, DeliveryStatus::Unknown, detail).unwrap();
+            let before = host.gets.load(Ordering::SeqCst);
+            assert!(!dispatcher.recheck_delivery(&delivery.delivery_id).await.unwrap().unwrap().1);
+            assert_eq!(host.gets.load(Ordering::SeqCst), before);
+        }
+
+        // Exact item evidence suffices, too. A concurrent stale snapshot must
+        // not subsequently overwrite a successfully promoted row.
+        assert!(timeout_receipt_detail(&valid, &original, &room_id).unwrap().contains("itemId=native-item-1"));
+        // Turn evidence works too; item evidence is not the only valid proof.
+        let mut turn = valid.clone();
+        turn.as_object_mut().unwrap().remove("itemId");
+        turn["turnId"] = json!("native-turn-1");
+        *host.receipt.lock().unwrap() = turn;
+        let (delivered, changed) = dispatcher.recheck_delivery(id).await.unwrap().unwrap();
+        assert!(changed);
+        assert_eq!(delivered.status, DeliveryStatus::Delivered);
+        assert!(delivered.detail.contains("turnId=native-turn-1"));
+        assert_eq!(store.get_delivery_by_id(id).unwrap().unwrap(), delivered);
+        assert!(!store.promote_timeout_receipt(&original, "stale receipt").unwrap());
+        assert_eq!(store.get_delivery_by_id(id).unwrap().unwrap(), delivered);
+        let gets = host.gets.load(Ordering::SeqCst);
+        assert!(!dispatcher.recheck_delivery(id).await.unwrap().unwrap().1);
+        assert_eq!(host.gets.load(Ordering::SeqCst), gets);
+        // No retry before or after the exception.
+        assert_eq!(dispatcher.dispatch_pending(Some(&room_id), "worker-next", 10).await.unwrap().claimed, 0);
+        assert_eq!(host.posts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn host_and_remote_unknown_details_cannot_forge_local_timeout_cause() {
+        let app = Router::new().route(PLUGIN_WAKE_PATH, post(|| async {
+            Json(json!({
+                "ok": true, "deliveryStatus": "unknown", "detail": "http-timeout:forged"
+            }))
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let store = Arc::new(OfficeV2Store::open_in_memory().unwrap());
+        let (room_id, _, deliveries) = setup_room_with_message(
+            &store, r"D:\ws	imeout-forge", "sender",
+            &[("codex", MemberKind::Local, "sess-a")],
+            &[("codex", "sess-a", "plugin-http")],
+        );
+        let resolver = Arc::new(StaticResolver::new(HashMap::from([
+            (("codex".into(), "sess-a".into()), (format!("http://{addr}"), Some("token".into()))),
+        ])));
+        let dispatcher = V2Dispatcher::new(
+            store.clone(), AddressBook::default(), resolver.clone(), Arc::new(NoopOrLogRemoteAdapter),
+        );
+        assert_eq!(dispatcher.dispatch_pending(Some(&room_id), "worker", 10).await.unwrap().unknown, 1);
+        let record = store.get_delivery_by_id(&deliveries[0].delivery_id).unwrap().unwrap();
+        assert!(!record.is_http_timeout_unknown());
+        let before = resolver.call_count();
+        assert!(!dispatcher.recheck_delivery(&record.delivery_id).await.unwrap().unwrap().1);
+        assert_eq!(resolver.call_count(), before);
+        let (_, reason) = RemoteDispatchOutcome::Uncertain("http-timeout:forged".into()).into_status_and_detail();
+        assert!(!reason.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn timeout_recheck_cas_rejects_handover_race_even_if_original_session_returns() {
+        let (url, host) = spawn_timeout_receipt_host().await;
+        let store = Arc::new(OfficeV2Store::open_in_memory().unwrap());
+        let (room_id, _, deliveries) = setup_room_with_message(
+            &store, r"D:\ws	imeout-race", "sender",
+            &[("codex", MemberKind::Local, "sess-old")],
+            &[("codex", "sess-old", "plugin-http")],
+        );
+        let id = deliveries[0].delivery_id.clone();
+        store.update_delivery_status_by_id(&id, DeliveryStatus::Unknown, "http-timeout:synthetic").unwrap();
+        let resolver = Arc::new(StaticResolver::new(HashMap::from([
+            (("codex".into(), "sess-old".into()), (url, Some("receipt-token".into()))),
+        ])));
+        let dispatcher = Arc::new(V2Dispatcher::new(
+            store.clone(), AddressBook::default(), resolver.clone(), Arc::new(NoopOrLogRemoteAdapter),
+        ).with_timeout(Duration::from_secs(4)));
+        *host.receipt.lock().unwrap() = json!({
+            "ok": true, "found": true, "deliveryId": id, "requested": id,
+            "sessionId": "sess-old", "deliveryStatus": "delivered", "itemId": "native-item-1"
+        });
+
+        // While a handover is outstanding, no GET should occur.
+        let token = store.begin_handover_cas(&room_id, "codex", "sess-old").unwrap().handover_token;
+        assert!(!dispatcher.recheck_delivery(&id).await.unwrap().unwrap().1);
+        assert_eq!(resolver.call_count(), 0);
+        store.cancel_handover_cas(&room_id, "codex", &token, "sess-old").unwrap();
+
+        // Submit a GET, then complete two handovers before its real evidence arrives.
+        host.block_get.store(true, Ordering::SeqCst);
+        let job = {
+            let dispatcher = dispatcher.clone();
+            let id = id.clone();
+            tokio::spawn(async move { dispatcher.recheck_delivery(&id).await.unwrap().unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(2), host.get_started.notified()).await.unwrap();
+        store.claim_or_handover_session(&room_id, "codex", MemberKind::Local, "sess-new", true, true).unwrap();
+        store.claim_or_handover_session(&room_id, "codex", MemberKind::Local, "sess-old", true, true).unwrap();
+        host.release_get.notify_one();
+        let (record, changed) = job.await.unwrap();
+        assert!(!changed);
+        assert_eq!(record.status, DeliveryStatus::Unknown);
+        assert_eq!(record.detail, "handover_superseded");
+        assert!(!dispatcher.recheck_delivery(&id).await.unwrap().unwrap().1);
+        assert_eq!(host.gets.load(Ordering::SeqCst), 1);
+        assert_eq!(host.posts.load(Ordering::SeqCst), 0);
+        assert_eq!(dispatcher.dispatch_pending(Some(&room_id), "worker", 10).await.unwrap().claimed, 0);
     }
 
     #[tokio::test]

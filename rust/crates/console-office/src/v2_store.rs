@@ -270,7 +270,9 @@ impl DeliveryStatus {
         }
     }
 
-    /// Returns true if this delivery status is terminal and must never be overwritten.
+    /// Returns true for terminal dispatch states (never re-claimed or updated by
+    /// the general state machine). A separately verified HTTP timeout receipt may
+    /// promote only its exact unknown row via the dedicated CAS method.
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -391,6 +393,19 @@ pub struct DeliveryRecord {
     pub status: DeliveryStatus,
     pub detail: String,
     pub updated_at: String,
+}
+
+/// A timeout emitted by the local HTTP dispatcher (never a remote or host-supplied status).
+pub(crate) const HTTP_TIMEOUT_DETAIL_PREFIX: &str = "http-timeout:";
+
+impl DeliveryRecord {
+    pub(crate) fn is_http_timeout_unknown(&self) -> bool {
+        self.status == DeliveryStatus::Unknown
+            && self.driver == "plugin-http"
+            && self.detail.strip_prefix(HTTP_TIMEOUT_DETAIL_PREFIX)
+                .is_some_and(|reason| !reason.trim().is_empty())
+            && !self.target_session_snapshot.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1617,9 +1632,41 @@ impl OfficeV2Store {
         .map_err(StoreError::from)
     }
 
+    /// Preflight the one terminal-state exception: a local HTTP timeout whose
+    /// original room/session is still current. No host I/O is allowed if stale.
+    pub(crate) fn timeout_receipt_room(
+        &self,
+        expected: &DeliveryRecord,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        query_timeout_receipt_room(&conn, expected)
+    }
+
+    /// Apply verified host evidence ONLY to the exact unknown timeout snapshot.
+    /// Check again inside an IMMEDIATE transaction so a concurrent handover,
+    /// archive, reclassification or receipt cannot be overwritten.
+    pub(crate) fn promote_timeout_receipt(
+        &self,
+        expected: &DeliveryRecord,
+        detail: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if query_timeout_receipt_room(&tx, expected)?.is_none() {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE deliveries SET status = 'delivered', detail = ?2, updated_at = ?3
+             WHERE delivery_id = ?1 AND msg_id = ?4 AND agent_id = ?5",
+            params![expected.delivery_id, detail, now_rfc3339(), expected.msg_id, expected.agent_id],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     /// Updates a delivery row matched by `delivery_id`, enforcing the legal
     /// `DeliveryStatus` state machine. Terminal states (`delivered`, `skipped`,
-    /// `failed`, `unknown`) can never be overwritten.
+    /// `failed`, `unknown`) cannot be overwritten by this general method.
     ///
     /// Returns `Ok(true)` if the row changed, `Ok(false)` if already at `next_status`.
     pub fn update_delivery_status_by_id(
@@ -2062,6 +2109,35 @@ fn validate_single_segment(seg: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+// Shared preflight/CAS predicate; compare the full delivery snapshot and
+// current member binding under the calling connection/transaction.
+fn query_timeout_receipt_room(
+    conn: &Connection,
+    expected: &DeliveryRecord,
+) -> Result<Option<String>, StoreError> {
+    if !expected.is_http_timeout_unknown() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT m.room_id FROM deliveries d
+         JOIN messages m ON m.id = d.msg_id
+         JOIN rooms r ON r.id = m.room_id
+         JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
+         WHERE d.delivery_id = ?1 AND d.msg_id = ?2 AND d.agent_id = ?3
+           AND d.target_session_snapshot = ?4 AND d.driver = 'plugin-http'
+           AND d.status = 'unknown' AND d.detail = ?5 AND d.updated_at = ?6
+           AND r.archived = 0 AND rm.kind = 'local' AND rm.handover_in_progress = 0
+           AND rm.active_session_id = d.target_session_snapshot",
+        params![
+            expected.delivery_id, expected.msg_id, expected.agent_id,
+            expected.target_session_snapshot, expected.detail, expected.updated_at
+        ],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
 fn supersede_unverified_deliveries(
     tx: &Transaction<'_>,
     room_id: &str,
@@ -2074,7 +2150,9 @@ fn supersede_unverified_deliveries(
          SET status = 'unknown', detail = 'handover_superseded', updated_at = ?4
          WHERE agent_id = ?2
            AND target_session_snapshot = ?3
-           AND status IN ('ledgered','accepted','queued')
+           AND (status IN ('ledgered','accepted','queued')
+                OR (status = 'unknown' AND driver = 'plugin-http'
+                    AND detail GLOB 'http-timeout:?*'))
            AND msg_id IN (SELECT id FROM messages WHERE room_id = ?1)",
         params![room_id, agent_id, old_session_id, now],
     )?;
