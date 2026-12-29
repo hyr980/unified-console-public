@@ -2,11 +2,11 @@ import { timingSafeEqual } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { proxyStatus, proxySteer } from './app-server-proxy-client.mjs'
 import { historyDbPath, queueMessage } from './codex-queue.mjs'
 
 const require = createRequire(import.meta.url)
 const safeId = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(value)
+const inflightDispatches = new Map()
 
 function authenticated(cfg, headers) {
   try {
@@ -66,7 +66,7 @@ export async function handleOfficeV2Wake(cfg, body, headers) {
     return response(400, 'failed', { code: 'invalid-office-v2-target' })
   }
   const target = { roomId, threadId, msgId, deliveryId }
-  const mode = body.wakeMode === 'mute' ? 'mute' : (body.wakeMode === 'steer' || body.urgent === true) ? 'steer' : 'queue'
+  const mode = body.wakeMode === 'mute' ? 'mute' : 'cli-queue'
   const marker = `[UC Office v2 deliveryId=${deliveryId}]`
   const text = [
     marker,
@@ -97,6 +97,7 @@ export async function handleOfficeV2Wake(cfg, body, headers) {
       INSERT INTO office_deliveries (id, room_id, msg_id, thread_id, mode, receipt)
       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
     `).run(deliveryId, roomId, msgId, threadId, mode, JSON.stringify(unknown))
+    const inflightKey = `${cfg.stateDir || ''}:${deliveryId}`
     let receipt
     if (claim.changes === 0) {
       const previous = load.get(deliveryId)
@@ -104,16 +105,29 @@ export async function handleOfficeV2Wake(cfg, body, headers) {
           previous.thread_id !== threadId || previous.mode !== mode) {
         return response(409, 'failed', { ...target, code: 'delivery-id-conflict' })
       }
-      receipt = JSON.parse(previous.receipt)
+      const pending = inflightDispatches.get(inflightKey)
+      if (pending) {
+        await pending
+        receipt = JSON.parse(load.get(deliveryId).receipt)
+      } else {
+        receipt = JSON.parse(previous.receipt)
+      }
     } else {
-      receipt = await dispatch(cfg, mode, threadId, deliveryId, text, (turnId) => {
-        save.run(JSON.stringify({ ...unknown, turnId }), deliveryId)
-      })
-      if (!save.run(JSON.stringify(receipt), deliveryId).changes) receipt = JSON.parse(load.get(deliveryId).receipt)
+      const run = dispatch(cfg, mode, threadId, text)
+        .then((res) => {
+          save.run(JSON.stringify(res), deliveryId)
+          return res
+        })
+        .finally(() => {
+          if (inflightDispatches.get(inflightKey) === run) inflightDispatches.delete(inflightKey)
+        })
+      inflightDispatches.set(inflightKey, run)
+      await run
+      receipt = JSON.parse(load.get(deliveryId).receipt)
     }
 
     if (['unknown', 'queued', 'accepted'].includes(receipt.deliveryStatus)) {
-      const evidence = historyReceipt(cfg, threadId, marker, mode === 'steer' ? receipt.turnId : undefined)
+      const evidence = historyReceipt(cfg, threadId, marker)
       if (evidence) {
         receipt = { ...receipt, ...evidence, deliveryStatus: 'delivered', code: 'session-received' }
         save.run(JSON.stringify(receipt), deliveryId)
@@ -153,7 +167,7 @@ export function queryOfficeV2Receipt(cfg, deliveryId, headers) {
     let receipt = JSON.parse(row.receipt)
     const marker = `[UC Office v2 deliveryId=${dlv}]`
     if (['unknown', 'queued', 'accepted'].includes(receipt.deliveryStatus)) {
-      const evidence = historyReceipt(cfg, row.thread_id, marker, row.mode === 'steer' ? receipt.turnId : undefined)
+      const evidence = historyReceipt(cfg, row.thread_id, marker)
       if (evidence) {
         receipt = { ...receipt, ...evidence, deliveryStatus: 'delivered', code: 'session-received' }
         db.prepare(`
@@ -182,30 +196,19 @@ export function queryOfficeV2Receipt(cfg, deliveryId, headers) {
   }
 }
 
-async function dispatch(cfg, mode, threadId, deliveryId, text, recordExpectedTurn) {
+async function dispatch(cfg, mode, threadId, text) {
   if (mode === 'mute') return { deliveryStatus: 'skipped', code: 'muted' }
 
-  if (mode === 'queue') {
-    const queued = await queueMessage(cfg, threadId, text, { mode: 'direct' })
-    if (queued.ok) return { deliveryStatus: 'queued', queueId: queued.queueId }
-    return { deliveryStatus: queued.code === 'no-queue-db' ? 'offline' : 'failed', code: queued.code }
+  const queued = await queueMessage(cfg, threadId, text, {
+    mode: 'cli',
+    timeoutMs: cfg.queueTimeoutMs || 20000,
+  })
+  if (queued.ok) {
+    return { deliveryStatus: 'queued', queueId: queued.queueId, deliveryMode: 'cli-queue' }
   }
-
-  const state = await proxyStatus(cfg, { timeoutMs: cfg.proxyStatusTimeoutMs })
-  if (!state.available) return { deliveryStatus: 'offline', code: state.code }
-  const active = Object.hasOwn(state.activeTurns, threadId) ? state.activeTurns[threadId] : null
-  const expectedTurnId = active?.turnId
-  if (!expectedTurnId) return { deliveryStatus: 'failed', code: active ? 'active-turn-unknown' : 'no-active-turn' }
-
-  recordExpectedTurn(expectedTurnId)
-  const result = await proxySteer(cfg, { threadId, expectedTurnId, text, clientUserMessageId: deliveryId })
-  if (result.ok && result.accepted && result.threadId === threadId && result.turnId === expectedTurnId) {
-    return { deliveryStatus: 'accepted', turnId: expectedTurnId }
-  }
-  const definite = ['no-proxy', 'no-active-turn', 'turn-mismatch', 'active-turn-unknown', 'steer-rejected', 'unauthorized']
   return {
-    deliveryStatus: definite.includes(result.code) ? 'failed' : 'unknown',
-    code: result.code || 'steer-unconfirmed',
-    turnId: expectedTurnId,
+    deliveryStatus: queued.code === 'no-exe' ? 'offline' : 'failed',
+    code: queued.code || 'cli-queue-failed',
+    ...(queued.error ? { error: String(queued.error).slice(0, 300) } : {}),
   }
 }

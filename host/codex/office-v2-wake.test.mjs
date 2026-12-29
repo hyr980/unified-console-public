@@ -1,105 +1,145 @@
 import assert from 'node:assert/strict'
-import http from 'node:http'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { startWakeServer } from './lib/wake-endpoint.mjs'
 
-const root = mkdtempSync(join(tmpdir(), 'uc-office-v2-codex-'))
+const root = mkdtempSync(join(tmpdir(), 'uc-office-v2-codex-cli-'))
 const token = 'synthetic-internal-token'
-const cfg = { agentId: 'codex', stateDir: root, dataRoot: root, codexHome: root, callbackPort: 0, steerTimeoutMs: 300 }
+const cliLogFile = join(root, 'cli-calls.jsonl')
+const fakeCliScript = join(root, 'fake-codex-cli.mjs')
+writeFileSync(
+  fakeCliScript,
+  `import { appendFileSync } from 'node:fs'
+const args = process.argv.slice(2)
+if (args[0] !== 'queue') {
+  console.error('unexpected subcommand: ' + args[0])
+  process.exit(2)
+}
+const threadIdx = args.indexOf('--thread')
+const msgIdx = args.indexOf('--message')
+const thread = threadIdx >= 0 ? args[threadIdx + 1] : ''
+const message = msgIdx >= 0 ? args[msgIdx + 1] : ''
+if (thread === 'thread-fail') {
+  console.error('simulated codex queue failure')
+  process.exit(1)
+}
+const queueId = 'q-' + Date.now() + '-' + Math.random().toString(16).slice(2, 8)
+appendFileSync(${JSON.stringify(cliLogFile)}, JSON.stringify({
+  thread,
+  message,
+  queueId,
+  hasCodexCliPathEnv: Boolean(process.env.CODEX_CLI_PATH),
+  codexHome: process.env.CODEX_HOME || '',
+}) + '\\n')
+process.stdout.write('Queued message ' + queueId + ' for thread ' + thread + '.\\n')
+`,
+)
+
+const cfg = {
+  agentId: 'codex',
+  stateDir: root,
+  dataRoot: root,
+  codexHome: root,
+  codexExe: process.execPath,
+  codexCliPrefixArgs: [fakeCliScript],
+  callbackPort: 0,
+}
+
 mkdirSync(join(root, 'control'))
 writeFileSync(join(root, 'control', 'internal.token'), token)
-const queue = new DatabaseSync(join(root, 'queue_1.sqlite'))
-queue.exec(`
-  CREATE TABLE queued_items (id TEXT PRIMARY KEY, thread_id TEXT, payload_json TEXT, queue_order INTEGER,
-    created_at_ms INTEGER, updated_at_ms INTEGER, UNIQUE(thread_id,queue_order));
-`)
 const history = new DatabaseSync(join(root, 'thread_history_1.sqlite'))
 history.exec('CREATE TABLE thread_items (thread_id TEXT, turn_id TEXT, item_id TEXT, item_json TEXT, item_type TEXT)')
-const addHistory = (thread, turn, id, text) => history.prepare('INSERT INTO thread_items VALUES (?,?,?,?,?)')
+const addHistory = (thread, turn, id, text) => history
+  .prepare('INSERT INTO thread_items VALUES (?,?,?,?,?)')
   .run(thread, turn, id, JSON.stringify({ type: 'userMessage', content: [{ type: 'text', text }] }), 'userMessage')
 
-const steers = []
-const proxy = http.createServer(async (req, res) => {
-  assert.equal(req.headers['x-uc-proxy-token'], 'synthetic-proxy-token')
-  res.setHeader('content-type', 'application/json')
-  if (req.url === '/status') {
-    return res.end(JSON.stringify({ ok: true, alive: true, activeTurns: { 'thread-a': { turnId: 'turn-a' } } }))
+const readCliCalls = () => {
+  try {
+    return readFileSync(cliLogFile, 'utf8')
+      .trim()
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => JSON.parse(line))
+  } catch {
+    return []
   }
-  assert.equal(req.url, '/steer')
-  const chunks = []
-  for await (const chunk of req) chunks.push(chunk)
-  const request = JSON.parse(Buffer.concat(chunks))
-  steers.push(request)
-  if (request.clientUserMessageId === 'timeout') return
-  if (request.clientUserMessageId === 'changed') {
-    res.statusCode = 409
-    return res.end(JSON.stringify({ ok: false, code: 'turn-mismatch' }))
-  }
-  res.end(JSON.stringify({ ok: true, accepted: true, threadId: 'thread-a', turnId: 'turn-a' }))
-})
+}
+
+const prevCliPath = process.env.CODEX_CLI_PATH
+process.env.CODEX_CLI_PATH = 'C:\\fake\\uc-codex-proxy-launcher.exe'
 
 let host
 try {
-  await new Promise(resolve => proxy.listen(0, '127.0.0.1', resolve))
-  writeFileSync(join(root, 'app-server-proxy.json'), JSON.stringify({
-    service: 'uc-codex-app-server-proxy', token: 'synthetic-proxy-token', port: proxy.address().port,
-  }))
   host = await startWakeServer(cfg)
   const post = async (overrides = {}, headers = { 'x-console-internal': token }) => {
     const res = await fetch('http://' + host.hostPort + '/console/wake', {
-      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify({
-        purpose: 'office', agentId: 'codex', roomId: 'room_a', msgId: 'msg_a',
-        sessionId: 'thread-a', deliveryId: 'delivery-a', ...overrides,
+        purpose: 'office',
+        agentId: 'codex',
+        roomId: 'room_a',
+        msgId: 'msg_a',
+        sessionId: 'thread-a',
+        deliveryId: 'delivery-a',
+        ...overrides,
       }),
     })
     return { http: res.status, ...(await res.json()) }
   }
+
+  // Auth & input validation
   assert.equal((await post({}, {})).http, 403)
   assert.equal((await post({ agentId: 'another' })).http, 403)
   assert.equal((await post({ roomId: '' })).http, 400)
   assert.equal((await post({ sessionId: 'bad/thread' })).http, 400)
+
+  // Concurrent dedupe + per-thread CLI queueing (no proxy needed, CODEX_CLI_PATH stripped)
   const replies = await Promise.all([
-    post(), post(), post({ sessionId: 'thread-b', deliveryId: 'delivery-b' }),
+    post(),
+    post(),
+    post({ sessionId: 'thread-b', deliveryId: 'delivery-b' }),
   ])
-  assert(replies.every(reply => reply.deliveryStatus === 'queued' && !reply.delivered))
+  assert(replies.every(reply => reply.deliveryStatus === 'queued' && !reply.delivered && reply.deliveryMode === 'cli-queue'))
   assert.equal(replies[0].queueId, replies[1].queueId)
   assert.equal((await post({ sessionId: 'thread-b' })).http, 409)
-  const rows = queue.prepare('SELECT * FROM queued_items ORDER BY thread_id').all()
-  assert.deepEqual(rows.map(row => row.thread_id), ['thread-a', 'thread-b'])
-  assert.equal(steers.length, 0)
-  const aText = JSON.parse(rows[0].payload_json).UserInput.content[0].text
-  addHistory('thread-b', 'turn-b', 'wrong-thread', aText)
-  addHistory('thread-a', 'turn-a', 'wrong-marker', aText.replace('delivery-a]', 'delivery-ab]'))
+
+  let calls = readCliCalls()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.map(c => c.thread).sort(), ['thread-a', 'thread-b'])
+  assert(calls.every(c => c.hasCodexCliPathEnv === false), 'child CLI must not inherit CODEX_CLI_PATH proxy')
+
+  // Exact marker & thread match upgrades queued -> delivered
+  const callA = calls.find(c => c.thread === 'thread-a')
+  const callB = calls.find(c => c.thread === 'thread-b')
+  addHistory('thread-b', 'turn-b', 'wrong-thread', callA.message)
+  addHistory('thread-a', 'turn-a', 'wrong-marker', callA.message.replace('delivery-a]', 'delivery-ab]'))
   assert.equal((await post()).deliveryStatus, 'queued')
-  addHistory('thread-a', 'turn-a', 'correct', aText)
-  assert.equal((await post()).itemId, 'correct')
+  addHistory('thread-a', 'turn-a', 'correct', callA.message)
+  const confirmedA = await post()
+  assert.equal(confirmedA.deliveryStatus, 'delivered')
+  assert.equal(confirmedA.itemId, 'correct')
 
-  const urgent = { wakeMode: 'steer', deliveryId: 'urgent' }
-  assert.equal((await post(urgent)).deliveryStatus, 'accepted')
-  assert.equal(steers[0].expectedTurnId, 'turn-a')
-  addHistory('thread-a', 'wrong-turn', 'mismatch', steers[0].text)
-  assert.equal((await post(urgent)).deliveryStatus, 'accepted')
-  addHistory('thread-a', 'turn-a', 'confirmed-steer', steers[0].text)
-  assert.equal((await post(urgent)).deliveryStatus, 'delivered')
-  assert.equal((await post({ ...urgent, deliveryId: 'changed' })).deliveryStatus, 'failed')
-  assert.equal((await post({ ...urgent, deliveryId: 'timeout' })).deliveryStatus, 'unknown')
-  assert.equal((await post({ ...urgent, deliveryId: 'timeout' })).deliveryStatus, 'unknown')
-  assert.equal((await post({ ...urgent, sessionId: 'thread-b', deliveryId: 'idle' })).code, 'no-active-turn')
-  assert.equal((await post({ wakeMode: 'mute', deliveryId: 'mute' })).deliveryStatus, 'skipped')
-  assert.equal(steers.length, 3)
+  // wakeMode=steer / urgent routes through official codex queue CLI (no proxy failure)
+  const urgent = await post({ wakeMode: 'steer', deliveryId: 'urgent-cli' })
+  assert.equal(urgent.deliveryStatus, 'queued')
+  assert.equal(urgent.deliveryMode, 'cli-queue')
 
+  // Mute skips without calling CLI; CLI non-zero exit returns failed
+  assert.equal((await post({ wakeMode: 'mute', deliveryId: 'mute-1' })).deliveryStatus, 'skipped')
+  assert.equal((await post({ sessionId: 'thread-fail', deliveryId: 'fail-1' })).deliveryStatus, 'failed')
+  calls = readCliCalls()
+  assert.equal(calls.length, 3, 'mute and failed thread must not record extra successful CLI queues')
+
+  // Restart preserves persistent dedupe and never re-invokes CLI
   await host.close()
   host = await startWakeServer(cfg)
   assert.equal((await post()).deliveryStatus, 'delivered')
-  assert.equal((await post(urgent)).deliveryStatus, 'delivered')
-  assert.equal(queue.prepare('SELECT count(*) AS total FROM queued_items').get().total, 2)
-  assert.equal(steers.length, 3)
+  assert.equal(readCliCalls().length, 3)
 
-  // Read-only GET /console/wake/receipt recheck upgrades `delivery-b` from queued -> delivered via live history DB
+  // Read-only GET /console/wake/receipt upgrades delivery-b from queued -> delivered via history DB
   const getReceipt = async (id, headers = { 'x-console-internal': token }) => {
     const res = await fetch('http://' + host.hostPort + '/console/wake/receipt?deliveryId=' + encodeURIComponent(id), { headers })
     return { http: res.status, ...(await res.json()) }
@@ -110,22 +150,21 @@ try {
   assert.equal(bQueued.found, true)
   assert.equal(bQueued.deliveryStatus, 'queued')
   assert.equal(bQueued.sessionId, 'thread-b')
-  const bText = JSON.parse(rows[1].payload_json).UserInput.content[0].text
-  addHistory('thread-b', 'turn-b2', 'item-b2', bText)
+
+  addHistory('thread-b', 'turn-b2', 'item-b2', callB.message)
   const bDelivered = await getReceipt('delivery-b')
   assert.equal(bDelivered.http, 200)
   assert.equal(bDelivered.found, true)
   assert.equal(bDelivered.deliveryStatus, 'delivered')
   assert.equal(bDelivered.itemId, 'item-b2')
   assert.equal(bDelivered.turnId, 'turn-b2')
-  assert.equal(queue.prepare('SELECT count(*) AS total FROM queued_items').get().total, 2)
-  console.log('Codex Office v2: auth, per-thread queue, exact history, urgent steer, GET receipt recheck and persistent dedupe passed')
-} finally {
-  if (host) await host.close()
-  proxy.closeAllConnections()
-  await new Promise(resolve => proxy.close(resolve))
-  queue.close()
-  history.close()
-  rmSync(root, { recursive: true })
-}
+  assert.equal(readCliCalls().length, 3)
 
+  console.log('Codex Office v2 (official CLI): auth, dedupe, CODEX_CLI_PATH strip, history receipt & mute/fail passed')
+} finally {
+  if (prevCliPath === undefined) delete process.env.CODEX_CLI_PATH
+  else process.env.CODEX_CLI_PATH = prevCliPath
+  if (host) await host.close()
+  history.close()
+  rmSync(root, { recursive: true, force: true })
+}

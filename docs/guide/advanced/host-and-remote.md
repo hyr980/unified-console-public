@@ -20,7 +20,7 @@
 | --- | --- | --- | --- |
 | **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../../../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
 | **Antigravity** | `antigravity` | [`host/antigravity/`](../../../host/antigravity/README.md) | 通过 `mcp-entry.mjs` 本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）配合 `nudge.mjs`（`agentapi send-message`）唤醒，不走 `wakeQueueDb`。 |
-| **Codex** | `codex` | [`host/codex/`](../../../host/codex/README.md) | 桌面代理可用时：`mcp-entry.mjs` 自动在 `127.0.0.1:19393` 起共享回调并向控制面登记 `host`，`/console/wake` 先问 app-server 转发器忙闲——忙时原生 `turn/steer` 插当前轮、空闲走桌面队列 `queued_items`（`wakeQueueDb` 仅作登记信息，UC 不再直接写它）；无转发器时如实 `ok:false` 不写队列。接入用 `tools/Codex-UC-Install.cmd`，回退用 `tools/Codex-UC-Remove.cmd`。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
+| **Codex** | `codex` | [`host/codex/`](../../../host/codex/README.md) | `mcp-entry.mjs` 自动在 `127.0.0.1:19393` 起共享回调并向控制面登记 `host`，`/console/wake` 直接调用官方 `codex queue --thread <sessionId> --message <wakeText>` CLI 排队，由 Codex 桌面端自动消费并在前端实时同步，并通过只读 `GET /console/wake/receipt` 核对 `thread_history_1.sqlite` 确认落地（无需 `CODEX_CLI_PATH` 代理，也不再直写 `queue_1.sqlite`）。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
 
 3. 在测试宿主打开目标会话。到目标房间的成员卡点「绑定」选择会话，或按[Agent 开工手册](../../Agent开工手册.md#41-会话登记与绑定边界)用本地 MCP 登记并绑定本人槽位。会话列表为空时，核对插件是否加载、宿主目录和成员 ID 是否一致。绑定后查 `list_members`，再用隔离身份发一条定向消息，分别验证宿主收到提醒与会话读到原文。
 4. 先测主动读消息，再按各自宿主 README 在隔离实例用一条定向消息验收：排队、目标会话启动、读到正文是三个结果。

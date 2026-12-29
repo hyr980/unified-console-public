@@ -7,9 +7,10 @@
  *
  * 端口：19393（19392 被 Antigravity 占着、19394 空着但其一备用）。
  */
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { memberRecallEnabled } from '../../../shared/recall-host-settings.mjs'
 
@@ -33,18 +34,91 @@ const CODEX_EXE_CANDIDATES = [
     : null,
 ]
 
-/** 在候选目录里找 codex.exe（含带哈希的子目录一层），找不到返回空串。 */
-function findCodexExe() {
+let cachedAutoCodexExe = null
+
+function isProxyLauncher(p) {
+  return basename(String(p || '')).toLowerCase().includes('uc-codex-proxy-launcher')
+}
+
+function findWindowsStoreCodexExe() {
+  if (process.platform !== 'win32') return ''
+  try {
+    const loc = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '(Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation',
+      ],
+      { encoding: 'utf8', timeout: 4000, windowsHide: true },
+    ).trim()
+    if (loc) {
+      const exe = join(loc, 'app', 'resources', 'codex.exe')
+      if (existsSync(exe)) return exe
+    }
+  } catch { /* ignore */ }
+  return ''
+}
+
+function findCodexExeInPath(env = process.env) {
+  const raw = String(env.PATH || env.Path || '')
+  if (!raw) return ''
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const names = process.platform === 'win32' ? ['codex.exe', 'codex.cmd'] : ['codex']
+  for (const dir of raw.split(sep)) {
+    const trimmed = dir.trim().replace(/^"|"$/g, '')
+    if (!trimmed) continue
+    for (const name of names) {
+      const full = join(trimmed, name)
+      if (!isProxyLauncher(full) && existsSync(full)) return full
+    }
+  }
+  return ''
+}
+
+/**
+ * 自动探测真实的官方 `codex` CLI 可执行文件（排除旧代理启动器）：
+ *   1) Windows Store 安装包（与正在运行的 Codex Desktop 同版本）；
+ *   2) %LOCALAPPDATA%\OpenAI\Codex\bin（含一级哈希子目录，按 mtime 取最新）；
+ *   3) PATH 中可找到的 codex(.exe)。
+ */
+export function findCodexExe(env = process.env) {
+  if (cachedAutoCodexExe !== null && existsSync(cachedAutoCodexExe)) return cachedAutoCodexExe
+
+  const storeExe = findWindowsStoreCodexExe()
+  if (storeExe) {
+    cachedAutoCodexExe = storeExe
+    return storeExe
+  }
+
+  const hits = []
   for (const dir of CODEX_EXE_CANDIDATES) {
     if (!dir || !existsSync(dir)) continue
-    const direct = join(dir, process.platform === 'win32' ? 'codex.exe' : 'codex')
-    if (existsSync(direct)) return direct
+    const binName = process.platform === 'win32' ? 'codex.exe' : 'codex'
+    const direct = join(dir, binName)
+    if (existsSync(direct) && !isProxyLauncher(direct)) {
+      hits.push({ path: direct, mtime: statSync(direct, { throwIfNoEntry: false })?.mtimeMs || 0 })
+    }
     try {
       for (const name of readdirSync(dir)) {
-        const nested = join(dir, name, process.platform === 'win32' ? 'codex.exe' : 'codex')
-        if (existsSync(nested)) return nested
+        const nested = join(dir, name, binName)
+        if (existsSync(nested) && !isProxyLauncher(nested)) {
+          hits.push({ path: nested, mtime: statSync(nested, { throwIfNoEntry: false })?.mtimeMs || 0 })
+        }
       }
     } catch { /* 目录读不到就当没有 */ }
+  }
+  if (hits.length > 0) {
+    hits.sort((a, b) => b.mtime - a.mtime)
+    cachedAutoCodexExe = hits[0].path
+    return hits[0].path
+  }
+
+  const fromPath = findCodexExeInPath(env)
+  if (fromPath) {
+    cachedAutoCodexExe = fromPath
+    return fromPath
   }
   return ''
 }
@@ -162,9 +236,10 @@ export function loadConfig(overrides = {}, env = process.env) {
   const dataRoot = String(env.CONSOLE_DATA_ROOT ?? m.dataRoot ?? DEFAULTS.dataRoot)
   // codexHome：环境变量 → config → 默认 ~/.codex（不写死用户目录）
   const codexHome = String(env.CODEX_HOME || m.codexHome || join(homedir(), '.codex'))
-  // codexExe：环境变量 → config → 自动探测（不写死带哈希的安装路径）
-  const codexExeExplicit = String(env.CODEX_EXE || env.CODEX_APP_RUNTIME_CLI_PATH || m.codexExe || '').trim()
-  const codexExe = codexExeExplicit || findCodexExe()
+  // codexExe：环境变量 → config → 自动探测（跳过旧代理启动器）
+  const explicitRaw = String(env.CODEX_EXE || env.CODEX_APP_RUNTIME_CLI_PATH || m.codexExe || '').trim()
+  const codexExeExplicit = explicitRaw && !isProxyLauncher(explicitRaw) ? explicitRaw : ''
+  const codexExe = codexExeExplicit || findCodexExe(env)
 
   // ⭐ model 的优先级：config.json 显式写了就用它；否则现读 Codex 自己的 config.toml。
   //    ⚠️ 为什么"显式写了优先"：让 `config.json` 能压过自动探到的值（联调/测试要能锁死）。

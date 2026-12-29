@@ -1,7 +1,7 @@
-import { proxyStatus } from './app-server-proxy-client.mjs'
 import { startWakeServer, registerWithConsole } from './wake-endpoint.mjs'
 
-// One listener per desktop. Other MCP sessions retry ownership if its session exits.
+// One callback listener per Codex host (official `codex queue` CLI wake, no app-server proxy required).
+// Other MCP sessions retry ownership if the owning MCP session exits.
 export function attachDesktopWake(cfg, warn = message => console.error('[codex-wake]', message)) {
   if (!cfg.callbackPort || cfg.callbackHost !== '127.0.0.1') return () => {}
   let endpoint, timer, stopped = false
@@ -9,7 +9,7 @@ export function attachDesktopWake(cfg, warn = message => console.error('[codex-w
     let delay = 5000
     try {
       if (!endpoint) {
-        if (!(await proxyStatus(cfg)).available || stopped) return
+        if (stopped) return
         const listener = await startWakeServer({ ...cfg, claimed: new Set() })
         if (stopped) return await listener.close()
         if (listener.reused) return

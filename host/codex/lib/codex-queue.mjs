@@ -61,51 +61,26 @@ export function findDeliveredEvent(dbPath, threadId, eventId) {
 }
 
 /**
- * 把一条通知排进指定 Codex 会话 —— **默认直写队列库**。
+ * 把一条通知排进指定 Codex 会话 —— **默认走官方 `codex queue` CLI**。
  *
- * ⭐ 2026-11-19 改（用户问「一个守护进程就是中间多一轮，多一轮就多一点不稳定，
- *    不能直接绕过吗」之后查的）：
+ * 2026-12-30：彻底切换为官方原生 CLI（`codex queue --thread <threadId> --message <text>`），
+ * 由 Codex 桌面端自动消费队列并在前端实时同步，不再依赖侵入式 `CODEX_CLI_PATH` 代理，
+ * 也不再默认直写内部 `queue_1.sqlite` 表结构。
  *
- *    原来这条路是 `execFile(codex.exe queue ...)` —— 起一个 **369MB** 的进程，
- *    它内部再走 RPC `thread/queue/add` 写进同一个库。而我们只要能写进那个库就行。
- *
- *    实测（2026-11-19 03:10）：直接 INSERT 一行 `queued_items`，
- *    **7.6 秒后桌面端自己把它消费掉并跑完一轮**（回复「到」，turn 完成）。
- *    跟走 `codex queue` 是同一个机制 —— 桌面端靠 `PRAGMA data_version`
- *    发现队列库被别的连接改过，然后读 `queued_thread_revisions`。
- *
- *    所以直写省掉的是「起一个 369MB 进程 + 它再走一遍 RPC」，
- *    写库本身由 SQLite 保证（WAL + 唯一索引 `queued_items_thread_order_idx`）。
- *
- * ⚠️ 但这条路**依赖 Codex 的内部格式**（不是公开协议）：
- *    - `payload_json` 的结构是从真实数据里读出来的，`generate-json-schema` 导不出它
- *    - 表结构变了就会静默失效（写进去了但桌面端不认）
- *    ⇒ 所以：**写完必须去会话历史里核实落地**（`findDeliveredEvent`，调用方已经在做）；
- *      而且保留 `mode: 'cli'` 作为退路，出问题一个参数就能切回去。
- *
- * @param {object} cfg 配置（见 config.mjs）
- * @param {string} threadId 目标会话（＝控制面 office 绑定的那个，对 Codex 就是 thread id）
- * @param {string} text 正文。**调用方负责保证不含办公室消息正文**，只放 eventId 与"去哪读"。
+ * @param {object} cfg 配置（见 codex-config.mjs）
+ * @param {string} threadId 目标会话（＝控制面/房间绑定的 Codex thread id）
+ * @param {string} text 正文。**调用方负责保证不含办公室消息正文**，只放寻址与读取指令。
  * @param {object} opts
- *   - `mode`: 'auto'（默认：先直写，坏了再走 cli）／'direct'（只直写）／'cli'（只走老路）
- *   - `timeoutMs`: 只对 cli 模式有意义
+ *   - `mode`: 'cli'（默认，官方 `codex queue` CLI）／'direct'（仅保留给历史单测）
+ *   - `timeoutMs`: CLI 超时时间（默认 20000ms）
  * @returns {Promise<{ok:boolean, code?:string, error?:string, queueId?:string, stdout?:string, mode?:string}>}
  */
-export function queueMessage(cfg, threadId, text, { timeoutMs = 20000, mode = 'auto' } = {}) {
+export function queueMessage(cfg, threadId, text, { timeoutMs = 20000, mode = 'cli' } = {}) {
   const tid = typeof threadId === 'string' ? threadId.trim() : ''
   if (!tid) return Promise.resolve({ ok: false, code: 'no-thread', error: '没有目标会话 id' })
 
-  if (mode === 'cli') return queueViaCli(cfg, tid, text, { timeoutMs })
-
-  const r = queueDirect(cfg, tid, text)
-  if (r.ok) return Promise.resolve(r)
-  if (mode === 'direct') return Promise.resolve(r)
-
-  // ⚠️ auto：直写坏了才退回 cli。**默认就是它** ——
-  //    直写依赖内部格式，桌面端一升级就可能失效，那时至少还能用老路。
-  //    只写 'direct' 的话，失效当天唤醒会全线静默，而且看起来像"没发出去"。
+  if (mode === 'direct') return Promise.resolve(queueDirect(cfg, tid, text))
   return queueViaCli(cfg, tid, text, { timeoutMs })
-    .then((c) => (c.ok ? { ...c, fellBackFrom: r.code || r.error } : { ...c, directError: r.code || r.error }))
 }
 
 /**
@@ -183,18 +158,24 @@ function queueDirect(cfg, threadId, text) {
   }
 }
 
-/** 老路：起 codex.exe 让它自己排队（直写失效时的退路） */
+/** 官方 CLI：调用 `codex queue --thread <tid> --message <text>`（绝不继承旧代理 CODEX_CLI_PATH） */
 function queueViaCli(cfg, threadId, text, { timeoutMs = 20000 } = {}) {
   const tid = threadId
   const exe = cfg.codexExe
   if (!exe || !existsSync(exe)) {
-    return Promise.resolve({ ok: false, code: 'no-exe', error: `找不到 codex.exe：${exe}` })
+    return Promise.resolve({ ok: false, code: 'no-exe', error: `找不到 codex CLI 可执行文件：${exe}` })
   }
+
+  const cliArgs = Array.isArray(cfg.codexCliPrefixArgs)
+    ? [...cfg.codexCliPrefixArgs, 'queue', '--thread', tid, '--message', String(text || '')]
+    : ['queue', '--thread', tid, '--message', String(text || '')]
+  const childEnv = { ...process.env, ...(cfg.codexHome ? { CODEX_HOME: cfg.codexHome } : {}) }
+  delete childEnv.CODEX_CLI_PATH
 
   // ⚠️ execFile 而不是拼命令行：正文里有中文、引号、方括号，走 shell 会被解析坏
   return new Promise((resolve) => {
-    execFile(exe, ['queue', '--thread', tid, '--message', String(text || '')], {
-      env: { ...process.env, ...(cfg.codexHome ? { CODEX_HOME: cfg.codexHome } : {}) },
+    execFile(exe, cliArgs, {
+      env: childEnv,
       cwd: cfg.codexHome || process.cwd(),
       timeout: timeoutMs,
       windowsHide: true,
@@ -207,7 +188,7 @@ function queueViaCli(cfg, threadId, text, { timeoutMs = 20000 } = {}) {
         return
       }
       // 成功时回一行：`Queued message <queueId> for thread <threadId>.`
-      const m = /Queued message\s+([0-9a-f-]+)\s+for thread\s+([0-9a-f-]+)/i.exec(out)
+      const m = /Queued message\s+([A-Za-z0-9_-]+)\s+for thread\s+([A-Za-z0-9_-]+)/i.exec(out)
       if (!m) {
         resolve({ ok: false, code: 'unexpected-output', stdout: out.slice(0, 800), error: `codex queue 的输出认不出来：${out.slice(0, 200)}` })
         return

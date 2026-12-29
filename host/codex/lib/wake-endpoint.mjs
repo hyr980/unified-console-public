@@ -27,7 +27,6 @@ import {
   queueMessage,
 } from './codex-queue.mjs'
 import { collectCodexWorkspaces } from './workspaces.mjs'
-import { proxyStatus, proxySteer } from './app-server-proxy-client.mjs'
 import { handleOfficeV2Wake, queryOfficeV2Receipt } from './office-v2-wake.mjs'
 
 function readJson(file, fallback) {
@@ -157,8 +156,6 @@ export async function startWakeServer(cfg) {
   //    长跑不累积；上限可由 cfg.deliveredModesMax 覆盖（测试注入小值）。
   const deliveredModes = new Map()
   const deliveredModesMax = Number(cfg.deliveredModesMax) > 0 ? Number(cfg.deliveredModesMax) : 2048
-  const statusTimeoutMs = Number(cfg.proxyStatusTimeoutMs) > 0 ? Number(cfg.proxyStatusTimeoutMs) : 900
-  const steerTimeoutMs = Number(cfg.steerTimeoutMs) > 0 ? Number(cfg.steerTimeoutMs) : 5000
 
   function rememberDeliveredMode(dedupeKey, mode) {
     rememberDeliveredModeBounded(deliveredModes, dedupeKey, mode, deliveredModesMax)
@@ -324,12 +321,7 @@ export async function startWakeServer(cfg) {
       }
     }
 
-    // ②.5 ⭐ 2026-12-18（#1534/#1535）：办公室与花园**都先问转发器**这个会话忙不忙。
-    //   · 转发器可用且该会话有活跃轮 → 只允许同轮 steer（校验 expectedTurnId；成功才回 ok:true）；
-    //     错轮/状态转换中/被拒/超时 → 如实 ok:false，**绝不回落写队列**、不跨轮、事后不补发。
-    //   · 转发器可用且该会话空闲 → 保留原有空闲队列唤醒（office 原话术 / garden 原正文）。
-    //   · 转发器不可用（没装转发器/没在跑/状态超时/状态答不出来）→ 不能断定空闲，
-    //     也不硬写队列：如实 ok:false（state-unknown / proxy-unavailable），等转发器可用再来。
+    // ②.5 统一走官方 `codex queue` CLI 排队（Codex 桌面端自动消费并在前端实时同步）。
     const gardenDirect = purpose === 'garden' && String(body.text || '').trim() !== ''
     const mediaDirect = purpose === 'media' && String(body.text || '').trim() !== ''
     const text = gardenDirect
@@ -337,95 +329,11 @@ export async function startWakeServer(cfg) {
       : mediaDirect
         ? frameMediaWake(String(body.text), eventId)
         : buildNudgeMessage(threadId, { eventId, msgId: body.msgId, seq: body.seq })
-    const st = await proxyStatus(cfg, { timeoutMs: statusTimeoutMs })
-    let busy = false
-    let activeTurnId = ''
-    if (!st.available) {
-      log('wake-state-unknown', { eventId, purpose, threadId, code: st.code, error: st.error ? String(st.error).slice(0, 200) : undefined })
-      return {
-        ok: false, accepted: false, code: st.code || 'proxy-unavailable', recoverable: true,
-        wakeSupported: false, deliveryCapability: 'steer-only',
-        stateKnown: false, threadId,
-        ...(purpose === 'office' ? {} : { purpose }),
-        error: `无法确认 Codex 会话 ${threadId} 忙闲（${st.code || 'no-proxy'}），不写队列、不猜空闲：${String(st.error || '没有运行中的 app-server 转发器').slice(0, 300)}`,
-      }
-    }
-    const entry = st.activeTurns && Object.prototype.hasOwnProperty.call(st.activeTurns, threadId) ? st.activeTurns[threadId] : null
-    if (entry) {
-      busy = true
-      activeTurnId = typeof entry.turnId === 'string' ? entry.turnId : ''
-    }
-    if (busy) {
-      // 忙时只允许同轮：先把「活跃 turnId 可知」这步确认掉，再注入 turn/steer。
-      if (!activeTurnId) {
-        log('wake-steer-blocked', { eventId, purpose, threadId, code: 'active-turn-unknown', state: entry && entry.state })
-        return {
-          ok: false, accepted: false, code: 'active-turn-unknown', recoverable: true,
-          wakeSupported: true, deliveryCapability: 'steer-only',
-          busy: true, threadId,
-          ...(purpose === 'office' ? {} : { purpose }),
-          error: `会话 ${threadId} 有一轮正在启动/切换中，活跃 turnId 还没拿到，不能插话（不排队）`,
-        }
-      }
-      log('wake-steering', { eventId, purpose, threadId, activeTurnId, threadFrom: resolved.from })
-      const clientUserMessageId = dedupeKey ? `uc-${dedupeKey}`.slice(0, 200) : undefined
-      const sr = await proxySteer(cfg, { threadId, expectedTurnId: activeTurnId, text, clientUserMessageId, timeoutMs: steerTimeoutMs })
-      if (sr.ok && sr.accepted !== false) {
-        claimDelivered(dedupeKey, 'steer')
-        log('wake-steered', { eventId, purpose, threadId, turnId: sr.turnId || activeTurnId, expectedTurnId: activeTurnId })
-        return {
-          ok: true, delivered: true, deliveredConfirmed: true, stage: 'steered',
-          deliveryMode: 'steer', deliveryCapability: 'steer', threadId,
-          turnId: sr.turnId || activeTurnId, expectedTurnId: activeTurnId,
-          ...(purpose === 'office' ? {} : { purpose }),
-        }
-      }
-      log('wake-steer-failed', { eventId, purpose, threadId, code: sr.code, error: sr.error ? String(sr.error).slice(0, 200) : undefined })
-      return {
-        ok: false, accepted: false, code: sr.code || 'steer-failed', recoverable: true,
-        wakeSupported: true, deliveryCapability: 'steer-only',
-        busy: true, threadId,
-        ...(sr.activeTurnId ? { activeTurnId: sr.activeTurnId } : {}),
-        ...(purpose === 'office' ? {} : { purpose }),
-        error: `忙时插话未成功（${sr.code || 'steer-failed'}）：${String(sr.error || '').slice(0, 300)}；不写队列、不补发`,
-      }
-    }
 
-    // ③ 空闲：保留原有队列唤醒（office 原话术 / garden 原正文；文案一字未动）
-    //
-    // ⭐ 2026-11-19：默认走**直写队列库**（`queueMessage` 的 mode='auto'，先 direct、
-    //    坏了退回 cli）。实测直写 3.6 秒、走 cli 7.6 秒 —— 省掉的是
-    //    「起一个 369MB 的 codex.exe，它再走一遍 RPC 写同一个库」。
-    //    ⚠️ 但直写依赖 Codex 的内部格式，所以下面 ④ 的核实一步都不能省。
-    //
-    // ⭐⭐ 2026-12-13 花园直塞：`purpose === 'garden'` 且 `body.text` 非空时，
-    //    排进队列的正文**直接用 `String(body.text)`**，一个字的寻址模板都不套
-    //    （不用 `buildNudgeMessage`，所以也不带 eventId / msgId / seq 那串）。
-    //    为什么：花园简报本身就是写给会话看的正文（VR 花园模块生成的），它不是办公室消息，
-    //    套上"调用 office_call(read_messages) 读取正文"只会让花园会话读错地方。
-    //    其余情况（非 garden / text 为空）**整条走原来的 buildNudgeMessage**，逐字节不变。
-    //    （`gardenDirect` / `text` 已在上面忙闲判定之前算好，这里不再重复声明）
-    // ⚠️ 排队正文里如果没有 eventId，④ 的核实就查不到东西（history LIKE 搜的是 eventId）。
-    //    花园直塞是故意不套模板的，所以这条路径可能核实不了 —— 明确记一笔，
-    //    让排障时能一眼分清"没落地"和"落地了但没法确认"。
-    //
-    // ⚠️⚠️ 2026-12-13 修（猫猫审查实锤）：`verifiable` 不能只看 `Boolean(eventId)`。
-    //    控制面（`console-shared/src/wake.rs` 的 `deliver_wake`）推 `/console/wake` 时
-    //    **一定会带 eventId**；而花园直塞的 `text` 是原样简报、**不含** eventId。
-    //    于是 ④ 会拿一个正文里根本不会出现的 eventId 去 history 里盲搜整整
-    //    `verifyWaitMs`（默认 8000ms，实测就是这个窗口），必然搜不到 → 回
-    //    `ok:false, queued:true` → 上层 `deliver_wake` 把**已经排进队列的唤醒**
-    //    判成 `Silent`（办公室那条路会记成"没叫醒"，还会重推）。
-    //    真正的判据是「正文里到底有没有把 eventId 写进去」—— 没有就无从核实，
-    //    这跟"核了但没到"是两件事，必须分开。
-    // ⚠️ 2026-12-18（UC-M2）：`verifiable` 仍只看**原始简报**里有没有 eventId，
-    //    不能看包了围栏之后的 text —— 围栏抬头里带 `eventId=<号>`（对账用），
-    //    若拿它来判「正文含 eventId 可核实」就会把原本不可核实的直塞误判成可核实、空等窗口。
     const rawGardenText = gardenDirect ? String(body.text || '') : ''
-    // media 直塞正文由 console-media 构建且一定带 eventId（可核实）；非 garden/media 的旧行为不变
     const verifiable = Boolean(eventId) && ((!gardenDirect && !mediaDirect) || rawGardenText.includes(eventId) || (mediaDirect && String(body.text || '').includes(eventId)))
-    log('wake-queueing', { eventId, purpose, threadId, threadFrom: resolved.from, gardenDirect, verifiable })
-    const q = await queueMessage(cfg, threadId, text, { timeoutMs: cfg.queueTimeoutMs || 20000 })
+    log('wake-queueing', { eventId, purpose, threadId, threadFrom: resolved.from, gardenDirect, verifiable, mode: 'cli' })
+    const q = await queueMessage(cfg, threadId, text, { mode: 'cli', timeoutMs: cfg.queueTimeoutMs || 20000 })
     log(q.ok ? 'wake-queued' : 'wake-queue-failed', {
       eventId, purpose, threadId, threadFrom: resolved.from, queueId: q.queueId || null, code: q.code || null,
       // ⭐ 记下这次走的是哪条路：事后"为什么这次慢/快"只看这一格
@@ -510,29 +418,7 @@ export async function startWakeServer(cfg) {
     }
 
     if (req.method === 'GET' && p === '/console/status') {
-      // ⭐ 2026-12-18（#1534/#1535）：Codex 宿主能力声明改为「问 app-server 转发器」。
-      //   · 转发器可用（运行中的 app-server 控制口答了 /status）⇒ gardenSteerSupported=true，
-      //     activeTurn 取当前 **garden 绑定** 会话在转发器里是否有活跃轮（true/false，确定）。
-      //   · 转发器不可用 ⇒ gardenSteerSupported=false（不宣称能插话），activeTurn=null（不明）。
-      //     ⚠️ 不能拿会话历史库的 thread_turns.status 当忙闲依据：那是落盘后的结果，
-      //     活跃轮期间该行还没写出来，会误报空闲 → 误写队列排队（旧实现就是这么错的）。
-      //   · office 现在与 garden 共用转发器判定；两入口都用同一个 gardenSteerSupported 字段
-      //     （BusyGate 只看能力，不区分 purpose；改名反而让旧调用方看不懂）。
-      const threadIdForStatus = cfg.threadId || (await resolveThreadId('', 'garden')).threadId || ''
-      const ps = await proxyStatus(cfg, { timeoutMs: statusTimeoutMs })
-      let activeTurn = null
-      let steerSupported = false
-      let proxyInfo = { available: false, code: ps.code }
-      if (ps.available) {
-        steerSupported = true
-        const e = threadIdForStatus && ps.activeTurns && Object.prototype.hasOwnProperty.call(ps.activeTurns, threadIdForStatus)
-          ? ps.activeTurns[threadIdForStatus] : null
-        activeTurn = Boolean(e)
-        proxyInfo = {
-          available: true, code: 'ok', activeTurnId: e && typeof e.turnId === 'string' ? e.turnId : null,
-          state: e ? (e.state || (e.turnId ? 'active' : 'starting')) : 'idle',
-        }
-      }
+      const cliAvailable = Boolean(cfg.codexExe && existsSync(cfg.codexExe))
       return jsonRes(res, 200, {
         ok: true,
         service: 'codex-console-host',
@@ -542,16 +428,14 @@ export async function startWakeServer(cfg) {
           consoleUrl,
           dataRoot: String(dataRoot || '').toLowerCase(),
           hostPort: runtime.hostPort,
-          wakeSupported: false,
-          // 有转发器时，忙时插话走原生 steer（deliveryMode=steer）；空闲仍走桌面队列。
-          deliveryCapability: steerSupported ? 'steer-or-idle-queue' : 'queue-only',
+          wakeSupported: cliAvailable,
+          deliveryCapability: cliAvailable ? 'cli-queue' : 'unavailable',
+          codexCliAvailable: cliAvailable,
           threadId: cfg.threadId || '',
-          gardenSteerSupported: steerSupported,
+          gardenSteerSupported: false,
           gardenSameTurnHook: false,
-          activeTurn,
-          // 转发器诊断（排障用：有没有转发器、它认哪个会话在忙）
-          appServerProxy: proxyInfo,
-          officeSteerSupported: steerSupported,
+          activeTurn: null,
+          officeSteerSupported: false,
         },
       })
     }
@@ -601,28 +485,8 @@ export async function startWakeServer(cfg) {
       // 不维护常驻连接：如实说不支持，别假装成功（假装成功会让界面显示"已连接"而实际没有）
       return jsonRes(res, 200, { ok: false, error: '本端点不维护常驻连接：连／断请走控制面' })
     }
-    if (p === '/dsh-office/interrupt' || p === '/console/steer') {
-      return jsonRes(res, 200, { ok: false, code: 'unsupported', error: 'Codex 宿主没有"插话打断"通道' })
-    }
-    if (p === '/console/steer-direct') {
-      // 2026-12-18（#1534）：诊断/隔离测试专用：直接把「同轮 steer」这个动作打到插件上（绕过普通 wake 的队列/去重逻辑）。
-      // 它必须绑定到当前绑定的会话，并由转发器校验活跃 turnId：不在忙/不匹配都如实拒绝，不排队。
-      // ⚠️ 默认关闭：只有 cfg.enableSteerDirect === true 才开放，避免成为绕过 wake 路由与去重的外部入口。
-      if (cfg.enableSteerDirect !== true) {
-        return jsonRes(res, 200, { ok: false, code: 'unsupported', error: '本宿主未开放诊断用 steer-direct 端点（需 cfg.enableSteerDirect=true）' })
-      }
-      const purpose = purposeOf(body)
-      const resolved = await resolveThreadId(body.sessionId, purpose)
-      const threadId = resolved.threadId
-      if (!threadId) return jsonRes(res, 200, { ok: false, code: 'no-binding', error: '没有目标 Codex 会话' })
-      const expectedTurnId = String(body.expectedTurnId || '').trim()
-      const text = String(body.text || '')
-      if (!expectedTurnId || !text.trim()) return jsonRes(res, 200, { ok: false, code: 'invalid-params', error: 'expectedTurnId 与 text 必填' })
-      const sr = await proxySteer(cfg, { threadId, expectedTurnId, text, timeoutMs: steerTimeoutMs })
-      if (sr.ok && sr.accepted !== false) {
-        return jsonRes(res, 200, { ok: true, delivered: true, stage: 'steered', deliveryMode: 'steer', threadId, turnId: sr.turnId || expectedTurnId, expectedTurnId })
-      }
-      return jsonRes(res, 200, { ok: false, code: sr.code || 'steer-failed', error: String(sr.error || '').slice(0, 300) })
+    if (p === '/dsh-office/interrupt' || p === '/console/steer' || p === '/console/steer-direct') {
+      return jsonRes(res, 200, { ok: false, code: 'unsupported', error: 'Codex 宿主统一使用官方 codex queue CLI 排队唤醒，不支持代理插话' })
     }
     return jsonRes(res, 404, { ok: false, error: `没有这个端点：${p}` })
   })
