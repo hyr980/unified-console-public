@@ -1170,6 +1170,7 @@ export function App() {
       {activePage === 'office' && (
         <OfficePage
           entered={workspaceEntered}
+          navCollapsed={navCollapsed}
           dotWakeEnabled={settings.dotWake.enabled}
           bossName={settings.address || '用户'}
           bossAvatarUrl={

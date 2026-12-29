@@ -3,7 +3,7 @@
   --bg-canvas: #0a0a0b;
 
   /* Clean Neutral Optical Frosted Glass Surfaces */
-  --bg-elevated: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.01) 38%, rgba(0, 0, 0, 0) 100%), rgba(22, 22, 24, 0.58);
+  --bg-elevated: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0.01) 38%, rgba(0, 0, 0, 0) 100%), rgba(20, 20, 23, 0.46);
   --bg-elevated-strong: linear-gradient(180deg, rgba(255, 255, 255, 0.07) 0%, rgba(255, 255, 255, 0.015) 40%, rgba(0, 0, 0, 0) 100%), rgba(24, 24, 27, 0.76);
   --bg-terminal: rgba(13, 13, 15, 0.78);
   --bg-bubble: rgba(26, 26, 29, 0.62);
@@ -67,7 +67,7 @@
   --z-modal-nested: 102;
   --z-toast: 110;
   --z-menu: 120;
-  --blur-glass: blur(18px) saturate(160%);
+  --blur-glass: blur(2px) saturate(155%);
   --shadow-island:
     inset 0 1px 0 rgba(255, 255, 255, 0.2),
     0 18px 46px rgba(0, 0, 0, 0.48);

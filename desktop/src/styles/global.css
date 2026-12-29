@@ -1032,7 +1032,7 @@ button:disabled {
 }
 .workspace-entered .edge-left {
   opacity: 1;
-  transform: translateX(0) scale(1);
+  transform: none;
 }
 
 .edge-right {
@@ -1044,7 +1044,7 @@ button:disabled {
 }
 .workspace-entered .edge-right {
   opacity: 1;
-  transform: translateX(0) scale(1);
+  transform: none;
 }
 
 .edge-bottom {
@@ -1068,7 +1068,7 @@ button:disabled {
 }
 .workspace-entered .edge-fade {
   opacity: 1;
-  transform: translateY(0);
+  transform: none;
 }
 
 /* Per-Page Edge-Proximity Spring Entrances (triggers cleanly on every tab switch) */

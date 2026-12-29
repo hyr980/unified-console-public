@@ -259,8 +259,9 @@ export function UcSplashAndDots({
       pathU!.setAttribute('d', dU);
       pathC!.setAttribute('d', dC);
 
+      // Matches LeftNavIsland (top: 48, left: 16, padding: 16px 12px) + header (padding-top: 4, padding-left: 10) + UcLogoMark (42×24)
       const targetCenterX = 16 + 12 + 10 + 21;
-      const targetCenterY = 16 + 16 + 4 + 12;
+      const targetCenterY = 48 + 16 + 4 + 12;
 
       geom = {
         cx,

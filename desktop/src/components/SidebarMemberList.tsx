@@ -1,19 +1,21 @@
 import type { ReactNode } from 'react';
 import type { OfficeMember } from '../api/types';
 
-interface SidebarMemberListProps {
-  members: OfficeMember[];
+type MemberSummary = Pick<OfficeMember, 'id' | 'name' | 'short' | 'avatarUrl' | 'online'>;
+
+interface SidebarMemberListProps<T extends MemberSummary> {
+  members: T[];
   selectedId: OfficeMember['id'] | null;
   onSelect: (id: OfficeMember['id'] | null) => void;
-  renderTrailing?: (member: OfficeMember) => ReactNode;
+  renderTrailing?: (member: T) => ReactNode;
 }
 
-export function SidebarMemberList({
+export function SidebarMemberList<T extends MemberSummary>({
   members,
   selectedId,
   onSelect,
   renderTrailing,
-}: SidebarMemberListProps) {
+}: SidebarMemberListProps<T>) {
   return (
     <div className="sidebar-member-list" aria-label="成员列表">
       {members.map((member) => {

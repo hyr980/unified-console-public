@@ -1,0 +1,1115 @@
+/* ==========================================================================
+   Office v2 — Pure UC Optical Floating Islands (True Frosted Glass + Springs)
+   ========================================================================== */
+
+.office-stage {
+  position: fixed;
+  top: 48px;
+  right: 320px;
+  bottom: 0;
+  left: 244px;
+  z-index: var(--z-page);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  transition:
+    left 0.26s var(--spring),
+    right 0.26s var(--spring);
+}
+
+/* On wide desktop screens with both rails open, balance left & right so the thread sits pixel-exact dead center */
+@media (min-width: 1360px) {
+  .office-stage:not(.is-nav-collapsed):not(.is-dock-collapsed) {
+    left: 320px;
+    right: 320px;
+  }
+}
+
+.office-stage.is-nav-collapsed {
+  left: 96px;
+}
+
+.office-stage.is-dock-collapsed {
+  right: 16px;
+}
+
+/* Splash Entrance Sync (applied directly on glass surfaces — never on wrapper ancestors so backdrop-filter works uniformly) */
+.office-edge-top {
+  opacity: 0;
+  transform: translateY(-24px) scale(0.96);
+  transition:
+    transform 0.6s var(--spring) 0.04s,
+    opacity 0.36s ease 0.04s;
+}
+.workspace-entered .office-edge-top {
+  opacity: 1;
+  transform: none;
+}
+
+.office-edge-bottom {
+  opacity: 0;
+  transform: translateY(110px) scale(0.96);
+  transition:
+    transform 0.7s var(--spring) 0.07s,
+    opacity 0.42s ease 0.07s,
+    border-color 0.22s var(--ease-smooth),
+    box-shadow 0.26s var(--ease-smooth);
+}
+.workspace-entered .office-edge-bottom {
+  opacity: 1;
+  transform: none;
+}
+
+.office-edge-right-2 {
+  transition-delay: 0.08s;
+}
+
+.workspace-entered .office-thread-shell,
+.workspace-entered .office-right-dock > * {
+  pointer-events: auto;
+}
+
+/* ── Dead-Center Optical Conversation Stage ──────────────────────────────── */
+.office-thread-shell {
+  position: relative;
+  width: 100%;
+  max-width: 740px;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 10px 16px;
+  pointer-events: none;
+}
+
+/* Optional floating compact context pill (only shown for workspace room / archive / member filter) */
+.office-context-pill-wrap {
+  position: absolute;
+  top: 8px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  z-index: var(--z-page-sticky);
+  pointer-events: none;
+}
+
+.office-context-pill[data-closing="true"] {
+  animation: officePillOut 0.16s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+@keyframes officePillOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.95);
+  }
+}
+
+.office-context-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px 5px 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.office-context-pill strong {
+  font-weight: 600;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.office-badge-readonly {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.office-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* Optical Chat Stream (flows edge-to-edge with soft top/bottom mask fade, hidden OS scrollbar) */
+.office-stream {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 28px 8px 22px;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black 24px,
+    black calc(100% - 22px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0px,
+    black 24px,
+    black calc(100% - 22px),
+    transparent 100%
+  );
+}
+
+.office-stream.has-context-pill {
+  padding-top: 54px;
+}
+
+.office-stream > * {
+  flex-shrink: 0;
+}
+
+.office-load-older {
+  display: flex;
+  justify-content: center;
+  transition: opacity 0.2s ease;
+}
+
+.office-load-older button {
+  padding: 5px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.office-empty {
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+/* ── Message Bubbles ─────────────────────────────────────────────────────── */
+.office-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.office-message[data-mine="true"] {
+  flex-direction: row-reverse;
+}
+
+.office-msg-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  margin-top: 20px;
+  padding: 0;
+  overflow: hidden;
+  position: relative;
+  background: var(--surface-avatar);
+  border: 1px solid var(--border-glass);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.office-message[data-mine="true"] .office-msg-avatar {
+  background: var(--surface-avatar-boss);
+  border-color: var(--border-strong);
+}
+
+.office-msg-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.office-message-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(80%, 600px);
+}
+
+.office-message[data-mine="true"] .office-message-main {
+  align-items: flex-end;
+}
+
+.office-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  padding-inline: 4px;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.office-message[data-mine="true"] .office-meta {
+  justify-content: flex-end;
+}
+
+.office-author {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.office-tag {
+  color: var(--accent-blue);
+  font-weight: 500;
+}
+
+.office-policy-tag {
+  font-size: 10.5px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-muted);
+}
+
+.office-clock {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.office-receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 11px;
+  transition: background 0.14s ease;
+}
+
+.office-receipt:hover {
+  background: var(--bg-hover);
+}
+
+.office-receipt svg {
+  transition: transform 0.18s var(--ease-smooth);
+}
+
+.office-receipt[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.office-message-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(2px);
+  transition:
+    opacity 0.16s ease,
+    transform 0.22s var(--spring),
+    visibility 0.16s ease;
+}
+
+.office-message:is(:hover, :focus-within) .office-message-actions {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+.office-message-actions .icon-btn {
+  width: 22px;
+  height: 22px;
+}
+
+.office-receipt-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px;
+}
+
+.office-receipt-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.office-body {
+  max-width: 100%;
+  padding: 10px 14px;
+  background: var(--bg-bubble);
+  border: 1px solid var(--border-bubble);
+  border-radius: var(--radius-card);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  box-shadow: var(--shadow-bubble);
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.24s var(--ease-smooth);
+}
+
+.office-message:hover .office-body {
+  border-color: var(--border-strong);
+}
+
+.office-message[data-mine="true"] .office-body {
+  background: var(--bg-bubble-mine);
+  border-color: var(--border-bubble-mine);
+}
+
+.office-message[data-highlighted="true"] .office-body {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 2px var(--accent-blue-soft), var(--shadow-bubble);
+}
+
+.office-bubble-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.office-bubble-images.has-text {
+  margin-top: 8px;
+}
+
+.office-md-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.office-md-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+  border: 1px solid var(--border-glass);
+  font-size: 12px;
+  min-width: 170px;
+}
+
+.office-md-ref {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-glass);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+/* ── Signature Two-Tier Floating Composer Island ─────────────────────────── */
+.office-compose-wrap {
+  position: relative;
+  width: 100%;
+  flex: none;
+  padding-top: 4px;
+}
+
+.office-jump {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  color: var(--text-primary);
+  z-index: var(--z-page-float);
+}
+
+.office-composer-card {
+  padding: 13px 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.office-composer-card[data-dragover="true"] {
+  border-color: var(--accent-blue);
+}
+
+.office-pending-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.office-pending-thumb {
+  position: relative;
+  width: 54px;
+  height: 54px;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  border: 1px solid var(--border-glass);
+  background: var(--surface-input);
+}
+
+.office-pending-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.office-pending-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--backdrop-scrim);
+  border: 1px solid var(--border-strong);
+  color: var(--accent-white);
+  display: grid;
+  place-items: center;
+}
+
+.office-quote-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-input);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.office-quote-bar span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.office-composer-textarea {
+  width: 100%;
+  min-width: 0;
+  resize: none;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.55;
+  min-height: 24px;
+  max-height: 180px;
+  padding: 0;
+}
+
+.office-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  position: relative;
+}
+
+.office-composer-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.office-mentions {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.office-mention-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  border: 1px solid var(--border-glass);
+  color: var(--text-primary);
+  font-size: 12px;
+  max-width: 240px;
+}
+
+.office-mention-pill[data-selected="true"] {
+  background: var(--accent-blue-soft);
+  border-color: var(--border-strong);
+  color: var(--accent-blue);
+  font-weight: 500;
+}
+
+.office-mention-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.office-mention-clear {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.office-mention-clear:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.office-mention-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 12px);
+  width: 224px;
+  max-height: 36vh;
+  overflow-y: auto;
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: var(--z-dropdown);
+}
+
+.office-mention-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.office-mention-option[aria-pressed="true"] {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+.office-mention-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--surface-avatar);
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  color: var(--text-primary);
+}
+
+.office-send-circle {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  background: var(--btn-solid-bg);
+  color: var(--btn-solid-fg);
+}
+
+.office-send-circle:disabled {
+  background: var(--btn-disabled-bg);
+  color: var(--btn-disabled-fg);
+  cursor: default;
+}
+
+/* ── Right Dual-Slot Column (1:1 unified with VR Garden GardenRightColumn) ── */
+.office-right-col {
+  position: fixed;
+  top: 48px;
+  right: 16px;
+  bottom: 16px;
+  width: 288px;
+  z-index: var(--z-island);
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.office-right-top-slot {
+  position: relative;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  pointer-events: none;
+}
+
+.office-right-bottom-slot {
+  position: relative;
+  width: 100%;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: flex-end;
+  pointer-events: none;
+}
+
+.office-right-top-card {
+  width: 288px;
+  max-height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.office-right-bottom-card {
+  width: 288px;
+  max-height: 268px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.office-right-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+.workspace-entered .office-right-top-card,
+.workspace-entered .office-right-bottom-card,
+.workspace-entered .office-right-pill {
+  pointer-events: auto;
+}
+
+.office-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 13px 10px;
+  flex-shrink: 0;
+}
+
+.office-panel-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  min-width: 0;
+}
+
+.office-panel-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.office-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-glass) transparent;
+}
+
+/* Rooms list inside bottom card */
+.office-rooms-list {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-glass) transparent;
+}
+
+.office-room-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.office-room-row > .nav-item-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.office-room-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.office-room-label span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.office-room-unread {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+  flex-shrink: 0;
+}
+
+.office-room-archive {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.14s ease, visibility 0.14s ease;
+}
+
+.office-room-row:is(:hover, :focus-within) .office-room-archive {
+  opacity: 0.78;
+  visibility: visible;
+}
+
+.office-room-archive:hover {
+  opacity: 1 !important;
+}
+
+/* Member row trailing: ContextRing + status dot */
+.office-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* Member drawer profile, mood, and action grids (restored v1 craft) */
+.office-profile-box {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+
+.office-avatar {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  overflow: hidden;
+  padding: 0;
+  flex-shrink: 0;
+  background: var(--surface-avatar);
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: transform 0.24s var(--spring), border-color 0.18s ease;
+}
+
+.office-avatar:hover {
+  transform: scale(1.05);
+}
+
+.office-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.office-avatar span {
+  position: absolute;
+  inset: 0;
+  background: var(--backdrop-scrim);
+  color: var(--accent-white);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.office-avatar span svg {
+  transform: scale(0.82);
+  transition: transform 0.24s var(--spring);
+}
+
+.office-avatar:is(:hover, :focus-visible) span {
+  opacity: 1;
+}
+
+.office-avatar:is(:hover, :focus-visible) span svg {
+  transform: scale(1);
+}
+
+.office-mood-card {
+  padding: 7px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+
+.office-mood-track {
+  margin-top: 5px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--surface-track);
+  overflow: hidden;
+}
+
+.office-mood-fill {
+  height: 100%;
+  background: var(--accent-blue);
+  transition: width 0.3s var(--spring);
+}
+
+.office-dot-wake-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+  font-size: 12px;
+}
+
+.office-btn-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.office-btn-grid-3 > .ghost-btn {
+  padding: 5px 0;
+  font-size: 11.5px;
+}
+
+.office-btn-grid-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.office-btn-grid-2 > .ghost-btn {
+  padding: 5px 0;
+  font-size: 11.5px;
+}
+
+.office-search-hit {
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle);
+  border: 1px solid var(--hairline);
+}
+
+/* ── Spring Micro-Motion (1:1 aligned with VR Garden slide-right & pill pop) ─ */
+@keyframes officeSlideRightIn {
+  from {
+    opacity: 0;
+    transform: translateX(26px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes officeSlideRightOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px) scale(0.96);
+  }
+}
+
+@keyframes officePillPopIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.9);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes officePillPopOut {
+  from {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(10px) scale(0.92);
+  }
+}
+
+.office-slide-right {
+  animation: officeSlideRightIn 0.34s var(--spring) both;
+}
+
+.office-slide-right[data-closing="true"] {
+  animation: officeSlideRightOut 0.17s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.office-pill-anim {
+  animation: officePillPopIn 0.28s var(--spring) both;
+}
+
+.office-pill-anim[data-closing="true"] {
+  animation: officePillPopOut 0.15s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+@keyframes officePopoverOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.95);
+  }
+}
+
+@keyframes officeJumpIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 10px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes officeJumpOut {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, 8px) scale(0.94);
+  }
+}
+
+@keyframes officeStreamSwap {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.office-mention-popover[data-closing="true"] {
+  animation: officePopoverOut 0.14s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.office-jump-anim {
+  animation: officeJumpIn 0.28s var(--spring) both;
+}
+
+.office-jump-anim[data-closing="true"] {
+  animation: officeJumpOut 0.15s var(--ease-smooth) forwards;
+  pointer-events: none;
+}
+
+.office-stream-swap {
+  animation: officeStreamSwap 0.24s var(--ease-smooth) both;
+}
+
+@media (max-width: 959px) {
+  .office-stage {
+    right: 16px;
+  }
+}
