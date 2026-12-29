@@ -176,6 +176,25 @@
       let tsMs = 0;
       let jsonText = '';
       let hasTextField = false;
+      let mediaHints = [];
+      const mediaOf = (obj) => {
+        if (!obj || typeof obj !== 'object') return [];
+        const awe = Number(obj.aweType);
+        if (awe === 701) return [];
+        if ([2702, 2703, 2704].includes(awe)) {
+          const ru = obj.resource_url || {};
+          const hasUrl = !!(ru && ((Array.isArray(ru.origin_url_list) && ru.origin_url_list.length) || (Array.isArray(ru.large_url_list) && ru.large_url_list.length) || (Array.isArray(ru.medium_url_list) && ru.medium_url_list.length)));
+          const hasKey = typeof ru.skey === 'string' && ru.skey.length >= 32;
+          return [{ kind: 'image', status: 'metadata-only', reason: (!hasUrl || !hasKey) ? 'media-url-or-key-missing' : 'media-fetch-unavailable' }];
+        }
+        if ([500, 501, 507, 508, 510, 514, 516].includes(awe)) {
+          const hasUrl = !!(obj.url && Array.isArray(obj.url.url_list) && obj.url.url_list.length);
+          return [{ kind: 'sticker', status: 'metadata-only', reason: hasUrl ? 'media-fetch-unavailable' : 'media-url-missing' }];
+        }
+        if (obj.resource_url && obj.duration) return [{ kind: 'voice', status: 'metadata-only', reason: 'media-fetch-unavailable' }];
+        if (obj.video && obj.video.vid && obj.poster && ((obj.poster.origin_url_list || []).length || (obj.poster.url_list || []).length)) return [{ kind: 'video-cover', status: 'metadata-only', reason: 'media-fetch-unavailable' }];
+        return [];
+      };
 
       for (const f of fields) {
         if (f.wt === 0) {
@@ -191,9 +210,10 @@
           if (!jsonText && s.startsWith('{') && s.endsWith('}')) {
             try {
               const obj = JSON.parse(s);
-              if (obj && typeof obj.text === 'string') {
-                jsonText = obj.text;
-                hasTextField = true;
+              if (obj && (typeof obj.text === 'string' || Number(obj.aweType) > 0)) {
+                if (typeof obj.text === 'string') { jsonText = obj.text; hasTextField = true; }
+                const hints = mediaOf(obj);
+                if (hints.length) { mediaHints = hints; hasTextField = true; }
               }
             } catch (_) {}
           } else if (!senderId && (s === u1 || s === u2)) {
@@ -218,6 +238,7 @@
           from_self: false, // inbound.js resolves real direction using selfUid
           via_phone: false,
           mentions: [],
+          attachment_hints: mediaHints,
           _u1: u1,
           _u2: u2,
         });

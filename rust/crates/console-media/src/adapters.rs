@@ -104,7 +104,15 @@ pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, 
         const j = await r.json();
         if (!j || j.code !== 0 || !j.data) return { ok: false, code: 'upstream-code-' + (j && j.code), missing_reason: '作品不存在、不可见或接口拒绝（code=' + (j && j.code) + '）' };
         const d = j.data;
-        return { ok: true, data: { contentId: d.bvid, title: d.title || '', owner: { id: String(d.owner && d.owner.mid), name: (d.owner && d.owner.name) || '' }, durationSec: d.duration || 0, desc: d.desc || '', stat: { view: (d.stat && d.stat.view) || 0, reply: (d.stat && d.stat.reply) || 0, like: (d.stat && d.stat.like) || 0 }, url: 'https://www.bilibili.com/video/' + d.bvid } };
+        if (String(d.bvid) !== bvid) return { ok: false, code: 'video-id-mismatch', missing_reason: '接口返回的作品 ID 与请求不一致' };
+        const pages = (Array.isArray(d.pages) ? d.pages : []).map(x => ({ page: Number(x.page) || 0, cid: String(x.cid || ''), part: String(x.part || ''), durationSec: Number(x.duration) || 0 })).filter(x => x.page > 0 && x.cid);
+        const reqPage = Number(p.page || 1);
+        const sel = pages.find(x => x.page === reqPage);
+        if (pages.length && !sel) return { ok: false, code: 'page-not-found', missing_reason: '请求的分集 p=' + reqPage + ' 不在作品分集列表中（共 ' + pages.length + ' P）' };
+        const pageCount = pages.length || 1;
+        const durationSec = sel ? sel.durationSec : (d.duration || 0);
+        const canonical = 'https://www.bilibili.com/video/' + d.bvid + (reqPage > 1 ? '?p=' + reqPage : '');
+        return { ok: true, data: { contentId: d.bvid, aid: String(d.aid || ''), title: d.title || '', owner: { id: String(d.owner && d.owner.mid), name: (d.owner && d.owner.name) || '' }, durationSec, totalDurationSec: d.duration || 0, desc: d.desc || '', stat: { view: (d.stat && d.stat.view) || 0, reply: (d.stat && d.stat.reply) || 0, like: (d.stat && d.stat.like) || 0 }, page: reqPage, pageCount, cid: sel ? sel.cid : null, pages, url: canonical } };
         "#,
         ("bili", "comments_list") => r#"
         const p = __PARAMS__;

@@ -300,7 +300,7 @@ const NOW_S = Math.floor(NOW / 1000);
     n++;
   }
 
-  // 11) 真实抖音私信：__reactFiber$ 上游 memoizedProps.message（只认 sender===selfUid 判方向，放行 aweType=700 真实文本私信、跳过 aweType=701 系统/撤回行，conversation_id 规范化为对端纯数字 UID）
+  // 11）真实抖音私信：__reactFiber$ 上游 memoizedProps.message（只认 sender===selfUid 判方向，放行 aweType=700 真实文本私信、跳过 aweType=701 系统/撤回行，conversation_id 规范化为对端纯数字 UID）
   {
     const mkMsg = (serverId, message) => {
       const node = el('div', { 'data-message-server-id': serverId }, 'DOM文本');
@@ -326,6 +326,34 @@ const NOW_S = Math.floor(NOW / 1000);
     assert.equal(dm[1].sender_id, '111222333');
     assert.equal(dm[1].from_self, true);
     assert.equal(dm[1].ts_ms, 1798395060456);
+    n++;
+  }
+
+  // 12) 抖音图片/表情包无正文私信：按原生 aweType 给出类型提示（不含 URL/密钥/字节），仍按 sender===selfUid 判方向
+  {
+    const mkMsg = (serverId, message) => {
+      const node = el('div', { 'data-message-server-id': serverId });
+      node['__reactFiber$test'] = { return: { return: { return: { memoizedProps: { message } } } } };
+      return node;
+    };
+    const t0 = new Date(1798395000123);
+    const base = { conversationId: '0:1:111222333:444555666', conversationBizType: 1, sender: '444555666', createdAt: t0 };
+    const mImg = mkMsg('7500000000000000011', { ...base, serverId: '7500000000000000011', parsedContent: { aweType: 2702, text: '', resource_url: { origin_url_list: ['https://example.invalid/cipher'], skey: '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff' } } });
+    const mStickerNoUrl = mkMsg('7500000000000000012', { ...base, serverId: '7500000000000000012', parsedContent: { aweType: 500, display_name: '[害羞]' } });
+    const mImgNoKey = mkMsg('7500000000000000013', { ...base, serverId: '7500000000000000013', parsedContent: { aweType: 2704, resource_url: { origin_url_list: ['https://example.invalid/cipher'] } } });
+    const mEmpty = mkMsg('7500000000000000014', { ...base, serverId: '7500000000000000014', parsedContent: { aweType: 700, text: '' } });
+    const mWithText = mkMsg('7500000000000000015', { ...base, serverId: '7500000000000000015', parsedContent: { aweType: 700, text: '配图文字', richTextInfos: [] } });
+    const r = await run('douyin', 'messages', '111222333', '111222333', doc(mImg, mStickerNoUrl, mImgNoKey, mEmpty, mWithText), loc('https://www.douyin.com/'));
+    assert.equal(r.ok, true, JSON.stringify(r));
+    const dm = r.data.records.filter(x => x.record === 'dm');
+    assert.equal(dm.length, 4, '图片/表情包/缺密钥图片/有正文都采；空文本无类型不建：' + JSON.stringify(dm));
+    assert.deepEqual(dm[0].attachments, [{ kind: 'image', status: 'metadata-only', reason: 'media-fetch-unavailable' }]);
+    assert.equal(dm[0].text, '', '图片无正文且不拿 DOM 文本冒充');
+    assert.equal(JSON.stringify(dm).includes('example.invalid'), false, '不回传 URL');
+    assert.equal(JSON.stringify(dm).includes('001122334455'), false, '不回传密钥');
+    assert.deepEqual(dm[1].attachments, [{ kind: 'sticker', status: 'metadata-only', reason: 'media-url-missing' }]);
+    assert.deepEqual(dm[2].attachments, [{ kind: 'image', status: 'metadata-only', reason: 'media-url-or-key-missing' }]);
+    assert.equal(dm[3].text, '配图文字');
     n++;
   }
 

@@ -21,6 +21,24 @@ pub struct RecognizedLink {
     pub url: String,
     /// 短链只识别了域名，未解析真实目标（P3 不访问网络）。
     pub needs_resolve: bool,
+    /// B 站分集号（来自 `?p=`）；非 B 站链接或无此参数时为 None。至少 1。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+}
+
+fn bili_page_of(url: &reqwest::Url) -> Option<u32> {
+    url.query_pairs()
+        .find(|(k, _)| k == "p")
+        .and_then(|(_, v)| v.parse::<u32>().ok())
+        .filter(|p| (1..=100_000).contains(p))
+}
+
+fn bili_page_suffix(p: Option<u32>) -> String {
+    match p {
+        Some(1) => String::new(),
+        Some(p) => format!("?p={p}"),
+        None => String::new(),
+    }
 }
 
 /// 从一段分享文本里识别平台链接。纯函数，不访问网络。
@@ -31,10 +49,15 @@ pub fn recognize_links(text: &str) -> Vec<RecognizedLink> {
         if tok.is_empty() { continue; }
         let lower = tok.to_ascii_lowercase();
         if (10..=22).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_digit()) {
-            push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(tok.into()), url: format!("https://www.douyin.com/video/{tok}"), needs_resolve: false });
+            push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(tok.into()), url: format!("https://www.douyin.com/video/{tok}"), needs_resolve: false, page: None });
             continue;
         }
         let bare_bv = tok.starts_with("BV") && !tok.contains('/');
+        // 裸 av 号（av170001 / AV170001）：只认完整 token，避免把 av123abc 当作品。
+        let bare_av = !tok.contains('/') && !tok.contains('.') && {
+            let lower_tok = tok.to_ascii_lowercase();
+            lower_tok.strip_prefix("av").is_some_and(|d| !d.is_empty() && d.len() <= 12 && d.bytes().all(|b| b.is_ascii_digit()))
+        };
         let parsed = if lower.starts_with("http://") || lower.starts_with("https://") {
             reqwest::Url::parse(tok)
         } else {
@@ -46,18 +69,29 @@ pub fn recognize_links(text: &str) -> Vec<RecognizedLink> {
         let path = url.path().trim_end_matches('/');
         if matches!(host, "b23.tv" | "v.douyin.com") && !path.is_empty() {
             let platform = if host == "b23.tv" { "bili" } else { "douyin" };
-            push_unique(&mut out, RecognizedLink { platform, kind: "short-link", content_id: None, url: url.to_string(), needs_resolve: true });
+            push_unique(&mut out, RecognizedLink { platform, kind: "short-link", content_id: None, url: url.to_string(), needs_resolve: true, page: None });
+            continue;
+        }
+        if bare_av {
+            let lower_tok = tok.to_ascii_lowercase();
+            let digits = lower_tok.trim_start_matches("av");
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(digits.into()), url: format!("https://www.bilibili.com/video/av{digits}"), needs_resolve: false, page: None });
+            }
             continue;
         }
         if bare_bv || host == "bilibili.com" || host.ends_with(".bilibili.com") {
             let code = if bare_bv { tok } else { path.strip_prefix("/video/").unwrap_or("") };
+            // 分集号只对视频长链/裸 AV 有意义；裸 BV 无 query。
+            let page = if bare_bv { None } else { bili_page_of(&url) };
             let id = if code.starts_with("BV") && code.len() == 12 && code.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 Some(code)
             } else {
-                code.strip_prefix("av").filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                code.strip_prefix("av").filter(|d| !d.is_empty() && d.len() <= 12 && d.bytes().all(|b| b.is_ascii_digit()))
             };
             if let Some(id) = id {
-                push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(id.into()), url: format!("https://www.bilibili.com/video/{code}"), needs_resolve: false });
+                let url = format!("https://www.bilibili.com/video/{code}{}", bili_page_suffix(page));
+                push_unique(&mut out, RecognizedLink { platform: "bili", kind: "video", content_id: Some(id.into()), url, needs_resolve: false, page });
             }
             continue;
         }
@@ -65,7 +99,7 @@ pub fn recognize_links(text: &str) -> Vec<RecognizedLink> {
             let modal = url.query_pairs().find(|(k, _)| k == "modal_id").map(|(_, v)| v.into_owned());
             if let Some(id) = modal.as_deref().or_else(|| path.strip_prefix("/video/"))
                 .filter(|d| (10..=22).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())) {
-                push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(id.into()), url: format!("https://www.douyin.com/video/{id}"), needs_resolve: false });
+                push_unique(&mut out, RecognizedLink { platform: "douyin", kind: "video", content_id: Some(id.into()), url: format!("https://www.douyin.com/video/{id}"), needs_resolve: false, page: None });
             }
             continue;
         }

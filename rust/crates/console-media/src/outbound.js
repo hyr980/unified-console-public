@@ -163,8 +163,12 @@ if (!bili && op === 'dm_read' && a.lastMessageId) {
     const tap = window[Symbol.for('__ucDyWsTap')];
     if (tap && Array.isArray(tap.records)) {
       const hit = tap.records.find(r => r && String(r.message_id) === a.lastMessageId && String(r.sender_id) === a.targetId && (String(r.conversation_id) === a.targetId || [String(r._u1||''), String(r._u2||'')].includes(a.targetId)));
-      if (hit && typeof hit.text === 'string') {
+      if (hit && typeof hit.text === 'string' && hit.text.trim()) {
         return {ok:true,data:{text:hit.text.slice(0,4000),messageId:a.lastMessageId,taskId:a.taskId,source:'external'}};
+      }
+      if (hit && Array.isArray(hit.attachment_hints) && hit.attachment_hints.length) {
+        // 无正文的图片/表情包：只回类型提示与原因，不含 URL/密钥/字节。
+        return {ok:true,data:{text:'',messageId:a.lastMessageId,taskId:a.taskId,source:'external',attachments:hit.attachment_hints.slice(0,8)}};
       }
     }
   } catch (_) {}
@@ -229,8 +233,21 @@ if(op==='dm_read'||op==='dm_reply'){
   if(!msg)return fail('conversation-moved-on', lastMsgReason || 'conversation-moved-on');
   if(op==='dm_read'){
     if(!bili && scope.id==='imSaasContainerId'){
-      const text=douyinPeer(scope)?.msg.parsedContent?.text;
-      if(typeof text!=='string')return fail('message-text-unavailable');
+      const pc = douyinPeer(scope)?.msg.parsedContent;
+      const text = typeof pc?.text === 'string' ? pc.text : '';
+      if(!text){
+        // 图片/表情包等无正文私信：只回原生类型提示（不给 URL/密钥/字节，也不猜正文）。
+        const awe = Number(pc?.aweType);
+        const kind = [500,501,507,508,510,514,516].includes(awe) ? 'sticker'
+          : [2702,2703,2704].includes(awe) ? 'image'
+          : (pc && pc.resource_url && pc.duration) ? 'voice'
+          : (pc && pc.video && pc.video.vid) ? 'video-cover' : '';
+        if(!kind)return fail('message-text-unavailable');
+        const ack = kind === 'image' && !(pc.resource_url && (pc.resource_url.origin_url_list || []).length && pc.resource_url.skey) ? 'media-url-or-key-missing'
+          : kind === 'sticker' && !(pc.url && (pc.url.url_list || []).length) ? 'media-url-missing' : 'media-fetch-unavailable';
+        return {ok:true,data:{text:'',messageId:a.lastMessageId,taskId:a.taskId,source:'external',
+          attachments:[{kind,status:'metadata-only',reason:ack}]}};
+      }
       return {ok:true,data:{text:text.slice(0,4000),messageId:a.lastMessageId,taskId:a.taskId,source:'external'}};
     }
     const body=one(msg,'.msg-text,[data-e2e="msg-text"],[class*="_MsgText_"]') || (isRealBiliDm(scope) ? msg : null);

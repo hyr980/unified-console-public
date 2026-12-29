@@ -282,7 +282,11 @@ async fn setup_with_inbox(p4_synthetic: bool,inbox:bool) -> Harness {
                     if s2.upstream_deny.load(Ordering::SeqCst) { json!({"ok": false, "code": "upstream-code--412", "missing_reason": "楼中楼被风控拒绝"}) }
                     else { json!({"ok": true, "data": {"contentId": "BV1xx411c7mD", "rootId": root, "items": [{"id": "r1", "rootId": root, "author": {"id": "30009", "name": "合成回复者"}, "message": "合成楼中楼回复", "like": 2, "ctime": 1798310300}], "cursor": null, "partial": false}}) }
                 } else if script.contains("/x/web-interface/view") {
-                    json!({"ok": true, "data": {"aid": 12345, "bvid": "BV1xx411c7mD", "title": "合成作品"}})
+                    let req_page = param(script, "page").parse::<u64>().unwrap_or(1).max(1);
+                    // 新形状：作品详情脚本返回 contentId/aid/pages（分集 cid）；按请求 page 给出对应 cid。
+                    json!({"ok": true, "data": {"contentId": "BV1xx411c7mD", "aid": "12345", "title": "合成作品", "page": req_page, "pageCount": 2,
+                        "cid": if req_page == 2 { "275431" } else { "279786" },
+                        "pages": [{"page": 1, "cid": "279786", "part": "一", "durationSec": 10}, {"page": 2, "cid": "275431", "part": "二", "durationSec": 12}]}})
                 } else if script.contains("/x/im/session/v2/msg/sessions") {
                     if s2.upstream_deny.load(Ordering::SeqCst) { json!({"ok": false, "code": "upstream-code--412", "missing_reason": "私信会话接口被风控拒绝"}) }
                     else { json!({"ok": true, "data": {"session_list": [{"talker_id": "20001", "unread": 1}, {"group_id": "g-9001", "group_name": "合成群", "unread": 2}]}}) }

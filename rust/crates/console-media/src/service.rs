@@ -769,6 +769,15 @@ impl MediaService {
             return out;
         }
         let (lease_now, epoch_now) = { let az = self.authz.lock().unwrap(); az.instance(p).map(|i| (i.lease_version, i.page_epoch)).unwrap_or((0, 0)) };
+        // B 站当前视频/分集操作（已获授权后）：只读核对作品详情与分集 cid（view 接口的 pages），
+        // 把该分集的 cid 并入参数，后续播放器选择与取帧/片段都按同一 cid 校验。失败直接返回明确原因，不假成功。
+        let mut params_for_auth = params_for_auth;
+        if p == "bili" && matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_seek" | "video_watch" | "video_clip") {
+            match self.hydrate_bili_segment(&mut params_for_auth).await {
+                Ok(()) => {}
+                Err((code, msg)) => return json!({ "ok": false, "code": code, "missing_reason": msg, "platform": p, "op": op }),
+            }
+        }
         // 执行固定脚本
         if op == "video_watch" {
             return self.run_video_watch(p, member, &params_for_auth, lease_now, epoch_now).await;
@@ -986,8 +995,11 @@ impl MediaService {
                 break;
             }
 
-            // 1) 取当前视频帧
-            let frame_args = json!({ (key): content_id, "maxWidth": max_width });
+            // 1) 取当前视频帧（带上分集与 cid，逐段复核页面仍是同一作品同一分集）
+            let mut frame_args = json!({ (key): content_id, "maxWidth": max_width });
+            for k in ["page", "cid", "aid", "pageCount"] {
+                if let Some(v) = params.get(k) { frame_args[k] = v.clone(); }
+            }
             let frame_script = match crate::online::build_script(p, "current_frame", &frame_args) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1041,7 +1053,10 @@ impl MediaService {
 
             // 2) 可选本地语音转写
             if include_audio && asr_ready {
-                let audio_args = json!({ (key): content_id, "seconds": seconds });
+                let mut audio_args = json!({ (key): content_id, "seconds": seconds });
+                for k in ["page", "cid", "aid", "pageCount"] {
+                    if let Some(v) = params.get(k) { audio_args[k] = v.clone(); }
+                }
                 let audio_script = match crate::online::build_script(p, "current_audio_text", &audio_args) {
                     Ok(s) => s,
                     Err(e) => {
@@ -1198,9 +1213,15 @@ impl MediaService {
                 let key = if platform == "bili" { "bvid" } else { "itemId" };
                 let id = clean(key)?.ok_or_else(|| format!("缺少 {key}"))?;
                 let norm = if platform == "bili" {
-                    // 只接受 BV 号开头的标准形式
-                    if !(id.starts_with("BV") && id.len() == 12) { return Err("bvid 不合法（应为 BV+10 位）".into()); }
-                    json!({ "bvid": id })
+                    // B 站：BV1+9 位字母数字，或裸 av+数字（离线转 BV）；可选 page 分集号（≥1）。
+                    let page = match args.get("page") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_u64().filter(|p| (1..=100_000).contains(p)).ok_or("page 须为 1..100000 的整数")? as u32),
+                    };
+                    let (bvid, _aid, page) = crate::online::normalize_bili_video(&id, page)?;
+                    let mut n = json!({ "bvid": bvid });
+                    if let Some(p) = page { n["page"] = json!(p); }
+                    n
                 } else {
                     if !(id.len() >= 8 && id.chars().all(|c| c.is_ascii_digit())) { return Err("itemId 不合法（应为纯数字作品 id）".into()); }
                     json!({ "itemId": id })
@@ -1219,8 +1240,9 @@ impl MediaService {
                     _ => return Err("cursor 不合法".into()),
                 };
                 let norm = if platform == "bili" {
-                    if !(id.starts_with("BV") && id.len() == 12) { return Err("bvid 不合法（应为 BV+10 位）".into()); }
-                    json!({ "bvid": id, "limit": limit, "cursor": cursor })
+                    // B 站：作品 ID 接受 BV 或裸 av（离线转 BV）；评论按 aid 取，分集由作品整体评论共享。
+                    let (bvid, _aid, _page) = crate::online::normalize_bili_video(&id, None)?;
+                    json!({ "bvid": bvid, "limit": limit, "cursor": cursor })
                 } else {
                     if !(id.len() >= 8 && id.chars().all(|c| c.is_ascii_digit())) { return Err("itemId 不合法（应为纯数字作品 id）".into()); }
                     json!({ "itemId": id, "limit": limit, "cursor": cursor })
@@ -1248,7 +1270,7 @@ impl MediaService {
                 let cursor = args.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0);
                 let norm = if platform == "bili" {
                     let bvid = clean("bvid")?.ok_or("缺少 bvid")?;
-                    if !(bvid.starts_with("BV") && bvid.len() == 12) { return Err("bvid 不合法（应为 BV+10 位）".into()); }
+                    let (bvid, _aid, _page) = crate::online::normalize_bili_video(&bvid, None)?;
                     json!({ "bvid": bvid, "rootId": root, "limit": limit, "cursor": cursor })
                 } else {
                     let item = clean("itemId")?.ok_or("缺少 itemId")?;
@@ -1470,6 +1492,38 @@ impl MediaService {
                 "P4": {"status": "readonly-partial-verified", "note": "B 站 search/recommend_feed 已实测并接入 media_call（p4:*）；其余能力（user_videos/comments_replies/danmaku/messages_list/group_list）有只读模板但未在真实站点验证，默认拒绝；仅 MEDIA_P4_SYNTHETIC_QUERIES=1 隔离回归在合成端点执行并标 syntheticRegression。互动（点赞/收藏）为受控写模板，投稿走受限 browser_control 创作中心，均未实测"},
             },
             "notes": ["已实测的只读查询经 media_call（p4:search/p4:recommend_feed）走常规权限/审计/会话检查；未验证能力仍 capability-unverified", "B 站账号/详情/评论已在真实网页会话实测；抖音仅合成页验证（/user/self 实测不限），写操作需单独授权，真实唤醒默认关闭", "本人：可绑定多个稳定账号（ownerUids），由本机用户手动确认稳定 ID，未核验归属；本人私信免外部提示、不占普通额度；群聊本人也须明确 @ 本账号"] })
+    }
+
+    /// B 站作品/分集参数补全（只读核对，在授权裁决与脚本执行前做）：
+    /// - av 号已在 online::prepare* 离线转成 BV；
+    /// - page（≥1，缺省 1）对 view 接口的 data.pages 定位该分集 cid；
+    /// - 把 cid、aid 并入参数，供当前视频脚本按同一分集校验；单集作品无 page 字段也注入 cid=首集 cid。
+    /// 失败返回 (code, missing_reason)，不假成功、不回退到未校验的分集。
+    async fn hydrate_bili_segment(&self, params: &mut Value) -> Result<(), (String, String)> {
+        let bvid = params.get("bvid").and_then(Value::as_str).unwrap_or("").to_string();
+        if bvid.is_empty() { return Err(("bad-args".into(), "缺少 bvid".into())); }
+        let page = params.get("page").and_then(Value::as_u64).unwrap_or(1);
+        let script = adapters::build_script("bili", "video_detail", &json!({ "bvid": bvid, "page": page }))
+            .map_err(|e| ("bad-args".to_string(), e))?;
+        let res = desktop::call_desktop(&self.client, &self.link, "eval", json!({ "platform": "bili", "script": script })).await
+            .map_err(|(code, msg)| (code, msg))?;
+        let parsed = adapters::parse_eval_result(res.get("result").and_then(|x| x.as_str()).unwrap_or(""));
+        if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+            let code = parsed.get("code").and_then(Value::as_str).unwrap_or("video-detail-unavailable").to_string();
+            let msg = parsed.get("missing_reason").and_then(Value::as_str).unwrap_or("无法核对作品分集详情").to_string();
+            return Err((code, msg));
+        }
+        let data = parsed.get("data").cloned().unwrap_or(Value::Null);
+        if data.get("contentId").and_then(Value::as_str) != Some(bvid.as_str()) {
+            return Err(("video-id-mismatch".into(), "作品详情与请求的作品 ID 不一致".into()));
+        }
+        let obj = params.as_object_mut().ok_or(("bad-args".to_string(), "参数必须是对象".to_string()))?;
+        if let Some(cid) = data.get("cid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            obj.insert("cid".into(), json!(cid));
+        }
+        if let Some(pc) = data.get("pageCount").and_then(Value::as_u64) { obj.insert("pageCount".into(), json!(pc)); }
+        // 注意：aid 只用于审计/展示，不注入页面脚本（脚本只认 BV+分集 cid）。
+        Ok(())
     }
 
     /// 业务操作的默认入口（供 HTTP 层调用）：通过 media_call 的 op 集合校验。

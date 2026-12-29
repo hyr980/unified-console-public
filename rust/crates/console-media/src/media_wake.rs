@@ -81,12 +81,27 @@ pub async fn deliver_media_wake(client: &reqwest::Client, control_root: &Path, i
                 .await
                 .unwrap_or(console_shared::gemini_bridge::Outcome::Uncertain);
                 return match outcome {
-                    console_shared::gemini_bridge::Outcome::Pending | console_shared::gemini_bridge::Outcome::Sent => MediaWakeDelivery {
+                    // Pending 只表示已入桥接临时续接队列（还没写入对话），不能当成已送达；Sent 才是回到了 Gemini 对话里。
+                    console_shared::gemini_bridge::Outcome::Sent => MediaWakeDelivery {
                         task_id: req.task_id.clone(),
                         target: req.target_member.clone(),
                         outcome: "delivered".into(),
                         code: None,
-                        detail: Some(json!({"via": "gemini-bridge", "status": outcome})),
+                        detail: Some(json!({"via": "gemini-bridge", "status": "sent"})),
+                    },
+                    console_shared::gemini_bridge::Outcome::Pending => MediaWakeDelivery {
+                        task_id: req.task_id.clone(),
+                        target: req.target_member.clone(),
+                        outcome: "queued".into(),
+                        code: Some("gemini-bridge-pending".into()),
+                        detail: Some(json!({"via": "gemini-bridge", "status": "pending"})),
+                    },
+                    console_shared::gemini_bridge::Outcome::Uncertain => MediaWakeDelivery {
+                        task_id: req.task_id.clone(),
+                        target: req.target_member.clone(),
+                        outcome: "failed".into(),
+                        code: Some("gemini-bridge-uncertain".into()),
+                        detail: Some(json!({"via": "gemini-bridge", "status": "uncertain"})),
                     },
                     other => MediaWakeDelivery {
                         task_id: req.task_id.clone(),

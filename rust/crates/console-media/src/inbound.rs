@@ -145,6 +145,20 @@ where
 
 /// 平台页面/合成源给出的原始入站记录（未信任数据：逐条校验稳定 ID 与时间）。
 /// 字段 snake_case，与 `p2::InboundEvent` 对齐，便于直接转事件。`sender_name`/`author_name` 仅为脚本同形状占位，**不被使用也不回传**。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RawAttachment {
+    /// 平台原生字段给出的类型：image / sticker / voice / video-cover / unsupported
+    #[serde(default)]
+    pub kind: String,
+    /// 识别状态：metadata-only（本层只识别、不下载不解密）
+    #[serde(default)]
+    pub status: String,
+    /// 失败/降级原因码（不含 URL/密钥）
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum RawRecord {
@@ -165,6 +179,9 @@ pub enum RawRecord {
         via_phone: bool,
         #[serde(default)]
         mentions: Vec<String>,
+        /// 无正文的图片/表情包等媒体消息也带类型提示；只保留类型与原因，不含 URL/密钥/字节。
+        #[serde(default)]
+        attachments: Vec<RawAttachment>,
     },
     Comment {
         work_id: String,
@@ -322,14 +339,20 @@ pub fn normalize(platform: &str, account: &str, records: &[RawRecord], malformed
     let mut reject = |out: &mut Normalized, index: usize, code: &'static str| out.rejected.push(Rejected { index, code });
     for (i, rec) in records.iter().enumerate() {
         match rec {
-            RawRecord::Dm { conversation_id, message_id, sender_id, sender_name: _, text, ts_ms, from_self, via_phone, mentions } => {
+            RawRecord::Dm { conversation_id, message_id, sender_id, sender_name: _, text, ts_ms, from_self, via_phone, mentions, attachments } => {
                 let sender = if *from_self && sender_id.trim().is_empty() { account.to_string() } else { sender_id.trim().to_string() };
                 if !valid_stable_id(conversation_id.trim()) || !valid_stable_id(message_id.trim()) { reject(&mut out, i, "invalid-stable-id"); continue; }
                 if !valid_stable_id(&sender) || !valid_stable_id(account) { reject(&mut out, i, "invalid-stable-id"); continue; }
                 if !ts_ok(*ts_ms, now_ms) { reject(&mut out, i, "invalid-timestamp"); continue; }
                 if text.chars().count() > MAX_TEXT_CHARS { reject(&mut out, i, "text-too-long"); continue; }
+                if text.trim().is_empty() && attachments.is_empty() && !*from_self { reject(&mut out, i, "empty-message"); continue; }
                 let msg = message_id.trim().to_string();
                 let conv = conversation_id.trim().to_string();
+                let hints: Vec<crate::p2::AttachmentHint> = attachments.iter().take(8).map(|a| crate::p2::AttachmentHint {
+                    kind: a.kind.trim().to_string(),
+                    status: a.status.trim().to_string(),
+                    reason: a.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                }).collect();
                 out.events.push(InboundEvent::Dm {
                     conversation_id: conv.clone(),
                     message_id: msg.clone(),
@@ -340,6 +363,7 @@ pub fn normalize(platform: &str, account: &str, records: &[RawRecord], malformed
                     from_self: *from_self,
                     via_phone: *from_self && *via_phone,
                     mentions: clean_mentions(mentions),
+                    attachments: hints,
                 });
                 if *from_self {
                     out.self_sent.push(SelfSentObservation { sent_ms: *ts_ms, source: source.into(), platform: platform.to_string(), account: account.to_string(), kind: "dm".into(), conversation_id: conv, message_id: msg, via_phone: *via_phone, observed_at_ms: now_ms });
@@ -529,6 +553,7 @@ pub fn sanitized_task(t: &crate::p2::P2Task) -> Value {
         "references": t.references, "wakeCount": t.wake_count, "wakeDelivery": t.wake_delivery,
         "replyAttempts": t.reply_attempts, "sentMessageId": t.sent_message_id, "notice": t.notice,
         "taskSource": t.source,
+        "attachments": t.attachments,
         "createdMs": t.created_ms, "updatedMs": t.updated_ms,
     })
 }
@@ -542,6 +567,36 @@ mod tests {
     }
 
     #[test]
+    fn douyin_media_dm_without_text_normalizes_to_attachment_hint_only() {
+        // 无正文的图片/表情包私信：有类型提示即可进入事件；空正文且无类型仍拒绝。
+        let recs: Vec<RawRecord> = serde_json::from_value(json!([
+            {"record":"dm","conversation_id":"346203020","message_id":"m-img-1","sender_id":"346203020","ts_ms": now() - 1000, "attachments":[{"kind":"image","status":"metadata-only","reason":"media-fetch-unavailable"}]},
+            {"record":"dm","conversation_id":"346203020","message_id":"m-sticker-1","sender_id":"346203020","ts_ms": now() - 500, "attachments":[{"kind":"sticker","status":"metadata-only","reason":"media-url-missing"}]},
+            {"record":"dm","conversation_id":"346203020","message_id":"m-empty-1","sender_id":"346203020","ts_ms": now() - 100, "text":""},
+            {"record":"dm","conversation_id":"346203020","message_id":"m-text-1","sender_id":"346203020","ts_ms": now() - 50, "text":"纯文本"}
+        ])).unwrap();
+        let n = normalize("douyin", "346203020", &recs, 0, now(), "unit");
+        assert_eq!(n.events.len(), 3, "图片/表情包/纯文本进入；空文本无类型拒绝：{:?}", n.rejected);
+        assert_eq!(n.rejected.len(), 1);
+        assert_eq!(n.rejected[0].code, "empty-message");
+        match &n.events[0] {
+            InboundEvent::Dm { attachments, text, .. } => {
+                assert_eq!(text, "");
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].kind, "image");
+                assert_eq!(attachments[0].status, "metadata-only");
+            }
+            _ => panic!(),
+        }
+        // RawAttachment 只认 kind/status/reason 三个白名单字段：夹带 url/skey 的记录整条不接收（deny_unknown_fields）。
+        let bad: Result<RawRecord, _> = serde_json::from_value(json!({
+            "record":"dm","conversation_id":"346203020","message_id":"m-leak","sender_id":"346203020","ts_ms": now(),
+            "attachments":[{"kind":"image","status":"metadata-only","reason":"media-fetch-unavailable","url":"https://leak.invalid/x","skey":"deadbeef"}]
+        }));
+        assert!(bad.is_err(), "附件提示不得携带 URL/密钥等额外字段");
+    }
+
+    #[test]
     fn stable_ids_and_normalize_reject_bad_records_without_echoing_text() {
         assert!(valid_stable_id("conv_1"));
         assert!(valid_stable_id("MS4wLjAB-x_1.2"));
@@ -550,9 +605,9 @@ mod tests {
         assert!(!valid_stable_id("x'.y"));
         assert!(!valid_stable_id(&"a".repeat(MAX_ID_LEN + 1)));
         let recs = vec![
-            RawRecord::Dm { conversation_id: "c1".into(), message_id: "m1".into(), sender_id: "wl".into(), sender_name: "合成昵称".into(), text: "很私密的原文".into(), ts_ms: now() - 1000, from_self: false, via_phone: false, mentions: vec!["alpha".into(), "bad mention".into()] },
-            RawRecord::Dm { conversation_id: "c 2".into(), message_id: "m2".into(), sender_id: "wl".into(), sender_name: String::new(), text: String::new(), ts_ms: now(), from_self: false, via_phone: false, mentions: vec![] },
-            RawRecord::Dm { conversation_id: "c1".into(), message_id: "m3".into(), sender_id: "".into(), sender_name: String::new(), text: String::new(), ts_ms: now(), from_self: true, via_phone: true, mentions: vec![] },
+            RawRecord::Dm { conversation_id: "c1".into(), message_id: "m1".into(), sender_id: "wl".into(), sender_name: "合成昵称".into(), text: "很私密的原文".into(), ts_ms: now() - 1000, from_self: false, via_phone: false, mentions: vec!["alpha".into(), "bad mention".into()], attachments: vec![] },
+            RawRecord::Dm { conversation_id: "c 2".into(), message_id: "m2".into(), sender_id: "wl".into(), sender_name: String::new(), text: String::new(), ts_ms: now(), from_self: false, via_phone: false, mentions: vec![], attachments: vec![] },
+            RawRecord::Dm { conversation_id: "c1".into(), message_id: "m3".into(), sender_id: "".into(), sender_name: String::new(), text: String::new(), ts_ms: now(), from_self: true, via_phone: true, mentions: vec![], attachments: vec![] },
             RawRecord::Comment { work_id: "BV1xx411c7mD".into(), comment_id: "cm1".into(), author_id: "u2".into(), author_name: "合成".into(), text: "评论".into(), ts_ms: now() + 1, mentions: vec![] },
             RawRecord::Group { group_id: "g1".into(), message_id: "gm1".into(), sender_id: "u1".into(), sender_name: "合成".into(), text: "@本账号".into(), ts_ms: now(), mentions_account: true, from_self: false, mentions: vec![] },
             RawRecord::Review { task_id: "ct-bili-1".into(), title: "合成".into(), status: "approved".into(), reason: None, platform_url: Some("https://www.bilibili.com/video/BV1xx411c7mD".into()), published_at: Some(1), ts_ms: now() },
@@ -601,7 +656,7 @@ mod tests {
     #[test]
     fn receipt_evidence_requires_same_account_conversation_message_and_time() {
         let mut rt = Runtime::default();
-        let recs = vec![RawRecord::Dm { conversation_id: "c1".into(), message_id: "out-1".into(), sender_id: "".into(), sender_name: String::new(), text: "回".into(), ts_ms: 1500, from_self: true, via_phone: false, mentions: vec![] }];
+        let recs = vec![RawRecord::Dm { conversation_id: "c1".into(), message_id: "out-1".into(), sender_id: "".into(), sender_name: String::new(), text: "回".into(), ts_ms: 1500, from_self: true, via_phone: false, mentions: vec![], attachments: vec![] }];
         let n = normalize("bili", "acct-1", &recs, 0, 2000, "unit");
         assert_eq!(n.events.len(), 1, "自发记录应被接受并进入观察：{:?}", n.rejected);
         rt.record_observations(&n);

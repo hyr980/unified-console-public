@@ -1,8 +1,99 @@
 //! 只读当前作品页已加载的视频和字幕。上游统一检查成员、分区、账号和页面版本。
 //! 不导航、不 seek、不切轨、不请求媒体地址。跨域或受保护的画面由浏览器拒绝。
+//! B 站支持裸 BV 或 av 号（离线互转，不触网）；`page` 可选（≥1，分集号），页面
+//! 必须是同作品同分集（`?p=` 与 canonical 均核对），分集不一致按 wrong-video 拒绝。
 #[path = "local_asr.rs"]
 pub(crate) mod local_asr;
 use serde_json::{json, Value};
+
+/// BV ↔ AV 离线互转（B 站公开算法，与 bilibili-api-collect / bvid 标准一致）。
+const BV_TABLE: &[u8; 58] = b"FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf";
+const BV_XOR: u64 = 23_442_827_791_579;
+const BV_MAX: u64 = 1 << 51;
+/// 输出 BV 时的字母重排下标（与标准 av2bv 对齐）。
+const BV_AV2BV_SWAP: [usize; 4] = [3, 9, 4, 7];
+
+fn bv_char_index(c: u8) -> Option<u64> {
+    BV_TABLE.iter().position(|&x| x == c).map(|i| i as u64)
+}
+
+/// av 号（十进制数字串）→ BV 号。非法或超界返回 None。
+pub fn bvid_from_aid(aid: &str) -> Option<String> {
+    if aid.is_empty() || aid.len() > 15 || !aid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u64 = aid.parse().ok()?;
+    if n >= BV_MAX { return None; }
+    let mut t = (BV_MAX | n) ^ BV_XOR;
+    let mut chars = [b'0'; 12];
+    chars[0] = b'B';
+    chars[1] = b'V';
+    chars[2] = b'1';
+    // 先低位填充到下标 11..3，与标准算法一致，再交换 3↔9、4↔7。
+    let mut i = 11usize;
+    while t > 0 {
+        chars[i] = BV_TABLE[(t % 58) as usize];
+        t /= 58;
+        if i <= 3 { break; }
+        i -= 1;
+    }
+    let a = BV_AV2BV_SWAP[0];
+    let b = BV_AV2BV_SWAP[1];
+    chars.swap(a, b);
+    let c = BV_AV2BV_SWAP[2];
+    let d = BV_AV2BV_SWAP[3];
+    chars.swap(c, d);
+    String::from_utf8(chars.to_vec()).ok()
+}
+
+/// BV 号 → av 号（十进制串）。非法返回 None。
+pub fn aid_from_bvid(bvid: &str) -> Option<String> {
+    let b = bvid.as_bytes();
+    if b.len() != 12 || &b[..3] != b"BV1" || !b[3..].iter().all(|c| BV_TABLE.contains(c)) {
+        return None;
+    }
+    let mut chars: [u8; 12] = b.try_into().ok()?;
+    let a = BV_AV2BV_SWAP[0];
+    let bb = BV_AV2BV_SWAP[1];
+    chars.swap(a, bb);
+    let c = BV_AV2BV_SWAP[2];
+    let d = BV_AV2BV_SWAP[3];
+    chars.swap(c, d);
+    let mut t: u64 = 0;
+    for &ch in &chars[3..] {
+        t = t.checked_mul(58)?.checked_add(bv_char_index(ch)?)?;
+    }
+    Some(((t ^ BV_XOR) & !BV_MAX).to_string())
+}
+
+/// 规范化 B 站作品标识：12 位 BV（BV1 + 9 位字母数字）或 av+数字（≤15 位）。
+/// 返回 (canonical_bvid, aid_opt, page_opt)。page 来自参数或链接 ?p=，1 归一成 None。
+pub fn normalize_bili_video(raw_id: &str, page: Option<u32>) -> Result<(String, Option<String>, Option<u32>), String> {
+    let id = raw_id.trim();
+    let (bvid, aid) = if id.len() == 12 && id.starts_with("BV1") && id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        (id.to_string(), aid_from_bvid(id))
+    } else if let Some(digits) = id.strip_prefix("av").or_else(|| id.strip_prefix("AV")) {
+        if digits.is_empty() || digits.len() > 15 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("bvid 不合法（应为 BV1+9 位或 av+数字）".into());
+        }
+        let b = bvid_from_aid(digits).ok_or_else(|| "bvid 不合法（av 号无法转换为 BV）".to_string())?;
+        (b, Some(digits.to_string()))
+    } else {
+        return Err("bvid 不合法（应为 BV1+9 位字母数字）".into());
+    };
+    if page == Some(0) { return Err("page 须为 ≥1 的整数".into()); }
+    Ok((bvid, aid, page.filter(|p| *p > 1)))
+}
+
+fn page_mode(args: &Value) -> Result<Option<u32>, String> {
+    match args.get("page") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(p) if (1..=100_000).contains(&p) => Ok(Some(p as u32)),
+            _ => Err("page 须为 1..100000 的整数".into()),
+        },
+    }
+}
 
 pub fn prepare(platform: &str, op: &str, args: &Value) -> Result<Value, String> {
     let key = match platform {
@@ -18,20 +109,27 @@ pub fn prepare(platform: &str, op: &str, args: &Value) -> Result<Value, String> 
         _ => return Err("不支持的当前视频操作".into()),
     };
     let params = args.as_object().ok_or("参数必须是对象")?;
-    if params.keys().any(|k| k != key && k != option) {
+    if platform == "bili" {
+        if params.keys().any(|k| !matches!(k.as_str(), "bvid" | "page" | "cid" | "aid" | "pageCount" | "rawId") && k != option) {
+            return Err(format!("只接受 bvid、{option}、page（及服务层核对的分集信息）"));
+        }
+    } else if params.keys().any(|k| k != key && k != option) {
         return Err(format!("只接受 {key} 和 {option}"));
     }
     let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
-    let valid = match platform {
-        "bili" => {
-            id.len() == 12 && id.starts_with("BV") && id.bytes().all(|c| c.is_ascii_alphanumeric())
+    let mut out = if platform == "bili" {
+        let (bvid, aid, page) = normalize_bili_video(id, page_mode(args)?)?;
+        let mut o = json!({ "bvid": bvid });
+        // rawId：仅当输入本身是 av 号时带上（页面可能仍停在 /video/av<digits>），脚本只作数字串比对。
+        if let (Some(a), true) = (&aid, id.trim().to_ascii_lowercase().starts_with("av")) { o["rawId"] = json!(format!("av{a}")); }
+        if let Some(p) = page { o["page"] = json!(p); }
+        o
+    } else {
+        if !((15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("{key} 不是有效作品 ID"));
         }
-        _ => (15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit()),
+        json!({ (key): id })
     };
-    if !valid {
-        return Err(format!("{key} 不是有效作品 ID"));
-    }
-    let mut out = json!({ (key): id });
     if op == "current_audio_text" {
         out[option] = match args.get(option) {
             Some(n) => json!(n.as_u64().filter(|v|(2..=8).contains(v)).ok_or("seconds 必须为 2..8 的整数")?),
@@ -75,18 +173,24 @@ pub fn prepare_watch(platform: &str, args: &Value) -> Result<Value, String> {
         _ => return Err("不支持的平台".into()),
     };
     let params = args.as_object().ok_or("参数必须是对象")?;
-    let allowed = [key, "segments", "seconds", "maxWidth", "includeAudio"];
-    if params.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err(format!("只接受 {key}、segments、seconds、maxWidth、includeAudio"));
+    let allowed = [key, "segments", "seconds", "maxWidth", "includeAudio", "page", "cid", "aid", "pageCount"];
+    if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && matches!(k.as_str(), "page" | "cid" | "aid" | "pageCount"))) {
+        return Err(format!("只接受 {key}、segments、seconds、maxWidth、includeAudio（B 站另有 page）"));
     }
     let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
-    let valid = match platform {
-        "bili" => id.len() == 12 && id.starts_with("BV") && id.bytes().all(|c| c.is_ascii_alphanumeric()),
-        _ => (15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit()),
+    let page = if platform == "bili" { page_mode(args)? } else { None };
+    let mut base = if platform == "bili" {
+        let (bvid, aid, page) = normalize_bili_video(id, page)?;
+        let mut o = json!({ "bvid": bvid });
+        if let (Some(a), true) = (&aid, id.trim().to_ascii_lowercase().starts_with("av")) { o["rawId"] = json!(format!("av{a}")); }
+        if let Some(p) = page { o["page"] = json!(p); }
+        o
+    } else {
+        if !((15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("{key} 不是有效作品 ID"));
+        }
+        json!({ (key): id })
     };
-    if !valid {
-        return Err(format!("{key} 不是有效作品 ID"));
-    }
     let segments = match args.get("segments") {
         None => 2,
         Some(n) => n.as_u64().filter(|v| (1..=6).contains(v)).ok_or("segments 须为 1..6 的整数")?,
@@ -103,13 +207,12 @@ pub fn prepare_watch(platform: &str, args: &Value) -> Result<Value, String> {
         None => true,
         Some(v) => v.as_bool().ok_or("includeAudio 须为布尔值")?,
     };
-    Ok(json!({
-        (key): id,
-        "segments": segments,
-        "seconds": seconds,
-        "maxWidth": max_width,
-        "includeAudio": include_audio,
-    }))
+    let obj = base.as_object_mut().unwrap();
+    obj.insert("segments".into(), json!(segments));
+    obj.insert("seconds".into(), json!(seconds));
+    obj.insert("maxWidth".into(), json!(max_width));
+    obj.insert("includeAudio".into(), json!(include_audio));
+    Ok(base)
 }
 
 pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
@@ -119,18 +222,24 @@ pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
         _ => return Err("不支持的平台".into()),
     };
     let params = args.as_object().ok_or("参数必须是对象")?;
-    let allowed = [key, "seconds", "audioOnly"];
-    if params.keys().any(|k| !allowed.contains(&k.as_str())) {
-        return Err(format!("只接受 {key}、seconds、audioOnly"));
+    let allowed = [key, "seconds", "audioOnly", "page", "cid", "aid", "pageCount"];
+    if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && k == "page")) {
+        return Err(format!("只接受 {key}、seconds、audioOnly（B 站另有 page）"));
     }
     let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
-    let valid = match platform {
-        "bili" => id.len() == 12 && id.starts_with("BV") && id.bytes().all(|c| c.is_ascii_alphanumeric()),
-        _ => (15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit()),
+    let page = if platform == "bili" { page_mode(args)? } else { None };
+    let mut base = if platform == "bili" {
+        let (bvid, aid, page) = normalize_bili_video(id, page)?;
+        let mut o = json!({ "bvid": bvid });
+        if let (Some(a), true) = (&aid, id.trim().to_ascii_lowercase().starts_with("av")) { o["rawId"] = json!(format!("av{a}")); }
+        if let Some(p) = page { o["page"] = json!(p); }
+        o
+    } else {
+        if !((15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("{key} 不是有效作品 ID"));
+        }
+        json!({ (key): id })
     };
-    if !valid {
-        return Err(format!("{key} 不是有效作品 ID"));
-    }
     let seconds = match args.get("seconds") {
         None => 6,
         Some(n) => n.as_u64().filter(|v| (2..=15).contains(v)).ok_or("seconds 须为 2..15 的整数")?,
@@ -139,16 +248,44 @@ pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
         None => false,
         Some(v) => v.as_bool().ok_or("audioOnly 须为布尔值")?,
     };
-    Ok(json!({ (key): id, "seconds": seconds, "audioOnly": audio_only }))
+    let obj = base.as_object_mut().unwrap();
+    obj.insert("seconds".into(), json!(seconds));
+    obj.insert("audioOnly".into(), json!(audio_only));
+    Ok(base)
 }
 
 pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, String> {
+    // B 站当前视频/分集脚本：prepare_* 已白名单化 bvid/av、page 与普通选项；这里再校验
+    // 服务层只读核对 view 详情后注入的 cid/aid/pageCount 与 av 别名（数字串/正整数），防止塞入任意内容。
+    let mut approved = if op == "video_clip" { prepare_clip(platform, params)? } else { prepare(platform, op, params)? };
+    if platform == "bili" {
+        let mut extras: Vec<(String, Value)> = Vec::new();
+        for k in ["cid", "aid"] {
+            if let Some(v) = params.get(k) {
+                if !v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 24 && s.bytes().all(|b| b.is_ascii_digit())) {
+                    return Err(format!("{k} 须为数字串"));
+                }
+                extras.push((k.into(), v.clone()));
+            }
+        }
+        if let Some(v) = params.get("pageCount") {
+            if !v.as_u64().is_some_and(|n| (1..=100_000).contains(&n)) { return Err("pageCount 不合法".into()); }
+            extras.push(("pageCount".into(), v.clone()));
+        }
+        if let Some(v) = params.get("rawId") {
+            if !v.as_str().is_some_and(|s| s.starts_with("av") && s.len() <= 18 && s[2..].bytes().all(|b| b.is_ascii_digit())) {
+                return Err("rawId 不合法".into());
+            }
+            extras.push(("rawId".into(), v.clone()));
+        }
+        if let Some(obj) = approved.as_object_mut() {
+            for (k, v) in extras { obj.insert(k, v); }
+        }
+    }
     if op == "video_clip" {
-        let approved = prepare_clip(platform, params)?;
         let capture = include_str!("video_clip.js");
         return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {capture} {END} }})()"));
     }
-    let approved = prepare(platform, op, params)?;
     if op == "current_audio_text" {
         let capture = include_str!("current_audio.js");
         return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {capture} {END} }})()"));
@@ -174,11 +311,49 @@ try {
         return fail('wrong-page-origin','当前页面不是指定平台的作品页');
     const path = location.pathname.match(/^\/video\/([a-zA-Z0-9]+)\/?$/);
     const modal = bili ? null : new URLSearchParams(location.search).get('modal_id');
-    if ((modal || (path && path[1])) !== contentId)
+    // B 站裸 av 的页面可能为 /video/av170001，也可能被重定向到 /video/BV...（或仍停在原 av 路径）。
+    // 比对：规范 BV 一致，或页面路径仍是请求的 av 号（离线换算过的那个）；失败一律 wrong-video。
+    const pageId = path && path[1] ? path[1] : (modal || '');
+    const rawId = String(p.rawId || '');
+    const idMatches = pageId === contentId || (bili && rawId && pageId.toLowerCase() === rawId.toLowerCase());
+    if (!idMatches)
         return fail('wrong-video','当前作品与请求的作品 ID 不符');
-    const canonical = document.querySelector('link[rel="canonical"]')?.href;
-    if (!modal && canonical && new URL(canonical).pathname.replace(/\/$/,'') !== '/video/'+contentId)
-        return fail('wrong-video','规范链接与目标作品 ID 不符');
+    // 分集校验：请求带 page（≥2）时，页面 ?p= 必须一致，canonical 若带 p 也须一致；
+    // 请求不带 page 时，页面若是其他分集（?p 非空且非 1）同样视为不一致，避免读错分集。
+    if (bili) {
+        const reqPage = Number(p.page || 1);
+        const urlP = new URLSearchParams(location.search).get('p');
+        const pageP = urlP === null || urlP === '' ? 1 : Number(urlP);
+        if (!Number.isInteger(pageP) || pageP < 1 || pageP !== reqPage)
+            return fail('wrong-video','当前作品与请求的分集不符（请求 p=' + reqPage + '，页面 p=' + pageP + '）');
+        const canonical = document.querySelector('link[rel="canonical"]')?.href;
+        if (canonical) {
+            const cu = new URL(canonical);
+            const cpRaw = cu.searchParams.get('p');
+            const cp = cpRaw === null || cpRaw === '' ? 1 : Number(cpRaw);
+            if (cu.origin !== expectedOrigin || cu.pathname.replace(/\/$/,'') !== '/video/' + contentId || cp !== reqPage)
+                return fail('wrong-video','规范链接与目标作品或分集 ID 不符');
+        }
+        // 分集 cid 一致性：页面自带 __INITIAL_STATE__ 时，按请求分集在 pages 中定位 cid，
+        // 与当前播放 cid 比对；页面显式带 data-cid（播放器或分集项）时也比对。观察不到就只依赖 ?p=。
+        try {
+            const st = window.__INITIAL_STATE__;
+            const curCid = st && st.cid ? String(st.cid) : '';
+            const vd = st && st.videoData;
+            const pages = vd && Array.isArray(vd.pages) ? vd.pages : [];
+            const sel = pages.find(x => Number(x.page) === reqPage);
+            if (sel && curCid && String(sel.cid) !== curCid)
+                return fail('wrong-video','当前播放分集的 cid 与请求分集不一致');
+            if (p.cid && curCid && String(p.cid) !== curCid)
+                return fail('wrong-video','当前播放分集的 cid 与已核对详情不一致');
+            window.__ucExpectedCid = (sel && sel.cid) ? String(sel.cid) : (p.cid ? String(p.cid) : '');
+            window.__ucObservedCid = curCid || window.__ucExpectedCid;
+        } catch (_) {}
+    } else {
+        const canonical = document.querySelector('link[rel="canonical"]')?.href;
+        if (!modal && canonical && new URL(canonical).pathname.replace(/\/$/,'') !== '/video/'+contentId)
+            return fail('wrong-video','规范链接与目标作品 ID 不符');
+    }
     const selector = bili ? '#bilibili-player video, .bpx-player-video-wrap video' :
         '[data-e2e="feed-active-video"] video, [data-e2e="video-detail"] video, [data-aweme-id] video, .xgplayer video';
     const findPlayers = () => Array.from(document.querySelectorAll(selector)).filter(v => {
@@ -189,6 +364,16 @@ try {
             Math.min(innerHeight,r.bottom) <= Math.max(0,r.top)) return false;
         const keys = bili ? ['data-bvid'] : ['data-item-id','data-aweme-id'];
         const ids = keys.map(k => v.closest('['+k+']')?.getAttribute(k)).filter(Boolean);
+        // B 站分集：页面上播放器若带 data-cid（或分集项带 data-cid），须与请求分集定位后的 cid 一致。
+        if (bili && p.cid) {
+            const cids = [];
+            const playerCid = v.closest('[data-cid]')?.getAttribute('data-cid');
+            if (playerCid) cids.push(String(playerCid));
+            const pageItems = Array.from(document.querySelectorAll('[data-page][data-cid]'));
+            const cur = pageItems.find(x => Number(x.getAttribute('data-page')) === Number(p.page || 1));
+            if (cur) cids.push(String(cur.getAttribute('data-cid')));
+            if (cids.length && cids.every(id => id !== String(p.cid))) return false;
+        }
         return (ids.length > 0 || !modal) && ids.every(id => id === contentId);
     });
     const candidates = findPlayers();
@@ -325,6 +510,37 @@ mod tests {
             &json!({"itemId":"123456789","language":"en';"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn bili_av_and_page_are_preserved_across_share_and_watch_entries() {
+        // 裸 av 号与长链 av 号都归一为 av<digits>，并保留 ?p= 分集。
+        let links = crate::p3::recognize_links("看这个 av170001 和 https://www.bilibili.com/video/av170001?p=2 以及 https://www.bilibili.com/video/BV17x411w7KC?p=2");
+        assert!(links.iter().any(|l| l.content_id.as_deref() == Some("170001") && l.url == "https://www.bilibili.com/video/av170001"), "{links:?}");
+        assert!(links.iter().any(|l| l.content_id.as_deref() == Some("170001") && l.page == Some(2) && l.url == "https://www.bilibili.com/video/av170001?p=2"), "{links:?}");
+        assert!(links.iter().any(|l| l.content_id.as_deref() == Some("BV17x411w7KC") && l.page == Some(2) && l.url == "https://www.bilibili.com/video/BV17x411w7KC?p=2"), "{links:?}");
+        // 与公开接口核对过：aid=170001 ↔ BV17x411w7KC；aid=2 ↔ BV1xx411c7mD。
+        assert_eq!(bvid_from_aid("170001").as_deref(), Some("BV17x411w7KC"));
+        assert_eq!(bvid_from_aid("2").as_deref(), Some("BV1xx411c7mD"));
+        assert_eq!(aid_from_bvid("BV17x411w7KC").as_deref(), Some("170001"));
+        // 四类入口都接受裸 av + page，并归一为 BV + page。
+        let av = json!({"bvid": "av170001", "page": 2});
+        let f = prepare("bili", "current_frame", &av).unwrap();
+        assert_eq!((f["bvid"].as_str(), f["page"].as_u64()), (Some("BV17x411w7KC"), Some(2)));
+        let w = prepare_watch("bili", &json!({"bvid": "av170001", "page": 2, "segments": 1})).unwrap();
+        assert_eq!((w["bvid"].as_str(), w["page"].as_u64()), (Some("BV17x411w7KC"), Some(2)));
+        let c = prepare_clip("bili", &av).unwrap();
+        assert_eq!((c["bvid"].as_str(), c["page"].as_u64()), (Some("BV17x411w7KC"), Some(2)));
+        assert_eq!(crate::online::normalize_bili_video("av170001", Some(1)).unwrap(), ("BV17x411w7KC".to_string(), Some("170001".to_string()), None));
+        // 非法 ID / 非法 page 拒绝。
+        assert!(prepare("bili", "current_frame", &json!({"bvid": "av0x1"})).is_err());
+        assert!(prepare("bili", "current_frame", &json!({"bvid": "av170001", "page": 0})).is_err());
+        assert!(prepare("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "page": "2"})).is_err());
+        // 服务层核对过的 cid/aid/pageCount 可进入脚本；未核对前不得由调用方直接塞入脚本。
+        let ok = build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "page": 2, "cid": "275431", "aid": "170001", "pageCount": 2})).unwrap();
+        assert!(ok.contains("\"page\":2") && ok.contains("\"cid\":\"275431\""), "{ok}");
+        assert!(build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "cid": "x';"})).is_err());
+        assert!(build_script("bili", "current_frame", &json!({"bvid": "BV17x411w7KC", "page": 2, "cid": "x';"})).is_err());
     }
 
     #[test]

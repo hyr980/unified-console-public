@@ -203,6 +203,25 @@ if (scope === 'messages') {
       return '';
     };
     const selfUid = findDouyinSelfUid();
+    // 媒体类型提示（仅类型/原因，不含 URL/密钥/字节）：与 outbound.js 同一套原生 aweType 映射。
+    const dyMediaOf = (pc) => {
+      if (!pc || typeof pc !== 'object') return [];
+      const awe = Number(pc.aweType);
+      if (awe === 701) return [];
+      if ([2702, 2703, 2704].includes(awe)) {
+        const hasUrl = !!(pc.resource_url && ((Array.isArray(pc.resource_url.origin_url_list) && pc.resource_url.origin_url_list.length) || (Array.isArray(pc.resource_url.large_url_list) && pc.resource_url.large_url_list.length) || (Array.isArray(pc.resource_url.medium_url_list) && pc.resource_url.medium_url_list.length)));
+        const hasKey = !!(pc.resource_url && typeof pc.resource_url.skey === 'string' && pc.resource_url.skey.length >= 32);
+        const reason = !hasUrl || !hasKey ? 'media-url-or-key-missing' : 'media-fetch-unavailable';
+        return [{ kind: 'image', status: 'metadata-only', reason }];
+      }
+      if ([500, 501, 507, 508, 510, 514, 516].includes(awe)) {
+        const hasUrl = !!(pc.url && Array.isArray(pc.url.url_list) && pc.url.url_list.length);
+        return [{ kind: 'sticker', status: 'metadata-only', reason: hasUrl ? 'media-fetch-unavailable' : 'media-url-missing' }];
+      }
+      if (pc.resource_url && pc.duration) return [{ kind: 'voice', status: 'metadata-only', reason: 'media-fetch-unavailable' }];
+      if (pc.video && pc.video.vid && pc.poster && ((pc.poster.origin_url_list || []).length || (pc.poster.url_list || []).length)) return [{ kind: 'video-cover', status: 'metadata-only', reason: 'media-fetch-unavailable' }];
+      return [];
+    };
     const seenDy = new Set();
     const pushDy = (rec) => {
       if (!rec || !rec.message_id || seenDy.has(rec.message_id)) return;
@@ -224,7 +243,9 @@ if (scope === 'messages') {
             const fromSelf = String(r.sender_id) === selfUid;
             const ts = Math.trunc(num(r.ts_ms));
             if (!/^\d{3,30}$/.test(conv) || !/^\d{3,30}$/.test(String(r.message_id)) || !/^\d{3,30}$/.test(String(r.sender_id)) || !ts) continue;
-            pushDy({ record: 'dm', conversation_id: conv, message_id: String(r.message_id), sender_id: String(r.sender_id), sender_name: '', text: String(r.text || '').trim().slice(0, 2000), ts_ms: ts, from_self: fromSelf, via_phone: false, mentions: [] });
+            // 转发的 JSON 字段（raw）里的媒体类型提示；旧字段只用 text。
+            const raws = Array.isArray(r.attachment_hints) ? r.attachment_hints : [];
+            pushDy({ record: 'dm', conversation_id: conv, message_id: String(r.message_id), sender_id: String(r.sender_id), sender_name: '', text: String(r.text || '').trim().slice(0, 2000), ts_ms: ts, from_self: fromSelf, via_phone: false, mentions: [], attachments: raws.slice(0, 8) });
           }
         }
       } catch (_) {}
@@ -252,7 +273,9 @@ if (scope === 'messages') {
         const ts = msg.createdAt instanceof Date ? msg.createdAt.getTime() : num(msg.createdAt);
         if (!ts) continue;
         const rawText = (msg.parsedContent && typeof msg.parsedContent.text === 'string') ? msg.parsedContent.text : String(node.textContent || '');
-        pushDy({ record: 'dm', conversation_id: peerUid, message_id: mid, sender_id: sender, sender_name: '', text: rawText.trim().slice(0, 2000), ts_ms: ts, from_self: fromSelf, via_phone: false, mentions: [] });
+        const hints = dyMediaOf(msg.parsedContent);
+        if (!rawText.trim() && hints.length === 0) continue;
+        pushDy({ record: 'dm', conversation_id: peerUid, message_id: mid, sender_id: sender, sender_name: '', text: rawText.trim().slice(0, 2000), ts_ms: ts, from_self: fromSelf, via_phone: false, mentions: [], attachments: hints });
       }
     }
   }

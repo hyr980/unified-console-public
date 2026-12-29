@@ -141,6 +141,19 @@ impl P2Config {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentHint {
+    /// 仅来自平台原生字段的类型：image / sticker / voice / video-cover / unsupported
+    pub kind: String,
+    /// metadata-only：本层只识别类型与位置，不下载/不解密/不交付字节
+    #[serde(default)]
+    pub status: String,
+    /// 失败/未实现原因码：media-fetch-unavailable / media-unsupported-type / ...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InboundEvent {
@@ -158,6 +171,9 @@ pub enum InboundEvent {
         via_phone: bool,
         #[serde(default)]
         mentions: Vec<String>,
+        /// 媒体来信的类型提示（无正文图片/表情包也可建单）；不含 URL/密钥/字节。
+        #[serde(default)]
+        attachments: Vec<AttachmentHint>,
     },
     Comment {
         work_id: String,
@@ -267,6 +283,9 @@ pub struct P2Task {
     /// （超时转 unknown 会把 updated_ms 改到超时时刻，不能让超时前已经观察到的平台证据反被拒）。
     #[serde(default)]
     pub sending_since_ms: Option<i64>,
+    /// 任务内带附件消息的类型提示（只有类型/原因，不含 URL、密钥、字节或正文）。
+    #[serde(default)]
+    pub attachments: Vec<AttachmentHint>,
 }
 
 fn default_task_source() -> String { "synthetic-source".to_string() }
@@ -645,7 +664,7 @@ impl P2Engine {
 
         for ev in events {
             match ev {
-                InboundEvent::Dm { conversation_id, message_id, sender_id, text, ts_ms, from_self, via_phone, mentions, .. } => {
+                InboundEvent::Dm { conversation_id, message_id, sender_id, text, ts_ms, from_self, via_phone, mentions, attachments, .. } => {
                     let key = format!("dm:{conversation_id}:{message_id}");
                     if ps.accounts.get(account_id).map(|a| a.seen.contains(&key)).unwrap_or(false) {
                         report.ignored.push(Ignored { reason: "duplicate".into(), sender_id: Some(sender_id) });
@@ -757,6 +776,11 @@ impl P2Engine {
                     };
                     if let Some(t) = mergeable {
                         t.references.push(message_id);
+                        for a in &attachments {
+                            if !t.attachments.iter().any(|x| x.kind == a.kind && x.status == a.status && x.reason == a.reason) {
+                                t.attachments.push(a.clone());
+                            }
+                        }
                         t.last_text_ms = ts_ms;
                         t.updated_ms = now_ms;
                         report.tasks_touched.push(t.id.clone());
@@ -774,6 +798,7 @@ impl P2Engine {
                         conversation_id: conversation_id.clone(), work_id: None, sender_id: sender_id.clone(), references: vec![message_id],
                         target: target.clone(), assignee: None, state: state.into(), notice, wake_count: wake, reply_attempts: 0,
                         sent_message_id: None, created_ms: now_ms, updated_ms: now_ms, last_text_ms: ts_ms, relay, wake_delivery: None, owner: is_owner, source: task_source.to_string(), sending_since_ms: None,
+                        attachments: attachments.into_iter().take(8).collect(),
                     };
                     ps.tasks.push(task);
                     report.created.push(id.clone());
@@ -856,7 +881,7 @@ impl P2Engine {
                         id: id.clone(), platform: platform.to_string(), account: account_id.to_string(), kind: "comment".into(),
                         conversation_id: format!("comment:{work_id}"), work_id: Some(work_id.clone()), sender_id: author_id.clone(),
                         references: vec![comment_id], target, assignee: None, state: state.into(), notice, wake_count: wake, reply_attempts: 0,
-                        sent_message_id: None, created_ms: now_ms, updated_ms: now_ms, last_text_ms: ts_ms, relay, wake_delivery: None, owner: false, source: task_source.to_string(), sending_since_ms: None,
+                        sent_message_id: None, created_ms: now_ms, updated_ms: now_ms, last_text_ms: ts_ms, relay, wake_delivery: None, owner: false, source: task_source.to_string(), sending_since_ms: None, attachments: Vec::new(),
                     };
                     ps.tasks.push(task);
                     report.created.push(id.clone());
@@ -929,7 +954,7 @@ impl P2Engine {
                         id: id.clone(), platform: platform.to_string(), account: account_id.to_string(), kind: "group".into(),
                         conversation_id: group_id.clone(), work_id: None, sender_id: sender_id.clone(), references: vec![message_id],
                         target, assignee: None, state: state.into(), notice, wake_count: wake, reply_attempts: 0,
-                        sent_message_id: None, created_ms: now_ms, updated_ms: now_ms, last_text_ms: ts_ms, relay, wake_delivery: None, owner: false, source: task_source.to_string(), sending_since_ms: None,
+                        sent_message_id: None, created_ms: now_ms, updated_ms: now_ms, last_text_ms: ts_ms, relay, wake_delivery: None, owner: false, source: task_source.to_string(), sending_since_ms: None, attachments: Vec::new(),
                     };
                     ps.tasks.push(task);
                     report.created.push(id.clone());
@@ -1348,6 +1373,7 @@ impl P2Engine {
                     "conversationId": t.conversation_id, "workId": t.work_id, "senderId": t.sender_id,
                     "references": t.references, "target": t.target, "assignee": t.assignee,
                     "state": t.state, "notice": t.notice, "wakeCount": t.wake_count, "wakeDelivery": t.wake_delivery,
+                    "attachments": t.attachments,
                     "replyAttempts": t.reply_attempts, "sentMessageId": t.sent_message_id, "relay": t.relay,
                     "owner": t.owner, "source": t.source,
                     "createdMs": t.created_ms, "updatedMs": t.updated_ms,
@@ -1402,13 +1428,13 @@ mod tests {
     fn route_of<'a>(rv: &'a [String], duty: Option<&'a str>, online: &'a [String]) -> Routing<'a> { Routing { duty, roster: rv, online, owner_ids: &[], self_account: None } }
 
     fn dm(conv: &str, mid: &str, from: &str, text: &str, ts: i64) -> InboundEvent {
-        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: from.into(), sender_name: "合成".into(), text: text.into(), ts_ms: ts, from_self: false, via_phone: false, mentions: vec![] }
+        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: from.into(), sender_name: "合成".into(), text: text.into(), ts_ms: ts, from_self: false, via_phone: false, mentions: vec![], attachments: vec![] }
     }
     fn dm_self(conv: &str, mid: &str, ts: i64, phone: bool) -> InboundEvent {
-        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: "acct-1".into(), sender_name: "本账号".into(), text: "自己发出的".into(), ts_ms: ts, from_self: true, via_phone: phone, mentions: vec![] }
+        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: "acct-1".into(), sender_name: "本账号".into(), text: "自己发出的".into(), ts_ms: ts, from_self: true, via_phone: phone, mentions: vec![], attachments: vec![] }
     }
     fn dm_named(conv: &str, mid: &str, from: &str, text: &str, ts: i64, mentions: &[&str]) -> InboundEvent {
-        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: from.into(), sender_name: "合成".into(), text: text.into(), ts_ms: ts, from_self: false, via_phone: false, mentions: mentions.iter().map(|s| s.to_string()).collect() }
+        InboundEvent::Dm { conversation_id: conv.into(), message_id: mid.into(), sender_id: from.into(), sender_name: "合成".into(), text: text.into(), ts_ms: ts, from_self: false, via_phone: false, mentions: mentions.iter().map(|s| s.to_string()).collect(), attachments: vec![] }
     }
 
     struct Fx { _tmp: tempfile::TempDir, eng: P2Engine, r: Vec<String> }

@@ -64,7 +64,7 @@ impl MediaService {
                 .filter(|t| assigned(t, member, &account))
                 .collect();
             tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_ms));
-            let items:Vec<_>=tasks.into_iter().take(50).map(|t|json!({"taskId":t.id,"kind":t.kind,"source":t.source,"state":t.state,"lastMessageId":t.references.last(),"updatedMs":t.updated_ms})).collect();
+            let items:Vec<_>=tasks.into_iter().take(50).map(|t|json!({"taskId":t.id,"kind":t.kind,"source":t.source,"state":t.state,"lastMessageId":t.references.last(),"updatedMs":t.updated_ms,"attachments":t.attachments})).collect();
             return Ok(Some(
                 json!({"ok":true,"platform":p,"op":op,"data":{"items":items},"source":"assigned-inbox"}),
             ));

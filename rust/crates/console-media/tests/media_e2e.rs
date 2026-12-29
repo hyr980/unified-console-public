@@ -365,8 +365,10 @@ async fn setup_with(shot_ttl_ms: Option<&str>, _unused: Option<&str>, p4_synthet
                     }
                 } else if script.contains("/x/web-interface/view") {
                     let bvid = param(script, "bvid");
-                    if s2.view_deny.load(Ordering::SeqCst) { json!({"ok": false, "code": "upstream-code--404", "missing_reason": "作品不存在、不可见或接口拒绝"}) } else if bvid == "BV1xx411c7mD" {
-                        json!({"ok": true, "data": {"contentId": "BV1xx411c7mD", "title": "合成作品：媒体接入测试", "owner": {"id": "20002", "name": "合成UP"}, "durationSec": 123, "desc": "合成简介", "stat": {"view": 1234, "reply": 3, "like": 56}, "url": "https://www.bilibili.com/video/BV1xx411c7mD"}})
+                    let req_page = param(script, "page").parse::<u64>().unwrap_or(1).max(1);
+                    if s2.view_deny.load(Ordering::SeqCst) { json!({"ok": false, "code": "upstream-code--404", "missing_reason": "作品不存在、不可见或接口拒绝"}) } else if bvid == "BV1xx411c7mD" || bvid == "BV17x411w7KC" {
+                        let (title, cid1, cid2) = if bvid == "BV17x411w7KC" { ("多分集合成作品", "279786", "275431") } else { ("合成作品：媒体接入测试", "279786", "275431") };
+                        json!({"ok": true, "data": {"contentId": bvid, "aid": "2", "title": title, "owner": {"id": "20002", "name": "合成UP"}, "durationSec": 205, "totalDurationSec": 404, "desc": "合成简介", "stat": {"view": 1234, "reply": 3, "like": 56}, "page": req_page, "pageCount": 2, "cid": if req_page == 2 { cid2 } else { cid1 }, "pages": [{"page": 1, "cid": cid1, "part": "P1", "durationSec": 199}, {"page": 2, "cid": cid2, "part": "P2", "durationSec": 205}], "url": format!("https://www.bilibili.com/video/{bvid}")}})
                     } else { json!({"ok": false, "code": "upstream-code--404", "missing_reason": "作品不存在、不可见或接口拒绝"}) }
                 } else if script.contains("/x/web-interface/search/type") {
                     // 合成 B 站搜索端点（假桌面代替真实站点）：keyword 合成匹配
