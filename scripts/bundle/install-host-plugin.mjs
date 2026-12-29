@@ -27,7 +27,7 @@
 //                 + `$CODEX_HOME/hooks.json` 加钩子（都带 UC 标记，可精确撤销）
 //   Antigravity → 跑插件自带的 install.mjs，装到 `~/.gemini/config/plugins/unified-console`
 //
-// 端口一律用 UC 安装包的生产默认（19395/8787/19391/19394/19396）。
+// 端口一律用 UC 安装包的生产默认（19395/8787/19391/19394/19398）。
 
 import {
   existsSync,
@@ -74,8 +74,7 @@ const PORT = {
   console: 19395,
   office: 8787,
   memory: 19391,
-  bili: 19394,
-  douyin: 19396,
+  media: 19394,
   // ⚠️ 2026-12-12 审查（M2）：原来漏了 Git。Git 板块是默认启用的，
   //    不传 GIT_PORT 时插件会去打默认端口，跟 UC 实际的不一定是同一个。
   git: 19398,
@@ -751,19 +750,23 @@ function main() {
   else changed = uninstall ? uninstallAntigravity(homes.antigravity) : installAntigravity(homes.antigravity)
 
   if (wantHost === 'codex' && argv.includes('--native-steer')) {
-    log(uninstall ? '撤销 UC 管理的用户级 CODEX_CLI_PATH' : '安装原生插话并设置用户级 CODEX_CLI_PATH，保留无代理入口')
-    if (!dryRun) {
-      try {
-        execFileSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-          ['-NoProfile', '-File', join(HOST_ROOT, 'codex/desktop-proxy.ps1'),
-           '-Action', uninstall ? 'Remove' : 'Install', '-NodePath', process.execPath], { stdio: 'inherit' })
-      } catch {
-        console.error('MCP 与钩子已处理，桌面代理步骤失败。请检查上面的错误并重试。')
-        process.exitCode = 1
-        return
+    if (!uninstall) {
+      log('提示：0.5.0 起 Codex 唤醒已切换为官方 codex queue CLI，不再需要桌面代理（--native-steer 已废弃，已跳过代理安装）。')
+    } else {
+      log('撤销旧版 UC 管理的用户级 CODEX_CLI_PATH 桌面代理')
+      if (!dryRun) {
+        try {
+          execFileSync(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+            ['-NoProfile', '-File', join(HOST_ROOT, 'codex/desktop-proxy.ps1'),
+             '-Action', 'Remove', '-NodePath', process.execPath], { stdio: 'inherit' })
+        } catch {
+          console.error('MCP 与钩子已处理，撤销旧桌面代理步骤失败。请检查上面的错误并重试。')
+          process.exitCode = 1
+          return
+        }
       }
+      changed++
     }
-    changed++
   }
   log('')
   if (changed === 0) log('没有需要改动的地方。')

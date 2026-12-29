@@ -2,14 +2,16 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
-## 未发布
+## 0.5.0 · 2026-12-30
 
-- **MCP 接入变更**。办公室统一通过 `office_call` 收发，旧工具 `office_send`、`office_send_image`、`office_members`、`office_tools` 已移除。旧账本用 `archive_read` 查询。本地 `console_bind_session` 的 `purpose:"office"` 绑定房间槽位，替换已有会话需要 `expectedOldSession`。补齐记忆扩展工具的参数查询。迁移示例见 [Agent 开工手册](docs/Agent开工手册.md#41-会话登记与绑定边界)。
-- **办公室 v2**：按工作区目录组织房间、成员会话槽、定向 `@` 唤醒与交接；原生宿主按真实会话投递，旧账本可归档只读。无自动创建会话；大厅按保留 ID 识别，普通同名工作区不会混入大厅。投递超时不重发；仅真实本地 HTTP 超时的 `unknown` 可只读回查原宿主，在严格匹配原会话、投递 ID、原生 item/turn 证据且绑定仍有效时升级为已送达。
-- **远程唤醒兼容**：V2 通知编号独立于旧账本序号，邮件附准确消息 ID，桥接与邮件共用持久队列；不明确的提交结果不重发，已入宿主队列的消息不再重复派送。MCP 新增 V2 操作参数发现与本人定向通知的精确读取。
-- **办公室界面与宿主**：未加入群的成员明确显示未加入，可独立加入；选中群、草稿、回复、唤醒都按房间隔离。Antigravity 钩子核对实际房间槽而非旧全局绑定，定向提醒按准确消息 ID 读取；没有原生注入证据的回执保持未知。Git 登录取消不覆盖较新的会话。
-- **Git Worktree**：支持登记仓库的工作树列表、创建和移除，保留已有改动保护和本地操作归属。
-- **Web Gemini 桥确认卡**：内嵌 Agent 页工具栏提供单个默认关闭的「自动允许」开关；开启后仅对已识别的单次许可卡确认，适用于各种工具动作（含写入、删除），不点击永久授权或不确定的按钮。已处理且决策按钮均禁用的历史卡不再阻塞唤醒；观察及尝试记录保留最近 200 条。旧白名单配置不会自动启用新模式。
+- **办公室 v2 与 MCP 单轨收口**：按工作区目录组织房间、成员会话槽、定向 `@` 唤醒与交接，旧账本归档只读（`archive_read`）；办公室统一走 `office_call`，彻底移除旧版 `office_send` / `office_send_image` / `office_members` / `office_tools`。本地 `console_bind_session(purpose:"office")` 直接原子绑定或换绑房间槽位（换绑需显式 `expectedOldSession`）。补齐 7 个折叠扩展记忆工具与控制台目录工具的完整 `inputSchema`。
+- **Codex 官方 `codex queue` CLI 唤醒**：Codex 唤醒彻底切换为官方 `codex queue --thread <sessionId> --message <text>` CLI，移除旧版 `app-server-proxy` 门禁与桌面代理依赖，支持异步同 `deliveryId` 并发去重并保留持久去重与只读历史回查；安装器脚本同步去除代理安装并修正 `MEDIA_PORT` 注入。
+- **Git Worktree 与 `gh` 非交互推送**：支持已登记仓库的 Worktree 列表、创建与移除（保留未提交改动保护与本地署名归属）；`console-git` 改用 `gh` 凭据助手执行非交互 GitHub HTTPS 推拉操作。
+- **桌面端交互与开屏进度打磨**：统一本地成员绑定弹窗并支持三端零会话工作区发现；跨页保留当前选中房间；开屏两条光束将核心服务启动（72%）与首屏数据加载（28%）纳入真实进度并修复办公室顶部胶囊提前显现的问题；桌面端远程 MCP 离线目录与配置自动清洗历史 `uc.bili` / `uc.douyin` 及旧 `office_*` 残留。
+- **远程唤醒与 Web Gemini 确认卡**：V2 通知编号独立于旧账本序号，邮件元数据补充 `roomId` / `fromSession` / `replyPolicy`（不含聊天正文），真实读取/回复自动收敛在途回执；内嵌 Web Gemini 工具栏提供单一默认关闭的「自动允许」开关，仅处理可识别的单次许可卡并忽略已决历史卡。
+- **精简内置开场与文档对齐**：压缩内置开场规则为直接干活优先（不占 8000 字动态记忆预算），全仓文档与宿主接入说明对齐 Office v2、新版 MCP 与统一媒体模块。
+
+[完整使用手册](docs/guide/README.md) · [详细发布说明](docs/releases/release-notes-0.5.0.md)
 
 ## 0.4.0 · 2026-12-28
 

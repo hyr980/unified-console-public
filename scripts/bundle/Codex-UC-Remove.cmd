@@ -1,2 +1,2 @@
 @echo off
-call "%~dp0install-host-plugin.cmd" --host=codex --native-steer --uninstall
+call "%~dp0install-host-plugin.cmd" --host=codex --uninstall

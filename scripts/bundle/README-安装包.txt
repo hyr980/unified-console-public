@@ -1,4 +1,4 @@
-UC — Unified Console 0.4.0
+UC — Unified Console 0.5.0
 =========================
 
 统一控制台：记忆库、办公室协作、Git、网页版 Gemini 桥接与双平台媒体账号（B 站 / 抖音）桌面端。
@@ -72,7 +72,7 @@ UC 不会自动安装插件。让你的 AI 阅读对应插件目录的 README �
 那份文档写了三套各自的接法、需要改哪些文件、以及为什么不能把插件文件夹
 单独拷走。
 
-Codex 桌面若要启用「忙时同轮插话」的原生代理：完全退出 Codex，双击安装目录下的 tools\Codex-UC-Install.cmd，再从原图标启动 Codex。升级 UC 后重跑一次即可换上新代理；不想要时双击 tools\Codex-UC-Remove.cmd 撤销。
+Codex 桌面一键接入：双击安装目录下的 tools\Codex-UC-Install.cmd 写入 MCP 与钩子，重启 Codex 生效（0.5.0 起唤醒直接走官方 codex queue CLI，不再需要旧版桌面代理；若从旧版升级仍留有旧代理，可运行 host\codex\desktop-proxy.ps1 -Action Remove 清理）。需要撤销时双击 tools\Codex-UC-Remove.cmd。
 
 没有现成插件的宿主：让你的 AI 打开项目仓库 https://github.com/hyr980/unified-console-public ，在 docs/design/host-plugin/ 阅读《新宿主接入指南》《接入契约》和《验收清单》，按文档编写并验证插件。
 
