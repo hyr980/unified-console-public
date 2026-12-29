@@ -28,6 +28,7 @@ import { collectCodexWorkspaces } from './lib/workspaces.mjs'
 
 import { attachDesktopWake } from './lib/desktop-wake.mjs'
 import { createCodexTranscriptCollector } from './lib/transcript-collector.mjs'
+import { reportCodexUsage } from './lib/usage-reporter.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
@@ -128,11 +129,19 @@ const child = spawn(mcpBin, [], {
 process.stdin.pipe(child.stdin)
 child.stdout.pipe(process.stdout)
 
+// 2026-12-29：旧 wake-daemon.mjs 不再随 Codex 启动；用量上报改由这里持有（spawn 后一次 + 每 5 分钟），
+// 否则 Codex 用量会停在最后一次守护运行那天。扫描是离线只读原生日志，失败静默。
+const usageTimer = setInterval(() => {
+  reportCodexUsage(cfg).catch(() => {})
+}, 5 * 60 * 1000)
+usageTimer.unref?.()
+
 let detachWake
 let shuttingDown = false
 function shutdown(code = 0) {
   if (shuttingDown) return
   shuttingDown = true
+  try { clearInterval(usageTimer) } catch { /* ignore */ }
   try { codexTranscriptCollector?.stop() } catch { /* ignore */ }
   void detachWake?.()
   try { child.stdin.end() } catch { /* ignore */ }
@@ -154,6 +163,7 @@ child.stdin.on('error', (error) => {
 })
 child.on('spawn', () => {
   void reportIdentity()
+  reportCodexUsage(cfg).catch(() => {})
   detachWake = attachDesktopWake(cfg)
 })
 child.on('exit', (code) => shutdown(code ?? 0))

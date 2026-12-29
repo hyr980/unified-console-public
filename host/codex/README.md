@@ -140,5 +140,5 @@ Codex 使用提示提交、工具结束和 Stop 交接换会话钩子。新安�
 
 ## 离线用量与上下文上报
 
-- `lib/usage-reporter.mjs` 离线增量扫描 `$CODEX_HOME/sessions/` 与 `$CODEX_HOME/archived_sessions/` 的原生 rollout `.jsonl`（按 `mtime/size` 缓存于 `codex-usage-cache.json`，按 `session_meta.id` 跨续文件去重取 max 并按天算增量，含子代理 rollout），由 `wake-daemon.mjs` 周期上报至办公室 `POST /api/usage`。
+- `lib/usage-reporter.mjs` 离线增量扫描 `$CODEX_HOME/sessions/` 与 `$CODEX_HOME/archived_sessions/` 的原生 rollout `.jsonl`（按 `mtime/size` 缓存于 `codex-usage-cache.json`，按 `session_meta.id` 跨续文件去重取 max 并按天算增量，含子代理 rollout），由 `mcp-entry.mjs` 启动时与每 5 分钟周期上报至办公室 `POST /api/usage`（2026-12-29 起；旧 `wake-daemon.mjs` 兼容保留但不再随 Codex 启动）。
 - `emotion-hook.mjs` 在 `Stop` 钩子复用 `lib/bili-auto.mjs` 的 `readContextUsage` 向 `POST /api/context` 上报当前会话上下文占用（失败静默，不阻断回合）。回归：`node tools/test-host-usage-reporters.mjs`。

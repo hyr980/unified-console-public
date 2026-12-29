@@ -10,6 +10,7 @@
 
 import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 // 探活要答 sha256(id + "/" + nonce)，算式必须与办公室那边一字不差（`接入\01` §2.4）
 import crypto from 'node:crypto'
@@ -1922,7 +1923,8 @@ export function apply(ctx, rawConfig) {
         if (st.stopped) return
         const ob = await officeBase()
         if (!ob) return
-        const cacheFile = cfg.usageCacheFile || path.join(os.homedir(), '.dsh', 'uc-usage-cache.json')
+        // 用量缓存默认放 DSH 数据根（DSH_HOME）下，和宿主日志同处；旧写法 os.homedir() 曾因 import os 丢失而静默失败。
+        const cacheFile = cfg.usageCacheFile || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'uc-usage-cache.json')
         await reportDshUsage(ob, {
           agentId: cfg.agentId,
           sessionsRoot: cfg.transcriptSessionsRoot || '',
