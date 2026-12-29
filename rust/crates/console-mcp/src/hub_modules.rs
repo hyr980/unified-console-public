@@ -2,7 +2,7 @@
 //!
 //! Provides:
 //! - Structured built-in UC module catalog (`uc.console`, `uc.memory`, `uc.office`, `uc.maint`,
-//!   `uc.git`, `uc.bili`, `uc.douyin`, and dynamically detected `uc.garden`) with per-tool toggle
+//!   `uc.git`, `uc.media`, and dynamically detected `uc.garden`) with per-tool toggle
 //!   and optional read-only op filtering.
 //! - External custom MCP module configuration & validation (`stdio` child process or loopback `http`).
 //! - Managed external MCP client runtime (`ExternalModuleManager`) with Windows Job Object teardown,

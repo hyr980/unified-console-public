@@ -2430,7 +2430,7 @@ fn default_modules_value(enable_standard: bool, enable_maint: bool) -> Value {
             },
             "uc.office": {
                 "enabled": enable_standard,
-                "enabledTools": ["office_call", "office_members", "office_send", "office_tools"],
+                "enabledTools": ["office_call"],
                 "readOnly": false,
                 "lazy": false
             },
@@ -2529,11 +2529,7 @@ fn offline_builtin_catalog(workspace_root: &Path) -> Value {
             "requiresMaintAuth": false,
             "supportsReadOnly": false,
             "tools": [
-                { "name": "office_call", "defaultEnabled": true, "highRisk": false, "summary": "办公室快捷操作（白名单）" },
-                { "name": "office_members", "defaultEnabled": true, "highRisk": false, "summary": "列办公室成员与状态" },
-                { "name": "office_send", "defaultEnabled": true, "highRisk": false, "summary": "发送办公室消息" },
-                { "name": "office_tools", "defaultEnabled": true, "highRisk": false, "summary": "查办公室支持的工具" },
-                { "name": "office_send_image", "defaultEnabled": false, "highRisk": true, "summary": "发送图片附件到办公室" }
+                { "name": "office_call", "defaultEnabled": true, "highRisk": false, "summary": "办公室 v2 统一入口（白名单）" }
             ]
         }),
         json!({
@@ -2706,13 +2702,118 @@ fn validate_single_custom_module(m: &mut serde_json::Map<String, Value>, self_po
     Ok((id, prefix))
 }
 
+fn known_builtin_tools(mod_id: &str) -> &'static [&'static str] {
+    match mod_id {
+        "uc.console" => &[
+            "now",
+            "console_status",
+            "console_whoami",
+            "console_list_agents",
+            "console_list_sessions",
+            "console_ensure",
+            "open_account",
+            "console_register_session",
+            "console_bind_session",
+            "console_unbind_session",
+            "console_switch_session",
+            "console_remove_agent",
+        ],
+        "uc.memory" => &[
+            "memory_search",
+            "memory_get",
+            "memory_list",
+            "memory_write",
+            "memory_edit",
+            "pool_search",
+            "pool_write",
+            "memory_call",
+            "transcript_search",
+            "transcript_context",
+            "episodic_draft",
+            "memory_budget",
+            "feel",
+        ],
+        "uc.office" => &["office_call"],
+        "uc.maint" => &[
+            "maint_status",
+            "maint_claim",
+            "maint_apply",
+            "maint_category_register",
+            "maint_static_reclassify",
+            "maint_static_merge",
+            "transcript_search",
+            "transcript_context",
+            "memory_get",
+            "memory_search",
+        ],
+        "uc.git" => &["git_ops", "git_call"],
+        "uc.media" => &["media_ops", "media_call", "browser_control"],
+        "uc.garden" => &["garden_read", "garden_write", "garden_presence"],
+        _ => &[],
+    }
+}
+
+/// Mirror `console_mcp::hub_modules::HubModulesConfig::normalize` on the desktop side
+/// so legacy modules (e.g. `uc.bili`/`uc.douyin`) and removed tools (e.g. v1 `office_*`)
+/// are stripped from both UI snapshots and persisted `remote-mcp/config.json`.
+fn normalize_builtin_modules_value(
+    mods: &mut Value,
+    enable_standard: bool,
+    enable_maint: bool,
+) {
+    let Some(obj) = mods.as_object_mut() else {
+        return;
+    };
+    let defaults = default_modules_value(enable_standard, enable_maint);
+    let Some(default_builtins) = defaults.get("builtins").and_then(Value::as_object) else {
+        return;
+    };
+    if !obj.get("builtins").is_some_and(Value::is_object) {
+        obj.insert("builtins".into(), Value::Object(default_builtins.clone()));
+    }
+    let Some(builtins) = obj.get_mut("builtins").and_then(Value::as_object_mut) else {
+        return;
+    };
+    builtins.retain(|k, _| default_builtins.contains_key(k));
+    for (mod_id, def_val) in default_builtins {
+        let entry = builtins
+            .entry(mod_id.clone())
+            .or_insert_with(|| def_val.clone());
+        let allowed = known_builtin_tools(mod_id);
+        if let Some(entry_obj) = entry.as_object_mut() {
+            let enabled_set: std::collections::HashSet<String> = entry_obj
+                .get("enabledTools")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let filtered: Vec<Value> = allowed
+                .iter()
+                .filter(|t| enabled_set.contains(**t))
+                .map(|t| Value::String((*t).to_string()))
+                .collect();
+            entry_obj.insert("enabledTools".into(), Value::Array(filtered));
+        }
+    }
+}
+
 fn validate_and_sync_modules(
     cfg: &mut RemoteGatewayConfigDto,
     blocked_ports: &[u16],
 ) -> Result<(), String> {
+    let enable_standard = cfg.enable_standard_toolkit;
+    let enable_maint = cfg.enable_maint_toolkit;
     let Some(mods) = cfg.modules.as_mut() else {
         return Ok(());
     };
+    if !mods.is_object() {
+        return Err("modules 配置必须是 JSON 对象".into());
+    }
+    normalize_builtin_modules_value(mods, enable_standard, enable_maint);
     let Some(obj) = mods.as_object_mut() else {
         return Err("modules 配置必须是 JSON 对象".into());
     };
@@ -2883,6 +2984,9 @@ async fn build_hub_snapshot(
             cfg.enable_standard_toolkit,
             cfg.enable_maint_toolkit,
         ));
+    }
+    if let Some(ref mut mods) = cfg.modules {
+        normalize_builtin_modules_value(mods, cfg.enable_standard_toolkit, cfg.enable_maint_toolkit);
     }
     let maint_auth = read_local_maint_auth(&data_root);
 
@@ -3785,5 +3889,58 @@ mod tests {
             assert!(!saved.enabled, "persisted config must record enabled=false on rollback");
             let _ = fs::remove_dir_all(&dir);
         });
+    }
+
+    #[test]
+    fn offline_catalog_and_normalization_drop_legacy_office_and_media_modules() {
+        let defs = default_modules_value(true, false);
+        let office_tools = defs["builtins"]["uc.office"]["enabledTools"]
+            .as_array()
+            .unwrap();
+        assert_eq!(office_tools, &vec![json!("office_call")]);
+
+        let catalog = offline_builtin_catalog(Path::new("."));
+        let office_cat = catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "uc.office")
+            .unwrap();
+        let cat_names: Vec<&str> = office_cat["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(cat_names, vec!["office_call"]);
+
+        let mut cfg = RemoteGatewayConfigDto {
+            enable_standard_toolkit: true,
+            enable_maint_toolkit: false,
+            modules: Some(json!({
+                "builtins": {
+                    "uc.bili": { "enabled": true, "enabledTools": ["bili_call"], "readOnly": true },
+                    "uc.douyin": { "enabled": false, "enabledTools": ["douyin_call"], "readOnly": true },
+                    "uc.office": {
+                        "enabled": true,
+                        "enabledTools": ["office_call", "office_members", "office_send", "office_tools"],
+                        "lazy": true,
+                        "readOnly": false
+                    }
+                },
+                "custom": []
+            })),
+            ..RemoteGatewayConfigDto::default()
+        };
+        validate_and_sync_modules(&mut cfg, &[]).unwrap();
+        let builtins = cfg.modules.as_ref().unwrap()["builtins"].as_object().unwrap();
+        assert!(!builtins.contains_key("uc.bili"));
+        assert!(!builtins.contains_key("uc.douyin"));
+        assert!(builtins.contains_key("uc.media"));
+        assert_eq!(
+            builtins["uc.office"]["enabledTools"],
+            json!(["office_call"])
+        );
+        assert_eq!(builtins["uc.office"]["lazy"], json!(true));
     }
 }
