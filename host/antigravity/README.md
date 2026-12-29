@@ -22,7 +22,7 @@
 ## 宿主能力边界（Antigravity 2.0）
 
 - **统一 MCP**：使用 Rust 的 `console-mcp.exe`，安装前先编译后端。
-- **真实会话登记与绑定**：完整支持（钩子读取宿主真实 `conversationId` 登记，经 `console_bind_session` / `/bindings` 绑定）。
+- **真实会话登记与绑定**：完整支持（钩子读取宿主真实 `conversationId` 登记；Office v2 由 UC 成员卡按工作区房间绑定/交接，`console_bind_session` / `/bindings` 用于 `garden` / `media`；`GET /console/workspaces` 保留 0 活跃会话的本机工作区目录）。
 - **首轮常量快照与轮次情绪上报**：通过 `SessionStart` / `PreInvocation` / `PostToolUse` / `Stop` 钩子支持。
 - **定向反向唤醒**：**宿主本身不支持从外部 HTTP 回调主动唤醒空闲中的 GUI 会话**，但本插件补上了这一环 —— 见下一节。
   - 队列状态机：`queued` → `hook_emitted`（带租约）→ `session_received` → `acked`（改绑淘汰为 `superseded_by_rebind`）。
@@ -49,9 +49,9 @@
 **三个约束**（写进代码注释，改的时候别破坏）：
 
 1. 只挑进程存在、凭据字段完整且回环 HTTP 端口实际可达的 hub，优先当前父进程、同用户可发信号进程和较新描述文件；避免把 Windows 复用的 PID 或失效端口误作语言服务器。会话身份不匹配立即停止，不盲目重投；
-2. 投递正文**只有寻址信息**（eventId/msgId/seq），不含办公室消息正文，正文一律由会话自己去
-   `office_call(read_messages)` 读；
-3. 发出去 ≠ 收下了：必须等队列 stage 推进才算 `delivered`。
+2. 投递正文**只有寻址信息**（`eventId`/`roomId`/`msgId` 或旧 `seq`），不含办公室消息正文，正文一律由会话自己去
+   `office_call(tool="read_message", args={msgId})`（仅旧账本用 `read_messages`）读；
+3. 发出去 ≠ 收下了：必须等队列 stage 推进才算 `delivered`，并暴露受 `internal.token` 保护的只读 `GET /console/wake/receipt?deliveryId=...` 供办公室回查。
 
 **配置**（`config.json` 或环境变量）：
 

@@ -114,6 +114,11 @@ DSH 的 `subagent` / `subagent_fork` 子代理有自己的简短身份（独立�
 
 旧配置中的维护轮询和收尾提醒开关不再触发任何维护行为。升级时可删这些旧配置；旧正数 `maintenancePollMs` 仅用于兼容工作区快照的刷新周期，旧 0 恢复为 60 秒快照刷新，若需要主动关闭周期快照则明确设置 `workspaceSnapshotPollMs: 0`。
 
+### Office v2 崩溃窗口回执与工作区采集
+
+- **事前落盘与只读回查**：调用 `sessionController.prompt` 前同步原子落盘 `unknown` 占位（写盘失败显式报错拒绝调用），确认拒绝/离线才清理；暴露受 `internal.token` 保护的 `GET /console/wake/receipt?deliveryId=...` 供办公室跨重启只读核验，回归：`node tools/test-dsh-office-v2.mjs`。
+- **侧栏工作区采集**：`lib/workspaces.mjs` 联合读取 `~/.dsh/storages/workspace.json`（`tables.workspaces` + `tables.environments`）与 `~/.dsh/sessions/`，保留 0 活跃会话的正式侧栏工作区与自定义标题。
+
 ### 离线用量与上下文上报
 
 - `lib/usage-reporter.mjs` 离线增量扫描 `$DSH_HOME/sessions/.../session.v4.jsonl.zstd`（严格按 RFC 8878 帧结构切分多帧 zstd，按最后一条 `inherited:true` 的 `session/end-seed` 截断 fork 历史，对 `assistant/message` 与 `compaction/summary` 求 `input + output + cacheRead + cacheWrite` 四项和，含子代理会话），由插件周期上报至办公室 `POST /api/usage`。

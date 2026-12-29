@@ -11,7 +11,7 @@
 export function renderSessionHint(sessionId) {
   const sid = typeof sessionId === 'string' ? sessionId.trim() : ''
   if (!sid) return ''
-  return `[Unified Console] 当前会话 ID=${sid}；调 memory_search / memory_get 时把 session 参数填成这个 ID。`
+  return `[Unified Console] 当前会话 ID=${sid}；调 memory_search / memory_get 时把 session 填成这个 ID，调 office_call(send|reply) 时把 sessionId 填成这个 ID。`
 }
 
 /** 把会话提示追加到一段注入文本末尾（幂等；没有 sessionId 或文本为空时原样返回）。 */

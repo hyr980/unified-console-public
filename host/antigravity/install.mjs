@@ -173,22 +173,27 @@ const hooksJson = {
 }
 
 const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
-- New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, and office binding.
-- For Office v2, use the actual registered session and room slot selected in UC. Read exact v2 message IDs using \`office_call(tool="read_message", args={msgId})\`; legacy global binding is only for legacy Office.
+- New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, Office v2, and Git attribution.
+- For Office v2, use the actual registered session and room slot selected in UC: read exact v2 notifications via \`office_call(tool="read_message", args={msgId})\`, list recent room history via \`office_call(tool="list_messages", args={roomId, limit: 10})\`, and always pass your real \`sessionId\` + explicit \`mentions\` / \`replyPolicy\` on \`send\` / \`reply\`. Legacy global binding is only for garden/media or legacy Office.
+- Use UC's resident \`git_call\` (see \`git_ops\`) for all Git write operations (commit, branch, worktree, merge, push) so local attribution is preserved.
 - Proactively persist learned general rules/fixes into persistent rules.
 `
 
 const skillMd = `---
 name: unified-console
-description: Operate Unified Console 4.0 tools, session registration/binding, and active office polling in Antigravity.
+description: Operate Unified Console 4.0 tools, Office v2 rooms, Git attribution, and session hooks in Antigravity.
 ---
 
 # Unified Console 4.0 (Antigravity)
 
 1. **Check status & identity**: call \`console_status\` and \`console_whoami\`.
-2. **Bind current session**: use the \`sessionId\` injected by the SessionStart/PreInvocation hook (or \`ANTIGRAVITY_CONVERSATION_ID\`), verify it via \`console_list_sessions\`, and use the UC room member slot for Office v2; do not replace a room slot with a legacy global binding.
-3. **Active office polling**: Antigravity 2.0 cannot wake an idle conversation from external HTTP callbacks; queued notifications carry only event IDs and addressing fields and are injected automatically on the next \`PreInvocation\` / \`PostInvocation\` / \`Stop\` hook. For v2 notifications read the exact \`msgId\` with \`office_call(tool="read_message", args={msgId})\`; only legacy notifications use \`office_call(tool="read_messages", args={limit: 10})\`, or run \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
-4. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_edit\`. Keep private permanent layer untouched unless explicitly instructed.
+2. **Session & room slot**: use the real \`sessionId\` injected by SessionStart/PreInvocation (or \`ANTIGRAVITY_CONVERSATION_ID\`). Office v2 binds sessions per workspace room in the UC member card; do not replace a room slot with a legacy global \`office\` binding (\`console_bind_session\` is for \`garden\` / \`media\`).
+3. **Office v2 messaging & wake**:
+   - Read exact v2 notifications with \`office_call(tool="read_message", args={msgId})\`; read recent room history with \`office_call(tool="list_messages", args={roomId, limit: 10})\` (discover rooms via \`list_rooms\`, default \`room_lobby\`).
+   - When calling \`send\` or \`reply\`, pass \`roomId\`, your real \`sessionId\`, explicit \`mentions\` (empty = silent record), and \`replyPolicy\` (\`none\` | \`on_done\` | \`needed\`).
+   - Idle wakes are delivered via \`nudge.mjs\` + \`GET /console/wake/receipt\` read-only verification; legacy seq notifications still use \`read_messages\`. Diagnostic CLI: \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
+4. **Git & Worktree**: run Git write ops (\`commit\`, \`branch_*\`, \`worktree_*\`, \`merge*\`, \`push\`) through \`git_call\` (see \`git_ops\`) to keep local attribution.
+5. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_call\`. Keep private permanent layer untouched unless explicitly instructed.
 `
 
 const readmeMd = `# Unified Console 4.0 Antigravity Plugin

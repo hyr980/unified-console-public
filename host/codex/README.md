@@ -117,6 +117,11 @@ UC 办公室以前只能直写 `queue_1.sqlite`（忙时也只能排队，进不
 `console-shared::wake::deliver_wake` 不再因 `wakeQueueDb` 直写 `queued_items`（见其文件头注释）：
 办公室唤醒通过插件 HTTP 接口判定投递方式。
 
+### Office v2 回执回查与工作区采集
+
+- **只读回执回查**：`GET /console/wake/receipt?deliveryId=...`（受 `internal.token` 保护），对 `queued`/`accepted`/`unknown` 实时查本地历史库 `thread_items` 升级为 `delivered`（带 `turnId`/`itemId`），绝不重发唤醒。
+- **工作区采集**：`lib/workspaces.mjs` 读取 `~/.codex/state_5.sqlite`（`projects` + `project_roots` + 未归档 `threads`）并结合 `~/.codex/.codex-global-state.json` 的 `thread-project-assignments` 与 `local-projects` 旧 `rootPaths`，完整保留 0 会话项目及改根后旧会话归属。
+
 ### 验证
 
 | 脚本 | 类型 | 内容 |

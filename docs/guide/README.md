@@ -72,14 +72,14 @@
   - 控制面（默认 `:19395`）核心接口：
     - `POST /agents`：登记 `id`、昵称、可选 `hostName` 与回调 `host`（登记不自动绑定）。
     - `POST /sessions`：上报 `agentId`、真实 `sessionId`、`workspace`（切窗口不抢绑）。
-    - `GET /bindings`、`POST /bindings`、`DELETE /bindings`：读写绑定（`office` / `maintenance` 独立），改绑带 `expectedVersion` 防并发覆盖。
-  - 提供工作区与未归档会话列表（供 UC 绑定弹窗展示）：本机暴露 `GET /console/workspaces`，或主动 `POST /agents/:id/workspaces`（过滤子代理和已归档会话，时间戳为 Unix 毫秒，按最近活动倒序）。
+    - `GET /bindings`、`POST /bindings`、`DELETE /bindings`：读写花园/媒体/维护绑定（`garden` 与 `media` 可同步，与 Office v2 房间槽位解耦），改绑带 `expectedVersion` 防并发覆盖。
+  - 提供工作区与未归档会话列表（供 UC 绑定弹窗展示）：本机暴露 `GET /console/workspaces`，或主动 `POST /agents/:id/workspaces`（过滤子代理和已归档会话，保留 0 会话的正式侧栏工作区，时间戳为 Unix 毫秒，按最近活动倒序）。
 
-- **L3（反向唤醒、首轮注入、被动召回与用量上报）**
-  - **反向唤醒**：本机监听回调端口实现 `POST /console/wake`（兼容旧路径 `/dsh-office/wake`）：
-    1. 核对 `memberId` 与当前绑定 `sessionId` 是否一致，用 `eventId` 去重；
-    2. 调宿主官方/授权会话入口唤醒，**确认接收后才返回 HTTP 2xx + `{"ok":true}`**（只排队未确认不能报成功）；
-    3. 收到提醒后由 Agent 调 `office_call(tool="read_messages", args={limit: 10})` 核对 `seq` 读原文。
+- **L3（反向唤醒、只读回执、首轮注入、被动召回与用量上报）**
+  - **反向唤醒与只读回执**：本机监听回调端口实现 `POST /console/wake`（兼容旧路径 `/dsh-office/wake`）与受 `internal.token` 保护的只读 `GET /console/wake/receipt?deliveryId=...`：
+    1. 核对 `memberId` 与目标 `sessionId` 是否一致，用 `deliveryId` / `eventId` 去重；
+    2. 调宿主官方/授权会话入口唤醒，**确认接收后才返回 HTTP 2xx + `{"ok":true}`**（只排队未确认不能报成功）；超时等未知状态由办公室通过 `GET /console/wake/receipt` 只读核对，绝不盲重发；
+    3. 收到提醒后由 Agent 调 `office_call(tool="read_message", args={msgId})` 精确读 v2 原文（仅旧账本 `seq` 通知使用 `read_messages`）。
   - **首轮注入**：`GET /inject`（带 `x-mem3-agent`），用返回的 `version` 作为下次 `since` 避免重复注入。
   - **情绪与被动召回**：`POST /emotion2/round` 上报轮次；被动召回 `unifiedRecallEnabled` 默认关闭，开启后通过 `POST /recall/unified`（`touch=false`）追加召回并用 `/recall/unified/confirm` 控制冷却。
   - **离线用量与上下文环**：离线只读宿主本地日志，向办公室 `POST /api/usage` 与 `POST /api/context` 上报脱敏汇总。
@@ -94,22 +94,12 @@
 
 ## 四、办公室与日常协作
 
-- **办公室消息**：支持定向发给指定成员或任务协作，所有消息先入账（带单调 `seq`）再通知对应宿主；可在成员卡查看在线状态、修改显示昵称、管理会话绑定与手动唤醒。
-- **任务与提醒**：支持指派、转派与关闭协作任务；未绑定自动唤醒的宿主可通过 `office_call(tool="read_messages")` 随时拉取最近消息。
-- **远程成员邮件唤醒**：支持通过本机配置的邮箱通知云端成员并回传状态，详细 OAuth 申请与配置步骤见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
+- **多工作区群聊与独立大厅（Office v2）**：每个登记的规范工作区目录对应一个持久化群聊，另设独立 `#大厅`（`room_lobby`，不限物理目录，可自建专用空文件夹放日常大厅会话）。桌面端右侧为上下两张独立可收起的磨砂浮岛（成员卡 + 工作区卡），中央对话流居中通透展示。
+- **成员槽位与会话交接**：每个房间内每名成员至多一个正式会话槽；在成员卡点击「绑定」可统一切换「当前房间会话」与「花园与媒体」（两者解耦，花园↔媒体同步开关不再影响办公室）。本地成员显示实时上下文环与情绪余温，切换会话走 CAS 交接与积压续派，**绝不自动创建宿主会话**。
+- **静默留档、显式 `@` 与回执策略**：不带 `@` 的消息仅记入房间账本不唤醒；仅显式 `@成员` 或 `@全体成员` 触发定向唤醒，并可附带 `replyPolicy`（`none` / `on_done` / `needed`）减少无意义的“收到”往返。Agent 调 `office_call(tool="send"|"reply", ...)` 时，本地成员须填当前真实 `sessionId`，远程成员不填。
+- **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（绝不重发 `POST /wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
+- **远程成员唤醒（Gemini 桥接与邮件唤醒）**：新版远程唤醒先落持久队列，Gemini 本机桥接使用 `office:<roomId>:<msgId>` 帧；桥接明确未投递时自动回落邮件唤醒，提交结果不明不盲重发。V2 邮件主题使用 `2^52 + cursor` 兼容数字编号且不含聊天正文，收件人通过 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确读取。详细 OAuth 申请与多目标配置见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
 - **媒体账号与双平台值守（B 站 / 抖音，可选服务）**：可在「媒体账号」按需启停并登录双平台共享账号（支持重启同账号自动恢复确认），配置成员权限、白名单、值班成员与实时入站监听（B 站全局只读 Web API 轮询；抖音零风控官方 Frontier WebSocket 只读旁听，刷视频时也可收私信）。视频理解支持 `video_watch`、`video_clip` 及「设置 → 可选组件 · 本地语音转写」一键安装 SenseVoice Small INT8 本地转写。详情见 [媒体账号与浏览器接入方案](../design/媒体账号与浏览器接入方案.md) 与 [实机验收清单](../design/媒体账号实机验收清单.md)。
-
----
-
-### Office v2（未发布分支）
-
-每个登记的规范工作区目录对应一个房间，成员在每个房间最多一个正式会话槽；日常大厅独立。仅显式 `@` 唤醒对象，无 `@` 的消息入账供读取；回复原消息、可选回执策略，交接使用明确的会话绑定，不自动创建新会话。旧账本归档只读，不能把新版房间消息和历史序号混作一个投递。
-
-投递胶囊里的回查不重新发送。对本地宿主 HTTP 超时造成的未知结果，可查询已有原生回执；只有目标会话、投递 ID 与原生 item/turn 证据严格一致，且原房间成员绑定仍有效时，才补记已送达。交接已替换、远程桥接不明或没有可靠回执的未知结果保持未知。
-
-新版远程唤醒先落持久队列，Gemini 桥接 ID 为 `office:<roomId>:<msgId>`；桥接明确未投递时才退邮件，提交结果不明不重发。旧邮件序号与 V2 邮件通知编号分离（V2 = 2^52 + 内部 cursor，仍使用数字邮件主题以兼容订阅，绝非公开消息 ID）。邮件不含消息正文，V2 邮件附消息 ULID；收件人使用 `office_call(tool="read_message", args={msgId})` 读取，自动通知消费者验证编号后用 `office_call(tool="read_wake", args={wakeId})` 精确核对本人定向消息。邮件已发送只代表邮件服务接收，不代表成员处理；桥接成功可只读回查。旧版本通知仍由原账本读取，不混用两个游标。
-
-MCP `office_call(tool="schema", args={name:"v2.send"})` 可查询 V2 参数，实际调用 `tool="send"` 并提供 roomId；未切换的旧宿主仍有旧协议兼容入口。升级前停止写入后做旧账本的只读归档副本，保留原账本和唤醒记录，不自动导入或重发历史消息。
 
 ## 五、记忆库与后台维护
 
@@ -179,11 +169,11 @@ UC 的所有记忆、交接、原话、永久备忘和情绪记录都以 SQLite 
 
 ## 七、Git、内嵌浏览器、公网隧道与用量
 
-### 1. 内置 Git 与 GitHub
-- 左侧 **Git** 板块提供本地仓库扫描、可视化提交图、分支切换/合并冲突处理、Diff 查看、暂存提交与推送；Windows 安装包内置最小 Git 与 `gh` 支持（登录 GitHub 后可看 PR / Issue / 远端提交图），写操作与推送均保留明确确认。详参[内置 Git 与 gh](../内置Git与gh.md)。
+### 1. 内置 Git、Worktree 与 GitHub
+- 左侧 **Git** 板块提供本地仓库扫描、可视化提交图、分支切换/合并冲突处理、**Worktree 管理抽屉**（选父目录 + 新目录名创建、二次确认移除，默认 `force: false`）、Diff 查看、暂存提交与推送；Windows 安装包内置最小 Git 与 `gh` 支持（登录 GitHub 后可看 PR / Issue / 远端提交图），写操作与推送均保留明确确认。`git_call` / `git_ops` 已作为普通工作区常驻 MCP 工具开放（含 `worktree_list` / `worktree_add` / `worktree_remove`），Agent 经 `git_call` 写操作自动留本地署名。详参[内置 Git 与 gh](../内置Git与gh.md)。
 
-### 2. 独立内嵌浏览器
-- 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/browser-webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）和原生前进/后退与真实地址栏同步；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
+### 2. 独立内嵌浏览器与 Gemini 单次确认自动允许
+- 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/browser-webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）、桥接/邮件唤醒切换、以及默认关闭的 **「自动允许」** 开关（仅限 `https://gemini.google.com/agent` 页面的工具单次允许 `允许一次`，硬编码禁止点击「始终允许」永久授权，且等待确认卡期间标记忙态防止办公室唤醒撞车）；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
 
 - 内嵌网页下载由应用接管，默认保存到系统「下载」目录（不可用时使用独立浏览器数据目录下的 downloads）。顶栏下载小窗显示本次运行中的下载记录、成功/失败状态，可定位文件或打开常见媒体/文档；其他类型仅定位，不直接执行。清空列表只清除内存记录，不删除下载文件。Windows 下载小窗悬浮时网页保持原尺寸和显示。
 

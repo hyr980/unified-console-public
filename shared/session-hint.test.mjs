@@ -12,7 +12,7 @@ test('无会话 id 时提示为空，原文本不被改动', () => {
 
 test('有会话 id 时追加一行稳定提示，且不会重复追加', () => {
   const first = withSessionHint('sess-1', '原文')
-  assert.equal(first, '原文\n\n[Unified Console] 当前会话 ID=sess-1；调 memory_search / memory_get 时把 session 参数填成这个 ID。')
+  assert.equal(first, '原文\n\n[Unified Console] 当前会话 ID=sess-1；调 memory_search / memory_get 时把 session 填成这个 ID，调 office_call(send|reply) 时把 sessionId 填成这个 ID。')
   assert.equal(withSessionHint('sess-1', first), first)
   assert.ok(first.includes('sess-1'))
 })
