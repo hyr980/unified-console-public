@@ -23,7 +23,7 @@ import {
   writeOnceJson,
 } from './state.mjs'
 
-export async function httpJson(url, { method = 'GET', body, headers, timeoutMs = 4000 } = {}) {
+export async function httpJson(url, { method = 'GET', body, headers, timeoutMs = 4000, redirect = 'follow' } = {}) {
   const r = await fetch(url, {
     method,
     headers: {
@@ -32,6 +32,7 @@ export async function httpJson(url, { method = 'GET', body, headers, timeoutMs =
     },
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
+    redirect,
   })
   const raw = await r.text()
   let data = null
@@ -691,7 +692,7 @@ export async function listQueueState(cfg, { sessionId } = {}) {
 function evictTerminalIfFull(st, maxItems) {
   while (st.items.length >= maxItems) {
     // Prefer evicting acked / superseded first, then session_received. Never drop queued / hook_emitted.
-    let idx = st.items.findIndex((x) => x.stage === 'acked' || x.stage === 'superseded_by_rebind')
+    let idx = st.items.findIndex((x) => x.stage === 'acked' || x.stage === 'superseded_by_rebind' || x.stage === 'uncertain')
     if (idx < 0) idx = st.items.findIndex((x) => x.stage === 'session_received')
     if (idx < 0) return false
     st.items.splice(idx, 1)
@@ -714,6 +715,11 @@ function recoverExpiredEmitsInState(st, nowMs = Date.now()) {
           const s = st.seen.find((x) => sameSeenAsItem(x, item))
           if (s) s.stage = 'expired'
         }
+        continue
+      }
+      if (item.officeV2) {
+        item.stage='uncertain';item.lastError='v2-hook-emit-lease-expired';changed=true
+        const seen=st.seen.find(x=>sameSeenAsItem(x,item));if(seen) seen.stage='uncertain'
         continue
       }
       item.stage = 'queued'
@@ -958,6 +964,17 @@ export async function confirmHookDelivery(cfg, sessionId, {
         }
       }
 
+      if (item.officeV2 && action!=='keep') {
+        if (tx.checked && tx.hasInjectedEvent) action='confirm'
+        else {
+          item.stage='uncertain'
+          item.lastError='v2-hook-outcome-unconfirmed'
+          changed=true
+          const seen=st.seen.find(x=>sameSeenAsItem(x,item))
+          if (seen) seen.stage='uncertain'
+          continue
+        }
+      }
       if (action === 'confirm') {
         item.stage = 'session_received'
         item.receivedByHostAt = nowIso
@@ -1090,6 +1107,21 @@ async function resolveBindingForSession(cfg, sessionId) {
  * Claim queued notifications for hook injection ONLY after live-verifying current office binding.
  * Marks claimed items as `hook_emitted` (NOT `session_received`) so unconfirmed emits remain recoverable.
  */
+async function readOfficeV2Slot(cfg,room) {
+  if (typeof room!=='string' || !/^[A-Za-z0-9._:-]{4,128}$/.test(room)) return undefined
+  try {
+    const base=new URL(cfg.officeUrl)
+    if (!['http:','https:'].includes(base.protocol) || base.username || base.password ||
+        !['127.0.0.1','localhost','[::1]'].includes(base.hostname)) return undefined
+    const token=await resolveExpectedInternalToken(cfg)
+    if (!token) return undefined
+    const r=await httpJson(`${cfg.officeUrl}/api/v2/rooms/${encodeURIComponent(room)}/members`,{
+      headers:{'x-console-internal':token},timeoutMs:1800,redirect:'error'})
+    if (r.ok && r.data?.ok && Array.isArray(r.data.members)) return r.data.members.find(m=>m.agent_id===cfg.agentId)??null
+  } catch { /* keep unknown, no authorization inferred */ }
+  return undefined
+}
+
 export async function claimQueuedWakesForSession(cfg, sessionId, {
   hookEvent,
   invocationNum,
@@ -1119,10 +1151,20 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
     : await resolveBindingForSession(cfg, sessionId)
   if (!bindingRes.ok) {
     logDiag(cfg, 'claim-skipped-bindings-unavailable', { sessionId, hookEvent, error: bindingRes.error })
-    return []
   }
-  const binding = bindingRes.binding
+  const binding = bindingRes.ok ? bindingRes.binding : null
   const { wakeQueueFile } = statePaths(cfg)
+  // V2 room membership is independent of the legacy global office binding.
+  const v2Slots = new Map()
+  if (!wantPurpose || wantPurpose==='office') {
+    const snap=readJson(wakeQueueFile,defaultWakeState())
+    const rooms=[...new Set(snap.items.filter(i=>i.officeV2 && i.sessionId===sessionId &&
+      (i.stage==='queued'||i.stage==='hook_emitted')).map(i=>i.roomId))]
+    await Promise.all(rooms.map(async room=>{
+      const slot=await readOfficeV2Slot(cfg,room)
+      if(slot!==undefined)v2Slots.set(room,slot)
+    }))
+  }
   const inputHash = hashPromptInput(lastUserInput)
   const transcriptSize = readTranscriptSize(transcriptPath)
 
@@ -1132,8 +1174,9 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
     const nowIso = new Date(nowMs).toISOString()
     let changed = recoverExpiredEmitsInState(st, nowMs)
 
-    if (!binding || binding.sessionId !== sessionId) {
+    if (bindingRes.ok && (!binding || binding.sessionId !== sessionId)) {
       for (const item of st.items) {
+        if (item.officeV2) continue
         if (wantPurpose && (item.purpose || 'office') !== wantPurpose) continue
         if (item.sessionId === sessionId && (item.stage === 'queued' || item.stage === 'hook_emitted')) {
           item.stage = 'superseded_by_rebind'
@@ -1156,7 +1199,7 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
           currentVersion: binding ? binding.version : null,
         })
       }
-      return []
+      // V2 rooms may still own this exact session, even with no legacy binding.
     }
 
     const claimed = []
@@ -1166,8 +1209,15 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
       const itemPurpose = item.purpose || 'office'
       if (wantPurpose && itemPurpose !== wantPurpose) continue
       // Multiple purposes can share a session, but revocation and versions are independent.
-      const actual = (bindingRes.bindings || [binding]).find(b => b.purpose === itemPurpose)
-      if (!actual || (item.bindingVersion != null && Number(item.bindingVersion) !== Number(actual.version))) {
+      if (item.officeV2 && !v2Slots.has(item.roomId)) continue
+      if (!item.officeV2 && !bindingRes.ok) continue
+      const roomSlot=item.officeV2 ? v2Slots.get(item.roomId) : null
+      if (roomSlot?.handover_in_progress) continue
+      const actual = (bindingRes.bindings || [binding]).find(b => b && b.purpose === itemPurpose)
+      const stale=item.officeV2
+        ? !roomSlot || roomSlot.kind!=='local' || roomSlot.active_session_id!==sessionId || roomSlot.wake_mode==='mute'
+        : !actual || actual.sessionId!==sessionId || (item.bindingVersion != null && Number(item.bindingVersion) !== Number(actual.version))
+      if (stale) {
         item.stage = 'superseded_by_rebind'
         item.supersededAt = nowIso
         changed = true
@@ -1228,7 +1278,7 @@ export async function claimQueuedWakesForSession(cfg, sessionId, {
         logDiag(cfg, 'wakes-hook-emitted', {
           sessionId,
           hookEvent,
-          bindingVersion: binding.version,
+          bindingVersion: binding?.version ?? null,
           count: claimed.length,
           eventIds: claimed.map((x) => x.eventId || x.id),
         })
@@ -1303,7 +1353,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
       const policy = item.replyPolicy ? String(item.replyPolicy) : 'on_done'
       const parts = [
         '[Unified Console 办公室 v2] 有定向到你的消息，请处理：',
-        `调用 office_call(tool="read_messages", args={"roomId":"${item.roomId}"}) 读取正文。`,
+        `调用 office_call(tool="read_message", args={"msgId":"${item.msgId}"}) 精确读取正文，回复保留 roomId 与 replyTo。`,
         `roomId=${item.roomId}`,
         `msgId=${(item && item.msgId) || '-'}`,
         `eventId=${(item && (item.eventId || item.id)) || '-'}`,
@@ -1348,6 +1398,13 @@ export function createCallbackHandler(cfg, runtime = {}) {
       }
     }
 
+    if (isOfficeV2Direct) {
+      const slot=await readOfficeV2Slot(cfg,roomId)
+      if (slot===undefined) return {ok:false,deliveryStatus:'unknown',code:'office-v2-slot-unverified',sessionId:requestedSessionId,roomId}
+      if (!slot || slot.kind!=='local' || slot.active_session_id!==requestedSessionId || slot.handover_in_progress || slot.wake_mode==='mute') {
+        return {ok:false,deliveryStatus:'skipped',code:'office-v2-slot-changed',sessionId:requestedSessionId,roomId}
+      }
+    }
     const dedupeEventKey = isOfficeV2Direct
       ? (eventId ? `${purpose}:${requestedSessionId}:${eventId}` : '')
       : wakeDedupeKey(purpose, eventId)
@@ -1461,7 +1518,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
           )
           if (sameBindingSeen || sameBindingItem) {
             const curStage = (sameBindingItem && sameBindingItem.stage) || (sameBindingSeen && sameBindingSeen.stage) || 'queued'
-            if (curStage !== 'superseded_by_rebind') {
+            if (isOfficeV2Direct || curStage !== 'superseded_by_rebind') {
               return { duplicate: true, stage: curStage, item: sameBindingItem || sameBindingSeen }
             }
           }
@@ -1523,6 +1580,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
           ...(isOfficeV2Direct ? {
             officeV2: true,
             roomId,
+            deliveryId: body.deliveryId ? String(body.deliveryId) : null,
             replyPolicy: body.replyPolicy ? String(body.replyPolicy) : 'on_done',
           } : {}),
           // ⚠️ 只在有值时才挂上去：office 的 item 上连这个键都不出现（落盘形状不变）
@@ -1632,7 +1690,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 80))
           const cur = readJson(wakeQueueFile, defaultWakeState())
-          const found = cur.items.find((x) => x.id === queueResult.item.id)
+          const found = cur.items.find((x) => x.id === queueResult.item.id && x.sessionId===binding.sessionId && (!isOfficeV2Direct || x.deliveryId===queueResult.item.deliveryId))
           if (found && (found.stage === 'session_received' || found.stage === 'acked')) {
             stats.activeDeliveries += 1
             return {
@@ -1707,7 +1765,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
           while (Date.now() < wakeDeadline) {
             await new Promise((r) => setTimeout(r, 120))
             const cur = readJson(wakeQueueFile, defaultWakeState())
-            const found = cur.items.find((x) => x.id === queueResult.item.id)
+            const found = cur.items.find((x) => x.id === queueResult.item.id && x.sessionId===binding.sessionId && (!isOfficeV2Direct || x.deliveryId===queueResult.item.deliveryId))
             if (found && (found.stage === 'session_received' || found.stage === 'acked')) {
               stats.activeDeliveries += 1
               return {
@@ -1885,16 +1943,17 @@ export function createCallbackHandler(cfg, runtime = {}) {
         return jsonRes(res, 400, { ok: false, code: 'invalid-office-v2-target', error: 'invalid deliveryId' })
       }
       const q = await listQueueState(cfg)
-      const findIn = (arr) => (Array.isArray(arr) ? arr.find((it) => it && (it.deliveryId === dlv || it.id === dlv)) : null)
+      const findIn = (arr) => (Array.isArray(arr) ? arr.find((it) => it && it.officeV2 && it.deliveryId === dlv) : null)
       const ackHit = findIn(q.acked)
       const recvHit = findIn(q.received)
       const emitHit = findIn(q.emitted)
       const queueHit = findIn(q.queued)
-      const hit = ackHit || recvHit || emitHit || queueHit
+      const unknownHit=findIn(q.items.filter(it=>['uncertain','superseded_by_rebind'].includes(it.stage)))
+      const hit = ackHit || recvHit || emitHit || queueHit || unknownHit
       if (!hit) {
         return jsonRes(res, 200, { ok: true, found: false, deliveryId: dlv })
       }
-      const deliveryStatus = (ackHit || recvHit) ? 'delivered' : (emitHit ? 'accepted' : 'queued')
+      const deliveryStatus = (ackHit || recvHit) ? 'delivered' : (emitHit ? 'accepted' : (queueHit?'queued':'unknown'))
       return jsonRes(res, 200, {
         ok: true,
         found: true,
@@ -1903,7 +1962,7 @@ export function createCallbackHandler(cfg, runtime = {}) {
         msgId: hit.msgId || undefined,
         sessionId: hit.sessionId || '',
         deliveryStatus,
-        reason: ackHit ? 'hook-acked' : (recvHit ? 'hook-received' : (emitHit ? 'hook-emitted' : 'queued-local')),
+        reason: ackHit ? 'hook-acked' : (recvHit ? 'hook-received' : (emitHit ? 'hook-emitted' : (queueHit?'queued-local':'hook-outcome-unknown'))),
       })
     }
 

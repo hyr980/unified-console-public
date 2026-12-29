@@ -1305,6 +1305,17 @@ pub fn login_start(slot: &LoginSlot, child_slot: &LoginChild) -> Result<Value, G
     // 旧的登录进程（如果有）先收掉，别留两个抢状态
     {
         let mut cg = child_slot.lock().unwrap();
+        // A cancelled spawn may finish after a newer login has reserved its
+        // slot. Validate under the child->session lock order before replacing.
+        let g=slot.lock().unwrap();
+        if !g.as_ref().is_some_and(|s|s.id==session_id && s.state=="pending") {
+            let snapshot=g.as_ref().map(|s|s.snapshot()).unwrap_or(json!({"state":"none"}));
+            drop(g);
+            drop(cg);
+            let _=child.kill();
+            let _=child.wait();
+            return Ok(snapshot);
+        }
         if let Some((_, mut old)) = cg.take() {
             let _ = old.kill();
             let _ = old.wait();
@@ -1510,15 +1521,13 @@ pub fn login_cancel(slot: &LoginSlot, child_slot: &LoginChild) -> Value {
     // 取消也算一次状态变动：别让署名缓存继续拿着旧账号
     invalidate_login_cache();
 
-    {
-        let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, c)) = cg.as_mut() {
-            let _ = c.kill();
-        }
-    }
+    let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
     let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sess) = g.as_mut() {
         if sess.state == "pending" {
+            if let Some((id,c))=cg.as_mut() {
+                if *id==sess.id {let _=c.kill();}
+            }
             sess.state = "cancelled".to_string();
         }
         return sess.snapshot();

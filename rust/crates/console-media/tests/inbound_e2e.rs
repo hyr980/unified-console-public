@@ -291,7 +291,20 @@ async fn inbound_is_disabled_by_default_and_real_mode_is_gated() {
     assert_eq!(v["delivered"], Value::Null, "sanity");
     let scripts = h.desktop.eval_scripts.lock().unwrap().clone();
     assert!(scripts.iter().any(|s| s.contains("uc-inbound-collect-v1") && s.contains("scope === 'messages'")), "真实模式应执行固定采集脚本：{scripts:?}");
-    assert!(scripts.iter().filter(|s| s.contains("uc-inbound-collect-v1")).all(|s| s.contains("document.querySelectorAll") && !s.contains("submit(") && !s.contains("requestSubmit") && !s.contains("click(") && !s.contains("fetch(") && !s.contains("dispatchEvent(")), "采集脚本只能只读 DOM：{scripts:?}");
+    // The released Bilibili collector includes exactly two read-only official GET endpoints.
+    // Keep the write/network guard precise instead of forbidding even these authorized reads.
+    for script in scripts.iter().filter(|s|s.contains("uc-inbound-collect-v1")) {
+        assert!(script.contains("document.querySelectorAll") && !script.contains("submit(")
+            && !script.contains("requestSubmit") && !script.contains("click(")
+            && !script.contains("dispatchEvent(") && !script.contains("XMLHttpRequest")
+            && !script.contains("sendBeacon("));
+        let allowed = [
+            "fetch('https://api.vc.bilibili.com/session_svr/v1/session_svr/get_sessions?session_type=1&group_fold=0&unfollow_fold=0&sort_rule=2&size=20&build=0&mobi_app=web', { credentials: 'include' })",
+            "fetch('https://api.bilibili.com/x/msgfeed/reply?build=0&mobi_app=web', { credentials: 'include' })",
+        ];
+        assert_eq!(script.matches("fetch(").count(),allowed.len(),"unexpected network call");
+        for call in allowed {assert!(script.contains(call),"unexpected collector request shape");}
+    }
     // 真实模式下不得注入合成记录（合成源是测试专用）
     let (st, v) = h.post("/api/inbound/synthetic/feed", &h.intr(), json!({"platform": "bili", "records": []})).await;
     assert_eq!(st, 403, "{v}");

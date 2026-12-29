@@ -390,33 +390,25 @@ pub trait RemoteWakeAdapter: Send + Sync {
         event_id: &str,
         wake_text: &str,
     ) -> RemoteDispatchOutcome;
+    /// Optional read-only persisted receipt; no external submission.
+    fn read_receipt(&self,_target:&str,_msg_id:&str,_delivery_id:&str)->Option<RemoteDispatchOutcome>{None}
 }
 
-/// Production remote adapter supporting BOTH:
-/// 1. Local Gemini desktop bridge (`console_shared::gemini_bridge`) when `target == "gemini"`
-///    and bridge mode is active (falling back to mail ONLY on confirmed non-submission:
-///    `Offline | Unavailable | Dropped`; never double-sending on `Uncertain | Pending | Sent`).
-/// 2. Existing `DotWakeQueue` for Dot Gmail & multi-target remote mail fallback, passing the
-///    monotonic v2 SQLite `cursor` as `seq` so `classify_dot_wake_for` & `(target, seq)` dedupe
-///    work cleanly without modifying `dot_wake.rs` or `gemini_bridge.rs`.
+/// Production remote adapter: persist the exact v2 reference before any external
+/// submission. The existing queue worker owns Gemini bridge and email fallback.
 #[derive(Clone)]
 pub struct LiveRemoteWakeAdapter {
     dot_wake: crate::dot_wake::DotWakeQueue,
-    bridge_root: std::path::PathBuf,
     store: Arc<OfficeV2Store>,
 }
 
 impl LiveRemoteWakeAdapter {
     pub fn new(
         dot_wake: crate::dot_wake::DotWakeQueue,
-        bridge_root: std::path::PathBuf,
+        _bridge_root: std::path::PathBuf,
         store: Arc<OfficeV2Store>,
     ) -> Self {
-        Self {
-            dot_wake,
-            bridge_root,
-            store,
-        }
+        Self { dot_wake, store }
     }
 }
 
@@ -430,92 +422,53 @@ impl RemoteWakeAdapter for LiveRemoteWakeAdapter {
         event_id: &str,
         wake_text: &str,
     ) -> RemoteDispatchOutcome {
-        if target_agent_id.eq_ignore_ascii_case("gemini") {
-            use console_shared::gemini_bridge as gb;
-            if gb::bridge_mode(&self.bridge_root) {
-                if let Some(runtime) = gb::read_runtime(&self.bridge_root) {
-                    // Align strictly with `desktop/src-tauri/src/gemini_bridge.rs`:
-                    // - admission (:63) requires `office:` prefix for wake
-                    // - composer confirm marker (:123) computes
-                    //   `format!("eventId=office-bridge-{}", id.trim_start_matches("office:"))`
-                    //   which matches `build_wake_text_v2`'s `eventId=office-bridge-{room_id}:{msg_id}`.
-                    let bridge_req_id = format!("office:{room_id}:{msg_id}");
-                    let outcome = gb::request(
-                        &runtime,
-                        bridge_req_id,
-                        "wake",
-                        wake_text.to_string(),
-                        Vec::new(),
-                    );
-                    match outcome {
-                        gb::Outcome::Sent => {
-                            return RemoteDispatchOutcome::Delivered(
-                                "gemini-bridge:sent".to_string(),
-                            );
-                        }
-                        gb::Outcome::Pending => {
-                            return RemoteDispatchOutcome::Queued(
-                                "gemini-bridge:pending".to_string(),
-                            );
-                        }
-                        gb::Outcome::Busy => {
-                            return RemoteDispatchOutcome::Queued(
-                                "gemini-bridge:busy".to_string(),
-                            );
-                        }
-                        gb::Outcome::Uncertain => {
-                            return RemoteDispatchOutcome::Uncertain(
-                                "gemini-bridge:uncertain".to_string(),
-                            );
-                        }
-                        gb::Outcome::Offline | gb::Outcome::Unavailable | gb::Outcome::Dropped => {
-                            // Confirmed not submitted to bridge -> allow mail fallback below.
-                        }
-                    }
-                }
-            }
+        let Some(msg) = self.store.get_message_by_id(msg_id).ok().flatten() else {
+            return RemoteDispatchOutcome::Failed("missing-v2-message".into());
+        };
+        if msg.room_id != room_id || !msg.mentions.iter().any(|m|m==target_agent_id) {
+            return RemoteDispatchOutcome::Failed("v2-wake-target-mismatch".into());
         }
-
-        let msg_opt = self.store.get_message_by_id(msg_id).ok().flatten();
-        let seq = msg_opt.as_ref().map(|m| m.cursor).unwrap_or(0);
-        let from_agent = msg_opt
-            .as_ref()
-            .map(|m| m.from_agent.as_str())
-            .unwrap_or("office");
-
+        let Some(seq)=crate::dot_wake::v2_wake_seq(msg.cursor) else {
+            return RemoteDispatchOutcome::Failed("v2-wake-cursor-out-of-range".into());
+        };
         let synthetic_msg = serde_json::json!({
             "id": msg_id,
             "seq": seq,
-            "source": from_agent,
+            "source": msg.from_agent,
             "specversion": "1.0",
             "type": "chat.message",
             "to": [target_agent_id],
             "roomId": room_id,
             "deliveryId": delivery_id,
             "eventId": event_id,
-            "data": {
-                "text": wake_text,
-            }
         });
-        let outcome = self.dot_wake.enqueue(&synthetic_msg);
-        if outcome.get("queued").and_then(Value::as_bool) == Some(true) {
-            return RemoteDispatchOutcome::Queued("dot-wake-queued".to_string());
+        let outcome = self.dot_wake.enqueue_v2(&synthetic_msg,crate::dot_wake::V2WakeRef{
+            room_id: room_id.to_string(),delivery_id:delivery_id.to_string(),text:wake_text.to_string()
+        });
+        if outcome.get("queued").and_then(Value::as_bool)==Some(true) {
+            return RemoteDispatchOutcome::Queued("remote-queue:pending".into());
         }
-        if outcome.get("duplicate").and_then(Value::as_bool) == Some(true) {
-            return RemoteDispatchOutcome::Accepted("dot-wake-duplicate".to_string());
+        if outcome.get("duplicate").and_then(Value::as_bool)==Some(true) {
+            return self.read_receipt(target_agent_id,msg_id,delivery_id)
+                .unwrap_or(RemoteDispatchOutcome::Uncertain("remote-queue:missing-receipt".into()));
         }
-        let reason = outcome
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("remote-wake-skipped");
-        if matches!(
-            reason,
-            "disabled" | "not-addressed-to-target" | "echo" | "confirm-only"
-        ) {
+        let reason=outcome.get("reason").and_then(Value::as_str).unwrap_or("remote-wake-skipped");
+        if matches!(reason,"disabled"|"not-addressed-to-target"|"echo"|"confirm-only"|"excluded-source-or-type"|"no-targets-configured") {
             RemoteDispatchOutcome::Skipped(format!("dot-wake:{reason}"))
-        } else {
-            RemoteDispatchOutcome::Uncertain(format!("dot-wake:{reason}"))
-        }
+        } else {RemoteDispatchOutcome::Uncertain(format!("dot-wake:{reason}"))}
+    }
+
+    fn read_receipt(&self,target:&str,msg_id:&str,delivery_id:&str)->Option<RemoteDispatchOutcome> {
+        let item=self.dot_wake.v2_receipt(target,msg_id,delivery_id)?;
+        Some(match item.status.as_str() {
+            "pending"=>RemoteDispatchOutcome::Queued("remote-queue:pending".into()),
+            "sent" if item.last_error=="bridge-sent"=>RemoteDispatchOutcome::Delivered("gemini-bridge:sent".into()),
+            // Mail provider accepted the notification, NOT the agent's native turn.
+            "sent"=>RemoteDispatchOutcome::Accepted("remote-mail:sent".into()),
+            "uncertain"=>RemoteDispatchOutcome::Uncertain("remote-queue:uncertain".into()),
+            "skipped"=>RemoteDispatchOutcome::Skipped("remote-queue:skipped".into()),
+            _=>RemoteDispatchOutcome::Uncertain("remote-queue:unknown".into()),
+        })
     }
 }
 
@@ -950,6 +903,17 @@ impl V2Dispatcher {
             }
             None
         };
+        if delivery.driver=="remote-wake" && matches!(delivery.status,DeliveryStatus::Queued|DeliveryStatus::Accepted) {
+            let Some(outcome)=self.remote_adapter.read_receipt(&delivery.agent_id,&delivery.msg_id,&delivery.delivery_id) else {
+                return Ok(Some((delivery,false)));
+            };
+            let (status,detail)=outcome.into_status_and_detail();
+            let changed=if status!=delivery.status {
+                self.store.update_delivery_status_by_id(&delivery.delivery_id,status,&detail).unwrap_or(false)
+            } else {false};
+            let latest=self.store.get_delivery_by_id(&delivery.delivery_id)?.unwrap_or(delivery);
+            return Ok(Some((latest,changed)));
+        }
         let target_session = delivery.target_session_snapshot.trim();
         if target_session.is_empty() {
             return Ok(Some((delivery, false)));
@@ -1499,10 +1463,9 @@ mod tests {
             assert!(matches!(err, StoreError::InvalidStatusTransition { .. }));
         }
 
-        // `claim_pending_deliveries` strictly claims only `queued` here (excludes accepted/offline/terminal/unknown).
+        // Already submitted queued receipts must not be re-POSTed; only pre-dispatch queued rows are eligible.
         let claimed = store.claim_pending_deliveries("w-check", None, 20).unwrap();
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].agent_id, "a_queued");
+        assert!(claimed.is_empty());
     }
 
     #[tokio::test]

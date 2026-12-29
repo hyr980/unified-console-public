@@ -3034,6 +3034,7 @@ impl McpServer {
                 | "get_room"
                 | "list_members"
                 | "read_message"
+                | "read_wake"
                 | "list_messages"
                 | "mark_read"
                 | "archive_read"
@@ -3178,10 +3179,14 @@ impl McpServer {
             return Ok(json!({
                 "ok": true,
                 "shortcuts": shortcuts,
+                "v2Tools": crate::tools::office_v2_schemas(),
                 "backendTools": backend_tools,
                 "backendAvailable": backend_ok,
                 "hint": "查单个子项的完整 inputSchema 请传 office_call({tool:\"schema\", args:{name:\"<工具名>\"}}) 或 console_tools({action:\"schema\", name:\"office_call.<工具名>\"})。",
             }));
+        }
+        if let Some(def)=crate::tools::office_v2_schemas().into_iter().find(|s|s["name"].as_str()==Some(sub)) {
+            return Ok(json!({"ok":true,"layer":"office-v2","name":sub,"tool":def}));
         }
         if let Some(def) = crate::tools::office_shortcut_schema(sub) {
             return Ok(json!({

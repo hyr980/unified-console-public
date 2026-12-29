@@ -176,8 +176,21 @@ impl GmailSender {
         &mut self,
         seq: u64,
         subject_prefix: &str,
-        _target_id: &str,
+        target_id: &str,
     ) -> Result<(), String> {
+        self.send_for_ref(seq, subject_prefix, target_id, None).await
+    }
+
+    pub(super) async fn send_for_ref(
+        &mut self,
+        seq: u64,
+        subject_prefix: &str,
+        _target_id: &str,
+        msg_id: Option<&str>,
+    ) -> Result<(), String> {
+        if msg_id.is_some_and(|id| !crate::ulid::is_valid_prefixed_ulid("msg", id)) {
+            return Err("bad-v2-msg-id".into());
+        }
         let from = if self.cfg.from.is_empty() {
             String::new()
         } else {
@@ -192,8 +205,10 @@ impl GmailSender {
         } else {
             "Office wake signal"
         };
-        let body_line =
-            format!("{body_label} #{seq}. Read details from unified console office.\r\n");
+        let body_line = match msg_id {
+            Some(id) => format!("{body_label} #{seq}. Office v2 message ID: {id}. Read using office_call(tool=read_message, args={{msgId: {id}}}).\r\n"),
+            None => format!("{body_label} #{seq}. Read details from unified console office.\r\n"),
+        };
         let raw = URL_SAFE_NO_PAD.encode(format!(
             "{from}To: {}\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_line}",
             self.cfg.to
@@ -379,6 +394,13 @@ mod tests {
         assert!(!decoded.contains("[Dot Office Wake]"), "must not leak dot prefix: {decoded}");
         assert!(decoded.contains("Office wake signal #99"));
         assert!(decoded.ends_with("Read details from unified console office.\r\n"));
+        let msg_id=crate::ulid::new_msg_id();
+        let wake_id=crate::dot_wake::v2_wake_seq(99).unwrap();
+        assert_eq!(sender.send_for_ref(wake_id,"[Gemini Office Wake]","gemini",Some(&msg_id)).await,Ok(()));
+        let decoded=captured.lock().unwrap()[1].clone();
+        assert!(decoded.contains(&format!("Subject: [Gemini Office Wake] #{wake_id}\r\n")));
+        assert!(decoded.contains(&format!("Office v2 message ID: {msg_id}")));
+        assert!(decoded.contains("office_call(tool=read_message"));
         server.abort();
     }
 

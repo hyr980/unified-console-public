@@ -1750,6 +1750,7 @@ pub async fn dispatch_v2_office_call(
                 "reply",
                 "read",
                 "read_message",
+                "read_wake",
                 "read_messages",
                 "list_messages",
                 "mark_read",
@@ -1931,6 +1932,27 @@ pub async fn dispatch_v2_office_call(
             }
         }
 
+        // Numeric wakeId is an internal mail reference, not a legacy seq or room cursor.
+        // Verify exact target and remote delivery before exposing the body.
+        "read_wake" => {
+            let Some(cursor)=u64_field(&args,&["wakeId","wake_id"]).and_then(crate::dot_wake::v2_wake_cursor) else {
+                return V2ApiError::new("OFFICE_INVALID_WAKE_ID",400,Some("wakeId"),"invalid v2 wake reference".to_string(),false,None).to_json();
+            };
+            match state.store.get_message_by_cursor(cursor) {
+                Ok(Some(msg))=>{
+                    let active_member=state.store.get_room_member(&msg.room_id,caller).ok().flatten();
+                    let deliveries=state.store.list_deliveries_for_message(&msg.id).unwrap_or_default();
+                    if msg.from_agent==caller || !msg.mentions.iter().any(|m|m==caller)
+                        || !active_member.is_some_and(|m|m.kind==MemberKind::Remote)
+                        || !deliveries.iter().any(|d|d.agent_id==caller && d.driver=="remote-wake") {
+                        return V2ApiError::new("OFFICE_WAKE_FORBIDDEN",403,Some("wakeId"),"wake not directed to caller".to_string(),false,None).to_json();
+                    }
+                    json!({"ok":true,"message":msg,"deliveries":deliveries.into_iter().filter(|d|d.agent_id==caller).collect::<Vec<_>>()})
+                },
+                Ok(None)=>V2ApiError::new("OFFICE_WAKE_NOT_FOUND",404,Some("wakeId"),"no matching v2 wake".to_string(),false,None).to_json(),
+                Err(e)=>V2ApiError::from(e).to_json(),
+            }
+        }
         "read_message" => {
             let Some(msg_id) = str_field(&args, &["msgId", "msg_id"])
                 .map(str::trim)
@@ -2371,6 +2393,31 @@ mod tests {
             axum::serve(listener, app).await.expect("serve");
         });
         (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn v2_mail_wake_exact_recipient_and_namespace() {
+        let state=make_state(None,Some("secret-internal"),Some("secret-ui"));
+        let (_ws,room)=state.store.ensure_workspace_and_room("Wake","D:\\wake-test").unwrap();
+        for agent in ["dot","gemini"] {
+            state.store.upsert_room_member(&room.id,agent,MemberKind::Remote,WakeMode::Auto).unwrap();
+        }
+        let (msg,_,_)=state.store.send_message_atomic(&crate::v2_store::NewMessageInput {
+            id:None,request_id:"wake-test".into(),room_id:room.id.clone(),
+            from_agent:"boss".into(),from_session:"ui:boss".into(),mentions:vec!["dot".into()],
+            reply_to:String::new(),reply_policy:ReplyPolicy::OnDone,body:"fixture message".into(),attachments:vec![],
+        },&["dot".into()],|member|Some(crate::v2_store::NewDeliveryIntent{
+            agent_id:member.agent_id.clone(),delivery_id:"dlv-fixture".into(),
+            target_session_snapshot:String::new(),driver:"remote-wake".into(),status:crate::v2_store::DeliveryStatus::Ledgered,detail:String::new()
+        })).unwrap();
+        let wake_id=crate::dot_wake::v2_wake_seq(msg.cursor).unwrap();
+        let ok=dispatch_v2_office_call(&state,"dot","read_wake",json!({"wakeId":wake_id})).await;
+        assert_eq!(ok["ok"],true);
+        assert_eq!(ok["message"]["id"],msg.id);
+        let blocked=dispatch_v2_office_call(&state,"gemini","read_wake",json!({"wakeId":wake_id})).await;
+        assert_eq!(blocked["code"],"OFFICE_WAKE_FORBIDDEN");
+        let legacy=dispatch_v2_office_call(&state,"dot","read_wake",json!({"wakeId":msg.cursor})).await;
+        assert_eq!(legacy["code"],"OFFICE_INVALID_WAKE_ID");
     }
 
     #[tokio::test]
@@ -2926,8 +2973,12 @@ mod tests {
             gb::write_frame(&mut sock, &gb::Outcome::Sent).unwrap();
         });
 
+        fs::write(office_dir.join("dot-wake-config.json"),serde_json::to_vec(&json!({
+            "enabled":true,"targets":[{"id":"gemini","to":"gemini@example.test"}]
+        })).unwrap()).unwrap();
         let dot_wake = DotWakeQueue::new(office_dir.clone());
-        let live_remote = LiveRemoteWakeAdapter::new(dot_wake, data_root.clone(), store.clone());
+        let worker=dot_wake.start_worker();
+        let live_remote = LiveRemoteWakeAdapter::new(dot_wake.clone(), data_root.clone(), store.clone());
         let outcome = live_remote.dispatch_remote(
             "gemini",
             &room.id,
@@ -2936,11 +2987,16 @@ mod tests {
             "ev-bridge-1",
             &wake_text_for_bridge,
         );
-        bridge_thread.join().unwrap();
-        assert_eq!(
-            outcome,
-            RemoteDispatchOutcome::Delivered("gemini-bridge:sent".into())
-        );
+        assert_eq!(outcome,RemoteDispatchOutcome::Queued("remote-queue:pending".into()));
+        tokio::time::timeout(std::time::Duration::from_secs(8),tokio::task::spawn_blocking(move||bridge_thread.join().unwrap())).await.unwrap().unwrap();
+        let mut receipt=None;
+        for _ in 0..50 {
+            receipt=live_remote.read_receipt("gemini",&msg.id,"dlv_01JTESTBRIDGE0000000000001");
+            if receipt==Some(RemoteDispatchOutcome::Delivered("gemini-bridge:sent".into())) {break}
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(receipt,Some(RemoteDispatchOutcome::Delivered("gemini-bridge:sent".into())));
+        worker.abort();
 
         // --- Part B: Mock host for wake + read-only /console/wake/receipt recheck ---
         let wake_posts = Arc::new(AtomicUsize::new(0));

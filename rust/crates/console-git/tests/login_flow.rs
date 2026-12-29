@@ -30,7 +30,7 @@ if \"%FAKE_LOGIN_NAME%\"==\"\" goto st_default\r\n\
 echo {\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"host\":\"github.com\",\"login\":\"%FAKE_LOGIN_NAME%\",\"scopes\":\"repo\",\"gitProtocol\":\"https\"}]}}\r\nexit /b 0\r\n\
 :st_default\r\necho {\"hosts\":{\"github.com\":[{\"state\":\"success\",\"active\":true,\"host\":\"github.com\",\"login\":\"tester\",\"scopes\":\"repo\",\"gitProtocol\":\"https\"}]}}\r\nexit /b 0\r\n\
 :lg\r\n\
-if \"%FAKE_SLOW%\"==\"1\" ping -n 3 127.0.0.1 >nul\r\n\
+if \"%FAKE_SLOW%\"==\"1\" powershell.exe -NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 1200\" >nul\r\n\
 echo ! One-time code (AB12-CD34) copied to clipboard 1>&2\r\n\
 echo Open this URL to continue in your web browser: https://github.com/login/device 1>&2\r\n\
 if \"%FAKE_LOGIN_OK%\"==\"1\" exit /b 0\r\n\
@@ -131,7 +131,7 @@ fn stale_login_callback_does_not_override_new_session() {
     let _g = serial();
     let _dir = with_fake_gh(true);
     std::env::set_var("FAKE_LOGIN_OK", "1");
-    std::env::set_var("FAKE_SLOW", "1"); // login 拖 2 秒，制造「旧的还没收尾」
+    std::env::set_var("FAKE_SLOW", "1"); // 固定延时，不依赖 ICMP，制造「旧的还没收尾」
 
     let slot: gh::LoginSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let child: gh::LoginChild = std::sync::Arc::new(std::sync::Mutex::new(None));

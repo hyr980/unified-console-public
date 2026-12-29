@@ -1351,6 +1351,15 @@ impl OfficeV2Store {
         .map_err(Into::into)
     }
 
+    /// Exact lookup for the namespaced email-wake transport reference only.
+    pub(crate) fn get_message_by_cursor(&self, cursor:u64)->Result<Option<MessageRecord>,StoreError> {
+        let cursor=u64_to_i64_checked(cursor,"cursor")?;
+        let conn=self.lock()?;
+        conn.query_row("SELECT cursor,id,request_id,room_id,from_agent,from_session,mentions_json,
+            reply_to,reply_policy,body,attachments_json,created_at FROM messages WHERE cursor=?1",
+            params![cursor],row_to_message).optional().map_err(Into::into)
+    }
+
     /// Returns a cursor-paginated slice of messages in ascending `cursor` order.
     ///
     /// - `after_cursor: Some(c)` fetches messages with `cursor > c` (forward).
@@ -1569,7 +1578,7 @@ impl OfficeV2Store {
                  INNER JOIN messages m ON m.id = d.msg_id
                  LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
                  WHERE m.room_id = ?1
-                   AND d.status IN ('ledgered','queued')
+                   AND (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('','handover_resumed','handover_in_progress','skipped_handover_in_progress')))
                    AND COALESCE(rm.handover_in_progress, 0) = 0
                    AND (COALESCE(rm.kind, 'local') = 'remote' OR d.target_session_snapshot != '')
                  ORDER BY d.updated_at ASC, d.msg_id ASC, d.agent_id ASC
@@ -1586,7 +1595,7 @@ impl OfficeV2Store {
                  FROM deliveries d
                  INNER JOIN messages m ON m.id = d.msg_id
                  LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
-                 WHERE d.status IN ('ledgered','queued')
+                 WHERE (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('','handover_resumed','handover_in_progress','skipped_handover_in_progress')))
                    AND COALESCE(rm.handover_in_progress, 0) = 0
                    AND (COALESCE(rm.kind, 'local') = 'remote' OR d.target_session_snapshot != '')
                  ORDER BY d.updated_at ASC, d.msg_id ASC, d.agent_id ASC

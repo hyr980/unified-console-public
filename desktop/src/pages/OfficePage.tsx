@@ -64,6 +64,7 @@ import {
   recheckOfficeV2Delivery,
   registerOfficeV2Workspace,
   removeOfficeV2RoomMember,
+  upsertOfficeV2RoomMember,
   saveOfficeImage,
   saveOfficeMd,
   sendOfficeV2RoomMessage,
@@ -506,7 +507,6 @@ export function OfficePage({
   onLoadMore: _onLoadMore,
   hasMoreMessages: _hasMoreMessages,
   onAckAlert: _onAckAlert,
-  onMemberAction,
   onBindSession,
   onUpdateMemberAvatar,
   onUpdateMemberNick,
@@ -580,6 +580,12 @@ export function OfficePage({
   draftRef.current = draft;
   const makeRequestId = () => `req_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const draftRequestIdRef = useRef<string>(makeRequestId());
+  const roomDraftsRef = useRef(new Map<string, {
+    draft: string; pendingImages: OfficeImageAttachment[]; recipients: string[];
+    replyToMsg: OfficeV2Message | null; replyPolicy: OfficeV2ReplyPolicy; requestId: string;
+  }>());
+  const composerRoomRef = useRef<string | null>(null);
+  const [membersLoadedRoom, setMembersLoadedRoom] = useState<string | null>(null);
 
   // ── Modals & UI Helpers ───────────────────────────────────────────────────
   const [lightboxImage, setLightboxImage] = useState<{ src: string; path: string; name: string } | null>(null);
@@ -665,6 +671,29 @@ export function OfficePage({
     return workspaceRooms.find((r) => r.id === activeRoomId) ?? lobbyRoom;
   }, [activeRoomId, lobbyRoom, workspaceRooms]);
 
+  // Keep composer drafts scoped to the actual room instead of moving unfinished
+  // messages, attachments or @ mentions into another workspace.
+  useLayoutEffect(() => {
+    const oldRoom = composerRoomRef.current;
+    if (oldRoom === activeRoom.id) return;
+    if (oldRoom) {
+      roomDraftsRef.current.set(oldRoom,{draft,pendingImages,recipients,replyToMsg,replyPolicy,requestId:draftRequestIdRef.current});
+    }
+    composerRoomRef.current = activeRoom.id;
+    const saved = roomDraftsRef.current.get(activeRoom.id);
+    setDraft(saved?.draft ?? '');
+    setPendingImages(saved?.pendingImages ?? []);
+    setRecipients(saved?.recipients ?? []);
+    setReplyToMsg(saved?.replyToMsg ?? null);
+    setReplyPolicy(saved?.replyPolicy ?? 'needed');
+    draftRequestIdRef.current = saved?.requestId ?? makeRequestId();
+    setRecipientMenuOpen(false);
+    setRoomMembers([]);
+    setMembersLoadedRoom(null);
+    setRoomMessages([]);
+    setRoomHasMore(false);
+  }, [activeRoom.id]);
+
   // ── Merged Slot Cards (room members + legacy member metadata) ─────────────
   const slots = useMemo<SlotRow[]>(() => {
     const legacyMap = new Map<string, OfficeMember>();
@@ -700,7 +729,8 @@ export function OfficePage({
         avatarUrl: lm.avatarUrl,
         online: lm.online,
         kind,
-        activeSessionId: lm.sessionId || '',
+        // A v1 global binding is not a v2 room slot.
+        activeSessionId: '',
         handoverInProgress: false,
         handoverToken: '',
         wakeMethods: lm.wakeMethods ?? [],
@@ -768,6 +798,7 @@ export function OfficePage({
         if (roomId !== activeRoomIdRef.current) return;
         if (memRes.ok && memRes.data?.ok) {
           setRoomMembers(memRes.data.members ?? []);
+          setMembersLoadedRoom(roomId);
         }
         if (msgRes.ok && msgRes.data?.ok) {
           const items = msgRes.data.items ?? [];
@@ -847,6 +878,7 @@ export function OfficePage({
           void fetchOfficeV2RoomMembers(ev.room_id).then((res) => {
             if (!disposed && res.ok && res.data?.ok && ev.room_id === activeRoomIdRef.current) {
               setRoomMembers(res.data.members ?? []);
+              setMembersLoadedRoom(ev.room_id);
             }
           });
         }
@@ -1145,6 +1177,28 @@ export function OfficePage({
     await loadDirectory();
   };
 
+  const handleJoinSlot = async (slot: SlotRow) => {
+    if (slot.roomMember || membersLoadedRoom !== activeRoom.id) return;
+    const id = activeRoom.id;
+    const res = await upsertOfficeV2RoomMember(id,{agent_id:slot.agentId,kind:slot.kind,wake_mode:'auto'});
+    if (!res.ok || !res.data?.ok) {onNotify(res.error || '加入房间失败');return;}
+    onNotify(`已加入 ${slot.name}`);
+    if (activeRoomIdRef.current===id) await loadRoomContent(id,{silent:true});
+  };
+
+  const handleRoomWake = async (slot: SlotRow) => {
+    if (!slot.roomMember || sendingRef.current || (slot.kind==='local' && !slot.activeSessionId)) return;
+    sendingRef.current=true;
+    const id=activeRoom.id;
+    try {
+      const res=await sendOfficeV2RoomMessage(id,{
+        from_agent:'boss',body:'请查看当前房间的未读消息。',mentions:[slot.agentId],reply_policy:'none',request_id:makeRequestId(),
+      });
+      onNotify(res.ok && res.data?.ok ? '唤醒请求已入账（送达状态见消息）' : (res.error || '唤醒入账失败'));
+      if (activeRoomIdRef.current===id) await loadRoomContent(id,{silent:true});
+    } finally {sendingRef.current=false;}
+  };
+
   const handleRemoveSlot = async (slot: SlotRow) => {
     const res = await removeOfficeV2RoomMember(activeRoom.id, slot.agentId);
     if (!res.ok) {
@@ -1157,7 +1211,7 @@ export function OfficePage({
 
   // ── Session Handover CAS Actions ──────────────────────────────────────────
   const handleHandoverSelect = async (slot: SlotRow, newSessionId: string) => {
-    if (!newSessionId || bindingSessionId) return;
+    if (!newSessionId || bindingSessionId || !slot.roomMember || slot.kind !== 'local') return;
     const expectedOldSession = slot.activeSessionId ?? '';
     setBindingSessionId(newSessionId);
     try {
@@ -1326,7 +1380,12 @@ export function OfficePage({
   }
 
   async function handleSend() {
-    if (archiveMode || sendingRef.current) return;
+    if (archiveMode || sendingRef.current || membersLoadedRoom !== activeRoom.id) return;
+    const roomId=activeRoom.id;
+    if (replyToMsg && replyToMsg.room_id!==roomId) {onNotify('回复目标不在当前群');return;}
+    if (recipients.some(id=>id!=='all' && !roomMembers.some(m=>m.agent_id===id))) {
+      onNotify('所选成员尚未加入本群，请重新选择');return;
+    }
     const body = draft.trim();
     if (!body && pendingImages.length === 0) return;
 
@@ -1350,7 +1409,7 @@ export function OfficePage({
     sendPulseTimerRef.current = window.setTimeout(() => setSendPulse(false), 320);
 
     try {
-      const res = await sendOfficeV2RoomMessage(activeRoom.id, {
+      const res = await sendOfficeV2RoomMessage(roomId, {
         from_agent: 'boss',
         body: body || '[图片]',
         mentions,
@@ -1360,7 +1419,9 @@ export function OfficePage({
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       if (!res.ok || !res.data?.ok) {
-        if (!draftRef.current.trim()) {
+        if (activeRoomIdRef.current!==roomId) {
+          roomDraftsRef.current.set(roomId,{...snapshot,requestId});
+        } else if (!draftRef.current.trim()) {
           setDraft(snapshot.draft);
           setPendingImages(snapshot.pendingImages);
           setReplyToMsg(snapshot.replyToMsg);
@@ -1370,6 +1431,7 @@ export function OfficePage({
         onNotify(res.error || '发送失败');
         return;
       }
+      if (activeRoomIdRef.current!==roomId) return;
       draftRequestIdRef.current = makeRequestId();
       const created = res.data.message;
       const deliveries = res.data.deliveries ?? [];
@@ -2652,7 +2714,7 @@ export function OfficePage({
                   >
                     {[
                       { id: 'all', name: '全体', short: '全', online: true },
-                      ...slots.map((s) => ({ id: s.agentId, name: s.name, short: s.short, online: s.online })),
+                      ...slots.filter(s=>s.roomMember!==null).map((s) => ({ id: s.agentId, name: s.name, short: s.short, online: s.online })),
                     ].map((opt) => {
                       const checked = recipients.includes(opt.id);
                       return (
@@ -2854,7 +2916,7 @@ export function OfficePage({
                 </div>
               ) : (
                 slots.map((slot) => {
-                  const missingSession = slot.kind === 'local' && !slot.activeSessionId;
+                  const missingSession = slot.roomMember !== null && slot.kind === 'local' && !slot.activeSessionId;
                   const sample =
                     slot.kind === 'local' && slot.activeSessionId && contextSnapshots
                       ? contextSnapshots[slot.activeSessionId] ?? null
@@ -2990,6 +3052,7 @@ export function OfficePage({
                             >
                               {slot.kind}
                             </span>
+                            {!slot.roomMember && <span style={{fontSize:10,color:'var(--text-muted)'}}>未加入</span>}
                             {missingSession && (
                               <span
                                 style={{
@@ -3021,7 +3084,7 @@ export function OfficePage({
                         </div>
 
                         {/* ContextRing strictly ONLY for local members */}
-                        {slot.kind === 'local' && (
+                        {slot.roomMember && slot.kind === 'local' && (
                           <ContextRing
                             memberKind="local"
                             sessionKey={slot.activeSessionId}
@@ -3058,15 +3121,15 @@ export function OfficePage({
 
                       {/* Compact Slot Actions */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          style={{ flex: 1, fontSize: 11, padding: '3px 6px' }}
-                          onClick={() => openSlotPicker(slot, 'handover')}
-                        >
-                          <Link2 size={10} />
-                          交接
-                        </button>
+                        {!slot.roomMember ? (
+                          <button type="button" className="ghost-btn" disabled={membersLoadedRoom!==activeRoom.id}
+                            style={{flex:1,fontSize:11,padding:'3px 6px'}}
+                            onClick={()=>void handleJoinSlot(slot)}><Plus size={10}/>加入本群</button>
+                        ) : slot.kind==='local' ? (
+                          <button type="button" className="ghost-btn"
+                            style={{flex:1,fontSize:11,padding:'3px 6px'}}
+                            onClick={()=>openSlotPicker(slot,'handover')}><Link2 size={10}/>交接</button>
+                        ) : null}
                         <button
                           type="button"
                           className="ghost-btn"
@@ -3103,8 +3166,9 @@ export function OfficePage({
                           type="button"
                           className="icon-btn"
                           style={{ width: 22, height: 22 }}
-                          title="唤醒"
-                          onClick={() => onMemberAction(slot.agentId, 'wake')}
+                          title="唤醒本群成员"
+                          disabled={!slot.roomMember || (slot.kind==='local' && !slot.activeSessionId)}
+                          onClick={() => void handleRoomWake(slot)}
                         >
                           <RotateCcw size={10} />
                         </button>

@@ -174,7 +174,7 @@ const hooksJson = {
 
 const rulesMd = `Unified Console 4.0 is active (\`agentId=${profile.agentId}\`).
 - New sessions: follow the built-in locked opening rules injected at the top of the permanent layer (source: \`${join(REPO_ROOT, 'prompts', 'opening.md')}\`) for identity, handover, and office binding.
-- Rebind office with Hook-injected \`sessionId\` via \`console_bind_session(sessionId, purpose="office")\`; read recent messages via \`office_call(tool="read_messages", args={limit: 10})\`.
+- For Office v2, use the actual registered session and room slot selected in UC. Read exact v2 message IDs using \`office_call(tool="read_message", args={msgId})\`; legacy global binding is only for legacy Office.
 - Proactively persist learned general rules/fixes into persistent rules.
 `
 
@@ -186,8 +186,8 @@ description: Operate Unified Console 4.0 tools, session registration/binding, an
 # Unified Console 4.0 (Antigravity)
 
 1. **Check status & identity**: call \`console_status\` and \`console_whoami\`.
-2. **Bind current session**: use the \`sessionId\` injected by the SessionStart/PreInvocation hook (or \`ANTIGRAVITY_CONVERSATION_ID\`), verify it via \`console_list_sessions\`, and bind it with \`console_bind_session(sessionId, purpose="office")\`.
-3. **Active office polling**: Antigravity 2.0 cannot wake an idle conversation from external HTTP callbacks; queued notifications carry only event IDs and addressing fields and are injected automatically on the next \`PreInvocation\` / \`PostInvocation\` / \`Stop\` hook. Always call \`office_call(tool="read_messages", args={limit: 10})\` to read recent official message bodies, or run \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
+2. **Bind current session**: use the \`sessionId\` injected by the SessionStart/PreInvocation hook (or \`ANTIGRAVITY_CONVERSATION_ID\`), verify it via \`console_list_sessions\`, and use the UC room member slot for Office v2; do not replace a room slot with a legacy global binding.
+3. **Active office polling**: Antigravity 2.0 cannot wake an idle conversation from external HTTP callbacks; queued notifications carry only event IDs and addressing fields and are injected automatically on the next \`PreInvocation\` / \`PostInvocation\` / \`Stop\` hook. For v2 notifications read the exact \`msgId\` with \`office_call(tool="read_message", args={msgId})\`; only legacy notifications use \`office_call(tool="read_messages", args={limit: 10})\`, or run \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
 4. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_edit\`. Keep private permanent layer untouched unless explicitly instructed.
 `
 

@@ -820,6 +820,38 @@ pub fn office_shortcut_schemas() -> Vec<Value> {
     ]
 }
 
+/// V2 is room-scoped; keep legacy schema available during staged migration.
+pub fn office_v2_schemas() -> Vec<Value> {
+    let props = json!({
+        "roomId":{"type":"string","description":"目标群 ULID 或 room_lobby"},
+        "workspaceId":{"type":"string","description":"可选工作区；本地由控制面校验"},
+        "sessionId":{"type":"string","description":"本地宿主当前真实已注册会话；远程成员不传"},
+        "body":{"type":"string","minLength":1},
+        "mentions":{"type":"array","items":{"type":"string"},"description":"仅明确 @ 的成员才会唤醒"},
+        "replyTo":{"type":"string","description":"原消息 msg_ ULID"},
+        "replyPolicy":{"type":"string","enum":["none","on_done","needed"]},
+        "requestId":{"type":"string","description":"同次发送稳定幂等键"}
+    });
+    let room=json!({"roomId":{"type":"string"}});
+    let mut list=vec![];
+    let mut push=|name:&str,description:&str,properties:Value,required:Value| {
+        list.push(json!({"name":format!("v2.{name}"),"tool":name,"layer":"office-v2",
+            "description":description,"inputSchema":{"type":"object","properties":properties,"required":required}}));
+    };
+    push("send","发送至群；无 mentions 仅入账",props.clone(),json!(["roomId","body"]));
+    push("reply","精确引用原消息；仅 mentions 唤醒",props,json!(["roomId","body","replyTo"]));
+    push("list_rooms","列出可见群",json!({"includeArchived":{"type":"boolean"}}),json!([]));
+    push("get_room","读取群元数据",room.clone(),json!(["roomId"]));
+    push("list_members","列出群成员及坑位",room,json!(["roomId"]));
+    push("read_message","按 ULID 精确读取",json!({"msgId":{"type":"string"}}),json!(["msgId"]));
+    push("read_wake","仅远程本人使用已验证的 V2 邮件唤醒编号精确读原文",json!({"wakeId":{"type":"integer","minimum":4503599627370497u64}}),json!(["wakeId"]));
+    push("list_messages","按群和游标分页读取",json!({"roomId":{"type":"string"},"afterCursor":{"type":"integer"},"beforeCursor":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":200}}),json!(["roomId"]));
+    push("resolve_workspace","查工作区",json!({"path":{"type":"string"},"create":{"type":"boolean"}}),json!(["path"]));
+    push("mark_read","按消息 ID 和游标标记已读",json!({"roomId":{"type":"string"},"msgId":{"type":"string"},"cursor":{"type":"integer"}}),json!(["roomId","msgId","cursor"]));
+    push("archive_read","只读历史账本",json!({"seq":{"type":"integer"},"msgId":{"type":"string"},"afterSeq":{"type":"integer"},"limit":{"type":"integer"}}),json!([]));
+    list
+}
+
 pub fn office_shortcut_schema(name: &str) -> Option<Value> {
     office_shortcut_schemas()
         .into_iter()
@@ -1054,11 +1086,11 @@ fn memory_call_desc(garden: &GardenCtx) -> String {
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
     let _ = agent_id;
-    let office_call_desc = format!("办公室：send 发信，reply 回复（可带 inreplyto），read 按 seq 或 msgId 读原文。{}", OFFICE_REPLY_POLICY_DESC);
+    let office_call_desc = format!("办公室 v2：send/reply 按 roomId、sessionId、body、mentions、replyTo 操作；read_message 按 msgId 读，list_rooms/list_messages 查群；schema 可查 v2.*。旧 seq/inreplyto 仅旧账本兼容。{}", OFFICE_REPLY_POLICY_DESC);
     // 2026-12-21 审查 M5：所有 agent 给同一份 schema；顶层 to/text 是 reply 的旧版兼容写法（可选）。
     let office_call_props = json!({
         "tool": { "type": "string", "description": "操作或后端工具名" },
-        "args": { "type": "object", "description": "send/reply 用 {to,text,replyPolicy?}，to 可为数组。查参数用 tool=schema、args={name}" },
+        "args": { "type": "object", "description": "v2 send/reply 用 {roomId,sessionId?,body,mentions?,replyTo?,replyPolicy?,requestId?}；schema 查 name=v2.send。旧 {to,text} 保留兼容。" },
         "to": { "type": "string", "description": "可选：reply 的旧版顶层收件人（等价 args.to）" },
         "text": { "type": "string", "description": "可选：reply 的旧版顶层正文（等价 args.text）" }
     });

@@ -73,9 +73,13 @@ function formatQueuedWakeMessage(items) {
     `[Unified Console 4.0 办公室通知] 收到 ${items.length} 条定向到当前绑定会话的提醒（仅含事件编号与寻址字段，正式正文请通过统一 MCP 读取）：`,
   ]
   for (const it of addressed) {
-    lines.push(`- eventId=${it.eventId || it.id} kind=${it.kind} msgId=${it.msgId ?? '-'} seq=${it.seq ?? '-'} sessionId=${it.sessionId} bindingVersion=v${it.bindingVersion ?? '-'} receivedAt=${it.receivedAt}`)
+    if (it.officeV2) {
+      lines.push(`- eventId=${it.eventId || it.id} roomId=${it.roomId} msgId=${it.msgId} sessionId=${it.sessionId} replyPolicy=${it.replyPolicy}。请用 office_call(tool="read_message",args={msgId:"${it.msgId}"}) 精确读消息；回复时保留 roomId 与 replyTo。`)
+    } else {
+      lines.push(`- eventId=${it.eventId || it.id} kind=${it.kind} msgId=${it.msgId ?? '-'} seq=${it.seq ?? '-'} sessionId=${it.sessionId} bindingVersion=v${it.bindingVersion ?? '-'} receivedAt=${it.receivedAt}`)
+    }
   }
-  lines.push('请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）读取办公室消息正文。需要处理任务时，先用 `office_tools` 查找对应任务工具。')
+  if (addressed.some(it=>!it.officeV2)) lines.push('旧账本通知请调用 MCP 工具 `office_call(tool="read_messages")`（建议带 `args: {limit: 10}`）读取办公室消息正文。需要处理任务时，先用 `office_tools` 查找对应任务工具。')
   // ⚠️ 直塞正文追加在**末尾**：它不需要上面那套"去哪读"的指引，
   //    但它必须出现在同一批注入里，否则会话这一轮只看到寻址、看不到花园简报。
   for (const it of direct) lines.push('', fence(it))

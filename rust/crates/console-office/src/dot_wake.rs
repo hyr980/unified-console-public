@@ -25,6 +25,23 @@ use std::time::Duration;
 pub const DOT_ID: &str = "dot";
 pub const MAX_SENT_HISTORY: usize = 500;
 pub const DEFAULT_SUBJECT_PREFIX_DOT: &str = "[Dot Office Wake]";
+// Separate v2 email wake references from legacy board.seq and keep integers JS-safe.
+// This is transport-only, never a room cursor or public message ID.
+pub const V2_WAKE_BASE: u64 = 1 << 52;
+pub fn v2_wake_seq(cursor: u64) -> Option<u64> {
+    (cursor > 0 && cursor < V2_WAKE_BASE).then(|| V2_WAKE_BASE + cursor)
+}
+pub fn v2_wake_cursor(seq: u64) -> Option<u64> {
+    seq.checked_sub(V2_WAKE_BASE).filter(|&c| c > 0 && c < V2_WAKE_BASE)
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct V2WakeRef {
+    pub room_id: String,
+    pub delivery_id: String,
+    pub text: String,
+}
+
 
 /// One wake target from `dot-wake-config.json`'s optional `targets` array.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +154,8 @@ pub struct DotWakeItem {
     pub target: String,
     #[serde(default)]
     pub msg_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<V2WakeRef>,
     #[serde(default)]
     pub source: String,
     pub kind: String,
@@ -349,15 +368,41 @@ impl DotWakeQueue {
     /// target queued; otherwise the skip reason (kept backward-compatible for callers that only
     /// log/inspect it).
     pub fn enqueue(&self, msg: &Value) -> Value {
+        if msg.get("seq").and_then(Value::as_u64).unwrap_or(0) >= V2_WAKE_BASE {
+            return json!({"queued":false,"reason":"legacy-wake-id-out-of-range"});
+        }
+        self.enqueue_inner(msg, None)
+    }
+
+    pub(crate) fn enqueue_v2(&self, msg: &Value, wake: V2WakeRef) -> Value {
+        let seq = msg.get("seq").and_then(Value::as_u64).unwrap_or(0);
+        let msg_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+        if v2_wake_cursor(seq).is_none()
+            || !crate::ulid::is_valid_prefixed_ulid("msg", msg_id)
+            || !crate::ulid::is_valid_prefixed_ulid("room", &wake.room_id)
+            || wake.delivery_id.trim().is_empty()
+            || wake.text.is_empty() || wake.text.len() > 1600
+        {
+            return json!({"queued":false,"reason":"invalid-v2-wake-ref"});
+        }
+        self.enqueue_inner(msg, Some(wake))
+    }
+
+    fn enqueue_inner(&self, msg: &Value, v2: Option<V2WakeRef>) -> Value {
         let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
         let enabled = self.load_enabled(&cfg);
-        if !enabled {
+        let bridge_only = v2.is_some() && console_shared::gemini_bridge::bridge_mode(&self.bridge_root)
+            && msg.get("to").and_then(Value::as_array).is_some_and(|arr| arr.iter().any(|t|t.as_str()==Some("gemini")));
+        if !enabled && !bridge_only {
             return json!({ "queued": false, "reason": "disabled" });
         }
         if !self.queue_readable {
             return json!({ "queued": false, "reason": "queue-read-failed" });
         }
-        let targets = self.load_targets(&cfg);
+        let mut targets = if enabled { self.load_targets(&cfg) } else { Vec::new() };
+        if bridge_only && !targets.iter().any(|(t,_)|t.id=="gemini") {
+            targets.push((WakeTarget{id:"gemini".into(),to:String::new(),subject_prefix:default_subject_prefix("gemini")},None));
+        }
         if targets.is_empty() {
             return json!({ "queued": false, "reason": "no-targets-configured" });
         }
@@ -376,7 +421,15 @@ impl DotWakeQueue {
                 }
             };
             saw_wake = true;
-            if g.iter().any(|i| i.seq == seq && i.target_id() == t.id) {
+            if let Some(existing) = g.iter().find(|i| i.seq == seq && i.target_id() == t.id) {
+                if let Some(ref expected) = v2 {
+                    if existing.msg_id != msg.get("id").and_then(Value::as_str).unwrap_or("")
+                        || existing.v2.as_ref().map(|r| (&r.room_id, &r.delivery_id))
+                            != Some((&expected.room_id, &expected.delivery_id))
+                    {
+                        return json!({"queued":false,"reason":"v2-wake-id-conflict"});
+                    }
+                }
                 continue; // duplicate for this target
             }
             let entry = DotWakeItem {
@@ -387,6 +440,7 @@ impl DotWakeQueue {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                v2: v2.clone(),
                 source: msg
                     .get("source")
                     .and_then(|v| v.as_str())
@@ -435,12 +489,25 @@ impl DotWakeQueue {
         })
     }
 
+    pub(crate) fn v2_receipt(&self, target: &str, msg_id: &str, delivery_id: &str) -> Option<DotWakeItem> {
+        self.items.lock().unwrap().iter().find(|item| {
+            item.target_id()==target && item.msg_id==msg_id
+                && item.v2.as_ref().is_some_and(|v| v.delivery_id==delivery_id)
+        }).cloned()
+    }
+
     fn next_due(&self, now: i64) -> Option<(String, u64)> {
+        self.next_due_allowed(now, true, true)
+    }
+
+    fn next_due_allowed(&self, now:i64, mail_enabled:bool, bridge_enabled:bool) -> Option<(String,u64)> {
         self.items
             .lock()
             .unwrap()
             .iter()
-            .find(|item| item.seq > 0 && item.status == "pending" && item.next_retry_at <= now)
+            .find(|item| item.seq > 0 && item.status == "pending" && item.next_retry_at <= now
+                && (mail_enabled || (item.v2.is_some() && item.target_id()=="gemini"
+                    && (bridge_enabled || item.last_error.starts_with("bridge-inflight:") || item.last_error=="mail-inflight"))))
             .map(|item| (item.target_id().to_string(), item.seq))
     }
 
@@ -534,27 +601,26 @@ impl DotWakeQueue {
                 }
                 let cfg = read_json_value(&queue.config_path).unwrap_or_else(|| json!({}));
                 let enabled = queue.load_enabled(&cfg);
-                if !enabled {
-                    senders.clear();
+                if !enabled { senders.clear(); }
+                let bridge_enabled=console_shared::gemini_bridge::bridge_mode(&queue.bridge_root);
+                let Some((target_id, seq)) = queue.next_due_allowed(Utc::now().timestamp_millis(), enabled, bridge_enabled) else {
+                    continue;
+                };
+                let item_snapshot=queue.items.lock().unwrap().iter()
+                    .find(|i|i.target_id()==target_id && i.seq==seq).cloned();
+                let is_v2=item_snapshot.as_ref().is_some_and(|i|i.v2.is_some());
+                if is_v2 && item_snapshot.as_ref().is_some_and(|i|i.last_error=="mail-inflight") {
+                    persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-inflight-unknown",0);
                     continue;
                 }
-                let Some((target_id, seq)) = queue.next_due(Utc::now().timestamp_millis()) else {
+                let targets = if enabled {queue.load_targets(&cfg)} else {Vec::new()};
+                let target=targets.into_iter().find(|(t, _)| t.id == target_id);
+                if target.is_none() && !(is_v2 && target_id=="gemini") {
+                    if !queue.record_attempt(&target_id,seq,Utc::now().timestamp_millis(),
+                        Err(format!("target-not-configured:{target_id}"))) {persist_pending=true;}
                     continue;
-                };
-                let targets = queue.load_targets(&cfg);
-                let Some((t, gmail_cfg)) = targets.into_iter().find(|(t, _)| t.id == target_id)
-                else {
-                    // Target no longer configured (config hot-edited). Back off so healthy targets are not starved.
-                    if !queue.record_attempt(
-                        &target_id,
-                        seq,
-                        Utc::now().timestamp_millis(),
-                        Err(format!("target-not-configured:{target_id}")),
-                    ) {
-                        persist_pending = true;
-                    }
-                    continue;
-                };
+                }
+                let (t,gmail_cfg)=target.unwrap_or_else(||(WakeTarget{id:target_id.clone(),to:String::new(),subject_prefix:default_subject_prefix(&target_id)},None));
                 // Gemini only: route the existing durable office wake item to the
                 // desktop bridge before considering the original sequence-only mail.
                 // An ambiguous submission is terminal rather than double-delivered.
@@ -576,15 +642,24 @@ impl DotWakeQueue {
                                 if !queue.record_bridge(&target_id,seq,"pending",&stamp,0) {
                                     persist_pending=true;continue;
                                 }
-                                let text=crate::wake::build_wake_text(
-                                    &json!({"source":item.source,"seq":seq}),
-                                    &format!("office-bridge-{seq}"));
+                                let (id,text)=if let Some(ref v2)=item.v2 {
+                                    (format!("office:{}:{}",v2.room_id,item.msg_id), v2.text.clone())
+                                } else {
+                                    (format!("office:{seq}"),crate::wake::build_wake_text(
+                                        &json!({"source":item.source,"seq":seq}),
+                                        &format!("office-bridge-{seq}")))
+                                };
                                 let outcome=tokio::task::spawn_blocking(move||
-                                    gb::request(&runtime,format!("office:{seq}"),"wake",text,Vec::new()))
+                                    gb::request(&runtime,id,"wake",text,Vec::new()))
                                     .await.unwrap_or(gb::Outcome::Uncertain);
                                 match outcome {
                                     gb::Outcome::Sent=>{
-                                        persist_pending=!queue.record_attempt(&target_id,seq,Utc::now().timestamp_millis(),Ok(()));continue;
+                                        if item.v2.is_some() {
+                                            persist_pending=!queue.record_bridge(&target_id,seq,"sent","bridge-sent",0);
+                                        } else {
+                                            persist_pending=!queue.record_attempt(&target_id,seq,Utc::now().timestamp_millis(),Ok(()));
+                                        }
+                                        continue;
                                     },
                                     gb::Outcome::Pending=>{
                                         persist_pending=!queue.record_bridge(&target_id,seq,"pending",&stamp,2_000);continue;
@@ -609,6 +684,10 @@ impl DotWakeQueue {
 
                 let Some(gmail_cfg) = gmail_cfg else {
                     senders.remove(&target_id);
+                    if is_v2 && (!enabled || t.to.is_empty()) {
+                        persist_pending=!queue.record_bridge(&target_id,seq,"skipped","mail-fallback-disabled",0);
+                        continue;
+                    }
                     if !queue.record_attempt(
                         &target_id,
                         seq,
@@ -619,6 +698,17 @@ impl DotWakeQueue {
                     }
                     continue;
                 };
+                let v2_ref = queue.items.lock().unwrap().iter()
+                    .find(|i|i.target_id()==target_id && i.seq==seq)
+                    .filter(|i|i.v2.is_some()).map(|i|(i.msg_id.clone(),i.last_error.clone()));
+                if v2_ref.as_ref().is_some_and(|(_,error)|error=="mail-inflight") {
+                    persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-inflight-unknown",0);
+                    continue;
+                }
+                if v2_ref.is_some() && !queue.record_bridge(&target_id,seq,"pending","mail-inflight",0) {
+                    persist_pending=true;continue;
+                }
+                let msg_ref = v2_ref.as_ref().map(|(id,_)|id.as_str());
                 let subject_prefix = t.subject_prefix.clone();
                 let result = if senders
                     .get(&target_id)
@@ -627,12 +717,12 @@ impl DotWakeQueue {
                     senders
                         .get_mut(&target_id)
                         .unwrap()
-                        .send_for(seq, &subject_prefix, &target_id)
+                        .send_for_ref(seq, &subject_prefix, &target_id, msg_ref)
                         .await
                 } else {
                     match make_sender(gmail_cfg) {
                         Ok(mut next) => {
-                            let r = next.send_for(seq, &subject_prefix, &target_id).await;
+                            let r = next.send_for_ref(seq, &subject_prefix, &target_id, msg_ref).await;
                             senders.insert(target_id.clone(), next);
                             r
                         }
@@ -642,8 +732,12 @@ impl DotWakeQueue {
                         }
                     }
                 };
-                persist_pending =
-                    !queue.record_attempt(&target_id, seq, Utc::now().timestamp_millis(), result);
+                if v2_ref.is_some() && result.as_ref().err().is_some_and(|err|err=="gmail-network" || err.starts_with("gmail-http-5")) {
+                    persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-submit-unknown",0);
+                } else {
+                    persist_pending =
+                        !queue.record_attempt(&target_id, seq, Utc::now().timestamp_millis(), result);
+                }
             }
         })
     }
@@ -705,6 +799,29 @@ fn default_subject_prefix(target_id: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn v2_wake_namespace_does_not_collide_with_legacy_or_accept_mismatch() {
+        let dir=tempfile::tempdir().unwrap();
+        let queue=DotWakeQueue::new(dir.path().to_path_buf());
+        write_json_atomic(&queue.config_path,&json!({"enabled":true})).unwrap();
+        let id=crate::ulid::new_msg_id();
+        let room=crate::ulid::new_room_id();
+        let seq=v2_wake_seq(1).unwrap();
+        assert_eq!(v2_wake_cursor(seq),Some(1));
+        assert!(v2_wake_cursor(1).is_none());
+        assert!(v2_wake_seq(V2_WAKE_BASE).is_none());
+        let old=json!({"seq":1,"id":"legacy","source":"fish","type":"chat.message","to":["dot"]});
+        assert_eq!(queue.enqueue(&old)["queued"],true);
+        let new=json!({"seq":seq,"id":id,"source":"fish","type":"chat.message","to":["dot"]});
+        let r=V2WakeRef{room_id:room,delivery_id:"delivery-1".into(),text:"fixture reference".into()};
+        assert_eq!(queue.enqueue(&new)["queued"],false);
+        assert_eq!(queue.enqueue_v2(&new,r.clone())["queued"],true);
+        assert_eq!(queue.enqueue_v2(&new,r.clone())["duplicate"],true);
+        let mismatch=V2WakeRef{delivery_id:"different".into(),..r};
+        assert_eq!(queue.enqueue_v2(&new,mismatch)["reason"],"v2-wake-id-conflict");
+        assert_eq!(queue.items.lock().unwrap().len(),2);
+    }
 
     #[test]
     fn retry_and_sent_state_survive_reopening_queue() {

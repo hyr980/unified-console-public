@@ -109,6 +109,7 @@ pub const REMOTE_OFFICE_CALL_SUBTOOLS: &[&str] = &[
     "read",
     "schema",
     "read_message",
+    "read_wake",
     "read_messages",
     "list_messages",
     "list_rooms",

@@ -13,7 +13,7 @@ import http from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCallbackHandler } from '../host/antigravity/lib/core.mjs'
+import { createCallbackHandler, claimQueuedWakesForSession, confirmHookDelivery } from '../host/antigravity/lib/core.mjs'
 import { statePaths } from '../host/antigravity/lib/config.mjs'
 import { readJson, defaultWakeState } from '../host/antigravity/lib/state.mjs'
 
@@ -56,7 +56,15 @@ writeFileSync(
 )
 
 // 假控制面（故意不给 office 绑定，验证 v2 直通不依赖单绑；同时给 garden 一个绑定验证旧路不变）
+let handoverB=false
 const fakeConsole = http.createServer((req, res) => {
+  if (req.url?.startsWith('/api/v2/rooms/')) {
+    assert.equal(req.headers['x-console-internal'],'tok-test-1234')
+    const session=req.url.includes('AAAAAAAA')?'sess-room-a':req.url.includes('BBBBBBBB')?(handoverB?'sess-other-after-handover':'sess-room-b'):'sess-does-not-exist'
+    res.writeHead(200,{'content-type':'application/json'})
+    res.end(JSON.stringify({ok:true,members:[{agent_id:'antigravity',kind:'local',active_session_id:session,wake_mode:'auto',handover_in_progress:false}]}))
+    return
+  }
   if (req.url?.startsWith('/bindings')) {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({
@@ -77,6 +85,8 @@ const cfg = {
   agentId: 'antigravity',
   consoleUrl: `http://127.0.0.1:${consolePort}`,
   internalToken: 'tok-test-1234',
+  officeUrl: `http://127.0.0.1:${consolePort}`,
+  emitLeaseMs:10000,
   stateDir,
   daemonDir,
   lsExe: join(root, 'nonexistent-ls.exe'),
@@ -122,6 +132,7 @@ try {
     sessionId: 'sess-room-a',
     msgId: 'msg_01TESTMSGAAAAAAAAAAAAAAA',
     eventId: 'ev-shared-1',
+    deliveryId:'dlv-a-fixture',
     replyPolicy: 'on_done',
   })
   assert.equal(rA.data.accepted, true)
@@ -135,6 +146,7 @@ try {
     sessionId: 'sess-room-b',
     msgId: 'msg_01TESTMSGAAAAAAAAAAAAAAA',
     eventId: 'ev-shared-1',
+    deliveryId:'dlv-b-fixture',
     replyPolicy: 'none',
   })
   assert.equal(rB.data.accepted, true)
@@ -190,7 +202,20 @@ try {
   assert.equal(garden.data.accepted, true)
   assert.equal(garden.data.sessionId, 'sess-garden-only')
 
-  console.log('test-antigravity-office-v2: ALL 6 CASES PASS')
+  // 7. V2 hook claim bypasses legacy office binding only after authoritative room slot verification.
+  const claimed=await claimQueuedWakesForSession(cfg,'sess-room-a',{hookEvent:'PreInvocation',lastUserInput:'fixture',invocationNum:1,initialNumSteps:0})
+  assert.equal(claimed.length,1)
+  assert.equal(claimed[0].deliveryId,'dlv-a-fixture')
+  handoverB=true
+  const stale=await claimQueuedWakesForSession(cfg,'sess-room-b',{hookEvent:'PreInvocation'})
+  assert.equal(stale.length,0)
+  const receipt=await fetch(`http://127.0.0.1:${cbPort}/console/wake/receipt?deliveryId=dlv-a-fixture`,{headers:{'x-console-internal':cfg.internalToken}}).then(r=>r.json())
+  assert.equal(receipt.found,true)
+  assert.equal(receipt.deliveryStatus,'accepted')
+  await confirmHookDelivery(cfg,'sess-room-a',{hookEvent:'PostInvocation',lastUserInput:'fixture',invocationNum:1,initialNumSteps:0})
+  const unresolved=await fetch(`http://127.0.0.1:${cbPort}/console/wake/receipt?deliveryId=dlv-a-fixture`,{headers:{'x-console-internal':cfg.internalToken}}).then(r=>r.json())
+  assert.equal(unresolved.deliveryStatus,'unknown')
+  console.log('test-antigravity-office-v2: ALL 7 CASES PASS')
 } finally {
   server.close()
   fakeHub.close()
