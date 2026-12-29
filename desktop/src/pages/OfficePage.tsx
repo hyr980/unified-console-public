@@ -660,6 +660,7 @@ export function OfficePage({
   const [bindError, setBindError] = useState('');
   const [bindSearch, setBindSearch] = useState('');
   const [bindExpanded, setBindExpanded] = useState<Record<string, boolean>>({});
+  const [otherWsOpen, setOtherWsOpen] = useState(false);
   const [bindingSessionId, setBindingSessionId] = useState<string | null>(null);
   // Garden <-> Media sync ONLY (office sync completely removed)
   const [gardenMediaSync, setGardenMediaSync] = useState(true);
@@ -1123,6 +1124,7 @@ export function OfficePage({
     setBindError('');
     setBindSearch('');
     setBindExpanded({});
+    setOtherWsOpen(false);
     setBindingSessionId(null);
     setBindLoading(false);
   };
@@ -1160,8 +1162,9 @@ export function OfficePage({
       setBindSource(res.source || '');
       const initExpanded: Record<string, boolean> = {};
       res.workspaces.forEach((ws, idx) => {
+        const wsKey = ws.path || ws.name;
         const hasBound = Boolean(currentSessionId && ws.sessions.some((s) => s.sessionId === currentSessionId));
-        if (idx === 0 || hasBound) initExpanded[ws.path] = true;
+        if (idx === 0 || hasBound) initExpanded[wsKey] = true;
       });
       setBindExpanded(initExpanded);
     } catch {
@@ -1191,6 +1194,7 @@ export function OfficePage({
     setPickerSlot(slot);
     setPickerMode(mode);
     setBindSearch('');
+    setOtherWsOpen(false);
     setExtPurpose('garden');
     void loadMemberWorkspaces(slot.agentId, slot.activeSessionId);
     if (mode === 'ext_sync') {
@@ -1198,25 +1202,56 @@ export function OfficePage({
     }
   };
 
-  const filteredBindWorkspaces = useMemo(() => {
+  const { filteredBindWorkspaces, otherBindWorkspaces } = useMemo(() => {
     const q = bindSearch.trim().toLowerCase();
     const workspace = workspaceById.get(activeRoom.workspace_id);
     const restrict = pickerMode === 'handover' && !isLobbyRoom(activeRoom);
-    const groups = restrict && workspace
-      ? bindWorkspaces.filter(ws => !ws.path.trim() || workspacePathKey(ws.path) === workspacePathKey(workspace.path))
-      : bindWorkspaces;
-    if (!q) return groups;
-    return groups
-      .map((ws) => {
-        const wsMatch = ws.name.toLowerCase().includes(q) || ws.path.toLowerCase().includes(q);
-        const sessions = wsMatch
-          ? ws.sessions
-          : ws.sessions.filter(
-              (s) => s.title.toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q),
-            );
-        return { ...ws, sessions };
-      })
-      .filter((ws) => ws.sessions.length > 0);
+
+    const filterBySearch = (list: AgentWorkspaceGroup[]) => {
+      if (!q) return list;
+      return list
+        .map((ws) => {
+          const wsMatch = ws.name.toLowerCase().includes(q) || ws.path.toLowerCase().includes(q);
+          const sessions = wsMatch
+            ? ws.sessions
+            : ws.sessions.filter(
+                (s) => s.title.toLowerCase().includes(q) || s.sessionId.toLowerCase().includes(q),
+              );
+          return { ...ws, sessions, _wsMatch: wsMatch };
+        })
+        .filter((ws) => ws._wsMatch || ws.sessions.length > 0)
+        .map(({ _wsMatch: _, ...rest }) => rest);
+    };
+
+    if (restrict && workspace) {
+      const targetKey = workspacePathKey(workspace.path);
+      const matched = bindWorkspaces.filter(
+        (ws) => !ws.path.trim() || workspacePathKey(ws.path) === targetKey,
+      );
+      const others = bindWorkspaces.filter(
+        (ws) => ws.path.trim() && workspacePathKey(ws.path) !== targetKey,
+      );
+      const primary =
+        matched.length > 0
+          ? matched
+          : [
+              {
+                path: workspace.path,
+                name: normalizeRoomName(activeRoom.name) || workspace.name,
+                updatedAt: 0,
+                sessions: [],
+              },
+            ];
+      return {
+        filteredBindWorkspaces: filterBySearch(primary),
+        otherBindWorkspaces: filterBySearch(others),
+      };
+    }
+
+    return {
+      filteredBindWorkspaces: filterBySearch(bindWorkspaces),
+      otherBindWorkspaces: [] as AgentWorkspaceGroup[],
+    };
   }, [activeRoom, workspaceById, pickerMode, bindSearch, bindWorkspaces]);
 
   // ── Room / Workspace Actions ──────────────────────────────────────────────
@@ -3396,13 +3431,15 @@ export function OfficePage({
                 </div>
               )}
               {filteredBindWorkspaces.map((ws) => {
-                const isOpen = bindSearch.trim().length > 0 || (bindExpanded[ws.path] ?? filteredBindWorkspaces.length === 1);
+                const wsKey = ws.path || ws.name;
+                const isOpen = bindSearch.trim().length > 0 || (bindExpanded[wsKey] ?? filteredBindWorkspaces.length === 1);
                 return (
-                  <div key={ws.path} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div key={wsKey} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
                     <button
                       type="button"
                       className="composer-chip"
-                      onClick={() => setBindExpanded((prev) => ({ ...prev, [ws.path]: !isOpen }))}
+                      title={ws.path || ws.name}
+                      onClick={() => setBindExpanded((prev) => ({ ...prev, [wsKey]: !isOpen }))}
                       style={{
                         width: '100%',
                         display: 'flex',
@@ -3428,7 +3465,11 @@ export function OfficePage({
                     <div className="accordion-grid" data-open={isOpen}>
                       <div className="accordion-inner">
                         <div style={{ paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                          {ws.sessions.map((s) => {
+                          {ws.sessions.length === 0 ? (
+                            <div style={{ padding: '6px 9px', fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              暂无会话
+                            </div>
+                          ) : ws.sessions.map((s) => {
                             const activePurpose: NonOfficePurpose = gardenMediaSync ? 'garden' : extPurpose;
                             const isBound =
                               pickerMode === 'handover'
@@ -3502,6 +3543,114 @@ export function OfficePage({
                   </div>
                 );
               })}
+
+              {otherBindWorkspaces.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
+                  <div className="hairline" />
+                  <button
+                    type="button"
+                    className="composer-chip"
+                    onClick={() => setOtherWsOpen((v) => !v)}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      padding: '5px 9px',
+                      borderRadius: 'var(--radius-control)',
+                      color: 'var(--text-muted)',
+                      fontSize: 11.5,
+                      textAlign: 'left',
+                    }}
+                  >
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      {otherWsOpen || bindSearch.trim().length > 0 ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>其他工作区</span>
+                    </span>
+                    <span className="mono" style={{ fontSize: 10 }}>{otherBindWorkspaces.length}</span>
+                  </button>
+                  <div className="accordion-grid" data-open={otherWsOpen || bindSearch.trim().length > 0}>
+                    <div className="accordion-inner">
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                        {otherBindWorkspaces.map((ws) => {
+                          const wsKey = `other:${ws.path || ws.name}`;
+                          const isOpen = bindSearch.trim().length > 0 || Boolean(bindExpanded[wsKey]);
+                          return (
+                            <div key={wsKey} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <button
+                                type="button"
+                                className="composer-chip"
+                                title={ws.path || ws.name}
+                                onClick={() => setBindExpanded((prev) => ({ ...prev, [wsKey]: !isOpen }))}
+                                style={{
+                                  width: '100%',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 8,
+                                  padding: '5px 9px',
+                                  borderRadius: 'var(--radius-control)',
+                                  color: 'var(--text-secondary)',
+                                  textAlign: 'left',
+                                }}
+                              >
+                                <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                                  <Folder size={12} color="var(--text-muted)" />
+                                  <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {ws.name}
+                                  </span>
+                                </span>
+                                <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
+                                  {ws.sessions.length}
+                                </span>
+                              </button>
+                              <div className="accordion-grid" data-open={isOpen}>
+                                <div className="accordion-inner">
+                                  <div style={{ paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                                    {ws.sessions.length === 0 ? (
+                                      <div style={{ padding: '5px 9px', fontSize: 11, color: 'var(--text-muted)' }}>
+                                        暂无会话
+                                      </div>
+                                    ) : ws.sessions.map((s) => (
+                                      <button
+                                        type="button"
+                                        key={s.sessionId}
+                                        disabled
+                                        title={`路径与当前群聊不一致：${ws.path}`}
+                                        style={{
+                                          width: '100%',
+                                          display: 'flex',
+                                          alignItems: 'center',
+                                          justifyContent: 'space-between',
+                                          gap: 8,
+                                          padding: '5px 9px',
+                                          borderRadius: 'var(--radius-control)',
+                                          opacity: 0.5,
+                                          cursor: 'not-allowed',
+                                          textAlign: 'left',
+                                        }}
+                                      >
+                                        <span style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                          {s.title || s.sessionId}
+                                        </span>
+                                        <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)', flexShrink: 0 }}>
+                                          {formatSessionTime(s.updatedAt || s.createdAt)}
+                                        </span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

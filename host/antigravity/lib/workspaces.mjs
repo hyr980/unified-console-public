@@ -67,22 +67,7 @@ export function collectAntigravityWorkspaces() {
     `).all()
 
     const byWs = new Map()
-    for (const r of rows) {
-      const sid = String(r.conversation_id || '').trim()
-      if (!sid || archivedIds.has(sid)) continue
-      let wsPath = ''
-      try {
-        const uris = JSON.parse(String(r.workspace_uris || '[]'))
-        if (Array.isArray(uris) && uris.length > 0) {
-          wsPath = decodeWorkspaceUri(uris[0])
-        }
-      } catch { /* ignore */ }
-      if (!wsPath) wsPath = '未分组工作区'
-
-      const updatedAt = parseTimestampMs(r.last_modified_time) || parseTimestampMs(r.last_user_input_time)
-      const createdAt = parseTimestampMs(r.last_user_input_time) || updatedAt
-      const title = String(r.title || '').trim() || sid
-
+    const ensureGroup = (wsPath, updatedAt = 0) => {
       const key = wsPath.toLowerCase()
       let group = byWs.get(key)
       if (!group) {
@@ -94,13 +79,42 @@ export function collectAntigravityWorkspaces() {
         }
         byWs.set(key, group)
       }
+      if (updatedAt > group.updatedAt) group.updatedAt = updatedAt
+      return group
+    }
+
+    for (const r of rows) {
+      const sid = String(r.conversation_id || '').trim()
+      if (!sid) continue
+      let wsPath = ''
+      try {
+        const uris = JSON.parse(String(r.workspace_uris || '[]'))
+        if (Array.isArray(uris) && uris.length > 0) {
+          wsPath = decodeWorkspaceUri(uris[0])
+        }
+      } catch { /* ignore */ }
+      if (!wsPath) wsPath = '未分组工作区'
+
+      const updatedAt = parseTimestampMs(r.last_modified_time) || parseTimestampMs(r.last_user_input_time)
+      const createdAt = parseTimestampMs(r.last_user_input_time) || updatedAt
+
+      // 已归档会话不列入会话列表，但若其工作区目录仍存在（且非内部临时 worktree），保留 0 会话工作区供界面展示
+      if (archivedIds.has(sid)) {
+        const isInternalWorktree = wsPath.replace(/\\/g, '/').toLowerCase().includes('/.gemini/antigravity/worktrees/')
+        if (wsPath !== '未分组工作区' && !isInternalWorktree && fs.existsSync(wsPath)) {
+          ensureGroup(wsPath, 0)
+        }
+        continue
+      }
+
+      const title = String(r.title || '').trim() || sid
+      const group = ensureGroup(wsPath, updatedAt)
       group.sessions.push({
         sessionId: sid,
         title,
         createdAt,
         updatedAt,
       })
-      if (updatedAt > group.updatedAt) group.updatedAt = updatedAt
     }
 
     const workspaces = [...byWs.values()]
