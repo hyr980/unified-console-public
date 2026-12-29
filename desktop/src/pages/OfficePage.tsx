@@ -1304,10 +1304,21 @@ export function OfficePage({
 
   // ── Session Handover CAS Actions ──────────────────────────────────────────
   const handleHandoverSelect = async (slot: SlotRow, newSessionId: string) => {
-    if (!newSessionId || bindingSessionId || !slot.roomMember || slot.kind !== 'local') return;
+    if (!newSessionId || bindingSessionId || slot.kind !== 'local') return;
     const expectedOldSession = slot.activeSessionId ?? '';
     setBindingSessionId(newSessionId);
     try {
+      if (!slot.roomMember) {
+        const joinRes = await upsertOfficeV2RoomMember(activeRoom.id, {
+          agent_id: slot.agentId,
+          kind: slot.kind,
+          wake_mode: 'auto',
+        });
+        if (!joinRes.ok || !joinRes.data?.ok) {
+          onNotify(joinRes.error || '无法加入当前群聊');
+          return;
+        }
+      }
       const beginRes = await officeV2RoomHandover(activeRoom.id, {
         action: 'begin',
         agent_id: slot.agentId,
@@ -2648,7 +2659,7 @@ export function OfficePage({
                                 onClick={() =>
                                   openSlotPicker(
                                     slot,
-                                    slot.roomMember && slot.kind === 'local' ? 'handover' : 'ext_sync',
+                                    slot.kind === 'local' ? 'handover' : 'ext_sync',
                                   )
                                 }
                               >
@@ -3243,7 +3254,7 @@ export function OfficePage({
             <div className="hairline" />
 
             {/* Mode Switcher inside Binding Modal (Current Room Session vs Garden↔Media Sync) */}
-            {pickerPresence.value.kind === 'local' && pickerPresence.value.roomMember && (
+            {pickerPresence.value.kind === 'local' && (
               <div className="office-btn-grid-2">
                 <button
                   type="button"
