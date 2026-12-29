@@ -443,7 +443,11 @@ impl RemoteWakeAdapter for LiveRemoteWakeAdapter {
             "eventId": event_id,
         });
         let outcome = self.dot_wake.enqueue_v2(&synthetic_msg,crate::dot_wake::V2WakeRef{
-            room_id: room_id.to_string(),delivery_id:delivery_id.to_string(),text:wake_text.to_string()
+            room_id: room_id.to_string(),
+            delivery_id: delivery_id.to_string(),
+            text: wake_text.to_string(),
+            from_session: msg.from_session.clone(),
+            reply_policy: msg.reply_policy.as_str().to_string(),
         });
         if outcome.get("queued").and_then(Value::as_bool)==Some(true) {
             return RemoteDispatchOutcome::Queued("remote-queue:pending".into());

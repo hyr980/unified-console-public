@@ -592,7 +592,21 @@ export function OfficePage({
   // ── Office v2 Rooms & Workspaces ──────────────────────────────────────────
   const [workspaces, setWorkspaces] = useState<OfficeV2Workspace[]>([]);
   const [rooms, setRooms] = useState<OfficeV2Room[]>([]);
-  const [activeRoomId, setActiveRoomId] = useState<string>(LOBBY_FALLBACK.id);
+  const [activeRoomId, setActiveRoomId] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('uc.office.activeRoomId.v2')?.trim();
+      return saved || LOBBY_FALLBACK.id;
+    } catch {
+      return LOBBY_FALLBACK.id;
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('uc.office.activeRoomId.v2', activeRoomId);
+    } catch {
+      /* ignore storage failure */
+    }
+  }, [activeRoomId]);
   const [archiveMode, setArchiveMode] = useState(false);
   const [unreadByRoom, setUnreadByRoom] = useState<Record<string, number>>({});
   const [lastCursorByRoom, setLastCursorByRoom] = useState<Record<string, number>>({});
@@ -833,7 +847,9 @@ export function OfficePage({
       const list = roomRes.data.rooms ?? [];
       setRooms(list);
       const foundLobby = list.find((r) => !r.archived && isLobbyRoom(r));
-      if (foundLobby && activeRoomIdRef.current === LOBBY_FALLBACK.id) {
+      const curId = activeRoomIdRef.current;
+      const curExists = list.some((r) => !r.archived && r.id === curId);
+      if (foundLobby && (curId === LOBBY_FALLBACK.id || (list.length > 0 && !curExists))) {
         setActiveRoomId(foundLobby.id);
       }
     }

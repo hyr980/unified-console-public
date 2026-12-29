@@ -99,6 +99,22 @@ struct TokenResponse {
     expires_in: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct V2MailMeta {
+    pub msg_id: String,
+    pub room_id: String,
+    pub from_session: String,
+    pub reply_policy: String,
+}
+
+fn sanitize_header_token(raw: &str, max_len: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(max_len)
+        .collect()
+}
+
 impl GmailSender {
     pub(super) fn matches(&self, cfg: &GmailConfig) -> bool {
         &self.cfg == cfg
@@ -181,15 +197,35 @@ impl GmailSender {
         self.send_for_ref(seq, subject_prefix, target_id, None).await
     }
 
+    #[allow(dead_code)]
     pub(super) async fn send_for_ref(
         &mut self,
         seq: u64,
         subject_prefix: &str,
-        _target_id: &str,
+        target_id: &str,
         msg_id: Option<&str>,
     ) -> Result<(), String> {
-        if msg_id.is_some_and(|id| !crate::ulid::is_valid_prefixed_ulid("msg", id)) {
-            return Err("bad-v2-msg-id".into());
+        let meta = msg_id.map(|id| V2MailMeta {
+            msg_id: id.to_string(),
+            room_id: String::new(),
+            from_session: String::new(),
+            reply_policy: String::new(),
+        });
+        self.send_for_v2(seq, subject_prefix, target_id, meta.as_ref())
+            .await
+    }
+
+    pub(super) async fn send_for_v2(
+        &mut self,
+        seq: u64,
+        subject_prefix: &str,
+        _target_id: &str,
+        v2_meta: Option<&V2MailMeta>,
+    ) -> Result<(), String> {
+        if let Some(meta) = v2_meta {
+            if !crate::ulid::is_valid_prefixed_ulid("msg", &meta.msg_id) {
+                return Err("bad-v2-msg-id".into());
+            }
         }
         let from = if self.cfg.from.is_empty() {
             String::new()
@@ -205,8 +241,31 @@ impl GmailSender {
         } else {
             "Office wake signal"
         };
-        let body_line = match msg_id {
-            Some(id) => format!("{body_label} #{seq}. Office v2 message ID: {id}. Read using office_call(tool=read_message, args={{msgId: {id}}}).\r\n"),
+        let body_line = match v2_meta {
+            Some(meta) => {
+                let id = &meta.msg_id;
+                let room = sanitize_header_token(&meta.room_id, 64);
+                let from_sid = sanitize_header_token(&meta.from_session, 128);
+                let policy = match meta.reply_policy.trim() {
+                    "none" => "none",
+                    "on_done" => "on_done",
+                    "needed" => "needed",
+                    _ => "needed",
+                };
+                let mut extras = Vec::new();
+                if !room.is_empty() {
+                    extras.push(format!("roomId={room}"));
+                }
+                extras.push(format!(
+                    "fromSession={}",
+                    if from_sid.is_empty() { "-" } else { &from_sid }
+                ));
+                extras.push(format!("replyPolicy={policy}"));
+                format!(
+                    "{body_label} #{seq}. Office v2 message ID: {id}. {}. Read using office_call(tool=read_message, args={{msgId: {id}}}).\r\n",
+                    extras.join(" ")
+                )
+            }
             None => format!("{body_label} #{seq}. Read details from unified console office.\r\n"),
         };
         let raw = URL_SAFE_NO_PAD.encode(format!(

@@ -40,6 +40,10 @@ pub struct V2WakeRef {
     pub room_id: String,
     pub delivery_id: String,
     pub text: String,
+    #[serde(default)]
+    pub from_session: String,
+    #[serde(default)]
+    pub reply_policy: String,
 }
 
 
@@ -700,7 +704,19 @@ impl DotWakeQueue {
                 };
                 let v2_ref = queue.items.lock().unwrap().iter()
                     .find(|i|i.target_id()==target_id && i.seq==seq)
-                    .filter(|i|i.v2.is_some()).map(|i|(i.msg_id.clone(),i.last_error.clone()));
+                    .filter(|i|i.v2.is_some())
+                    .map(|i| {
+                        let v2 = i.v2.as_ref().unwrap();
+                        (
+                            gmail::V2MailMeta {
+                                msg_id: i.msg_id.clone(),
+                                room_id: v2.room_id.clone(),
+                                from_session: v2.from_session.clone(),
+                                reply_policy: v2.reply_policy.clone(),
+                            },
+                            i.last_error.clone(),
+                        )
+                    });
                 if v2_ref.as_ref().is_some_and(|(_,error)|error=="mail-inflight") {
                     persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-inflight-unknown",0);
                     continue;
@@ -708,7 +724,7 @@ impl DotWakeQueue {
                 if v2_ref.is_some() && !queue.record_bridge(&target_id,seq,"pending","mail-inflight",0) {
                     persist_pending=true;continue;
                 }
-                let msg_ref = v2_ref.as_ref().map(|(id,_)|id.as_str());
+                let mail_meta = v2_ref.as_ref().map(|(meta, _)| meta);
                 let subject_prefix = t.subject_prefix.clone();
                 let result = if senders
                     .get(&target_id)
@@ -717,12 +733,12 @@ impl DotWakeQueue {
                     senders
                         .get_mut(&target_id)
                         .unwrap()
-                        .send_for_ref(seq, &subject_prefix, &target_id, msg_ref)
+                        .send_for_v2(seq, &subject_prefix, &target_id, mail_meta)
                         .await
                 } else {
                     match make_sender(gmail_cfg) {
                         Ok(mut next) => {
-                            let r = next.send_for_ref(seq, &subject_prefix, &target_id, msg_ref).await;
+                            let r = next.send_for_v2(seq, &subject_prefix, &target_id, mail_meta).await;
                             senders.insert(target_id.clone(), next);
                             r
                         }
@@ -814,7 +830,7 @@ mod tests {
         let old=json!({"seq":1,"id":"legacy","source":"fish","type":"chat.message","to":["dot"]});
         assert_eq!(queue.enqueue(&old)["queued"],true);
         let new=json!({"seq":seq,"id":id,"source":"fish","type":"chat.message","to":["dot"]});
-        let r=V2WakeRef{room_id:room,delivery_id:"delivery-1".into(),text:"fixture reference".into()};
+        let r=V2WakeRef{room_id:room,delivery_id:"delivery-1".into(),text:"fixture reference".into(),from_session:"sess-fish-1".into(),reply_policy:"on_done".into()};
         assert_eq!(queue.enqueue(&new)["queued"],false);
         assert_eq!(queue.enqueue_v2(&new,r.clone())["queued"],true);
         assert_eq!(queue.enqueue_v2(&new,r.clone())["duplicate"],true);

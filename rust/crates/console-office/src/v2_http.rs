@@ -356,6 +356,7 @@ pub struct V2AppState {
     pub workspace_resolver: Option<Arc<dyn TrustedWorkspaceResolver>>,
     pub kind_resolver: Option<Arc<dyn RuntimeKindResolver>>,
     sse_tickets: Arc<Mutex<HashMap<String, Instant>>>,
+    recheck_cooldown: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl V2AppState {
@@ -380,7 +381,21 @@ impl V2AppState {
             workspace_resolver: None,
             kind_resolver: None,
             sse_tickets: Arc::new(Mutex::new(HashMap::new())),
+            recheck_cooldown: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn claim_recheck_slot(&self, delivery_id: &str) -> bool {
+        let now = Instant::now();
+        if let Ok(mut map) = self.recheck_cooldown.lock() {
+            map.retain(|_, exp| *exp > now);
+            if map.get(delivery_id).is_some_and(|exp| *exp > now) {
+                return false;
+            }
+            map.insert(delivery_id.to_string(), now + Duration::from_secs(3));
+            return true;
+        }
+        false
     }
 
     pub fn issue_sse_ticket(&self) -> String {
@@ -1458,8 +1473,8 @@ async fn get_message_deliveries(
     if let Err(err) = validate_id_or_lobby("msg_id", &msg_id, "msg") {
         return api_error_response(err);
     }
-    match st.store.get_message_by_id(&msg_id) {
-        Ok(Some(_)) => {}
+    let msg_room_id = match st.store.get_message_by_id(&msg_id) {
+        Ok(Some(m)) => m.room_id,
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1472,19 +1487,65 @@ async fn get_message_deliveries(
                 .into_response();
         }
         Err(e) => return store_error_response(e),
+    };
+    let mut deliveries = match st.store.list_deliveries_for_message(&msg_id) {
+        Ok(d) => d,
+        Err(e) => return store_error_response(e),
+    };
+    // Auto-reconcile in-flight deliveries (strictly read-only, never re-POSTs /wake):
+    // - remote-wake: fast local queue/bridge receipt check right inline
+    // - plugin-http: throttled non-blocking background read-only receipt check + SSE update
+    let mut remote_changed = false;
+    for dlv in &deliveries {
+        if !matches!(dlv.status, DeliveryStatus::Accepted | DeliveryStatus::Queued) {
+            continue;
+        }
+        if dlv.driver == "remote-wake" {
+            if let Ok(Some((updated, true))) = st.dispatcher.recheck_delivery(&dlv.delivery_id).await {
+                remote_changed = true;
+                st.publish(V2Event::DeliveryUpdated {
+                    room_id: msg_room_id.clone(),
+                    msg_id: updated.msg_id,
+                    agent_id: updated.agent_id,
+                    delivery_id: updated.delivery_id,
+                    status: updated.status,
+                    detail: updated.detail,
+                    updated_at: updated.updated_at,
+                });
+            }
+        } else if dlv.driver == "plugin-http" && st.claim_recheck_slot(&dlv.delivery_id) {
+            let st_bg = st.clone();
+            let dlv_id = dlv.delivery_id.clone();
+            let room_bg = msg_room_id.clone();
+            tokio::spawn(async move {
+                if let Ok(Some((updated, true))) = st_bg.dispatcher.recheck_delivery(&dlv_id).await {
+                    st_bg.publish(V2Event::DeliveryUpdated {
+                        room_id: room_bg,
+                        msg_id: updated.msg_id,
+                        agent_id: updated.agent_id,
+                        delivery_id: updated.delivery_id,
+                        status: updated.status,
+                        detail: updated.detail,
+                        updated_at: updated.updated_at,
+                    });
+                }
+            });
+        }
     }
-    match st.store.list_deliveries_for_message(&msg_id) {
-        Ok(deliveries) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "msgId": msg_id,
-                "deliveries": deliveries,
-            })),
-        )
-            .into_response(),
-        Err(e) => store_error_response(e),
+    if remote_changed {
+        if let Ok(refreshed) = st.store.list_deliveries_for_message(&msg_id) {
+            deliveries = refreshed;
+        }
     }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "msgId": msg_id,
+            "deliveries": deliveries,
+        })),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1698,6 +1759,56 @@ async fn sse_events(State(st): State<V2AppState>) -> Sse<impl Stream<Item = Resu
 // ---------------------------------------------------------------------------
 // 9. MCP `dispatch_v2_office_call` (all 12 v2 sub-actions from #2296)
 // ---------------------------------------------------------------------------
+
+/// Advances a caller's own in-flight delivery (`accepted` / `queued`, and
+/// optionally `ledgered` on explicit read/reply) to `delivered` when the
+/// caller actually reads or replies to the message. Never overwrites terminal
+/// states (`unknown`, `failed`, `skipped`, `delivered`).
+fn ack_caller_in_flight_delivery(
+    state: &V2AppState,
+    msg_id: &str,
+    room_id: &str,
+    caller: &str,
+    include_ledgered: bool,
+    detail: &str,
+) {
+    if msg_id.trim().is_empty() || caller.trim().is_empty() {
+        return;
+    }
+    let Ok(deliveries) = state.store.list_deliveries_for_message(msg_id) else {
+        return;
+    };
+    for dlv in deliveries {
+        if !dlv.agent_id.eq_ignore_ascii_case(caller) {
+            continue;
+        }
+        let eligible = match dlv.status {
+            DeliveryStatus::Accepted | DeliveryStatus::Queued => true,
+            DeliveryStatus::Ledgered => include_ledgered,
+            _ => false,
+        };
+        if !eligible {
+            continue;
+        }
+        if state
+            .store
+            .update_delivery_status_by_id(&dlv.delivery_id, DeliveryStatus::Delivered, detail)
+            .unwrap_or(false)
+        {
+            if let Ok(Some(updated)) = state.store.get_delivery_by_id(&dlv.delivery_id) {
+                state.publish(V2Event::DeliveryUpdated {
+                    room_id: room_id.to_string(),
+                    msg_id: updated.msg_id,
+                    agent_id: updated.agent_id,
+                    delivery_id: updated.delivery_id,
+                    status: updated.status,
+                    detail: updated.detail,
+                    updated_at: updated.updated_at,
+                });
+            }
+        }
+    }
+}
 
 pub async fn dispatch_v2_office_call(
     state: &V2AppState,
@@ -1915,6 +2026,32 @@ pub async fn dispatch_v2_office_call(
             match state.router.route_send(&caller_ctx, &req) {
                 Ok(outcome) => {
                     if !outcome.duplicate {
+                        if !outcome.message.reply_to.is_empty() {
+                            ack_caller_in_flight_delivery(
+                                state,
+                                &outcome.message.reply_to,
+                                &outcome.room_id,
+                                caller,
+                                true,
+                                "acked:reply",
+                            );
+                        }
+                        if let Ok(recent) =
+                            state
+                                .store
+                                .list_messages_page(&outcome.room_id, None, Some(outcome.message.cursor), 12)
+                        {
+                            for prev in &recent.items {
+                                ack_caller_in_flight_delivery(
+                                    state,
+                                    &prev.id,
+                                    &outcome.room_id,
+                                    caller,
+                                    false,
+                                    "acked:room_send",
+                                );
+                            }
+                        }
                         state.publish(V2Event::MessageCreated {
                             room_id: outcome.room_id.clone(),
                             msg_id: outcome.message.id.clone(),
@@ -1947,7 +2084,12 @@ pub async fn dispatch_v2_office_call(
                         || !deliveries.iter().any(|d|d.agent_id==caller && d.driver=="remote-wake") {
                         return V2ApiError::new("OFFICE_WAKE_FORBIDDEN",403,Some("wakeId"),"wake not directed to caller".to_string(),false,None).to_json();
                     }
-                    json!({"ok":true,"message":msg,"deliveries":deliveries.into_iter().filter(|d|d.agent_id==caller).collect::<Vec<_>>()})
+                    ack_caller_in_flight_delivery(state, &msg.id, &msg.room_id, caller, true, "acked:read_wake");
+                    let latest_deliveries = state
+                        .store
+                        .list_deliveries_for_message(&msg.id)
+                        .unwrap_or(deliveries);
+                    json!({"ok":true,"message":msg,"deliveries":latest_deliveries.into_iter().filter(|d|d.agent_id==caller).collect::<Vec<_>>()})
                 },
                 Ok(None)=>V2ApiError::new("OFFICE_WAKE_NOT_FOUND",404,Some("wakeId"),"no matching v2 wake".to_string(),false,None).to_json(),
                 Err(e)=>V2ApiError::from(e).to_json(),
@@ -1983,6 +2125,14 @@ pub async fn dispatch_v2_office_call(
                         )
                         .to_json();
                     }
+                    ack_caller_in_flight_delivery(
+                        state,
+                        &msg.id,
+                        &msg.room_id,
+                        caller,
+                        true,
+                        "acked:read_message",
+                    );
                     let deliveries = state
                         .store
                         .list_deliveries_for_message(&msg.id)
@@ -2023,6 +2173,14 @@ pub async fn dispatch_v2_office_call(
                                 )
                                 .to_json();
                             }
+                            ack_caller_in_flight_delivery(
+                                state,
+                                &msg.id,
+                                &msg.room_id,
+                                caller,
+                                true,
+                                "acked:read_message",
+                            );
                             let deliveries = state
                                 .store
                                 .list_deliveries_for_message(&msg.id)
@@ -2075,14 +2233,26 @@ pub async fn dispatch_v2_office_call(
                 .store
                 .list_messages_page(room_id, after_cursor, before_cursor, limit)
             {
-                Ok(page) => json!({
-                    "ok": true,
-                    "roomId": room_id,
-                    "items": page.items,
-                    "hasMore": page.has_more,
-                    "nextCursor": page.next_cursor,
-                    "prevCursor": page.prev_cursor,
-                }),
+                Ok(page) => {
+                    for item in &page.items {
+                        ack_caller_in_flight_delivery(
+                            state,
+                            &item.id,
+                            room_id,
+                            caller,
+                            false,
+                            "acked:list_messages",
+                        );
+                    }
+                    json!({
+                        "ok": true,
+                        "roomId": room_id,
+                        "items": page.items,
+                        "hasMore": page.has_more,
+                        "nextCursor": page.next_cursor,
+                        "prevCursor": page.prev_cursor,
+                    })
+                }
                 Err(e) => V2ApiError::from(e).to_json(),
             }
         }
@@ -3251,5 +3421,99 @@ mod tests {
 
         srv_handle.abort();
         host_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn in_flight_deliveries_advance_on_read_reply_and_preserves_terminal_unknown() {
+        let state = make_state(None, None, None);
+        let store = &state.store;
+        let (_ws, room) = store.ensure_workspace_and_room("AckRepo", r"D:\ack-repo").unwrap();
+        for (agent, sid) in [("antigravity", "sess-agy"), ("fish", "sess-fish"), ("codex", "sess-codex")] {
+            store
+                .upsert_room_member(&room.id, agent, MemberKind::Local, WakeMode::Auto)
+                .unwrap();
+            store.begin_handover(&room.id, agent).unwrap();
+            store.finish_handover(&room.id, agent, sid).unwrap();
+        }
+
+        let targets = vec!["fish".to_string(), "codex".to_string(), "antigravity".to_string()];
+        let (msg, deliveries, _) = store
+            .send_message_atomic(
+                &crate::v2_store::NewMessageInput {
+                    id: None,
+                    room_id: room.id.clone(),
+                    from_agent: "boss".into(),
+                    from_session: String::new(),
+                    body: "ping team".into(),
+                    mentions: targets.clone(),
+                    reply_to: String::new(),
+                    reply_policy: ReplyPolicy::Needed,
+                    attachments: vec![],
+                    request_id: "req-ack-1".into(),
+                },
+                &targets,
+                |member| {
+                    Some(crate::v2_store::NewDeliveryIntent {
+                        agent_id: member.agent_id.clone(),
+                        delivery_id: format!("dlv_{}", member.agent_id),
+                        target_session_snapshot: member.active_session_id.clone(),
+                        driver: "plugin-http".into(),
+                        status: DeliveryStatus::Ledgered,
+                        detail: String::new(),
+                    })
+                },
+            )
+            .unwrap();
+        let dlv_for = |agent: &str| {
+            deliveries
+                .iter()
+                .find(|d| d.agent_id == agent)
+                .unwrap()
+                .delivery_id
+                .clone()
+        };
+        let fish_id = dlv_for("fish");
+        let codex_id = dlv_for("codex");
+        let agy_id = dlv_for("antigravity");
+        store
+            .update_delivery_status_by_id(&fish_id, DeliveryStatus::Accepted, "http-200")
+            .unwrap();
+        store
+            .update_delivery_status_by_id(&codex_id, DeliveryStatus::Queued, "http-200")
+            .unwrap();
+        store
+            .update_delivery_status_by_id(&agy_id, DeliveryStatus::Unknown, "handover_superseded")
+            .unwrap();
+
+        let fish_read = dispatch_v2_office_call(&state, "fish", "read_message", json!({ "msgId": msg.id })).await;
+        assert_eq!(fish_read["ok"], true);
+        let fish_dlv = store.get_delivery_by_id(&fish_id).unwrap().unwrap();
+        assert_eq!(fish_dlv.status, DeliveryStatus::Delivered);
+        assert_eq!(fish_dlv.detail, "acked:read_message");
+
+        let codex_reply = dispatch_v2_office_call(
+            &state,
+            "codex",
+            "reply",
+            json!({
+                "roomId": room.id,
+                "sessionId": "sess-codex",
+                "replyTo": msg.id,
+                "body": "got it",
+                "mentions": [],
+                "replyPolicy": "none"
+            }),
+        )
+        .await;
+        assert_eq!(codex_reply["ok"], true);
+        let codex_dlv = store.get_delivery_by_id(&codex_id).unwrap().unwrap();
+        assert_eq!(codex_dlv.status, DeliveryStatus::Delivered);
+        assert_eq!(codex_dlv.detail, "acked:reply");
+
+        let agy_read = dispatch_v2_office_call(&state, "antigravity", "read_message", json!({ "msgId": msg.id })).await;
+        assert_eq!(agy_read["ok"], true);
+        let agy_dlv = store.get_delivery_by_id(&agy_id).unwrap().unwrap();
+        assert_eq!(agy_dlv.status, DeliveryStatus::Unknown);
+        assert_eq!(agy_dlv.detail, "handover_superseded");
     }
 }
