@@ -114,10 +114,16 @@ export function App() {
   const [navOverlayOpen, setNavOverlayOpen] = useState(false);
   const [ctxMenuOpen, setCtxMenuOpen] = useState(false);
 
-  // Splash & Boot Progress State (dual white beams act as real backend boot progress)
+  // Splash & Boot Progress State (dual white beams act as real backend + first-screen progress)
   const [bootProgress, setBootProgress] = useState(0);
   const [bootFailed, setBootFailed] = useState(false);
   const [replayKey, setReplayKey] = useState(0);
+  const [bootHydrateEpoch, setBootHydrateEpoch] = useState(0);
+  const bootHydrateEpochRef = useRef(0);
+  const officeReadyResolverRef = useRef<{ epoch: number; resolve: () => void } | null>(null);
+  const officeReadyDoneEpochRef = useRef(0);
+  const activePageRef = useRef(activePage);
+  activePageRef.current = activePage;
   const [workspaceEntered, setWorkspaceEntered] = useState(false);
   const [logoLanded, setLogoLanded] = useState(false);
   const [quickStartOpen, setQuickStartOpen] = useState(false);
@@ -464,7 +470,16 @@ export function App() {
     await refreshGitHubStatus();
   }, [notify, refreshGitHubStatus]);
 
-  const hydrateFromBackend = useCallback(async (full = false) => {
+  const handleOfficeFirstScreenReady = useCallback((epoch: number) => {
+    officeReadyDoneEpochRef.current = Math.max(officeReadyDoneEpochRef.current, epoch);
+    if (officeReadyResolverRef.current && officeReadyResolverRef.current.epoch <= epoch) {
+      const resolve = officeReadyResolverRef.current.resolve;
+      officeReadyResolverRef.current = null;
+      resolve();
+    }
+  }, []);
+
+  const hydrateFromBackend = useCallback(async (full = false, onFirstScreenReady?: () => void) => {
     const gen = ++hydrateGenRef.current;
     // Probe control /status FIRST so Tauri shell auto-syncs live dataRoot & internal.token before protected calls
     const probe = await probeBackendServices();
@@ -478,7 +493,7 @@ export function App() {
     // —— profilesRef.current 那时还是空 ⇒ 界面先渲染默认头像，
     // 等 profiles 读完再硬切成自定义头像（老大反馈的「闪一下」）。
     // 现在把 readMemberProfiles 并进这批 Promise，members 落地时头像已就位。
-    const [msgRes, memRes, taskRes, alertRes, logRes, profs, ctxRes] = await Promise.all([
+    const [msgRes, memRes, taskRes, alertRes, logRes, profs, ctxRes, addr] = await Promise.all([
       fetchOfficeMessages(40),
       fetchOfficeMembers(),
       fetchOfficeTasks(),
@@ -495,6 +510,7 @@ export function App() {
           timestampMs?: number;
         }>;
       }>('office', '/api/context', { timeoutMs: 2500 }).catch(() => ({ ok: false as const, data: null })),
+      full ? fetchOfficeAddress() : Promise.resolve(null),
     ]);
 
     if (ctxRes.ok && Array.isArray(ctxRes.data?.snapshots)) {
@@ -567,6 +583,13 @@ export function App() {
       lastLogSeqRef.current = logRes.lastSeq;
     }
 
+    if (addr) {
+      setSettings((prev) => ({ ...prev, address: addr }));
+    }
+
+    // 首屏可见的全局数据（成员、头像昵称、上下文环、称呼）已落位，先通知开屏进度条，不阻塞于后台全量图谱
+    onFirstScreenReady?.();
+
     // ⚠️ 2026-12-09 修：运行里程原先只在 full=true 时拉（App.tsx 原来的
     //    fetchMemoryRuntimeMetrics 放在 if (full) 里），而 4 秒轮询走 full=false
     //    ⇒ 「总运行 / 本次开启 / 缓冲进度」永远停在启动那一刻的快照，不自己更新。
@@ -579,7 +602,7 @@ export function App() {
       const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
       // ⚠️ 2026-12-09：readMemberProfiles 已挪到上面跟 members 一起拉（避免头像闪一下），
       // 这里不再重复读，profs 直接复用。
-      const [permRes, graphRes, instCfg, addr, dotCfg, winPrefs] = await Promise.all([
+      const [permRes, graphRes, instCfg, dotCfg, winPrefs] = await Promise.all([
         fetchPermanentMemos(liveMemberIds),
         // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
         //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
@@ -587,7 +610,6 @@ export function App() {
         //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
         fetchMemoryGraph(20000),
         getInstanceConfig(),
-        fetchOfficeAddress(),
         readDotWakeConfig(),
         readWindowPrefs(),
       ]);
@@ -613,7 +635,6 @@ export function App() {
               dataRoot: instCfg.dataRoot || prev.dataRoot,
             }
           : {}),
-        ...(addr ? { address: addr } : {}),
         ...(dotCfg ? { dotWake: dotCfg } : {}),
         // ⚠️ 2026-12-09：窗口偏好从 Rust 侧读回来，否则设置页开关重启就回默认。
         ...(winPrefs ? { minimizeToTray: winPrefs.minimizeToTray } : {}),
@@ -626,14 +647,18 @@ export function App() {
     return probe;
   }, [applyProfilesToMembers, refreshTunnelServiceStatus]);
 
-  // 开屏两条光束就是核心服务的真实进度；媒体不参与启动等待。
+  // 开屏两条光束就是核心服务启动（72%）+ 首屏数据加载（28%）的真实进度；媒体不参与启动等待。
   const bootStart = useRef<{ replayKey: number; promise: ReturnType<typeof ensureDesktopServices> } | null>(null);
   useEffect(() => {
     let cancelled = false;
     let timer: number | undefined;
     const deadline = performance.now() + 18_000;
     const core = ['office', 'memory', 'git'];
+    const CORE_WEIGHT = 0.72;
+    const GLOBAL_DATA_WEIGHT = 0.14;
+    const OFFICE_DATA_WEIGHT = 0.14;
     let startupError: string | undefined;
+    let activeEpoch = 0;
 
     if (bootStart.current?.replayKey !== replayKey) {
       bootStart.current = { replayKey, promise: ensureDesktopServices() };
@@ -648,8 +673,63 @@ export function App() {
       setLiveInstanceInfo({ instanceId: probe.instanceId, dataRoot: probe.dataRoot });
       const ready = probe.services.filter((service) => core.includes(service.id) && service.phase === 'ready').length;
       if (ready === core.length) {
+        const nextEpoch = bootHydrateEpochRef.current + 1;
+        bootHydrateEpochRef.current = nextEpoch;
+        activeEpoch = nextEpoch;
+
+        let globalDone = false;
+        let officeDone = activePageRef.current !== 'office';
+        const bumpHydration = () => {
+          if (cancelled) return;
+          const next =
+            CORE_WEIGHT +
+            (globalDone ? GLOBAL_DATA_WEIGHT : 0) +
+            (officeDone ? OFFICE_DATA_WEIGHT : 0);
+          setBootProgress((prev) => Math.max(prev, Math.min(1, next)));
+        };
+        bumpHydration();
+
+        const officePromise = officeDone
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              if (officeReadyDoneEpochRef.current >= nextEpoch) {
+                resolve();
+                return;
+              }
+              officeReadyResolverRef.current = { epoch: nextEpoch, resolve };
+            });
+        setBootHydrateEpoch(nextEpoch);
+
+        const globalPromise = new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+          void hydrateFromBackend(true, finish).finally(finish);
+        });
+
+        const markGlobal = globalPromise.then(() => {
+          globalDone = true;
+          bumpHydration();
+        });
+        const markOffice = officePromise.then(() => {
+          officeDone = true;
+          bumpHydration();
+        });
+
+        // 服务已全 ready 后给首屏数据最多 4 秒兜底，避免个别接口慢/失败卡死开屏
+        const dataGuard = new Promise<void>((resolve) => {
+          timer = window.setTimeout(resolve, 4000);
+        });
+        await Promise.race([Promise.all([markGlobal, markOffice]), dataGuard]);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          timer = undefined;
+        }
+        if (cancelled) return;
         setBootProgress(1);
-        void hydrateFromBackend(true);
         return;
       }
       if (startupError || performance.now() >= deadline) {
@@ -659,14 +739,17 @@ export function App() {
         void hydrateFromBackend(true);
         return;
       }
-      const progress = (ready + (probe.live ? 0.35 : 0)) / core.length;
-      setBootProgress((prev) => Math.max(prev, progress));
+      const servicesRatio = Math.min(1, (ready + (probe.live ? 0.35 : 0)) / core.length);
+      setBootProgress((prev) => Math.max(prev, servicesRatio * CORE_WEIGHT));
       timer = window.setTimeout(() => void poll(), 400);
     };
     void poll();
     return () => {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
+      if (activeEpoch > 0 && officeReadyResolverRef.current?.epoch === activeEpoch) {
+        officeReadyResolverRef.current = null;
+      }
     };
   }, [replayKey, hydrateFromBackend, notify]);
 
@@ -1170,6 +1253,8 @@ export function App() {
       {activePage === 'office' && (
         <OfficePage
           entered={workspaceEntered}
+          bootHydrateEpoch={bootHydrateEpoch}
+          onFirstScreenReady={handleOfficeFirstScreenReady}
           navCollapsed={navCollapsed}
           dotWakeEnabled={settings.dotWake.enabled}
           bossName={settings.address || '用户'}

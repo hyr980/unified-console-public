@@ -110,6 +110,8 @@ export interface TaskAssignPayload {
 
 interface OfficePageProps {
   entered: boolean;
+  bootHydrateEpoch?: number;
+  onFirstScreenReady?: (epoch: number) => void;
   navCollapsed?: boolean;
   dotWakeEnabled: boolean;
   bossName: string;
@@ -515,6 +517,8 @@ interface SlotRow {
 
 export function OfficePage({
   entered,
+  bootHydrateEpoch = 0,
+  onFirstScreenReady,
   navCollapsed = false,
   dotWakeEnabled,
   bossName,
@@ -553,13 +557,16 @@ export function OfficePage({
 
   // Distinguish initial boot / splash replay (!entered → edge transitions) vs tab switch (already entered → enter-* keyframes)
   const mountedEnteredRef = useRef(entered);
-  if (!entered) mountedEnteredRef.current = false;
-  const tabEnter = entered && mountedEnteredRef.current;
-
   const [roomsOpen, setRoomsOpen] = useState(() => window.innerWidth >= 960);
   const [inspectorOpen, setInspectorOpen] = useState(() => window.innerWidth >= 960);
   const hasToggledRoomsRef = useRef(false);
   const hasToggledInspectorRef = useRef(false);
+  if (!entered) {
+    mountedEnteredRef.current = false;
+    hasToggledRoomsRef.current = false;
+    hasToggledInspectorRef.current = false;
+  }
+  const tabEnter = entered && mountedEnteredRef.current;
   const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
 
   const setRoomsOpenAnimated = (next: boolean | ((v: boolean) => boolean)) => {
@@ -839,13 +846,15 @@ export function OfficePage({
   // M7: directory refresh requests are guarded by a monotonically increasing
   // sequence so an older (slower) response can never overwrite a newer room list.
   const directorySeqRef = useRef(0);
-  const loadDirectory = useCallback(async () => {
+  const pendingBootRoomRef = useRef<{ epoch: number; roomId: string } | null>(null);
+  const loadDirectory = useCallback(async (): Promise<{ roomId: string; switched: boolean }> => {
     const seq = ++directorySeqRef.current;
     const [wsRes, roomRes] = await Promise.all([
       fetchOfficeV2Workspaces(),
       fetchOfficeV2Rooms(false),
     ]);
-    if (seq !== directorySeqRef.current) return; // stale response: a newer refresh already ran
+    const curId = activeRoomIdRef.current;
+    if (seq !== directorySeqRef.current) return { roomId: curId, switched: false }; // stale response: a newer refresh already ran
     if (wsRes.ok && wsRes.data?.ok) {
       setWorkspaces(wsRes.data.workspaces ?? []);
     }
@@ -853,12 +862,16 @@ export function OfficePage({
       const list = roomRes.data.rooms ?? [];
       setRooms(list);
       const foundLobby = list.find((r) => !r.archived && isLobbyRoom(r));
-      const curId = activeRoomIdRef.current;
       const curExists = list.some((r) => !r.archived && r.id === curId);
       if (foundLobby && (curId === LOBBY_FALLBACK.id || (list.length > 0 && !curExists))) {
-        setActiveRoomId(foundLobby.id);
+        const switched = foundLobby.id !== curId;
+        if (switched) {
+          setActiveRoomId(foundLobby.id);
+        }
+        return { roomId: foundLobby.id, switched };
       }
     }
+    return { roomId: curId, switched: false };
   }, []);
 
   const loadDeliveriesForMessages = useCallback(async (msgs: OfficeV2Message[]) => {
@@ -915,9 +928,14 @@ export function OfficePage({
         }
       } finally {
         if (!opts?.silent) setMsgLoading(false);
+        const pending = pendingBootRoomRef.current;
+        if (pending && pending.roomId === roomId) {
+          pendingBootRoomRef.current = null;
+          onFirstScreenReady?.(pending.epoch);
+        }
       }
     },
-    [loadDeliveriesForMessages],
+    [loadDeliveriesForMessages, onFirstScreenReady],
   );
 
   const loadArchive = useCallback(async () => {
@@ -933,10 +951,43 @@ export function OfficePage({
     }
   }, []);
 
-  // Initial load
+  // Boot / splash-replay hydration: once core services are ready, pull room directory
+  // and active room content first, then signal the splash progress bar.
   useEffect(() => {
+    if (!bootHydrateEpoch) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { roomId, switched } = await loadDirectory();
+        if (cancelled) return;
+        if (archiveModeRef.current) {
+          await loadArchive();
+          if (!cancelled) onFirstScreenReady?.(bootHydrateEpoch);
+          return;
+        }
+        if (switched) {
+          pendingBootRoomRef.current = { epoch: bootHydrateEpoch, roomId };
+          return;
+        }
+        await loadRoomContent(roomId, { silent: true });
+        if (!cancelled) onFirstScreenReady?.(bootHydrateEpoch);
+      } catch {
+        if (!cancelled) onFirstScreenReady?.(bootHydrateEpoch);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (pendingBootRoomRef.current?.epoch === bootHydrateEpoch) {
+        pendingBootRoomRef.current = null;
+      }
+    };
+  }, [bootHydrateEpoch, loadDirectory, loadRoomContent, loadArchive, onFirstScreenReady]);
+
+  // Initial load (fallback when mounted before bootHydrateEpoch ticks)
+  useEffect(() => {
+    if (bootHydrateEpoch > 0) return;
     void loadDirectory();
-  }, [loadDirectory]);
+  }, [bootHydrateEpoch, loadDirectory]);
 
   // Load room content when room changes
   useEffect(() => {
@@ -1695,6 +1746,12 @@ export function OfficePage({
 
   const showContextPill = archiveMode || !isLobbyRoom(activeRoom) || Boolean(filterMemberId);
   const contextPillPresence = usePresence(showContextPill, 180);
+  const pillAnimateOnMountRef = useRef(entered);
+  if (!entered) {
+    pillAnimateOnMountRef.current = false;
+  } else if (!contextPillPresence.present) {
+    pillAnimateOnMountRef.current = true;
+  }
   const recipientMenuPresence = usePresence(recipientMenuOpen, 150);
   const jumpBadgePresence = usePresence(unreadBottomBadge > 0 ? unreadBottomBadge : null, 160);
   const membersCardPresence = usePresence(inspectorOpen, 175);
@@ -1722,7 +1779,7 @@ export function OfficePage({
           {contextPillPresence.present && (
             <div className="office-context-pill-wrap">
               <div
-                className="glass-island office-context-pill office-edge-top enter-top"
+                className={`glass-island office-context-pill office-edge-top${pillAnimateOnMountRef.current ? ' enter-top' : ''}`}
                 data-closing={contextPillPresence.closing || undefined}
               >
                 {archiveMode ? <History size={14} color="var(--accent-blue)" /> : <Hash size={14} color="var(--accent-blue)" />}
