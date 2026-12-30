@@ -195,8 +195,8 @@ const NOW_S = Math.floor(NOW / 1000);
     const host = el('bili-comments');
     const sr = host.attachShadow();
     sr.append(mkComment('3o4x9ab', '123456789', '2026-12-28 02:50', '合成评论一'), mkComment('3o4x9ac', '987654321', '9分钟前', '合成评论二'));
-    // 只有作品作者 mid 与当前账号一致（自家作品）才采集
-    globalThis.__INITIAL_STATE__ = { videoData: { owner: { mid: 10001 } } };
+    // 只有作品 bvid === 当前 URL 且 owner.mid === 当前账号（自家作品）才采集
+    globalThis.__INITIAL_STATE__ = { videoData: { bvid: 'BV1xx411c7mD', owner: { mid: 10001 } } };
     const r = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
     assert.equal(r.ok, true, JSON.stringify(r));
     const cs = r.data.records.filter(x => x.record === 'comment');
@@ -209,8 +209,12 @@ const NOW_S = Math.floor(NOW / 1000);
     assert.equal(cs[0].text, '合成评论一');
     assert.deepEqual(cs[0].mentions, [], '真实页面不臆造 @ 标记');
     assert.ok(Math.abs(cs[1].ts_ms - (Date.now() - 9 * 60000)) < 5000, '相对时间「9分钟前」按当前时刻换算');
+    // SPA 切到别人视频但 __INITIAL_STATE__ 仍残留旧自家 bvid → 绝不采评论
+    globalThis.__INITIAL_STATE__ = { videoData: { bvid: 'BV1OLDSELF01', owner: { mid: 10001 } } };
+    const rStale = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
+    assert.equal(rStale.data.records.filter(x => x.record === 'comment').length, 0, 'SPA 残留旧自家 bvid 必须拒采');
     // 别人作品（owner.mid !== selfUid）或缺少作者归属证据 → 绝不采评论
-    globalThis.__INITIAL_STATE__ = { videoData: { owner: { mid: 99999 } } };
+    globalThis.__INITIAL_STATE__ = { videoData: { bvid: 'BV1xx411c7mD', owner: { mid: 99999 } } };
     const rOther = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
     assert.equal(rOther.data.records.filter(x => x.record === 'comment').length, 0, '别人 B 站作品绝不误采评论');
     delete globalThis.__INITIAL_STATE__;
@@ -287,15 +291,16 @@ const NOW_S = Math.floor(NOW / 1000);
     n++;
   }
 
-  // 10) 真实抖音作品页评论区：__reactFiber$.return.memoizedProps.commentInfo（仅自家作品、只采一级 replyId==="0"，忽略别人作品/二级回复）
+  // 10) 真实抖音作品页评论区：__reactFiber$.return.memoizedProps.commentInfo（仅自家作品、只采一级 replyId==="0"，忽略别人作品/二级回复/混入自身链接/RENDER_DATA 首个 uid 撞车）
   {
     const mkItem = (commentInfo, awemeInfo) => {
       const item = el('div', { 'data-e2e': 'comment-item' }, 'DOM展示文本');
       item['__reactFiber$test'] = { return: { memoizedProps: { commentInfo }, return: awemeInfo ? { memoizedProps: { awemeInfo } } : null } };
       return item;
     };
-    const ownAweme = { authorInfo: { secUid: 'MS4wLjABAAAA_SELF_0001', uid: '111222333' } };
-    const otherAweme = { authorInfo: { secUid: 'MS4wLjABAAAA_OTHER_999', uid: '999888777' } };
+    const ownAweme = { awemeId: '7450000000000009999', authorInfo: { secUid: 'MS4wLjABAAAA_SELF_0001', uid: '111222333' } };
+    const staleOwnAweme = { awemeId: '7450000000000001111', authorInfo: { secUid: 'MS4wLjABAAAA_SELF_0001', uid: '111222333' } };
+    const otherAweme = { awemeId: '7724732222946807050', authorInfo: { secUid: 'MS4wLjABAAAA_OTHER_999', uid: '999888777' } };
     const c1 = mkItem({ cid: '7450000000000000001', user: { uid: '99887766' }, createTime: 1798390000, text: '一级评论正文', replyId: '0' }, ownAweme);
     const c2 = mkItem({ cid: '7450000000000000002', user: { uid: '88776655' }, createTime: 1798390060, text: '二级回复应跳过', replyId: '7450000000000000001' }, ownAweme);
     const c3 = el('div', { 'data-e2e': 'comment-item' }, '无fiber安全跳过');
@@ -308,10 +313,17 @@ const NOW_S = Math.floor(NOW / 1000);
     assert.equal(cm[0].author_id, '99887766');
     assert.equal(cm[0].ts_ms, 1798390000 * 1000);
     assert.equal(cm[0].text, '一级评论正文');
-    // 别人作品（作者 != 当前账号）→ 绝不采集
+    // 别人作品，即使 video-detail 容器里混有当前用户的 /user/MS4w... 头像链接、且 RENDER_DATA 首个 uid 撞车作者 uid，仍必须拒采！
     const o1 = mkItem({ cid: '7450000000000000003', user: { uid: '99887766' }, createTime: 1798390100, text: '别人视频路人评论', replyId: '0' }, otherAweme);
-    const rOther = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(o1), loc('https://www.douyin.com/video/7724732222946807050'));
-    assert.equal(rOther.data.records.filter(x => x.record === 'comment').length, 0, '别人抖音作品绝不误采评论');
+    const pollutedDetail = el('div', { 'data-e2e': 'video-detail' }, '', el('a', { href: '/user/MS4wLjABAAAA_SELF_0001' }, '自己头像'), o1);
+    const fakeDoc = doc(pollutedDetail);
+    fakeDoc.getElementById = (id) => id === 'RENDER_DATA' ? { textContent: encodeURIComponent(JSON.stringify({ first: { uid: '999888777' } })) } : null;
+    const rOther = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', fakeDoc, loc('https://www.douyin.com/video/7724732222946807050'));
+    assert.equal(rOther.data.records.filter(x => x.record === 'comment').length, 0, '别人抖音作品（哪怕混入自身链接与 RENDER_DATA uid 撞车）绝不误采评论');
+    // SPA 残留旧自家 awemeId !== 当前 URL → 必须拒采
+    const s1 = mkItem({ cid: '7450000000000000005', user: { uid: '99887766' }, createTime: 1798390150, text: 'SPA 残留旧作品', replyId: '0' }, staleOwnAweme);
+    const rStale = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(s1), loc('https://www.douyin.com/video/7724732222946807050'));
+    assert.equal(rStale.data.records.filter(x => x.record === 'comment').length, 0, 'SPA 残留旧自家 awemeId 必须拒采');
     // 缺少作者归属证据 → 绝不采集
     const u1 = mkItem({ cid: '7450000000000000004', user: { uid: '99887766' }, createTime: 1798390200, text: '归属不明评论', replyId: '0' }, null);
     const rUnk = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(u1), loc('https://www.douyin.com/video/7724732222946807050'));

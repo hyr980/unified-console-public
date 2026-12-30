@@ -131,9 +131,12 @@ if (scope === 'messages') {
     // 仅当 __INITIAL_STATE__.videoData.owner.mid 与当前登录账号一致（自家作品）时才采集；非自家作品由 x/msgfeed/reply 覆盖回复通知。
     if (bili) {
       const st = typeof globalThis !== 'undefined' ? globalThis.__INITIAL_STATE__ : null;
-      const ownerMid = String((st && st.videoData && st.videoData.owner && st.videoData.owner.mid) || '').trim();
+      const vd = st && st.videoData;
+      const stateBvid = String((vd && vd.bvid) || '').trim();
+      const ownerMid = String((vd && vd.owner && vd.owner.mid) || '').trim();
       const selfBiliUid = String(selfAccount || account || '').trim();
-      const ownBiliWork = /^\d{3,30}$/.test(selfBiliUid) && ownerMid === selfBiliUid;
+      // 同时核对 videoData.bvid === work，防 SPA 切到别人视频后 __INITIAL_STATE__ 仍残留上一个自家视频
+      const ownBiliWork = /^\d{3,30}$/.test(selfBiliUid) && stateBvid === work && ownerMid === selfBiliUid;
       const host = ownBiliWork ? document.querySelector('bili-comments') : null;
       const sr = host && host.shadowRoot;
       if (sr) {
@@ -157,58 +160,55 @@ if (scope === 'messages') {
         }
       }
     } else {
-      // 真实抖音作品页（/video/<19位id>）：仅当明确核实该作品作者为当前登录账号时才采评论区，
-      // 避免把浏览别人视频加载出的公开评论区误当成自家作品评论通知。
-      const selfUidDy = findDouyinSelfUid();
-      const selfDyIds = new Set([String(account || '').trim(), String(selfAccount || '').trim(), selfUidDy].filter(Boolean));
+      // 真实抖音作品页（/video/<19位id>）：Fail-Closed 严格核验唯一作品作者 sec_uid === 已确认本账号 sec_uid（MS4w...）。
+      // 严禁扫详情容器内的任意 <a>（会混入自己的头像/评论者链接），严禁拿 RENDER_DATA 盲正则猜出的数字 uid 参与归属判定，
+      // 且要求结构化对象的 awemeId === 当前 URL work（防 SPA 切页残留旧作品数据）。
+      const selfSecUid = [String(selfAccount || '').trim(), String(account || '').trim()].find(s => /^MS4w[\w-]{8,180}$/.test(s)) || '';
       const dyCommentItems = Array.from(document.querySelectorAll('[data-e2e="comment-item"]')).slice(0, LIMIT);
-      const collectDyWorkAuthorIds = () => {
-        const ids = [];
-        const addId = (v) => { const s = String(v || '').trim(); if (s && !ids.includes(s)) ids.push(s); };
-        for (const box of Array.from(document.querySelectorAll('[data-e2e="video-detail"],[data-e2e="detail-video-info"]'))) {
-          addId(attr(box, 'data-author-id', 'data-sec-uid'));
-          for (const a of Array.from(box.querySelectorAll('a'))) {
-            const href = attr(a, 'href');
-            const m = href.match(/\/user\/(MS4w[\w-]{8,180})/);
-            if (m) addId(m[1]);
-          }
-          for (const key of ['awemeInfo', 'videoDetail', 'detail', 'aweme']) {
-            const info = fiberProp(box, key, 10);
-            const au = info && (info.authorInfo || info.author);
-            if (au) { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
-          }
-        }
+      const resolveDyWorkAuthorSecUid = () => {
+        const found = new Set();
+        const readInfo = (info) => {
+          if (!info || typeof info !== 'object') return;
+          const wid = String(info.awemeId || info.aweme_id || '').trim();
+          if (wid !== work) return;
+          const au = info.authorInfo || info.author;
+          if (!au || typeof au !== 'object') return;
+          const sec = String(au.secUid || au.sec_uid || '').trim();
+          if (/^MS4w[\w-]{8,180}$/.test(sec)) found.add(sec);
+        };
         if (dyCommentItems.length) {
           for (const key of ['awemeInfo', 'videoDetail', 'detail', 'aweme']) {
-            const info = fiberProp(dyCommentItems[0], key, 12);
-            const au = info && (info.authorInfo || info.author);
-            if (au) { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
+            readInfo(fiberProp(dyCommentItems[0], key, 14));
           }
         }
-        try {
-          const rd = typeof document.getElementById === 'function' ? document.getElementById('RENDER_DATA') : null;
-          if (rd && rd.textContent) {
-            const obj = JSON.parse(decodeURIComponent(rd.textContent));
-            const stack = [obj];
-            let steps = 0;
-            while (stack.length && steps < 400) {
-              steps++;
-              const cur = stack.pop();
-              if (!cur || typeof cur !== 'object') continue;
-              if (String(cur.awemeId || cur.aweme_id || '') === work) {
-                const au = cur.authorInfo || cur.author;
-                if (au && typeof au === 'object') { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
-              }
-              for (const val of Object.values(cur)) {
-                if (val && typeof val === 'object') stack.push(val);
+        for (const box of Array.from(document.querySelectorAll('[data-e2e="video-detail"],[data-e2e="detail-video-info"]'))) {
+          for (const key of ['awemeInfo', 'videoDetail', 'detail', 'aweme']) {
+            readInfo(fiberProp(box, key, 10));
+          }
+        }
+        if (found.size === 0) {
+          try {
+            const rd = typeof document.getElementById === 'function' ? document.getElementById('RENDER_DATA') : null;
+            if (rd && rd.textContent) {
+              const obj = JSON.parse(decodeURIComponent(rd.textContent));
+              const stack = [obj];
+              let steps = 0;
+              while (stack.length && steps < 400) {
+                steps++;
+                const cur = stack.pop();
+                if (!cur || typeof cur !== 'object') continue;
+                readInfo(cur);
+                for (const val of Object.values(cur)) {
+                  if (val && typeof val === 'object') stack.push(val);
+                }
               }
             }
-          }
-        } catch (_) {}
-        return ids;
+          } catch (_) {}
+        }
+        return found.size === 1 ? Array.from(found)[0] : '';
       };
-      const dyWorkAuthors = dyCommentItems.length ? collectDyWorkAuthorIds() : [];
-      const ownDouyinWork = dyWorkAuthors.length > 0 && dyWorkAuthors.some(id => selfDyIds.has(id));
+      const dyWorkAuthorSec = (selfSecUid && dyCommentItems.length) ? resolveDyWorkAuthorSecUid() : '';
+      const ownDouyinWork = !!selfSecUid && dyWorkAuthorSec === selfSecUid;
       if (ownDouyinWork) {
         for (const it of dyCommentItems) {
           if (attr(it, 'data-comment-id') && attr(it, 'data-author-id')) continue; // 已由模板路径处理
