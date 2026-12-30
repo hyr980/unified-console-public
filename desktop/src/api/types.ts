@@ -1154,7 +1154,7 @@ export interface GitWorktreeRemoveResult {
 
 export type OfficeV2MemberKind = 'local' | 'remote';
 export type OfficeV2WakeMode = 'auto' | 'queue' | 'steer' | 'mute';
-export type OfficeV2ReplyPolicy = 'none' | 'on_done' | 'needed';
+export type OfficeV2ReplyPolicy = 'silent' | 'none' | 'on_done' | 'needed';
 export type OfficeV2DeliveryStatus =
   | 'ledgered'
   | 'accepted'
@@ -1344,8 +1344,8 @@ export interface OfficeV2SendMessageRequest {
   session_id?: string;
   workspace_id?: string;
   reply_to?: string;
-  reply_policy?: OfficeV2ReplyPolicy;
-  mentions?: string[];
+  reply_policy: OfficeV2ReplyPolicy;
+  mentions: string[];
   attachments?: unknown[];
   request_id?: string;
   kind?: OfficeV2MemberKind;

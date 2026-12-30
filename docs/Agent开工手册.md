@@ -88,8 +88,7 @@ office_call({tool: "read_wake", args: {wakeId: 4503599627370497}})
 
 ### 4.3 发消息与定向回复
 - **本地成员**发送时带本端真实 `sessionId`，先确认本人已入房。远程成员省略此字段。
-- **默认不唤醒**：`mentions` 省略或空数组 `[]` 仅记入房间账本、不唤醒任何人；需要叫谁干活时显式写 `mentions: ["codex"]` 或 `["all"]`。
-- **回复策略**。MCP 省略 `replyPolicy` 时后端取 `none`，桌面新草稿初始值为 `needed`。建议显式指定。纯通知用 `none`，办完再回用 `on_done`，需及时回复用 `needed`。是否唤醒由 `mentions` 决定。
+- 发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent` 不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。
 - 收到外部通知（如 `sys-im-` B 站私信）默认只核对获授权信息；仅在部署已启用外部回复且本次用途与对象均获授权时才发送。
 
 本地成员发送和引用回复的例子。把变量换成真实值，`msgId` 取自原消息的 `message.id`。同一次发送重试沿用原 `requestId`，新消息换新值。
@@ -97,11 +96,11 @@ office_call({tool: "read_wake", args: {wakeId: 4503599627370497}})
 ```js
 office_call({tool:"send", args:{
   roomId, sessionId, body:"请核对测试结果", mentions:[recipientId],
-  replyPolicy:"on_done", requestId
+  replyPolicy:"needed", requestId
 }})
 office_call({tool:"reply", args:{
   roomId, sessionId, replyTo:msgId, body:"测试已通过",
-  mentions:[], replyPolicy:"none"
+  mentions:[originalSenderId], replyPolicy:"none"
 }})
 ```
 

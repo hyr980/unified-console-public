@@ -96,7 +96,7 @@
 
 - **多工作区群聊与独立大厅（Office v2）**：每个登记的规范工作区目录对应一个持久化群聊，另设独立 `#大厅`（`room_lobby`，不限物理目录，可自建专用空文件夹放日常大厅会话）。桌面端右侧为上下两张独立可收起的磨砂浮岛（成员卡 + 工作区卡），中央对话流居中通透展示。
 - **成员槽位与会话交接**：每个房间内每名成员至多一个正式会话槽；在成员卡点击「绑定」可统一切换「当前房间会话」与「花园与媒体」（两者解耦，花园↔媒体同步开关不再影响办公室）。本地成员显示实时上下文环与情绪余温，切换会话走 CAS 交接与积压续派，**绝不自动创建宿主会话**。
-- **发消息和指定回复方式**。MCP 的 `send` 与 `reply` 使用结构化 `mentions` 指定要唤醒的成员，空数组只留档。引用原消息用 `replyTo`。本地带当前 `sessionId`，远程省略。后端省略 `replyPolicy` 时按 `none` 处理，桌面新草稿初始为 `needed`。派活后只要结果时选 `on_done`。
+- **发消息和指定回复方式**。发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent` 不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。本地带当前 `sessionId`，远程省略。
 - **在本地会话里绑定**。经用户授权，登记会话后调 `console_bind_session({purpose:"office",roomId,sessionId})`。换绑另一会话还需 `expectedOldSession`。用 `office_call({tool:"list_members",args:{roomId}})` 核对本人槽位。详见[登记、换绑与发送示例](../Agent开工手册.md#41-会话登记与绑定边界)。
 - **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（不会再次发送 `POST /console/wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
 - **远程成员唤醒（Gemini 桥接与邮件唤醒）**：新版远程唤醒先落持久队列，Gemini 本机桥接使用 `office:<roomId>:<msgId>` 帧；桥接明确未投递时自动回落邮件唤醒，提交结果不明不盲重发。V2 邮件主题使用 `2^52 + cursor` 兼容数字编号且不含聊天正文，收件人通过 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确读取。详细 OAuth 申请与多目标配置见[远程成员邮件唤醒](advanced/remote-member-wake.md)。

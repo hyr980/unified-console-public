@@ -268,7 +268,7 @@ async fn office_v2_desktop_wake_to_mcp_exact_read_and_reply_e2e() {
             "request_id": "req-e2e-boss-1",
             "body": "Review Office v2 MCP bridge",
             "mentions": ["codex"],
-            "reply_policy": "on_done"
+            "reply_policy": "needed"
         }))
         .send()
         .await
@@ -327,7 +327,7 @@ async fn office_v2_desktop_wake_to_mcp_exact_read_and_reply_e2e() {
                     "roomId": room_id,
                     "replyTo": boss_msg_id,
                     "sessionId": "sess-codex-alpha",
-                    "replyPolicy": "none",
+                    "mentions": [], "replyPolicy": "none",
                     "body": "E2E verified via real MCP v2 route"
                 }
             }),

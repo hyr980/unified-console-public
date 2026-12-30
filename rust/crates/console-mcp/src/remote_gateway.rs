@@ -1483,13 +1483,24 @@ impl RemoteGatewayState {
                     if seen.contains(name) {
                         continue;
                     }
-                    if let Some(def) = resolve_builtin_tool_def(
+                    if let Some(mut def) = resolve_builtin_tool_def(
                         &self.standard_server.agent_id,
                         &self.standard_server.layout.data_root,
                         name,
                         &garden_ctx,
                     ) {
                         if def.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                            if name == "office_call" {
+                                // The folded catalog only shows the first 120 characters.
+                                def["description"] = json!(format!(
+                                    "办公室 v2：{} 远程省略 sessionId。发送填 roomId、body，回复另填 replyTo。read_message 按 msgId 读，read_wake 按 wakeId 读。用 schema 查参数。",
+                                    crate::tools::OFFICE_REPLY_POLICY_DESC
+                                ));
+                                let props = &mut def["inputSchema"]["properties"];
+                                props["tool"]["enum"] = json!(REMOTE_OFFICE_CALL_SUBTOOLS);
+                                props["tool"]["description"] = json!("远程办公室子操作");
+                                props["args"]["description"] = json!("send/reply: {roomId,body,mentions,replyPolicy,replyTo?,requestId?}；reply 必填 replyTo");
+                            }
                             seen.insert(name.clone());
                             out.push((mod_id.to_string(), mod_name.clone(), mcfg.lazy, def));
                         }

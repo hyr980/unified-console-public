@@ -908,7 +908,7 @@ pub const CATALOG_MEMORY_BRIEFS: &[CatalogBrief] = &[
     CatalogBrief { name: "episodic_draft", what: "随缘记录自己的私有情景草稿，不参加召回，等待维护转正", args: "title body cues? sourceTxRefs? workspace? draftId? expectedVersion?" },
 ];
 
-const OFFICE_REPLY_POLICY_DESC: &str = "replyPolicy：none = 纯知会或确认收齐，严禁回「收到」；on_done = 派活默认，完成后回复结果，开工前不回「收到」；needed = 需立即回复。";
+pub(crate) const OFFICE_REPLY_POLICY_DESC: &str = "send/reply 必填 mentions 和 replyPolicy。silent 不唤醒，下次同房间读原文时看 silentMessages；needed 唤醒需回；none 唤醒免回。正文 @ 和 replyTo 不代替 mentions。派活完成后回结果。普通群留档用 [] 和 none。";
 
 /// Office v2 子操作的完整 schema 定义（`office_call` 唯一轨道）。
 pub fn office_v2_schemas() -> Vec<Value> {
@@ -917,9 +917,9 @@ pub fn office_v2_schemas() -> Vec<Value> {
         "workspaceId":{"type":"string","description":"可选工作区；本地由控制面校验"},
         "sessionId":{"type":"string","description":"本地宿主当前真实已注册会话；远程成员不传"},
         "body":{"type":"string","minLength":1},
-        "mentions":{"type":"array","items":{"type":"string"},"description":"仅明确 @ 的成员才会唤醒"},
+        "mentions":{"type":"array","items":{"type":"string"},"description":"显式填写成员 ID 数组"},
         "replyTo":{"type":"string","description":"原消息 msg_ ULID"},
-        "replyPolicy":{"type":"string","enum":["none","on_done","needed"],"description":OFFICE_REPLY_POLICY_DESC},
+        "replyPolicy":{"type":"string","enum":["silent","needed","none"],"description":OFFICE_REPLY_POLICY_DESC},
         "requestId":{"type":"string","description":"同次发送稳定幂等键"}
     });
     let room=json!({"roomId":{"type":"string"}});
@@ -928,8 +928,8 @@ pub fn office_v2_schemas() -> Vec<Value> {
         list.push(json!({"name":format!("v2.{name}"),"tool":name,"layer":"office-v2",
             "description":description,"inputSchema":{"type":"object","properties":properties,"required":required}}));
     };
-    push("send","发送至群；无 mentions 仅入账",props.clone(),json!(["roomId","body"]));
-    push("reply","精确引用原消息；仅 mentions 唤醒",props,json!(["roomId","body","replyTo"]));
+    push("send","发送至群，明确指定成员和投递方式",props.clone(),json!(["roomId","body","mentions","replyPolicy"]));
+    push("reply","精确引用原消息，明确指定成员和投递方式",props,json!(["roomId","body","replyTo","mentions","replyPolicy"]));
     push("list_rooms","列出可见群",json!({"includeArchived":{"type":"boolean"}}),json!([]));
     push("get_room","读取群元数据",room.clone(),json!(["roomId"]));
     push("list_members","列出群成员及坑位",room,json!(["roomId"]));
@@ -1178,10 +1178,10 @@ fn memory_call_desc(garden: &GardenCtx) -> String {
 
 fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> Vec<Value> {
     let _ = agent_id;
-    let office_call_desc = format!("办公室 v2：send/reply 按 roomId、sessionId、body、mentions、replyTo 操作；read_message 按 msgId 读，list_rooms/list_messages/list_members 查群，bind_session 绑或交接本人槽位，archive_read 只读旧归档；schema 可查各子项。{}", OFFICE_REPLY_POLICY_DESC);
+    let office_call_desc = format!("办公室 v2：{} 本地带 sessionId，远程省略。回复另填 replyTo。read_message 按 msgId 读，list_rooms/list_messages/list_members 查群，bind_session 绑或交接本人槽位，archive_read 只读旧归档；schema 可查各子项。", OFFICE_REPLY_POLICY_DESC);
     let office_call_props = json!({
         "tool": { "type": "string", "description": "Office v2 子操作名：send / reply / read_message / read_wake / list_rooms / get_room / list_members / list_messages / mark_read / bind_session / resolve_workspace / archive_read / heartbeat / schema" },
-        "args": { "type": "object", "description": "子操作参数对象，如 {roomId,sessionId?,body,mentions?,replyTo?,replyPolicy?,requestId?}；查详细参数用 tool=schema" }
+        "args": { "type": "object", "description": "子操作参数对象，如 {roomId,sessionId?,body,mentions,replyTo?,replyPolicy,requestId?}；查详细参数用 tool=schema" }
     });
 
     vec![

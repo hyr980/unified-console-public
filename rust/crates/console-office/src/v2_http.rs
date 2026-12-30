@@ -1498,7 +1498,7 @@ async fn send_room_message(
     };
 
     let reply_policy = parse_reply_policy_field(&body);
-    let mentions = parse_string_array_field(&body, &["mentions", "to"]);
+    let mentions = parse_mentions(&body);
     let attachments = body
         .get("attachments")
         .and_then(Value::as_array)
@@ -2041,7 +2041,7 @@ pub async fn dispatch_v2_office_call(
                 "heartbeat",
                 "archive_read"
             ],
-            "replyPolicies": ["none", "on_done", "needed"],
+            "replyPolicies": ["silent", "none", "needed"],
             "errorCodes": [
                 "OFFICE_SESSION_ID_REQUIRED",
                 "OFFICE_WORKSPACE_REQUIRED",
@@ -2238,7 +2238,7 @@ pub async fn dispatch_v2_office_call(
                 body: str_field(&args, &["body", "text", "content"])
                     .unwrap_or("")
                     .to_string(),
-                mentions: parse_string_array_field(&args, &["mentions", "to"]),
+                mentions: parse_mentions(&args),
                 reply_policy: parse_reply_policy_field(&args),
                 attachments: args
                     .get("attachments")
@@ -2296,12 +2296,16 @@ pub async fn dispatch_v2_office_call(
                         || !deliveries.iter().any(|d|d.agent_id==caller && d.driver=="remote-wake") {
                         return V2ApiError::new("OFFICE_WAKE_FORBIDDEN",403,Some("wakeId"),"wake not directed to caller".to_string(),false,None).to_json();
                     }
+                    let silent = match state.store.silent_for_wake(&msg, caller) {
+                        Ok(items) => items,
+                        Err(e) => return V2ApiError::from(e).to_json(),
+                    };
                     ack_caller_in_flight_delivery(state, &msg.id, &msg.room_id, caller, true, "acked:read_wake");
                     let latest_deliveries = state
                         .store
                         .list_deliveries_for_message(&msg.id)
                         .unwrap_or(deliveries);
-                    json!({"ok":true,"message":msg,"deliveries":latest_deliveries.into_iter().filter(|d|d.agent_id==caller).collect::<Vec<_>>()})
+                    json!({"ok":true,"message":msg,"silentMessages":silent,"deliveries":latest_deliveries.into_iter().filter(|d|d.agent_id==caller).collect::<Vec<_>>()})
                 },
                 Ok(None)=>V2ApiError::new("OFFICE_WAKE_NOT_FOUND",404,Some("wakeId"),"no matching v2 wake".to_string(),false,None).to_json(),
                 Err(e)=>V2ApiError::from(e).to_json(),
@@ -2337,6 +2341,10 @@ pub async fn dispatch_v2_office_call(
                         )
                         .to_json();
                     }
+                    let silent = match state.store.silent_for_wake(&msg, caller) {
+                        Ok(items) => items,
+                        Err(e) => return V2ApiError::from(e).to_json(),
+                    };
                     ack_caller_in_flight_delivery(
                         state,
                         &msg.id,
@@ -2349,7 +2357,7 @@ pub async fn dispatch_v2_office_call(
                         .store
                         .list_deliveries_for_message(&msg.id)
                         .unwrap_or_default();
-                    json!({ "ok": true, "message": msg, "deliveries": deliveries })
+                    json!({ "ok": true, "message": msg, "silentMessages": silent, "deliveries": deliveries })
                 }
                 Ok(None) => V2ApiError::reply_target_not_found(msg_id).to_json(),
                 Err(e) => V2ApiError::from(e).to_json(),
@@ -2385,6 +2393,10 @@ pub async fn dispatch_v2_office_call(
                                 )
                                 .to_json();
                             }
+                            let silent = match state.store.silent_for_wake(&msg, caller) {
+                                Ok(items) => items,
+                                Err(e) => return V2ApiError::from(e).to_json(),
+                            };
                             ack_caller_in_flight_delivery(
                                 state,
                                 &msg.id,
@@ -2397,7 +2409,7 @@ pub async fn dispatch_v2_office_call(
                                 .store
                                 .list_deliveries_for_message(&msg.id)
                                 .unwrap_or_default();
-                            json!({ "ok": true, "message": msg, "deliveries": deliveries })
+                            json!({ "ok": true, "message": msg, "silentMessages": silent, "deliveries": deliveries })
                         }
                         Ok(None) => V2ApiError::reply_target_not_found(exact_id).to_json(),
                         Err(e) => V2ApiError::from(e).to_json(),
@@ -2755,25 +2767,8 @@ fn parse_reply_policy_field(val: &Value) -> Option<ReplyPolicy> {
     str_field(val, &["replyPolicy", "reply_policy"]).and_then(ReplyPolicy::parse)
 }
 
-fn parse_string_array_field(val: &Value, keys: &[&str]) -> Vec<String> {
-    for &k in keys {
-        if let Some(arr) = val.get(k).and_then(Value::as_array) {
-            return arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect();
-        }
-        if let Some(single) = val.get(k).and_then(Value::as_str) {
-            let trimmed = single.trim();
-            if !trimmed.is_empty() {
-                return vec![trimmed.to_string()];
-            }
-        }
-    }
-    Vec::new()
+fn parse_mentions(val: &Value) -> Option<Vec<String>> {
+    serde_json::from_value(val.get("mentions")?.clone()).ok()
 }
 
 fn enforce_trusted_workspace(
@@ -2943,6 +2938,17 @@ mod tests {
         for agent in ["dot","gemini"] {
             state.store.upsert_room_member(&room.id,agent,MemberKind::Remote,WakeMode::Auto).unwrap();
         }
+        let (_, other) = state.store.ensure_workspace_and_room("Other", "D:/other-test").unwrap();
+        for agent in ["dot", "gemini"] {
+            state.store.upsert_room_member(&other.id, agent, MemberKind::Remote, WakeMode::Auto).unwrap();
+        }
+        for id in [&room.id, &other.id] {
+            let quiet = dispatch_v2_office_call(&state, "gemini", "send", json!({
+                "roomId":id, "body":"background", "mentions":["dot"], "replyPolicy":"silent"
+            })).await;
+            assert_eq!(quiet["ok"], true, "{quiet}");
+            assert_eq!(quiet["plannedWakes"], json!([]));
+        }
         let (msg,_,_)=state.store.send_message_atomic(&crate::v2_store::NewMessageInput {
             id:None,request_id:"wake-test".into(),room_id:room.id.clone(),
             from_agent:"boss".into(),from_session:"ui:boss".into(),mentions:vec!["dot".into()],
@@ -2955,6 +2961,8 @@ mod tests {
         let ok=dispatch_v2_office_call(&state,"dot","read_wake",json!({"wakeId":wake_id})).await;
         assert_eq!(ok["ok"],true);
         assert_eq!(ok["message"]["id"],msg.id);
+        assert_eq!(ok["silentMessages"].as_array().unwrap().len(), 1);
+        assert_eq!(ok["silentMessages"][0]["room_id"], room.id);
         let blocked=dispatch_v2_office_call(&state,"gemini","read_wake",json!({"wakeId":wake_id})).await;
         assert_eq!(blocked["code"],"OFFICE_WAKE_FORBIDDEN");
         let legacy=dispatch_v2_office_call(&state,"dot","read_wake",json!({"wakeId":msg.cursor})).await;
@@ -3055,7 +3063,7 @@ mod tests {
                 "from_agent": "antigravity",
                 "session_id": "sess_1",
                 "mentions": ["gemini"],
-                "replyPolicy": "on_done",
+                "replyPolicy": "needed",
                 "body": "hello v2"
             }))
             .send()
@@ -3065,7 +3073,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(send_resp["ok"], true);
-        assert_eq!(send_resp["replyPolicy"], "on_done");
+        assert_eq!(send_resp["replyPolicy"], "needed");
         let msg_id = send_resp["message"]["id"].as_str().unwrap().to_string();
         let cursor = send_resp["message"]["cursor"].as_u64().unwrap();
 
@@ -3258,6 +3266,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn silent_mentions_follow_the_next_directed_read_per_recipient() {
+        let state = make_state(None, None, None);
+        let room = LOBBY_ROOM_ID;
+        for agent in ["sender", "one", "two"] {
+            state.store.upsert_room_member(room, agent, MemberKind::Remote, WakeMode::Auto).unwrap();
+        }
+        let send = |args| dispatch_v2_office_call(&state, "sender", "send", args);
+        for args in [
+            json!({"roomId":room,"body":"missing","mentions":["one"]}),
+            json!({"roomId":room,"body":"missing","replyPolicy":"none"}),
+            json!({"roomId":room,"body":"invalid","mentions":["one"],"replyPolicy":"typo"}),
+            json!({"roomId":room,"body":"empty","mentions":[],"replyPolicy":"silent"}),
+            json!({"roomId":room,"body":"unknown","mentions":["ghost"],"replyPolicy":"needed"}),
+        ] {
+            assert_eq!(send(args).await["ok"], false);
+        }
+        let quiet = json!({"roomId":room,"body":"later","mentions":["one","two"],
+                           "requestId":"quiet-1","replyPolicy":"silent"});
+        let first = send(quiet.clone()).await;
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["deliveries"], json!([]));
+        assert_eq!(send(quiet).await["message"]["id"], first["message"]["id"]);
+        let reply = dispatch_v2_office_call(&state, "one", "reply", json!({
+            "roomId":room, "body":"@sender text", "replyTo":first["message"]["id"], "replyPolicy":"none"
+        })).await;
+        assert_eq!(reply["code"], "OFFICE_MENTIONS_REQUIRED");
+        let empty_reply = dispatch_v2_office_call(&state, "one", "reply", json!({
+            "roomId":room, "body":"reply", "replyTo":first["message"]["id"],
+            "mentions":[], "replyPolicy":"none"
+        })).await;
+        assert_eq!(empty_reply["code"], "OFFICE_MENTIONS_REQUIRED");
+        let read = |who, id: Value| dispatch_v2_office_call(&state, who, "read_message", json!({"msgId":id}));
+        for policy in ["needed", "none"] {
+            let wake = send(json!({"roomId":room,"body":"now","mentions":["one","two"],"replyPolicy":policy})).await;
+            assert_eq!(wake["deliveries"].as_array().unwrap().len(), 2);
+            for who in ["one","two"] {
+                let id = wake["message"]["id"].clone();
+                let res = read(who, id.clone()).await;
+                let batch = &res["silentMessages"];
+                if policy == "needed" {
+                    assert_eq!(batch, &json!([first["message"]]));
+                    assert_eq!(&read(who, id).await["silentMessages"], batch);
+                } else {
+                    assert_eq!(batch, &json!([]));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn dispatch_v2_office_call_guardrails_and_reply_policy() {
         let state = make_state(None, None, None);
         let room_id = LOBBY_ROOM_ID.to_string();
@@ -3308,13 +3366,13 @@ mod tests {
                 "roomId": room_id,
                 "replyTo": sent_id,
                 "sessionId": "sess_a",
-                "replyPolicy": "on_done",
-                "body": "ack"
+                "replyPolicy": "needed",
+                "mentions": ["remote_b"], "body": "ack"
             }),
         )
         .await;
         assert_eq!(replied["ok"], true);
-        assert_eq!(replied["replyPolicy"], "on_done");
+        assert_eq!(replied["replyPolicy"], "needed");
 
         // 4. deprecated task op -> OFFICE_OP_DEPRECATED
         let dep = dispatch_v2_office_call(&state, "local_a", "next_task_id", json!({})).await;
@@ -3397,7 +3455,7 @@ mod tests {
             json!({
                 "roomId": room_a.id,
                 "mentions": ["local_a"],
-                "body": "remote ok"
+                "replyPolicy":"none", "body": "remote ok"
             }),
         )
         .await;
@@ -3625,7 +3683,7 @@ mod tests {
                 "from_agent": "boss",
                 "request_id": "req-boss-001",
                 "body": "quiet note",
-                "mentions": []
+                "mentions": [], "replyPolicy":"none"
             }))
             .send()
             .await
@@ -3644,7 +3702,7 @@ mod tests {
                 "from_agent": "boss",
                 "request_id": "req-boss-001",
                 "body": "quiet note",
-                "mentions": []
+                "mentions": [], "replyPolicy":"none"
             }))
             .send()
             .await
@@ -3688,7 +3746,7 @@ mod tests {
             .json(&json!({
                 "from_agent": "boss",
                 "body": "ping during handover",
-                "mentions": ["worker_a"]
+                "mentions": ["worker_a"], "replyPolicy":"needed"
             }))
             .send()
             .await
@@ -3992,7 +4050,7 @@ mod tests {
                 "sessionId": "sess-agy",
                 "body": "A: please handle this after handover",
                 "mentions": ["fish"],
-                "replyPolicy": "on_done",
+                "replyPolicy": "needed",
                 "requestId": "req-a-1"
             }),
         )

@@ -220,6 +220,7 @@ impl WakeMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyPolicy {
+    Silent,
     None,
     OnDone,
     Needed,
@@ -229,6 +230,7 @@ impl ReplyPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
+            Self::Silent => "silent",
             Self::OnDone => "on_done",
             Self::Needed => "needed",
         }
@@ -237,6 +239,7 @@ impl ReplyPolicy {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "none" => Some(Self::None),
+            "silent" => Some(Self::Silent),
             "on_done" => Some(Self::OnDone),
             "needed" => Some(Self::Needed),
             _ => None,
@@ -571,6 +574,14 @@ impl OfficeV2Store {
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (room_id) REFERENCES rooms(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS silent_mentions (
+                msg_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                wake_id TEXT,
+                PRIMARY KEY(msg_id, agent_id)
+            );
+            CREATE INDEX IF NOT EXISTS silent_inbox ON silent_mentions(agent_id, wake_id);
 
             CREATE TABLE IF NOT EXISTS deliveries (
                 msg_id TEXT NOT NULL,
@@ -1454,11 +1465,37 @@ impl OfficeV2Store {
         Ok((msg, delivery_records))
     }
 
+    /// Attach each pending mention to the first later directed wake actually read.
+    /// Re-reading that wake returns the same batch, including after a lost response.
+    pub fn silent_for_wake(&self, wake: &MessageRecord, agent: &str) -> Result<Vec<MessageRecord>, StoreError> {
+        if wake.reply_policy == ReplyPolicy::Silent || !wake.mentions.iter().any(|a| a == agent) {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE silent_mentions SET wake_id=?1 WHERE agent_id=?2 AND wake_id IS NULL
+             AND msg_id IN (SELECT id FROM messages WHERE room_id=?3 AND cursor<?4)
+             AND EXISTS (SELECT 1 FROM deliveries WHERE msg_id=?1 AND agent_id=?2)",
+            params![wake.id,agent,wake.room_id,wake.cursor],
+        )?;
+        let messages = tx.prepare(
+            "SELECT cursor,id,request_id,room_id,from_agent,from_session,mentions_json,
+                    reply_to,'silent',body,attachments_json,created_at FROM messages
+             WHERE room_id=?1 AND id IN (SELECT msg_id FROM silent_mentions
+                 WHERE agent_id=?2 AND wake_id=?3) ORDER BY cursor"
+        )?.query_map(params![wake.room_id,agent,wake.id], row_to_message)?
+            .collect::<Result<Vec<_>,_>>()?;
+        tx.commit()?;
+        Ok(messages)
+    }
+
     pub fn get_message_by_id(&self, msg_id: &str) -> Result<Option<MessageRecord>, StoreError> {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT cursor, id, request_id, room_id, from_agent, from_session, mentions_json,
-                    reply_to, reply_policy, body, attachments_json, created_at
+                    reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at
              FROM messages WHERE id = ?1",
             params![msg_id],
             row_to_message,
@@ -1472,7 +1509,8 @@ impl OfficeV2Store {
         let cursor=u64_to_i64_checked(cursor,"cursor")?;
         let conn=self.lock()?;
         conn.query_row("SELECT cursor,id,request_id,room_id,from_agent,from_session,mentions_json,
-            reply_to,reply_policy,body,attachments_json,created_at FROM messages WHERE cursor=?1",
+            reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at FROM messages WHERE cursor=?1",
             params![cursor],row_to_message).optional().map_err(Into::into)
     }
 
@@ -1505,7 +1543,8 @@ impl OfficeV2Store {
         let (mut items, reverse_after) = if let Some(after) = after_i64 {
             let mut stmt = conn.prepare(
                 "SELECT cursor, id, request_id, room_id, from_agent, from_session, mentions_json,
-                        reply_to, reply_policy, body, attachments_json, created_at
+                        reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at
                  FROM messages
                  WHERE room_id = ?1 AND cursor > ?2
                  ORDER BY cursor ASC
@@ -1518,7 +1557,8 @@ impl OfficeV2Store {
         } else if let Some(before) = before_i64 {
             let mut stmt = conn.prepare(
                 "SELECT cursor, id, request_id, room_id, from_agent, from_session, mentions_json,
-                        reply_to, reply_policy, body, attachments_json, created_at
+                        reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at
                  FROM messages
                  WHERE room_id = ?1 AND cursor < ?2
                  ORDER BY cursor DESC
@@ -1531,7 +1571,8 @@ impl OfficeV2Store {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT cursor, id, request_id, room_id, from_agent, from_session, mentions_json,
-                        reply_to, reply_policy, body, attachments_json, created_at
+                        reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at
                  FROM messages
                  WHERE room_id = ?1
                  ORDER BY cursor DESC
@@ -2148,7 +2189,8 @@ fn insert_msg_and_deliveries_tx(
             input.from_session,
             mentions_json,
             input.reply_to,
-            input.reply_policy.as_str(),
+            // Older databases constrain reply_policy to the original three values.
+            if input.reply_policy == ReplyPolicy::Silent { "none" } else { input.reply_policy.as_str() },
             input.body,
             attachments_json,
             now,
@@ -2156,6 +2198,14 @@ fn insert_msg_and_deliveries_tx(
     )?;
     let cursor = tx.last_insert_rowid() as u64;
 
+    if input.reply_policy == ReplyPolicy::Silent {
+        if input.mentions.is_empty() || !deliveries.is_empty() {
+            return Err(StoreError::InvalidInput("silent requires recipients and no wakes".into()));
+        }
+        for agent in &input.mentions {
+            tx.execute("INSERT INTO silent_mentions(msg_id,agent_id) VALUES(?1,?2)", params![msg_id,agent])?;
+        }
+    }
     let mut delivery_records = Vec::with_capacity(deliveries.len());
     for intent in deliveries {
         tx.execute(
@@ -2369,7 +2419,8 @@ fn query_message_by_request_id(
 ) -> Result<Option<MessageRecord>, StoreError> {
     conn.query_row(
         "SELECT cursor, id, request_id, room_id, from_agent, from_session, mentions_json,
-                reply_to, reply_policy, body, attachments_json, created_at
+                reply_to, CASE WHEN EXISTS(SELECT 1 FROM silent_mentions WHERE msg_id=messages.id)
+                    THEN 'silent' ELSE reply_policy END, body, attachments_json, created_at
          FROM messages WHERE from_agent = ?1 AND request_id = ?2",
         params![from_agent, request_id],
         row_to_message,

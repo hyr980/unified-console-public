@@ -319,6 +319,27 @@ async fn metadata_x_forwarded_host_auth_gate_and_bearer_rotation() {
         .collect();
     assert!(names.contains(&"memory_search".to_string()));
     assert!(names.contains(&"office_call".to_string()));
+    let office = list_resp["result"]["tools"].as_array().unwrap().iter()
+        .find(|t| t["name"] == "office_call").unwrap();
+    let summary: String = office["description"].as_str().unwrap().chars().take(120).collect();
+    for field in ["mentions", "replyPolicy", "silent", "needed", "none"] {
+        assert!(summary.contains(field), "{summary}");
+    }
+    let ops = office["inputSchema"]["properties"]["tool"]["enum"].as_array().unwrap();
+    assert!(!ops.contains(&json!("bind_session")));
+    for op in ["send", "reply"] {
+        assert!(ops.contains(&json!(op)));
+        let response: Value = client.post(format!("{base}/mcp")).bearer_auth(&raw_tok)
+            .json(&json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{
+                "name":"office_call","arguments":{"tool":"schema","args":{"name":op}}
+            }})).send().await.unwrap().json().await.unwrap();
+        let result: Value = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let schema = &result["tool"]["inputSchema"];
+        for key in ["mentions","replyPolicy"] {
+            assert!(schema["required"].as_array().unwrap().contains(&json!(key)));
+        }
+        assert_eq!(schema["properties"]["replyPolicy"]["enum"], json!(["silent","needed","none"]));
+    }
     assert!(!names.contains(&"office_send".to_string()));
     assert!(!names.contains(&"office_members".to_string()));
     assert!(!names.contains(&"office_tools".to_string()));

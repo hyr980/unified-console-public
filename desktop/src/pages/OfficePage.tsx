@@ -159,9 +159,9 @@ type NonOfficePurpose = 'garden' | 'media';
 type DeliveryBucket = 'partial' | 'unknown' | 'ledgered' | 'in_flight' | 'delivered' | 'failed';
 
 const REPLY_POLICY_OPTIONS: Array<{ value: OfficeV2ReplyPolicy; label: string }> = [
-  { value: 'none', label: '无需回复' },
-  { value: 'on_done', label: '完成后回复' },
-  { value: 'needed', label: '需回复' },
+  { value: 'silent', label: '不唤醒，下次一起看' },
+  { value: 'needed', label: '唤醒，需回复' },
+  { value: 'none', label: '唤醒，无需回复' },
 ];
 
 const DELIVERY_BUCKET_META: Record<DeliveryBucket, { label: string; color: string; bg: string; border: string }> = {
@@ -1633,7 +1633,7 @@ export function OfficePage({
         from_agent: 'boss',
         body: body || '[图片]',
         mentions,
-        reply_policy: replyPolicy,
+        reply_policy: recipients.length ? replyPolicy : 'none',
         request_id: requestId,
         ...(snapshot.replyToMsg ? { reply_to: snapshot.replyToMsg.id } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
@@ -1932,7 +1932,7 @@ export function OfficePage({
                 const showDeliveryCapsule = msgDeliveries.length > 0;
                 const bucket = summarizeDeliveries(msgDeliveries);
                 const bucketMeta = DELIVERY_BUCKET_META[bucket];
-                const policyTag = REPLY_POLICY_OPTIONS.find((p) => p.value === m.reply_policy)?.label;
+                const policyTag = m.reply_policy === 'on_done' ? '完成后回复' : REPLY_POLICY_OPTIONS.find((p) => p.value === m.reply_policy)?.label;
                 const deliveryExpanded = expandedDeliveryMsgId === m.id;
 
                 return (
@@ -1976,7 +1976,7 @@ export function OfficePage({
                         {targetLabels.map((name, ti) => (
                           <span key={ti} className="office-tag">@{name}</span>
                         ))}
-                        {policyTag && targetLabels.length > 0 && m.reply_policy !== 'needed' && (
+                        {policyTag && targetLabels.length > 0 && (
                           <span className="office-policy-tag">{policyTag}</span>
                         )}
                         <span className="office-clock">{formatClockTime(m.created_at)}</span>
@@ -2284,7 +2284,7 @@ export function OfficePage({
                         aria-expanded={recipientMenuOpen}
                         disabled={!mentionable.length}
                         data-selected={recipients.length > 0}
-                        title={mentionable.length ? '选择需要提及并唤醒的成员（不选则仅记录消息）' : '暂无可提及的成员'}
+                        title={mentionable.length ? '选择提及的成员和投递方式（不选则仅记录消息）' : '暂无可提及的成员'}
                         onClick={() => setRecipientMenuOpen((v) => !v)}
                       >
                         <span>{recipientLabel}</span>
@@ -2360,10 +2360,10 @@ export function OfficePage({
                       )}
                     </div>
 
-                    {(recipients.length > 0 || replyPolicy !== 'needed') && (
+                    {recipients.length > 0 && (
                       <div className="enter-swap">
                         <UcGlassSelect
-                          ariaLabel="回复要求"
+                          ariaLabel="投递方式"
                           minWidth={98}
                           value={replyPolicy}
                           options={REPLY_POLICY_OPTIONS}

@@ -532,7 +532,7 @@ pub struct RouteSendRequest {
     pub reply_to: Option<String>,
     pub body: String,
     #[serde(default)]
-    pub mentions: Vec<String>,
+    pub mentions: Option<Vec<String>>,
     #[serde(default)]
     pub reply_policy: Option<ReplyPolicy>,
     #[serde(default)]
@@ -757,7 +757,7 @@ eventId={event_id}\n\
 from={from_name} (from_session={from_session_clean})\n\
 to={to_list}\n\
 replyPolicy={reply_policy_str}\n\
-请先读取该房间消息（office_call read_messages roomId={room_id_clean}），并按需回复（office_call reply replyTo={msg_id_clean} roomId={room_id_clean}）。\n\
+请先读取该房间消息（office_call read_message msgId={msg_id_clean}，同时查看 silentMessages），并按需回复（office_call reply replyTo={msg_id_clean} roomId={room_id_clean}）。\n\
 注意：不同房间上下文相互隔离，请勿将本房间消息或状态混入其他房间。"
         )
     };
@@ -1080,9 +1080,25 @@ impl OfficeV2Router {
 
         // 5. Resolve explicit `@` mentions strictly against room members & mute mode.
         let room_members = self.store.list_room_members(&resolved_room_id)?;
-        let resolved_mentions =
-            resolve_room_mentions(&req.mentions, caller_agent_id, &room_members);
-        let reply_policy = req.reply_policy.unwrap_or(ReplyPolicy::None);
+        let reply_policy = req.reply_policy.filter(|p| *p != ReplyPolicy::OnDone).ok_or_else(|| {
+            V2ApiError::new("OFFICE_REPLY_POLICY_REQUIRED", 400, Some("replyPolicy"),
+                "replyPolicy 必填：silent 静默、needed 唤醒需回、none 唤醒免回", false, None)
+        })?;
+        let invalid_mentions = || V2ApiError::new(
+            "OFFICE_MENTIONS_REQUIRED", 400, Some("mentions"),
+            "mentions 必填，定向消息请填写有效房间成员；普通留档用 [] 和 none", false, None,
+        );
+        let mentions = req.mentions.as_deref().ok_or_else(invalid_mentions)?;
+        let resolved_mentions = resolve_room_mentions(mentions, caller_agent_id, &room_members);
+        // An explicit room note or reply to the human owner has no agent recipient.
+        let agent_reply = !is_human_boss && reply_target_msg.as_ref()
+            .is_some_and(|msg| msg.from_agent != "boss");
+        if resolved_mentions.is_empty() && (!mentions.is_empty() || agent_reply
+            || reply_policy != ReplyPolicy::None
+            || (!is_human_boss && req.body.split_whitespace().any(|word| word.starts_with('@'))))
+        {
+            return Err(invalid_mentions());
+        }
 
         let new_msg = NewMessageInput {
             id: None,
@@ -1102,7 +1118,7 @@ impl OfficeV2Router {
         let (message, deliveries, duplicate) =
             self.store
                 .send_message_atomic(&new_msg, &resolved_mentions, |member| {
-                    if member.wake_mode == WakeMode::Mute {
+                    if reply_policy == ReplyPolicy::Silent || member.wake_mode == WakeMode::Mute {
                         return None;
                     }
                     let driver = match member.kind {
@@ -1293,8 +1309,8 @@ mod tests {
                         workspace_id: None,
                         reply_to: None,
                         body: "hello".to_string(),
-                        mentions: vec!["worker_b".to_string()],
-                        reply_policy: None,
+                        mentions: Some(vec!["worker_b".to_string()]),
+                        reply_policy: Some(ReplyPolicy::None),
                         attachments: vec![],
                         raw_params: json!({}),
                     },
@@ -1332,8 +1348,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "hi from remote".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1371,8 +1387,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "no room".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1392,8 +1408,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "intrude".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1415,8 +1431,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "wrong ws".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1446,8 +1462,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "into archive".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1478,8 +1494,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "fyi update".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1520,13 +1536,13 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "ping @gemini @muted_one @outsider".to_string(),
-                    mentions: vec![
+                    mentions: Some(vec![
                         "@gemini".to_string(),
                         "muted_one".to_string(),
                         "outsider".to_string(),
                         "worker_a".to_string(),
-                    ],
-                    reply_policy: None,
+                    ]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1551,8 +1567,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "broadcast".to_string(),
-                    mentions: vec!["@all".to_string(), "@全员".to_string()],
-                    reply_policy: None,
+                    mentions: Some(vec!["@all".to_string(), "@全员".to_string()]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1580,8 +1596,8 @@ mod tests {
             workspace_id: None,
             reply_to: None,
             body: "once".to_string(),
-            mentions: vec!["worker_b".to_string()],
-            reply_policy: None,
+            mentions: Some(vec!["worker_b".to_string()]),
+            reply_policy: Some(ReplyPolicy::None),
             attachments: vec![],
             raw_params: json!({}),
         };
@@ -1624,8 +1640,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "during handover".to_string(),
-                    mentions: vec!["worker_b".to_string()],
-                    reply_policy: None,
+                    mentions: Some(vec!["worker_b".to_string()]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1662,8 +1678,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "initial".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1684,8 +1700,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: Some(first.message.id.clone()),
                     body: "replying".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec!["worker_a".into()]),
+                    reply_policy: Some(ReplyPolicy::Silent),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1711,8 +1727,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "historical session".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1728,8 +1744,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: Some(unbound_msg.message.id),
                     body: "reply to unbound".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec!["worker_unbound".into()]),
+                    reply_policy: Some(ReplyPolicy::Silent),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1758,8 +1774,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "nope".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1815,8 +1831,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "x".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1837,8 +1853,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: Some(missing_msg_id.to_string()),
                     body: "x".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1858,8 +1874,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: None,
                     body: "in lobby".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1876,8 +1892,8 @@ mod tests {
                     workspace_id: None,
                     reply_to: Some(msg.message.id),
                     body: "wrong room".to_string(),
-                    mentions: vec![],
-                    reply_policy: None,
+                    mentions: Some(vec![]),
+                    reply_policy: Some(ReplyPolicy::None),
                     attachments: vec![],
                     raw_params: json!({}),
                 },
@@ -1921,7 +1937,7 @@ mod tests {
         assert!(text.contains(&format!("roomId={room_id}")));
         assert!(text.contains(&format!("msgId={msg_id}")));
         assert!(text.contains("replyPolicy=on_done"));
-        assert!(text.contains(&format!("office_call read_messages roomId={room_id}")));
+        assert!(text.contains(&format!("office_call read_message msgId={msg_id}")));
         assert!(text.contains(&format!("office_call reply replyTo={msg_id} roomId={room_id}")));
         assert!(text.contains("相互隔离"));
     }
