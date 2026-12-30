@@ -122,7 +122,7 @@ pub async fn gemini_auto_allow_set(state:tauri::State<'_,crate::BackendState>,we
     if !trusted_policy_shell(&webview){return Err("untrusted shell".into());}
     let root=PathBuf::from(&state.config.lock().map_err(|_|"config unavailable")?.data_root);
     let policy:ConfirmPolicy=serde_json::from_value(policy).map_err(|_|"invalid confirmation policy")?;
-    // Serialize native policy edits with the final re-read and one-shot action.
+    // Serialize native policy edits with policy re-reads and audit updates (not held across WebView2 IPC).
     let _guard=CONFIRM_POLICY_LOCK.try_lock().map_err(|_|"confirmation policy unavailable")?;
     crate::write_text_atomic(&policy_path(&root),&serde_json::to_string_pretty(&policy).map_err(|_|"invalid policy")?)?;
     Ok(json!(policy))
@@ -160,14 +160,14 @@ fn monitor_confirmations(app:AppHandle,root:PathBuf){
             if card.connector.chars().count()>120 || card.summary.chars().count()>160 || card.style.chars().count()>80 ||
                 card.buttons.len()>8 || card.buttons.iter().any(|b|b.id.chars().count()>80 || b.text.chars().count()>80){continue;}
             let newly_seen=gate.observe_new(inst,&card);
-            let Ok(_guard)=CONFIRM_POLICY_LOCK.lock() else{continue};
+            let Ok(guard)=CONFIRM_POLICY_LOCK.lock() else{continue};
             // Record first, even while disabled. Enabling with a still-pending
             // card is allowed; a previous attempted click is never retried.
             if newly_seen && write_confirm_audit(&root,&card,"observed").is_err(){gate.seen=None;continue;}
             if !allow_card(&read_confirm_policy(&root),&card) || instance(&app)!=Some(inst) ||
                 !gate.may_attempt(inst,Instant::now()){continue;}
             if write_confirm_audit(&root,&card,"attempted").is_err(){continue;}
-            gate.attempted(inst,Instant::now());
+            gate.attempted(inst,Instant::now()); drop(guard); // release before up to 5s WebView2 IPC
             // JS checks the exact card and button again in the exact Agent page.
             let result=evaluate(&app,inst,json!({"op":"allow_confirmation","expected":card}));
             let outcome=match result.ok().and_then(|v|v.get("state").and_then(Value::as_str).map(str::to_owned)).as_deref(){
@@ -175,7 +175,7 @@ fn monitor_confirmations(app:AppHandle,root:PathBuf){
                 Some("blocked"|"none"|"unavailable"|"ambiguous")=>"blocked",
                 _=>"uncertain",
             };
-            let _=write_confirm_audit(&root,&card,outcome);
+            if let Ok(_guard)=CONFIRM_POLICY_LOCK.lock(){let _=write_confirm_audit(&root,&card,outcome);}
             // Never retry a click whose result was unknown; same card stays seen.
         }
     });
