@@ -173,9 +173,9 @@ pub fn prepare_watch(platform: &str, args: &Value) -> Result<Value, String> {
         _ => return Err("不支持的平台".into()),
     };
     let params = args.as_object().ok_or("参数必须是对象")?;
-    let allowed = [key, "segments", "seconds", "maxWidth", "includeAudio", "page", "cid", "aid", "pageCount"];
+    let allowed = [key, "segments", "seconds", "maxWidth", "includeAudio", "composite", "page", "cid", "aid", "pageCount"];
     if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && matches!(k.as_str(), "page" | "cid" | "aid" | "pageCount"))) {
-        return Err(format!("只接受 {key}、segments、seconds、maxWidth、includeAudio（B 站另有 page）"));
+        return Err(format!("只接受 {key}、segments、seconds、maxWidth、includeAudio、composite（B 站另有 page）"));
     }
     let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
     let page = if platform == "bili" { page_mode(args)? } else { None };
@@ -207,12 +207,104 @@ pub fn prepare_watch(platform: &str, args: &Value) -> Result<Value, String> {
         None => true,
         Some(v) => v.as_bool().ok_or("includeAudio 须为布尔值")?,
     };
+    let composite = match args.get("composite") {
+        None => true,
+        Some(v) => v.as_bool().ok_or("composite 须为布尔值")?,
+    };
     let obj = base.as_object_mut().unwrap();
     obj.insert("segments".into(), json!(segments));
     obj.insert("seconds".into(), json!(seconds));
     obj.insert("maxWidth".into(), json!(max_width));
     obj.insert("includeAudio".into(), json!(include_audio));
+    obj.insert("composite".into(), json!(composite));
     Ok(base)
+}
+
+pub fn prepare_storyboard(platform: &str, args: &Value) -> Result<Value, String> {
+    let key = match platform {
+        "bili" => "bvid",
+        "douyin" => "itemId",
+        _ => return Err("不支持的平台".into()),
+    };
+    let params = args.as_object().ok_or("参数必须是对象")?;
+    let allowed = [key, "frames", "startSec", "endSec", "maxWidth", "page", "cid", "aid", "pageCount", "rawId"];
+    if params.keys().any(|k| !allowed.contains(&k.as_str()) || (platform != "bili" && matches!(k.as_str(), "page" | "cid" | "aid" | "pageCount" | "rawId"))) {
+        return Err(format!("只接受 {key}、frames、startSec、endSec、maxWidth（B 站另有 page）"));
+    }
+    let id = args[key].as_str().ok_or_else(|| format!("缺少 {key}"))?;
+    let page = if platform == "bili" { page_mode(args)? } else { None };
+    let mut base = if platform == "bili" {
+        let (bvid, aid, page) = normalize_bili_video(id, page)?;
+        let mut o = json!({ "bvid": bvid });
+        if let (Some(a), true) = (&aid, id.trim().to_ascii_lowercase().starts_with("av")) { o["rawId"] = json!(format!("av{a}")); }
+        if o.get("rawId").is_none() {
+            if let Some(v) = args.get("rawId") {
+                let raw = v
+                    .as_str()
+                    .filter(|s| s.starts_with("av") && s.len() <= 18 && s[2..].bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or("rawId 不合法")?;
+                let expected = aid.as_deref().map(|a| format!("av{a}"));
+                if expected.as_deref() != Some(raw) {
+                    return Err("rawId 与作品 ID 不一致".into());
+                }
+                o["rawId"] = v.clone();
+            }
+        }
+        if let Some(p) = page { o["page"] = json!(p); }
+        o
+    } else {
+        if !((15..=22).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_digit())) {
+            return Err(format!("{key} 不是有效作品 ID"));
+        }
+        json!({ (key): id })
+    };
+    let frames = match args.get("frames") {
+        None => 9,
+        Some(n) => n.as_u64().filter(|v| (4..=16).contains(v)).ok_or("frames 须为 4..16 的整数")?,
+    };
+    let max_width = match args.get("maxWidth") {
+        None => 1280,
+        Some(n) => n.as_u64().filter(|v| (640..=1600).contains(v)).ok_or("maxWidth 须为 640..1600 的整数")?,
+    };
+    let parse_opt_sec = |name: &str| -> Result<Option<f64>, String> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let s = v.as_f64().ok_or_else(|| format!("{name} 须为 0..86400 的有限秒数"))?;
+                if !s.is_finite() || !(0.0..=86400.0).contains(&s) {
+                    return Err(format!("{name} 须为 0..86400 的有限秒数"));
+                }
+                Ok(Some((s * 1000.0).round() / 1000.0))
+            }
+        }
+    };
+    let start_sec = parse_opt_sec("startSec")?;
+    let end_sec = parse_opt_sec("endSec")?;
+    if let (Some(s), Some(e)) = (start_sec, end_sec) {
+        if e <= s {
+            return Err("endSec 必须大于 startSec".into());
+        }
+    }
+    let obj = base.as_object_mut().unwrap();
+    obj.insert("frames".into(), json!(frames));
+    obj.insert("maxWidth".into(), json!(max_width));
+    if let Some(s) = start_sec { obj.insert("startSec".into(), json!(s)); }
+    if let Some(e) = end_sec { obj.insert("endSec".into(), json!(e)); }
+    Ok(base)
+}
+
+pub fn build_stitch_script(content_id: &str, max_width: u64, frames: &[(u64, f64, String)]) -> String {
+    let items: Vec<Value> = frames
+        .iter()
+        .map(|(index, at_sec, data_b64)| json!({ "index": index, "atSec": at_sec, "dataBase64": data_b64 }))
+        .collect();
+    let payload = json!({
+        "contentId": content_id,
+        "maxWidth": max_width.clamp(480, 1600),
+        "frames": items,
+    });
+    let body = include_str!("stitch_grid.js");
+    format!("(async () => {{ const p = {payload}; {body} }})()")
 }
 
 pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
@@ -276,7 +368,11 @@ pub fn prepare_clip(platform: &str, args: &Value) -> Result<Value, String> {
 pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, String> {
     // B 站当前视频/分集脚本：prepare_* 已白名单化 bvid/av、page 与普通选项；这里再校验
     // 服务层只读核对 view 详情后注入的 cid/aid/pageCount 与 av 别名（数字串/正整数），防止塞入任意内容。
-    let mut approved = if op == "video_clip" { prepare_clip(platform, params)? } else { prepare(platform, op, params)? };
+    let mut approved = match op {
+        "video_clip" => prepare_clip(platform, params)?,
+        "video_storyboard" => prepare_storyboard(platform, params)?,
+        _ => prepare(platform, op, params)?,
+    };
     if platform == "bili" {
         let mut extras: Vec<(String, Value)> = Vec::new();
         for k in ["cid", "aid"] {
@@ -305,14 +401,20 @@ pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, 
         let capture = include_str!("video_clip.js");
         return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {capture} {END} }})()"));
     }
+    if op == "video_storyboard" {
+        let capture = include_str!("video_storyboard.js");
+        return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {capture} {END} }})()"));
+    }
     if op == "current_audio_text" {
         let capture = include_str!("current_audio.js");
         return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {capture} {END} }})()"));
     }
+    if op == "video_seek" {
+        return Ok(format!("(async () => {{ const p = {approved}; {SELECT_VIDEO} {SEEK} {SEEK_END} }})()"));
+    }
     let (body, end) = match op {
         "current_frame" => (FRAME, END),
         "current_subtitles" => (SUBTITLES, END),
-        "video_seek" => (SEEK, SEEK_END),
         _ => return Err("不支持的当前视频操作".into()),
     };
     Ok(format!(
@@ -481,6 +583,9 @@ const SEEK: &str = r##"
         const last = video.seekable.end(video.seekable.length - 1);
         if (target > last + 0.5) return fail('seek-out-of-range','目标时刻超出可播放区间');
     }
+    if (Math.abs(atSec - target) < 0.05) {
+        return { ok: true, data: { contentId, atSec: Math.round(atSec * 1000) / 1000, requestedSec: target, durationSec: dur } };
+    }
     const wait = (ev) => new Promise(resolve => {
         let done = false;
         const finish = (ok) => { if (done) return; done = true; video.removeEventListener(ev, onOk); video.removeEventListener('error', onErr); clearTimeout(timer); resolve(ok); };
@@ -493,10 +598,10 @@ const SEEK: &str = r##"
     const settled = wait('seeked');
     try { video.currentTime = target; } catch (e) { return fail('seek-rejected','播放器拒绝定位：' + String(e && e.message || e)); }
     const done = await settled;
-    const atSec = video.currentTime;
-    if (!done || !Number.isFinite(atSec) || Math.abs(atSec - target) > 1.5)
-        return fail('seek-unconfirmed', '定位未在超时内确认（实际时间：' + String(atSec) + '）');
-    return { ok: true, data: { contentId, atSec: Math.round(atSec * 1000) / 1000, requestedSec: target, durationSec: dur } };
+    const landedSec = video.currentTime;
+    if (!done || !Number.isFinite(landedSec) || Math.abs(landedSec - target) > 1.5)
+        return fail('seek-unconfirmed', '定位未在超时内确认（实际时间：' + String(landedSec) + '）');
+    return { ok: true, data: { contentId, atSec: Math.round(landedSec * 1000) / 1000, requestedSec: target, durationSec: dur } };
 "##;
 
 const SEEK_END: &str = r###"
@@ -631,6 +736,9 @@ mod tests {
         let ok = prepare("bili", "video_seek", &json!({"bvid":"BV1xx411c7mD","atSec":36.85})).unwrap();
         assert_eq!(ok["atSec"], 36.85);
         let s = build_script("bili", "video_seek", &ok).unwrap();
+        assert!(s.starts_with("(async () => {"), "video_seek must be wrapped in an async IIFE for await");
+        assert!(s.contains("await settled"));
+        assert_eq!(s.matches("const atSec =").count(), 1, "atSec must not be redeclared in SEEK");
         assert!(s.contains("video.currentTime = target"));
         assert!(s.contains("seeked"));
         assert!(s.contains("'https://www.bilibili.com'"));
@@ -647,16 +755,83 @@ mod tests {
     }
 
     #[test]
+    fn all_online_scripts_parse_with_node_if_available() {
+        let cases = [
+            ("bili", "current_frame", json!({"bvid":"BV1xx411c7mD"})),
+            ("bili", "current_subtitles", json!({"bvid":"BV1xx411c7mD"})),
+            ("bili", "current_audio_text", json!({"bvid":"BV1xx411c7mD","seconds":5})),
+            ("bili", "video_clip", json!({"bvid":"BV1xx411c7mD","seconds":15})),
+            ("bili", "video_storyboard", json!({"bvid":"BV1xx411c7mD","frames":9,"startSec":10,"endSec":120})),
+            ("douyin", "video_storyboard", json!({"itemId":"7123456789012345678","frames":9})),
+            ("bili", "video_seek", json!({"bvid":"BV1xx411c7mD","atSec":36.85})),
+            ("douyin", "video_seek", json!({"itemId":"7123456789012345678","atSec":12.5})),
+        ];
+        for (platform, op, args) in cases {
+            let script = build_script(platform, op, &args).unwrap();
+            let check = std::process::Command::new("node")
+                .args(["-e", "new Function(process.argv[1]);", &script])
+                .output();
+            if let Ok(out) = check {
+                assert!(
+                    out.status.success(),
+                    "JS syntax check failed for {platform}/{op}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+        let stitch = build_stitch_script("BV1xx411c7mD", 1280, &[(1, 5.0, "AAAA".into()), (2, 12.5, "BBBB".into())]);
+        if let Ok(out) = std::process::Command::new("node")
+            .args(["-e", "new Function(process.argv[1]);", &stitch])
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "JS syntax check failed for stitch_grid: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn video_storyboard_validates_bili_and_douyin_params() {
+        let b = prepare_storyboard("bili", &json!({"bvid":"av170001","page":2,"frames":12,"startSec":15,"endSec":90,"maxWidth":1280})).unwrap();
+        assert_eq!(b["bvid"], "BV17x411w7KC");
+        assert_eq!(b["rawId"], "av170001");
+        assert_eq!(b["page"], 2);
+        assert_eq!(b["frames"], 12);
+        assert!(build_script("bili", "video_storyboard", &b).unwrap().starts_with("(async () => {"));
+
+        let d = prepare_storyboard("douyin", &json!({"itemId":"7123456789012345678"})).unwrap();
+        assert_eq!(d["frames"], 9);
+        assert_eq!(d["maxWidth"], 1280);
+        assert!(build_script("douyin", "video_storyboard", &d).unwrap().contains("https://www.douyin.com"));
+
+        for bad in [
+            json!({"bvid":"BV1xx411c7mD","frames":3}),
+            json!({"bvid":"BV1xx411c7mD","frames":17}),
+            json!({"bvid":"BV1xx411c7mD","startSec":50,"endSec":50}),
+            json!({"bvid":"BV1xx411c7mD","startSec":60,"endSec":30}),
+            json!({"bvid":"BV1xx411c7mD","maxWidth":320}),
+            json!({"bvid":"BV1xx411c7mD","extra":1}),
+        ] {
+            assert!(prepare_storyboard("bili", &bad).is_err(), "{bad}");
+        }
+        assert!(prepare_storyboard("douyin", &json!({"itemId":"7123456789012345678","page":2})).is_err());
+    }
+
+    #[test]
     fn video_watch_validates_bounds_and_defaults() {
         let def = prepare_watch("bili", &json!({"bvid":"BV1xx411c7mD"})).unwrap();
         assert_eq!(def["segments"], 2);
         assert_eq!(def["seconds"], 5);
         assert_eq!(def["maxWidth"], 480);
         assert_eq!(def["includeAudio"], true);
+        assert_eq!(def["composite"], true);
 
-        let custom = prepare_watch("douyin", &json!({"itemId":"7123456789012345678","segments":4,"seconds":8,"maxWidth":720,"includeAudio":false})).unwrap();
+        let custom = prepare_watch("douyin", &json!({"itemId":"7123456789012345678","segments":4,"seconds":8,"maxWidth":720,"includeAudio":false,"composite":false})).unwrap();
         assert_eq!(custom["segments"], 4);
         assert_eq!(custom["includeAudio"], false);
+        assert_eq!(custom["composite"], false);
 
         for bad in [
             json!({"bvid":"BV1xx411c7mD","segments":0}),

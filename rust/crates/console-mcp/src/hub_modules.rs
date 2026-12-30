@@ -160,7 +160,7 @@ pub const GIT_READ_ONLY_OPS: &[&str] = &[
 /// Read-only business ops allowed when `uc.media` has `readOnly = true` (页面观察类只读动作同属只读)。
 /// 只列只读查询与只读观察动作；互动/发送/发布/删除/跳转/输入类不在其中（只读模式下由网关粗闸拒绝）。
 pub const MEDIA_READ_ONLY_OPS: &[&str] = &[
-    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch",
+    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch",
     "p4:search", "p4:recommend_feed", "p4:danmaku", "p4:user_videos", "p4:comments_replies", "p4:messages_list", "p4:group_list",
     "snapshot", "screenshot", "scroll", "hover", "wait",
 ];

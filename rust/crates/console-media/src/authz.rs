@@ -44,8 +44,8 @@ pub fn required_point(action: &str) -> Option<&'static str> {
         // 业务只读（网页会话内）
         "account_identity" | "video_detail" | "comments_list" | "current_subtitles" | "media_ops_query"
         | "user_videos" | "comments_replies" | "danmaku" | "messages_list" | "group_list" | "search" => Some("public_browse"),
-        // 页面观察类（不改变页面）
-        "snapshot" | "screenshot" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "scroll" | "hover" | "wait" => Some("page_control"),
+        // 页面观察类（不改变页面；video_storyboard 采样后自动恢复原播放位置与播放态）
+        "snapshot" | "screenshot" | "current_frame" | "current_audio_text" | "video_clip" | "video_storyboard" | "video_watch" | "scroll" | "hover" | "wait" => Some("page_control"),
         // 页面上会产生副作用或输入的（受限浏览器控制；发送/发布/删除/消费另按各自权限点）
         "click" | "type" | "press" | "drag" | "navigate" | "upload" | "video_seek" | "interact_like" | "interact_coin" | "interact_favorite" | "interact_share" => Some("interact"),
         // 受控写操作：必须由更高权限点单独放行（通用点击不能绕过）
@@ -94,7 +94,7 @@ pub fn is_business_op(action: &str) -> bool {
     if crate::outbound::OPS.contains(&action) || matches!(action,"assigned_tasks"|"dm_read") {return true}
     matches!(
         action,
-        "account_identity" | "video_detail" | "comments_list" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "current_subtitles" | "media_ops_query"
+        "account_identity" | "video_detail" | "comments_list" | "current_frame" | "current_audio_text" | "video_clip" | "video_storyboard" | "video_watch" | "current_subtitles" | "media_ops_query"
             | "user_videos" | "comments_replies" | "danmaku" | "messages_list" | "group_list" | "search"
             | "dm_reply" | "chat_attachment" | "dm_send" | "group_send" | "send_message" | "send_group_message" | "interact_like" | "interact_coin" | "interact_favorite" | "interact_share"
             | "comment_post" | "comment_reply" | "publish" | "creation_draft" | "creation_save" | "creation_submit" | "delete_content" | "consume_pay"
@@ -535,7 +535,7 @@ impl Authz {
         // 成员细分权限（member/<member>/<细分名>）：仅收紧（禁止/询问），不覆盖主权限 Deny。
         let member_sub: Option<&str> = match cmd.action.as_str() {
             "p4:search" | "p4:recommend_feed" => Some("搜索推荐"),
-            "video_detail" | "video_seek" | "current_frame" | "current_audio_text" | "video_clip" | "video_watch" | "p4:danmaku" => Some("观看视频"),
+            "video_detail" | "video_seek" | "current_frame" | "current_audio_text" | "video_clip" | "video_storyboard" | "video_watch" | "p4:danmaku" => Some("观看视频"),
             "current_subtitles" => Some("读取字幕"),
             "screenshot" => Some("截图"),
             "click" => Some("点击"),

@@ -48,7 +48,7 @@ impl MediaService {
             cfg_lock: Mutex::new(()),
             authz: Mutex::new(Authz::new()),
             link: Arc::new(DesktopLink::default()),
-            client: reqwest::Client::builder().timeout(Duration::from_secs(25)).build().unwrap_or_else(|_| reqwest::Client::new()),
+            client: reqwest::Client::builder().timeout(Duration::from_secs(45)).build().unwrap_or_else(|_| reqwest::Client::new()),
             started_at: chrono::Utc::now().timestamp_millis(),
             op_locks: [Arc::new(tokio::sync::Mutex::new(())), Arc::new(tokio::sync::Mutex::new(()))],
             shots: Mutex::new(std::collections::HashMap::new()),
@@ -772,7 +772,7 @@ impl MediaService {
         // B 站当前视频/分集操作（已获授权后）：只读核对作品详情与分集 cid（view 接口的 pages），
         // 把该分集的 cid 并入参数，后续播放器选择与取帧/片段都按同一 cid 校验。失败直接返回明确原因，不假成功。
         let mut params_for_auth = params_for_auth;
-        if p == "bili" && matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_seek" | "video_watch" | "video_clip") {
+        if p == "bili" && matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_seek" | "video_watch" | "video_clip" | "video_storyboard") {
             match self.hydrate_bili_segment(&mut params_for_auth).await {
                 Ok(()) => {}
                 Err((code, msg)) => return json!({ "ok": false, "code": code, "missing_reason": msg, "platform": p, "op": op }),
@@ -844,7 +844,12 @@ impl MediaService {
                 Err(e) => return json!({ "ok": false, "code": "unsupported-op", "missing_reason": e }),
             }
         };
-        let res = match desktop::call_desktop(&self.client, &self.link, "eval", json!({ "platform": p, "script": script })).await {
+        let (eval_timeout_ms, http_timeout) = eval_timeouts_for(op, &params_for_auth);
+        let mut eval_args = json!({ "platform": p, "script": script });
+        if let Some(ms) = eval_timeout_ms {
+            eval_args["timeoutMs"] = json!(ms);
+        }
+        let res = match desktop::call_desktop_with_timeout(&self.client, &self.link, "eval", eval_args, http_timeout).await {
             Ok(v) => {
                 let raw = v.get("result").and_then(|x| x.as_str()).unwrap_or("");
                 adapters::parse_eval_result(raw)
@@ -897,13 +902,14 @@ impl MediaService {
                 "leaseVersion": lease_now, "pageEpoch": epoch_now,
             });
             if p == "douyin" { out["source"] = json!("douyin-page-dom"); }
-            if op == "current_frame" {
+            if matches!(op, "current_frame" | "video_storyboard") {
                 let mut frame = out["data"].take();
                 let Some(bytes) = frame.get_mut("dataBase64").map(Value::take) else {
                     return json!({"ok":false,"code":"frame-missing"});
                 };
+                let target = if op == "video_storyboard" { format!("{p}:video-storyboard") } else { format!("{p}:video") };
                 let bind = crate::shots::ShotBind {
-                    member:member.to_owned(),session:"default".into(),target:format!("{p}:video"),
+                    member:member.to_owned(),session:"default".into(),target,
                     view:json!({"width":frame["width"],"height":frame["height"]}),
                 };
                 match self.issue_shot(&bind, &json!({"dataBase64":bytes})) {
@@ -966,10 +972,12 @@ impl MediaService {
         let seconds = params["seconds"].as_u64().unwrap_or(5).clamp(2, 8);
         let max_width = params["maxWidth"].as_u64().unwrap_or(480).clamp(160, 1280);
         let include_audio = params["includeAudio"].as_bool().unwrap_or(true);
+        let composite = params["composite"].as_bool().unwrap_or(true);
         let asr_ready = crate::online::local_asr::ready(&self.data_root);
         let source = if p == "bili" { "bili-web-session" } else { "douyin-page-dom" };
 
         let mut segments = Vec::new();
+        let mut raw_frames: Vec<(u64, f64, String, Value, Value)> = Vec::new();
         let mut stopped_reason: Option<String> = None;
         let mut prev_end_sec = -1.0_f64;
 
@@ -1024,31 +1032,19 @@ impl MediaService {
                 stopped_reason = Some("wrong-video".into());
                 break;
             }
-            let Some(bytes) = frame.get_mut("dataBase64").map(Value::take) else {
+            let Some(bytes_str) = frame.get_mut("dataBase64").map(Value::take).and_then(|v| v.as_str().map(str::to_string)) else {
                 stopped_reason = Some("frame-missing".into());
                 break;
             };
-            let bind = crate::shots::ShotBind {
-                member: member.to_owned(),
-                session: "default".into(),
-                target: format!("{p}:video"),
-                view: json!({ "width": frame["width"], "height": frame["height"] }),
-            };
-            let (sid, expires) = match self.issue_shot(&bind, &json!({ "dataBase64": bytes })) {
-                Ok(v) => v,
-                Err((code, _)) => {
-                    stopped_reason = Some(code.into());
-                    break;
-                }
-            };
             let frame_at = frame["atSec"].as_f64().unwrap_or(0.0);
+            let fw = frame["width"].clone();
+            let fh = frame["height"].clone();
+            raw_frames.push((idx + 1, frame_at, bytes_str, fw.clone(), fh.clone()));
             let mut seg = json!({
                 "index": idx + 1,
                 "atSec": frame_at,
-                "screenshotId": sid,
-                "expiresAt": expires,
-                "width": frame["width"],
-                "height": frame["height"],
+                "width": fw,
+                "height": fh,
             });
 
             // 2) 可选本地语音转写
@@ -1066,7 +1062,12 @@ impl MediaService {
                         break;
                     }
                 };
-                let audio_res = match desktop::call_desktop(&self.client, &self.link, "eval", json!({ "platform": p, "script": audio_script })).await {
+                let (audio_timeout_ms, audio_http_timeout) = eval_timeouts_for("current_audio_text", &audio_args);
+                let mut audio_eval_args = json!({ "platform": p, "script": audio_script });
+                if let Some(ms) = audio_timeout_ms {
+                    audio_eval_args["timeoutMs"] = json!(ms);
+                }
+                let audio_res = match desktop::call_desktop_with_timeout(&self.client, &self.link, "eval", audio_eval_args, audio_http_timeout).await {
                     Ok(v) => adapters::parse_eval_result(v.get("result").and_then(|x| x.as_str()).unwrap_or("")),
                     Err((code, _)) => {
                         seg["audioError"] = json!(code);
@@ -1126,20 +1127,81 @@ impl MediaService {
         }
 
         let completed = stopped_reason.is_none() && segments.len() as u64 == total_segments;
+        // 默认（composite=true 且 ≥2 帧）把已采帧拼成 1 张带时间戳的网格总览图一次返回；
+        // 若拼图不可用（如页面中途切走）、单帧或显式 composite=false，则自动回退逐段独立 screenshotId。
+        let mut composite_shot: Option<(String, i64, Value)> = None;
+        if composite && raw_frames.len() >= 2 {
+            let stitch_input: Vec<(u64, f64, String)> = raw_frames
+                .iter()
+                .map(|(i, at, b64, _, _)| (*i, *at, b64.clone()))
+                .collect();
+            let stitch_width = (max_width * 2).clamp(960, 1440);
+            let stitch_script = crate::online::build_stitch_script(&content_id, stitch_width, &stitch_input);
+            if let Ok(v) = desktop::call_desktop(&self.client, &self.link, "eval", json!({ "platform": p, "script": stitch_script })).await {
+                let parsed = adapters::parse_eval_result(v.get("result").and_then(|x| x.as_str()).unwrap_or(""));
+                if parsed.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let Some(d) = parsed.get("data") {
+                        if let Some(b64) = d.get("dataBase64").and_then(Value::as_str) {
+                            let bind = crate::shots::ShotBind {
+                                member: member.to_owned(),
+                                session: "default".into(),
+                                target: format!("{p}:video-watch-grid"),
+                                view: json!({ "width": d["width"], "height": d["height"] }),
+                            };
+                            if let Ok((sid, expires)) = self.issue_shot(&bind, &json!({ "dataBase64": b64 })) {
+                                composite_shot = Some((
+                                    sid,
+                                    expires,
+                                    json!({
+                                        "cols": d["cols"],
+                                        "rows": d["rows"],
+                                        "width": d["width"],
+                                        "height": d["height"],
+                                    }),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if composite_shot.is_none() {
+            for (seg, (_, _, b64, fw, fh)) in segments.iter_mut().zip(raw_frames.iter()) {
+                let bind = crate::shots::ShotBind {
+                    member: member.to_owned(),
+                    session: "default".into(),
+                    target: format!("{p}:video"),
+                    view: json!({ "width": fw, "height": fh }),
+                };
+                if let Ok((sid, expires)) = self.issue_shot(&bind, &json!({ "dataBase64": b64 })) {
+                    if let Some(o) = seg.as_object_mut() {
+                        o.insert("screenshotId".into(), json!(sid));
+                        o.insert("expiresAt".into(), json!(expires));
+                    }
+                }
+            }
+        }
+        let mut data = json!({
+            "contentId": content_id,
+            "segments": segments,
+            "completed": completed,
+            "stoppedReason": stopped_reason,
+            "asrReady": asr_ready,
+            "includeAudio": include_audio,
+            "composite": composite_shot.is_some(),
+        });
+        if let Some((sid, expires, grid)) = composite_shot {
+            data["screenshotId"] = json!(sid);
+            data["expiresAt"] = json!(expires);
+            data["grid"] = grid;
+        }
         json!({
             "ok": true,
             "platform": p,
             "op": "video_watch",
             "source": source,
             "observedAt": chrono::Utc::now().to_rfc3339(),
-            "data": {
-                "contentId": content_id,
-                "segments": segments,
-                "completed": completed,
-                "stoppedReason": stopped_reason,
-                "asrReady": asr_ready,
-                "includeAudio": include_audio,
-            },
+            "data": data,
             "leaseVersion": lease_now,
             "pageEpoch": epoch_now,
         })
@@ -1159,6 +1221,10 @@ impl MediaService {
         if op == "video_clip" {
             let params = crate::online::prepare_clip(platform, args)?;
             return Ok((point, params, format!("{platform} video_clip")));
+        }
+        if op == "video_storyboard" {
+            let params = crate::online::prepare_storyboard(platform, args)?;
+            return Ok((point, params, format!("{platform} video_storyboard")));
         }
         if matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_seek") {
             let params = crate::online::prepare(platform, op, args)?;
@@ -1430,8 +1496,9 @@ impl MediaService {
                         "user_videos" => if p=="bili" { json!({"mid":"用户 UID","limit?":"1..50","cursor?":"0.."}) } else { json!({"userId":"用户 ID","limit?":"1..50","cursor?":"0.."}) },
                         "comments_replies" => if p=="bili" { json!({"bvid":"BV...","rootId":"一级评论 ID","limit?":"1..50"}) } else { json!({"itemId":"纯数字作品 id","rootId":"一级评论 ID","limit?":"1..50"}) },
                         "current_audio_text" => json!({"作品":if p=="bili"{"bvid"}else{"itemId"},"seconds?":"2..8"}),
-                        "video_watch" => json!({"作品":if p=="bili"{"bvid"}else{"itemId"},"segments?":"1..6（默认2）","seconds?":"2..8（默认5）","maxWidth?":"160..1280（默认480）","includeAudio?":"bool（默认true，未装ASR时自动只取帧）"}),
+                        "video_watch" => json!({"作品":if p=="bili"{"bvid"}else{"itemId"},"segments?":"1..6（默认2）","seconds?":"2..8（默认5）","maxWidth?":"160..1280（默认480）","includeAudio?":"bool（默认true，未装ASR时自动只取帧）","composite?":"bool（默认true，多帧合成一张带时间戳网格图）"}),
                         "video_clip" => json!({"作品":if p=="bili"{"bvid"}else{"itemId"},"seconds?":"2..15（默认6）","audioOnly?":"bool（默认false，录原生音画 .webm，阅后即焚）"}),
+                        "video_storyboard" => json!({"作品":if p=="bili"{"bvid"}else{"itemId"},"frames?":"4..16（默认9）","startSec?":"0..86400（可选，局部放大起点）","endSec?":"0..86400（可选，局部放大终点）","maxWidth?":"640..1600（默认1280）"}),
                         "video_seek" => json!({"作品":if p=="bili" {"bvid"} else {"itemId"},"atSec":"0..86400"}),
                         "follow"|"unfollow"|"remove_follower"|"block_user"=>json!({"targetId":"平台稳定 ID","requestId":"唯一请求号"}),
                         "chat_attachment"=>json!({"targetType":"dm/group","targetId":"稳定 ID","path":"逐文件审批的本机路径","authorized":true,"requestId":"唯一请求号"}),
@@ -1478,7 +1545,7 @@ impl MediaService {
         }
         json!({ "ok": true, "member": member, "platforms": out, "phase": "P1+P4-readonly-verified(+P2/P3 engines)",
             "capabilities": {
-                "structured_read": ["account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch"],
+                "structured_read": ["account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch"],
                 "page_control": {"observe": ["snapshot", "screenshot", "scroll", "hover", "wait"], "act": ["click", "type", "press", "drag", "navigate", "upload"]},
                 "verified_readonly_queries": ["p4:search", "p4:recommend_feed"],
                 "template_only_unverified": ["p4:user_videos", "p4:comments_replies", "p4:danmaku", "p4:messages_list", "p4:group_list", "video_seek", "interact_like", "interact_favorite", "interact_coin", "interact_share", "comment_post", "comment_reply", "dm_send", "group_send", "creation_submit"],
@@ -1968,6 +2035,40 @@ fn tauri_url_check(url: &str) -> Result<String, String> {
     if !ok { return Err(format!("导航只允许平台 https 域名：{host}")); }
     if u.len() > 1024 || u.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err("地址过长或含非法字符".into()); }
     Ok(u.to_string())
+}
+
+/// 按媒体操作决定桌面端 `eval` 的 CDP 等待超时与 HTTP 请求超时。
+/// 普通操作保持默认（桌面端 10s / HTTP 20s）；实时录制类按 `seconds` 放宽，避免 15s `video_clip` 被 10s 拦腰截断。
+fn eval_timeouts_for(op: &str, params: &Value) -> (Option<u64>, Duration) {
+    match op {
+        "video_clip" => {
+            let secs = params.get("seconds").and_then(Value::as_u64).unwrap_or(6).clamp(2, 15);
+            let cdp_ms = (secs + 18) * 1000;
+            (Some(cdp_ms), Duration::from_millis(cdp_ms + 7_000))
+        }
+        "video_storyboard" => (Some(28_000), Duration::from_secs(35)),
+        "current_audio_text" => {
+            let secs = params.get("seconds").and_then(Value::as_u64).unwrap_or(5).clamp(2, 8);
+            let cdp_ms = (secs + 10) * 1000;
+            (Some(cdp_ms), Duration::from_millis(cdp_ms + 7_000))
+        }
+        _ => (None, Duration::from_secs(20)),
+    }
+}
+
+#[cfg(test)]
+mod eval_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn video_clip_and_audio_text_get_scaled_eval_timeouts() {
+        assert_eq!(eval_timeouts_for("video_clip", &json!({"seconds": 6})), (Some(24_000), Duration::from_secs(31)));
+        assert_eq!(eval_timeouts_for("video_clip", &json!({"seconds": 15})), (Some(33_000), Duration::from_secs(40)));
+        assert_eq!(eval_timeouts_for("video_storyboard", &json!({"frames": 9})), (Some(28_000), Duration::from_secs(35)));
+        assert_eq!(eval_timeouts_for("current_audio_text", &json!({"seconds": 8})), (Some(18_000), Duration::from_secs(25)));
+        assert_eq!(eval_timeouts_for("video_seek", &json!({"atSec": 10})), (None, Duration::from_secs(20)));
+        assert_eq!(eval_timeouts_for("current_frame", &json!({})), (None, Duration::from_secs(20)));
+    }
 }
 
 #[allow(dead_code)]

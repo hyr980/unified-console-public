@@ -38,13 +38,23 @@ impl DesktopLink {
 /// 调桌面端媒体实例管理器。`cmd` 见 desktop/src-tauri/src/media.rs：
 /// instances / ensure / destroy / eval / capture / probe。
 pub async fn call_desktop(client: &reqwest::Client, link: &DesktopLink, cmd: &str, args: Value) -> Result<Value, (String, String)> {
+    call_desktop_with_timeout(client, link, cmd, args, Duration::from_secs(20)).await
+}
+
+pub async fn call_desktop_with_timeout(
+    client: &reqwest::Client,
+    link: &DesktopLink,
+    cmd: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value, (String, String)> {
     let Some(ep) = link.current() else {
         return Err(("desktop-offline".into(), "桌面端媒体实例管理器尚未注册（桌面端离线）".into()));
     };
     let url = format!("{}/cmd", ep.url.trim_end_matches('/'));
     let resp = client
         .post(&url)
-        .timeout(Duration::from_secs(20))
+        .timeout(timeout)
         .json(&json!({ "token": ep.token, "cmd": cmd, "args": args }))
         .send()
         .await

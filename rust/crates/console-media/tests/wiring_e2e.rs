@@ -293,6 +293,42 @@ async fn setup_with_inbox(p4_synthetic: bool,inbox:bool) -> Harness {
                 } else if script.contains("interact-target-missing") || script.contains("like-button") || script.contains("favorite-button") {
                     // build_interact_script 的真实片段：点赞/收藏按钮点击（只记录在 calls，不改真实账号）
                     json!({"ok": true, "data": {"contentId": param(script, "id"), "action": if script.contains("favorite-button") { "interact_favorite" } else { "interact_like" }, "observedChange": true, "before": "off", "after": "on", "source": "page-dom", "unverified": true}})
+                } else if script.contains("Adaptive grid layout") {
+                    // video_storyboard 固定脚本：返回合法 1x1 PNG 供端到端验证双平台（bili/douyin）签发与超时透传
+                    let bvid = param(script, "bvid");
+                    let cid_val = if !bvid.is_empty() { bvid } else { param(script, "itemId") };
+                    let is_douyin = args["platform"].as_str() == Some("douyin");
+                    json!({
+                        "ok": true, "partial": false,
+                        "data": {
+                            "contentId": cid_val, "durationSec": 180.0, "rangeStartSec": 3.6, "rangeEndSec": 176.4,
+                            "cols": if is_douyin { 5 } else { 3 }, "rows": if is_douyin { 2 } else { 3 },
+                            "width": 1280, "height": 748, "frameCount": 9,
+                            "frames": [{"index": 1, "requestedSec": 3.6, "atSec": 3.6, "label": "00:03"}],
+                            "mimeType": "image/png",
+                            "dataBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                        }
+                    })
+                } else if script.contains("Stitch already-captured watch frames") {
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "cols": 2, "rows": 1, "width": 960, "height": 566,
+                            "mimeType": "image/png",
+                            "dataBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                        }
+                    })
+                } else if script.contains("frame-too-large") {
+                    let bvid = param(script, "bvid");
+                    let cid_val = if !bvid.is_empty() { bvid } else { param(script, "itemId") };
+                    json!({
+                        "ok": true,
+                        "data": {
+                            "contentId": cid_val, "atSec": 5.0, "width": 480, "height": 270,
+                            "mimeType": "image/png",
+                            "dataBase64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                        }
+                    })
                 } else if script.contains("video.duration") {
                     json!({"ok": false, "code": "wrong-page-origin", "missing_reason": "合成页面不是真实作品页（拒绝假成功）"})
                 } else if script.contains("user-post-list") || script.contains("comment-reply-item") {
@@ -1125,4 +1161,78 @@ async fn quota_notify_escalate_bind_and_consume_once() {
     let denied = h.call_as("alpha",a).await;
     assert!(denied["approvalId"].is_null());
     assert_eq!(denied["ok"],false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storyboard_and_composite_watch_work_on_both_bili_and_douyin() {
+    let h = setup_granted(false).await;
+
+    // 权限边界：delta 无 page_control → policy-deny；未给 douyin 开 page_control 前也被拒
+    let deny = h.call_as("delta", json!({"platform":"bili","op":"video_storyboard","args":{"bvid":"BV1xx411c7mD"}})).await;
+    assert_eq!(deny["code"], "policy-deny", "{deny}");
+    let dy_deny = h.call_as("alpha", json!({"platform":"douyin","op":"video_storyboard","args":{"itemId":"7123456789012345678"}})).await;
+    assert_eq!(dy_deny["code"], "policy-deny", "{dy_deny}");
+    // 为 alpha 打开 douyin 的 page_control 权限以验证双平台一致
+    let cfg_ok = h.config(json!({"platforms":{"douyin":{"members":{"alpha":{"permissions":{"public_browse":"allow","private_content":"allow","page_control":"allow","interact":"allow"}}}}}})).await;
+    assert_eq!(cfg_ok["ok"], true, "{cfg_ok}");
+
+    // 1) B 站 video_storyboard（带分集 page=2、区间 Zoom-In startSec/endSec）
+    let b_sb = h.call_as("alpha", json!({
+        "platform": "bili",
+        "op": "video_storyboard",
+        "args": {"bvid": "BV1xx411c7mD", "page": 2, "frames": 9, "startSec": 10, "endSec": 120}
+    })).await;
+    assert_eq!(b_sb["ok"], true, "{b_sb}");
+    assert_eq!(b_sb["action"], "screenshot", "{b_sb}");
+    let b_sid = b_sb["data"]["screenshotId"].as_str().unwrap_or("");
+    assert!(!b_sid.is_empty(), "必须签发 screenshotId：{b_sb}");
+    assert!(b_sb["data"].get("dataBase64").is_none(), "不得把原始 base64 留在业务回包里");
+    let (_, b_shot) = h.post("/api/screenshot/fetch", &h.member("alpha"), json!({"id": b_sid})).await;
+    assert_eq!(b_shot["ok"], true, "{b_shot}");
+    let evals = h.sim.calls_named("eval");
+    let b_eval = evals.iter().rev().find(|a| a["script"].as_str().unwrap_or("").contains("Adaptive grid layout")).unwrap();
+    assert_eq!(b_eval["timeoutMs"], 28_000, "video_storyboard 必须透传 28s eval 超时：{b_eval}");
+    assert!(b_eval["script"].as_str().unwrap().contains("\"cid\":\"275431\""), "B 站分集 cid 必须注入脚本");
+
+    // 2) 抖音 video_storyboard（同步支持）
+    let d_sb = h.call_as("alpha", json!({
+        "platform": "douyin",
+        "op": "video_storyboard",
+        "args": {"itemId": "7123456789012345678", "frames": 9}
+    })).await;
+    assert_eq!(d_sb["ok"], true, "{d_sb}");
+    assert_eq!(d_sb["action"], "screenshot", "{d_sb}");
+    assert_eq!(d_sb["data"]["cols"], 5);
+    assert_eq!(d_sb["data"]["rows"], 2);
+    let d_sid = d_sb["data"]["screenshotId"].as_str().unwrap_or("");
+    assert!(!d_sid.is_empty(), "{d_sb}");
+    let (_, d_shot) = h.post("/api/screenshot/fetch", &h.member("alpha"), json!({"id": d_sid})).await;
+    assert_eq!(d_shot["ok"], true, "{d_shot}");
+    let d_eval = h.sim.calls_named("eval").into_iter().rev().find(|a| a["platform"] == "douyin" && a["script"].as_str().unwrap_or("").contains("Adaptive grid layout")).unwrap();
+    assert_eq!(d_eval["timeoutMs"], 28_000, "{d_eval}");
+
+    // 3) video_watch 双平台默认合成单张拼图（composite=true）与显式拆分（composite=false）
+    for (plat, key, val) in [("bili", "bvid", "BV1xx411c7mD"), ("douyin", "itemId", "7123456789012345678")] {
+        let w = h.call_as("alpha", json!({
+            "platform": plat,
+            "op": "video_watch",
+            "args": { key: val, "segments": 2, "seconds": 2, "includeAudio": false }
+        })).await;
+        assert_eq!(w["ok"], true, "{plat}: {w}");
+        assert_eq!(w["data"]["composite"], true, "{plat} 默认应合成单张拼图：{w}");
+        assert!(w["data"]["screenshotId"].as_str().is_some_and(|s| !s.is_empty()), "{plat}: {w}");
+        assert!(w["data"]["grid"]["cols"].as_u64().is_some(), "{plat}: {w}");
+        assert!(w["data"]["segments"][0].get("screenshotId").is_none(), "拼图模式下分段不重复挂散图 screenshotId");
+    }
+
+    let split = h.call_as("alpha", json!({
+        "platform": "douyin",
+        "op": "video_watch",
+        "args": { "itemId": "7123456789012345678", "segments": 2, "seconds": 2, "includeAudio": false, "composite": false }
+    })).await;
+    assert_eq!(split["ok"], true, "{split}");
+    assert_eq!(split["data"]["composite"], false, "{split}");
+    assert!(split["data"].get("screenshotId").is_none(), "composite=false 时不签顶层拼图");
+    assert!(split["data"]["segments"][0]["screenshotId"].as_str().is_some_and(|s| !s.is_empty()), "{split}");
+    assert!(split["data"]["segments"][1]["screenshotId"].as_str().is_some_and(|s| !s.is_empty()), "{split}");
 }

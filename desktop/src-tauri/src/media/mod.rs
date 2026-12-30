@@ -213,6 +213,10 @@ mod engine {
     }
 
     pub fn cdp(app: &tauri::AppHandle, label: &str, method: &str, params: Value) -> Result<String, String> {
+        cdp_with_timeout(app, label, method, params, Duration::from_secs(10))
+    }
+
+    pub fn cdp_with_timeout(app: &tauri::AppHandle, label: &str, method: &str, params: Value, timeout: Duration) -> Result<String, String> {
         let wv = app.get_webview(label).ok_or_else(|| format!("instance-not-running: {label}"))?;
         let method = method.to_string();
         let params_s = params.to_string();
@@ -234,10 +238,10 @@ mod engine {
                     return;
                 }
             }
-            let r = pump_wait(&rx2, Duration::from_secs(10));
+            let r = pump_wait(&rx2, timeout);
             let _ = tx.send(r.and_then(|x| x));
         }).map_err(|e| format!("with_webview: {e}"))?;
-        rx.recv_timeout(Duration::from_secs(15)).map_err(|e| format!("cdp channel timeout: {e}"))?
+        rx.recv_timeout(timeout + Duration::from_secs(5)).map_err(|e| format!("cdp channel timeout: {e}"))?
     }
 
     /// 应用级静音（只影响本实例，不影响其他 WebView）。要求 WebView2 支持 ICoreWebView2_8。
@@ -845,6 +849,15 @@ mod control_server {
         Ok(())
     }
 
+    pub(super) fn parse_eval_timeout(args: &Value) -> Duration {
+        let ms = args
+            .get("timeoutMs")
+            .and_then(|v| v.as_u64())
+            .map(|ms| ms.clamp(1_000, 38_000))
+            .unwrap_or(10_000);
+        Duration::from_millis(ms)
+    }
+
     fn dispatch(app: &tauri::AppHandle, data_root: &str, cmd: &str, args: &Value) -> (u16, Value) {
         let root = std::path::PathBuf::from(data_root);
         let platform = args.get("platform").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -860,6 +873,7 @@ mod control_server {
             },
             "eval" => {
                 let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let eval_timeout = parse_eval_timeout(args);
                 let label = match instance_label(&platform) { Ok(l) => l, Err(e) => return (200, json!({"ok": false, "code": "bad-args", "error": e})) };
                 let current = current_url(&platform).unwrap_or_default();
                 if !tauri::Url::parse(&current).is_ok_and(|u| platform_page(&platform, &u) || synthetic_page(&u)) {
@@ -869,7 +883,7 @@ mod control_server {
                 #[cfg(target_os = "windows")]
                 {
                     let _ = &label;
-                    match platform_engine::cdp(app, label, "Runtime.evaluate", json!({"expression": script, "awaitPromise": true, "returnByValue": true})) {
+                    match platform_engine::cdp_with_timeout(app, label, "Runtime.evaluate", json!({"expression": script, "awaitPromise": true, "returnByValue": true}), eval_timeout) {
                         Ok(raw) => {
                             let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                             if let Some(ex) = v.get("exceptionDetails") {
@@ -1536,8 +1550,17 @@ pub fn shutdown(app: &tauri::AppHandle) {
 
 #[cfg(test)]
 mod ax_tree_tests {
-    use super::control_server::compact_ax_tree;
+    use super::control_server::{compact_ax_tree, parse_eval_timeout};
     use serde_json::json;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_eval_timeout_defaults_and_clamps() {
+        assert_eq!(parse_eval_timeout(&json!({})), Duration::from_secs(10));
+        assert_eq!(parse_eval_timeout(&json!({"timeoutMs": 33_000})), Duration::from_secs(33));
+        assert_eq!(parse_eval_timeout(&json!({"timeoutMs": 50})), Duration::from_secs(1));
+        assert_eq!(parse_eval_timeout(&json!({"timeoutMs": 999_999})), Duration::from_secs(38));
+    }
 
     #[test]
     fn compact_ax_tree_filters_noise_extracts_states_and_respects_limit() {

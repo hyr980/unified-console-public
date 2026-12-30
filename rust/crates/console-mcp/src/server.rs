@@ -1703,11 +1703,13 @@ impl McpServer {
                 if let Some(sid) = value.pointer("/data/screenshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     sids.push(sid.to_string());
                 }
-                if let Some(segs) = value.pointer("/data/segments").and_then(Value::as_array) {
-                    for seg in segs.iter().take(6) {
-                        if let Some(sid) = seg.get("screenshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                            if !sids.iter().any(|x| x == sid) {
-                                sids.push(sid.to_string());
+                if sids.is_empty() {
+                    if let Some(segs) = value.pointer("/data/segments").and_then(Value::as_array) {
+                        for seg in segs.iter().take(6) {
+                            if let Some(sid) = seg.get("screenshotId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                if !sids.iter().any(|x| x == sid) {
+                                    sids.push(sid.to_string());
+                                }
                             }
                         }
                     }
@@ -2637,7 +2639,7 @@ impl McpServer {
                 let hdrs = self.media_headers();
                 let timeout_ms = match def.op {
                     "video_watch" => 120_000,
-                    "video_clip" => 45_000,
+                    "video_clip" | "video_storyboard" => 45_000,
                     _ => 30_000,
                 };
                 self.http_call(&self.media_base(), "/api/media_call", "POST", Some(body), &hdrs, timeout_ms).await

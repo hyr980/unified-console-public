@@ -17,11 +17,11 @@ use serde_json::{json, Value};
 /// `p4:*` 的白名单只代表「有固定脚本模板」，真实可用性另由 p4 闸门裁决。
 pub const BILI_OPS: &[&str] = &[
     "p4:search", "p4:recommend_feed", "p4:user_videos", "p4:comments_replies", "p4:danmaku", "p4:messages_list", "p4:group_list",
-    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch", "video_seek",
+    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch", "video_seek",
 ];
 pub const DOUYIN_OPS: &[&str] = &[
     "p4:search", "p4:recommend_feed", "p4:user_videos", "p4:comments_replies", "p4:messages_list", "p4:group_list",
-    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_watch", "video_seek",
+    "account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch", "video_seek",
 ];
 
 pub fn supports(platform: &str, op: &str) -> bool {
@@ -85,7 +85,7 @@ pub fn build_script(platform: &str, op: &str, params: &Value) -> Result<String, 
     if let Some(cap) = op.strip_prefix("p4:") {
         return build_p4_script(platform,cap,params);
     }
-    if matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_clip" | "video_seek") {
+    if matches!(op, "current_frame" | "current_subtitles" | "current_audio_text" | "video_clip" | "video_storyboard" | "video_seek") {
         return crate::online::build_script(platform, op, params);
     }
     let body = match (platform, op) {
