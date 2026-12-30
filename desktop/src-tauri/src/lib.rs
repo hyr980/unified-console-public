@@ -1013,7 +1013,16 @@ async fn backend_request(
                         let err_msg = if !is_ok {
                             parsed
                                 .as_ref()
-                                .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+                                .and_then(|v| {
+                                    v.get("error")
+                                        .and_then(|e| e.as_str())
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            v.get("message")
+                                                .and_then(|m| m.as_str())
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                })
                                 .map(String::from)
                                 .or_else(|| Some(format!("HTTP {status}")))
                         } else {

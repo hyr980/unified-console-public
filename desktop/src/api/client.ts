@@ -219,8 +219,11 @@ export async function requestBackend<T = Record<string, unknown>>(
     } catch {
       data = null;
     }
+    const rec = data as Record<string, unknown> | null;
     const err = !res.ok
-      ? ((data as Record<string, unknown> | null)?.error as string | undefined) || `HTTP ${res.status}`
+      ? ((typeof rec?.error === 'string' && rec.error) ||
+          (typeof rec?.message === 'string' && rec.message) ||
+          `HTTP ${res.status}`)
       : null;
     return { ok: res.ok, status: res.status, data, text, error: err };
   } catch (e) {
@@ -4999,6 +5002,22 @@ export async function upsertOfficeV2RoomMember(
       withInternalToken: true,
     },
   );
+}
+
+/**
+ * 向控制面补登记已核验的本地真实宿主会话（路由：`POST /sessions`）。
+ */
+export async function registerControlSession(payload: {
+  agentId: string;
+  sessionId: string;
+  workspace?: string;
+  host?: string;
+}): Promise<ProxyResponse<{ ok?: boolean; error?: string; message?: string }>> {
+  return requestBackend<{ ok?: boolean; error?: string; message?: string }>('control', '/sessions', {
+    method: 'POST',
+    body: payload,
+    withInternalToken: true,
+  });
 }
 
 /**

@@ -46,6 +46,7 @@ import {
 import {
   archiveOfficeV2Room,
   bindOfficeV2RoomMember,
+  registerControlSession,
   fetchAgentWorkspaces,
   fetchBindingsState,
   fetchOfficeV2ArchiveMessages,
@@ -90,6 +91,7 @@ import type {
   OfficeV2Workspace,
 } from '../api/types';
 import { usePresence } from '../hooks/usePresence';
+import { bindLocalOfficeSessionWithRecovery } from '../components/officeSessionBind';
 import { ContextRing } from '../components/ContextRing';
 import type { ContextRingSample } from '../components/contextRingState';
 import {
@@ -1414,7 +1416,7 @@ export function OfficePage({
   };
 
   // ── Session Handover CAS Actions ──────────────────────────────────────────
-  const handleHandoverSelect = async (slot: SlotRow, newSessionId: string) => {
+  const handleHandoverSelect = async (slot: SlotRow, newSessionId: string, workspacePath = '') => {
     if (!newSessionId || bindingSessionId || slot.kind !== 'local') return;
     // M6: never act on a stale slot snapshot. Require the active room's member
     // list to have finished loading, and re-read the latest slot from the server
@@ -1436,21 +1438,32 @@ export function OfficePage({
       }
       const latest = latestMembers?.find((m) => m.agent_id === slot.agentId) ?? null;
       const expectedOldSession = latest ? (latest.active_session_id || '') : '';
-      // Atomic server operation: join-if-absent + CAS bind. Existing members keep
-      // their kind/wake_mode; a failed first join/bind leaves no member row behind.
-      const bindRes = await bindOfficeV2RoomMember(roomId, slot.agentId, {
-        kind: slot.kind,
-        wake_mode: 'auto',
-        expected_old_session: expectedOldSession,
-        new_session_id: newSessionId,
+      // Atomic server operation: join-if-absent + CAS bind. If the local real session
+      // is not yet registered in control store, verify its local host/workspace origin,
+      // register it once, and retry with the exact same expectedOldSession.
+      const result = await bindLocalOfficeSessionWithRecovery({
+        roomId,
+        agentId: slot.agentId,
+        expectedOldSession,
+        candidate: {
+          agentId: slot.agentId,
+          sessionId: newSessionId,
+          workspacePath,
+          source: bindSource,
+        },
+        isStillActiveRoom: () => roomId === activeRoomIdRef.current,
+        bindMember: (payload) => bindOfficeV2RoomMember(roomId, slot.agentId, payload),
+        registerSession: (payload) => registerControlSession(payload),
       });
-      if (!bindRes.ok || !bindRes.data?.ok) {
-        onNotify(bindRes.error || '绑定失败，已保留原设置');
-        // Conflict/race: refresh the real slot state so the UI does not keep a stale snapshot.
-        if (roomId === activeRoomIdRef.current) await loadRoomContent(roomId, { silent: true });
+      if (!result.ok) {
+        if (!result.aborted) {
+          onNotify(result.message || '绑定失败，已保留原设置');
+          // Conflict/race: refresh the real slot state so the UI does not keep a stale snapshot.
+          if (roomId === activeRoomIdRef.current) await loadRoomContent(roomId, { silent: true });
+        }
         return;
       }
-      onNotify(`已切换 ${slot.name} 的会话`);
+      onNotify(result.recovered ? `已补登记并切换 ${slot.name} 的会话` : `已切换 ${slot.name} 的会话`);
       closePicker();
       if (roomId === activeRoomIdRef.current) await loadRoomContent(roomId, { silent: true });
     } finally {
@@ -3583,7 +3596,7 @@ export function OfficePage({
                                     // Submit the LIVE slot (latest loaded members), not the
                                     // snapshot captured when the picker opened.
                                     if (!pickerMembersReady) return;
-                                    await handleHandoverSelect(pickerLive, s.sessionId);
+                                    await handleHandoverSelect(pickerLive, s.sessionId, ws.path || '');
                                     return;
                                   }
                                   setBindingSessionId(s.sessionId);
