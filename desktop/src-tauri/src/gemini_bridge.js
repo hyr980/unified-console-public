@@ -56,16 +56,33 @@
     if (location.href !== 'https://gemini.google.com/agent') return {state:'unavailable'};
     const cards = confirmationCards();
     if (!cards.length) return {state:'none'};
-    if (cards.length !== 1) return {state:'ambiguous'};
-    const card = cards[0], observed = snapshot(card);
+    // Identical parallel requests are distinct DOM nodes. Keep identity across
+    // evaluations without retaining detached cards or changing the visible DOM.
+    const key = Symbol.for('uc.gemini.confirmations');
+    const states = document[key] ??= new WeakMap();
+    const pending = cards.filter(c => !states.get(c)?.clicked);
+    if (!pending.length) return {state:'none'};
+    const actionable = c => {
+      const id = targetIdFor(snapshot(c));
+      return id && decisionButtons(c).some(b => b.getAttribute('data-test-id') === id &&
+        !b.getAttribute('aria-haspopup') && !b.getAttribute('aria-expanded'));
+    };
+    const card = req.op === 'observe_confirmation'
+      ? pending.find(actionable) ?? pending[0]
+      : pending.find(c => states.get(c)?.token === req.expected?.token);
+    if (!card || pending.indexOf(card) !== pending.lastIndexOf(card)) return {state:'ambiguous'};
+    if (!states.has(card)) states.set(card, {token:crypto.randomUUID(), clicked:false});
+    const state = states.get(card);
+    const observed = {...snapshot(card), token:state.token};
     if (req.op === 'observe_confirmation') return {state:'observed', card:observed};
     const expected = req.expected;
     // Never guess if card or button shape changed between observation and action.
-    if (!expected || observed.connector!==expected.connector || observed.summary!==expected.summary || observed.style!==expected.style || !Array.isArray(expected.buttons) || observed.buttons.length!==expected.buttons.length || observed.buttons.some((b,i)=>b.id!==expected.buttons[i]?.id || b.text!==expected.buttons[i]?.text || b.enabled!==expected.buttons[i]?.enabled)) return {state:'blocked'};
+    if (!expected || expected.token!==state.token || observed.connector!==expected.connector || observed.summary!==expected.summary || observed.style!==expected.style || !Array.isArray(expected.buttons) || observed.buttons.length!==expected.buttons.length || observed.buttons.some((b,i)=>b.id!==expected.buttons[i]?.id || b.text!==expected.buttons[i]?.text || b.enabled!==expected.buttons[i]?.enabled)) return {state:'blocked'};
     const id=targetIdFor(observed);
     if(!id) return {state:'blocked'};
     const targets=decisionButtons(card).filter(b=>b.getAttribute('data-test-id')===id);
     if(targets.length!==1 || !enabledButton(targets[0]) || targets[0].getAttribute('aria-haspopup') || targets[0].getAttribute('aria-expanded')) return {state:'blocked'};
+    state.clicked=true;
     targets[0].click();
     return {state:'clicked'};
   }

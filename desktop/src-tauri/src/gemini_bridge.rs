@@ -64,7 +64,7 @@ struct ConfirmPolicy { enabled:bool }
 struct ConfirmButton {id:String,text:String,enabled:bool}
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ConfirmCard {connector:String,summary:String,style:String,buttons:Vec<ConfirmButton>}
+struct ConfirmCard {token:String,connector:String,summary:String,style:String,buttons:Vec<ConfirmButton>}
 fn policy_path(root:&Path)->PathBuf{root.join("desktop").join("gemini-auto-allow.json")}
 fn confirm_audit_path(root:&Path)->PathBuf{root.join("desktop").join("gemini-auto-allow-audit.json")}
 fn read_confirm_policy(root:&Path)->ConfirmPolicy {
@@ -131,20 +131,22 @@ pub async fn gemini_auto_allow_set(state:tauri::State<'_,crate::BackendState>,we
 #[derive(Default)]
 struct ConfirmationGate {
     seen:Option<(u64,ConfirmCard)>,
-    attempted_instance:Option<u64>,
+    attempted_card:Option<(u64,String)>,
     last_click:Option<Instant>,
 }
 impl ConfirmationGate {
-    fn observe_none(&mut self) {self.seen=None;self.attempted_instance=None;}
+    fn observe_none(&mut self) {self.seen=None;self.attempted_card=None;}
     fn observe_new(&mut self,inst:u64,card:&ConfirmCard)->bool {
         if self.seen.as_ref().is_some_and(|(i,c)|*i==inst && c==card){return false;}
         self.seen=Some((inst,card.clone()));true
     }
     fn may_attempt(&self,inst:u64,now:Instant)->bool {
-        self.attempted_instance!=Some(inst) &&
+        let Some((seen_inst,card))=&self.seen else{return false};
+        *seen_inst==inst &&
+        !self.attempted_card.as_ref().is_some_and(|(i,t)|*i==inst && t==&card.token) &&
         self.last_click.is_none_or(|t|now.saturating_duration_since(t)>=CONFIRM_COOLDOWN)
     }
-    fn attempted(&mut self,inst:u64,now:Instant){self.attempted_instance=Some(inst);self.last_click=Some(now);}
+    fn attempted(&mut self,inst:u64,now:Instant){self.attempted_card=self.seen.as_ref().map(|(_,c)|(inst,c.token.clone()));self.last_click=Some(now);}
 }
 fn monitor_confirmations(app:AppHandle,root:PathBuf){
     let _=std::thread::Builder::new().name("uc-gemini-confirmation-observer".into()).spawn(move||{
@@ -157,7 +159,7 @@ fn monitor_confirmations(app:AppHandle,root:PathBuf){
             if observed.get("state").and_then(Value::as_str)==Some("none"){gate.observe_none();continue;}
             if observed.get("state").and_then(Value::as_str)!=Some("observed"){continue;}
             let Ok(card)=serde_json::from_value::<ConfirmCard>(observed.get("card").cloned().unwrap_or(Value::Null)) else{continue};
-            if card.connector.chars().count()>120 || card.summary.chars().count()>160 || card.style.chars().count()>80 ||
+            if card.token.is_empty() || card.token.len()>64 || card.connector.chars().count()>120 || card.summary.chars().count()>160 || card.style.chars().count()>80 ||
                 card.buttons.len()>8 || card.buttons.iter().any(|b|b.id.chars().count()>80 || b.text.chars().count()>80){continue;}
             let newly_seen=gate.observe_new(inst,&card);
             let Ok(guard)=CONFIRM_POLICY_LOCK.lock() else{continue};
@@ -175,6 +177,9 @@ fn monitor_confirmations(app:AppHandle,root:PathBuf){
                 Some("blocked"|"none"|"unavailable"|"ambiguous")=>"blocked",
                 _=>"uncertain",
             };
+            // An explicit refusal from the adapter happened before click().
+            // Re-observe the refreshed card after cooldown. Never retry on timeout.
+            if outcome=="blocked"{gate.attempted_card=None;}
             if let Ok(_guard)=CONFIRM_POLICY_LOCK.lock(){let _=write_confirm_audit(&root,&card,outcome);}
             // Never retry a click whose result was unknown; same card stays seen.
         }
@@ -362,7 +367,7 @@ mod confirmation_tests {
     use super::*;
     fn button(id:&str,text:&str)->ConfirmButton{ConfirmButton{id:id.into(),text:text.into(),enabled:true}}
     fn card(connector:&str,summary:&str,id:&str,text:&str)->ConfirmCard{
-        ConfirmCard{connector:connector.into(),summary:summary.into(),style:"permission".into(),buttons:vec![
+        ConfirmCard{token:"test".into(),connector:connector.into(),summary:summary.into(),style:"permission".into(),buttons:vec![
             button("confirmation-secondary-button-0","不允许"),button(id,text),button("confirmation-primary-button-0","始终允许")]}
     }
     #[test]
@@ -384,6 +389,9 @@ mod confirmation_tests {
         assert!(!gate.observe_new(1,&c));assert!(gate.may_attempt(1,now)); // user may enable after observation
         gate.attempted(1,now);assert!(!gate.may_attempt(1,now));
         let mut changed=c.clone();changed.summary="C".into();assert!(gate.observe_new(1,&changed));assert!(!gate.may_attempt(1,now+Duration::from_secs(10)));
+        changed.token="second".into();
+        assert!(gate.observe_new(1,&changed));
+        assert!(gate.may_attempt(1,now+Duration::from_secs(2)));
         gate.observe_none();assert!(gate.observe_new(1,&c));assert!(!gate.may_attempt(1,now+Duration::from_millis(1499)));assert!(gate.may_attempt(1,now+Duration::from_millis(1500)));
     }
     #[test]

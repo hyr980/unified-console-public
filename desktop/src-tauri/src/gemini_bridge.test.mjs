@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
@@ -37,7 +38,7 @@ function fixture({connector='Unified Console', action='查询状态', once='允�
   document.queries.set(rootSelector,[card]);
   const location=new URL(url);
   const run=(op,extra={}) => runInNewContext(bridge.replace('__UC_BRIDGE_REQUEST__',JSON.stringify({op,...extra})), {
-    document,location,getComputedStyle:e=>({visibility:e.visible?'visible':'hidden',display:e.visible?'block':'none'})
+    document,location,crypto:{randomUUID},getComputedStyle:e=>({visibility:e.visible?'visible':'hidden',display:e.visible?'block':'none'})
   });
   return {run,document,location,card,title,summary,row,button,always,reject};
 }
@@ -77,4 +78,23 @@ test('visible answered cards with disabled decision buttons do not block wake, d
 test('exact origin and path only',()=>{
   const f=fixture();const expected=f.run('observe_confirmation').card;f.location.hash='#changed';assert.equal(f.run('allow_confirmation',{expected}).state,'unavailable');
   f.location.href='https://example.com/agent';assert.equal(f.run('observe_confirmation').state,'unavailable');assert.equal(f.button.clicks,0);
+});
+
+test('parallel identical requests, stale click and continuous arrivals',()=>{
+  const f=fixture(), g=fixture(), h=fixture({connector:'Other'});
+  const cards=f.document.queries.get(rootSelector);
+  cards.unshift(fixture({once:'Always allow'}).card);
+  cards.push(g.card);
+  const first=f.run('observe_confirmation').card;
+  const click=expected=>f.run('allow_confirmation',{expected}).state;
+  assert.equal(click(first),'clicked');
+  assert.notEqual(click(first),'clicked');
+  cards.push(h.card);
+  for(const next of [g,h]){
+    assert.equal(click(f.run('observe_confirmation').card),'clicked');
+    assert.equal(next.button.clicks,1);
+    assert.equal(next.always.clicks,0);
+  }
+  assert.equal(f.button.clicks,1);
+  assert.equal(click(f.run('observe_confirmation').card),'blocked');
 });
