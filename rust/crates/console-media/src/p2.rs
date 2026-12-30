@@ -985,12 +985,24 @@ impl P2Engine {
         true
     }
 
-    /// 缺 media 用途绑定：保持 queued（不显示已唤醒）、清空 target/wake_count，原因 media-binding-missing；不回退办公室、不广播。
+    /// 缺 media 用途绑定或未发出的排队：保持 queued（不显示已唤醒）、清空 target/wake_count；不回退办公室、不广播。
     pub fn record_wake_delivery_queued(&mut self, platform: &str, task_id: &str, code: &str) -> bool {
         let Some(ps) = self.state.platforms.get_mut(platform) else { return false };
         let Some(t) = ps.tasks.iter_mut().find(|t| t.id == task_id) else { return false };
         t.wake_delivery = Some(format!("queued:{}", if code.is_empty() { "no-binding" } else { code }));
         if t.state == "woken" { t.state = "queued".into(); t.wake_count = 0; t.target = None; t.notice = Some(code.to_string()); }
+        let _ = self.save_state();
+        true
+    }
+
+    /// 已交付异步桥接队列（如 `gemini-bridge-pending`）：目标成员即将收到唤醒，必须保留 `woken` 与 `target`，
+    /// 否则成员醒来调 `assigned_tasks` 时看不到刚叫醒自己的任务。
+    pub fn record_wake_delivery_pending(&mut self, platform: &str, task_id: &str, code: &str) -> bool {
+        let Some(ps) = self.state.platforms.get_mut(platform) else { return false };
+        let Some(t) = ps.tasks.iter_mut().find(|t| t.id == task_id) else { return false };
+        let c = if code.is_empty() { "pending" } else { code };
+        t.wake_delivery = Some(format!("queued:{c}"));
+        t.notice = Some(c.to_string());
         let _ = self.save_state();
         true
     }
@@ -2328,6 +2340,30 @@ mod tests {
         assert_eq!(engine.task("bili",id).unwrap().state,"unknown");
         assert!(engine.resume_queued("bili","acct","synthetic-source",&on,500).is_empty());
         assert_eq!(engine.confirm_delivery_with_evidence("bili",id,"acct","out",501).unwrap().state,"replied");
+    }
+
+    #[test]
+    fn gemini_bridge_pending_keeps_woken_target_visible_for_assigned_tasks() {
+        let mut f = Fx::new();
+        f.setup_dm();
+        let rv = f.rv();
+        let online = f.duty_online();
+        let on = route_of(&rv, Some("duty1"), &online);
+        f.eng.ingest("bili", "acct", vec![], &on, 1);
+        let rep = f.eng.ingest("bili", "acct", vec![dm("wl", "m1", "wl", "hi", 100)], &on, 100);
+        let id = &rep.created[0];
+        assert!(f.eng.record_wake_delivery_pending("bili", id, "gemini-bridge-pending"));
+        let t = f.eng.task("bili", id).unwrap();
+        assert_eq!(t.state, "woken", "桥接排队中必须保留 woken，不能在 assigned_tasks 隐身");
+        assert_eq!(t.target.as_deref(), Some("duty1"));
+        assert_eq!(t.wake_count, 1);
+        assert_eq!(t.wake_delivery.as_deref(), Some("queued:gemini-bridge-pending"));
+        // 真正的未投递缺绑定仍退回 queued 并清空 target
+        assert!(f.eng.record_wake_delivery_queued("bili", id, "media-binding-missing"));
+        let t2 = f.eng.task("bili", id).unwrap();
+        assert_eq!(t2.state, "queued");
+        assert_eq!(t2.target, None);
+        assert_eq!(t2.wake_count, 0);
     }
 
 }

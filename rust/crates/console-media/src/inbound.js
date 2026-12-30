@@ -61,6 +61,19 @@ const parseCnTime = raw => {
 };
 
 if (scope === 'messages') {
+  const findDouyinSelfUid = () => {
+    const direct = String(selfAccount || account || '').trim();
+    if (/^\d{3,30}$/.test(direct)) return direct;
+    try {
+      const rd = typeof document.getElementById === 'function' ? document.getElementById('RENDER_DATA') : null;
+      if (rd && rd.textContent) {
+        const decoded = decodeURIComponent(rd.textContent);
+        const m = decoded.match(/"(?:uid|user_id|userId)"\s*:\s*"?(\d{5,25})"?/);
+        if (m) return m[1];
+      }
+    } catch (_) {}
+    return '';
+  };
   // 私信 / 群聊：只读当前页面已加载的会话面板里的消息节点（与受控发送模板同一批稳定目标属性）。
   const panelSel = bili
     ? '.chat-container[data-user-id],.chat-container[data-group-id],[data-chat-id][data-user-id],[data-chat-id][data-group-id]'
@@ -91,25 +104,37 @@ if (scope === 'messages') {
     }
   }
   // 评论：只读当前作品页已加载的一级评论（不展开、不点击、不滚动）。
+  // ⚠️ 真实站点安全护栏（Fail-Closed）：仅当能明确核实当前 /video/<id> 作品属于本账号时才采页面评论，
+  // 绝不把刷到的别人视频评论区抓成入站值班通知！
   const work = bili ? (location.pathname.match(/^\/video\/(BV[0-9A-Za-z]{10})/) || [])[1] : (location.pathname.match(/^\/video\/(\d{8,})/) || [])[1];
   if (work) {
+    const tplOwnerEl = document.querySelector('[data-work-author-id]');
+    const tplOwnerId = tplOwnerEl ? attr(tplOwnerEl, 'data-work-author-id') : '';
+    const tplSelfIds = new Set([String(account || '').trim(), String(selfAccount || '').trim()].filter(Boolean));
+    const tplAllowed = !tplOwnerId || tplSelfIds.has(tplOwnerId);
     const commentSel = bili ? '[data-comment-id][data-author-id]' : '[data-e2e="comment-item"][data-comment-id][data-author-id]';
-    for (const it of Array.from(document.querySelectorAll(commentSel))) {
-      const cid = attr(it, 'data-comment-id');
-      const aid = attr(it, 'data-author-id');
-      const tsRaw = num(attr(it, 'data-ts')) || num(attr(it, 'data-ctime'));
-      const ts = tsRaw > 0 && tsRaw < 100000000000 ? tsRaw * 1000 : tsRaw;
-      if (!cid || !aid || !ts) continue;
-      const body = it.querySelector('.comment-text,[data-e2e="comment-text"]') || it;
-      push({ record: 'comment', work_id: work, comment_id: cid, author_id: aid, author_name: '', text: String(body.textContent || '').trim().slice(0, 2000), ts_ms: ts, mentions: mentionsOf(it) });
+    if (tplAllowed) {
+      for (const it of Array.from(document.querySelectorAll(commentSel))) {
+        const cid = attr(it, 'data-comment-id');
+        const aid = attr(it, 'data-author-id');
+        const tsRaw = num(attr(it, 'data-ts')) || num(attr(it, 'data-ctime'));
+        const ts = tsRaw > 0 && tsRaw < 100000000000 ? tsRaw * 1000 : tsRaw;
+        if (!cid || !aid || !ts) continue;
+        const body = it.querySelector('.comment-text,[data-e2e="comment-text"]') || it;
+        push({ record: 'comment', work_id: work, comment_id: cid, author_id: aid, author_name: '', text: String(body.textContent || '').trim().slice(0, 2000), ts_ms: ts, mentions: mentionsOf(it) });
+      }
     }
     // 真实 B 站作品页（2026-12-28 只读核对）：评论在 <bili-comments> 的多层开放 shadow root 里，
     // 路径 host.shadowRoot → bili-comment-thread-renderer.shadowRoot → bili-comment-renderer.shadowRoot；
     // 评论 ID = bili-comment-renderer[id]（base36 rpid），作者 = bili-comment-user-info.shadowRoot #user-name[data-user-profile-id]，
     // 时间 = bili-comment-action-buttons-renderer.shadowRoot #pubdate 的本地化文本（无原始时间戳属性）。
-    // 只读已渲染的一级评论；不展开回复、不滚动、不点“查看更多”。时间解析失败（或“刚刚”/相对时间精度不足）的记录不猜，直接跳过。
+    // 仅当 __INITIAL_STATE__.videoData.owner.mid 与当前登录账号一致（自家作品）时才采集；非自家作品由 x/msgfeed/reply 覆盖回复通知。
     if (bili) {
-      const host = document.querySelector('bili-comments');
+      const st = typeof globalThis !== 'undefined' ? globalThis.__INITIAL_STATE__ : null;
+      const ownerMid = String((st && st.videoData && st.videoData.owner && st.videoData.owner.mid) || '').trim();
+      const selfBiliUid = String(selfAccount || account || '').trim();
+      const ownBiliWork = /^\d{3,30}$/.test(selfBiliUid) && ownerMid === selfBiliUid;
+      const host = ownBiliWork ? document.querySelector('bili-comments') : null;
       const sr = host && host.shadowRoot;
       if (sr) {
         for (const thr of Array.from(sr.querySelectorAll('bili-comment-thread-renderer')).slice(0, LIMIT)) {
@@ -132,21 +157,71 @@ if (scope === 'messages') {
         }
       }
     } else {
-      // 真实抖音作品页（/video/<19位id>，2026-12-28 隔离 Chrome 只读核对）：
-      // [data-e2e="comment-item"] 无 data-comment-id/data-author-id 属性，数据在 __reactFiber$ 上游 memoizedProps.commentInfo：
-      // cid(评论ID) / user.uid(作者UID) / createTime(10位epoch秒) / text / replyId("0"=一级评论，非"0"为回复，跳过)。
-      // 若页面升级导致 fiber 字段缺失则安全跳过，绝不臆造。
-      for (const it of Array.from(document.querySelectorAll('[data-e2e="comment-item"]')).slice(0, LIMIT)) {
-        if (attr(it, 'data-comment-id') && attr(it, 'data-author-id')) continue; // 已由模板路径处理
-        const ci = fiberProp(it, 'commentInfo', 6);
-        if (!ci || String(ci.replyId ?? '0') !== '0') continue;
-        const cid = String(ci.cid || '').trim();
-        const aid = String((ci.user && ci.user.uid) || '').trim();
-        const tsRaw = num(ci.createTime);
-        const ts = tsRaw > 0 && tsRaw < 100000000000 ? tsRaw * 1000 : tsRaw;
-        if (!/^\d{3,30}$/.test(cid) || !/^\d{3,30}$/.test(aid) || !ts) continue;
-        const text = String(ci.text || '').trim().slice(0, 2000);
-        push({ record: 'comment', work_id: work, comment_id: cid, author_id: aid, author_name: '', text, ts_ms: ts, mentions: [] });
+      // 真实抖音作品页（/video/<19位id>）：仅当明确核实该作品作者为当前登录账号时才采评论区，
+      // 避免把浏览别人视频加载出的公开评论区误当成自家作品评论通知。
+      const selfUidDy = findDouyinSelfUid();
+      const selfDyIds = new Set([String(account || '').trim(), String(selfAccount || '').trim(), selfUidDy].filter(Boolean));
+      const dyCommentItems = Array.from(document.querySelectorAll('[data-e2e="comment-item"]')).slice(0, LIMIT);
+      const collectDyWorkAuthorIds = () => {
+        const ids = [];
+        const addId = (v) => { const s = String(v || '').trim(); if (s && !ids.includes(s)) ids.push(s); };
+        for (const box of Array.from(document.querySelectorAll('[data-e2e="video-detail"],[data-e2e="detail-video-info"]'))) {
+          addId(attr(box, 'data-author-id', 'data-sec-uid'));
+          for (const a of Array.from(box.querySelectorAll('a'))) {
+            const href = attr(a, 'href');
+            const m = href.match(/\/user\/(MS4w[\w-]{8,180})/);
+            if (m) addId(m[1]);
+          }
+          for (const key of ['awemeInfo', 'videoDetail', 'detail', 'aweme']) {
+            const info = fiberProp(box, key, 10);
+            const au = info && (info.authorInfo || info.author);
+            if (au) { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
+          }
+        }
+        if (dyCommentItems.length) {
+          for (const key of ['awemeInfo', 'videoDetail', 'detail', 'aweme']) {
+            const info = fiberProp(dyCommentItems[0], key, 12);
+            const au = info && (info.authorInfo || info.author);
+            if (au) { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
+          }
+        }
+        try {
+          const rd = typeof document.getElementById === 'function' ? document.getElementById('RENDER_DATA') : null;
+          if (rd && rd.textContent) {
+            const obj = JSON.parse(decodeURIComponent(rd.textContent));
+            const stack = [obj];
+            let steps = 0;
+            while (stack.length && steps < 400) {
+              steps++;
+              const cur = stack.pop();
+              if (!cur || typeof cur !== 'object') continue;
+              if (String(cur.awemeId || cur.aweme_id || '') === work) {
+                const au = cur.authorInfo || cur.author;
+                if (au && typeof au === 'object') { addId(au.secUid); addId(au.sec_uid); addId(au.uid); }
+              }
+              for (const val of Object.values(cur)) {
+                if (val && typeof val === 'object') stack.push(val);
+              }
+            }
+          }
+        } catch (_) {}
+        return ids;
+      };
+      const dyWorkAuthors = dyCommentItems.length ? collectDyWorkAuthorIds() : [];
+      const ownDouyinWork = dyWorkAuthors.length > 0 && dyWorkAuthors.some(id => selfDyIds.has(id));
+      if (ownDouyinWork) {
+        for (const it of dyCommentItems) {
+          if (attr(it, 'data-comment-id') && attr(it, 'data-author-id')) continue; // 已由模板路径处理
+          const ci = fiberProp(it, 'commentInfo', 6);
+          if (!ci || String(ci.replyId ?? '0') !== '0') continue;
+          const cid = String(ci.cid || '').trim();
+          const aid = String((ci.user && ci.user.uid) || '').trim();
+          const tsRaw = num(ci.createTime);
+          const ts = tsRaw > 0 && tsRaw < 100000000000 ? tsRaw * 1000 : tsRaw;
+          if (!/^\d{3,30}$/.test(cid) || !/^\d{3,30}$/.test(aid) || !ts) continue;
+          const text = String(ci.text || '').trim().slice(0, 2000);
+          push({ record: 'comment', work_id: work, comment_id: cid, author_id: aid, author_name: '', text, ts_ms: ts, mentions: [] });
+        }
       }
     }
   }
@@ -189,19 +264,6 @@ if (scope === 'messages') {
     //   1) 页面初始化时注入的官方 Frontier WebSocket 只读旁听缓冲（Symbol.for('__ucDyWsTap')），刷视频/在首页时也能收到私信；
     //   2) 已打开聊天窗（#imSaasContainerId）的 [data-message-server-id] __reactFiber$ 上游 memoizedProps.message。
     // 方向严禁信 isMyMessage（实测恒 true），只认 String(sender) === selfUid；conversation_id 规范化为对端纯数字 peerUid。
-    const findDouyinSelfUid = () => {
-      const direct = String(selfAccount || account || '').trim();
-      if (/^\d{3,30}$/.test(direct)) return direct;
-      try {
-        const rd = document.getElementById('RENDER_DATA');
-        if (rd && rd.textContent) {
-          const decoded = decodeURIComponent(rd.textContent);
-          const m = decoded.match(/"(?:uid|user_id|userId)"\s*:\s*"?(\d{5,25})"?/);
-          if (m) return m[1];
-        }
-      } catch (_) {}
-      return '';
-    };
     const selfUid = findDouyinSelfUid();
     // 媒体类型提示（仅类型/原因，不含 URL/密钥/字节）：与 outbound.js 同一套原生 aweType 映射。
     const dyMediaOf = (pc) => {

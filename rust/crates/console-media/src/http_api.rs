@@ -928,7 +928,16 @@ async fn inbound_poll_once(st: &AppState, platform: &str, online: Option<&[Strin
         let (outcome, delivered, code) = match r.outcome.as_str() {
             "delivered" => { let mut eng = st.svc.p2.lock().unwrap(); eng.record_wake_delivery(platform, &tid, true, None); ("delivered", true, Value::Null) }
             "failed" => { let mut eng = st.svc.p2.lock().unwrap(); let c = r.code.clone().unwrap_or_default(); eng.record_wake_delivery_failed(platform, &tid, &c); ("failed", false, json!(c)) }
-            _ => { let mut eng = st.svc.p2.lock().unwrap(); let c = r.code.clone().unwrap_or_default(); eng.record_wake_delivery_queued(platform, &tid, &c); ("queued", false, json!(c)) }
+            _ => {
+                let mut eng = st.svc.p2.lock().unwrap();
+                let c = r.code.clone().unwrap_or_default();
+                if c == "gemini-bridge-pending" {
+                    eng.record_wake_delivery_pending(platform, &tid, &c);
+                } else {
+                    eng.record_wake_delivery_queued(platform, &tid, &c);
+                }
+                ("queued", false, json!(c))
+            }
         };
         if let Some(d) = deliveries.iter_mut().find(|d| d["taskId"] == tid.as_str()) { d["outcome"] = json!(outcome); d["delivered"] = json!(delivered); d["code"] = code; }
     }

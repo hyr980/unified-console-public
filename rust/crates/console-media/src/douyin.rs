@@ -44,7 +44,7 @@ pub fn live_body(op: &str) -> Option<&'static str> {
         const durationSec = videos.length===1 ? videos[0].duration : null;
         return {ok:true,data:{contentId:id,title,durationSec,url:location.origin+'/video/'+id,partial:true}};
         "#),
-        // 评论区：只读当前独立作品页已加载的一级评论 DOM（未对真实抖音实测；找不到就如实失败）
+        // 评论区：只读当前独立作品页已加载的一级评论（优先读 React Fiber commentInfo 取真实 cid / user.uid，缺失回退 DOM 属性）
         "comments_list" => Some(r#"
         const id = String((__PARAMS__).itemId || '');
         const limit = Math.min(Math.max(Number((__PARAMS__).limit) || 10, 1), 50);
@@ -54,13 +54,30 @@ pub fn live_body(op: &str) -> Option<&'static str> {
         const url = new URL(location.href);
         const pageId = url.pathname.match(/^\/video\/(\d+)\/?$/)?.[1];
         if (pageId !== id) return {ok:false,code:'not-found-in-page',missing_reason:'当前页面不是该作品的独立作品页'};
+        const fiberProp = (el, propName, maxDepth = 6) => {
+            if (!el) return null;
+            const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+            if (!fk) return null;
+            let cur = el[fk];
+            for (let i = 0; cur && i < maxDepth; i++, cur = cur.return) {
+                const mp = cur.memoizedProps;
+                if (mp && typeof mp === 'object' && mp[propName] && typeof mp[propName] === 'object') return mp[propName];
+            }
+            return null;
+        };
         const nodes = [];
         for (const n of document.querySelectorAll('[data-e2e="comment-item"], [data-e2e="comment-list-item"]')) {
             if (!n.getClientRects().length) continue;
-            const text = (n.querySelector('[data-e2e="comment-item-content"], [data-e2e="comment-content"]')?.innerText || n.innerText || '').trim().slice(0,500);
-            const cid = n.getAttribute('data-comment-id') || n.getAttribute('data-id') || '';
+            const ci = fiberProp(n, 'commentInfo', 6);
+            if (ci && String(ci.replyId ?? '0') !== '0') continue;
+            const cid = String((ci && ci.cid) || n.getAttribute('data-comment-id') || n.getAttribute('data-id') || '').trim();
+            const authorId = String((ci && ci.user && (ci.user.uid || ci.user.sec_uid || ci.user.secUid)) || n.getAttribute('data-author-id') || '').trim();
+            const authorName = String((ci && ci.user && ci.user.nickname) || (n.querySelector('[data-e2e="comment-author"]')?.innerText || '')).trim().slice(0, 80);
+            const text = String((ci && ci.text) || (n.querySelector('[data-e2e="comment-item-content"], [data-e2e="comment-content"]')?.innerText || n.innerText || '')).trim().slice(0, 500);
+            const like = Number((ci && ci.diggCount) || n.getAttribute('data-likes') || 0);
+            const ctime = Number((ci && ci.createTime) || n.getAttribute('data-ctime') || 0);
             if (!text) continue;
-            nodes.push({ id: String(cid), author: { id: '', name: '' }, message: text });
+            nodes.push({ id: cid, author: { id: authorId, name: authorName }, message: text, like: Number.isFinite(like) ? like : 0, ctime: Number.isFinite(ctime) ? ctime : 0 });
         }
         if (!nodes.length) return {ok:false,code:'comment-not-loaded',missing_reason:'当前作品页没有已加载的评论（未滚动加载或被风控）'};
         const start = cursor * limit;

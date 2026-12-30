@@ -195,6 +195,8 @@ const NOW_S = Math.floor(NOW / 1000);
     const host = el('bili-comments');
     const sr = host.attachShadow();
     sr.append(mkComment('3o4x9ab', '123456789', '2026-12-28 02:50', '合成评论一'), mkComment('3o4x9ac', '987654321', '9分钟前', '合成评论二'));
+    // 只有作品作者 mid 与当前账号一致（自家作品）才采集
+    globalThis.__INITIAL_STATE__ = { videoData: { owner: { mid: 10001 } } };
     const r = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
     assert.equal(r.ok, true, JSON.stringify(r));
     const cs = r.data.records.filter(x => x.record === 'comment');
@@ -207,6 +209,13 @@ const NOW_S = Math.floor(NOW / 1000);
     assert.equal(cs[0].text, '合成评论一');
     assert.deepEqual(cs[0].mentions, [], '真实页面不臆造 @ 标记');
     assert.ok(Math.abs(cs[1].ts_ms - (Date.now() - 9 * 60000)) < 5000, '相对时间「9分钟前」按当前时刻换算');
+    // 别人作品（owner.mid !== selfUid）或缺少作者归属证据 → 绝不采评论
+    globalThis.__INITIAL_STATE__ = { videoData: { owner: { mid: 99999 } } };
+    const rOther = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
+    assert.equal(rOther.data.records.filter(x => x.record === 'comment').length, 0, '别人 B 站作品绝不误采评论');
+    delete globalThis.__INITIAL_STATE__;
+    const rUnknown = await run('bili', 'messages', '10001', '10001', doc(el('div', {}, '', host)), loc('https://www.bilibili.com/video/BV1xx411c7mD'));
+    assert.equal(rUnknown.data.records.filter(x => x.record === 'comment').length, 0, '缺作者归属证据时不采评论');
     // 抖音页面不扫 B 站 shadow 结构
     const rd = await run('douyin', 'messages', 'dy-7001', 'dy-7001', doc(el('div', {}, '', host)), loc('https://www.douyin.com/video/1234567890123'));
     assert.equal(rd.ok, true);
@@ -278,25 +287,35 @@ const NOW_S = Math.floor(NOW / 1000);
     n++;
   }
 
-  // 10) 真实抖音作品页评论区：__reactFiber$.return.memoizedProps.commentInfo（只采一级 replyId==="0"，忽略二级回复）
+  // 10) 真实抖音作品页评论区：__reactFiber$.return.memoizedProps.commentInfo（仅自家作品、只采一级 replyId==="0"，忽略别人作品/二级回复）
   {
-    const mkItem = (commentInfo) => {
+    const mkItem = (commentInfo, awemeInfo) => {
       const item = el('div', { 'data-e2e': 'comment-item' }, 'DOM展示文本');
-      item['__reactFiber$test'] = { return: { memoizedProps: { commentInfo } } };
+      item['__reactFiber$test'] = { return: { memoizedProps: { commentInfo }, return: awemeInfo ? { memoizedProps: { awemeInfo } } : null } };
       return item;
     };
-    const c1 = mkItem({ cid: '7450000000000000001', user: { uid: '99887766' }, createTime: 1798390000, text: '一级评论正文', replyId: '0' });
-    const c2 = mkItem({ cid: '7450000000000000002', user: { uid: '88776655' }, createTime: 1798390060, text: '二级回复应跳过', replyId: '7450000000000000001' });
+    const ownAweme = { authorInfo: { secUid: 'MS4wLjABAAAA_SELF_0001', uid: '111222333' } };
+    const otherAweme = { authorInfo: { secUid: 'MS4wLjABAAAA_OTHER_999', uid: '999888777' } };
+    const c1 = mkItem({ cid: '7450000000000000001', user: { uid: '99887766' }, createTime: 1798390000, text: '一级评论正文', replyId: '0' }, ownAweme);
+    const c2 = mkItem({ cid: '7450000000000000002', user: { uid: '88776655' }, createTime: 1798390060, text: '二级回复应跳过', replyId: '7450000000000000001' }, ownAweme);
     const c3 = el('div', { 'data-e2e': 'comment-item' }, '无fiber安全跳过');
-    const r = await run('douyin', 'messages', '111222333', '111222333', doc(c1, c2, c3), loc('https://www.douyin.com/video/7450000000000009999'));
+    const r = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(c1, c2, c3), loc('https://www.douyin.com/video/7450000000000009999'));
     assert.equal(r.ok, true, JSON.stringify(r));
     const cm = r.data.records.filter(x => x.record === 'comment');
-    assert.equal(cm.length, 1, '只采一级评论，跳过二级回复和无 fiber 节点：' + JSON.stringify(cm));
+    assert.equal(cm.length, 1, '自家作品只采一级评论，跳过二级回复和无 fiber 节点：' + JSON.stringify(cm));
     assert.equal(cm[0].work_id, '7450000000000009999');
     assert.equal(cm[0].comment_id, '7450000000000000001');
     assert.equal(cm[0].author_id, '99887766');
     assert.equal(cm[0].ts_ms, 1798390000 * 1000);
     assert.equal(cm[0].text, '一级评论正文');
+    // 别人作品（作者 != 当前账号）→ 绝不采集
+    const o1 = mkItem({ cid: '7450000000000000003', user: { uid: '99887766' }, createTime: 1798390100, text: '别人视频路人评论', replyId: '0' }, otherAweme);
+    const rOther = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(o1), loc('https://www.douyin.com/video/7724732222946807050'));
+    assert.equal(rOther.data.records.filter(x => x.record === 'comment').length, 0, '别人抖音作品绝不误采评论');
+    // 缺少作者归属证据 → 绝不采集
+    const u1 = mkItem({ cid: '7450000000000000004', user: { uid: '99887766' }, createTime: 1798390200, text: '归属不明评论', replyId: '0' }, null);
+    const rUnk = await run('douyin', 'messages', 'MS4wLjABAAAA_SELF_0001', 'MS4wLjABAAAA_SELF_0001', doc(u1), loc('https://www.douyin.com/video/7724732222946807050'));
+    assert.equal(rUnk.data.records.filter(x => x.record === 'comment').length, 0, '抖音缺作者归属证据时不采评论');
     n++;
   }
 
