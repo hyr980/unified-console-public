@@ -1,45 +1,38 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderGit2, FolderOpen, FolderSearch, GitBranch, Github, RefreshCw, Upload } from 'lucide-react';
+import { AlertTriangle, FolderGit2, FolderOpen, FolderSearch, GitBranch, Github, PanelLeft, RefreshCw, Upload } from 'lucide-react';
 import {
   addGitRepo,
   checkoutGitBranch,
   cloneGitRepo,
   createGitRepo,
-  fetchGitAttribution,
   fetchGitBranchStatus,
-  fetchGitGraph,
-  fetchGitMergeState,
-  fetchGitHubLinks,
-  fetchGitHubRepoGraph,
-  fetchGitHubRepos,
   fetchGitHubRelease,
   openExternalUrl,
-  fetchGitHubStatus,
-  fetchGitRepos,
-  fetchGitStatus,
-  fetchGitVersion,
   pickFolder,
   scanGitRepos,
   stashGitPop,
   stashGitPush,
 } from '../api/client';
 import type {
-  GitAttributionBySha,
   GitBranchStatus,
-  GitHubRemoteGraph,
   GitHubStatus,
-  GitRepo,
   GitScanResult,
   GitStashEntry,
 } from '../api/types';
-import { GitCanvas, parseRemotePath, remotePath, type DragState } from '../components/GitCanvas';
+import { GitCanvas, parseRemotePath, type DragState } from '../components/GitCanvas';
 import { usePresence } from '../hooks/usePresence';
+import { useGitWorkspaceData } from '../hooks/useGitWorkspaceData';
+import { GitRepoNav } from '../components/GitRepoNav';
+import {
+  buildRepoNavItems,
+  pickInitialFocusRepo,
+  searchAcrossRepos,
+} from '../components/gitNavigationModel';
 import { GitHubRepoView } from '../components/GitHubRepoView';
 import { GitHubSearchPanel } from '../components/GitHubSearchPanel';
 import { GitWorktreePanel } from '../components/GitWorktreePanel';
 import { layoutCanvas, type CanvasBranch, type CanvasCommit, type RepoOrigin } from '../components/gitCanvasLayout';
 import { decideDrop } from '../components/gitDropDecision';
-import { remoteLayerKey } from '../components/gitRemoteKey';
 import {
   BranchCreateModal,
   CommitDetailDrawer,
@@ -82,27 +75,6 @@ interface RepoActor {
   name: string;
 }
 
-/** 单个仓库的加载结果 */
-interface RepoData {
-  repo: GitRepo;
-  graph: { commits: CanvasCommit[]; branches: CanvasBranch[]; hasRemoteRefs: boolean; canCreateTag?: boolean } | null;
-  status: {
-    branch: string;
-    dirty: boolean;
-    dirtyCount: number;
-    stashes: GitStashEntry[];
-    stashCount: number;
-    ahead: number;
-    behind: number;
-    /** 上游分支；null = 还没推过（新分支首次推送靠它判断） */
-    upstream: string | null;
-    /** 本地提交总数（无上游时用来判断「有没有东西可首次推」） */
-    commitCount: number;
-  } | null;
-  attribution: Record<string, GitAttributionBySha>;
-  error: string | null;
-}
-
 /**
  * Git 板块（2026-12-09 重做）。
  *
@@ -122,11 +94,54 @@ interface RepoData {
  * 页面背景是 `transparent`，让全局那层带鼠标动效的点阵（UcSplashAndDots）透出来。
  */
 export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: externalGhStatus, onRefreshGitHub }: GitPageProps) {
-  const [live, setLive] = useState<boolean | null>(null);
-  const [version, setVersion] = useState<string | null>(null);
-  const [repos, setRepos] = useState<GitRepo[]>([]);
-  const [repoData, setRepoData] = useState<Map<string, RepoData>>(new Map());
-  const [loading, setLoading] = useState(false);
+  // 导航与跨库搜索
+  const [narrowWindow, setNarrowWindow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth < 1040 : false));
+  const [navOpen, setNavOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth >= 1040 : true));
+  const [navSearch, setNavSearch] = useState('');
+  const [activeRepo, setActiveRepo] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem('uc-git-last-repo');
+    } catch {
+      return null;
+    }
+  });
+  const [cameraCommand, setCameraCommand] = useState<{
+    seq: number;
+    kind: 'initial-focus' | 'fit-all' | 'locate-tip' | 'locate-commit';
+    repo?: string;
+    sha?: string;
+  } | null>(null);
+  const cameraSeqRef = useRef(0);
+  const initialFocusTriggeredRef = useRef(false);
+
+  const issueCamera = useCallback(
+    (kind: 'initial-focus' | 'fit-all' | 'locate-tip' | 'locate-commit', repo?: string, sha?: string) => {
+      cameraSeqRef.current += 1;
+      setCameraCommand({ seq: cameraSeqRef.current, kind, repo, sha });
+    },
+    [],
+  );
+
+  const rememberActiveRepo = useCallback((path: string) => {
+    setActiveRepo(path);
+    try {
+      window.localStorage.setItem('uc-git-last-repo', path);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const isNarrow = window.innerWidth < 1040;
+      setNarrowWindow((prev) => {
+        if (prev !== isNarrow && isNarrow) setNavOpen(false);
+        return isNarrow;
+      });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // 添加 / 扫描 / 克隆
   const [addPath, setAddPath] = useState('');
@@ -147,8 +162,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const [conflict, setConflict] = useState<{ repo: string; source: string; target: string; files: string[] } | null>(null);
   const [repoAction, setRepoAction] = useState<'add' | 'scan' | 'clone' | null>(null);
   const [dropTarget, setDropTarget] = useState<{ repo: string; source: string; targets: string[]; fromSha: string; targetSha: string } | null>(null);
-  const repoActionPresence = usePresence(live ? repoAction : null, 145);
-  const dropTargetPresence = usePresence(dropTarget, 170);
   const [mergeConfirm, setMergeConfirm] = useState<{ repo: string; source: string; target: string; fromSha: string; targetSha: string } | null>(null);
   /** 右键「合并到指定提交」：输入的提交/分支 + 源分支（#4751） */
   const [mergeTo, setMergeTo] = useState<{ repo: string; source: string } | null>(null);
@@ -168,14 +181,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const [sync, setSync] = useState<string | null>(null);
   /** 节点右键时选的那条分支（不传就用当前分支）；推送必须按它来 */
   const [syncBranch, setSyncBranch] = useState<string | null>(null);
-  /**
-   * 每个仓库的远端名（origin / 别的名字 / 一个都没有）。
-   *
-   * ⚠️ 2026-12-10 R3 复审：原来推送写死 origin —— 仓库用别的远端名就推错地方，
-   * 没有远端时还让用户点了确认才失败。远端名来自 git remote，跟登不登录无关。
-   */
-  const [githubTargetByRepo, setGitHubTargetByRepo] = useState<Map<string, { owner: string; name: string }>>(new Map());
-  const [remotesByRepo, setRemotesByRepo] = useState<Map<string, string[]>>(new Map());
   /** 所选分支自己的上游（origin/main 这种）—— 推送远端名按它取，不看当前分支 */
   const [syncUpstream, setSyncUpstream] = useState<string | null>(null);
   /**
@@ -202,31 +207,52 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const stashBusyRef = useRef(false);
 
   // ── GitHub 侧（2026-12-10）───────────────────────────────────────────────
-  const [localGhStatus, setLocalGhStatus] = useState<GitHubStatus | null>(null);
-  const ghStatus = externalGhStatus !== undefined ? externalGhStatus : localGhStatus;
   const [searchOpen, setSearchOpen] = useState(false);
   /** 正在看的外部仓库（独立画布）。null = 没开。 */
   const [externalRepo, setExternalRepo] = useState<{ owner: string; name: string } | null>(null);
-  /**
-   * 纯远端仓库的提交图（登录且联网时才有）。key = `github://owner/name`。
-   *
-   * #4690：断网或未登录就**隐藏**远端层和纯远端仓库（不删仓库、不退出账号）。
-   */
-  const [remoteLayer, setRemoteLayer] = useState<{ key: string; graphs: Map<string, GitHubRemoteGraph> } | null>(null);
+
+  const handleConflictDetected = useCallback(
+    (info: { repo: string; source: string; target: string; files: string[] }, notice: string) => {
+      setConflict(info);
+      onNotify(notice);
+    },
+    [onNotify],
+  );
+
+  const {
+    live,
+    version,
+    repos,
+    repoData,
+    loading,
+    retryingRepos,
+    ghStatus,
+    remoteKey,
+    remoteKeyRef,
+    remoteLayer,
+    githubTargetByRepo,
+    remotesByRepo,
+    loadAll,
+    loadGh,
+    loadRemote,
+    retryRepo,
+  } = useGitWorkspaceData({
+    externalGhStatus,
+    onRefreshGitHub,
+    conflictRef,
+    onConflictDetected: handleConflictDetected,
+    onNotify,
+  });
+
+  const repoActionPresence = usePresence(live ? repoAction : null, 145);
+  const dropTargetPresence = usePresence(dropTarget, 170);
 
   const leftOffset = navCollapsed ? 96 : 244;
 
-  // ── 身份认定：人在 GUI 里操作 = 「我」自己 ───────────────────────────────
-  //
-  // 老大 2026-12-09 定案：GUI 里点的操作一律署**自己**的身份（boss），
-  // 名字用办公室里的自定义称呼（`settings.address`，没设过就是「老大」）。
-  //
-  // ⚠️ 原来那套「遍历成员卡看谁绑了这个仓库路径」撤了 ——
-  // 那是给 Agent 用的口径，Agent 走 MCP 时由 console-mcp 注入自己的身份；
-  // 人自己在界面上点，署的当然是人。
-  const actorOf = useCallback((_repo: string): RepoActor | undefined => {
-    const name = bossName.trim();
-    return name ? { id: 'boss', name } : undefined;
+  // 零 Agent / 离线 / 未配置办公室称呼时，人工在 GUI 操作仍应独立可用
+  const actorOf = useCallback((_repo: string): RepoActor => {
+    const name = bossName.trim() || '本地用户';
+    return { id: 'boss', name };
   }, [bossName]);
 
   /**
@@ -248,88 +274,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
     },
     [members, bossName],
   );
-
-  // ── 加载 ────────────────────────────────────────────────────────────────
-
-  const loadOne = useCallback(async (repo: GitRepo): Promise<RepoData> => {
-    const [g, s, a] = await Promise.all([
-      fetchGitGraph(repo.path, 0),
-      fetchGitStatus(repo.path),
-      fetchGitAttribution(repo.path),
-    ]);
-    return {
-      repo,
-      graph: g.ok && g.graph
-        ? {
-            commits: g.graph.commits.map((c) => ({
-              sha: c.sha,
-              short: c.short,
-              parents: c.parents,
-              author: c.author,
-              authorEmail: c.authorEmail,
-              date: c.date,
-              subject: c.subject,
-              state: c.state,
-              tags: c.tags,
-            })),
-            branches: g.graph.branches,
-            // ⚠️ 后端没给 hasRemoteRefs 就按「没查过远端」处理，不能标「仅本地」
-            hasRemoteRefs: g.graph.hasRemoteRefs ?? false,
-            canCreateTag: g.graph.canCreateTag === true,
-          }
-        : null,
-      status: s.ok && s.status
-        ? {
-            branch: s.status.branch,
-            dirty: s.status.dirty,
-            dirtyCount: s.status.staged.length + s.status.unstaged.length + s.status.untracked.length,
-            stashes: s.status.stashes ?? [],
-            stashCount: s.status.stashCount ?? s.status.stashes?.length ?? 0,
-            ahead: s.status.ahead,
-            behind: s.status.behind,
-            // ⚠️ 无上游（新分支还没推过）时 ahead/behind 恒为 0 —— 不能只靠 ahead 判断能不能推
-            upstream: s.status.upstream ?? null,
-            commitCount: g.ok && g.graph ? g.graph.commits.length : 0,
-          }
-        : null,
-      attribution: a.ok && a.attribution ? a.attribution.bySha : {},
-      error: g.ok ? null : (g.error ?? '读提交图失败'),
-    };
-  }, []);
-
-  /**
-   * 刷新 GitHub 可用态（登录 / 联网 / gh 装没装）。
-   *
-   * ⚠️ 2026-12-10 R2 复审：原来只在挂载时查一次 —— 掉线再联网、或登录之后，
-   * 远端层和推送禁用状态不会自己恢复。现在：挂载、定时（60s）、窗口重新聚焦都刷。
-   *
-   * ⚠️ #4768②：并发请求会互相覆盖（定时 + 聚焦 + 操作后各来一次，慢的先发后到
-   * 就会把新状态盖回旧的）。这里用序号只认**最新一次**的结果，过期的直接丢。
-   */
-  const ghSeqRef = useRef(0);
-  const loadGh = useCallback(async () => {
-    if (onRefreshGitHub) {
-      await onRefreshGitHub();
-      return;
-    }
-    const seq = ++ghSeqRef.current;
-    const r = await fetchGitHubStatus();
-    if (seq !== ghSeqRef.current) return;
-    setLocalGhStatus(r.ok && r.status ? r.status : null);
-  }, [onRefreshGitHub]);
-
-  useEffect(() => {
-    if (onRefreshGitHub) return;
-    void loadGh();
-    const id = window.setInterval(() => void loadGh(), 60000);
-    const onFocus = () => void loadGh();
-    window.addEventListener('focus', onFocus);
-    return () => {
-      window.clearInterval(id);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [loadGh, onRefreshGitHub]);
-
 
   // 打开同步面板时查「所选分支」自己的状态与上游（#4751 / #4767①：不能看页面当前分支）
   useEffect(() => {
@@ -366,102 +310,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
       cancelled = true;
     };
   }, [sync, syncBranch, repoData]);
-  /** 读每个已登记仓库的远端名（只读 git remote，不联网）。 */
-  const loadRemotes = useCallback(async () => {
-    const r = await fetchGitHubLinks();
-    if (!r.ok || !r.links) return;
-    const m = new Map<string, string[]>();
-    const targets = new Map<string, { owner: string; name: string }>();
-    for (const l of r.links) {
-      const githubRemotes = l.remotes.filter((remote) => remote.isGitHub && remote.owner && remote.repo);
-      const unique = new Map(githubRemotes.map((remote) => [
-        `${remote.owner}/${remote.repo}`.toLowerCase(), remote,
-      ]));
-      const target = unique.size === 1 ? githubRemotes[0] : githubRemotes.find((remote) => remote.name === 'origin');
-      if (target?.owner && target.repo) targets.set(l.repo, { owner: target.owner, name: target.repo });
-      m.set(
-        l.repo,
-        l.remotes.map((x) => x.name).filter((n) => n.length > 0),
-      );
-    }
-    setGitHubTargetByRepo(targets);
-    setRemotesByRepo(m);
-  }, []);
-
-  const repoLoadSeq = useRef(0);
-  const foregroundBusy = useRef(false);
-  const loadAll = useCallback(async () => {
-    const sequence = ++repoLoadSeq.current;
-    foregroundBusy.current = true;
-    const stale = () => sequence !== repoLoadSeq.current;
-    setLoading(true);
-    try {
-      const res = await fetchGitRepos();
-      if (stale()) return;
-      // 顺手刷新 GitHub 可用态：掉线/恢复、登录/退出都在这里跟上
-      void loadGh();
-        // 远端名（推送要用）也一起刷
-        void loadRemotes();
-      setLive(res.live);
-      setRepos(res.repos);
-      if (!res.live) {
-        setRepoData(new Map());
-        return;
-      }
-      const v = await fetchGitVersion();
-      if (stale()) return;
-      setVersion(v.version ?? null);
-
-      const results = await Promise.all(res.repos.map((r) => loadOne(r)));
-      if (stale()) return;
-      setRepoData(new Map(results.map((r) => [r.repo.path, r])));
-      const failed = results.filter((r) => r.error);
-      if (failed.length > 0) {
-        const first = failed[0];
-        onNotify(
-          failed.length === 1
-            ? `读取本地仓库「${first.repo.name}」失败：${first.error}`
-            : `有 ${failed.length} 个本地仓库读取失败（${first.repo.name}：${first.error}）`,
-        );
-      }
-
-      // 恢复合并态：**每次都查**（刷新、掉线恢复、重进页面都要能找到），
-      // 但不打扰已经打开的那个面板。关窗 ≠ 放弃合并，剩余 0 个文件也要能继续完成或取消。
-      const states = await Promise.all(res.repos.map((r) => fetchGitMergeState(r.path)));
-      if (stale()) return;
-      for (let i = 0; i < states.length; i += 1) {
-        const st = states[i];
-        const s = st.ok ? st.state : undefined;
-        if (!s?.merging) continue;
-        const path = res.repos[i].path;
-        // 已经在看这个仓库的冲突面板就别重复设（会打断用户当前的编辑）
-        if (conflictRef.current?.repo === path) break;
-        setConflict({
-          repo: path,
-          source: s.source || '（未知）',
-          target: s.target || '（未知）',
-          files: s.conflicted,
-        });
-        onNotify(
-          s.conflicted.length > 0
-            ? `这个仓库还在合并中（还剩 ${s.conflicted.length} 个文件），已把冲突面板打开`
-            : '这个仓库还在合并中（文件都解完了，只差完成或取消），已把面板打开',
-        );
-        break;
-      }
-    } finally {
-      if (!stale()) {
-        foregroundBusy.current = false;
-        setLoading(false);
-      }
-    }
-  }, [loadOne, loadGh, loadRemotes, onNotify]);
-
-  useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
-
-
   /** 推送能不能用：未登录或断网就禁用（#4720「离线/未登录禁用」）。 */
   const pushEnabled =
     ghStatus?.ghInstalled === true && ghStatus.loggedIn === true && ghStatus.online === true;
@@ -495,108 +343,32 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
           ? '连不上 GitHub，不能推送'
           : undefined;
 
-  /**
-   * 远端层的**身份键**：账号 + 联网态（断网/未登录就是 'off'）。
-   *
-   * ⚠️ #4768②：原来刷新只依赖「可用/不可用」这个布尔值 —— 从账号 A 切到 B，
-   * 布尔值一直是 true，effect 不重跑，画布上还挂着 A 的远端仓库。现在按身份键变。
-   */
-  const remoteKey = remoteLayerKey(ghStatus);
-  const remoteKeyRef = useRef(remoteKey);
-  remoteKeyRef.current = remoteKey;
   useEffect(() => setExternalRepo(null), [remoteKey]);
 
-  /**
-   * 刷新远端层：按 remote URL 把本地仓库和远端仓库对上，
-   * 再把**没有本地副本**的本人远端仓库拉提交图摆上画布。
-   *
-   * 断网或未登录就整层隐藏（#4690：不删仓库、不退出账号）。
-   *
-   * ⚠️ #4768②：每个 await 之后都核对身份键 —— 换号/掉线期间返回的旧响应
-   * 一律丢弃，不能把上一个账号的数据（或空结果）盖到当前画布上。
-   */
-  const remoteLoadSeq = useRef(0);
-  const loadRemote = useCallback(async () => {
-    const sequence = ++remoteLoadSeq.current;
-    const key = remoteKey;
-    if (key === 'off') {
-      setRemoteLayer(null);
-      return;
-    }
-    // 换号瞬间先清空，避免新号的画布上短暂挂着旧号的仓库
-    const stale = () => remoteLoadSeq.current !== sequence || remoteKeyRef.current !== key;
-    const [linksRes, reposRes] = await Promise.all([fetchGitHubLinks(), fetchGitHubRepos(50)]);
-    if (stale()) return;
-    const links = linksRes.ok && linksRes.links ? linksRes.links : [];
-    const mine = reposRes.ok && reposRes.repos ? reposRes.repos : [];
-    const linked = new Set<string>();
-    for (const l of links) {
-      for (const r of l.remotes) {
-        if (r.isGitHub && r.owner && r.repo) {
-          linked.add(`${r.owner.toLowerCase()}/${r.repo.toLowerCase()}`);
-        }
-      }
-    }
-    const pure = mine.filter((r) => !linked.has(r.nameWithOwner.toLowerCase()));
-    const graphs = new Map<string, GitHubRemoteGraph>();
-    // 一次最多拉 12 个，别把 GitHub 限流打爆；limit=0 分页拉全量
-    const loaded = await Promise.all(
-      pure.slice(0, 12).map(async (r) => ({
-        path: remotePath(r.owner.login, r.name),
-        result: await fetchGitHubRepoGraph(r.owner.login, r.name, 0),
-      })),
-    );
-    if (stale()) return;
-    for (const { path, result } of loaded) {
-      if (result.ok && result.graph) graphs.set(path, result.graph);
-    }
-    setRemoteLayer({ key, graphs });
-  }, [remoteKey]);
+  const visibleRemoteMap = useMemo(
+    () => (remoteKey !== 'off' && remoteLayer?.key === remoteKey ? remoteLayer.graphs : undefined),
+    [remoteKey, remoteLayer],
+  );
 
+  const navItems = useMemo(
+    () => buildRepoNavItems(repos, repoData, visibleRemoteMap, conflict?.repo ?? null),
+    [repos, repoData, visibleRemoteMap, conflict?.repo],
+  );
+
+  const navSearchHits = useMemo(
+    () => searchAcrossRepos(navSearch, repos, repoData, visibleRemoteMap),
+    [navSearch, repos, repoData, visibleRemoteMap],
+  );
+
+  // 首次进入页面时自动定位到上次查看/首个有改动/首个可用仓库的当前分支末端与未提交入口（不自动锁定写权限）
   useEffect(() => {
-    void loadRemote();
-  }, [loadRemote]);
-
-  /**
-   * 已添加的仓库实时更新（老大 2026-12-08 定案：「已添加进来的就实时更新」）。
-   *
-   * ⚠️ 静默刷新：不置 `loading`，否则刷新按钮一直转圈。也不跟手动的 loadAll 抢 ——
-   * 上一轮还没跑完就跳过这一轮。
-   */
-  const pollingRef = useRef(false);
-  const refreshSilently = useCallback(async () => {
-    if (pollingRef.current || foregroundBusy.current) return;
-    const sequence = ++repoLoadSeq.current;
-    pollingRef.current = true;
-    try {
-      const res = await fetchGitRepos();
-      if (sequence !== repoLoadSeq.current) return;
-      setLive(res.live);
-      // ⚠️ 2026-12-09 修：原先这里只刷 repoData，没刷 repos ——
-      // 画布是按 repos 列表去 repoData 里取数据的，仓库登记/卸掉之后列表还是挂载时那份，
-      // 取不到就一块都不画（表现：卸了真库、登记了测试库，画布空着）。
-      setRepos((prev) => {
-        const same =
-          prev.length === res.repos.length &&
-          prev.every((p, i) => p.path === res.repos[i].path && p.name === res.repos[i].name);
-        return same ? prev : res.repos;
-      });
-      if (!res.live) {
-        setRepoData(new Map());
-        return;
-      }
-      const results = await Promise.all(res.repos.map((r) => loadOne(r)));
-      if (sequence !== repoLoadSeq.current) return;
-      setRepoData(new Map(results.map((r) => [r.repo.path, r])));
-    } finally {
-      pollingRef.current = false;
-    }
-  }, [loadOne]);
-
-  useEffect(() => {
-    const id = window.setInterval(() => void refreshSilently(), 20000);
-    return () => window.clearInterval(id);
-  }, [refreshSilently]);
+    if (initialFocusTriggeredRef.current) return;
+    const target = pickInitialFocusRepo(navItems, activeRepo);
+    if (!target) return;
+    initialFocusTriggeredRef.current = true;
+    rememberActiveRepo(target);
+    issueCamera('initial-focus', target);
+  }, [activeRepo, issueCamera, navItems, rememberActiveRepo]);
 
   // ── 画布布局 ────────────────────────────────────────────────────────────
 
@@ -882,6 +654,19 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          {live && (
+            <button
+              type="button"
+              className="ghost-btn"
+              aria-expanded={navOpen}
+              title={navOpen ? '收起仓库导航' : '展开仓库导航'}
+              onClick={() => setNavOpen((v) => !v)}
+              style={{ padding: '4px 8px' }}
+            >
+              <PanelLeft size={14} strokeWidth={1.8} aria-hidden />
+              导航
+            </button>
+          )}
           <FolderGit2 size={18} strokeWidth={1.8} />
           <span style={{ fontSize: 14, fontWeight: 600 }}>Git 画布</span>
           {live === false && (
@@ -905,7 +690,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             <Github size={14} strokeWidth={1.8} aria-hidden />
             GitHub
           </button>
-          <button type="button" className="ghost-btn" disabled={loading} aria-busy={loading} onClick={() => void loadAll()}>
+          <button type="button" className="ghost-btn" disabled={loading} aria-busy={loading} onClick={() => void loadAll({ includeRemote: true })}>
             <RefreshCw size={14} strokeWidth={1.8} className={loading ? 'uc-spin' : undefined} aria-hidden />
             {loading ? '刷新中…' : '刷新'}
           </button>
@@ -1105,12 +890,57 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         </div>
       )}
 
+      {/* 可收起仓库导航（宽屏左侧停靠，窄窗抽屉浮层） */}
+      {live && (
+        <GitRepoNav
+          open={navOpen}
+          narrow={narrowWindow}
+          items={navItems}
+          activeRepo={activeRepo}
+          lockedRepo={lockedRepo}
+          retryingRepos={retryingRepos}
+          searchQuery={navSearch}
+          searchHits={navSearchHits}
+          onSearchChange={setNavSearch}
+          onClose={() => setNavOpen(false)}
+          onLocateRepo={(path) => {
+            rememberActiveRepo(path);
+            issueCamera('locate-tip', path);
+          }}
+          onLocateCommit={(repoPath, sha) => {
+            rememberActiveRepo(repoPath);
+            issueCamera('locate-commit', repoPath, sha);
+          }}
+          onLocateAll={() => issueCamera('fit-all')}
+          onLocateCurrent={() => {
+            const target = lockedRepo ?? activeRepo ?? pickInitialFocusRepo(navItems, activeRepo);
+            if (target) {
+              rememberActiveRepo(target);
+              issueCamera('locate-tip', target);
+            }
+          }}
+          onOpenUncommitted={(path) => {
+            rememberActiveRepo(path);
+            setDetail(null);
+            setUncommitted({ repo: path, action: 'commit' });
+          }}
+          onRetryRepo={(path) => void retryRepo(path)}
+        />
+      )}
+
       {/* 画布 */}
       <div style={{ position: 'absolute', inset: 0, paddingTop: 56 }}>
         <div inert={!live} style={{ position: 'absolute', inset: 0 }}>
           <GitCanvas
             blocks={blocks}
             hasDockedDetail={detail?.compact === true}
+            navLeftInset={live && navOpen && !narrowWindow ? 284 : 0}
+            cameraCommand={cameraCommand}
+            suppressQuickBar={Boolean(
+              anyDrawer || conflict || mergeConfirm || branchCreate || tagCreate || compare || mergeTo || mergeIntoCommit || dropTarget,
+            )}
+            onActiveRepoChange={rememberActiveRepo}
+            onCreateBranchFromCommit={(repo, sha) => setBranchCreate({ repo, fromSha: sha })}
             attributionFor={attributionFor}
             selectedCommit={selected}
             onSelect={(repo, sha) => setSelected({ repo, sha })}
@@ -1243,10 +1073,43 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             onNotify={onNotify}
           />
         </div>
-        {live && blocks.length === 0 && !loading && !repoAction && (
+        {/* 只有真空列表才引导添加；已登记仓库全部读取失败时逐库展示错误原因与重试 */}
+        {live && repos.length === 0 && blocks.length === 0 && !loading && !repoAction && (
           <div className="git-empty-state fade-in">
             <span>暂无仓库</span>
             <button type="button" className="ghost-btn" onClick={() => setRepoAction('add')}>添加仓库</button>
+          </div>
+        )}
+        {live && repos.length > 0 && blocks.length === 0 && !loading && !repoAction && (
+          <div className="git-error-state glass-island-strong fade-in">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 600, fontSize: 13.5 }}>
+              <AlertTriangle size={16} style={{ color: 'var(--accent-red)' }} aria-hidden />
+              <span>已登记的 {repos.length} 个本地仓库暂时全部读取失败</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, width: '100%' }}>
+              {repos.map((r) => {
+                const snap = repoData.get(r.path);
+                const errMsg = snap?.graphError ?? snap?.statusError ?? '未能读取仓库数据';
+                const retrying = retryingRepos.has(r.path);
+                return (
+                  <div key={r.path} className="git-error-state-row">
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 500 }}>{r.name}</div>
+                      <div className="mono" style={{ fontSize: 11, color: 'var(--accent-red)', wordBreak: 'break-all' }}>{errMsg}</div>
+                    </div>
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={retrying}
+                      onClick={() => void retryRepo(r.path)}
+                    >
+                      <RefreshCw size={12} className={retrying ? 'uc-spin' : undefined} aria-hidden />
+                      {retrying ? '重试中…' : '重试'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>
@@ -1271,9 +1134,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             zIndex: 'var(--z-page-float)',
           }}
         >
-          <span style={{ color: 'var(--text-muted)' }}>当前仓库</span>
+          <span style={{ color: 'var(--text-muted)' }}>已锁定可写</span>
           <span className="mono" style={{ color: 'var(--text-primary)' }}>
             {repos.find((r) => r.path === lockedRepo)?.name ?? lockedRepo}
+            {repoData.get(lockedRepo)?.status?.branch ? ` · ${repoData.get(lockedRepo)?.status?.branch}` : ''}
           </span>
           {!conflict && (
             <button type="button" className="ghost-btn" onClick={() => {
@@ -1325,8 +1189,15 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             {uncommitted && (
               <UncommittedDrawer
                 repo={uncommitted.repo}
+                repoName={repos.find((r) => r.path === uncommitted.repo)?.name ?? uncommitted.repo}
                 initialAction={uncommitted.action}
                 actor={actorOf(uncommitted.repo)}
+                pushEnabled={pushEnabled}
+                pushDisabledReason={pushDisabledReason}
+                onOpenSync={() => {
+                  setSyncBranch(null);
+                  setSync(uncommitted.repo);
+                }}
                 onClose={() => setUncommitted(null)}
                 onCommitted={() => void loadAll()}
                 onNotify={onNotify}

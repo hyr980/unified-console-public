@@ -451,8 +451,13 @@ export function CommitDetailDrawer({
               <SectionLabel>提交者</SectionLabel>
               <Card>
                 <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  {committedBy ?? show.author ?? '未知'}
+                  {show.author || '未知'}
                 </div>
+                {known && committedBy && (
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+                    UC 署名：{committedBy}
+                  </div>
+                )}
               </Card>
             </div>
             <div>
@@ -571,19 +576,27 @@ export function splitPatchByFile(patch: string): Array<{ path: string; body: str
  */
 export function UncommittedDrawer({
   repo,
+  repoName,
   actor,
   identityPending,
   initialAction = 'commit',
+  pushEnabled,
+  pushDisabledReason,
+  onOpenSync,
   onClose,
   onCommitted,
   onNotify,
 }: {
   repo: string;
+  repoName?: string;
   actor?: PanelActor;
   /** 身份还在认（别急着报「没有成员卡」） */
   identityPending?: boolean;
   /** 右键未提交节点直接选「丢弃改动」时高亮提示 */
   initialAction?: 'commit' | 'discard';
+  pushEnabled?: boolean;
+  pushDisabledReason?: string;
+  onOpenSync?: () => void;
   onClose: () => void;
   onCommitted: () => void;
   onNotify: (msg: string) => void;
@@ -630,15 +643,35 @@ export function UncommittedDrawer({
     };
   }, [repo]);
 
-  // 全部可提交文件（暂存 + 未暂存 + 未跟踪，去重）
-  const allFiles = (() => {
-    if (!status) return [];
-    const map = new Map<string, { path: string; oldPath: string | null; kind: string }>();
-    for (const e of status.staged) map.set(e.path, { path: e.path, oldPath: e.oldPath, kind: '已暂存' });
-    for (const e of status.unstaged) if (!map.has(e.path)) map.set(e.path, { path: e.path, oldPath: e.oldPath, kind: '未暂存' });
-    for (const e of status.untracked) if (!map.has(e.path)) map.set(e.path, { path: e.path, oldPath: e.oldPath, kind: '未跟踪' });
-    return [...map.values()];
+  // 明确区分已暂存、未暂存、未跟踪，同时保留去重后的全量路径列表
+  const stagedSet = new Set((status?.staged ?? []).map((e) => e.path));
+  const unstagedSet = new Set((status?.unstaged ?? []).map((e) => e.path));
+  const fileGroups = (() => {
+    if (!status) return { staged: [], unstaged: [], untracked: [], allPaths: [] as string[] };
+    const staged = status.staged.map((e) => ({
+      path: e.path,
+      oldPath: e.oldPath,
+      badge: unstagedSet.has(e.path) ? '已暂存 + 未暂存' : '已暂存',
+      both: unstagedSet.has(e.path),
+    }));
+    const unstaged = status.unstaged
+      .filter((e) => !stagedSet.has(e.path))
+      .map((e) => ({
+        path: e.path,
+        oldPath: e.oldPath,
+        badge: '未暂存',
+        both: false,
+      }));
+    const untracked = status.untracked.map((e) => ({
+      path: e.path,
+      oldPath: e.oldPath,
+      badge: '未跟踪',
+      both: false,
+    }));
+    const allPaths = [...new Set([...staged.map((x) => x.path), ...unstaged.map((x) => x.path), ...untracked.map((x) => x.path)])];
+    return { staged, unstaged, untracked, allPaths };
   })();
+  const allFiles = fileGroups.allPaths;
 
   const toggle = (path: string) => {
     setChecked((prev) => {
@@ -728,114 +761,157 @@ export function UncommittedDrawer({
     onClose();
   };
 
+  const targetSubtitle = status?.branch
+    ? `${repoName ?? repo} · 目标分支 ${status.branch}`
+    : (repoName ?? repo);
+
+  const renderFileCard = (f: { path: string; oldPath: string | null; badge: string; both: boolean }) => (
+    <div key={f.path} className="git-diff-file-card">
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          padding: '6px 10px',
+        }}
+      >
+        <button
+          type="button"
+          role="checkbox"
+          aria-checked={checked.has(f.path)}
+          aria-label={`勾选 ${f.path}`}
+          onClick={() => toggle(f.path)}
+          style={{
+            width: 16,
+            height: 16,
+            flexShrink: 0,
+            borderRadius: 5,
+            padding: 0,
+            display: 'grid',
+            placeItems: 'center',
+            cursor: 'pointer',
+            border: checked.has(f.path)
+              ? '1px solid var(--accent-blue)'
+              : '1px solid var(--border-strong)',
+            background: checked.has(f.path)
+              ? 'var(--accent-blue-soft)'
+              : 'var(--surface-input)',
+            color: 'var(--accent-blue)',
+          }}
+        >
+          {checked.has(f.path) && <Check size={11} strokeWidth={2.6} aria-hidden />}
+        </button>
+        <button
+          type="button"
+          className="ghost-btn"
+          aria-expanded={openFile === f.path}
+          onClick={() => void openFileDiff(f.path)}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            justifyContent: 'flex-start',
+            textAlign: 'left',
+            padding: '2px 4px',
+            fontSize: 12,
+            fontFamily: 'var(--font-mono, monospace)',
+          }}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {openFile === f.path ? '▾' : '▸'} {f.path}
+          </span>
+        </button>
+        <span
+          style={{
+            fontSize: 10.5,
+            color: f.both ? 'var(--accent-amber)' : 'var(--text-muted)',
+            flexShrink: 0,
+          }}
+        >
+          {f.badge}
+        </span>
+      </div>
+      {openFile === f.path && (
+        <div style={{ borderTop: '1px solid var(--hairline)' }}>
+          {diffLoading ? (
+            <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }} className="mono">
+              正在读差异…
+            </div>
+          ) : (
+            <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader embedded maxHeight={340} />
+          )}
+          {fileDiff?.truncated && (
+            <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-amber)', padding: '4px 10px 6px' }}>
+              差异较长，仅显示前段
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   return (
-    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={repo} onClose={onClose} width={600}>
+    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={targetSubtitle} onClose={onClose} width={640}>
       {!actor && <NoIdentityNotice pending={identityPending} />}
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读工作区…</div>}
       {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
       {status && !loading && (
         <>
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
               <div
                 style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
-                title="未勾选的文件会继续留在工作区，不会随本次操作提交或丢弃"
+                title="仅提交已勾选的路径，未勾选的文件（含其他已暂存文件）不会被带入本次提交"
               >
-                已选 {checked.size} / {allFiles.length}
+                已选 {checked.size} / {allFiles.length}（仅提交勾选文件，不误带其他改动）
               </div>
-              {allFiles.length > 1 && (
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  style={{ fontSize: 11, padding: '2px 8px', flexShrink: 0 }}
-                  onClick={() => {
-                    if (checked.size === allFiles.length) setChecked(new Set());
-                    else setChecked(new Set(allFiles.map((f) => f.path)));
-                  }}
-                >
-                  {checked.size === allFiles.length ? '取消全选' : '全选'}
-                </button>
-              )}
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                {fileGroups.staged.length > 0 && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    onClick={() => setChecked(new Set(fileGroups.staged.map((f) => f.path)))}
+                  >
+                    只选已暂存 ({fileGroups.staged.length})
+                  </button>
+                )}
+                {allFiles.length > 1 && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    style={{ fontSize: 11, padding: '2px 8px' }}
+                    onClick={() => {
+                      if (checked.size === allFiles.length) setChecked(new Set());
+                      else setChecked(new Set(allFiles));
+                    }}
+                  >
+                    {checked.size === allFiles.length ? '取消全选' : '全选'}
+                  </button>
+                )}
+              </div>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {allFiles.length === 0 && (
                 <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>工作区是干净的</div>
               )}
-              {allFiles.map((f) => (
-                <div key={f.path} className="git-diff-file-card">
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '6px 10px',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      role="checkbox"
-                      aria-checked={checked.has(f.path)}
-                      aria-label={`勾选 ${f.path}`}
-                      onClick={() => toggle(f.path)}
-                      style={{
-                        width: 16,
-                        height: 16,
-                        flexShrink: 0,
-                        borderRadius: 5,
-                        padding: 0,
-                        display: 'grid',
-                        placeItems: 'center',
-                        cursor: 'pointer',
-                        border: checked.has(f.path)
-                          ? '1px solid var(--accent-blue)'
-                          : '1px solid var(--border-strong)',
-                        background: checked.has(f.path)
-                          ? 'var(--accent-blue-soft)'
-                          : 'var(--surface-input)',
-                        color: 'var(--accent-blue)',
-                      }}
-                    >
-                      {checked.has(f.path) && <Check size={11} strokeWidth={2.6} aria-hidden />}
-                    </button>
-                    <button
-                      type="button"
-                      className="ghost-btn"
-                      aria-expanded={openFile === f.path}
-                      onClick={() => void openFileDiff(f.path)}
-                      style={{
-                        flex: 1,
-                        minWidth: 0,
-                        justifyContent: 'flex-start',
-                        textAlign: 'left',
-                        padding: '2px 4px',
-                        fontSize: 12,
-                        fontFamily: 'var(--font-mono, monospace)',
-                      }}
-                    >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {openFile === f.path ? '▾' : '▸'} {f.path}
-                      </span>
-                    </button>
-                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)', flexShrink: 0 }}>{f.kind}</span>
-                  </div>
-                  {openFile === f.path && (
-                    <div style={{ borderTop: '1px solid var(--hairline)' }}>
-                      {diffLoading ? (
-                        <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }} className="mono">
-                          正在读差异…
-                        </div>
-                      ) : (
-                        <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader embedded maxHeight={340} />
-                      )}
-                      {fileDiff?.truncated && (
-                        <div className="mono" style={{ fontSize: 10.5, color: 'var(--accent-amber)', padding: '4px 10px 6px' }}>
-                          差异较长，仅显示前段
-                        </div>
-                      )}
-                    </div>
-                  )}
+              {fileGroups.staged.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <SectionLabel>已暂存 ({fileGroups.staged.length})</SectionLabel>
+                  {fileGroups.staged.map(renderFileCard)}
                 </div>
-              ))}
+              )}
+              {fileGroups.unstaged.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <SectionLabel>未暂存 ({fileGroups.unstaged.length})</SectionLabel>
+                  {fileGroups.unstaged.map(renderFileCard)}
+                </div>
+              )}
+              {fileGroups.untracked.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <SectionLabel>未跟踪 ({fileGroups.untracked.length})</SectionLabel>
+                  {fileGroups.untracked.map(renderFileCard)}
+                </div>
+              )}
             </div>
           </div>
 
@@ -924,16 +1000,30 @@ export function UncommittedDrawer({
             >
               丢弃{checked.size > 0 ? ` (${checked.size})` : ''}
             </button>
+            {onOpenSync && (
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={busy || !pushEnabled}
+                title={pushEnabled ? '打开同步 / 推送面板' : (pushDisabledReason ?? '当前无法同步')}
+                onClick={() => {
+                  onClose();
+                  onOpenSync();
+                }}
+              >
+                同步
+              </button>
+            )}
             <button
               type="button"
               className="primary-btn"
               disabled={!canSubmit}
               aria-busy={submitting}
               onClick={() => void submit()}
-              title="仅创建本地提交，不自动推送"
+              title={`仅向 ${repoName ?? repo}（${status.branch || '当前分支'}）提交已勾选的 ${checked.size} 个文件，不自动推送`}
               style={{ flex: 1 }}
             >
-              {submitting ? '提交中…' : `提交${checked.size > 0 ? ` (${checked.size})` : ''}`}
+              {submitting ? '提交中…' : `提交到 ${status.branch || '当前分支'}${checked.size > 0 ? ` (${checked.size})` : ''}`}
             </button>
           </div>
         </>

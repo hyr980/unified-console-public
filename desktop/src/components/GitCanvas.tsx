@@ -42,6 +42,8 @@ import {
   syncStateColor,
 } from './gitVisualSystem';
 import { ZOOM_MAX, ZOOM_MIN, buttonScale, centerOn, fitRect, isRectVisible, zoomAt, type Viewport } from './gitCanvasCamera';
+import { resolveCanvasLod } from './gitNavigationModel';
+import { GitNodeQuickBar } from './GitNodeQuickBar';
 import { pickFolder } from '../api/client';
 import type { GitAttributionBySha } from '../api/types';
 
@@ -184,6 +186,21 @@ interface GitCanvasProps {
   onLockRepo: (repo: string | null) => void;
   /** 提示条（跟 GitPage 的 onNotify 一个口径），聚焦看不全时用 */
   onNotify?: (msg: string) => void;
+  /** 左侧停靠导航栏宽度，用于视口避让 */
+  navLeftInset?: number;
+  /** 外部发起的一次性相机指令（首屏聚焦 / 全部仓库 / 定位末端 / 定位提交） */
+  cameraCommand?: {
+    seq: number;
+    kind: 'initial-focus' | 'fit-all' | 'locate-tip' | 'locate-commit';
+    repo?: string;
+    sha?: string;
+  } | null;
+  /** 弹窗/抽屉打开时抑制节点就近操作条，避免遮挡模态层 */
+  suppressQuickBar?: boolean;
+  /** 从选中节点快捷建分支 */
+  onCreateBranchFromCommit?: (repo: string, sha: string) => void;
+  /** 用户定位/点选某个仓库时通知外层记录“上次查看” */
+  onActiveRepoChange?: (repo: string) => void;
 }
 
 /**
@@ -250,10 +267,17 @@ export function GitCanvas({
   lockedRepo,
   onLockRepo,
   onNotify,
+  navLeftInset = 0,
+  cameraCommand = null,
+  suppressQuickBar = false,
+  onCreateBranchFromCommit,
+  onActiveRepoChange,
 }: GitCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
-  // ⚠️ 初始缩放取 0.62：24 列的块宽约 2200px，1396 宽的窗口要缩到能看全
-  const [view, setView] = useState({ zoom: 0.62, x: 16, y: 96 });
+  const [view, setView] = useState({ zoom: 0.92, x: 16, y: 96 });
+  /** 用户是否手动平移/缩放过画布：手动操作后，后台刷新与初始聚焦绝不抢镜头 */
+  const userMovedCameraRef = useRef(false);
+  const lastCameraSeqRef = useRef(0);
   const [hover, setHover] = useState<{ repo: string; sha: string; cx: number; cy: number } | null>(null);
   // 右键节点弹的切分支菜单（任务二）。null = 没开。
   const branchMenuOrigin = useRef<SVGElement | null>(null);
@@ -397,13 +421,19 @@ export function GitCanvas({
   /** 视口尺寸（从 DOM 量，不猜常量）。 */
   const viewportOf = useCallback((): Viewport => {
     const rect = wrapRef.current?.getBoundingClientRect();
-    if (!rect) return { width: 1200, height: 800 };
+    if (!rect) return { left: navLeftInset, width: Math.max(320, 1200 - navLeftInset), height: 800 };
     const docked = wrapRef.current?.closest('[data-git-page]')?.querySelector('[data-git-docked]');
     const side = docked?.getBoundingClientRect();
     const top = Math.min(72, rect.height / 4);
-    const right = side ? Math.max(rect.left + rect.width / 2, side.left - 12) : rect.right;
-    return { top, width: right - rect.left, height: Math.max(1, rect.height - top - 44) };
-  }, []);
+    const left = Math.max(0, navLeftInset);
+    const right = side ? Math.max(rect.left + left + 200, side.left - 12) : rect.right;
+    return {
+      left,
+      top,
+      width: Math.max(120, right - rect.left - left),
+      height: Math.max(1, rect.height - top - 44),
+    };
+  }, [navLeftInset]);
 
   const moveCamera = useCallback((destination: { zoom: number; x: number; y: number }) => {
     cancelAnimationFrame(cameraAnimationRef.current);
@@ -433,6 +463,7 @@ export function GitCanvas({
   useEffect(() => () => cancelAnimationFrame(cameraAnimationRef.current), []);
 
   function zoomFromCenter(factor: number) {
+    userMovedCameraRef.current = true;
     const viewport = viewportOf();
     moveCamera(zoomAt(viewRef.current, factor, (viewport.left ?? 0) + viewport.width / 2,
       (viewport.top ?? 0) + viewport.height / 2));
@@ -449,27 +480,96 @@ export function GitCanvas({
     [moveCamera, viewportOf],
   );
 
-  /** 定位「当前提交」：把该仓库当前分支末端那颗节点挪到正中。 */
   const locateCurrentCommit = useCallback(
-    (path: string) => {
+    (path: string, targetZoom?: number) => {
       const b = blocksRef.current.find((x) => x.path === path);
       if (!b) return;
+      onActiveRepoChange?.(path);
       const cur = b.branches.find((x) => !x.remote && x.name === b.branch);
       const tip = cur ? b.pos.get(cur.head) : undefined;
       const rect = blockRect(path);
       if (!rect) return;
-      // 节点坐标是块内坐标；块有 16 内边距 + 块头，SVG 原点不在块左上角，
-      // 这里用 graphOrigin 从 DOM 量出来的原点换算，不猜常量。
       const origin = graphOrigin(path);
+      const useZoom = targetZoom ?? viewRef.current.zoom;
       if (!tip || !origin) {
-        // 认不出末端（detached HEAD 之类）就退回块中心
-        locatePoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        moveCamera(centerOn({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, useZoom, viewportOf()));
         return;
       }
-      locatePoint(origin.x + tip.x, origin.y + tip.y);
+      // 若该仓库有未提交改动，首屏聚焦时取分支末端与未提交入口中点，两者一并落入视野
+      let wx = origin.x + tip.x;
+      let wy = origin.y + tip.y;
+      if (targetZoom !== undefined && b.dirty) {
+        const pend = uncommittedNodePosition({
+          dirty: b.dirty,
+          branch: b.branch,
+          commits: b.commits,
+          branches: b.branches,
+          pos: b.pos,
+          spacing: b.spacing,
+          currentLaneY: b.branchLaneY[b.branch],
+        });
+        if (pend) {
+          wx = origin.x + (tip.x + pend.x) / 2;
+          wy = origin.y + (tip.y + pend.y) / 2;
+        }
+      }
+      moveCamera(centerOn({ x: wx, y: wy }, useZoom, viewportOf()));
     },
-    [blockRect, graphOrigin, locatePoint],
+    [blockRect, graphOrigin, moveCamera, onActiveRepoChange, viewportOf],
   );
+
+  /** 看全全部仓库 */
+  const fitAllRepos = useCallback(() => {
+    const list = blocksRef.current;
+    if (list.length === 0) return;
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const b of list) {
+      const origin = repoLocationsRef.current[b.path] ?? b;
+      minX = Math.min(minX, origin.x);
+      minY = Math.min(minY, origin.y);
+      maxX = Math.max(maxX, origin.x + b.width);
+      maxY = Math.max(maxY, origin.y + b.height);
+    }
+    if (!Number.isFinite(minX)) return;
+    setFocusRepo(null);
+    moveCamera(fitRect({ x: minX, y: minY, width: maxX - minX, height: maxY - minY }, viewportOf()));
+  }, [moveCamera, viewportOf]);
+
+  /** 响应外部相机指令（首屏聚焦 / 全部仓库 / 定位分支末端 / 定位提交） */
+  useEffect(() => {
+    if (!cameraCommand || cameraCommand.seq === lastCameraSeqRef.current) return;
+    if (blocks.length === 0) return;
+    if (cameraCommand.kind === 'initial-focus' && userMovedCameraRef.current) {
+      lastCameraSeqRef.current = cameraCommand.seq;
+      return;
+    }
+    lastCameraSeqRef.current = cameraCommand.seq;
+    const raf = requestAnimationFrame(() => {
+      if (cameraCommand.kind === 'fit-all') {
+        fitAllRepos();
+        return;
+      }
+      if (cameraCommand.kind === 'initial-focus' && cameraCommand.repo) {
+        if (userMovedCameraRef.current) return;
+        locateCurrentCommit(cameraCommand.repo, 0.95);
+        return;
+      }
+      if (cameraCommand.kind === 'locate-tip' && cameraCommand.repo) {
+        locateCurrentCommit(cameraCommand.repo);
+        return;
+      }
+      if (cameraCommand.kind === 'locate-commit' && cameraCommand.repo && cameraCommand.sha) {
+        onActiveRepoChange?.(cameraCommand.repo);
+        const pos = homeOf(cameraCommand.repo, cameraCommand.sha);
+        if (pos) locatePoint(pos.x, pos.y);
+        else locateCurrentCommit(cameraCommand.repo);
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [blocks, cameraCommand, fitAllRepos, homeOf, locateCurrentCommit, locatePoint, onActiveRepoChange]);
 
   /**
    * 「聚焦仓库」：镜头居中 + 缩放到刚好看全，其他仓库变灰。
@@ -517,6 +617,7 @@ export function GitCanvas({
   const handleMouseDown = (e: React.MouseEvent) => {
     if (e.button === 1) {
       cancelAnimationFrame(cameraAnimationRef.current);
+      userMovedCameraRef.current = true;
       // 中键默认是浏览器自动滚动，不拦住会跳
       e.preventDefault();
       panRef.current = { sx: e.clientX, sy: e.clientY, vx: view.x, vy: view.y };
@@ -698,6 +799,7 @@ export function GitCanvas({
       event.preventDefault();
       if (panRef.current || dragRef.current || repoDragRef.current) return;
       cancelAnimationFrame(cameraAnimationRef.current);
+      userMovedCameraRef.current = true;
       const rect = canvas.getBoundingClientRect();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
       const delta = Math.max(-160, Math.min(160, event.deltaY * unit));
@@ -828,7 +930,7 @@ export function GitCanvas({
               onHover={setHover}
               onShiftSelect={remote ? undefined : onShiftSelect}
               onSelect={remote ? () => {} : (repo, sha) => {
-                if (!lockedRepo) setFocusRepo(repo);
+                onActiveRepoChange?.(repo);
                 onSelect(repo, sha);
               }}
               onCheckoutEmptyBranch={remote ? undefined : (branchName) => {
@@ -900,6 +1002,34 @@ export function GitCanvas({
           {ghost.hint}
         </div>
       )}
+
+      {/* 选中节点后就近浮动常用操作条 */}
+      {selectedCommit && !suppressQuickBar && !ghost && !branchMenu && !workingMenu && !blankMenu && (() => {
+        const block = blocks.find((b) => b.path === selectedCommit.repo);
+        if (!block || parseRemotePath(block.path)) return null;
+        const pos = homeOf(block.path, selectedCommit.sha);
+        if (!pos) return null;
+        const sx = pos.x * view.zoom + view.x;
+        const sy = pos.y * view.zoom + view.y;
+        return (
+          <GitNodeQuickBar
+            block={block}
+            sha={selectedCommit.sha}
+            screenX={sx}
+            screenY={sy}
+            locked={lockedRepo === block.path}
+            pushEnabled={pushEnabled ?? false}
+            pushDisabledReason={pushDisabledReason}
+            onLock={() => onLockRepo(block.path)}
+            onOpenDetail={() => onOpenCommit(block.path, selectedCommit.sha, false)}
+            onCreateBranch={onCreateBranchFromCommit ? () => onCreateBranchFromCommit(block.path, selectedCommit.sha) : undefined}
+            onCheckoutBranch={(name) => onCheckoutBranch(block.path, name)}
+            onPushBranch={onPushBranch ? (branch) => onPushBranch(block.path, branch) : undefined}
+            onMergeTo={onMergeTo ? (branch) => onMergeTo(block.path, branch) : undefined}
+            onRollback={onRollbackCommit ? () => onRollbackCommit(block.path, selectedCommit.sha) : undefined}
+          />
+        );
+      })()}
 
       {/* 悬浮署名提示：跟鼠标走，只在悬浮时出现 */}
       {hover && (() => {
@@ -1034,6 +1164,7 @@ export function GitCanvas({
             onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{Math.round(view.zoom * 100)}%</button>
           <button type="button" className="ghost-btn" title="放大" aria-label="放大画布"
             disabled={view.zoom >= ZOOM_MAX} onClick={() => zoomFromCenter(1.25)}>+</button>
+          <button type="button" className="ghost-btn" onClick={() => fitAllRepos()}>全部仓库</button>
           <button type="button" className="ghost-btn" aria-haspopup={blocks.length > 1 && !lockedRepo && !focusRepo ? 'menu' : undefined}
             onClick={(event) => {
               const repo = lockedRepo ?? focusRepo ?? (blocks.length === 1 ? blocks[0].path : null);
@@ -1854,6 +1985,15 @@ function RepoBlock({
           const hitRadius = commitHitRadius(hitLimits.get(c.sha) ?? Infinity, zoom);
           const cx = p.x;
           const cy = p.y;
+          const lod = resolveCanvasLod(zoom);
+          const localBranchesHere = block.branches.filter((b) => !b.remote && b.head === c.sha);
+          // 常规缩放（normal）显示分支胶囊与近期提交摘要；放大（detail）额外显示 Git 原作者与时间；缩远（overview）隐藏提交文本
+          const commitIdx = block.commits.indexOf(c);
+          const isRecentCommit = commitIdx >= 0 && commitIdx < 4;
+          const showSubjectLabel = lod !== 'overview' && (isCurrent || isSelected || isHovered || (isRecentCommit && block.spacing * zoom >= 46));
+          const showDetailMeta = lod === 'detail' && (isCurrent || isSelected || isHovered || (isRecentCommit && block.spacing * zoom >= 68));
+          const shortSubject = c.subject.length > 14 ? `${c.subject.slice(0, 13)}…` : c.subject;
+          const shortDate = c.date ? c.date.slice(5, 16).replace('T', ' ') : '';
 
           return (
             <g
@@ -1955,6 +2095,77 @@ function RepoBlock({
                 data-sync={syncState}
               />
 
+              {/* LOD 分级标注：normal 显示分支胶囊与近期摘要，detail 额外显示作者与时间，overview 仅留点与块头 */}
+              {lod !== 'overview' && localBranchesHere.length > 0 && (
+                <g
+                  transform={`translate(${cx} ${cy - (NODE_R + (c.tags?.length ? 26 : 10))}) scale(${1 / zoom})`}
+                  style={{ pointerEvents: 'none' }}
+                >
+                  {(() => {
+                    const branchLabel = localBranchesHere.length > 1
+                      ? `${localBranchesHere[0].name} +${localBranchesHere.length - 1}`
+                      : localBranchesHere[0].name;
+                    const clipped = branchLabel.length > 16 ? `${branchLabel.slice(0, 15)}…` : branchLabel;
+                    const w = Math.max(30, clipped.length * 6.8 + 12);
+                    const isHeadBranch = localBranchesHere.some((b) => b.name === block.branch);
+                    return (
+                      <>
+                        <rect
+                          x={-w / 2}
+                          y={-15}
+                          width={w}
+                          height={15}
+                          rx={4}
+                          fill={isHeadBranch ? 'var(--accent-blue-soft, rgba(59,130,246,0.18))' : 'var(--surface-chip, rgba(128,128,128,0.14))'}
+                          stroke={isHeadBranch ? 'var(--accent-blue)' : 'var(--border-glass)'}
+                          strokeWidth={1}
+                        />
+                        <text
+                          x={0}
+                          y={-4.5}
+                          textAnchor="middle"
+                          fontSize={10}
+                          fontWeight={isHeadBranch ? 600 : 500}
+                          fontFamily="var(--font-mono, monospace)"
+                          fill={isHeadBranch ? 'var(--accent-blue)' : 'var(--text-primary)'}
+                        >
+                          {clipped}
+                        </text>
+                      </>
+                    );
+                  })()}
+                </g>
+              )}
+
+              {showSubjectLabel && (
+                <g
+                  transform={`translate(${cx} ${cy + NODE_R + 12}) scale(${1 / zoom})`}
+                  style={{ pointerEvents: 'none' }}
+                >
+                  <text
+                    x={0}
+                    y={0}
+                    textAnchor="middle"
+                    fontSize={10.5}
+                    fontWeight={isCurrent || isSelected ? 600 : 400}
+                    fill="var(--text-primary)"
+                  >
+                    {shortSubject || c.short}
+                  </text>
+                  {showDetailMeta && (
+                    <text
+                      x={0}
+                      y={13}
+                      textAnchor="middle"
+                      fontSize={9.5}
+                      fontFamily="var(--font-mono, monospace)"
+                      fill="var(--text-muted)"
+                    >
+                      {`${c.author.slice(0, 12)}${shortDate ? ` · ${shortDate}` : ''}`}
+                    </text>
+                  )}
+                </g>
+              )}
             </g>
           );
         })}
@@ -2595,10 +2806,14 @@ export function AttributionTooltip({
           {syncText}
         </span>
       </div>
-      {known && (committedBy || pushedBy) && <div>{[committedBy && `提交 ${committedBy}`, pushedBy && `推送 ${pushedBy}`].filter(Boolean).join(' · ')}</div>}
       <div className="mono" style={{ color: 'var(--text-secondary)', marginTop: 3 }}>
-        {commit.short} · {formatFullTime(commit.date)}
+        {commit.author || '未知作者'} · {commit.short} · {formatFullTime(commit.date)}
       </div>
+      {known && (committedBy || pushedBy) && (
+        <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>
+          UC 署名：{[committedBy && `提交 ${committedBy}`, pushedBy && `推送 ${pushedBy}`].filter(Boolean).join(' · ')}
+        </div>
+      )}
       {pushed?.at && (
         <div className="mono" style={{ color: 'var(--text-secondary)', marginTop: 1 }}>
           推送 {formatFullTime(pushed.at)}
