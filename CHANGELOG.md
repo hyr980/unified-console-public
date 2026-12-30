@@ -2,6 +2,11 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## 未发布
+
+- **B 站与抖音视频**。新增 `video_storyboard`，可按全片或指定时间段生成带时间戳的分镜图。`video_watch` 默认将多帧拼为一张图，传 `composite: false` 可逐帧返回。修复 `video_seek` 跳转脚本的语法错误，并按录制时长延长 `video_clip` 的等待时间。
+- **媒体值守**。作品页仅在确认作者为当前账号后采集评论，补齐抖音 `commentInfo` 中的评论 ID 读取。网页版 Gemini 唤醒进入桥接队列后保留任务分派，成员仍可查询待办。
+
 ## 0.5.0 · 2026-12-30
 
 - **办公室 v2 与 MCP 单轨收口**：按工作区目录组织房间、成员会话槽、定向 `@` 唤醒与交接，旧账本归档只读（`archive_read`）；办公室统一走 `office_call`，彻底移除旧版 `office_send` / `office_send_image` / `office_members` / `office_tools`。本地 `console_bind_session(purpose:"office")` 直接原子绑定或换绑房间槽位（换绑需显式 `expectedOldSession`）。补齐 7 个折叠扩展记忆工具与控制台目录工具的完整 `inputSchema`。

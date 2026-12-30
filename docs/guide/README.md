@@ -100,7 +100,7 @@
 - **在本地会话里绑定**。经用户授权，登记会话后调 `console_bind_session({purpose:"office",roomId,sessionId})`。换绑另一会话还需 `expectedOldSession`。用 `office_call({tool:"list_members",args:{roomId}})` 核对本人槽位。详见[登记、换绑与发送示例](../Agent开工手册.md#41-会话登记与绑定边界)。
 - **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（不会再次发送 `POST /console/wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
 - **远程成员唤醒（Gemini 桥接与邮件唤醒）**：新版远程唤醒先落持久队列，Gemini 本机桥接使用 `office:<roomId>:<msgId>` 帧；桥接明确未投递时自动回落邮件唤醒，提交结果不明不盲重发。V2 邮件主题使用 `2^52 + cursor` 兼容数字编号且不含聊天正文，收件人通过 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确读取。详细 OAuth 申请与多目标配置见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
-- **媒体账号与双平台值守（B 站 / 抖音，可选服务）**：可在「媒体账号」按需启停并登录双平台共享账号（支持重启同账号自动恢复确认），配置成员权限、白名单、值班成员与实时入站监听（B 站全局只读 Web API 轮询；抖音零风控官方 Frontier WebSocket 只读旁听，刷视频时也可收私信）。视频理解支持 `video_watch`、`video_clip` 及「设置 → 可选组件 · 本地语音转写」一键安装 SenseVoice Small INT8 本地转写。详情见 [媒体账号与浏览器接入方案](../design/媒体账号与浏览器接入方案.md) 与 [实机验收清单](../design/媒体账号实机验收清单.md)。
+- **媒体账号与双平台值守（B 站 / 抖音，可选服务）**：可在「媒体账号」按需启停并登录双平台共享账号（支持重启同账号自动恢复确认），配置成员权限、白名单、值班成员与实时入站监听（B 站全局只读 Web API 轮询；抖音官方 Frontier WebSocket 只读旁听，刷视频时也可收私信）。[视频观看指南](advanced/media-video.md)介绍分镜预览、分段观看与原声片段。可在「设置 → 可选组件 · 本地语音转写」一键安装 SenseVoice Small INT8 本地转写。详情见 [媒体账号与浏览器接入方案](../design/媒体账号与浏览器接入方案.md) 与 [实机验收清单](../design/媒体账号实机验收清单.md)。
 
 ## 五、记忆库与后台维护
 

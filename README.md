@@ -11,7 +11,7 @@ Windows 本地多 Agent 协作台：统一接入 Codex、Antigravity、DeepSeek 
 - **办公室 v2 与多宿主协作**：按工作区建立持久化群聊 + 独立 `#大厅`，单成员单槽位会话绑定与平滑交接（不自动建会话），默认静默留档、显式 `@` 唤醒与 `replyPolicy` 回执策略，支持只读送达回查与旧账本只读归档；支持 Codex、Antigravity、DeepSeek Harness 及通用 stdio MCP 宿主。
 - **记忆库与数据库**：存储长期规则、工作经验和成员情景，支持 2D / 3D 语义图谱、后台维护，以及在线体检、快照备份与单条记忆版本回滚。
 - **媒体账号与双平台值守（B 站 / 抖音）**：统一 `console-media` 服务内置双独立 WebView2 子视图（支持重启同账号自动恢复确认），按成员配置权限、白名单与值班员。B 站走全局只读 Web API 轮询，抖音通过零风控官方 Frontier WebSocket 只读旁听（刷视频时也能收私信），支持 P2 自动建单、值班唤醒与出站互动。
-- **视频理解与可选本地语音转写**：支持分段观看（`video_watch`）、内存焚毁式原生音视频片段（`video_clip`），以及在「设置」中一键安装/卸载的可选本地 ASR 组件（SenseVoice Small INT8 + `sherpa-onnx`）。
+- **视频理解与可选本地语音转写**：支持[分镜预览、分段观看与原声片段](docs/guide/advanced/media-video.md)（`video_storyboard`、`video_watch`、`video_clip`），以及在「设置」中一键安装/卸载的可选本地 ASR 组件（SenseVoice Small INT8 + `sherpa-onnx`）。
 - **网页版 Gemini 桥接与公网隧道**：内嵌独立 WebView2 浏览器，支持 OAuth 2.1 模块化远程 MCP 聚合网关（含懒加载折叠与外部 MCP 挂载）、Tailscale `tsnet` 公网隧道，`gemini_bridge` 本地直推唤醒与原生附件续接（图片 / 短音视频），以及默认关闭的 Gemini 单次工具确认「自动允许」开关（硬拦截永久授权）。
 - **会话交接、Git / Worktree 与用量**：更换会话后从交接记录续接；内置可视化 Git、Worktree 抽屉与 `gh` CLI（`git_call` 常驻保留本地署名），以及离线用量与实时上下文环。
 
