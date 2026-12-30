@@ -127,11 +127,12 @@ console.log('场景2：导航状态区分（错误 / 状态未知 / 冲突 / 有
     [rClean.path, makeSnap(rClean, { upstream: 'origin/main', ahead: 2, behind: 1 })],
   ]);
   const items = buildRepoNavItems([rErr, rStatusErr, rConflict, rNoUp, rClean], map, undefined, rConflict.path);
-  assert(items[0].statusKind === 'error' && items[0].graphError === 'disk io error', '图失败标 error 并保留原因');
-  assert(items[1].statusKind === 'error' && items[1].statusError === 'status timeout', '状态失败不显示干净，标 error');
-  assert(items[2].statusKind === 'conflict' && items[2].hasConflict, '冲突优先标 conflict');
-  assert(items[3].statusKind === 'no-upstream', '无上游独立区分');
-  assert(items[4].statusKind === 'clean' && items[4].ahead === 2 && items[4].behind === 1, '无改动且保留领先/落后');
+  const byName = (name: string) => items.find((i) => i.name === name)!;
+  assert(byName('err').statusKind === 'error' && byName('err').graphError === 'disk io error', '图失败标 error 并保留原因');
+  assert(byName('status-err').statusKind === 'error' && byName('status-err').statusError === 'status timeout', '状态失败不显示干净，标 error');
+  assert(byName('conflict').statusKind === 'conflict' && byName('conflict').hasConflict, '冲突优先标 conflict');
+  assert(byName('no-up').statusKind === 'no-upstream', '无上游独立区分');
+  assert(byName('clean').statusKind === 'clean' && byName('clean').ahead === 2 && byName('clean').behind === 1, '无改动且保留领先/落后');
 }
 
 console.log('场景3：跨库搜索（库名 / 分支 / 标签 / 提交说明 / 作者 / SHA）');
@@ -199,6 +200,23 @@ console.log('场景6：锁库跨库写防护（锁 A 禁写 B，给出明确提�
   const blocked = checkRepoWriteAccess('D:\\repos\\beta', 'D:\\repos\\alpha', getName);
   assert(blocked.allowed === false, '锁 A 时拒绝写 B');
   assert(!blocked.allowed && blocked.message.includes('alpha') && blocked.message.includes('beta') && blocked.message.includes('退出选择'), '拒绝提示明确包含锁定库、目标库与操作指引');
+}
+
+console.log('场景7：仓库导航按最近提交时间倒序（无提交/读取失败排后）');
+{
+  const rOld = makeRepo('old-repo');
+  const rNew = makeRepo('new-repo');
+  const rFail = makeRepo('fail-repo');
+  const sOld = makeSnap(rOld);
+  sOld.graph!.commits[0].date = '2026-12-01T10:00:00+08:00';
+  const sNew = makeSnap(rNew);
+  sNew.graph!.commits[0].date = '2026-12-30T15:00:00+08:00';
+  const sFail = makeSnap(rFail, { graphError: '读取失败' });
+  const sorted = buildRepoNavItems([rFail, rOld, rNew], new Map([[rOld.path, sOld], [rNew.path, sNew], [rFail.path, sFail]]));
+  assert(
+    sorted.map((x) => x.name).join(',') === 'new-repo,old-repo,fail-repo',
+    '按最近提交时间倒序，失败/无提交排最后',
+  );
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

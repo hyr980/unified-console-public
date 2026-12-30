@@ -26,6 +26,7 @@ import { GitRepoNav } from '../components/GitRepoNav';
 import {
   buildRepoNavItems,
   checkRepoWriteAccess,
+  latestCommitTimestamp,
   pickInitialFocusRepo,
   searchAcrossRepos,
 } from '../components/gitNavigationModel';
@@ -388,10 +389,11 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
       stashCount?: number;
       hasRemoteRefs: boolean;
     }> = [];
+    const localInputs: typeof inputs = [];
     for (const r of repos) {
       const d = repoData.get(r.path);
       if (!d || !d.graph) continue;
-      inputs.push({
+      localInputs.push({
         path: r.path,
         name: r.name,
         branch: d.status?.branch ?? '',
@@ -409,12 +411,16 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         //    方框整块废除了，冲突改走 ConflictDrawer 弹窗。
       });
     }
-    // 纯远端仓库（没有本地副本的本人远端仓库）：摆上画布，只画远端提交图。
+    localInputs.sort((a, b) => latestCommitTimestamp(b.commits) - latestCommitTimestamp(a.commits));
+    inputs.push(...localInputs);
+
+    // 纯远端仓库（没有本地副本的本人远端仓库）：按最近提交倒序摆上画布。
     const visibleRemoteGraphs = remoteKey !== 'off' && remoteLayer?.key === remoteKey ? remoteLayer.graphs : [];
+    const remoteInputs: typeof inputs = [];
     for (const [path, g] of visibleRemoteGraphs) {
       const parsed = parseRemotePath(path);
       if (!parsed) continue;
-      inputs.push({
+      remoteInputs.push({
         path,
         name: `${parsed.owner}/${parsed.name}`,
         branch: g.branches[0]?.name ?? '',
@@ -440,6 +446,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         hasRemoteRefs: true,
       });
     }
+    remoteInputs.sort((a, b) => latestCommitTimestamp(b.commits) - latestCommitTimestamp(a.commits));
+    inputs.push(...remoteInputs);
     return layoutCanvas(inputs, layoutOrigins.current);
   }, [repos, repoData, remoteKey, remoteLayer]);
 

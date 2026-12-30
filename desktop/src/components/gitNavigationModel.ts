@@ -60,6 +60,20 @@ export interface RepoNavItem {
   graphError: string | null;
   statusError: string | null;
   hasGraph: boolean;
+  /** 最近一次提交的时间戳（ms），无提交/读取失败时为 -Infinity，用于「最近提交优先」排序 */
+  latestCommitAt: number;
+}
+
+/** 取提交列表里最新一次提交的时间戳（ms）；空列表或无效日期返回 -Infinity。 */
+export function latestCommitTimestamp(commits?: ReadonlyArray<{ date?: string }> | null): number {
+  if (!commits || commits.length === 0) return Number.NEGATIVE_INFINITY;
+  let latest = Number.NEGATIVE_INFINITY;
+  for (const c of commits) {
+    if (!c.date) continue;
+    const ms = Date.parse(c.date);
+    if (Number.isFinite(ms) && ms > latest) latest = ms;
+  }
+  return latest;
 }
 
 export type CrossRepoSearchHitKind = 'repo' | 'branch' | 'tag' | 'commit';
@@ -113,7 +127,7 @@ export function buildRepoNavItems(
   remoteGraphs?: Map<string, GitHubRemoteGraph>,
   conflictRepo?: string | null,
 ): RepoNavItem[] {
-  const items: RepoNavItem[] = [];
+  const localItems: RepoNavItem[] = [];
   for (const repo of repos) {
     const snap = repoData.get(repo.path);
     const hasConflict = conflictRepo === repo.path;
@@ -137,7 +151,7 @@ export function buildRepoNavItems(
       statusKind = 'clean';
     }
 
-    items.push({
+    localItems.push({
       path: repo.path,
       name: repo.name,
       isRemote: false,
@@ -155,13 +169,18 @@ export function buildRepoNavItems(
       graphError,
       statusError,
       hasGraph,
+      latestCommitAt: latestCommitTimestamp(snap?.graph?.commits),
     });
   }
 
+  // 本地仓库按最近提交时间倒序（JS sort 为稳定排序，同时间保持原登记顺序）
+  localItems.sort((a, b) => b.latestCommitAt - a.latestCommitAt);
+
+  const remoteItems: RepoNavItem[] = [];
   if (remoteGraphs) {
     for (const [path, graph] of remoteGraphs) {
       const name = path.replace(/^github:\/\//, '');
-      items.push({
+      remoteItems.push({
         path,
         name,
         isRemote: true,
@@ -179,10 +198,12 @@ export function buildRepoNavItems(
         graphError: null,
         statusError: null,
         hasGraph: true,
+        latestCommitAt: latestCommitTimestamp(graph.commits),
       });
     }
   }
-  return items;
+  remoteItems.sort((a, b) => b.latestCommitAt - a.latestCommitAt);
+  return [...localItems, ...remoteItems];
 }
 
 /**
