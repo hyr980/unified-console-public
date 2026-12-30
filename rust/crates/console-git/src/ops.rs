@@ -2296,7 +2296,7 @@ pub fn fetch(repo: &Path, remote: &str) -> Result<Value, String> {
     let before = remote_head_sha(repo, remote, None)?;
     run_with_timeout(
         repo,
-        &[a("fetch"), a("--no-tags"), a("--"), remote.to_string()],
+        &[a("fetch"), a("--"), remote.to_string()],
         NET_TIMEOUT_SECS,
     )?;
     let after = remote_head_sha(repo, remote, None)?;
@@ -2353,7 +2353,7 @@ pub fn pull(
 
     run_with_timeout(
         repo,
-        &[a("fetch"), a("--no-tags"), a("--"), remote.to_string()],
+        &[a("fetch"), a("--"), remote.to_string()],
         NET_TIMEOUT_SECS,
     )?;
     let tracked = upstream_target(repo, &branch);
@@ -3083,20 +3083,30 @@ impl RemoteSnapshot {
 
 /// 给每个分支补 `diverged` / `ahead` / `behind`。
 ///
-/// 判据：本地分支 `x` 对应远端 `origin/x`（按 refname:short 后缀匹配同名的远端分支，
-/// 取第一个匹配的远端）。没有对应远端引用时这三个字段是 null —— **不是 0**，
-/// 「不知道」和「一样多」必须能区分开。
+/// 判据：优先按该本地分支配置的真实上游（`upstream_target`，支持异名与多远端），
+/// 未配置上游时优先匹配 `refs/remotes/origin/<name>`，最后才按确定性顺序回退到其他同名远端分支。
+/// 没有对应远端引用时这三个字段是 null —— **不是 0**，「不知道」和「一样多」必须能区分开。
 pub fn augment_branches(repo: &Path, branches: &mut [Value]) -> bool {
     let snap = remote_snapshot(repo);
     let has_remote = snap.has_remote_refs;
 
-    // 本地分支名 → 远端同名分支 SHA
-    let mut remote_by_short: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (full, sha) in &snap.refs {
-        // refs/remotes/<remote>/<branch...> → <branch...>
+    // 按远端名与分支名排序的确定性索引：未配上游时优先 origin，其次按字典序兜底
+    let mut origin_by_short: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut fallback_by_short: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut sorted_refs: Vec<(&String, &String)> = snap.refs.iter().collect();
+    sorted_refs.sort_by(|a, b| a.0.cmp(b.0));
+    for (full, sha) in sorted_refs {
+        // refs/remotes/<remote>/<branch...> → (<remote>, <branch...>)
         let Some(rest) = full.strip_prefix("refs/remotes/") else { continue };
-        let Some((_remote, short)) = rest.split_once('/') else { continue };
-        remote_by_short.entry(short.to_string()).or_insert_with(|| sha.clone());
+        let Some((remote_name, short)) = rest.split_once('/') else { continue };
+        if remote_name.eq_ignore_ascii_case("origin") {
+            origin_by_short.insert(short.to_string(), sha.clone());
+        }
+        fallback_by_short
+            .entry(short.to_string())
+            .or_insert_with(|| sha.clone());
     }
 
     for b in branches.iter_mut() {
@@ -3112,7 +3122,15 @@ pub fn augment_branches(repo: &Path, branches: &mut [Value]) -> bool {
         }
         let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let head = b.get("head").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let up = remote_by_short.get(&name).cloned();
+        // 1. 优先查该分支真实配置的 upstream（避免历史残留的其他 remote 同名分支导致误判分叉）
+        // 2. 无 upstream 时优先 origin/<name>，最后才回退其他 remote/<name>
+        let up = upstream_target(repo, &name)
+            .and_then(|u| {
+                let full_ref = format!("refs/remotes/{}/{}", u.remote, u.remote_branch);
+                snap.refs.get(&full_ref).cloned()
+            })
+            .or_else(|| origin_by_short.get(&name).cloned())
+            .or_else(|| fallback_by_short.get(&name).cloned());
         let (diverged, ahead, behind) = match (&up, has_remote) {
             (Some(up_sha), _) if !head.is_empty() => {
                 let a = count(repo, &format!("{up_sha}..{head}"));
@@ -4441,6 +4459,55 @@ echo password=synthetic
         assert!(e1.starts_with("conflict-pending\u{1f}"), "合并中必须阻止暂存提交：{e1}");
         let e2 = commit_paths(p, &["a.txt".to_string()], "blocked", "boss", "老大", attr.path()).unwrap_err();
         assert!(e2.starts_with("conflict-pending\u{1f}"), "合并中必须阻止工作区部分提交：{e2}");
+    }
+
+    /// 回归测试：存在多个 remote 同名分支（如历史残留的 devmedia/main 与真实上游 origin/main）时，
+    /// augment_branches 必须按配置的真实上游（其次 origin）比对，绝不能误报分叉。
+    #[test]
+    fn augment_branches_prefers_configured_upstream_over_other_remotes() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        let base = resolve_commit(p, "HEAD").unwrap();
+        // 在分叉提交上挂一个按字母排在 origin 前面的远端引用 refs/remotes/devmedia/main
+        run(&["checkout", "-b", "stale-branch", &base]);
+        std::fs::write(p.join("stale.txt"), "stale\n").unwrap();
+        run(&["add", "stale.txt"]);
+        run(&["commit", "-m", "stale commit"]);
+        let stale_sha = resolve_commit(p, "HEAD").unwrap();
+        run(&["update-ref", "refs/remotes/devmedia/main", &stale_sha]);
+
+        // 切回 main 推进一笔，并把 origin/main 对齐到当前 main HEAD
+        run(&["checkout", "main"]);
+        std::fs::write(p.join("a.txt"), "v2\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "advance main"]);
+        let main_head = resolve_commit(p, "HEAD").unwrap();
+        run(&["update-ref", "refs/remotes/origin/main", &main_head]);
+        run(&["config", "branch.main.remote", "origin"]);
+        run(&["config", "branch.main.merge", "refs/heads/main"]);
+
+        let mut branches = vec![json!({
+            "ref": "refs/heads/main",
+            "name": "main",
+            "head": main_head,
+            "remote": false,
+        })];
+        let has_remote = augment_branches(p, &mut branches);
+        assert!(has_remote);
+        assert_eq!(branches[0]["diverged"], json!(false), "与 origin/main 一致不得误报分叉");
+        assert_eq!(branches[0]["ahead"], json!(0));
+        assert_eq!(branches[0]["behind"], json!(0));
     }
 
     #[test]

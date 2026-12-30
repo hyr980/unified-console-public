@@ -121,6 +121,7 @@ interface GitCanvasProps {
   attributionFor: (repo: string, sha: string) => GitAttributionBySha | undefined;
   selectedCommit: { repo: string; sha: string } | null;
   onSelect: (repo: string, sha: string) => void;
+  onClearSelect?: () => void;
   onOpenCommit: (repo: string, sha: string, compact?: boolean) => void;
   onOpenUncommitted: (repo: string, action?: 'commit' | 'discard') => void;
   onStashPush?: (repo: string) => void;
@@ -246,6 +247,7 @@ export function GitCanvas({
   attributionFor,
   selectedCommit,
   onSelect,
+  onClearSelect,
   onOpenCommit,
   onOpenUncommitted,
   onStashPush,
@@ -674,12 +676,13 @@ export function GitCanvas({
       return;
     }
     if (e.button !== 0) return;
-    // 左键点空白：收起菜单；没锁定时退出聚焦（定案第 1 节）。
-    // ⚠️ 锁定后点空白只收菜单、不退出选择。
+    // 左键点空白：收起菜单并取消节点选中；没锁定时退出聚焦（定案第 1 节）。
+    // ⚠️ 锁定后点空白只收菜单/取消节点选中、不退出选择。
     setBlankMenu(null);
     setBranchMenu(null);
     setWorkingMenu(null);
     setInfoRepo(null);
+    onClearSelect?.();
     if (focusRepo && !lockedRepo) exitFocus();
   };
 
@@ -700,6 +703,8 @@ export function GitCanvas({
   viewRef.current = view;
   const cbRef = useRef({ onDragEnd, toWorld });
   cbRef.current = { onDragEnd, toWorld };
+  const onClearSelectRef = useRef(onClearSelect);
+  onClearSelectRef.current = onClearSelect;
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -823,7 +828,12 @@ export function GitCanvas({
       cbRef.current.onDragEnd(null);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && (dragRef.current || repoDragRef.current || panRef.current)) cancelGesture();
+      if (event.key !== 'Escape') return;
+      if (dragRef.current || repoDragRef.current || panRef.current) {
+        cancelGesture();
+        return;
+      }
+      onClearSelectRef.current?.();
     };
     window.addEventListener('blur', cancelGesture);
     window.addEventListener('keydown', onKey);
@@ -1070,6 +1080,7 @@ export function GitCanvas({
             locked={lockedRepo === block.path}
             pushEnabled={pushEnabled ?? false}
             pushDisabledReason={pushDisabledReason}
+            onClose={() => onClearSelect?.()}
             onLock={() => onLockRepo(block.path)}
             onOpenDetail={() => onOpenCommit(block.path, selectedCommit.sha, false)}
             onCreateBranch={onCreateBranchFromCommit ? () => onCreateBranchFromCommit(block.path, selectedCommit.sha) : undefined}
@@ -1094,7 +1105,7 @@ export function GitCanvas({
         if (blockLeftScreen >= safeLeft - 8 || blockRightScreen <= safeLeft + 80) return null;
         if (blockBottomScreen < 52 || blockTopScreen > wrapH - 68) return null;
 
-        // 精确读取真实 <svg> 轨道圆心的屏幕 Y，确保标签紧贴轨道上方且与节点圆点零重叠
+        // 精确读取真实 <svg> 轨道圆心的屏幕 Y，并预留出节点上方版本 Tag / 分支胶囊的高度，绝不互挡
         let minLaneY = LANE_START_Y;
         for (const p of block.pos.values()) {
           if (p.y < minLaneY) minLaneY = p.y;
@@ -1102,8 +1113,9 @@ export function GitCanvas({
         const svgWorld = graphOrigin(block.path);
         const svgWorldY = svgWorld ? svgWorld.y : origin.y + 16 + (BLOCK_HEADER_H - 16) + 8;
         const topLaneScreenY = (svgWorldY + minLaneY) * view.zoom + view.y;
-        const pillH = 24;
-        const clearance = Math.ceil((NODE_R + 2) * view.zoom) + 8;
+        const pillH = 28;
+        // 节点圆点(NODE_R) + 版本Tag/分支胶囊高度(~24px) + 呼吸间距(8px)
+        const clearance = Math.ceil((NODE_R + 2) * view.zoom) + 32;
         const aboveTop = topLaneScreenY - pillH - clearance;
         const topSafeBound = 54;
         const bottomSafeBound = wrapH - 76;
@@ -1112,13 +1124,13 @@ export function GitCanvas({
         let compact = false;
         if (aboveTop >= topSafeBound) {
           stickyTop = Math.min(bottomSafeBound, aboveTop);
-        } else if (topLaneScreenY - 22 - (clearance - 2) >= topSafeBound) {
-          // 顶部略紧：紧凑模式贴轨道上方，隐藏次要分支名避免拥挤
-          stickyTop = topLaneScreenY - 22 - (clearance - 2);
+        } else if (topLaneScreenY - 24 - (clearance - 6) >= topSafeBound) {
+          // 顶部略紧：紧凑模式贴 Tag 上方，隐藏次要分支名避免拥挤
+          stickyTop = topLaneScreenY - 24 - (clearance - 6);
           compact = true;
         } else {
-          // 轨道已紧贴顶部栏：换位到轨道下方安全区，避免压住节点圆点
-          stickyTop = Math.min(bottomSafeBound, topLaneScreenY + clearance);
+          // 轨道已紧贴顶部栏：换位到轨道下方安全区（避开圆点与摘要）
+          stickyTop = Math.min(bottomSafeBound, topLaneScreenY + Math.ceil((NODE_R + 2) * view.zoom) + 22);
           compact = true;
         }
 
@@ -2075,14 +2087,15 @@ function RepoBlock({
           const pos = tags?.length ? block.pos.get(commit.sha) : undefined;
           if (!tags?.length || !pos) return null;
           const first = Array.from(tags[0]);
-          const limit = Math.max(3, Math.min(18, Math.floor((block.spacing * zoom - 14) / 7)));
-          const label = first.length > limit ? first.slice(0, limit - 1).join('') + '…' : tags[0];
-          const text = tags.length > 1 ? `${label} +${tags.length - 1}` : label;
           const dense = block.spacing * zoom < 38;
           const condensed = dense && selectedSha !== commit.sha && hoveredCommit !== commit.sha;
+          // 展开显示时至少保留 8 字符（如 v0.5.0 完整可读，不再被截成 v0…）
+          const limit = Math.max(8, Math.min(18, Math.floor((block.spacing * zoom - 10) / 6.5)));
+          const label = first.length > limit ? first.slice(0, limit - 1).join('') + '…' : tags[0];
+          const text = tags.length > 1 ? `${label} +${tags.length - 1}` : label;
           // A neighboring branch chip can cover a dense tag. Lift expanded tags above that row.
-          const lift = dense && !condensed && !tipsBySha.has(commit.sha) ? 24 : 0;
-          const width = Math.max(22, Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0)! > 255 ? 10 : 6.2), 10));
+          const lift = dense && !condensed && !tipsBySha.has(commit.sha) ? 22 : 0;
+          const width = Math.max(38, Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0)! > 255 ? 10 : 6.4), 16));
           return (
             <g key={commit.sha} className="git-version-tag" data-action={!!onOpenTag}
               onMouseDown={(event) => { if (onOpenTag && event.button === 0) event.stopPropagation(); }}
@@ -2091,10 +2104,10 @@ function RepoBlock({
                 event.stopPropagation();
                 onOpenTag(tags[0]);
               }}
-              transform={`translate(${pos.x} ${pos.y - NODE_R - (4 + lift) / zoom}) scale(${1 / zoom})`}>
-              {condensed ? <rect x={-3} y={-6} width={6} height={3} rx={1.5} className="git-version-tag-marker" />
-                : <><rect x={-width / 2} y={-19} width={width} height={17} rx={5} />
-                    <text x={0} y={-7} textAnchor="middle">{text}</text></>}
+              transform={`translate(${pos.x} ${pos.y - NODE_R - (6 + lift) / zoom}) scale(${1 / zoom})`}>
+              {condensed ? <rect x={-4} y={-6} width={8} height={3.5} rx={1.75} className="git-version-tag-marker" />
+                : <><rect x={-width / 2} y={-19} width={width} height={18} rx={9} />
+                    <text x={0} y={-6.5} textAnchor="middle">{text}</text></>}
 
             </g>
           );
@@ -2267,19 +2280,19 @@ function RepoBlock({
                       <>
                         <rect
                           x={-w / 2}
-                          y={-15}
+                          y={-18}
                           width={w}
-                          height={15}
-                          rx={4}
+                          height={18}
+                          rx={9}
                           fill={isHeadBranch ? 'var(--accent-blue-soft, rgba(59,130,246,0.18))' : 'var(--surface-chip, rgba(128,128,128,0.14))'}
                           stroke={isHeadBranch ? 'var(--accent-blue)' : 'var(--border-glass)'}
                           strokeWidth={1}
                         />
                         <text
                           x={0}
-                          y={-4.5}
+                          y={-5.5}
                           textAnchor="middle"
-                          fontSize={11}
+                          fontSize={10.5}
                           fontWeight={isHeadBranch ? 600 : 500}
                           fontFamily="var(--font-mono, monospace)"
                           fill={isHeadBranch ? 'var(--accent-blue)' : 'var(--text-primary)'}

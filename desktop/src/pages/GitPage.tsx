@@ -650,6 +650,25 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
       searchOpen ||
       externalRepo,
   );
+  // 右侧停靠的简要详情（detail.compact === true）是非模态侧卡，不能冻结画布，
+  // 否则用户无法 Shift+点第二个节点对比差异或继续在画布上点选/平移。
+  const anyBlockingModalOpen = Boolean(
+    (detail && !detail.compact) ||
+      uncommitted ||
+      sync ||
+      rollback ||
+      (worktreeOpen && lockedRepo) ||
+      conflict ||
+      mergeConfirm ||
+      branchCreate ||
+      tagCreate ||
+      compare ||
+      mergeTo ||
+      mergeIntoCommit ||
+      dropTarget ||
+      searchOpen ||
+      externalRepo,
+  );
 
   const navDockOffset = live && navOpen && !narrowWindow ? 280 : 0;
 
@@ -967,7 +986,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
           transition: 'left 0.28s var(--spring)',
         }}
       >
-        <div inert={!live || anyModalOpen} style={{ position: 'absolute', inset: 0 }}>
+        <div inert={!live || anyBlockingModalOpen} style={{ position: 'absolute', inset: 0 }}>
           <GitCanvas
             blocks={blocks}
             hasDockedDetail={detail?.compact === true}
@@ -983,6 +1002,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             attributionFor={attributionFor}
             selectedCommit={selected}
             onSelect={(repo, sha) => setSelected({ repo, sha })}
+            onClearSelect={() => {
+              setSelected(null);
+              setDetail((cur) => (cur?.compact ? null : cur));
+            }}
             onOpenCommit={(repo, sha, compact = false) => setDetail({ repo, sha, compact })}
             onOpenUncommitted={(repo, action) => {
               setDetail(null);
@@ -1240,7 +1263,10 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
                 onExpand={() => setDetail((current) => current && { ...current, compact: false })}
                 attribution={attributionFor(detail.repo, detail.sha)}
                 resolveActorName={resolveActorName}
-                onClose={() => setDetail(null)}
+                onClose={() => {
+                  setDetail(null);
+                  setSelected(null);
+                }}
               />
             )}
             {uncommitted && (

@@ -1,4 +1,5 @@
-import { Eye, GitBranch, GitMerge, Lock, RotateCcw, Upload } from 'lucide-react';
+import { useLayoutEffect, useRef } from 'react';
+import { Eye, GitBranch, GitMerge, Lock, RotateCcw, Upload, X } from 'lucide-react';
 import type { CanvasRepoBlock } from './gitCanvasLayout';
 
 interface GitNodeQuickBarProps {
@@ -9,6 +10,7 @@ interface GitNodeQuickBarProps {
   locked: boolean;
   pushEnabled: boolean;
   pushDisabledReason?: string;
+  onClose?: () => void;
   onLock: () => void;
   onOpenDetail: () => void;
   onCreateBranch?: () => void;
@@ -21,7 +23,8 @@ interface GitNodeQuickBarProps {
 /**
  * 选中节点后的就近浮动常用操作条：
  * - 清晰展示目标库与分支，区分「选中」与「锁定写权限」；
- * - 保留右键菜单、拖拽与 Shift 双选。
+ * - 自动避开同行左侧粘性库名胶囊与视口边界，绝不叠在一起；
+ * - 支持点画布空白、按 Esc 或点右侧 × 立即收起。
  */
 export function GitNodeQuickBar({
   block,
@@ -31,6 +34,7 @@ export function GitNodeQuickBar({
   locked,
   pushEnabled,
   pushDisabledReason,
+  onClose,
   onLock,
   onOpenDetail,
   onCreateBranch,
@@ -39,18 +43,61 @@ export function GitNodeQuickBar({
   onMergeTo,
   onRollback,
 }: GitNodeQuickBarProps) {
+  const barRef = useRef<HTMLDivElement>(null);
   const localBranchesAtSha = block.branches.filter((b) => !b.remote && b.head === sha);
   const switchableBranch = localBranchesAtSha.find((b) => b.name !== block.branch);
   const primaryBranch = localBranchesAtSha[0]?.name ?? null;
   const targetLabel = `${block.name}${block.branch ? ` · ${block.branch}` : ''}`;
+  // 留出节点上方版本 Tag / 分支胶囊高度，上方空间不足时自动翻到轨道下方安全区
+  const aboveY = screenY - 72;
+  const initialTop = aboveY >= 56 ? aboveY : screenY + 46;
+
+  // 实时避让同行左侧粘性库名胶囊与画布左右边界，确保永不重叠
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const parent = bar?.offsetParent as HTMLElement | null;
+    if (!bar || !parent) return;
+    const parentRect = parent.getBoundingClientRect();
+    const barW = bar.offsetWidth || 240;
+    const barH = bar.offsetHeight || 28;
+    const pad = 12;
+
+    let top = initialTop;
+    let centerX = Math.max(pad + barW / 2, Math.min(parentRect.width - pad - barW / 2, screenX));
+
+    const sticky = parent.querySelector<HTMLElement>(`[data-git-sticky-repo="${CSS.escape(block.name)}"]`);
+    if (sticky) {
+      const sr = sticky.getBoundingClientRect();
+      const stickyLeft = sr.left - parentRect.left;
+      const stickyRight = sr.right - parentRect.left;
+      const stickyTop = sr.top - parentRect.top;
+      const stickyBottom = sr.bottom - parentRect.top;
+      const verticalOverlap = top < stickyBottom + 6 && top + barH > stickyTop - 6;
+      const barLeft = centerX - barW / 2;
+      const barRight = centerX + barW / 2;
+      if (verticalOverlap && barLeft < stickyRight + 10 && barRight > stickyLeft - 6) {
+        const shiftedCenter = stickyRight + 10 + barW / 2;
+        if (shiftedCenter + barW / 2 <= parentRect.width - pad) {
+          centerX = shiftedCenter;
+        } else {
+          // 右侧空间不够放下时，自动翻到轨道下方安全区（避开提交摘要）
+          top = Math.min(parentRect.height - 84, screenY + 48);
+        }
+      }
+    }
+
+    bar.style.left = `${centerX}px`;
+    bar.style.top = `${top}px`;
+  }, [block.name, initialTop, screenX, screenY, locked]);
 
   return (
     <div
+      ref={barRef}
       data-git-quick-bar
-      className="glass-island-strong git-node-quick-bar fade-in"
+      className="glass-island git-node-quick-bar fade-in"
       style={{
-        left: Math.max(12, screenX),
-        top: Math.max(64, screenY - 50),
+        left: Math.max(120, screenX),
+        top: initialTop,
       }}
       onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => e.stopPropagation()}
@@ -66,7 +113,7 @@ export function GitNodeQuickBar({
       {!locked ? (
         <button
           type="button"
-          className="primary-btn git-quick-btn"
+          className="ghost-btn git-quick-btn git-quick-btn-accent"
           onClick={onLock}
           title={`锁定「${block.name}」以开启提交、建分支、合并、推送等写操作`}
         >
@@ -130,6 +177,19 @@ export function GitNodeQuickBar({
             </button>
           )}
         </>
+      )}
+
+      {onClose && (
+        <button
+          type="button"
+          className="ghost-btn git-quick-btn"
+          aria-label="关闭快捷操作条"
+          title="关闭（也可点空白处或按 Esc）"
+          style={{ padding: '0 4px', border: 'none' }}
+          onClick={onClose}
+        >
+          <X size={12} aria-hidden />
+        </button>
       )}
     </div>
   );
