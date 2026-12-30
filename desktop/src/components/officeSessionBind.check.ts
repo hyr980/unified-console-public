@@ -2,7 +2,7 @@ import {
   bindLocalOfficeSessionWithRecovery,
   canAutoRegisterLocalCandidate,
   extractOfficeErrorMessage,
-} from './officeSessionBind';
+} from './officeSessionBind.ts';
 import type { ProxyResponse } from '../api/client';
 import type { OfficeV2MemberResponse } from '../api/types';
 

@@ -718,7 +718,11 @@ async fn api_diff(
         .get("maxBytes")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(512 * 1024);
-    match ops::worktree_diff(&root, path, max_bytes) {
+    let staged_only = q
+        .get("stagedOnly")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    match ops::worktree_diff(&root, path, max_bytes, staged_only) {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -810,9 +814,60 @@ async fn api_commit(State(st): State<GitState>, Json(body): Json<Value>) -> Resp
     if paths.is_empty() {
         return err("bad-args", "paths 是空的 —— 不默认全选，至少要勾一个文件");
     }
+    let staged_only = body
+        .get("stagedOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let snapshot = body.get("snapshot").and_then(|s| s.as_object()).map(|obj| {
+        let branch = obj
+            .get("branch")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let head = obj
+            .get("head")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let entries = obj
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let o = item.as_object()?;
+                        Some(ops::StagedEntryExpectation {
+                            path: o.get("path")?.as_str()?.to_string(),
+                            status: o.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            old_path: o.get("oldPath").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                            mode: o.get("mode").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                            blob: o.get("blob").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ops::StagedCommitSnapshot {
+            branch,
+            head,
+            entries,
+        }
+    });
     let attr = attr_dir(&st);
     match run_git_blocking(move || {
-        ops::commit_paths(&root, &paths, &message, &actor.id, &actor.name, &attr)
+        if staged_only {
+            ops::commit_staged_paths_checked(
+                &root,
+                &paths,
+                &message,
+                &actor.id,
+                &actor.name,
+                &attr,
+                snapshot.as_ref(),
+            )
+        } else {
+            ops::commit_paths(&root, &paths, &message, &actor.id, &actor.name, &attr)
+        }
     })
     .await
     {

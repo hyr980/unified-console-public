@@ -1,11 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Crosshair,
   FolderGit2,
   GitBranch,
   Globe,
-  Layers,
   Lock,
   PanelLeftClose,
   RefreshCw,
@@ -13,6 +12,7 @@ import {
   Tag,
   X,
 } from 'lucide-react';
+import { usePresence } from '../hooks/usePresence';
 import type { CrossRepoSearchHit, RepoNavItem } from './gitNavigationModel';
 
 interface GitRepoNavProps {
@@ -28,8 +28,6 @@ interface GitRepoNavProps {
   onClose: () => void;
   onLocateRepo: (path: string) => void;
   onLocateCommit: (repoPath: string, sha: string) => void;
-  onLocateAll: () => void;
-  onLocateCurrent: () => void;
   onOpenUncommitted: (path: string) => void;
   onRetryRepo: (path: string) => void;
 }
@@ -45,6 +43,10 @@ function statusBadge(item: RepoNavItem): { text: string; tone: 'red' | 'amber' |
   return { text: '无改动', tone: 'green' };
 }
 
+function itemMetricSig(item: RepoNavItem): string {
+  return `${item.statusKind}|${item.branch}|${item.dirtyCount}|${item.stagedCount}|${item.unstagedCount}|${item.untrackedCount}|${item.ahead}|${item.behind}`;
+}
+
 export function GitRepoNav({
   open,
   narrow,
@@ -58,21 +60,54 @@ export function GitRepoNav({
   onClose,
   onLocateRepo,
   onLocateCommit,
-  onLocateAll,
-  onLocateCurrent,
   onOpenUncommitted,
   onRetryRepo,
 }: GitRepoNavProps) {
   const [focusedHitIdx, setFocusedHitIdx] = useState(0);
+  const { present, closing } = usePresence(open, 200);
   const searching = searchQuery.trim().length > 0;
   const localItems = useMemo(() => items.filter((item) => !item.isRemote), [items]);
   const remoteItems = useMemo(() => items.filter((item) => item.isRemote), [items]);
 
-  if (!open) return null;
+  // 后台刷新增量提亮：按仓库路径稳定复用，只让变化的数字/状态短暂提亮，不整列重播、不抖动
+  const prevMetricsRef = useRef<Map<string, string>>(new Map());
+  const [pulsingPaths, setPulsingPaths] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    const prev = prevMetricsRef.current;
+    const changed: string[] = [];
+    const nextMap = new Map<string, string>();
+    for (const item of items) {
+      const sig = itemMetricSig(item);
+      nextMap.set(item.path, sig);
+      const oldSig = prev.get(item.path);
+      if (oldSig !== undefined && oldSig !== sig) {
+        changed.push(item.path);
+      }
+    }
+    prevMetricsRef.current = nextMap;
+    if (changed.length === 0) return;
+    setPulsingPaths((cur) => {
+      const next = new Set(cur);
+      for (const p of changed) next.add(p);
+      return next;
+    });
+    const timer = window.setTimeout(() => {
+      setPulsingPaths((cur) => {
+        const next = new Set(cur);
+        for (const p of changed) next.delete(p);
+        return next;
+      });
+    }, 560);
+    return () => window.clearTimeout(timer);
+  }, [items]);
+
+  if (!present) return null;
 
   const content = (
     <aside
       data-git-nav-rail
+      data-closing={closing || undefined}
       aria-label="仓库导航"
       className={narrow ? 'glass-island-strong git-repo-nav git-repo-nav-drawer' : 'glass-island git-repo-nav'}
       onMouseDown={(e) => e.stopPropagation()}
@@ -97,17 +132,7 @@ export function GitRepoNav({
         </button>
       </div>
 
-      {/* 快捷定位 */}
-      <div className="git-repo-nav-actions">
-        <button type="button" className="ghost-btn" style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }} onClick={onLocateAll}>
-          <Layers size={12} aria-hidden /> 全部仓库
-        </button>
-        <button type="button" className="ghost-btn" style={{ flex: 1, justifyContent: 'center', fontSize: 11.5 }} onClick={onLocateCurrent}>
-          <Crosshair size={12} aria-hidden /> 定位当前提交
-        </button>
-      </div>
-
-      {/* 跨库搜索（仅定位） */}
+      {/* 跨库搜索（仅定位，不自动锁定写权限） */}
       <div className="git-repo-nav-search">
         <Search size={13} strokeWidth={1.8} style={{ color: 'var(--text-muted)', flexShrink: 0 }} aria-hidden />
         <input
@@ -196,6 +221,8 @@ export function GitRepoNav({
                   const badge = statusBadge(item);
                   const isActive = activeRepo === item.path;
                   const isLocked = lockedRepo === item.path;
+                  const isReadonlyByLock = Boolean(lockedRepo && lockedRepo !== item.path);
+                  const isPulsing = pulsingPaths.has(item.path);
                   const retrying = retryingRepos.has(item.path);
                   const errText = item.graphError ?? item.statusError;
                   return (
@@ -204,12 +231,14 @@ export function GitRepoNav({
                       className="git-repo-nav-card"
                       data-active={isActive || undefined}
                       data-locked={isLocked || undefined}
+                      data-readonly={isReadonlyByLock || undefined}
                       data-error={item.statusKind === 'error' || undefined}
                     >
                       <button
                         type="button"
                         className="git-repo-nav-card-main"
                         disabled={!item.hasGraph}
+                        aria-current={isActive ? 'true' : undefined}
                         title={item.hasGraph ? `定位到 ${item.name} 的当前分支末端` : (errText ?? '读取失败')}
                         onClick={() => {
                           if (!item.hasGraph) return;
@@ -219,21 +248,32 @@ export function GitRepoNav({
                       >
                         <div className="git-repo-nav-card-top">
                           <span className="git-repo-nav-name">{item.name}</span>
-                          {isLocked && (
-                            <span className="git-nav-chip" data-tone="blue" title="已锁定写权限">
-                              <Lock size={10} aria-hidden /> 锁定
+                          {isLocked ? (
+                            <span className="git-nav-chip git-nav-chip-lock" data-tone="blue" title="已锁定写权限">
+                              <Lock size={10} aria-hidden /> 已锁定
                             </span>
-                          )}
+                          ) : isReadonlyByLock ? (
+                            <span className="git-nav-chip" data-tone="muted" title="已锁定其他仓库，本仓库当前仅只读">
+                              只读
+                            </span>
+                          ) : null}
                         </div>
                         <div className="git-repo-nav-meta">
                           <span className="mono git-repo-nav-branch" title={item.branch || '未识别分支'}>
                             <GitBranch size={11} aria-hidden /> {item.branch || '—'}
                           </span>
-                          <span className="git-nav-chip" data-tone={badge.tone}>
+                          <span
+                            className={`git-nav-chip${isPulsing ? ' git-stat-pulse' : ''}`}
+                            data-tone={badge.tone}
+                          >
                             {badge.text}
                           </span>
                           {item.upstream && (item.ahead > 0 || item.behind > 0) && (
-                            <span className="mono git-nav-chip" data-tone="muted" title={`相对 ${item.upstream}`}>
+                            <span
+                              className={`mono git-nav-chip${isPulsing ? ' git-stat-pulse' : ''}`}
+                              data-tone="muted"
+                              title={`相对 ${item.upstream}`}
+                            >
                               {item.ahead > 0 ? `↑${item.ahead}` : ''}
                               {item.behind > 0 ? `↓${item.behind}` : ''}
                             </span>
@@ -261,7 +301,10 @@ export function GitRepoNav({
 
                       {!errText && item.dirtyCount > 0 && (
                         <div className="git-repo-nav-foot">
-                          <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                          <span
+                            className={`mono${isPulsing ? ' git-stat-pulse-text' : ''}`}
+                            style={{ fontSize: 10.5, color: 'var(--text-muted)' }}
+                          >
                             {item.stagedCount > 0 ? `暂存 ${item.stagedCount}` : ''}
                             {item.stagedCount > 0 && (item.unstagedCount > 0 || item.untrackedCount > 0) ? ' · ' : ''}
                             {item.unstagedCount + item.untrackedCount > 0
@@ -272,12 +315,13 @@ export function GitRepoNav({
                             type="button"
                             className="ghost-btn"
                             style={{ padding: '1px 7px', fontSize: 10.5 }}
+                            title={isReadonlyByLock ? '已锁定其他仓库，点击仅只读查看改动' : '查看并提交未提交改动'}
                             onClick={() => {
                               onOpenUncommitted(item.path);
                               if (narrow) onClose();
                             }}
                           >
-                            查看改动
+                            {isReadonlyByLock ? '只读查看' : '查看改动'}
                           </button>
                         </div>
                       )}
@@ -323,7 +367,7 @@ export function GitRepoNav({
 
   if (narrow) {
     return (
-      <div className="git-repo-nav-backdrop" onMouseDown={onClose}>
+      <div className="git-repo-nav-backdrop" data-closing={closing || undefined} onMouseDown={onClose}>
         {content}
       </div>
     );

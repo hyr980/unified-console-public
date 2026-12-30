@@ -266,6 +266,183 @@ pub fn init_repo(dest: &Path) -> Result<Value, String> {
     }))
 }
 
+/// 空树对象 SHA（Git 规范常量）：空仓无 HEAD 时用于安全 diff --cached。
+const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// 当前是否处于合并 / 变基 / cherry-pick / revert / 未解决冲突流程中。
+///
+/// 这些状态下不能做普通部分提交，应走对应的专用解决/完成流程。
+pub fn in_progress_operation(repo: &Path) -> Option<&'static str> {
+    if is_merging(repo) {
+        return Some("merge");
+    }
+    if git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("REBASE_HEAD")],
+    )
+    .is_ok()
+    {
+        return Some("rebase");
+    }
+    if let Ok(gd_raw) = git::git(repo, &[a("rev-parse"), a("--git-dir")]) {
+        let gd = Path::new(gd_raw.trim());
+        let git_dir = if gd.is_absolute() {
+            gd.to_path_buf()
+        } else {
+            repo.join(gd)
+        };
+        if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+            return Some("rebase");
+        }
+    }
+    if git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("CHERRY_PICK_HEAD")],
+    )
+    .is_ok()
+    {
+        return Some("cherry-pick");
+    }
+    if git::git(
+        repo,
+        &[a("rev-parse"), a("--verify"), a("--quiet"), a("REVERT_HEAD")],
+    )
+    .is_ok()
+    {
+        return Some("revert");
+    }
+    if conflicted_paths(repo).map(|v| !v.is_empty()).unwrap_or(false) {
+        return Some("conflict");
+    }
+    None
+}
+
+fn in_progress_label(kind: &str) -> &'static str {
+    match kind {
+        "merge" => "合并",
+        "rebase" => "变基（rebase）",
+        "cherry-pick" => "cherry-pick",
+        "revert" => "revert",
+        _ => "冲突解决",
+    }
+}
+
+/// 暂存区相对 HEAD（或空树）的单条结构化变化，由后端从 `-z` 快照权威识别。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StagedChange {
+    status: char,
+    path: String,
+    old_path: Option<String>,
+}
+
+/// 同一份索引快照：包含相对 HEAD 的 `diff --cached --name-status -z -M -C` 变化，
+/// 以及真实索引里每个路径的 `(mode, blob_oid)`。
+struct StagedIndexSnapshot {
+    changes: std::collections::BTreeMap<String, StagedChange>,
+    index_entries: std::collections::BTreeMap<String, (String, String)>,
+}
+
+/// 解析 `git diff --cached --name-status -z -M -C` 输出。
+/// 格式：普通条目 `<status>\0<path>\0`；重命名/复制条目 `<R|C><score>\0<old_path>\0<new_path>\0`。
+fn parse_name_status_z(raw: &str) -> std::collections::BTreeMap<String, StagedChange> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut iter = raw.split('\0');
+    while let Some(code) = iter.next() {
+        if code.is_empty() {
+            continue;
+        }
+        let st = code.chars().next().unwrap_or('?');
+        if st == 'R' || st == 'C' {
+            let Some(old_p) = iter.next() else { break };
+            let Some(new_p) = iter.next() else { break };
+            let old_norm = old_p.replace('\\', "/");
+            let new_norm = new_p.replace('\\', "/");
+            out.insert(
+                new_norm.clone(),
+                StagedChange {
+                    status: st,
+                    path: new_norm,
+                    old_path: Some(old_norm),
+                },
+            );
+        } else {
+            let Some(p) = iter.next() else { break };
+            let norm = p.replace('\\', "/");
+            out.insert(
+                norm.clone(),
+                StagedChange {
+                    status: st,
+                    path: norm,
+                    old_path: None,
+                },
+            );
+        }
+    }
+    out
+}
+
+/// 从真实索引读取同一份暂存变化快照与索引条目元数据。
+fn read_staged_index_snapshot(repo: &Path) -> Result<StagedIndexSnapshot, String> {
+    let head_base = resolve_commit(repo, "HEAD").unwrap_or_else(|_| EMPTY_TREE_SHA.to_string());
+    let diff_raw = git::git(
+        repo,
+        &[
+            a("diff"),
+            a("--cached"),
+            a("--name-status"),
+            a("-z"),
+            a("-M"),
+            a("-C"),
+            head_base,
+        ],
+    )?;
+    let changes = parse_name_status_z(&diff_raw);
+
+    let ls_raw = git::git(repo, &[a("ls-files"), a("--stage"), a("-z")])?;
+    let mut index_entries = std::collections::BTreeMap::new();
+    for rec in ls_raw.split('\0') {
+        if rec.is_empty() {
+            continue;
+        }
+        let Some((meta, path_part)) = rec.split_once('\t') else {
+            continue;
+        };
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let norm = path_part.replace('\\', "/");
+        if parts[2] != "0" {
+            return Err(format!(
+                "conflict-pending\u{1f}文件 {norm} 处于合并冲突未解决状态，请先完成冲突解决流程"
+            ));
+        }
+        index_entries.insert(norm, (parts[0].to_string(), parts[1].to_string()));
+    }
+    Ok(StagedIndexSnapshot {
+        changes,
+        index_entries,
+    })
+}
+
+/// 预览时记录的单个暂存条目期望，用于提交前一致性校验。
+#[derive(Debug, Default, Clone)]
+pub struct StagedEntryExpectation {
+    pub path: String,
+    pub status: String,
+    pub old_path: Option<String>,
+    pub mode: String,
+    pub blob: String,
+}
+
+/// 预览时记录的分支 / HEAD / 所选暂存条目快照。
+#[derive(Debug, Default, Clone)]
+pub struct StagedCommitSnapshot {
+    pub branch: String,
+    pub head: String,
+    pub entries: Vec<StagedEntryExpectation>,
+}
+
 // ---------------------------------------------------------------- 提交
 
 /// 只提交勾选的路径。
@@ -276,6 +453,8 @@ pub fn init_repo(dest: &Path) -> Result<Value, String> {
 ///   3. 用 `git commit -- <paths>` 而不是 `git add`：只提交这些路径的**已跟踪改动**，
 ///      不顺手把同目录的其它改动带进去。未被跟踪的新文件要先 `add` 才会进提交，
 ///      这是 git 的语义，不是我们藏起来的行为。
+///   4. 后端从同一份索引快照识别 `R`（重命名）的旧路径，一并纳入提交避免旧名残留；
+///      `C`（复制）绝不删除原件。
 pub fn commit_paths(
     repo: &Path,
     paths: &[String],
@@ -284,6 +463,12 @@ pub fn commit_paths(
     agent_name: &str,
     attr_dir: &Path,
 ) -> Result<Value, String> {
+    if let Some(op) = in_progress_operation(repo) {
+        return Err(format!(
+            "conflict-pending\u{1f}当前正在进行{}，请先完成或取消该流程，不能执行普通部分提交",
+            in_progress_label(op)
+        ));
+    }
     if message.trim().is_empty() {
         return Err("提交信息不能为空".to_string());
     }
@@ -305,6 +490,23 @@ pub fn commit_paths(
         return Err("当前是 detached HEAD，先切到分支再提交".to_string());
     }
 
+    // 从后端同一份索引快照识别重命名 `R` 的旧路径：一并提交以移除旧名，不靠前端传 oldPath。
+    // `C`（复制）不加旧路径，绝不删原件。
+    let mut commit_rel = rel.clone();
+    if let Ok(snap) = read_staged_index_snapshot(repo) {
+        for p in &rel {
+            if let Some(chg) = snap.changes.get(p) {
+                if chg.status == 'R' {
+                    if let Some(ref old_p) = chg.old_path {
+                        if !commit_rel.contains(old_p) {
+                            commit_rel.push(old_p.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 未跟踪的新文件：`git commit -- <path>` 对它们无效，必须先 add。
     // ⚠️ 只 add 勾选的、且只 add 确实未跟踪的；已跟踪文件不动索引，
     //    否则会把暂存区里别人的改动一起提交进去。
@@ -317,7 +519,7 @@ pub fn commit_paths(
 
     let mut args = vec![a("commit"), a("-m"), message.to_string()];
     args.push(a("--"));
-    args.extend(rel.iter().cloned());
+    args.extend(commit_rel.iter().cloned());
     if let Err(e) = run_with_timeout(repo, &args, WRITE_TIMEOUT_SECS) {
         // ⚠️ 提交失败就把自己 add 过的未跟踪文件退回未暂存状态：
         // 失败的调用不该在用户索引里留痕（「没做成」和「做成了一半」要能区分）。
@@ -356,7 +558,262 @@ pub fn commit_paths(
         "sha": sha,
         "short": short,
         "branch": branch,
-        "paths": rel,
+        "paths": commit_rel,
+        "stagedOnly": false,
+        "attribution": rec,
+    }))
+}
+
+/// 仅按索引（staged）提交勾选的路径（兼容无快照校验的直接调用）。
+pub fn commit_staged_paths(
+    repo: &Path,
+    paths: &[String],
+    message: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+) -> Result<Value, String> {
+    commit_staged_paths_checked(repo, paths, message, agent_id, agent_name, attr_dir, None)
+}
+
+/// 仅按索引（staged）提交勾选的路径（支持预览-提交快照一致性校验）：
+/// - 合并/变基/cherry-pick/revert/冲突进行中直接阻止；
+/// - 从同一份索引快照权威识别 `R`（重命名）与 `C`（复制）：`R` 移除旧路径并写入新路径，`C` 绝不删原件；
+/// - 在隔离临时 `GIT_INDEX_FILE` 上从 `HEAD` 起步构造只含所选暂存变化的索引，再执行常规 `git commit -m`（不传路径），
+///   完整经过项目 hooks 与签名设置，失败不改真实索引与工作区；
+/// - 同一文件在工作区的后续修改（`MM` 里的未暂存部分）保留在工作区，未勾选文件的原暂存纹丝不动。
+pub fn commit_staged_paths_checked(
+    repo: &Path,
+    paths: &[String],
+    message: &str,
+    agent_id: &str,
+    agent_name: &str,
+    attr_dir: &Path,
+    expected: Option<&StagedCommitSnapshot>,
+) -> Result<Value, String> {
+    if let Some(op) = in_progress_operation(repo) {
+        return Err(format!(
+            "conflict-pending\u{1f}当前正在进行{}，请先完成或取消该流程，不能执行部分暂存提交",
+            in_progress_label(op)
+        ));
+    }
+    if message.trim().is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    if paths.is_empty() {
+        return Err("要 paths（至少要勾一个已暂存文件）—— 不默认全选".to_string());
+    }
+    let mut rel: Vec<String> = Vec::new();
+    for p in paths {
+        let r = safe_relpath(repo, p)?;
+        if !rel.contains(&r) {
+            rel.push(r);
+        }
+    }
+
+    let branch = current_branch(repo).unwrap_or_default();
+    if branch.is_empty() {
+        return Err("当前是 detached HEAD，先切到分支再提交".to_string());
+    }
+
+    let head_sha = resolve_commit(repo, "HEAD").ok();
+    let head_now = head_sha.as_deref().unwrap_or("");
+    let snap = read_staged_index_snapshot(repo)?;
+
+    // 若调用方传入了预览时快照，严格核对分支、HEAD 与所选索引条目
+    if let Some(exp) = expected {
+        if exp.branch != branch {
+            return Err(format!(
+                "stale-snapshot\u{1f}当前分支已从 {} 变为 {}，请刷新列表后重新选择再提交",
+                exp.branch, branch
+            ));
+        }
+        if exp.head != head_now {
+            return Err(
+                "stale-snapshot\u{1f}仓库 HEAD 已发生变化，请刷新列表并重新确认后再提交"
+                    .to_string(),
+            );
+        }
+        for p in &rel {
+            let Some(exp_entry) = exp.entries.iter().find(|e| e.path == *p) else {
+                return Err(format!(
+                    "stale-snapshot\u{1f}缺少文件 {p} 的预览快照，请刷新列表后重新选择再提交"
+                ));
+            };
+            let Some(cur_chg) = snap.changes.get(p) else {
+                return Err(format!(
+                    "stale-snapshot\u{1f}文件 {p} 的暂存状态已变化（不再处于已暂存列表中），请刷新列表后重新确认"
+                ));
+            };
+            let (cur_mode, cur_blob) = if cur_chg.status == 'D' {
+                (String::new(), String::new())
+            } else {
+                snap.index_entries.get(p).cloned().unwrap_or_default()
+            };
+            if cur_chg.status.to_string() != exp_entry.status
+                || cur_chg.old_path != exp_entry.old_path
+                || cur_mode != exp_entry.mode
+                || cur_blob != exp_entry.blob
+            {
+                return Err(format!(
+                    "stale-snapshot\u{1f}文件 {p} 的暂存内容在预览后已变化，请刷新列表重新查看差异后再提交"
+                ));
+            }
+        }
+    }
+
+    // 确认每个勾选路径都在当前暂存变化中
+    let mut selected_changes: Vec<StagedChange> = Vec::new();
+    for p in &rel {
+        if let Some(chg) = snap.changes.get(p) {
+            selected_changes.push(chg.clone());
+        } else {
+            return Err(format!("文件 {p} 当前没有可提交的已暂存改动，请刷新后重试"));
+        }
+    }
+    if selected_changes.is_empty() {
+        return Err("勾选的文件没有可提交的已暂存改动".to_string());
+    }
+
+    // 创建隔离临时索引文件（Drop 自动清理；不预建空文件，由 git 自行生成合法索引）
+    struct TempIndexGuard(std::path::PathBuf);
+    impl Drop for TempIndexGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_index = std::env::temp_dir().join(format!(
+        "uc-git-staged-idx-{}-{stamp}.index",
+        std::process::id()
+    ));
+    let _guard = TempIndexGuard(tmp_index.clone());
+
+    let run_with_tmp_index = |args: &[String]| -> Result<String, String> {
+        let bin = git::resolve_git_bin();
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("-c").arg("credential.helper=");
+        cmd.arg("-c").arg("core.quotepath=false");
+        cmd.current_dir(repo);
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+        cmd.env("GIT_INDEX_FILE", &tmp_index);
+        cmd.args(args);
+        match git::run_capture(&mut cmd, std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)) {
+            Ok((code, out, err)) => {
+                if code == Some(0) {
+                    Ok(out.trim_end().to_string())
+                } else {
+                    let e = err.trim();
+                    Err(if e.is_empty() {
+                        format!("git {:?} 退出码 {:?}", args.first(), code)
+                    } else {
+                        e.to_string()
+                    })
+                }
+            }
+            Err(git::RunFail::Spawn(e)) => Err(format!("跑 {bin} 失败：{e}")),
+            Err(git::RunFail::Timeout) => Err(format!("git 超时（{WRITE_TIMEOUT_SECS}s）")),
+            Err(git::RunFail::Wait(e)) => Err(format!("等 {bin} 结束失败：{e}")),
+        }
+    };
+
+    if let Some(ref h) = head_sha {
+        run_with_tmp_index(&[a("read-tree"), h.clone()])?;
+    }
+
+    let mut committed_paths: Vec<String> = Vec::new();
+    for chg in &selected_changes {
+        match chg.status {
+            'D' => {
+                run_with_tmp_index(&[
+                    a("update-index"),
+                    a("--force-remove"),
+                    a("--"),
+                    chg.path.clone(),
+                ])?;
+                committed_paths.push(chg.path.clone());
+            }
+            'R' => {
+                // 重命名：后端快照确认旧路径，先从临时索引移除旧名，再写入新名
+                if let Some(ref old_p) = chg.old_path {
+                    run_with_tmp_index(&[
+                        a("update-index"),
+                        a("--force-remove"),
+                        a("--"),
+                        old_p.clone(),
+                    ])?;
+                }
+                let Some((mode, blob)) = snap.index_entries.get(&chg.path) else {
+                    return Err(format!("索引里找不到重命名目标文件：{}", chg.path));
+                };
+                run_with_tmp_index(&[
+                    a("update-index"),
+                    a("--add"),
+                    a("--cacheinfo"),
+                    format!("{mode},{blob},{}", chg.path),
+                ])?;
+                committed_paths.push(chg.path.clone());
+            }
+            'C' => {
+                // 复制：绝不删除原件，只写入新路径的索引条目
+                let Some((mode, blob)) = snap.index_entries.get(&chg.path) else {
+                    return Err(format!("索引里找不到复制目标文件：{}", chg.path));
+                };
+                run_with_tmp_index(&[
+                    a("update-index"),
+                    a("--add"),
+                    a("--cacheinfo"),
+                    format!("{mode},{blob},{}", chg.path),
+                ])?;
+                committed_paths.push(chg.path.clone());
+            }
+            _ => {
+                let Some((mode, blob)) = snap.index_entries.get(&chg.path) else {
+                    return Err(format!("索引里找不到已暂存文件：{}", chg.path));
+                };
+                run_with_tmp_index(&[
+                    a("update-index"),
+                    a("--add"),
+                    a("--cacheinfo"),
+                    format!("{mode},{blob},{}", chg.path),
+                ])?;
+                committed_paths.push(chg.path.clone());
+            }
+        }
+    }
+
+    // 在临时索引上走常规 `git commit -m`（不传路径）：
+    // 兼顾项目 hooks（pre-commit / commit-msg 等）与签名设置；失败时真实索引和工作区均不受影响。
+    run_with_tmp_index(&[a("commit"), a("-m"), message.to_string()])?;
+
+    let new_sha = resolve_commit(repo, "HEAD")?;
+    let short = git::git(repo, &[a("rev-parse"), a("--short"), a("HEAD")])
+        .unwrap_or_else(|_| new_sha.chars().take(7).collect());
+    let _ = clear_pending_merge(attr_dir, repo);
+
+    let rec = attribution::commit_record(
+        &repo.to_string_lossy(),
+        agent_id,
+        agent_name,
+        &new_sha,
+        &branch,
+        message,
+    );
+    attribution::append_for_repo(
+        attr_dir,
+        &repo.to_string_lossy(),
+        &attribution::attach_account(rec.clone(), &gh::current_login_cached()),
+    )?;
+
+    Ok(json!({
+        "sha": new_sha,
+        "short": short,
+        "branch": branch,
+        "paths": committed_paths,
+        "stagedOnly": true,
         "attribution": rec,
     }))
 }
@@ -2436,9 +2893,41 @@ pub enum PushOutcome {
 ///   · 已跟踪的修改 → `git diff -- <path>`（含已暂存的就加 `--cached` 取全量）
 ///   · 未跟踪的新文件 → 没有 diff 可给，返回 `untracked: true` + 文件内容（截断）
 ///   · 已删除 → diff 里自有体现
-pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize) -> Result<Value, String> {
+pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize, staged_only: bool) -> Result<Value, String> {
     let rel = safe_relpath(repo, path)?;
     let abs = repo.join(&rel);
+    // 若该路径在索引快照中为重命名/复制，把旧路径一并传入 -M -C diff 以便展示完整重命名差异
+    let rename_old: Option<String> = read_staged_index_snapshot(repo)
+        .ok()
+        .and_then(|snap| snap.changes.get(&rel).and_then(|c| c.old_path.clone()));
+
+    if staged_only {
+        let head_base = resolve_commit(repo, "HEAD").unwrap_or_else(|_| EMPTY_TREE_SHA.to_string());
+        let mut args = vec![a("diff"), a("--cached"), a("-M"), a("-C"), head_base, a("--")];
+        if let Some(ref old_p) = rename_old {
+            args.push(old_p.clone());
+        }
+        args.push(rel.clone());
+        // 读取失败必须如实返回 Err，绝不能用 unwrap_or_default 伪装成无改动
+        let patch = git::git(repo, &args)?;
+        let total = patch.len();
+        let truncated = total > max_bytes;
+        let mut end = total.min(max_bytes);
+        while end > 0 && !patch.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Ok(json!({
+            "path": rel,
+            "oldPath": rename_old,
+            "untracked": false,
+            "stagedOnly": true,
+            "exists": abs.exists(),
+            "patch": patch[..end].to_string(),
+            "truncated": truncated,
+            "totalBytes": total,
+        }));
+    }
+
     let untracked = !git::git(
         repo,
         &[a("ls-files"), a("--error-unmatch"), a("--"), rel.clone()],
@@ -2463,10 +2952,15 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize) -> Result<Value,
         }));
     }
 
-    // 已跟踪：`git diff HEAD -- <path>` 一次覆盖「已暂存 + 未暂存」，
-    // 也就是「相对上次提交的全部改动」，不用拼两段 patch 糊在一起。
-    let patch = git::git(repo, &[a("diff"), a("HEAD"), a("--"), rel.clone()])
-        .unwrap_or_default();
+    // 已跟踪：`git diff <HEAD or EMPTY_TREE> -M -C -- [old] <path>` 一次覆盖「已暂存 + 未暂存」，
+    // 读取失败必须透传错误，不伪装成无改动。
+    let head_base = resolve_commit(repo, "HEAD").unwrap_or_else(|_| EMPTY_TREE_SHA.to_string());
+    let mut args = vec![a("diff"), a("-M"), a("-C"), head_base, a("--")];
+    if let Some(ref old_p) = rename_old {
+        args.push(old_p.clone());
+    }
+    args.push(rel.clone());
+    let patch = git::git(repo, &args)?;
     let total = patch.len();
     let truncated = total > max_bytes;
     let mut end = total.min(max_bytes);
@@ -2478,6 +2972,7 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize) -> Result<Value,
     // 文件被删了 / 二进制 → diff 为空，如实说明，不假装没改动
     Ok(json!({
         "path": rel,
+        "oldPath": rename_old,
         "untracked": false,
         "exists": abs.exists(),
         "patch": patch_out,
@@ -3637,6 +4132,317 @@ echo password=synthetic
     }
 
     /// 丢弃改动应同时支持：已跟踪修改、已暂存新增（不在 HEAD 中）与未跟踪文件。
+    #[test]
+    fn commit_staged_paths_commits_only_index_keeps_worktree_and_other_staged() {
+        let dir = std::env::temp_dir().join(format!(
+            "uc-git-staged-only-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let attr_dir = dir.join(".attr");
+        std::fs::create_dir_all(&attr_dir).unwrap();
+
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "user.email", "test@example.com"]);
+        std::fs::write(dir.join("scene.cs"), "base\n").unwrap();
+        std::fs::write(dir.join("other.txt"), "orig\n").unwrap();
+        run(&["add", "scene.cs", "other.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        // 1. scene.cs 暂存 A，然后工作区追加 B（形成 MM）
+        std::fs::write(dir.join("scene.cs"), "base\nA\n").unwrap();
+        run(&["add", "scene.cs"]);
+        std::fs::write(dir.join("scene.cs"), "base\nA\nB\n").unwrap();
+        // 2. other.txt 暂存 C，本次不勾选它
+        std::fs::write(dir.join("other.txt"), "orig\nC\n").unwrap();
+        run(&["add", "other.txt"]);
+
+        // 3. stagedOnly diff 预览只应看到 A，不含 B
+        let diff = worktree_diff(&dir, "scene.cs", 64 * 1024, true).unwrap();
+        let patch = diff["patch"].as_str().unwrap_or("");
+        assert!(patch.contains("+A"), "staged diff should contain +A: {patch}");
+        assert!(!patch.contains("+B"), "staged diff must not contain +B: {patch}");
+
+        // 4. 仅提交 scene.cs 的已暂存内容
+        let res = commit_staged_paths(
+            &dir,
+            &["scene.cs".to_string()],
+            "commit staged A only",
+            "boss",
+            "老大",
+            &attr_dir,
+        )
+        .unwrap();
+        assert_eq!(res["stagedOnly"], json!(true));
+
+        // 5. 验收：HEAD 里 scene.cs 只有 A、无 B；工作区仍有 B；other.txt 原暂存 C 纹丝不动
+        let head_scene = run(&["show", "HEAD:scene.cs"]);
+        assert_eq!(head_scene, "base\nA\n", "HEAD scene.cs must only contain staged A");
+        let work_scene = std::fs::read_to_string(dir.join("scene.cs")).unwrap();
+        assert_eq!(work_scene, "base\nA\nB\n", "worktree scene.cs must preserve unstaged B");
+        let head_other = run(&["show", "HEAD:other.txt"]);
+        assert_eq!(head_other, "orig\n", "unselected other.txt must not be committed");
+        let index_other = run(&["show", ":other.txt"]);
+        assert_eq!(index_other, "orig\nC\n", "unselected other.txt must keep staged C in index");
+        let status = run(&["status", "--porcelain=v1"]);
+        assert!(status.contains(" M scene.cs"), "scene.cs should remain unstaged M: {status}");
+        assert!(status.contains("M  other.txt"), "other.txt should remain staged M: {status}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 回归测试：git mv 重命名（含空格与中文路径）+ 改名后继续编辑 + 未选暂存文件，
+    /// 两种提交模式（stagedOnly 与 working）均须：新提交只有新名、旧名删除不残留、
+    /// 工作区后续编辑保留、未选文件原暂存不动。
+    #[test]
+    fn commit_rename_handles_spaces_chinese_and_keeps_worktree_and_other_staged() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "core.quotepath=false", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        std::fs::create_dir_all(p.join("中文 目录")).unwrap();
+        let old_rel = "中文 目录/scene 1.cs";
+        let new_rel = "中文 目录/重命名 2.cs";
+        std::fs::write(p.join(old_rel), "line1\nline2\nline3\n").unwrap();
+        std::fs::write(p.join("other.txt"), "orig\n").unwrap();
+        run(&["add", old_rel, "other.txt"]);
+        run(&["commit", "-m", "add scene and other"]);
+
+        // 1. git mv 重命名，并在工作区继续编辑新文件，同时暂存未选文件 other.txt
+        run(&["mv", old_rel, new_rel]);
+        std::fs::write(p.join(new_rel), "line1\nline2\nline3\nworktree_edit\n").unwrap();
+        std::fs::write(p.join("other.txt"), "orig\nother_staged\n").unwrap();
+        run(&["add", "other.txt"]);
+
+        // 验证 status -z 正确识别 R 及含空格/中文的 oldPath / path
+        let st = git::status(p).unwrap();
+        let staged_arr = st["staged"].as_array().unwrap();
+        let renamed_item = staged_arr
+            .iter()
+            .find(|x| x["path"] == new_rel)
+            .expect("status 应识别重命名新路径");
+        assert_eq!(renamed_item["status"], "R");
+        assert_eq!(renamed_item["oldPath"], old_rel);
+
+        // 2. stagedOnly 提交（只传新名，不传旧名）
+        let res = commit_staged_paths(
+            p,
+            &[new_rel.to_string()],
+            "staged rename",
+            "boss",
+            "老大",
+            attr.path(),
+        )
+        .unwrap();
+        assert_eq!(res["stagedOnly"], json!(true));
+
+        // 3. 用 ls-tree、diff --cached、工作区 diff 核对
+        let tree = run(&["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains(new_rel), "HEAD 必须包含新名：{tree}");
+        assert!(!tree.contains(old_rel), "HEAD 不得残留旧名：{tree}");
+        let head_content = run(&["show", &format!("HEAD:{new_rel}")]);
+        assert_eq!(head_content, "line1\nline2\nline3\n", "HEAD 新名应为暂存内容不含工作区后续编辑");
+
+        let cached_names = run(&["diff", "--cached", "--name-only"]);
+        assert!(!cached_names.contains(old_rel), "diff --cached 不得残留旧名删除：{cached_names}");
+        assert!(!cached_names.contains(new_rel), "diff --cached 不得残留新名：{cached_names}");
+        assert!(cached_names.contains("other.txt"), "未选 other.txt 应保持原暂存状态：{cached_names}");
+
+        let work_diff = run(&["diff", "--", new_rel]);
+        assert!(work_diff.contains("+worktree_edit"), "改名后继续编辑的内容应仍在工作区：{work_diff}");
+
+        // 4. 再测 working 模式（commit_paths）的重命名：只传新名，旧名删除也须一并进入新提交
+        let new_rel2 = "中文 目录/最终 3.cs";
+        run(&["mv", new_rel, new_rel2]);
+        commit_paths(
+            p,
+            &[new_rel2.to_string()],
+            "working rename",
+            "boss",
+            "老大",
+            attr.path(),
+        )
+        .unwrap();
+        let tree2 = run(&["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree2.contains(new_rel2), "working 模式 HEAD 必须有新名：{tree2}");
+        assert!(!tree2.contains(new_rel), "working 模式 HEAD 不得残留旧名：{tree2}");
+    }
+
+    /// 回归测试：C 复制场景绝不能删除原件。
+    #[test]
+    fn commit_copy_does_not_delete_original() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        let body = "same content line\n".repeat(40);
+        std::fs::write(p.join("origin.txt"), &body).unwrap();
+        run(&["add", "origin.txt"]);
+        run(&["commit", "-m", "add origin"]);
+
+        // 复制 origin.txt -> copy.txt 并暂存
+        std::fs::write(p.join("copy.txt"), &body).unwrap();
+        run(&["add", "copy.txt"]);
+
+        commit_staged_paths(
+            p,
+            &["copy.txt".to_string()],
+            "commit copy",
+            "boss",
+            "老大",
+            attr.path(),
+        )
+        .unwrap();
+
+        let tree = run(&["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert!(tree.contains("origin.txt"), "复制提交绝不能删除原件：{tree}");
+        assert!(tree.contains("copy.txt"), "复制提交必须包含新副本：{tree}");
+    }
+
+    /// 回归测试：常规 git commit 经过 pre-commit hook；hook 拒绝时阻止写入且不改真实索引/工作区。
+    #[test]
+    fn commit_staged_respects_pre_commit_hook_without_mutating_real_index() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        let head_before = resolve_commit(p, "HEAD").unwrap();
+        std::fs::write(p.join("a.txt"), "v1\nstaged\n").unwrap();
+        run(&["add", "a.txt"]);
+        std::fs::write(p.join("a.txt"), "v1\nstaged\nworktree\n").unwrap();
+
+        // 写一个直接拒绝提交的 pre-commit hook
+        let hook_path = p.join(".git").join("hooks").join("pre-commit");
+        std::fs::write(&hook_path, "#!/bin/sh\necho 'hook blocked commit' >&2\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        let err = commit_staged_paths(
+            p,
+            &["a.txt".to_string()],
+            "should be blocked",
+            "boss",
+            "老大",
+            attr.path(),
+        )
+        .unwrap_err();
+        assert!(err.contains("hook blocked commit"), "应返回 pre-commit hook 报错：{err}");
+
+        // 失败后 HEAD、真实索引、工作区都纹丝不动
+        assert_eq!(resolve_commit(p, "HEAD").unwrap(), head_before);
+        assert_eq!(run(&["show", ":a.txt"]), "v1\nstaged\n");
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "v1\nstaged\nworktree\n");
+    }
+
+    /// 回归测试：预览后暂存条目或 HEAD 变化时，快照校验必须拒绝提交并提示刷新。
+    #[test]
+    fn commit_staged_rejects_stale_snapshot_and_in_progress_merge() {
+        let tmp = setup_test_repo();
+        let p = tmp.path();
+        let attr = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        std::fs::write(p.join("a.txt"), "v1\nsnap1\n").unwrap();
+        run(&["add", "a.txt"]);
+        let st = git::status(p).unwrap();
+        let entry = &st["staged"][0];
+        let snap = StagedCommitSnapshot {
+            branch: st["branch"].as_str().unwrap().to_string(),
+            head: st["head"].as_str().unwrap().to_string(),
+            entries: vec![StagedEntryExpectation {
+                path: entry["path"].as_str().unwrap().to_string(),
+                status: entry["status"].as_str().unwrap().to_string(),
+                old_path: entry["oldPath"].as_str().map(|s| s.to_string()),
+                mode: entry["mode"].as_str().unwrap().to_string(),
+                blob: entry["blob"].as_str().unwrap().to_string(),
+            }],
+        };
+
+        // 模拟预览之后外部又改了暂存内容
+        std::fs::write(p.join("a.txt"), "v1\nsnap2_mutated\n").unwrap();
+        run(&["add", "a.txt"]);
+
+        let err = commit_staged_paths_checked(
+            p,
+            &["a.txt".to_string()],
+            "stale attempt",
+            "boss",
+            "老大",
+            attr.path(),
+            Some(&snap),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("stale-snapshot\u{1f}"), "快照漂移必须报 stale-snapshot：{err}");
+
+        // 模拟合并进行中（存在 MERGE_HEAD）：两种部分提交都必须阻止
+        let head = resolve_commit(p, "HEAD").unwrap();
+        std::fs::write(p.join(".git").join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+        let e1 = commit_staged_paths(p, &["a.txt".to_string()], "blocked", "boss", "老大", attr.path()).unwrap_err();
+        assert!(e1.starts_with("conflict-pending\u{1f}"), "合并中必须阻止暂存提交：{e1}");
+        let e2 = commit_paths(p, &["a.txt".to_string()], "blocked", "boss", "老大", attr.path()).unwrap_err();
+        assert!(e2.starts_with("conflict-pending\u{1f}"), "合并中必须阻止工作区部分提交：{e2}");
+    }
+
     #[test]
     fn discard_handles_modified_staged_new_and_untracked() {
         let tmp = setup_test_repo();

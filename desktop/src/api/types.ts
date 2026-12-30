@@ -349,6 +349,8 @@ export interface GitStatusEntry {
   path: string;
   oldPath: string | null;
   status?: string;
+  mode?: string;
+  blob?: string;
 }
 
 export interface GitStashEntry {
@@ -359,6 +361,7 @@ export interface GitStashEntry {
 
 export interface GitStatus {
   branch: string;
+  head?: string;
   upstream: string | null;
   ahead: number;
   behind: number;
@@ -366,6 +369,7 @@ export interface GitStatus {
   unstaged: GitStatusEntry[];
   untracked: GitStatusEntry[];
   dirty: boolean;
+  inProgress?: string;
   stashes?: GitStashEntry[];
   stashCount?: number;
 }

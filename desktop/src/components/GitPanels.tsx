@@ -580,6 +580,9 @@ export function UncommittedDrawer({
   actor,
   identityPending,
   initialAction = 'commit',
+  lockedByOtherRepo = null,
+  onUnlockOther,
+  onSwitchLockToThis,
   pushEnabled,
   pushDisabledReason,
   onOpenSync,
@@ -594,6 +597,10 @@ export function UncommittedDrawer({
   identityPending?: boolean;
   /** 右键未提交节点直接选「丢弃改动」时高亮提示 */
   initialAction?: 'commit' | 'discard';
+  /** 当前锁定了另一个仓库时禁止对本仓库执行任何写操作 */
+  lockedByOtherRepo?: { path: string; name: string } | null;
+  onUnlockOther?: () => void;
+  onSwitchLockToThis?: () => void;
   pushEnabled?: boolean;
   pushDisabledReason?: string;
   onOpenSync?: () => void;
@@ -606,22 +613,36 @@ export function UncommittedDrawer({
   const [error, setError] = useState<string | null>(null);
   // ⚠️ 初始是空集合 —— 不默认全勾
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  // working = 按工作区文件提交；staged = 仅按索引提交已暂存内容（预览与提交严格一致）
+  const [commitMode, setCommitMode] = useState<'working' | 'staged'>('working');
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [discarding, setDiscarding] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [stashing, setStashing] = useState(false);
   const [openFile, setOpenFile] = useState<string | null>(null);
-  const [fileDiff, setFileDiff] = useState<{ path: string; patch: string; truncated: boolean } | null>(null);
+  const [fileDiff, setFileDiff] = useState<{
+    path: string;
+    patch: string;
+    truncated: boolean;
+    stagedOnly: boolean;
+    error?: string;
+  } | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [staleHint, setStaleHint] = useState<string | null>(null);
   const diffSeqRef = useRef(0);
+  const writeBlockedByLock = Boolean(lockedByOtherRepo && lockedByOtherRepo.path !== repo);
+  const inProgressOp = status?.inProgress || '';
+  const writeBlockedByOp = inProgressOp.length > 0;
 
   const reloadStatus = async () => {
+    setStaleHint(null);
     const res = await fetchGitStatus(repo);
     if (!res.ok || !res.status) {
       setError(res.error ?? '读状态失败');
       return;
     }
+    setError(null);
     setStatus(res.status);
   };
 
@@ -648,23 +669,30 @@ export function UncommittedDrawer({
   const unstagedSet = new Set((status?.unstaged ?? []).map((e) => e.path));
   const fileGroups = (() => {
     if (!status) return { staged: [], unstaged: [], untracked: [], allPaths: [] as string[] };
-    const staged = status.staged.map((e) => ({
-      path: e.path,
-      oldPath: e.oldPath,
-      badge: unstagedSet.has(e.path) ? '已暂存 + 未暂存' : '已暂存',
-      both: unstagedSet.has(e.path),
-    }));
+    const staged = status.staged.map((e) => {
+      const opTag = e.status === 'R' ? '重命名' : e.status === 'C' ? '复制' : null;
+      const baseBadge = unstagedSet.has(e.path) ? '已暂存 + 未暂存' : '已暂存';
+      return {
+        path: e.path,
+        oldPath: e.oldPath,
+        status: e.status,
+        badge: opTag ? `${opTag} · ${baseBadge}` : baseBadge,
+        both: unstagedSet.has(e.path),
+      };
+    });
     const unstaged = status.unstaged
       .filter((e) => !stagedSet.has(e.path))
       .map((e) => ({
         path: e.path,
         oldPath: e.oldPath,
+        status: e.status,
         badge: '未暂存',
         both: false,
       }));
     const untracked = status.untracked.map((e) => ({
       path: e.path,
       oldPath: e.oldPath,
+      status: '?',
       badge: '未跟踪',
       both: false,
     }));
@@ -682,8 +710,9 @@ export function UncommittedDrawer({
     });
   };
 
-  const openFileDiff = async (path: string) => {
-    if (openFile === path) {
+  const openFileDiff = async (path: string, forceMode?: 'working' | 'staged') => {
+    const useStaged = (forceMode ?? commitMode) === 'staged';
+    if (!forceMode && openFile === path && fileDiff?.stagedOnly === useStaged && !fileDiff?.error) {
       diffSeqRef.current += 1;
       setOpenFile(null);
       setFileDiff(null);
@@ -694,29 +723,83 @@ export function UncommittedDrawer({
     setOpenFile(path);
     setFileDiff(null);
     setDiffLoading(true);
-    const res = await fetchGitDiff(repo, path);
+    const res = await fetchGitDiff(repo, path, 256 * 1024, useStaged);
     if (seq !== diffSeqRef.current) return;
     setDiffLoading(false);
     if (!res.ok || !res.diff) {
-      setFileDiff({ path, patch: `读不到这个文件的改动：${res.error ?? '未知错误'}`, truncated: false });
+      // diff 读取失败必须明确暴露错误，绝不能伪装成“没有文本差异”
+      setFileDiff({
+        path,
+        patch: '',
+        truncated: false,
+        stagedOnly: useStaged,
+        error: res.error ?? '读取差异失败',
+      });
       return;
     }
-    setFileDiff({ path, patch: res.diff.patch || '（没有文本差异）', truncated: res.diff.truncated });
+    setFileDiff({ path, patch: res.diff.patch || '（没有文本差异）', truncated: res.diff.truncated, stagedOnly: useStaged });
+  };
+
+  const switchCommitMode = (nextMode: 'working' | 'staged') => {
+    setCommitMode(nextMode);
+    if (nextMode === 'staged') {
+      setChecked((prev) => {
+        const next = new Set<string>();
+        for (const p of prev) if (stagedSet.has(p)) next.add(p);
+        if (next.size === 0) {
+          for (const e of fileGroups.staged) next.add(e.path);
+        }
+        return next;
+      });
+    }
+    if (openFile) {
+      if (nextMode === 'staged' && !stagedSet.has(openFile)) {
+        setOpenFile(null);
+        setFileDiff(null);
+      } else {
+        void openFileDiff(openFile, nextMode);
+      }
+    }
   };
 
   const busy = submitting || discarding || stashing;
-  const canSubmit = !!actor && checked.size > 0 && message.trim().length > 0 && !busy;
+  const canSubmit = !writeBlockedByLock && !writeBlockedByOp && !!actor && checked.size > 0 && message.trim().length > 0 && !busy;
 
   const submit = async () => {
     if (!canSubmit || !actor) return;
     setSubmitting(true);
-    const res = await commitGit(repo, [...checked], message.trim(), actor.id, actor.name);
+    setStaleHint(null);
+    const stagedOnly = commitMode === 'staged';
+    const snapshot =
+      stagedOnly && status
+        ? {
+            branch: status.branch,
+            head: status.head ?? '',
+            entries: status.staged
+              .filter((e) => checked.has(e.path))
+              .map((e) => ({
+                path: e.path,
+                status: e.status ?? '',
+                oldPath: e.oldPath ?? null,
+                mode: e.mode ?? '',
+                blob: e.blob ?? '',
+              })),
+          }
+        : undefined;
+    const res = await commitGit(repo, [...checked], message.trim(), actor.id, actor.name, stagedOnly, snapshot);
     setSubmitting(false);
     if (!res.ok) {
+      if ((res.code as string) === 'stale-snapshot') {
+        setStaleHint(res.error ?? '暂存区或分支状态已变化，请刷新列表并重新确认后再提交');
+      }
       onNotify(`提交失败：${res.error ?? '未知错误'}`);
       return;
     }
-    onNotify(`已提交 ${res.result?.short ?? ''}（没推送）`);
+    onNotify(
+      stagedOnly
+        ? `已按索引提交已暂存内容 ${res.result?.short ?? ''}（工作区后续修改已保留，未推送）`
+        : `已提交 ${res.result?.short ?? ''}（没推送）`,
+    );
     setChecked(new Set());
     setMessage('');
     onCommitted();
@@ -724,7 +807,7 @@ export function UncommittedDrawer({
   };
 
   const runDiscard = async () => {
-    if (checked.size === 0 || busy) return;
+    if (writeBlockedByLock || checked.size === 0 || busy) return;
     setDiscarding(true);
     const res = await discardGitChanges(repo, [...checked]);
     setDiscarding(false);
@@ -748,7 +831,7 @@ export function UncommittedDrawer({
   };
 
   const runStash = async () => {
-    if (busy || allFiles.length === 0) return;
+    if (writeBlockedByLock || busy || allFiles.length === 0) return;
     setStashing(true);
     const res = await stashGitPush(repo);
     setStashing(false);
@@ -765,8 +848,11 @@ export function UncommittedDrawer({
     ? `${repoName ?? repo} · 目标分支 ${status.branch}`
     : (repoName ?? repo);
 
-  const renderFileCard = (f: { path: string; oldPath: string | null; badge: string; both: boolean }) => (
-    <div key={f.path} className="git-diff-file-card">
+  const renderFileCard = (
+    f: { path: string; oldPath: string | null; badge: string; both: boolean },
+    selectable = true,
+  ) => (
+    <div key={f.path} className="git-diff-file-card" style={!selectable ? { opacity: 0.55 } : undefined}>
       <div
         style={{
           display: 'flex',
@@ -778,9 +864,10 @@ export function UncommittedDrawer({
         <button
           type="button"
           role="checkbox"
-          aria-checked={checked.has(f.path)}
+          disabled={!selectable}
+          aria-checked={selectable && checked.has(f.path)}
           aria-label={`勾选 ${f.path}`}
-          onClick={() => toggle(f.path)}
+          onClick={() => selectable && toggle(f.path)}
           style={{
             width: 16,
             height: 16,
@@ -789,23 +876,23 @@ export function UncommittedDrawer({
             padding: 0,
             display: 'grid',
             placeItems: 'center',
-            cursor: 'pointer',
-            border: checked.has(f.path)
+            cursor: selectable ? 'pointer' : 'not-allowed',
+            border: selectable && checked.has(f.path)
               ? '1px solid var(--accent-blue)'
               : '1px solid var(--border-strong)',
-            background: checked.has(f.path)
+            background: selectable && checked.has(f.path)
               ? 'var(--accent-blue-soft)'
               : 'var(--surface-input)',
             color: 'var(--accent-blue)',
           }}
         >
-          {checked.has(f.path) && <Check size={11} strokeWidth={2.6} aria-hidden />}
+          {selectable && checked.has(f.path) && <Check size={11} strokeWidth={2.6} aria-hidden />}
         </button>
         <button
           type="button"
           className="ghost-btn"
           aria-expanded={openFile === f.path}
-          onClick={() => void openFileDiff(f.path)}
+          onClick={() => void openFileDiff(f.path, selectable ? commitMode : 'working')}
           style={{
             flex: 1,
             minWidth: 0,
@@ -817,7 +904,7 @@ export function UncommittedDrawer({
           }}
         >
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {openFile === f.path ? '▾' : '▸'} {f.path}
+            {openFile === f.path ? '▾' : '▸'} {f.oldPath ? `${f.oldPath} → ${f.path}` : f.path}
           </span>
         </button>
         <span
@@ -831,10 +918,38 @@ export function UncommittedDrawer({
         </span>
       </div>
       {openFile === f.path && (
-        <div style={{ borderTop: '1px solid var(--hairline)' }}>
+        <div className="git-diff-expand" style={{ borderTop: '1px solid var(--hairline)' }}>
+          {fileDiff && !fileDiff.error && (
+            <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', padding: '4px 10px 0' }}>
+              {fileDiff.stagedOnly ? '预览范围：仅已暂存内容（与按索引提交完全一致）' : '预览范围：工作区全部改动（相对 HEAD）'}
+            </div>
+          )}
           {diffLoading ? (
             <div style={{ padding: '8px 12px', fontSize: 11.5, color: 'var(--text-muted)' }} className="mono">
               正在读差异…
+            </div>
+          ) : fileDiff?.error ? (
+            <div
+              role="alert"
+              style={{
+                padding: '8px 12px',
+                fontSize: 11.5,
+                color: 'var(--accent-red)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <span>读取差异失败：{fileDiff.error}</span>
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ fontSize: 11, padding: '2px 8px', flexShrink: 0 }}
+                onClick={() => void openFileDiff(f.path, selectable ? commitMode : 'working')}
+              >
+                重试
+              </button>
             </div>
           ) : (
             <GitDiffViewer patch={fileDiff?.patch ?? ''} hideFileHeader embedded maxHeight={340} />
@@ -850,32 +965,108 @@ export function UncommittedDrawer({
   );
 
   return (
-    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge="未提交" badgeTone="amber" subtitle={targetSubtitle} onClose={onClose} width={640}>
+    <GitModal title={initialAction === 'discard' ? '丢弃未提交改动' : '未提交改动'} badge={writeBlockedByLock ? '只读查看' : '未提交'} badgeTone="amber" subtitle={targetSubtitle} onClose={onClose} width={640}>
+      {writeBlockedByOp && (
+        <Card>
+          <div style={{ fontSize: 12.5, color: 'var(--accent-red)', lineHeight: 1.5 }}>
+            当前仓库正在进行 <strong>{inProgressOp}</strong> 流程，已阻止普通部分提交。请先使用专用的冲突/合并解决流程完成或取消后再提交。
+          </div>
+        </Card>
+      )}
+      {staleHint && (
+        <Card>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+            <div style={{ fontSize: 12, color: 'var(--accent-amber)', lineHeight: 1.45 }}>
+              {staleHint}
+            </div>
+            <button
+              type="button"
+              className="primary-btn"
+              style={{ fontSize: 11.5, padding: '4px 10px', flexShrink: 0 }}
+              onClick={() => {
+                setChecked(new Set());
+                setOpenFile(null);
+                setFileDiff(null);
+                void reloadStatus();
+              }}
+            >
+              刷新重选
+            </button>
+          </div>
+        </Card>
+      )}
+      {writeBlockedByLock && lockedByOtherRepo && (
+        <Card>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ fontSize: 12.5, color: 'var(--accent-amber)', lineHeight: 1.5 }}>
+              当前已锁定仓库 <strong>{lockedByOtherRepo.name}</strong>，不能对 <strong>{repoName ?? repo}</strong> 执行提交、丢弃、搁置或同步。请先退出选择，或显式切换到此仓库。
+            </div>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {onUnlockOther && (
+                <button type="button" className="ghost-btn" style={{ fontSize: 11.5 }} onClick={onUnlockOther}>
+                  退出当前锁定
+                </button>
+              )}
+              {onSwitchLockToThis && (
+                <button type="button" className="primary-btn" style={{ fontSize: 11.5 }} onClick={onSwitchLockToThis}>
+                  切换到「{repoName ?? repo}」
+                </button>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
       {!actor && <NoIdentityNotice pending={identityPending} />}
       {loading && <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>正在读工作区…</div>}
       {error && <div style={{ fontSize: 12.5, color: 'var(--accent-red)' }}>{error}</div>}
       {status && !loading && (
         <>
           <div>
+            {fileGroups.staged.length > 0 && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`segmented-btn ${commitMode === 'working' ? 'active' : ''}`}
+                  aria-pressed={commitMode === 'working'}
+                  onClick={() => switchCommitMode('working')}
+                >
+                  按工作区文件提交
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn ${commitMode === 'staged' ? 'active' : ''}`}
+                  aria-pressed={commitMode === 'staged'}
+                  onClick={() => switchCommitMode('staged')}
+                >
+                  仅提交已暂存内容（按索引）
+                </button>
+              </div>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
               <div
                 style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
-                title="仅提交已勾选的路径，未勾选的文件（含其他已暂存文件）不会被带入本次提交"
+                title={
+                  commitMode === 'staged'
+                    ? '按索引仅提交已暂存内容，同一文件的后续工作区修改会保留在工作区，未勾选文件的原暂存不受影响'
+                    : '仅提交已勾选路径的当前工作区内容，未勾选文件不会被带入本次提交'
+                }
               >
-                已选 {checked.size} / {allFiles.length}（仅提交勾选文件，不误带其他改动）
+                {commitMode === 'staged'
+                  ? `已选 ${checked.size} / ${fileGroups.staged.length}（按索引仅提交已暂存内容，工作区后续修改保留）`
+                  : `已选 ${checked.size} / ${allFiles.length}（按工作区内容提交勾选文件，不误带其他文件）`}
               </div>
               <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
-                {fileGroups.staged.length > 0 && (
+                {fileGroups.staged.length > 0 && commitMode !== 'staged' && (
                   <button
                     type="button"
                     className="ghost-btn"
                     style={{ fontSize: 11, padding: '2px 8px' }}
-                    onClick={() => setChecked(new Set(fileGroups.staged.map((f) => f.path)))}
+                    onClick={() => switchCommitMode('staged')}
                   >
-                    只选已暂存 ({fileGroups.staged.length})
+                    仅提交已暂存 ({fileGroups.staged.length})
                   </button>
                 )}
-                {allFiles.length > 1 && (
+                {commitMode === 'working' && allFiles.length > 1 && (
                   <button
                     type="button"
                     className="ghost-btn"
@@ -897,19 +1088,23 @@ export function UncommittedDrawer({
               {fileGroups.staged.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <SectionLabel>已暂存 ({fileGroups.staged.length})</SectionLabel>
-                  {fileGroups.staged.map(renderFileCard)}
+                  {fileGroups.staged.map((f) => renderFileCard(f, true))}
                 </div>
               )}
               {fileGroups.unstaged.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <SectionLabel>未暂存 ({fileGroups.unstaged.length})</SectionLabel>
-                  {fileGroups.unstaged.map(renderFileCard)}
+                  <SectionLabel>
+                    未暂存 ({fileGroups.unstaged.length}){commitMode === 'staged' ? ' · 当前为仅提交已暂存模式，不可勾选' : ''}
+                  </SectionLabel>
+                  {fileGroups.unstaged.map((f) => renderFileCard(f, commitMode === 'working'))}
                 </div>
               )}
               {fileGroups.untracked.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <SectionLabel>未跟踪 ({fileGroups.untracked.length})</SectionLabel>
-                  {fileGroups.untracked.map(renderFileCard)}
+                  <SectionLabel>
+                    未跟踪 ({fileGroups.untracked.length}){commitMode === 'staged' ? ' · 当前为仅提交已暂存模式，不可勾选' : ''}
+                  </SectionLabel>
+                  {fileGroups.untracked.map((f) => renderFileCard(f, commitMode === 'working'))}
                 </div>
               )}
             </div>
@@ -983,7 +1178,7 @@ export function UncommittedDrawer({
             <button
               type="button"
               className="ghost-btn"
-              disabled={busy || allFiles.length === 0}
+              disabled={writeBlockedByLock || busy || allFiles.length === 0}
               aria-busy={stashing}
               onClick={() => void runStash()}
               title="将当前未提交改动临时收起，节点原位变灰，可随时恢复"
@@ -993,10 +1188,14 @@ export function UncommittedDrawer({
             <button
               type="button"
               className="ghost-btn"
-              disabled={busy || checked.size === 0}
+              disabled={writeBlockedByLock || busy || checked.size === 0 || commitMode === 'staged'}
               onClick={() => setConfirmDiscard(true)}
-              title="丢弃已勾选文件的未提交改动，已提交历史不受影响"
-              style={checked.size > 0 ? { color: 'var(--accent-red)', borderColor: 'var(--accent-red)' } : undefined}
+              title={
+                commitMode === 'staged'
+                  ? '丢弃改动会还原整个工作区文件，请切回「按工作区文件提交」模式操作'
+                  : '丢弃已勾选文件的未提交改动，已提交历史不受影响'
+              }
+              style={!writeBlockedByLock && checked.size > 0 && commitMode === 'working' ? { color: 'var(--accent-red)', borderColor: 'var(--accent-red)' } : undefined}
             >
               丢弃{checked.size > 0 ? ` (${checked.size})` : ''}
             </button>
@@ -1004,8 +1203,14 @@ export function UncommittedDrawer({
               <button
                 type="button"
                 className="ghost-btn"
-                disabled={busy || !pushEnabled}
-                title={pushEnabled ? '打开同步 / 推送面板' : (pushDisabledReason ?? '当前无法同步')}
+                disabled={writeBlockedByLock || busy || !pushEnabled}
+                title={
+                  writeBlockedByLock
+                    ? `当前已锁定其他仓库，不能同步 ${repoName ?? repo}`
+                    : pushEnabled
+                      ? '打开同步 / 推送面板'
+                      : (pushDisabledReason ?? '当前无法同步')
+                }
                 onClick={() => {
                   onClose();
                   onOpenSync();
@@ -1020,10 +1225,18 @@ export function UncommittedDrawer({
               disabled={!canSubmit}
               aria-busy={submitting}
               onClick={() => void submit()}
-              title={`仅向 ${repoName ?? repo}（${status.branch || '当前分支'}）提交已勾选的 ${checked.size} 个文件，不自动推送`}
+              title={
+                commitMode === 'staged'
+                  ? `按索引仅向 ${repoName ?? repo}（${status.branch || '当前分支'}）提交已暂存内容（${checked.size} 个文件），工作区后续修改保留`
+                  : `向 ${repoName ?? repo}（${status.branch || '当前分支'}）提交已勾选的 ${checked.size} 个文件，不自动推送`
+              }
               style={{ flex: 1 }}
             >
-              {submitting ? '提交中…' : `提交到 ${status.branch || '当前分支'}${checked.size > 0 ? ` (${checked.size})` : ''}`}
+              {submitting
+                ? '提交中…'
+                : commitMode === 'staged'
+                  ? `提交已暂存到 ${status.branch || '当前分支'}${checked.size > 0 ? ` (${checked.size})` : ''}`
+                  : `提交到 ${status.branch || '当前分支'}${checked.size > 0 ? ` (${checked.size})` : ''}`}
             </button>
           </div>
         </>

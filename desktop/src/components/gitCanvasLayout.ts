@@ -24,11 +24,11 @@ import {
 
 // ── 几何常量 ───────────────────────────────────────────────────────────────
 
-/** 默认仓库列中相邻块的纵向间距 */
-export const REPO_GAP = 80;
+/** 默认仓库列中相邻块的纵向间距（收紧单分支仓库之间的大片空白） */
+export const REPO_GAP = 28;
 /** 第一个仓库块的左上角 */
 export const CANVAS_PAD_X = 80;
-export const CANVAS_PAD_Y = 140;
+export const CANVAS_PAD_Y = 88;
 /** 仓库块内部：提交列起点与步长（左旧右新，x 随列号递增） */
 export const COL_START_X = 44;
 export const COL_STEP_X = 88;
@@ -42,7 +42,7 @@ export const DRAG_BRANCH_THRESHOLD = 28;
 /** 仓库块内边距 */
 export const BLOCK_PAD = 16;
 /** 块头高度 */
-export const BLOCK_HEADER_H = 58;
+export const BLOCK_HEADER_H = 38;
 /**
  * 每块最多画多少笔提交。
  *
@@ -456,7 +456,8 @@ export function layoutRepoBlock(input: {
   if (input.dirty || stashCount > 0) maxX += laneLayout.spacing;
 
   const width = maxX + laneLayout.spacing + BLOCK_PAD;
-  const graphHeight = maxY + 44;
+  const isSingleRow = maxY <= LANE_START_Y;
+  const graphHeight = maxY + (isSingleRow ? 30 : 40);
   const height = BLOCK_HEADER_H + graphHeight + BLOCK_PAD;
 
   const baseX = input.index === 0 ? CANVAS_PAD_X : input.previousRight + REPO_GAP;
@@ -573,6 +574,54 @@ export function commitHitLimits(
 
 export function commitHitRadius(nearest: number, zoom: number): number {
   return Math.max(0, Math.min(nearest / 2 - 0.75, Math.max(NODE_R + 2, 11 / zoom)));
+}
+
+/** Reserve screen space for the few visible captions, highest priority first. */
+export function commitCaptions(
+  commits: CanvasCommit[], positions: ReadonlyMap<string, { x: number; y: number }>,
+  zoom: number, current: string | undefined, selected: string | null | undefined,
+  hovered: string | null | undefined, pending: boolean,
+  branchWidths: ReadonlyMap<string, number> = new Map(),
+) {
+  const labels = new Map<string, { subject: string; meta: string; end: boolean; offset: number }>();
+  const occupied: Array<{ left: number; right: number; y: number }> = [];
+  const recent = commits.slice(0, 3);
+  const candidates = new Set([hovered, selected, current, ...recent.map(c => c.sha)]);
+  for (const sha of candidates) {
+    if (!sha) continue;
+    const point = positions.get(sha);
+    if (!point) continue;
+    const c = recent.find(item => item.sha === sha) ?? commits.find(item => item.sha === sha);
+    if (!c) continue;
+    let end = sha === current && pending;
+    const important = sha === current || sha === selected || sha === hovered;
+    const chars = Array.from(c.subject.trim() || c.short);
+    const limit = important ? 20 : 11;
+    const subject = chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : chars.join('');
+    const meta = important && zoom >= 1.05
+      ? [Array.from(c.author).slice(0, 12).join(''), c.date?.slice(5, 16).replace('T', ' ')].filter(Boolean).join(' · ')
+      : '';
+    const width = Math.max(Array.from(subject).length * 13, meta.length * 9);
+    const y = point.y * zoom;
+    const x = point.x * zoom;
+    let right = x + (end ? -5 : width / 2);
+    // Leave room for the branch chip above the next row (including its tag).
+    for (const [tip, chipWidth] of branchWidths) {
+      const below = positions.get(tip);
+      if (!below || below.y <= point.y || (below.y - point.y) * zoom > (meta ? 95 : 80)) continue;
+      const edge = below.x * zoom - chipWidth / 2 - 8;
+      if (edge < right && edge + chipWidth + 16 > right - width) {
+        right = Math.min(x - 5, edge);
+        end = true;
+      }
+    }
+    if (right < x - 110) continue;
+    const left = right - width;
+    if (occupied.some(r => Math.abs(y - r.y) < 38 && left < r.right + 12 && right > r.left - 12)) continue;
+    occupied.push({ left, right, y });
+    labels.set(sha, { subject, meta, end, offset: end ? right - x : 0 });
+  }
+  return labels;
 }
 
 /** Route between rows near the child, leaving the parent lane readable. */

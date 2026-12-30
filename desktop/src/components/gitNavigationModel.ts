@@ -376,3 +376,27 @@ export function resolveCanvasLod(zoom: number): GitCanvasLod {
   if (zoom < 0.95) return 'normal';
   return 'detail';
 }
+
+/**
+ * 锁库写权限守卫：
+ * - 未锁定时允许（沿用页面自身规则）；
+ * - 锁定 A 后对 B 发起任何写操作（提交、丢弃、搁置、同步、切分支、合并、回退等）一律拦截并给出明确提示。
+ */
+export function checkRepoWriteAccess(
+  targetRepo: string,
+  lockedRepo: string | null,
+  resolveName?: (repoPath: string) => string,
+): { allowed: true } | { allowed: false; lockedPath: string; lockedName: string; targetName: string; message: string } {
+  if (!lockedRepo || lockedRepo === targetRepo) {
+    return { allowed: true };
+  }
+  const lockedName = resolveName ? resolveName(lockedRepo) : lockedRepo;
+  const targetName = resolveName ? resolveName(targetRepo) : targetRepo;
+  return {
+    allowed: false,
+    lockedPath: lockedRepo,
+    lockedName,
+    targetName,
+    message: `当前已锁定「${lockedName}」，不能对「${targetName}」执行写操作；请先退出选择或显式切换到「${targetName}」`,
+  };
+}

@@ -3850,10 +3850,11 @@ export async function fetchGitDiff(
   repo: string,
   path: string,
   maxBytes = 256 * 1024,
+  stagedOnly = false,
 ): Promise<{ ok: boolean; diff?: GitDiff; code?: GitErrorCode; error?: string }> {
   const res = await requestBackend<GitDiff & { ok?: boolean }>(
     'git',
-    `/api/diff?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}&maxBytes=${maxBytes}`,
+    `/api/diff?repo=${encodeURIComponent(repo)}&path=${encodeURIComponent(path)}&maxBytes=${maxBytes}${stagedOnly ? '&stagedOnly=1' : ''}`,
     { timeoutMs: 20000 },
   );
   if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };
@@ -3864,16 +3865,38 @@ export async function fetchGitDiff(
  * 提交勾选的文件。⚠️ `paths` 必填且不默认全选 —— 空数组后端会拒。
  * 提交不自动推送。
  */
+export interface GitStagedCommitSnapshot {
+  branch: string;
+  head: string;
+  entries: Array<{
+    path: string;
+    status: string;
+    oldPath: string | null;
+    mode: string;
+    blob: string;
+  }>;
+}
+
 export async function commitGit(
   repo: string,
   paths: string[],
   message: string,
   agentId: string,
   agentName: string,
+  stagedOnly = false,
+  snapshot?: GitStagedCommitSnapshot,
 ): Promise<{ ok: boolean; result?: GitCommitResult; code?: GitErrorCode; error?: string }> {
   const res = await requestBackend<GitCommitResult & { ok?: boolean }>('git', '/api/commit', {
     method: 'POST',
-    body: { repo, paths, message, agentId, agentName },
+    body: {
+      repo,
+      paths,
+      message,
+      agentId,
+      agentName,
+      ...(stagedOnly ? { stagedOnly: true } : {}),
+      ...(stagedOnly && snapshot ? { snapshot } : {}),
+    },
     timeoutMs: 30000,
   });
   if (!res.ok || res.data?.ok === false) return { ok: false, ...gitError(res) };

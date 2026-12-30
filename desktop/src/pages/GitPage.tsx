@@ -25,6 +25,7 @@ import { useGitWorkspaceData } from '../hooks/useGitWorkspaceData';
 import { GitRepoNav } from '../components/GitRepoNav';
 import {
   buildRepoNavItems,
+  checkRepoWriteAccess,
   pickInitialFocusRepo,
   searchAcrossRepos,
 } from '../components/gitNavigationModel';
@@ -618,7 +619,39 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
     [repoData],
   );
 
+  const repoNameOf = useCallback(
+    (repoPath: string) => repos.find((r) => r.path === repoPath)?.name ?? repoPath,
+    [repos],
+  );
+
+  const guardWrite = useCallback(
+    (targetRepo: string): boolean => {
+      const check = checkRepoWriteAccess(targetRepo, lockedRepo, repoNameOf);
+      if (!check.allowed) {
+        onNotify(check.message);
+        return false;
+      }
+      return true;
+    },
+    [lockedRepo, onNotify, repoNameOf],
+  );
+
   const anyDrawer = detail || uncommitted || sync || rollback || (worktreeOpen && lockedRepo);
+  const anyModalOpen = Boolean(
+    anyDrawer ||
+      conflict ||
+      mergeConfirm ||
+      branchCreate ||
+      tagCreate ||
+      compare ||
+      mergeTo ||
+      mergeIntoCommit ||
+      dropTarget ||
+      searchOpen ||
+      externalRepo,
+  );
+
+  const navDockOffset = live && navOpen && !narrowWindow ? 280 : 0;
 
   return (
     <div
@@ -636,13 +669,13 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         transition: 'left 0.26s var(--spring)',
       }}
     >
-      {/* 顶部状态条 —— ⚠️ 不用玻璃卡：玻璃卡会盖住全局点阵 */}
+      {/* 顶部状态条 —— 宽屏侧栏展开时对齐在侧栏右侧，不悬在侧栏头顶 */}
       <div
         className="enter-top"
         style={{
           position: 'absolute',
           top: 0,
-          left: 0,
+          left: navDockOffset,
           right: 0,
           padding: '10px 16px',
           display: 'flex',
@@ -651,6 +684,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
           gap: 12,
           zIndex: 'var(--z-page-sticky)',
           background: 'transparent',
+          transition: 'left 0.28s var(--spring)',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
@@ -911,14 +945,6 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             rememberActiveRepo(repoPath);
             issueCamera('locate-commit', repoPath, sha);
           }}
-          onLocateAll={() => issueCamera('fit-all')}
-          onLocateCurrent={() => {
-            const target = lockedRepo ?? activeRepo ?? pickInitialFocusRepo(navItems, activeRepo);
-            if (target) {
-              rememberActiveRepo(target);
-              issueCamera('locate-tip', target);
-            }
-          }}
           onOpenUncommitted={(path) => {
             rememberActiveRepo(path);
             setDetail(null);
@@ -928,26 +954,46 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         />
       )}
 
-      {/* 画布 */}
-      <div style={{ position: 'absolute', inset: 0, paddingTop: 56 }}>
-        <div inert={!live} style={{ position: 'absolute', inset: 0 }}>
+      {/* 画布：宽屏侧栏展开时位于侧栏右侧独立区域，画布线不从侧栏下方穿透 */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: navDockOffset,
+          paddingTop: 56,
+          overflow: 'hidden',
+          transition: 'left 0.28s var(--spring)',
+        }}
+      >
+        <div inert={!live || anyModalOpen} style={{ position: 'absolute', inset: 0 }}>
           <GitCanvas
             blocks={blocks}
             hasDockedDetail={detail?.compact === true}
-            navLeftInset={live && navOpen && !narrowWindow ? 284 : 0}
+            navLeftInset={0}
             cameraCommand={cameraCommand}
-            suppressQuickBar={Boolean(
-              anyDrawer || conflict || mergeConfirm || branchCreate || tagCreate || compare || mergeTo || mergeIntoCommit || dropTarget,
-            )}
+            suppressQuickBar={anyModalOpen}
+            activeRepo={activeRepo}
             onActiveRepoChange={rememberActiveRepo}
-            onCreateBranchFromCommit={(repo, sha) => setBranchCreate({ repo, fromSha: sha })}
+            onCreateBranchFromCommit={(repo, sha) => {
+              if (!guardWrite(repo)) return;
+              setBranchCreate({ repo, fromSha: sha });
+            }}
             attributionFor={attributionFor}
             selectedCommit={selected}
             onSelect={(repo, sha) => setSelected({ repo, sha })}
             onOpenCommit={(repo, sha, compact = false) => setDetail({ repo, sha, compact })}
-            onOpenUncommitted={(repo, action) => { setDetail(null); setUncommitted({ repo, action }); }}
-            onDragEnd={handleDragEnd}
+            onOpenUncommitted={(repo, action) => {
+              setDetail(null);
+              setUncommitted({ repo, action });
+            }}
+            onDragEnd={(drag) => {
+              if (drag && !guardWrite(drag.fromRepo)) return;
+              handleDragEnd(drag);
+            }}
             onCheckoutBranch={(repo, name) => {
+              if (!guardWrite(repo)) return;
               void (async () => {
                 const res = await tryCheckout(repo, name, actorOf(repo));
                 onNotify(res.message);
@@ -998,6 +1044,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             // ⚠️ 必须把用户右键选的那条分支带出去：原来只带 repo，
             //    同步面板就退回「当前分支」，推的和选的对不上（R3 复审第 1 项）
             onPushBranch={(repo, branch) => {
+              if (!guardWrite(repo)) return;
               setSyncBranch(branch);
               setSync(repo);
             }}
@@ -1028,10 +1075,18 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               setCompare({ repo, aSha: first.sha, bSha: sha });
             }}
             // 右键「合并到…」：走同一条真链路（落到分支末端/历史提交由后端落定）
-            onMergeTo={(repo, branch) => setMergeTo({ repo, source: branch })}
+            onMergeTo={(repo, branch) => {
+              if (!guardWrite(repo)) return;
+              setMergeTo({ repo, source: branch });
+            }}
             onCreateTag={lockedRepo && repoData.get(lockedRepo)?.graph?.canCreateTag
-              ? (repo, sha) => setTagCreate({ repo, sha }) : undefined}
+              ? (repo, sha) => {
+                  if (!guardWrite(repo)) return;
+                  setTagCreate({ repo, sha });
+                }
+              : undefined}
             onStashPush={(repo) => {
+              if (!guardWrite(repo)) return;
               if (stashBusyRef.current) return;
               stashBusyRef.current = true;
               void (async () => {
@@ -1049,6 +1104,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               })();
             }}
             onStashPop={(repo, stashRef) => {
+              if (!guardWrite(repo)) return;
               if (stashBusyRef.current) return;
               stashBusyRef.current = true;
               void (async () => {
@@ -1066,6 +1122,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               })();
             }}
             onRollbackCommit={(repo, sha) => {
+              if (!guardWrite(repo)) return;
               const branch = repoData.get(repo)?.status?.branch ?? '';
               setDetail(null);
               setRollback({ repo, sha, branch });
@@ -1189,12 +1246,26 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             {uncommitted && (
               <UncommittedDrawer
                 repo={uncommitted.repo}
-                repoName={repos.find((r) => r.path === uncommitted.repo)?.name ?? uncommitted.repo}
+                repoName={repoNameOf(uncommitted.repo)}
                 initialAction={uncommitted.action}
                 actor={actorOf(uncommitted.repo)}
+                lockedByOtherRepo={
+                  lockedRepo && lockedRepo !== uncommitted.repo
+                    ? { path: lockedRepo, name: repoNameOf(lockedRepo) }
+                    : null
+                }
+                onUnlockOther={() => {
+                  setLockedRepo(null);
+                  setWorktreeOpen(false);
+                }}
+                onSwitchLockToThis={() => {
+                  setWorktreeOpen(false);
+                  setLockedRepo(uncommitted.repo);
+                }}
                 pushEnabled={pushEnabled}
                 pushDisabledReason={pushDisabledReason}
                 onOpenSync={() => {
+                  if (!guardWrite(uncommitted.repo)) return;
                   setSyncBranch(null);
                   setSync(uncommitted.repo);
                 }}

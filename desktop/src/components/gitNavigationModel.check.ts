@@ -1,11 +1,12 @@
 import {
   buildRepoNavItems,
+  checkRepoWriteAccess,
   computeRepoSnapshotFingerprint,
   pickInitialFocusRepo,
   resolveCanvasLod,
   searchAcrossRepos,
   type GitRepoSnapshot,
-} from './gitNavigationModel';
+} from './gitNavigationModel.ts';
 import type { GitRepo } from '../api/types';
 
 let passed = 0;
@@ -184,6 +185,20 @@ console.log('场景5：画布 LOD 缩放分级');
   assert(resolveCanvasLod(0.3) === 'overview', '缩远 < 0.45 走 overview');
   assert(resolveCanvasLod(0.62) === 'normal', '常规 0.45~0.95 走 normal');
   assert(resolveCanvasLod(1.0) === 'detail', '放大 >= 0.95 走 detail');
+}
+
+console.log('场景6：锁库跨库写防护（锁 A 禁写 B，给出明确提示）');
+{
+  const names = new Map([
+    ['D:\\repos\\alpha', 'alpha'],
+    ['D:\\repos\\beta', 'beta'],
+  ]);
+  const getName = (p: string) => names.get(p) ?? p;
+  assert(checkRepoWriteAccess('D:\\repos\\alpha', null, getName).allowed === true, '未锁定时允许');
+  assert(checkRepoWriteAccess('D:\\repos\\alpha', 'D:\\repos\\alpha', getName).allowed === true, '锁定本库时允许');
+  const blocked = checkRepoWriteAccess('D:\\repos\\beta', 'D:\\repos\\alpha', getName);
+  assert(blocked.allowed === false, '锁 A 时拒绝写 B');
+  assert(!blocked.allowed && blocked.message.includes('alpha') && blocked.message.includes('beta') && blocked.message.includes('退出选择'), '拒绝提示明确包含锁定库、目标库与操作指引');
 }
 
 console.log(`\n${passed} passed / ${failed} failed`);

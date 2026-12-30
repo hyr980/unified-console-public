@@ -8,6 +8,7 @@
  */
 import { CANVAS_PAD_X, CANVAS_PAD_Y, REPO_GAP, COL_START_X, LANE_START_Y, commitEdgePath, commitHitLimits, commitHitRadius, layoutCanvas, layoutRepoBlock, uncommittedNodePosition } from './gitCanvasLayout.ts';
 import { buildBranchModel } from './gitBranchModel.ts';
+import { commitCaptions } from './gitCanvasLayout.ts';
 
 let failed = 0;
 let passed = 0;
@@ -19,6 +20,20 @@ function check(name: string, cond: boolean, detail = ''): void {
     failed += 1;
     console.log(`  FAIL ${name}${detail ? ` —— ${detail}` : ''}`);
   }
+}
+
+{
+  const commits = ['a', 'b', 'c'].map(sha => ({
+    sha, short: sha, subject: '调整花园灯光和材质', author: '测试', authorEmail: '', date: '', parents: [],
+  }));
+  const pos = new Map([['a', { x: 44, y: 0 }], ['b', { x: 22, y: 0 }], ['c', { x: 0, y: 64 }]]);
+  const labels = commitCaptions(commits, pos, 0.95, 'a', null, null, true);
+  check('当前摘要给右侧工作区留位', labels.get('a')?.end === true);
+  check('相邻节点不叠字，其他轨道保留摘要', !labels.has('b') && labels.has('c'));
+  const hover = commitCaptions(commits, pos, 1.2, 'a', 'a', 'b', false);
+  check('悬停优先，放大显示作者', !hover.has('a') && hover.get('b')?.meta === '测试');
+  const adjacent = commitCaptions(commits, pos, 1, 'a', null, null, true, new Map([['c', 64]]));
+  check('上一行摘要避开下方分支标签', (adjacent.get('a')?.offset ?? 0) <= -84);
 }
 
 const SHA_A = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1';

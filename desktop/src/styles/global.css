@@ -1578,6 +1578,13 @@ button:disabled {
   cursor: pointer;
 }
 
+.git-tip-halo {
+  fill: none;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
 /* 已真实提交：实心、完全不透明 */
 .git-commit-core {
   opacity: 1;
@@ -2373,8 +2380,8 @@ button:disabled {
 .git-viewport-tools {
   position: absolute;
   right: 16px;
-  top: 58px;
-  z-index: var(--z-popover);
+  bottom: 16px;
+  z-index: var(--z-page-sticky);
   display: flex;
   gap: 4px;
   transition: right 0.24s var(--ease-smooth);
@@ -2426,7 +2433,7 @@ button:disabled {
 }
 
 .git-version-tag .git-version-tag-marker {
-  fill: var(--accent-blue);
+  fill: var(--accent-amber);
   stroke: none;
 }
 
@@ -2914,20 +2921,180 @@ button:disabled {
   }
 }
 
-/* ── Git 重构：可收起仓库导航 / 跨库搜索 / 就近操作条 / 逐库失败兜底 ── */
+/* ── Git 重构：可收起仓库导航 / 跨库搜索 / 就近操作条 / 卡片与交互动效 ── */
+@keyframes git-nav-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes git-nav-slide-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+}
+
+@keyframes git-quick-bar-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes git-diff-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes git-stat-flash {
+  0% {
+    box-shadow: 0 0 0 0 rgba(96, 165, 250, 0.45);
+    filter: brightness(1.3);
+  }
+  100% {
+    box-shadow: 0 0 0 6px rgba(96, 165, 250, 0);
+    filter: brightness(1);
+  }
+}
+
+@keyframes git-track-glow {
+  0% {
+    filter: drop-shadow(0 0 8px rgba(96, 165, 250, 0.75));
+  }
+  100% {
+    filter: drop-shadow(0 0 0 rgba(96, 165, 250, 0));
+  }
+}
+
 .git-repo-nav {
   position: absolute;
-  top: 56px;
-  left: 12px;
-  bottom: 64px;
+  top: 0;
+  left: 0;
+  bottom: 0;
   width: 268px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px;
-  border-radius: var(--radius-card);
-  z-index: var(--z-page-sticky);
+  padding: 12px 10px 10px;
+  z-index: var(--z-island, var(--z-page-sticky));
   overflow: hidden;
+  animation: git-nav-slide-in 220ms var(--spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.git-repo-nav[data-closing="true"] {
+  animation: git-nav-slide-out 180ms var(--ease-smooth, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+  pointer-events: none;
+}
+
+.git-sticky-repo-pill {
+  position: absolute;
+  z-index: var(--z-page-sticky);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  height: 24px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--bg-canvas) 93%, var(--text-primary));
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+  max-width: 280px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  transition:
+    border-color 140ms var(--ease-smooth, ease),
+    background-color 140ms var(--ease-smooth, ease),
+    transform 130ms var(--ease-smooth, ease),
+    box-shadow 180ms var(--ease-smooth, ease);
+}
+
+.git-sticky-repo-pill[data-compact="true"] {
+  height: 22px;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.git-sticky-repo-pill:hover {
+  border-color: var(--accent-blue);
+  transform: translateY(-1px);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.34);
+}
+
+.git-sticky-repo-pill:active {
+  transform: scale(0.97);
+}
+
+.git-sticky-repo-pill:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.git-sticky-repo-pill[data-active="true"] {
+  background: color-mix(in srgb, var(--bg-canvas) 86%, var(--accent-blue));
+  border-color: color-mix(in srgb, var(--accent-blue) 68%, var(--hairline));
+}
+
+.git-sticky-repo-pill[data-locked="true"] {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.25), 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.git-sticky-repo-pill[data-highlighted="true"] {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.32), 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.git-sticky-repo-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-sticky-repo-branch {
+  font-size: 10.5px;
+  color: var(--accent-blue);
+  flex-shrink: 0;
+}
+
+.git-sticky-repo-dirty {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  color: var(--accent-amber);
+  background: rgba(245, 158, 11, 0.14);
+  flex-shrink: 0;
+}
+
+.git-repo-block[data-highlighted="true"] .git-commit-edge[data-active="true"] {
+  stroke: var(--accent-blue);
+  stroke-width: 2.6;
+  animation: git-track-glow 780ms var(--ease-smooth, ease-out) 1;
+}
+
+.git-repo-block[data-highlighted="true"] .git-commit-core[data-current="true"] {
+  animation: git-track-glow 780ms var(--ease-smooth, ease-out) 1;
 }
 
 .git-repo-nav-backdrop {
@@ -2935,6 +3102,12 @@ button:disabled {
   inset: 0;
   background: rgba(0, 0, 0, 0.28);
   z-index: var(--z-panel);
+  transition: opacity 180ms ease;
+}
+
+.git-repo-nav-backdrop[data-closing="true"] {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .git-repo-nav-drawer {
@@ -2965,6 +3138,12 @@ button:disabled {
   border-radius: var(--radius-sm);
   background: var(--surface-input);
   border: 1px solid var(--border-glass);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.git-repo-nav-search:focus-within {
+  border-color: var(--accent-blue);
+  box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.16);
 }
 
 .git-repo-nav-search input {
@@ -3002,16 +3181,70 @@ button:disabled {
 }
 
 .git-repo-nav-card {
+  position: relative;
   border-radius: var(--radius-control);
   border: 1px solid var(--hairline);
   background: var(--surface-subtle);
   overflow: hidden;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition:
+    border-color 200ms var(--ease-smooth, ease),
+    background-color 200ms var(--ease-smooth, ease),
+    transform 140ms var(--ease-smooth, ease),
+    box-shadow 160ms var(--ease-smooth, ease),
+    opacity 180ms var(--ease-smooth, ease);
+}
+
+.git-repo-nav-card:hover {
+  border-color: color-mix(in srgb, var(--accent-blue) 45%, var(--border-strong));
+  background: color-mix(in srgb, var(--surface-chip, #20242c) 82%, var(--accent-blue) 8%);
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+}
+
+.git-repo-nav-card:active {
+  transform: scale(0.985);
+  transition-duration: 110ms;
 }
 
 .git-repo-nav-card[data-active="true"] {
   border-color: var(--accent-blue);
   background: var(--surface-chip-active);
+  box-shadow: 0 0 0 1px rgba(96, 165, 250, 0.18);
+}
+
+/* A shared location marker links the card and its track without moving the text. */
+:is(.git-repo-nav-card, .git-sticky-repo-pill)::before {
+  content: '';
+  position: absolute;
+  left: 1px;
+  top: 26%;
+  bottom: 26%;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent-blue);
+  opacity: 0;
+  transform: scaleY(0.2);
+  transition: opacity 150ms ease, transform 210ms var(--spring);
+  pointer-events: none;
+}
+
+:is(.git-repo-nav-card, .git-sticky-repo-pill)[data-active="true"]::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.git-repo-nav-card[data-locked="true"] {
+  border-color: var(--accent-blue);
+  box-shadow: inset 3px 0 0 var(--accent-blue), 0 0 0 1px rgba(96, 165, 250, 0.28);
+}
+
+.git-repo-nav-card[data-readonly="true"] {
+  opacity: 0.72;
+  background: color-mix(in srgb, var(--surface-subtle) 85%, transparent);
+}
+
+.git-repo-nav-card[data-readonly="true"]:hover {
+  opacity: 0.92;
 }
 
 .git-repo-nav-card[data-error="true"] {
@@ -3029,6 +3262,12 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  border-radius: calc(var(--radius-control) - 1px);
+}
+
+.git-repo-nav-card-main:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
 }
 
 .git-repo-nav-card-main:disabled {
@@ -3081,6 +3320,20 @@ button:disabled {
   border: 1px solid var(--hairline);
   background: var(--surface-chip);
   color: var(--text-secondary);
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.git-nav-chip-lock {
+  font-weight: 600;
+}
+
+.git-stat-pulse {
+  animation: git-stat-flash 540ms var(--ease-smooth, ease-out) 1;
+}
+
+.git-stat-pulse-text {
+  color: var(--text-primary) !important;
+  transition: color 240ms ease;
 }
 
 .git-nav-chip[data-tone="amber"] {
@@ -3148,12 +3401,22 @@ button:disabled {
   flex-direction: column;
   gap: 2px;
   color: var(--text-primary);
+  transition: border-color 140ms ease, background-color 140ms ease, transform 120ms ease;
 }
 
 .git-repo-search-hit:hover,
 .git-repo-search-hit[data-focused="true"] {
   border-color: var(--accent-blue);
   background: var(--surface-chip-active);
+}
+
+.git-repo-search-hit:active {
+  transform: scale(0.985);
+}
+
+.git-repo-search-hit:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 1px;
 }
 
 .git-repo-search-hit-top {
@@ -3189,6 +3452,11 @@ button:disabled {
   z-index: var(--z-page-sticky);
   white-space: nowrap;
   max-width: calc(100vw - 32px);
+  animation: git-quick-bar-in 150ms var(--ease-smooth, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.git-diff-expand {
+  animation: git-diff-reveal 190ms var(--ease-smooth, cubic-bezier(0.22, 1, 0.36, 1)) both;
 }
 
 .git-quick-bar-target {
@@ -3229,4 +3497,49 @@ button:disabled {
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
   border: 1px solid var(--hairline);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.git-repo-nav-card, .git-sticky-repo-pill)::before,
+  .git-node-uncommitted-outer,
+  .git-node-conflict-ring,
+  .git-commit-edge[data-edge-style],
+  .git-commit-core,
+  .git-repo-nav,
+  .git-repo-nav[data-closing="true"],
+  .git-repo-nav-backdrop,
+  .git-repo-nav-card,
+  .git-repo-search-hit,
+  .git-sticky-repo-pill,
+  .git-nav-chip,
+  .git-stat-pulse,
+  .git-stat-pulse-text,
+  .git-node-quick-bar,
+  .git-diff-expand,
+  .git-repo-block[data-highlighted="true"] .git-commit-edge[data-active="true"],
+  .git-repo-block[data-highlighted="true"] .git-commit-core[data-current="true"] {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+
+.animations-off :is(.git-repo-nav-card, .git-sticky-repo-pill)::before,
+.animations-off .git-node-uncommitted-outer,
+.animations-off .git-node-conflict-ring,
+.animations-off .git-commit-edge[data-edge-style],
+.animations-off .git-commit-core,
+.animations-off .git-stat-pulse-text,
+.animations-off .git-repo-nav,
+.animations-off .git-repo-nav-card,
+.animations-off .git-repo-search-hit,
+.animations-off .git-sticky-repo-pill,
+.animations-off .git-stat-pulse,
+.animations-off .git-node-quick-bar,
+.animations-off .git-diff-expand,
+.animations-off .git-repo-block[data-highlighted="true"] .git-commit-edge[data-active="true"],
+.animations-off .git-repo-block[data-highlighted="true"] .git-commit-core[data-current="true"] {
+  animation: none !important;
+  transition: none !important;
+  transform: none !important;
 }

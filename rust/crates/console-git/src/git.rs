@@ -473,10 +473,73 @@ pub(crate) fn parse_branch_line(text: &str) -> (String, Option<String>, i64, i64
     (branch, upstream, ahead, behind)
 }
 
-/// 工作区状态（`git status --porcelain=v1`）。
+/// 解析 `git status --porcelain=v1 --branch -uall -z` 的 NUL 分隔输出。
 ///
-/// ⚠️ 用 `--porcelain` 而不是默认输出：默认输出会随 `core.quotepath`、语言设置变，
-/// porcelain 是稳定的机器可读格式。
+/// 使用 `-z` 可靠处理含空格、中文、特殊字符的路径，并准确解析 `R`（重命名）与 `C`（复制）：
+/// 在 `-z` 格式中，重命名/复制条目为 `XY new_path\0old_path\0`（新路径在前，原路径在后）。
+pub(crate) fn parse_porcelain_z(
+    raw: &str,
+) -> (
+    String,
+    Option<String>,
+    i64,
+    i64,
+    Vec<(char, String, Option<String>)>,
+    Vec<(char, String, Option<String>)>,
+    Vec<(String, Option<String>)>,
+) {
+    let mut branch = String::new();
+    let mut upstream: Option<String> = None;
+    let mut ahead: i64 = 0;
+    let mut behind: i64 = 0;
+    let mut staged: Vec<(char, String, Option<String>)> = Vec::new();
+    let mut unstaged: Vec<(char, String, Option<String>)> = Vec::new();
+    let mut untracked: Vec<(String, Option<String>)> = Vec::new();
+
+    let mut iter = raw.split('\0');
+    while let Some(rec) = iter.next() {
+        if rec.is_empty() {
+            continue;
+        }
+        if let Some(rest) = rec.strip_prefix("## ") {
+            let (b, up, a, bh) = parse_branch_line(rest);
+            branch = b;
+            upstream = up;
+            ahead = a;
+            behind = bh;
+            continue;
+        }
+        if rec.len() < 3 {
+            continue;
+        }
+        let bytes = rec.as_bytes();
+        let x = bytes[0] as char;
+        let y = bytes[1] as char;
+        let new_path = rec[3..].replace('\\', "/");
+        let old_path = if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            iter.next().map(|s| s.replace('\\', "/"))
+        } else {
+            None
+        };
+        if x == '?' && y == '?' {
+            untracked.push((new_path, old_path));
+            continue;
+        }
+        if x != ' ' && x != '?' {
+            staged.push((x, new_path.clone(), old_path.clone()));
+        }
+        if y != ' ' && y != '?' {
+            unstaged.push((y, new_path, old_path));
+        }
+    }
+
+    (branch, upstream, ahead, behind, staged, unstaged, untracked)
+}
+
+/// 工作区状态（`git status --porcelain=v1 --branch -uall -z`）。
+///
+/// ⚠️ 用 `--porcelain=v1 -z` 而不是默认输出：支持含空格、中文路径与重命名/复制，
+/// 同时附带 `head`、`inProgress` 与暂存条目的 `mode`/`blob` 供提交前快照校验。
 pub fn status(repo: &Path) -> Result<Value, String> {
     let raw = git(
         repo,
@@ -485,56 +548,98 @@ pub fn status(repo: &Path) -> Result<Value, String> {
             "--porcelain=v1".to_string(),
             "--branch".to_string(),
             "-uall".to_string(),
+            "-z".to_string(),
         ],
     )?;
 
-    let mut branch = String::new();
-    let mut upstream: Option<String> = None;
-    let mut ahead: i64 = 0;
-    let mut behind: i64 = 0;
-    let mut staged: Vec<Value> = Vec::new();
-    let mut unstaged: Vec<Value> = Vec::new();
-    let mut untracked: Vec<Value> = Vec::new();
+    let (branch, upstream, ahead, behind, staged_raw, unstaged_raw, untracked_raw) =
+        parse_porcelain_z(&raw);
 
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
-            let (b, up, a, bh) = parse_branch_line(rest);
-            branch = b;
-            upstream = up;
-            ahead = a;
-            behind = bh;
-            continue;
-        }
-        if line.len() < 3 {
-            continue;
-        }
-        let bytes = line.as_bytes();
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let path = line[3..].to_string();
-        // 改名/复制的条目是 "old -> new"，两个都要留
-        let (old_path, new_path) = match path.split_once(" -> ") {
-            Some((o, n)) => (Some(o.to_string()), n.to_string()),
-            None => (None, path.clone()),
-        };
-        let entry = json!({ "path": new_path, "oldPath": old_path });
-        if x == '?' && y == '?' {
-            untracked.push(entry);
-            continue;
-        }
-        if x != ' ' && x != '?' {
-            staged.push(json!({ "status": x.to_string(), "path": entry["path"], "oldPath": entry["oldPath"] }));
-        }
-        if y != ' ' && y != '?' {
-            unstaged.push(json!({ "status": y.to_string(), "path": entry["path"], "oldPath": entry["oldPath"] }));
+    let head = git(
+        repo,
+        &[
+            "rev-parse".to_string(),
+            "--verify".to_string(),
+            "--quiet".to_string(),
+            "HEAD^{commit}".to_string(),
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .unwrap_or_default();
+
+    // 从同一份索引读取 stage=0 条目的 (mode, blob) 供暂存快照校验
+    let mut index_meta: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut has_unmerged = false;
+    if let Ok(ls_raw) = git(
+        repo,
+        &[
+            "ls-files".to_string(),
+            "--stage".to_string(),
+            "-z".to_string(),
+        ],
+    ) {
+        for rec in ls_raw.split('\0') {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some((meta, path_part)) = rec.split_once('\t') else {
+                continue;
+            };
+            let parts: Vec<&str> = meta.split_whitespace().collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            if parts[2] != "0" {
+                has_unmerged = true;
+                continue;
+            }
+            index_meta.insert(
+                path_part.replace('\\', "/"),
+                (parts[0].to_string(), parts[1].to_string()),
+            );
         }
     }
+
+    let staged: Vec<Value> = staged_raw
+        .into_iter()
+        .map(|(st, path, old_path)| {
+            let (mode, blob) = if st == 'D' {
+                (String::new(), String::new())
+            } else {
+                index_meta.get(&path).cloned().unwrap_or_default()
+            };
+            json!({
+                "status": st.to_string(),
+                "path": path,
+                "oldPath": old_path,
+                "mode": mode,
+                "blob": blob,
+            })
+        })
+        .collect();
+    let unstaged: Vec<Value> = unstaged_raw
+        .into_iter()
+        .map(|(st, path, old_path)| {
+            json!({ "status": st.to_string(), "path": path, "oldPath": old_path })
+        })
+        .collect();
+    let untracked: Vec<Value> = untracked_raw
+        .into_iter()
+        .map(|(path, old_path)| json!({ "path": path, "oldPath": old_path }))
+        .collect();
+
+    let in_progress = crate::ops::in_progress_operation(repo)
+        .or(if has_unmerged { Some("conflict") } else { None })
+        .unwrap_or("");
 
     let stashes = list_stashes(repo);
     let stash_count = stashes.len();
 
     Ok(json!({
         "branch": branch,
+        "head": head,
         "upstream": upstream,
         "ahead": ahead,
         "behind": behind,
@@ -542,6 +647,7 @@ pub fn status(repo: &Path) -> Result<Value, String> {
         "unstaged": unstaged,
         "untracked": untracked,
         "dirty": !staged.is_empty() || !unstaged.is_empty() || !untracked.is_empty(),
+        "inProgress": in_progress,
         "stashes": stashes,
         "stashCount": stash_count,
     }))

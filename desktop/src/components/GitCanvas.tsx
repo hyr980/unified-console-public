@@ -25,6 +25,7 @@ import {
   LANE_START_Y,
   NODE_R,
   branchStateSuffix,
+  commitCaptions,
   commitEdgePath,
   formatFullTime,
   nodeStateLabel,
@@ -200,6 +201,7 @@ interface GitCanvasProps {
   /** 从选中节点快捷建分支 */
   onCreateBranchFromCommit?: (repo: string, sha: string) => void;
   /** 用户定位/点选某个仓库时通知外层记录“上次查看” */
+  activeRepo?: string | null;
   onActiveRepoChange?: (repo: string) => void;
 }
 
@@ -271,6 +273,7 @@ export function GitCanvas({
   cameraCommand = null,
   suppressQuickBar = false,
   onCreateBranchFromCommit,
+  activeRepo,
   onActiveRepoChange,
 }: GitCanvasProps) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -312,6 +315,20 @@ export function GitCanvas({
   // ── 聚焦 / 锁定（定案第 1 节）──────────────────────────────────────────
   /** 聚焦的仓库：镜头居中 + 缩放到刚好看全，其他仓库变灰。null = 没聚焦。 */
   const [focusRepo, setFocusRepo] = useState<string | null>(null);
+  /** 点卡片定位时对应轨道短暂高亮 */
+  const [highlightedRepo, setHighlightedRepo] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const pulseRepoTrack = useCallback((path: string) => {
+    setHighlightedRepo(path);
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedRepo((cur) => (cur === path ? null : cur));
+      highlightTimerRef.current = null;
+    }, 850);
+  }, []);
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) window.clearTimeout(highlightTimerRef.current);
+  }, []);
   /** 空白处右键菜单在窗口中的位置。 */
   const [blankMenu, setBlankMenu] = useState<{ x: number; y: number; locateOnly?: boolean } | null>(null);
   /** 可开关图例侧栏（状态记住在 localStorage） */
@@ -418,26 +435,32 @@ export function GitCanvas({
     [],
   );
 
-  /** 视口尺寸（从 DOM 量，不猜常量）。 */
+  /** 视口尺寸（从 DOM 量，扣掉展开导航、顶部栏与底部工具栏，不猜常量）。 */
   const viewportOf = useCallback((): Viewport => {
     const rect = wrapRef.current?.getBoundingClientRect();
-    if (!rect) return { left: navLeftInset, width: Math.max(320, 1200 - navLeftInset), height: 800 };
+    if (!rect) return { left: navLeftInset, top: 64, width: Math.max(320, 1200 - navLeftInset), height: 660 };
     const docked = wrapRef.current?.closest('[data-git-page]')?.querySelector('[data-git-docked]');
     const side = docked?.getBoundingClientRect();
-    const top = Math.min(72, rect.height / 4);
+    const top = Math.min(64, Math.max(48, rect.height / 8));
+    const bottom = 68;
     const left = Math.max(0, navLeftInset);
     const right = side ? Math.max(rect.left + left + 200, side.left - 12) : rect.right;
     return {
       left,
       top,
       width: Math.max(120, right - rect.left - left),
-      height: Math.max(1, rect.height - top - 44),
+      height: Math.max(120, rect.height - top - bottom),
     };
   }, [navLeftInset]);
 
   const moveCamera = useCallback((destination: { zoom: number; x: number; y: number }) => {
     cancelAnimationFrame(cameraAnimationRef.current);
-    if (document.documentElement.classList.contains('animations-off')) {
+    const reduced =
+      document.documentElement.classList.contains('animations-off') ||
+      (typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    if (reduced) {
       setView(destination);
       return;
     }
@@ -481,21 +504,24 @@ export function GitCanvas({
   );
 
   const locateCurrentCommit = useCallback(
-    (path: string, targetZoom?: number) => {
+    (path: string, targetZoom?: number, highlight = false) => {
       const b = blocksRef.current.find((x) => x.path === path);
       if (!b) return;
       onActiveRepoChange?.(path);
+      if (highlight) pulseRepoTrack(path);
       const cur = b.branches.find((x) => !x.remote && x.name === b.branch);
       const tip = cur ? b.pos.get(cur.head) : undefined;
       const rect = blockRect(path);
       if (!rect) return;
       const origin = graphOrigin(path);
       const useZoom = targetZoom ?? viewRef.current.zoom;
+      const vp = viewportOf();
       if (!tip || !origin) {
-        moveCamera(centerOn({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, useZoom, viewportOf()));
+        moveCamera(centerOn({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, useZoom, vp));
         return;
       }
-      // 若该仓库有未提交改动，首屏聚焦时取分支末端与未提交入口中点，两者一并落入视野
+      // 若该仓库有未提交改动，首屏聚焦时取分支末端与未提交入口中点，两者一并落入视野；
+      // 同时限制纵向不要把第一行推到顶部栏下或把最后一行推到底部工具栏下。
       let wx = origin.x + tip.x;
       let wy = origin.y + tip.y;
       if (targetZoom !== undefined && b.dirty) {
@@ -513,9 +539,31 @@ export function GitCanvas({
           wy = origin.y + (tip.y + pend.y) / 2;
         }
       }
-      moveCamera(centerOn({ x: wx, y: wy }, useZoom, viewportOf()));
+      const nextView = centerOn({ x: wx, y: wy }, useZoom, vp);
+      // 纵向布局保护：优先按可用区顶部偏上排布，避免上半屏大片空白把末行挤到底部工具栏下
+      if (blocksRef.current.length > 1) {
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const item of blocksRef.current) {
+          const o = repoLocationsRef.current[item.path] ?? item;
+          minY = Math.min(minY, o.y);
+          maxY = Math.max(maxY, o.y + item.height);
+        }
+        const totalH = (maxY - minY) * useZoom;
+        const vpTop = vp.top ?? 64;
+        if (Number.isFinite(totalH) && totalH <= vp.height) {
+          const pad = Math.max(8, Math.min(20, (vp.height - totalH) / 3));
+          nextView.y = vpTop + pad - minY * useZoom;
+        } else if (Number.isFinite(minY)) {
+          // 目标块确保落在可用区内，且不让首块下移产生多余顶部黑洞
+          const topBoundY = vpTop + 12 - minY * useZoom;
+          const bottomBoundY = vpTop + vp.height - 12 - maxY * useZoom;
+          nextView.y = Math.max(bottomBoundY, Math.min(topBoundY, nextView.y));
+        }
+      }
+      moveCamera(nextView);
     },
-    [blockRect, graphOrigin, moveCamera, onActiveRepoChange, viewportOf],
+    [blockRect, graphOrigin, moveCamera, onActiveRepoChange, pulseRepoTrack, viewportOf],
   );
 
   /** 看全全部仓库 */
@@ -554,18 +602,19 @@ export function GitCanvas({
       }
       if (cameraCommand.kind === 'initial-focus' && cameraCommand.repo) {
         if (userMovedCameraRef.current) return;
-        locateCurrentCommit(cameraCommand.repo, 0.95);
+        locateCurrentCommit(cameraCommand.repo, 0.95, false);
         return;
       }
       if (cameraCommand.kind === 'locate-tip' && cameraCommand.repo) {
-        locateCurrentCommit(cameraCommand.repo);
+        locateCurrentCommit(cameraCommand.repo, undefined, true);
         return;
       }
       if (cameraCommand.kind === 'locate-commit' && cameraCommand.repo && cameraCommand.sha) {
         onActiveRepoChange?.(cameraCommand.repo);
+        pulseRepoTrack(cameraCommand.repo);
         const pos = homeOf(cameraCommand.repo, cameraCommand.sha);
         if (pos) locatePoint(pos.x, pos.y);
-        else locateCurrentCommit(cameraCommand.repo);
+        else locateCurrentCommit(cameraCommand.repo, undefined, true);
       }
     });
     return () => cancelAnimationFrame(raf);
@@ -894,15 +943,12 @@ export function GitCanvas({
         cursor: panning ? 'grabbing' : 'grab',
       }}
     >
-      <div
-        style={{
-          position: 'absolute',
-          left: 0,
-          top: 0,
-          transformOrigin: '0 0',
+      {/* Clip the graph below the header and above the controls, without changing camera coordinates. */}
+      <div style={{ position: 'absolute', inset: 0, clipPath: 'inset(48px 0 52px)' }}>
+        <div style={{
+          position: 'absolute', left: 0, top: 0, transformOrigin: '0 0',
           transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`,
-        }}
-      >
+        }}>
         {blocks.map((block) => {
           // 纯远端块（`github://owner/name`）：没有本地副本，本地交互一律屏蔽
           const remote = parseRemotePath(block.path);
@@ -910,6 +956,8 @@ export function GitCanvas({
             <RepoBlock
               key={block.path}
               block={block}
+              screenTop={view.y + ((repoLocations[block.path] ?? block).y + BLOCK_HEADER_H + 8) * view.zoom}
+              screenBottom={(wrapRef.current?.clientHeight ?? 800) - 52}
               remoteOnly={remote !== null}
               selectedSha={selectedCommit?.repo === block.path ? selectedCommit.sha : null}
               hoveredSha={hoveredSha}
@@ -919,6 +967,7 @@ export function GitCanvas({
               // 聚焦 / 锁定：非当前仓库变灰（定案第 1 节）
               dimmed={!!focusRepo && focusRepo !== block.path}
               lockedOut={!!lockedRepo && lockedRepo !== block.path}
+              highlighted={highlightedRepo === block.path}
               showInfo={infoRepo === block.path}
               // 仓库名按钮在常用缩放区间内保持屏幕大小（定案第 1 节）
               nameScale={buttonScale(view.zoom)}
@@ -995,6 +1044,7 @@ export function GitCanvas({
             </svg>
           );
         })()}
+        </div>
       </div>
       {ghost && (
         <div className="git-drop-hint" data-blocked={ghost.blocked}
@@ -1030,6 +1080,73 @@ export function GitCanvas({
           />
         );
       })()}
+
+      {/* 水平粘性库名标签：紧贴所属轨道上方，顶部空间不足时自动紧凑或换位，绝不压住节点圆点 */}
+      {blocks.map((block) => {
+        const origin = repoLocations[block.path] ?? block;
+        const blockLeftScreen = origin.x * view.zoom + view.x;
+        const blockRightScreen = (origin.x + block.width) * view.zoom + view.x;
+        const blockTopScreen = origin.y * view.zoom + view.y;
+        const blockBottomScreen = (origin.y + block.height) * view.zoom + view.y;
+        const safeLeft = navLeftInset + 14;
+        const wrapH = wrapRef.current?.clientHeight ?? 800;
+        // 仅当原块头已经滚出左侧安全边界、且该仓库块仍有一部分落在当前视口内时显示粘性库名
+        if (blockLeftScreen >= safeLeft - 8 || blockRightScreen <= safeLeft + 80) return null;
+        if (blockBottomScreen < 52 || blockTopScreen > wrapH - 68) return null;
+
+        // 精确读取真实 <svg> 轨道圆心的屏幕 Y，确保标签紧贴轨道上方且与节点圆点零重叠
+        let minLaneY = LANE_START_Y;
+        for (const p of block.pos.values()) {
+          if (p.y < minLaneY) minLaneY = p.y;
+        }
+        const svgWorld = graphOrigin(block.path);
+        const svgWorldY = svgWorld ? svgWorld.y : origin.y + 16 + (BLOCK_HEADER_H - 16) + 8;
+        const topLaneScreenY = (svgWorldY + minLaneY) * view.zoom + view.y;
+        const pillH = 24;
+        const clearance = Math.ceil((NODE_R + 2) * view.zoom) + 8;
+        const aboveTop = topLaneScreenY - pillH - clearance;
+        const topSafeBound = 54;
+        const bottomSafeBound = wrapH - 76;
+
+        let stickyTop: number;
+        let compact = false;
+        if (aboveTop >= topSafeBound) {
+          stickyTop = Math.min(bottomSafeBound, aboveTop);
+        } else if (topLaneScreenY - 22 - (clearance - 2) >= topSafeBound) {
+          // 顶部略紧：紧凑模式贴轨道上方，隐藏次要分支名避免拥挤
+          stickyTop = topLaneScreenY - 22 - (clearance - 2);
+          compact = true;
+        } else {
+          // 轨道已紧贴顶部栏：换位到轨道下方安全区，避免压住节点圆点
+          stickyTop = Math.min(bottomSafeBound, topLaneScreenY + clearance);
+          compact = true;
+        }
+
+        const isLocked = lockedRepo === block.path;
+        const isHighlighted = highlightedRepo === block.path;
+        return (
+          <button
+            key={`sticky-${block.path}`}
+            type="button"
+            data-git-sticky-repo={block.name}
+            data-active={activeRepo === block.path || undefined}
+            className="git-sticky-repo-pill"
+            data-locked={isLocked || undefined}
+            data-compact={compact || undefined}
+            data-highlighted={isHighlighted || undefined}
+            style={{ left: safeLeft, top: stickyTop }}
+            title={`定位到 ${block.name}（${block.branch || '未知分支'}）`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={() => locateCurrentCommit(block.path, undefined, true)}
+          >
+            <span className="git-sticky-repo-name">{block.name}</span>
+            {!compact && block.branch && <span className="mono git-sticky-repo-branch">{block.branch}</span>}
+            {block.dirty && (
+              <span className="git-sticky-repo-dirty">{block.dirtyCount} 处改动</span>
+            )}
+          </button>
+        );
+      })}
 
       {/* 悬浮署名提示：跟鼠标走，只在悬浮时出现 */}
       {hover && (() => {
@@ -1579,6 +1696,8 @@ interface RepoBlockProps {
   dimmed: boolean;
   /** 锁定了别的仓库：变灰且不可操作（定案第 1 节） */
   lockedOut: boolean;
+  /** 点卡片定位时短暂高亮该仓库轨道 */
+  highlighted?: boolean;
   /** 单击仓库名展开的简要信息（定案第 1 节「单击展开简要信息，详情在侧栏」） */
   showInfo: boolean;
   /** 仓库名按钮的缩放系数：常用区间内保持屏幕大小（定案第 1 节） */
@@ -1589,6 +1708,8 @@ interface RepoBlockProps {
   onFocus: () => void;
   /** 被拖节点的视觉位置（块内坐标）。逻辑位置不变，只是画的时候挪一下。 */
   zoom: number;
+  screenTop: number;
+  screenBottom: number;
   dropSha?: string;
   dragSourceSha?: string;
   onHover: (h: { repo: string; sha: string; cx: number; cy: number } | null) => void;
@@ -1622,11 +1743,14 @@ function RepoBlock({
   origin,
   dimmed,
   lockedOut,
+  highlighted = false,
   showInfo,
   nameScale,
   onNameDown,
   onFocus,
   zoom,
+  screenTop,
+  screenBottom,
   dropSha,
   dragSourceSha,
   onHover,
@@ -1681,6 +1805,16 @@ function RepoBlock({
   const currentBranch = block.branches.find((branch) => !branch.remote && branch.name === block.branch);
   const tabStopSha = focusedSha || selectedSha || currentBranch?.head || block.commits[0]?.sha;
   const currentTip = currentBranch ? block.pos.get(currentBranch.head) : undefined;
+  const tipsBySha = useMemo(() => {
+    const tips = new Map<string, typeof block.branches>();
+    for (const branch of block.branches) {
+      if (branch.remote) continue;
+      const group = tips.get(branch.head);
+      if (group) group.push(branch);
+      else tips.set(branch.head, [branch]);
+    }
+    return tips;
+  }, [block.branches]);
   const emptyGhosts = block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch);
   const divergedTips = useMemo(() => {
     const s = new Set<string>();
@@ -1712,6 +1846,21 @@ function RepoBlock({
 
   const workingNodeColor = block.hasRemoteRefs ? 'var(--git-sync-local)' : 'var(--git-sync-offline)';
   const showEmptyRoot = block.commits.length === 0 && !block.dirty && !stashedPos;
+  const lod = resolveCanvasLod(zoom);
+  const branchWidths = useMemo(() => {
+    const widths = new Map<string, number>();
+    for (const [sha, tips] of tipsBySha) {
+      const label = tips.length > 1 ? tips[0].name + ' +' + (tips.length - 1) : tips[0].name;
+      const chars = Array.from(label).slice(0, 16);
+      widths.set(sha, Math.max(32, chars.reduce((w, ch) => w + (ch.codePointAt(0)! > 255 ? 11 : 7), 12)));
+    }
+    return widths;
+  }, [tipsBySha]);
+  const hasPending = Boolean(uncommittedPos || stashedPos);
+  const hoveredCommit = isHoverRepo ? hoveredSha : null;
+  const captions = useMemo(() => lod === 'overview' ? null : commitCaptions(
+    block.commits, block.pos, zoom, currentBranch?.head, selectedSha, hoveredCommit, hasPending, branchWidths,
+  ), [lod, block.commits, block.pos, zoom, currentBranch?.head, selectedSha, hoveredCommit, hasPending, branchWidths]);
   const hitLimits = useMemo(
     () => commitHitLimits(block.pos, [
       ...block.emptyGhosts.filter((ghost) => !uncommittedPos || ghost.branch.name !== block.branch),
@@ -1729,6 +1878,7 @@ function RepoBlock({
       className="git-repo-block fade-in"
       data-block-path={block.path}
       data-dimmed={dimmed || lockedOut}
+      data-highlighted={highlighted || undefined}
       style={{
         position: 'absolute',
         // 整仓平移：只挪块的外框，块内部一律不动（定案第 1 节「相对位置不变」）
@@ -1868,20 +2018,23 @@ function RepoBlock({
               合并状态未判定 · {block.incompleteBranches.length}
             </span>
           )}
-          <span
-            className="mono"
-            style={{
-              flexShrink: 0,
-              fontSize: 11,
-              padding: '3px 8px',
-              borderRadius: 'var(--radius-pill)',
-              background: 'var(--surface-chip)',
-              border: '1px solid var(--hairline)',
-              color: 'var(--accent-blue)',
-            }}
-          >
-            {block.branch || '（未知分支）'}
-          </span>
+          {/* 仅在缩远 overview（隐藏节点分支胶囊）或空仓时在块头右上角显示分支名，避免与节点上的分支胶囊重复出现两个 main */}
+          {(resolveCanvasLod(zoom) === 'overview' || block.commits.length === 0) && (
+            <span
+              className="mono"
+              style={{
+                flexShrink: 0,
+                fontSize: 11,
+                padding: '3px 8px',
+                borderRadius: 'var(--radius-pill)',
+                background: 'var(--surface-chip)',
+                border: '1px solid var(--hairline)',
+                color: 'var(--accent-blue)',
+              }}
+            >
+              {block.branch || '（未知分支）'}
+            </span>
+          )}
         </div>
       </header>
 
@@ -1925,7 +2078,10 @@ function RepoBlock({
           const limit = Math.max(3, Math.min(18, Math.floor((block.spacing * zoom - 14) / 7)));
           const label = first.length > limit ? first.slice(0, limit - 1).join('') + '…' : tags[0];
           const text = tags.length > 1 ? `${label} +${tags.length - 1}` : label;
-          const condensed = block.spacing * zoom < 38 && selectedSha !== commit.sha && hoveredSha !== commit.sha;
+          const dense = block.spacing * zoom < 38;
+          const condensed = dense && selectedSha !== commit.sha && hoveredCommit !== commit.sha;
+          // A neighboring branch chip can cover a dense tag. Lift expanded tags above that row.
+          const lift = dense && !condensed && !tipsBySha.has(commit.sha) ? 24 : 0;
           const width = Math.max(22, Array.from(text).reduce((sum, char) => sum + (char.codePointAt(0)! > 255 ? 10 : 6.2), 10));
           return (
             <g key={commit.sha} className="git-version-tag" data-action={!!onOpenTag}
@@ -1935,8 +2091,8 @@ function RepoBlock({
                 event.stopPropagation();
                 onOpenTag(tags[0]);
               }}
-              transform={`translate(${pos.x} ${pos.y - (NODE_R + 4)}) scale(${1 / zoom})`}>
-              {condensed ? <rect x={-4} y={-9} width={8} height={4} rx={2} className="git-version-tag-marker" />
+              transform={`translate(${pos.x} ${pos.y - NODE_R - (4 + lift) / zoom}) scale(${1 / zoom})`}>
+              {condensed ? <rect x={-3} y={-6} width={6} height={3} rx={1.5} className="git-version-tag-marker" />
                 : <><rect x={-width / 2} y={-19} width={width} height={17} rx={5} />
                     <text x={0} y={-7} textAnchor="middle">{text}</text></>}
 
@@ -1985,15 +2141,13 @@ function RepoBlock({
           const hitRadius = commitHitRadius(hitLimits.get(c.sha) ?? Infinity, zoom);
           const cx = p.x;
           const cy = p.y;
-          const lod = resolveCanvasLod(zoom);
-          const localBranchesHere = block.branches.filter((b) => !b.remote && b.head === c.sha);
-          // 常规缩放（normal）显示分支胶囊与近期提交摘要；放大（detail）额外显示 Git 原作者与时间；缩远（overview）隐藏提交文本
-          const commitIdx = block.commits.indexOf(c);
-          const isRecentCommit = commitIdx >= 0 && commitIdx < 4;
-          const showSubjectLabel = lod !== 'overview' && (isCurrent || isSelected || isHovered || (isRecentCommit && block.spacing * zoom >= 46));
-          const showDetailMeta = lod === 'detail' && (isCurrent || isSelected || isHovered || (isRecentCommit && block.spacing * zoom >= 68));
-          const shortSubject = c.subject.length > 14 ? `${c.subject.slice(0, 13)}…` : c.subject;
-          const shortDate = c.date ? c.date.slice(5, 16).replace('T', ' ') : '';
+          const localBranchesHere = tipsBySha.get(c.sha) ?? [];
+          const screenY = screenTop + cy * zoom;
+          const caption = screenY > 96 && screenY + 32 < screenBottom ? captions?.get(c.sha) : undefined;
+          const tagged = Boolean(c.tags?.length);
+          const coreRadius = Math.min(hitRadius, NODE_R + (isCurrent ? 1.5 : tagged ? 1 : 0.5));
+          const showHalo = lod !== 'overview' && (isCurrent || tagged) &&
+            !isConflict && !isDiverged && !isSelected && !isHovered && !isDrop;
 
           return (
             <g
@@ -2068,9 +2222,10 @@ function RepoBlock({
                 onNodeMenu?.(block.path, c.sha, e.clientX, e.clientY, e.currentTarget);
               }}
             >
-              {/* ⚠️ 分支名标签整块删了（老大 2026-12-09：「这种废话都不要」）。
-                  平时节点就是个干净圆点，分支名和分叉状态在悬浮提示里给。 */}
-
+              {showHalo && (
+                <circle className="git-tip-halo" cx={cx} cy={cy} r={Math.min(hitRadius, coreRadius + 2.5)}
+                  stroke={tagged ? 'var(--accent-amber)' : 'var(--accent-blue)'} />
+              )}
               <circle cx={cx} cy={cy} r={hitRadius} fill="transparent" />
               {isDiverged && !isConflict && (
                 <circle className="git-node-diverged-ring" cx={cx} cy={cy} r={NODE_R + 3.2} />
@@ -2088,7 +2243,7 @@ function RepoBlock({
               <circle
                 className="git-commit-core"
                 cx={cx} cy={cy}
-                r={isCurrent ? NODE_R + 0.75 : NODE_R}
+                r={coreRadius}
                 fill={color}
                 data-current={isCurrent}
                 data-source={dragSourceSha === c.sha}
@@ -2096,9 +2251,9 @@ function RepoBlock({
               />
 
               {/* LOD 分级标注：normal 显示分支胶囊与近期摘要，detail 额外显示作者与时间，overview 仅留点与块头 */}
-              {lod !== 'overview' && localBranchesHere.length > 0 && (
+              {lod !== 'overview' && screenY > (tagged ? 102 : 86) && screenY < screenBottom && localBranchesHere.length > 0 && (
                 <g
-                  transform={`translate(${cx} ${cy - (NODE_R + (c.tags?.length ? 26 : 10))}) scale(${1 / zoom})`}
+                  transform={`translate(${cx} ${cy - NODE_R - (tagged ? 26 : 10) / zoom}) scale(${1 / zoom})`}
                   style={{ pointerEvents: 'none' }}
                 >
                   {(() => {
@@ -2106,7 +2261,7 @@ function RepoBlock({
                       ? `${localBranchesHere[0].name} +${localBranchesHere.length - 1}`
                       : localBranchesHere[0].name;
                     const clipped = branchLabel.length > 16 ? `${branchLabel.slice(0, 15)}…` : branchLabel;
-                    const w = Math.max(30, clipped.length * 6.8 + 12);
+                    const w = branchWidths.get(c.sha) ?? 32;
                     const isHeadBranch = localBranchesHere.some((b) => b.name === block.branch);
                     return (
                       <>
@@ -2124,7 +2279,7 @@ function RepoBlock({
                           x={0}
                           y={-4.5}
                           textAnchor="middle"
-                          fontSize={10}
+                          fontSize={11}
                           fontWeight={isHeadBranch ? 600 : 500}
                           fontFamily="var(--font-mono, monospace)"
                           fill={isHeadBranch ? 'var(--accent-blue)' : 'var(--text-primary)'}
@@ -2137,31 +2292,30 @@ function RepoBlock({
                 </g>
               )}
 
-              {showSubjectLabel && (
+              {caption && (
                 <g
-                  transform={`translate(${cx} ${cy + NODE_R + 12}) scale(${1 / zoom})`}
+                  transform={`translate(${cx + caption.offset / zoom} ${cy + coreRadius + 18 / zoom}) scale(${1 / zoom})`}
                   style={{ pointerEvents: 'none' }}
                 >
                   <text
                     x={0}
                     y={0}
-                    textAnchor="middle"
-                    fontSize={10.5}
-                    fontWeight={isCurrent || isSelected ? 600 : 400}
+                    textAnchor={caption.end ? 'end' : 'middle'}
+                    fontSize={12.5}
+                    fontWeight={isCurrent || isSelected ? 600 : 500}
                     fill="var(--text-primary)"
                   >
-                    {shortSubject || c.short}
+                    {caption.subject}
                   </text>
-                  {showDetailMeta && (
+                  {caption.meta && screenY + 48 < screenBottom && (
                     <text
                       x={0}
-                      y={13}
-                      textAnchor="middle"
-                      fontSize={9.5}
-                      fontFamily="var(--font-mono, monospace)"
-                      fill="var(--text-muted)"
+                      y={16}
+                      textAnchor={caption.end ? 'end' : 'middle'}
+                      fontSize={11}
+                      fill="var(--text-secondary)"
                     >
-                      {`${c.author.slice(0, 12)}${shortDate ? ` · ${shortDate}` : ''}`}
+                      {caption.meta}
                     </text>
                   )}
                 </g>
@@ -2895,6 +3049,13 @@ function GitLegendPanel({ docked, closing, onClose }: { docked: boolean; closing
       <div className="git-legend-body">
         <div className="git-legend-section">
           <div className="git-legend-title">节点形态（提交与工作状态）</div>
+          <div className="git-legend-row">
+            <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">
+              <circle cx={7} cy={8} r={6} className="git-tip-halo" stroke="var(--accent-blue)" />
+              <circle cx={21} cy={8} r={6} className="git-tip-halo" stroke="var(--accent-amber)" />
+            </svg>
+            <span>蓝圈为当前提交，金圈表示带标签</span>
+          </div>
           {NODE_KIND_LEGEND.map((item) => (
             <div key={item.kind} className="git-legend-row">
               <svg className="git-legend-swatch" viewBox="0 0 28 16" aria-hidden="true">

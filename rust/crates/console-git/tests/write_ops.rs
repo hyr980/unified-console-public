@@ -1431,7 +1431,7 @@ fn worktree_diff_for_untracked_file() {
     f.commit_all("初始化");
     f.write("new.txt", "我是新文件\n");
 
-    let v = ops::worktree_diff(&f.repo, "new.txt", 1024).unwrap();
+    let v = ops::worktree_diff(&f.repo, "new.txt", 1024, false).unwrap();
     assert_eq!(v["untracked"], true);
     assert!(v["patch"].as_str().unwrap().contains("我是新文件"));
     assert_eq!(v["truncated"], false);
@@ -1445,7 +1445,7 @@ fn worktree_diff_for_tracked_file() {
     f.commit_all("初始化");
     f.write("a.txt", "new\n");
 
-    let v = ops::worktree_diff(&f.repo, "a.txt", 8192).unwrap();
+    let v = ops::worktree_diff(&f.repo, "a.txt", 8192, false).unwrap();
     assert_eq!(v["untracked"], false);
     let patch = v["patch"].as_str().unwrap();
     assert!(patch.contains("-old"), "patch 要有删除行：{patch}");
@@ -1461,12 +1461,34 @@ fn worktree_diff_truncates_honestly() {
     f.commit_all("初始化");
     f.write("a.txt", &"中文内容".repeat(500));
 
-    let v = ops::worktree_diff(&f.repo, "a.txt", 64).unwrap();
+    let v = ops::worktree_diff(&f.repo, "a.txt", 64, false).unwrap();
     assert_eq!(v["truncated"], true, "超限必须标 truncated");
     assert!(v["totalBytes"].as_u64().unwrap() > 64);
     // 截出来的内容必须是合法 UTF-8（String 本身就是，这里验没劈坏）
     let s = v["patch"].as_str().unwrap();
     assert!(s.chars().count() > 0);
+}
+
+/// 暂存预览（staged_only=true）：只看索引改动，不混入工作区后续修改。
+#[test]
+fn worktree_diff_staged_only_preview() {
+    let f = fixture();
+    f.write("a.txt", "base\n");
+    f.commit_all("初始化");
+    f.write("a.txt", "base\nstaged_line\n");
+    let status = std::process::Command::new("git")
+        .args(["add", "a.txt"])
+        .current_dir(&f.repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    f.write("a.txt", "base\nstaged_line\nworktree_only_line\n");
+
+    let v = ops::worktree_diff(&f.repo, "a.txt", 8192, true).unwrap();
+    assert_eq!(v["stagedOnly"], true);
+    let patch = v["patch"].as_str().unwrap();
+    assert!(patch.contains("+staged_line"), "暂存预览应包含已暂存行：{patch}");
+    assert!(!patch.contains("+worktree_only_line"), "暂存预览不应混入工作区行：{patch}");
 }
 
 // ================================================================ 归因
