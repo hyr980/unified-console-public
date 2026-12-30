@@ -2,10 +2,16 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
-## 未发布
+## 0.6.0 · 2026-12-30
+
+- **Git 工作台重构**：本地与远端仓库按最近提交时间降序排列；新增仓库总览和滚轮、点击聚焦动画，保留可缩放真实提交 DAG。仓库导航可收拢，窄窗使用抽屉；节点单击快捷操作、双击查看 Diff、Shift 双选比较。
+- **Git 提交与同步安全**：区分暂存和未暂存改动，部分提交使用已选暂存内容和独立索引，保留未选改动；处理重命名/复制，检测陈旧预览与冲突/进行中的操作。按配置的 upstream 计算领先落后，拉取与获取同步标签。
+- **办公室**：本地绑定已核实未登记的会话时可登记后重试一次，保留原会话 CAS 换绑条件。
 
 - **B 站与抖音视频**。新增 `video_storyboard`，可按全片或指定时间段生成带时间戳的分镜图。`video_watch` 默认将多帧拼为一张图，传 `composite: false` 可逐帧返回。修复 `video_seek` 跳转脚本的语法错误，并按录制时长延长 `video_clip` 的等待时间。
 - **媒体值守**。作品页仅在确认作者为当前账号后采集评论，补齐抖音 `commentInfo` 中的评论 ID 读取。网页版 Gemini 唤醒进入桥接队列后保留任务分派，成员仍可查询待办。
+
+[完整使用手册](docs/guide/README.md) · [详细发布说明](docs/releases/release-notes-0.6.0.md)
 
 ## 0.5.0 · 2026-12-30
 

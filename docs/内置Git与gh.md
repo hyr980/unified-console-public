@@ -8,13 +8,12 @@
 
 | 文件 | 来源（官方） | 用途 |
 | --- | --- | --- |
-| Git for Windows 整包（`cmd/git.exe` 等） | <https://git-scm.com/download/win> → GitHub Releases `git-for-windows/git` | 本地仓库一切读写（读提交图、提交、合并、推送） |
+| MinGit（Git for Windows 官方最小发行包）（`cmd/git.exe` 等） | <https://git-scm.com/download/win> → GitHub Releases `git-for-windows/git` | 本地仓库一切读写（读提交图、提交、合并、推送） |
 | `gh.exe` | <https://github.com/cli/cli/releases> | GitHub 侧：登录、仓库/搜索/PR/Issue、Star、Fork |
 
-⚠️ 版本要**实测过再定**，不写死「最新」。本机验证过的组合：`git 2.56.0.windows.1`、`gh 2.103.3`
-（2026-12-10 实测 `gh auth status --json hosts` / `repo view` / `pr list` / `search repos` 均正常）。
+发行版本以 [git-gh-pins.json](../scripts/bundle/git-gh-pins.json) 为准：0.6.0 固定 `MinGit 2.56.1.windows.2` 与 `gh 2.106.1`，不追随未验证的「最新」。
 
-⚠️ Git for Windows 不是单文件：解压出来要带 `cmd/`、`mingw64/bin/`、`usr/bin/` 等目录，只放一个 `git.exe` 起不来。
+⚠️ MinGit 不是单文件：须保留官方 ZIP 的目录结构；若需要缺失子命令，再评估完整 PortableGit。
 gh 是单文件，直接放。
 
 ## 2. 代码怎么找（四档，安装包不靠 PATH）
@@ -38,7 +37,7 @@ gh 是单文件，直接放。
 ```powershell
 # ① 固定版本：读官方 release API，把 tag / 资产名 / 官方 URL / SHA256 写进 pins.json
 pwsh scripts/bundle/bundle-git-gh.ps1 -Pin                 # 最新一版
-pwsh scripts/bundle/bundle-git-gh.ps1 -Pin -GitTag v2.56.0.windows.1 -GhTag v2.103.3
+pwsh scripts/bundle/bundle-git-gh.ps1 -Pin -GitTag v2.56.1.windows.2 -GhTag v2.106.1
 
 # ② 校验打包逻辑本身（离线，不下载）
 pwsh scripts/bundle/bundle-git-gh.ps1 -SelfTest
@@ -58,7 +57,7 @@ node scripts/bundle/check-bundle.mjs --strict
 - **不加 `-Yes` 不下载**：脚本先打印「从哪下、多大」，确认后才下（下载外部二进制要单独确认）。
 - **哈希不符就停**：`Assert-Hash` 不一致直接抛错，不留半成品。
 - **未固定不出包**：`pins.json` 里 version/url/sha256 有空就拒（`Assert-Pins`）。
-- **许可证随包**：Git 的 `COPYING`（GPL-2.0）与 gh 的 `LICENSE`（MIT）从包里复制到
+- **许可证随包**：Git 的 `LICENSE.txt`（GPL-2.0）与 gh 的 `LICENSE`（MIT）从包里复制到
   `third-party-licenses/git-for-windows-<版本>.txt`、`github-cli-<版本>.txt`。
 - **清单可复算**：`desktop/src-tauri/bin/manifest.json` 记版本 + 每个文件的 SHA256，`check-bundle.mjs` 逐个复算。
 - **不绑作者机器**：pins/脚本/文档里不许出现绝对路径（`check-bundle.mjs` 会扫）。
@@ -67,7 +66,7 @@ node scripts/bundle/check-bundle.mjs --strict
 
 ```
 desktop/src-tauri/bin/
-  git/            ← PortableGit 完整解压内容（cmd/git.exe …）
+  git/            ← MinGit 完整解压内容（cmd/git.exe …）
   gh.exe
   manifest.json
 third-party-licenses/
@@ -91,8 +90,7 @@ third-party-licenses/
 }
 ```
 
-真要出安装包时把它改成 `"active": true`，然后跑 `npm run build:tauri`（本机首次会由 Tauri 拉 NSIS 等打包工具，
-这一步属于「下载外部工具」，要单独确认）。产物里应能在安装目录看到 `bin/git/cmd/git.exe` 与 `bin/gh.exe`，
+发安装包时在仓库根运行 `npm --prefix desktop run installer:build`：独立目标目录构建六个后端、暂存隧道、严格验收并生成 NSIS 安装包。已启用 bundle，无需手动改配置；初次需准备工具链。产物里应能在安装目录看到 `bin/git/cmd/git.exe` 与 `bin/gh.exe`，
 对应第 2 节第 3 档发现路径。
 
 - 目标是让安装后的目录里 `<安装目录>/bin/git/... ` 与 `<安装目录>/bin/gh.exe` 存在（对应第 2 节第 3 档）。
@@ -111,11 +109,10 @@ third-party-licenses/
 5. 路径含空格与中文（`C:\Program Files\统一控制台\`）照常工作；
 6. 卸载后不留残留（`bin/` 随安装目录一起删）。
 
-⚠️ 以上**全部未验**：本机两者都在 PATH 里（走第 4 档），也没有干净 Windows 可用。
-按 #4766 的口径，这一项记为**待验**，不能用「模拟」冒充通过。
+独立、未预装 Git/gh 的 Windows 整机安装验收仍须另做；构建时的随包完整性与隔离宿主冒烟不等同于真实干净机测试。
 
 ## 6. 已经做到的 / 还没做的
 
 - 已做到：四档发现（含 exe 同级）、固定清单模板、打包脚本（pin / 自检 / 下载校验 / 离线组装）、
   离线核对工具、`.gitignore` 排除、许可与 NOTICE 入口、本文档。
-- 没做：**没有下载任何二进制**、没在干净机验证、没做安装器脚本与签名校验链。
+- 已发布安装包，固定版本资产与全部清单文件均由严格打包检查核验；真实干净机验收与操作系统签名链仍不应冒称已完成。
