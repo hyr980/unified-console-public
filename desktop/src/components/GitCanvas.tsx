@@ -9,6 +9,9 @@ import {
   FolderOpen,
   FolderPlus,
   GitBranch,
+  ArrowUpRight,
+  FolderGit2,
+  Cloud,
   GitMerge,
   Lock,
   Radar,
@@ -241,6 +244,10 @@ export function parseRemotePath(path: string): { owner: string; name: string } |
  * ## 不套物理模拟
  * 老大明确「节点漂移就不要」。固定轨道、左旧右新、连线按真实父提交关系。
  */
+function readableZoom(zoom: number) {
+  return resolveCanvasLod(zoom) === 'overview' ? 1 : zoom;
+}
+
 export function GitCanvas({
   hasDockedDetail = false,
   blocks,
@@ -467,9 +474,14 @@ export function GitCanvas({
       return;
     }
     const start = performance.now();
-    const origin = viewRef.current;
+    const leavingOverview = resolveCanvasLod(viewRef.current.zoom) === 'overview' && destination.zoom >= 0.45;
+    const vp = viewportOf();
+    // Start over the destination, not the previous world position thousands of commits away.
+    const origin = leavingOverview
+      ? zoomAt(destination, 0.45 / destination.zoom, (vp.left ?? 0) + vp.width / 2, (vp.top ?? 0) + vp.height / 2)
+      : viewRef.current;
     const tick = (now: number) => {
-      const elapsed = Math.min(1, (now - start) / 220);
+      const elapsed = Math.max(0, Math.min(1, (now - start) / (leavingOverview ? 320 : 220)));
       if (elapsed === 1 || document.documentElement.classList.contains('animations-off')) {
         setView(destination);
         return;
@@ -483,24 +495,51 @@ export function GitCanvas({
       cameraAnimationRef.current = requestAnimationFrame(tick);
     };
     cameraAnimationRef.current = requestAnimationFrame(tick);
-  }, []);
+  }, [viewportOf]);
 
   useEffect(() => () => cancelAnimationFrame(cameraAnimationRef.current), []);
 
+  const overview = blocks.length > 0 && resolveCanvasLod(view.zoom) === 'overview';
+  const overviewPresence = usePresence(overview, 250);
+  const overviewPanel = useRef<HTMLElement>(null);
+  function setOverviewOrigin(card: Element | null) {
+    const panel = overviewPanel.current;
+    if (!panel) return;
+    const bounds = panel.getBoundingClientRect();
+    const rect = card?.getBoundingClientRect();
+    panel.style.transformOrigin = rect
+      ? `${rect.left + rect.width / 2 - bounds.left}px ${rect.top + rect.height / 2 - bounds.top}px`
+      : 'center';
+  }
+  useLayoutEffect(() => {
+    if (overview) setOverviewOrigin(null);
+  }, [overview]);
+  const overviewZoomUntil = useRef(0);
+  useEffect(() => {
+    if (!overview) return;
+    setHover(null);
+    setBranchMenu(null);
+    setWorkingMenu(null);
+    setBlankMenu(null);
+    setFocusRepo(null);
+  }, [overview]);
+
   function zoomFromCenter(factor: number) {
+    if (overview && factor > 1) {
+      const target = blocks.find(b => b.path === activeRepo) ?? blocks[0];
+      locateCurrentCommit(target.path, 1, true);
+      return;
+    }
     userMovedCameraRef.current = true;
     const viewport = viewportOf();
     moveCamera(zoomAt(viewRef.current, factor, (viewport.left ?? 0) + viewport.width / 2,
       (viewport.top ?? 0) + viewport.height / 2));
   }
 
-  /**
-   * 「定位」：镜头把某个世界点挪到正中，**缩放不变**（定案第 1 节）。
-   * 画布顶上的「定位」键也走这个。
-   */
+  // 在概览内搜索或定位也需要恢复可读比例。
   const locatePoint = useCallback(
     (wx: number, wy: number) => {
-      moveCamera(centerOn({ x: wx, y: wy }, viewRef.current.zoom, viewportOf()));
+      moveCamera(centerOn({ x: wx, y: wy }, readableZoom(viewRef.current.zoom), viewportOf()));
     },
     [moveCamera, viewportOf],
   );
@@ -512,11 +551,11 @@ export function GitCanvas({
       onActiveRepoChange?.(path);
       if (highlight) pulseRepoTrack(path);
       const cur = b.branches.find((x) => !x.remote && x.name === b.branch);
-      const tip = cur ? b.pos.get(cur.head) : undefined;
+      const tip = b.pos.get(cur?.head ?? b.commits[0]?.sha);
       const rect = blockRect(path);
       if (!rect) return;
       const origin = graphOrigin(path);
-      const useZoom = targetZoom ?? viewRef.current.zoom;
+      const useZoom = targetZoom ?? readableZoom(viewRef.current.zoom);
       const vp = viewportOf();
       if (!tip || !origin) {
         moveCamera(centerOn({ x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }, useZoom, vp));
@@ -568,24 +607,14 @@ export function GitCanvas({
     [blockRect, graphOrigin, moveCamera, onActiveRepoChange, pulseRepoTrack, viewportOf],
   );
 
-  /** 看全全部仓库 */
+  // Overview uses a fixed-size card grid, independent of the longest repository.
   const fitAllRepos = useCallback(() => {
-    const list = blocksRef.current;
-    if (list.length === 0) return;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const b of list) {
-      const origin = repoLocationsRef.current[b.path] ?? b;
-      minX = Math.min(minX, origin.x);
-      minY = Math.min(minY, origin.y);
-      maxX = Math.max(maxX, origin.x + b.width);
-      maxY = Math.max(maxY, origin.y + b.height);
-    }
-    if (!Number.isFinite(minX)) return;
+    if (!blocksRef.current.length) return;
+    userMovedCameraRef.current = true;
     setFocusRepo(null);
-    moveCamera(fitRect({ x: minX, y: minY, width: maxX - minX, height: maxY - minY }, viewportOf()));
+    const vp = viewportOf();
+    moveCamera(zoomAt(viewRef.current, 0.4 / viewRef.current.zoom,
+      (vp.left ?? 0) + vp.width / 2, (vp.top ?? 0) + vp.height / 2));
   }, [moveCamera, viewportOf]);
 
   /** 响应外部相机指令（首屏聚焦 / 全部仓库 / 定位分支末端 / 定位提交） */
@@ -635,6 +664,10 @@ export function GitCanvas({
       const vp = viewportOf();
       const v = fitRect(rect, vp);
       setFocusRepo(path);
+      if (resolveCanvasLod(v.zoom) === 'overview') {
+        locateCurrentCommit(path, 1, true);
+        return;
+      }
       if (isRectVisible(v, rect, vp)) {
         moveCamera(v);
         return;
@@ -649,7 +682,7 @@ export function GitCanvas({
         moveCamera(v);
       }
     },
-    [blockRect, homeOf, moveCamera, onNotify, viewportOf],
+    [blockRect, homeOf, locateCurrentCommit, moveCamera, onNotify, viewportOf],
   );
 
   /** 退出聚焦：恢复其他仓库颜色、收起按钮。缩放和位置不动。 */
@@ -853,8 +886,31 @@ export function GitCanvas({
     const canvas = wrapRef.current;
     if (!canvas) return;
     const onWheel = (event: WheelEvent) => {
+      if (event.defaultPrevented) return;
+      if (event.deltaY < 0 && performance.now() < overviewZoomUntil.current) {
+        event.preventDefault();
+        return;
+      }
+      if (overview && event.target instanceof Element) {
+        const grid = event.target.closest('.git-overview');
+        const card = event.target.closest<HTMLElement>('[data-overview-path]');
+        if (grid || event.target === canvas) {
+          // Keep downward browsing and upward scrolling in the gaps of a long list.
+          if (event.deltaY >= 0 || (!card && grid && grid.scrollTop > 0)) return;
+          const repo = card?.dataset.overviewPath ?? blocksRef.current.find(b => b.path === activeRepo)?.path
+            ?? blocksRef.current[0]?.path;
+          if (!repo) return;
+          setOverviewOrigin(card);
+          event.preventDefault();
+          userMovedCameraRef.current = true;
+          // Ignore the remainder of this wheel gesture while the graph replaces the cards.
+          overviewZoomUntil.current = performance.now() + 320;
+          locateCurrentCommit(repo, 1, true);
+          return;
+        }
+      }
       if (event.defaultPrevented || (event.target instanceof Element &&
-        event.target.closest('button, input, [role="menu"], [role="dialog"], .git-legend-panel'))) return;
+        event.target.closest('.git-overview, button, input, [role="menu"], [role="dialog"], .git-legend-panel'))) return;
       event.preventDefault();
       if (panRef.current || dragRef.current || repoDragRef.current) return;
       cancelAnimationFrame(cameraAnimationRef.current);
@@ -869,7 +925,7 @@ export function GitCanvas({
     };
     canvas.addEventListener('wheel', onWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [overview, activeRepo, locateCurrentCommit]);
 
   // Record the drag origin; the preview appears after the pointer moves far enough.
   const startNodeDrag = (e: React.MouseEvent, repo: string, sha: string) => {
@@ -954,7 +1010,8 @@ export function GitCanvas({
       }}
     >
       {/* Clip the graph below the header and above the controls, without changing camera coordinates. */}
-      <div style={{ position: 'absolute', inset: 0, clipPath: 'inset(48px 0 52px)' }}>
+      <div className="git-graph-layer" inert={overview} data-hidden={overview}
+        style={{ position: 'absolute', inset: 0, clipPath: 'inset(48px 0 52px)' }}>
         <div style={{
           position: 'absolute', left: 0, top: 0, transformOrigin: '0 0',
           transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`,
@@ -1064,7 +1121,7 @@ export function GitCanvas({
       )}
 
       {/* 选中节点后就近浮动常用操作条 */}
-      {selectedCommit && !suppressQuickBar && !ghost && !branchMenu && !workingMenu && !blankMenu && (() => {
+      {!overview && selectedCommit && !suppressQuickBar && !ghost && !branchMenu && !workingMenu && !blankMenu && (() => {
         const block = blocks.find((b) => b.path === selectedCommit.repo);
         if (!block || parseRemotePath(block.path)) return null;
         const pos = homeOf(block.path, selectedCommit.sha);
@@ -1093,6 +1150,7 @@ export function GitCanvas({
       })()}
 
       {/* 水平粘性库名标签：紧贴所属轨道上方，顶部空间不足时自动紧凑或换位，绝不压住节点圆点 */}
+      <div className="git-graph-layer" inert={overview} data-hidden={overview}>
       {blocks.map((block) => {
         const origin = repoLocations[block.path] ?? block;
         const blockLeftScreen = origin.x * view.zoom + view.x;
@@ -1161,7 +1219,8 @@ export function GitCanvas({
       })}
 
       {/* 悬浮署名提示：跟鼠标走，只在悬浮时出现 */}
-      {hover && (() => {
+      </div>
+      {!overview && hover && (() => {
         const block = blocks.find((b) => b.path === hover.repo);
         const commit = block?.commits.find((c) => c.sha === hover.sha);
         if (!commit) return null;
@@ -1284,16 +1343,51 @@ export function GitCanvas({
         />
       )}
 
+      {(overview || overviewPresence.present) && (
+        <section ref={overviewPanel} className="git-overview" aria-label="仓库概览"
+          inert={!overview} data-exiting={!overview}
+          style={{ left: navLeftInset + 16, right: hasDockedDetail ? 'calc(min(360px, 36vw) + 24px)' : 16 }}
+          onMouseDown={e => e.stopPropagation()} onContextMenu={e => { e.preventDefault(); e.stopPropagation(); }}>
+          <h2>仓库概览 <span>{blocks.length}</span></h2>
+          <div className="git-overview-grid">
+            {blocks.map(block => {
+              const remote = Boolean(parseRemotePath(block.path));
+              const head = block.branches.find(b => !b.remote && b.name === block.branch)?.head;
+              const latest = block.commits.find(c => c.sha === head) ?? block.commits[0];
+              const Icon = remote ? Cloud : FolderGit2;
+              return (
+                <button key={block.path} type="button" className="git-overview-card" data-overview-path={block.path}
+                  title={block.path} aria-current={block.path === activeRepo || undefined}
+                  onClick={event => {
+                    setOverviewOrigin(event.currentTarget);
+                    userMovedCameraRef.current = true;
+                    locateCurrentCommit(block.path, 1, true);
+                  }}>
+                  <span className="git-overview-title"><Icon size={18} /><strong>{block.name}</strong>
+                    {lockedRepo === block.path && <Lock size={14} />}<ArrowUpRight size={16} /></span>
+                  <span className="git-overview-stats"><GitBranch size={14} /><b>{block.branch || '未识别分支'}</b>
+                    <span className="git-nav-chip" data-tone={block.dirty ? 'amber' : 'muted'}>
+                      {remote ? '远端' : block.dirty ? block.dirtyCount + ' 处改动' : block.branch ? '工作区干净' : '状态未知'}
+                    </span></span>
+                  <span className="git-overview-subject">{latest?.subject || '暂无提交'}</span>
+                  <span className="git-overview-stats">{block.commits.length} 次提交 · {block.branches.filter(b => !b.remote).length} 个分支
+                    <time>{latest?.date?.slice(0, 10)}</time></span>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
       {blocks.length > 0 && (
         <div className="git-viewport-tools fade-in" data-docked={hasDockedDetail}
           onMouseDown={(event) => event.stopPropagation()}>
           <button type="button" className="ghost-btn" title="缩小" aria-label="缩小画布"
-            disabled={view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
+            disabled={overview || view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
           <button type="button" className="ghost-btn" title="缩放至 100%" aria-label={`缩放 ${Math.round(view.zoom * 100)}%，点此回到 100%`}
-            onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{Math.round(view.zoom * 100)}%</button>
+            onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{overview ? '概览' : Math.round(view.zoom * 100) + '%'}</button>
           <button type="button" className="ghost-btn" title="放大" aria-label="放大画布"
             disabled={view.zoom >= ZOOM_MAX} onClick={() => zoomFromCenter(1.25)}>+</button>
-          <button type="button" className="ghost-btn" onClick={() => fitAllRepos()}>全部仓库</button>
+          <button type="button" className="ghost-btn" disabled={overview} onClick={() => fitAllRepos()}>全部仓库</button>
           <button type="button" className="ghost-btn" aria-haspopup={blocks.length > 1 && !lockedRepo && !focusRepo ? 'menu' : undefined}
             onClick={(event) => {
               const repo = lockedRepo ?? focusRepo ?? (blocks.length === 1 ? blocks[0].path : null);
