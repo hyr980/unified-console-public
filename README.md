@@ -29,9 +29,11 @@
 
 ## 文档导航
 
+[全部文档](docs/README.md) · [无障碍说明](docs/guide/ACCESSIBILITY.md) · [社区行为准则](.github/CODE_OF_CONDUCT.md)
+
 - **部署与排障**　[源码构建](docs/guide/README.md#九源码部署隔离联调与迁移) · [给 Agent 的部署说明](docs/guide/advanced/agent-deploy.md) · [常见问题](docs/guide/README.md#十常见问题与排障)
 - **进阶配置**　[远程 MCP 网关、隧道与用量](docs/guide/README.md#七git内嵌浏览器公网隧道与用量) · [媒体验收清单](docs/design/媒体账号实机验收清单.md) · [专题索引](docs/guide/README.md#附录专题长文档与技术文档索引)
-- **参与开发**　[宿主插件](docs/guide/README.md#三自己写一个新宿主插件) · [架构与接口](docs/design/README.md) · [贡献指南](CONTRIBUTING.md)
+- **参与开发**　[宿主插件](docs/guide/README.md#三自己写一个新宿主插件) · [架构与接口](docs/design/README.md) · [贡献指南](.github/CONTRIBUTING.md)
 
 <details>
 <summary>版本与接入说明</summary>
@@ -46,4 +48,4 @@
 
 ## 许可与反馈
 
-项目自有代码采用 [GPL-3.0-only](LICENSE)，第三方许可见 [NOTICE](NOTICE.md)。一般问题请提交到 [GitHub Issues](https://github.com/hyr980/unified-console-public/issues)，安全问题请按[安全政策](SECURITY.md)私下报告。
+项目自有代码采用 [GPL-3.0-only](LICENSE)，第三方许可见 [NOTICE](NOTICE.md)。一般问题请提交到 [GitHub Issues](https://github.com/hyr980/unified-console-public/issues)，安全问题请按[安全政策](.github/SECURITY.md)私下报告。

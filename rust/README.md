@@ -32,7 +32,7 @@ cargo build --locked --workspace
 cargo test --locked --workspace --lib --bins
 ```
 
-优先运行使用临时目录、合成身份与本机假端点的测试。真实编码器测试可能读取已配置的模型，参见[贡献指南](../CONTRIBUTING.md)。
+优先运行使用临时目录、合成身份与本机假端点的测试。真实编码器测试可能读取已配置的模型，参见[贡献指南](../.github/CONTRIBUTING.md)。
 
 > 可选扩展为独立 Cargo 包，物理上不属于 `rust/Cargo.toml` 的 workspace members；删掉扩展目录不影响主仓编译与测试。
 
