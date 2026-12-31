@@ -1,3 +1,4 @@
+import { getTauriInvoke, isTauriDesktop } from '../utils/tauriGlobal';
 // Phase 2/3 Tunnel & Remote MCP Gateway typed IPC wrapper with safe browser-mode fallback.
 import type { ServiceStatusItem } from './types';
 
@@ -127,18 +128,10 @@ let lastTokenPreview: string | null = null;
 let lastActiveMaintTokenId: string | null = null;
 let lastMaintTokenPreview: string | null = null;
 
-export function isTauriDesktop(): boolean {
-  if (typeof window === 'undefined') return false;
-  return Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-}
+export { isTauriDesktop } from '../utils/tauriGlobal';
 
 function getTunnelInvoke(): TauriInvoke | null {
-  if (!isTauriDesktop()) return null;
-  const w = window as unknown as {
-    __TAURI_INTERNALS__?: { invoke?: TauriInvoke };
-    __TAURI__?: { core?: { invoke?: TauriInvoke } };
-  };
-  return w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.core?.invoke ?? null;
+  return getTauriInvoke();
 }
 
 function requireInvoke(): TauriInvoke {

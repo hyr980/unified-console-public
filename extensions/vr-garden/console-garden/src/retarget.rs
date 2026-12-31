@@ -181,23 +181,57 @@ impl Tokens {
     }
 }
 
+/// BVH 原始输入字节上限（32 MiB）。
+pub const MAX_BVH_BYTES: usize = 32 * 1024 * 1024;
+/// BVH 骨架最大关节数（Core27=27，SOMA77=77）。
+pub const MAX_BVH_JOINTS: usize = 512;
+/// BVH 骨架递归最大深度。
+pub const MAX_BVH_DEPTH: usize = 64;
+/// 单个关节允许的最大 CHANNELS 数量（常规为 3 或 6）。
+pub const MAX_BVH_CHANNELS_PER_JOINT: usize = 64;
+/// 全骨架所有关节 CHANNELS 总数上限。
+pub const MAX_BVH_TOTAL_CHANNELS: usize = 4096;
+/// BVH 允许的最大帧数。
+pub const MAX_BVH_FRAMES: usize = 100_000;
+/// BVH MOTION 段总标量值上限（frames × total_channels）。
+pub const MAX_BVH_TOTAL_VALUES: usize = 4_000_000;
+
 /// 解析 BVH 字节。错误一律 `RetargetError`。
 pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
+    if data.len() > MAX_BVH_BYTES {
+        return err(format!(
+            "BVH 体积 {} 字节超过上限 {MAX_BVH_BYTES} 字节",
+            data.len()
+        ));
+    }
     let text = std::str::from_utf8(data)
         .map_err(|e| RetargetError(format!("BVH 不是 UTF-8 文本：{e}")))?;
     let mut t = Tokens::new(text);
     t.expect("HIERARCHY", "文件开头")?;
 
     let mut joints: Vec<Joint> = Vec::new();
+    let mut total_channels: usize = 0;
 
     // ROOT 与 JOINT 结构完全相同，用同一个递归。
     fn read_joint(
         t: &mut Tokens,
         joints: &mut Vec<Joint>,
+        total_channels: &mut usize,
+        depth: usize,
         kind: &str,
         name: String,
         parent_index: i32,
     ) -> Result<usize, RetargetError> {
+        if depth > MAX_BVH_DEPTH {
+            return err(format!(
+                "BVH 骨架嵌套深度超过上限 {MAX_BVH_DEPTH}（在 {kind} {name}）"
+            ));
+        }
+        if joints.len() >= MAX_BVH_JOINTS {
+            return err(format!(
+                "BVH 关节数超过上限 {MAX_BVH_JOINTS}（在 {kind} {name}）"
+            ));
+        }
         t.expect("{", &format!("{kind} {name} 的定义"))?;
         let me = joints.len();
         joints.push(Joint {
@@ -221,6 +255,26 @@ pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
                     let n: usize = raw
                         .parse()
                         .map_err(|_| RetargetError(format!("CHANNELS 数量不是整数：{raw:?}")))?;
+                    if n > MAX_BVH_CHANNELS_PER_JOINT {
+                        return err(format!(
+                            "{kind} {name} 的 CHANNELS 数量 {n} 超过单关节上限 {MAX_BVH_CHANNELS_PER_JOINT}"
+                        ));
+                    }
+                    let next_total = total_channels.checked_add(n).ok_or_else(|| {
+                        RetargetError("BVH CHANNELS 总数溢出".to_string())
+                    })?;
+                    if next_total > MAX_BVH_TOTAL_CHANNELS {
+                        return err(format!(
+                            "BVH CHANNELS 总数 {next_total} 超过上限 {MAX_BVH_TOTAL_CHANNELS}"
+                        ));
+                    }
+                    let remaining = t.toks.len().saturating_sub(t.pos);
+                    if n > remaining {
+                        return err(format!(
+                            "{kind} {name} 声明 {n} 个 CHANNELS，但剩余 token 只有 {remaining}"
+                        ));
+                    }
+                    *total_channels = next_total;
                     let mut ch = Vec::with_capacity(n);
                     for _ in 0..n {
                         ch.push(t.next("CHANNELS 名")?);
@@ -229,7 +283,15 @@ pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
                 }
                 "JOINT" => {
                     let child_name = t.next("JOINT 名")?;
-                    read_joint(t, joints, "JOINT", child_name, me as i32)?;
+                    read_joint(
+                        t,
+                        joints,
+                        total_channels,
+                        depth + 1,
+                        "JOINT",
+                        child_name,
+                        me as i32,
+                    )?;
                 }
                 "End" => {
                     // `End Site { ... }` 两个词；也接受只写 `End {` 的变体。
@@ -263,7 +325,15 @@ pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
 
     t.expect("ROOT", "HIERARCHY 下")?;
     let root_name = t.next("ROOT 名")?;
-    read_joint(&mut t, &mut joints, "ROOT", root_name, -1)?;
+    read_joint(
+        &mut t,
+        &mut joints,
+        &mut total_channels,
+        0,
+        "ROOT",
+        root_name,
+        -1,
+    )?;
 
     // MOTION 段
     loop {
@@ -280,6 +350,9 @@ pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
     if declared == 0 {
         return err("Frames 必须为正整数，实得 0");
     }
+    if declared > MAX_BVH_FRAMES {
+        return err(format!("Frames 数量 {declared} 超过上限 {MAX_BVH_FRAMES}"));
+    }
     t.expect("Frame", "Frames: 后")?;
     t.expect("Time:", "Frame 后")?;
     let frame_time = parse_f64(&t.next("帧时长")?, "Frame Time")?;
@@ -287,7 +360,21 @@ pub fn parse_bvh(data: &[u8]) -> Result<Bvh, RetargetError> {
         return err(format!("Frame Time 必须是正的有限数，实得 {frame_time}"));
     }
 
-    let width: usize = joints.iter().map(|j| j.channels.len()).sum();
+    let width: usize = total_channels;
+    let total_values = declared
+        .checked_mul(width)
+        .ok_or_else(|| RetargetError("BVH 帧数据尺寸溢出".to_string()))?;
+    if total_values > MAX_BVH_TOTAL_VALUES {
+        return err(format!(
+            "BVH 帧数据总量 {total_values} 超过上限 {MAX_BVH_TOTAL_VALUES}"
+        ));
+    }
+    let remaining = t.toks.len().saturating_sub(t.pos);
+    if total_values > remaining {
+        return err(format!(
+            "BVH 声明 {declared} 帧 × {width} 通道 = {total_values} 个数值，但剩余 token 只有 {remaining}"
+        ));
+    }
     let mut frames = Vec::with_capacity(declared.min(4096));
     for _ in 0..declared {
         let mut row = Vec::with_capacity(width);

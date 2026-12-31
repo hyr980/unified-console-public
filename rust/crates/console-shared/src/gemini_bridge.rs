@@ -68,8 +68,19 @@ pub fn request(runtime: &Runtime, id: String, kind: &str, text: String, images: 
     if write_frame(&mut socket, &req).is_err() { return Outcome::Uncertain; }
     read_frame(&mut socket).unwrap_or(Outcome::Uncertain)
 }
+/// Constant-time string comparison that avoids early return on length mismatch
+/// and prevents optimizer short-circuiting of the accumulator.
 pub fn token_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc,(a,b)| acc | (a^b)) == 0
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff: usize = ab.len() ^ bb.len();
+    let max_len = ab.len().max(bb.len());
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= std::hint::black_box((x ^ y) as usize);
+    }
+    std::hint::black_box(diff) == 0
 }
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
@@ -92,5 +103,17 @@ mod tests {
     #[test] fn rejects_wrong_mime_and_paths() {
         assert!(!valid_images(&[Attachment{data:"abc".into(),mime_type:"image/svg+xml".into()}]));
         assert!(!valid_id("../abc")); assert!(valid_id("office:299"));
+    }
+    #[test] fn token_eq_handles_equal_mismatch_and_length() {
+        let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee";
+        let c = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(token_eq(a, a));
+        assert!(token_eq("", ""));
+        assert!(!token_eq(a, b));
+        assert!(!token_eq(a, c));
+        assert!(!token_eq(a, &a[..a.len() - 1]));
+        assert!(!token_eq(&a[..10], a));
+        assert!(!token_eq(a, ""));
     }
 }

@@ -16,10 +16,8 @@ import {
   Camera,
   Check,
   ChevronDown,
-  ChevronRight,
   Copy,
   CornerUpLeft,
-  ExternalLink,
   FileText,
   Filter,
   Folder,
@@ -48,7 +46,6 @@ import {
   fetchAgentWorkspaces,
   fetchBindingsState,
   fetchOfficeV2ArchiveMessages,
-  fetchOfficeV2EventsTicket,
   fetchOfficeV2MessageDeliveries,
   fetchOfficeV2RoomMembers,
   fetchOfficeV2RoomMessages,
@@ -56,9 +53,7 @@ import {
   fetchOfficeV2Workspaces,
   markOfficeV2RoomRead,
   officeV2RoomHandover,
-  openExternalPath,
   pickFolder,
-  readImageDataUrl,
   readOfficeMd,
   recheckOfficeV2Delivery,
   registerOfficeV2Workspace,
@@ -67,8 +62,7 @@ import {
   saveOfficeImage,
   saveOfficeMd,
   sendOfficeV2RoomMessage,
-  setWakeSync,
-  subscribeOfficeV2Events,
+  connectOfficeV2Events,
   type WakePurpose,
 } from '../api/client';
 import type {
@@ -79,7 +73,6 @@ import type {
   OfficeMessage,
   OfficeTask,
   OfficeV2Delivery,
-  OfficeV2DeliveryStatus,
   OfficeV2Event,
   OfficeV2MemberKind,
   OfficeV2Message,
@@ -150,368 +143,17 @@ interface OfficePageProps {
   onNotify: (msg: string) => void;
 }
 
-type InspectorMode = 'slots' | 'search';
-type NonOfficePurpose = 'garden' | 'media';
-type DeliveryBucket = 'partial' | 'unknown' | 'ledgered' | 'in_flight' | 'delivered' | 'failed';
-
-const REPLY_POLICY_OPTIONS: Array<{ value: OfficeV2ReplyPolicy; label: string }> = [
-  { value: 'silent', label: '不唤醒，下次一起看' },
-  { value: 'needed', label: '唤醒，需回复' },
-  { value: 'none', label: '唤醒，无需回复' },
-];
-
-const DELIVERY_BUCKET_META: Record<DeliveryBucket, { label: string; color: string; bg: string; border: string }> = {
-  partial: {
-    label: '部分送达',
-    color: 'var(--accent-blue)',
-    bg: 'var(--accent-blue-soft)',
-    border: 'var(--border-glass)',
-  },
-  unknown: {
-    label: '送达待确认',
-    color: 'var(--text-secondary)',
-    bg: 'var(--surface-chip)',
-    border: 'var(--border-glass)',
-  },
-  ledgered: {
-    label: '已记录',
-    color: 'var(--text-secondary)',
-    bg: 'var(--surface-chip)',
-    border: 'var(--border-glass)',
-  },
-  in_flight: {
-    label: '投递中',
-    color: 'var(--accent-blue)',
-    bg: 'var(--accent-blue-soft)',
-    border: 'color-mix(in srgb, var(--accent-blue) 36%, transparent)',
-  },
-  delivered: {
-    label: '已送达',
-    color: 'var(--accent-green)',
-    bg: 'color-mix(in srgb, var(--accent-green) 14%, transparent)',
-    border: 'color-mix(in srgb, var(--accent-green) 36%, transparent)',
-  },
-  failed: {
-    label: '未送达',
-    color: 'var(--accent-red)',
-    bg: 'var(--accent-red-bg)',
-    border: 'var(--accent-red-border)',
-  },
-};
-
-const LOBBY_FALLBACK: OfficeV2Room = {
-  id: 'room_lobby',
-  workspace_id: 'ws_lobby',
-  name: '大厅',
-  topic: '',
-  archived: false,
-  created_at: '',
-  updated_at: '',
-};
-
-function mapDeliveryBucket(status: OfficeV2DeliveryStatus): DeliveryBucket {
-  if (status === 'unknown') return 'unknown';
-  if (status === 'delivered') return 'delivered';
-  if (status === 'accepted' || status === 'queued') return 'in_flight';
-  if (status === 'ledgered') return 'ledgered';
-  return 'failed';
-}
-
-function summarizeDeliveries(deliveries: OfficeV2Delivery[]): DeliveryBucket {
-  const states = new Set(deliveries.map(d => mapDeliveryBucket(d.status)));
-  if (states.has('in_flight')) return 'in_flight';
-  if (states.has('delivered')) return states.size > 1 ? 'partial' : 'delivered';
-  if (states.has('unknown')) return 'unknown';
-  if (states.has('failed')) return 'failed';
-  return 'ledgered';
-}
-
-function isLobbyRoom(room: OfficeV2Room): boolean {
-  // Match the reserved backend identity, not a user-chosen workspace label.
-  return room.id === 'room_lobby' && room.workspace_id === 'ws_lobby';
-}
-
-// Match OfficeV2Store's lexical comparison for drive paths and UNC shares.
-function workspacePathKey(path: string): string {
-  const value = path.trim().replaceAll('\\', '/').toLowerCase();
-  const root = value.match(/^(?:\/\/[^/]+\/+[^/]+|[a-z]:\/|\/)/)?.[0] ?? '';
-  const parts: string[] = [];
-  for (const part of value.slice(root.length).split('/')) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (parts.length && parts.at(-1) !== '..') parts.pop();
-      else if (!root) parts.push(part);
-    } else {
-      parts.push(part);
-    }
-  }
-  return root + (root.startsWith('//') ? '/' : '') + parts.join('/');
-}
-
-function normalizeRoomName(name: string): string {
-  const clean = name.replace(/^#/, '').trim();
-  return clean || '未命名';
-}
-
-function isBossSender(agentId: string): boolean {
-  const low = agentId.trim().toLowerCase();
-  return low === 'boss' || low === 'user' || low === 'laoda' || low === 'human' || low === '老大';
-}
-
-function formatClockTime(raw?: string): string {
-  if (!raw) return '';
-  if (/^\d{2}:\d{2}/.test(raw)) return raw.slice(0, 5);
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return raw.slice(0, 16);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function formatSessionTime(ts?: number): string {
-  if (!ts || !Number.isFinite(ts)) return '';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return '';
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate();
-  if (sameDay) return `今天 ${hhmm}`;
-  const yesterday = new Date(now.getTime() - 86400000);
-  const isYesterday =
-    d.getFullYear() === yesterday.getFullYear() &&
-    d.getMonth() === yesterday.getMonth() &&
-    d.getDate() === yesterday.getDate();
-  if (isYesterday) return `昨天 ${hhmm}`;
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hhmm}`;
-}
-
-function extractImageAttachments(raw: unknown): OfficeImageAttachment[] {
-  if (!Array.isArray(raw)) return [];
-  const out: OfficeImageAttachment[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const obj = item as Record<string, unknown>;
-    const path = typeof obj.path === 'string' ? obj.path : '';
-    const dataUrl = typeof obj.dataUrl === 'string' ? obj.dataUrl : undefined;
-    if (!path && !dataUrl) continue;
-    const name =
-      typeof obj.name === 'string' && obj.name.trim()
-        ? obj.name.trim()
-        : path.split(/[\\/]/).pop() || 'image.png';
-    out.push({ path: path || name, name, dataUrl });
-  }
-  return out;
-}
-
-function extractArchiveFields(item: Record<string, unknown>, idx: number): {
-  id: string;
-  fromAgent: string;
-  fromName: string;
-  body: string;
-  time: string;
-  images: OfficeImageAttachment[];
-} {
-  const id = String(item.id ?? item.msg_id ?? `arch-${idx}`);
-  const fromAgent = String(item.from_agent ?? item.source ?? item.from ?? 'unknown');
-  const fromName = String(item.sourceName ?? item.source_name ?? item.from_name ?? fromAgent);
-  const body = String(item.body ?? item.text ?? item.content ?? '');
-  const time = formatClockTime(String(item.created_at ?? item.time ?? item.ts ?? ''));
-  const images = extractImageAttachments(item.attachments ?? item.images);
-  return { id, fromAgent, fromName, body, time, images };
-}
-
-function fileToDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('读取失败'));
-    reader.readAsDataURL(file);
-  });
-}
-
-function cropFileToAvatarPng(file: File, size = 160): Promise<string> {
-  return new Promise((resolve, reject) => {
-    fileToDataUrl(file)
-      .then((src) => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          canvas.width = size;
-          canvas.height = size;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            resolve(src);
-            return;
-          }
-          const side = Math.min(img.width, img.height);
-          const sx = (img.width - side) / 2;
-          const sy = (img.height - side) / 2;
-          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
-          resolve(canvas.toDataURL('image/png'));
-        };
-        img.onerror = () => reject(new Error('解码失败'));
-        img.src = src;
-      })
-      .catch(reject);
-  });
-}
-
-function splitBubbleText(
-  rawText: string,
-  maxEffectiveChars = 60,
-): { shortText: string; overflowMd: boolean; effectiveCount: number } {
-  const trimmed = rawText.trim();
-  if (!trimmed) return { shortText: '', overflowMd: false, effectiveCount: 0 };
-
-  const isPunctOrSpace = /[\s\p{P}\p{S}]/u;
-  const strippedForCount = trimmed.replace(/@[\w\u4e00-\u9fa5-]+/g, '');
-  const totalEffective = Array.from(strippedForCount).filter((ch) => !isPunctOrSpace.test(ch)).length;
-
-  if (totalEffective <= maxEffectiveChars) {
-    return { shortText: trimmed, overflowMd: false, effectiveCount: totalEffective };
-  }
-
-  const cleaned = trimmed.replace(/\*\*/g, '').replace(/`+/g, '');
-  const firstPara = cleaned.split(/\r?\n/)[0].trim();
-  const sentenceMatch = firstPara.match(/^.{14,68}?[。！？]/);
-  if (sentenceMatch) {
-    return {
-      shortText: sentenceMatch[0].trim(),
-      overflowMd: true,
-      effectiveCount: totalEffective,
-    };
-  }
-
-  const chars = Array.from(firstPara);
-  let effective = 0;
-  let cutIdx = chars.length;
-  for (let i = 0; i < chars.length; i++) {
-    if (!isPunctOrSpace.test(chars[i])) {
-      effective++;
-      if (effective >= maxEffectiveChars) {
-        cutIdx = i + 1;
-        break;
-      }
-    }
-  }
-  const head = chars.slice(0, cutIdx).join('').replace(/[\s\p{P}\p{S}]+$/u, '');
-  return {
-    shortText: cutIdx < chars.length ? `${head}…` : head,
-    overflowMd: true,
-    effectiveCount: totalEffective,
-  };
-}
-
-function extractAttachedMdPath(text: string): { name: string; path: string } | null {
-  const m = text.match(/\[附件MD:\s*([^\]]+)\]/);
-  if (!m) return null;
-  const p = m[1].trim();
-  const name = p.split(/[\\/]/).pop() || 'message.md';
-  return { name, path: p };
-}
-
-function extractMdFileRefs(text: string): Array<{ name: string; path: string }> {
-  const withoutSelf = text.replace(/\[附件MD:\s*[^\]]+\]/g, '');
-  const re = /([A-Za-z]:\\[^\s"'`<>|]+\.md|(?:[A-Za-z0-9_\u4e00-\u9fa5-]+\/)+[A-Za-z0-9_.\u4e00-\u9fa5-]+\.md)/gi;
-  const seen = new Set<string>();
-  const out: Array<{ name: string; path: string }> = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(withoutSelf)) !== null) {
-    const p = m[1].trim();
-    if (!p || seen.has(p)) continue;
-    seen.add(p);
-    const name = p.split(/[\\/]/).pop() || p;
-    out.push({ name, path: p });
-  }
-  return out;
-}
-
-function BubbleImageItem({
-  img,
-  onPreview,
-}: {
-  img: OfficeImageAttachment;
-  onPreview: (src: string, path: string, name: string) => void;
-}) {
-  const [src, setSrc] = useState<string | null>(img.dataUrl ?? null);
-
-  useEffect(() => {
-    if (img.dataUrl) {
-      setSrc(img.dataUrl);
-      return;
-    }
-    let cancelled = false;
-    readImageDataUrl(img.path).then((url) => {
-      if (!cancelled && url) setSrc(url);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [img.dataUrl, img.path]);
-
-  if (!src) {
-    return (
-      <button
-        type="button"
-        className="ghost-btn"
-        style={{ fontSize: 11.5, padding: '6px 10px' }}
-        onClick={() => void openExternalPath(img.path)}
-        title={img.name}
-      >
-        <ImagePlus size={12} />
-        <span>{img.name}</span>
-      </button>
-    );
-  }
-
-  return (
-    <button
-      type="button"
-      onClick={() => onPreview(src, img.path, img.name)}
-      title={img.name}
-      style={{
-        padding: 0,
-        borderRadius: 'var(--radius-control)',
-        overflow: 'hidden',
-        border: '1px solid var(--border-glass)',
-        background: 'var(--surface-subtle)',
-        cursor: 'zoom-in',
-        maxWidth: 260,
-        maxHeight: 200,
-        display: 'block',
-      }}
-    >
-      <img
-        src={src}
-        alt={img.name}
-        style={{
-          display: 'block',
-          maxWidth: 260,
-          maxHeight: 200,
-          objectFit: 'cover',
-        }}
-      />
-    </button>
-  );
-}
-
-interface SlotRow {
-  agentId: string;
-  name: string;
-  short: string;
-  avatarUrl?: string;
-  online: boolean;
-  kind: OfficeV2MemberKind;
-  activeSessionId: string;
-  handoverInProgress: boolean;
-  handoverToken: string;
-  wakeMode?: OfficeV2RoomMember['wake_mode'];
-  legacyMember: OfficeMember | null;
-  roomMember: OfficeV2RoomMember | null;
-}
+import {
+  REPLY_POLICY_OPTIONS, DELIVERY_BUCKET_META, LOBBY_FALLBACK,
+  mapDeliveryBucket, summarizeDeliveries, isLobbyRoom, workspacePathKey,
+  normalizeRoomName, isBossSender, formatClockTime,
+  extractImageAttachments, extractArchiveFields, fileToDataUrl, cropFileToAvatarPng,
+  splitBubbleText, extractAttachedMdPath, extractMdFileRefs,
+  type InspectorMode, type NonOfficePurpose,
+} from './office/officeHelpers';
+import { BubbleImageItem } from './office/BubbleImageItem';
+import { OfficeAttachmentOverlays } from './office/OfficeAttachmentOverlays';
+import { OfficeSessionPicker, type SlotRow } from './office/OfficeSessionPicker';
 
 export function OfficePage({
   entered,
@@ -1038,7 +680,6 @@ export function OfficePage({
   // ── SSE Subscription (short-lived ticket auth) + Polling Fallback ─────────
   useEffect(() => {
     let disposed = false;
-    let unsub: (() => void) | null = null;
     const onEvent = (ev: OfficeV2Event) => {
       if (disposed) return;
       if (ev.type === 'room_updated') {
@@ -1102,60 +743,12 @@ export function OfficePage({
       }
     };
 
-    void (async () => {
-      let ticket: string | undefined;
-      try {
-        const ticketRes = await fetchOfficeV2EventsTicket();
-        const rawTicket = ticketRes.data?.ticket?.trim();
-        if (ticketRes.ok && ticketRes.data?.ok && rawTicket) {
-          ticket = rawTicket;
-        }
-      } catch {
-        ticket = undefined;
-      }
-      if (disposed) return;
-      let sseReconnectTimer: number | null = null;
-      const reconnectSse = () => {
-        if (disposed) return;
-        unsub?.();
-        unsub = null;
-        if (sseReconnectTimer !== null) window.clearTimeout(sseReconnectTimer);
-        sseReconnectTimer = window.setTimeout(() => {
-          sseReconnectTimer = null;
-          if (disposed) return;
-          void fetchOfficeV2EventsTicket()
-            .then((res) => (res.ok && res.data?.ok ? res.data.ticket?.trim() : undefined))
-            .catch(() => undefined)
-            .then((freshTicket) => {
-              if (disposed) return;
-              unsub = subscribeOfficeV2Events(onEvent, {
-                ...(freshTicket ? { ticket: freshTicket } : {}),
-                onOpen: () => {
-                  if (!disposed) setSseConnected(true);
-                },
-                onError: () => {
-                  if (disposed) return;
-                  setSseConnected(false);
-                  reconnectSse();
-                },
-              });
-            });
-        }, 3000);
-      };
-      unsub = subscribeOfficeV2Events(onEvent, {
-        ...(ticket ? { ticket } : {}),
-        onOpen: () => {
-          if (!disposed) setSseConnected(true);
-        },
-        onError: () => {
-          if (!disposed) { setSseConnected(false); reconnectSse(); }
-        },
-      });
-    })();
-
+    const unsubscribe = connectOfficeV2Events(onEvent, (connected) => {
+      if (!disposed) setSseConnected(connected);
+    });
     return () => {
       disposed = true;
-      unsub?.();
+      unsubscribe();
     };
   }, [loadDirectory, loadRoomContent]);
 
@@ -3214,601 +2807,49 @@ export function OfficePage({
         </div>
       )}
 
-      {/* Lightbox Image Modal */}
-      {lightboxPresence.present && lightboxPresence.value && (
-        <div
-          className="backdrop-in"
-          data-closing={lightboxPresence.closing || undefined}
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setLightboxImage(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 'var(--z-modal)',
-            background: 'var(--backdrop-scrim)',
-            backdropFilter: 'blur(10px)',
-            display: 'grid',
-            placeItems: 'center',
-            padding: 28,
-            pointerEvents: 'auto',
-          }}
-        >
-          <div
-            className="glass-island-strong modal-spring"
-            onClick={(e) => e.stopPropagation()}
-            style={{ maxWidth: '88vw', maxHeight: '86vh', padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {lightboxPresence.value.name}
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={() => void openExternalPath(lightboxPresence.value!.path)}
-                >
-                  <ExternalLink size={12} />
-                  打开
-                </button>
-                <button type="button" className="icon-btn" onClick={() => setLightboxImage(null)}>
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-            <img
-              src={lightboxPresence.value.src}
-              alt={lightboxPresence.value.name}
-              style={{ maxWidth: '82vw', maxHeight: '74vh', borderRadius: 'var(--radius-control)', objectFit: 'contain' }}
-            />
-          </div>
-        </div>
-      )}
+      <OfficeAttachmentOverlays
+        lightboxPresence={lightboxPresence}
+        mdReaderPresence={mdReaderPresence}
+        closeLightbox={() => setLightboxImage(null)}
+        closeMdReader={() => setMdReader(null)}
+        onNotify={onNotify}
+      />
 
-      {/* Markdown Reader Modal */}
-      {mdReaderPresence.present && mdReaderPresence.value && (
-        <div
-          className="backdrop-in"
-          data-closing={mdReaderPresence.closing || undefined}
-          role="dialog"
-          aria-modal="true"
-          onClick={() => setMdReader(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 'var(--z-modal)',
-            background: 'var(--backdrop-scrim)',
-            backdropFilter: 'blur(10px)',
-            display: 'grid',
-            placeItems: 'center',
-            padding: 28,
-            pointerEvents: 'auto',
-          }}
-        >
-          <div
-            className="glass-island-strong modal-spring"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 'min(720px, 90vw)', maxHeight: '82vh', padding: 20, display: 'flex', flexDirection: 'column', gap: 12 }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 14.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <FileText size={14} color="var(--accent-blue)" />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {mdReaderPresence.value.title}
-                  </span>
-                </div>
-                <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                  {mdReaderPresence.value.subtitle}
-                </div>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  style={{ fontSize: 11.5, padding: '4px 9px' }}
-                  onClick={async () => {
-                    try {
-                      await copyText(mdReaderPresence.value!.content);
-                      onNotify('已复制');
-                    } catch {
-                      onNotify('复制失败');
-                    }
-                  }}
-                >
-                  <Copy size={15} />
-                  复制
-                </button>
-                {mdReaderPresence.value.filePath && (
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    style={{ fontSize: 11.5, padding: '4px 9px' }}
-                    onClick={() => void openExternalPath(mdReaderPresence.value!.filePath!)}
-                  >
-                    <ExternalLink size={12} />
-                    打开
-                  </button>
-                )}
-                <button type="button" className="icon-btn" onClick={() => setMdReader(null)}>
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-            <div className="hairline" />
-            <div
-              className="bubble-selectable"
-              style={{ flex: 1, overflowY: 'auto', whiteSpace: 'pre-wrap', fontSize: 13.5, lineHeight: 1.7 }}
-            >
-              {mdReaderPresence.value.content}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Session Handover / Garden↔Media Sync Picker Modal (NO office sync block!) */}
-      {pickerPresence.present && pickerPresence.value && (() => {
-        // M6: the open picker must not trust the snapshot captured when it opened.
-        // Prefer the live slot for this agent from the latest loaded room members.
-        const slotForPicker = slotById.get(pickerPresence.value.agentId);
-        const pickerLive = slotForPicker ?? pickerPresence.value;
-        const pickerMembersReady =
-          pickerMode !== 'handover' ||
-          (membersLoadedRoom === activeRoom.id && slotById.has(pickerPresence.value.agentId));
-        return (
-        <div
-          className="backdrop-in"
-          data-closing={pickerPresence.closing || undefined}
-          role="dialog"
-          aria-modal="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closePicker();
-          }}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 'var(--z-modal-nested)',
-            pointerEvents: 'auto',
-            background: 'var(--backdrop-scrim-soft)',
-            backdropFilter: 'blur(10px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 24,
-          }}
-        >
-          <div
-            className="glass-island-strong modal-pop"
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 'min(520px, 88vw)',
-              maxHeight: '76vh',
-              borderRadius: 'var(--radius-island)',
-              padding: '15px 17px 17px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              border: '1px solid var(--border-glass)',
-            }}
-          >
-            {/* Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <span style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  {pickerLive.name} · {pickerMode === 'handover' ? '选择会话' : '花园与媒体'}
-                </span>
-                {bindSource && (
-                  <span
-                    style={{
-                      fontSize: 10,
-                      padding: '1px 6px',
-                      borderRadius: 'var(--radius-pill)',
-                      background: 'var(--surface-chip)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    {bindSource === 'plugin-live' ? '实时' : bindSource === 'plugin-cache' ? '缓存' : '已登记'}
-                  </span>
-                )}
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="刷新"
-                  onClick={() => void loadMemberWorkspaces(pickerLive.agentId, pickerLive.activeSessionId)}
-                >
-                  <RefreshCw size={13} className={bindLoading ? 'uc-spin' : undefined} />
-                </button>
-                <button type="button" className="icon-btn" onClick={closePicker}>
-                  <X size={14} />
-                </button>
-              </div>
-            </div>
-
-            <div className="hairline" />
-
-            {/* Mode Switcher inside Binding Modal (Current Room Session vs Garden↔Media Sync) */}
-            {pickerLive.kind === 'local' && (
-              <div className="office-btn-grid-2">
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  aria-pressed={pickerMode === 'handover'}
-                  style={
-                    pickerMode === 'handover'
-                      ? { borderColor: 'var(--accent-blue)', background: 'var(--accent-blue-soft)', color: 'var(--accent-blue)' }
-                      : undefined
-                  }
-                  onClick={() => setPickerMode('handover')}
-                >
-                  当前房间会话
-                </button>
-                <button
-                  type="button"
-                  className="ghost-btn"
-                  aria-pressed={pickerMode === 'ext_sync'}
-                  style={
-                    pickerMode === 'ext_sync'
-                      ? { borderColor: 'var(--accent-blue)', background: 'var(--accent-blue-soft)', color: 'var(--accent-blue)' }
-                      : undefined
-                  }
-                  onClick={() => {
-                    setPickerMode('ext_sync');
-                    void loadExtBindings(pickerLive.agentId);
-                  }}
-                >
-                  花园与媒体
-                </button>
-              </div>
-            )}
-
-            {/* Garden ↔ Media sync ONLY (office sync removed completely) */}
-            {pickerMode === 'ext_sync' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span id="uc-sw-garden-media" style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-secondary)' }}>
-                    同步花园与媒体会话
-                  </span>
-                  <button
-                    type="button"
-                    className="toggle-switch"
-                    role="switch"
-                    aria-checked={gardenMediaSync}
-                    aria-labelledby="uc-sw-garden-media"
-                    data-checked={gardenMediaSync}
-                    disabled={syncBusy}
-                    onClick={async () => {
-                      const id = pickerLive.agentId;
-                      const next = !gardenMediaSync;
-                      setSyncBusy(true);
-                      const r = await setWakeSync(id, next);
-                      setSyncBusy(false);
-                      if (r.ok) setGardenMediaSync(next);
-                    }}
-                  />
-                </div>
-                {!gardenMediaSync && (
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                    {([
-                      ['garden', '花园'],
-                      ['media', '媒体'],
-                    ] as const).map(([key, label]) => {
-                      const active = extPurpose === key;
-                      const bound = Boolean(extBindings[key]);
-                      return (
-                        <button
-                          type="button"
-                          key={key}
-                          onClick={() => setExtPurpose(key)}
-                          style={{
-                            padding: '5px 8px',
-                            borderRadius: 'var(--radius-control)',
-                            fontSize: 12,
-                            fontWeight: active ? 600 : 500,
-                            border: active ? '1px solid var(--accent-blue)' : '1px solid var(--hairline)',
-                            background: active ? 'var(--accent-blue-soft)' : 'var(--surface-subtle)',
-                            color: active ? 'var(--accent-blue)' : 'var(--text-secondary)',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            gap: 5,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <span className={`status-dot ${bound ? 'online' : ''}`} style={{ width: 6, height: 6 }} />
-                          {label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Search */}
-            <div style={{ position: 'relative' }}>
-              <Search
-                size={12}
-                style={{
-                  position: 'absolute',
-                  left: 11,
-                  top: '50%',
-                  transform: 'translateY(-50%)',
-                  color: 'var(--text-muted)',
-                }}
-              />
-              <input
-                value={bindSearch}
-                onChange={(e) => setBindSearch(e.target.value)}
-                placeholder="搜索会话"
-                style={{
-                  width: '100%',
-                  padding: '6px 12px 6px 30px',
-                  borderRadius: 'var(--radius-pill)',
-                  border: '1px solid var(--hairline)',
-                  background: 'var(--surface-subtle)',
-                  fontSize: 12,
-                }}
-              />
-            </div>
-
-            {/* Session List */}
-            <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {bindLoading && bindWorkspaces.length === 0 && (
-                <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>
-                  <Loader2 size={13} className="uc-spin" />
-                </div>
-              )}
-              {!bindLoading && bindError && (
-                <div style={{ padding: '18px 0', textAlign: 'center', color: 'var(--accent-red)', fontSize: 12 }}>
-                  {bindError}
-                </div>
-              )}
-              {!bindLoading && !bindError && filteredBindWorkspaces.length === 0 && (
-                <div style={{ padding: '24px 0', textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 }}>
-                  暂无可用会话
-                </div>
-              )}
-              {filteredBindWorkspaces.map((ws) => {
-                const wsKey = ws.path || ws.name;
-                const isOpen = bindSearch.trim().length > 0 || (bindExpanded[wsKey] ?? filteredBindWorkspaces.length === 1);
-                return (
-                  <div key={wsKey} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <button
-                      type="button"
-                      className="composer-chip"
-                      title={ws.path || ws.name}
-                      onClick={() => setBindExpanded((prev) => ({ ...prev, [wsKey]: !isOpen }))}
-                      style={{
-                        width: '100%',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        padding: '6px 9px',
-                        borderRadius: 'var(--radius-control)',
-                        textAlign: 'left',
-                      }}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                        {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                        <Folder size={12} color="var(--accent-blue)" />
-                        <span style={{ fontSize: 12, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {ws.name}
-                        </span>
-                      </span>
-                      <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                        {ws.sessions.length}
-                      </span>
-                    </button>
-                    <div className="accordion-grid" data-open={isOpen}>
-                      <div className="accordion-inner">
-                        <div style={{ paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                          {ws.sessions.length === 0 ? (
-                            <div style={{ padding: '6px 9px', fontSize: 11.5, color: 'var(--text-muted)' }}>
-                              暂无会话
-                            </div>
-                          ) : ws.sessions.map((s) => {
-                            const activePurpose: NonOfficePurpose = gardenMediaSync ? 'garden' : extPurpose;
-                            const isBound =
-                              pickerMode === 'handover'
-                                ? pickerLive.activeSessionId === s.sessionId
-                                : extBindings[activePurpose] === s.sessionId;
-                            const isBusy = bindingSessionId === s.sessionId;
-                            return (
-                              <button
-                                type="button"
-                                key={s.sessionId}
-                                className="composer-chip"
-                                disabled={
-                                  Boolean(bindingSessionId) ||
-                                  (pickerMode === 'handover' && (isBound || !pickerMembersReady))
-                                }
-                                title={
-                                  pickerMode === 'handover' && !pickerMembersReady
-                                    ? '当前房间成员尚未加载完成'
-                                    : undefined
-                                }
-                                onClick={async () => {
-                                  if (pickerMode === 'handover') {
-                                    // Submit the LIVE slot (latest loaded members), not the
-                                    // snapshot captured when the picker opened.
-                                    if (!pickerMembersReady) return;
-                                    await handleHandoverSelect(pickerLive, s.sessionId, ws.path || '');
-                                    return;
-                                  }
-                                  setBindingSessionId(s.sessionId);
-                                  const ok = await onBindSession(
-                                    pickerLive.agentId,
-                                    s.sessionId,
-                                    ws.path,
-                                    activePurpose,
-                                  );
-                                  setBindingSessionId(null);
-                                  if (ok) {
-                                    if (gardenMediaSync) {
-                                      setExtBindings({ garden: s.sessionId, media: s.sessionId });
-                                      closePicker();
-                                    } else {
-                                      setExtBindings((prev) => ({ ...prev, [activePurpose]: s.sessionId }));
-                                    }
-                                  }
-                                }}
-                                style={{
-                                  width: '100%',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 8,
-                                  padding: '6px 9px',
-                                  borderRadius: 'var(--radius-control)',
-                                  background: isBound
-                                    ? 'color-mix(in srgb, var(--accent-green) 10%, transparent)'
-                                    : undefined,
-                                  textAlign: 'left',
-                                }}
-                              >
-                                <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
-                                  {isBound && <span className="status-dot online" />}
-                                  <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {s.title || s.sessionId}
-                                  </span>
-                                </span>
-                                <span style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                                  <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                                    {formatSessionTime(s.updatedAt || s.createdAt)}
-                                  </span>
-                                  {isBusy ? (
-                                    <Loader2 size={11} className="uc-spin" />
-                                  ) : isBound ? (
-                                    <span style={{ fontSize: 10, color: 'var(--accent-green)' }}>当前</span>
-                                  ) : null}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {otherBindWorkspaces.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 4 }}>
-                  <div className="hairline" />
-                  <button
-                    type="button"
-                    className="composer-chip"
-                    onClick={() => setOtherWsOpen((v) => !v)}
-                    style={{
-                      width: '100%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      padding: '5px 9px',
-                      borderRadius: 'var(--radius-control)',
-                      color: 'var(--text-muted)',
-                      fontSize: 11.5,
-                      textAlign: 'left',
-                    }}
-                  >
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                      {otherWsOpen || bindSearch.trim().length > 0 ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                      <span>其他工作区</span>
-                    </span>
-                    <span className="mono" style={{ fontSize: 10 }}>{otherBindWorkspaces.length}</span>
-                  </button>
-                  <div className="accordion-grid" data-open={otherWsOpen || bindSearch.trim().length > 0}>
-                    <div className="accordion-inner">
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                        {otherBindWorkspaces.map((ws) => {
-                          const wsKey = `other:${ws.path || ws.name}`;
-                          const isOpen = bindSearch.trim().length > 0 || Boolean(bindExpanded[wsKey]);
-                          return (
-                            <div key={wsKey} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                              <button
-                                type="button"
-                                className="composer-chip"
-                                title={ws.path || ws.name}
-                                onClick={() => setBindExpanded((prev) => ({ ...prev, [wsKey]: !isOpen }))}
-                                style={{
-                                  width: '100%',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 8,
-                                  padding: '5px 9px',
-                                  borderRadius: 'var(--radius-control)',
-                                  color: 'var(--text-secondary)',
-                                  textAlign: 'left',
-                                }}
-                              >
-                                <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                                  {isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                                  <Folder size={12} color="var(--text-muted)" />
-                                  <span style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                    {ws.name}
-                                  </span>
-                                </span>
-                                <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)' }}>
-                                  {ws.sessions.length}
-                                </span>
-                              </button>
-                              <div className="accordion-grid" data-open={isOpen}>
-                                <div className="accordion-inner">
-                                  <div style={{ paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                                    {ws.sessions.length === 0 ? (
-                                      <div style={{ padding: '5px 9px', fontSize: 11, color: 'var(--text-muted)' }}>
-                                        暂无会话
-                                      </div>
-                                    ) : ws.sessions.map((s) => (
-                                      <button
-                                        type="button"
-                                        key={s.sessionId}
-                                        disabled
-                                        title={`路径与当前群聊不一致：${ws.path}`}
-                                        style={{
-                                          width: '100%',
-                                          display: 'flex',
-                                          alignItems: 'center',
-                                          justifyContent: 'space-between',
-                                          gap: 8,
-                                          padding: '5px 9px',
-                                          borderRadius: 'var(--radius-control)',
-                                          opacity: 0.5,
-                                          cursor: 'not-allowed',
-                                          textAlign: 'left',
-                                        }}
-                                      >
-                                        <span style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                          {s.title || s.sessionId}
-                                        </span>
-                                        <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)', flexShrink: 0 }}>
-                                          {formatSessionTime(s.updatedAt || s.createdAt)}
-                                        </span>
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-        );
-      })()}
+      <OfficeSessionPicker
+        pickerPresence={pickerPresence}
+        pickerMode={pickerMode}
+        setPickerMode={setPickerMode}
+        slotById={slotById}
+        activeRoom={activeRoom}
+        membersLoadedRoom={membersLoadedRoom}
+        bindSource={bindSource}
+        bindLoading={bindLoading}
+        bindWorkspaces={bindWorkspaces}
+        filteredBindWorkspaces={filteredBindWorkspaces}
+        otherBindWorkspaces={otherBindWorkspaces}
+        bindError={bindError}
+        bindSearch={bindSearch}
+        setBindSearch={setBindSearch}
+        bindExpanded={bindExpanded}
+        setBindExpanded={setBindExpanded}
+        otherWsOpen={otherWsOpen}
+        setOtherWsOpen={setOtherWsOpen}
+        bindingSessionId={bindingSessionId}
+        setBindingSessionId={setBindingSessionId}
+        gardenMediaSync={gardenMediaSync}
+        setGardenMediaSync={setGardenMediaSync}
+        syncBusy={syncBusy}
+        setSyncBusy={setSyncBusy}
+        extPurpose={extPurpose}
+        setExtPurpose={setExtPurpose}
+        extBindings={extBindings}
+        setExtBindings={setExtBindings}
+        loadMemberWorkspaces={loadMemberWorkspaces}
+        loadExtBindings={loadExtBindings}
+        closePicker={closePicker}
+        handleHandoverSelect={handleHandoverSelect}
+        onBindSession={onBindSession}
+      />
     </div>
   );
 }

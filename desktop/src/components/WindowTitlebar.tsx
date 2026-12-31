@@ -1,12 +1,9 @@
 import { Minus, Moon, Square, Sun, X } from 'lucide-react';
 
+import { getTauriInvoke } from '../utils/tauriGlobal';
+
 function invokeWindow(cmd: string) {
-  const tauri = (
-    window as unknown as {
-      __TAURI__?: { core?: { invoke: (c: string) => Promise<void> } };
-    }
-  ).__TAURI__;
-  tauri?.core?.invoke(cmd).catch(() => {});
+  getTauriInvoke()?.(cmd).catch(() => {});
 }
 
 interface WindowTitlebarProps {

@@ -1,7 +1,7 @@
 {
   "name": "uc-desktop",
   "private": true,
-  "version": "0.6.2",
+  "version": "0.6.3",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -12,6 +12,7 @@
     "installer:build": "npm run installer:stage && node ../scripts/bundle/check-bundle.mjs --strict && tauri build"
   },
   "dependencies": {
+    "@tauri-apps/api": "2.13.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

@@ -29,6 +29,36 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+fn lock_poisoned_resp(label: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "ok": false, "error": "lock-poisoned", "detail": label })),
+    )
+        .into_response()
+}
+
+fn lock_poisoned_json(label: &str) -> Json<Value> {
+    Json(json!({ "ok": false, "error": "lock-poisoned", "detail": label }))
+}
+
+macro_rules! lock_resp {
+    ($mutex:expr, $label:expr) => {
+        match $mutex.lock() {
+            Ok(g) => g,
+            Err(_) => return lock_poisoned_resp($label),
+        }
+    };
+}
+
+macro_rules! lock_json {
+    ($mutex:expr, $label:expr) => {
+        match $mutex.lock() {
+            Ok(g) => g,
+            Err(_) => return lock_poisoned_json($label),
+        }
+    };
+}
+
 #[derive(Clone)]
 pub struct MemoryState {
     pub paths: MemoryPaths,
@@ -483,7 +513,10 @@ pub fn build_router(state: MemoryState) -> Router {
 fn embedding_status(st:&MemoryState)->Value {
     let root=models_root_of(st);
     let runtime=crate::encoder::status(&st.paths.data_root,&root);
-    let index=crate::embedding_migration::index_state(&st.main_db.lock().unwrap());
+    let index=match st.main_db.lock() {
+        Ok(g) => crate::embedding_migration::index_state(&g),
+        Err(_) => return json!({ "ok": false, "error": "lock-poisoned", "detail": "main_db" }),
+    };
     let dim=runtime["loaded"]["dimension"].as_u64().filter(|d|*d>0).or_else(||index.as_ref().map(|(_,d)|*d as u64).filter(|d|*d>0));
     let loaded=runtime["modelFiles"]=="ok" && runtime["loaded"].get("error").is_none();
     json!({"loaded":loaded,"dim":dim.unwrap_or(0),"maxLen":crate::encoder::MAX_LEN,"runtime":runtime,
@@ -522,7 +555,7 @@ async fn health(State(st): State<MemoryState>) -> Json<Value> {
 ///    `{items,vectors,categories,archived,superseded,active,handover,memory,memoryActive,dbSizeMB,model}`。
 async fn stats(State(st): State<MemoryState>) -> Json<Value> {
     let (mut body, db_path) = {
-        let db = st.main_db.lock().unwrap();
+        let db = lock_json!(st.main_db, "main_db");
         (crate::statsmod::db_stats(&db), st.paths.main_db())
     };
     // 库文件大小（MB）
@@ -571,7 +604,7 @@ async fn handle_inject(
         .and_then(|s| s.parse::<usize>().ok())
         .or_else(|| b.get("budgetChars").and_then(|v| v.as_u64()).map(|n| n as usize));
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let version = inject_version(&db, &st.paths, &agent_id);
     let decision = decide_reinject(&since, &version, ctx_tokens, prev_ctx_tokens, 0.8);
     if decision["needInject"].as_bool() == Some(false) {
@@ -866,7 +899,7 @@ async fn handle_recall(
                 match enc_res {
                     Ok(qv) => {
                         let vrows = {
-                            let db = st.main_db.lock().unwrap();
+                            let db = lock_resp!(st.main_db, "main_db");
                             crate::vector::load_vectors(&db).unwrap_or_default()
                         };
                         let vec_pool_size = vrows.len();
@@ -902,8 +935,8 @@ async fn handle_recall(
         };
 
         let uresp = {
-            let db = st.main_db.lock().unwrap();
-            let mut sessions = st.unified_recall_sessions.lock().unwrap();
+            let db = lock_resp!(st.main_db, "main_db");
+            let mut sessions = lock_resp!(st.unified_recall_sessions, "unified_recall_sessions");
             unified_recall::execute_unified_recall(
                 &db,
                 &st.paths.data_root,
@@ -938,7 +971,7 @@ async fn handle_recall(
 
         if domain == "memory" || domain == "all" {
             let now_ms = Utc::now().timestamp_millis();
-            let db = st.main_db.lock().unwrap();
+            let db = lock_resp!(st.main_db, "main_db");
             let revive_ids: std::collections::HashSet<i64> = db
                 .prepare("SELECT item_id FROM revive_window WHERE until > ?")
                 .ok()
@@ -1019,7 +1052,7 @@ async fn handle_recall(
         }
     }
     if domain == "handover" || domain == "all" {
-        let hdb = st.handover_db.lock().unwrap();
+        let hdb = lock_resp!(st.handover_db, "handover_db");
         let mut hrows = query_db_items(&hdb, &query, mine_author, workspace.as_deref(), latest_only, true);
         if domain == "all" && vec_status.get("used").and_then(|v| v.as_bool()).unwrap_or(false) {
             const RRF_K: f64 = 15.0;
@@ -1250,9 +1283,9 @@ async fn handle_scoped_recall(
             limit: Some(limit.max(20)),
             ..Default::default()
         };
-        let db = st.main_db.lock().unwrap();
+        let db = lock_resp!(st.main_db, "main_db");
         let uresp = {
-            let mut sessions = st.unified_recall_sessions.lock().unwrap();
+            let mut sessions = lock_resp!(st.unified_recall_sessions, "unified_recall_sessions");
             unified_recall::execute_unified_recall(
                 &db,
                 &st.paths.data_root,
@@ -1372,7 +1405,7 @@ async fn handle_scoped_recall(
 
     // 2. 交接库（handover）：先按 status/author_id/workspace_key 筛出候选 id（不读正文），再仅按命中 id 取正文
     {
-        let hdb = st.handover_db.lock().unwrap();
+        let hdb = lock_resp!(st.handover_db, "handover_db");
         let meta_sql = "SELECT id, COALESCE(workspace_key,'') \
                         FROM items \
                         WHERE status = 'active' \
@@ -1653,7 +1686,7 @@ async fn handle_get(
         );
         let viewer = caller.as_deref().unwrap_or("");
         let items = {
-            let db = st.main_db.lock().unwrap();
+            let db = lock_resp!(st.main_db, "main_db");
             crate::episodic::query_episodic_items(&db, viewer, owner_filter, include_others, 500)
         };
         let found = items.into_iter().find(|it| {
@@ -1694,9 +1727,12 @@ async fn handle_get(
     }
 
     let hit = match domain {
-        "handover" => find_in(&st.handover_db.lock().unwrap()),
-        "memory" => find_in(&st.main_db.lock().unwrap()),
-        _ => find_in(&st.main_db.lock().unwrap()).or_else(|| find_in(&st.handover_db.lock().unwrap())),
+        "handover" => find_in(&*lock_resp!(st.handover_db, "handover_db")),
+        "memory" => find_in(&*lock_resp!(st.main_db, "main_db")),
+        _ => {
+            let main_hit = st.main_db.lock().ok().and_then(|g| find_in(&g));
+            main_hit.or_else(|| st.handover_db.lock().ok().and_then(|g| find_in(&g)))
+        },
     };
 
     // 归属校验：
@@ -1741,8 +1777,8 @@ async fn handle_get(
             if domain != "handover" {
                 if let Some(rid) = v.get("id").and_then(|x| x.as_i64()) {
                     let refs = {
-                        let mdb = st.main_db.lock().unwrap();
-                        let tdb = st.transcript_db.lock().unwrap();
+                        let mdb = lock_resp!(st.main_db, "main_db");
+                        let tdb = lock_resp!(st.transcript_db, "transcript_db");
                         transcript::get_item_source_refs(&mdb, &tdb, rid)
                     };
                     if !refs.is_empty() {
@@ -1824,11 +1860,11 @@ async fn handle_find(
         ..Default::default()
     };
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
 
     // ① 经统一召回核心（mode=Active, touch=false）取候选种子
     let uresp = {
-        let mut sessions = st.unified_recall_sessions.lock().unwrap();
+        let mut sessions = lock_resp!(st.unified_recall_sessions, "unified_recall_sessions");
         unified_recall::execute_unified_recall(
             &db,
             &st.paths.data_root,
@@ -2001,8 +2037,8 @@ async fn handle_catalog(
         let _ = std::fs::create_dir_all(&out_dir);
     }
 
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
 
     let (mem_text, mem_count, mem_cats) = crate::exports::build_catalog(&main, "memory");
     // ⚠️ 交接索引要读**交接库**，不是主库（主库里交接早就搬走了）
@@ -2075,8 +2111,8 @@ async fn handle_tree(
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
 
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     // agent 桶 / user 桶：读不到就是 None（`ls` 会回"库不存在"而不是崩）
     let agent = crate::treeview::open_read(&st.paths.agent_db(crate::buckets::DEFAULT_AGENT));
     let user = crate::treeview::open_read(&st.paths.user_db());
@@ -2121,7 +2157,7 @@ async fn handle_list(
         let Some(author) = resolve_author(&headers).0 else {
             return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "找自己的交接需要有效的 Agent 身份" }))).into_response();
         };
-        let handover = st.handover_db.lock().unwrap();
+        let handover = lock_resp!(st.handover_db, "handover_db");
         return match crate::listing::list_own_handover(&handover, &author, workspace, limit) {
             Ok(items) => Json(json!({ "ok": true, "domain": domain, "mine": true, "workspace": workspace, "items": items })).into_response(),
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "读取交接列表失败" }))).into_response(),
@@ -2130,8 +2166,8 @@ async fn handle_list(
 
     // ⚠️ 2026-12-06 改：交给 `listing::handle`（正本的三选一 + 分域合并都在那儿）。
     //    原来这里是"没有条件就列全部" + 固定返回形状，与正本差三处，见 listing.rs 文件头。
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     let (code, body) = crate::listing::handle(
         &main,
         &handover,
@@ -2171,7 +2207,7 @@ async fn finish_embed_outside_lock(
     .flatten();
     let Some(vec) = vec else { return };
     let main = st.main_db.clone();
-    let _ = crate::backfill::store_prepared_embed(&main.lock().unwrap(), item_id, &vec, &hash);
+    if let Ok(g) = main.lock() { let _ = crate::backfill::store_prepared_embed(&g, item_id, &vec, &hash); };
 }
 
 /// 2026-12-17 L2：「更新旧条目后重算向量」改为**后台补齐**，调用方不 await。
@@ -2287,9 +2323,9 @@ async fn handle_remember(
     };
 
     let db_guard = if domain == "handover" {
-        st.handover_db.lock().unwrap()
+        lock_resp!(st.handover_db, "handover_db")
     } else {
-        st.main_db.lock().unwrap()
+        lock_resp!(st.main_db, "main_db")
     };
 
     let near: Vec<crate::remember::Near> = if need_semantic_dedupe {
@@ -2752,17 +2788,16 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
         }
     }
 
-    let in_main = st
-        .main_db
-        .lock()
-        .unwrap()
-        .query_row("SELECT COUNT(*) FROM items WHERE id = ?", params![id], |r| r.get::<_, i64>(0))
-        .unwrap_or(0)
-        > 0;
+    let in_main = {
+        let db = lock_resp!(st.main_db, "main_db");
+        db.query_row("SELECT COUNT(*) FROM items WHERE id = ?", params![id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            > 0
+    };
     let db = if in_main {
-        st.main_db.lock().unwrap()
+        lock_resp!(st.main_db, "main_db")
     } else {
-        st.handover_db.lock().unwrap()
+        lock_resp!(st.handover_db, "handover_db")
     };
 
     // 读整行能改的列（旧 editItem 支持这些字段透传；顺手取 keywords/tier 供 item_history 留档）
@@ -3074,7 +3109,7 @@ async fn handle_edit(State(st): State<MemoryState>, Json(body): Json<Value>) -> 
 
 
 async fn handle_pool_get(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     // ⚠️ 2026-12-09：不传 limit 就给全量。原先 unwrap_or(5) —— 不传时只返 5 条，
     //    比传 200 还少。老大要求「后端有多少前端就显示多少」，默认不该截断。
     //    传了 limit 就按传的来（pool_search 里只剩 max(1) 下限，不再有 200 上限）。
@@ -3156,7 +3191,7 @@ async fn handle_pool_post(
         _ => None,
     };
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = pool::pool_write(
         &db,
         ws,
@@ -3193,7 +3228,7 @@ async fn handle_pool_post(
 ///    而正本回的是 `{ok,total,formatted,legacy,byKind,byWorkspace,kinds}` ——
 ///    前端要按 `byKind` 画分布、按 `byWorkspace` 分组，只有 total 什么也画不出来。
 async fn handle_pool_stats(State(st): State<MemoryState>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(crate::statsmod::pool_stats(&db))
 }
 
@@ -3469,7 +3504,7 @@ async fn handle_bucket_action(
 }
 
 async fn handle_tasks_list(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let mut out = tasks::list_tasks(&db, q.get("state").map(String::as_str), q.get("kind").map(String::as_str));
     let strict=!matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None));
     if let Some(arr)=out["tasks"].as_array_mut() {for t in arr {
@@ -3479,7 +3514,7 @@ async fn handle_tasks_list(State(st): State<MemoryState>, Query(q): Query<HashMa
 }
 
 async fn handle_tasks_get(State(st): State<MemoryState>, AxumPath(id): AxumPath<String>) -> Response {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     match tasks::get_task(&db, &id) {
         Some(mut t) => {
             if id.starts_with("extract-history-") || !matches!(tasks::maintenance_auth(&st.paths.data_root), Ok(None)) { redact_task_material(&mut t); }
@@ -3495,7 +3530,7 @@ async fn handle_tasks_prompt(
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let Some(t) = tasks::get_task(&db, &id) else {
         return (
             StatusCode::NOT_FOUND,
@@ -3531,7 +3566,7 @@ async fn handle_tasks_create(State(st): State<MemoryState>, headers: HeaderMap, 
     if !matches!(tasks::maintenance_auth(&st.paths.data_root),Ok(None)) && !st.verify_internal_token(&headers) {
         return Json(json!({"ok":false,"code":"internal-token-required","error":"手动建单需要桌面内部授权"}));
     }
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let cands = body
         .get("candidates")
@@ -3556,7 +3591,7 @@ async fn handle_tasks_claim(
         .or_else(|| b.get("owner").or_else(|| b.get("agentId")).and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_else(|| "unknown".to_string());
     let ttl_ms = b.get("ttlMs").and_then(|v| v.as_i64());
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::claim_task(&db, &id, &owner, ttl_ms);
     let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
     (code, Json(r)).into_response()
@@ -3569,7 +3604,7 @@ async fn handle_tasks_renew(
 ) -> Response {
     let token = body.get("token").or_else(|| body.get("claimToken")).and_then(|v| v.as_str()).unwrap_or("");
     let ttl_ms = body.get("ttlMs").and_then(|v| v.as_i64());
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::renew_lease(&db, &id, token, ttl_ms);
     let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
     (code, Json(r)).into_response()
@@ -3586,7 +3621,7 @@ async fn handle_tasks_submit(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let result = body.get("result").cloned().unwrap_or_else(|| json!({}));
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::submit_task(&db, &id, token, &result);
     let code = if r["ok"].as_bool() == Some(true) {
         StatusCode::OK
@@ -3608,7 +3643,7 @@ async fn handle_tasks_apply(
     let (hdr_id, _) = resolve_author(&headers);
     let reviewer = b.get("reviewer").and_then(|v| v.as_str()).or(hdr_id.as_deref());
     let allow_archive = b.get("allowArchive").and_then(|v| v.as_bool()).unwrap_or(false);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let token = b.get("token").or_else(|| b.get("claimToken")).and_then(Value::as_str);
     let is_extract = db
         .query_row("SELECT kind FROM maint_tasks WHERE id = ?", params![id], |r| r.get::<_, String>(0))
@@ -3616,7 +3651,7 @@ async fn handle_tasks_apply(
         .as_deref()
         == Some("extract");
     let out = if is_extract {
-        let tdb = st.transcript_db.lock().unwrap();
+        let tdb = lock_json!(st.transcript_db, "transcript_db");
         transcript::apply_extract_task(&db, &tdb, &id, reviewer, b.get("result"), token)
     } else {
         tasks::apply_task(&db, &id, reviewer, allow_archive, b.get("result"), token)
@@ -3650,7 +3685,7 @@ async fn handle_tasks_complete(
         .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
         .unwrap_or_default();
     let kind = b.get("kind").and_then(|v| v.as_str()).unwrap_or("maintenance");
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::complete_task(&db, &id, &notify, kind);
     let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
     (code, Json(r)).into_response()
@@ -3664,7 +3699,7 @@ async fn handle_tasks_fail(
     let token = body.get("token").or_else(|| body.get("claimToken")).and_then(|v| v.as_str()).unwrap_or("");
     let error = body.get("error").and_then(|v| v.as_str()).unwrap_or("failed");
     let requeue = body.get("requeue").and_then(|v| v.as_bool()).unwrap_or(true);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::fail_task(&db, &id, token, error, requeue);
     let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
     (code, Json(r)).into_response()
@@ -3678,12 +3713,12 @@ async fn handle_tasks_cancel(
     let reason = body
         .and_then(|b| b.0.get("reason").and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_else(|| "cancelled".to_string());
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::cancel_task(&db, &id, &reason))
 }
 
 async fn handle_tasks_expire(State(st): State<MemoryState>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::expire_leases(&db))
 }
 
@@ -3692,7 +3727,7 @@ async fn handle_tasks_notify_pending(
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let lim = q.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::pending_notifications(&db, lim))
 }
 
@@ -3709,7 +3744,7 @@ async fn handle_tasks_notify_claim(
         .or(hdr_id.as_deref())
         .unwrap_or("worker");
     let lim = b.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::claim_notifications(&db, owner, lim))
 }
 
@@ -3721,7 +3756,7 @@ async fn handle_tasks_notify_mark(
     let ok = body.get("ok").and_then(|v| v.as_bool()).unwrap_or(true);
     let ntok = body.get("notifyToken").and_then(|v| v.as_str());
     let err = body.get("error").and_then(|v| v.as_str());
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let r = tasks::mark_notified(&db, id, ok, ntok, err);
     let code = if r["ok"].as_bool() == Some(true) { StatusCode::OK } else { StatusCode::CONFLICT };
     (code, Json(r)).into_response()
@@ -3735,12 +3770,12 @@ async fn handle_tasks_notify_pause(
     let paused = body
         .and_then(|b| b.0.get("paused").and_then(|v| v.as_bool()))
         .unwrap_or(true);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::pause_notification(&db, id, paused))
 }
 
 async fn handle_dream_pending(State(st): State<MemoryState>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(tasks::list_dream_pending(&db))
 }
 
@@ -3755,7 +3790,7 @@ async fn handle_dream_pending(State(st): State<MemoryState>) -> Json<Value> {
 ///    变量，就会出现「进程刚重启 ⇒ /nightly 说该跑了，但调度器查库说才刚做过」——
 ///    两边各算各的，谁都不知道该信哪个。正本只有一个：任务表。
 async fn handle_nightly(State(st): State<MemoryState>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let last = tasks::last_dream_at_ms(&db);
     let gate = tasks::check_nightly_gate(&db, last, chrono::Utc::now().timestamp_millis());
     Json(json!({ "ok": true, "gate": gate }))
@@ -3827,7 +3862,7 @@ async fn handle_resident(
     };
 
     let now = Utc::now().timestamp_millis();
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     match crate::resident::analyze_resident(&mdb, &db, stale_days, now) {
         Ok(all) => {
             let r = crate::resident::resident_reminders(&all, threshold);
@@ -3910,7 +3945,7 @@ async fn handle_export(State(st): State<MemoryState>, Json(body): Json<Value>) -
     };
 
     let att_root = attachments_root(&st);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     match crate::exports::export_all(&db, &att_root, &out_dir, domain) {
         Ok(r) => {
             let mut v = r;
@@ -3967,7 +4002,7 @@ async fn handle_describe(
     let write = b.get("write").and_then(|v| v.as_bool()).unwrap_or(true);
     let out_dir = crate::exports::default_out_dir(&st.paths);
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     match crate::exports::describe_category(&db, &category, &existing, write, &out_dir) {
         Ok(v) => Json(v).into_response(),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": e }))).into_response(),
@@ -3991,7 +4026,7 @@ async fn handle_attach_list(
         )
             .into_response();
     };
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let list = crate::attachments::list_attachments(&db, &attachments_root(&st), item_id);
     Json(json!({ "ok": true, "count": list.len(), "itemId": item_id, "items": list }))
         .into_response()
@@ -4014,7 +4049,7 @@ async fn handle_attach_remove(State(st): State<MemoryState>, Json(body): Json<Va
         )
             .into_response();
     }
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     let ok = crate::attachments::remove_attachment(&db, &attachments_root(&st), item_id, filename);
     if ok {
         Json(json!({ "ok": true, "itemId": item_id, "filename": filename })).into_response()
@@ -4032,7 +4067,7 @@ async fn handle_attach_remove(State(st): State<MemoryState>, Json(body): Json<Va
 /// ⚠️ 默认 `dryRun=true` 只报告不动手；要真删必须显式 `dryRun:false`。
 async fn handle_attach_gc(State(st): State<MemoryState>, Json(body): Json<Value>) -> Response {
     let dry = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     Json(crate::attachments::gc_attachments(&db, &attachments_root(&st), dry)).into_response()
 }
 
@@ -4054,7 +4089,7 @@ async fn handle_consolidate(State(st): State<MemoryState>, Json(body): Json<Valu
         v
     };
     let now = Utc::now().timestamp_millis();
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
 
     let rows = match crate::consolidate::validate(&db, &ids, &body) {
         Ok(r) => r,
@@ -4144,7 +4179,7 @@ async fn handle_pending(
     let ids_param = q.get("ids").map(|s| s.as_str());
     let brief = q.get("brief").map(|s| s == "1").unwrap_or(false);
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(crate::pending::pending(
         &db,
         min_cluster,
@@ -4189,15 +4224,15 @@ async fn handle_stale(
 
     // ⚠️ 分库：过期条目也要按域选库（domain=handover 查交接库）
     let items = if domain == "handover" {
-        let hdb = st.handover_db.lock().unwrap();
+        let hdb = lock_json!(st.handover_db, "handover_db");
         crate::stale::list_stale(&hdb, limit, category, days, include_archived, domain)
     } else if domain == "all" {
         let m = {
-            let db = st.main_db.lock().unwrap();
+            let db = lock_json!(st.main_db, "main_db");
             crate::stale::list_stale(&db, limit, category, days, include_archived, "all")
         };
         let h = {
-            let hdb = st.handover_db.lock().unwrap();
+            let hdb = lock_json!(st.handover_db, "handover_db");
             crate::stale::list_stale(&hdb, limit, category, days, include_archived, "all")
         };
         let mut all = m;
@@ -4205,7 +4240,7 @@ async fn handle_stale(
         all.truncate(limit);
         all
     } else {
-        let db = st.main_db.lock().unwrap();
+        let db = lock_json!(st.main_db, "main_db");
         crate::stale::list_stale(&db, limit, category, days, include_archived, domain)
     };
 
@@ -4242,7 +4277,7 @@ async fn handle_buffer(
     let all = q.get("all").map(|s| s == "1").unwrap_or(false);
     let now = Utc::now().timestamp_millis();
     let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(crate::buffer::buffer_view_with_cfg(&db, ws, kind, limit, all, now, &cfg))
 }
 
@@ -4264,7 +4299,7 @@ async fn handle_buffer_digested(
     // ⚠️ 默认 true（预览）—— 见函数头
     let dry = body.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(true);
 
-    let db = st.main_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
     if let Err((code, payload)) = crate::buffer::validate_digest(&db, &ids, keep, &body, dry) {
         let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
         return (status, Json(payload)).into_response();
@@ -4308,7 +4343,7 @@ async fn handle_buffer_digested(
 
 /// `/uptime` —— 里程
 async fn handle_uptime(State(st): State<MemoryState>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let now = Utc::now().timestamp_millis();
     // 读之前先确保有那一行（第一次访问时建出来）
     let _ = crate::uptime::ensure(&db, now);
@@ -4353,7 +4388,7 @@ async fn handle_lifecycle(
         return Json(json!({"ok":false,"code":"internal-token-required"}));
     }
     let cfg = crate::lifecycle::LifecycleCfg::load_from_dir(&st.paths.memory_dir);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
 
     let (inserted, seeded_n): (u64, u64) = if do_reseed {
         let r = crate::lifecycle::reseed(&db, now, &cfg);
@@ -4426,7 +4461,7 @@ async fn handle_lifecycle(
 
 async fn handle_revive_list(State(st): State<MemoryState>) -> Json<Value> {
     let now = Utc::now().timestamp_millis();
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let items: Vec<Value> = db
         .prepare("SELECT item_id, until, task_id, verdict, reason, reviewer FROM revive_window WHERE until > ?")
         .ok()
@@ -4458,7 +4493,7 @@ async fn handle_revive_set(State(st): State<MemoryState>, Json(body): Json<Value
     let until = now + days * 24 * 3600 * 1000;
     let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("manual");
     let verdict = body.get("verdict").and_then(|v| v.as_str()).unwrap_or("revive");
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     if let Err(e) = db.execute("INSERT OR REPLACE INTO revive_window (item_id, until, verdict, reason, created_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?)", params![item_id, until, verdict, reason, now, now]) {
         return Json(json!({ "ok": false, "error": format!("写入 revive_window 失败: {e}") }));
     }
@@ -4466,7 +4501,7 @@ async fn handle_revive_set(State(st): State<MemoryState>, Json(body): Json<Value
 }
 
 async fn handle_revive_clear(State(st): State<MemoryState>, Json(body): Json<Value>) -> Json<Value> {
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let now = Utc::now().timestamp_millis();
     if let Some(id) = body.get("itemId").or_else(|| body.get("id")).and_then(|v| v.as_i64()) {
     if let Err(e) = db.execute("UPDATE revive_window SET until = ? WHERE item_id = ?", params![now, id]) {
@@ -4623,8 +4658,8 @@ async fn handle_card(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     readonly::handle_card(&main, &handover, &st.paths, &q)
 }
 
@@ -4857,7 +4892,7 @@ async fn handle_write(
         let id = rv.get("id").and_then(|v| v.as_i64());
         if created && !dry_run {
             if let (Some(id), Some(p)) = (id, &preset) {
-                let db = st.main_db.lock().unwrap();
+                let db = lock_resp!(st.main_db, "main_db");
                 match p {
                     Preset::Persona => {
                         if let Err(e) = db.execute("UPDATE items SET pinned=1, inject_kind='always' WHERE id=?", params![id]) {
@@ -4888,8 +4923,8 @@ async fn handle_timeline(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     readonly::handle_timeline(&main, &handover, &q)
 }
 
@@ -4897,7 +4932,7 @@ async fn handle_logs(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     readonly::handle_logs(&main, &q)
 }
 
@@ -4905,13 +4940,13 @@ async fn handle_audit(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     readonly::handle_audit(&main, &handover, &q)
 }
 
 async fn handle_vectors(State(st): State<MemoryState>) -> Response {
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     readonly::handle_vectors(&main)
 }
 
@@ -4920,7 +4955,7 @@ async fn handle_vector_graph(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     readonly::handle_vector_graph_cached(&main, &q, Some(&st.vector_graph_cache))
 }
 
@@ -4933,7 +4968,7 @@ async fn handle_selfrecall(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     readonly::handle_selfrecall(&main, &q)
 }
 
@@ -4946,7 +4981,7 @@ async fn handle_selfrecall(
 ///    ⇒ 绑进 `LIMIT ?` 被 SQLite 拒）。用 `Json<Value>` 返回就只能是 200，
 ///    那等于把"参数错了"变成"参数对了但库是空的"。
 async fn handle_heat(State(st): State<MemoryState>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     let (code, body) = crate::heat::handle_heat(&main, &q);
     (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(body)).into_response()
 }
@@ -4956,8 +4991,8 @@ async fn handle_forgetting(
     State(st): State<MemoryState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     let (code, body) = crate::heat::handle_forgetting(&main, &handover, &q);
     (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(body)).into_response()
 }
@@ -5025,7 +5060,7 @@ async fn handle_multi(
     let models_root = models_root_of(&st);
     // ⚠️ 检索在锁里跑：`multi` 要反复读 items（建 BM25 一次就要全表扫一遍），
     //    放开锁会让同一条查询的两个不同步快照混在一个结果里。
-    let main = st.main_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
     let mut r = crate::multi::search_multi(
         &main,
         &data_root,
@@ -5072,8 +5107,8 @@ async fn handle_embed_backfill(
     let b = body.map(|j| j.0).unwrap_or_else(|| json!({}));
     let data_root = st.paths.data_root.clone();
     let models_root = models_root_of(&st);
-    let main = st.main_db.lock().unwrap();
-    let handover = st.handover_db.lock().unwrap();
+    let main = lock_resp!(st.main_db, "main_db");
+    let handover = lock_resp!(st.handover_db, "handover_db");
     let (code, payload) =
         crate::backfill::handle_embed_backfill(&main, &handover, &b, &data_root, &models_root);
     (StatusCode::from_u16(code).unwrap_or(StatusCode::OK), Json(payload)).into_response()
@@ -5114,7 +5149,7 @@ async fn handle_budget(
     let models_root = models_root_of(&st);
     let top_k = limits.default_top_k;
     let hits = {
-        let main = st.main_db.lock().unwrap();
+        let main = lock_resp!(st.main_db, "main_db");
         // `limits.defaultTopK` 可能被环境变量设成小数 ⇒ 按 `usize` 取整（检索层只要条数）
         let k = if top_k.is_finite() && top_k > 0.0 {
             top_k as usize
@@ -5200,7 +5235,7 @@ async fn handle_snapshot(
         ws
     };
     let ag = q.get("agent").map(|s| s.as_str()).unwrap_or("").to_string();
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     Json(crate::snapshot::snapshot_payload(&db, &st.paths.data_root, &ws, &ag))
 }
 
@@ -5238,14 +5273,14 @@ async fn handle_remove(
         match id {
             Some(n) => {
                 let in_main = {
-                    let main = st.main_db.lock().unwrap();
+                    let main = lock_resp!(st.main_db, "main_db");
                     main.query_row("SELECT id FROM items WHERE id = ?", params![n], |_| Ok(true))
                         .unwrap_or(false)
                 };
                 if in_main {
                     false
                 } else {
-                    let hdb = st.handover_db.lock().unwrap();
+                    let hdb = lock_resp!(st.handover_db, "handover_db");
                     hdb.query_row("SELECT id FROM items WHERE id = ?", params![n], |_| Ok(true))
                         .unwrap_or(false)
                 }
@@ -5257,10 +5292,10 @@ async fn handle_remove(
     };
 
     let (code, payload) = if in_handover {
-        let hdb = st.handover_db.lock().unwrap();
+        let hdb = lock_resp!(st.handover_db, "handover_db");
         crate::removal::remove_item(&hdb, &att_root, &b)
     } else {
-        let main = st.main_db.lock().unwrap();
+        let main = lock_resp!(st.main_db, "main_db");
         crate::removal::remove_item(&main, &att_root, &b)
     };
     // ⚠️ `q` 只为对齐签名（正本这条不吃 query string）；显式丢弃避免 unused 告警
@@ -5305,7 +5340,7 @@ async fn handle_domain_sync(
 ) -> Json<Value> {
     let dry = q.get("dry").map(|s| s.as_str() == "1").unwrap_or(false);
     let write = crate::removal::domain_sync_write(dry, method == axum::http::Method::GET);
-    let db = st.main_db.lock().unwrap();
+    let db = lock_json!(st.main_db, "main_db");
     let r = crate::removal::sync_domain(&db, write);
     let m = r.as_object().cloned().unwrap_or_default();
     let mut out = serde_json::Map::new();
@@ -5348,7 +5383,7 @@ async fn handle_marvis_pack(
     let root = crate::marvis::marvis_root();
     let data_root = st.paths.data_root.clone();
     let r = {
-        let main = st.main_db.lock().unwrap();
+        let main = lock_resp!(st.main_db, "main_db");
         crate::marvis::pack_queued(&main, &data_root, &root, limit, category, dry)
     };
     // ⚠️ SQL 层炸了（NaN 的 limit 之类）正本是兜底 catch ⇒ 500
@@ -5423,7 +5458,7 @@ async fn handle_transcript_ingest(
     Json(body): Json<Value>,
 ) -> Response {
     let (hdr_agent, _) = resolve_author(&headers);
-    let tdb = st.transcript_db.lock().unwrap();
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     let out = transcript::ingest_batch(&tdb, &body, hdr_agent.as_deref());
     let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
         StatusCode::OK
@@ -5437,7 +5472,7 @@ async fn handle_transcript_session_status(
     State(st): State<MemoryState>,
     Json(body): Json<Value>,
 ) -> Response {
-    let tdb = st.transcript_db.lock().unwrap();
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     let out = transcript::update_session_status(&tdb, &body);
     let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
         StatusCode::OK
@@ -5480,7 +5515,7 @@ async fn handle_transcript_search(
     body: Option<Json<Value>>,
 ) -> Json<Value> {
     let args = merge_query_and_body(&q, body);
-    let tdb = st.transcript_db.lock().unwrap();
+    let tdb = lock_json!(st.transcript_db, "transcript_db");
     Json(transcript::search_transcripts(&tdb, &args))
 }
 
@@ -5490,7 +5525,7 @@ async fn handle_transcript_context(
     body: Option<Json<Value>>,
 ) -> Response {
     let args = merge_query_and_body(&q, body);
-    let tdb = st.transcript_db.lock().unwrap();
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     let out = transcript::get_transcript_context(&tdb, &args);
     let status = if out.get("ok").and_then(Value::as_bool) == Some(true) {
         StatusCode::OK
@@ -5502,8 +5537,8 @@ async fn handle_transcript_context(
 
 async fn handle_maint_status(State(st): State<MemoryState>, headers: HeaderMap) -> Response {
     let owner = match maintenance_author(&st,&headers) { Ok(v)=>v, Err(e)=>return e };
-    let mdb = st.main_db.lock().unwrap();
-    let tdb = st.transcript_db.lock().unwrap();
+    let mdb = lock_resp!(st.main_db, "main_db");
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     Json(transcript::maint_overview_status(
         &mdb,
         &tdb,
@@ -5541,7 +5576,7 @@ async fn handle_maint_category_register(
     State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>,
 ) -> Response {
     let actor = match static_category_author(&st, &headers) { Ok(v)=>v, Err(e)=>return e };
-    let mut db = st.main_db.lock().unwrap();
+    let mut db = lock_resp!(st.main_db, "main_db");
     static_category_reply(crate::static_categories::register(&mut db, body, &actor, Utc::now().timestamp_millis()))
 }
 
@@ -5549,7 +5584,7 @@ async fn handle_maint_static_reclassify(
     State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>,
 ) -> Response {
     let actor = match static_category_author(&st, &headers) { Ok(v)=>v, Err(e)=>return e };
-    let mut db = st.main_db.lock().unwrap();
+    let mut db = lock_resp!(st.main_db, "main_db");
     // Graph cache keys include sum(version); list/recall use live metadata.
     // No encoder invocation is needed (index text excludes category).
     static_category_reply(crate::static_categories::reclassify(&mut db, body, &actor, Utc::now().timestamp_millis()))
@@ -5576,8 +5611,8 @@ async fn handle_maint_claim(
         .map(|h| format!("http://{h}"))
         .unwrap_or_else(|| "http://127.0.0.1:19391".to_string());
 
-    let mdb = st.main_db.lock().unwrap();
-    let tdb = st.transcript_db.lock().unwrap();
+    let mdb = lock_resp!(st.main_db, "main_db");
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     let _ = tasks::expire_leases(&mdb);
 
     // 1. 确定要领的任务 ID：优先显式 taskId，其次按 kind 找 claimable 或自动建单
@@ -5841,7 +5876,7 @@ async fn handle_maint_static_merge(
         Ok(actor)=>actor,
         Err(e)=>return e,
     };
-    let mut db=st.main_db.lock().unwrap();
+    let mut db=lock_resp!(st.main_db, "main_db");
     let result=crate::static_merge::execute(&mut db,&actor,&body,Utc::now().timestamp_millis());
     match result {
         Err(e)=>{
@@ -5897,7 +5932,7 @@ async fn handle_maint_apply(
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("apply");
-    let mdb = st.main_db.lock().unwrap();
+    let mdb = lock_resp!(st.main_db, "main_db");
 
     if task_id.starts_with("extract-history-") {
         if let Err(e)=static_category_author(&st,&headers) {return e;}
@@ -5989,7 +6024,7 @@ async fn handle_maint_apply(
 
     let out = if kind == "extract" {
         let mut res = {
-            let tdb = st.transcript_db.lock().unwrap();
+            let tdb = lock_resp!(st.transcript_db, "transcript_db");
             transcript::apply_extract_task(&mdb, &tdb, task_id, reviewer, Some(result), Some(token))
         };
         if res.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -6290,8 +6325,8 @@ async fn handle_events_list(
 
 async fn handle_episodic_draft(State(st): State<MemoryState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let owner = match authorize_scoped_agent(&st, &headers, &HashMap::new(), "情景草稿") { Ok(v)=>v, Err(e)=>return e };
-    let db = st.main_db.lock().unwrap();
-    let tdb = st.transcript_db.lock().unwrap();
+    let db = lock_resp!(st.main_db, "main_db");
+    let tdb = lock_resp!(st.transcript_db, "transcript_db");
     match crate::episodic_draft::write(&db, &tdb, &owner, &body, chrono::Utc::now().timestamp_millis()) {
         Ok(v)=>Json(v).into_response(),
         Err(e) => {

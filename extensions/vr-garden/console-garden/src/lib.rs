@@ -283,6 +283,18 @@ pub struct Limits {
     ///    两件事混成一张表会让「调试」和「证据」都变糊。
     #[serde(alias = "god_view_capacity")]
     pub god_view_capacity: usize,
+    /// 允许同时保留的活跃花园实例上限（0 = 不限）。不删除现有实例。
+    #[serde(alias = "max_scenes")]
+    pub max_scenes: usize,
+    /// 每分钟允许新建花园实例上限（0 = 不限）。
+    #[serde(alias = "max_scene_creates_per_minute")]
+    pub max_scene_creates_per_minute: usize,
+    /// 待确认指令在内存队列中的过期时间（秒；0 = 不过期）。
+    #[serde(alias = "pending_command_ttl_secs")]
+    pub pending_command_ttl_secs: u64,
+    /// 待确认指令队列软上限（0 = 不限；满载时不丢弃仍有效命令）。
+    #[serde(alias = "pending_command_capacity")]
+    pub pending_command_capacity: usize,
 }
 
 impl Default for Limits {
@@ -297,6 +309,10 @@ impl Default for Limits {
             history_retention: 2_000,
             prune_interval_secs: 600,
             god_view_capacity: 2_000,
+            max_scenes: 16,
+            max_scene_creates_per_minute: 20,
+            pending_command_ttl_secs: 300,
+            pending_command_capacity: 256,
         }
     }
 }
@@ -577,6 +593,10 @@ mod tests {
             "historyRetention",
             "pruneIntervalSecs",
             "godViewCapacity",
+            "maxScenes",
+            "maxSceneCreatesPerMinute",
+            "pendingCommandTtlSecs",
+            "pendingCommandCapacity",
         ] {
             assert!(
                 text.contains(key),
@@ -593,6 +613,10 @@ mod tests {
             cfg.limits.history_retention,
             cfg.limits.prune_interval_secs,
             cfg.limits.god_view_capacity,
+            cfg.limits.max_scenes,
+            cfg.limits.max_scene_creates_per_minute,
+            cfg.limits.pending_command_ttl_secs,
+            cfg.limits.pending_command_capacity,
         );
     }
 
@@ -620,6 +644,10 @@ godViewCapacity = 77
         assert_eq!(cfg.limits.god_view_capacity, 77);
         // 没写的用默认值，不是 0。
         assert_eq!(cfg.limits.speech_queue, 256);
+        assert_eq!(cfg.limits.max_scenes, 16);
+        assert_eq!(cfg.limits.max_scene_creates_per_minute, 20);
+        assert_eq!(cfg.limits.pending_command_ttl_secs, 300);
+        assert_eq!(cfg.limits.pending_command_capacity, 256);
     }
 
     /// snake_case 写法也要能用（`#[serde(alias)]` 的效果）。

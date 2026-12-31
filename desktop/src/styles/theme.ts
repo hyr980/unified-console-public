@@ -1,4 +1,5 @@
 import { notifyThemeTransition } from './themeMix';
+import { getTauriInvoke } from '../utils/tauriGlobal';
 
 export type ThemePreference = 'dark' | 'light' | 'system';
 
@@ -78,10 +79,10 @@ export function applyThemeToDom(pref: ThemePreference, animate = false): 'dark' 
  */
 function syncTrayIcon(theme: 'dark' | 'light') {
   try {
-    const invoke = (window as any).__TAURI__?.core?.invoke;
-    if (typeof invoke === 'function') {
+    const invoke = getTauriInvoke();
+    if (invoke) {
       // 不 await：换图标失败不该影响主题应用本身
-      invoke('win_set_tray_theme', { theme }).catch?.(() => {});
+      invoke('win_set_tray_theme', { theme }).catch(() => {});
     }
   } catch {
     // ignore

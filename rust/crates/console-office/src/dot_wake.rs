@@ -411,7 +411,10 @@ impl DotWakeQueue {
             return json!({ "queued": false, "reason": "no-targets-configured" });
         }
         let seq = msg.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
-        let mut g = self.items.lock().unwrap();
+        let Ok(mut g) = self.items.lock() else {
+            eprintln!("[office::dot_wake] items lock poisoned in enqueue_v2");
+            return json!({ "queued": false, "reason": "queue-lock-poisoned" });
+        };
         let mut queued_ids: Vec<String> = Vec::new();
         let mut queued_kinds: Vec<(String, String)> = Vec::new();
         let mut saw_wake = false;
@@ -480,7 +483,9 @@ impl DotWakeQueue {
             let n = queued_ids.len();
             let len = g.len();
             g.truncate(len - n);
-            *self.last_error.lock().unwrap() = "queue-write-failed".into();
+            if let Ok(mut e) = self.last_error.lock() {
+                *e = "queue-write-failed".into();
+            }
             return json!({ "queued": false, "reason": "queue-write-failed" });
         }
         json!({
@@ -494,7 +499,7 @@ impl DotWakeQueue {
     }
 
     pub(crate) fn v2_receipt(&self, target: &str, msg_id: &str, delivery_id: &str) -> Option<DotWakeItem> {
-        self.items.lock().unwrap().iter().find(|item| {
+        self.items.lock().ok()?.iter().find(|item| {
             item.target_id()==target && item.msg_id==msg_id
                 && item.v2.as_ref().is_some_and(|v| v.delivery_id==delivery_id)
         }).cloned()
@@ -507,7 +512,7 @@ impl DotWakeQueue {
     fn next_due_allowed(&self, now:i64, mail_enabled:bool, bridge_enabled:bool) -> Option<(String,u64)> {
         self.items
             .lock()
-            .unwrap()
+            .ok()?
             .iter()
             .find(|item| item.seq > 0 && item.status == "pending" && item.next_retry_at <= now
                 && (mail_enabled || (item.v2.is_some() && item.target_id()=="gemini"
@@ -528,12 +533,18 @@ impl DotWakeQueue {
         now: i64,
         result: Result<(), String>,
     ) -> bool {
-        let mut items = self.items.lock().unwrap();
+        let Ok(mut items) = self.items.lock() else {
+            eprintln!("[office::dot_wake] items lock poisoned in record_attempt");
+            return false;
+        };
         if let Some(item) = items
             .iter_mut()
             .find(|i| i.seq == seq && i.target_id() == target && i.status == "pending")
         {
-            let mut last_error = self.last_error.lock().unwrap();
+            let Ok(mut last_error) = self.last_error.lock() else {
+                eprintln!("[office::dot_wake] last_error lock poisoned in record_attempt");
+                return false;
+            };
             match result {
                 Ok(()) => {
                     item.status = "sent".into();
@@ -553,19 +564,24 @@ impl DotWakeQueue {
             }
         }
         if self.save_locked(&mut items).is_err() {
-            *self.last_error.lock().unwrap() = "queue-write-failed".into();
+            if let Ok(mut e) = self.last_error.lock() {
+                *e = "queue-write-failed".into();
+            }
             return false;
         }
         true
     }
 
     fn record_bridge(&self,target:&str,seq:u64,status:&str,error:&str,delay:i64)->bool {
-        let mut g=self.items.lock().unwrap();
+        let Ok(mut g) = self.items.lock() else {
+            eprintln!("[office::dot_wake] items lock poisoned in record_bridge");
+            return false;
+        };
         if let Some(item)=g.iter_mut().find(|i|i.seq==seq&&i.target_id()==target&&i.status=="pending"){
             item.status=status.into();item.last_error=error.into();
             item.next_retry_at=Utc::now().timestamp_millis().saturating_add(delay);
         }
-        if status=="uncertain" {*self.last_error.lock().unwrap()=error.into();}
+        if status=="uncertain" { if let Ok(mut e)=self.last_error.lock() { *e=error.into(); } }
         self.save_locked(&mut g).is_ok()
     }
 
@@ -594,11 +610,18 @@ impl DotWakeQueue {
                 ticker.tick().await;
                 if persist_pending {
                     // Keep the outcome in memory and retry the disk write, not the mail.
-                    if queue.save_locked(&mut queue.items.lock().unwrap()).is_err() {
+                    let Ok(mut items_guard) = queue.items.lock() else {
+                        eprintln!("[office::dot_wake] items lock poisoned in worker persist retry");
+                        continue;
+                    };
+                    if queue.save_locked(&mut items_guard).is_err() {
                         continue;
                     }
                     persist_pending = false;
-                    let mut error = queue.last_error.lock().unwrap();
+                    let Ok(mut error) = queue.last_error.lock() else {
+                        eprintln!("[office::dot_wake] last_error lock poisoned in worker");
+                        continue;
+                    };
                     if error.as_str() == "queue-write-failed" {
                         error.clear();
                     }
@@ -610,8 +633,8 @@ impl DotWakeQueue {
                 let Some((target_id, seq)) = queue.next_due_allowed(Utc::now().timestamp_millis(), enabled, bridge_enabled) else {
                     continue;
                 };
-                let item_snapshot=queue.items.lock().unwrap().iter()
-                    .find(|i|i.target_id()==target_id && i.seq==seq).cloned();
+                let item_snapshot=queue.items.lock().ok().and_then(|g| g.iter()
+                    .find(|i|i.target_id()==target_id && i.seq==seq).cloned());
                 let is_v2=item_snapshot.as_ref().is_some_and(|i|i.v2.is_some());
                 if is_v2 && item_snapshot.as_ref().is_some_and(|i|i.last_error=="mail-inflight") {
                     persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-inflight-unknown",0);
@@ -630,8 +653,8 @@ impl DotWakeQueue {
                 // An ambiguous submission is terminal rather than double-delivered.
                 if target_id == "gemini" {
                     use console_shared::gemini_bridge as gb;
-                    let item = queue.items.lock().unwrap().iter()
-                        .find(|i|i.target_id()==target_id && i.seq==seq).cloned();
+                    let item = queue.items.lock().ok().and_then(|g| g.iter()
+                        .find(|i|i.target_id()==target_id && i.seq==seq).cloned());
                     if let Some(item)=item {
                         let prior=item.last_error.strip_prefix("bridge-inflight:");
                         if gb::bridge_mode(&queue.bridge_root) || prior.is_some() {
@@ -702,7 +725,7 @@ impl DotWakeQueue {
                     }
                     continue;
                 };
-                let v2_ref = queue.items.lock().unwrap().iter()
+                let v2_ref = queue.items.lock().ok().and_then(|g| g.iter()
                     .find(|i|i.target_id()==target_id && i.seq==seq)
                     .filter(|i|i.v2.is_some())
                     .map(|i| {
@@ -716,7 +739,7 @@ impl DotWakeQueue {
                             },
                             i.last_error.clone(),
                         )
-                    });
+                    }));
                 if v2_ref.as_ref().is_some_and(|(_,error)|error=="mail-inflight") {
                     persist_pending=!queue.record_bridge(&target_id,seq,"uncertain","mail-inflight-unknown",0);
                     continue;
@@ -762,7 +785,14 @@ impl DotWakeQueue {
         let cfg = read_json_value(&self.config_path).unwrap_or_else(|| json!({}));
         let enabled = self.load_enabled(&cfg);
         let targets = self.load_targets(&cfg);
-        let g = self.items.lock().unwrap();
+        let Ok(g) = self.items.lock() else {
+            return json!({
+                "enabled": enabled,
+                "configured": false,
+                "error": "queue-lock-poisoned",
+                "targets": [],
+            });
+        };
         let pending_count = g.iter().filter(|i| i.status == "pending").count();
         let sent_count = g.iter().filter(|i| i.status == "sent").count();
         let configured = targets.iter().any(|(_, g)| g.is_some());
@@ -781,7 +811,7 @@ impl DotWakeQueue {
             "configured": configured,
             "pendingCount": pending_count,
             "sentCount": sent_count,
-            "lastError": self.last_error.lock().unwrap().clone(),
+            "lastError": self.last_error.lock().map(|g| g.clone()).unwrap_or_else(|_| "queue-lock-poisoned".into()),
             "targets": targets_json,
         })
     }

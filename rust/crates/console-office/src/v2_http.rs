@@ -636,7 +636,7 @@ fn with_cors(mut resp: Response, cors: Option<String>) -> Response {
             );
             h.insert(
                 "access-control-allow-headers",
-                HeaderValue::from_static("Content-Type, X-Office-UI, X-Console-Internal"),
+                HeaderValue::from_static("Content-Type, X-Office-UI, X-Console-Internal, X-SSE-Ticket"),
             );
         }
     }
@@ -645,7 +645,7 @@ fn with_cors(mut resp: Response, cors: Option<String>) -> Response {
 
 async fn v2_guard_middleware(
     State(state): State<V2AppState>,
-    req: Request<Body>,
+    mut req: Request<Body>,
     next: Next,
 ) -> Response {
     let cors = match check_cors(req.headers()) {
@@ -657,10 +657,17 @@ async fn v2_guard_middleware(
         return with_cors(StatusCode::NO_CONTENT.into_response(), cors);
     }
 
+    let header_sse_ticket = req
+        .headers()
+        .get("x-sse-ticket")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let query_sse_ticket = extract_query_param(req.uri().query(), "ticket");
     let is_sse_ticket_ok = req.method() == Method::GET
         && req.uri().path() == "/api/v2/events"
-        && extract_query_param(req.uri().query(), "ticket")
-            .as_deref()
+        && header_sse_ticket
+            .or(query_sse_ticket.as_deref())
             .is_some_and(|t| state.consume_sse_ticket(t));
 
     if (state.require_auth || state.has_configured_tokens())
@@ -679,8 +686,36 @@ async fn v2_guard_middleware(
         return with_cors(resp, cors);
     }
 
+    // No request tracing currently logs these fields in console-office. Redact
+    // compatibility query credentials at the middleware boundary anyway, and
+    // consume/remove the header before handlers or downstream diagnostics.
+    strip_sse_credentials(&mut req);
     let resp = next.run(req).await;
     with_cors(resp, cors)
+}
+
+fn strip_sse_credentials(req: &mut Request<Body>) {
+    if req.uri().path() != "/api/v2/events" {
+        return;
+    }
+    req.headers_mut().remove("x-sse-ticket");
+    if let Some(path_query) = req.uri().path_and_query() {
+        let redacted = redact_query_ticket(path_query.as_str());
+        if redacted != path_query.as_str() {
+            let mut parts = req.uri().clone().into_parts();
+            // The bracket form is for human diagnostics. Encode it for URI grammar.
+            if let Ok(safe) = redacted.replace("[REDACTED]", "%5BREDACTED%5D").parse() {
+                parts.path_and_query = Some(safe);
+                if let Ok(uri) = axum::http::Uri::from_parts(parts) {
+                    *req.uri_mut() = uri.clone();
+                    // Axum also keeps the original URI for nested routing.
+                    if req.extensions().get::<axum::extract::OriginalUri>().is_some() {
+                        req.extensions_mut().insert(axum::extract::OriginalUri(uri));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -693,6 +728,59 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn is_sse_ticket_key(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i+1]), hex(bytes[i+2])) {
+                decoded.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    decoded.eq_ignore_ascii_case(b"ticket")
+}
+
+/// Redacts the compatibility SSE ticket query before downstream diagnostics.
+pub fn redact_query_ticket(raw: &str) -> String {
+    let (prefix, query_and_frag) = match raw.split_once('?') {
+        Some((p, q)) => (Some(p), q),
+        None => (None, raw),
+    };
+    let (query, fragment) = match query_and_frag.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (query_and_frag, None),
+    };
+    if query.is_empty() {
+        return raw.to_string();
+    }
+    let redacted = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) if is_sse_ticket_key(k) => format!("{k}=[REDACTED]"),
+            _ => pair.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    let mut out = String::new();
+    if let Some(p) = prefix {
+        out.push_str(p);
+        out.push('?');
+    }
+    out.push_str(&redacted);
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1911,6 +1999,7 @@ async fn issue_sse_ticket_handler(State(st): State<V2AppState>) -> Response {
     let ticket = st.issue_sse_ticket();
     (
         StatusCode::OK,
+        [("cache-control", "no-store")],
         Json(json!({
             "ok": true,
             "ticket": ticket,
@@ -4579,4 +4668,124 @@ mod tests {
         assert_eq!(lobby_res["ok"], true, "{lobby_res}");
         assert_eq!(lobby_res["member"]["active_session_id"], "sess-codex-lobby");
     }
+
+    #[test]
+    fn sse_ticket_redaction_masks_query_values() {
+        assert_eq!(
+            redact_query_ticket("/api/v2/events?ticket=evt_01SECRET&roomId=room_1"),
+            "/api/v2/events?ticket=[REDACTED]&roomId=room_1"
+        );
+        assert_eq!(
+            redact_query_ticket("roomId=room_1&TICKET=evt_02SECRET#frag"),
+            "roomId=room_1&TICKET=[REDACTED]#frag"
+        );
+        assert_eq!(
+            redact_query_ticket("/api/v2/events?roomId=room_1"),
+            "/api/v2/events?roomId=room_1"
+        );
+        assert!(!redact_query_ticket("/api/v2/events?ticket=evt_03SECRET").contains("evt_03SECRET"));
+    }
+
+    #[tokio::test]
+    async fn sse_ticket_supports_header_and_remains_single_use() {
+        let state = make_state(None, Some("internal-secret"), Some("ui-secret"));
+        let (base, handle) = spawn_server(state.clone()).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let preflight = client.request(reqwest::Method::OPTIONS, format!("{base}/api/v2/events"))
+            .header("origin", "http://tauri.localhost")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "x-sse-ticket")
+            .send().await.unwrap();
+        assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+        assert!(preflight.headers()["access-control-allow-headers"].to_str().unwrap().to_lowercase().contains("x-sse-ticket"));
+
+        let issue = client.post(format!("{base}/api/v2/events/ticket"))
+            .header("x-console-internal", "internal-secret")
+            .send().await.unwrap();
+        assert_eq!(issue.status(), reqwest::StatusCode::OK);
+        assert_eq!(issue.headers()["cache-control"], "no-store");
+        let ticket: Value = issue.json().await.unwrap();
+        let ticket = ticket["ticket"].as_str().unwrap();
+        let mut stream = client.get(format!("{base}/api/v2/events?roomId=room-fixture"))
+            .header("origin", "http://tauri.localhost")
+            .header("x-sse-ticket", ticket)
+            .send().await.unwrap();
+        assert_eq!(stream.status(), reqwest::StatusCode::OK);
+        assert_eq!(stream.headers()["access-control-allow-origin"], "http://tauri.localhost");
+        assert!(stream.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+        state.publish(V2Event::RoomUpdated {
+            room_id: "other-fixture".into(), workspace_id: "ws-fixture".into(),
+            name: "filtered".into(), archived: false,
+        });
+        state.publish(V2Event::RoomUpdated {
+            room_id: "room-fixture".into(), workspace_id: "ws-fixture".into(),
+            name: "fixture-event".into(), archived: false,
+        });
+        let mut event = String::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !event.contains("fixture-event") {
+                let bytes = stream.chunk().await.unwrap().unwrap();
+                event.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }).await.unwrap();
+        assert!(event.contains("event: room_updated"));
+        assert!(!event.contains("filtered"));
+        assert!(!event.contains(ticket));
+        drop(stream);
+
+        // Reconnection must obtain a fresh ticket; the former one is consumed.
+        let reuse = client.get(format!("{base}/api/v2/events"))
+            .header("x-sse-ticket", ticket).send().await.unwrap();
+        assert_eq!(reuse.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let legacy = state.issue_sse_ticket();
+        let legacy_stream = client.get(format!("{base}/api/v2/events?ticket={legacy}"))
+            .send().await.unwrap();
+        assert_eq!(legacy_stream.status(), reqwest::StatusCode::OK);
+        drop(legacy_stream);
+        let legacy_reuse = client.get(format!("{base}/api/v2/events?ticket={legacy}"))
+            .send().await.unwrap();
+        assert_eq!(legacy_reuse.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let fresh = state.issue_sse_ticket();
+        let reconnected = client.get(format!("{base}/api/v2/events"))
+            .header("x-sse-ticket", fresh).send().await.unwrap();
+        assert_eq!(reconnected.status(), reqwest::StatusCode::OK);
+        drop(reconnected);
+        let expired = state.issue_sse_ticket();
+        state.sse_tickets.lock().unwrap().insert(expired.clone(), Instant::now());
+        let denied = client.get(format!("{base}/api/v2/events"))
+            .header("x-sse-ticket", expired).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        handle.abort();
+    }
+    #[tokio::test]
+    async fn sse_gate_discards_credentials_before_downstream_diagnostics() {
+        let state = make_state(None, Some("internal-secret"), Some("ui-secret"));
+        let app = Router::new()
+            .route("/api/v2/events", get(
+                |uri: axum::http::Uri, axum::extract::OriginalUri(original): axum::extract::OriginalUri,
+                 headers: HeaderMap| async move {
+                    Json(json!({"uri":uri.to_string(),"original":original.to_string(),
+                                "hasTicketHeader":headers.contains_key("x-sse-ticket")}))
+                }
+            ))
+            .layer(middleware::from_fn_with_state(state.clone(), v2_guard_middleware));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let ticket = state.issue_sse_ticket();
+        let legacy_secret = "fixture-url-secret";
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{addr}/api/v2/events?ticket={legacy_secret}&%74icket=another-secret&roomId=fixture"))
+            .header("x-sse-ticket", &ticket).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(&ticket));
+        assert!(!body.contains(legacy_secret));
+        assert!(!body.contains("another-secret"));
+        assert!(body.contains("roomId=fixture"));
+        assert!(body.contains("\"hasTicketHeader\":false"));
+        server.abort();
+    }
+
 }

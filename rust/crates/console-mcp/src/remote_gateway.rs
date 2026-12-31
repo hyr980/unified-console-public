@@ -973,9 +973,16 @@ impl RemoteGatewayState {
     }
 
     pub fn set_modules(&self, mut modules: HubModulesConfig) -> Result<(), String> {
-        let port = self.config.lock().unwrap().port;
+        let port = self
+            .config
+            .lock()
+            .map_err(|_| "remote_gateway config lock poisoned".to_string())?
+            .port;
         validate_hub_modules(&mut modules, Some(port))?;
-        let mut cfg = self.config.lock().unwrap();
+        let mut cfg = self
+            .config
+            .lock()
+            .map_err(|_| "remote_gateway config lock poisoned".to_string())?;
         cfg.modules = Some(modules);
         cfg.sync_legacy_flags_from_modules();
         Ok(())
@@ -1008,7 +1015,10 @@ impl RemoteGatewayState {
         if cid.trim().is_empty() {
             return;
         }
-        let mut cfg = self.config.lock().unwrap();
+        let Ok(mut cfg) = self.config.lock() else {
+            eprintln!("[remote_gateway] config lock poisoned in allow_maint_client_id");
+            return;
+        };
         if !cfg.allowed_maint_client_ids.iter().any(|c| c == &cid) {
             cfg.allowed_maint_client_ids.push(cid);
         }
@@ -1021,12 +1031,18 @@ impl RemoteGatewayState {
         let cfg_path = RemoteGatewayConfig::config_path(&self.data_root);
         let cfg_stamp_now = read_file_stamp(&cfg_path);
         {
-            let mut last = self.config_stamp.lock().unwrap();
+            let Ok(mut last) = self.config_stamp.lock() else {
+                eprintln!("[remote_gateway] config_stamp lock poisoned in sync_from_disk_if_changed");
+                return;
+            };
             match cfg_stamp_now {
                 Some(stamp) if *last != Some(stamp) => {
                     if let Ok(raw) = fs::read_to_string(&cfg_path) {
                         if let Ok(mut disk_cfg) = serde_json::from_str::<RemoteGatewayConfig>(&raw) {
-                            let mut cur = self.config.lock().unwrap();
+                            let Ok(mut cur) = self.config.lock() else {
+                                eprintln!("[remote_gateway] config lock poisoned in sync_from_disk_if_changed");
+                                return;
+                            };
                             if disk_cfg.port == 0 {
                                 disk_cfg.port = cur.port;
                             }
@@ -1044,7 +1060,10 @@ impl RemoteGatewayState {
                     }
                 }
                 None if last.is_some() => {
-                    let mut cur = self.config.lock().unwrap();
+                    let Ok(mut cur) = self.config.lock() else {
+                        eprintln!("[remote_gateway] config lock poisoned in sync_from_disk_if_changed");
+                        return;
+                    };
                     let keep_host = cur.bind_host.clone();
                     let keep_port = cur.port;
                     *cur = RemoteGatewayConfig {
@@ -1061,15 +1080,26 @@ impl RemoteGatewayState {
         let tok_path = RemoteGatewayConfig::tokens_path(&self.data_root);
         let tok_stamp_now = read_file_stamp(&tok_path);
         {
-            let mut last = self.tokens_stamp.lock().unwrap();
+            let Ok(mut last) = self.tokens_stamp.lock() else {
+                eprintln!("[remote_gateway] tokens_stamp lock poisoned in sync_from_disk_if_changed");
+                return;
+            };
             match tok_stamp_now {
                 Some(stamp) if *last != Some(stamp) => {
                     let disk_store = TokenStore::load(&self.data_root);
-                    *self.store.lock().unwrap() = disk_store;
+                    let Ok(mut store) = self.store.lock() else {
+                        eprintln!("[remote_gateway] store lock poisoned in sync_from_disk_if_changed");
+                        return;
+                    };
+                    *store = disk_store;
                     *last = Some(stamp);
                 }
                 None if last.is_some() => {
-                    *self.store.lock().unwrap() = TokenStore::default();
+                    let Ok(mut store) = self.store.lock() else {
+                        eprintln!("[remote_gateway] store lock poisoned in sync_from_disk_if_changed");
+                        return;
+                    };
+                    *store = TokenStore::default();
                     *last = None;
                 }
                 _ => {}
@@ -1085,7 +1115,10 @@ impl RemoteGatewayState {
     {
         let _file_lock = TokenFileLock::acquire(&self.data_root)?;
         let tok_path = RemoteGatewayConfig::tokens_path(&self.data_root);
-        let mut store = self.store.lock().unwrap();
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| "remote_gateway token store lock poisoned".to_string())?;
         if tok_path.is_file() {
             *store = TokenStore::load(&self.data_root);
         } else {
@@ -1095,14 +1128,27 @@ impl RemoteGatewayState {
         if dirty {
             store.prune_expired(now_ms());
             store.save(&self.data_root)?;
-            *self.tokens_stamp.lock().unwrap() = read_file_stamp(&tok_path);
+            if let Ok(mut stamp) = self.tokens_stamp.lock() {
+                *stamp = read_file_stamp(&tok_path);
+            } else {
+                return Err("remote_gateway tokens_stamp lock poisoned".to_string());
+            }
         }
         Ok(out)
     }
 
     pub fn config(&self) -> RemoteGatewayConfig {
         self.sync_from_disk_if_changed();
-        self.config.lock().unwrap().clone()
+        match self.config.lock() {
+            Ok(cfg) => cfg.clone(),
+            Err(_) => {
+                eprintln!("[remote_gateway] config lock poisoned; failing closed");
+                RemoteGatewayConfig {
+                    enabled: false,
+                    ..RemoteGatewayConfig::default()
+                }
+            }
+        }
     }
 
     pub fn standard_agent_id(&self) -> &str {
@@ -1122,7 +1168,10 @@ impl RemoteGatewayState {
     }
 
     pub fn update_toolkit(&self, enable_standard: bool, enable_maint: bool) {
-        let mut cfg = self.config.lock().unwrap();
+        let Ok(mut cfg) = self.config.lock() else {
+            eprintln!("[remote_gateway] config lock poisoned in update_toolkit");
+            return;
+        };
         cfg.enable_standard_toolkit = enable_standard;
         cfg.enable_maint_toolkit = enable_maint;
         if let Some(ref mut m) = cfg.modules {
@@ -1138,7 +1187,10 @@ impl RemoteGatewayState {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let mut cfg = self.config.lock().unwrap();
+        let Ok(mut cfg) = self.config.lock() else {
+            eprintln!("[remote_gateway] config lock poisoned in set_enabled");
+            return;
+        };
         cfg.enabled = enabled;
     }
 
@@ -1162,7 +1214,10 @@ impl RemoteGatewayState {
             return;
         }
         let hash = sha256_hex(trimmed.as_bytes());
-        let mut list = self.ephemeral_bearers.lock().unwrap();
+        let Ok(mut list) = self.ephemeral_bearers.lock() else {
+            eprintln!("[remote_gateway] ephemeral_bearers lock poisoned");
+            return;
+        };
         if let Some(existing) = list.iter_mut().find(|e| constant_time_eq(&e.token_hash, &hash)) {
             existing.scopes = norm_scopes;
         } else {
@@ -1287,7 +1342,10 @@ impl RemoteGatewayState {
 
     pub fn list_bearer_tokens(&self) -> Vec<BearerTokenSummary> {
         self.sync_from_disk_if_changed();
-        let store = self.store.lock().unwrap();
+        let Ok(store) = self.store.lock() else {
+            eprintln!("[remote_gateway] store lock poisoned in list_bearer_tokens");
+            return Vec::new();
+        };
         store
             .bearer_tokens
             .iter()
@@ -1308,7 +1366,10 @@ impl RemoteGatewayState {
     }
 
     pub fn audit_entries(&self) -> Vec<AuditEntry> {
-        self.audit_log.lock().unwrap().iter().cloned().collect()
+        self.audit_log
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn record_audit(
@@ -1319,7 +1380,10 @@ impl RemoteGatewayState {
         started: Instant,
         auth_result: &'static str,
     ) {
-        let mut log = self.audit_log.lock().unwrap();
+        let Ok(mut log) = self.audit_log.lock() else {
+            eprintln!("[remote_gateway] audit_log lock poisoned");
+            return;
+        };
         if log.len() >= MAX_AUDIT_ENTRIES {
             log.pop_front();
         }
@@ -1347,13 +1411,19 @@ impl RemoteGatewayState {
         let now = now_ms();
 
         {
-            let eph = self.ephemeral_bearers.lock().unwrap();
+            let Ok(eph) = self.ephemeral_bearers.lock() else {
+                eprintln!("[remote_gateway] ephemeral_bearers lock poisoned; denying auth");
+                return None;
+            };
             if let Some(entry) = eph.iter().find(|e| constant_time_eq(&e.token_hash, &hash)) {
                 return Some(AuthContext::from_scopes("ephemeral", &entry.scopes));
             }
         }
 
-        let store = self.store.lock().unwrap();
+        let Ok(store) = self.store.lock() else {
+            eprintln!("[remote_gateway] store lock poisoned; denying auth");
+            return None;
+        };
         if let Some(entry) = store
             .bearer_tokens
             .iter()
@@ -1414,7 +1484,10 @@ impl RemoteGatewayState {
     fn check_dcr_rate_limit(&self) -> bool {
         let now = Instant::now();
         let window = Duration::from_secs(DCR_WINDOW_SECS);
-        let mut times = self.dcr_timestamps.lock().unwrap();
+        let Ok(mut times) = self.dcr_timestamps.lock() else {
+            eprintln!("[remote_gateway] dcr_timestamps lock poisoned; denying DCR");
+            return false;
+        };
         while let Some(&front) = times.front() {
             if now.duration_since(front) > window {
                 times.pop_front();
@@ -1581,10 +1654,16 @@ impl RemoteGatewayState {
             return response;
         }
         let Some(client_id) = auth.subject.strip_prefix("oauth:") else { return response };
-        let google_client = self.store.lock().unwrap().oauth_clients.iter().any(|c|
-            c.client_id == client_id && c.redirect_uris.iter().any(|uri|
-                reqwest::Url::parse(uri).ok().is_some_and(|u|
-                    u.scheme()=="https" && u.host_str()==Some("oauth-redirect.googleusercontent.com"))));
+        let google_client = match self.store.lock() {
+            Ok(store) => store.oauth_clients.iter().any(|c|
+                c.client_id == client_id && c.redirect_uris.iter().any(|uri|
+                    reqwest::Url::parse(uri).ok().is_some_and(|u|
+                        u.scheme()=="https" && u.host_str()==Some("oauth-redirect.googleusercontent.com")))),
+            Err(_) => {
+                eprintln!("[remote_gateway] store lock poisoned in bridge_gemini_images");
+                return response;
+            }
+        };
         if !google_client { return response; }
         let Some(result)=response.get_mut("result") else { return response };
         if result.get("isError").and_then(Value::as_bool)==Some(true) { return response; }
@@ -2338,7 +2417,9 @@ async fn handle_oauth_authorize_get(
 
     state.sync_from_disk_if_changed();
     let client = {
-        let store = state.store.lock().unwrap();
+        let Ok(store) = state.store.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal lock poisoned").into_response();
+        };
         store
             .oauth_clients
             .iter()
@@ -2378,7 +2459,9 @@ async fn handle_oauth_authorize_get(
 
     let nonce = random_token_hex(16);
     {
-        let mut pending = state.pending_consents.lock().unwrap();
+        let Ok(mut pending) = state.pending_consents.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal lock poisoned").into_response();
+        };
         let now = now_ms();
         pending.retain(|_, v| v.expires_at_ms > now);
         if pending.len() >= MAX_PENDING_CONSENTS {
@@ -2477,7 +2560,9 @@ async fn handle_oauth_authorize_decision(
         .unwrap_or(false);
 
     let pending = {
-        let mut map = state.pending_consents.lock().unwrap();
+        let Ok(mut map) = state.pending_consents.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal lock poisoned").into_response();
+        };
         map.remove(nonce)
     };
     let Some(entry) = pending else {
@@ -2508,11 +2593,10 @@ async fn handle_oauth_authorize_decision(
             )
                 .into_response();
         }
-        state
-            .pending_consents
-            .lock()
-            .unwrap()
-            .insert(nonce.to_string(), entry);
+        let Ok(mut map) = state.pending_consents.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal lock poisoned").into_response();
+        };
+        map.insert(nonce.to_string(), entry);
         return (
             StatusCode::FORBIDDEN,
             "owner_approval_required: invalid or missing local owner consent code",
@@ -2554,7 +2638,9 @@ async fn handle_oauth_authorize_decision(
     let granted_scope = granted.join(" ");
     let code = format!("uc_code_{}", random_token_hex(24));
     {
-        let mut codes = state.auth_codes.lock().unwrap();
+        let Ok(mut codes) = state.auth_codes.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal lock poisoned").into_response();
+        };
         let now = now_ms();
         codes.retain(|_, v| v.expires_at_ms > now);
         if codes.len() >= MAX_AUTH_CODES {
@@ -2646,7 +2732,13 @@ async fn handle_oauth_token(
             }
 
             let auth_entry = {
-                let mut codes = state.auth_codes.lock().unwrap();
+                let Ok(mut codes) = state.auth_codes.lock() else {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "server_error", "error_description": "内部锁状态异常" })),
+                    )
+                        .into_response();
+                };
                 codes.remove(code)
             };
             let Some(entry) = auth_entry else {

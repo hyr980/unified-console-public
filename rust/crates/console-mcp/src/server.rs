@@ -1231,7 +1231,9 @@ impl McpServer {
             }
         }
         if !root.is_empty() {
-            let mut g = self.token_cache.lock().unwrap();
+            let Ok(mut g) = self.token_cache.lock() else {
+                return read_internal_token(&PathBuf::from(&root));
+            };
             if force || g.0 != root || g.1.is_empty() {
                 let tok = read_internal_token(&PathBuf::from(&root));
                 *g = (root, tok.clone());
@@ -1239,7 +1241,9 @@ impl McpServer {
             }
             return g.1.clone();
         }
-        let mut g = self.token_cache.lock().unwrap();
+        let Ok(mut g) = self.token_cache.lock() else {
+            return read_internal_token(&self.layout.data_root);
+        };
         if g.1.is_empty() {
             let tok = read_internal_token(&self.layout.data_root);
             if !tok.is_empty() {
@@ -1287,7 +1291,9 @@ impl McpServer {
 
     async fn ensure_name(&self) -> String {
         {
-            let g = self.cached_name.lock().unwrap();
+            let Ok(g) = self.cached_name.lock() else {
+                return self.agent_id.clone();
+            };
             if !g.is_empty() {
                 return g.clone();
             }
@@ -1300,7 +1306,9 @@ impl McpServer {
                 for a in arr {
                     if a.get("id").and_then(|v| v.as_str()) == Some(self.agent_id.as_str()) {
                         if let Some(nick) = a.get("nick").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                            let mut g = self.cached_name.lock().unwrap();
+                            let Ok(mut g) = self.cached_name.lock() else {
+                                return nick.to_string();
+                            };
                             *g = nick.to_string();
                             return g.clone();
                         }
@@ -1308,7 +1316,9 @@ impl McpServer {
                 }
             }
         }
-        let mut g = self.cached_name.lock().unwrap();
+        let Ok(mut g) = self.cached_name.lock() else {
+            return self.agent_id.clone();
+        };
         *g = self.agent_id.clone();
         g.clone()
     }
@@ -1318,7 +1328,7 @@ impl McpServer {
             return Vec::new();
         }
         let mut h = vec![("x-mem3-agent", self.agent_id.clone())];
-        let name = self.cached_name.lock().unwrap().clone();
+        let name = self.cached_name.lock().map(|g| g.clone()).unwrap_or_default();
         if !name.is_empty() {
             let b64 = base64::engine::general_purpose::STANDARD.encode(name.as_bytes());
             h.push(("x-mem3-agent-name-b64", b64));
@@ -1597,7 +1607,9 @@ impl McpServer {
     async fn garden_workspace_from_supervisor(&self) -> Option<String> {
         let now = std::time::Instant::now();
         {
-            let g = self.garden_ws_cache.lock().unwrap();
+            let Ok(g) = self.garden_ws_cache.lock() else {
+                return None;
+            };
             if let Some((at, val)) = g.as_ref() {
                 if now.duration_since(*at) < Duration::from_secs(1) {
                     return val.clone();
@@ -1620,8 +1632,9 @@ impl McpServer {
                 .map(str::to_string),
             Err(_) => None,
         };
-        let mut g = self.garden_ws_cache.lock().unwrap();
-        *g = Some((now, val.clone()));
+
+
+        if let Ok(mut g) = self.garden_ws_cache.lock() { *g = Some((now, val.clone())); }
         val
     }
 

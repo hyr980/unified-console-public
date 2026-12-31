@@ -36,8 +36,15 @@ impl WakeState {
         if key.is_empty() {
             return;
         }
-        self.claimed.lock().unwrap().insert(key.to_string());
-        let mut guard = self.delivered_modes.lock().unwrap();
+        let Ok(mut claimed) = self.claimed.lock() else {
+            eprintln!("[codex_host::wake] claimed lock poisoned");
+            return;
+        };
+        let Ok(mut guard) = self.delivered_modes.lock() else {
+            eprintln!("[codex_host::wake] delivered_modes lock poisoned");
+            return;
+        };
+        claimed.insert(key.to_string());
         if guard.0.contains_key(key) {
             guard.1.retain(|k| k != key);
         }
@@ -56,10 +63,8 @@ impl WakeState {
         let mode = self
             .delivered_modes
             .lock()
-            .unwrap()
-            .0
-            .get(key)
-            .copied()
+            .ok()
+            .and_then(|g| g.0.get(key).copied())
             .unwrap_or("");
         let mut obj = if mode == "steer" {
             json!({
@@ -285,11 +290,29 @@ async fn handle_legacy_wake(cfg: &CodexConfig, state: &WakeState, body: &Value) 
             "error": format!("没有目标 Codex 会话：控制面没有 codex 的 {purpose} 绑定，请求里也没带 sessionId")
         });
     }
-    if !dedupe_key.is_empty() && state.claimed.lock().unwrap().contains(&dedupe_key) {
-        return state.duplicate_reply(&dedupe_key, &thread_id, purpose);
+    if !dedupe_key.is_empty() {
+        let Ok(claimed) = state.claimed.lock() else {
+            return json!({
+                "ok": false,
+                "code": "wake-lock-poisoned",
+                "recoverable": false,
+                "error": "唤醒状态锁异常，拒绝重复或盲目投递"
+            });
+        };
+        if claimed.contains(&dedupe_key) {
+            drop(claimed);
+            return state.duplicate_reply(&dedupe_key, &thread_id, purpose);
+        }
     }
     if !dedupe_key.is_empty() {
-        let mut inflight = state.inflight.lock().unwrap();
+        let Ok(mut inflight) = state.inflight.lock() else {
+            return json!({
+                "ok": false,
+                "code": "wake-lock-poisoned",
+                "recoverable": false,
+                "error": "唤醒并发锁异常，拒绝投递"
+            });
+        };
         if inflight.contains(&dedupe_key) {
             return json!({
                 "ok": false,
@@ -306,7 +329,9 @@ async fn handle_legacy_wake(cfg: &CodexConfig, state: &WakeState, body: &Value) 
     }
     let res = handle_legacy_wake_claimed(cfg, state, body, purpose, &thread_id, event_id, &dedupe_key).await;
     if !dedupe_key.is_empty() {
-        state.inflight.lock().unwrap().remove(&dedupe_key);
+        if let Ok(mut inflight) = state.inflight.lock() {
+            inflight.remove(&dedupe_key);
+        }
     }
     res
 }

@@ -308,7 +308,10 @@ impl OfficeBridge {
     }
 
     pub fn attach_alive(&self, member_id: &str) -> u64 {
-        let mut g = self.state.lock().unwrap();
+        let Ok(mut g) = self.state.lock() else {
+            eprintln!("[office::bridge] state lock poisoned in attach_alive");
+            return 0;
+        };
         g.next_conn_id += 1;
         let id = g.next_conn_id;
         g.alive_conns.insert(id, member_id.to_string());
@@ -321,7 +324,10 @@ impl OfficeBridge {
     }
 
     pub fn detach_alive(&self, conn_id: u64) {
-        let mut g = self.state.lock().unwrap();
+        let Ok(mut g) = self.state.lock() else {
+            eprintln!("[office::bridge] state lock poisoned in detach_alive");
+            return;
+        };
         if let Some(member_id) = g.alive_conns.remove(&conn_id) {
             if !member_id.is_empty()
                 && !g.alive_conns.values().any(|m| m == &member_id)
@@ -333,12 +339,18 @@ impl OfficeBridge {
     }
 
     fn is_connected(&self, member_id: &str) -> bool {
-        let g = self.state.lock().unwrap();
+        let Ok(g) = self.state.lock() else {
+            eprintln!("[office::bridge] state lock poisoned in is_connected");
+            return false;
+        };
         g.alive_conns.values().any(|m| m == member_id)
     }
 
     pub fn is_online(&self, member_id: &str) -> bool {
-        let g = self.state.lock().unwrap();
+        let Ok(g) = self.state.lock() else {
+            eprintln!("[office::bridge] state lock poisoned in is_online");
+            return false;
+        };
         if g.offline_reason.get(member_id).map(String::as_str) == Some("kick")
             || g.offline_reason.get(member_id).map(String::as_str) == Some("disconnect")
         {
@@ -372,7 +384,10 @@ impl OfficeBridge {
 
     /// Persist under `"delivered"` matching Node.js `backend/office/bridge.js:233`.
     fn save_bridge_state(&self) {
-        let recent = self.state.lock().unwrap().delivered_recent.clone();
+        let Ok(recent) = self.state.lock().map(|g| g.delivered_recent.clone()) else {
+            eprintln!("[office::bridge] state lock poisoned in save_bridge_state");
+            return;
+        };
         let _ = write_json_atomic(
             &self.dl.state_file(),
             &json!({
@@ -384,7 +399,7 @@ impl OfficeBridge {
 
     pub fn plan_wake_for(&self, msg: &Value) -> crate::wake::WakePlan {
         let members: Vec<String> = self.all_known_members().into_iter().collect();
-        let recent = self.state.lock().unwrap().delivered_recent.clone();
+        let recent = self.state.lock().map(|g| g.delivered_recent.clone()).unwrap_or_default();
         plan_wake(msg, &members, &recent)
     }
 
@@ -448,7 +463,15 @@ impl OfficeBridge {
                 })
                 .cloned()
                 .collect();
-            let mut g = self.state.lock().unwrap();
+            let Ok(mut g) = self.state.lock() else {
+                eprintln!("[office::bridge] state lock poisoned in deliver placeholder");
+                return json!({
+                    "delivered": delivered,
+                    "silent": silent,
+                    "skipped": skipped,
+                    "error": "bridge-lock-poisoned",
+                });
+            };
             let entry = g.delivered_recent.entry(key.clone()).or_insert(DeliveredRecord {
                 seq,
                 targets: Vec::new(),
@@ -482,7 +505,7 @@ impl OfficeBridge {
                 }));
                 continue;
             }
-            let mem_session = self.state.lock().unwrap().sessions.get(target_id).cloned();
+            let mem_session = self.state.lock().ok().and_then(|g| g.sessions.get(target_id).cloned());
             let internal_token = self.expected_internal_token();
             let outcome = deliver_to_target(
                 &self.client,
@@ -517,7 +540,15 @@ impl OfficeBridge {
                 .cloned()
                 .collect();
             if !failed.is_empty() {
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    eprintln!("[office::bridge] state lock poisoned in deliver rollback");
+                    return json!({
+                        "delivered": delivered,
+                        "silent": silent,
+                        "skipped": skipped,
+                        "error": "bridge-lock-poisoned",
+                    });
+                };
                 if let Some(entry) = g.delivered_recent.get_mut(key) {
                     entry.targets.retain(|t| !failed.contains(t));
                 }
@@ -535,7 +566,10 @@ impl OfficeBridge {
 
     fn system_append(&self, partial_type: &str, to: Vec<String>, inreplyto: Option<&str>, data: Value) -> Value {
         let sys_seq = {
-            let mut g = self.state.lock().unwrap();
+            let Ok(mut g) = self.state.lock() else {
+                eprintln!("[office::bridge] state lock poisoned in system_append");
+                return json!({ "error": "bridge-lock-poisoned" });
+            };
             g.sys_seq += 1;
             g.sys_seq
         };
@@ -647,7 +681,12 @@ impl OfficeBridge {
     }
 
     pub fn get_state(&self) -> Value {
-        let g = self.state.lock().unwrap();
+        let Ok(g) = self.state.lock() else {
+            return json!({
+                "error": "bridge-lock-poisoned",
+                "dotWake": self.dot_wake.get_status(),
+            });
+        };
         json!({
             "debug": g.debug_bypass,
             "aliveConnections": g.alive_conns.len(),
@@ -829,13 +868,20 @@ impl OfficeBridge {
         let istate = self.internal_call_state(opts.internal_token.as_deref());
         match istate {
             "ok" => {
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    return Err(InvokeError::StaleInternalToken(json!({
+                        "ok": false,
+                        "code": "bridge-lock-poisoned",
+                        "error": "办公室内部状态锁异常",
+                        "httpStatus": 500,
+                    })));
+                };
                 g.internal_calls += 1;
                 g.mcp_activity
                     .insert(member_id.to_string(), Utc::now().timestamp_millis());
             }
             "stale" => {
-                self.state.lock().unwrap().stale_calls += 1;
+                if let Ok(mut g) = self.state.lock() { g.stale_calls += 1; }
                 return Err(InvokeError::StaleInternalToken(json!({
                     "ok": false,
                     "code": "stale-internal-token",
@@ -845,7 +891,9 @@ impl OfficeBridge {
                 })));
             }
             _ => {
-                let debug_on = self.state.lock().unwrap().debug_bypass;
+                let Ok(debug_on) = self.state.lock().map(|g| g.debug_bypass) else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
                 if member_id != "boss" && !debug_on && !self.is_connected(member_id) {
                     return Ok(json!({
                         "ok": false,
@@ -860,7 +908,9 @@ impl OfficeBridge {
 
         let res = match tool {
             "heartbeat" => {
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
                 g.mcp_activity
                     .insert(member_id.to_string(), Utc::now().timestamp_millis());
                 json!({ "ok": true, "data": { "memberId": member_id, "at": Utc::now().to_rfc3339() } })
@@ -875,7 +925,10 @@ impl OfficeBridge {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(15 * 60 * 1000)
                     .max(100);
-                self.state.lock().unwrap().mcp_alive_ms = ms;
+                let Ok(mut g) = self.state.lock() else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
+                g.mcp_alive_ms = ms;
                 json!({ "ok": true, "data": { "mcpAliveMs": ms } })
             }
             "open_account" => {
@@ -987,15 +1040,17 @@ impl OfficeBridge {
                 };
                 if let Some(sid) = args.get("sessionId").and_then(|v| v.as_str()) {
                     if !sid.is_empty() {
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .sessions
-                            .insert(member_id.to_string(), sid.to_string());
+                        if let Ok(mut g) = self.state.lock() {
+                            g.sessions.insert(member_id.to_string(), sid.to_string());
+                        } else {
+                            return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                        }
                     }
                 }
                 {
-                    let mut g = self.state.lock().unwrap();
+                    let Ok(mut g) = self.state.lock() else {
+                        return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                    };
                     g.presence.insert(member_id.to_string(), "online".to_string());
                     g.offline_reason.remove(member_id);
                 }
@@ -1003,7 +1058,9 @@ impl OfficeBridge {
             }
             "presence" => {
                 let want = args.get("state").or_else(|| args.get("presence")).and_then(|v| v.as_str()).unwrap_or("online");
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
                 if want == "online" {
                     if g.offline_reason.get(member_id).map(String::as_str) == Some("disconnect") {
                         return Ok(json!({ "ok": false, "error": "该成员已被断开连接，需先重新连接再上线", "notify": "请先重新连接" }));
@@ -1032,7 +1089,9 @@ impl OfficeBridge {
                 let ctrl_agents = store.load_agents();
                 // 2026-12-21 审查 L2：busy 快照一次读出，循环内不再逐个成员加锁。
                 let busy_map: BTreeMap<String, bool> = {
-                    let g = self.state.lock().unwrap();
+                    let Ok(g) = self.state.lock() else {
+                        return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                    };
                     g.busy.clone()
                 };
                 let mut ids: BTreeSet<String> = BTreeSet::new();
@@ -1096,7 +1155,7 @@ impl OfficeBridge {
                             "nick": a.as_ref().map(|x| x.nick.as_str()).or_else(|| c.map(|x| x.nick.as_str())).unwrap_or(""),
                             "model": a.as_ref().map(|x| x.model.as_str()).or_else(|| c.map(|x| x.model.as_str())).unwrap_or(""),
                             "online": self.is_online(target),
-                            "busy": self.state.lock().unwrap().busy.get(target).copied().unwrap_or(false),
+                            "busy": self.state.lock().ok().and_then(|g| g.busy.get(target).copied()).unwrap_or(false),
                         }
                     })
                 }
@@ -1353,7 +1412,9 @@ impl OfficeBridge {
                         "notify": "目标成员不合法",
                     }));
                 }
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
                 g.presence.insert(target.to_string(), "offline".to_string());
                 g.offline_reason.insert(target.to_string(), "kick".to_string());
                 g.mcp_activity.remove(target);
@@ -1383,7 +1444,11 @@ impl OfficeBridge {
                     }
                 }
                 let busy = args.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
-                self.state.lock().unwrap().busy.insert(target.to_string(), busy);
+                if let Ok(mut g) = self.state.lock() {
+                    g.busy.insert(target.to_string(), busy);
+                } else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                }
                 json!({ "ok": true, "data": { "memberId": target, "busy": busy } })
             }
             "set_debug" => {
@@ -1396,7 +1461,11 @@ impl OfficeBridge {
                     .or_else(|| args.get("enabled"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                self.state.lock().unwrap().debug_bypass = on;
+                if let Ok(mut g) = self.state.lock() {
+                    g.debug_bypass = on;
+                } else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                }
                 json!({ "ok": true, "data": { "debug": on } })
             }
             "address" => {
@@ -1445,7 +1514,9 @@ impl OfficeBridge {
                     }
                 }
                 let on = args.get("connected").and_then(|v| v.as_bool()).unwrap_or(true);
-                let mut g = self.state.lock().unwrap();
+                let Ok(mut g) = self.state.lock() else {
+                    return Ok(json!({ "ok": false, "code": "bridge-lock-poisoned", "error": "办公室内部状态锁异常" }));
+                };
                 if on {
                     g.offline_reason.remove(target);
                 } else {

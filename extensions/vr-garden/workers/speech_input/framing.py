@@ -8,14 +8,21 @@ stdout 只走协议帧；任何日志、告警、Traceback 一律写 stderr，
 import json
 import sys
 
+MAX_HEADER_BYTES = 4 * 1024 * 1024
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 
 
-def read_frame(reader):
+def read_frame(reader, max_header_bytes=MAX_HEADER_BYTES):
     """从二进制输入流读一帧。返回 (header: dict, payload: bytes)；EOF 返回 (None, b"")。"""
-    line = reader.readline()
+    line = reader.readline(max_header_bytes + 1)
     if not line:
         return None, b""
+    if len(line) > max_header_bytes and not (
+        len(line) == max_header_bytes + 1 and line.endswith(b"\n")
+    ):
+        raise ValueError(f"帧头部超过上限 {max_header_bytes} 字节")
+    if not line.endswith(b"\n"):
+        raise ValueError("帧头部读到流末尾都没有换行")
     try:
         header = json.loads(line.decode("utf-8"))
     except Exception as e:  # 非法头部 = 通道已错位，直接抛出让主循环退出

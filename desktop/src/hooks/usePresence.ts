@@ -16,6 +16,8 @@ export function usePresence<T>(
 ): { present: boolean; value: T | null; closing: boolean } {
   const isOpen = value !== null && value !== undefined && value !== false;
   const [rendered, setRendered] = useState<T | null>(isOpen ? (value as T) : null);
+  const renderedRef = useRef<T | null>(rendered);
+  renderedRef.current = rendered;
   const [closing, setClosing] = useState(false);
   const timerRef = useRef<number | null>(null);
 
@@ -26,14 +28,16 @@ export function usePresence<T>(
     }
 
     if (isOpen) {
+      renderedRef.current = value as T;
       setRendered(value as T);
       setClosing(false);
       return;
     }
 
-    if (rendered === null) return;
+    if (renderedRef.current === null) return;
 
     if (isAnimationsOff() || durationMs <= 0) {
+      renderedRef.current = null;
       setClosing(false);
       setRendered(null);
       return;
@@ -42,6 +46,7 @@ export function usePresence<T>(
     setClosing(true);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
+      renderedRef.current = null;
       setClosing(false);
       setRendered(null);
     }, durationMs);
@@ -52,7 +57,7 @@ export function usePresence<T>(
         timerRef.current = null;
       }
     };
-  }, [isOpen, value, durationMs]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isOpen, value, durationMs]);
 
   return {
     present: rendered !== null,

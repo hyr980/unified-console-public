@@ -83,3 +83,11 @@ historyRetention = 2000
 pruneIntervalSecs = 600
 # 上帝视角事件流在内存里保留多少条（重启即清，这是调试视图）
 godViewCapacity = 2000
+# 允许同时保留的活跃花园实例上限（0 = 不限）
+maxScenes = 16
+# 每分钟允许新建花园实例上限（0 = 不限）
+maxSceneCreatesPerMinute = 20
+# 待确认指令在内存队列中的过期时间（秒；0 = 不过期）
+pendingCommandTtlSecs = 300
+# 待确认指令队列软上限（0 = 不限；满载时不丢弃仍有效命令）
+pendingCommandCapacity = 256

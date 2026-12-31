@@ -81,7 +81,8 @@ pub async fn scene_connect(
     if let Some(run_id) = req.scene_run_id.as_deref() {
         if scenes.contains_key(run_id) {
             let cursor = store.counter(run_id, "command").unwrap_or(0);
-            let rt = scenes.get(run_id).expect("刚查过");
+            let rt = scenes.get_mut(run_id).expect("刚查过");
+            rt.prune_expired_commands_with_store(run_id, &store, now_ms());
             let pending_ids: Vec<String> =
                 rt.pending_commands.iter().map(|c| c.id.clone()).collect();
             let snapshot = rt.scene.snapshot.clone();
@@ -156,11 +157,33 @@ pub async fn scene_connect(
                 tracing::info!("重启恢复实例 {run_id}：清理旧兜底模型名残留 {}", pruned.join(", "));
             }
             let mut pending_ids = Vec::new();
+            rt.apply_command_limits(&st.limits);
+            let restore_now = now_ms();
             match store.pending_commands(run_id) {
                 Ok(pending) => {
                     for (id, reply_id, json) in pending {
                         match serde_json::from_str::<crate::protocol::SceneCommand>(&json) {
                             Ok(cmd) => {
+                                let ts = chrono::DateTime::parse_from_rfc3339(&cmd.time)
+                                    .ok()
+                                    .map(|dt| dt.timestamp_millis().max(0) as u64);
+                                if let Some(enq) = ts {
+                                    if rt.pending_command_ttl_ms > 0
+                                        && restore_now.saturating_sub(enq)
+                                            >= rt.pending_command_ttl_ms
+                                    {
+                                        if let Err(e) =
+                                            store.set_command_status(run_id, &cmd.id, "expired")
+                                        {
+                                            tracing::warn!(
+                                                "重启恢复过期指令 {} 落库失败：{e}",
+                                                cmd.id
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    rt.pending_command_times.insert(cmd.id.clone(), enq);
+                                }
                                 pending_ids.push(cmd.id.clone());
                                 rt.pending_commands.push(cmd);
                             }
@@ -377,6 +400,43 @@ pub async fn scene_connect(
     }
 
     // ── ③ 真的新开一个实例 ────────────────────────────────────────────
+    // M8-P3-1：限制活跃实例数量与每分钟创建频率（不删除任何现有实例）。
+    if st.limits.max_scenes > 0 && scenes.len() >= st.limits.max_scenes {
+        drop(scenes);
+        drop(store);
+        return fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Busy,
+            format!(
+                "活跃花园实例数量已达上限（{}），拒绝新建（现有实例保留不变）",
+                st.limits.max_scenes
+            ),
+        );
+    }
+    let create_now = now_ms();
+    if st.limits.max_scene_creates_per_minute > 0 {
+        let mut times = st
+            .scene_create_times
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let cutoff = create_now.saturating_sub(60_000);
+        while times.front().is_some_and(|&ts| ts < cutoff) {
+            times.pop_front();
+        }
+        if times.len() >= st.limits.max_scene_creates_per_minute {
+            drop(times);
+            drop(scenes);
+            drop(store);
+            return fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::Busy,
+                format!(
+                    "花园实例创建过于频繁（上限 {}/分钟），请稍后重试",
+                    st.limits.max_scene_creates_per_minute
+                ),
+            );
+        }
+    }
     let run_id = format!("garden-{}", uuid_like());
     let scene = SceneInstance::new(&run_id, player);
     let snapshot = scene.snapshot.clone();
@@ -416,7 +476,15 @@ pub async fn scene_connect(
     scenes.insert(
         run_id.clone(),
         {
-            let rt = SceneRuntime::new(scene, st.limits.speech_queue, slots);
+            let mut rt = SceneRuntime::new(scene, st.limits.speech_queue, slots);
+            rt.apply_command_limits(&st.limits);
+            if st.limits.max_scene_creates_per_minute > 0 {
+                let mut times = st
+                    .scene_create_times
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                times.push_back(create_now);
+            }
             if let Err(e) = store.save_random_wake_state(&run_id, &rt.random_wake) {
                 tracing::warn!("新开花园实例保存初始随机唤醒状态失败：{e}");
             }
@@ -1265,6 +1333,15 @@ pub async fn scene_commands(
     let after = q.after.unwrap_or(0);
 
     // ── 第一次查：有就立刻回，不挂起 ──────────────────────────────────
+    if st.limits.pending_command_ttl_secs > 0 {
+        let mut scenes = st.scenes.lock().expect("scenes 锁");
+        if let Some(rt) = scenes.get_mut(&run_id) {
+            if !rt.pending_commands.is_empty() {
+                let store = st.store.lock().expect("store 锁");
+                rt.prune_expired_commands_with_store(&run_id, &store, now_ms());
+            }
+        }
+    }
     let notifier = {
         let scenes = st.scenes.lock().expect("scenes 锁");
         let Some(rt) = scenes.get(&run_id) else {

@@ -235,16 +235,19 @@ function Expand-Gh($archive, $target) {
 
 function New-Manifest($root, $pins, $stage) {
   $files = @()
+  $items = [System.Collections.Generic.List[object]]::new()
   Get-ChildItem -Recurse -File -Path $stage | ForEach-Object {
     $rel = $_.FullName.Substring($stage.Length).TrimStart('\', '/').Replace('\', '/')
-    $files += [ordered]@{ path = $rel; sha256 = (Get-Sha256 $_.FullName); bytes = $_.Length }
+    $items.Add([ordered]@{ path = $rel; sha256 = (Get-Sha256 $_.FullName); bytes = $_.Length })
   }
+  $files = $items.ToArray()
+  [Array]::Sort($files, [System.Comparison[object]]{ param($a, $b) [System.StringComparer]::Ordinal.Compare([string]$a.path, [string]$b.path) })
   $manifest = [ordered]@{
     schemaVersion = 1
     builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     gitForWindows = [ordered]@{ version = $pins.gitForWindows.version; asset = $pins.gitForWindows.asset; sha256 = $pins.gitForWindows.sha256 }
     githubCli = [ordered]@{ version = $pins.githubCli.version; asset = $pins.githubCli.asset; sha256 = $pins.githubCli.sha256 }
-    files = $files
+    files = @($files)
   }
   $manifest | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $stage 'manifest.json') -Encoding UTF8
   Info "manifest 写了 $($files.Count) 个文件"

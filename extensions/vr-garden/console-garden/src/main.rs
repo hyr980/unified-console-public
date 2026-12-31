@@ -180,6 +180,7 @@ async fn main() -> std::process::ExitCode {
         limits: cfg.limits.clone(),
         store: Mutex::new(store),
         scenes: Mutex::new(Default::default()),
+        scene_create_times: Mutex::new(Default::default()),
         dialogues: Mutex::new(Default::default()),
         adapter,
         configured_roles,

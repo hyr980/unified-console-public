@@ -218,8 +218,12 @@ pub async fn handle_office_v2_wake(cfg: &CodexConfig, body: &Value, headers: &He
             target.insert("code".into(), json!("delivery-id-conflict"));
             return make_response(409, "failed", target);
         }
-        let waiter = {
-            inflight_map().lock().unwrap().get(&inflight_key).cloned()
+        let waiter = match inflight_map().lock() {
+            Ok(map) => map.get(&inflight_key).cloned(),
+            Err(_) => {
+                target.insert("code".into(), json!("inflight-lock-poisoned"));
+                return make_response(500, "failed", target);
+            }
         };
         if let Some(notify) = waiter {
             notify.notified().await;
@@ -237,10 +241,11 @@ pub async fn handle_office_v2_wake(cfg: &CodexConfig, body: &Value, headers: &He
     } else {
         let notify = Arc::new(Notify::new());
         {
-            inflight_map()
-                .lock()
-                .unwrap()
-                .insert(inflight_key.clone(), notify.clone());
+            let Ok(mut map) = inflight_map().lock() else {
+                target.insert("code".into(), json!("inflight-lock-poisoned"));
+                return make_response(500, "failed", target);
+            };
+            map.insert(inflight_key.clone(), notify.clone());
         }
         let res = if mode == "mute" {
             json!({"deliveryStatus": "skipped", "code": "muted"})
@@ -269,8 +274,8 @@ pub async fn handle_office_v2_wake(cfg: &CodexConfig, body: &Value, headers: &He
              WHERE id = ?2 AND json_extract(receipt, '$.deliveryStatus') <> 'delivered'",
             params![res.to_string(), delivery_id],
         );
-        {
-            inflight_map().lock().unwrap().remove(&inflight_key);
+        if let Ok(mut map) = inflight_map().lock() {
+            map.remove(&inflight_key);
         }
         notify.notify_waiters();
         let stored = conn

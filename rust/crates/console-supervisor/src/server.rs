@@ -324,7 +324,11 @@ impl SupervisorState {
     /// ⚠️ 不处理「换根时旧扩展还在跑」的情况 —— 调用方自己负责先停。
     pub fn set_extension_roots(&self, roots: Vec<PathBuf>) {
         let fresh = ExtensionRegistry::new(roots);
-        *self.extensions.lock().unwrap() = fresh;
+        let Ok(mut reg) = self.extensions.lock() else {
+            self.logs.error("supervisor", "extensions 锁异常，跳过 set_extension_roots");
+            return;
+        };
+        *reg = fresh;
     }
 
     pub fn acquire_lease(
@@ -348,7 +352,10 @@ impl SupervisorState {
             expires_at_ms: now + ttl,
             updated_at_ms: now,
         };
-        let mut g = self.leases.lock().unwrap();
+        let Ok(mut g) = self.leases.lock() else {
+            self.logs.error("supervisor", "leases 锁异常，acquire_lease 拒绝写入");
+            return entry;
+        };
         g.entries.insert(id.to_string(), entry.clone());
         g.ever_had_lease = true;
         g.empty_since_ms = None;
@@ -357,7 +364,10 @@ impl SupervisorState {
 
     pub fn release_lease(&self, id: &str) -> bool {
         let now = Utc::now().timestamp_millis();
-        let mut g = self.leases.lock().unwrap();
+        let Ok(mut g) = self.leases.lock() else {
+            self.logs.error("supervisor", "leases 锁异常，release_lease 拒绝写入");
+            return false;
+        };
         let existed = g.entries.remove(id).is_some();
         if g.ever_had_lease && g.entries.is_empty() && g.empty_since_ms.is_none() {
             g.empty_since_ms = Some(now);
@@ -367,7 +377,10 @@ impl SupervisorState {
 
     pub fn prune_expired_leases(&self) -> (usize, usize, Option<i64>) {
         let now = Utc::now().timestamp_millis();
-        let mut g = self.leases.lock().unwrap();
+        let Ok(mut g) = self.leases.lock() else {
+            self.logs.error("supervisor", "leases 锁异常，prune_expired_leases 跳过");
+            return (0, 0, None);
+        };
         g.entries.retain(|_, v| v.expires_at_ms > now);
         if g.ever_had_lease && g.entries.is_empty() && g.empty_since_ms.is_none() {
             g.empty_since_ms = Some(now);
@@ -432,7 +445,10 @@ impl SupervisorState {
 
                     // 人为停下的不管
                     let manual_stop = {
-                        let g = state.services.lock().unwrap();
+                        let Ok(g) = state.services.lock() else {
+                            state.logs.error(name, "services 锁异常，跳过本轮巡检");
+                            continue;
+                        };
                         g.get(name)
                             .map(|s| !s.enabled || s.phase == "stopped" || s.failures >= MAX_CONSECUTIVE_FAILURES)
                             .unwrap_or(true)
@@ -450,7 +466,10 @@ impl SupervisorState {
                     )
                     .await;
                     if matches!(probe.state, ProbeState::Ready) {
-                        let mut g = state.services.lock().unwrap();
+                        let Ok(mut g) = state.services.lock() else {
+                            state.logs.error(name, "services 锁异常，跳过状态更新");
+                            continue;
+                        };
                         if let Some(s) = g.get_mut(name) {
                             if !s.enabled || s.phase == "stopped" {
                                 continue;
@@ -467,7 +486,10 @@ impl SupervisorState {
 
                     // 不 ready ⇒ 记一次 miss
                     let miss = {
-                        let mut g = state.services.lock().unwrap();
+                        let Ok(mut g) = state.services.lock() else {
+                            state.logs.error(name, "services 锁异常，跳过 miss 计数");
+                            continue;
+                        };
                         match g.get_mut(name) {
                             Some(s) => {
                                 s.reconcile_miss = s.reconcile_miss.saturating_add(1);
@@ -492,7 +514,10 @@ impl SupervisorState {
                         .info(name, format!("连续 {} 轮未就绪，开始重拉", miss));
                     // 计数先清零，免得重拉途中又被判一次
                     {
-                        let mut g = state.services.lock().unwrap();
+                        let Ok(mut g) = state.services.lock() else {
+                            state.logs.error(name, "services 锁异常，跳过重拉计数清零");
+                            continue;
+                        };
                         if let Some(s) = g.get_mut(name) {
                             s.reconcile_miss = 0;
                         }
@@ -500,12 +525,11 @@ impl SupervisorState {
                     // ⚠️ `force_restart=false`：优先认领已经活着的实例，认领不到才新建；
                     //    认领不到时会走 spawn，那就是真的拉一个新进程。
                     state.start_service(name, false).await;
-                    state
-                        .services
-                        .lock()
-                        .unwrap()
-                        .get_mut(name)
-                        .map(|s| s.total_restarts += 1);
+                    if let Ok(mut g) = state.services.lock() {
+                        if let Some(s) = g.get_mut(name) {
+                            s.total_restarts += 1;
+                        }
+                    }
                 }
 
                 // 清理过期租约；若所有宿主与前端都已退出超过宽限期，自动停服
@@ -530,7 +554,13 @@ impl SupervisorState {
         let mut out = serde_json::Map::new();
         for &name in ALL_SERVICES {
             let port = self.ports.for_service(name).unwrap_or(0);
-            let enabled = self.services.lock().unwrap()[name].enabled;
+            let enabled = match self.services.lock() {
+                Ok(g) => g.get(name).map(|s| s.enabled).unwrap_or(false),
+                Err(_) => {
+                    self.logs.error(name, "services 锁异常，snapshot 跳过该服务");
+                    continue;
+                }
+            };
             let probe = if do_probe && enabled {
                 if let Some(expect) = service_id(name) {
                     Some(
@@ -550,7 +580,10 @@ impl SupervisorState {
                 None
             };
 
-            let g = self.services.lock().unwrap();
+            let Ok(g) = self.services.lock() else {
+                self.logs.error(name, "services 锁异常，snapshot 跳过该服务");
+                continue;
+            };
             let s = &g[name];
             let phase = if !s.enabled {
                 "stopped".to_string()
@@ -623,7 +656,10 @@ impl SupervisorState {
         //    原顺序是"清状态 → 杀 children"，于是在没有句柄（= 认领来的进程）时
         //    状态已置 stopped、进程却没人杀，下次探活又报 ready —— 虚假就绪。
         let (handle_pid, claimed_pid) = {
-            let mut g = self.services.lock().unwrap();
+            let Ok(mut g) = self.services.lock() else {
+                self.logs.error(name, "services 锁异常，stop_service 无法读取 pid");
+                return;
+            };
             let mut hp = None;
             let mut cp = None;
             if let Some(s) = g.get_mut(name) {
@@ -675,7 +711,15 @@ impl SupervisorState {
         //    整个 handler 的 future 就不再 `Send`，axum 直接编不过
         //    （报的是「Handler trait bound 不满足」，很容易误导人）。
         let (roots, snapshots) = {
-            let mut reg = self.extensions.lock().unwrap();
+            let Ok(mut reg) = self.extensions.lock() else {
+                self.logs.error("extensions", "extensions 锁异常，extensions_json 返回空");
+                return json!({
+                    "count": 0,
+                    "runningCount": 0,
+                    "extensions": [],
+                    "error": "extensions-lock-poisoned",
+                });
+            };
             reg.refresh(force_scan);
             let roots: Vec<String> = reg.roots.iter().map(|r| r.display().to_string()).collect();
             let snaps: Vec<crate::extensions::ExtensionEntry> =
@@ -806,7 +850,15 @@ impl SupervisorState {
     /// `/status` 里的扩展摘要。**只读、不探测**（高频轮询，别每次都打 http）。
     /// 扫盘走 1 秒 TTL 缓存，避免桌面端每秒一次 `/status` 时反复 readdir。
     pub fn extensions_summary(&self) -> Value {
-        let mut reg = self.extensions.lock().unwrap();
+        let Ok(mut reg) = self.extensions.lock() else {
+            self.logs.error("extensions", "extensions 锁异常，extensions_summary 返回空");
+            return json!({
+                "count": 0,
+                "runningCount": 0,
+                "items": [],
+                "error": "extensions-lock-poisoned",
+            });
+        };
         reg.refresh(false);
         let list: Vec<Value> = reg
             .entries
@@ -849,7 +901,10 @@ impl SupervisorState {
     ///    会撞上「端口被占用」，用户以为是启动坏了。
     pub async fn stop_extension(&self, id: &str) -> (bool, String) {
         let (was_running, pid, port) = {
-            let mut reg = self.extensions.lock().unwrap();
+            let Ok(mut reg) = self.extensions.lock() else {
+                self.logs.error("extensions", format!("{id}: extensions 锁异常，无法停止"));
+                return (false, "extensions-lock-poisoned".to_string());
+            };
             match reg.get_mut(id) {
                 Some(e) => {
                     let snap = (e.running, e.pid, e.port());
@@ -918,7 +973,12 @@ impl SupervisorState {
         // 1. 重扫后取项。`/extensions/:id/start` 之前先强制重扫，保证
         //    「刚编译出来的 exe」立刻能被找到（开发态最常见的一个坑）。
         let (dir, entry, port, health_path, dirs, workspace_shown) = {
-            let mut reg = self.extensions.lock().unwrap();
+            let Ok(mut reg) = self.extensions.lock() else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                ));
+            };
             reg.scan();
             let Some(e) = reg.get(id).cloned() else {
                 return Err((
@@ -1148,7 +1208,12 @@ impl SupervisorState {
         };
         let child_pid = child.id();
         {
-            let mut reg = self.extensions.lock().unwrap();
+            let Ok(mut reg) = self.extensions.lock() else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                ));
+            };
             if let Some(e) = reg.get_mut(id) {
                 e.mark_running(child_pid, port);
             }
@@ -1172,7 +1237,12 @@ impl SupervisorState {
         while tokio::time::Instant::now() < deadline {
             {
                 // 被 stop 了（running 变 false）⇒ 立刻退出，别再把状态改回 running。
-                let reg = self.extensions.lock().unwrap();
+                let Ok(reg) = self.extensions.lock() else {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                    ));
+                };
                 match reg.get(id) {
                     Some(e) if e.running => {}
                     _ => {
@@ -1198,7 +1268,12 @@ impl SupervisorState {
                 let mut ch = self.ext_children.lock().await;
                 ch.remove(id);
                 {
-                    let mut reg = self.extensions.lock().unwrap();
+                    let Ok(mut reg) = self.extensions.lock() else {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                        ));
+                    };
                     if let Some(e) = reg.get_mut(id) {
                         e.mark_stopped();
                     }
@@ -1213,7 +1288,12 @@ impl SupervisorState {
             let (ok, detail) = probe_health(&self.client, port, &health_path).await;
             if ok {
                 {
-                    let mut reg = self.extensions.lock().unwrap();
+                    let Ok(mut reg) = self.extensions.lock() else {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                        ));
+                    };
                     if let Some(e) = reg.get_mut(id) {
                         e.ready = true;
                         e.last_error.clear();
@@ -1281,7 +1361,12 @@ impl SupervisorState {
     pub async fn restart_extension(&self, id: &str) -> Result<Value, (StatusCode, Value)> {
         // 先重扫，确保「刚编译出来的 exe」立刻能被找到（与 start 的第一个动作一致）。
         let was_running = {
-            let mut reg = self.extensions.lock().unwrap();
+            let Ok(mut reg) = self.extensions.lock() else {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }),
+                ));
+            };
             reg.scan();
             match reg.get(id) {
                 None => {
@@ -1338,7 +1423,10 @@ impl SupervisorState {
     }
 
     fn set_extension_error(&self, id: &str, msg: String) {
-        let mut reg = self.extensions.lock().unwrap();
+        let Ok(mut reg) = self.extensions.lock() else {
+            self.logs.error("extensions", format!("{id}: extensions 锁异常，无法记录错误：{msg}"));
+            return;
+        };
         if let Some(e) = reg.get_mut(id) {
             e.last_error = msg;
         }
@@ -1351,7 +1439,10 @@ impl SupervisorState {
     ///    预留成独立函数是为了将来「只停扩展不停服务」之类的场景能复用。
     pub async fn stop_all_extensions(&self, reason: &str) {
         let ids: Vec<String> = {
-            let reg = self.extensions.lock().unwrap();
+            let Ok(reg) = self.extensions.lock() else {
+                self.logs.error("extensions", "extensions 锁异常，跳过 stop_all_extensions");
+                return;
+            };
             reg.entries
                 .values()
                 .filter(|e| e.running)
@@ -1371,7 +1462,10 @@ impl SupervisorState {
     }
 
     fn service_gate(&self, name: &str) -> Arc<AsyncMutex<()>> {
-        let mut gates = self.service_gates.lock().unwrap();
+        let Ok(mut gates) = self.service_gates.lock() else {
+            self.logs.error("supervisor", "service_gates 锁异常，使用独立临时锁");
+            return Arc::new(AsyncMutex::new(()));
+        };
         gates
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
@@ -1381,7 +1475,14 @@ impl SupervisorState {
     pub async fn start_service(&self, name: &str, force_restart: bool) {
         if MEDIA_SERVICES.contains(&name) {
             let _gate = self.media_gate.lock().await;
-            if !self.services.lock().unwrap()[name].enabled {
+            let enabled = match self.services.lock() {
+                Ok(g) => g.get(name).map(|s| s.enabled).unwrap_or(false),
+                Err(_) => {
+                    self.logs.error(name, "services 锁异常，拒绝启动媒体服务");
+                    return;
+                }
+            };
+            if !enabled {
                 return;
             }
             return self.start_service_inner(name, force_restart).await;
@@ -1414,7 +1515,10 @@ impl SupervisorState {
             .await;
             match p.state {
                 ProbeState::Ready => {
-                    let mut g = self.services.lock().unwrap();
+                    let Ok(mut g) = self.services.lock() else {
+                        self.logs.error(name, "services 锁异常，无法更新认领状态");
+                        return;
+                    };
                     if let Some(s) = g.get_mut(name) {
                         s.phase = "ready".to_string();
                         s.ready_at = Some(Utc::now().to_rfc3339());
@@ -1441,7 +1545,10 @@ impl SupervisorState {
                     return;
                 }
                 ProbeState::Foreign => {
-                    let mut g = self.services.lock().unwrap();
+                    let Ok(mut g) = self.services.lock() else {
+                        self.logs.error(name, "services 锁异常，无法记录端口占用");
+                        return;
+                    };
                     if let Some(s) = g.get_mut(name) {
                         s.phase = "failed".to_string();
                         s.last_error = format!("端口 {port} 被占用：{}", p.detail);
@@ -1455,7 +1562,10 @@ impl SupervisorState {
         }
 
         let Some(bin) = self.resolve_service_bin(name) else {
-            let mut g = self.services.lock().unwrap();
+            let Ok(mut g) = self.services.lock() else {
+                self.logs.error(name, "services 锁异常，无法记录缺二进制");
+                return;
+            };
             if let Some(s) = g.get_mut(name) {
                 s.phase = "failed".to_string();
                 s.last_error = format!("找不到 Rust 可执行文件 console-{name}");
@@ -1466,7 +1576,10 @@ impl SupervisorState {
         };
 
         let my_epoch = {
-            let mut g = self.services.lock().unwrap();
+            let Ok(mut g) = self.services.lock() else {
+                self.logs.error(name, "services 锁异常，无法推进启动 epoch");
+                return;
+            };
             let s = g.get_mut(name).unwrap();
             s.epoch += 1;
             s.phase = "starting".to_string();
@@ -1520,11 +1633,18 @@ impl SupervisorState {
         match cmd.spawn() {
             Ok(child) => {
                 let cpid = child.id();
-                self.services.lock().unwrap().get_mut(name).unwrap().pid = cpid;
+                if let Ok(mut g) = self.services.lock() {
+                    if let Some(s) = g.get_mut(name) { s.pid = cpid; }
+                } else {
+                    self.logs.error(name, "services 锁异常，无法记录子进程 pid");
+                }
                 self.children.lock().await.insert(name.to_string(), child);
             }
             Err(e) => {
-                let mut g = self.services.lock().unwrap();
+                let Ok(mut g) = self.services.lock() else {
+                    self.logs.error(name, format!("services 锁异常，拉起失败：{e}"));
+                    return;
+                };
                 let s = g.get_mut(name).unwrap();
                 s.phase = "failed".to_string();
                 s.last_error = format!("拉起失败：{e}");
@@ -1536,7 +1656,8 @@ impl SupervisorState {
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
-            if self.services.lock().unwrap()[name].epoch != my_epoch {
+            let epoch_changed = self.services.lock().map(|g| g[name].epoch != my_epoch).unwrap_or(true);
+            if epoch_changed {
                 return;
             }
             let r = identify(
@@ -1548,7 +1669,10 @@ impl SupervisorState {
             )
             .await;
             if r.state == ProbeState::Ready {
-                let mut g = self.services.lock().unwrap();
+                let Ok(mut g) = self.services.lock() else {
+                    self.logs.error(name, "services 锁异常，无法标记 ready");
+                    return;
+                };
                 if let Some(s) = g.get_mut(name) {
                     if s.epoch == my_epoch {
                         s.phase = "ready".to_string();
@@ -1563,7 +1687,10 @@ impl SupervisorState {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
-        let mut g = self.services.lock().unwrap();
+        let Ok(mut g) = self.services.lock() else {
+            self.logs.error(name, "services 锁异常，无法记录启动超时");
+            return;
+        };
         if let Some(s) = g.get_mut(name) {
             if s.epoch == my_epoch {
                 s.phase = "failed".to_string();
@@ -1603,7 +1730,9 @@ impl SupervisorState {
         let _core = self.ensure_gate.lock().await;
         let _media = self.media_gate.lock().await;
         for &name in MEDIA_SERVICES {
-            self.services.lock().unwrap().get_mut(name).unwrap().enabled = false;
+            if let Ok(mut g) = self.services.lock() {
+                if let Some(s) = g.get_mut(name) { s.enabled = false; }
+            }
         }
         for &name in ALL_SERVICES {
             self.stop_service(name).await;
@@ -1822,15 +1951,23 @@ async fn set_media_service(
             .into_response();
     };
     let _gate = st.media_gate.lock().await;
-    st.services.lock().unwrap().get_mut(name).unwrap().enabled = enabled;
+    if let Ok(mut g) = st.services.lock() {
+        if let Some(s) = g.get_mut(name) { s.enabled = enabled; }
+    } else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "services-lock-poisoned" }))).into_response();
+    }
     if enabled {
         st.start_service_inner(name, false).await;
         let error = {
-            let g = st.services.lock().unwrap();
+            let Ok(g) = st.services.lock() else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "services-lock-poisoned" }))).into_response();
+            };
             (g[name].phase != "ready").then(|| g[name].last_error.clone())
         };
         if let Some(error) = error {
-            st.services.lock().unwrap().get_mut(name).unwrap().enabled = false;
+            if let Ok(mut g) = st.services.lock() {
+                if let Some(s) = g.get_mut(name) { s.enabled = false; }
+            }
             st.stop_service(name).await;
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": if error.is_empty() { "服务没有就绪".to_string() } else { error } }))).into_response();
         }
@@ -1850,7 +1987,9 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
             .into_response();
     }
     {
-        let mut g = st.services.lock().unwrap();
+        let Ok(mut g) = st.services.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "services-lock-poisoned" }))).into_response();
+        };
         let s = g.get_mut(svc).unwrap();
         if !s.enabled {
             return (
@@ -1865,7 +2004,9 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
     st.start_service(svc, true).await;
     let mut snap = st.snapshot(true).await;
     if snap["services"][svc]["phase"].as_str() == Some("ready") {
-        let mut g = st.services.lock().unwrap();
+        let Ok(mut g) = st.services.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": "services-lock-poisoned" }))).into_response();
+        };
         let s = g.get_mut(svc).unwrap();
         s.total_restarts += 1;
         snap["services"][svc]["totalRestarts"] = json!(s.total_restarts);
@@ -1984,7 +2125,9 @@ async fn extensions_stop(
     }
     {
         // 先确认这个 id 至少是我们登记过的（否则 404 比静默 200 更有用）。
-        let mut reg = st.extensions.lock().unwrap();
+        let Ok(mut reg) = st.extensions.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }))).into_response();
+        };
         reg.refresh(true);
         if reg.get(&id).is_none() {
             return (
@@ -1996,7 +2139,9 @@ async fn extensions_stop(
     }
     let (stopped, detail) = st.stop_extension(&id).await;
     let port_free = {
-        let reg = st.extensions.lock().unwrap();
+        let Ok(reg) = st.extensions.lock() else {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "code": "extensions-lock-poisoned", "error": "扩展状态锁异常" }))).into_response();
+        };
         reg.get(&id)
             .map(|e| !is_port_listening(e.port()))
             .unwrap_or(true)
@@ -2262,7 +2407,10 @@ async fn agents_list(State(st): State<SupervisorState>) -> Json<Value> {
 }
 
 fn save_workspaces_cache(st: &SupervisorState, aid: &str, entry: Value) {
-    let mut g = st.workspaces_cache.lock().unwrap();
+    let Ok(mut g) = st.workspaces_cache.lock() else {
+        st.logs.error("supervisor", "workspaces_cache 锁异常，跳过保存");
+        return;
+    };
     g.insert(aid.to_string(), entry);
     let obj: serde_json::Map<String, Value> =
         g.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -2371,7 +2519,7 @@ async fn agent_workspaces_get(
     }
 
     // 3. Fallback to latest non-empty plugin-reported cache
-    if let Some(cached) = st.workspaces_cache.lock().unwrap().get(&aid).cloned() {
+    if let Some(cached) = st.workspaces_cache.lock().ok().and_then(|g| g.get(&aid).cloned()) {
         let non_empty = cached
             .get("workspaces")
             .and_then(|v| v.as_array())
@@ -2746,7 +2894,10 @@ async fn bindings_clear(
 async fn leases_list(State(st): State<SupervisorState>) -> Json<Value> {
     let (host_count, desktop_count, idle_ms) = st.prune_expired_leases();
     let list: Vec<LeaseEntry> = {
-        let g = st.leases.lock().unwrap();
+        let Ok(g) = st.leases.lock() else {
+            st.logs.error("supervisor", "leases 锁异常，leases_list 返回空");
+            return Json(json!({ "ok": false, "error": "leases-lock-poisoned", "leases": [] }));
+        };
         g.entries.values().cloned().collect()
     };
     Json(json!({

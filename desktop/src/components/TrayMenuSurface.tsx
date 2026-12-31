@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { LogOut, Minus, PanelTopOpen } from 'lucide-react';
 import { applyThemeToDom, loadSavedTheme } from '../styles/theme';
+import { getTauriInvoke } from '../utils/tauriGlobal';
 
 /**
  * 托盘右键菜单 —— **独立小窗口**里渲染的内容。
@@ -16,8 +17,9 @@ import { applyThemeToDom, loadSavedTheme } from '../styles/theme';
 
 function invokeTauri(cmd: string, args?: Record<string, unknown>) {
   try {
-    const invoke = (window as any).__TAURI__?.core?.invoke;
-    return Promise.resolve(invoke?.(cmd, args)).catch?.(() => undefined) ?? Promise.resolve(undefined);
+    const invoke = getTauriInvoke();
+    if (!invoke) return Promise.resolve(undefined);
+    return Promise.resolve(invoke(cmd, args)).catch(() => undefined);
   } catch {
     return Promise.resolve(undefined);
   }

@@ -48,6 +48,8 @@ pub struct AppState {
     pub store: Mutex<Store>,
     /// 按 sceneRunId 索引的活跃花园实例。
     pub scenes: Mutex<HashMap<String, SceneRuntime>>,
+    /// 最近新建花园实例的时间戳（毫秒），用于创建频率节流（M8-P3-1）。
+    pub scene_create_times: Mutex<std::collections::VecDeque<u64>>,
     /// 按 sceneRunId 索引的对话窗口集合。静默超时独立于实例存活。
     pub dialogues: Mutex<HashMap<String, DialogueTracker>>,
     /// 模型适配器。`None` 表示没接模型，相关能力要明确回报不可用。
@@ -228,6 +230,12 @@ pub struct SceneRuntime {
     pub motion: crate::motion::MotionScheduler,
     /// Unity 待领的指令，按到达顺序。
     pub pending_commands: Vec<SceneCommand>,
+    /// 待领指令的入队时间戳（command_id -> ms），用于 TTL 过期清理（M8-P3-2）。
+    pub pending_command_times: HashMap<String, u64>,
+    /// 待领指令过期时长（毫秒；0 = 不过期）。
+    pub pending_command_ttl_ms: u64,
+    /// 待领指令队列软上限（0 = 不限；满载时不丢弃仍有效命令）。
+    pub pending_command_capacity: usize,
     /// 待领指令的唤醒器。长轮询在这里挂起，有新指令就唤醒。
     ///
     /// 用 `Arc<Notify>` 是因为 `Notify` 本身不能 clone，而长轮询必须在
@@ -274,6 +282,9 @@ impl SceneRuntime {
             audible_speech_reply: None,
             motion: crate::motion::MotionScheduler::new(),
             pending_commands: Vec::new(),
+            pending_command_times: HashMap::new(),
+            pending_command_ttl_ms: crate::Limits::default().pending_command_ttl_secs.saturating_mul(1000),
+            pending_command_capacity: crate::Limits::default().pending_command_capacity,
             command_notify: Arc::new(tokio::sync::Notify::new()),
             brake: crate::brake::SpeechBrake::new(),
             active_slots,
@@ -286,6 +297,92 @@ impl SceneRuntime {
 
     /// 下发一条指令给 Unity。**ID 由外部传入**（来自 store 计数器），
     /// 保证重启后不复用。
+    /// 同步待确认指令的 TTL 与容量配置（源自 `Limits`）。
+    pub fn apply_command_limits(&mut self, limits: &crate::Limits) {
+        self.pending_command_ttl_ms = limits.pending_command_ttl_secs.saturating_mul(1000);
+        self.pending_command_capacity = limits.pending_command_capacity;
+    }
+
+    /// 清理超过 TTL 的待确认指令，返回被移除的过期指令以便调用方落盘为 `expired` 并保留状态/回执。
+    /// 不会丢弃仍在有效期内的命令。
+    pub fn prune_expired_commands(&mut self, now_ms: u64) -> Vec<SceneCommand> {
+        if self.pending_command_ttl_ms == 0 || self.pending_commands.is_empty() {
+            return Vec::new();
+        }
+        let ttl = self.pending_command_ttl_ms;
+        let mut expired = Vec::new();
+        let mut kept = Vec::with_capacity(self.pending_commands.len());
+        for cmd in self.pending_commands.drain(..) {
+            let enqueued_ms = self
+                .pending_command_times
+                .get(&cmd.id)
+                .copied()
+                .or_else(|| {
+                    chrono::DateTime::parse_from_rfc3339(&cmd.time)
+                        .ok()
+                        .map(|dt| dt.timestamp_millis().max(0) as u64)
+                });
+            if let Some(ts) = enqueued_ms {
+                if now_ms.saturating_sub(ts) >= ttl {
+                    self.pending_command_times.remove(&cmd.id);
+                    expired.push(cmd);
+                    continue;
+                }
+                self.pending_command_times.entry(cmd.id.clone()).or_insert(ts);
+            }
+            kept.push(cmd);
+        }
+        self.pending_commands = kept;
+        expired
+    }
+
+    /// 清理过期指令并把状态同步到 SQLite（`expired`）以及语音队列，保留完整状态/回执。
+    pub fn prune_expired_commands_with_store(
+        &mut self,
+        scene_run_id: &str,
+        store: &Store,
+        now_ms: u64,
+    ) -> usize {
+        let expired = self.prune_expired_commands(now_ms);
+        let count = expired.len();
+        for cmd in expired {
+            if let Err(e) = store.set_command_status(scene_run_id, &cmd.id, "expired") {
+                tracing::warn!("指令 {} 过期状态落库失败：{e}", cmd.id);
+            }
+            if let Some(ref reply_id) = cmd.reply_id {
+                self.speech.cancel(reply_id);
+            }
+        }
+        if count > 0 {
+            tracing::info!("实例 {scene_run_id} 清理过期未确认指令 {count} 条（已标为 expired）");
+        }
+        count
+    }
+
+    /// 在先清理过期指令后，判断待确认队列是否已达上限。
+    pub fn pending_commands_full(&mut self, now_ms: u64) -> bool {
+        if self.pending_command_capacity == 0 {
+            return false;
+        }
+        let _ = self.prune_expired_commands(now_ms);
+        self.pending_commands.len() >= self.pending_command_capacity
+    }
+
+    /// 尝试入队一条指令：先清理过期指令；若仍达上限则拒绝并返回原指令（绝不丢弃仍有效的旧指令）。
+    pub fn try_append_command(&mut self, cmd: SceneCommand) -> Result<(), SceneCommand> {
+        let now_ms = crate::timeline::now_ms();
+        let _ = self.prune_expired_commands(now_ms);
+        if self.pending_command_capacity > 0
+            && self.pending_commands.len() >= self.pending_command_capacity
+        {
+            return Err(cmd);
+        }
+        self.pending_command_times.insert(cmd.id.clone(), now_ms);
+        self.pending_commands.push(cmd);
+        self.command_notify.notify_waiters();
+        Ok(())
+    }
+
     pub fn push_command(
         &mut self,
         id: String,
@@ -298,6 +395,19 @@ impl SceneRuntime {
             time: crate::protocol::now_rfc3339(),
             body,
         };
+        let now_ms = crate::timeline::now_ms();
+        let _ = self.prune_expired_commands(now_ms);
+        if self.pending_command_capacity > 0
+            && self.pending_commands.len() >= self.pending_command_capacity
+        {
+            tracing::warn!(
+                "待确认指令队列已达上限 {}（当前 {} 条均未过期），保留现有有效指令并继续受理 {}",
+                self.pending_command_capacity,
+                self.pending_commands.len(),
+                cmd.id
+            );
+        }
+        self.pending_command_times.insert(cmd.id.clone(), now_ms);
         self.pending_commands.push(cmd.clone());
         // 叫醒正在长轮询等指令的 Unity。
         self.command_notify.notify_waiters();
@@ -306,12 +416,26 @@ impl SceneRuntime {
 
     /// 直接追加已经建好的指令（来自落库回填、发言泵等路径），并叫醒长轮询。
     pub fn append_command(&mut self, cmd: SceneCommand) {
+        let now_ms = crate::timeline::now_ms();
+        let _ = self.prune_expired_commands(now_ms);
+        if self.pending_command_capacity > 0
+            && self.pending_commands.len() >= self.pending_command_capacity
+        {
+            tracing::warn!(
+                "待确认指令队列已达上限 {}（当前 {} 条均未过期），保留现有有效指令并继续受理 {}",
+                self.pending_command_capacity,
+                self.pending_commands.len(),
+                cmd.id
+            );
+        }
+        self.pending_command_times.insert(cmd.id.clone(), now_ms);
         self.pending_commands.push(cmd);
         self.command_notify.notify_waiters();
     }
 
     /// 移除一条已到终态的指令，返回它（供调用方关联发言）。
     pub fn remove_command(&mut self, command_id: &str) -> Option<SceneCommand> {
+        self.pending_command_times.remove(command_id);
         let idx = self
             .pending_commands
             .iter()
@@ -355,6 +479,11 @@ impl SceneRuntime {
             }
         }
         crate::speech_pump::persist_changes(store, &outcome.changed_replies);
+        let now_ms = crate::timeline::now_ms();
+        self.prune_expired_commands_with_store(scene_run_id, store, now_ms);
+        for cmd in &outcome.commands {
+            self.pending_command_times.insert(cmd.id.clone(), now_ms);
+        }
 
         self.pending_commands
             .extend(outcome.commands.iter().cloned());
@@ -651,6 +780,7 @@ pub fn test_state_with(
         limits,
         store: Mutex::new(store),
         scenes: Mutex::new(HashMap::new()),
+        scene_create_times: Mutex::new(std::collections::VecDeque::new()),
         dialogues: Mutex::new(HashMap::new()),
         configured_roles: if adapter.is_some() {
             crate::models::ModelRole::all().to_vec()

@@ -1,3 +1,4 @@
+import { getTauriInvoke, isTauriDesktop } from './tauriGlobal';
 import pkg from '../../package.json';
 
 export const APP_VERSION: string = typeof pkg.version === 'string' ? pkg.version : '0.3.2';
@@ -269,14 +270,12 @@ export async function checkAppUpdate(force = false): Promise<AppUpdateInfo | nul
 }
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== 'undefined' && Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__);
+  return isTauriDesktop();
 }
 
 export async function downloadAndInstallUpdate(asset: ReleaseAssetInfo): Promise<void> {
-  const tauri = (window as unknown as {
-    __TAURI_INTERNALS__?: { invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
-  }).__TAURI_INTERNALS__;
-  if (!tauri?.invoke) {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
     throw new Error('当前非桌面端运行时，请直接打开 GitHub 页面下载');
   }
   if (!isOfficialAssetUrl(asset.downloadUrl)) throw new Error('安装包来源不是官方发布页');
@@ -286,12 +285,12 @@ export async function downloadAndInstallUpdate(asset: ReleaseAssetInfo): Promise
   if (!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) {
     throw new Error('缺少可信 SHA-256 校验值，请通过官方发布页手动下载');
   }
-  const localPath = await tauri.invoke<string>('download_update_installer', {
+  const localPath = await invoke<string>('download_update_installer', {
     url: downloadUrl,
     fileName: asset.name,
     expectedSha256,
   });
-  await tauri.invoke<void>('install_update_and_quit', {
+  await invoke<void>('install_update_and_quit', {
     installerPath: localPath,
   });
 }

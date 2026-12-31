@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useExitClose } from '../hooks/usePresence';
 import {
   ArrowLeft,
@@ -42,30 +42,38 @@ export function QuickStartModal({
   const [copiedStep, setCopiedStep] = useState<number | null>(null);
   const [showManualJson, setShowManualJson] = useState(false);
   const prevDoneRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const stepRef = useRef(step);
+  stepRef.current = step;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
   const { closing, requestClose } = useExitClose(onClose, 170);
 
-  async function refresh(markChecked = false) {
+  const refresh = useCallback(async (markChecked = false) => {
+    const seq = ++refreshSeqRef.current;
+    const activeStep = stepRef.current;
     setChecking(true);
     try {
       const res = await getQuickStartStatus();
+      if (seq !== refreshSeqRef.current) return;
       if (res) setStatus(res);
       if (markChecked) {
-        setCheckedSteps((prev) => ({ ...prev, [step]: true }));
+        setCheckedSteps((prev) => ({ ...prev, [activeStep]: true }));
         const nowDone =
-          step === 0
+          activeStep === 0
             ? Boolean(res?.modelReady && res?.onnxRuntimePath)
             : Boolean(res?.mcpBinExists && res?.hostConnected);
         if (nowDone) {
           setUnlockKey((k) => k + 1);
-          onNotify('检测通过');
+          onNotifyRef.current('检测通过');
         } else {
           setNudgeKey((k) => k + 1);
         }
       }
     } finally {
-      setChecking(false);
+      if (seq === refreshSeqRef.current) setChecking(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -77,8 +85,8 @@ export function QuickStartModal({
       prevDoneRef.current = false;
       void refresh(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+    return () => { refreshSeqRef.current += 1; };
+  }, [open, refresh]);
 
   useEffect(() => {
     if (!open) return;

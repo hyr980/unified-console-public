@@ -1,3 +1,4 @@
+import { getTauriInvoke, getTauriEventListen, isTauriDesktop } from '../utils/tauriGlobal';
 import { type FormEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -38,27 +39,9 @@ interface ProxyPrefs {
 interface ConfirmPolicy { enabled: boolean; }
 const EMPTY_CONFIRM_POLICY: ConfirmPolicy = { enabled: false };
 
-interface TauriInvoke {
-  <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
-}
-
 const GEMINI_URL = 'https://gemini.google.com';
 const PROXY_STORAGE_KEY = 'uc.browser.proxy.v1';
 const DEFAULT_PROXY_URL = 'http://127.0.0.1:7897';
-
-function isTauriDesktop(): boolean {
-  if (typeof window === 'undefined') return false;
-  return Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
-}
-
-function getBrowserInvoke(): TauriInvoke | null {
-  if (!isTauriDesktop()) return null;
-  const w = window as unknown as {
-    __TAURI_INTERNALS__?: { invoke?: TauriInvoke };
-    __TAURI__?: { core?: { invoke?: TauriInvoke } };
-  };
-  return w.__TAURI_INTERNALS__?.invoke ?? w.__TAURI__?.core?.invoke ?? null;
-}
 
 function normalizeUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -140,7 +123,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const [wakeModeBusy, setWakeModeBusy] = useState(false);
   useEffect(() => {
     if (!active) return;
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     let alive = true;
     void invoke<'email'|'bridge'>('gemini_wake_mode_get').then(v => {
@@ -149,7 +132,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     return () => { alive = false; };
   }, [active]);
   async function switchWakeMode() {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke || wakeModeBusy) return;
     setWakeModeBusy(true);
     try {
@@ -164,7 +147,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   const [confirmReady, setConfirmReady] = useState(false);
   useEffect(() => {
     if (!active || !desktopAvailable) return;
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     let alive = true;
     setConfirmBusy(true);
@@ -177,7 +160,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     return () => { alive = false; };
   }, [active, desktopAvailable, onNotify]);
   async function toggleConfirmPolicy() {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke || confirmBusy || !confirmReady) return;
     setConfirmBusy(true);
     try {
@@ -234,7 +217,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, []);
 
   const syncBounds = useCallback(async (force = false) => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke || !browserActive) return;
     const el = viewportRef.current;
     if (!el) return;
@@ -261,7 +244,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
 
   const setNativeVisible = useCallback(async (visible: boolean) => {
     if (!visible) lastBoundsSigRef.current = '';
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     try {
       await invoke('browser_set_visible', { visible });
@@ -271,7 +254,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, []);
 
   const loadHistory = useCallback(async () => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) {
       setHistoryItems([]);
       return;
@@ -288,7 +271,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, []);
 
   const clearHistory = useCallback(async () => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     try {
       await invoke('browser_history_clear');
@@ -300,7 +283,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, [onNotify]);
 
   const loadDownloads = useCallback(async () => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) {
       setDownloadItems([]);
       return;
@@ -314,7 +297,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, []);
 
   const clearDownloads = useCallback(async () => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     try {
       await invoke('browser_downloads_clear');
@@ -327,7 +310,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, [onNotify]);
 
   const openDownloadItem = useCallback(async (id: string, reveal: boolean) => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     try {
       await invoke('browser_open_download', { id, reveal });
@@ -337,7 +320,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, [onNotify]);
 
   const openDownloadsFolder = useCallback(async () => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) return;
     try {
       await invoke('browser_open_downloads_dir');
@@ -362,7 +345,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     setDownloadsOpen(false);
     setProxyOpen(false);
 
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke) {
       setNavState((prev) => ({ ...prev, loading: false }));
       onNotify('当前为浏览器预览模式，请用系统浏览器打开');
@@ -389,7 +372,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
   }, [measureBounds, onNotify, proxyPrefs.enabled, proxyPrefs.url, setNativeVisible]);
 
   const handleNavAction = useCallback(async (action: 'back' | 'forward' | 'reload') => {
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke || !browserActive) return;
     // Exit edit mode before native back/forward/reload so authoritative WebView2 URL always reflects in address bar.
     addressInputRef.current?.blur();
@@ -409,7 +392,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     }
     const saved: ProxyPrefs = { enabled: next.enabled, url: cleanUrl };
 
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (!invoke || !browserActive) {
       setProxyPrefs(saved);
       setProxyDraftUrl(cleanUrl);
@@ -522,7 +505,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     let unlistenNav: (() => void) | null = null;
     let unlistenDownload: (() => void) | null = null;
 
-    const invoke = getBrowserInvoke();
+    const invoke = getTauriInvoke();
     if (invoke) {
       void invoke<BrowserStateDto>('browser_get_state')
         .then((dto) => {
@@ -540,17 +523,9 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         .catch(() => {});
     }
 
-    const tauriEvent = (window as unknown as {
-      __TAURI__?: {
-        event?: {
-          listen?: <T>(ev: string, cb: (event: { payload: T }) => void) => Promise<() => void>;
-        };
-      };
-    }).__TAURI__?.event;
-
-    if (tauriEvent?.listen) {
-      void tauriEvent
-        .listen<BrowserStateDto>('uc-browser-state', (ev) => {
+    const listen = getTauriEventListen();
+    if (listen) {
+      void listen<BrowserStateDto>('uc-browser-state', (ev) => {
           if (!activeSub || !ev?.payload) return;
           setNavState((prev) => reconcileBrowserState(prev, ev.payload));
         })
@@ -560,8 +535,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
         })
         .catch(() => {});
 
-      void tauriEvent
-        .listen<BrowserDownloadEntry>('uc-browser-download', (ev) => {
+      void listen<BrowserDownloadEntry>('uc-browser-download', (ev) => {
           if (!activeSub || !ev?.payload) return;
           const item = ev.payload;
           setDownloadItems((prev) => {
@@ -604,7 +578,7 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
           void setNativeVisible(true);
         }
       });
-      const invoke = getBrowserInvoke();
+      const invoke = getTauriInvoke();
       if (invoke) {
         void invoke<BrowserStateDto>('browser_get_state')
           .then((dto) => {
@@ -617,11 +591,9 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     window.addEventListener('focus', tryRestore);
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    const tauriEvent = (window as unknown as {
-      __TAURI__?: { event?: { listen?: (ev: string, cb: () => void) => Promise<() => void> } };
-    }).__TAURI__?.event;
-    if (tauriEvent?.listen) {
-      void tauriEvent.listen('uc-window-restored', tryRestore).then((fn) => {
+    const listen = getTauriEventListen();
+    if (listen) {
+      void listen('uc-window-restored', tryRestore).then((fn) => {
         if (disposed) { fn(); } else { unlisten = fn; }
       }).catch(() => {});
     }

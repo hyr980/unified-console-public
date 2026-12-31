@@ -7,6 +7,7 @@
 | 组件 | 已锁定版本 | 在 UC 中的用途 | 上游许可 |
 | --- | --- | --- | --- |
 | [Tauri](https://v2.tauri.app/) / [tauri-build](https://github.com/tauri-apps/tauri) | 2.13.0 / 2.8.0 | Windows 桌面外壳、原生 IPC 桥接、内嵌多视口浏览器（启用 `unstable` 特性，复用系统 WebView2）及构建 | Apache-2.0 OR MIT |
+| [@tauri-apps/api](https://github.com/tauri-apps/tauri) | 2.13.0 | 桌面端官方 IPC 与事件 API；替代全局注入接口 | [MIT](third-party-licenses/tauri-apps-api-2.13.0-MIT.txt) OR [Apache-2.0](third-party-licenses/tauri-apps-api-2.13.0-Apache-2.0.txt) |
 | [React / React DOM](https://react.dev/) | 19.3.1 | 桌面端界面渲染 | MIT |
 | [Lucide](https://lucide.dev/)（`lucide-react`） | 0.511.0 | 桌面端图标 | npm 包声明 ISC；图标来源见[上游许可](https://lucide.dev/license) |
 | [Three.js](https://threejs.org/)（`three` / `@types/three`） | 0.187.0 / 0.187.0 | 桌面端「向量图谱」3D WebGL 视图的按需渲染与交互 | [MIT](third-party-licenses/three-0.187.0.txt) |
