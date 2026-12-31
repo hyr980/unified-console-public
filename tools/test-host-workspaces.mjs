@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // Resetregression for the three host workspace collectors (GPT review M8/M9/S2).
 // Pure synthetic temp dirs + in-memory SQLite; touches no real host data.
 // Run: node tools/test-host-workspaces.mjs
@@ -75,7 +76,7 @@ try {
     db.prepare('INSERT INTO projects (id, name, position, updated_at_ms) VALUES (?,?,?,?)').run('p1', 'Zero Session', 0, 1000);
     db.prepare('INSERT INTO project_roots (project_id, path, position) VALUES (?,?,?)').run('p1', zeroPath, 0);
     db.close();
-    const mod = await import(`file://${path.join(repo, 'host', 'codex', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
+    const mod = await import(`file://${path.join(repo, 'host', 'legacy-node-codex', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
     const groups = mod.collectCodexWorkspaces(codexHome);
     assert.equal(groups.length, 1, `zero-session project must survive: ${JSON.stringify(groups)}`);
     assert.equal(groups[0].name, 'Zero Session');
@@ -99,7 +100,7 @@ try {
     db.prepare('INSERT INTO project_roots (project_id, path, position) VALUES (?,?,?)').run('p1', p, 0);
     db.prepare('INSERT INTO threads (id, name, cwd, project_id, updated_at_ms, created_at_ms) VALUES (?,?,?,?,?,?)').run('t1', 'Session One', p, 'p1', 3000, 2500);
     db.close();
-    const mod = await import(`file://${path.join(repo, 'host', 'codex', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
+    const mod = await import(`file://${path.join(repo, 'host', 'legacy-node-codex', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
     const groups = mod.collectCodexWorkspaces(codexHome);
     assert.equal(groups.length, 1);
     assert.equal(groups[0].sessions.length, 1);
@@ -135,7 +136,7 @@ try {
     const prev = process.env.ANTIGRAVITY_SUMMARIES_DB;
     process.env.ANTIGRAVITY_SUMMARIES_DB = dbFile;
     try {
-      const mod = await import(`file://${path.join(repo, 'host', 'antigravity', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
+      const mod = await import(`file://${path.join(repo, 'host', 'legacy-node-antigravity', 'lib', 'workspaces.mjs').replace(/\\/g, '/')}?t=${Date.now()}`);
       const groups = mod.collectAntigravityWorkspaces();
       assert.ok(groups.length >= 2, `old-project must survive >300 newer sessions: ${groups.map((g) => g.path)}`);
       assert.ok(groups.some((g) => g.path.toLowerCase() === oldDir.toLowerCase()), `old project missing: ${groups.map((g) => g.path)}`);

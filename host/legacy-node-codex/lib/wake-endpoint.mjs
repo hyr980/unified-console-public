@@ -404,22 +404,24 @@ export async function startWakeServer(cfg) {
     }
   }
 
-  const server = http.createServer(async (req, res) => {
+  const startedAt = new Date().toISOString()
+  async function dispatch(req, body) {
+    const reply = (status, data) => ({ status, data })
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     const p = url.pathname
 
     if (req.method === 'GET' && p === '/console/workspaces') {
       try {
         const workspaces = collectCodexWorkspaces(cfg.codexHome)
-        return jsonRes(res, 200, { ok: true, agentId, updatedAt: Date.now(), workspaces })
+        return reply(200, { ok: true, agentId, updatedAt: Date.now(), workspaces })
       } catch (e) {
-        return jsonRes(res, 500, { ok: false, error: String(e?.message || e), workspaces: [] })
+        return reply(500, { ok: false, error: String(e?.message || e), workspaces: [] })
       }
     }
 
     if (req.method === 'GET' && p === '/console/status') {
       const cliAvailable = Boolean(cfg.codexExe && existsSync(cfg.codexExe))
-      return jsonRes(res, 200, {
+      return reply(200, {
         ok: true,
         service: 'codex-console-host',
         startedAt,
@@ -442,18 +444,22 @@ export async function startWakeServer(cfg) {
 
     if (req.method === 'GET' && (p === '/console/wake/receipt' || p === '/dsh-office/wake/receipt')) {
       const result = queryOfficeV2Receipt(cfg, url.searchParams.get('deliveryId'), req.headers)
-      return jsonRes(res, result.httpStatus, result.body)
+      return reply(result.httpStatus, result.body)
     }
 
-    if (req.method !== 'POST') return jsonRes(res, 405, { ok: false, error: '只收 POST' })
+    if (req.method !== 'POST') return reply(405, { ok: false, error: '只收 POST' })
 
-    let body = {}
-    try { body = await readBody(req) } catch (e) { return jsonRes(res, 400, { ok: false, error: String(e.message || e) }) }
+    if (p === '/console/dot/wake' && cfg.dotWake) {
+      try {
+        const status = await cfg.dotWake(body, req.headers.authorization)
+        return reply(status === 'rejected' ? 403 : 200, { status })
+      } catch { return reply(200, { status: 'offline' }) }
+    }
 
     if (purposeOf(body) === 'office' && body && Object.hasOwn(body, 'roomId') &&
         (p === '/console/wake' || p === '/dsh-office/wake')) {
       const result = await handleOfficeV2Wake(cfg, body, req.headers)
-      return jsonRes(res, result.httpStatus, result.body)
+      return reply(result.httpStatus, result.body)
     }
 
     const who = String(body.agentId || body.memberId || '')
@@ -465,34 +471,42 @@ export async function startWakeServer(cfg) {
       const secret = Buffer.from(expected)
       const { timingSafeEqual } = await import('node:crypto')
       if (who !== agentId || !secret.length || supplied.length !== secret.length || !timingSafeEqual(supplied, secret)) {
-        return jsonRes(res, 403, { ok: false, code: 'invalid-media-sender' })
+        return reply(403, { ok: false, code: 'invalid-media-sender' })
       }
     }
     if (who && who !== agentId) {
-      return jsonRes(res, 200, { ok: false, code: 'agent-mismatch', error: `推来的 agent 与本进程不符（${who} !== ${agentId}）` })
+      return reply(200, { ok: false, code: 'agent-mismatch', error: `推来的 agent 与本进程不符（${who} !== ${agentId}）` })
     }
 
     if (p === '/console/wake' || p === '/dsh-office/wake' || p === '/dsh-office/online') {
       const r = await handleWake(body)
-      return jsonRes(res, 200, r)
+      return reply(200, r)
     }
     if (p === '/dsh-office/challenge') {
       const { createHash } = await import('node:crypto')
       const answer = createHash('sha256').update(`${agentId}/${String(body.nonce || '')}`, 'utf8').digest('hex')
-      return jsonRes(res, 200, { ok: true, answer })
+      return reply(200, { ok: true, answer })
     }
     if (p === '/dsh-office/connect') {
       // 不维护常驻连接：如实说不支持，别假装成功（假装成功会让界面显示"已连接"而实际没有）
-      return jsonRes(res, 200, { ok: false, error: '本端点不维护常驻连接：连／断请走控制面' })
+      return reply(200, { ok: false, error: '本端点不维护常驻连接：连／断请走控制面' })
     }
     if (p === '/dsh-office/interrupt' || p === '/console/steer' || p === '/console/steer-direct') {
-      return jsonRes(res, 200, { ok: false, code: 'unsupported', error: 'Codex 宿主统一使用官方 codex queue CLI 排队唤醒，不支持代理插话' })
+      return reply(200, { ok: false, code: 'unsupported', error: 'Codex 宿主统一使用官方 codex queue CLI 排队唤醒，不支持代理插话' })
     }
-    return jsonRes(res, 404, { ok: false, error: `没有这个端点：${p}` })
+    return reply(404, { ok: false, error: `没有这个端点：${p}` })
+
+  }
+  if (cfg.dispatchOnly) return dispatch
+  const server = http.createServer(async (req, res) => {
+    try {
+      const body = req.method === 'POST' ? await readBody(req) : {}
+      const { status, data } = await dispatch(req, body)
+      jsonRes(res, status, data)
+    } catch (error) {
+      jsonRes(res, 400, { ok: false, error: String(error.message || error) })
+    }
   })
-
-  const startedAt = new Date().toISOString()
-
   return new Promise((resolve) => {
     const requested = Number(callbackPort) || 0
     const finish = (o) => resolve(o)

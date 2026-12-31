@@ -108,7 +108,7 @@ DSH 那边是个 Junction，指向安装目录里的 `host\plugin`。
 
 ## 前置条件
 
-- **Node.js 22.19 以上**。插件是 `.mjs` 脚本，靠宿主或系统里的 Node 跑。
+- **Node.js 22.19 以上**。安装器与 DSH 插件依赖 Node；Codex、Antigravity 日常宿主唯一运行时为 Rust v2，缺少新版二进制时停止安装。
   DSH、Codex、Antigravity 通常自带 Node；找不到时用系统装的。
   脚本会打印它实际用的是哪个 Node。
 - 宿主得**先启动过一次**，生成自己的配置目录，脚本才检测得到。

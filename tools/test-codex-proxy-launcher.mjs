@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
- * 2026-12-18（#1537）：Windows 可执行启动器 `host/codex/bin/uc-codex-proxy-launcher.exe` 的验证。
+ * 2026-12-18（#1537）：Windows 可执行启动器 `host/legacy-node-codex/bin/uc-codex-proxy-launcher.exe` 的验证。
  *
  * 为什么要有这个 exe：Codex 桌面用 `spawn(CODEX_CLI_PATH, args)` 直接创建进程——
  * Node/Python 的 spawn 不能执行 `.cmd`（EINVAL），所以必须有一个真正的 PE 可执行文件。
@@ -28,8 +29,8 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '..')
-const LAUNCHER = join(REPO, 'host', 'codex', 'bin', 'uc-codex-proxy-launcher.exe')
-const PROXY = join(REPO, 'host', 'codex', 'app-server-proxy.mjs')
+const LAUNCHER = join(REPO, 'host', 'legacy-node-codex', 'bin', 'uc-codex-proxy-launcher.exe')
+const PROXY = join(REPO, 'host', 'legacy-node-codex', 'app-server-proxy.mjs')
 const CODEX_EXE = process.env.UC_CODEX_REAL_EXE || 'C:/Users/1/AppData/Local/OpenAI/Codex/bin/b6ef3cf5d06b3608/codex.exe'
 const NODE_EXE = process.execPath
 
@@ -214,9 +215,9 @@ async function main() {
     const weirdProxyDir = join(weird, '代理 脚本')
     mkdirSync(weirdProxyDir, { recursive: true })
     for (const f of ['app-server-proxy.mjs']) {
-      copyFileSync(join(REPO, 'host', 'codex', f), join(weirdProxyDir, f))
+      copyFileSync(join(REPO, 'host', 'legacy-node-codex', f), join(weirdProxyDir, f))
     }
-    cpSync(join(REPO, 'host', 'codex', 'lib'), join(weirdProxyDir, 'lib'), { recursive: true })
+    cpSync(join(REPO, 'host', 'legacy-node-codex', 'lib'), join(weirdProxyDir, 'lib'), { recursive: true })
     const weirdStateDir = join(weird, '状态 目录')
     mkdirSync(weirdStateDir, { recursive: true })
 

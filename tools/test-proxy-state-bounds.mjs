@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * 2026-12-18 UC-M1 / UC-M2 的有界性与健壮性回归（模拟，不碰真桌面）。
  *
@@ -20,8 +21,8 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { startAppServerProxy, writeJsonAtomic } from '../host/codex/app-server-proxy.mjs'
-import { frameGardenObservation, rememberDeliveredModeBounded } from '../host/codex/lib/wake-endpoint.mjs'
+import { startAppServerProxy, writeJsonAtomic } from '../host/legacy-node-codex/app-server-proxy.mjs'
+import { frameGardenObservation, rememberDeliveredModeBounded } from '../host/legacy-node-codex/lib/wake-endpoint.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 void HERE

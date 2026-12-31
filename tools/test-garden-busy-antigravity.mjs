@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // 2026-12-17 花园忙时插话接入（Codex #1518 方案）：Antigravity 同轮 Hook 注入的隔离/模拟宿主验收。
 //
 // 覆盖：
@@ -29,8 +30,8 @@ function ok(name, cond, detail) {
   if (cond) { pass += 1; console.log('  PASS ' + name) } else { fail += 1; console.log('  FAIL ' + name + (detail ? ' :: ' + JSON.stringify(detail) : '')) }
 }
 
-const { loadConfig, statePaths } = await importRepo('host/antigravity/lib/config.mjs')
-const core = await importRepo('host/antigravity/lib/core.mjs')
+const { loadConfig, statePaths } = await importRepo('host/legacy-node-antigravity/lib/config.mjs')
+const core = await importRepo('host/legacy-node-antigravity/lib/core.mjs')
 
 /** 假控制面：/bindings 返回给定绑定表 */
 async function fakeControl(bindings) {
@@ -267,7 +268,7 @@ async function testIdleNudgeTurn() {
     itemTmp.nudgeEpoch = 0
     fs.writeFileSync(p2.wakeQueueFile, JSON.stringify(st), 'utf8')
     // 走真实 hook.mjs 子进程 PreInvocation（带 lastUserInput = nudge 文本）
-    const hookPath = path.join(REPO, 'host', 'antigravity', 'hooks', 'hook.mjs')
+    const hookPath = path.join(REPO, 'host', 'legacy-node-antigravity', 'hooks', 'hook.mjs')
     const env = { ...process.env, CONSOLE_AGENT_ID: 'antigravity', CONSOLE_PORT: String(cp.port), CONSOLE_ANTIGRAVITY_DATA: dir2, CONSOLE_INTERNAL_TOKEN: 'tok-idle2' }
     // 注意 config.mjs 的 pluginDataDir 读 env.CONSOLE_ANTIGRAVITY_DATA，但 loadConfig 还会 readFile config.json 覆盖 consolePort；用 env.CONSOLE_PORT 优先（env 优先）
     // ⚠️ 必须异步 spawn：假控制面跑在本进程里，spawnSync 会堵死事件循环 ⇒ 钩子 fetch /bindings 超时

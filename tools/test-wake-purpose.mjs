@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * 块 1 实测：三宿主插件 `/console/wake` 与 `/console/switch-session` 的 `purpose` 透传。
  *
@@ -119,9 +120,9 @@ function postJson(port, pathname, body, token) {
 // 一、Antigravity 宿主
 // ═══════════════════════════════════════════════════════════════
 async function testAntigravity() {
-  console.log('\n[1] Antigravity 宿主（host/antigravity/lib/core.mjs）')
-  const { createCallbackHandler } = await importRepo('host/antigravity/lib/core.mjs')
-  const { loadConfig } = await importRepo('host/antigravity/lib/config.mjs')
+  console.log('\n[1] Antigravity 宿主（host/legacy-node-antigravity/lib/core.mjs）')
+  const { createCallbackHandler } = await importRepo('host/legacy-node-antigravity/lib/core.mjs')
+  const { loadConfig } = await importRepo('host/legacy-node-antigravity/lib/config.mjs')
 
   const bindings = [
     { agentId: 'antigravity', purpose: 'office', sessionId: 'ag-office-sess', host: '', workspace: 'D:/dev', version: 3, boundAt: '2026-12-13T00:00:00Z', firstBoundAt: '2026-12-01T00:00:00Z' },
@@ -157,7 +158,7 @@ async function testAntigravity() {
     agentId: 'antigravity', eventId: 'ev-garden-1', purpose: 'garden', text: gardenText,
   }, AG_TOKEN)
   // 寻址队列落在临时 stateDir 里，直接读它验证"入的是 garden 的那条会话"
-  const { statePaths } = await importRepo('host/antigravity/lib/config.mjs')
+  const { statePaths } = await importRepo('host/legacy-node-antigravity/lib/config.mjs')
   const qPath = statePaths(cfgNoNudge).wakeQueueFile
   const queue = fs.existsSync(qPath) ? JSON.parse(fs.readFileSync(qPath, 'utf8')) : { items: [] }
   const item = (queue.items || []).find((x) => x.eventId === 'ev-garden-1')
@@ -205,7 +206,7 @@ async function testAntigravity() {
     { id: `${sameId}-g`, eventId: sameId, kind: 'wake', purpose: 'garden', sessionId: 'ag-garden-sess', bindingVersion: 5, stage: 'queued', attempts: 0, receivedAt: new Date().toISOString() },
   )
   fs.writeFileSync(qPath, JSON.stringify(qNow, null, 2), 'utf8')
-  const { claimQueuedWakesForSession } = await importRepo('host/antigravity/lib/core.mjs')
+  const { claimQueuedWakesForSession } = await importRepo('host/legacy-node-antigravity/lib/core.mjs')
   // 以 garden 会话去 claim：binding 是 garden(v5)，那条 office 条目(v3) 因版本不符会被作废
   await claimQueuedWakesForSession(cfgNoNudge, 'ag-garden-sess', { hookEvent: 'PreInvocation' }).catch(() => [])
   const after = fs.existsSync(qPath) ? JSON.parse(fs.readFileSync(qPath, 'utf8')) : { items: [] }
@@ -252,9 +253,9 @@ async function testAntigravity() {
 // 二、Codex 宿主
 // ═══════════════════════════════════════════════════════════════
 async function testCodex() {
-  console.log('\n[2] Codex 宿主（host/codex/lib/wake-endpoint.mjs）— 新路由：先问 app-server 转发器')
-  const { startWakeServer } = await importRepo('host/codex/lib/wake-endpoint.mjs')
-  const { startAppServerProxy } = await importRepo('host/codex/app-server-proxy.mjs')
+  console.log('\n[2] Codex 宿主（host/legacy-node-codex/lib/wake-endpoint.mjs）— 新路由：先问 app-server 转发器')
+  const { startWakeServer } = await importRepo('host/legacy-node-codex/lib/wake-endpoint.mjs')
+  const { startAppServerProxy } = await importRepo('host/legacy-node-codex/app-server-proxy.mjs')
   const { spawn } = await import('node:child_process')
   const { DatabaseSync } = await import('node:sqlite')
 
@@ -570,8 +571,8 @@ async function testDshStatic() {
 // 四、旧提醒退役后的独立宿主能力
 async function testHostMaintenanceRetired() {
   const dsh = fs.readFileSync(path.join(REPO, 'host/plugin/lib/index.js'), 'utf8')
-  const agy = fs.readFileSync(path.join(REPO, 'host/antigravity/hooks/hook.mjs'), 'utf8')
-  const agyCore = await importRepo('host/antigravity/lib/core.mjs')
+  const agy = fs.readFileSync(path.join(REPO, 'host/legacy-node-antigravity/hooks/hook.mjs'), 'utf8')
+  const agyCore = await importRepo('host/legacy-node-antigravity/lib/core.mjs')
   const util = await importRepo('host/plugin/lib/session-utils.mjs')
   ok('旧维护 0 不再影响工作区快照', util.workspaceSnapshotInterval({maintenancePollMs:0}) === 60000)
   ok('旧正数配置兼容快照周期', util.workspaceSnapshotInterval({maintenancePollMs:45000}) === 45000)

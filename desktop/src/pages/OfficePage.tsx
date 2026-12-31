@@ -29,7 +29,6 @@ import {
   ImagePlus,
   Link2,
   Loader2,
-  Mail,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
@@ -38,7 +37,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Settings,
   Unlink,
   Users,
   X,
@@ -115,7 +113,6 @@ interface OfficePageProps {
   bootHydrateEpoch?: number;
   onFirstScreenReady?: (epoch: number) => void;
   navCollapsed?: boolean;
-  dotWakeEnabled: boolean;
   bossName: string;
   bossAvatarUrl?: string;
   bossAvatarFallbackUrl?: string;
@@ -150,7 +147,6 @@ interface OfficePageProps {
   onUpdateMemberNick: (memberId: OfficeMember['id'] | 'boss', nick: string) => void;
   onTaskAction: (taskId: string, action: 'reassign' | 'over', targetMemberId?: string) => void;
   onJumpMemberPermanent: (memberId: OfficeMember['id']) => void;
-  onOpenDotWakeSettings: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -522,7 +518,6 @@ export function OfficePage({
   bootHydrateEpoch = 0,
   onFirstScreenReady,
   navCollapsed = false,
-  dotWakeEnabled,
   bossName,
   bossAvatarUrl,
   bossAvatarFallbackUrl,
@@ -544,7 +539,6 @@ export function OfficePage({
   onUpdateMemberNick,
   onTaskAction: _onTaskAction,
   onJumpMemberPermanent,
-  onOpenDotWakeSettings,
   onNotify,
 }: OfficePageProps) {
   // Suppress unused-prop warnings while keeping full App.tsx prop compatibility
@@ -2578,6 +2572,7 @@ export function OfficePage({
                                 )}
                                 <div className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
                                   {slot.agentId} · {slot.kind === 'local' ? '本地' : '远程'}
+                                  {slot.legacyMember?.wakeMethods?.includes('codex-dot') && ' · Dot 直连'}
                                 </div>
                               </div>
 
@@ -2703,25 +2698,6 @@ export function OfficePage({
                                   </div>
                                 )}
                               </>
-                            )}
-
-                            {/* Restored v1 Dot Email Wake Row (contextual, only on Dot) */}
-                            {slot.agentId === 'dot' && (
-                              <div className="office-dot-wake-row">
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--text-secondary)' }}>
-                                  <Mail size={12} />
-                                  <span>邮件唤醒 · {dotWakeEnabled ? '已开启' : '未启用'}</span>
-                                </span>
-                                <button
-                                  type="button"
-                                  className="icon-btn"
-                                  style={{ width: 22, height: 22 }}
-                                  title="远程成员邮件唤醒"
-                                  onClick={onOpenDotWakeSettings}
-                                >
-                                  <Settings size={12} />
-                                </button>
-                              </div>
                             )}
 
                             {!slot.roomMember && (

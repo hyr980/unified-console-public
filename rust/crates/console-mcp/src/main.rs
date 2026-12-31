@@ -1,3 +1,5 @@
+mod agy_host;
+mod codex_host;
 use console_mcp::lifecycle::{
     ensure_supervisor_running, host_lease_id, release_host_lease, send_lease_acquire,
 };
@@ -92,6 +94,65 @@ fn parse_cli_options() -> CliOptions {
 
 #[tokio::main]
 async fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--probe-codex-host") => {
+            println!("uc-codex-host-v2");
+            return;
+        }
+        Some("--probe-antigravity-host") => {
+            println!("uc-antigravity-host-v2");
+            return;
+        }
+        Some("--antigravity-hook") => {
+            agy_host::hooks::run_hook().await;
+            return;
+        }
+        Some("--codex-opening-hook") => {
+            codex_host::hooks::run_opening_hook().await;
+            return;
+        }
+        Some("--codex-emotion-hook") => {
+            codex_host::hooks::run_emotion_hook().await;
+            return;
+        }
+        Some("--codex-handover-hook") => {
+            codex_host::hooks::run_handover_hook();
+            return;
+        }
+        Some("--codex-garden-busy-hook") => {
+            codex_host::hooks::run_garden_busy_hook();
+            return;
+        }
+        Some("--codex-switch-after-stop") => {
+            let session = std::env::args().nth(2).unwrap_or_default();
+            let turn = std::env::args().nth(3).unwrap_or_default();
+            let purpose = std::env::args().nth(4).unwrap_or_default();
+            codex_host::hooks::run_switch_after_stop(session, turn, purpose).await;
+            return;
+        }
+        Some("--codex-dot") => {
+            let action = std::env::args().nth(2).unwrap_or_default();
+            let existing = std::env::args().nth(3);
+            let cfg = codex_host::config::CodexConfig::load();
+            let res = match action.as_str() {
+                "enroll" => codex_host::dot::enroll_dot(&cfg, existing.as_deref())
+                    .await
+                    .map(|id| format!("Personal Dot registered in lobby: {id}")),
+                "disable" => codex_host::dot::disable_dot(&cfg, existing.as_deref().unwrap_or(""))
+                    .map(|()| format!("Direct Dot delivery disabled: {}", existing.unwrap_or_default())),
+                _ => Err("Usage: console-mcp --codex-dot enroll [existing-remote-member-id] | disable <member-id>".to_string()),
+            };
+            match res {
+                Ok(msg) => println!("{msg}"),
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
     if std::env::args().any(|a| a == "--probe-module") {
         let raw: String;
         const MAX_PROBE_STDIN_BYTES: u64 = 256 * 1024;
@@ -206,6 +267,12 @@ async fn main() {
             std::process::exit(1);
         }
         return;
+    }
+    if std::env::args().any(|arg| arg == "--codex-host") {
+        tokio::spawn(codex_host::run(server.agent_id.clone(), server.layout.data_root.clone()));
+    }
+    if std::env::args().any(|arg| arg == "--antigravity-host") {
+        tokio::spawn(agy_host::run());
     }
     let lease_id = host_lease_id(&server.agent_id);
     let bg_client = server.client.clone();

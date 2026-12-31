@@ -217,7 +217,6 @@ export function App() {
   const [windowVisible, setWindowVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : !document.hidden,
   );
-  const [settingsFocus, setSettingsFocus] = useState<'dotWake' | null>(null);
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
   const [usageByAgent, setUsageByAgent] = useState<AgentUsageSummary[]>([]);
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'err' } | null>(null);
@@ -1256,7 +1255,6 @@ export function App() {
           bootHydrateEpoch={bootHydrateEpoch}
           onFirstScreenReady={handleOfficeFirstScreenReady}
           navCollapsed={navCollapsed}
-          dotWakeEnabled={settings.dotWake.enabled}
           bossName={settings.address || '用户'}
           bossAvatarUrl={
             ghStatus?.loggedIn && ghStatus.login
@@ -1284,10 +1282,6 @@ export function App() {
           onJumpMemberPermanent={(memberId) => {
             setMemoryJumpMember(memberId);
             setActivePage('memory');
-          }}
-          onOpenDotWakeSettings={() => {
-            setSettingsFocus('dotWake');
-            setActivePage('settings');
           }}
           onNotify={notify}
         />
@@ -1419,8 +1413,6 @@ export function App() {
           settings={settings}
           liveInstanceId={liveInstanceInfo.instanceId}
           liveDataRoot={liveInstanceInfo.dataRoot}
-          focusSection={settingsFocus}
-          onClearFocus={() => setSettingsFocus(null)}
           onSaveSettings={handleSaveSettings}
           onThemeChange={handleThemeChange}
           animationsEnabled={animationsEnabled}

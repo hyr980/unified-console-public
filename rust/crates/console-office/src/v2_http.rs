@@ -351,7 +351,7 @@ impl RuntimeKindResolver for ControlStoreKindResolver {
         Some(crate::v2_router::classify_member_kind(
             has_hosts,
             false,
-            is_dot_target,
+            is_dot_target || crate::codex_dot::registered(&self.control_data_root, agent_id),
         ))
     }
 }

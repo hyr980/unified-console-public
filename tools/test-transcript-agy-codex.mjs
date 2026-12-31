@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // 对话记忆升级第二阶段 · AGY + Codex 采集器隔离测试（2026-12-23 fish）
 // 合成 SQLite（conversation_summaries / conversations_fts / conversation_parents；state_5 / threads）
 // + 合成 transcript_full.jsonl / rollout.jsonl + 本地 mock HTTP server。
@@ -11,8 +12,8 @@ import { DatabaseSync } from 'node:sqlite'
 import { pathToFileURL } from 'node:url'
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..')
-const agy = await import(pathToFileURL(path.join(ROOT, 'host/antigravity/lib/transcript-collector.mjs')).href)
-const codex = await import(pathToFileURL(path.join(ROOT, 'host/codex/lib/transcript-collector.mjs')).href)
+const agy = await import(pathToFileURL(path.join(ROOT, 'host/legacy-node-antigravity/lib/transcript-collector.mjs')).href)
+const codex = await import(pathToFileURL(path.join(ROOT, 'host/legacy-node-codex/lib/transcript-collector.mjs')).href)
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'uc-transcript-agy-codex-'))
 let passes = 0, failures = 0

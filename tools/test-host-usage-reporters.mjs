@@ -1,7 +1,8 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * Isolated regression tests for all three host offline usage & context reporters:
- *   1. Antigravity (`host/antigravity/lib/usage-reporter.mjs`): protobuf `gen_metadata` + `steps.metadata` Timestamp + cache
- *   2. Codex (`host/codex/lib/usage-reporter.mjs`): rollout `session_meta.id` cross-file dedupe + daily deltas + cache
+ *   1. Antigravity (`host/legacy-node-antigravity/lib/usage-reporter.mjs`): protobuf `gen_metadata` + `steps.metadata` Timestamp + cache
+ *   2. Codex (`host/legacy-node-codex/lib/usage-reporter.mjs`): rollout `session_meta.id` cross-file dedupe + daily deltas + cache
  *   3. DSH (`host/plugin/lib/usage-reporter.mjs`): RFC 8878 multi-frame zstd splitting + fork `inherited:true` `session/end-seed` cut + 4-field sum + cache
  *   4. Shared HTTP client (`shared/usage-client.mjs`): `/api/usage` & `/api/context` payload shape
  */
@@ -13,8 +14,8 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import zlib from 'node:zlib'
 
-import { collectAntigravityUsage, parseGenTotalTokens, parseStepMetadataTimeMs } from '../host/antigravity/lib/usage-reporter.mjs'
-import { collectCodexUsage } from '../host/codex/lib/usage-reporter.mjs'
+import { collectAntigravityUsage, parseGenTotalTokens, parseStepMetadataTimeMs } from '../host/legacy-node-antigravity/lib/usage-reporter.mjs'
+import { collectCodexUsage } from '../host/legacy-node-codex/lib/usage-reporter.mjs'
 import { collectDshUsage, parseDshSessionBuffer, splitZstdFrames } from '../host/plugin/lib/usage-reporter.mjs'
 import { postContextSnapshot, postUsageReport, toLocalIsoDate } from '../shared/usage-client.mjs'
 

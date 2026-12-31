@@ -1,7 +1,7 @@
 import { closeSync, mkdirSync, openSync, readSync, statSync } from 'node:fs'
 import { resolve, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { biliAutoReminderText, judgeThreshold } from '../../antigravity/lib/bili-auto-handover.mjs'
+import { biliAutoReminderText, judgeThreshold } from '../../legacy-node-antigravity/lib/bili-auto-handover.mjs'
 
 const opening = '[Unified Console 4.0 办公室] 有定向到你的消息，请立刻处理：'
 const wakeFields = /\beventId=(system:sys-im-[\w-]+) msgId=(sys-im-[\w-]+) seq=\d+ threadId=([\w-]+)$/

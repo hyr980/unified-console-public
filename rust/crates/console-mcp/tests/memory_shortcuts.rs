@@ -908,7 +908,8 @@ async fn four_paths_fixed_sample_response_bytes_are_reproducible() {
                     "roomId": &room_id,
                     "sessionId": "sess-charlie-bench",
                     "body": "固定样例：请查收验收回执",
-                    "mentions": []
+                    "mentions": [],
+                    "replyPolicy": "none"
                 }
             }),
         )

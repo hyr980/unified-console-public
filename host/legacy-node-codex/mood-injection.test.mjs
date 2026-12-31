@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { MOOD_CLEARED, renderMoodInjection, renderMoodText, stableMoodText } from '../../shared/emotion.mjs'
-import { fetchMoodTextForTurn, updateTurnSession } from '../antigravity/lib/core.mjs'
+import { fetchMoodTextForTurn, updateTurnSession } from '../legacy-node-antigravity/lib/core.mjs'
 
 const prefix = '\u5f53\u524d\u5fc3\u5883\u4f59\u6e29\uff1a'
 const ageMinutes = (n) => n + '\u5206\u949f\u524d'

@@ -9,8 +9,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { OPENING_FALLBACK } from '../../shared/opening.mjs'
 import { withSessionHint } from '../../shared/session-hint.mjs'
-import { fetchAndFreezeSnapshot } from '../antigravity/lib/core.mjs'
-import { loadConfig as loadAntigravityConfig } from '../antigravity/lib/config.mjs'
+import { fetchAndFreezeSnapshot } from '../legacy-node-antigravity/lib/core.mjs'
+import { loadConfig as loadAntigravityConfig } from '../legacy-node-antigravity/lib/config.mjs'
 
 const script = fileURLToPath(new URL('./opening-hook.mjs', import.meta.url))
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
- * 2026-12-18（#1534/#1535）：Codex app-server 透明 stdio 转发器（`host/codex/app-server-proxy.mjs`）
+ * 2026-12-18（#1534/#1535）：Codex app-server 透明 stdio 转发器（`host/legacy-node-codex/app-server-proxy.mjs`）
  * + 本机授权控制口的自动化验证（**模拟，不是真机**）。
  *
  * ## 测什么
@@ -32,7 +33,7 @@ import { join, dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { startAppServerProxy, PROXY_SERVICE } from '../host/codex/app-server-proxy.mjs'
+import { startAppServerProxy, PROXY_SERVICE } from '../host/legacy-node-codex/app-server-proxy.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '..')
@@ -108,7 +109,7 @@ writeFileSync(fakePath, FAKE_APP_SERVER_SRC, 'utf8')
 /** 真正从「外部客户端」角度起转发器子进程（走 CLI stdio 路径）。 */
 async function startRealStdio(mode = 'normal', sharedDir) {
   const dir = sharedDir || mkdtempSync(join(tmpBase, 'stdio-'))
-  const child = spawn(process.execPath, [join(REPO, 'host', 'codex', 'app-server-proxy.mjs'), '--real', process.execPath, '--state-dir', dir, '--', fakePath], {
+  const child = spawn(process.execPath, [join(REPO, 'host', 'legacy-node-codex', 'app-server-proxy.mjs'), '--real', process.execPath, '--state-dir', dir, '--', fakePath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: { ...process.env, FAKE_APP_SERVER_MODE: mode, NO_PROXY: '127.0.0.1,localhost', NO_PROXY_LIST: '' },
     windowsHide: true,
@@ -360,7 +361,7 @@ async function testMultipleOwners() {
     await first.exited
     for (let i = 0; i < 60 && owner() !== second.child.pid; i++) await sleep(100)
     ok('主实例异常退出后存活实例接管', owner() === second.child.pid)
-    const client = await import('../host/codex/lib/app-server-proxy-client.mjs')
+    const client = await import('../host/legacy-node-codex/lib/app-server-proxy-client.mjs')
     const st = await client.proxyStatus({ proxyRuntimeFile: first.runtimeFile })
     ok('接管后控制口可用', st.available && st.runtime.pid === second.child.pid)
     const helper = await startRealStdio('normal', first.dir)
@@ -376,7 +377,7 @@ async function testMultipleOwners() {
 
 async function testClientModule() {
   console.log('\n[3] 插件侧客户端模块 app-server-proxy-client.mjs')
-  const client = await import(new URL('../host/codex/lib/app-server-proxy-client.mjs', import.meta.url).href)
+  const client = await import(new URL('../host/legacy-node-codex/lib/app-server-proxy-client.mjs', import.meta.url).href)
   const h = await startRealStdio('normal')
   h.request('initialize', { clientInfo: { name: 'client-test', version: '1' } }); h.note('initialized')
   h.request('thread/start', {})

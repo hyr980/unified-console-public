@@ -1036,6 +1036,9 @@ impl OfficeBridge {
                             return None;
                         }
                         let mut methods = Vec::new();
+                        if crate::codex_dot::registered(&self.dl.control_data_root, &id) {
+                            methods.push("codex-dot");
+                        }
                         if !crate::wake::pick_host(&self.dl, &id).0.is_empty() {
                             methods.push("plugin");
                         }

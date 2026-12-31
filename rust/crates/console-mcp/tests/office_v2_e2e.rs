@@ -349,7 +349,8 @@ async fn office_v2_desktop_wake_to_mcp_exact_read_and_reply_e2e() {
                 "args": {
                     "roomId": room_id,
                     "sessionId": "sess-never-registered",
-                    "body": "should fail"
+                    "body": "should fail",
+                    "replyPolicy": "none"
                 }
             }),
         )

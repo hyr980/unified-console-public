@@ -398,6 +398,7 @@ pub trait RemoteWakeAdapter: Send + Sync {
 /// submission. The existing queue worker owns Gemini bridge and email fallback.
 #[derive(Clone)]
 pub struct LiveRemoteWakeAdapter {
+    root: std::path::PathBuf,
     dot_wake: crate::dot_wake::DotWakeQueue,
     store: Arc<OfficeV2Store>,
 }
@@ -405,10 +406,10 @@ pub struct LiveRemoteWakeAdapter {
 impl LiveRemoteWakeAdapter {
     pub fn new(
         dot_wake: crate::dot_wake::DotWakeQueue,
-        _bridge_root: std::path::PathBuf,
+        bridge_root: std::path::PathBuf,
         store: Arc<OfficeV2Store>,
     ) -> Self {
-        Self { dot_wake, store }
+        Self { dot_wake, store, root: bridge_root }
     }
 }
 
@@ -427,6 +428,19 @@ impl RemoteWakeAdapter for LiveRemoteWakeAdapter {
         };
         if msg.room_id != room_id || !msg.mentions.iter().any(|m|m==target_agent_id) {
             return RemoteDispatchOutcome::Failed("v2-wake-target-mismatch".into());
+        }
+        if crate::codex_dot::registered(&self.root, target_agent_id) {
+            // A previous fallback already has a durable queue receipt. Never attempt
+            // a second transport for the same delivery.
+            if let Some(receipt) = self.read_receipt(target_agent_id, msg_id, delivery_id) {
+                return receipt;
+            }
+            let direct = crate::codex_dot::dispatch(&self.root, target_agent_id, delivery_id, wake_text);
+            if !crate::codex_dot::mail_fallback_allowed(&direct) {
+                return direct;
+            }
+            // Fall through to the existing, independently configured wake queue.
+            // The original message and delivery IDs remain the deduplication keys.
         }
         let Some(seq)=crate::dot_wake::v2_wake_seq(msg.cursor) else {
             return RemoteDispatchOutcome::Failed("v2-wake-cursor-out-of-range".into());
@@ -463,6 +477,8 @@ impl RemoteWakeAdapter for LiveRemoteWakeAdapter {
     }
 
     fn read_receipt(&self,target:&str,msg_id:&str,delivery_id:&str)->Option<RemoteDispatchOutcome> {
+        // A registered direct target may have a legitimate fallback queue entry.
+        // Exact target/message/delivery identity is validated by v2_receipt.
         let item=self.dot_wake.v2_receipt(target,msg_id,delivery_id)?;
         Some(match item.status.as_str() {
             "pending"=>RemoteDispatchOutcome::Queued("remote-queue:pending".into()),
@@ -1329,6 +1345,74 @@ mod tests {
             .insert_message_with_deliveries(&msg_input, &intents)
             .unwrap();
         (room.id, msg.id, deliveries)
+    }
+
+    #[tokio::test]
+    async fn registered_dot_offline_and_rejected_fall_back_once_but_unknown_does_not() {
+        // No actual mail or external Dot requests: only loopback and temporary queue.
+        for (case, response, expect_queue) in [
+            ("offline", None, true),
+            ("unprocessable", Some("post-http-422;read-receipt-not-found"), true),
+            ("ambiguous", Some("post-transport-error;read-receipt-not-found"), false),
+            ("accepted", Some("post-confirmed"), false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().to_owned();
+            let office = root.join("office");
+            let dir = root.join("control/codex-dots");
+            std::fs::create_dir_all(&office).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("dot.json"), r#"{"host":"test"}"#).unwrap();
+            std::fs::write(office.join("dot-wake-config.json"),
+                r#"{"enabled":true,"targets":[{"id":"dot","to":"test@example.invalid"}]}"#).unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let mut server = None;
+            if let Some(detail) = response {
+                let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = socket.local_addr().unwrap().port();
+                let updated = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap().as_millis();
+                std::fs::write(dir.join("test.listener"), json!({
+                    "port":port,"key":"a".repeat(64),"updated":updated
+                }).to_string()).unwrap();
+                let hits = hits.clone();
+                let app = Router::new().route("/console/dot/wake", post(move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({"status":if detail=="post-confirmed" {"accepted"} else {"unknown"},"detail":detail}))
+                    }
+                }));
+                server = Some(tokio::spawn(async move { axum::serve(socket, app).await.unwrap(); }));
+            }
+            let store = Arc::new(OfficeV2Store::open_in_memory().unwrap());
+            let (room,msg,deliveries) = setup_room_with_message(&store, r"D:\wsallback", "sender",
+                &[("dot", MemberKind::Remote, "")], &[("dot", "", "remote")]);
+            let delivery = deliveries[0].delivery_id.clone();
+            let queue = crate::dot_wake::DotWakeQueue::new_with_root(office,root.clone());
+            let adapter = Arc::new(LiveRemoteWakeAdapter::new(queue,root,store));
+            let (out, receipt, again) = tokio::task::spawn_blocking(move || {
+                let out=adapter.dispatch_remote("dot",&room,&msg,&delivery,"event","fixture wake");
+                let receipt=adapter.read_receipt("dot",&msg,&delivery);
+                let again=if expect_queue {
+                    Some(adapter.dispatch_remote("dot",&room,&msg,&delivery,"event","fixture wake"))
+                } else { None };
+                (out,receipt,again)
+            }).await.unwrap();
+            if expect_queue {
+                assert!(matches!(out,RemoteDispatchOutcome::Queued(_)), "{case}: {out:?}");
+                assert!(matches!(receipt,Some(RemoteDispatchOutcome::Queued(_))), "{case}: {receipt:?}");
+                assert!(matches!(again,Some(RemoteDispatchOutcome::Queued(_))), "{case}: {again:?}");
+            } else if case=="accepted" {
+                assert!(matches!(out,RemoteDispatchOutcome::Accepted(_)));
+                assert!(receipt.is_none());
+            } else {
+                assert!(matches!(out,RemoteDispatchOutcome::Uncertain(_)));
+                assert!(receipt.is_none());
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), usize::from(response.is_some()), "{case}");
+            if let Some(server)=server { server.abort(); }
+        }
     }
 
     #[tokio::test]

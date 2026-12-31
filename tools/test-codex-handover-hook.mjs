@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // Hermetic regression: only fake input/config and temporary local files, no live workspaces or model calls.
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
@@ -5,11 +6,11 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { execFileSync } from 'node:child_process'
-import { handleHandoverHook } from '../host/codex/handover-hook.mjs'
-import { withHandoverState, handoverRound } from '../host/codex/lib/bili-auto.mjs'
+import { handleHandoverHook } from '../host/legacy-node-codex/handover-hook.mjs'
+import { withHandoverState, handoverRound } from '../host/legacy-node-codex/lib/bili-auto.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const host = join(root,'host','codex')
+const host = join(root,'host','legacy-node-codex')
 const dir = mkdtempSync(join(tmpdir(), 'uc-codex-handover-'))
 const cwd = join(dir, 'workspace')
 const stateDir = join(dir, 'state')
@@ -41,7 +42,9 @@ try {
     assert.deepEqual(hook(script,tool({tool_name:'unrelated_read'})),{})
     assert.deepEqual(hook(script,stop({turn_id:'fake-no-handover'})),{})
   }
-  assert.deepEqual(hook('emotion-hook.mjs',{...base,hook_event_name:'UserPromptSubmit',prompt:'test'}),{})
+  const emotionHint = hook('emotion-hook.mjs',{...base,hook_event_name:'UserPromptSubmit',prompt:'test'})
+  assert.equal(emotionHint.hookSpecificOutput?.hookEventName,'UserPromptSubmit')
+  assert.match(emotionHint.hookSpecificOutput?.additionalContext || '',/s1/)
   assert.equal(readFileSync(legacyDb,'utf8'),'old state must be ignored')
   assert.equal(existsSync(join(stateDir,'bili-handover.db')),true)
   assert.deepEqual(run(tool({tool_name:'mcp__unified_console_v4__memory_call'})),{})
@@ -67,48 +70,7 @@ try {
   run(tool())
   run(stop())
   assert.deepEqual(launches,[['s1','t1'],['s1','t1']])
-  // Verify installer migration, dry-run, repeat install, uninstall and unrelated mixed groups.
-  const home=join(dir,'install-home')
-  mkdirSync(home)
-  const configPath=join(home,'config.toml')
-  const hooksPath=join(home,'hooks.json')
-  const config='model = "fake"\n[mcp_servers.unified_console_v4]\ncommand = "node"\n'
-  const command = script=>'"'+process.execPath+'" "'+join(host,script)+'"'
-  const userHook={type:'command',command:command('wrapup-hook.mjs.backup')}
-  const otherHook={type:'command',command:'other-command'}
-  const old={type:'command',command:command('wrapup-hook.mjs'),statusMessage:'旧收尾'}
-  const emotion={type:'command',command:command('emotion-hook.mjs')}
-  const hooks={hooks:{Stop:[{matcher:'',hooks:[old,userHook]},{hooks:[emotion]}],
-      PostToolUse:[{hooks:[old,otherHook]},{hooks:[emotion]}],UserPromptSubmit:[{hooks:[emotion]}]}}
-  writeFileSync(configPath,config)
-  writeFileSync(hooksPath,JSON.stringify(hooks))
-  const original=readFileSync(hooksPath,'utf8')
-  const install=(...args)=>execFileSync(process.execPath,
-    [join(root,'scripts/bundle/install-host-plugin.mjs'),'--host=codex','--codex-home='+home,...args],
-    {env,encoding:'utf8'})
-  install('--dry-run')
-  assert.equal(readFileSync(hooksPath,'utf8'),original)
-  install()
-  const migrated=readFileSync(hooksPath,'utf8')
-  const parsed=JSON.parse(migrated).hooks
-  const flat = (x,event)=>x[event].flatMap(item=>item.hooks||[item])
-  for(const event of ['Stop','PostToolUse']){
-    assert.equal(flat(parsed,event).filter(h=>h.command===command('handover-hook.mjs')).length,1)
-    assert.equal(flat(parsed,event).filter(h=>h.command===command('wrapup-hook.mjs')).length,0)
-    assert.equal(flat(parsed,event).filter(h=>h.command===command('emotion-hook.mjs')).length,1)
-  }
-  assert.deepEqual(parsed.Stop[0],{matcher:'',hooks:[userHook]})
-  assert.ok(flat(parsed,'PostToolUse').some(h=>h.command===otherHook.command))
-  assert.equal(readFileSync(configPath,'utf8'),config)
-  install()
-  assert.equal(readFileSync(hooksPath,'utf8'),migrated)
-  install('--uninstall')
-  const after=JSON.parse(readFileSync(hooksPath,'utf8')).hooks
-  assert.deepEqual(after.Stop,[{matcher:'',hooks:[userHook]}])
-  assert.deepEqual(after.PostToolUse,[{hooks:[otherHook]}])
-  assert.deepEqual(after.UserPromptSubmit,[])
-  assert.doesNotMatch(readFileSync(configPath,'utf8'),/unified_console_v4/)
-  console.log('PASS legacy wrapup inert; handover and switch; installer migration, idempotency and uninstall')
+  console.log('PASS archived Node wrapup inert; handover and switch. V2 installer checks are in installed-host.test.mjs.')
 } finally {
   rmSync(dir,{recursive:true,force:true})
 }

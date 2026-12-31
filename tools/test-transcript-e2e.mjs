@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // 对话记忆升级第二阶段 · 真后端隔离 E2E（2026-12-23 fish）
 // 起隔离 console-memory.exe / console-mcp.exe（临时数据目录 + 随机端口），
 // 用三端合成源（DSH zstd / AGY transcript_full.jsonl + SQLite / Codex rollout.jsonl + SQLite）
@@ -188,8 +189,8 @@ try {
 
   // 三端 collector（共享同一 memoryUrl）
   const dshMod = await import(pathToFileURL(path.join(ROOT, 'host/plugin/lib/transcript-collector.mjs')).href)
-  const agyMod = await import(pathToFileURL(path.join(ROOT, 'host/antigravity/lib/transcript-collector.mjs')).href)
-  const cxMod = await import(pathToFileURL(path.join(ROOT, 'host/codex/lib/transcript-collector.mjs')).href)
+  const agyMod = await import(pathToFileURL(path.join(ROOT, 'host/legacy-node-antigravity/lib/transcript-collector.mjs')).href)
+  const cxMod = await import(pathToFileURL(path.join(ROOT, 'host/legacy-node-codex/lib/transcript-collector.mjs')).href)
   const dshC = dshMod.createTranscriptCollector({ agentId: 'fish', memoryUrl, sessionsRoot: dshRoot, stateFile: path.join(tmpRoot, 'state-dsh.json'), archiveDir: path.join(tmpRoot, 'dsh-archive'), workspaceStorageFile: path.join(tmpRoot, 'dsh-ws.json'), scanMs: 0, warn: () => {}, fetchImpl: fetch })
   const agyC = agyMod.createAgyTranscriptCollector({ agentId: 'antigravity', memoryUrl, summariesDbPath: agyDb, brainRoot: path.join(agyRoot, 'brain'), stateFile: path.join(tmpRoot, 'state-agy.json'), scanMs: 0, warn: () => {}, fetchImpl: fetch })
   const cxC = cxMod.createCodexTranscriptCollector({ agentId: 'codex', memoryUrl, codexHome, stateFile: path.join(tmpRoot, 'state-codex.json'), scanMs: 0, warn: () => {}, fetchImpl: fetch })

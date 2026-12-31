@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 // 2026-12-17（Codex #1521）：Codex PostToolUse 同轮 additionalContext 的隔离验证（模拟宿主，不是真机）。
 // 覆盖：忙时入队绑定 (sessionId, turnId)；只有同一 turn 的 PostToolUse 领得到；不同 turn 领不到；
 //       重复 PostToolUse 最多领一次；租约过期 → expired 不回 queue；换轮后旧条目过期不补发；
@@ -7,10 +8,10 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { enqueueGardenBusy, claimGardenBusyForPostToolUse, listGardenBusy, GARDEN_BUSY_TTL_MS } from '../host/codex/lib/garden-busy.mjs'
+import { enqueueGardenBusy, claimGardenBusyForPostToolUse, listGardenBusy, GARDEN_BUSY_TTL_MS } from '../host/legacy-node-codex/lib/garden-busy.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const HOOK = join(HERE, '..', 'host', 'codex', 'garden-busy-hook.mjs')
+const HOOK = join(HERE, '..', 'host', 'legacy-node-codex', 'garden-busy-hook.mjs')
 
 let pass = 0, fail = 0
 const ok = (name, cond, detail) => { if (cond) { pass++; console.log('  PASS ' + name) } else { fail++; console.log('  FAIL ' + name + (detail ? ' :: ' + JSON.stringify(detail) : '')) } }

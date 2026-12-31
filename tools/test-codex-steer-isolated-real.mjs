@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * 2026-12-18（#1534）：**隔离真机**验证 —— 真 codex.exe app-server（隔离 CODEX_HOME）经转发器。
  *
@@ -30,7 +31,7 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '..')
 const CODEX_EXE = process.env.UC_CODEX_REAL_EXE || 'C:/Users/1/AppData/Local/OpenAI/Codex/bin/b6ef3cf5d06b3608/codex.exe'
-const PROXY = join(REPO, 'host', 'codex', 'app-server-proxy.mjs')
+const PROXY = join(REPO, 'host', 'legacy-node-codex', 'app-server-proxy.mjs')
 
 let pass = 0, fail = 0
 const failures = []

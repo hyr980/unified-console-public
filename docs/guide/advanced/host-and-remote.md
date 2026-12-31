@@ -18,9 +18,11 @@
 
 | 宿主 | 默认 `agentId` | 适配器目录 | 会话发现 & 唤醒方式 |
 | --- | --- | --- | --- |
-| **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../../../host/plugin/README.md) | 需在 DSH 中加载插件包；插件提供 `http://<host>/console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
-| **Antigravity** | `antigravity` | [`host/antigravity/`](../../../host/antigravity/README.md) | 通过 `mcp-entry.mjs` 本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）配合 `nudge.mjs`（`agentapi send-message`）唤醒，不走 `wakeQueueDb`。 |
-| **Codex** | `codex` | [`host/codex/`](../../../host/codex/README.md) | `mcp-entry.mjs` 自动在 `127.0.0.1:19393` 起共享回调并向控制面登记 `host`，`/console/wake` 直接调用官方 `codex queue --thread <sessionId> --message <wakeText>` CLI 排队，由 Codex 桌面端自动消费并在前端实时同步，并通过只读 `GET /console/wake/receipt` 核对 `thread_history_1.sqlite` 确认落地（无需 `CODEX_CLI_PATH` 代理，也不再直写 `queue_1.sqlite`）。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
+| **DeepSeek Harness (DSH)** | 由宿主名推导；显式配置时以自己的成员 ID 为准 | [`host/plugin/`](../../../host/plugin/README.md) | 内置插件模式：安装器在 `<DSH_HOME>/profiles/<profile>/node_modules/@dsh/console-host` 建 Junction 指向 `host/plugin/`（不覆盖真实目录）；插件提供 `GET /console/workspaces` 并通过 `hosts` 接收 HTTP 唤醒回调 |
+| **Antigravity** | `antigravity` | [`host/antigravity/`](../../../host/antigravity/README.md) | 支持纯 Rust L3 运行时（`console-mcp --probe-antigravity-host` → `uc-antigravity-host-v2`，入口 `args: ["--antigravity-host"]` 与 `--antigravity-hook` / `run-hook.cmd`）：本地 HTTP 回调（默认 `127.0.0.1:19392` `POST /console/wake`）、双会话监听复用/接管、`wake-queue.json` 持久化状态机与 `agentapi send-message` 空闲唤醒，只读 `GET /console/wake/receipt`；缺少 v2 时安装终止，不回退 Node |
+| **Codex** | `codex` | [`host/codex/`](../../../host/codex/README.md) | 支持纯 Rust L3 运行时（`console-mcp --probe-codex-host` → `uc-codex-host-v2`，入口 `args: ["--codex-host"]` 与 `--codex-handover-hook` / `--codex-emotion-hook` 等，无 `UC_CODEX_NODE`/`UC_CODEX_JOB` 依赖）：自动在 `127.0.0.1:19393` 起共享回调并支持双会话监听复用/接管，`/console/wake` 调用官方 `codex queue --thread <sessionId> --message <wakeText>` CLI 排队，只读 `GET /console/wake/receipt` 核对 `thread_history_1.sqlite`。旧版 Node/v1 已归档，不再回退。若自定义 `CODEX_HOME`，需在 `[mcp_servers.unified_console_v4.env]` 显式传入 |
+
+> **安装期 vs 运行期依赖**：`scripts/bundle/install-host-plugin.mjs` 与 `host/antigravity/install.mjs` 为 Node.js 安装脚本（仅安装/升级/卸载需要 Node）。配置完成后，Codex `uc-codex-host-v2` 与 Antigravity `uc-antigravity-host-v2` 运行时均为纯 Rust `console-mcp.exe`，无需 Node.js。
 
 3. 在测试宿主打开目标会话。到目标房间的成员卡点「绑定」选择会话，或按[Agent 开工手册](../../Agent开工手册.md#41-会话登记与绑定边界)用本地 MCP 登记并绑定本人槽位。会话列表为空时，核对插件是否加载、宿主目录和成员 ID 是否一致。绑定后查 `list_members`，再用隔离身份发一条定向消息，分别验证宿主收到提醒与会话读到原文。
 4. 先测主动读消息，再按各自宿主 README 在隔离实例用一条定向消息验收：排队、目标会话启动、读到正文是三个结果。
@@ -31,7 +33,7 @@
 
 ## 远程成员怎么接（Dot、Gemini）
 
-远程成员通过[授权网关](web-gemini-and-tunnel.md)使用部署者分配的成员身份。先确认该身份已加入目标房间，并用 `list_messages` 验证主动回读。远程发送省略 `sessionId`。需要自动提醒时再配置邮件或 Gemini 桥接。
+远程成员通过[授权网关](web-gemini-and-tunnel.md)使用部署者分配的成员身份。先确认该身份已加入目标房间，并用 `list_messages` 验证主动回读。远程发送省略 `sessionId`。需要自动提醒时再配置邮件或 Gemini 桥接；个人 Dot 也可在本机 Codex 登录环境下用 `console-mcp --codex-dot enroll [existing-remote-member-id]` / `disable <member-id>` 原子认领或停用直连（实验性接入，真实直连先于兜底的验收尚未完成。已确认监听离线，或上游明确返回 HTTP 422 且只读回执未找到时，才可按既有邮件配置兜底；模糊超时、身份/认证异常或已接受不重投。验收应区分直连到达、邮件唤醒及实际读取，不因同一消息两路晚到重复回复）。远程 MCP 网关的调用身份由 Bearer / OAuth 2.1 令牌范围决定（`mcp:standard` 与 `mcp:maint` 隔离）。
 
 [打开远程成员邮件唤醒配置 →](remote-member-wake.md)
 

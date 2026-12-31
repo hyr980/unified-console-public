@@ -40,8 +40,6 @@ interface SettingsPageProps {
   settings: AppSettings;
   liveInstanceId?: string;
   liveDataRoot?: string;
-  focusSection?: 'dotWake' | null;
-  onClearFocus?: () => void;
   onSaveSettings: (next: AppSettings) => void | Promise<string[]>;
   onThemeChange?: (nextTheme: AppSettings['theme']) => void;
   animationsEnabled?: boolean;
@@ -57,8 +55,6 @@ export function SettingsPage({
   settings,
   liveInstanceId,
   liveDataRoot,
-  focusSection,
-  onClearFocus,
   onSaveSettings,
   onThemeChange,
   animationsEnabled: externalAnimations,
@@ -89,7 +85,6 @@ export function SettingsPage({
   const [oauthOpen, setOauthOpen] = useState(false);
   const [mcpAliveText, setMcpAliveText] = useState(() => String(settings.mcpAliveMin));
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
-  const [highlightDotWake, setHighlightDotWake] = useState(false);
   /**
    * ⚠️ 2026-12-09：数据根目录改动要二次确认。
    * 这个值一改，记忆库/办公室/控制面的数据目录整个换掉，端口指向另一套库，
@@ -108,7 +103,6 @@ export function SettingsPage({
   const [asrBusy, setAsrBusy] = useState(false);
   const [asrConfirmRemove, setAsrConfirmRemove] = useState(false);
   const asrWasRunningRef = useRef(false);
-  const dotWakeRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     resolveWorkspacePaths().then((p) => {
@@ -231,18 +225,6 @@ export function SettingsPage({
     setPortTexts(toPortTexts(settings.ports));
     setMcpAliveText(String(settings.mcpAliveMin));
   }, [editableSig, settings]);
-
-  useEffect(() => {
-    if (focusSection === 'dotWake') {
-      dotWakeRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightDotWake(true);
-      const t = window.setTimeout(() => {
-        setHighlightDotWake(false);
-        onClearFocus?.();
-      }, 1500);
-      return () => window.clearTimeout(t);
-    }
-  }, [focusSection, onClearFocus]);
 
   const dirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(settings), [draft, settings]);
 
@@ -595,7 +577,6 @@ export function SettingsPage({
 
       {/* Card 2: Dot Email Wake (exclusive wake channel for Dot) */}
       <section
-        ref={dotWakeRef}
         className="glass-island enter-pop"
         style={{
           padding: '18px 22px',
@@ -603,8 +584,6 @@ export function SettingsPage({
           flexDirection: 'column',
           gap: 14,
           animationDelay: '0.03s',
-          borderColor: highlightDotWake ? 'var(--accent-blue)' : undefined,
-          boxShadow: highlightDotWake ? '0 0 28px color-mix(in srgb, var(--accent-blue) 24%, transparent)' : undefined,
           transition: 'border-color 0.25s ease, box-shadow 0.25s ease',
         }}
       >

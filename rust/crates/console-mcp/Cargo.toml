@@ -13,12 +13,15 @@ axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
 console-shared = { path = "../console-shared" }
+hex.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 urlencoding.workspace = true
+zstd = "0.14.5"
 
 [dev-dependencies]
 console-memory = { path = "../console-memory" }

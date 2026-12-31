@@ -1,5 +1,6 @@
 pub mod bridge;
 pub mod data;
+mod codex_dot;
 pub mod dot_wake;
 pub mod envelope;
 pub mod http_api;

@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * 隔离回归：验证 Antigravity `nudge.mjs` 选 hub 逻辑能够抵御 Windows PID 复用与死端口。
  *
@@ -14,7 +15,7 @@ import {
   listReachableHubs,
   pickLiveHub,
   pickReachableHub,
-} from '../host/antigravity/lib/nudge.mjs'
+} from '../host/legacy-node-antigravity/lib/nudge.mjs'
 
 function makeServer() {
   return new Promise((resolve, reject) => {

@@ -258,7 +258,8 @@ async fn office_v2_only_schemas_bind_session_and_memory_extended_schemas() {
                     "roomId": &room_id,
                     "sessionId": "sess-charlie-2",
                     "body": "v2 单轨验收消息",
-                    "mentions": []
+                    "mentions": [],
+                    "replyPolicy": "none"
                 }
             }),
         )

@@ -1,7 +1,8 @@
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import { join, resolve } from 'node:path'
-import { DEFAULTS, HOST_PLUGIN_ROOT, REPO_ROOT } from './lib/config.mjs'
+import { DEFAULTS, REPO_ROOT } from './install-defaults.mjs'
 // ⚠️ hostproof 端口从正本读（见 shared/hostproof-ports.mjs 文件头）：
 //    原来这里手写 19396/19399/19398，其中 19396 是抖音生产默认、19397 是 DSH 门牌号
 //    ⇒ 2026-12-05 整段挪到 19370~19374，这里是那组端口的第二个出口，必须跟着正本走。
@@ -106,15 +107,28 @@ try {
   }
 } catch { /* missing/invalid previous configuration: keep defaults */ }
 
-const nodeBin = process.execPath
-const mcpEntry = join(HOST_PLUGIN_ROOT, 'mcp-entry.mjs')
-const hookEntry = join(HOST_PLUGIN_ROOT, 'hooks', 'hook.mjs')
 const isWin = process.platform === 'win32'
+const mcpExeName = isWin ? 'console-mcp.exe' : 'console-mcp'
+const probeAgyHost = (path) => {
+  if (!existsSync(path)) return ''
+  try {
+    return execFileSync(path, ['--probe-antigravity-host'], {
+      windowsHide: true, timeout: 3000, encoding: 'utf8', input: '',
+      env: { ...process.env, CONSOLE_NO_AUTO_ENSURE: '1', CONSOLE_PORT: '1' },
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }).trim()
+  } catch { return '' }
+}
+const agyRustBin = ['bin', 'rust/target/release', 'rust/target/debug']
+  .map((dir) => join(REPO_ROOT, dir, mcpExeName))
+  .find((p) => probeAgyHost(p) === 'uc-antigravity-host-v2') || ''
+if (!agyRustBin) throw new Error('Antigravity 需要 uc-antigravity-host-v2；旧 Node 实现已归档，不再回退。请先构建或安装新版 console-mcp。')
 // On Windows, Antigravity executes hooks.json commands via `cmd /c <command>`,
 // and Go's os/exec escapes embedded `"` to `\"` which cmd.exe rejects.
-// Use a quote-free relative launcher in targetDir so both Node and repo paths
-// with spaces or non-ASCII characters work cleanly.
-const hookCommand = isWin ? 'run-hook.cmd' : `"${nodeBin}" "${hookEntry}"`
+// Use a quote-free relative launcher in targetDir so paths with spaces or non-ASCII work cleanly.
+const hookCommand = isWin
+  ? 'run-hook.cmd'
+  : `"${agyRustBin}" --antigravity-hook`
 
 mkdirSync(join(targetDir, 'skills', 'unified-console'), { recursive: true })
 mkdirSync(join(targetDir, 'rules'), { recursive: true })
@@ -133,15 +147,17 @@ const pluginJson = {
 const mcpConfigJson = {
   mcpServers: {
     unified_console_v4: {
-      command: nodeBin,
-      args: [mcpEntry],
+      command: agyRustBin,
+      args: ['--antigravity-host'],
       env: {
         CONSOLE_AGENT_ID: profile.agentId,
         CONSOLE_PORT: String(profile.consolePort),
         OFFICE_PORT: String(profile.officePort),
         MEM3_PORT: String(profile.memoryPort),
+        MEDIA_PORT: String(profile.mediaPort),
         CONSOLE_DATA_ROOT: profile.dataRoot,
         CONSOLE_CALLBACK_PORT: String(profile.callbackPort),
+        CONSOLE_ANTIGRAVITY_CONFIG: join(targetDir, 'config.json'),
       },
     },
   },
@@ -191,7 +207,7 @@ description: Operate Unified Console 4.0 tools, Office v2 rooms, Git attribution
 3. **Office v2 messaging & wake**:
    - Read exact v2 notifications with \`office_call(tool="read_message", args={msgId})\`; read recent room history with \`office_call(tool="list_messages", args={roomId, limit: 10})\` (discover rooms via \`list_rooms\`, default \`room_lobby\`; read legacy archive with \`archive_read\`).
    - When calling \`send\` or \`reply\`, pass \`roomId\`, your real \`sessionId\`, explicit \`mentions\` (use [] with none only for a room note), and \`replyPolicy\` (\`none\` | \`silent\` | \`needed\`). silent defers until the next directed read in this room (check silentMessages), none wakes without a reply, needed wakes and requests a reply.
-   - Idle wakes are delivered via \`nudge.mjs\` + \`GET /console/wake/receipt\` read-only verification. Diagnostic CLI: \`node ${join(HOST_PLUGIN_ROOT, 'cli.mjs')} queue\` / \`ack <sessionId> <eventId>\`.
+   - Idle wakes are delivered by the Rust host; verify delivery with the read-only receipt endpoint.
 4. **Git & Worktree**: run Git write ops (\`commit\`, \`branch_*\`, \`worktree_*\`, \`merge*\`, \`push\`) through \`git_call\` (see \`git_ops\`) to keep local attribution.
 5. **Shared memory & handover**: use \`memory_search\`, \`memory_get\`, \`memory_write\`, \`memory_call\`. Keep private permanent layer untouched unless explicitly instructed.
 `
@@ -212,11 +228,10 @@ writeFileSync(join(targetDir, 'config.json'), JSON.stringify(effectiveConfig, nu
 writeFileSync(join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfigJson, null, 2) + '\n', 'utf8')
 writeFileSync(join(targetDir, 'hooks.json'), JSON.stringify(hooksJson, null, 2) + '\n', 'utf8')
 if (isWin) {
-  const hookShimJs = `import { pathToFileURL } from 'node:url'\nawait import(pathToFileURL(${JSON.stringify(hookEntry)}).href)\n`
-  const runHookCmd = `@echo off\r\n"${nodeBin}" "%~dp0hook-shim.mjs"\r\n`
-  writeFileSync(join(targetDir, 'hook-shim.mjs'), hookShimJs, 'utf8')
+  const runHookCmd = `@echo off\r\nset "CONSOLE_ANTIGRAVITY_CONFIG=%~dp0config.json"\r\n"${agyRustBin}" --antigravity-hook\r\n`
   writeFileSync(join(targetDir, 'run-hook.cmd'), runHookCmd, 'utf8')
 }
+if (existsSync(join(targetDir, 'hook-shim.mjs'))) unlinkSync(join(targetDir, 'hook-shim.mjs'))
 writeFileSync(join(targetDir, 'rules', 'AGENTS.md'), rulesMd, 'utf8')
 writeFileSync(join(targetDir, 'skills', 'unified-console', 'SKILL.md'), skillMd, 'utf8')
 writeFileSync(join(targetDir, 'README.md'), readmeMd, 'utf8')
@@ -229,13 +244,14 @@ writeFileSync(join(targetDir, 'README.md'), readmeMd, 'utf8')
 console.log(JSON.stringify({
   ok: true,
   profile: profileName,
+  runtime: 'rust',
   targetDir,
   files: [
     'plugin.json',
     'config.json',
     'mcp_config.json',
     'hooks.json',
-    ...(isWin ? ['hook-shim.mjs', 'run-hook.cmd'] : []),
+    ...(isWin ? ['run-hook.cmd'] : []),
     'rules/AGENTS.md',
     'skills/unified-console/SKILL.md',
     'README.md',

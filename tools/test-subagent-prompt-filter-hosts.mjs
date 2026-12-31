@@ -1,3 +1,4 @@
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
@@ -13,20 +14,20 @@ import {
   classifySubagentSession as classifyAgy,
   isSubagentSession as isAgySubagent,
   shouldSkipSubagentPrompt as shouldSkipAgy,
-} from '../host/antigravity/lib/prompt-scope.mjs'
-import { loadConfig as loadAgyConfig } from '../host/antigravity/lib/config.mjs'
+} from '../host/legacy-node-antigravity/lib/prompt-scope.mjs'
+import { loadConfig as loadAgyConfig } from '../host/legacy-node-antigravity/lib/config.mjs'
 import {
   classifySubagentSession as classifyCodex,
   isSubagentSession as isCodexSubagent,
   shouldSkipSubagentPrompt as shouldSkipCodex,
-} from '../host/codex/lib/prompt-scope.mjs'
+} from '../host/legacy-node-codex/lib/prompt-scope.mjs'
 import { isSubagentPromptContext as isDshSubagent } from '../host/plugin/lib/prompt-scope.mjs'
-import { loadConfig as loadCodexConfig } from '../host/codex/lib/codex-config.mjs'
-import { handleHandoverHook } from '../host/codex/handover-hook.mjs'
+import { loadConfig as loadCodexConfig } from '../host/legacy-node-codex/lib/codex-config.mjs'
+import { handleHandoverHook } from '../host/legacy-node-codex/handover-hook.mjs'
 
-const agyHookScript = fileURLToPath(new URL('../host/antigravity/hooks/hook.mjs', import.meta.url))
-const codexOpeningScript = fileURLToPath(new URL('../host/codex/opening-hook.mjs', import.meta.url))
-const codexEmotionScript = fileURLToPath(new URL('../host/codex/emotion-hook.mjs', import.meta.url))
+const agyHookScript = fileURLToPath(new URL('../host/legacy-node-antigravity/hooks/hook.mjs', import.meta.url))
+const codexOpeningScript = fileURLToPath(new URL('../host/legacy-node-codex/opening-hook.mjs', import.meta.url))
+const codexEmotionScript = fileURLToPath(new URL('../host/legacy-node-codex/emotion-hook.mjs', import.meta.url))
 
 function runHookProcess(script, input, extraEnv = {}) {
   return new Promise((resolve, reject) => {

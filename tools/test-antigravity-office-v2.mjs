@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// Historical Node host regression reference; not a v2 runtime acceptance test.
 /**
  * Antigravity Office v2 多会话直通唤醒隔离单测：
  * 1. 同 eventId 并发投给两个不同 sessionId（带 roomId），互不覆盖、不误标 superseded_by_rebind；
@@ -13,9 +14,9 @@ import http from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCallbackHandler, claimQueuedWakesForSession, confirmHookDelivery } from '../host/antigravity/lib/core.mjs'
-import { statePaths } from '../host/antigravity/lib/config.mjs'
-import { readJson, defaultWakeState } from '../host/antigravity/lib/state.mjs'
+import { createCallbackHandler, claimQueuedWakesForSession, confirmHookDelivery } from '../host/legacy-node-antigravity/lib/core.mjs'
+import { statePaths } from '../host/legacy-node-antigravity/lib/config.mjs'
+import { readJson, defaultWakeState } from '../host/legacy-node-antigravity/lib/state.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'uc-agy-v2-test-'))
 const daemonDir = join(root, 'daemon')

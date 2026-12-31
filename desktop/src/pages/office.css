@@ -946,17 +946,6 @@
   transition: width 0.3s var(--spring);
 }
 
-.office-dot-wake-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 9px;
-  border-radius: var(--radius-sm);
-  background: var(--surface-subtle);
-  border: 1px solid var(--hairline);
-  font-size: 12px;
-}
-
 .office-btn-grid-3 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

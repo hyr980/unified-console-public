@@ -131,6 +131,7 @@ export function buildMemberEvidenceMap(
       const entry = getOrCreate(id);
       if (member.online === true) entry.online = true;
       if (hasPluginMethod(member.wakeMethods)) entry.hasPluginWakeMethod = true;
+      if (member.wakeMethods?.includes('codex-dot')) entry.isDotWakeTarget = true;
     }
   }
 

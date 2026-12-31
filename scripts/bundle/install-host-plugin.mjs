@@ -367,18 +367,6 @@ function removeCodexHooks(hooks, predicate) {
   return removed
 }
 
-/**
- * 生成 hook command。
- *
- * ⚠️ 2026-12-12 dot #4877 实撞：原来用 `${JSON.stringify(node)} ${JSON.stringify(path)}`
- *    生成，写进 hooks.json 再解析回来，路径里的 `\` 变成了 `\\`，
- *    与「真实的单反斜杠路径」比不相等 ⇒ 幂等判断永远失败，连装两次钩子翻倍。
- *    现在直接用双引号包路径（Windows 路径里不会出现双引号，不需要 JSON 转义）。
- */
-function hookCommandFor(node, scriptAbs) {
-  return `"${node}" "${scriptAbs}"`
-}
-
 function readJsonOrFail(file, label) {
   if (!existsSync(file)) return null
   let raw
@@ -398,7 +386,6 @@ function installCodex(codexHome) {
   const src = join(HOST_ROOT, 'codex')
   if (!existsSync(src)) abort(`安装目录里没有 host/codex：${src}`)
 
-  const node = detectNode()
   const configPath = join(codexHome, 'config.toml')
   const hooksPath = join(codexHome, 'hooks.json')
 
@@ -428,43 +415,112 @@ function installCodex(codexHome) {
     'm'
   ).test(configText)
 
+  const exe = process.platform === 'win32' ? 'console-mcp.exe' : 'console-mcp'
+  const probeCodexHost = (path) => {
+    if (!existsSync(path)) return ''
+    try {
+      return execFileSync(path, ['--probe-codex-host'], {
+        windowsHide: true, timeout: 3000, encoding: 'utf8', input: '',
+        env: { ...process.env, CONSOLE_NO_AUTO_ENSURE: '1', CONSOLE_PORT: '1' },
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }).trim()
+    } catch { return '' }
+  }
+  const candidates = ['bin', 'rust/target/release', 'rust/target/debug'].map(dir => join(INSTALL_ROOT, dir, exe))
+  const binary = candidates.find(path => probeCodexHost(path) === 'uc-codex-host-v2')
+  if (!binary) abort('Codex 需要 uc-codex-host-v2；旧 Node/v1 实现已归档，不再回退。请先构建或安装新版 console-mcp。')
+  const proxyEnvVars = 'env_vars = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]'
+  const envHeader = `[mcp_servers.${UC_MCP_NAME}.env]`
+  const legacyArgs = `args = [${JSON.stringify(join(src, 'mcp-entry.mjs'))}]`
+  const launch = [`command = ${JSON.stringify(binary)}`, 'args = ["--codex-host"]']
+  // Upgrade only the installer's own contiguous command block. Preserve custom TOML.
+  const lines = configText.split(/\r?\n/)
+  const index = lines.findIndex(line => line.trim() === `[mcp_servers.${UC_MCP_NAME}]`)
+  const isManagedBlock = index > 0 && lines[index - 1].includes('uc-managed')
+  const currentCommand = isManagedBlock ? (lines[index + 1] || '') : ''
+  const hasJobEnv = lines.some(line => /^UC_CODEX_(NODE|JOB)\s*=/.test(line.trim()))
+  const migrateLegacyNode = isManagedBlock &&
+    /^command = "/.test(currentCommand) && lines[index + 2] === legacyArgs &&
+    lines[index + 3] === '' && lines[index + 4] === envHeader
+  const migrateHybridToV2 = isManagedBlock &&
+    (currentCommand !== `command = ${JSON.stringify(binary)}` || hasJobEnv)
+  const migrate = migrateLegacyNode || migrateHybridToV2
+  // Codex stdio inherits only its allowlist; forward the user's existing proxy settings by name.
+  // Never persist proxy values or overwrite an explicit user env_vars list.
+  const sectionEnd = index < 0 ? -1 : lines.findIndex((line, i) => i > index && /^\s*\[/.test(line))
+  const sectionLines = index < 0 ? [] : lines.slice(index + 1, sectionEnd < 0 ? lines.length : sectionEnd)
+  if (hasMcp && !isManagedBlock && (/mcp-entry\.mjs/.test(sectionLines.join('\n')) ||
+      (!sectionLines.some(line => /--codex-host/.test(line)) && sectionLines.some(line => /^\s*command\s*=/.test(line))))) {
+    abort('现有 UC MCP 是手工配置的旧入口；请先将该段迁移到 --codex-host，再重装。未修改配置。')
+  }
+  const addProxyEnv = isManagedBlock && !sectionLines.some(line => /^\s*env_vars\s*=/.test(line))
+
+  const hookCmd = (flag) => `"${binary}" ${flag}`
+  const isHookFlagMatch = (cmd, flag) => {
+    if (typeof cmd !== 'string') return false
+    return isOurHookCommand(cmd, binary) && cmd.split(/\s+/).includes(flag)
+  }
+
   const wantedHooks = {
     Stop: [
-      { statusMessage: '处理交接后的会话切换', type: 'command', command: hookCommandFor(node, join(src, 'handover-hook.mjs')), timeout: 10, [UC_MARK]: true },
-      { statusMessage: '结算本轮情绪', type: 'command', command: hookCommandFor(node, join(src, 'emotion-hook.mjs')), timeout: 10, [UC_MARK]: true },
+      { statusMessage: '处理交接后的会话切换', type: 'command', command: hookCmd('--codex-handover-hook', 'handover-hook.mjs'), flag: '--codex-handover-hook', legacy: 'handover-hook.mjs', timeout: 10, [UC_MARK]: true },
+      { statusMessage: '结算本轮情绪', type: 'command', command: hookCmd('--codex-emotion-hook', 'emotion-hook.mjs'), flag: '--codex-emotion-hook', legacy: 'emotion-hook.mjs', timeout: 10, [UC_MARK]: true },
     ],
     PostToolUse: [
-      { statusMessage: '检查交接写入结果', type: 'command', command: hookCommandFor(node, join(src, 'handover-hook.mjs')), timeout: 10, [UC_MARK]: true },
-      { statusMessage: '记录本轮情绪工具统计', type: 'command', command: hookCommandFor(node, join(src, 'emotion-hook.mjs')), timeout: 10, [UC_MARK]: true },
+      { statusMessage: '检查交接写入结果', type: 'command', command: hookCmd('--codex-handover-hook', 'handover-hook.mjs'), flag: '--codex-handover-hook', legacy: 'handover-hook.mjs', timeout: 10, [UC_MARK]: true },
+      { statusMessage: '记录本轮情绪工具统计', type: 'command', command: hookCmd('--codex-emotion-hook', 'emotion-hook.mjs'), flag: '--codex-emotion-hook', legacy: 'emotion-hook.mjs', timeout: 10, [UC_MARK]: true },
     ],
     UserPromptSubmit: [
-      { statusMessage: '注入当前情绪状态', type: 'command', command: hookCommandFor(node, join(src, 'emotion-hook.mjs')), timeout: 10, [UC_MARK]: true },
+      { statusMessage: '注入当前情绪状态', type: 'command', command: hookCmd('--codex-emotion-hook', 'emotion-hook.mjs'), flag: '--codex-emotion-hook', legacy: 'emotion-hook.mjs', timeout: 10, [UC_MARK]: true },
     ],
   }
 
+  let migratedHooks = 0
+  const optionalLegacy = [
+    ['opening-hook.mjs', '--codex-opening-hook'],
+    ['garden-busy-hook.mjs', '--codex-garden-busy-hook'],
+    ['switch-after-stop.mjs', '--codex-switch-after-stop'],
+  ]
+  for (const groups of Object.values(hooksObj.hooks)) {
+    if (!Array.isArray(groups)) continue
+    for (const entry of groups) {
+      for (const hook of (Array.isArray(entry?.hooks) ? entry.hooks : [entry])) {
+        const match = optionalLegacy.find(([script]) => isOurHookCommand(hook?.command, join(src, script)))
+        if (match) {
+          hook.command = hookCmd(match[1])
+          migratedHooks++
+        }
+      }
+    }
+  }
   // 升级：只移除当前 UC 目录的旧入口，不碰其他安装或用户钩子。
-  // 未升级的配置仍可通过旧文件的兼容入口完成交接，但不再执行自动收尾。
   const retired = removeCodexHooks(hooksObj.hooks,
-    (hook) => isOurHookCommand(hook?.command, join(src, 'wrapup-hook.mjs')))
-  // 逐条算「缺哪些」，按脚本绝对路径比对（不再靠 JSON 字符串切引号）
+    (hook) => isOurHookCommand(hook?.command, join(src, 'wrapup-hook.mjs')) ||
+      ((
+        isOurHookCommand(hook?.command, join(src, 'handover-hook.mjs')) ||
+        isOurHookCommand(hook?.command, join(src, 'emotion-hook.mjs'))
+      )))
+  // 逐条算「缺哪些」，按脚本绝对路径或 native flag 比对
   const toAdd = []
   for (const [event, list] of Object.entries(wantedHooks)) {
     if (!Array.isArray(hooksObj.hooks[event])) hooksObj.hooks[event] = []
     for (const h of list) {
-      const scriptAbs = h.command.includes('handover-hook') ? join(src, 'handover-hook.mjs') : join(src, 'emotion-hook.mjs')
       const present = hooksObj.hooks[event].some((entry) => {
         const inner = Array.isArray(entry?.hooks) ? entry.hooks : [entry]
-        return inner.some((x) => isOurHookCommand(x?.command, scriptAbs))
+        return inner.some((x) => isHookFlagMatch(x?.command, h.flag, h.legacy))
       })
-      if (!present) toAdd.push({ event, hook: h })
+      if (!present) {
+        const { flag: _f, legacy: _l, ...hookRecord } = h
+        toAdd.push({ event, hook: hookRecord })
+      }
     }
   }
 
   // ── 阶段二：报告计划 ────────────────────────────────────────────────
-  log(`  config.toml  ${hasMcp ? '已有 UC 的 MCP 段，跳过' : '将追加 UC 的 MCP 段'}`)
-  log(`  hooks.json   ${retired || toAdd.length ? `将移除 ${retired} 条旧收尾入口、追加 ${toAdd.length} 条 UC 钩子` : '已含全部 UC 钩子，跳过'}`)
+  log(`  config.toml  ${(migrate || addProxyEnv) ? '更新 Rust MCP 入口及代理变量白名单' : hasMcp ? '已有 UC 的 MCP 段，跳过' : '将追加 UC 的 MCP 段'}`)
+  log(`  hooks.json   ${retired || migratedHooks || toAdd.length ? `将移除 ${retired} 条旧收尾入口、追加 ${toAdd.length} 条 UC 钩子` : '已含全部 UC 钩子，跳过'}`)
 
-  if (hasMcp && toAdd.length === 0 && retired === 0) {
+  if (hasMcp && !migrate && !addProxyEnv && toAdd.length === 0 && retired === 0 && migratedHooks === 0) {
     say('  =', '无需改动')
     return 0
   }
@@ -476,15 +532,27 @@ function installCodex(codexHome) {
 
   // ── 阶段三：两份都准备好内容，再各自原子写；写失败要能回滚 ──────────────
   const writes = []
-  if (!hasMcp) {
+  if (migrate || addProxyEnv) {
+    if (migrateLegacyNode) {
+      lines.splice(index + 1, 4, ...launch, '', envHeader)
+    } else if (migrateHybridToV2) {
+      lines[index + 1] = launch[0]
+      if (lines[index + 2]?.startsWith('args =')) lines[index + 2] = launch[1]
+    }
+    if (addProxyEnv) lines.splice(index + 3, 0, proxyEnvVars)
+    const cleaned = hasJobEnv
+      ? lines.filter((line) => !/^UC_CODEX_(NODE|JOB)\s*=/.test(line.trim()))
+      : lines
+    writes.push({ file: configPath, content: cleaned.join(configText.includes('\r\n') ? '\r\n' : '\n'), label: 'config.toml' })
+  } else if (!hasMcp) {
     const block = [
       '',
       '# --- UC 宿主插件（由 UC 安装器写入，标记 uc-managed）---',
       `[mcp_servers.${UC_MCP_NAME}]`,
-      `command = ${JSON.stringify(node)}`,
-      `args = [${JSON.stringify(join(src, 'mcp-entry.mjs'))}]`,
+      ...launch,
+      proxyEnvVars,
       '',
-      `[mcp_servers.${UC_MCP_NAME}.env]`,
+      envHeader,
       'CONSOLE_AGENT_ID = "codex"',
       `CONSOLE_PORT = "${PORT.console}"`,
       `OFFICE_PORT = "${PORT.office}"`,
@@ -496,7 +564,7 @@ function installCodex(codexHome) {
     ].join('\n')
     writes.push({ file: configPath, content: configText + block, label: 'config.toml' })
   }
-  if (toAdd.length > 0 || retired > 0) {
+  if (toAdd.length > 0 || retired > 0 || migratedHooks > 0) {
     for (const { event, hook } of toAdd) {
       hooksObj.hooks[event].push({ hooks: [hook] })
     }
@@ -581,6 +649,9 @@ function uninstallCodex(codexHome) {
       hook?.[UC_MARK] === true ||
       ['wrapup-hook.mjs', 'handover-hook.mjs', 'emotion-hook.mjs'].some(
         (script) => isOurHookCommand(hook?.command, join(src, script))
+      ) ||
+      ['--codex-handover-hook', '--codex-emotion-hook', '--codex-opening-hook', '--codex-garden-busy-hook', '--codex-switch-after-stop'].some(
+        (flag) => typeof hook?.command === 'string' && hook.command.includes(flag)
       ))
     if (removed > 0) {
       if (dryRun) say('  ~', `[dry-run] 将从 hooks.json 移除 ${removed} 条 UC 钩子`)
