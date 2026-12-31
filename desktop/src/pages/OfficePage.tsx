@@ -2307,11 +2307,12 @@ export function OfficePage({
                           data-closing={recipientMenuPresence.closing || undefined}
                         >
                           {[
-                            { id: 'all', name: '全体成员', short: '全', online: true },
+                            { id: 'all', name: '全体成员', short: '全', online: true, avatarUrl: null },
                             ...mentionable.map((s) => ({
                               id: s.agentId,
                               name: s.name,
                               short: s.short,
+                              avatarUrl: s.avatarUrl,
                               online: s.legacyMember?.online,
                             })),
                           ].map((opt) => {
@@ -2332,7 +2333,13 @@ export function OfficePage({
                                 }}
                               >
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                                  <span className="office-mention-avatar">{opt.short}</span>
+                                  <span className="office-mention-avatar" aria-hidden="true">
+                                    {opt.short}
+                                    {opt.avatarUrl && (
+                                      <img key={opt.avatarUrl} src={opt.avatarUrl} alt=""
+                                        onError={(e) => { e.currentTarget.hidden = true; }} />
+                                    )}
+                                  </span>
                                   <span>@{opt.name}</span>
                                 </span>
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
