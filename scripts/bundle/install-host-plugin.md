@@ -13,14 +13,14 @@ tools\install-host-plugin.cmd
 
 ## 为什么要跑这一步
 
-插件源码放在安装目录的 `host/` 下面，和 `shared/` 是**相对路径**引用的关系：
+DSH 插件源码放在安装目录的 `host/plugin/` 下面，和 `shared/` 是**相对路径**引用的关系（Codex / Antigravity 运行期已收口为纯 Rust `console-mcp`）：
 
 ```
-host/codex/xxx.mjs        用  ../../shared/     （往上两级）
+# （Codex/Antigravity 运行期已改为纯 Rust console-mcp，无 ../../shared/ 依赖）
 host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 ```
 
-所以**不能把插件文件夹单独拷到别处**——一挪位置就找不到 `shared/`，
+所以**不能把 DSH 插件文件夹单独拷到别处**——一挪位置就找不到 `shared/`，
 加载时直接报 `Cannot find module ...\shared\...`（2026-12-12 实测，三套插件全部如此）。
 
 能用的只有两种方式：
@@ -35,7 +35,7 @@ host/plugin/lib/xxx.mjs   用  ../../../shared/  （往上三级）
 | 宿主 | 动作 | 说明 |
 |---|---|---|
 | **DSH** | 在 `<DSH_HOME>\profiles\<profile>\node_modules\@dsh\console-host` 建 **Junction**，指向安装目录的 `host\plugin` | 只装桌面端在用的 profile。改之前不会碰你的其他 profile |
-| **Codex** | 往 `%CODEX_HOME%\config.toml` 追加 `[mcp_servers.unified_console_v4]` 段；往 `hooks.json` 合并 Stop / PostToolUse / UserPromptSubmit 的交接与情绪钩子（同目录旧 `wrapup-hook.mjs` 登记自动迁移至 `handover-hook.mjs`） | 都是**幂等**的：已经有就不重复加。改之前备份成 `<文件名>.bak-uc-<时间戳>` |
+| **Codex** | 往 `%CODEX_HOME%\config.toml` 追加 `[mcp_servers.unified_console_v4]` 段（纯 Rust `console-mcp.exe --codex-host`）；往 `hooks.json` 合并 Stop / PostToolUse / UserPromptSubmit 的纯 Rust 交接与情绪钩子（`wrapup-hook.mjs` 仅升级/卸载时清理旧版残留） | 都是**幂等**的：已经有就不重复加。改之前备份成 `<文件名>.bak-uc-<时间戳>` |
 | **Antigravity** | 跑插件自带的 `install.mjs`，装到 `~\.gemini\config\plugins\unified-console` | 用的是 `prod` 配置（生产端口），不是联调那组 |
 
 ### 数据放在哪
@@ -117,5 +117,5 @@ DSH 那边是个 Junction，指向安装目录里的 `host\plugin`。
 
 ## 这份插件是源码，不是编译产物
 
-`host/` 和 `shared/` 里都是可读的 `.mjs` / `.js` 源码，跟着 UC 本体一起分发（GPL-3.0）。
+- **DSH `host/plugin/`** 和 `shared/` 里是可读的 `.mjs` / `.js` 源码，跟着 UC 本体一起分发（GPL-3.0）；**Codex / Antigravity** 运行期已改为纯 Rust `console-mcp.exe`（`--codex-host` / `--antigravity-host`），旧 Node `.mjs` 入口已归档至 `host/legacy-node-{codex,antigravity}/`。
 想改就改，改完重启宿主生效。上游代码见软件主页。

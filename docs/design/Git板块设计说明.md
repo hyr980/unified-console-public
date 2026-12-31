@@ -131,7 +131,7 @@
 ## 6. 与现有代码的关系
 
 - 新增后端接口（Git 板块自己的路由），不改 `cloudsync.rs` 的现有行为
-- 桌面端新增一页，跟办公室、记忆库并列（`App.tsx` 现在是 `office` / `memory` / `media` / `logs` / `settings` 五个）
+- 桌面端新增一页，跟办公室、记忆库并列（初版快照为 `office` / `memory` / `media` / `logs` / `settings` 五个页面；现行 `desktop/src/api/types.ts` 已扩展为 10 个路由）
 - 画布是独立组件，不动 `VectorGraphCanvas` / `VectorGraph3DCanvas`
 - 旧提案 #4513 / #4514（从成员详情打开只读面板）**已被覆盖**，不按那个做
 

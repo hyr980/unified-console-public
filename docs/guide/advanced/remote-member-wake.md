@@ -93,7 +93,7 @@ Rust 办公室已内置 [Gmail 发信器](../../../rust/crates/console-office/sr
 
 ## 4. 唤醒触发规则（哪些消息会入队）
 
-- **Office v2（当前主力）**：当房间消息的 `mentions` 显式包含某个远程成员 ID 或 `all` 且 `replyPolicy` 非 `silent` 时，由 `V2Dispatcher` 写入持久化投递并触发远程唤醒：
+- **Office v2（当前主力）**：当房间消息的 `mentions` 显式包含某个远程成员 ID 或 `all` 且 `replyPolicy` 非 `silent` 时，由 `V2Dispatcher` 写入持久化投递并触发远程唤醒（`silent` 需搭配非空 `mentions`，普通留档用 `mentions: []` + `replyPolicy: "none"`；底层表约束保留历史兼容值 `on_done`，`silent` 落库映射为 `'none'` + `silent_mentions` 表，不做破坏性数据库迁移）：
   - 若目标是 `gemini` 且桌面端「桥接唤醒」已开启，优先走本机 `gemini_bridge`（帧 ID `office:<roomId>:<msgId>`）；仅在桥接离线/不可用/明确丢弃时回落到邮件队列，提交结果不明绝不盲重发；
   - 邮件入队使用与旧账本完全隔离的编号（`wakeId = 2^52 + 内部 cursor`），并按 `(target, wakeId)` 去重；不带 `@` 的消息绝不触发唤醒。
 - **旧版账本兼容**（`classify_dot_wake_for`）：结构化 `to` 含目标 ID 或 `@all` 时入队；自动过滤回声（`source == target.id`）、系统类消息（`bili` / `memory` / `maintenance`）及无正整数 `seq` 的消息。

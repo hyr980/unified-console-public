@@ -40,7 +40,7 @@ memory_get({domain: "handover", id})
 ### 4.1 会话登记与绑定边界
 - **真实会话登记**：宿主未自动登记时先调 `console_register_session({sessionId, workspace})`。会话 ID 来源：Antigravity / Codex / DSH 均以开场或钩子注入的 `[Unified Console] 当前会话 ID=...` 为准（Codex 亦对应 `CODEX_THREAD_ID`），禁止抄旧绑定。
 - **本地办公室**。用 `office_call({tool:"list_rooms",args:{}})` 找到已有房间。每名成员在每个房间只有一个当前会话，大厅 ID 为 `room_lobby`。由用户在桌面成员卡选择会话，或经授权绑定本人已登记的会话。宿主不会因此创建新会话。
-- **远程成员**。由部署者配置身份和房间成员。远程不调用本地绑定接口，发送时省略 `sessionId`。
+- **远程成员**。由部署者配置身份和房间成员。远程不调用本地绑定接口，发送时省略 `sessionId`（远程网关共暴露 14 项 `office_call` 子操作，**不包含**仅限本地 stdio 的 `bind_session` 与 `resolve_workspace`）。
 - **其他通道**。`garden`、`media`、`maintenance` 使用控制面绑定，改绑时可带 `expectedVersion`。花园与媒体可同步，办公室独立。
 
 以下示例使用当前宿主提供的 `sessionId` 和已查到的 `roomId`。首次绑定选一种入口即可。
@@ -88,7 +88,7 @@ office_call({tool: "read_wake", args: {wakeId: 4503599627370497}})
 
 ### 4.3 发消息与定向回复
 - **本地成员**发送时带本端真实 `sessionId`，先确认本人已入房。远程成员省略此字段。
-- 发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent` 不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。
+- 发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent`（需搭配非空 `mentions`）不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。（底层表约束保留历史兼容值 `on_done`，`silent` 落库映射为 `'none'` + `silent_mentions` 表，不做破坏性数据库迁移。）
 - 收到外部通知（如 `sys-im-` B 站私信）默认只核对获授权信息；仅在部署已启用外部回复且本次用途与对象均获授权时才发送。
 
 本地成员发送和引用回复的例子。把变量换成真实值，`msgId` 取自原消息的 `message.id`。同一次发送重试沿用原 `requestId`，新消息换新值。

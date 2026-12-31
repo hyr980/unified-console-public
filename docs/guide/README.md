@@ -96,7 +96,7 @@
 
 - **多工作区群聊与独立大厅（Office v2）**：每个登记的规范工作区目录对应一个持久化群聊，另设独立 `#大厅`（`room_lobby`，不限物理目录，可自建专用空文件夹放日常大厅会话）。桌面端右侧为上下两张独立可收起的磨砂浮岛（成员卡 + 工作区卡），中央对话流居中通透展示。
 - **成员槽位与会话交接**：每个房间内每名成员至多一个正式会话槽；在成员卡点击「绑定」可统一切换「当前房间会话」与「花园与媒体」（两者解耦，花园↔媒体同步开关不再影响办公室）。本地成员显示实时上下文环与情绪余温，切换会话走 CAS 交接与积压续派，**绝不自动创建宿主会话**。
-- **发消息和指定回复方式**。发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent` 不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。本地带当前 `sessionId`，远程省略。
+- **发消息和指定回复方式**。发送和引用回复都必填 `mentions` 与 `replyPolicy`。正文 @ 和 `replyTo` 不能代替收件人。指定成员后，`silent`（需搭配非空 `mentions`）不唤醒，下次在同一房间读唤醒原文时一并查看 `silentMessages`；`needed` 唤醒并要求回复，派活完成后回结果；`none` 唤醒但无需回复。普通群留档用 `mentions:[]` 和 `none`。（底层表约束保留历史兼容值 `on_done`，`silent` 落库映射为 `'none'` + `silent_mentions` 表，不做破坏性数据库迁移。）本地带当前 `sessionId`，远程省略。
 - **在本地会话里绑定**。经用户授权，登记会话后调 `console_bind_session({purpose:"office",roomId,sessionId})`。换绑另一会话还需 `expectedOldSession`。用 `office_call({tool:"list_members",args:{roomId}})` 核对本人槽位。详见[登记、换绑与发送示例](../Agent开工手册.md#41-会话登记与绑定边界)。
 - **只读送达回查与旧版归档**：消息旁投递胶囊可展开查看各成员状态并对在途/超时未知状态执行只读回查（不会再次发送 `POST /console/wake`）；只有目标会话、投递 ID 与宿主原生回执证据严格一致且房间槽位仍有效时才补记已送达。工作区卡片支持一键切入「旧版消息」只读归档，不与新版游标混用。
 - **远程成员唤醒（Gemini 桥接与邮件唤醒）**：新版远程唤醒先落持久队列，Gemini 本机桥接使用 `office:<roomId>:<msgId>` 帧；桥接明确未投递时自动回落邮件唤醒，提交结果不明不盲重发。V2 邮件主题使用 `2^52 + cursor` 兼容数字编号且不含聊天正文，收件人通过 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确读取。详细 OAuth 申请与多目标配置见[远程成员邮件唤醒](advanced/remote-member-wake.md)。
@@ -177,14 +177,14 @@ UC 的所有记忆、交接、原话、永久备忘和情绪记录都以 SQLite 
 - 提交前查看暂存和未暂存分组：选择已经暂存的文件时使用索引内容而非工作树中再次修改的内容；未选改动保留。预览与提交之间若状态变化，须重新预览。分支领先/落后与已配置的 upstream 对齐，fetch/pull 同步标签。
 
 ### 2. 独立内嵌浏览器与 Gemini 单次确认自动允许
-- 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/browser-webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）、桥接/邮件唤醒切换、以及默认关闭的 **「自动允许」** 开关（仅限 `https://gemini.google.com/agent` 页面的工具单次允许 `允许一次`，硬编码禁止点击「始终允许」永久授权，且等待确认卡期间标记忙态防止办公室唤醒撞车）；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
+- 左侧 **浏览器** 使用独立 WebView2 数据目录（`<dataRoot>/media/gemini/webview/`）保存登录态，支持顶栏独立代理开关（无需改系统全局代理）、桥接/邮件唤醒切换、以及默认关闭的 **「自动允许」** 开关（仅限 `https://gemini.google.com/agent` 页面的工具单次允许 `允许一次`，硬编码禁止点击「始终允许」永久授权，且等待确认卡期间标记忙态防止办公室唤醒撞车）；若上游站点限制内嵌登录，可点击外部打开按钮由系统浏览器兜底。
 
 - 内嵌网页下载由应用接管，默认保存到系统「下载」目录（不可用时使用独立浏览器数据目录下的 downloads）。顶栏下载小窗显示本次运行中的下载记录、成功/失败状态，可定位文件或打开常见媒体/文档；其他类型仅定位，不直接执行。清空列表只清除内存记录，不删除下载文件。Windows 下载小窗悬浮时网页保持原尺寸和显示。
 
 ### 3. 内置公网隧道与模块化远程 MCP 网关
 - 左侧 **公网隧道** 页面分为三块：顶栏为独立用户态 `uc-tsnet` 隧道总开关（无需预装系统 Tailscale，**默认冷启动关闭**，绝不暴露控制面/办公室/记忆库原生端口）、审计日志与急停；**左侧主区**为 **MCP 聚合网关**（默认 `127.0.0.1:19399`）；**右侧副栏**为 **公网路由规则**。
 - **模块化 MCP 聚合网关**（不影响本机宿主的 stdio `console-mcp`）：
-  - **UC 内置模块**：拆分为 `uc.console`、`uc.memory`、`uc.office`、`uc.maint`（默认关，强隔离）、`uc.git`、`uc.bili`、`uc.douyin`（及已安装扩展时动态出现的扩展模块），支持独立总开关、展开逐工具勾选，以及 `uc.git` / `uc.bili` / `uc.douyin` 的**只读 / 读写**切换。
+  - **UC 内置模块**：拆分为 `uc.console`、`uc.memory`、`uc.office`、`uc.maint`（默认关，强隔离）、`uc.git`、`uc.media`（及已安装扩展时动态出现的扩展模块），支持独立总开关、展开逐工具勾选，以及 `uc.git` / `uc.media` 的**只读 / 读写**切换。
   - **自定义外部 MCP 模块**：支持挂载本机 **Stdio 子进程**（Windows Job Object 自动随网关启停清理）或 **本机回环 HTTP** MCP（自动绕过系统代理并禁止非回环/自环路），支持粘贴标准 `mcpServers` JSON 一键导入、离线/在线探测工具表、自动工具前缀隔离与逐工具禁用。
   - **懒加载折叠（`常驻 / 折叠`）**：每个模块可单独切换 `常驻` 或 `折叠`；折叠模块统一收进 1 个极瘦的 `hub_tools` 元入口（`list` / `schema` / `call`，同样走全部权限与只读门禁），避免挂大量外部工具撑爆远程模型上下文。
   - **统一权限与热封装**：顶栏按办公室成员卡选择调用身份；「令牌与授权」页支持一键复制 OAuth 2.1 本机审批码（`<dataRoot>/remote-mcp/owner-consent.key`）、管理静态 Bearer 令牌与 OAuth 客户端，并按令牌/客户端勾选允许访问的模块白名单；修改后点 **「应用并封装」** 即可热重载生效。
@@ -206,8 +206,8 @@ UC 的所有记忆、交接、原话、永久备忘和情绪记录都以 SQLite 
 - 默认运行数据保存在 `<dataRoot>`（源码/便携版为 `local/data/`，孤立安装兜底 `%LOCALAPPDATA%\UnifiedConsole\data/`）：
   - `memory/`：`mem.db`、`handover.db`、`transcript.db`、`user.db`、`agents/*.db`、`emotion/*.db`
   - `db-snapshots/`：在线一致性快照目录（外接云备份脚本应排除此目录避免重复套娃）
-  - `control/`、`office/`、`desktop/`、`remote-mcp/`、`tsnet-state/`、`browser-webview/`、`日志/`
-- **严禁提交或公开**：`local/`、数据库文件、内部凭条 `internal.token`、`maintenance-auth.json`、`owner-consent.key`、`tsnet-state/`、`browser-webview/` 及模型权重。
+  - `control/`、`office/`、`desktop/`、`remote-mcp/`、`tsnet-state/`、`media/gemini/webview/`（旧 `browser-webview/` 仅为迁移前备份目录）、`日志/`
+- **严禁提交或公开**：`local/`、数据库文件、内部凭条 `internal.token`、`maintenance-auth.json`、`owner-consent.key`、`tsnet-state/`、`media/gemini/webview/`（及旧 `browser-webview/` 备份）及模型权重。
 
 ---
 

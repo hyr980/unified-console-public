@@ -38,7 +38,7 @@
 <details>
 <summary>版本与接入说明</summary>
 
-本页对应 `main` 分支，安装版功能请对照[发布记录](docs/releases/README.md)。如果 `office_call` 缺少 `bind_session`，请检查宿主实际启动的 MCP 程序和后端版本。
+本页对应 `main` 分支，安装版功能请对照[发布记录](docs/releases/README.md)。远程网关共暴露 14 项 `office_call` 子操作，**不包含**仅限本地 stdio 的 `bind_session` 与 `resolve_workspace`；如果本地 stdio 的 `office_call` 缺少 `bind_session`，请检查宿主实际启动的 MCP 程序和后端版本。
 
 办公室绑定已有会话，不会自动新建会话。自动唤醒需要接入宿主回调。远程接入可使用 OAuth 2.1 MCP 网关和 Tailscale `tsnet` 隧道。网页版 Gemini 的单次工具确认「自动允许」默认关闭。
 

@@ -76,7 +76,7 @@ third-party-licenses/
 
 ## 4. 接进安装包（Tauri）
 
-`desktop/src-tauri/tauri.conf.json` 里已经预置了 `bundle.resources` 映射（`bin/git/`、`bin/gh.exe`），
+`desktop/src-tauri/tauri.conf.json` 里已经预置了 `bundle.resources` 映射（以下 JSON 为节选，仅展示 `bin/git/` 与 `bin/gh.exe`，完整映射见 `desktop/src-tauri/tauri.conf.json`），
 且 `bundle.active` 已设为 `true`（`targets: ["nsis"]`，Windows NSIS 打包配置已启用）：
 
 ```json
