@@ -35,8 +35,8 @@
     const descriptors = buttons.map(b => ({id: bounded(clean(b.getAttribute('data-test-id')), 80), text: bounded(clean(b.textContent), 80), enabled: enabledButton(b)}));
     return {connector, summary, style:bounded(clean(card.getAttribute('data-card-style')), 80), buttons: descriptors.length <= 8 ? descriptors : []};
   };
-  // Only explicit single-use consent and the observed two-button permission
-  // shape count. Index alone is never authorization; permanent grants are excluded.
+  // Select explicit, unique consent labels in a real confirmation card; button
+  // count and index are not authorization. Permanent grants are excluded.
   const targetIdFor = card => {
     const b = card.buttons;
     if (!b.length || b.length > 8 || new Set(b.map(x=>x.id)).size !== b.length || b.some(x=>!decisionId.test(x.id) || !x.text)) return '';
@@ -44,10 +44,11 @@
     if(reject.length !== 1 || !reject[0].enabled) return '';
     const once = b.filter(x=>x.enabled && ['允许一次','Allow once'].includes(x.text));
     if (once.length === 1 && once[0].id.startsWith('confirmation-secondary-button-')) return once[0].id;
-    // A plain Allow primary is accepted only in the exact two-button permission
-    // card shape; never use a primary ID as a generic fallback on richer cards.
-    if (card.style === 'permission' && b.length === 2 && reject[0].id === 'confirmation-secondary-button-0') {
-      const allow=b.filter(x=>x.enabled && x.id==='confirmation-primary-button-0' && ['允许','Allow'].includes(x.text));
+    // Recognized consent cards may acquire more decision buttons or new indices.
+    // Plain Allow is accepted only when unambiguous and not alongside a permanent grant.
+    if (once.length === 0 && ['permission','draftApproval'].includes(card.style) &&
+        !b.some(x=>['始终允许','Always allow','Always Allow'].includes(x.text))) {
+      const allow=b.filter(x=>x.enabled && ['允许','Allow'].includes(x.text));
       if(allow.length===1) return allow[0].id;
     }
     return '';

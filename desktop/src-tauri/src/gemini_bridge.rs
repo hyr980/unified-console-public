@@ -86,8 +86,9 @@ fn target_id(card:&ConfirmCard)->Option<&str> {
     if reject.len()!=1 || !reject[0].enabled{return None;}
     let once:Vec<_>=buttons.iter().filter(|b|b.enabled && matches!(b.text.as_str(),"允许一次"|"Allow once")).collect();
     if once.len()==1 && once[0].id.starts_with("confirmation-secondary-button-"){return Some(&once[0].id);}
-    if card.style=="permission" && buttons.len()==2 && reject[0].id=="confirmation-secondary-button-0" {
-        let allow:Vec<_>=buttons.iter().filter(|b|b.enabled && b.id=="confirmation-primary-button-0" && matches!(b.text.as_str(),"允许"|"Allow")).collect();
+    if once.is_empty() && matches!(card.style.as_str(),"permission"|"draftApproval") &&
+        !buttons.iter().any(|b|matches!(b.text.as_str(),"始终允许"|"Always allow"|"Always Allow")) {
+        let allow:Vec<_>=buttons.iter().filter(|b|b.enabled && matches!(b.text.as_str(),"允许"|"Allow")).collect();
         if allow.len()==1{return Some(&allow[0].id);}
     }
     None
@@ -378,7 +379,13 @@ mod confirmation_tests {
         for blocked in [card("A","B","confirmation-secondary-button-1","始终允许"),card("A","B","confirmation-primary-button-1","允许一次"),card("A","B","fake-id","允许一次")]{assert!(!allow_card(&p,&blocked));}
         let mut duplicate=c.clone();duplicate.buttons.push(duplicate.buttons[1].clone());assert!(!allow_card(&p,&duplicate));
         let mut disabled=c.clone(); for b in &mut disabled.buttons{b.enabled=false;} assert!(!allow_card(&p,&disabled));
-        let mut two=c.clone();two.buttons=vec![button("confirmation-secondary-button-0","Don't allow"),button("confirmation-primary-button-0","Allow")];assert!(allow_card(&p,&two));two.style="draftApproval".into();assert!(!allow_card(&p,&two));
+        let mut two=c.clone();two.buttons=vec![button("confirmation-secondary-button-0","Don't allow"),button("confirmation-primary-button-0","Allow")];assert!(allow_card(&p,&two));two.style="draftApproval".into();assert!(allow_card(&p,&two));
+        two.buttons[1].text="允许".into();assert!(allow_card(&p,&two));assert!(!allow_card(&ConfirmPolicy{enabled:false},&two));
+        two.style="unknown".into();assert!(!allow_card(&p,&two));
+        two.style="draftApproval".into();two.buttons.push(button("confirmation-secondary-button-1","其他"));assert!(allow_card(&p,&two));
+        two.buttons[1].id="confirmation-primary-button-3".into();assert!(allow_card(&p,&two));
+        two.buttons.push(button("confirmation-primary-button-4","允许"));assert!(!allow_card(&p,&two));two.buttons.pop();
+        two.buttons[2].text="始终允许".into();assert!(!allow_card(&p,&two));two.buttons.pop();
         two.style="permission".into();two.buttons[1].text="Always allow".into();assert!(!allow_card(&p,&two));
     }
     #[test]

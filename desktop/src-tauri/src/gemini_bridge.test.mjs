@@ -18,10 +18,10 @@ function element(text='', attrs={}) {
     click() { this.clicks++; }
   };
 }
-function fixture({connector='Unified Console', action='查询状态', once='允许一次', buttonId='confirmation-secondary-button-1'}={}) {
+function fixture({connector='Unified Console', action='查询状态', once='允许一次', buttonId='confirmation-secondary-button-1', style='permission'}={}) {
   const document=element();
   document.readyState='complete';
-  const card=element('',{'data-card-style':'permission'});
+  const card=element('',{'data-card-style':style});
   const title=element(connector);
   title.closest=s=>s===rootSelector ? card : null;
   const summary=element(action);
@@ -52,10 +52,27 @@ test('observes without clicking; only exact once target, independent of action t
   const g=fixture({connector:'',action:'',buttonId:'confirmation-secondary-button-2'});
   assert.equal(g.run('allow_confirmation',{expected:g.run('observe_confirmation').card}).state,'clicked');
 });
-test('plain Allow only in exact two-button permission shape; not permanent',()=>{
+test('plain Allow in known consent cards, independent of button count; not permanent',()=>{
   const f=fixture({once:'Allow',buttonId:'confirmation-primary-button-0'});
   f.row.queries.set('button[type="button"]',[f.reject,f.button]);
   assert.equal(f.run('allow_confirmation',{expected:f.run('observe_confirmation').card}).state,'clicked');
+  const actual=fixture({once:'允许',buttonId:'confirmation-primary-button-0',style:'draftApproval'});
+  actual.row.queries.set('button[type="button"]',[actual.reject,actual.button]);
+  const observed=actual.run('observe_confirmation').card;
+  assert.equal(actual.run('allow_confirmation',{expected:observed}).state,'clicked');
+  assert.equal(actual.button.clicks,1); assert.equal(actual.reject.clicks,0); assert.equal(actual.always.clicks,0);
+  const unknown=fixture({once:'允许',buttonId:'confirmation-primary-button-0',style:'unknown'});
+  unknown.row.queries.set('button[type="button"]',[unknown.reject,unknown.button]);
+  assert.equal(unknown.run('allow_confirmation',{expected:unknown.run('observe_confirmation').card}).state,'blocked');
+  const richer=fixture({once:'允许',buttonId:'confirmation-primary-button-0',style:'draftApproval'});
+  richer.row.queries.set('button[type="button"]',[richer.reject,richer.button,element('Other',{'data-test-id':'confirmation-secondary-button-1'})]);
+  assert.equal(richer.run('allow_confirmation',{expected:richer.run('observe_confirmation').card}).state,'clicked');
+  const moved=fixture({once:'允许',buttonId:'confirmation-primary-button-3',style:'draftApproval'});
+  moved.row.queries.set('button[type="button"]',[moved.reject,moved.button,element('Other',{'data-test-id':'confirmation-secondary-button-2'})]);
+  assert.equal(moved.run('allow_confirmation',{expected:moved.run('observe_confirmation').card}).state,'clicked');
+  const ambiguous=fixture({once:'允许',buttonId:'confirmation-primary-button-0',style:'draftApproval'});
+  ambiguous.row.queries.set('button[type="button"]',[ambiguous.reject,ambiguous.button,element('允许',{'data-test-id':'confirmation-primary-button-3'})]);
+  assert.equal(ambiguous.run('allow_confirmation',{expected:ambiguous.run('observe_confirmation').card}).state,'blocked');
   const g=fixture({once:'Allow',buttonId:'confirmation-primary-button-0'});
   assert.equal(g.run('allow_confirmation',{expected:g.run('observe_confirmation').card}).state,'blocked');
   const h=fixture({once:'始终允许'});
