@@ -1,4 +1,4 @@
-UC — Unified Console 0.6.0
+UC — Unified Console 0.6.1
 =========================
 
 统一控制台：记忆库、办公室协作、Git、网页版 Gemini 桥接与双平台媒体账号（B 站 / 抖音）桌面端。

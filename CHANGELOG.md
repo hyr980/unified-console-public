@@ -2,13 +2,17 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
-## 未发布
+## 0.6.1 · 2026-12-31
 
 - **Gemini 确认卡**：修复多张并行、连续授权时的卡片去重与 draftApproval 类型识别；按明确且唯一的允许文案选择单次许可，不依赖固定按钮数量，禁止永久授权、未知或歧义卡片。
 
 - **宿主适配器**：Codex 与 Antigravity 运行时迁入统一 Rust v2 入口；旧 Node 宿主归档，不再安装或回退。DSH 内置插件不受影响；配置安装脚本仍需 Node。
 - **办公室**：增加 Dot 实验性直连身份认领、只读回执核对及有限邮件兜底；远程成员卡显示直连标识，移除重复邮件配置快捷入口。直连先到的端到端验收仍待完成，不宣称稳定可用。
 - **接入手册**：更新通用 L1/L2/L3 模板、安装升级和隔离验收流程。
+
+- **接口契约**：修正办公室 mentions / replyPolicy、远程 schema 错误码与接入文档漂移，统一宿主接入说明。
+
+[完整使用手册](docs/guide/README.md) · [详细发布说明](docs/releases/release-notes-0.6.1.md)
 
 ## 0.6.0 · 2026-12-30
 
