@@ -50,7 +50,9 @@ fn load_queue(path: &Path) -> Value {
 }
 
 fn save_queue(path: &Path, doc: &Value) {
-    let _ = write_json_atomic(path, doc);
+    if let Err(e) = write_json_atomic(path, doc) {
+        eprintln!("[antigravity-host] wake queue write failed ({}): {e}", path.display());
+    }
 }
 
 fn safe_id(v: &str) -> bool {

@@ -32,7 +32,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// 请求来自哪个信任域。
@@ -67,8 +66,6 @@ pub struct LanAuth {
     /// 按客户端 IP 索引。**一台机器一个会话**：
     /// 同一台机器再握手一次就是换发（旧的直接作废），不会有两条并存。
     sessions: Mutex<HashMap<IpAddr, VrSession>>,
-    /// 令牌计数器，只为生成不重复的串。
-    seq: AtomicU64,
 }
 
 /// 独占绑定尝试的结果。
@@ -82,6 +79,8 @@ pub enum BindOutcome {
     ///    局域网里第二台陌生设备打一次就能领到合法令牌，操控花园和 PC 开关。
     ///    老大要的是「只认这台连过来的 VR，局域网其他设备通通 403」。
     OccupiedBy(IpAddr),
+    /// 操作系统 CSPRNG（`getrandom`）失败，拒绝签发可预测令牌。
+    RngError(String),
 }
 
 impl Default for LanAuth {
@@ -94,7 +93,6 @@ impl LanAuth {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
-            seq: AtomicU64::new(0),
         }
     }
 
@@ -119,7 +117,9 @@ impl LanAuth {
     ///    [`Self::bind_exclusive`]。两者语义必须分开：混成一个会让"重连换发"
     ///    和"首次绑定"分不清，而重连被拒是绝对不能发生的（VR 断线重连是常态）。
     pub fn bind(&self, ip: IpAddr, scene_run_id: impl Into<String>, now_ms: u64) -> String {
-        let token = self.new_token(ip);
+        let token = self
+            .new_token()
+            .expect("getrandom 失败，无法安全签发 vrToken");
         let session = VrSession {
             token: token.clone(),
             bound_at_ms: now_ms,
@@ -160,7 +160,10 @@ impl LanAuth {
             return BindOutcome::OccupiedBy(*holder);
         }
         // 同一 IP 重连 / 首次绑定，都走换发。
-        let token = self.new_token(ip);
+        let token = match self.new_token() {
+            Ok(t) => t,
+            Err(e) => return BindOutcome::RngError(e),
+        };
         map.insert(
             ip,
             VrSession {
@@ -261,22 +264,12 @@ impl LanAuth {
     /// ⚠️ 2026-12-15 评审 L2 修：原实现是 `vr-{nanos:x}{ipmix:x}-{n}`（时间戳 + IP 混合 +
     ///    自增序号），不是密码学随机源；同一出口或可推测连接时间窗口下可预测性偏高。
     ///    令牌虽然还绑源 IP，但既然要不可猜就该用真随机源。
-    fn new_token(&self, _ip: IpAddr) -> String {
+    fn new_token(&self) -> Result<String, String> {
         let mut bytes = [0u8; 16];
-        // getrandom 是 OS 提供的密码学随机源；失败时退回时间+序号混合（保持"不空串"的不变量，
-        // 但不能把失败当成正常路径静默产出可预测令牌——所以失败分支加显式告警）。
-        if getrandom::getrandom(&mut bytes).is_err() {
-            tracing::error!("getrandom 失败，退回非密码学随机源生成 vrToken");
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let n = self.seq.fetch_add(1, Ordering::Relaxed);
-            let ipmix: u128 = match _ip {
-                IpAddr::V4(v4) => u32::from(v4) as u128,
-                IpAddr::V6(v6) => v6.segments().iter().map(|s| *s as u128).sum::<u128>(),
-            };
-            return format!("vr-{nanos:x}{ipmix:x}-{n}");
+        // getrandom 是 OS 提供的密码学随机源；失败时直接报错，拒绝退回可预测令牌。
+        if let Err(e) = getrandom::getrandom(&mut bytes) {
+            tracing::error!("getrandom 失败，拒绝签发 vrToken：{e}");
+            return Err(format!("安全随机数生成失败，无法签发 vrToken：{e}"));
         }
         let mut s = String::with_capacity(3 + 32);
         s.push_str("vr-");
@@ -284,7 +277,7 @@ impl LanAuth {
             use std::fmt::Write as _;
             let _ = write!(&mut s, "{b:02x}");
         }
-        s
+        Ok(s)
     }
 }
 
@@ -394,6 +387,68 @@ pub enum Verdict {
 /// ⚠️ 局域网分支**必须带上 IP**：令牌是绑 IP 的，只比对令牌字符串的话，
 ///    一台机器的令牌泄露（截图、日志）就等于所有机器都能进。
 ///    所以这里要 `src_ip`，不是可选的"顺便看看"。
+/// 判断 `Host` 头的主机部分是否为本机回环（兼容可选端口）。
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((addr, port)) => {
+                if !port.is_empty() && !port.starts_with(':') {
+                    return false;
+                }
+                addr
+            }
+            None => return false,
+        }
+    } else if h.matches(':').count() == 1 {
+        h.split_once(':').map(|(a, _)| a).unwrap_or(h)
+    } else {
+        h
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name == "127.0.0.1"
+        || name == "::1"
+}
+
+/// 判断浏览器 `Origin` 头是否为本机回环或 Tauri 桌面前端来源。
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let o = origin.trim();
+    if o.is_empty() || o.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let host = if let Some(rest) = o.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = o.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = o.strip_prefix("tauri://") {
+        rest
+    } else {
+        return false;
+    };
+    let authority = host.split('/').next().unwrap_or(host);
+    is_loopback_host(authority) || authority.eq_ignore_ascii_case("tauri.localhost")
+}
+
+/// 本机回环请求防陌生网页跨站（Origin）与 DNS rebinding（Host）。
+///
+/// 缺失 `Host` 或 `Origin` 视为非浏览器本机客户端（UC 后端 / Unity / 单元测试），保持免认证放行。
+pub fn check_loopback_browser_headers(host: Option<&str>, origin: Option<&str>) -> Result<(), String> {
+    if let Some(h) = host {
+        if !is_loopback_host(h) {
+            return Err(format!("拒绝异常 Host 头的本机请求：{h}"));
+        }
+    }
+    if let Some(o) = origin {
+        if !is_allowed_loopback_origin(o) {
+            return Err(format!("拒绝来自非本机网页 Origin 的请求：{o}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn judge(
     auth: &LanAuth,
     policy: RoutePolicy,
@@ -401,6 +456,19 @@ pub fn judge(
     src_ip: IpAddr,
     path: &str,
     token: &str,
+) -> Verdict {
+    judge_for_scene(auth, policy, origin, src_ip, path, token, None)
+}
+
+/// 带可选 `scene_run_id` 的鉴权判定：局域网请求携带场景上下文时校验 `vrToken` 归属。
+pub fn judge_for_scene(
+    auth: &LanAuth,
+    policy: RoutePolicy,
+    origin: Origin,
+    src_ip: IpAddr,
+    path: &str,
+    token: &str,
+    scene_run_id: Option<&str>,
 ) -> Verdict {
     match policy {
         // 公开面：探针与握手口。
@@ -429,7 +497,7 @@ pub fn judge(
                     ),
                 };
             }
-            match auth.verify(src_ip, token, None) {
+            match auth.verify(src_ip, token, scene_run_id) {
                 Ok(()) => Verdict::Allow,
                 Err(e) => Verdict::Deny {
                     status: 403,
@@ -654,5 +722,44 @@ mod tests {
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "ab"));
         assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn loopback_browser_headers_block_dns_rebinding_and_stranger_origins() {
+        assert!(check_loopback_browser_headers(None, None).is_ok());
+        assert!(check_loopback_browser_headers(Some("127.0.0.1:8788"), None).is_ok());
+        assert!(check_loopback_browser_headers(Some("localhost:5173"), Some("http://localhost:5173")).is_ok());
+        assert!(check_loopback_browser_headers(Some("[::1]:8788"), Some("http://[::1]:5173")).is_ok());
+        assert!(check_loopback_browser_headers(Some("127.0.0.1:8788"), Some("http://tauri.localhost")).is_ok());
+        assert!(check_loopback_browser_headers(Some("127.0.0.1:8788"), Some("tauri://localhost")).is_ok());
+        assert!(check_loopback_browser_headers(Some("evil.example:8788"), None).is_err());
+        assert!(check_loopback_browser_headers(Some("127.0.0.1:8788"), Some("https://evil.example")).is_err());
+        assert!(check_loopback_browser_headers(Some("127.0.0.1:8788"), Some("null")).is_err());
+    }
+
+    #[test]
+    fn judge_for_scene_rejects_mismatched_scene_token() {
+        let auth = LanAuth::new();
+        let tok = auth.bind(lan_ip(), "garden-a", 1000);
+        let ok = judge_for_scene(
+            &auth,
+            RoutePolicy::LoopbackOrVr,
+            Origin::Lan,
+            lan_ip(),
+            "/v1/assets/a",
+            &tok,
+            Some("garden-a"),
+        );
+        assert_eq!(ok, Verdict::Allow);
+        let denied = judge_for_scene(
+            &auth,
+            RoutePolicy::LoopbackOrVr,
+            Origin::Lan,
+            lan_ip(),
+            "/v1/assets/a",
+            &tok,
+            Some("garden-b"),
+        );
+        assert!(matches!(denied, Verdict::Deny { status: 403, .. }));
     }
 }

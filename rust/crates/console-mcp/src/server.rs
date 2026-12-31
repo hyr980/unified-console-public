@@ -2670,10 +2670,8 @@ impl McpServer {
                 let Some(def) = find_git_op(op) else {
                     return Err(ToolErr::hard("bad-args", format!("没有这个操作：{op}")));
                 };
-                // ⚠️ 2026-12-11 复审（H1）：console-git 的非 GET 路由要 `x-console-internal`
-                // 凭条（同机其他用户进程连得进来，登记表挡不住它们）。MCP 是「本机合法
-                // 调用方」，读一次凭条就带上；读不到（单机独立跑、没控制面）就照旧空着，
-                // 后端那边同样允许无凭条模式，两边口径一致。
+                // Git 业务读写统一要求内部凭条；MCP 自动携带，不向调用方暴露。
+                // 若控制面尚未初始化凭条，Git 后端拒绝业务请求；健康探测例外。
                 let tok = self.internal_token(false).await;
                 let mut git_hdrs: Vec<(&str, String)> = Vec::new();
                 if !tok.is_empty() {

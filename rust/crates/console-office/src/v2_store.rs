@@ -415,6 +415,11 @@ pub struct DeliveryRecord {
 
 /// A timeout emitted by the local HTTP dispatcher (never a remote or host-supplied status).
 pub(crate) const HTTP_TIMEOUT_DETAIL_PREFIX: &str = "http-timeout:";
+/// Persisted on startup for claims left by an interrupted dispatcher. Never claim these again.
+pub(crate) const INTERRUPTED_CLAIM_DETAIL: &str = "recovery:interrupted-claim";
+pub(crate) const LEGACY_UNVERIFIED_QUEUE_DETAIL: &str = "recovery:legacy-queued-unverified";
+pub(crate) const UNSUBMITTED_HANDOVER_RESUMED: &str = "unsubmitted:handover-resumed-v2";
+pub(crate) const UNSUBMITTED_HANDOVER_IN_PROGRESS: &str = "unsubmitted:handover-in-progress-v2";
 
 impl DeliveryRecord {
     pub(crate) fn is_http_timeout_unknown(&self) -> bool {
@@ -1651,6 +1656,103 @@ impl OfficeV2Store {
         Ok(rows)
     }
 
+    /// Only the process that has acquired the Office listener calls this at startup,
+    /// before serving requests/starting new dispatch workers. Prior worker claims
+    /// may already have emitted a wake, so record uncertainty instead of requeuing.
+    pub(crate) fn mark_interrupted_claims(&self) -> Result<usize, StoreError> {
+        let conn = self.lock()?;
+        // Old releases allowed host/remote queue detail to overlap with our
+        // internal handover markers. Once a target was resolved, there is no
+        // durable proof that a queued row never crossed the submission boundary.
+        // Park these rows as unknown too. Truly parked local rows with an empty
+        // session have never been claimable and remain queued until an explicit bind.
+        Ok(conn.execute(
+            "UPDATE deliveries SET status = 'unknown',
+               detail = CASE WHEN status = 'accepted' THEN ?1 ELSE ?2 END,
+               updated_at = ?3
+             WHERE (status = 'accepted' AND detail LIKE 'claimed:%')
+               OR (status = 'queued' AND detail IN ('','handover_resumed','handover_in_progress','skipped_handover_in_progress')
+                   AND (target_session_snapshot != '' OR driver = 'remote-wake'))",
+            params![INTERRUPTED_CLAIM_DETAIL, LEGACY_UNVERIFIED_QUEUE_DETAIL, now_rfc3339()],
+        )?)
+    }
+
+    /// A bounded, cursor-based sweep of receipt-check candidates. Ledgered and
+    /// never-submitted queued rows are dispatched separately by the existing CAS
+    /// claim path. Cursor pagination avoids starving later rows behind permanent
+    /// uncertainty or offline hosts.
+    pub(crate) fn list_recovery_receipts(
+        &self,
+        after_id: &str,
+        limit: usize,
+    ) -> Result<Vec<DeliveryRecord>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT d.msg_id, d.agent_id, d.delivery_id, d.target_session_snapshot,
+                    d.driver, d.status, d.detail, d.updated_at
+             FROM deliveries d
+             JOIN messages m ON m.id = d.msg_id
+             JOIN rooms r ON r.id = m.room_id
+             JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
+             WHERE d.delivery_id > ?1 AND r.archived = 0 AND rm.handover_in_progress = 0
+               AND ((d.driver = 'plugin-http' AND rm.kind = 'local'
+                     AND d.target_session_snapshot != ''
+                     AND rm.active_session_id = d.target_session_snapshot)
+                    OR (d.driver = 'remote-wake' AND rm.kind = 'remote'))
+               AND (d.status = 'accepted'
+                    OR (d.status = 'queued' AND d.detail NOT IN ('unsubmitted:handover-resumed-v2','unsubmitted:handover-in-progress-v2'))
+                    OR (d.status = 'unknown' AND (d.detail IN (?3, ?4)
+                        OR (d.driver = 'plugin-http' AND d.detail GLOB 'http-timeout:?*'))))
+             ORDER BY d.delivery_id ASC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![after_id, limit.clamp(1, MAX_PAGE_LIMIT) as i64, INTERRUPTED_CLAIM_DETAIL, LEGACY_UNVERIFIED_QUEUE_DETAIL],
+            row_to_delivery,
+        )?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn recovery_receipt_room(
+        &self, expected: &DeliveryRecord,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.lock()?;
+        query_recovery_receipt_room(&conn, expected)
+    }
+
+    /// Receipt-only transition against the exact selected snapshot. Local
+    /// callers must first verify authenticated native item/turn evidence.
+    /// A remote queue receipt is keyed by target, message and delivery ID;
+    /// it can restore a queued/accepted receipt, but cannot create a new wake.
+    pub(crate) fn apply_recovery_receipt(
+        &self, expected: &DeliveryRecord, status: DeliveryStatus, detail: &str,
+    ) -> Result<bool, StoreError> {
+        let safe = if expected.driver == "plugin-http" {
+            status == DeliveryStatus::Delivered
+        } else if expected.driver == "remote-wake" {
+            match status {
+                DeliveryStatus::Delivered => detail == "gemini-bridge:sent",
+                DeliveryStatus::Accepted => detail == "remote-mail:sent",
+                DeliveryStatus::Queued => detail == "remote-queue:pending",
+                _ => false,
+            }
+        } else { false };
+        if !safe || (status == expected.status && detail == expected.detail) {
+            return Ok(false);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if query_recovery_receipt_room(&tx, expected)?.is_none() {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE deliveries SET status = ?2, detail = ?3, updated_at = ?4
+             WHERE delivery_id = ?1",
+            params![expected.delivery_id, status.as_str(), detail, now_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceRecord>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
@@ -1735,7 +1837,7 @@ impl OfficeV2Store {
                  INNER JOIN messages m ON m.id = d.msg_id
                  LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
                  WHERE m.room_id = ?1
-                   AND (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('','handover_resumed','handover_in_progress','skipped_handover_in_progress')))
+                   AND (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('unsubmitted:handover-resumed-v2','unsubmitted:handover-in-progress-v2')))
                    AND COALESCE(rm.handover_in_progress, 0) = 0
                    AND (COALESCE(rm.kind, 'local') = 'remote' OR d.target_session_snapshot != '')
                  ORDER BY d.updated_at ASC, d.msg_id ASC, d.agent_id ASC
@@ -1752,7 +1854,7 @@ impl OfficeV2Store {
                  FROM deliveries d
                  INNER JOIN messages m ON m.id = d.msg_id
                  LEFT JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
-                 WHERE (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('','handover_resumed','handover_in_progress','skipped_handover_in_progress')))
+                 WHERE (d.status = 'ledgered' OR (d.status = 'queued' AND d.detail IN ('unsubmitted:handover-resumed-v2','unsubmitted:handover-in-progress-v2')))
                    AND COALESCE(rm.handover_in_progress, 0) = 0
                    AND (COALESCE(rm.kind, 'local') = 'remote' OR d.target_session_snapshot != '')
                  ORDER BY d.updated_at ASC, d.msg_id ASC, d.agent_id ASC
@@ -2313,6 +2415,33 @@ fn query_timeout_receipt_room(
     .map_err(StoreError::from)
 }
 
+fn query_recovery_receipt_room(
+    conn: &Connection, expected: &DeliveryRecord,
+) -> Result<Option<String>, StoreError> {
+    conn.query_row(
+        "SELECT m.room_id FROM deliveries d
+         JOIN messages m ON m.id = d.msg_id
+         JOIN rooms r ON r.id = m.room_id
+         JOIN room_members rm ON rm.room_id = m.room_id AND rm.agent_id = d.agent_id
+         WHERE d.delivery_id = ?1 AND d.msg_id = ?2 AND d.agent_id = ?3
+           AND d.target_session_snapshot = ?4 AND d.driver = ?5
+           AND d.status = ?6 AND d.detail = ?7 AND d.updated_at = ?8
+           AND r.archived = 0 AND rm.handover_in_progress = 0
+           AND ((d.driver = 'plugin-http' AND rm.kind = 'local'
+                 AND d.target_session_snapshot != '' AND rm.active_session_id = d.target_session_snapshot)
+                OR (d.driver = 'remote-wake' AND rm.kind = 'remote'))
+           AND (d.status = 'accepted'
+                OR (d.status = 'queued' AND d.detail NOT IN ('unsubmitted:handover-resumed-v2','unsubmitted:handover-in-progress-v2'))
+                OR (d.status = 'unknown' AND (d.detail IN (?9, ?10)
+                    OR (d.driver = 'plugin-http' AND d.detail GLOB 'http-timeout:?*'))))",
+        params![
+            expected.delivery_id, expected.msg_id, expected.agent_id, expected.target_session_snapshot,
+            expected.driver, expected.status.as_str(), expected.detail, expected.updated_at,
+            INTERRUPTED_CLAIM_DETAIL, LEGACY_UNVERIFIED_QUEUE_DETAIL,
+        ], |row| row.get(0),
+    ).optional().map_err(StoreError::from)
+}
+
 fn supersede_unverified_deliveries(
     tx: &Transaction<'_>,
     room_id: &str,
@@ -2327,7 +2456,7 @@ fn supersede_unverified_deliveries(
            AND target_session_snapshot = ?3
            AND (status IN ('ledgered','accepted','queued')
                 OR (status = 'unknown' AND driver = 'plugin-http'
-                    AND detail GLOB 'http-timeout:?*'))
+                    AND (detail GLOB 'http-timeout:?*' OR detail IN ('recovery:interrupted-claim','recovery:legacy-queued-unverified'))))
            AND msg_id IN (SELECT id FROM messages WHERE room_id = ?1)",
         params![room_id, agent_id, old_session_id, now],
     )?;
@@ -2358,7 +2487,7 @@ pub(crate) fn backfill_parked_deliveries(
     }
     let changed = tx.execute(
         "UPDATE deliveries
-         SET target_session_snapshot = ?3, detail = 'handover_resumed', updated_at = ?4
+         SET target_session_snapshot = ?3, detail = ?5, updated_at = ?4
          WHERE agent_id = ?2
            AND status IN ('ledgered','queued')
            AND target_session_snapshot = ''
@@ -2367,7 +2496,7 @@ pub(crate) fn backfill_parked_deliveries(
                SELECT 1 FROM room_members rm
                WHERE rm.room_id = ?1 AND rm.agent_id = ?2 AND rm.kind = 'local'
            )",
-        params![room_id, agent_id, session, now],
+        params![room_id, agent_id, session, now, UNSUBMITTED_HANDOVER_RESUMED],
     )?;
     Ok(changed as u64)
 }
@@ -2849,7 +2978,7 @@ mod tests {
                         target_session_snapshot: "s1".into(),
                         driver: "local".into(),
                         status: DeliveryStatus::Queued,
-                        detail: String::new(),
+                        detail: UNSUBMITTED_HANDOVER_RESUMED.into(),
                     },
                     NewDeliveryIntent {
                         agent_id: "c".into(),
@@ -3325,7 +3454,7 @@ mod tests {
         for id in &ids {
             let d = store.get_delivery_by_id(id).unwrap().unwrap();
             assert_eq!(d.target_session_snapshot, "sess-new");
-            assert_eq!(d.detail, "handover_resumed");
+            assert_eq!(d.detail, UNSUBMITTED_HANDOVER_RESUMED);
         }
         let claimed = store.claim_pending_deliveries("w-claim-bind", Some(&room.id), 32).unwrap();
         assert_eq!(claimed.len(), 2);

@@ -570,6 +570,14 @@ async fn admin_tools_enforce_boss_and_ui_token_boundaries() {
     assert_eq!(spoof.status(), StatusCode::BAD_REQUEST);
     assert_eq!(bridge.get_state()["debug"], false);
 
+    let missing_ui = client
+        .post(format!("{base}/api/call"))
+        .header("x-console-internal", &token)
+        .json(&json!({ "memberId": "boss", "tool": "set_debug", "args": { "enabled": true } }))
+        .send().await.unwrap();
+    assert_eq!(missing_ui.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bridge.get_state()["debug"], false);
+
     // 4. Authorized boss WITH valid X-Office-UI succeeds (including frontend field names `enabled` / `target`)
     let ok_debug: Value = client
         .post(format!("{base}/api/call"))
@@ -596,6 +604,42 @@ async fn admin_tools_enforce_boss_and_ui_token_boundaries() {
         .json(&json!({ "memberId": "boss", "tool": "connect_member", "args": { "memberId": "codex", "connected": false } }))
         .send().await.unwrap().json().await.unwrap();
     assert_eq!(ok_conn["ok"], true);
+}
+
+#[tokio::test]
+async fn default_boss_and_alive_require_a_valid_internal_credential() {
+    let tmp = TempDir::new().unwrap();
+    let (base, token, bridge) = spawn_office_with_ui_token(&tmp, "").await;
+    let client = reqwest::Client::new();
+    let body = json!({ "memberId": "boss", "tool": "set_debug", "args": { "enabled": true } });
+    let no_token = client.post(format!("{base}/api/call")).json(&body).send().await.unwrap();
+    assert_eq!(no_token.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(bridge.get_state()["debug"], false);
+    let valid: Value = client.post(format!("{base}/api/call"))
+        .header("x-console-internal", &token).json(&body)
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(valid["ok"], true);
+    assert_eq!(bridge.get_state()["debug"], true, "trusted default desktop owner still works");
+    let no_alive = client.get(format!("{base}/api/alive?memberId=codex"))
+        .send().await.unwrap();
+    assert_eq!(no_alive.status(), StatusCode::UNAUTHORIZED);
+    let stale = client.get(format!("{base}/api/alive?memberId=codex"))
+        .header("x-console-internal", "incorrect").send().await.unwrap();
+    assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+    assert!(bridge.is_alive_authorized(&console_office::bridge::CallOpts {
+        internal_token: Some(token), ui_token: None,
+    }));
+
+    // An isolated installation without *any* token also fails closed,
+    // rather than marking an unauthenticated identity online.
+    let unconfigured = TempDir::new().unwrap();
+    let dl = OfficeDataLayer::new(unconfigured.path().join("office"), unconfigured.path().into());
+    let empty = OfficeBridge::new(dl, String::new(), String::new(), 2000);
+    let no_credentials = console_office::bridge::CallOpts { internal_token: None, ui_token: None };
+    assert!(!empty.is_alive_authorized(&no_credentials));
+    let result = empty.invoke_tool("boss", "set_debug", &json!({"enabled":true}), &no_credentials).await.unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(empty.get_state()["debug"], false);
 }
 
 #[tokio::test]

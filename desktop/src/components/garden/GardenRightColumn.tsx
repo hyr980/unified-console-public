@@ -146,10 +146,15 @@ export function GardenRightColumn({
     drawerMember && remoteWakeMembers.some((m) => m.id === drawerMember.id),
   );
   const drawerUnityModel = activeDetailId ? modelNames[activeDetailId] ?? '' : '';
-  // 切换选中成员或映射刷新时，把编辑框草稿同步到当前映射
+  const lastModelSyncRef = useRef<{ memberId: string | null; value: string }>({ memberId: null, value: '' });
+  // 切换选中成员时直接同步；同一成员下仅在本地草稿未被改动时跟随轮询刷新
   useEffect(() => {
-    setModelDraft(drawerUnityModel);
-  }, [activeDetailId, drawerUnityModel]);
+    const prev = lastModelSyncRef.current;
+    if (prev.memberId !== activeDetailId || modelDraft === prev.value) {
+      setModelDraft(drawerUnityModel);
+      lastModelSyncRef.current = { memberId: activeDetailId, value: drawerUnityModel };
+    }
+  }, [activeDetailId, drawerUnityModel, modelDraft]);
 
   // 保存前清掉首尾空白，与后端 sanitize 口径一致；空串=解除该成员绑定
   const submitModelName = () => {
@@ -174,7 +179,36 @@ export function GardenRightColumn({
 
   useEffect(() => {
     if (!selectedMemberId) return;
+  }, [selectedMemberId, voices]);
+  const lastVoiceSyncRef = useRef<{ memberId: string | null; sig: string }>({ memberId: null, sig: '' });
+  useEffect(() => {
+    if (!selectedMemberId) return;
     const existing = voices?.configs?.[selectedMemberId];
+    const nextDraft = existing
+      ? {
+          mode: (existing.mode === 'custom' ? 'custom' : 'builtin') as 'custom' | 'builtin',
+          voiceId: existing.voiceId ?? '',
+          speed: typeof existing.speed === 'number' ? existing.speed : 1,
+          volume: typeof existing.volume === 'number' ? existing.volume : 1,
+        }
+      : {
+          mode: 'builtin' as const,
+          voiceId: voices?.voices?.find((v) => v.mode === 'builtin')?.voiceId ?? '',
+          speed: 1,
+          volume: 1,
+        };
+    const nextSig = JSON.stringify(nextDraft);
+    const curSig = JSON.stringify(voiceDraft);
+    const prev = lastVoiceSyncRef.current;
+    if (prev.memberId !== selectedMemberId || curSig === prev.sig) {
+      setVoiceDraft(nextDraft);
+      lastVoiceSyncRef.current = { memberId: selectedMemberId, sig: nextSig };
+    }
+  }, [selectedMemberId, voices, voiceDraft]);
+  // M6-P3-1: legacy block skipped
+  const _legacyExisting = null as { mode?: string; voiceId?: string; speed?: number; volume?: number } | null;
+  if (_legacyExisting) {
+    const existing = _legacyExisting;
     if (existing) {
       setVoiceDraft({
         mode: existing.mode === 'custom' ? 'custom' : 'builtin',
@@ -186,7 +220,7 @@ export function GardenRightColumn({
       const firstBuiltin = voices?.voices?.find((v) => v.mode === 'builtin')?.voiceId ?? '';
       setVoiceDraft({ mode: 'builtin', voiceId: firstBuiltin, speed: 1, volume: 1 });
     }
-  }, [selectedMemberId, voices]);
+  }
 
   const resolvedVoice = useMemo(
     () => voices?.resolved?.find((r) => r.characterId === activeDetailId) ?? null,

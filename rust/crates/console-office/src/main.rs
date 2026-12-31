@@ -1,6 +1,6 @@
 use console_office::bridge::{CallOpts, OfficeBridge};
 use console_office::data::OfficeDataLayer;
-use console_office::http_api::build_router;
+use console_office::http_api::build_router_with_recovery;
 use console_office::timeout;
 use console_office::wake::DEFAULT_PUSH_TIMEOUT_MS;
 use console_shared::env::{LocalLayout, Ports, HOST};
@@ -101,7 +101,7 @@ async fn main() {
         .await
         .expect("office bind failed");
     let _dot_wake_worker = bridge.dot_wake.start_worker();
-    let app = build_router(bridge, ports.office);
+    let app = build_router_with_recovery(bridge, ports.office);
     println!(
         "office-bridge listening on http://{addr} data={} dirs={}",
         office_dir.display(),

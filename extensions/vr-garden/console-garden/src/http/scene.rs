@@ -93,6 +93,9 @@ pub async fn scene_connect(
                 None => None,
                 Some(ip) => {
                     match st.auth.bind_exclusive(ip, run_id, now_ms()) {
+                        crate::auth::BindOutcome::RngError(e) => {
+                            return fail(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, e);
+                        }
                         crate::auth::BindOutcome::Bound(t) => Some(t),
                         crate::auth::BindOutcome::OccupiedBy(holder) => {
                             return occupied_response(run_id, holder, ip)
@@ -176,6 +179,11 @@ pub async fn scene_connect(
             let vr_token = match lan_token_need {
                 None => None,
                 Some(ip) => match st.auth.bind_exclusive(ip, run_id, now_ms()) {
+                    crate::auth::BindOutcome::RngError(e) => {
+                        drop(scenes);
+                        drop(store);
+                        return fail(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, e);
+                    }
                     crate::auth::BindOutcome::Bound(t) => Some(t),
                     crate::auth::BindOutcome::OccupiedBy(holder) => {
                         drop(scenes);
@@ -229,6 +237,11 @@ pub async fn scene_connect(
             //    返回 403，真实玩家坐标已被篡改、空间权威已被切走。绑定检查必须在任何
             //    状态修改之前。
             let vr_token = match st.auth.bind_exclusive(ip, &active_key, now_ms()) {
+                crate::auth::BindOutcome::RngError(e) => {
+                    drop(scenes);
+                    drop(store);
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, e);
+                }
                 crate::auth::BindOutcome::Bound(t) => t,
                 crate::auth::BindOutcome::OccupiedBy(holder) => {
                     drop(scenes);
@@ -373,6 +386,11 @@ pub async fn scene_connect(
     let vr_token = match lan_token_need {
         None => None,
         Some(ip) => match st.auth.bind_exclusive(ip, &run_id, now_ms()) {
+            crate::auth::BindOutcome::RngError(e) => {
+                drop(scenes);
+                drop(store);
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal, e);
+            }
             crate::auth::BindOutcome::Bound(t) => Some(t),
             crate::auth::BindOutcome::OccupiedBy(holder) => {
                 drop(scenes);

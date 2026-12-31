@@ -4,11 +4,14 @@ import { createServer } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { startWakeServer } from './codex/lib/wake-endpoint.mjs'
-import { createCallbackHandler, claimQueuedWakesForSession } from './antigravity/lib/core.mjs'
-import { loadConfig } from './antigravity/lib/config.mjs'
-
-test('media uses current bindings, never an office fallback', async t => {
+// Historical Node adapter regression only; neither legacy adapter is installed
+// by UC v2. Do not start an archived host unless this isolated test is explicit.
+test('legacy media uses current bindings, never an office fallback', {
+  skip: process.env.UC_RUN_LEGACY_NODE_TEST !== '1'
+}, async t => {
+  const { startWakeServer } = await import('./legacy-node-codex/lib/wake-endpoint.mjs')
+  const { createCallbackHandler, claimQueuedWakesForSession } = await import('./legacy-node-antigravity/lib/core.mjs')
+  const { loadConfig } = await import('./legacy-node-antigravity/lib/config.mjs')
   const root = mkdtempSync(join(tmpdir(), 'uc-media-host-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const token = 'only-a-stub'

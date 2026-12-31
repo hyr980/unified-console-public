@@ -326,7 +326,23 @@ pub fn remove_attachment(
         )
         .ok();
     let Some(id) = id else { return false };
-    let p = item_dir(attachments_root, item_id).join(filename);
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains(':')
+        || filename.contains('\0')
+    {
+        return false;
+    }
+    let dir = item_dir(attachments_root, item_id);
+    let p = dir.join(filename);
+    if let (Ok(base_c), Ok(p_c)) = (std::fs::canonicalize(&dir), std::fs::canonicalize(&p)) {
+        if !p_c.starts_with(&base_c) {
+            return false;
+        }
+    }
     // ⚠️ 文件删失败也继续删库里的行 —— 否则会留下"登记着但永远删不掉"的僵尸
     let _ = std::fs::remove_file(&p);
     db.execute("DELETE FROM attachments WHERE id=?", params![id]).is_ok()

@@ -295,7 +295,9 @@ pub fn apply_task_side_effects(dl: &OfficeDataLayer, msg: &Value) {
                         created_at: now,
                         closed_at: None,
                     };
-                    let _ = dl.upsert_task(rec);
+                    if let Err(e) = dl.upsert_task(rec) {
+                        eprintln!("[office] task.assign upsert_task 失败 ({main_id}): {e}");
+                    }
                 }
             }
         }
@@ -306,13 +308,17 @@ pub fn apply_task_side_effects(dl: &OfficeDataLayer, msg: &Value) {
                     .into_iter()
                     .find(|t| t.subtasks.iter().any(|s| s.id == sub_id && s.state == "assigned"))
                 {
-                    let _ = dl.set_subtask_state(sub_id, "working", data.get("note").and_then(|v| v.as_str()));
+                    if let Err(e) = dl.set_subtask_state(sub_id, "working", data.get("note").and_then(|v| v.as_str())) {
+                        eprintln!("[office] task.ack set_subtask_state 失败 ({sub_id}): {e}");
+                    }
                 }
             }
         }
         "task.deliver" => {
             if let Some(sub_id) = data.get("task").and_then(|v| v.as_str()) {
-                let _ = dl.set_subtask_state(sub_id, "delivered", data.get("note").and_then(|v| v.as_str()));
+                if let Err(e) = dl.set_subtask_state(sub_id, "delivered", data.get("note").and_then(|v| v.as_str())) {
+                    eprintln!("[office] task.deliver set_subtask_state 失败 ({sub_id}): {e}");
+                }
             }
         }
         "task.status" => {
@@ -320,7 +326,9 @@ pub fn apply_task_side_effects(dl: &OfficeDataLayer, msg: &Value) {
                 data.get("task").and_then(|v| v.as_str()),
                 data.get("state").and_then(|v| v.as_str()),
             ) {
-                let _ = dl.set_subtask_state(sub_id, state, data.get("note").and_then(|v| v.as_str()));
+                if let Err(e) = dl.set_subtask_state(sub_id, state, data.get("note").and_then(|v| v.as_str())) {
+                    eprintln!("[office] task.status set_subtask_state 失败 ({sub_id}->{state}): {e}");
+                }
             }
         }
         _ => {}

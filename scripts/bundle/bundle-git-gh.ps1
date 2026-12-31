@@ -140,8 +140,8 @@ function Invoke-Pin($root) {
   $pins = Get-Content -Raw -Path $pinsPath | ConvertFrom-Json
 
   $gitRel = Get-Release 'git-for-windows/git' $GitTag
-  $gitAsset = $gitRel.assets | Where-Object { $_.name -match '^PortableGit-.*-64-bit\.7z\.exe$' } | Select-Object -First 1
-  if (-not $gitAsset) { throw "Git for Windows $($gitRel.tag_name) 没有找到 PortableGit 64 位资产" }
+  $gitAsset = $gitRel.assets | Where-Object { $_.name -match '^MinGit-.*-64-bit\.zip$' } | Select-Object -First 1
+  if (-not $gitAsset) { throw "Git for Windows $($gitRel.tag_name) 没有找到 MinGit 64 位 zip 资产" }
   $gitDigest = Get-AssetDigest $gitAsset
   if (-not $gitDigest) { throw '官方资产没给 digest，无法固定 SHA256：请手工核对后填 pins.json（不猜）' }
 
@@ -157,8 +157,9 @@ function Invoke-Pin($root) {
     asset   = $gitAsset.name
     url     = $gitAsset.browser_download_url
     sha256  = $gitDigest
+    format  = 'zip'
     license = 'GPL-2.0'
-    licenseFileInArchive = 'COPYING'
+    licenseFileInArchive = 'LICENSE.txt'
   }
   $pins.githubCli = [ordered]@{
     version = ($ghRel.tag_name -replace '^v', '')

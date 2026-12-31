@@ -287,6 +287,8 @@ export interface DotWakeSettings {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
+  clientSecretConfigured?: boolean;
+  refreshTokenConfigured?: boolean;
   targets: DotWakeTarget[];
   proxy?: string;
 }

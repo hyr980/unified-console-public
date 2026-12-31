@@ -884,30 +884,60 @@ export function OfficePage({
       const next = { ...prev };
       for (const r of results) {
         if (!r) continue;
-        next[r.msgId] = r.deliveries;
+        const prevList = next[r.msgId] ?? [];
+        const byKey = new Map<string, OfficeV2Delivery>();
+        for (const d of prevList) {
+          byKey.set(d.delivery_id || d.agent_id, d);
+        }
+        let anyUpdated = false;
+        for (const d of r.deliveries) {
+          const key = d.delivery_id || d.agent_id;
+          const old = byKey.get(key);
+          if (!old || !old.updated_at || (d.updated_at && d.updated_at >= old.updated_at)) {
+            byKey.set(key, d);
+            anyUpdated = true;
+          }
+        }
+        if (anyUpdated) {
+          next[r.msgId] = Array.from(byKey.values());
+        }
+        if (anyUpdated)
         changed = true;
       }
       return changed ? next : prev;
     });
   }, []);
 
+  const roomReqSeqRef = useRef<Record<string, number>>({});
   const loadRoomContent = useCallback(
     async (roomId: string, opts?: { silent?: boolean }) => {
+      const reqSeq = (roomReqSeqRef.current[roomId] ?? 0) + 1;
+      roomReqSeqRef.current[roomId] = reqSeq;
       if (!opts?.silent) setMsgLoading(true);
       try {
         const [memRes, msgRes] = await Promise.all([
           fetchOfficeV2RoomMembers(roomId),
           fetchOfficeV2RoomMessages(roomId, { limit: 60 }),
         ]);
-        if (roomId !== activeRoomIdRef.current) return;
+        if (roomId !== activeRoomIdRef.current || reqSeq !== roomReqSeqRef.current[roomId]) return;
         if (memRes.ok && memRes.data?.ok) {
           setRoomMembers(memRes.data.members ?? []);
           setMembersLoadedRoom(roomId);
         }
         if (msgRes.ok && msgRes.data?.ok) {
           const items = msgRes.data.items ?? [];
-          setRoomMessages(items);
-          setRoomHasMore(Boolean(msgRes.data.hasMore));
+          if (opts?.silent) {
+            setRoomMessages((prev) => {
+              if (prev.length === 0) return items;
+              const byId = new Map<string, OfficeV2Message>();
+              for (const m of prev) byId.set(m.id, m);
+              for (const m of items) byId.set(m.id, m);
+              return Array.from(byId.values()).sort((a, b) => a.cursor - b.cursor);
+            });
+          } else {
+            setRoomMessages(items);
+          }
+          if (!opts?.silent) setRoomHasMore(Boolean(msgRes.data.hasMore));
           const latest = items[items.length - 1];
           if (latest) {
             setLastCursorByRoom((prev) => ({ ...prev, [roomId]: Math.max(prev[roomId] ?? 0, latest.cursor) }));
@@ -1084,13 +1114,41 @@ export function OfficePage({
         ticket = undefined;
       }
       if (disposed) return;
+      let sseReconnectTimer: number | null = null;
+      const reconnectSse = () => {
+        if (disposed) return;
+        unsub?.();
+        unsub = null;
+        if (sseReconnectTimer !== null) window.clearTimeout(sseReconnectTimer);
+        sseReconnectTimer = window.setTimeout(() => {
+          sseReconnectTimer = null;
+          if (disposed) return;
+          void fetchOfficeV2EventsTicket()
+            .then((res) => (res.ok && res.data?.ok ? res.data.ticket?.trim() : undefined))
+            .catch(() => undefined)
+            .then((freshTicket) => {
+              if (disposed) return;
+              unsub = subscribeOfficeV2Events(onEvent, {
+                ...(freshTicket ? { ticket: freshTicket } : {}),
+                onOpen: () => {
+                  if (!disposed) setSseConnected(true);
+                },
+                onError: () => {
+                  if (disposed) return;
+                  setSseConnected(false);
+                  reconnectSse();
+                },
+              });
+            });
+        }, 3000);
+      };
       unsub = subscribeOfficeV2Events(onEvent, {
         ...(ticket ? { ticket } : {}),
         onOpen: () => {
           if (!disposed) setSseConnected(true);
         },
         onError: () => {
-          if (!disposed) setSseConnected(false);
+          if (!disposed) { setSseConnected(false); reconnectSse(); }
         },
       });
     })();

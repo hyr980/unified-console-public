@@ -567,6 +567,32 @@ async fn auth_guard(
         ),
     };
     let policy = crate::auth::policy_for(req.method().as_str(), req.uri().path());
+    if origin == crate::auth::Origin::Loopback && policy != crate::auth::RoutePolicy::Public {
+        let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+        let req_origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+        if let Err(msg) = crate::auth::check_loopback_browser_headers(host, req_origin) {
+            return fail(StatusCode::FORBIDDEN, ErrorCode::BadRequest, msg);
+        }
+    }
+    let scene_run_id: Option<String> = req
+        .headers()
+        .get("x-scene-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            req.uri().query().and_then(|q| {
+                q.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    if (k == "sceneRunId" || k == "scene_run_id") && !v.trim().is_empty() {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                })
+            })
+        });
     let token = crate::auth::token_from_headers(
         req.headers()
             .get("x-vr-token")
@@ -575,13 +601,13 @@ async fn auth_guard(
             .get("authorization")
             .and_then(|v| v.to_str().ok()),
     );
-    match crate::auth::judge(
+    match crate::auth::judge_for_scene(
         &st.auth,
         policy,
         origin,
         ip,
         req.uri().path(),
-        &token,
+        &token, scene_run_id.as_deref(),
     ) {
         crate::auth::Verdict::Allow => next.run(req).await,
         crate::auth::Verdict::Deny { status, message } => {

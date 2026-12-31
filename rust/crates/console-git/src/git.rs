@@ -113,6 +113,36 @@ pub(crate) fn bundled_bin(exe: &Path, exe_name: &str) -> Option<PathBuf> {
 /// 跑一条 git 命令并拿 stdout。
 ///
 /// 禁用继承的凭据助手及终端提示，避免本地查询唤起交互窗口。
+const LOCAL_GIT_TIMEOUT_SECS: u64 = 60;
+const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+
+fn read_pipe_capped<R: std::io::Read>(mut s: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remain = limit.saturating_sub(buf.len());
+                if remain > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remain)]);
+                }
+            }
+        }
+    }
+    buf
+}
+
+/// Only operations receiving explicit file paths after -- need literal matching.
+/// Do not pass the global flag to composite Git commands such as stash; their own
+/// internal subcommands may use pathspec magic to handle untracked files.
+pub(crate) fn literal_file_pathspec(args: &[String]) -> bool {
+    let Some(op) = args.first().map(String::as_str) else { return false };
+    matches!(op, "add" | "reset" | "checkout" | "rm" | "restore" | "diff" |
+        "ls-tree" | "ls-files" | "commit" | "show" | "log" | "blame" | "status" | "check-ignore")
+        && args.iter().position(|arg| arg == "--").is_some_and(|i| i + 1 < args.len())
+}
+
 pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     let bin = resolve_git_bin();
     let mut cmd = Command::new(&bin);
@@ -121,21 +151,19 @@ pub fn git(cwd: &Path, args: &[String]) -> Result<String, String> {
     // ⚠️ 中文/空格文件名默认会被 git 转义成 `"\344\270\255.rs"`（受 core.quotepath 控制），
     // 前端拿到这种路径既显示不对也点不开。这里统一关掉转义，输出原始 UTF-8。
     cmd.arg("-c").arg("core.quotepath=false");
+    if literal_file_pathspec(args) { cmd.arg("--literal-pathspecs"); }
     cmd.args(args);
     cmd.current_dir(cwd);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
 
-    let out = cmd.output().map_err(|e| format!("跑 {bin} 失败：{e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    let (code, stdout, stderr) = run_capture(&mut cmd, std::time::Duration::from_secs(LOCAL_GIT_TIMEOUT_SECS)).map_err(|f| match f { RunFail::Spawn(e) => format!("跑 {bin} 失败：{e}"), RunFail::Timeout => format!("git {:?} 执行超时（>{LOCAL_GIT_TIMEOUT_SECS}s）", args.first()), RunFail::Wait(e) => format!("等 {bin} 失败：{e}") })?;
+    if code == Some(0) {
+        Ok(stdout.trim_end().to_string())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            format!("git {:?} 退出码 {:?}", args.first(), out.status.code())
-        } else {
-            err
-        })
+        let err = stderr.trim().to_string();
+        Err(if err.is_empty() { format!("git {:?} 退出码 {:?}", args.first(), code) } else { err })
     }
+
 }
 
 /// 解析要用的 gh 可执行文件。
@@ -215,7 +243,7 @@ pub(crate) fn run_capture(
     cmd: &mut Command,
     timeout: std::time::Duration,
 ) -> Result<(Option<i32>, String, String), RunFail> {
-    use std::io::Read;
+
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Instant;
@@ -232,15 +260,15 @@ pub(crate) fn run_capture(
     let (tx_err, rx_err) = mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut s) = out_pipe {
-            let _ = s.read_to_end(&mut buf);
+        if let Some(s) = out_pipe { buf = read_pipe_capped(s, MAX_CAPTURE_BYTES);
+
         }
         let _ = tx_out.send(buf);
     });
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(mut s) = err_pipe {
-            let _ = s.read_to_end(&mut buf);
+        if let Some(s) = err_pipe { buf = read_pipe_capped(s, MAX_CAPTURE_BYTES / 4);
+
         }
         let _ = tx_err.send(buf);
     });

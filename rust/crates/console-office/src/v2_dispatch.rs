@@ -13,7 +13,7 @@
 use crate::v2_router::{build_wake_text_v2, AddressBook, WakeTextV2Input};
 use crate::v2_store::{
     DeliveryRecord, DeliveryStatus, OfficeV2Store, ReplyPolicy, StoreError, WakeMode,
-    HTTP_TIMEOUT_DETAIL_PREFIX,
+    HTTP_TIMEOUT_DETAIL_PREFIX, INTERRUPTED_CLAIM_DETAIL, LEGACY_UNVERIFIED_QUEUE_DETAIL, UNSUBMITTED_HANDOVER_RESUMED, UNSUBMITTED_HANDOVER_IN_PROGRESS,
 };
 use console_shared::store::ControlStore;
 use console_shared::wake::{DEFAULT_PUSH_TIMEOUT_MS, OFFICE_PURPOSE, PLUGIN_WAKE_PATH};
@@ -128,13 +128,18 @@ impl RemoteDispatchOutcome {
         match self {
             Self::Delivered(d) => (DeliveryStatus::Delivered, d),
             Self::Accepted(d) => (DeliveryStatus::Accepted, d),
-            Self::Queued(d) => (DeliveryStatus::Queued, d),
+            Self::Queued(d) => {
+                let detail = if is_unsubmitted_queue_detail(&d) {
+                    format!("remote_queued:{d}")
+                } else { d };
+                (DeliveryStatus::Queued, detail)
+            },
             Self::Offline(d) => (DeliveryStatus::Offline, d),
             Self::Skipped(d) => (DeliveryStatus::Skipped, d),
             Self::Failed(d) => (DeliveryStatus::Failed, d),
             Self::Uncertain(d) => {
                 // Reserve timeout eligibility for an actual local HTTP timeout.
-                let detail = if d.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX) {
+                let detail = if d.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX) || d == INTERRUPTED_CLAIM_DETAIL || d == LEGACY_UNVERIFIED_QUEUE_DETAIL {
                     format!("remote_uncertain:{d}")
                 } else {
                     d
@@ -650,7 +655,7 @@ impl V2Dispatcher {
         if member.handover_in_progress {
             return (
                 DeliveryStatus::Queued,
-                "skipped_handover_in_progress".to_string(),
+                UNSUBMITTED_HANDOVER_IN_PROGRESS.to_string(),
             );
         }
 
@@ -850,8 +855,12 @@ impl V2Dispatcher {
                     // Distinguish host HTTP `accepted` from local worker claim (`claimed:<worker_id>`).
                     let detail = if mapped == DeliveryStatus::Accepted {
                         format!("host_accepted:{with_ev}")
+                    } else if mapped == DeliveryStatus::Queued && is_unsubmitted_queue_detail(&with_ev) {
+                        // A host acknowledgement cannot be treated as a never-submitted
+                        // handover queue entry by the periodic recovery dispatcher.
+                        format!("host_queued:{with_ev}")
                     } else if mapped == DeliveryStatus::Unknown
-                        && with_ev.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX)
+                        && (with_ev.starts_with(HTTP_TIMEOUT_DETAIL_PREFIX) || with_ev == INTERRUPTED_CLAIM_DETAIL || with_ev == LEGACY_UNVERIFIED_QUEUE_DETAIL)
                     {
                         // A host-provided detail cannot mint timeout eligibility.
                         format!("host_unknown:{with_ev}")
@@ -1033,6 +1042,45 @@ impl V2Dispatcher {
         Ok(Some((latest, changed)))
     }
 
+    /// Startup/poll recovery only reads receipts. Never posts another wake for
+    /// an accepted, previously claimed, uncertain or already queued delivery.
+    /// The local receipt must include exact IDs and native item/turn evidence.
+    pub(crate) async fn recover_receipt(
+        &self, delivery: &DeliveryRecord,
+    ) -> Result<Option<DeliveryRecord>, StoreError> {
+        let Some(room) = self.store.recovery_receipt_room(delivery)? else {
+            return Ok(None);
+        };
+        let (status, detail) = if delivery.driver == "remote-wake" {
+            // This adapter reads the existing queue by all three exact identities.
+            let Some(receipt) = self.remote_adapter.read_receipt(
+                &delivery.agent_id, &delivery.msg_id, &delivery.delivery_id,
+            ) else { return Ok(None); };
+            receipt.into_status_and_detail()
+        } else {
+            let Some((raw_endpoint, resolved_token)) = self.host_resolver
+                .resolve_loopback_endpoint(&delivery.agent_id, &delivery.target_session_snapshot)
+            else { return Ok(None); };
+            let Some(url) = normalize_loopback_receipt_url(&raw_endpoint, &delivery.delivery_id)
+            else { return Ok(None); };
+            let token = resolved_token.as_deref().or(self.internal_token.as_deref())
+                .filter(|s| !s.trim().is_empty());
+            let Some(token) = token else { return Ok(None); };
+            let Ok(resp) = self.client.get(url).timeout(self.timeout)
+                .header(INTERNAL_TOKEN_HEADER, token).send().await
+            else { return Ok(None); };
+            if !resp.status().is_success() { return Ok(None); }
+            let Ok(val) = resp.json::<Value>().await else { return Ok(None); };
+            let Some(detail) = timeout_receipt_detail(&val, delivery, &room)
+            else { return Ok(None); };
+            (DeliveryStatus::Delivered, detail.replacen("timeout-delivered", "recovery-delivered", 1))
+        };
+        if !self.store.apply_recovery_receipt(delivery, status, &detail)? {
+            return Ok(None);
+        }
+        self.store.get_delivery_by_id(&delivery.delivery_id)
+    }
+
     fn persist_status(
         &self,
         delivery_id: &str,
@@ -1045,7 +1093,10 @@ impl V2Dispatcher {
         {
             Ok(_) => next_status,
             Err(StoreError::InvalidStatusTransition { from, .. }) => from,
-            Err(_) => next_status,
+            Err(e) => {
+                eprintln!("[v2_dispatch] persist_status 失败 (delivery_id={delivery_id}, next={next_status:?}): {e}");
+                self.store.get_delivery_by_id(delivery_id).ok().flatten().map(|d| d.status).unwrap_or(DeliveryStatus::Unknown)
+            }
         }
     }
 }
@@ -1096,6 +1147,10 @@ fn normalize_loopback_receipt_url(raw: &str, delivery_id: &str) -> Option<String
     Some(format!(
         "http://{host}:{port}/console/wake/receipt?deliveryId={delivery_id}"
     ))
+}
+
+fn is_unsubmitted_queue_detail(detail: &str) -> bool {
+    matches!(detail, "" | "handover_resumed" | "handover_in_progress" | "skipped_handover_in_progress" | UNSUBMITTED_HANDOVER_RESUMED | UNSUBMITTED_HANDOVER_IN_PROGRESS)
 }
 
 fn is_connection_refused(err: &reqwest::Error) -> bool {
@@ -1601,6 +1656,120 @@ mod tests {
             .unwrap();
         assert_eq!(report2.claimed, 0);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_only_dispatches_unsubmitted_and_reads_exact_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("office-v2.db");
+        let (url, host) = spawn_timeout_receipt_host().await;
+        let (room, msg, crashed, remote) = {
+            let store = OfficeV2Store::open(&db).unwrap();
+            let (room, msg, deliveries) = setup_room_with_message(
+                &store, "D:/ws/crash-recovery", "sender",
+                &[("codex", MemberKind::Local, "sess-original"),
+                  ("dot", MemberKind::Remote, ""),
+                  ("legacy-local", MemberKind::Local, "sess-legacy"),
+                  ("legacy-remote", MemberKind::Remote, "")],
+                &[("codex", "sess-original", "plugin-http"),
+                  ("dot", "", "remote-wake"),
+                  ("legacy-local", "sess-legacy", "plugin-http"),
+                  ("legacy-remote", "", "remote-wake")],
+            );
+            // Simulate process death after the atomic claim but before status
+            // persistence; both may already have emitted their wake.
+            assert_eq!(store.claim_pending_deliveries("previous-process", Some(&room), 10).unwrap().len(), 4);
+            // An old host/remote adapter could return one of the internal
+            // handover queue markers. Without provenance never replay them.
+            for agent in ["legacy-local", "legacy-remote"] {
+                let d = deliveries.iter().find(|d| d.agent_id == agent).unwrap();
+                store.update_delivery_status_by_id(&d.delivery_id, DeliveryStatus::Queued, "handover_resumed").unwrap();
+            }
+            let local = deliveries.iter().find(|d| d.agent_id == "codex").unwrap().delivery_id.clone();
+            let remote = deliveries.iter().find(|d| d.agent_id == "dot").unwrap().delivery_id.clone();
+            (room, msg, local, remote)
+        };
+        let store = Arc::new(OfficeV2Store::open(&db).unwrap());
+        assert_eq!(store.mark_interrupted_claims().unwrap(), 4);
+        assert_eq!(store.mark_interrupted_claims().unwrap(), 0);
+        let crashed_record = store.get_delivery_by_id(&crashed).unwrap().unwrap();
+        assert_eq!(crashed_record.status, DeliveryStatus::Unknown);
+        assert_eq!(crashed_record.detail, INTERRUPTED_CLAIM_DETAIL);
+        assert_eq!(store.get_delivery_by_id(&remote).unwrap().unwrap().status, DeliveryStatus::Unknown);
+        let (_, _, unsubmitted) = setup_room_with_message(
+            &store, "D:/ws/unsubmitted-recovery", "sender",
+            &[("gemini", MemberKind::Remote, "")], &[("gemini", "", "remote-wake")],
+        );
+        let resolver = Arc::new(StaticResolver::new(HashMap::from([
+            (("codex".into(), "sess-original".into()), (url, Some("receipt-token".into()))),
+        ])));
+        let remote_adapter = Arc::new(MockRemoteAdapter::new(
+            RemoteDispatchOutcome::Queued("remote-queue:pending".into()),
+        ));
+        let dispatcher = V2Dispatcher::new(
+            store.clone(), AddressBook::default(), resolver, remote_adapter.clone(),
+        );
+        let report = dispatcher.dispatch_pending(None, "recovery", 10).await.unwrap();
+        assert_eq!(report.claimed, 1);
+        assert_eq!(remote_adapter.call_count(), 1);
+        assert_eq!(store.get_delivery_by_id(&unsubmitted[0].delivery_id).unwrap().unwrap().status, DeliveryStatus::Queued);
+        assert_eq!(dispatcher.dispatch_pending(None, "recovery-next", 10).await.unwrap().claimed, 0);
+        // Cursor progress covers all three rows rather than one permanent unknown.
+        let rows = store.list_recovery_receipts("", 1).unwrap();
+        assert_eq!(rows.len(), 1);
+        let later = store.list_recovery_receipts(&rows[0].delivery_id, 10).unwrap();
+        assert_eq!(later.len(), 4);
+        assert_eq!(rows.iter().chain(later.iter()).filter(|d| d.detail == LEGACY_UNVERIFIED_QUEUE_DETAIL).count(), 2);
+        // A failed persistence followed by a missing row cannot be reported
+        // as a successful delivery.
+        assert_eq!(dispatcher.persist_status("missing-delivery", DeliveryStatus::Delivered, "unverified"),
+                   DeliveryStatus::Unknown);
+        for row in rows.iter().chain(later.iter()) {
+            assert!(dispatcher.recover_receipt(row).await.unwrap().is_none());
+        }
+        let proof = json!({
+            "ok":true, "found":true, "requested":crashed, "deliveryId":crashed,
+            "sessionId":"sess-original", "msgId":msg, "roomId":room,
+            "deliveryStatus":"delivered", "queueId":"not-native-proof"
+        });
+        *host.receipt.lock().unwrap() = proof.clone();
+        assert!(dispatcher.recover_receipt(&crashed_record).await.unwrap().is_none());
+        let mut wrong = proof.clone();
+        wrong["itemId"] = json!("native-item-1");
+        wrong["deliveryId"] = json!("wrong-delivery");
+        *host.receipt.lock().unwrap() = wrong;
+        assert!(dispatcher.recover_receipt(&crashed_record).await.unwrap().is_none());
+        let mut valid = proof;
+        valid["itemId"] = json!("native-item-1");
+        *host.receipt.lock().unwrap() = valid;
+        let done = dispatcher.recover_receipt(&crashed_record).await.unwrap().unwrap();
+        assert_eq!(done.status, DeliveryStatus::Delivered);
+        assert!(done.detail.contains("itemId=native-item-1"));
+        assert!(dispatcher.recover_receipt(&crashed_record).await.unwrap().is_none());
+        assert_eq!(host.posts.load(Ordering::SeqCst), 0);
+        assert_eq!(remote_adapter.call_count(), 1);
+        assert_eq!(dispatcher.dispatch_pending(None, "recovery-last", 10).await.unwrap().claimed, 0);
+    }
+
+    #[test]
+    fn current_unsubmitted_handover_markers_survive_restart_but_host_details_cannot_mint_them() {
+        let store = OfficeV2Store::open_in_memory().unwrap();
+        let (_, _, rows) = setup_room_with_message(
+            &store, "D:/ws/proven-unsubmitted", "sender",
+            &[("codex", MemberKind::Local, "sess-safe")],
+            &[("codex", "sess-safe", "plugin-http")],
+        );
+        let id = &rows[0].delivery_id;
+        store.update_delivery_status_by_id(id, DeliveryStatus::Queued, UNSUBMITTED_HANDOVER_RESUMED).unwrap();
+        assert_eq!(store.mark_interrupted_claims().unwrap(), 0);
+        assert_eq!(store.get_delivery_by_id(id).unwrap().unwrap().status, DeliveryStatus::Queued);
+        assert!(store.list_recovery_receipts("", 10).unwrap().is_empty());
+        let claimed = store.claim_pending_deliveries("recovery", None, 10).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].delivery_id, *id);
+        let (status, detail) = RemoteDispatchOutcome::Queued(UNSUBMITTED_HANDOVER_IN_PROGRESS.into()).into_status_and_detail();
+        assert_eq!(status, DeliveryStatus::Queued);
+        assert!(!is_unsubmitted_queue_detail(&detail));
     }
 
     #[tokio::test]

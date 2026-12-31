@@ -616,17 +616,19 @@ export function BrowserPage({ active, navCollapsed, overlayBlocked, onNotify }: 
     document.addEventListener('visibilitychange', tryRestore);
     window.addEventListener('focus', tryRestore);
     let unlisten: (() => void) | null = null;
+    let disposed = false;
     const tauriEvent = (window as unknown as {
       __TAURI__?: { event?: { listen?: (ev: string, cb: () => void) => Promise<() => void> } };
     }).__TAURI__?.event;
     if (tauriEvent?.listen) {
       void tauriEvent.listen('uc-window-restored', tryRestore).then((fn) => {
-        unlisten = fn;
+        if (disposed) { fn(); } else { unlisten = fn; }
       }).catch(() => {});
     }
     return () => {
       document.removeEventListener('visibilitychange', tryRestore);
       window.removeEventListener('focus', tryRestore);
+      disposed = true;
       unlisten?.();
     };
   }, [desktopAvailable, setNativeVisible, syncBounds]);

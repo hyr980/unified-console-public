@@ -169,7 +169,7 @@ export async function requestBackend<T = Record<string, unknown>>(
         headers: opts?.headers ?? null,
         // ⚠️ 2026-12-11 复审（H1）：console-git 的写接口要 `x-console-internal` 凭条
         // （服务绑 127.0.0.1，同机其他用户进程也连得进来，登记表挡不住它们）。
-        // Git 一律默认带；没凭条文件时后端自己走无凭条模式，不会因此挂掉。
+        // Git 业务读写一律带凭条；未建立内部凭条或凭条错误时后端拒绝。健康探测例外。
         // media 服务的所有接口（配置/审计/状态/P2/P3/P4）都要求内部凭条；git 同理。其余服务按需显式传。
         withInternalToken: opts?.withInternalToken ?? (service === 'git' || service === 'media'),
         binaryBase64: opts?.binaryBase64 ?? false,
@@ -409,9 +409,9 @@ export async function writeDotWakeConfig(payload: DotWakeSettings): Promise<bool
       ...(payload.proxy !== undefined ? { proxy: payload.proxy.trim() } : {}),
     };
     await invoke('write_dot_wake_config', { payload: cleanPayload });
-    // 写成功后的界面状态与磁盘一致：把旧顶层 to 与目标列表一起回写进调用方持有的对象。
-    payload.to = cleanPayload.to;
-    payload.targets = cleanTargets as DotWakeSettings['targets'];
+    // 不原地修改调用方传入的 payload 对象（M6-P3-2）。
+    void cleanPayload.to;
+    void cleanTargets;
     return true;
   } catch {
     return false;
@@ -537,7 +537,17 @@ export async function publishGitHubRelease(preview: GitHubReleasePreview) {
 }
 
 const PROFILES_STORAGE_KEY = 'uc.memberProfiles.v1';
+const MAX_IMAGE_DATA_URL_CACHE = 64;
 const imageDataUrlCache = new Map<string, string>();
+function setImageDataUrlCache(key: string, value: string): void {
+  if (imageDataUrlCache.has(key)) imageDataUrlCache.delete(key);
+  imageDataUrlCache.set(key, value);
+  while (imageDataUrlCache.size > MAX_IMAGE_DATA_URL_CACHE) {
+    const oldest = imageDataUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    imageDataUrlCache.delete(oldest);
+  }
+}
 
 export async function readMemberProfiles(): Promise<MemberProfileMap> {
   const invoke = getTauriInvoke();
@@ -660,7 +670,7 @@ export async function saveOfficeImage(
         filename,
       });
       if (saved?.path) {
-        imageDataUrlCache.set(saved.path, dataUrl);
+        setImageDataUrlCache(saved.path, dataUrl);
         return { path: saved.path, name: saved.name || filename, dataUrl };
       }
     } catch {
@@ -679,7 +689,7 @@ export async function readImageDataUrl(path: string): Promise<string | null> {
   if (!invoke) return null;
   try {
     const dataUrl = await invoke<string>('read_image_data_url', { path });
-    if (dataUrl) imageDataUrlCache.set(path, dataUrl);
+    if (dataUrl) setImageDataUrlCache(path, dataUrl);
     return dataUrl;
   } catch {
     return null;

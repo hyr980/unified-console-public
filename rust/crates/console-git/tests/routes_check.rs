@@ -56,6 +56,9 @@ async fn spawn() -> Server {
     )
     .unwrap();
 
+    let control = data_root.join("control");
+    std::fs::create_dir_all(&control).unwrap();
+    std::fs::write(control.join("internal.token"), "route-test-token").unwrap();
     let state = GitState::new(git_dir, data_root);
     let app = build_router(state);
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -103,8 +106,14 @@ fn git_in(p: &Path, args: &[&str]) {
     );
 }
 
-fn client() -> reqwest::Client {
+fn raw_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+fn client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-console-internal", reqwest::header::HeaderValue::from_static("route-test-token"));
+    reqwest::Client::builder().no_proxy().default_headers(headers).build().unwrap()
 }
 
 async fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
@@ -540,53 +549,90 @@ async fn tag_roundtrip_keeps_commit_history_and_rejects_duplicate_overwrite() {
 
 // ================================================================ 本机凭条闸门（H1）
 
-/// 磁盘上有 `control/internal.token` 时，**写请求**没带凭条就进不来；
-/// 带上才往下走；GET 不受影响。
-///
-/// 判据要能区分正反：缺凭条 = 401 `need-internal`；带了凭条 = 不再是这个码
-/// （会走到后续闸门，比如缺身份 `no-identity`）。
+/// 所有业务读写均需凭条，即便凭条文件缺失也不放行。
+/// /health 保留 supervisor/MCP 无凭条探活（仍检查浏览器来源和 Host）。
 #[tokio::test]
-async fn writes_need_internal_token_when_one_exists() {
+async fn business_routes_require_token_and_fail_closed() {
     let s = spawn().await;
     let control = s._tmp.path().join("data").join("control");
-    std::fs::create_dir_all(&control).unwrap();
-    std::fs::write(control.join("internal.token"), "route-test-token").unwrap();
-
+    let token_path = control.join("internal.token");
     let repo = s.registered.to_string_lossy().to_string();
     let body = json!({
         "repo": repo, "paths": ["a.txt"], "message": "x",
         "agentId": "fish", "agentName": "鱼",
     });
 
-    let (code, denied) = post(&s.base, "/api/commit", body.clone()).await;
-    assert_eq!(code, 401, "缺凭条要 401：{denied}");
-    assert_eq!(denied["code"], "need-internal", "{denied}");
+    let denied = raw_client().post(format!("{}/api/commit", s.base))
+        .json(&body).send().await.unwrap();
+    assert_eq!(denied.status().as_u16(), 401);
+    assert_eq!(denied.json::<Value>().await.unwrap()["code"], "need-internal");
 
-    let wrong = client()
-        .post(format!("{}/api/commit", s.base))
-        .header("x-console-internal", "not-the-token")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status().as_u16(), 401, "凭条对不上也要 401");
-
-    let ok: Value = client()
-        .post(format!("{}/api/commit", s.base))
-        .header("x-console-internal", "route-test-token")
-        .json(&body)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_ne!(ok["code"], "need-internal", "带对凭条就不该被凭条闸门拦住：{ok}");
-
-    // 读接口不挂凭条：GET /api/repos 照常能读
+    let wrong = raw_client().post(format!("{}/api/commit", s.base))
+        .header("x-console-internal", "not-the-token").json(&body).send().await.unwrap();
+    assert_eq!(wrong.status().as_u16(), 401);
+    let denied_read = raw_client().get(format!("{}/api/repos", s.base)).send().await.unwrap();
+    assert_eq!(denied_read.status().as_u16(), 401);
     let (code, repos) = get(&s.base, "/api/repos").await;
     assert_eq!(code, 200, "{repos}");
-    assert_eq!(repos["count"], 1, "{repos}");
+    assert_eq!(repos["count"], 1);
+    // 正确凭条允许后续业务校验；故意省略身份使测试不产生实际提交。
+    let accepted = client().post(format!("{}/api/commit", s.base))
+        .json(&json!({"repo":repo})).send().await.unwrap();
+    assert_ne!(accepted.status().as_u16(), 401);
+    assert_ne!(accepted.json::<Value>().await.unwrap()["code"], "need-internal");
+
+    std::fs::remove_file(token_path).unwrap();
+    assert_eq!(client().get(format!("{}/api/repos", s.base)).send().await.unwrap().status().as_u16(), 401);
+    assert_eq!(client().post(format!("{}/api/commit", s.base)).json(&body).send().await.unwrap().status().as_u16(), 401);
+    assert_eq!(raw_client().get(format!("{}/health", s.base)).send().await.unwrap().status().as_u16(), 200);
+}
+
+/// 即使请求携带凭条，也不允许来自陌生网页或 DNS rebinding 的 Host。
+#[tokio::test]
+async fn git_routes_reject_untrusted_browser_and_host() {
+    let s = spawn().await;
+    for (header,value) in [
+        ("Origin", "https://example.invalid"),
+        ("Origin", "null"),
+        ("Host", "evil.example:19398"),
+        ("Sec-Fetch-Site", "cross-site"),
+    ] {
+        let r = client().get(format!("{}/api/repos",s.base))
+            .header(header,value).send().await.unwrap();
+        assert_eq!(r.status().as_u16(),403,"{header}: {value}");
+        assert_eq!(r.json::<Value>().await.unwrap()["code"],"forbidden-origin");
+    }
+    let r = raw_client().get(format!("{}/health",s.base))
+        .header("Origin","https://example.invalid").send().await.unwrap();
+    assert_eq!(r.status().as_u16(),403);
+    let r = client().get(format!("{}/api/repos",s.base))
+        .header("Origin","http://tauri.localhost").send().await.unwrap();
+    assert_eq!(r.status().as_u16(),200);
+}
+
+/// 文件路径只能字面解释：[x].txt 不得误中 x.txt（Windows 上合法文件名）。
+#[tokio::test]
+async fn bracket_filename_diff_and_discard_are_literal() {
+    let s = spawn().await;
+    let root = &s.registered;
+    git_in(root, &["config", "core.autocrlf", "false"]);
+    std::fs::write(root.join("[x].txt"), "old bracket\n").unwrap();
+    std::fs::write(root.join("x.txt"), "old other\n").unwrap();
+    git_in(root, &["add", "-A"]);
+    git_in(root, &["commit", "-m", "literal path fixture"]);
+    std::fs::write(root.join("[x].txt"), "new bracket\n").unwrap();
+    std::fs::write(root.join("x.txt"), "new other\n").unwrap();
+    let repo = root.to_string_lossy();
+    let r = client().get(format!("{}/api/diff",s.base))
+        .query(&[("repo",repo.as_ref()),("path","[x].txt")]).send().await.unwrap();
+    let diff = r.json::<Value>().await.unwrap();
+    assert_eq!(diff["ok"],true,"{diff}");
+    let result = diff.to_string();
+    assert!(result.contains("new bracket") && !result.contains("new other"),"{diff}");
+    let (_, discarded) = post(&s.base,"/api/discard",json!({"repo":repo,"paths":["[x].txt"],"confirm":true})).await;
+    assert_eq!(discarded["ok"],true,"{discarded}");
+    assert_eq!(std::fs::read_to_string(root.join("[x].txt")).unwrap(),"old bracket\n");
+    assert_eq!(std::fs::read_to_string(root.join("x.txt")).unwrap(),"new other\n");
 }
 
 /// 克隆接口只收远端地址：UNC / file:// / 本地盘符全部拒，且**不动磁盘**。

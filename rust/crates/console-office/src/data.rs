@@ -347,12 +347,32 @@ impl OfficeDataLayer {
      *    读侧 `filter_map(...ok())` 保留（坏行不该让整个账本读不出来），
      *    但写侧从此不该再产生坏行。
      */
-    pub fn append_message(&self, mut env: Value) -> io::Result<Value> {
+    pub fn append_message(&self, env: Value) -> io::Result<Value> {
         io_step("创建办公室数据目录", fs::create_dir_all(&self.data_dir))?;
 
         // 文件锁覆盖「取 seq → 写行」整段：中间不能让别的写者插进来。
         let _guard = io_step("创建账本锁 .board.lock", FileLock::acquire(&self.data_dir.join(".board.lock")))?;
 
+        self.append_message_locked(env)
+    }
+
+    /// Validate the current ledger and append only while holding the same board
+    /// lock. A duplicate (or conflicting reuse of source+id) cannot slip in
+    /// between validation and persistence, even across data-layer instances.
+    pub(crate) fn append_validated_message(
+        &self,
+        env: Value,
+        known_members: &std::collections::BTreeSet<String>,
+    ) -> io::Result<Result<Value, crate::envelope::ValidateOutcome>> {
+        fs::create_dir_all(&self.data_dir)?;
+        let _guard = FileLock::acquire(&self.data_dir.join(".board.lock"))?;
+        match crate::envelope::validate_envelope(self, &env, known_members) {
+            crate::envelope::ValidateOutcome::Accept => self.append_message_locked(env).map(Ok),
+            outcome => Ok(Err(outcome)),
+        }
+    }
+
+    fn append_message_locked(&self, mut env: Value) -> io::Result<Value> {
         let next_seq = self.next_seq_locked()?;
         if let Some(obj) = env.as_object_mut() {
             obj.insert("seq".to_string(), json!(next_seq));
@@ -369,7 +389,7 @@ impl OfficeDataLayer {
             OpenOptions::new().create(true).append(true).open(self.messages_file()),
         )?;
         io_step("追加账本 board.jsonl", f.write_all(line.as_bytes()))?;
-        let _ = f.sync_all();
+        io_step("同步账本 board.jsonl", f.sync_all())?;
         Ok(env)
     }
 
@@ -1074,6 +1094,45 @@ fn io_step<T>(step: &str, result: io::Result<T>) -> io::Result<T> {
 #[cfg(test)]
 mod seq_recovery_tests {
     use super::*;
+
+    #[test]
+    fn validated_board_append_deduplicates_concurrent_source_and_id() {
+        use crate::envelope::ValidateOutcome;
+        use std::{collections::BTreeSet, sync::Barrier, thread};
+        let root = tempfile::tempdir().unwrap();
+        let data = OfficeDataLayer::new(root.path().join("office"), root.path().into());
+        let barrier = Arc::new(Barrier::new(8));
+        let mut threads = Vec::new();
+        let env = json!({"id":"same", "source":"alice", "specversion":"1.0",
+                         "type":"chat.message", "to":["bob"], "data":{"text":"hi"}});
+        for _ in 0..8 {
+            let data = data.clone();
+            let barrier = barrier.clone();
+            let env = env.clone();
+            threads.push(thread::spawn(move || {
+                let known = BTreeSet::from(["alice".to_owned(), "bob".to_owned()]);
+                barrier.wait();
+                data.append_validated_message(env, &known).unwrap()
+            }));
+        }
+        let mut appended = 0;
+        for t in threads {
+            match t.join().unwrap() {
+                Ok(msg) => { appended += 1; assert_eq!(msg["seq"], 1); }
+                Err(ValidateOutcome::Duplicate { seq, .. }) => assert_eq!(seq, 1),
+                other => panic!("unexpected validation result: {other:?}"),
+            }
+        }
+        assert_eq!(appended, 1);
+        assert_eq!(data.read_messages().len(), 1);
+        let mut conflict = env;
+        conflict["data"]["text"] = json!("different");
+        let known = BTreeSet::from(["alice".to_owned(), "bob".to_owned()]);
+        assert!(matches!(data.append_validated_message(conflict, &known).unwrap(),
+                         Err(ValidateOutcome::Reject { .. })));
+        assert_eq!(data.read_messages().len(), 1);
+        assert_eq!(data.append_message(json!({})).unwrap()["seq"], 2);
+    }
 
     #[test]
     fn reconciles_stale_counter_before_first_append_and_after_reset() {

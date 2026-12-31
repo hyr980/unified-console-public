@@ -196,8 +196,6 @@ export function backendEnv(service) {
       MEM3_DB: join(MEMORY_DATA, 'mem.db'),
       MEM3_PORT: String(PORTS.memory),
       MEM3_HOST: HOST,
-      // 这份实例不推 GitHub：云同步挂起来会后台打网络，开发/验收阶段是干扰
-      MEM3_CLOUDSYNC_H: '0',
       MEM3_MODEL: MEMORY_MODEL,
     }
   }

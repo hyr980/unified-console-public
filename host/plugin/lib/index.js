@@ -1556,7 +1556,58 @@ export function apply(ctx, rawConfig) {
     return Boolean(secret.length && supplied.length === secret.length && timingSafeEqual(supplied, secret))
   }
 
+  function isLoopbackHostHeader(raw) {
+    const trimmed = String(raw || '').trim().toLowerCase()
+    if (!trimmed) return false
+    let host = trimmed
+    if (trimmed.startsWith('[')) {
+      const idx = trimmed.indexOf(']')
+      if (idx === -1) return false
+      const suffix = trimmed.slice(idx + 1)
+      if (suffix && !/^:\d+$/.test(suffix)) return false
+      host = trimmed.slice(1, idx)
+    } else if (trimmed.includes(':')) {
+      const i = trimmed.lastIndexOf(':')
+      const port = trimmed.slice(i + 1)
+      if (!/^\d+$/.test(port)) return false
+      host = trimmed.slice(0, i)
+    }
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+  }
+
+  function isAllowedOriginHeader(raw) {
+    const trimmed = String(raw || '').trim().toLowerCase()
+    if (!trimmed || trimmed === 'null') return false
+    if (trimmed === 'tauri://localhost' || trimmed === 'http://tauri.localhost' || trimmed === 'https://tauri.localhost') return true
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return false
+    const rest = trimmed.replace(/^https?:\/\//, '')
+    if (/[/?#@]/.test(rest)) return false
+    return isLoopbackHostHeader(rest)
+  }
+
+  function checkLocalHttpGuard(req) {
+    const hostHdr = req.headers.host
+    if (hostHdr !== undefined && !isLoopbackHostHeader(hostHdr)) {
+      return { ok: false, code: 'invalid-host', error: '拒绝非本机 Host 请求' }
+    }
+    const originHdr = req.headers.origin
+    if (originHdr !== undefined && !isAllowedOriginHeader(originHdr)) {
+      return { ok: false, code: 'invalid-origin', error: '拒绝跨站 Origin 请求' }
+    }
+    if (req.method === 'POST') {
+      const ct = String(req.headers['content-type'] || '')
+      const media = ct.split(';')[0].trim().toLowerCase()
+      const cl = Number(req.headers['content-length'] || 0)
+      if ((media && media !== 'application/json') || (cl > 0 && media !== 'application/json')) {
+        return { ok: false, code: 'invalid-content-type', error: '写接口仅接受 application/json' }
+      }
+    }
+    return { ok: true }
+  }
+
   const server = http.createServer(async (req, res) => {
+    const guard = checkLocalHttpGuard(req)
+    if (!guard.ok) return jsonRes(res, 403, { ok: false, code: guard.code, error: guard.error })
     const url = new URL(req.url || '/', 'http://127.0.0.1')
     if (req.method === 'GET' && url.pathname === '/console/status') {
       return jsonRes(res, 200, { ok: true, state: snapshot() })
@@ -1625,6 +1676,10 @@ export function apply(ctx, rawConfig) {
       }
     }
 
+    if (['/console/wake', '/dsh-office/wake', '/dsh-office/online', '/console/steer', '/dsh-office/interrupt', '/console/switch-session', '/dsh-console/switch-session'].includes(url.pathname)) {
+      internalAuthed = await verifyInternalToken(req)
+      if (!internalAuthed) return jsonRes(res, 403, { ok: false, code: 'invalid-internal-token', error: '需要本机授权' })
+    }
     switch (url.pathname) {
       case '/console/wake':
       case '/dsh-office/wake': {

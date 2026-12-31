@@ -160,6 +160,22 @@ mod safe_name_tests {
     }
 
     #[test]
+    fn asset_path_avoids_sanitized_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open(dir.path()).unwrap();
+        let a = store.asset_path("a:b", crate::protocol::AssetKind::Audio);
+        let b = store.asset_path("a/b", crate::protocol::AssetKind::Audio);
+        let c = store.asset_path("clip.wav", crate::protocol::AssetKind::Audio);
+        let d = store.asset_path("clip_wav", crate::protocol::AssetKind::Audio);
+        assert_ne!(a, b);
+        assert_ne!(c, d);
+        assert_eq!(
+            store.asset_path("rec-20261126_01", crate::protocol::AssetKind::Audio),
+            dir.path().join("assets").join("audio").join("rec-20261126_01")
+        );
+    }
+
+    #[test]
     fn extension_dots_become_underscores() {
         // `.` 不留：文件名里出现 `..` 就算越不出去也够吓人。
         assert_eq!(safe_file_name("clip.wav"), "clip_wav");
@@ -1633,10 +1649,21 @@ impl Store {
             AssetKind::MotionSource => "motion-source",
             AssetKind::MotionTarget => "motion-target",
         };
-        self.data_dir
-            .join("assets")
-            .join(sub)
-            .join(safe_file_name(asset_id))
+        let safe = safe_file_name(asset_id);
+        let file_name = if safe == asset_id {
+            safe
+        } else {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(asset_id.as_bytes());
+            let mut hex = String::with_capacity(16);
+            for b in &digest[..8] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            // `.` 不会出现在 `safe_file_name` 的输出中，因此清洗后的 ID 不会与干净 ID 碰撞。
+            format!("{safe}.{hex}")
+        };
+        self.data_dir.join("assets").join(sub).join(file_name)
     }
 
     /// 写资源字节并登记元数据。**先写文件再登记**。

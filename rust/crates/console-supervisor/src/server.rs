@@ -162,6 +162,7 @@ pub struct SupervisorState {
     pub children: Arc<AsyncMutex<HashMap<String, Child>>>,
     media_gate: Arc<AsyncMutex<()>>,
     ensure_gate: Arc<AsyncMutex<()>>,
+    service_gates: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     pub workspaces_cache: Arc<Mutex<BTreeMap<String, Value>>>,
     pub leases: Arc<Mutex<LeaseTracker>>,
     pub bin_dir: Option<PathBuf>,
@@ -302,6 +303,7 @@ impl SupervisorState {
             children: Arc::new(AsyncMutex::new(HashMap::new())),
             media_gate: Arc::new(AsyncMutex::new(())),
             ensure_gate: Arc::new(AsyncMutex::new(())),
+            service_gates: Arc::new(Mutex::new(HashMap::new())),
             workspaces_cache: Arc::new(Mutex::new(initial_ws)),
             leases: Arc::new(Mutex::new(LeaseTracker::default())),
             extensions: Arc::new(Mutex::new(ext_registry)),
@@ -432,7 +434,7 @@ impl SupervisorState {
                     let manual_stop = {
                         let g = state.services.lock().unwrap();
                         g.get(name)
-                            .map(|s| !s.enabled || s.phase == "stopped")
+                            .map(|s| !s.enabled || s.phase == "stopped" || s.failures >= MAX_CONSECUTIVE_FAILURES)
                             .unwrap_or(true)
                     };
                     if manual_stop {
@@ -510,7 +512,7 @@ impl SupervisorState {
                 let (host_count, desktop_count, idle_ms) = state.prune_expired_leases();
                 if idle_shutdown_enabled() && host_count == 0 && desktop_count == 0 {
                     if let Some(elapsed) = idle_ms {
-                        if elapsed >= idle_grace_ms() {
+                        if elapsed >= idle_grace_ms() && !has_active_maintenance_work(&state).await {
                             state.logs.info(
                                 "supervisor",
                                 format!("无活跃宿主与前端租约已达 {}ms，自动停服退出", elapsed),
@@ -644,7 +646,7 @@ impl SupervisorState {
             // ⚠️ `s.pid` 是 u32、`backend_pid` 是 u64，这里统一成 u64 再杀。
             let pid = handle_pid.map(|p| p as u64).or(claimed_pid);
             if let Some(pid) = pid {
-                kill_by_pid(pid);
+                let _ = tokio::task::spawn_blocking(move || kill_by_pid(pid)).await;
                 self.logs
                     .info(name, format!("没有进程句柄，按 pid {pid} 强制结束"));
             }
@@ -1368,6 +1370,14 @@ impl SupervisorState {
         }
     }
 
+    fn service_gate(&self, name: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.service_gates.lock().unwrap();
+        gates
+            .entry(name.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
     pub async fn start_service(&self, name: &str, force_restart: bool) {
         if MEDIA_SERVICES.contains(&name) {
             let _gate = self.media_gate.lock().await;
@@ -1376,6 +1386,8 @@ impl SupervisorState {
             }
             return self.start_service_inner(name, force_restart).await;
         }
+        let svc_gate = self.service_gate(name);
+        let _guard = svc_gate.lock().await;
         self.start_service_inner(name, force_restart).await;
     }
 
@@ -1516,6 +1528,7 @@ impl SupervisorState {
                 let s = g.get_mut(name).unwrap();
                 s.phase = "failed".to_string();
                 s.last_error = format!("拉起失败：{e}");
+                s.failures = s.failures.saturating_add(1);
                 self.logs.error(name, s.last_error.clone());
                 return;
             }
@@ -1555,6 +1568,17 @@ impl SupervisorState {
             if s.epoch == my_epoch {
                 s.phase = "failed".to_string();
                 s.last_error = format!("启动超时：127.0.0.1:{port} 未就绪");
+                s.failures = s.failures.saturating_add(1);
+                s.pid = None;
+                s.backend_pid = None;
+                drop(g);
+                let _ = self.children.try_lock().ok().and_then(|mut m| m.remove(name)).map(|mut child| {
+                    tokio::spawn(async move {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    });
+                });
+                return;
             }
         }
     }
@@ -1598,7 +1622,7 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/health", get(health))
         .route("/identity", get(identity))
         .route("/status", get(status))
-        .route("/ensure", get(ensure).post(ensure))
+        .route("/ensure", post(ensure))
         .route("/retry", post(retry))
         .route("/media/service", post(set_media_service))
         .route("/stop", post(stop))
@@ -1627,7 +1651,104 @@ pub fn build_router(state: SupervisorState) -> Router {
         .route("/extensions/:id/start", post(extensions_start))
         .route("/extensions/:id/stop", post(extensions_stop))
         .route("/extensions/:id/restart", post(extensions_restart))
+        .layer(axum::middleware::from_fn(local_origin_guard))
         .with_state(state)
+}
+
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, suffix)) => {
+                if !suffix.is_empty()
+                    && !(suffix.starts_with(':') && suffix[1..].bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return false;
+                }
+                ipv6
+            }
+            None => return false,
+        }
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        trimmed.as_str()
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_allowed_origin_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "null" {
+        return false;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    is_loopback_host_header(rest)
+}
+
+async fn local_origin_guard(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = req.headers();
+    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok()) {
+        if !is_loopback_host_header(host) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "code": "invalid-host", "error": "拒绝非本机 Host 请求" })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
+        if !is_allowed_origin_header(origin) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "code": "invalid-origin", "error": "拒绝跨站 Origin 请求" })),
+            )
+                .into_response();
+        }
+    }
+    let is_mutating = matches!(
+        *req.method(),
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    );
+    if is_mutating {
+        if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
+            let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !media.is_empty() && media != "application/json" {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "code": "invalid-content-type", "error": "写接口仅接受 application/json" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn identity(State(st): State<SupervisorState>) -> Json<Value> {
@@ -1805,6 +1926,17 @@ async fn stop(State(st): State<SupervisorState>, body: axum::body::Bytes) -> Res
                 return Json(st.snapshot(false).await).into_response();
             }
         }
+    }
+    if has_active_maintenance_work(&st).await {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "code": "active-maintenance",
+                "error": "记忆库当前存在活动维护任务，请待任务结束后再关闭"
+            })),
+        )
+            .into_response();
     }
     st.stop_all("api").await;
     Json(st.snapshot(false).await).into_response()

@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, renameSync, copyFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import os from 'node:os'
 import { join, resolve } from 'node:path'
@@ -49,7 +49,10 @@ const PROFILES = {
 }
 
 const profileArg = process.argv.find((a) => a.startsWith('--profile='))
-const profileName = profileArg ? profileArg.split('=')[1] : 'hostproof'
+const profileName = profileArg ? profileArg.split('=')[1] : ''
+if (!profileName) {
+  throw new Error('必须显式指定 --profile=hostproof 或 --profile=prod（防止误覆盖生产配置）')
+}
 
 // `--data-root=`：显式指定数据根。必须在取 `profile` 之前处理。
 //
@@ -224,7 +227,15 @@ Installed profile: \`${profileName}\`
 `
 
 writeFileSync(join(targetDir, 'plugin.json'), JSON.stringify(pluginJson, null, 2) + '\n', 'utf8')
-writeFileSync(join(targetDir, 'config.json'), JSON.stringify(effectiveConfig, null, 2) + '\n', 'utf8')
+function writeFileAtomicWithBackup(filePath, content) {
+  if (existsSync(filePath)) {
+    try { copyFileSync(filePath, `${filePath}.bak`) } catch { /* best-effort backup */ }
+  }
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmpPath, content, 'utf8')
+  renameSync(tmpPath, filePath)
+}
+writeFileAtomicWithBackup(join(targetDir, 'config.json'), JSON.stringify(effectiveConfig, null, 2) + '\n')
 writeFileSync(join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfigJson, null, 2) + '\n', 'utf8')
 writeFileSync(join(targetDir, 'hooks.json'), JSON.stringify(hooksJson, null, 2) + '\n', 'utf8')
 if (isWin) {

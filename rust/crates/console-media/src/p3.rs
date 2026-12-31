@@ -168,6 +168,7 @@ struct CacheEntry { value: Value, used: u64 }
 #[derive(Default)]
 pub struct Understanding {
     materials: BTreeMap<(String, String), Material>,
+    local_videos: BTreeMap<(String, String), std::path::PathBuf>,
     cache: BTreeMap<String, CacheEntry>,
     tick: u64,
 }
@@ -177,6 +178,12 @@ impl Understanding {
     pub fn put_material(&mut self, m: Material) {
         self.cache.retain(|_, entry| entry.value["platform"] != m.platform || entry.value["contentId"] != m.content_id);
         self.materials.insert((m.platform.clone(), m.content_id.clone()), m);
+    }
+    pub fn put_local_video(&mut self, platform: &str, id: &str, path: std::path::PathBuf) {
+        self.local_videos.insert((platform.to_string(), id.to_string()), path);
+    }
+    pub fn local_video(&self, platform: &str, id: &str) -> Option<&std::path::Path> {
+        self.local_videos.get(&(platform.to_string(), id.to_string())).map(|p| p.as_path())
     }
     pub fn material(&self, platform: &str, id: &str) -> Option<&Material> { self.materials.get(&(platform.to_string(), id.to_string())) }
 
@@ -279,7 +286,118 @@ impl Understanding {
 pub mod realvideo {
     use super::Cue;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime};
+
+    pub const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
+    pub const MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024;
+    pub const FRAMES_MAX_AGE_SECS: u64 = 24 * 3600;
+    pub const FRAMES_MAX_BYTES: u64 = 256 * 1024 * 1024;
+    const FFPROBE_TIMEOUT_SECS: u64 = 15;
+    const FFMPEG_TIMEOUT_SECS: u64 = 30;
+    const MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_STDERR_BYTES: usize = 256 * 1024;
+
+    fn read_limited_bytes<R: Read>(mut reader: R, limit: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remain = limit.saturating_sub(buf.len());
+                    if remain > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remain)]);
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    fn run_with_timeout(cmd: &mut Command, timeout: Duration, label: &str) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("无法运行 {label}：{e}"))?;
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+        let (tx_out, rx_out) = mpsc::channel::<Vec<u8>>();
+        let (tx_err, rx_err) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let b = out_pipe.map(|s| read_limited_bytes(s, MAX_STDOUT_BYTES)).unwrap_or_default();
+            let _ = tx_out.send(b);
+        });
+        std::thread::spawn(move || {
+            let b = err_pipe.map(|s| read_limited_bytes(s, MAX_STDERR_BYTES)).unwrap_or_default();
+            let _ = tx_err.send(b);
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = rx_out.recv_timeout(Duration::from_millis(500));
+                        let _ = rx_err.recv_timeout(Duration::from_millis(500));
+                        return Err(format!("{label} 执行超时（>{} 秒）", timeout.as_secs()));
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("等待 {label} 失败：{e}"));
+                }
+            }
+        };
+        let stdout = rx_out.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        let stderr = rx_err.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        Ok((status.success(), stdout, stderr))
+    }
+
+    pub fn read_limited_text(path: &Path, max_bytes: u64) -> Option<String> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > max_bytes { return None; }
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > max_bytes { return None; }
+        String::from_utf8(buf).ok()
+    }
+
+    pub fn prune_frames_dir(out_dir: &Path, max_age_secs: u64, max_bytes: u64) {
+        let Ok(entries) = std::fs::read_dir(out_dir) else { return };
+        let now = SystemTime::now();
+        let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("png")) != Some(true) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() { continue; }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let age = now.duration_since(mtime).unwrap_or_default().as_secs();
+            if age > max_age_secs {
+                let _ = std::fs::remove_file(&path);
+            } else {
+                files.push((path, mtime, meta.len()));
+            }
+        }
+        let mut total: u64 = files.iter().map(|(_, _, len)| *len).sum();
+        if total > max_bytes {
+            files.sort_by_key(|(_, mtime, _)| *mtime);
+            for (path, _, len) in files {
+                if total <= max_bytes { break; }
+                if std::fs::remove_file(&path).is_ok() {
+                    total = total.saturating_sub(len);
+                }
+            }
+        }
+    }
 
     fn tool(name: &str) -> String {
         // 允许用环境变量指定（测试/打包环境）；默认直接找 PATH 上的同名程序
@@ -289,11 +407,16 @@ pub mod realvideo {
     /// 用 ffprobe 读取时长（秒）与宽高。失败如实返回原因。
     pub fn probe(video: &Path) -> Result<(f64, u32, u32), String> {
         if !video.is_file() { return Err(format!("视频文件不存在：{}", video.display())); }
-        let out = Command::new(tool("ffprobe"))
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,duration", "-show_entries", "format=duration", "-of", "json"])
-            .arg(video).output().map_err(|e| format!("无法运行 ffprobe：{e}"))?;
-        if !out.status.success() { return Err(format!("ffprobe 失败：{}", String::from_utf8_lossy(&out.stderr).chars().take(200).collect::<String>())); }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe 输出无法解析：{e}"))?;
+        let mut cmd = Command::new(tool("ffprobe"));
+        cmd.args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "v:0", "-show_entries", "stream=width,height,duration", "-show_entries", "format=duration", "-of", "json"])
+            .arg(video);
+        let (ok, stdout, stderr) = run_with_timeout(&mut cmd, Duration::from_secs(FFPROBE_TIMEOUT_SECS), "ffprobe")?;
+        if !ok { return Err(format!("ffprobe 失败：{}", String::from_utf8_lossy(&stderr).chars().take(200).collect::<String>())); }
+        let v: serde_json::Value = serde_json::from_slice(&stdout).map_err(|e| format!("ffprobe 输出无法解析：{e}"))?;
+
+
+
+
         let st = v.pointer("/streams/0").cloned().unwrap_or(serde_json::Value::Null);
         let w = st.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
         let h = st.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
@@ -311,14 +434,25 @@ pub mod realvideo {
         let (dur, w, h) = probe(video)?;
         if dur > 0.0 && at_sec > dur + 0.05 { return Err(format!("{at_sec} 秒超出视频时长（{dur:.2} 秒）")); }
         std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+        prune_frames_dir(out_dir, FRAMES_MAX_AGE_SECS, FRAMES_MAX_BYTES);
         let safe: String = name_hint.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).take(48).collect();
         let out = out_dir.join(format!("{}-at{:.2}.png", if safe.is_empty() { "frame" } else { &safe }, at_sec));
         let _ = std::fs::remove_file(&out);
-        let status = Command::new(tool("ffmpeg"))
-            .args(["-v", "error", "-y", "-ss", &format!("{:.3}", at_sec), "-i"]).arg(video)
+        let mut cmd = Command::new(tool("ffmpeg"));
+        cmd.args(["-v", "error", "-protocol_whitelist", "file", "-y", "-ss", &format!("{:.3}", at_sec), "-i"]).arg(video)
             .args(["-frames:v", "1", "-f", "image2", "-c:v", "png"])
-            .arg(&out).output().map_err(|e| format!("无法运行 ffmpeg：{e}"))?;
-        if !status.status.success() { return Err(format!("ffmpeg 提帧失败：{}", String::from_utf8_lossy(&status.stderr).chars().take(200).collect::<String>())); }
+            .arg(&out);
+        let (ok, _stdout, stderr) = run_with_timeout(&mut cmd, Duration::from_secs(FFMPEG_TIMEOUT_SECS), "ffmpeg")?;
+        if !ok { return Err(format!("ffmpeg 提帧失败：{}", String::from_utf8_lossy(&stderr).chars().take(200).collect::<String>())); }
+        let meta = std::fs::metadata(&out).map_err(|e| format!("提帧后读不到输出：{e}"))?;
+        if meta.len() > MAX_FRAME_BYTES {
+            let _ = std::fs::remove_file(&out);
+            return Err(format!("ffmpeg 输出帧过大（{} 字节）", meta.len()));
+        }
+
+
+
+
         let bytes = std::fs::read(&out).map_err(|e| format!("提帧后读不到输出：{e}"))?;
         if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" { return Err("ffmpeg 输出不是合法 PNG".into()); }
         Ok((out, w, h, bytes.len()))
@@ -350,7 +484,7 @@ pub mod realvideo {
 
     /// 可选转录接口：本地字幕/转录文件（.transcript.json：Cue 数组）。文件不存在 → None（调用方按 transcript-missing 报）。
     pub fn load_transcript(path: &Path) -> Option<Vec<Cue>> {
-        let raw = std::fs::read_to_string(path).ok()?;
+        let raw = read_limited_text(path, MAX_SUBTITLE_BYTES)?;
         serde_json::from_str::<Vec<Cue>>(&raw).ok()
     }
 }

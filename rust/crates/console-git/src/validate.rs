@@ -91,13 +91,29 @@ pub fn safe_relpath(root: &Path, raw: &str) -> Result<String, String> {
     // 词法已过，再拒一次显式的 Windows 分隔符逃逸写法（`..\\` 会被 Component 归一，
     // 但 `C:foo` 这种「相对到某个盘」的前缀会落到 Prefix 分支，上面已拒）
     let joined = root.join(&rel);
+    let canon_root = root.canonicalize().map_err(|e| format!("仓库路径无效：{e}"))?;
     if joined.exists() {
-        let canon_root = root.canonicalize().map_err(|e| format!("仓库路径无效：{e}"))?;
         let canon_file = joined
             .canonicalize()
             .map_err(|e| format!("路径无效（{t}）：{e}"))?;
         if !starts_with_ci(&canon_file, &canon_root) || canon_file == canon_root {
             return Err(format!("路径跳出了仓库：{t}"));
+        }
+    } else {
+        // 目标文件尚不存在时，向上找到最近存在的父目录并 canonicalize，
+        // 防止通过已存在的 junction / 符号链接父目录逃逸出仓库。
+        let mut ancestor = joined.as_path();
+        while let Some(parent) = ancestor.parent() {
+            ancestor = parent;
+            if ancestor.exists() {
+                let canon_anc = ancestor
+                    .canonicalize()
+                    .map_err(|e| format!("路径无效（{t}）：{e}"))?;
+                if !starts_with_ci(&canon_anc, &canon_root) {
+                    return Err(format!("路径跳出了仓库：{t}"));
+                }
+                break;
+            }
         }
     }
     Ok(rel.to_string_lossy().replace('\\', "/"))

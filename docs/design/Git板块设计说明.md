@@ -43,14 +43,14 @@
 
 ### 2.1 用内置 git 二进制，不引进程内库
 
-仓库现状（2026-12-09 实测）：`console-memory` 的 `Cargo.toml` 里没有 `git2` / `gix` / `libgit2` 任何依赖；`cloudsync.rs` 用的是 `Command::new("git")` 调外部二进制。
+仓库现状（2026-12-09 实测）：`console-memory` 的 `Cargo.toml` 里没有 `git2` / `gix` / `libgit2` 任何依赖。
 
 两条路：
 
 - **A. 进程内库（git2 / gix）**：读提交图快，不起子进程。但 git2 跨平台编译麻烦，gix 生态还在动。
-- **B. 内置 git 二进制 + 封装命令**：解析 `git log --format` 等输出。跟 `cloudsync.rs` 现有范式一致。
+- **B. 内置 git 二进制 + 封装命令**：解析 `git log --format` 等输出。
 
-**选 B。** 理由：交接要求「Git 和 gh 随包内置」，二进制本来就要内置，直接调它比再引一个进程内库省事；而且 `cloudsync.rs` 已经有一套踩过坑的调用范式（见 2.2），复用能省一轮。
+**选 B。** 理由：交接要求「Git 和 gh 随包内置」，二进制本来就要内置，直接调它比再引一个进程内库省事。
 
 ### 2.2 GitHub HTTPS 凭据
 
@@ -66,7 +66,7 @@
 
 ### 2.4 二进制发现
 
-跟 `UC_BIN_DIR` / `CONSOLE_BIN_DIR` 那套发现机制一致：内置 git 与 gh 的绝对路径由后端解析，**不假设 `PATH` 里有 `git`**（`cloudsync.rs` 现在是直接 `Command::new("git")` 靠 PATH，Git 板块要改成解析内置路径）。
+跟 `UC_BIN_DIR` / `CONSOLE_BIN_DIR` 那套发现机制一致：内置 git 与 gh 的绝对路径由后端解析，**不假设 `PATH` 里有 `git`**。
 
 ---
 
@@ -132,7 +132,7 @@
 
 ## 6. 与现有代码的关系
 
-- 新增后端接口（Git 板块自己的路由），不改 `cloudsync.rs` 的现有行为
+- 新增后端接口（Git 板块自己的路由），不涉及记忆库备份
 - 桌面端新增一页，跟办公室、记忆库并列（初版快照为 `office` / `memory` / `media` / `logs` / `settings` 五个页面；现行 `desktop/src/api/types.ts` 已扩展为 10 个路由）
 - 画布是独立组件，不动 `VectorGraphCanvas` / `VectorGraph3DCanvas`
 - 旧提案 #4513 / #4514（从成员详情打开只读面板）**已被覆盖**，不按那个做

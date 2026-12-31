@@ -67,6 +67,9 @@ async fn callback(
     bytes: Bytes,
 ) -> (StatusCode, Json<Value>) {
     let error = |code| (code, Json(json!({"ok": false})));
+    if !crate::codex_host::check_local_http_guard(&headers, method == Method::POST, !bytes.is_empty()) {
+        return error(StatusCode::FORBIDDEN);
+    }
     let path = uri.path();
     if method == Method::GET && path == "/console/status" {
         return (StatusCode::OK, Json(host.status_json()));
@@ -96,6 +99,18 @@ async fn callback(
     }
     if method != Method::POST {
         return error(StatusCode::NOT_FOUND);
+    }
+    if matches!(
+        path,
+        "/console/wake"
+            | "/dsh-office/wake"
+            | "/dsh-office/online"
+            | "/dsh-office/interrupt"
+            | "/console/steer"
+            | "/console/steer-direct"
+    ) && !wake::internal_authenticated(&host.cfg, &headers)
+    {
+        return error(StatusCode::FORBIDDEN);
     }
     let Ok(_permit) = host.active.try_acquire() else {
         return error(StatusCode::SERVICE_UNAVAILABLE);

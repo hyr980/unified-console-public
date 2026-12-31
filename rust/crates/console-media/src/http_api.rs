@@ -1330,22 +1330,55 @@ async fn p4_invoke(State(st): State<AppState>, headers: HeaderMap, Json(body): J
 
 /// 登记本地测试视频（合成测试用）：视频路径 + 可选 .srt 字幕文件 + 可选 .transcript.json。
 /// 只接受本机已存在的绝对路径；不下载、不访问网络。字幕与转录解析为 Cue 后放入素材存储（标记 source=local-video）。
+fn valid_local_video_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return Err("videoPath 不合法".into());
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err("不支持网络共享 / UNC 视频路径".into());
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("videoPath 必须是本机绝对路径".into());
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("videoPath 不能包含 ..".into());
+    }
+    let canon = std::fs::canonicalize(p).map_err(|_| "视频文件不存在或无法解析".to_string())?;
+    let canon_str = canon.to_string_lossy();
+    if canon_str.starts_with("\\\\?\\UNC\\") {
+        return Err("不支持网络共享 / UNC 视频路径".into());
+    }
+    if !canon.is_file() {
+        return Err("videoPath 不是有效文件".into());
+    }
+    Ok(canon)
+}
+
 async fn p3_local_register(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     if !internal_ok(&headers, &st.svc.data_root) { return unauthorized(); }
     let platform = body.get("platform").and_then(|v| v.as_str()).unwrap_or("bili").to_string();
     let id = body.get("contentId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let video = body.get("videoPath").and_then(|v| v.as_str()).unwrap_or("").to_string();
     if id.is_empty() || video.is_empty() { return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "code": "bad-args", "error": "需要 contentId 与 videoPath"}))).into_response(); }
-    let vp = std::path::PathBuf::from(&video);
+    let vp = match valid_local_video_path(&video) {
+        Ok(p) => p,
+        Err(e) => {
+            let code = if e.contains("不存在") { "video-unreadable" } else { "bad-path" };
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "code": code, "error": e}))).into_response();
+        }
+    };
     let (dur, w, h) = match crate::p3::realvideo::probe(&vp) { Ok(x) => x, Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "code": "video-unreadable", "error": e}))).into_response() };
     // 字幕（可选）：videoPath 同名的 .srt
     let srt = vp.with_extension("srt");
-    let subtitles = if srt.is_file() { std::fs::read_to_string(&srt).ok().map(|s| crate::p3::realvideo::parse_srt(&s)) } else { None };
+    let subtitles = if srt.is_file() { crate::p3::realvideo::read_limited_text(&srt, crate::p3::realvideo::MAX_SUBTITLE_BYTES).map(|s| crate::p3::realvideo::parse_srt(&s)) } else { None };
     let trp = vp.with_extension("transcript.json");
     let transcript = crate::p3::realvideo::load_transcript(&trp);
     let m = crate::p3::Material { platform: platform.clone(), content_id: id.clone(), title: format!("本地测试视频（{dur:.1}s {w}x{h}）"), subtitles, frames: Vec::new(), transcript, restricted: false };
     let mut u = st.svc.p3.lock().unwrap();
     u.put_material(m);
+    u.put_local_video(&platform, &id, vp);
     Json(json!({"ok": true, "contentId": id, "durationSec": dur, "width": w, "height": h, "hasSubtitles": srt.is_file(), "hasTranscript": trp.is_file(), "source": "local-video"})).into_response()
 }
 
@@ -1362,10 +1395,25 @@ async fn p3_local_frame(State(st): State<AppState>, headers: HeaderMap, Json(bod
     let video = body.get("videoPath").and_then(|v| v.as_str()).unwrap_or("");
     let (browse, _authz) = p3_gate(&st, &member, platform);
     if !browse { return Json(json!({"ok": false, "code": "policy-deny", "missing_reason": "该成员在此平台没有公开内容浏览权限"})).into_response(); }
-    if video.is_empty() { return Json(json!({"ok": false, "code": "bad-args", "missing_reason": "需要 videoPath（本地测试视频绝对路径）"})).into_response(); }
+    let registered_path = {
+        let u = st.svc.p3.lock().unwrap();
+        u.local_video(platform, id).map(|p| p.to_path_buf())
+    };
+    let Some(reg_vp) = registered_path else {
+        return Json(json!({"ok": false, "code": "video-not-registered", "missing_reason": "该本地视频未先登记（请先调用 local/register）"})).into_response();
+    };
+    let vp = if video.is_empty() {
+        reg_vp
+    } else {
+        match valid_local_video_path(video) {
+            Ok(cand) if cand == reg_vp => cand,
+            Ok(_) => return Json(json!({"ok": false, "code": "video-not-registered", "missing_reason": "videoPath 与已登记的本地视频路径不一致"})).into_response(),
+            Err(e) => return Json(json!({"ok": false, "code": "bad-path", "missing_reason": e})).into_response(),
+        }
+    };
     let out_dir = st.svc.data_root.join("media").join("cache").join("p3-frames");
-    let (vp, hint, od) = (video.to_string(), format!("{platform}-{id}"), out_dir.clone());
-    let res = tauri_free_blocking(move || crate::p3::realvideo::extract_frame_png(std::path::Path::new(&vp), at, &od, &hint)).await;
+    let (hint, od) = (format!("{platform}-{id}"), out_dir.clone());
+    let res = tauri_free_blocking(move || crate::p3::realvideo::extract_frame_png(&vp, at, &od, &hint)).await;
     match res {
         Ok((path, w, h, bytes)) => {
             // 缓存隔离键：平台|账号|素材|读取等级|秒（与合成素材同一套隔离原则；真实帧存 media/cache/p3-frames）

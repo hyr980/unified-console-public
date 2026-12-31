@@ -394,7 +394,7 @@ pub fn build_router(state: MemoryState) -> Router {
         .route("/embed/backfill", any(handle_embed_backfill))
         .route("/reload", any(handle_reload))
         // ─────────── 注入成本 / 冻结快照 / 维护提醒 / Marvis 队列 / 云同步 / 真删 / 域同步 ───────────
-        // 正本：`index.mjs` 的 `/budget`(680) `/snapshot`(347) `/cloudsync/*`(367)
+        // 正本：`index.mjs` 的 `/budget`(680) `/snapshot`(347)
         //       `/marvis/*`(2386) `/remember/classify`(2458) `/remind`(1930)
         //       `/remove`(2084) `/domain/sync`(2656)。
         //
@@ -405,15 +405,13 @@ pub fn build_router(state: MemoryState) -> Router {
         //    （理由与上面 `/reload` 那段同源。）
         //
         // ⚠️ `/snapshot` `/remind` `/budget` `/remember/classify` `/domain/sync`
-        //    `/marvis/status` `/marvis/result` `/cloudsync/*` 在正本里**没有**方法守卫 ——
+        //    `/marvis/status` `/marvis/result` 在正本里**没有**方法守卫 ——
         //    任何方法都照常处理，所以这里用 `any(...)`。
         .route("/budget", any(handle_budget))
         .route("/snapshot", any(handle_snapshot))
         .route("/remove", any(handle_remove))
         .route("/remember/classify", any(handle_remember_classify))
         .route("/domain/sync", any(handle_domain_sync))
-        .route("/cloudsync/status", any(handle_cloudsync_status))
-        .route("/cloudsync/push", any(handle_cloudsync_push))
         .route("/marvis/pack", any(handle_marvis_pack))
         .route("/marvis/status", any(handle_marvis_status))
         .route("/marvis/result", any(handle_marvis_result))
@@ -2016,8 +2014,12 @@ async fn handle_catalog(
         if let Some(p) = ho_file.parent() {
             let _ = std::fs::create_dir_all(p);
         }
-        let _ = std::fs::write(&mem_file, &mem_text);
-        let _ = std::fs::write(&ho_file, &ho_text);
+        if let Err(e) = std::fs::write(&mem_file, &mem_text) {
+            return Json(json!({ "ok": false, "error": format!("写入记忆索引失败: {e}") })).into_response();
+        }
+        if let Err(e) = std::fs::write(&ho_file, &ho_text) {
+            return Json(json!({ "ok": false, "error": format!("写入交接索引失败: {e}") })).into_response();
+        }
     }
 
     let preview: String = if full {
@@ -4457,10 +4459,9 @@ async fn handle_revive_set(State(st): State<MemoryState>, Json(body): Json<Value
     let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("manual");
     let verdict = body.get("verdict").and_then(|v| v.as_str()).unwrap_or("revive");
     let db = st.main_db.lock().unwrap();
-    let _ = db.execute(
-        "INSERT OR REPLACE INTO revive_window (item_id, until, verdict, reason, created_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?)",
-        params![item_id, until, verdict, reason, now, now],
-    );
+    if let Err(e) = db.execute("INSERT OR REPLACE INTO revive_window (item_id, until, verdict, reason, created_at, refreshed_at) VALUES (?, ?, ?, ?, ?, ?)", params![item_id, until, verdict, reason, now, now]) {
+        return Json(json!({ "ok": false, "error": format!("写入 revive_window 失败: {e}") }));
+    }
     Json(json!({ "ok": true, "itemId": item_id, "until": until }))
 }
 
@@ -4468,9 +4469,13 @@ async fn handle_revive_clear(State(st): State<MemoryState>, Json(body): Json<Val
     let db = st.main_db.lock().unwrap();
     let now = Utc::now().timestamp_millis();
     if let Some(id) = body.get("itemId").or_else(|| body.get("id")).and_then(|v| v.as_i64()) {
-        let _ = db.execute("UPDATE revive_window SET until = ? WHERE item_id = ?", params![now, id]);
+    if let Err(e) = db.execute("UPDATE revive_window SET until = ? WHERE item_id = ?", params![now, id]) {
+        return Json(json!({ "ok": false, "error": format!("清除 revive_window 失败: {e}") }));
+    }
     } else {
-        let _ = db.execute("UPDATE revive_window SET until = ?", params![now]);
+    if let Err(e) = db.execute("UPDATE revive_window SET until = ?", params![now]) {
+        return Json(json!({ "ok": false, "error": format!("清除 revive_window 失败: {e}") }));
+    }
     }
     Json(json!({ "ok": true }))
 }
@@ -4855,10 +4860,14 @@ async fn handle_write(
                 let db = st.main_db.lock().unwrap();
                 match p {
                     Preset::Persona => {
-                        let _ = db.execute("UPDATE items SET pinned=1, inject_kind='always' WHERE id=?", params![id]);
+                        if let Err(e) = db.execute("UPDATE items SET pinned=1, inject_kind='always' WHERE id=?", params![id]) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": format!("更新 persona 分层失败: {e}") }))).into_response();
+                        }
                     }
                     Preset::Compete => {
-                        let _ = db.execute("UPDATE items SET inject_kind='none', tier='dynamic' WHERE id=?", params![id]);
+                        if let Err(e) = db.execute("UPDATE items SET inject_kind='none', tier='dynamic' WHERE id=?", params![id]) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": format!("更新 compete 分层失败: {e}") }))).into_response();
+                        }
                     }
                 }
             }
@@ -5309,31 +5318,6 @@ async fn handle_domain_sync(
         json!("交接＝类目以「交接」开头的；其余都是记忆"),
     );
     Json(Value::Object(out))
-}
-
-/// `/cloudsync/status` —— 云同步状态（正本 `index.mjs:367`）
-async fn handle_cloudsync_status() -> Json<Value> {
-    Json(crate::cloudsync::status_payload())
-}
-
-/// `/cloudsync/push` —— 手动推一次（正本 `index.mjs:370`）
-///
-/// ⚠️ 闸关着时回 `{ok:false, reason:'disabled', disabled:true}` 且**状态码 500**
-///    （正本 `send(res, r.ok ? 200 : 500, r)`）。这与"什么都没做"的直觉相反 ——
-///    照抄：关掉的实例被点了"推一下"，确实是一次失败。
-async fn handle_cloudsync_push(Query(q): Query<HashMap<String, String>>) -> Response {
-    let force = q.get("force").map(|s| s.as_str() == "1").unwrap_or(false);
-    let r = crate::cloudsync::push_once(force);
-    let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    (
-        if ok {
-            StatusCode::OK
-        } else {
-            StatusCode::INTERNAL_SERVER_ERROR
-        },
-        Json(r),
-    )
-        .into_response()
 }
 
 /// `POST /marvis/pack` —— 派活（正本 `index.mjs:2388`）
@@ -6620,11 +6604,12 @@ async fn handle_db_snapshots_restore(
             &snapshot_id,
             only_dbs.as_deref(),
         )
-        .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
+        .map_err(|err| (StatusCode::BAD_REQUEST, err));
+        // Failure may have required compensating restore; never retain a pre-operation graph.
         if let Ok(mut cache) = st.vector_graph_cache.lock() {
             *cache = crate::readonly::VectorGraphCache::default();
         }
-        Ok::<_, (StatusCode, String)>(res)
+        res
     })
     .await
     {

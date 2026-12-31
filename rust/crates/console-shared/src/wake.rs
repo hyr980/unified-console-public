@@ -84,6 +84,32 @@ pub fn media_route(store: &ControlStore, member: &str) -> Option<crate::store::B
     Some(b)
 }
 
+fn loopback_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", trimmed)
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    let addr = if let Some(p) = rest.strip_prefix("localhost:") {
+        format!("127.0.0.1:{p}")
+    } else if let Some(p) = rest.strip_prefix("LOCALHOST:") {
+        format!("127.0.0.1:{p}")
+    } else {
+        rest.to_owned()
+    };
+    let socket = addr.parse::<std::net::SocketAddr>().ok()?;
+    if !socket.ip().is_loopback() || socket.port() == 0 {
+        return None;
+    }
+    Some(format!("{scheme}://{rest}"))
+}
+
 /// 用途规范化：空／纯空白一律回落到 `office`。
 ///
 /// ⚠️ 这是**向后兼容的唯一闸口**：改造前所有调用方都不传 purpose，
@@ -162,7 +188,7 @@ pub struct WakeDelivery<'a> {
 }
 
 /// 投递到**一个**目标。不做任何唤醒策略判断。
-pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> DeliveryOutcome {
+pub async fn deliver_wake(_client: &reqwest::Client, d: WakeDelivery<'_>) -> DeliveryOutcome {
     let target_id = d.target_id;
     let purpose = d.purpose;
 
@@ -206,12 +232,20 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
         };
     }
 
-    let base_host = if d.host.starts_with("http://") || d.host.starts_with("https://") {
-        d.host.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", d.host)
+    // M3-P2-1: 仅允许向本机回环地址发送带 x-console-internal 的唤醒请求。
+    let Some(base_host) = loopback_base_url(d.host) else {
+        if media {
+            return reject("media-invalid-host");
+        }
+        return DeliveryOutcome::Silent {
+            silent: silent_json(
+                target_id,
+                purpose,
+                direct_error,
+                "门牌号不是本机回环地址，已拒绝发送内部凭条",
+            ),
+        };
     };
-
     let mut payload = json!({
         "memberId": target_id,
         "agentId": target_id,
@@ -227,16 +261,24 @@ pub async fn deliver_wake(client: &reqwest::Client, d: WakeDelivery<'_>) -> Deli
     if let Some(version) = binding_version {
         payload["bindingVersion"] = json!(version);
     }
-    // No proxy or redirects for authenticated loopback media delivery.
-    let media_client;
-    let client = if media {
-        media_client = match reqwest::Client::builder().no_proxy()
+    // M3-P2-1: 所有分支统一禁用代理与重定向，避免内部凭条通过代理或跳转外泄。
+    let client = match reqwest::Client::builder().no_proxy()
             .redirect(reqwest::redirect::Policy::none()).build() {
             Ok(c) => c,
-            Err(_) => return reject("media-client-unavailable"),
-        };
-        &media_client
-    } else { client };
+            Err(_) => {
+                if media {
+                    return reject("media-client-unavailable");
+                }
+                return DeliveryOutcome::Silent {
+                    silent: silent_json(
+                        target_id,
+                        purpose,
+                        direct_error,
+                        "唤醒 HTTP 客户端初始化失败",
+                    ),
+                };
+            }
+    };
     let mut last_resp = None;
     let mut last_err: Option<String> = None;
     for path in [PLUGIN_WAKE_PATH, LEGACY_PLUGIN_WAKE_PATH] {

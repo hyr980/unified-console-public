@@ -52,6 +52,7 @@ pub const MAX_OAUTH_CLIENTS: usize = 64;
 const MAX_ACCESS_TOKENS: usize = 256;
 const MAX_REFRESH_TOKENS: usize = 256;
 const MAX_PENDING_CONSENTS: usize = 128;
+const MAX_CONSENT_CODE_ATTEMPTS: u8 = 5;
 const MAX_AUTH_CODES: usize = 128;
 const DCR_WINDOW_SECS: u64 = 60;
 const DCR_MAX_PER_WINDOW: usize = 20;
@@ -757,6 +758,7 @@ struct ConsentPending {
     requested_maint: bool,
     code_challenge: String,
     expires_at_ms: i64,
+    failed_attempts: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1706,14 +1708,41 @@ impl RemoteGatewayState {
                         }));
                     }
                 } else if matches!(name, "git_call" | "media_call" | "browser_control") {
-                    // 远程网关的只读粗闸：取 op（media_call）或 action（browser_control）对照模块只读表；
+                    // 远程网关的只读粗闸：browser_control 严格校验 action，git_call/media_call 严格校验 op；
+                    // 若同时传了冲突的 op 与 action 则直接拒绝，防止绕过只读检查。
                     // 真正的成员×平台权限仍由 console-media 依据被认证成员身份裁决（网关不绕过）。
-                    let op = rpc_msg["params"]["arguments"]
-                        .get("op")
-                        .or_else(|| rpc_msg["params"]["arguments"].get("action"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .unwrap_or("");
+                    let args_obj = &rpc_msg["params"]["arguments"];
+                    let op_arg = args_obj.get("op").and_then(Value::as_str).map(str::trim);
+                    let action_arg = args_obj.get("action").and_then(Value::as_str).map(str::trim);
+                    let op = if name == "browser_control" {
+                        if let (Some(o), Some(a)) = (op_arg, action_arg) {
+                            if !o.is_empty() && !a.is_empty() && o != a {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32602,
+                                        "message": "browser_control 的 op 与 action 参数冲突"
+                                    }
+                                }));
+                            }
+                        }
+                        action_arg.unwrap_or("")
+                    } else {
+                        if let (Some(o), Some(a)) = (op_arg, action_arg) {
+                            if !o.is_empty() && !a.is_empty() && o != a {
+                                return Some(json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": -32602,
+                                        "message": format!("{name} 的 op 与 action 参数冲突")
+                                    }
+                                }));
+                            }
+                        }
+                        op_arg.unwrap_or("")
+                    };
                     if let Err(err_msg) = modules.check_builtin_op_allowed(mod_id, op) {
                         return Some(json!({
                             "jsonrpc": "2.0",
@@ -2371,6 +2400,7 @@ async fn handle_oauth_authorize_get(
                 requested_maint,
                 code_challenge: q.code_challenge.trim().to_string(),
                 expires_at_ms: now + AUTH_CODE_TTL_MS,
+                failed_attempts: 0,
             },
         );
     }
@@ -2467,8 +2497,17 @@ async fn handle_oauth_authorize_decision(
     }
 
     // H1: Require local owner approval code so remote visitors over Funnel cannot self-approve.
-    // Keep the nonce intact on typo so the owner can retry without restarting the OAuth flow.
+    // Allow a small bounded number of retries per nonce for typos, then invalidate the nonce.
+    let mut entry = entry;
     if owner_code.is_empty() || !constant_time_eq(owner_code, state.owner_consent_code()) {
+        entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        if entry.failed_attempts >= MAX_CONSENT_CODE_ATTEMPTS {
+            return (
+                StatusCode::FORBIDDEN,
+                "owner_approval_required: too many invalid attempts; consent nonce invalidated",
+            )
+                .into_response();
+        }
         state
             .pending_consents
             .lock()
@@ -3213,10 +3252,13 @@ fn restrict_windows_dacl_owner_only(path: &Path) {
             &mut needed,
         );
         let _ = CloseHandle(token);
-        if ok == 0 {
+        if ok == 0 || (needed as usize) < std::mem::size_of::<SidAndAttributes>() || buf.len() < std::mem::size_of::<SidAndAttributes>() {
             return;
         }
-        let user_sid = (*(buf.as_ptr() as *const SidAndAttributes)).sid;
+        let user_sid = std::ptr::read_unaligned(buf.as_ptr() as *const SidAndAttributes).sid;
+        if user_sid.is_null() {
+            return;
+        }
         let mut sid_wptr: *mut u16 = std::ptr::null_mut();
         if ConvertSidToStringSidW(user_sid, &mut sid_wptr) == 0 || sid_wptr.is_null() {
             return;

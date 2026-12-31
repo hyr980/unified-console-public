@@ -320,11 +320,23 @@ async fn run_install_pipeline(
         let archive_path = tmp_dir.join("sense-voice.tar.bz2");
 
         let urls: Vec<String> = match custom_model_url.filter(|u| !u.trim().is_empty()) {
-            Some(u) => vec![u],
+            Some(u) => {
+                let checked = validate_model_url(u.trim())?;
+                vec![checked.to_string()]
+            }
             None => FALLBACK_MODEL_URLS.iter().map(|s| (*s).to_string()).collect(),
         };
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("重定向次数过多");
+                }
+                if let Err(e) = validate_model_url(attempt.url().as_str()) {
+                    return attempt.error(e);
+                }
+                attempt.follow()
+            }))
             .build()
             .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
         let mut last_err = String::from("下载失败");
@@ -392,7 +404,71 @@ if found != want:
     Ok(())
 }
 
+const MAX_MODEL_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const ALLOWED_MODEL_HOSTS: &[&str] = &[
+    "github.com",
+    "ghfast.top",
+    "huggingface.co",
+    "hf-mirror.com",
+    "modelscope.cn",
+];
+
+fn is_allowed_model_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    ALLOWED_MODEL_HOSTS.iter().any(|allowed| h == *allowed)
+        || h.ends_with(".githubusercontent.com")
+        || h.ends_with(".hf.co")
+        || h.ends_with(".huggingface.co")
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub(crate) fn validate_model_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("模型地址无效：{e}"))?;
+    if url.scheme() != "https" {
+        return Err("模型下载地址仅允许 https://".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("模型下载地址不允许包含凭据".into());
+    }
+    let host = url.host_str().ok_or("模型下载地址缺少主机名")?;
+    let host_low = host.to_ascii_lowercase();
+    if host_low == "localhost" || host_low.ends_with(".local") || host_low.ends_with(".internal") {
+        return Err("模型下载地址不允许指向本机或内网".into());
+    }
+    if let Ok(ip) = host.trim_matches(|c| c == '[' || c == ']').parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err("模型下载地址不允许指向内网或回环 IP".into());
+        }
+        return Err("模型下载地址不允许使用裸 IP".into());
+    }
+    if !is_allowed_model_host(&host_low) {
+        return Err(format!("不允许的模型下载域名：{host}"));
+    }
+    Ok(url)
+}
+
 async fn download_file(client: &reqwest::Client, url: &str, dest: &Path) -> Result<(), String> {
+    validate_model_url(url)?;
     let mut resp = client
         .get(url)
         .send()
@@ -401,10 +477,22 @@ async fn download_file(client: &reqwest::Client, url: &str, dest: &Path) -> Resu
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_MODEL_DOWNLOAD_BYTES {
+            return Err(format!("模型文件过大（{len} 字节），超过上限 {MAX_MODEL_DOWNLOAD_BYTES} 字节"));
+        }
+    }
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("创建临时文件失败：{e}"))?;
+    let mut total: u64 = 0;
     while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取响应流失败：{e}"))? {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > MAX_MODEL_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(format!("模型下载超过大小上限 {MAX_MODEL_DOWNLOAD_BYTES} 字节"));
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入文件失败：{e}"))?;

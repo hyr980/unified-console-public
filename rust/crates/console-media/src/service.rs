@@ -826,6 +826,13 @@ impl MediaService {
                 v["account"]=json!(self.authz.lock().unwrap().instance(p).and_then(|i|i.confirmed_account.clone()));
             }
             if op=="chat_attachment"{
+                let att_path = v["path"].as_str().unwrap_or("");
+                let att_kind = v["kind"].as_str().unwrap_or("");
+                if let Err(reason) = crate::outbound::validate_attachment_file(std::path::Path::new(att_path), att_kind) {
+                    return json!({"ok":false,"code":"attachment-invalid","missing_reason":reason,"retry":false});
+                }
+
+
                 return match desktop::call_desktop(&self.client,&self.link,"page_action",json!({"platform":p,"action":op,"params":v,"leaseVersion":lease_now,"pageEpoch":epoch_now})).await {
                     Ok(data)=>json!({"ok":true,"platform":p,"op":op,"source":"page-dom","data":data,"unverified":true}),
                     Err((code,msg))=>json!({"ok":false,"code":code,"missing_reason":msg,"retry":false})
@@ -1788,9 +1795,27 @@ impl MediaService {
             Some(b64) if !b64.is_empty() => b64.to_string(),
             _ => {
                 // 兼容只回文件名的桌面实现：仅允许读服务数据根下 media/cache/shots/<纯文件名>
+
+
                 let file = desktop_data.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                if file.is_empty() || file.contains('/') || file.contains('\\') || file.contains("..") {
+                let single_normal = {
+                    let mut comps = std::path::Path::new(file).components();
+                    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+                };
+                if file.is_empty()
+                    || !single_normal
+                    || file.contains('/')
+                    || file.contains('\\')
+                    || file.contains(':')
+                    || file.contains("..")
+                    || file.chars().any(char::is_control)
+                {
                     return Err(("capture-failed".into(), "桌面端没有返回截图字节".into()));
+                }
+                { {
+
+                }
+
                 }
                 let p = self.data_root.join("media").join("cache").join("shots").join(file);
                 match std::fs::read(&p) {

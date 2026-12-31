@@ -63,15 +63,35 @@ pub(super) async fn put_asset(
             );
         }
     }
-    // 先写唯一临时文件再改名，避免并发上传互相覆写或读到半截文件。
-    let tmp = path.with_extension(format!("{}.part", uuid_like()));
-    let write_res: Result<(), std::io::Error> = match tokio::fs::write(&tmp, &body).await {
-        Ok(()) => tokio::fs::rename(&tmp, &path).await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = write_res {
-        // 写失败时尽力清掉临时文件。
+    // 先写唯一临时文件；若目标已存在则先暂存为备份，数据库失败时回滚旧文件避免双丢。
+    let tag = uuid_like();
+    let tmp = path.with_extension(format!("{tag}.part"));
+    let backup = path.with_extension(format!("{tag}.bak"));
+    if let Err(e) = tokio::fs::write(&tmp, &body).await {
         let _ = tokio::fs::remove_file(&tmp).await;
+        return fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            format!("资源落盘失败：{e}"),
+        );
+    }
+    let had_existing = match tokio::fs::rename(&path, &backup).await {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("资源落盘失败：{e}"),
+            );
+        }
+    };
+    if let Err(e) = tokio::fs::rename(&tmp, &path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        if had_existing {
+            let _ = tokio::fs::rename(&backup, &path).await;
+        }
         return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorCode::Internal,
@@ -83,10 +103,19 @@ pub(super) async fn put_asset(
         store.record_asset(&meta).err().map(|e| e.to_string())
     };
     match record_err {
-        None => json_ok(&asset_id),
+        None => {
+            if had_existing {
+                let _ = tokio::fs::remove_file(&backup).await;
+            }
+            json_ok(&asset_id)
+        }
         Some(e) => {
-            // 元数据登记失败时清掉刚落盘的文件，保持「库里没有就盘上也没有」。
-            let _ = tokio::fs::remove_file(&path).await;
+            // 元数据登记失败：有旧资源则恢复旧文件，新资源才删掉刚落盘的文件。
+            if had_existing {
+                let _ = tokio::fs::rename(&backup, &path).await;
+            } else {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
             fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 ErrorCode::Internal,
@@ -105,13 +134,13 @@ pub(super) async fn get_asset(
     Path(asset_id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    // `as` 参数是读取者身份；资源有白名单时按它校验。
-    let reader = q.get("as").map(|s| s.as_str());
+    // `as` 参数是读取者身份；缺省或空串按匿名处理，不能绕过 `allowed_characters` 白名单。
+    let reader = q.get("as").map(|s| s.as_str()).unwrap_or("");
     // ⚠️ 2026-12-15 评审 M3 修：查完元数据即释放 `st.store` 锁，再用 tokio::fs 异步读文件；
     //    原实现持全局 store 锁同步 read，会阻塞 Tokio worker 与所有并发访问 store 的路径。
     let meta_and_path = {
         let store = st.store.lock().expect("store 锁");
-        match store.get_asset_meta(&asset_id, reader) {
+        match store.get_asset_meta(&asset_id, Some(reader)) {
             Ok(meta) => {
                 let path = store.asset_path(&meta.asset_id, meta.kind);
                 Ok((meta, path))

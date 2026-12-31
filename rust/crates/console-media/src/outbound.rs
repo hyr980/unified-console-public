@@ -131,6 +131,49 @@ pub fn prepare(p: &str, op: &str, a: &Value) -> Result<Value, String> {
     }
     Ok(v)
 }
+/// 校验聊天附件的真实文件存在性、大小上限与内容魔数，防止仅凭扩展名伪造上传。
+pub fn validate_attachment_file(path: &Path, kind: &str) -> Result<(), String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|_| "附件文件不存在或无法读取".to_string())?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("附件不是有效的非空文件".into());
+    }
+    let max_bytes: u64 = match kind {
+        "image" => 20 * 1024 * 1024,
+        "video" => 500 * 1024 * 1024,
+        "file" => 50 * 1024 * 1024,
+        _ => return Err("不支持的附件类型".into()),
+    };
+    if meta.len() > max_bytes {
+        return Err(format!("附件大小（{} 字节）超过上限（{max_bytes} 字节）", meta.len()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut file = std::fs::File::open(path).map_err(|_| "附件文件无法打开".to_string())?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).map_err(|_| "附件文件头读取失败".to_string())?;
+    let b = &head[..n];
+    let magic_ok = match ext.as_str() {
+        "png" => b.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => b.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "webp" => b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP",
+        "mp4" | "mov" => {
+            b.len() >= 8 && matches!(&b[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
+        }
+        "webm" => b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
+        "pdf" => b.starts_with(b"%PDF-"),
+        "txt" => !b.contains(&0),
+        _ => false,
+    };
+    if !magic_ok {
+        return Err(format!("附件内容格式与扩展名 .{ext} 不匹配"));
+    }
+    Ok(())
+}
+
 pub fn script(p: &str, op: &str, v: &Value) -> String {
     format!(
         "(async (p, op, a) => {{ {} }})({},{},{})",

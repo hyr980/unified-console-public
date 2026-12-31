@@ -68,6 +68,79 @@ impl Host {
     }
 }
 
+pub(crate) fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ipv6, suffix)) => {
+                if !suffix.is_empty() && !(suffix.starts_with(':') && suffix[1..].bytes().all(|b| b.is_ascii_digit())) {
+                    return false;
+                }
+                ipv6
+            }
+            None => return false,
+        }
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        trimmed.as_str()
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+pub(crate) fn is_allowed_origin_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "null" {
+        return false;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+        return false;
+    }
+    is_loopback_host_header(rest)
+}
+
+pub(crate) fn check_local_http_guard(headers: &HeaderMap, is_mutating: bool, has_body: bool) -> bool {
+    if let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) {
+        if !is_loopback_host_header(host) {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get("origin").and_then(|h| h.to_str().ok()) {
+        if !is_allowed_origin_header(origin) {
+            return false;
+        }
+    }
+    if is_mutating && has_body {
+        let ct = headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        let media = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if media != "application/json" {
+            return false;
+        }
+    }
+    true
+}
+
 async fn callback(
     State(host): State<Arc<Host>>,
     method: Method,
@@ -76,6 +149,9 @@ async fn callback(
     bytes: Bytes,
 ) -> (StatusCode, Json<Value>) {
     let error = |code| (code, Json(json!({"ok": false})));
+    if !check_local_http_guard(&headers, method == Method::POST, !bytes.is_empty()) {
+        return error(StatusCode::FORBIDDEN);
+    }
     if method == Method::GET && uri.path() == "/console/status" {
         return (StatusCode::OK, Json(host.status_json()));
     }
@@ -109,6 +185,17 @@ async fn callback(
         if !crypto::constant_time_eq(auth_header.as_bytes(), expected.as_bytes()) {
             return error(StatusCode::FORBIDDEN);
         }
+    } else if matches!(
+        uri.path(),
+        "/console/wake"
+            | "/dsh-office/wake"
+            | "/dsh-office/online"
+            | "/dsh-office/interrupt"
+            | "/console/steer"
+            | "/console/steer-direct"
+    ) && !office_v2::internal_authenticated(&host.cfg, &headers)
+    {
+        return error(StatusCode::FORBIDDEN);
     }
 
     let Ok(_permit) = host.active.try_acquire() else {

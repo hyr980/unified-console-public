@@ -1,6 +1,6 @@
 use crate::data::{MemberCard, OfficeDataLayer};
 use crate::dot_wake::DotWakeQueue;
-use crate::envelope::{apply_task_side_effects, check_over, validate_envelope, ValidateOutcome};
+use crate::envelope::{apply_task_side_effects, check_over, ValidateOutcome};
 use crate::wake::{
     deliver_to_target, plan_wake, DeliverTargetOutcome, DeliveredRecord, WakeGate,
     DEFAULT_PUSH_TIMEOUT_MS,
@@ -260,12 +260,27 @@ impl OfficeBridge {
         }
     }
 
+    pub fn is_alive_authorized(&self, opts: &CallOpts) -> bool {
+        // Without either configured credential there is no authenticated
+        // member identity. Do not accept a tokenless presence claim.
+        self.internal_call_state(opts.internal_token.as_deref()) == "ok"
+            || self.is_ui_token_ok(opts.ui_token.as_deref())
+    }
+
     fn is_ui_token_ok(&self, provided: Option<&str>) -> bool {
-        if self.ui_token_env.is_empty() {
-            return true;
-        }
         let got = provided.unwrap_or("").trim();
-        !got.is_empty() && constant_time_eq(got, &self.ui_token_env)
+        !self.ui_token_env.is_empty() && !got.is_empty()
+            && constant_time_eq(got, &self.ui_token_env)
+    }
+
+    fn is_boss_authorized(&self, opts: &CallOpts) -> bool {
+        if self.ui_token_env.is_empty() {
+            self.internal_call_state(opts.internal_token.as_deref()) == "ok"
+        } else {
+            // An explicitly configured UI token is a separate boundary; a
+            // valid internal host credential may not substitute for it.
+            self.is_ui_token_ok(opts.ui_token.as_deref())
+        }
     }
 
     /// Authorize writes to `/api/usage` and `/api/context` (H11).
@@ -624,7 +639,9 @@ impl OfficeBridge {
                     .iter()
                     .all(|s| s.state == "done" || s.state == "cancelled")
             {
-                let _ = self.dl.close_task(main_id);
+                if let Err(e) = self.dl.close_task(main_id) {
+                    eprintln!("[office] close_task 失败 ({main_id}): {e}");
+                }
             }
         }
     }
@@ -801,7 +818,7 @@ impl OfficeBridge {
             return Ok(json!({ "ok": false, "error": "args 必须是对象", "notify": "参数必须是对象" }));
         }
 
-        if member_id == "boss" && !self.is_ui_token_ok(opts.ui_token.as_deref()) {
+        if member_id == "boss" && !self.is_boss_authorized(opts) {
             return Ok(json!({
                 "ok": false,
                 "error": "这个身份只认界面：boss 的调用要带界面口令（X-Office-UI），这次没带或不对",
@@ -1109,12 +1126,16 @@ impl OfficeBridge {
                     }));
                 }
                 let known = self.all_known_members();
-                match validate_envelope(&self.dl, &env, &known) {
-                    ValidateOutcome::Reject { reason, notify } => {
+                let appended = match self.dl.append_validated_message(env, &known) {
+                    Ok(result) => result,
+                    Err(e) => return Ok(json!({"ok": false, "error": format!("消息写入失败：{e}"), "notify": "保存失败"})),
+                };
+                match appended {
+                    Err(ValidateOutcome::Reject { reason, notify }) => {
                         let _ = self.dl.log_event(json!({ "type": "reject", "who": member_id, "why": reason }));
                         json!({ "ok": false, "error": reason, "notify": notify })
                     }
-                    ValidateOutcome::Duplicate { seq, existing } => {
+                    Err(ValidateOutcome::Duplicate { seq, existing }) => {
                         let delivery = self.deliver(&existing).await;
                         json!({
                             "ok": true,
@@ -1128,13 +1149,8 @@ impl OfficeBridge {
                             }
                         })
                     }
-                    ValidateOutcome::Accept => {
-                        let saved = match self.dl.append_message(env) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                return Ok(json!({ "ok": false, "error": format!("记账失败：{e}"), "notify": "记账失败" }));
-                            }
-                        };
+                    Err(ValidateOutcome::Accept) => unreachable!("accepted envelopes are appended under the board lock"),
+                    Ok(saved) => {
                         apply_task_side_effects(&self.dl, &saved);
                         if saved.get("type").and_then(|v| v.as_str()) == Some("task.deliver")
                             && saved

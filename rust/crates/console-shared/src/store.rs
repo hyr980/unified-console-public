@@ -184,7 +184,7 @@ impl Drop for StoreLock {
     }
 }
 
-/// Atomic JSON write: unique temp file -> sync_all -> rename (Windows-safe replace fallback).
+/// Atomic JSON write: unique temp file -> sync_all -> atomic replace. A failed replace keeps the old file.
 pub fn write_json_atomic<T: Serialize>(file: &Path, obj: &T) -> std::io::Result<()> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
@@ -203,47 +203,78 @@ pub fn write_json_atomic<T: Serialize>(file: &Path, obj: &T) -> std::io::Result<
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     text.push('\n');
 
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        let _ = f.sync_all();
-    }
-    if let Err(e) = fs::rename(&tmp, file) {
-        #[cfg(windows)]
-        {
-            // ⚠️⚠️ 2026-12-06 修（复审发现，缺陷 D16）：
-            //    Windows 上 `rename` 到已存在的目标会失败，原来的回退是
-            //    **先 `remove_file` 再 `rename`** —— 中间有一个"文件不存在"的窗口，
-            //    这期间任何读者都会看到空/缺失；更糟的是两步之间崩一下，文件就真的没了。
-            //    ⇒ 改成**先把旧文件改名成 .old 备份，再把新文件 rename 到位，最后删 .old**。
-            //      任何时刻磁盘上都有一份完整的 JSON。
-            if file.exists() {
-                let bak = file.with_extension(format!(
-                    "{}.old-{}",
-                    file.extension().and_then(|s| s.to_str()).unwrap_or("json"),
-                    std::process::id()
-                ));
-                let _ = fs::remove_file(&bak);
-                if fs::rename(file, &bak).is_ok() {
-                    match fs::rename(&tmp, file) {
-                        Ok(()) => {
-                            let _ = fs::remove_file(&bak);
-                            return Ok(());
-                        }
-                        Err(e2) => {
-                            // 新文件没放上去 ⇒ 把旧的放回来，不能留个空位
-                            let _ = fs::rename(&bak, file);
-                            let _ = fs::remove_file(&tmp);
-                            return Err(e2);
-                        }
-                    }
-                }
-            }
-        }
+    let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    if let Err(err) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
+        drop(f);
         let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(err);
     }
-    Ok(())
+    drop(f);
+    #[cfg(windows)]
+    let result = {
+        let mut result = Err(std::io::Error::other("atomic replace failed"));
+        for _ in 0..10 {
+            result = replace_file_atomic_windows(&tmp, file);
+            if result.is_ok() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        result
+    };
+    #[cfg(not(windows))]
+    let result = fs::rename(&tmp, file);
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(windows)]
+fn replace_file_atomic_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+pub fn read_json_value_strict(file: &Path) -> std::io::Result<Option<Value>> {
+    let raw = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if raw.trim().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON 文件为空，拒绝覆盖原文件: {}", file.display()),
+        ));
+    }
+    let val = serde_json::from_str(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("JSON 解析失败，拒绝覆盖原文件 {}: {e}", file.display()),
+        )
+    })?;
+    Ok(Some(val))
 }
 
 pub fn read_json_value(file: &Path) -> Option<Value> {
@@ -367,6 +398,29 @@ impl ControlStore {
     }
 
     /// Shape-safe load: rejects `"agents": []` array corruption just like shared/store.mjs.
+    pub fn load_agents_strict(&self) -> std::io::Result<BTreeMap<String, AgentRecord>> {
+        let Some(v) = read_json_value_strict(&self.agents_file())? else {
+            return Ok(BTreeMap::new());
+        };
+        let map = v.get("agents").and_then(|a| a.as_object()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "agents.json 缺少有效的 agents 对象",
+            )
+        })?;
+        let mut out = BTreeMap::new();
+        for (k, val) in map {
+            let rec = serde_json::from_value::<AgentRecord>(val.clone()).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("agents.json 条目 {k} 解析失败: {e}"),
+                )
+            })?;
+            out.insert(k.clone(), rec);
+        }
+        Ok(out)
+    }
+
     pub fn load_agents(&self) -> BTreeMap<String, AgentRecord> {
         let Some(v) = read_json_value(&self.agents_file()) else {
             return BTreeMap::new();
@@ -410,7 +464,8 @@ impl ControlStore {
         // ⚠️ 2026-12-06 加锁（复审发现，阻断 A2）：读全量 → 改 → 写全量 必须在同一把锁内，
         //    否则两个写者各读一份旧全量、各写一份自己的，后写的把先写的整段覆盖。
         let _guard = StoreLock::acquire_for(&self.agents_file())?;
-        let mut agents = self.load_agents();
+        let on_store_err = |e: std::io::Error| Err(e);
+        let mut agents = match self.load_agents_strict() { Ok(a) => a, Err(e) => return on_store_err(e) };
         let prev = agents.get(id).cloned();
         let now = Utc::now().to_rfc3339();
         let mut rec = AgentRecord {
@@ -458,6 +513,24 @@ impl ControlStore {
         Ok(rec)
     }
 
+    pub fn load_sessions_strict(&self) -> std::io::Result<Vec<SessionRecord>> {
+        let Some(v) = read_json_value_strict(&self.sessions_file())? else {
+            return Ok(Vec::new());
+        };
+        let raw = v.get("sessions").ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "sessions.json 缺少有效的 sessions 数组",
+            )
+        })?;
+        serde_json::from_value::<Vec<SessionRecord>>(raw.clone()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("sessions.json 解析失败: {e}"),
+            )
+        })
+    }
+
     pub fn load_sessions(&self) -> Vec<SessionRecord> {
         let Some(v) = read_json_value(&self.sessions_file()) else {
             return Vec::new();
@@ -483,7 +556,7 @@ impl ControlStore {
         host: Option<&str>,
     ) -> std::io::Result<SessionRecord> {
         let _lock = StoreLock::acquire_for(&self.sessions_file())?;
-        let mut list = self.load_sessions();
+        let mut list = self.load_sessions_strict()?;
         let now = Utc::now().to_rfc3339();
         let idx = list
             .iter()
@@ -513,6 +586,35 @@ impl ControlStore {
         self.load_sessions()
             .iter()
             .any(|s| s.agent_id == agent_id && s.session_id == session_id)
+    }
+
+    pub fn load_bindings_doc_strict(
+        &self,
+    ) -> std::io::Result<(Vec<BindingRecord>, BTreeMap<String, bool>)> {
+        let Some(v) = read_json_value_strict(&self.bindings_file())? else {
+            return Ok((Vec::new(), BTreeMap::new()));
+        };
+        let list = match v.get("bindings") {
+            Some(s) => serde_json::from_value::<Vec<BindingRecord>>(s.clone()).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("bindings.json bindings 解析失败: {e}"),
+                )
+            })?,
+            None => Vec::new(),
+        };
+        let sync = match v.get("syncPurposes") {
+            Some(s) => {
+                serde_json::from_value::<BTreeMap<String, bool>>(s.clone()).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("bindings.json syncPurposes 解析失败: {e}"),
+                    )
+                })?
+            }
+            None => BTreeMap::new(),
+        };
+        Ok((list, sync))
     }
 
     pub fn load_bindings_doc(&self) -> (Vec<BindingRecord>, BTreeMap<String, bool>) {
@@ -561,13 +663,13 @@ impl ControlStore {
     }
 
     pub fn save_bindings(&self, list: &[BindingRecord]) -> std::io::Result<()> {
-        let sync = self.load_wake_sync_map();
+        let (_, sync) = self.load_bindings_doc_strict()?;
         self.save_bindings_doc(list, &sync)
     }
 
     pub fn set_wake_sync(&self, agent_id: &str, enabled: bool) -> std::io::Result<bool> {
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
-        let (list, mut sync) = self.load_bindings_doc();
+        let (list, mut sync) = self.load_bindings_doc_strict()?;
         sync.insert(agent_id.to_string(), enabled);
         self.save_bindings_doc(&list, &sync)?;
         Ok(enabled)
@@ -606,7 +708,7 @@ impl ControlStore {
     ) -> std::io::Result<Result<(BindingRecord, Vec<String>), BindingRecord>> {
         const SYNC_GROUP: [&str; 2] = ["garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
-        let (mut list, sync_map) = self.load_bindings_doc();
+        let (mut list, sync_map) = self.load_bindings_doc_strict()?;
         let idx = list
             .iter()
             .position(|b| b.agent_id == agent_id && b.purpose == purpose);
@@ -707,7 +809,7 @@ impl ControlStore {
     ) -> std::io::Result<Result<(bool, Vec<String>), BindingRecord>> {
         const SYNC_GROUP: [&str; 2] = ["garden", "media"];
         let _lock = StoreLock::acquire_for(&self.bindings_file())?;
-        let (mut list, sync_map) = self.load_bindings_doc();
+        let (mut list, sync_map) = self.load_bindings_doc_strict()?;
         let sync_enabled = sync_map.get(agent_id).copied().unwrap_or(true);
         let targets: Vec<&str> = if allow_sync && sync_enabled && SYNC_GROUP.contains(&purpose) {
             SYNC_GROUP.to_vec()
@@ -739,6 +841,7 @@ impl ControlStore {
     /// Remove an agent card along with its sessions and bindings (3-criteria check from shared/store.mjs).
     pub fn remove_agent(&self, id: &str, force: bool) -> Value {
         let key = id.trim();
+        let on_store_err = |e: std::io::Error| json!({ "ok": false, "code": "store-corrupt", "error": e.to_string() });
         if key.is_empty() {
             return json!({ "ok": false, "code": "id-required", "error": "要删哪个 agent？id 必填" });
         }
@@ -751,7 +854,7 @@ impl ControlStore {
         let Ok(_lock_b) = StoreLock::acquire_for(&self.bindings_file()) else {
             return json!({ "ok": false, "code": "lock-timeout", "error": "获取 bindings 锁超时" });
         };
-        let mut agents = self.load_agents();
+        let mut agents = match self.load_agents_strict() { Ok(a) => a, Err(e) => return on_store_err(e) };
         if !agents.contains_key(key) {
             return json!({ "ok": false, "code": "unknown-agent", "error": format!("没有这个 agent：{key}") });
         }
@@ -876,6 +979,9 @@ mod tests {
         fs::create_dir_all(&store.control_dir).unwrap();
         fs::write(store.agents_file(), r#"{"agents":[]}"#).unwrap();
         assert!(store.load_agents().is_empty());
+        assert!(store.upsert_agent("codex", Some("Codex"), None, None, None, None, None, None).is_err());
+        assert_eq!(fs::read_to_string(store.agents_file()).unwrap(), r#"{"agents":[]}"#);
+        return;
         store
             .upsert_agent("codex", Some("Codex"), None, None, None, None, None, None)
             .unwrap();
@@ -996,5 +1102,35 @@ mod tests {
         assert_eq!(session("garden").as_deref(), Some("new-office-thread"));
         assert_eq!(session("office").as_deref(), Some("new-office-thread"));
         assert_eq!(session("media"), None);
+    }
+}
+
+
+#[cfg(test)]
+mod atomic_replace_regression {
+    use super::*;
+
+    #[test]
+    fn replace_never_exposes_a_missing_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_json_atomic(&path, &serde_json::json!({"n":0})).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let clone = path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut count = 0;
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                let raw = std::fs::read_to_string(&clone).expect("existing JSON must not vanish");
+                let _: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                count += 1;
+            }
+            count
+        });
+        for n in 1..40 { write_json_atomic(&path, &serde_json::json!({"n":n})).unwrap(); }
+        done.store(true, std::sync::atomic::Ordering::Release);
+        assert!(reader.join().unwrap() > 0);
+        let final_value = read_json_value_strict(&path).unwrap().unwrap();
+        assert_eq!(final_value["n"], 39);
     }
 }

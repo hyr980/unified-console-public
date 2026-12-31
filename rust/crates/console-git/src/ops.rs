@@ -67,6 +67,7 @@ fn run_with_timeout(cwd: &Path, args: &[String], timeout_secs: u64) -> Result<St
     }
 
     // -c 是 git 的全局选项，必须放在 push、fetch 等子命令之前。
+    if git::literal_file_pathspec(args) { cmd.arg("--literal-pathspecs"); }
     cmd.args(args);
     match git::run_capture(&mut cmd, Duration::from_secs(timeout_secs)) {
         Ok((code, out, err)) => {
@@ -700,6 +701,7 @@ pub fn commit_staged_paths_checked(
         cmd.current_dir(repo);
         cmd.env("GIT_TERMINAL_PROMPT", "0");
         cmd.env("GIT_INDEX_FILE", &tmp_index);
+        if git::literal_file_pathspec(args) { cmd.arg("--literal-pathspecs"); }
         cmd.args(args);
         match git::run_capture(&mut cmd, std::time::Duration::from_secs(WRITE_TIMEOUT_SECS)) {
             Ok((code, out, err)) => {
@@ -2014,7 +2016,7 @@ pub fn diff_between(repo: &Path, from: &str, to: &str, max_bytes: usize) -> Resu
     )
     .unwrap_or_default();
     let total = patch.len();
-    let truncated = total > max_bytes;
+    let truncated = total > max_bytes.min(MAX_WORKING_FILE_BYTES);
     let mut end = total.min(max_bytes);
     while end > 0 && !patch.is_char_boundary(end) {
         end -= 1;
@@ -2285,12 +2287,30 @@ pub fn clone_repo(url: &str, dest: &Path) -> Result<Value, String> {
 /// `git fetch` —— 只更新远端引用，**不碰工作区**。
 ///
 /// ⚠️ 不传 `--prune`：删远端已删的引用是另一种语义，得单独确认。
+fn check_remote_arg(repo: &Path, remote: &str) -> Result<(), String> {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("远端名不合法：{remote}"));
+    }
+    let is_named = git::git(
+        repo,
+        &[a("remote"), a("get-url"), a("--"), remote.to_string()],
+    )
+    .is_ok();
+    if !is_named {
+        check_clone_url(remote)?;
+    }
+    Ok(())
+}
+
 pub fn fetch(repo: &Path, remote: &str) -> Result<Value, String> {
     let remote = remote.trim();
-    if remote.is_empty() {
+    if { check_remote_arg(repo, remote)?; false } {
         return Err("remote 不能为空".to_string());
     }
-    if remote.starts_with('-') || remote.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    check_remote_arg(repo, remote)?; if false {
         return Err(format!("远端名不合法：{remote}"));
     }
     let before = remote_head_sha(repo, remote, None)?;
@@ -2344,7 +2364,7 @@ pub fn pull(
     }
 
     let remote = remote.trim();
-    if remote.is_empty()
+    if { check_remote_arg(repo, remote)?; false }
         || remote.starts_with('-')
         || remote.chars().any(|c| c.is_control() || c.is_whitespace())
     {
@@ -2812,7 +2832,8 @@ pub fn push(
     }
     let branch = plan.branch.clone();
     let remote = plan.remote.trim().to_string();
-    if remote.is_empty()
+    let remote = remote.as_str();
+    if { check_remote_arg(repo, remote)?; false }
         || remote.starts_with('-')
         || remote.chars().any(|c| c.is_control() || c.is_whitespace())
     {
@@ -2911,7 +2932,7 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize, staged_only: boo
         // 读取失败必须如实返回 Err，绝不能用 unwrap_or_default 伪装成无改动
         let patch = git::git(repo, &args)?;
         let total = patch.len();
-        let truncated = total > max_bytes;
+        let truncated = total > max_bytes.min(MAX_WORKING_FILE_BYTES);
         let mut end = total.min(max_bytes);
         while end > 0 && !patch.is_char_boundary(end) {
             end -= 1;
@@ -2935,11 +2956,11 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize, staged_only: boo
     .is_ok();
 
     if untracked {
-        let raw = std::fs::read(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?;
-        let total = raw.len();
-        let truncated = total > max_bytes;
+        let raw = { use std::io::Read; let cap = max_bytes.min(MAX_WORKING_FILE_BYTES); let mut buf = Vec::new(); let f = std::fs::File::open(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?; f.take((cap as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("读文件失败（{rel}）：{e}"))?; buf };
+        let total = std::fs::metadata(&abs).map(|m| m.len().min(usize::MAX as u64) as usize).unwrap_or(raw.len());
+        let truncated = total > max_bytes.min(MAX_WORKING_FILE_BYTES);
         // 按字符边界截，别把 UTF-8 劈一半（跟 git.rs 的 show 一个做法）
-        let mut end = max_bytes.min(total);
+        let mut end = max_bytes.min(MAX_WORKING_FILE_BYTES).min(raw.len());
         while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
             end -= 1;
         }
@@ -2962,7 +2983,7 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize, staged_only: boo
     args.push(rel.clone());
     let patch = git::git(repo, &args)?;
     let total = patch.len();
-    let truncated = total > max_bytes;
+    let truncated = total > max_bytes.min(MAX_WORKING_FILE_BYTES);
     let mut end = total.min(max_bytes);
     while end > 0 && !patch.is_char_boundary(end) {
         end -= 1;
@@ -2992,14 +3013,16 @@ pub fn worktree_diff(repo: &Path, path: &str, max_bytes: usize, staged_only: boo
 /// ⚠️ 只读工作区：路径必须在仓库内（`safe_relpath`），`.git` 目录一律不读；
 ///    二进制（前 8KB 里有 NUL）只回 `binary:true` 不回内容；
 ///    超 `max_bytes` 标 `truncated` —— 截断的内容**不能拿去写回**，前端要拦。
+const MAX_WORKING_FILE_BYTES: usize = 10 * 1024 * 1024;
+
 pub fn read_working_file(repo: &Path, path: &str, max_bytes: usize) -> Result<Value, String> {
     let rel = safe_relpath(repo, path)?;
-    if rel.split('/').any(|c| c == ".git") {
+    if rel.split('/').any(|c| c.eq_ignore_ascii_case(".git")) {
         return Err("不读 .git 目录里的文件".to_string());
     }
     let abs = repo.join(&rel);
-    let raw = std::fs::read(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?;
-    let total = raw.len();
+    let raw = { use std::io::Read; let cap = max_bytes.min(MAX_WORKING_FILE_BYTES); let mut buf = Vec::new(); let f = std::fs::File::open(&abs).map_err(|e| format!("读文件失败（{rel}）：{e}"))?; f.take((cap as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("读文件失败（{rel}）：{e}"))?; buf };
+    let total = std::fs::metadata(&abs).map(|m| m.len().min(usize::MAX as u64) as usize).unwrap_or(raw.len());
     let binary = raw.iter().take(8192).any(|b| *b == 0);
     if binary {
         return Ok(json!({
@@ -3010,9 +3033,9 @@ pub fn read_working_file(repo: &Path, path: &str, max_bytes: usize) -> Result<Va
             "totalBytes": total,
         }));
     }
-    let truncated = total > max_bytes;
+    let truncated = total > max_bytes.min(MAX_WORKING_FILE_BYTES);
     // 按字符边界截，别把 UTF-8 劈一半
-    let mut end = max_bytes.min(total);
+    let mut end = max_bytes.min(MAX_WORKING_FILE_BYTES).min(raw.len());
     while end > 0 && std::str::from_utf8(&raw[..end]).is_err() {
         end -= 1;
     }

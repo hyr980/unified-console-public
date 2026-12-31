@@ -512,6 +512,7 @@ export function App() {
       full ? fetchOfficeAddress() : Promise.resolve(null),
     ]);
 
+    if (gen !== hydrateGenRef.current) return probe;
     if (ctxRes.ok && Array.isArray(ctxRes.data?.snapshots)) {
       const nextCtx: Record<string, ContextRingSample> = {};
       for (const s of ctxRes.data.snapshots) {
@@ -595,6 +596,7 @@ export function App() {
     //    这几个接口很轻（/uptime /health /lifecycle /buffer /lifecycle/config），
     //    每次 hydrate 都拉，轮询时也能跟着涨。
     const metricsRes = await fetchMemoryRuntimeMetrics();
+    if (gen !== hydrateGenRef.current) return probe;
     if (metricsRes.live) setMemoryMetrics(metricsRes.metrics);
 
     if (full) {
@@ -613,6 +615,7 @@ export function App() {
         readWindowPrefs(),
       ]);
 
+      if (gen !== hydrateGenRef.current) return probe;
       if (permRes.live && permRes.memos.length > 0) setPermanentMemos(permRes.memos);
       // ⚠️ 2026-12-09：记下 git 端口，保存设置时要原样带回（设置页不显示它）。
       if (instCfg?.gitPort) setLiveGitPort(instCfg.gitPort);
@@ -1116,7 +1119,7 @@ export function App() {
     // 原先先 setSettings(next) 乐观落状态，然后 setInstanceConfig / saveOfficeAddress /
     // setOfficeDebug / writeDotWakeConfig 的返回值全被忽略，
     // 而 SettingsPage 那边无条件提示「设置已保存」—— 写盘失败用户也以为成功了。
-    // 现在返回失败清单：全成功才落状态，有失败就不改 settings（让草稿保留在界面上）。
+    // 返回失败清单；部分成功只同步实际成功项，草稿留在页面。
     async (next: AppSettings): Promise<string[]> => {
       const failed: string[] = [];
       const inst = await setInstanceConfig({
@@ -1131,7 +1134,8 @@ export function App() {
         dataRoot: next.dataRoot,
         modelsRoot: next.dataRoot.replace(/data$/i, 'models'),
       });
-      if (!inst) failed.push('实例配置（端口/数据目录）');
+      // 实例切换失败时不可把后续设置写给旧实例。
+      if (!inst) return ['实例配置（端口/数据目录），其余设置未写入'];
       const [addr, dbg, dotWake, winPrefs] = await Promise.all([
         saveOfficeAddress(next.address),
         setOfficeDebug(next.debugMode),
@@ -1143,9 +1147,23 @@ export function App() {
       if (!addr?.ok) failed.push('办公室称呼');
       if (!dbg?.ok) failed.push('调试模式');
       if (!dotWake) failed.push('远程成员邮件唤醒');
+      const dotReadback = dotWake ? await readDotWakeConfig() : null;
+      if (dotWake && !dotReadback) failed.push('远程成员邮件唤醒回读（已写入）');
       if (!winPrefs) failed.push('关闭最小化到托盘');
-      if (failed.length > 0) return failed;
-      setSettings(next);
+      if (failed.length > 0) {
+        // 部分保存失败时保留草稿，但同步已成功项，避免界面与磁盘状态脱节（M6-P1-3）
+        setSettings((prev) => ({
+          ...prev,
+          ports: { control: inst.controlPort, office: inst.officePort, memory: inst.memoryPort, media: inst.mediaPort ?? 19394 },
+          dataRoot: inst.dataRoot,
+          ...(dotReadback ? { dotWake: dotReadback } : {}),
+          ...(addr?.ok ? { address: next.address } : {}),
+          ...(dbg?.ok ? { debugMode: next.debugMode } : {}),
+          ...(winPrefs ? { minimizeToTray: next.minimizeToTray } : {}),
+        }));
+        return failed;
+      }
+      setSettings({ ...next, ...(dotReadback ? { dotWake: dotReadback } : {}) });
       lastLogSeqRef.current = 0;
       await hydrateFromBackend(true);
       return [];

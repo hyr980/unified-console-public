@@ -45,7 +45,7 @@ pub fn audit_write(
     let note_cut = note.map(|v| v.chars().take(300).collect::<String>());
     let ts = chrono::Utc::now().timestamp_millis();
     let fields_json = serde_json::to_string(fields).unwrap_or_else(|_| "[]".to_string());
-    let _ = db.execute(
+    if let Err(e) = db.execute(
         "INSERT INTO audit (ts, actor, item_id, action, fields,
                             before_hash, after_hash, before_len, after_len,
                             summary_before, summary_after, version, note)
@@ -65,7 +65,9 @@ pub fn audit_write(
             version,
             note_cut,
         ],
-    );
+    ) {
+        eprintln!("[audit] 写入审计失败 (item_id={item_id}, action={action}): {e}");
+    }
 }
 
 /// 便捷包装：把 `body` / `summary` 两个字段包成 before/after 视图。

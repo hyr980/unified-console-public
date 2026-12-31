@@ -1,9 +1,9 @@
 //! `/budget` `/snapshot` `/remind` `/remove` `/remember/classify` `/domain/sync`
-//! `/cloudsync/status` `/cloudsync/push` `/marvis/pack` `/marvis/status` `/marvis/result`
+//! `/marvis/pack` `/marvis/status` `/marvis/result`
 //! 的**端到端**验收。
 //!
 //! 为什么必须有这一层（不能只有单元测试）：
-//!    单元测试验的是函数；而这 11 条的契约有一大半在**路由层** ——
+//!    单元测试验的是函数；而这 9 条的契约有一大半在**路由层** ——
 //!    状态码（`/remove` 非 POST 是 404 **不是 405**、`/marvis/pack` 没料是 **400**、
 //!    `/marvis/result` 缺 batch 是 **400** 但找不到批次是 **200**）、
 //!    以及"哪个方法才走这条路"。这些只有真发一次 HTTP 才证明得了。
@@ -12,12 +12,6 @@
 //!    `MARVIS_ROOT` / `MEM3_REMIND_REC` / `MEM3_SYNC_DIR` 全部指到临时目录，
 //!    否则测试会往生产队列与生产维护记录里写。
 //!
-//! ⚠️⚠️ `/cloudsync/push` **只用状态码断言路径**：
-//!    正本这里在环境变量没设时闸是**开着**的（见 `cloudsync.rs` 文件头实测记录），
-//!    真跑会去 `git push --force` 私库。所以本文件里凡是碰 `/cloudsync/push` 的地方
-//!    都把 `MEM3_CLOUDSYNC_H` 显式设成 `"0"`（＝关），只验"关掉时回 500 + disabled"。
-//!    真推路径**没有在测试里验证**，如实标在报告里。
-
 use console_memory::db::MemoryPaths;
 use console_memory::http_api::{build_router, MemoryState};
 use rusqlite::Connection;
@@ -590,58 +584,3 @@ async fn marvis_三条路的状态码与字段() {
     assert_eq!(got["dir"], "outbox");
     assert_eq!(got["rows"].as_array().unwrap().len(), 1);
 }
-
-// ───────────────────────── /cloudsync/* ─────────────────────────
-
-#[tokio::test]
-async fn cloudsync_状态与关闸时的_push() {
-    let tmp = TempDir::new().unwrap();
-    // ⚠️⚠️ 必须显式关闸：正本没设环境变量时**闸是开的**，真跑会去强推私库。
-    std::env::set_var("MEM3_CLOUDSYNC_H", "0");
-    std::env::set_var("MEM3_SYNC_DIR", tmp.path().join("srv"));
-    let (base, paths) = spawn(&tmp);
-    seed(&paths);
-    let c = reqwest::Client::new();
-
-    // status：字段齐全，enabled=false
-    let s: Value = c
-        .get(format!("{base}/cloudsync/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(s["ok"], true);
-    assert_eq!(s["enabled"], false, "MEM3_CLOUDSYNC_H=0 时是关：{s}");
-    assert_eq!(s["everyH"], 6);
-    assert_eq!(s["running"], false);
-    assert_eq!(s["pushes"], 0);
-    assert_eq!(s["skipped"], 0);
-    assert_eq!(s["lastRunAt"], Value::Null);
-    assert_eq!(s["lastError"], Value::Null);
-    assert!(s["dir"].as_str().unwrap().ends_with("srv"));
-
-    // push：关闸 ⇒ 500 + disabled（正本 `send(res, r.ok ? 200 : 500, r)`）
-    let p = c
-        .post(format!("{base}/cloudsync/push"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(p.status(), 500, "关闸时手动推是 500");
-    let pb: Value = p.json().await.unwrap();
-    assert_eq!(pb["ok"], false);
-    assert_eq!(pb["disabled"], true);
-    assert_eq!(pb["reason"], "disabled");
-    // 关闸时连 lastRunAt 都不该动（闸在 running 之前就 return 了）
-    let s2: Value = c
-        .get(format!("{base}/cloudsync/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(s2["lastRunAt"], Value::Null);
-}
-

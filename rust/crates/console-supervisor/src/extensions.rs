@@ -764,9 +764,10 @@ fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String
 
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
+    const MAX_CAPTURE_BYTES: u64 = 2 * 1024 * 1024;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let mut s = stdout;
+        let mut s = stdout.take(MAX_CAPTURE_BYTES);
         let _ = s.read_to_end(&mut buf);
         buf
     });

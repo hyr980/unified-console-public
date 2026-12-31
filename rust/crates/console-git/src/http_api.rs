@@ -141,47 +141,134 @@ where
     }
 }
 
+/// 按仓库的真实 common-dir 锁定写操作；多个 worktree 共用引用，也共用锁。
+/// 排队在异步线程上，真正持锁的 guard 移入阻塞任务，调用方断开也不会提前释放。
+fn repository_write_key(repo: &Path) -> Result<String, String> {
+    let raw = git::git(repo, &["rev-parse".into(), "--git-common-dir".into()])?;
+    let common = Path::new(raw.trim());
+    if common.as_os_str().is_empty() {
+        return Err("无法解析仓库 common-dir".into());
+    }
+    let absolute = if common.is_absolute() {
+        common.to_path_buf()
+    } else {
+        repo.join(common)
+    };
+    let canonical = absolute.canonicalize()
+        .map_err(|e| format!("无法解析仓库写锁路径：{e}"))?;
+    Ok(normalize_path_key(&canonical.to_string_lossy()))
+}
+
+fn repository_write_lock(key: String) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, Weak};
+    type RepoLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<RepoLocks> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
+async fn run_repo_write<T, F>(root: PathBuf, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, String> + Send + 'static,
+{
+    let key_root = root.clone();
+    let key = run_git_blocking(move || repository_write_key(&key_root)).await?;
+    let guard = repository_write_lock(key).lock_owned().await;
+    run_git_blocking(move || {
+        let _guard = guard;
+        f(&root)
+    }).await
+}
+
 /// 本机互信凭条的头名。
 const INTERNAL_HEADER: &str = "x-console-internal";
 
-/// **写请求统一闸门**：非 GET 一律要带 `x-console-internal`。
-///
-/// ⚠️ 2026-12-11 复审（H1）：原来只有 `/api/github/repo/release`（POST）自己查凭条，
-/// 其余写接口全裸 —— 而本服务绑在 `127.0.0.1`，**同一台机器上的其他用户进程**也连得进来。
-/// 登记表只能挡「没登记的仓库」，挡不住「先 `/api/repos/add` 把手伸进来，再
-/// `/api/discard`、`/api/rollback` 把工作区 reset 掉」。
-///
-/// 口径（一处正本，别在单个 handler 里重复写）：
-///   · GET / HEAD / OPTIONS 放行 —— 读操作只碰已登记的仓库，写入口全被这里堵住；
-///   · 磁盘上没有 `control/internal.token`（`cargo run` 单机跑、集成测试）时放行 ——
-///     那种场景没有可信权威，硬要求凭条只会让本地起不来；
-///   · 有凭条但缺失 / 对不上 ⇒ 401 `need-internal`。凭条文件在用户目录下，
-///     其他用户的进程读不到，所以这条对「同机别的账号」是真闸门。
+/// Host 只接受明确的回环地址，不让 DNS rebinding 通过 Host 尽管解析到了本机。
+fn loopback_authority(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('@') {
+        return false;
+    }
+    let Ok(authority) = raw.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    let host = authority.host();
+    if !matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "[::1]") {
+        return false;
+    }
+    // Authority parsing alone can preserve a malformed port; require the entire suffix to be valid.
+    let suffix = &raw[host.len()..];
+    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(|port|
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok())
+}
+
+fn trusted_origin(raw: &str) -> bool {
+    let origin = raw.to_ascii_lowercase();
+    if matches!(origin.as_str(),
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost") {
+        return true;
+    }
+    let Some(authority) = origin.strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    loopback_authority(authority)
+}
+
+/// 本地 HTTP 入口拒绝陌生浏览器 Origin/Host，读写同样需要内部凭条。
+/// 桌面 native proxy 与 MCP 对 Git 全部请求已有内部凭条注入；只有无业务数据的探活不要求凭条。
+/// 不再因凭条文件丢失而放行。单机开发/测试请显式配置合成凭条。
 async fn require_internal_token(
     State(st): State<GitState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let method = req.method().clone();
-    if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+    let headers = req.headers();
+    let mut hosts = headers.get_all("host").iter();
+    let host_valid = match hosts.next() {
+        Some(host) => host.to_str().ok().is_some_and(loopback_authority) && hosts.next().is_none(),
+        None => req.uri().authority().is_some_and(|host| loopback_authority(host.as_str())),
+    };
+    let mut origins = headers.get_all("origin").iter();
+    let origin_valid = match origins.next() {
+        Some(origin) => origin.to_str().ok().is_some_and(trusted_origin) && origins.next().is_none(),
+        None => true,
+    };
+    let valid_fetch_site = headers.get_all("sec-fetch-site").iter()
+        .all(|v| v.to_str().ok().is_some_and(|s| matches!(s, "same-origin" | "same-site" | "none")));
+    let uri_host_valid = req.uri().authority().map_or(true, |host| loopback_authority(host.as_str()));
+    if !host_valid || !uri_host_valid || !origin_valid || !valid_fetch_site {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "code": "forbidden-origin",
+                "error": "拒绝非本机 Host、Origin 或跨站浏览器请求。",
+            })),
+        ).into_response();
+    }
+    if req.uri().path() == "/health" && matches!(*req.method(), Method::GET | Method::HEAD) {
         return next.run(req).await;
     }
     let token = read_internal_token(&st.data_root);
-    if token.is_empty() {
-        return next.run(req).await;
-    }
-    let supplied = req
-        .headers()
-        .get(HeaderName::from_static(INTERNAL_HEADER))
-        .and_then(|raw| raw.to_str().ok())
-        .unwrap_or("");
-    if !constant_time_eq(&token, supplied) {
+    let mut supplied_values = headers.get_all(HeaderName::from_static(INTERNAL_HEADER)).iter();
+    let supplied = supplied_values.next()
+        .and_then(|raw| raw.to_str().ok()).unwrap_or("");
+    if token.is_empty() || supplied_values.next().is_some() || !constant_time_eq(&token, supplied) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "ok": false,
                 "code": "need-internal",
-                "error": "这个接口只接受本机 UC（桌面端 / MCP）的请求：缺 x-console-internal 凭条或对不上。",
+                "error": "这个接口只接受本机 UC（桌面端 / MCP）的请求：缺有效 x-console-internal 凭条。",
             })),
         )
             .into_response();
@@ -251,7 +338,7 @@ pub fn build_router(state: GitState) -> Router {
         .route("/api/github/repo/release", get(api_github_release_view).post(api_github_release_create))
         .route("/api/github/repo/star", post(api_github_star))
         .route("/api/github/repo/fork", post(api_github_fork))
-        // 写请求统一过凭条闸门（一处正本，见 require_internal_token）
+        // 读写及浏览器来源统一过凭条闸门（探活例外）
         .layer(middleware::from_fn_with_state(state.clone(), require_internal_token))
         .with_state(state)
 }
@@ -557,7 +644,7 @@ async fn api_create_tag(State(st): State<GitState>, Json(body): Json<Value>) -> 
     };
     let name = body_str(&body, "name").to_string();
     let sha = body_str(&body, "sha").to_string();
-    match run_git_blocking(move || ops::create_tag(&root, &name, &sha)).await {
+    match run_repo_write(root, move |root| ops::create_tag(&root, &name, &sha)).await {
         Ok(result) => ok(result),
         Err(error) => map_op_err(error),
     }
@@ -722,7 +809,8 @@ async fn api_diff(
         .get("stagedOnly")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    match ops::worktree_diff(&root, path, max_bytes, staged_only) {
+    let path = path.to_string();
+    match run_git_blocking(move || ops::worktree_diff(&root, &path, max_bytes, staged_only)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -748,8 +836,10 @@ async fn api_file(
     let max_bytes = q
         .get("maxBytes")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2 * 1024 * 1024);
-    match ops::read_working_file(&root, path, max_bytes) {
+        .unwrap_or(2 * 1024 * 1024)
+        .min(10 * 1024 * 1024);
+    let path = path.to_string();
+    match run_git_blocking(move || ops::read_working_file(&root, &path, max_bytes)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -854,7 +944,7 @@ async fn api_commit(State(st): State<GitState>, Json(body): Json<Value>) -> Resp
         }
     });
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         if staged_only {
             ops::commit_staged_paths_checked(
                 &root,
@@ -898,7 +988,7 @@ async fn api_branch_create(State(st): State<GitState>, Json(body): Json<Value>) 
     }
     let checkout = body.get("checkout").and_then(|v| v.as_bool()).unwrap_or(false);
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::branch_create(&root, &from_sha, &name, checkout, &actor.id, &actor.name, &attr)
     })
     .await
@@ -925,7 +1015,7 @@ async fn api_branch_checkout(State(st): State<GitState>, Json(body): Json<Value>
         return err("bad-args", "要 name（分支名）");
     }
     let attr = attr_dir(&st);
-    match run_git_blocking(move || ops::branch_checkout(&root, &name, &actor.id, &actor.name, &attr))
+    match run_repo_write(root, move |root| ops::branch_checkout(&root, &name, &actor.id, &actor.name, &attr))
         .await
     {
         Ok(v) => ok(v),
@@ -971,7 +1061,7 @@ async fn api_merge(State(st): State<GitState>, Json(body): Json<Value>) -> Respo
         return err("bad-args", "要 source 和 target（分支名）");
     }
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::merge(&root, &source, &target, &actor.id, &actor.name, &attr)
     })
     .await
@@ -1008,7 +1098,7 @@ async fn api_merge_resolve(State(st): State<GitState>, Json(body): Json<Value>) 
         return err("bad-args", "要 choice：ours / theirs / manual —— 不默认全选一边");
     }
     let content = body.get("content").and_then(|v| v.as_str()).map(|s| s.to_string());
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::merge_resolve(&root, &file, choice.trim(), content.as_deref())
     })
     .await
@@ -1036,7 +1126,7 @@ async fn api_discard(State(st): State<GitState>, Json(body): Json<Value>) -> Res
                 .collect()
         })
         .unwrap_or_default();
-    match run_git_blocking(move || ops::discard_paths(&root, &paths)).await {
+    match run_repo_write(root, move |root| ops::discard_paths(&root, &paths)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1049,7 +1139,7 @@ async fn api_stash_push(State(st): State<GitState>, Json(body): Json<Value>) -> 
         Err(r) => return r,
     };
     let message = body.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
-    match run_git_blocking(move || ops::stash_push(&root, message.as_deref())).await {
+    match run_repo_write(root, move |root| ops::stash_push(&root, message.as_deref())).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1062,7 +1152,7 @@ async fn api_stash_pop(State(st): State<GitState>, Json(body): Json<Value>) -> R
         Err(r) => return r,
     };
     let stash_ref = body.get("stashRef").and_then(|v| v.as_str()).map(|s| s.to_string());
-    match run_git_blocking(move || ops::stash_pop(&root, stash_ref.as_deref())).await {
+    match run_repo_write(root, move |root| ops::stash_pop(&root, stash_ref.as_deref())).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1087,7 +1177,7 @@ async fn api_rollback(State(st): State<GitState>, Json(body): Json<Value>) -> Re
         return err("bad-args", "要 sha 和 mode（revert 或 reset）");
     }
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::rollback_to_commit(&root, &sha, &mode, &actor.id, &actor.name, &attr)
     })
     .await
@@ -1122,7 +1212,7 @@ async fn api_cherry_pick(State(st): State<GitState>, Json(body): Json<Value>) ->
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::cherry_pick(&root, &target, &commit, &actor.id, &actor.name, &attr, branch.as_deref())
     })
     .await
@@ -1160,7 +1250,9 @@ async fn api_diff_between(
         .get("maxBytes")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(512 * 1024);
-    match ops::diff_between(&root, from, to, max_bytes) {
+    let from = from.to_string();
+    let to = to.to_string();
+    match run_git_blocking(move || ops::diff_between(&root, &from, &to, max_bytes)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1179,8 +1271,8 @@ async fn api_branch_status(
     let Some(root) = resolve_registered(&st, repo) else {
         return err("not-registered", format!("这个仓库没登记过：{repo}"));
     };
-    let branch = q_str(&q, "branch");
-    match ops::branch_status(&root, &branch) {
+    let branch = q_str(&q, "branch").to_string();
+    match run_git_blocking(move || ops::branch_status(&root, &branch)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1197,11 +1289,12 @@ async fn api_branch_upstream(
     let Some(root) = resolve_registered(&st, repo) else {
         return err("not-registered", format!("这个仓库没登记过：{repo}"));
     };
-    let branch = q_str(&q, "branch");
-    ok(json!({
-        "branch": branch,
-        "upstream": ops::branch_upstream(&root, branch),
-    }))
+    let branch = q_str(&q, "branch").to_string();
+    let branch_for_task = branch.clone();
+    match run_git_blocking(move || Ok(ops::branch_upstream(&root, &branch_for_task))).await {
+        Ok(upstream) => ok(json!({ "branch": branch, "upstream": upstream })),
+        Err(e) => map_op_err(e),
+    }
 }
 
 // ================================================================ Worktree（Office v2）
@@ -1255,7 +1348,7 @@ async fn api_worktree_add(State(st): State<GitState>, Json(body): Json<Value>) -
     let attr = attr_dir(&st);
     let data_root = st.data_root.clone();
     let git_dir = st.git_dir.clone();
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::worktree_add(
             &root,
             Path::new(&path_raw),
@@ -1299,7 +1392,7 @@ async fn api_worktree_remove(State(st): State<GitState>, Json(body): Json<Value>
         Some(_) => return err("bad-args", "force 必须是布尔值"),
     };
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::worktree_remove(&root, Path::new(&path_raw), force, &actor.id, &actor.name, &attr)
     })
     .await
@@ -1333,7 +1426,7 @@ async fn api_merge_into_commit(State(st): State<GitState>, Json(body): Json<Valu
         if b.is_empty() { None } else { Some(b) }
     };
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::merge_into_commit(
             &root,
             &target,
@@ -1385,7 +1478,7 @@ async fn api_merge_abort(State(st): State<GitState>, Json(body): Json<Value>) ->
     };
     // 用带「临时分支感知」的版本：中间点合并的临时分支要在这里删掉并切回原分支
     let attr = attr_dir(&st);
-    match run_git_blocking(move || ops::merge_abort_full(&root, &attr)).await {
+    match run_repo_write(root, move |root| ops::merge_abort_full(&root, &attr)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1404,7 +1497,7 @@ async fn api_merge_finish(State(st): State<GitState>, Json(body): Json<Value>) -
         Err(r) => return r,
     };
     let attr = attr_dir(&st);
-    match run_git_blocking(move || ops::merge_finish(&root, &actor.id, &actor.name, &attr)).await {
+    match run_repo_write(root, move |root| ops::merge_finish(&root, &actor.id, &actor.name, &attr)).await {
         Ok(v) => ok(v),
         Err(e) => map_op_err(e),
     }
@@ -1426,7 +1519,7 @@ async fn api_fetch(State(st): State<GitState>, Json(body): Json<Value>) -> Respo
             r.trim().to_string()
         }
     };
-    match run_git_blocking(move || ops::fetch(&root, &remote)).await {
+    match run_repo_write(root, move |root| ops::fetch(&root, &remote)).await {
         Ok(v) => ok(v),
         Err(e) => err("git-failed", e),
     }
@@ -1453,7 +1546,7 @@ async fn api_pull(State(st): State<GitState>, Json(body): Json<Value>) -> Respon
         }
     };
     let attr = attr_dir(&st);
-    match run_git_blocking(move || ops::pull(&root, &remote, &actor.id, &actor.name, &attr)).await {
+    match run_repo_write(root, move |root| ops::pull(&root, &remote, &actor.id, &actor.name, &attr)).await {
         Ok(ops::PullOutcome::Done(v)) => ok(v),
         Ok(ops::PullOutcome::NoUpstream(v)) => ok(v),
         Ok(ops::PullOutcome::Diverged(v)) => {
@@ -1561,7 +1654,7 @@ async fn api_push(State(st): State<GitState>, Json(body): Json<Value>) -> Respon
             .unwrap_or(false)
     };
     let attr = attr_dir(&st);
-    match run_git_blocking(move || {
+    match run_repo_write(root, move |root| {
         ops::push(&root, &remote, branch.as_deref(), &actor.id, &actor.name, &attr, &expect)
     })
     .await
@@ -1885,16 +1978,8 @@ async fn api_github_release_view(Query(q): Query<std::collections::HashMap<Strin
 
 /// `POST /api/github/repo/release` —— 真的建一个 Release（发布是写远端，要 `confirm:true`）。
 ///
-/// ⚠️ 普通本地写接口的凭条由 `require_internal_token` 中间件统一查。
-/// 但**发版这一步要额外再查一次，而且必须 fail-closed**：
-///
-///    中间件在「磁盘上没有 `control/internal.token`」时放行（单机 `cargo run`、
-///    集成测试需要，否则本地起不来）。那个口径对「改本地工作区」可以接受，
-///    对「对外发布 GitHub Release」不行 —— 后者是不可逆的对外动作。
-///
-///    2026-12-12 审查（H1）：这个强校验在 05442c3 重构成统一中间件时被一起搬走了，
-///    于是从 fail-closed 退化成 fail-open：只要凭条文件丢失/不可读，
-///    同机任何进程都能替仓库发版。这里加回来，且只针对这一个接口。
+/// 中间件已对所有 Git 业务请求校验凭条；发布前再查凭条是否仍存在，
+/// 防止凭条在进入 handler 后失效还发出对外发布命令。
 async fn api_github_release_create(State(st): State<GitState>, Json(body): Json<Value>) -> Response {
     if read_internal_token(&st.data_root).trim().is_empty() {
         return err(
@@ -1942,5 +2027,62 @@ async fn api_github_fork(State(_st): State<GitState>, Json(body): Json<Value>) -
     match run_gh_blocking(move || gh::fork(&owner, &name)).await {
         Ok(v) => ok(v),
         Err(e) => gh_err(e),
+    }
+}
+
+#[cfg(test)]
+mod repository_lock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn fixture_git(path: &Path, args: &[&str]) {
+        let mut cmd = std::process::Command::new("git");
+        git::hide_window(&mut cmd);
+        let out = cmd.current_dir(path)
+            .args(["-c","user.name=test","-c","user.email=test@invalid","-c","commit.gpgsign=false"])
+            .args(args).output().unwrap();
+        assert!(out.status.success(), "{:?}: {}",args,String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn running_repo_write_keeps_lock_after_waiter_cancel_and_shares_worktrees() {
+        let fixture = tempfile::tempdir().unwrap();
+        let main = fixture.path().join("main");
+        let linked = fixture.path().join("linked");
+        let other = fixture.path().join("other");
+        std::fs::create_dir(&main).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        fixture_git(&main, &["init"]);
+        fixture_git(&main, &["commit","--allow-empty","-m","fixture"]);
+        fixture_git(&main, &["worktree","add","-b","linked-fixture",linked.to_str().unwrap()]);
+        fixture_git(&other, &["init"]);
+        assert_eq!(repository_write_key(&main).unwrap(),repository_write_key(&linked).unwrap());
+        assert_ne!(repository_write_key(&main).unwrap(),repository_write_key(&other).unwrap());
+
+        let (started_tx,started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx,release_rx) = std::sync::mpsc::channel();
+        let (completed_tx,completed_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(run_repo_write(main,move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+            completed_tx.send(()).unwrap();
+            Ok(())
+        }));
+        started_rx.await.unwrap();
+        first.abort(); // client/handler cancellation must not release a live blocking operation
+
+        let (entered_tx,mut entered_rx) = tokio::sync::oneshot::channel();
+        let next = tokio::spawn(run_repo_write(linked,move |_| {
+            entered_tx.send(()).unwrap();
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(5), run_repo_write(other, |_| Ok(())))
+            .await.expect("unrelated repository may not be blocked").unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(150), &mut entered_rx).await.is_err(),
+            "same common-dir must remain locked while first operation runs");
+        release_tx.send(()).unwrap();
+        completed_rx.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5),entered_rx).await.unwrap().unwrap();
+        next.await.unwrap().unwrap();
     }
 }

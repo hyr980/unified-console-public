@@ -73,6 +73,17 @@ for (const rel of required) {
 }
 if (!problems.some((p) => p.includes('MZ'))) ok('exe 们都有 PE 头');
 
+if (!existsSync(join(root, 'bin', 'console-media.exe'))) {
+  note('没有 bin/console-media.exe：媒体能力不可用（可选组件）');
+} else {
+  ok('bin/console-media.exe 在');
+}
+if (!existsSync(join(root, 'bin', 'uc-tsnet.exe'))) {
+  note('没有 bin/uc-tsnet.exe：远程隧道能力不可用（可选组件）');
+} else {
+  ok('bin/uc-tsnet.exe 在');
+}
+
 // ── 2. 数据落在包内 ────────────────────────────────────────────────────────
 
 console.log('== 数据目录');
@@ -96,6 +107,7 @@ if (!existsSync(startPath)) {
     ['CONSOLE_PORT=', '显式设控制面端口'],
     ['OFFICE_PORT=', '显式设 office 端口'],
     ['MEM3_PORT=', '显式设 memory 端口'],
+    ['MEDIA_PORT=', '显式设 media 端口'],
     ['GIT_PORT=', '显式设 git 端口'],
     ['CONSOLE_ENABLE_DOUYIN=0', '禁用抖音（最小后端）'],
     ['OFFICE_DOT_WAKE_ENABLED=0', '禁用 Dot 唤醒'],
@@ -148,7 +160,7 @@ if (!existsSync(openPath)) {
   fail('缺 打开界面.cmd（双击 UC.exe 会连默认 19395，并跟别的 UC 抢 WebView2 数据目录）');
 } else {
   const t = readFileSync(openPath, 'latin1');
-  for (const key of ['CONSOLE_PORT=', 'OFFICE_PORT=', 'MEM3_PORT=', 'GIT_PORT=']) {
+  for (const key of ['CONSOLE_PORT=', 'OFFICE_PORT=', 'MEM3_PORT=', 'MEDIA_PORT=', 'GIT_PORT=']) {
     if (!t.includes(key)) fail(`打开界面.cmd 没设 ${key.replace('=', '')}（桌面壳也是按这组端口找服务的）`);
   }
   if (t.includes('CONSOLE_PORT=')) ok('打开界面.cmd 设了整套服务端口');

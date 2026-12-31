@@ -280,15 +280,39 @@ fn set_instance_config(
     state: tauri::State<'_, BackendState>,
     config: InstanceConfig,
 ) -> Result<InstanceConfig, String> {
+    validate_instance_config(&config)?;
     let mut g = state.config.lock().map_err(|e| e.to_string())?;
     *g = config.clone();
     drop(g);
-    // 配置换了（端口或数据根可能变）⇒ 之前验过的身份不再代表这套配置，清掉缓存。
     invalidate_probe_cache(&state.probe_cache);
     if let Ok(mut ext) = state.ext_port_cache.lock() {
         ext.clear();
     }
     Ok(config)
+}
+
+fn validate_instance_config(config: &InstanceConfig) -> Result<(), String> {
+    let data_root = config.data_root.trim();
+    if data_root.is_empty() || data_root.chars().any(|c| c.is_control()) {
+        return Err("data_root 不能为空且不能包含控制字符".into());
+    }
+    let ports = [
+        ("control", config.control_port),
+        ("office", config.office_port),
+        ("memory", config.memory_port),
+        ("media", config.media_port),
+        ("git", config.git_port),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (name, p) in ports {
+        if p == 0 {
+            return Err(format!("无效端口：{name} 不能为 0"));
+        }
+        if !seen.insert(p) {
+            return Err(format!("端口冲突：{name} 端口 {p} 与其他服务重复"));
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -497,6 +521,42 @@ mod dot_wake_atomic_tests {
         let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".tmp-") || n.contains(".old-")).collect();
         assert!(leftovers.is_empty(), "不应留下临时/备份文件：{leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redacted_save_preserves_effective_credentials_and_can_explicitly_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dot-wake-config.json");
+        let old = serde_json::json!({"enabled":true,"clientSecret":"older-flat",
+            "oauth":{"clientId":"id","clientSecret":"nested-secret","refreshToken":"nested-refresh","extra":"keep"}});
+        std::fs::write(&path, old.to_string()).unwrap();
+        let redacted = redact_dot_wake_value(old);
+        assert_eq!(redacted["oauth"]["clientSecret"], "");
+        assert_eq!(redacted["clientSecretConfigured"], true);
+        write_dot_wake_config_to_dir(dir.path(), serde_json::json!({
+            "enabled":false,"clientId":"id","clientSecret":"","refreshToken":"","targets":[]
+        })).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["enabled"], false);
+        assert_eq!(saved["oauth"]["clientSecret"], "nested-secret");
+        assert_eq!(saved["clientSecret"], "nested-secret");
+        assert_eq!(saved["oauth"]["refreshToken"], "nested-refresh");
+        assert_eq!(saved["oauth"]["extra"], "keep");
+        write_dot_wake_config_to_dir(dir.path(), serde_json::json!({"clearClientSecret":true})).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["clientSecret"], "");
+        assert_eq!(saved["oauth"]["clientSecret"], "");
+        assert_eq!(saved["oauth"]["refreshToken"], "nested-refresh");
+        assert!(saved.get("clearClientSecret").is_none());
+    }
+
+    #[test]
+    fn malformed_existing_config_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dot-wake-config.json");
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(write_dot_wake_config_to_dir(dir.path(), serde_json::json!({"enabled":false})).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
     }
 
     #[test]
@@ -922,25 +982,84 @@ async fn backend_request(
     binary_base64: Option<bool>,
     timeout_ms: Option<u64>,
 ) -> Result<ProxyResponse, String> {
+    backend_request_inner(
+        state,
+        service,
+        method,
+        path,
+        body,
+        headers,
+        with_internal_token,
+        binary_base64,
+        timeout_ms,
+    )
+    .await
+}
+
+fn validate_proxy_path_and_method(
+    path: &str,
+    method: &str,
+) -> Result<(String, reqwest::Method), String> {
+    if path.chars().any(|c| c.is_control()) || path.contains('\\') {
+        return Err("请求路径包含非法字符".into());
+    }
+    let normalized_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    if normalized_path.starts_with("//") {
+        return Err("请求路径不能以双斜杠开头".into());
+    }
+    let path_only = normalized_path.split(['?', '#']).next().unwrap_or("");
+    if path_only.split('/').any(|seg| matches!(seg.to_ascii_lowercase().as_str(), ".." | "%2e." | ".%2e" | "%2e%2e")) {
+        return Err("请求路径不允许包含 ..".into());
+    }
+    let method_str = method.to_uppercase();
+    if !matches!(
+        method_str.as_str(),
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+    ) {
+        return Err(format!("不支持的 HTTP 方法：{method_str}"));
+    }
+    let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
+        .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
+    Ok((normalized_path, req_method))
+}
+
+fn is_forbidden_proxy_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "x-console-internal" | "host" | "content-length" | "transfer-encoding" | "connection"
+    )
+}
+
+async fn backend_request_inner(
+    state: tauri::State<'_, BackendState>,
+    service: String,
+    method: Option<String>,
+    path: String,
+    body: Option<Value>,
+    headers: Option<HashMap<String, String>>,
+    with_internal_token: Option<bool>,
+    binary_base64: Option<bool>,
+    timeout_ms: Option<u64>,
+) -> Result<ProxyResponse, String> {
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let port = resolve_service_port(&cfg, &service)?;
     if !probe_supervisor(&state.client, &cfg, &state.probe_cache).await? {
         return Err("当前 UC 的后台尚未启动".into());
     }
-    let normalized_path = if path.starts_with('/') {
-        path
-    } else {
-        format!("/{path}")
-    };
+    let (normalized_path, req_method) = validate_proxy_path_and_method(
+        &path,
+        method.as_deref().unwrap_or("GET"),
+    )?;
     let url = format!("http://127.0.0.1:{port}{normalized_path}");
-    let method_str = method.unwrap_or_else(|| "GET".to_string()).to_uppercase();
-    let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
-        .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
 
     let mut req = state
         .client
         .request(req_method, &url)
-        .timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000)));
+        .timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 120_000)));
 
     if with_internal_token.unwrap_or(false) {
         if let Some(tok) = read_internal_token(&cfg.data_root) {
@@ -950,6 +1069,9 @@ async fn backend_request(
 
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
+            if is_forbidden_proxy_header(&k) {
+                continue;
+            }
             req = req.header(k, v);
         }
     }
@@ -1144,23 +1266,22 @@ async fn extension_request(
         return Err("当前 UC 的后台尚未启动".into());
     }
     let port = resolve_extension_port(&state, &cfg, &extension_id).await?;
-    let normalized_path = if path.starts_with('/') {
-        path
-    } else {
-        format!("/{path}")
-    };
+    let (normalized_path, req_method) = validate_proxy_path_and_method(
+        &path,
+        method.as_deref().unwrap_or("GET"),
+    )?;
     let url = format!("http://127.0.0.1:{port}{normalized_path}");
-    let method_str = method.unwrap_or_else(|| "GET".to_string()).to_uppercase();
-    let req_method = reqwest::Method::from_bytes(method_str.as_bytes())
-        .map_err(|e| format!("无效 HTTP 方法: {e}"))?;
 
     let mut req = state
         .client
         .request(req_method, &url)
-        .timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000)));
+        .timeout(Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(500, 120_000)));
 
     if let Some(hdrs) = headers {
         for (k, v) in hdrs {
+            if is_forbidden_proxy_header(&k) {
+                continue;
+            }
             req = req.header(k, v);
         }
     }
@@ -1267,7 +1388,8 @@ async fn extension_request(
 }
 
 #[tauri::command]
-fn read_dot_wake_config(state: tauri::State<'_, BackendState>) -> Result<Value, String> {
+fn read_dot_wake_config(window: tauri::WebviewWindow, state: tauri::State<'_, BackendState>) -> Result<Value, String> {
+    verify_main_window_origin(&window, "读取 Dot 唤醒配置")?;
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let path = PathBuf::from(&cfg.data_root)
         .join("office")
@@ -1279,18 +1401,22 @@ fn read_dot_wake_config(state: tauri::State<'_, BackendState>) -> Result<Value, 
             "to": "",
             "clientId": "",
             "clientSecret": "",
-            "refreshToken": ""
+            "refreshToken": "",
+            "clientSecretConfigured": false,
+            "refreshTokenConfigured": false
         }));
     }
     let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())
+    let parsed = serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())?;
+    Ok(redact_dot_wake_value(parsed))
 }
-
 #[tauri::command]
 fn write_dot_wake_config(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, BackendState>,
     payload: Value,
 ) -> Result<(), String> {
+    verify_main_window_origin(&window, "写入 Dot 唤醒配置")?;
     let cfg = state.config.lock().map_err(|e| e.to_string())?.clone();
     let dir = PathBuf::from(&cfg.data_root).join("office");
     write_dot_wake_config_to_dir(&dir, payload)
@@ -1304,37 +1430,72 @@ fn write_dot_wake_config(
 /// 改为**同目录唯一临时文件 + rename** 的原子替换（对齐 console-shared::store::write_json_atomic
 /// 的 Windows 安全做法），任何时刻磁盘上都有一份完整 JSON。
 fn write_dot_wake_config_to_dir(dir: &Path, payload: Value) -> Result<(), String> {
+    let _guard = DOT_WAKE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join("dot-wake-config.json");
-    // Preserve unknown fields from existing config (e.g. custom fields), while keeping
-    // `oauth` synchronized if the file already stores OAuth credentials under `oauth`.
-    let mut merged = payload.clone();
-    if let Ok(existing_raw) = std::fs::read_to_string(&path) {
-        if let Ok(Value::Object(existing)) = serde_json::from_str::<Value>(&existing_raw) {
-            if let Some(obj) = merged.as_object_mut() {
-                for (k, v) in existing {
-                    if !obj.contains_key(&k) {
-                        obj.insert(k, v);
-                    }
-                }
-                if let Some(Value::Object(oauth_obj)) = obj.get_mut("oauth") {
-                    for key in ["clientId", "clientSecret", "refreshToken"] {
-                        if let Some(val) = payload.get(key).cloned() {
-                            oauth_obj.insert(key.to_string(), val);
-                        }
-                    }
-                }
+    // A redacted read returns blank secret fields: blanks mean retain, not clear.
+    // Never replace a malformed/unreadable existing config with a partial draft.
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<Value>(&raw)
+            .map_err(|_| "现有唤醒配置不是合法 JSON，未覆盖".to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(format!("无法读取现有唤醒配置，未覆盖: {e}")),
+    };
+    let existing_obj = existing.as_object().ok_or("现有唤醒配置不是对象，未覆盖")?;
+    let incoming = payload.as_object().ok_or("唤醒配置必须是对象")?;
+    let mut obj = existing_obj.clone();
+    for (key, value) in incoming {
+        if !matches!(key.as_str(), "clientSecret" | "refreshToken" | "oauth" |
+            "clearClientSecret" | "clearRefreshToken" | "clientSecretConfigured" | "refreshTokenConfigured") {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    let old_oauth = existing_obj.get("oauth").and_then(Value::as_object);
+    let new_oauth = incoming.get("oauth").and_then(Value::as_object);
+    let mut oauth = old_oauth.cloned().unwrap_or_default();
+    if let Some(fields) = new_oauth {
+        oauth.extend(fields.clone());
+    }
+    for key in ["clientId", "clientSecret", "refreshToken"] {
+        let secret = key != "clientId";
+        let clear = match key {
+            "clientSecret" => incoming.get("clearClientSecret").and_then(Value::as_bool).unwrap_or(false),
+            "refreshToken" => incoming.get("clearRefreshToken").and_then(Value::as_bool).unwrap_or(false),
+            _ => false,
+        };
+        let provided = incoming.get(key).or_else(|| new_oauth.and_then(|v| v.get(key)));
+        let old_effective = old_oauth.and_then(|v| v.get(key))
+            .filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            .or_else(|| existing_obj.get(key));
+        let selected = if clear {
+            Some(Value::String(String::new()))
+        } else if secret && provided.is_none_or(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            old_effective.cloned().or_else(|| provided.cloned())
+        } else {
+            provided.cloned().or_else(|| old_effective.cloned())
+        };
+        if let Some(value) = selected {
+            obj.insert(key.to_string(), value.clone());
+            if old_oauth.is_some() || new_oauth.is_some() {
+                oauth.insert(key.to_string(), value);
             }
         }
     }
+    if old_oauth.is_some() || new_oauth.is_some() {
+        obj.insert("oauth".to_string(), Value::Object(oauth));
+    }
+    for key in ["clearClientSecret", "clearRefreshToken", "clientSecretConfigured", "refreshTokenConfigured"] {
+        obj.remove(key);
+    }
+    let merged = Value::Object(obj);
     let serialized = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-    write_text_atomic(&path, &serialized)
+    write_text_atomic(&path, &serialized)?;
+    Ok(())
 }
 
 /// 原子写文本文件（M2）：同目录唯一临时文件 → 写满并 `sync_all` → rename 到位。
 ///
-/// Windows 上 `rename` 到**已存在**目标会失败，所以在 Windows 上先 rename 成同目录 `.old-<pid>`
-/// 备份，再把临时文件 rename 到位，最后删备份；第二步失败就把旧文件放回，任何时刻都有一份完整文件。
+/// Windows 使用 MoveFileExW 原子替换，失败保留原有配置；写入前限制临时文件的权限。
 /// 失败时清掉临时文件；错误信息只含路径/系统错误，**不含文件内容**（不能把配置里的凭据输出出去）。
 fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
     let parent = path
@@ -1353,43 +1514,44 @@ fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
     let tmp = parent.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败：{e}"))?;
-        if let Err(e) = f.write_all(content.as_bytes()) {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)
+            .map_err(|e| format!("创建临时文件失败：{e}"))?;
+        if let Err(e) = restrict_config_file_permissions(&tmp) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("写临时文件失败：{e}"));
+            return Err(format!("保护临时配置失败，未覆盖旧文件：{e}"));
         }
-        let _ = f.sync_all();
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入或同步临时文件失败：{e}"));
+        }
     }
-    match std::fs::rename(&tmp, path) {
+    #[cfg(windows)]
+    let replaced = {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name="kernel32")]
+        extern "system" { fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32; }
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut result = Err(std::io::Error::other("atomic replace failed"));
+        for _ in 0..10 {
+            if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0x1 | 0x8) } != 0 {
+                result = Ok(());
+                break;
+            }
+            result = Err(std::io::Error::last_os_error());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        result
+    };
+    #[cfg(not(windows))]
+    let replaced = std::fs::rename(&tmp, path);
+    match replaced {
         Ok(()) => Ok(()),
         Err(e) => {
-            // 仅 Windows 需要「旧文件先挪走」的回退；非 Windows 的 rename 是原子替换
-            #[cfg(windows)]
-            {
-                // ⚠️ 只有目标是**已存在的普通文件**时才需要「旧文件挪走再放新文件」；
-                //    若目标是个目录（异常布局）绝不能把它 rename 成备份——那会把目录挪走。
-                if path.is_file() {
-                    let bak = parent.join(format!(".{name}.old-{}", std::process::id()));
-                    let _ = std::fs::remove_file(&bak);
-                    if std::fs::rename(path, &bak).is_ok() {
-                        match std::fs::rename(&tmp, path) {
-                            Ok(()) => {
-                                let _ = std::fs::remove_file(&bak);
-                                return Ok(());
-                            }
-                            Err(e2) => {
-                                // 新文件没放上去 ⇒ 把旧文件放回
-                                let _ = std::fs::rename(&bak, path);
-                                let _ = std::fs::remove_file(&tmp);
-                                return Err(format!("替换配置文件失败：{e2}"));
-                            }
-                        }
-                    }
-                }
-            }
             let _ = std::fs::remove_file(&tmp);
-            Err(format!("替换配置文件失败：{e}"))
+            Err(format!("替换配置文件失败，旧文件保留：{e}"))
         }
     }
 }
@@ -1633,7 +1795,12 @@ fn save_office_md(
             }
         })
         .collect();
-    let base_name = if safe_name.ends_with(".md") {
+    let base_name = if is_windows_reserved_name(&safe_name) {
+        format!("_{safe_name}")
+    } else {
+        safe_name.clone()
+    };
+    let base_name = if base_name.ends_with(".md") {
         safe_name
     } else if safe_name.is_empty() {
         "message.md".to_string()
@@ -1736,6 +1903,11 @@ fn save_office_image(
             }
         })
         .collect();
+    let safe_name = if is_windows_reserved_name(&safe_name) {
+        format!("_{safe_name}")
+    } else {
+        safe_name
+    };
     let final_name = if safe_name.is_empty() {
         format!("img-{ts}.png")
     } else {
@@ -1787,6 +1959,124 @@ fn read_image_data_url(state: tauri::State<'_, BackendState>, path: String) -> R
     let bytes = std::fs::read(&canon).map_err(|e| format!("读取图片失败：{e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(format!("data:{mime};base64,{b64}"))
+}
+
+static DOT_WAKE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn verify_main_window_origin(window: &tauri::WebviewWindow, action: &str) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err(format!("仅主窗口允许{action}"));
+    }
+    let current_url = window
+        .url()
+        .map_err(|e| format!("无法校验窗口来源：{e}"))?;
+    if !is_trusted_shell_origin(&current_url) {
+        return Err(format!("未受信任的窗口来源，拒绝{action}：{current_url}"));
+    }
+    Ok(())
+}
+
+fn redact_dot_wake_value(mut val: Value) -> Value {
+    let mut secret_configured = false;
+    let mut refresh_configured = false;
+    if let Some(obj) = val.as_object_mut() {
+        for key in ["clientSecret", "refreshToken"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                if !s.trim().is_empty() {
+                    if key == "clientSecret" {
+                        secret_configured = true;
+                    } else {
+                        refresh_configured = true;
+                    }
+                }
+            }
+            if obj.contains_key(key) {
+                obj.insert(key.to_string(), Value::String(String::new()));
+            }
+        }
+        if let Some(Value::Object(oauth_obj)) = obj.get_mut("oauth") {
+            for key in ["clientSecret", "refreshToken"] {
+                if let Some(s) = oauth_obj.get(key).and_then(|v| v.as_str()) {
+                    if !s.trim().is_empty() {
+                        if key == "clientSecret" {
+                            secret_configured = true;
+                        } else {
+                            refresh_configured = true;
+                        }
+                    }
+                }
+                if oauth_obj.contains_key(key) {
+                    oauth_obj.insert(key.to_string(), Value::String(String::new()));
+                }
+            }
+        }
+        obj.insert("clientSecretConfigured".to_string(), Value::Bool(secret_configured));
+        obj.insert("refreshTokenConfigured".to_string(), Value::Bool(refresh_configured));
+    }
+    val
+}
+
+fn restrict_config_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        // Resolve the current account SID rather than an ambiguous local/domain user name.
+        let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or("missing SystemRoot")
+            .map_err(std::io::Error::other)?).join("System32");
+        let who = Command::new(system.join("whoami.exe")).args(["/user","/fo","csv","/nh"])
+            .creation_flags(CREATE_NO_WINDOW).output()?;
+        if !who.status.success() { return Err(std::io::Error::other("cannot determine current account")); }
+        let text = String::from_utf8_lossy(&who.stdout);
+        let sid = text.split(',').next_back().unwrap_or("").trim().trim_matches('"');
+        if !sid.starts_with("S-1-") || !sid.bytes().all(|b| b.is_ascii_digit() || b == b'S' || b == b'-') {
+            return Err(std::io::Error::other("invalid account SID"));
+        }
+        let grant = format!("*{sid}:F");
+        let status = Command::new(system.join("icacls.exe")).arg(path)
+            .args(["/inheritance:r","/grant:r", &grant, "*S-1-5-18:F"])
+            .creation_flags(CREATE_NO_WINDOW).output()?;
+        if !status.status.success() { return Err(std::io::Error::other("cannot restrict configuration ACL")); }
+    }
+    Ok(())
+}
+
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn is_trusted_shell_origin(url: &tauri::Url) -> bool {
@@ -1846,39 +2136,199 @@ async fn run_shell_command(
         state.workspace_root.clone()
     };
 
-    let output = tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(target_os = "windows")]
-        {
-            let mut cmd = Command::new("powershell.exe");
-            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &command])
-                .current_dir(&workdir)
-                .creation_flags(CREATE_NO_WINDOW);
-            cmd.output()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Command::new("sh")
-                .args(["-c", &command])
-                .current_dir(&workdir)
-                .output()
-        }
+    let output = tauri::async_runtime::spawn_blocking(move || -> std::io::Result<(bool, i32, String, String)> {
+        let mut cmd = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut c = Command::new("powershell.exe");
+                c.args(["-NoProfile", "-NonInteractive", "-Command", &command])
+                    .current_dir(&workdir)
+                    .creation_flags(CREATE_NO_WINDOW);
+                c
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut c = Command::new("sh");
+                c.args(["-c", &command]).current_dir(&workdir);
+                c
+            }
+        };
+        run_shell_bounded(cmd, Duration::from_secs(60))
     })
     .await
     .map_err(|e| e.to_string())?;
+    return match output {
+        Ok((ok, code, stdout, stderr)) => Ok(ShellResult { ok, code, stdout, stderr }),
+        Err(e) => Ok(ShellResult { ok: false, code: -1, stdout: String::new(), stderr: format!("执行失败：{e}") }),
+    };
 
-    match output {
-        Ok(out) => Ok(ShellResult {
-            ok: out.status.success(),
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
-        }),
-        Err(e) => Ok(ShellResult {
-            ok: false,
-            code: -1,
-            stdout: String::new(),
-            stderr: format!("执行失败：{e}"),
-        }),
+}
+
+const MAX_SHELL_OUTPUT_BYTES: usize = 1024 * 1024;
+
+fn read_stream_capped<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < cap {
+                    let remain = cap - buf.len();
+                    let take = n.min(remain);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if n > remain {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (buf, truncated)
+}
+
+#[cfg(windows)]
+struct ShellJob(windows::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl ShellJob {
+    fn attach(child: &std::process::Child) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::JobObjects::*};
+        let job = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }
+            .map_err(std::io::Error::other)?;
+        let result = Self(job);
+        unsafe { AssignProcessToJobObject(result.0, HANDLE(child.as_raw_handle())) }
+            .map_err(std::io::Error::other)?;
+        Ok(result)
+    }
+    fn terminate(&self) {
+        let _ = unsafe { windows::Win32::System::JobObjects::TerminateJobObject(self.0, 1) };
+    }
+}
+#[cfg(windows)]
+impl Drop for ShellJob {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+fn run_shell_bounded(mut cmd: Command, timeout: Duration) -> std::io::Result<(bool, i32, String, String)> {
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    let job = match ShellJob::attach(&child) {
+        Ok(job) => job,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(stdout_pipe.map(|r| read_stream_capped(r, MAX_SHELL_OUTPUT_BYTES)).unwrap_or_default());
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(stderr_pipe.map(|r| read_stream_capped(r, MAX_SHELL_OUTPUT_BYTES)).unwrap_or_default());
+    });
+
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    timed_out = true;
+                    #[cfg(windows)]
+                    job.terminate();
+                    let _ = child.kill();
+                    break child.try_wait().ok().flatten();
+                }
+                std::thread::sleep(Duration::from_millis(50).min(timeout.saturating_sub(start.elapsed())));
+            }
+            Err(e) => {
+                #[cfg(windows)]
+                job.terminate();
+                let _ = child.kill();
+                return Err(e);
+            }
+        }
+    };
+    // Descendants may inherit output handles even after the shell exits.
+    // Use the same overall deadline; never join a reader indefinitely.
+    let remaining = || timeout.saturating_sub(start.elapsed());
+    let out = stdout_rx.recv_timeout(remaining());
+    let err = stderr_rx.recv_timeout(remaining());
+    if out.is_err() || err.is_err() {
+        timed_out = true;
+        #[cfg(windows)]
+        job.terminate();
+        let _ = child.kill();
+    }
+    let (out_bytes, out_trunc) = out.unwrap_or_default();
+    let (err_bytes, err_trunc) = err.unwrap_or_default();
+    let mut stdout_str = String::from_utf8_lossy(&out_bytes).to_string();
+    if out_trunc {
+        stdout_str.push_str("\n... [stdout truncated at 1 MB]");
+    }
+    let mut stderr_str = String::from_utf8_lossy(&err_bytes).to_string();
+    if err_trunc {
+        stderr_str.push_str("\n... [stderr truncated at 1 MB]");
+    }
+    if timed_out {
+        if !stderr_str.is_empty() {
+            stderr_str.push('\n');
+        }
+        stderr_str.push_str(&format!("命令执行超时（{}ms），已请求终止进程", timeout.as_millis()));
+        return Ok((false, -1, stdout_str, stderr_str));
+    }
+    let exit_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    Ok((exit_ok, code, stdout_str, stderr_str))
+}
+
+#[cfg(test)]
+mod bounded_shell_tests {
+    use super::*;
+
+    #[test]
+    fn reader_caps_output_and_drains_the_rest() {
+        let (out, truncated) = read_stream_capped(std::io::Cursor::new(vec![b'x'; 4096]), 64);
+        assert_eq!(out.len(), 64);
+        assert!(truncated);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_with_child_cannot_hold_request_past_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "ping -n 10 127.0.0.1"]).current_dir(dir.path()).creation_flags(CREATE_NO_WINDOW);
+        let start = std::time::Instant::now();
+        let result = run_shell_bounded(cmd, Duration::from_millis(300)).unwrap();
+        assert!(!result.0);
+        assert!(result.3.contains("超时"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn regular_shell_output_remains_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "echo UC_TEST"]).current_dir(dir.path()).creation_flags(CREATE_NO_WINDOW);
+        let result = run_shell_bounded(cmd, Duration::from_secs(3)).unwrap();
+        assert!(result.0);
+        assert!(result.2.contains("UC_TEST"));
     }
 }
 
@@ -2091,8 +2541,8 @@ fn open_models_dir(state: tauri::State<'_, BackendState>) -> Result<String, Stri
 #[tauri::command]
 fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Result<(), String> {
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
-        return Err("路径不合法".into());
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("路径不合法（不允许控制字符或 UNC 网络路径）".into());
     }
     let resolved = {
         let p = PathBuf::from(trimmed);
@@ -2109,11 +2559,25 @@ fn open_external_path(state: tauri::State<'_, BackendState>, path: String) -> Re
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if matches!(
+        if !matches!(
             ext.as_str(),
-            "exe" | "bat" | "cmd" | "ps1" | "vbs" | "js" | "jse" | "msi" | "scr" | "com" | "hta" | "lnk"
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg"
+            | "md" | "markdown" | "txt" | "json" | "yaml" | "yml" | "toml" | "log" | "csv"
+            | "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "html" | "htm"
+            | "mp4" | "mov" | "mkv" | "avi" | "webm" | "mp3" | "wav" | "flac" | "ogg" | "m4a"
+            | "zip" | "7z" | "tar" | "gz"
+            | "rs" | "ts" | "tsx" | "jsx" | "css" | "go" | "xml" | "ini" | "conf"
         ) {
-            return Err("安全限制：不允许通过外部打开直接执行可执行文件".into());
+            return Err(format!("安全限制：不允许通过外部打开此类文件（.{ext}）"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Command::new("explorer.exe")
+                .arg(canon.to_string_lossy().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("failed to open path: {e}"))?;
+            return Ok(());
         }
     }
     let target = canon.to_string_lossy().to_string();

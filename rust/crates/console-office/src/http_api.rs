@@ -19,6 +19,7 @@ const PLAIN_NOTICE: &str = "成员一律通过「接入插件」连进来，不�
 pub struct AppState {
     pub bridge: OfficeBridge,
     pub port: u16,
+    pub v2_available: bool,
 }
 
 fn check_cors(headers: &HeaderMap, port: u16) -> Result<Option<String>, Response> {
@@ -103,9 +104,25 @@ fn resolve_v1_archive_dir(
 }
 
 pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
+    build_router_inner(bridge, port, false)
+}
+
+/// Production entry after the unique Office TCP listener has been bound.
+/// Test fixtures use build_router and never start the recovery worker.
+pub fn build_router_with_recovery(bridge: OfficeBridge, port: u16) -> Router {
+    build_router_inner(bridge, port, true)
+}
+
+fn build_router_inner(bridge: OfficeBridge, port: u16, recovery: bool) -> Router {
     let v2_db_path = bridge.dl.data_dir.join("office_v2.db");
-    let v2_router = crate::v2_store::OfficeV2Store::open(&v2_db_path)
-        .ok()
+    let v2_router = match crate::v2_store::OfficeV2Store::open(&v2_db_path) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            eprintln!("[office] 警告：无法打开 v2 数据库 {}: {e}", v2_db_path.display());
+            None
+        }
+    }
+
         .map(|store| {
             let store = std::sync::Arc::new(store);
             let addr_book = crate::v2_router::AddressBook::load_from_data_root(&bridge.dl.control_data_root);
@@ -154,10 +171,12 @@ pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
                 v2_core_router,
                 std::sync::Arc::new(dispatcher),
                 archive_dir,
-                if bridge.internal_token_env.trim().is_empty() {
-                    None
-                } else {
-                    Some(bridge.internal_token_env.clone())
+                {
+                    let from_env = bridge.internal_token_env.trim();
+                    if !from_env.is_empty() { Some(from_env.to_string()) } else {
+                        let from_file = console_shared::env::read_internal_token(&bridge.dl.control_data_root);
+                        if from_file.trim().is_empty() { None } else { Some(from_file) }
+                    }
                 },
                 if bridge.ui_token_env.trim().is_empty() {
                     None
@@ -167,10 +186,14 @@ pub fn build_router(bridge: OfficeBridge, port: u16) -> Router {
             )
             .with_workspace_resolver(ws_resolver)
             .with_kind_resolver(kind_resolver);
+            if recovery {
+                crate::v2_http::start_delivery_recovery(&v2_state);
+            }
             crate::v2_http::build_v2_router(v2_state)
         });
 
-    let state = AppState { bridge, port };
+    let v2_available = v2_router.is_some();
+    let state = AppState { bridge, port, v2_available };
     let base = Router::new()
         .route("/", get(root_info))
         .route("/health", get(health))
@@ -243,6 +266,7 @@ async fn health(State(st): State<AppState>, headers: HeaderMap) -> Response {
             "pid": std::process::id(),
             "time": Utc::now().to_rfc3339(),
             "notice": PLAIN_NOTICE,
+            "v2Available": st.v2_available,
             "dataRoot": st.bridge.dl.data_dir.to_string_lossy(),
         }))
         .into_response(),
@@ -310,6 +334,13 @@ async fn api_alive(
         Err(e) => return e,
     };
     let member_id = q.member_id.unwrap_or_default();
+    let auth_opts = crate::bridge::CallOpts {
+        internal_token: headers.get("x-console-internal").and_then(|v| v.to_str().ok()).map(String::from),
+        ui_token: headers.get("x-office-ui").and_then(|v| v.to_str().ok()).map(String::from),
+    };
+    if !st.bridge.is_alive_authorized(&auth_opts) {
+        return with_cors((StatusCode::UNAUTHORIZED, Json(json!({ "ok": false, "code": "OFFICE_UNAUTHORIZED", "error": "需要有效的内部凭据（X-Console-Internal / X-Office-UI）" }))).into_response(), cors);
+    }
     let conn_id = st.bridge.attach_alive(&member_id);
     let guard = AliveGuard {
         bridge: st.bridge.clone(),

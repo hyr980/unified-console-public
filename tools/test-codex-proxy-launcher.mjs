@@ -31,7 +31,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = join(HERE, '..')
 const LAUNCHER = join(REPO, 'host', 'legacy-node-codex', 'bin', 'uc-codex-proxy-launcher.exe')
 const PROXY = join(REPO, 'host', 'legacy-node-codex', 'app-server-proxy.mjs')
-const CODEX_EXE = process.env.UC_CODEX_REAL_EXE || 'C:/Users/1/AppData/Local/OpenAI/Codex/bin/b6ef3cf5d06b3608/codex.exe'
+const CODEX_EXE = process.env.UC_CODEX_REAL_EXE?.trim() || ''
+if (!CODEX_EXE) { console.log('历史隔离测试：请显式设置 UC_CODEX_REAL_EXE；未启动任何进程。'); process.exit(2) }
 const NODE_EXE = process.execPath
 
 let pass = 0, fail = 0

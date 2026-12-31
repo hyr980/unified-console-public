@@ -110,6 +110,8 @@ export interface RawDotWakeConfig {
   clientId?: unknown;
   clientSecret?: unknown;
   refreshToken?: unknown;
+  clientSecretConfigured?: unknown;
+  refreshTokenConfigured?: unknown;
   proxy?: unknown;
 }
 
@@ -120,6 +122,8 @@ export interface NormalizedDotWakeRead {
   clientId: string;
   clientSecret: string;
   refreshToken: string;
+  clientSecretConfigured?: boolean;
+  refreshTokenConfigured?: boolean;
   targets: DotWakeTargetLike[];
   proxy: string;
 }
@@ -161,6 +165,8 @@ export function normalizeDotWakeRead(raw: RawDotWakeConfig | null | undefined): 
     clientId: str(oauth?.clientId) || str(r.clientId),
     clientSecret: str(oauth?.clientSecret) || str(r.clientSecret),
     refreshToken: str(oauth?.refreshToken) || str(r.refreshToken),
+    ...(typeof r.clientSecretConfigured === 'boolean' ? { clientSecretConfigured: r.clientSecretConfigured } : {}),
+    ...(typeof r.refreshTokenConfigured === 'boolean' ? { refreshTokenConfigured: r.refreshTokenConfigured } : {}),
     targets,
     proxy: str(r.proxy),
   };

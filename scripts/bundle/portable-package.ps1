@@ -157,6 +157,7 @@ set "MEM3_PORT=$($ports.MEM3_PORT)"
 set "MEDIA_PORT=$($ports.MEDIA_PORT)"
 set "GIT_PORT=$($ports.GIT_PORT)"
 set "OFFICE_DOT_WAKE_ENABLED=0"
+set "CONSOLE_ENABLE_DOUYIN=0"
 set "NO_PROXY=127.0.0.1,localhost"
 rem 验收不能借作者机器上已登录的 gh：配置目录指到包内空目录，并清掉可能继承的令牌
 set "GH_CONFIG_DIR=%UC_HOME%gh-config"
@@ -165,10 +166,10 @@ set "GITHUB_TOKEN="
 if not exist "%GH_CONFIG_DIR%" mkdir "%GH_CONFIG_DIR%"
 if exist "%UC_HOME%bin\ucbin\git" set "UC_BIN_DIR=%UC_HOME%bin\ucbin"
 echo 数据目录: %CONSOLE_DATA_ROOT%
-echo 端口: 控制面 %CONSOLE_PORT% / office %OFFICE_PORT% / memory %MEM3_PORT% / git %GIT_PORT%
+echo 端口: 控制面 %CONSOLE_PORT% / office %OFFICE_PORT% / memory %MEM3_PORT% / media %MEDIA_PORT% / git %GIT_PORT%
 echo 内置 git/gh: %UC_BIN_DIR%
 start "" "%UC_HOME%bin\console-supervisor.exe"
-echo 控制面已拉起（看不到黑窗口是正常的）。下一步打开 UC.exe 或访问 http://127.0.0.1:%CONSOLE_PORT%/health
+echo 控制面已拉起（看不到黑窗口是正常的）。下一步双击「打开界面.cmd」或访问 http://127.0.0.1:%CONSOLE_PORT%/health
 endlocal
 "@
 Set-Content -Path (Join-Path $OutDir '启动.cmd') -Value $startCmd -Encoding ascii
@@ -228,7 +229,7 @@ $readme = @"
 第一次启动
 ----------
 1. 双击「启动.cmd」（控制面会以无窗口方式在后台起来）。
-2. 双击 UC.exe，界面应连到本包的控制面（端口见上面的 echo）。
+2. 双击「打开界面.cmd」（不要直接双击 UC.exe，否则会连默认 19395 并争用 WebView2 数据目录），界面应连到本包的控制面（端口见上面的 echo）。
 3. 验证控制面：浏览器打开 http://127.0.0.1:$($ports.CONSOLE_PORT)/health 和 /status，
    看 allReady、实例 ID、dataRoot 是否指向本包的 local\data。
 

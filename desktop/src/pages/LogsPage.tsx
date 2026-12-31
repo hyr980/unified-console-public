@@ -128,7 +128,11 @@ export function LogsPage({
     try {
       const now = new Date().toTimeString().slice(0, 8);
       setTermLines((prev) => [...prev, `❯ ${cmd}`]);
-      onAppendLog({ ts: now, service: 'control', level: 'INFO', message: `shell exec: ${cmd}` });
+      const redactedCmd = cmd
+        .replace(/(Bearer\s+)\S+/gi, '$1[REDACTED]')
+        .replace(/((?:--?(?:token|password|passwd|secret|api[-_]?key)|(?:TOKEN|PASSWORD|SECRET|API_KEY))\s*[=:]?\s*)\S+/gi, '$1[REDACTED]')
+        .slice(0, 120);
+      onAppendLog({ ts: now, service: 'control', level: 'INFO', message: `shell exec: ${redactedCmd}${cmd.length > 120 ? '…' : ''}` });
       const res = await runShellCommand(cmd, workspaceRoot === 'workspace' ? undefined : workspaceRoot);
       const outLines = [
         ...res.stdout.split(/\r?\n/).filter((l) => l.length > 0),

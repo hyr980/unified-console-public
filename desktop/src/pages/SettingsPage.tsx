@@ -5,6 +5,7 @@ import {
   fetchMediaAsrStatus,
   installMediaAsr,
   openExternalPath,
+  readDotWakeConfig,
   resolveWorkspacePaths,
   uninstallMediaAsr,
   type MediaAsrStatus,
@@ -102,6 +103,18 @@ export function SettingsPage({
   const [asrStatus, setAsrStatus] = useState<MediaAsrStatus | null>(null);
   const [asrBusy, setAsrBusy] = useState(false);
   const [asrConfirmRemove, setAsrConfirmRemove] = useState(false);
+  const asrMountedRef = useRef(true);
+  const asrPollTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    asrMountedRef.current = true;
+    return () => {
+      asrMountedRef.current = false;
+      if (asrPollTimerRef.current !== null) {
+        window.clearTimeout(asrPollTimerRef.current);
+        asrPollTimerRef.current = null;
+      }
+    };
+  }, []);
   const asrWasRunningRef = useRef(false);
 
   useEffect(() => {
@@ -164,18 +177,20 @@ export function SettingsPage({
       const st = await fetchMediaAsrStatus(false);
       if (st) setAsrStatus(st);
       const tick = async () => {
+        if (!asrMountedRef.current) return;
         const cur = await fetchMediaAsrStatus(false);
+        if (!asrMountedRef.current) return;
         if (!cur) return;
         setAsrStatus(cur);
         if (cur.install?.running) {
-          window.setTimeout(() => void tick(), 1500);
+          asrPollTimerRef.current = window.setTimeout(() => void tick(), 1500);
         } else {
           asrWasRunningRef.current = false;
           if (cur.ready) onNotify('本地语音转写已安装就绪，无需重启 UC');
           else if (cur.install?.error) onNotify(`安装失败：${cur.install.error}`);
         }
       };
-      window.setTimeout(() => void tick(), 1200);
+      asrPollTimerRef.current = window.setTimeout(() => void tick(), 1200);
     } finally {
       setAsrBusy(false);
     }
@@ -218,8 +233,11 @@ export function SettingsPage({
     [settings],
   );
   const lastEditableSigRef = useRef(editableSig);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = JSON.stringify(draft) !== JSON.stringify(settings);
   useEffect(() => {
     if (lastEditableSigRef.current === editableSig) return;
+    if (dirtyRef.current) return;
     lastEditableSigRef.current = editableSig;
     setDraft(settings);
     setPortTexts(toPortTexts(settings.ports));
@@ -300,9 +318,13 @@ export function SettingsPage({
     setSaving(true);
     try {
       const failed = await onSaveSettings(next);
+      // 保存成功的 OAuth 字段回读脱敏值，避免明文留在草稿里；失败的草稿仍保留。
+      const didWriteWake = !failed?.some((item) => item.startsWith('实例配置') || item === '远程成员邮件唤醒');
+      const dotReadback = didWriteWake ? await readDotWakeConfig() : null;
+      if (dotReadback) setDraft((prev) => ({ ...prev, dotWake: dotReadback }));
       if (failed && failed.length > 0) {
         // 失败：草稿原样留在界面上，用户改完能再存
-        onNotify(`保存失败（未落盘）：${failed.join('、')}`);
+        onNotify(`部分保存失败（其余项可能已写入磁盘）：${failed.join('、')}`);
         return false;
       }
       onNotify('设置已保存');
@@ -813,7 +835,13 @@ export function SettingsPage({
                       onChange={(e) =>
                         setDraft({ ...draft, dotWake: { ...draft.dotWake, [f.key]: e.target.value } })
                       }
-                      placeholder={f.placeholder}
+                      placeholder={
+                        f.key === 'clientSecret' && draft.dotWake.clientSecretConfigured
+                          ? '已配置（留空保持不变）'
+                          : f.key === 'refreshToken' && draft.dotWake.refreshTokenConfigured
+                            ? '已配置（留空保持不变）'
+                            : f.placeholder
+                      }
                       style={{
                         width: '100%',
                         padding: f.secret ? '6px 32px 6px 11px' : '6px 11px',

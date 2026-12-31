@@ -753,6 +753,70 @@ fn store_error_response(err: StoreError) -> Response {
     api_error_response(V2ApiError::from(err))
 }
 
+/// Launch once at production startup, after acquiring the listener and before
+/// accepting new requests. Previous claims are ambiguous and must never be
+/// replayed; only genuinely unsubmitted rows can enter the normal CAS dispatcher.
+pub(crate) fn start_delivery_recovery(state: &V2AppState) {
+    // Do not start the periodic dispatcher if the startup boundary could
+    // not be recorded durably. Old queued rows may still be ambiguous.
+    if let Err(error) = state.store.mark_interrupted_claims() {
+        eprintln!("[v2_recovery] unable to record interrupted claims: {error}");
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        use futures::StreamExt;
+        let mut after_id = String::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(error) = state.dispatcher
+                .dispatch_pending(None, "v2-recovery", DEFAULT_DISPATCH_LIMIT).await
+            {
+                eprintln!("[v2_recovery] dispatch scan failed: {error}");
+            }
+            let rows = match state.store.list_recovery_receipts(&after_id, DEFAULT_DISPATCH_LIMIT) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    eprintln!("[v2_recovery] receipt scan failed: {error}");
+                    continue;
+                }
+            };
+            after_id = if rows.len() < DEFAULT_DISPATCH_LIMIT {
+                String::new()
+            } else {
+                rows.last().map(|row| row.delivery_id.clone()).unwrap_or_default()
+            };
+            futures::stream::iter(rows.into_iter().map(|delivery| {
+                let state = state.clone();
+                async move {
+                    let Some(_guard) = state.try_acquire_recheck_slot(&delivery.delivery_id)
+                    else { return; };
+                    match state.dispatcher.recover_receipt(&delivery).await {
+                        Ok(Some(updated)) => {
+                            if let Ok(Some(msg)) = state.store.get_message_by_id(&updated.msg_id) {
+                                state.publish(V2Event::DeliveryUpdated {
+                                    room_id: msg.room_id,
+                                    msg_id: updated.msg_id,
+                                    agent_id: updated.agent_id,
+                                    delivery_id: updated.delivery_id,
+                                    status: updated.status,
+                                    detail: updated.detail,
+                                    updated_at: updated.updated_at,
+                                });
+                            }
+                        }
+                        Ok(None) => {},
+                        Err(error) => eprintln!("[v2_recovery] receipt check failed: {error}"),
+                    }
+                }
+            })).buffer_unordered(MAX_CONCURRENT_BACKGROUND_RECHECKS)
+                .collect::<Vec<_>>().await;
+        }
+    });
+}
+
 fn spawn_dispatch(state: &V2AppState, room_id: String, worker_id: &'static str) {
     let dispatcher = state.dispatcher.clone();
     tokio::spawn(async move {
@@ -847,7 +911,12 @@ async fn list_rooms(State(st): State<V2AppState>, Query(q): Query<ListRoomsQuery
     }
 }
 
-async fn archive_room(State(st): State<V2AppState>, AxumPath(room_id): AxumPath<String>) -> Response {
+async fn archive_room(State(st): State<V2AppState>, headers: HeaderMap, AxumPath(room_id): AxumPath<String>) -> Response {
+    if let Some(caller) = headers.get("x-office-caller").and_then(|v| v.to_str().ok()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !caller.eq_ignore_ascii_case("boss") {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "code": "OFFICE_FORBIDDEN", "message": "仅老板可归档房间" }))).into_response();
+        }
+    }
     if let Err(err) = validate_id_or_lobby("room_id", &room_id, "room") {
         return api_error_response(err);
     }
@@ -1504,6 +1573,9 @@ async fn send_room_message(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    if attachments.len() > 32 || attachments.iter().any(|a| !a.is_object() && !a.is_string()) || serde_json::to_string(&attachments).map(|s| s.len()).unwrap_or(usize::MAX) > 64 * 1024 {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "code": "OFFICE_INVALID_ATTACHMENTS", "message": "attachments 最多 32 项、总大小不超过 64KB，且每项必须是对象或字符串" }))).into_response();
+    }
     let msg_body = str_field(&body, &["body", "text", "content"])
         .unwrap_or("")
         .to_string();
@@ -1582,12 +1654,18 @@ struct MarkReadBody {
 }
 
 async fn mark_room_read(
+    headers: HeaderMap,
     State(st): State<V2AppState>,
     AxumPath(room_id): AxumPath<String>,
     Json(body): Json<MarkReadBody>,
 ) -> Response {
     if let Err(err) = validate_id_or_lobby("room_id", &room_id, "room") {
         return api_error_response(err);
+    }
+    if let Some(caller) = headers.get("x-office-caller").and_then(|v| v.to_str().ok()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if !caller.eq_ignore_ascii_case("boss") && !caller.eq_ignore_ascii_case(body.agent_id.trim()) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "ok": false, "code": "OFFICE_FORBIDDEN", "message": "不能替其他成员标记已读" }))).into_response();
+        }
     }
     if let Err(err) = validate_id_or_lobby("msg_id", &body.msg_id, "msg") {
         return api_error_response(err);
@@ -1900,15 +1978,21 @@ async fn mcp_office_call(
     (status, Json(out)).into_response()
 }
 
-async fn sse_events(State(st): State<V2AppState>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+async fn sse_events(State(st): State<V2AppState>, Query(raw_query): Query<BTreeMap<String, String>>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let room_filter = raw_query.get("roomId").or_else(|| raw_query.get("room_id")).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let rx = st.events.subscribe();
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
+    let stream = futures::stream::unfold((rx, room_filter), |(mut rx, room_filter)| async move {
         loop {
             match rx.recv().await {
                 Ok(ev) => {
                     let event_name = ev.event_name();
                     let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-                    return Some((Ok(Event::default().event(event_name).data(payload)), rx));
+                    if let Some(ref want_room) = room_filter {
+                        if let Some(ev_room) = serde_json::to_value(&ev).ok().and_then(|v| v.get("roomId").or_else(|| v.get("room_id")).and_then(|r| r.as_str()).map(String::from)) {
+                            if &ev_room != want_room { continue; }
+                        }
+                    }
+                    return Some((Ok(Event::default().event(event_name).data(payload)), (rx, room_filter)));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     let payload = json!({
@@ -1917,7 +2001,7 @@ async fn sse_events(State(st): State<V2AppState>) -> Sse<impl Stream<Item = Resu
                         "timestamp": Utc::now().to_rfc3339(),
                     })
                     .to_string();
-                    return Some((Ok(Event::default().event("lagged").data(payload)), rx));
+                    return Some((Ok(Event::default().event("lagged").data(payload)), (rx, room_filter)));
                 }
                 Err(broadcast::error::RecvError::Closed) => {
                     return None;
@@ -4100,7 +4184,7 @@ mod tests {
         let dlv_a_final = store.get_delivery_by_id(&dlv_a.delivery_id).unwrap().unwrap();
         assert_eq!(dlv_a_final.status, DeliveryStatus::Queued);
         assert_eq!(dlv_a_final.target_session_snapshot, "sess-new");
-        assert_eq!(dlv_a_final.detail, "handover_resumed");
+        assert_eq!(dlv_a_final.detail, crate::v2_store::UNSUBMITTED_HANDOVER_RESUMED);
 
         // The parked A is claimable for the new session (dispatched to sess-new once).
         let claimed = store

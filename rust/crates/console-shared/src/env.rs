@@ -426,6 +426,75 @@ pub fn read_internal_token(data_root: &Path) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+fn restrict_new_token_file(path: &Path) -> std::io::Result<()> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
+    #[repr(C)]
+    struct SidAndAttributes { sid: *mut c_void, attributes: u32 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn LocalFree(handle: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(token: isize, class: u32, info: *mut c_void, len: u32, used: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, result: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl: *const u16, rev: u32, sd: *mut *mut c_void, size: *mut u32) -> i32;
+        fn GetSecurityDescriptorDacl(sd: *mut c_void, present: *mut i32, dacl: *mut *mut c_void, defaulted: *mut i32) -> i32;
+        fn SetNamedSecurityInfoW(name: *mut u16, kind: u32, info: u32, owner: *mut c_void, group: *mut c_void, dacl: *mut c_void, sacl: *mut c_void) -> u32;
+    }
+    unsafe {
+        let mut token = 0isize;
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, 1, ptr::null_mut(), 0, &mut needed);
+        if needed < std::mem::size_of::<SidAndAttributes>() as u32 {
+            let err = std::io::Error::last_os_error();
+            let _ = CloseHandle(token);
+            return Err(err);
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(token, 1, buf.as_mut_ptr().cast(), needed, &mut needed);
+        let err = std::io::Error::last_os_error();
+        let _ = CloseHandle(token);
+        if ok == 0 || needed < std::mem::size_of::<SidAndAttributes>() as u32 {
+            return Err(err);
+        }
+        let sid = ptr::read_unaligned(buf.as_ptr() as *const SidAndAttributes).sid;
+        if sid.is_null() { return Err(std::io::Error::other("missing token owner SID")); }
+        let mut sid_text: *mut u16 = ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut sid_text) == 0 || sid_text.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut len = 0usize;
+        while *sid_text.add(len) != 0 { len += 1; }
+        let sid_string = String::from_utf16_lossy(std::slice::from_raw_parts(sid_text, len));
+        let _ = LocalFree(sid_text.cast());
+        let sddl: Vec<u16> = format!("D:P(A;;FA;;;{sid_string})(A;;FA;;;SY)").encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 || sd.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl = ptr::null_mut();
+        let result = if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0 || present == 0 || dacl.is_null() {
+            Err(std::io::Error::other("token owner DACL unavailable"))
+        } else {
+            let mut name: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let rc = SetNamedSecurityInfoW(name.as_mut_ptr(), 1, 0x8000_0004, ptr::null_mut(), ptr::null_mut(), dacl, ptr::null_mut());
+            if rc == 0 { Ok(()) } else { Err(std::io::Error::from_raw_os_error(rc as i32)) }
+        };
+        let _ = LocalFree(sd);
+        result
+    }
+}
+
 /// Reuse existing internal token if present; otherwise atomically create a new 32-byte hex token
 /// using O_EXCL (`create_new(true)`). Never deleted on exit (matches shared/env.mjs contract).
 pub fn mint_internal_token(data_root: &Path) -> String {
@@ -443,6 +512,8 @@ pub fn mint_internal_token(data_root: &Path) -> String {
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
 
+    let tmp_name = format!(".internal.token.{}.{}.tmp", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let tmp_path = dir.join(tmp_name);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -451,14 +522,32 @@ pub fn mint_internal_token(data_root: &Path) -> String {
         opts.mode(0o600);
     }
 
-    match opts.open(&file_path) {
+    match opts.open(&tmp_path) {
         Ok(mut f) => {
-            if let Err(e) = writeln!(f, "{token}") {
-                eprintln!("[env] 内部凭条写不进 {}: {}", file_path.display(), e);
+            // The temporary file is empty until its owner-only ACL is established.
+            #[cfg(windows)]
+            if let Err(e) = restrict_new_token_file(&tmp_path) {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                eprintln!("[env] 无法保护新内部凭条，未发布: {e}");
                 return String::new();
             }
-            let _ = f.sync_all();
-            token
+            if let Err(e) = writeln!(f, "{token}") {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                eprintln!("[env] 内部凭条写不进 {}: {}", tmp_path.display(), e);
+                return String::new();
+            }
+            if let Err(e) = f.sync_all() { drop(f); let _ = fs::remove_file(&tmp_path); eprintln!("[env] 内部凭条同步失败 {}: {}", tmp_path.display(), e); return String::new(); }
+            drop(f);
+            let published = match fs::hard_link(&tmp_path, &file_path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { let _ = fs::remove_file(&tmp_path); return read_internal_token(data_root); }
+                Err(e) => Err(e),
+            };
+            let _ = fs::remove_file(&tmp_path);
+            match published { Ok(()) => token, Err(e) => { eprintln!("[env] 内部凭条发布失败 {}: {}", file_path.display(), e); read_internal_token(data_root) } }
+
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_internal_token(data_root),
         Err(e) => {

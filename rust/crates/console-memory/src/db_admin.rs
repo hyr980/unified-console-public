@@ -776,13 +776,24 @@ pub fn create_snapshot(
     let now = Utc::now();
     let tag = sanitize_snapshot_tag(reason);
     let ts_str = now.format("%Y%m%d-%H%M%S").to_string();
-    let mut snap_id = format!("snap-{ts_str}-{tag}");
-    let mut snap_dir = snaps_root.join(&snap_id);
-    if snap_dir.exists() {
-        snap_id = format!("snap-{ts_str}-{:03}-{tag}", now.timestamp_subsec_millis());
-        snap_dir = snaps_root.join(&snap_id);
-    }
-    fs::create_dir_all(&snap_dir).map_err(|e| format!("创建快照子目录失败: {e}"))?;
+    // Create the directory exclusively. A timestamp collision must never let
+    // VACUUM INTO or failure cleanup overwrite/remove an earlier snapshot.
+    let mut attempt = 0u32;
+    let (snap_id, snap_dir) = loop {
+        let candidate = if attempt == 0 {
+            format!("snap-{ts_str}-{tag}")
+        } else {
+            format!("snap-{ts_str}-{:03}-{attempt}-{tag}", now.timestamp_subsec_millis())
+        };
+        let dir = snaps_root.join(&candidate);
+        match fs::create_dir(&dir) {
+            Ok(()) => break (candidate, dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 999 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(format!("创建快照子目录失败: {e}")),
+        }
+    };
 
     let managed = discover_managed_dbs(paths);
     let selected: Vec<ManagedDb> = managed
@@ -887,9 +898,218 @@ pub fn delete_snapshot(paths: &MemoryPaths, snapshot_id: &str) -> Result<Value, 
     }))
 }
 
+enum RestoreDestination {
+    Held(HeldDbKind),
+    Existing(Connection),
+    Missing(PathBuf),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreProgress {
+    NotApplied,
+    Replaced,
+    Created,
+}
+
+struct RestorePlanEntry {
+    id: String,
+    source: Connection,
+    destination: RestoreDestination,
+    rollback: Option<Connection>,
+    progress: RestoreProgress,
+}
+
+fn open_verified_snapshot_file(dir: &Path, entry: &SnapshotFileEntry) -> Result<Connection, String> {
+    if !is_valid_snapshot_id(&entry.file_name) {
+        return Err(format!("快照文件名不合法: {}", entry.file_name));
+    }
+    let path = dir.join(&entry.file_name);
+    if !path.is_file() {
+        return Err(format!("快照缺少文件: {}", entry.file_name));
+    }
+    let canonical_dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let canonical_path = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    if canonical_path.parent() != Some(canonical_dir.as_path()) {
+        return Err(format!("快照文件路径越界: {}", entry.file_name));
+    }
+    let actual_sha = sha256_file(&canonical_path)?;
+    if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+        return Err(format!(
+            "快照校验失败（{} SHA-256 不匹配），已中止恢复",
+            entry.db_id
+        ));
+    }
+    let conn = Connection::open_with_flags(&canonical_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("打开快照文件 {} 失败: {e}", entry.file_name))?;
+    let qc: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|e| format!("校验快照 {} 失败: {e}", entry.db_id))?;
+    if !qc.eq_ignore_ascii_case("ok") {
+        return Err(format!("快照 {} SQLite 完整性异常: {qc}", entry.db_id));
+    }
+    Ok(conn)
+}
+
+/// A single SQLite backup is transactional. Don't mark a live target as
+/// replaced until SQLITE_DONE; dropping an incomplete backup rolls it back.
+/// Bound BUSY/LOCKED retries so one blocked destination cannot prevent rollback.
+fn copy_db_online(src: &Connection, dst: &mut Connection) -> Result<(), String> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let backup = Backup::new(src, dst).map_err(|e| e.to_string())?;
+    let mut stalled_since = None;
+    loop {
+        match backup.step(256).map_err(|e| e.to_string())? {
+            StepResult::Done => break,
+            StepResult::More => stalled_since = None,
+            StepResult::Busy | StepResult::Locked => {
+                let since = stalled_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(10) {
+                    return Err("SQLite backup locked/busy timeout".to_owned());
+                }
+            }
+            _ => return Err("unexpected SQLite backup state".to_owned()),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(backup);
+    // The backup committed before this checkpoint. If a reader prevents
+    // truncating WAL, the restored database is still valid and readable.
+    let _ = dst.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    Ok(())
+}
+
+fn restore_existing(
+    destination: &mut RestoreDestination,
+    source: &Connection,
+    main_db: &mut Connection,
+    handover_db: &mut Connection,
+    transcript_db: &mut Connection,
+) -> Result<(), String> {
+    let dst_conn = match destination {
+        RestoreDestination::Held(HeldDbKind::Main) => main_db,
+        RestoreDestination::Held(HeldDbKind::Handover) => handover_db,
+        RestoreDestination::Held(HeldDbKind::Transcript) => transcript_db,
+        RestoreDestination::Existing(conn) => conn,
+        RestoreDestination::Missing(_) => return Err("not an existing database".to_owned()),
+    };
+    copy_db_online(source, dst_conn)
+}
+
+fn ensure_missing_db(path: &Path) -> Result<(), String> {
+    // Do not treat a dangling symlink, directory or pre-existing sidecar as a
+    // missing DB that is safe to recreate (or later delete during rollback).
+    for p in [
+        path.to_path_buf(),
+        sidecar_path(path, "-wal"),
+        sidecar_path(path, "-shm"),
+        sidecar_path(path, "-journal"),
+    ] {
+        match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("检查恢复目标 {} 失败: {e}", p.display())),
+            Ok(_) => return Err(format!("恢复目标已存在: {}", p.display())),
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if parent.exists() && !parent.is_dir() {
+            return Err(format!("恢复目标父路径不是目录: {}", parent.display()));
+        }
+    }
+    Ok(())
+}
+
+fn restore_plan_entry(
+    item: &mut RestorePlanEntry,
+    main_db: &mut Connection,
+    handover_db: &mut Connection,
+    transcript_db: &mut Connection,
+) -> Result<(), String> {
+    match &mut item.destination {
+        RestoreDestination::Missing(path) => {
+            ensure_missing_db(path)?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            // Only remove files we actually created. An unexpected target
+            // created by another caller must not be overwritten or deleted.
+            let reserved = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&*path)
+                .map_err(|e| e.to_string())?;
+            item.progress = RestoreProgress::Created;
+            drop(reserved);
+            let mut dst = Connection::open_with_flags(&*path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| e.to_string())?;
+            dst.busy_timeout(Duration::from_millis(5000))
+                .map_err(|e| e.to_string())?;
+            copy_db_online(&item.source, &mut dst)
+        }
+        other => {
+            restore_existing(other, &item.source, main_db, handover_db, transcript_db)?;
+            item.progress = RestoreProgress::Replaced;
+            Ok(())
+        }
+    }
+}
+
+fn rollback_restore_plan(
+    plan: &mut [RestorePlanEntry],
+    main_db: &mut Connection,
+    handover_db: &mut Connection,
+    transcript_db: &mut Connection,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for item in plan.iter_mut().rev() {
+        let result = match item.progress {
+            RestoreProgress::NotApplied => continue,
+            RestoreProgress::Replaced => match item.rollback.as_ref() {
+                Some(src) => restore_existing(
+                    &mut item.destination, src, main_db, handover_db, transcript_db,
+                ),
+                None => Err("缺少恢复前的数据库快照".to_owned()),
+            },
+            RestoreProgress::Created => {
+                let RestoreDestination::Missing(path) = &item.destination else {
+                    errors.push(format!("{}: 恢复目标状态不一致", item.id));
+                    continue;
+                };
+                // The only connection we opened for the newly-created DB
+                // has already been closed. Remove exactly its files; the
+                // source snapshot and pre-restore backup are never touched.
+                let mut failures = Vec::new();
+                for p in [
+                    sidecar_path(path, "-wal"),
+                    sidecar_path(path, "-shm"),
+                    sidecar_path(path, "-journal"),
+                    path.clone(),
+                ] {
+                    if let Err(e) = fs::remove_file(&p) {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            failures.push(format!("{}: {e}", p.display()));
+                        }
+                    }
+                }
+                if failures.is_empty() {
+                    Ok(())
+                } else {
+                    Err(failures.join("; "))
+                }
+            }
+        };
+        match result {
+            Ok(()) => item.progress = RestoreProgress::NotApplied,
+            Err(err) => errors.push(format!("{}: {err}", item.id)),
+        }
+    }
+    errors
+}
+
 /// Safely restore selected (or all) DBs from a verified snapshot using SQLite's
 /// online backup API (`sqlite3_backup`), automatically taking a `pre-restore`
-/// safety snapshot first.
+/// safety snapshot first. Each committed destination is rolled back in reverse
+/// order if any later operation fails; a pre-restore backup is always retained.
 pub fn restore_snapshot(
     paths: &MemoryPaths,
     main_db: &mut Connection,
@@ -897,6 +1117,18 @@ pub fn restore_snapshot(
     transcript_db: &mut Connection,
     snapshot_id: &str,
     only_dbs: Option<&[String]>,
+) -> Result<Value, String> {
+    restore_snapshot_inner(paths, main_db, handover_db, transcript_db, snapshot_id, only_dbs, |_| Ok(()))
+}
+
+fn restore_snapshot_inner(
+    paths: &MemoryPaths,
+    main_db: &mut Connection,
+    handover_db: &mut Connection,
+    transcript_db: &mut Connection,
+    snapshot_id: &str,
+    only_dbs: Option<&[String]>,
+    mut before_apply: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<Value, String> {
     let id = snapshot_id.trim();
     if !is_valid_snapshot_id(id) {
@@ -913,6 +1145,9 @@ pub fn restore_snapshot(
     if manifest.id != id {
         return Err("快照清单 ID 与目录名不一致".to_string());
     }
+    if !matches!(manifest.scope.as_str(), "core" | "all") {
+        return Err("快照 scope 无效".to_string());
+    }
 
     let filter: Option<HashSet<&str>> = only_dbs.map(|list| list.iter().map(String::as_str).collect());
     let to_restore: Vec<&SnapshotFileEntry> = manifest
@@ -923,99 +1158,102 @@ pub fn restore_snapshot(
     if to_restore.is_empty() {
         return Err("快照中没有匹配可恢复的数据库".to_string());
     }
-
-    // Step 1: Verify SHA-256 and SQLite quick_check on every source file BEFORE touching live DBs.
-    for entry in &to_restore {
-        if !is_valid_snapshot_id(&entry.file_name) {
-            return Err(format!("快照文件名不合法: {}", entry.file_name));
-        }
-        let src_path = snap_dir.join(&entry.file_name);
-        if !src_path.is_file() {
-            return Err(format!("快照缺少文件: {}", entry.file_name));
-        }
-        let actual_sha = sha256_file(&src_path)?;
-        if !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
-            return Err(format!(
-                "快照校验失败（{} SHA-256 不匹配），已中止恢复",
-                entry.db_id
-            ));
-        }
-        let check_conn = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("打开快照文件 {} 失败: {e}", entry.file_name))?;
-        let qc: String = check_conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
-            .map_err(|e| format!("校验快照 {} 失败: {e}", entry.db_id))?;
-        if !qc.eq_ignore_ascii_case("ok") {
-            return Err(format!("快照 {} SQLite 完整性异常: {qc}", entry.db_id));
+    if let Some(filter) = &filter {
+        if filter.iter().any(|id| !to_restore.iter().any(|f| f.db_id.as_str() == *id)) {
+            return Err("部分指定数据库不在快照中".to_owned());
         }
     }
 
-    // Step 2: Always take an automatic pre-restore safety snapshot first.
-    let pre_snap = create_snapshot(
-        paths,
-        main_db,
-        handover_db,
-        transcript_db,
-        "pre-restore",
-        &format!("恢复 {id} 前自动兜底"),
-        &manifest.scope,
-        None,
-    )?;
-    let pre_snap_id = pre_snap["snapshot"]["id"].as_str().unwrap_or("").to_string();
-
-    // Step 3: Online restore via SQLite Backup API directly into live connections.
+    // Build the complete restore plan and validate *all* selected sources and
+    // destinations before touching any live database, including missing IDs.
     let managed = discover_managed_dbs(paths);
-    let mut restored_ids = Vec::with_capacity(to_restore.len());
-
-    let with_pre_snap = |msg: String| -> String {
-        if pre_snap_id.is_empty() {
-            msg
-        } else {
-            format!("{msg}（preRestoreSnapshotId: {pre_snap_id}，可用于回退）")
+    let mut seen_ids = HashSet::new();
+    let mut seen_files = HashSet::new();
+    let mut plan = Vec::with_capacity(to_restore.len());
+    for entry in to_restore {
+        if !seen_ids.insert(entry.db_id.clone()) || !seen_files.insert(entry.file_name.clone()) {
+            return Err(format!("快照包含重复数据库或文件: {}", entry.db_id));
         }
+        let source = open_verified_snapshot_file(&snap_dir, entry)?;
+        let destination = match managed.iter().find(|d| d.id == entry.db_id) {
+            Some(db) => match db.held_kind {
+                Some(kind) => RestoreDestination::Held(kind),
+                None => {
+                    let conn = Connection::open_with_flags(
+                        &db.abs_path, OpenFlags::SQLITE_OPEN_READ_WRITE,
+                    )
+                    .map_err(|e| format!("打开恢复目标 {} 失败: {e}", db.id))?;
+                    conn.busy_timeout(Duration::from_millis(5000)).map_err(|e| e.to_string())?;
+                    RestoreDestination::Existing(conn)
+                }
+            },
+            None => {
+                let path = resolve_recreate_target_path(paths, &entry.db_id)
+                    .ok_or_else(|| format!("不支持恢复未知数据库 ID: {}", entry.db_id))?;
+                ensure_missing_db(&path)?;
+                RestoreDestination::Missing(path)
+            }
+        };
+        plan.push(RestorePlanEntry {
+            id: entry.db_id.clone(),
+            source,
+            destination,
+            rollback: None,
+            progress: RestoreProgress::NotApplied,
+        });
+    }
+
+    // Retain the normal safety snapshot even when a rollback succeeds. Ensure
+    // it covers every selected existing database (including emotion targets).
+    let pre_scope = if manifest.scope == "all" || plan.iter().any(|p| p.id.starts_with("emotion:")) {
+        "all"
+    } else {
+        "core"
+    };
+    let pre_snap = create_snapshot(
+        paths, main_db, handover_db, transcript_db,
+        "pre-restore", &format!("恢复 {id} 前自动兜底"), pre_scope, None,
+    )?;
+    let pre_manifest: SnapshotManifest = serde_json::from_value(pre_snap["snapshot"].clone())
+        .map_err(|e| format!("读取恢复前快照清单失败: {e}"))?;
+    let pre_snap_id = pre_manifest.id;
+    let pre_dir = paths.snapshots_dir().join(&pre_snap_id);
+    let with_pre_snap = |msg: String| -> String {
+        format!("{msg}（preRestoreSnapshotId: {pre_snap_id}，可用于回退）")
     };
 
-    for entry in &to_restore {
-        let src_path = snap_dir.join(&entry.file_name);
-        let src_conn = Connection::open_with_flags(&src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| with_pre_snap(format!("打开快照 {} 失败: {e}", entry.file_name)))?;
+    // A rollback source must exist and pass checksum/integrity checks for
+    // every existing destination BEFORE the first live restore is attempted.
+    for item in &mut plan {
+        if matches!(&item.destination, RestoreDestination::Missing(_)) {
+            continue;
+        }
+        let entry = pre_manifest.files.iter().find(|f| f.db_id == item.id)
+            .ok_or_else(|| with_pre_snap(format!("恢复前快照缺少数据库: {}", item.id)))?;
+        item.rollback = Some(open_verified_snapshot_file(&pre_dir, entry).map_err(&with_pre_snap)?);
+    }
 
-        let target_db = managed.iter().find(|d| d.id == entry.db_id).cloned();
-        match target_db {
-            Some(db) => {
-                with_db_connection(&db, main_db, handover_db, transcript_db, |dst_conn| {
-                    let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)
-                        .map_err(|e| with_pre_snap(format!("初始化在线恢复 {} 失败: {e}", db.id)))?;
-                    backup
-                        .run_to_completion(256, Duration::from_millis(5), None)
-                        .map_err(|e| with_pre_snap(format!("执行在线恢复 {} 失败: {e}", db.id)))?;
-                    drop(backup);
-                    let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                    Ok(())
-                })?;
-                restored_ids.push(db.id);
-            }
-            None => {
-                // Target agent/emotion DB may have been deleted after snapshot; recreate safely if id valid.
-                let dst_path = resolve_recreate_target_path(paths, &entry.db_id)
-                    .ok_or_else(|| with_pre_snap(format!("不支持恢复未知数据库 ID: {}", entry.db_id)))?;
-                if let Some(parent) = dst_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| with_pre_snap(e.to_string()))?;
-                }
-                let mut dst_conn = Connection::open(&dst_path).map_err(|e| with_pre_snap(e.to_string()))?;
-                let _ = dst_conn.busy_timeout(Duration::from_millis(5000));
-                let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                    .map_err(|e| with_pre_snap(format!("初始化恢复 {} 失败: {e}", entry.db_id)))?;
-                backup
-                    .run_to_completion(256, Duration::from_millis(5), None)
-                    .map_err(|e| with_pre_snap(format!("执行恢复 {} 失败: {e}", entry.db_id)))?;
-                drop(backup);
-                let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                restored_ids.push(entry.db_id.clone());
-            }
+    for index in 0..plan.len() {
+        let result = before_apply(&plan[index].id).and_then(|()| {
+            restore_plan_entry(&mut plan[index], main_db, handover_db, transcript_db)
+        });
+        if let Err(err) = result {
+            let failed_id = plan[index].id.clone();
+            let rollback_errors = rollback_restore_plan(
+                &mut plan, main_db, handover_db, transcript_db,
+            );
+            let rollback_state = if rollback_errors.is_empty() {
+                "已自动回退本次已恢复的数据库".to_owned()
+            } else {
+                format!("自动回退未完全成功，请检查数据库并使用恢复前快照: {}", rollback_errors.join("; "))
+            };
+            let msg = with_pre_snap(format!("恢复数据库 {failed_id} 失败: {err}；{rollback_state}"));
+            eprintln!("[console-memory] {msg}");
+            return Err(msg);
         }
     }
 
+    let restored_ids: Vec<_> = plan.into_iter().map(|p| p.id).collect();
     Ok(json!({
         "ok": true,
         "snapshotId": id,
@@ -1529,6 +1767,125 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("SHA-256"), "expected sha mismatch, got {err}");
     }
+
+    #[test]
+    fn restore_prevalidates_late_unknown_target_without_mutation() {
+        let (_tmp, paths, mut main_db, mut handover_db, mut transcript_db) = setup_env();
+        main_db.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('source');").unwrap();
+        let created = create_snapshot(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            "manual", "prevalidate target", "core", None).unwrap();
+        let snap_id = created["snapshot"]["id"].as_str().unwrap().to_owned();
+        let manifest_path = paths.snapshots_dir().join(&snap_id).join("manifest.json");
+        let mut manifest: SnapshotManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.files.last_mut().unwrap().db_id = "unsupported-target".to_owned();
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        main_db.execute("UPDATE restore_test SET v='before'", []).unwrap();
+
+        let err = restore_snapshot(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            &snap_id, None).unwrap_err();
+        assert!(err.contains("unsupported-target"), "{err}");
+        let current: String = main_db.query_row("SELECT v FROM restore_test", [], |row| row.get(0)).unwrap();
+        assert_eq!(current, "before");
+        assert_eq!(list_snapshots(&paths).len(), 1, "prevalidation should fail before safety snapshot");
+    }
+
+    #[test]
+    fn restore_rolls_back_committed_db_and_recreated_file_after_later_error() {
+        let (_tmp, paths, mut main_db, mut handover_db, mut transcript_db) = setup_env();
+        main_db.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('source');").unwrap();
+        handover_db.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('handover-source');").unwrap();
+        {
+            let user = Connection::open(paths.user_db()).unwrap();
+            user.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('user-source');").unwrap();
+            fs::create_dir_all(paths.emotion_dir()).unwrap();
+            let emotion = Connection::open(paths.emotion_db("test")).unwrap();
+            emotion.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('emotion-source');").unwrap();
+        }
+        let created = create_snapshot(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            "manual", "rollback source", "all", None).unwrap();
+        let snap_id = created["snapshot"]["id"].as_str().unwrap().to_owned();
+        let source_dir = paths.snapshots_dir().join(&snap_id);
+        let source_manifest_hash = sha256_file(&source_dir.join("manifest.json")).unwrap();
+        let source_mem_hash = sha256_file(&source_dir.join("mem.db")).unwrap();
+        main_db.execute("UPDATE restore_test SET v='before'", []).unwrap();
+        handover_db.execute("UPDATE restore_test SET v='handover-before'", []).unwrap();
+        fs::remove_file(paths.user_db()).unwrap();
+        let emotion = Connection::open(paths.emotion_db("test")).unwrap();
+        emotion.execute("UPDATE restore_test SET v='emotion-before'", []).unwrap();
+        drop(emotion);
+
+        let mut attempted = Vec::new();
+        let mut recreated_seen = false;
+        let err = restore_snapshot_inner(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            &snap_id, None, |id| {
+                attempted.push(id.to_owned());
+                if id == "emotion:test" {
+                    recreated_seen = paths.user_db().is_file();
+                    Err("injected late failure".to_owned())
+                } else {
+                    Ok(())
+                }
+            }).unwrap_err();
+        assert!(attempted.iter().any(|id| id == "user"));
+        assert!(recreated_seen, "the test must exercise actual creation before failure");
+        assert!(err.contains("injected late failure"), "{err}");
+        assert!(err.contains("preRestoreSnapshotId"), "{err}");
+        assert!(err.contains("已自动回退"), "{err}");
+        assert_eq!(main_db.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+        assert_eq!(handover_db.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "handover-before");
+        assert!(!paths.user_db().exists(), "newly created database must be removed on rollback");
+        let emotion = Connection::open(paths.emotion_db("test")).unwrap();
+        assert_eq!(emotion.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "emotion-before");
+        assert_eq!(sha256_file(&source_dir.join("manifest.json")).unwrap(), source_manifest_hash);
+        assert_eq!(sha256_file(&source_dir.join("mem.db")).unwrap(), source_mem_hash);
+        let snaps = list_snapshots(&paths);
+        assert_eq!(snaps.len(), 2);
+        let pre = snaps.iter().find(|s| s.reason == "pre-restore").unwrap();
+        let pre_main = Connection::open_with_flags(
+            paths.snapshots_dir().join(&pre.id).join("mem.db"), OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap();
+        assert_eq!(pre_main.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+    }
+
+    #[test]
+    fn restore_rolls_back_earlier_database_on_sqlite_backup_failure() {
+        let (_tmp, paths, mut main_db, mut handover_db, mut transcript_db) = setup_env();
+        main_db.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('source');").unwrap();
+        handover_db.execute_batch("CREATE TABLE restore_test(v TEXT); INSERT INTO restore_test VALUES ('handover-source');").unwrap();
+        let created = create_snapshot(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            "manual", "sqlite failure source", "core", None).unwrap();
+        let snap_id = created["snapshot"]["id"].as_str().unwrap().to_owned();
+        let source_dir = paths.snapshots_dir().join(&snap_id);
+        // SQLite backup cannot change the page size of a destination in WAL
+        // mode. Make the second source otherwise valid, with a matching hash.
+        let current_page_size: i64 = handover_db.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        let source_page_size = if current_page_size == 8192 { 4096 } else { 8192 };
+        let second_path = source_dir.join("handover.db");
+        {
+            let source = Connection::open(&second_path).unwrap();
+            source.execute_batch(&format!("PRAGMA journal_mode=DELETE; PRAGMA page_size={source_page_size}; VACUUM;")).unwrap();
+            assert_eq!(source.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0)).unwrap(), source_page_size);
+        }
+        let manifest_path = source_dir.join("manifest.json");
+        let mut manifest: SnapshotManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let second = manifest.files.iter_mut().find(|f| f.db_id == "handover").unwrap();
+        second.sha256 = sha256_file(&second_path).unwrap();
+        second.bytes = fs::metadata(&second_path).unwrap().len();
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        main_db.execute("UPDATE restore_test SET v='before'", []).unwrap();
+        handover_db.execute("UPDATE restore_test SET v='handover-before'", []).unwrap();
+        let err = restore_snapshot(&paths, &mut main_db, &mut handover_db, &mut transcript_db,
+            &snap_id, None).unwrap_err();
+        assert!(err.contains("handover"), "{err}");
+        assert!(err.contains("已自动回退"), "{err}");
+        assert_eq!(main_db.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+        assert_eq!(handover_db.query_row("SELECT v FROM restore_test", [], |r| r.get::<_, String>(0)).unwrap(), "handover-before");
+        assert_eq!(list_snapshots(&paths).len(), 2);
+    }
+
 
     #[test]
     fn cleanup_dry_run_and_execute_prunes_tables_logs_and_residuals() {

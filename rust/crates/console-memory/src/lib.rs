@@ -4,8 +4,6 @@ pub mod backfill;
 pub mod buckets;
 pub mod budget;
 pub mod buffer;
-// 云同步（正本 lib/cloudsync.mjs）—— /cloudsync/*
-pub mod cloudsync;
 pub mod consolidate;
 pub mod db;
 pub mod db_admin;

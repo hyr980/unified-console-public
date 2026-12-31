@@ -262,7 +262,9 @@ async fn main() {
             state.config().enable_maint_toolkit,
             state.has_valid_maint_identity(),
         );
-        if let Err(e) = serve_remote_gateway(addr, state).await {
+        let serve_res = serve_remote_gateway(addr, state.clone()).await;
+        state.shutdown_external_modules().await;
+        if let Err(e) = serve_res {
             eprintln!("[remote-mcp] 服务异常退出：{e}");
             std::process::exit(1);
         }
@@ -295,7 +297,15 @@ async fn main() {
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
 
+    const MAX_STDIO_LINE_BYTES: usize = 16 * 1024 * 1024;
     while let Ok(Some(line)) = lines.next_line().await {
+        if line.len() > MAX_STDIO_LINE_BYTES {
+            let err = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "请求行超出大小上限（16MB）"}});
+            if stdout.write_all(format!("{err}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -308,13 +318,13 @@ async fn main() {
                     "id": null,
                     "error": { "code": -32700, "message": "不是合法 JSON" }
                 });
-                let _ = stdout.write_all(format!("{err}\n").as_bytes()).await;
+                if stdout.write_all(format!("{err}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() { break; }
                 let _ = stdout.flush().await;
                 continue;
             }
         };
         if let Some(resp) = server.handle_rpc(&msg).await {
-            let _ = stdout.write_all(format!("{resp}\n").as_bytes()).await;
+            if stdout.write_all(format!("{resp}\n").as_bytes()).await.is_err() || stdout.flush().await.is_err() { break; }
             let _ = stdout.flush().await;
         }
     }

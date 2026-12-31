@@ -258,11 +258,39 @@ pub fn effective_gemini_dir(data_root: &Path) -> PathBuf {
     legacy
 }
 
+fn is_reparse_point_or_symlink(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn copy_dir_all(src: &Path, dst: &Path) -> io::Result<()> {
+    if is_reparse_point_or_symlink(src)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("目录含符号链接/重解析点，拒绝跟随：{}", src.display()),
+        ));
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if is_reparse_point_or_symlink(&entry.path())? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("目录含符号链接/重解析点，拒绝跟随：{}", entry.path().display()),
+            ));
+        }
         let to = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_all(&entry.path(), &to)?;
@@ -316,6 +344,12 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<(String, u64)>) -> io::R
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let ty = entry.file_type()?;
+        if is_reparse_point_or_symlink(&entry.path())? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("目录含符号链接/重解析点，拒绝跟随：{}", entry.path().display()),
+            ));
+        }
         let p = entry.path();
         if ty.is_dir() {
             collect_files(base, &p, out)?;
