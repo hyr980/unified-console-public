@@ -93,7 +93,7 @@ Rust 办公室已内置 [Gmail 发信器](../../../rust/crates/console-office/sr
 
 ## 4. 唤醒触发规则（哪些消息会入队）
 
-- **Office v2（当前主力）**：当房间消息的 `mentions` 显式包含某个远程成员 ID 或 `all` 时，由 `V2Dispatcher` 写入持久化投递并触发远程唤醒：
+- **Office v2（当前主力）**：当房间消息的 `mentions` 显式包含某个远程成员 ID 或 `all` 且 `replyPolicy` 非 `silent` 时，由 `V2Dispatcher` 写入持久化投递并触发远程唤醒：
   - 若目标是 `gemini` 且桌面端「桥接唤醒」已开启，优先走本机 `gemini_bridge`（帧 ID `office:<roomId>:<msgId>`）；仅在桥接离线/不可用/明确丢弃时回落到邮件队列，提交结果不明绝不盲重发；
   - 邮件入队使用与旧账本完全隔离的编号（`wakeId = 2^52 + 内部 cursor`），并按 `(target, wakeId)` 去重；不带 `@` 的消息绝不触发唤醒。
 - **旧版账本兼容**（`classify_dot_wake_for`）：结构化 `to` 含目标 ID 或 `@all` 时入队；自动过滤回声（`source == target.id`）、系统类消息（`bili` / `memory` / `maintenance`）及无正整数 `seq` 的消息。
@@ -104,7 +104,7 @@ Rust 办公室已内置 [Gmail 发信器](../../../rust/crates/console-office/sr
 
 | 场景 | 主题 | 正文与回读方式 |
 | --- | --- | --- |
-| **Office v2 远程唤醒** | `[前缀] #<wakeId>`（`2^52 + cursor` 数字兼容旧过滤器） | 附消息 ULID（`msg_...`）及 v2 元数据 `roomId=<roomId>`、`fromSession=<发送会话>`、`replyPolicy=<none\|on_done\|needed>`；收件人凭 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确核验读取，不混用旧账本 `seq`。旧队列条目缺 `replyPolicy`/`fromSession` 时这两个字段省略不写，以实际回读消息为准，不凭空补 `needed`。 |
+| **Office v2 远程唤醒** | `[前缀] #<wakeId>`（`2^52 + cursor` 数字兼容旧过滤器） | 附消息 ULID（`msg_...`）及 v2 元数据 `roomId=<roomId>`、`fromSession=<发送会话>`、`replyPolicy=<none\|silent\|needed>`；收件人凭 `office_call(tool="read_message", args={msgId})` 或 `office_call(tool="read_wake", args={wakeId})` 精确核验读取，不混用旧账本 `seq`。旧队列条目缺 `replyPolicy`/`fromSession` 时这两个字段省略不写，以实际回读消息为准，不凭空补 `needed`。 |
 | **旧版账本兼容** | `[Dot Office Wake] #<seq>` / `[前缀] #<seq>` | `Dot office wake signal #<seq>. Read details from unified console office.`（自定义前缀用中性措辞），已归档时用 `office_call({tool:"archive_read",args:{seq}})` 读取。 |
 
 ## 6. 开关、热生效与验收入口

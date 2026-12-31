@@ -2049,6 +2049,8 @@ pub async fn dispatch_v2_office_call(
                 "OFFICE_WORKSPACE_NOT_FOUND",
                 "OFFICE_REPLY_TARGET_NOT_FOUND",
                 "OFFICE_REPLY_ROOM_MISMATCH",
+                "OFFICE_REPLY_POLICY_REQUIRED",
+                "OFFICE_MENTIONS_REQUIRED",
                 "OFFICE_LEGACY_PARAM_REJECTED",
                 "OFFICE_ARCHIVE_READ_ONLY",
                 "OFFICE_OP_DEPRECATED",
