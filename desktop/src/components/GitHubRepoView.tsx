@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Copy, GitCommitHorizontal, GitFork, Maximize2, Minimize2, Star, X } from 'lucide-react';
+import { Github, GitBranch, Upload, Search, PanelRight, Tag, Crosshair, ExternalLink, ChevronDown, ChevronRight, Copy, GitCommitHorizontal, GitFork, Maximize2, Minimize2, Star, X } from 'lucide-react';
 import {
+  fetchGitHubReleaseTags, openExternalUrl,
   fetchGitHubIssues,
   fetchGitHubPrs,
   fetchGitHubIssue,
@@ -23,6 +24,7 @@ import type {
 } from '../api/types';
 import { NODE_R, layoutRepoBlock, type CanvasBranch, type CanvasCommit } from './gitCanvasLayout';
 import { useExitClose, usePresence } from '../hooks/usePresence';
+import type { RepoNavItem } from './gitNavigationModel';
 
 function formatCommitDate(raw: string): string {
   if (!raw) return '';
@@ -43,6 +45,7 @@ function formatCommitDate(raw: string): string {
  *   · 远端历史被 limit 截断时如实标「合并状态未判定」，不当未合并。
  */
 export function GitHubRepoView({
+  local, syncBlocked, onOpenSync,
   owner,
   name,
   status,
@@ -50,6 +53,9 @@ export function GitHubRepoView({
   onForked,
   onNotify,
 }: {
+  local?: RepoNavItem;
+  syncBlocked: boolean;
+  onOpenSync: (path: string) => void;
   owner: string;
   name: string;
   status: GitHubStatus | null;
@@ -61,7 +67,32 @@ export function GitHubRepoView({
   const [graph, setGraph] = useState<GitHubRemoteGraph | null>(null);
   const [prs, setPrs] = useState<GitHubPr[]>([]);
   const [issues, setIssues] = useState<GitHubIssue[]>([]);
-  const [tab, setTab] = useState<'info' | 'prs' | 'issues'>('info');
+  const [tab, setTab] = useState<'info' | 'prs' | 'issues' | 'tags'>('info');
+  const [showInfo, setShowInfo] = useState<boolean | null>(null);
+  const repoRoot = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    if (!repoRoot.current) return;
+    const observer = new ResizeObserver(([entry]) => setCompact(entry.contentRect.width <= 810));
+    observer.observe(repoRoot.current);
+    return () => observer.disconnect();
+  }, []);
+  const infoVisible = showInfo ?? !compact;
+  const aside = usePresence(infoVisible, 180);
+  const [hoverSha, setHoverSha] = useState<string | null>(null);
+  const [tags, setTags] = useState<string[] | null>(null);
+  const [tagError, setTagError] = useState('');
+  useEffect(() => {
+    if (tab !== 'tags') return;
+    let active = true;
+    setTagError('');
+    void fetchGitHubReleaseTags(owner, name).then(result => {
+      if (!active) return;
+      if (result.ok) setTags(result.tags);
+      else setTagError(result.error);
+    }).catch(() => { if (active) setTagError('读取标签失败'); });
+    return () => { active = false; };
+  }, [tab, owner, name]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   /** 二次确认：null = 没在确认；star / fork = 等用户点头 */
@@ -203,6 +234,33 @@ export function GitHubRepoView({
     });
   }, [graph, owner, name, repo]);
 
+  const graphHeight = useMemo(() => {
+    let bottom = 0;
+    block?.pos.forEach(point => { bottom = Math.max(bottom, point.y); });
+    return bottom + 32;
+  }, [block]);
+  const graphPane = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState('');
+  const [zoom, setZoom] = useState(1);
+  const history = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return (graph?.commits ?? []).filter(c => !q ||
+      [c.subject, c.sha, c.author].some(value => value.toLowerCase().includes(q)))
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+  }, [graph, query]);
+  const tip = block?.branches.find(b => b.name === block.branch)?.head;
+  const preview = block?.commits.find(c => c.sha === (hoverSha ?? selectedSha ?? tip));
+  function locate(sha?: string) {
+    const pane = graphPane.current;
+    const point = sha && block?.pos.get(sha);
+    if (!pane || !point) return;
+    pane.scrollLeft = point.x * zoom - pane.clientWidth / 2;
+    pane.scrollTop = point.y * zoom - pane.clientHeight / 2;
+  }
+  useEffect(() => {
+    if (!loading && !diffExpanded) locate(selectedSha ?? tip);
+  }, [block, loading, selectedSha, tip, zoom, diffExpanded, tab, aside.present]);
+
   const edges = useMemo(() => {
     if (!block) return [];
     const out: { key: string; x1: number; y1: number; x2: number; y2: number }[] = [];
@@ -289,9 +347,20 @@ export function GitHubRepoView({
     }
   }, [owner, name, onNotify, onForked]);
 
+  const pushAction = local && (
+          <button type="button" className={local.ahead ? 'primary-btn' : 'ghost-btn'}
+            title={local.path + ' · ' + local.branch}
+            disabled={syncBlocked || !local.branch || local.hasConflict}
+            onClick={() => onOpenSync(local.path)}>
+            <Upload size={14} /> {local.ahead ? `推送 ${local.ahead} 笔` : '推送 / 同步'}
+          </button>
+        );
+
+
   return (
     <div
-      className="glass-island-strong modal-pop"
+      ref={repoRoot}
+      className="modal-pop git-repository"
       data-closing={closing || undefined}
       style={{
         position: 'absolute',
@@ -304,11 +373,14 @@ export function GitHubRepoView({
       }}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      {/* 顶栏 */}
-      <div className="git-modal-header" style={{ alignItems: 'center', padding: '10px 14px' }}>
-        <div style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
-          {owner}/{name}
-        </div>
+      {releaseOpen && canRelease && status?.login && (
+        <GitHubReleaseModal owner={owner} name={name} login={status.login} onClose={() => setReleaseOpen(false)} />
+      )}
+
+      <div className="glass-island repo-head enter-top">
+      <div className="repo-heading">
+        <Github size={18} aria-hidden />
+        <strong title={owner + '/' + name}><span>{owner} / </span>{name}</strong>
         {repo?.isPrivate && <span className="git-meta-pill">私有</span>}
         {repo?.isFork && <span className="git-meta-pill">Fork</span>}
         <div style={{ flex: 1 }} />
@@ -334,16 +406,13 @@ export function GitHubRepoView({
           <GitFork size={13} />
           Fork · {repo?.forkCount ?? 0}
         </button>
+        {pushAction}
         <button type="button" className="icon-btn" onClick={requestClose} aria-label="关闭">
           <X size={14} />
         </button>
       </div>
 
       {/* 二次确认条（写操作必须先确认） */}
-      {releaseOpen && canRelease && status?.login && (
-        <GitHubReleaseModal owner={owner} name={name} login={status.login} onClose={() => setReleaseOpen(false)} />
-      )}
-
       {confirming && (
         <div
           className="enter-swap"
@@ -381,37 +450,48 @@ export function GitHubRepoView({
 
       {err && <div style={{ padding: '8px 14px', fontSize: 12, color: 'var(--accent-red)' }}>{err}</div>}
 
-      <div style={{ flex: 1, display: 'flex', minHeight: 0 }}>
-        {/* 独立画布：远端提交图 + 底部可展开红绿 Diff 面板 */}
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
+      <div className="repo-switch">
+        <div className="segmented" role="group" aria-label="仓库视图">
+          {([['info', '概览'], ['prs', 'PR · ' + prs.length], ['issues', 'Issues · ' + issues.length], ['tags', '版本']] as const)
+            .map(([id, label]) => (
+              <button type="button" key={id} aria-pressed={tab === id}
+                className={`segmented-btn${tab === id ? ' active' : ''}`}
+                onClick={() => { if (id !== tab) { setTab(id); setDetail(null); } }}>
+                {label}
+              </button>
+            ))}
+        </div>
+        {tab === 'info' && <>
+          <label className="git-repo-nav-search">
+            <Search size={14} aria-hidden />
+            <input type="search" aria-label="搜索远端提交" placeholder="搜索提交、作者、SHA"
+              value={query} onChange={e => setQuery(e.target.value)} />
+          </label>
+          <button type="button" className="icon-btn" aria-pressed={infoVisible} aria-label="仓库信息"
+            title="仓库信息" onClick={() => setShowInfo(!infoVisible)}><PanelRight size={16} /></button>
+        </>}
+      </div>
+      </div>
+      <div className="repo-workspace enter-swap" key={tab}>
+        {tab === 'info' && <div className="repo-timeline glass-island enter-bottom">
           {(!diffExpanded || !diffPresence.present) && (
-          <div
-            style={{
-              flex: diffPresence.present ? '0 0 34%' : 1,
-              overflow: 'auto',
-              padding: 14,
-              minHeight: diffPresence.present ? 130 : 160,
-              maxHeight: diffPresence.present ? 220 : undefined,
-            }}
-          >
-            {loading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在拉取全量远端提交图…</div>}
+          <div className="repo-history" data-diff={diffPresence.present}>
+            {loading && <div className="repo-empty">加载中…</div>}
             {!loading && block && (
               <>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                    marginBottom: 8,
-                    fontSize: 11.5,
-                    color: 'var(--text-muted)',
-                  }}
-                >
-                  <span className="git-meta-pill" title="点击任意提交节点查看红绿差异对比">
-                    {block.commits.length} 笔提交 · {graph?.branches.length ?? 0} 条分支
-                  </span>
-                </div>
+                <div className="repo-track git-panel-card">
+                  <div className="repo-tools">
+                    <GitBranch size={14} />
+                    <strong>{block.branch}</strong>
+                    <span>{block.branches.length} 条分支</span>
+                    <button type="button" className="icon-btn" style={{ marginLeft: 'auto' }}
+                      aria-label="定位默认分支" title="定位默认分支" disabled={!tip} onClick={() => locate(tip)}><Crosshair size={14} /></button>
+                    <button type="button" className="icon-btn" aria-label="缩小提交图" disabled={zoom <= .25}
+                      onClick={() => setZoom(zoom - .25)}>−</button>
+                    <button type="button" className="ghost-btn mono" title="恢复原始比例" onClick={() => setZoom(1)}>{zoom * 100}%</button>
+                    <button type="button" className="icon-btn" aria-label="放大提交图" disabled={zoom >= 2}
+                      onClick={() => setZoom(zoom + .25)}>+</button>
+                  </div>
                 {/*
                   ⚠️ 2026-12-10 R2 复审：不能只看「总截断」就断定历史齐了 ——
                   分支模型自报的 incompleteBranches 才是「哪些分支真的判不出合并状态」。
@@ -426,7 +506,9 @@ export function GitHubRepoView({
                       : ''}
                   </div>
                 )}
-                <svg width={block.width} height={block.height + 24} role="img" aria-label={`${owner}/${name} 提交图`}>
+                <div ref={graphPane} className="git-remote-graph">
+                <svg width={block.width * zoom} height={graphHeight * zoom}
+                  viewBox={`0 0 ${block.width} ${graphHeight}`} role="img" aria-label={`${owner}/${name} 提交图`}>
                   {edges.map((e) => {
                     const sameRow = Math.abs(e.y1 - e.y2) < 1;
                     if (sameRow) {
@@ -486,11 +568,13 @@ export function GitHubRepoView({
                   {block.commits.map((c) => {
                     const p = block.pos.get(c.sha);
                     if (!p) return null;
-                    const isSelected = selectedSha === c.sha;
+                    const isSelected = (hoverSha ?? selectedSha ?? tip) === c.sha;
                     return (
                       <g
                         key={c.sha}
                         className="git-commit-node"
+                        onMouseEnter={() => setHoverSha(c.sha)}
+                        onMouseLeave={() => setHoverSha(null)}
                         style={{ cursor: 'pointer' }}
                         onClick={() => void openCommitDiff(c.sha)}
                       >
@@ -517,10 +601,32 @@ export function GitHubRepoView({
                     );
                   })}
                 </svg>
+                </div>
+                  {preview && <div className="repo-caption">
+                    <code>{preview.short}</code><span>{preview.subject}</span>
+                  </div>}
+                </div>
+                {!diffPresence.present && <>
+                  <div className="repo-count">提交记录 <span className="git-meta-pill">{history.length}</span></div>
+                  <div className="repo-rows" key={query}>
+                  {!history.length && <p className="repo-empty">{query ? '无匹配提交' : '暂无提交'}</p>}
+                  {history.map(c => (
+                    <button type="button" className="git-repo-nav-card git-remote-row" key={c.sha}
+                      title={c.subject} onClick={() => void openCommitDiff(c.sha)}>
+                      <GitCommitHorizontal size={17} aria-hidden />
+                      <span><strong>{c.subject}</strong>
+                        <small>{c.author} · {formatCommitDate(c.date)}</small>
+                      </span>
+                      {c.sha === tip && <b className="git-nav-chip" data-tone="blue">{block.branch}</b>}
+                      <code>{c.short}</code><ChevronRight size={14} aria-hidden />
+                    </button>
+                  ))}
+                  </div>
+                </>}
               </>
             )}
             {!loading && !block && !err && (
-              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>这个仓库没有可画的提交。</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>暂无提交</div>
             )}
           </div>
           )}
@@ -618,7 +724,7 @@ export function GitHubRepoView({
               </div>
 
               <div style={{ flex: 1, overflowY: 'auto', padding: '12px 14px 18px', display: 'flex', flexDirection: 'column', gap: 12 }}>
-                {commitLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>正在加载该笔提交的改动差异…</div>}
+                {commitLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>加载中…</div>}
                 {commitErr && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{commitErr}</div>}
                 {commitDetail && (
                   <>
@@ -714,49 +820,28 @@ export function GitHubRepoView({
               </div>
             </div>
           )}
-        </div>
-
-        {/* 侧栏 */}
-        <div
-          style={{
-            width: 340,
-            borderLeft: '1px solid var(--hairline)',
-            display: 'flex',
-            flexDirection: 'column',
-            minHeight: 0,
-          }}
-        >
-          <div className="segmented" style={{ margin: 10 }}>
-            <button
-              type="button"
-              className={`segmented-btn${tab === 'info' ? ' active' : ''}`}
-              onClick={() => setTab('info')}
-            >
-              信息
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${tab === 'prs' ? ' active' : ''}`}
-              onClick={() => setTab('prs')}
-            >
-              PR · {prs.length}
-            </button>
-            <button
-              type="button"
-              className={`segmented-btn${tab === 'issues' ? ' active' : ''}`}
-              onClick={() => setTab('issues')}
-            >
-              Issues · {issues.length}
-            </button>
-          </div>
-
-          <div key={tab} className="git-modal-body enter-swap" style={{ padding: '0 12px 12px', gap: 10 }}>
-            {tab === 'info' && repo && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12 }}>
-                <div className="git-panel-card" style={{ color: 'var(--text-primary)', lineHeight: 1.6 }}>
-                  {repo.description || '（没有简介）'}
+        </div>}
+        {tab === 'info' && aside.present && (
+          <aside className="repo-aside git-modal-body" data-closing={aside.closing || undefined} inert={!infoVisible}>
+            {local && <div className="glass-island git-remote-local office-slide-right" data-closing={aside.closing || undefined} title={local.path}>
+              <strong>本地 · {local.branch || '未识别分支'}</strong>
+              <span>{local.upstream || '未设置上游'}</span>
+              <div className="repo-count">
+                {local.statusError || (local.hasConflict ? '存在冲突' : syncBlocked ? '同步受限' :
+                  local.upstream && <>
+                    <span className="git-nav-chip" data-tone={local.ahead ? 'blue' : 'muted'}>待推送 {local.ahead}</span>
+                    <span className="git-nav-chip" data-tone={local.behind ? 'amber' : 'muted'}>待拉取 {local.behind}</span>
+                  </>)}
+              </div>
+            </div>}
+            {repo && <>
+              <section className="glass-island repo-about office-slide-right" data-closing={aside.closing || undefined}>
+                <div className="repo-tools"><strong>仓库信息</strong>
+                  <button type="button" className="icon-btn" aria-label="在 GitHub 打开" style={{marginLeft:'auto'}}
+                    onClick={() => void openExternalUrl(`https://github.com/${owner}/${name}`)}><ExternalLink size={14}/></button>
                 </div>
-                <div className="git-panel-card git-kv-list">
+                {repo.description && <p>{repo.description}</p>}
+                <div className="git-kv-list">
                   <span className="git-kv-label">默认分支</span>
                   <span className="git-kv-value mono">{repo.defaultBranchRef?.name ?? '—'}</span>
                   <span className="git-kv-label">语言</span>
@@ -766,7 +851,7 @@ export function GitHubRepoView({
                   <span className="git-kv-label">我的权限</span>
                   <span className="git-kv-value mono">{repo.viewerPermission ?? '—'}</span>
                   <span className="git-kv-label">最后推送</span>
-                  <span className="git-kv-value mono" style={{ fontSize: 11 }}>{repo.pushedAt ?? '—'}</span>
+                  <span className="git-kv-value mono" style={{ fontSize: 11 }}>{formatCommitDate(repo.pushedAt ?? '') || '—'}</span>
                   {repo.isFork && repo.parent?.nameWithOwner && (
                     <>
                       <span className="git-kv-label">Fork 自</span>
@@ -774,15 +859,28 @@ export function GitHubRepoView({
                     </>
                   )}
                 </div>
-                {canRelease && (
-                  <button type="button" className="primary-btn" onClick={() => setReleaseOpen(true)}>发布版本</button>
-                )}
-                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all', padding: '0 2px' }}>
-                  {repo.url}
-                </div>
-              </div>
-            )}
-
+              </section>
+              {canRelease && <button type="button" className="ghost-btn office-slide-right" data-closing={aside.closing || undefined} onClick={() => setReleaseOpen(true)}>
+                <Tag size={14} /> 发布版本
+              </button>}
+            </>}
+          </aside>
+        )}
+        {tab !== 'info' && <div className="git-modal-body repo-secondary glass-island enter-bottom">
+          {tab === 'tags' && <>
+            <div className="repo-tools"><strong>远端标签</strong>
+              <button type="button" className="ghost-btn" style={{marginLeft:'auto'}}
+                onClick={() => void openExternalUrl(`https://github.com/${owner}/${name}/releases`)}>Releases <ExternalLink size={13}/></button>
+              {canRelease && <button type="button" className="primary-btn" onClick={() => setReleaseOpen(true)}>发布版本</button>}
+            </div>
+            {tagError || (tags === null ? '加载中…' : !tags.length ? '暂无标签' : tags.map(tag => (
+              <button type="button" className="git-remote-card repo-tag" key={tag}
+                onClick={() => void openExternalUrl(`https://github.com/${owner}/${name}/tree/${encodeURIComponent(tag)}`)}>
+                <Tag size={14}/>{tag}<ExternalLink size={13} style={{marginLeft:'auto'}}/>
+              </button>
+            )))}
+            {tags?.length === 100 && <small>仅显示前 100 个标签</small>}
+          </>}
             {tab === 'prs' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {detail?.kind === 'pr' && (
@@ -790,10 +888,10 @@ export function GitHubRepoView({
                     <button type="button" className="ghost-btn" onClick={() => setDetail(null)} style={{ alignSelf: 'flex-start' }}>
                       返回列表
                     </button>
-                    {detailLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>读详情…</div>}
+                    {detailLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>加载中…</div>}
                     {detailError && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{detailError}</div>}
                     {prDetail && (
-                      <div style={{ padding: 10, borderRadius: 'var(--radius-sm)', background: 'var(--surface-subtle)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div className="git-panel-card repo-thread enter-swap">
                         <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                           #{prDetail.number} {prDetail.title}
                         </div>
@@ -816,7 +914,7 @@ export function GitHubRepoView({
                           </div>
                         )}
                         {prDetail.body && (
-                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', maxHeight: 220, overflowY: 'auto' }}>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                             {prDetail.body}
                           </div>
                         )}
@@ -831,8 +929,7 @@ export function GitHubRepoView({
                       <button
                         key={p.number}
                         type="button"
-                        className="ghost-btn"
-                        style={{ textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 3, padding: 8 }}
+                        className="git-remote-card"
                         onClick={() => void openDetail('pr', p.number)}
                       >
                         <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>
@@ -858,10 +955,10 @@ export function GitHubRepoView({
                     <button type="button" className="ghost-btn" onClick={() => setDetail(null)} style={{ alignSelf: 'flex-start' }}>
                       返回列表
                     </button>
-                    {detailLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>读详情…</div>}
+                    {detailLoading && <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>加载中…</div>}
                     {detailError && <div style={{ fontSize: 12, color: 'var(--accent-red)' }}>{detailError}</div>}
                     {issueDetail && (
-                      <div style={{ padding: 10, borderRadius: 'var(--radius-sm)', background: 'var(--surface-subtle)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div className="git-panel-card repo-thread enter-swap">
                         <div style={{ color: 'var(--text-primary)', fontWeight: 600 }}>
                           #{issueDetail.number} {issueDetail.title}
                         </div>
@@ -874,7 +971,7 @@ export function GitHubRepoView({
                           </div>
                         )}
                         {issueDetail.body && (
-                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', maxHeight: 260, overflowY: 'auto' }}>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
                             {issueDetail.body}
                           </div>
                         )}
@@ -889,8 +986,7 @@ export function GitHubRepoView({
                       <button
                         key={i.number}
                         type="button"
-                        className="ghost-btn"
-                        style={{ textAlign: 'left', display: 'flex', flexDirection: 'column', gap: 3, padding: 8 }}
+                        className="git-remote-card"
                         onClick={() => void openDetail('issue', i.number)}
                       >
                         <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>
@@ -906,8 +1002,7 @@ export function GitHubRepoView({
                 )}
               </div>
             )}
-          </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

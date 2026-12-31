@@ -6,6 +6,16 @@ import { applyThemeToDom, loadSavedTheme } from './styles/theme';
 import { App } from './App';
 import { TrayMenuSurface } from './components/TrayMenuSurface';
 
+// Text controls can match :focus-visible even after a pointer click.
+const setPointerFocus = () => document.documentElement.setAttribute('data-pointer-focus', '');
+const setKeyboardFocus = (event: KeyboardEvent) => {
+  if (event.key === 'Tab' || event.key.startsWith('Arrow') || ['Home', 'End', 'Escape', 'Enter', 'PageUp', 'PageDown'].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) {
+    document.documentElement.removeAttribute('data-pointer-focus');
+  }
+};
+window.addEventListener('pointerdown', setPointerFocus, true);
+window.addEventListener('keydown', setKeyboardFocus, true);
+
 applyThemeToDom(loadSavedTheme());
 
 // 托盘菜单是一个**独立的小窗口**（`?view=tray-menu`），只画菜单本体。

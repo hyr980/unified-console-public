@@ -7,6 +7,7 @@ import {
   createGitBranch,
   createGitTag,
   discardGitChanges,
+  fetchGitBranchStatus,
   fetchGitDiff,
   fetchGitDiffBetween,
   fetchGitFile,
@@ -145,18 +146,19 @@ export function GitModal({
       onClick={!docked && dismissable ? requestClose : undefined}
       style={{
         position: 'fixed',
-        inset: docked ? '68px 16px 16px auto' : 0,
+        inset: docked ? '108px 16px 76px auto' : 0,
         width: docked ? 'min(360px, 36vw)' : undefined,
         background: docked ? undefined : 'var(--backdrop-scrim)',
         backdropFilter: docked ? undefined : 'blur(4px)',
         zIndex: 'var(--z-modal)',
         display: 'grid',
+        gridTemplateRows: docked ? 'minmax(0, 1fr)' : undefined,
         placeItems: docked ? 'start stretch' : 'center',
         pointerEvents: docked ? 'none' : 'auto',
       }}
     >
       <div
-        className={`glass-island-strong ${docked ? 'docked-slide-in' : 'modal-pop'}`}
+        className={`${docked ? 'glass-island docked-slide-in' : 'glass-island-strong modal-pop'}`}
         data-closing={closing || undefined}
         ref={dialogRef}
         role="dialog"
@@ -323,6 +325,7 @@ export function CommitDetailDrawer({
   repo,
   sha,
   attribution,
+  localOnly,
   resolveActorName,
   onClose,
   compact = false,
@@ -334,6 +337,7 @@ export function CommitDetailDrawer({
   repo: string;
   sha: string;
   attribution?: GitAttributionBySha;
+  localOnly?: boolean;
   /** 名字解析（成员卡当前称呼 → 名字快照）；不传就一律用快照 */
   resolveActorName?: (agentId: string | null | undefined, snapshot: string) => string;
   onClose: () => void;
@@ -464,7 +468,7 @@ export function CommitDetailDrawer({
               <SectionLabel>推送者</SectionLabel>
               <Card>
                 <div style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                  {pushedBy ?? (known ? '还没推送' : '无记录')}
+                  {pushedBy || (localOnly ? '未推送' : '无记录')}
                   {pushed?.at && <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{formatFullTime(pushed.at)}</div>}
                 </div>
               </Card>
@@ -574,6 +578,62 @@ export function splitPatchByFile(patch: string): Array<{ path: string; body: str
  *   - 成功后勾过的长成实心节点，没勾的留在下一颗虚化节点里
  *   - 提交不自动推送，**不默认全勾**
  */
+export function InlinePush({ repo, branch, actor, remotes, disabledReason, onNotify, onDone }: {
+  repo: string; branch: string; actor: PanelActor; remotes: string[];
+  disabledReason?: string; onNotify: (text: string) => void; onDone: () => void;
+}) {
+  const [plan, setPlan] = useState<Awaited<ReturnType<typeof previewGitPush>>['result']>();
+  const [busy, setBusy] = useState(false);
+
+  async function run() {
+    if (busy || disabledReason) return;
+    setBusy(true);
+    try {
+      if (!plan) {
+        const r = await fetchGitBranchStatus(repo, branch);
+        const status = r.status;
+        if (!r.ok || !status || !status.current || status.branch !== branch)
+          return onNotify(r.error || '分支状态已变化，请刷新');
+        if (!status.firstPush && !status.ahead) return onNotify('没有待推送的提交');
+        const remote = status.upstream?.split('/')[0] || remotes[0];
+        if (!remote || !remotes.includes(remote)) return onNotify('未找到目标远端');
+        const preview = await previewGitPush(repo, actor.id, actor.name, remote, branch);
+        if (!preview.ok || !preview.result || preview.result.remote !== remote || preview.result.branch !== branch)
+          return onNotify(preview.error || '推送预览失败');
+        setPlan(preview.result);
+        return;
+      }
+      const { head, remote, targetBranch } = plan;
+      const result = await pushGit(repo, actor.id, actor.name, remote, branch, true,
+        { head, branch, remote, targetBranch });
+      setPlan(undefined);
+      if (!result.ok) return onNotify(result.error || '推送失败，请重新预览');
+      onNotify(`已推送至 ${remote}/${targetBranch}`);
+      onDone();
+    } catch {
+      setPlan(undefined);
+      onNotify('请求失败，请刷新仓库状态');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return plan ? (
+    <div className="git-panel-card enter-swap" style={{width:'100%', overflowWrap:'anywhere', fontSize:12}}>
+      <strong>{plan.firstPush ? '首次推送 · ' : ''}{branch} → {plan.remote}/{plan.targetBranch} · {plan.total} 笔</strong>
+      <div className="mono">{plan.shas.slice(0, 5).map(sha => sha.slice(0, 7)).join(' · ')}{plan.total > 5 && ' …'}</div>
+      {plan.uncommitted && <div>不含未提交改动</div>}
+      <div style={{display:'flex', gap:6, marginTop:8}}>
+        <button type="button" className="ghost-btn" disabled={busy} onClick={() => setPlan(undefined)}>取消</button>
+        <button type="button" className="primary-btn" disabled={busy || !!disabledReason} onClick={() => void run()}>
+          {busy ? '推送中…' : '确认推送'}
+        </button>
+      </div>
+    </div>
+  ) : <button type="button" className="primary-btn" disabled={busy || !!disabledReason}
+    title={disabledReason} onClick={() => void run()}>{busy ? '预览中…' : '推送'}</button>;
+}
+
 export function UncommittedDrawer({
   repo,
   repoName,
@@ -583,9 +643,7 @@ export function UncommittedDrawer({
   lockedByOtherRepo = null,
   onUnlockOther,
   onSwitchLockToThis,
-  pushEnabled,
-  pushDisabledReason,
-  onOpenSync,
+  renderPush,
   onClose,
   onCommitted,
   onNotify,
@@ -601,9 +659,7 @@ export function UncommittedDrawer({
   lockedByOtherRepo?: { path: string; name: string } | null;
   onUnlockOther?: () => void;
   onSwitchLockToThis?: () => void;
-  pushEnabled?: boolean;
-  pushDisabledReason?: string;
-  onOpenSync?: () => void;
+  renderPush: (branch: string, disabled: boolean, refresh: () => void) => React.ReactNode;
   onClose: () => void;
   onCommitted: () => void;
   onNotify: (msg: string) => void;
@@ -798,12 +854,12 @@ export function UncommittedDrawer({
     onNotify(
       stagedOnly
         ? `已按索引提交已暂存内容 ${res.result?.short ?? ''}（工作区后续修改已保留，未推送）`
-        : `已提交 ${res.result?.short ?? ''}（没推送）`,
+        : `已提交 ${res.result?.short ?? ''}（未推送）`,
     );
     setChecked(new Set());
     setMessage('');
     onCommitted();
-    onClose();
+    await reloadStatus();
   };
 
   const runDiscard = async () => {
@@ -1199,26 +1255,7 @@ export function UncommittedDrawer({
             >
               丢弃{checked.size > 0 ? ` (${checked.size})` : ''}
             </button>
-            {onOpenSync && (
-              <button
-                type="button"
-                className="ghost-btn"
-                disabled={writeBlockedByLock || busy || !pushEnabled}
-                title={
-                  writeBlockedByLock
-                    ? `当前已锁定其他仓库，不能同步 ${repoName ?? repo}`
-                    : pushEnabled
-                      ? '打开同步 / 推送面板'
-                      : (pushDisabledReason ?? '当前无法同步')
-                }
-                onClick={() => {
-                  onClose();
-                  onOpenSync();
-                }}
-              >
-                同步
-              </button>
-            )}
+            {renderPush(status.branch, writeBlockedByLock || busy || writeBlockedByOp, () => void reloadStatus())}
             <button
               type="button"
               className="primary-btn"
@@ -1396,7 +1433,7 @@ export function ConflictDrawer({
       return;
     }
     finishedRef.current = true;
-    onNotify(`合并完成${res.result?.short ? `（${res.result.short}）` : ''}，没推送`);
+    onNotify(`合并完成${res.result?.short ? `（${res.result.short}）` : ''}，未推送`);
     onResolved();
     onClose();
   };

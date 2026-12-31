@@ -46,7 +46,7 @@ import {
   CompareCommitsModal,
   RollbackModal,
   SyncDrawer,
-  UncommittedDrawer,
+  UncommittedDrawer, InlinePush,
   gitErrorText,
 } from '../components/GitPanels';
 
@@ -194,6 +194,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
   const [syncStatus, setSyncStatus] = useState<GitBranchStatus | null>(null);
   const [syncStatusError, setSyncStatusError] = useState<string | null>(null);
   /** 锁定的仓库（定案第 1 节「选择此仓库」）。null = 没锁。 */
+  const [lockSlot, setLockSlot] = useState<HTMLDivElement | null>(null);
   const [lockedRepo, setLockedRepo] = useState<string | null>(null);
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   /**
@@ -644,20 +645,38 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
     [lockedRepo, onNotify, repoNameOf],
   );
 
+  function renderPush(path: string, branch: string, disabled = false, refresh?: () => void) {
+    const remotes = remotesByRepo.get(path) ?? [];
+    const actor = actorOf(path);
+    const reason = disabled || conflict || (lockedRepo && lockedRepo !== path) ? '当前无法推送'
+      : !pushEnabled ? pushDisabledReason || '推送不可用'
+      : !branch || !remotes.length ? '缺少分支或远端' : undefined;
+    return <InlinePush key={JSON.stringify([path, branch, actor, remotes])} repo={path} branch={branch}
+      actor={actor} remotes={remotes} disabledReason={reason} onNotify={onNotify}
+      onDone={() => { refresh?.(); void loadAll(); }} />;
+  }
+
+  function openLocalSync(path: string) {
+    if (!guardWrite(path) || conflict) return;
+    setExternalRepo(null);
+    setDetail(null);
+    setUncommitted(null);
+    setRollback(null);
+    setWorktreeOpen(false);
+    rememberActiveRepo(path);
+    setSyncBranch(null);
+    setSync(path);
+  }
+
+  const linkedRepos = externalRepo ? navItems.filter(item => {
+    const target = githubTargetByRepo.get(item.path);
+    return !item.isRemote && target && target.owner.toLowerCase() === externalRepo.owner.toLowerCase()
+      && target.name.toLowerCase() === externalRepo.name.toLowerCase();
+  }) : [];
+  const linked = linkedRepos.length === 1 ? linkedRepos[0] : linkedRepos.find(item => item.path === lockedRepo);
+  const activeLocal = navItems.find(item => !item.isRemote && item.path === (lockedRepo ?? activeRepo));
+
   const anyDrawer = detail || uncommitted || sync || rollback || (worktreeOpen && lockedRepo);
-  const anyModalOpen = Boolean(
-    anyDrawer ||
-      conflict ||
-      mergeConfirm ||
-      branchCreate ||
-      tagCreate ||
-      compare ||
-      mergeTo ||
-      mergeIntoCommit ||
-      dropTarget ||
-      searchOpen ||
-      externalRepo,
-  );
   // 右侧停靠的简要详情（detail.compact === true）是非模态侧卡，不能冻结画布，
   // 否则用户无法 Shift+点第二个节点对比差异或继续在画布上点选/平移。
   const anyBlockingModalOpen = Boolean(
@@ -715,13 +734,13 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-          {live && (
+          {live && !navOpen && (
             <button
               type="button"
               className="ghost-btn"
-              aria-expanded={navOpen}
-              title={navOpen ? '收起仓库导航' : '展开仓库导航'}
-              onClick={() => setNavOpen((v) => !v)}
+              aria-expanded={false}
+              title="展开仓库导航"
+              onClick={() => setNavOpen(true)}
               style={{ padding: '4px 8px' }}
             >
               <PanelLeft size={14} strokeWidth={1.8} aria-hidden />
@@ -735,7 +754,13 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               Git 服务未连接
             </span>
           )}
-          {live && version && (
+          {live && !lockedRepo && activeLocal && activeLocal.ahead > 0 && !activeLocal.hasConflict && !conflict ? (
+            <button type="button" className="primary-btn"
+              title={`${activeLocal.name} · ${activeLocal.branch} → ${activeLocal.upstream}`}
+              onClick={() => openLocalSync(activeLocal.path)}>
+              <Upload size={14} aria-hidden /> 推送 {activeLocal.ahead} 笔
+            </button>
+          ) : live && version && (
             <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
               git {version}
             </span>
@@ -978,6 +1003,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             setUncommitted({ repo: path, action: 'commit' });
           }}
           onRetryRepo={(path) => void retryRepo(path)}
+          renderPush={renderPush}
         />
       )}
 
@@ -1000,7 +1026,8 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
             hasDockedDetail={detail?.compact === true}
             navLeftInset={0}
             cameraCommand={cameraCommand}
-            suppressQuickBar={anyModalOpen}
+            lockSlot={lockSlot}
+            suppressQuickBar={anyBlockingModalOpen}
             activeRepo={activeRepo}
             onActiveRepoChange={rememberActiveRepo}
             onCreateBranchFromCommit={(repo, sha) => {
@@ -1070,12 +1097,16 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               })();
             }}
             lockedRepo={lockedRepo}
-            onLockRepo={setLockedRepo}
+            onLockRepo={(path) => {
+              setLockedRepo(path);
+              if (path) setNavOpen(prev => narrowWindow ? false : prev);
+            }}
             // 推送在节点右键（#4720）：画布只报「点了推」，确认与执行都在同步面板里
             // ⚠️ 必须把用户右键选的那条分支带出去：原来只带 repo，
             //    同步面板就退回「当前分支」，推的和选的对不上（R3 复审第 1 项）
             onPushBranch={(repo, branch) => {
               if (!guardWrite(repo)) return;
+              setDetail(null);
               setSyncBranch(branch);
               setSync(repo);
             }}
@@ -1202,31 +1233,18 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
         )}
       </div>
 
-      {/*
-        锁定仓库后的侧栏常驻条（定案第 1 节「侧栏常驻当前仓库和『退出选择』」）。
-        锁定后只对这个仓库开放具体 Git 操作，其他仓库变灰且不可操作。
-      */}
-      {lockedRepo && (
-        <div
-          className="glass-island-strong enter-bottom"
-          style={{
-            position: 'absolute',
-            left: 16,
-            bottom: 16,
-            padding: '8px 12px',
-            borderRadius: 'var(--radius-control)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            fontSize: 12.5,
-            zIndex: 'var(--z-page-float)',
-          }}
-        >
-          <span style={{ color: 'var(--text-muted)' }}>已锁定可写</span>
-          <span className="mono" style={{ color: 'var(--text-primary)' }}>
+      {lockedRepo && !(narrowWindow && navOpen) && (
+        <div className="git-lock-area" style={{
+          left: navDockOffset,
+          right: detail?.compact ? 'calc(min(360px, 36vw) + 16px)' : 0,
+        }}>
+        <div className="glass-island-strong enter-top git-lock-bar">
+          <span className="git-nav-chip" data-tone="blue">已锁定</span>
+          <span className="mono" title={lockedRepo}>
             {repos.find((r) => r.path === lockedRepo)?.name ?? lockedRepo}
             {repoData.get(lockedRepo)?.status?.branch ? ` · ${repoData.get(lockedRepo)?.status?.branch}` : ''}
           </span>
+          <div ref={setLockSlot} className="git-lock-actions" />
           {!conflict && (
             <button type="button" className="ghost-btn" onClick={() => {
               setDetail(null);
@@ -1235,7 +1253,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
               setSync(lockedRepo);
             }}>
               <Upload size={14} strokeWidth={1.8} aria-hidden />
-              同步
+              推送 / 同步
             </button>
           )}
           <button type="button" className="ghost-btn" aria-pressed={worktreeOpen} onClick={() => {
@@ -1252,6 +1270,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
           <button type="button" className="ghost-btn" style={{ fontSize: 11.5, padding: '3px 10px' }} onClick={() => { setWorktreeOpen(false); setLockedRepo(null); }}>
             退出选择
           </button>
+        </div>
         </div>
       )}
 
@@ -1270,6 +1289,7 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
                 tags={repoData.get(detail.repo)?.graph?.commits.find((commit) => commit.sha === detail.sha)?.tags}
                 onExpand={() => setDetail((current) => current && { ...current, compact: false })}
                 attribution={attributionFor(detail.repo, detail.sha)}
+                localOnly={repoData.get(detail.repo)?.graph?.commits.find(c => c.sha === detail.sha)?.state === 'local'}
                 resolveActorName={resolveActorName}
                 onClose={() => {
                   setDetail(null);
@@ -1296,15 +1316,12 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
                   setWorktreeOpen(false);
                   setLockedRepo(uncommitted.repo);
                 }}
-                pushEnabled={pushEnabled}
-                pushDisabledReason={pushDisabledReason}
-                onOpenSync={() => {
-                  if (!guardWrite(uncommitted.repo)) return;
-                  setSyncBranch(null);
-                  setSync(uncommitted.repo);
-                }}
+                renderPush={(branch, disabled, refresh) => renderPush(uncommitted.repo, branch, disabled, refresh)}
                 onClose={() => setUncommitted(null)}
-                onCommitted={() => void loadAll()}
+                onCommitted={() => {
+                  rememberActiveRepo(uncommitted.repo);
+                  void loadAll();
+                }}
                 onNotify={onNotify}
               />
             )}
@@ -1551,6 +1568,9 @@ export function GitPage({ navCollapsed, onNotify, bossName, members, ghStatus: e
           key={`${remoteKey}:${externalRepo.owner}/${externalRepo.name}`}
           owner={externalRepo.owner}
           name={externalRepo.name}
+          local={linked}
+          syncBlocked={Boolean(conflict || (lockedRepo && lockedRepo !== linked?.path))}
+          onOpenSync={openLocalSync}
           status={ghStatus}
           onClose={() => setExternalRepo(null)}
           onForked={() => {

@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { useLayoutEffect, useRef } from 'react';
 import { Eye, GitBranch, GitMerge, Lock, RotateCcw, Upload, X } from 'lucide-react';
 import type { CanvasRepoBlock } from './gitCanvasLayout';
@@ -5,9 +6,11 @@ import type { CanvasRepoBlock } from './gitCanvasLayout';
 interface GitNodeQuickBarProps {
   block: CanvasRepoBlock;
   sha: string;
+  docked: boolean;
   screenX: number;
   screenY: number;
   locked: boolean;
+  lockSlot?: HTMLDivElement | null;
   pushEnabled: boolean;
   pushDisabledReason?: string;
   onClose?: () => void;
@@ -29,9 +32,11 @@ interface GitNodeQuickBarProps {
 export function GitNodeQuickBar({
   block,
   sha,
+  docked,
   screenX,
   screenY,
   locked,
+  lockSlot,
   pushEnabled,
   pushDisabledReason,
   onClose,
@@ -57,70 +62,60 @@ export function GitNodeQuickBar({
     const bar = barRef.current;
     const parent = bar?.offsetParent as HTMLElement | null;
     if (!bar || !parent) return;
-    const parentRect = parent.getBoundingClientRect();
-    const barW = bar.offsetWidth || 240;
-    const barH = bar.offsetHeight || 28;
-    const pad = 12;
+    const update = () => {
+      const parentRect = parent.getBoundingClientRect();
+      const side = docked ? document.querySelector<HTMLElement>('[data-git-docked="true"]') : null;
+      const available = side ? Math.max(0, side.getBoundingClientRect().left - parentRect.left) : parentRect.width;
+      bar.style.maxWidth = Math.max(0, available - 24) + 'px';
+      const barW = bar.offsetWidth || 240;
+      const barH = bar.offsetHeight || 28;
+      const pad = 12;
 
-    let top = initialTop;
-    let centerX = Math.max(pad + barW / 2, Math.min(parentRect.width - pad - barW / 2, screenX));
+      const minTop = locked ? 124 : 56;
+      let top = initialTop < minTop || screenY - initialTop < barH + 36 ? screenY + 58 : initialTop;
+      let centerX = Math.max(pad + barW / 2, Math.min(available - pad - barW / 2, screenX));
 
-    const sticky = parent.querySelector<HTMLElement>(`[data-git-sticky-repo="${CSS.escape(block.name)}"]`);
-    if (sticky) {
-      const sr = sticky.getBoundingClientRect();
-      const stickyLeft = sr.left - parentRect.left;
-      const stickyRight = sr.right - parentRect.left;
-      const stickyTop = sr.top - parentRect.top;
-      const stickyBottom = sr.bottom - parentRect.top;
-      const verticalOverlap = top < stickyBottom + 6 && top + barH > stickyTop - 6;
-      const barLeft = centerX - barW / 2;
-      const barRight = centerX + barW / 2;
-      if (verticalOverlap && barLeft < stickyRight + 10 && barRight > stickyLeft - 6) {
-        const shiftedCenter = stickyRight + 10 + barW / 2;
-        if (shiftedCenter + barW / 2 <= parentRect.width - pad) {
-          centerX = shiftedCenter;
-        } else {
-          // 右侧空间不够放下时，自动翻到轨道下方安全区（避开提交摘要）
-          top = Math.min(parentRect.height - 84, screenY + 48);
+      const sticky = parent.querySelector<HTMLElement>(`[data-git-sticky-repo="${CSS.escape(block.name)}"]`);
+      if (sticky) {
+        const sr = sticky.getBoundingClientRect();
+        const stickyLeft = sr.left - parentRect.left;
+        const stickyRight = sr.right - parentRect.left;
+        const stickyTop = sr.top - parentRect.top;
+        const stickyBottom = sr.bottom - parentRect.top;
+        const verticalOverlap = top < stickyBottom + 6 && top + barH > stickyTop - 6;
+        const barLeft = centerX - barW / 2;
+        const barRight = centerX + barW / 2;
+        if (verticalOverlap && barLeft < stickyRight + 10 && barRight > stickyLeft - 6) {
+          const shiftedCenter = stickyRight + 10 + barW / 2;
+          if (shiftedCenter + barW / 2 <= available - pad) {
+            centerX = shiftedCenter;
+          } else {
+            // 右侧空间不够放下时，自动翻到轨道下方安全区（避开提交摘要）
+            top = Math.min(parentRect.height - 84, screenY + 48);
+          }
         }
       }
-    }
 
-    bar.style.left = `${centerX}px`;
-    bar.style.top = `${top}px`;
-  }, [block.name, initialTop, screenX, screenY, locked]);
+      bar.style.left = `${centerX}px`;
+      bar.style.top = Math.max(minTop, Math.min(top, parentRect.height - barH - 60)) + "px";
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(parent);
+    observer.observe(bar);
+    return () => observer.disconnect();
+  }, [docked, block.name, initialTop, screenX, screenY, locked]);
 
-  return (
-    <div
-      ref={barRef}
-      data-git-quick-bar
-      className="glass-island git-node-quick-bar fade-in"
-      style={{
-        left: Math.max(120, screenX),
-        top: initialTop,
-      }}
-      onMouseDown={(e) => e.stopPropagation()}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <span className="git-quick-bar-target mono" title={`已选中 ${sha.slice(0, 7)}（${locked ? '已锁定可写' : '只读选中'}）`}>
-        {targetLabel}
-      </span>
-
-      <button type="button" className="ghost-btn git-quick-btn" onClick={onOpenDetail} title="查看完整改动差异">
+  const detailButton = (
+    <button type="button" className="ghost-btn git-quick-btn" onClick={onOpenDetail} title="查看完整改动差异">
         <Eye size={12} aria-hidden /> 详情
       </button>
-
-      {!locked ? (
-        <button
-          type="button"
-          className="ghost-btn git-quick-btn git-quick-btn-accent"
-          onClick={onLock}
-          title={`锁定「${block.name}」以开启提交、建分支、合并、推送等写操作`}
-        >
-          <Lock size={12} aria-hidden /> 锁定操作
-        </button>
-      ) : (
-        <>
+  );
+  if (locked) {
+    return lockSlot ? createPortal(
+      <>
+        <span className="git-nav-chip mono" title={sha}>{sha.slice(0, 7)}</span>
+        {detailButton}
           {onCreateBranch && (
             <button
               type="button"
@@ -143,7 +138,7 @@ export function GitNodeQuickBar({
             </button>
           )}
 
-          {primaryBranch && onPushBranch && (
+          {primaryBranch && primaryBranch !== block.branch && onPushBranch && (
             <button
               type="button"
               className="ghost-btn git-quick-btn"
@@ -151,7 +146,7 @@ export function GitNodeQuickBar({
               title={pushEnabled ? `同步 / 推送 ${block.name} · ${primaryBranch}` : pushDisabledReason}
               onClick={() => onPushBranch(primaryBranch)}
             >
-              <Upload size={12} aria-hidden /> 同步
+              <Upload size={12} aria-hidden /> 推送 {primaryBranch}
             </button>
           )}
 
@@ -176,9 +171,36 @@ export function GitNodeQuickBar({
               <RotateCcw size={12} aria-hidden /> 回退
             </button>
           )}
-        </>
-      )}
+      </>,
+      lockSlot,
+    ) : null;
+  }
 
+  return (
+    <div
+      ref={barRef}
+      data-git-quick-bar
+      className="glass-island git-node-quick-bar fade-in"
+      style={{
+        left: Math.max(120, screenX),
+        top: initialTop,
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <span className="git-quick-bar-target mono" title={`已选中 ${sha.slice(0, 7)}（${locked ? '已锁定可写' : '只读选中'}）`}>
+        {targetLabel}
+      </span>
+
+      {detailButton}
+        <button
+          type="button"
+          className="ghost-btn git-quick-btn git-quick-btn-accent"
+          onClick={onLock}
+          title={`锁定「${block.name}」以开启提交、建分支、合并、推送等写操作`}
+        >
+          <Lock size={12} aria-hidden /> 锁定操作
+        </button>
       {onClose && (
         <button
           type="button"

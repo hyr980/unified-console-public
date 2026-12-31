@@ -29,6 +29,7 @@ interface GitRepoNavProps {
   onLocateRepo: (path: string) => void;
   onLocateCommit: (repoPath: string, sha: string) => void;
   onOpenUncommitted: (path: string) => void;
+  renderPush: (path: string, branch: string) => React.ReactNode;
   onRetryRepo: (path: string) => void;
 }
 
@@ -61,6 +62,7 @@ export function GitRepoNav({
   onLocateRepo,
   onLocateCommit,
   onOpenUncommitted,
+  renderPush,
   onRetryRepo,
 }: GitRepoNavProps) {
   const [focusedHitIdx, setFocusedHitIdx] = useState(0);
@@ -299,6 +301,15 @@ export function GitRepoNav({
                         </div>
                       )}
 
+                      {!errText && item.branch && !item.hasConflict && (item.ahead > 0 ||
+                        (!item.upstream && Number.isFinite(item.latestCommitAt))) && (
+                        <div className="git-repo-nav-foot" style={{flexWrap:"wrap"}}>
+                          <span className="git-nav-chip" data-tone="blue">
+                            {item.upstream ? `${item.ahead} 笔待推送` : '未设置上游'}
+                          </span>
+                          {renderPush(item.path, item.branch)}
+                        </div>
+                      )}
                       {!errText && item.dirtyCount > 0 && (
                         <div className="git-repo-nav-foot">
                           <span

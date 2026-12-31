@@ -202,6 +202,7 @@ interface GitCanvasProps {
   } | null;
   /** 弹窗/抽屉打开时抑制节点就近操作条，避免遮挡模态层 */
   suppressQuickBar?: boolean;
+  lockSlot?: HTMLDivElement | null;
   /** 从选中节点快捷建分支 */
   onCreateBranchFromCommit?: (repo: string, sha: string) => void;
   /** 用户定位/点选某个仓库时通知外层记录“上次查看” */
@@ -281,6 +282,7 @@ export function GitCanvas({
   navLeftInset = 0,
   cameraCommand = null,
   suppressQuickBar = false,
+  lockSlot,
   onCreateBranchFromCommit,
   activeRepo,
   onActiveRepoChange,
@@ -514,9 +516,29 @@ export function GitCanvas({
   useLayoutEffect(() => {
     if (overview) setOverviewOrigin(null);
   }, [overview]);
-  const overviewZoomUntil = useRef(0);
+  const returnView = useRef(view);
+  const lastZoomWheel = useRef(-Infinity);
+  const lastListUp = useRef(-Infinity);
+  const leaveGuard = useRef(0);
+  useEffect(() => {
+    if (!overview || suppressQuickBar || legendOpen || blankMenu || branchMenu) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented ||
+          (event.target instanceof Element && event.target.closest('input, textarea, [contenteditable], [role="dialog"], [role="menu"]'))) return;
+      event.preventDefault();
+      userMovedCameraRef.current = true;
+      moveCamera(returnView.current);
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [overview, suppressQuickBar, legendOpen, blankMenu, branchMenu, moveCamera]);
+  function returnToGraph() {
+    userMovedCameraRef.current = true;
+    moveCamera(returnView.current);
+  }
   useEffect(() => {
     if (!overview) return;
+    lastListUp.current = -Infinity;
     setHover(null);
     setBranchMenu(null);
     setWorkingMenu(null);
@@ -525,11 +547,7 @@ export function GitCanvas({
   }, [overview]);
 
   function zoomFromCenter(factor: number) {
-    if (overview && factor > 1) {
-      const target = blocks.find(b => b.path === activeRepo) ?? blocks[0];
-      locateCurrentCommit(target.path, 1, true);
-      return;
-    }
+    returnView.current = viewRef.current;
     userMovedCameraRef.current = true;
     const viewport = viewportOf();
     moveCamera(zoomAt(viewRef.current, factor, (viewport.left ?? 0) + viewport.width / 2,
@@ -613,6 +631,7 @@ export function GitCanvas({
     userMovedCameraRef.current = true;
     setFocusRepo(null);
     const vp = viewportOf();
+    if (viewRef.current.zoom >= 0.45) returnView.current = viewRef.current;
     moveCamera(zoomAt(viewRef.current, 0.4 / viewRef.current.zoom,
       (vp.left ?? 0) + vp.width / 2, (vp.top ?? 0) + vp.height / 2));
   }, [moveCamera, viewportOf]);
@@ -862,6 +881,7 @@ export function GitCanvas({
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (resolveCanvasLod(viewRef.current.zoom) === 'overview') return;
       if (dragRef.current || repoDragRef.current || panRef.current) {
         cancelGesture();
         return;
@@ -887,27 +907,41 @@ export function GitCanvas({
     if (!canvas) return;
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented) return;
-      if (event.deltaY < 0 && performance.now() < overviewZoomUntil.current) {
-        event.preventDefault();
-        return;
-      }
-      if (overview && event.target instanceof Element) {
-        const grid = event.target.closest('.git-overview');
-        const card = event.target.closest<HTMLElement>('[data-overview-path]');
-        if (grid || event.target === canvas) {
-          // Keep downward browsing and upward scrolling in the gaps of a long list.
-          if (event.deltaY >= 0 || (!card && grid && grid.scrollTop > 0)) return;
-          const repo = card?.dataset.overviewPath ?? blocksRef.current.find(b => b.path === activeRepo)?.path
-            ?? blocksRef.current[0]?.path;
-          if (!repo) return;
-          setOverviewOrigin(card);
-          event.preventDefault();
-          userMovedCameraRef.current = true;
-          // Ignore the remainder of this wheel gesture while the graph replaces the cards.
-          overviewZoomUntil.current = performance.now() + 320;
-          locateCurrentCommit(repo, 1, true);
+      const now = performance.now();
+      if (overview) {
+        const panel = overviewPanel.current;
+        const target = event.target instanceof Element ? event.target : null;
+        if (!panel || !target || target.closest('.git-legend-panel, [role="menu"], .git-viewport-tools')) return;
+        if (event.ctrlKey) event.preventDefault();
+        if (!event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
+        const up = event.deltaY < 0;
+        if (event.ctrlKey && !up) return;
+        const atTop = panel.scrollTop <= 0;
+        const continuing = now - lastListUp.current < 140;
+        lastListUp.current = up ? now : -Infinity;
+        if (!up || (!event.ctrlKey && !atTop)) {
+          // The native list scrolls on cards and gaps alike. Forward margin gestures too.
+          if (!panel.contains(target)) {
+            event.preventDefault();
+            panel.scrollTop += event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? panel.clientHeight : 1);
+          }
           return;
         }
+        event.preventDefault();
+        // A trackpad fling reaching the top must finish before a new upward gesture exits.
+        if (now < leaveGuard.current || (!event.ctrlKey && continuing && event.deltaMode === 0 && Math.abs(event.deltaY) < 80)) return;
+        leaveGuard.current = now + 320;
+        lastZoomWheel.current = -Infinity;
+        const card = target.closest<HTMLElement>('[data-overview-path]');
+        setOverviewOrigin(card);
+        userMovedCameraRef.current = true;
+        if (card?.dataset.overviewPath) locateCurrentCommit(card.dataset.overviewPath, 1, true);
+        else moveCamera(returnView.current);
+        return;
+      }
+      if (overviewPresence.present || now < leaveGuard.current) {
+        event.preventDefault();
+        return;
       }
       if (event.defaultPrevented || (event.target instanceof Element &&
         event.target.closest('.git-overview, button, input, [role="menu"], [role="dialog"], .git-legend-panel'))) return;
@@ -918,6 +952,8 @@ export function GitCanvas({
       const rect = canvas.getBoundingClientRect();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1;
       const delta = Math.max(-160, Math.min(160, event.deltaY * unit));
+      if (now - lastZoomWheel.current > 240 || delta < 0) returnView.current = viewRef.current;
+      lastZoomWheel.current = now;
       const factor = Math.exp(-delta * 0.0015);
       const x = event.clientX - rect.left;
       const y = event.clientY - rect.top;
@@ -925,7 +961,7 @@ export function GitCanvas({
     };
     canvas.addEventListener('wheel', onWheel, { passive: false });
     return () => canvas.removeEventListener('wheel', onWheel);
-  }, [overview, activeRepo, locateCurrentCommit]);
+  }, [overview, overviewPresence.present, locateCurrentCommit, moveCamera]);
 
   // Record the drag origin; the preview appears after the pointer moves far enough.
   const startNodeDrag = (e: React.MouseEvent, repo: string, sha: string) => {
@@ -991,7 +1027,7 @@ export function GitCanvas({
   return (
     <div
       ref={wrapRef}
-      onMouseDown={handleMouseDown}
+      onMouseDown={overview ? undefined : handleMouseDown}
       onContextMenu={openBlankMenu}
       onMouseDownCapture={() => { suppressNodeClick.current = false; }}
       onClickCapture={(event) => {
@@ -1121,7 +1157,7 @@ export function GitCanvas({
       )}
 
       {/* 选中节点后就近浮动常用操作条 */}
-      {!overview && selectedCommit && !suppressQuickBar && !ghost && !branchMenu && !workingMenu && !blankMenu && (() => {
+      {!overview && selectedCommit && (!lockedRepo || selectedCommit.repo === lockedRepo) && !suppressQuickBar && !ghost && !branchMenu && !workingMenu && !blankMenu && (() => {
         const block = blocks.find((b) => b.path === selectedCommit.repo);
         if (!block || parseRemotePath(block.path)) return null;
         const pos = homeOf(block.path, selectedCommit.sha);
@@ -1130,8 +1166,10 @@ export function GitCanvas({
         const sy = pos.y * view.zoom + view.y;
         return (
           <GitNodeQuickBar
+            lockSlot={lockSlot}
             block={block}
             sha={selectedCommit.sha}
+            docked={hasDockedDetail}
             screenX={sx}
             screenY={sy}
             locked={lockedRepo === block.path}
@@ -1379,15 +1417,19 @@ export function GitCanvas({
         </section>
       )}
       {blocks.length > 0 && (
-        <div className="git-viewport-tools fade-in" data-docked={hasDockedDetail}
+        <div className="git-viewport-tools fade-in"
           onMouseDown={(event) => event.stopPropagation()}>
+          {overview ? (
+            <button type="button" className="ghost-btn" title="Esc" onClick={returnToGraph}>返回画布</button>
+          ) : <>
           <button type="button" className="ghost-btn" title="缩小" aria-label="缩小画布"
-            disabled={overview || view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
+            disabled={view.zoom <= ZOOM_MIN} onClick={() => zoomFromCenter(1 / 1.25)}>−</button>
           <button type="button" className="ghost-btn" title="缩放至 100%" aria-label={`缩放 ${Math.round(view.zoom * 100)}%，点此回到 100%`}
-            onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{overview ? '概览' : Math.round(view.zoom * 100) + '%'}</button>
+            onClick={() => zoomFromCenter(1 / viewRef.current.zoom)}>{Math.round(view.zoom * 100)}%</button>
           <button type="button" className="ghost-btn" title="放大" aria-label="放大画布"
             disabled={view.zoom >= ZOOM_MAX} onClick={() => zoomFromCenter(1.25)}>+</button>
-          <button type="button" className="ghost-btn" disabled={overview} onClick={() => fitAllRepos()}>全部仓库</button>
+          <button type="button" className="ghost-btn" onClick={() => fitAllRepos()}>全部仓库</button>
+          </>}
           <button type="button" className="ghost-btn" aria-haspopup={blocks.length > 1 && !lockedRepo && !focusRepo ? 'menu' : undefined}
             onClick={(event) => {
               const repo = lockedRepo ?? focusRepo ?? (blocks.length === 1 ? blocks[0].path : null);

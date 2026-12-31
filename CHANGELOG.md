@@ -2,6 +2,12 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## 未发布
+
+- **Git** 在本地仓库列表和提交面板直接预览、确认推送。重排 GitHub 仓库详情，合并锁定操作条，优化卡片概览的滚动和缩放。
+- **办公室** 在 @ 列表显示成员头像，调整发送者信息对齐与输入框提示位置。
+- **桌面端** 区分鼠标点击与键盘焦点提示，统一 Git 卡片样式与动效。
+
 ## 0.6.1 · 2026-12-31
 
 - **Gemini 确认卡**：修复多张并行、连续授权时的卡片去重与 draftApproval 类型识别；按明确且唯一的允许文案选择单次许可，不依赖固定按钮数量，禁止永久授权、未知或歧义卡片。
