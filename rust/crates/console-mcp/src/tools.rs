@@ -932,7 +932,8 @@ pub fn office_v2_schemas() -> Vec<Value> {
     push("reply","精确引用原消息，明确指定成员和投递方式",props,json!(["roomId","body","replyTo","mentions","replyPolicy"]));
     push("list_rooms","列出可见群",json!({"includeArchived":{"type":"boolean"}}),json!([]));
     push("get_room","读取群元数据",room.clone(),json!(["roomId"]));
-    push("list_members","列出群成员及坑位",room,json!(["roomId"]));
+    push("list_members","列出群成员及坑位",room.clone(),json!(["roomId"]));
+    push("get_members","列出群成员及坑位（list_members 别名）",room,json!(["roomId"]));
     push("bind_session","绑定或交接本人在目标房间的会话槽位（仅本机本地成员；替换已有旧会话须传 expectedOldSession）",json!({
         "roomId":{"type":"string","description":"目标群 ULID 或 room_lobby（与 workspace 二选一）"},
         "workspace":{"type":"string","description":"目标工作区绝对路径（与 roomId 二选一）"},
@@ -941,9 +942,11 @@ pub fn office_v2_schemas() -> Vec<Value> {
     }),json!(["sessionId"]));
     push("read_message","按 ULID 精确读取",json!({"msgId":{"type":"string"}}),json!(["msgId"]));
     push("read_wake","仅远程本人使用已验证的 V2 邮件唤醒编号精确读原文",json!({"wakeId":{"type":"integer","minimum":4503599627370497u64}}),json!(["wakeId"]));
+    push("read","读取单条消息或按群分页读取（传入 msgId 等同 read_message，传入 roomId 等同 list_messages）",json!({"roomId":{"type":"string"},"msgId":{"type":"string"},"afterCursor":{"type":"integer"},"beforeCursor":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":200}}),json!([]));
     push("list_messages","按群和游标分页读取",json!({"roomId":{"type":"string"},"afterCursor":{"type":"integer"},"beforeCursor":{"type":"integer"},"limit":{"type":"integer","minimum":1,"maximum":200}}),json!(["roomId"]));
     push("resolve_workspace","查工作区",json!({"path":{"type":"string"},"create":{"type":"boolean"}}),json!(["path"]));
     push("mark_read","按消息 ID 和游标标记已读",json!({"roomId":{"type":"string"},"msgId":{"type":"string"},"cursor":{"type":"integer"}}),json!(["roomId","msgId","cursor"]));
+    push("heartbeat","上报在线心跳（本地成员可附带 roomId 和 sessionId 更新槽位）",json!({"roomId":{"type":"string"},"sessionId":{"type":"string"}}),json!([]));
     push("archive_read","只读历史旧账本归档",json!({"seq":{"type":"integer"},"msgId":{"type":"string"},"afterSeq":{"type":"integer"},"limit":{"type":"integer"}}),json!([]));
     push("schema","查看 office_call 单个子操作的参数 schema；不传 name 返回完整清单",json!({"name":{"type":"string","description":"子操作名，如 send / reply / bind_session / v2.send"}}),json!([]));
     list
@@ -1068,6 +1071,8 @@ pub const MEDIA_OPS: &[OpSpec] = &[
     OpSpec { op: "comments_replies", path: "/api/media_call", method: "POST", what: "评论楼中楼回复（分页只读；未实测）", args: "platform, bvid|itemId, rootId, limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
     OpSpec { op: "p4:search", path: "/api/media_call", method: "POST", what: "关键词搜索视频（只读；B 站已实测、抖音未实测）", args: "platform, keyword, page? 1..50", needs_login: true, per_agent: false, self_sender: false },
     OpSpec { op: "p4:recommend_feed", path: "/api/media_call", method: "POST", what: "首页/精选推荐流（只读；B 站已实测、抖音未实测）", args: "platform", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "p4:user_videos", path: "/api/media_call", method: "POST", what: "主页作品列表固定只读模板（未在真实站点验证，默认 capability-unverified）", args: "platform, mid(bili)|userId(douyin), limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
+    OpSpec { op: "p4:comments_replies", path: "/api/media_call", method: "POST", what: "评论楼中楼回复固定只读模板（未在真实站点验证，默认 capability-unverified）", args: "platform, bvid|itemId, rootId, limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
     OpSpec { op: "p4:danmaku", path: "/api/media_call", method: "POST", what: "B 站视频弹幕（只读，按 cid；未实测，抖音无弹幕）", args: "platform=bili, cid", needs_login: true, per_agent: false, self_sender: false },
     OpSpec { op: "p4:messages_list", path: "/api/media_call", method: "POST", what: "私信会话列表只读（仅会话引用、不含正文；未实测，不实现发送）", args: "platform, limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
     OpSpec { op: "p4:group_list", path: "/api/media_call", method: "POST", what: "群聊会话列表只读（仅群引用、不含正文；未实测，不实现发送）", args: "platform, limit? 1..50, cursor?", needs_login: true, per_agent: false, self_sender: false },
@@ -1319,7 +1324,7 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
                 "type": "object",
                 "properties": {
                     "platform": { "type": "string", "enum": ["bili", "douyin"], "description": "目标平台" },
-                    "op": { "type": "string", "enum": ["account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch", "video_seek", "p4:search", "p4:recommend_feed", "p4:danmaku", "p4:messages_list", "p4:group_list", "interact_like", "interact_favorite", "interact_coin", "comment_post", "comment_reply", "dm_send", "group_send", "interact_share", "creation_submit", "follow", "unfollow", "block_user", "remove_follower", "chat_attachment","assigned_tasks","dm_read","dm_reply"], "description": "业务操作名，先 media_ops 查权限和参数" },
+                    "op": { "type": "string", "enum": ["account_identity", "video_detail", "comments_list", "user_videos", "comments_replies", "current_subtitles", "current_frame", "current_audio_text", "video_clip", "video_storyboard", "video_watch", "video_seek", "p4:search", "p4:recommend_feed", "p4:user_videos", "p4:comments_replies", "p4:danmaku", "p4:messages_list", "p4:group_list", "interact_like", "interact_favorite", "interact_coin", "comment_post", "comment_reply", "dm_send", "group_send", "interact_share", "creation_submit", "follow", "unfollow", "block_user", "remove_follower", "chat_attachment","assigned_tasks","dm_read","dm_reply"], "description": "业务操作名，先 media_ops 查权限和参数" },
                     "args": { "type": "object", "description": "该操作的参数：作品类用 bvid(B站 BV+10位) 或 itemId(抖音纯数字)；video_storyboard 用 frames?(4..16)、startSec?、endSec?、maxWidth?(640..1600) 生成单张带时间戳网格故事板（支持 B 站横屏与抖音竖屏）；video_watch 可用 composite?(默认 true) 拼成单张网格图；user_videos 用 mid(bili)|userId(douyin)；comments_replies 用 bvid|itemId + rootId；video_seek 用 atSec(0..86400)；p4:danmaku 用 cid；p4:search 用 keyword；分页可带 limit(1..50)、cursor；interact_like 点赞 bvid|itemId；interact_favorite 收藏 bvid|itemId；interact_coin B站投币 bvid,amount=1或2,requestId；comment_post 评论 bvid|itemId,text,requestId；comment_reply 回复 bvid|itemId,rootId,text,requestId；dm_send 私信 targetId,text,requestId；group_send 群聊 targetId,text,requestId；interact_share 分享作品链接 bvid|itemId,targetType=dm或group,targetId,requestId；creation_submit 创作中心提交已上传且预检通过的当前稿件 creationId,requestId；关注管理 targetId,requestId；chat_attachment 需 targetType=dm或group,targetId,path,authorized=true,requestId，按文件与目标审批。附件结果未知时不得重试；assigned_tasks 仅列获派任务，dm_read 与 dm_reply 需 taskId 和 lastMessageId，dm_reply 需 text，按任务去重无需 requestId，结果未知禁止重发" },
                     "leaseVersion": { "type": "number", "description": "可选：调用前实例快照里的租约版本；不传由服务端取当前值" },
                     "pageEpoch": { "type": "number", "description": "可选：调用前实例快照里的页面版本" },

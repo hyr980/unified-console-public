@@ -2038,6 +2038,7 @@ pub async fn dispatch_v2_office_call(
                 "read_messages",
                 "list_messages",
                 "mark_read",
+                "bind_session",
                 "heartbeat",
                 "archive_read"
             ],
