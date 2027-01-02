@@ -225,7 +225,7 @@ fn default_instance_config(workspace_root: &Path) -> InstanceConfig {
     InstanceConfig {
         control_port: env_port("CONSOLE_PORT", 19395),
         office_port: env_port("OFFICE_PORT", 8787),
-        memory_port: env_port("MEM3_PORT", 19391),
+        memory_port: env_port("UC_MEMORY_V2_PORT", 19411),
         media_port: env_port("MEDIA_PORT", 19394),
         git_port: env_port("GIT_PORT", 19398),
         data_root,
@@ -923,7 +923,7 @@ async fn ensure_desktop_services(state: tauri::State<'_, BackendState>) -> Resul
             .env("CONSOLE_MODELS_ROOT", &cfg.models_root)
             .env("CONSOLE_PORT", cfg.control_port.to_string())
             .env("OFFICE_PORT", cfg.office_port.to_string())
-            .env("MEM3_PORT", cfg.memory_port.to_string())
+            .env("UC_MEMORY_V2_PORT", cfg.memory_port.to_string())
             .env("MEDIA_PORT", cfg.media_port.to_string())
             .env("GIT_PORT", cfg.git_port.to_string());
         if let Ok(out) = std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("supervisor.log")) {
@@ -3475,6 +3475,7 @@ pub fn run() {
             get_instance_config,
             set_instance_config,
             resolve_workspace_paths,
+            memory_r2::memory_r2,
             backend_request,
             extension_request,
             ensure_desktop_services,
@@ -3562,3 +3563,5 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running UC desktop application");
 }
+
+mod memory_r2;

@@ -2,6 +2,12 @@
 
 以下是面向使用者的主要变化。[下载已发布版本](https://github.com/hyr980/unified-console-public/releases/latest) · [详细历史日志](docs/releases/CHANGELOG-detailed.md) · [历代发布说明](docs/releases/README.md)
 
+## Unreleased
+
+- **R2 记忆库与服务**：新增 `console-memory-v2` 与 `console-memory-v2-service`（默认端口 `19411`），采用字符串展示 ID、独立本机桌面凭据与专用维护 profile（`--maint` 同事务提交提炼成果）；修复迁移原话工作区别名匹配（`transcript_search`）、自然降温 `long_term_cold` 不误判整库 ONNX 索引失效，以及 `memory_search` 接入 DirectML ONNX 1024 语义检索与 `limit`（1–20）范围对齐。
+- **桌面端记忆页与图谱**：接入 R2 全库图谱缓存与三栏数据库浏览/编辑/版本恢复；2D/3D 图谱改为统一比例线性投影、保留原始轮廓与惯性动效；修复阅读弹窗与永久层双头栏套娃、顶部工作区筛选状态提示、短期记忆筛选卡合一、数据库页输入即滤、交接弹窗可读工作区名、维护弹窗扩宽及 3D 图谱提示文案。
+- **宿主适配器与 MCP**：对齐 Antigravity 宿主 Hook 严格 `injectSteps` protojson 协议、`PreInvocation` 按 `invocationNum == 0` 防抖及在途唤醒承接；补齐 `memory_search` / `memory_get` / `memory_write` 完整 Schema 与回归测试。
+
 ## 0.6.3 · 2027-01-01
 
 - **控制面与宿主**：收紧陌生网页请求来源校验，保留正常本机 Agent 唤醒及控制；强化服务启动失败与维护中停止保护。

@@ -10,6 +10,8 @@ export interface ServiceStatusItem {
   portText?: string;
   statusLabel?: string;
   pid?: number | null;
+  backendPid?: number | null;
+  startedAt?: string | null;
   enabled?: boolean;
   isExtension?: boolean;
 }
@@ -114,12 +116,16 @@ export interface MemoryAttachment {
 }
 
 export interface GraphMemoryNode {
+  displayId?: string;
+  member?: string;
+  workspace?: string;
+  sourceAuthor?: string;
   id: number;
   title: string;
   category: string;
   date: string;
   heat: number;
-  tier: 'hot' | 'cold';
+  tier: 'hot' | 'cold' | 'unknown';
   x: number;
   y: number;
   /** 3D 向量投影的 z 坐标（仅 dim=3 接口返回，绝不凭空随机生成）。 */
@@ -173,9 +179,10 @@ export interface PermanentMemo {
   uid: string;
 }
 
-export type PoolKind = 'pitfall' | 'work' | 'fact' | 'todo' | 'rule' | 'said';
+export type PoolKind = 'unknown' | 'pending' | 'pitfall' | 'work' | 'fact' | 'todo' | 'rule' | 'said';
 
 export interface PoolMemoryItem {
+  displayId?: string;
   id: number;
   authorId: string;
   authorName: string;
@@ -190,6 +197,7 @@ export interface PoolMemoryItem {
 }
 
 export interface HandoverItem {
+  displayId?: string;
   id: number;
   title: string;
   workspace: string;
@@ -199,15 +207,6 @@ export interface HandoverItem {
   date: string;
   ts: number;
   summary: string;
-}
-
-export interface MemoryRuntimeMetrics {
-  totalHours: number;
-  sessionMs: number;
-  effectiveHours: number;
-  bufferTotal: number;
-  sinkPct: number;
-  refineNoteCount: number;
 }
 
 export interface EventAnchorItem {
@@ -228,6 +227,7 @@ export interface EventAnchorItem {
 }
 
 export interface EpisodicItem {
+  displayId?: string;
   id: number;
   ownerAgentId: string;
   visibility: 'shared_read' | 'private_only';
@@ -242,26 +242,6 @@ export interface EpisodicItem {
   status: string;
   createdAt: number;
   updatedAt: number;
-}
-
-export interface UnifiedRecallConfig {
-  enabled: boolean;
-  maxPasteChars: number;
-  sessionStateTtlSec: number;
-  ultraRareDfRatio: number;
-  ultraRareMinDf: number;
-  workQuota: number;
-  episodicQuota: number;
-  tauEpisodic: number;
-  tauStatic: number;
-  tauPool: number;
-  cooldownTurns: number;
-  cooldownPenalty: number;
-}
-
-export interface UnifiedRecallStatus {
-  activeSessions: number;
-  config: UnifiedRecallConfig;
 }
 
 export interface LogEntry {
@@ -893,223 +873,6 @@ export interface BrowserDownloadEntry {
   finishedAt?: number | null;
 }
 
-// ── 数据库管理与库内历史快照 ──────────────────────────────────────────────────
-
-export interface DbTableMetric {
-  name: string;
-  rows: number;
-}
-
-export interface ManagedDbMetric {
-  id: string;
-  label: string;
-  group: 'core' | 'memo' | 'emotion' | string;
-  relPath: string;
-  exists: boolean;
-  sizeBytes?: number;
-  walBytes?: number;
-  shmBytes?: number;
-  totalDiskBytes?: number;
-  pageSize?: number;
-  pageCount?: number;
-  freelistCount?: number;
-  reclaimableBytes?: number;
-  journalMode?: string;
-  tableCount?: number;
-  totalRows?: number;
-  tables?: DbTableMetric[];
-  error?: string;
-}
-
-export interface LegacyResidualItem {
-  kind: string;
-  relPath: string;
-  isDir: boolean;
-  bytes: number;
-  fileCount: number;
-}
-
-export interface DbOverviewResponse {
-  ok: boolean;
-  generatedAt: number;
-  dataRoot: string;
-  summary: {
-    dbCount: number;
-    totalDbBytes: number;
-    totalWalBytes: number;
-    totalReclaimableBytes: number;
-    logsBytes: number;
-    logsFiles: number;
-    snapshotsCount: number;
-    snapshotsBytes: number;
-    residualsCount: number;
-    residualsBytes: number;
-    exportsFiles: number;
-    exportsBytes: number;
-    legacyEmoRowsInMem: number;
-    itemHistoryRows: number;
-  };
-  databases: ManagedDbMetric[];
-  storage: {
-    logs: {
-      relPath: string;
-      fileCount: number;
-      bytes: number;
-      oldestDate: string | null;
-      newestDate: string | null;
-    };
-    snapshots: {
-      relPath: string;
-      count: number;
-      bytes: number;
-    };
-    exports: {
-      relPath: string;
-      fileCount: number;
-      bytes: number;
-    };
-    legacyResiduals: LegacyResidualItem[];
-  };
-}
-
-export type DbMaintenanceAction = 'integrity' | 'checkpoint' | 'vacuum' | 'analyze';
-
-export interface DbMaintenanceResultItem {
-  id: string;
-  label: string;
-  ok: boolean;
-  elapsedMs: number;
-  beforeBytes?: number;
-  afterBytes?: number;
-  freedBytes?: number;
-  detail?: Record<string, unknown>;
-  error?: string;
-}
-
-export interface DbMaintenanceResponse {
-  ok: boolean;
-  action: DbMaintenanceAction;
-  elapsedMs: number;
-  results: DbMaintenanceResultItem[];
-  error?: string;
-}
-
-export interface DbSnapshotFileEntry {
-  dbId: string;
-  label: string;
-  group: string;
-  fileName: string;
-  relTarget: string;
-  bytes: number;
-  sha256: string;
-}
-
-export interface DbSnapshotManifest {
-  id: string;
-  createdAt: number;
-  reason: string;
-  label: string;
-  scope: string;
-  totalBytes: number;
-  files: DbSnapshotFileEntry[];
-}
-
-export interface DbSnapshotsResponse {
-  ok: boolean;
-  count: number;
-  totalBytes: number;
-  snapshots: DbSnapshotManifest[];
-}
-
-export interface DbCleanupPayload {
-  dryRun: boolean;
-  snapshotBefore?: boolean;
-  vacuumAfter?: boolean;
-  toolCalls?: {
-    keepDays?: number;
-    keepMaxRows?: number;
-  };
-  eventsKeepDays?: number;
-  auditKeepDays?: number;
-  purgeLegacyEmoInMem?: boolean;
-  logsKeepDays?: number;
-  purgeLegacyResiduals?: boolean;
-}
-
-export interface DbCleanupPlanItem {
-  key: string;
-  label: string;
-  rows?: number;
-  files?: number;
-  bytes: number;
-}
-
-export interface DbCleanupResponse {
-  ok: boolean;
-  dryRun: boolean;
-  estimatedRows?: number;
-  estimatedFileBytes?: number;
-  preSnapshotId?: string | null;
-  deletedRows?: number;
-  deletedFiles?: number;
-  freedFileBytes?: number;
-  dbFreedBytes?: number;
-  items: DbCleanupPlanItem[];
-  error?: string;
-}
-
-export interface ItemHistoryRelatedRef {
-  id: number;
-  version?: number;
-  title?: string;
-}
-
-export interface ItemHistoryEntry {
-  historyId: number;
-  itemId: number;
-  version: number;
-  action: string;
-  actor: string;
-  reason: string;
-  title: string;
-  summary: string;
-  body: string;
-  category: string;
-  status: string;
-  aliases?: string;
-  keywords?: string;
-  tier: string;
-  relatedIds: ItemHistoryRelatedRef[];
-  bodySha256: string;
-  archivedAt: number;
-  currentVersion?: number | null;
-  currentTitle?: string | null;
-  currentStatus?: string | null;
-}
-
-export interface ItemHistoryListResponse {
-  ok: boolean;
-  itemId: number;
-  current: {
-    id: number;
-    version: number;
-    title: string;
-    summary: string;
-    body: string;
-    category: string;
-    status: string;
-    tier: string;
-  } | null;
-  count: number;
-  versions: ItemHistoryEntry[];
-}
-
-export interface RecentHistoryResponse {
-  ok: boolean;
-  count: number;
-  items: ItemHistoryEntry[];
-}
-
 // ── Git Worktree（Office v2，对齐 console-git/src/http_api.rs & ops.rs）────────
 
 export interface GitWorktree {
@@ -1454,14 +1217,3 @@ export type OfficeV2Event =
       skipped: number;
       timestamp: string;
     };
-
-export interface ItemHistoryRestoreResponse {
-  ok: boolean;
-  itemId?: number;
-  restoredFromHistoryId?: number;
-  restoredFromVersion?: number;
-  newVersion?: number;
-  revivedSources?: number[];
-  error?: string;
-  code?: string;
-}

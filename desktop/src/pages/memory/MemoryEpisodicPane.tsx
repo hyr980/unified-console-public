@@ -1,28 +1,33 @@
 import { Search, X } from 'lucide-react';
-import type { EpisodicItem, EventAnchorItem, OfficeMember } from '../../api/types';
+import type { OfficeMember } from '../../api/types';
 import { formatMaintTime } from './memoryHelpers';
 import { type Dispatch, type SetStateAction } from 'react';
+import { authorFilterIds, displayAuthor, recordKey, recordStatus, knownHeat, type EventViewItem, type EpisodeViewItem, type PaneLoadState } from './memoryPaneView';
+import { MemoryMarkdown } from '../../components/MemoryMarkdown';
+import { useRead, type Scope } from './R2Data';
 
-interface MemoryEpisodicPaneProps {
+interface MemoryEpisodicPaneProps extends PaneLoadState {
   navCollapsed: boolean;
   permOpen: boolean;
   episodicMode: "events" | "items";
   setEpisodicMode: Dispatch<SetStateAction<"events" | "items">>;
-  eventStatusFilter: "all" | "active" | "dormant";
-  setEventStatusFilter: Dispatch<SetStateAction<"all" | "active" | "dormant">>;
+  eventStatusFilter: "all" | "active" | "archived";
+  setEventStatusFilter: Dispatch<SetStateAction<"all" | "active" | "archived">>;
   members: OfficeMember[];
+  episodicOwnerIds?: string[];
+  scope?: Scope;
   episodicOwnerFilter: string;
   setEpisodicOwnerFilter: Dispatch<SetStateAction<string>>;
   episodicVisFilter: "all" | "shared_read" | "private_only";
   setEpisodicVisFilter: Dispatch<SetStateAction<"all" | "shared_read" | "private_only">>;
   episodicSearch: string;
   setEpisodicSearch: Dispatch<SetStateAction<string>>;
-  filteredEventAnchors: EventAnchorItem[];
+  filteredEventAnchors: EventViewItem[];
   expandedEventId: string | null;
   setExpandedEventId: Dispatch<SetStateAction<string | null>>;
-  filteredEpisodicItems: EpisodicItem[];
-  expandedEpisodicId: number | null;
-  setExpandedEpisodicId: Dispatch<SetStateAction<number | null>>;
+  filteredEpisodicItems: EpisodeViewItem[];
+  expandedEpisodicId: string | null;
+  setExpandedEpisodicId: Dispatch<SetStateAction<string | null>>;
 }
 
 export function MemoryEpisodicPane({
@@ -33,6 +38,7 @@ export function MemoryEpisodicPane({
   eventStatusFilter,
   setEventStatusFilter,
   members,
+  episodicOwnerIds = [], scope, loading, error, retry,
   episodicOwnerFilter,
   setEpisodicOwnerFilter,
   episodicVisFilter,
@@ -136,8 +142,8 @@ export function MemoryEpisodicPane({
                     ? (
                         [
                           { id: 'all', label: '全部' },
-                          { id: 'active', label: '活跃' },
-                          { id: 'dormant', label: '休眠' },
+                          { id: 'active', label: '有效' },
+                          { id: 'archived', label: '已归档' },
                         ] as const
                       ).map((chip) => {
                         const active = eventStatusFilter === chip.id;
@@ -165,7 +171,7 @@ export function MemoryEpisodicPane({
                           {(
                             [
                               { id: 'all', label: '全部成员' },
-                              ...members.map((m) => ({ id: m.id, label: m.name })),
+                              ...authorFilterIds(members.map(m=>m.id),episodicOwnerIds).map(id=>({id,label:displayAuthor(id,members.find(m=>m.id===id)?.name)})),
                             ] as Array<{ id: string; label: string }>
                           ).map((chip) => {
                             const active = episodicOwnerFilter === chip.id;
@@ -273,14 +279,14 @@ export function MemoryEpisodicPane({
                 }}
               >
               {episodicMode === 'events' ? (
-                filteredEventAnchors.length === 0 ? (
+                loading || error || filteredEventAnchors.length === 0 ? (
                   <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-                    暂无事件锚点
+                    <span role={error?"alert":"status"}>{error || (loading?"正在读取事件…":"暂无事件锚点")}</span>{error && retry && <button type="button" className="ghost-btn" onClick={retry}>重新读取</button>}
                   </div>
                 ) : (
                   filteredEventAnchors.map((ev) => {
                     const expanded = expandedEventId === ev.id;
-                    const heat = Math.round(Math.min(100, Math.max(0, ev.heatPct)));
+                    const heat = knownHeat(ev.heatPct) ? Math.round(ev.heatPct) : NaN;
                     return (
                       <article
                         key={ev.id}
@@ -331,10 +337,10 @@ export function MemoryEpisodicPane({
                                   color: ev.status === 'active' ? 'var(--text-primary)' : 'var(--text-muted)',
                                 }}
                               >
-                                {ev.status === 'active' ? '活跃' : '休眠'}
+                                {recordStatus(ev.status)}
                               </span>
                             </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+{Number.isFinite(heat)&&                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                               <div style={{ width: 44, height: 3, borderRadius: 'var(--radius-pill)', background: 'var(--surface-track)', overflow: 'hidden' }}>
                                 <div
                                   style={{
@@ -348,7 +354,7 @@ export function MemoryEpisodicPane({
                               <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
                                 {heat}%
                               </span>
-                            </div>
+                            </div>}
                           </div>
 
                           {ev.cues.length > 0 && (
@@ -397,6 +403,7 @@ export function MemoryEpisodicPane({
                                 gap: 6,
                               }}
                             >
+                              {expanded && (ev.eventSummary || ev.body) && <MemoryMarkdown text={ev.eventSummary || ev.body || ''} />}
                               {ev.cues.length > 3 && (
                                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                                   {ev.cues.slice(3).map((cue) => (
@@ -427,10 +434,11 @@ export function MemoryEpisodicPane({
                                 }}
                               >
                                 <span>{ev.id}</span>
-                                {ev.workspaceKey && <span>{ev.workspaceKey}</span>}
+                                {ev.workspaceKey && <span>{ev.workspaceLabel || ev.workspaceKey}</span>}
                                 {ev.ownerAgentId && <span>{ev.ownerAgentId}</span>}
                                 {ev.parentEventId && <span>parent:{ev.parentEventId}</span>}
-                                <span>{formatMaintTime(ev.lastActiveAt)}</span>
+                                {ev.firstTs > 0 && <span>发生 {formatMaintTime(ev.firstTs)}</span>}
+                                {ev.createdAt > 0 && <span>创建 {formatMaintTime(ev.createdAt)}</span>}
                               </div>
                             </div>
                           </div>
@@ -439,29 +447,29 @@ export function MemoryEpisodicPane({
                     );
                   })
                 )
-              ) : filteredEpisodicItems.length === 0 ? (
+              ) : loading || error || filteredEpisodicItems.length === 0 ? (
                 <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-                  暂无情景条目
+                  <span role={error?"alert":"status"}>{error || (loading?"正在读取情景…":"暂无情景条目")}</span>{error && retry && <button type="button" className="ghost-btn" onClick={retry}>重新读取</button>}
                 </div>
               ) : (
                 filteredEpisodicItems.map((it) => {
-                  const expanded = expandedEpisodicId === it.id;
+                  const expanded = expandedEpisodicId === recordKey(it);
                   const memberMatch = members.find((m) => m.id === it.ownerAgentId);
                   return (
                     <article
-                      key={it.id}
+                      key={recordKey(it)}
                       className="glass-island pool-card"
                       role="button"
                       tabIndex={0}
                       aria-expanded={expanded}
                       onClick={() => {
                         if ((window.getSelection()?.toString() ?? '').length > 0) return;
-                        setExpandedEpisodicId(expanded ? null : it.id);
+                        setExpandedEpisodicId(expanded ? null : recordKey(it));
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          setExpandedEpisodicId(expanded ? null : it.id);
+                          setExpandedEpisodicId(expanded ? null : recordKey(it));
                         }
                       }}
                       style={{
@@ -474,7 +482,7 @@ export function MemoryEpisodicPane({
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
                             <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--text-primary)' }}>
-                              {memberMatch?.name ?? it.ownerAgentId}
+                              {displayAuthor(it.ownerAgentId,memberMatch?.name)}
                             </span>
                             <span
                               style={{
@@ -487,7 +495,7 @@ export function MemoryEpisodicPane({
                             >
                               {it.visibility === 'private_only' ? '私密' : '共享'}
                             </span>
-                            {it.emotionSource !== 'none' && (
+                            {it.emotionSnapshot && (
                               <span
                                 style={{
                                   padding: '1px 7px',
@@ -498,13 +506,14 @@ export function MemoryEpisodicPane({
                                   color: 'var(--text-secondary)',
                                 }}
                               >
-                                {it.emotionSource === 'recorded' ? '记录情绪' : '推断情绪'}
+                                情绪快照
                               </span>
                             )}
                           </div>
                           <div className="mono" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--text-muted)', flexShrink: 0 }}>
-                            <span>{it.sourceTxRefs.length} 引用</span>
+                            <span>{it.displayId || String(it.id)}</span>
                             <span>{formatMaintTime(it.updatedAt || it.createdAt)}</span>
+                            {it.status && <span>{recordStatus(it.status)}</span>}
                           </div>
                         </div>
 
@@ -525,10 +534,15 @@ export function MemoryEpisodicPane({
                             whiteSpace: expanded ? 'pre-wrap' : undefined,
                           }}
                         >
-                          {it.body}
+                          {expanded ? <MemoryMarkdown text={it.body} /> : it.body}
                         </div>
                       </div>
 
+                      {expanded && <div className="bubble-selectable" style={{marginTop:8,paddingTop:8,borderTop:'1px solid var(--hairline)',fontSize:12,color:'var(--text-secondary)'}}>
+                        <div>{it.workspaceLabel || it.workspaceKey || '全局'}</div>
+                        {it.emotionSnapshot && <details style={{marginTop:6}} onClick={e=>e.stopPropagation()} onKeyDown={e=>e.stopPropagation()}><summary>查看已有情绪快照（来源类型未标注）</summary><pre style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere',fontSize:12}}>{JSON.stringify(it.emotionSnapshot,null,2)}</pre></details>}
+                        <EpisodeEvidence scope={scope} id={it.displayId}/>
+                      </div>}
                       {it.cues.length > 0 && (
                         <div className="accordion-grid" data-open={expanded}>
                           <div className="accordion-inner">
@@ -561,4 +575,16 @@ export function MemoryEpisodicPane({
           </div>
         </main>
       );
+}
+
+type EvidenceRow = {id:string; captureMode?:string; origin?:string; sourceStatus?:string};
+function EpisodeEvidence({scope,id}:{scope?:Scope;id?:string}) {
+ const {data,error}=useRead<{items:EvidenceRow[];id:string}>(scope&&id?'evidence':'',{...scope,id});
+ if(!scope||!id)return <p>原话依据不可用</p>;
+ if(error)return <p role="alert">原话依据读取失败：{error}</p>;
+ if(!data)return <p role="status">正在读取原话依据…</p>;
+ if(data.id!==id||!Array.isArray(data.items))return <p role="alert">原话依据格式不支持</p>;
+ return <div style={{marginTop:6}}><strong>原话依据 {data.items.length} 条</strong>
+   {data.items.length?<ul style={{paddingLeft:20,margin:'5px 0'}}>{data.items.map((r,i)=><li className="mono" key={r.id+':'+i}>{r.id}{[r.sourceStatus,r.origin,r.captureMode].filter(Boolean).length>0?' · '+[r.sourceStatus,r.origin,r.captureMode].filter(Boolean).join(' · '):''}</li>)}</ul>:<p>没有可见原话依据</p>}
+ </div>;
 }

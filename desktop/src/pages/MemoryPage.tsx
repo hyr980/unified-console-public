@@ -1,108 +1,54 @@
+import { UcGlassSelect } from '../components/UcGlassSelect';
+import { formatHours, formatSessionDuration } from './memory/memoryHelpers';
+import type { Row, Scope } from './memory/R2Data';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePresence } from '../hooks/usePresence';
-import { Activity, ChevronDown, ChevronUp, History, Lock, PanelRightClose, PanelRightOpen, SlidersHorizontal, Sparkles } from 'lucide-react';
-import { fetchEpisodicItems, fetchEventAnchors, fetchItemHistory, fetchMemoryItemDetail, fetchHandoverItems, fetchPoolItems, fetchUnifiedRecallStatus, fetchRecallHostSettings, restoreItemHistory, saveRecallHostSetting, openExternalPath } from '../api/client';
-import type { EpisodicItem, EventAnchorItem, GraphMemoryEdge, GraphMemoryNode, HandoverItem, ItemHistoryEntry, MemoryRuntimeMetrics, OfficeMember, PermanentMemo, PoolKind, PoolMemoryItem, UnifiedRecallStatus } from '../api/types';
+import {
+  Activity,
+  RefreshCw,
+  ChevronDown,
+  ChevronUp,
+  History,
+  Lock,
+  PanelRightClose,
+  PanelRightOpen,
+  Pencil,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { openExternalPath, fetchRecallHostSettings, saveRecallHostSetting, type RecallHostSettings } from '../api/client';
+import type { OfficeMember, GraphMemoryNode, PoolKind, HandoverItem } from '../api/types';
+import { Browser, Reader, DatabaseContents, useRead, type Space, type Profile } from './memory/R2Data';
+import { useLibrary } from './memory/useLibrary';
 import { DatabaseManagerPanel } from '../components/DatabaseManagerPanel';
 import { SidebarMemberList } from '../components/SidebarMemberList';
 import { VectorGraphView } from '../components/VectorGraphView';
-import { formatHours, formatSessionDuration, type MaintTask, type MemoVersion, formatMaintTime, fetchMaintTasks, restoreMemoVersion, fetchMemoVersions } from './memory/memoryHelpers';
 import { MemoryMaintenancePane } from './memory/MemoryMaintenancePane';
 import { MemoryPoolPane } from './memory/MemoryPoolPane';
 import { MemoryHandoverPane } from './memory/MemoryHandoverPane';
 import { MemoryEpisodicPane } from './memory/MemoryEpisodicPane';
 import { MemoryReaderPane } from './memory/MemoryReaderPane';
 
+function sourceScope(r: Row, allowed=true): Scope {
+  return {
+    profile: 'desktop',
+    workspace: r.workspaceId || r.workspace || '',
+    selector: r.selector,
+    path: r.selector || r.workspace || '',
+    canWrite: allowed && r.writable !== false,
+    canPermanent: allowed && r.writable !== false,
+  };
+}
 interface MemoryPageProps {
   navCollapsed: boolean;
-  initialPermanentMember?: OfficeMember['id'] | null;
+  instanceKey?: string;
+  initialPermanentMember?: string | null;
   members: OfficeMember[];
-  permanentMemos: PermanentMemo[];
-  graphNodes: GraphMemoryNode[];
-  graphEdges: GraphMemoryEdge[];
-  runtimeMetrics: MemoryRuntimeMetrics;
-  onUpdateRuntimeMetrics: (next: MemoryRuntimeMetrics) => void;
   onNotify: (msg: string) => void;
 }
-
-export function MemoryPage({
-  navCollapsed,
-  initialPermanentMember,
-  members,
-  permanentMemos,
-  graphNodes,
-  graphEdges,
-  runtimeMetrics,
-  onUpdateRuntimeMetrics,
-  onNotify,
-}: MemoryPageProps) {
+export function MemoryPage({ navCollapsed, instanceKey='', initialPermanentMember, members, onNotify }: MemoryPageProps) {
   const [subView, setSubView] = useState<'graph' | 'pool' | 'handover' | 'episodic' | 'database'>('graph');
-  const [poolItems, setPoolItems] = useState<PoolMemoryItem[]>([]);
-  const [handoverItems, setHandoverItems] = useState<HandoverItem[]>([]);
-  const [eventAnchors, setEventAnchors] = useState<EventAnchorItem[]>([]);
-  const [episodicItems, setEpisodicItems] = useState<EpisodicItem[]>([]);
-  const [recallStatus, setRecallStatus] = useState<UnifiedRecallStatus | null>(null);
-  const [recallCfgOpen, setRecallCfgOpen] = useState(false);
-  // ⚠️ 2026-12-09：后端真实总数（/list?categories=1 的 n）。items 只拉了每类目 50 条，
-  //    成员卡要显示真实总数而不是「已拉取条数」（实测 dsh-vrchatwork 146 条只返 50）。
-  const [handoverTotals, setHandoverTotals] = useState<Record<string, number>>({});
-  const [handoverTotal, setHandoverTotal] = useState(0);
-
-  // Refresh only the visible list, not the graph projection. Do not replace
-  // previous results on a temporary outage or after leaving the tab.
-  useEffect(() => {
-    if (subView === 'graph' || subView === 'database') return;
-    let cancelled = false;
-    let inFlight = false;
-    const refresh = async () => {
-      if (cancelled || inFlight || document.hidden) return;
-      inFlight = true;
-      try {
-        if (subView === 'pool') {
-          // ⚠️ 2026-12-09：后端 pool.rs:156 是 clamp(1,200)，实测传 300 只返 200 条。
-          //    原先这里传 300 属于「要了拿不到」，改成跟后端上限一致的 200。
-          //    想真拿到 300 条得放开后端上限（那条留给老大定，没擅自改）。
-          const result = await fetchPoolItems(200);
-          if (!cancelled && result.live) setPoolItems(result.items);
-        } else if (subView === 'handover') {
-          const result = await fetchHandoverItems();
-          if (!cancelled && result.live) {
-            setHandoverItems(result.items);
-            setHandoverTotals(result.totals);
-            setHandoverTotal(result.total);
-          }
-        } else if (subView === 'episodic') {
-          const [evRes, epRes, rcRes] = await Promise.all([
-            fetchEventAnchors({ limit: 200 }),
-            fetchEpisodicItems({ includeOthers: true, limit: 200 }),
-            fetchUnifiedRecallStatus(),
-          ]);
-          if (!cancelled) {
-            if (evRes.live) setEventAnchors(evRes.events);
-            if (epRes.live) setEpisodicItems(epRes.items);
-            if (rcRes.live && rcRes.status) setRecallStatus(rcRes.status);
-          }
-        }
-      } finally {
-        inFlight = false;
-      }
-    };
-    const refreshOnReturn = () => { void refresh(); };
-    refreshOnReturn();
-    window.addEventListener('focus', refreshOnReturn);
-    document.addEventListener('visibilitychange', refreshOnReturn);
-    return () => {
-      cancelled = true;
-      window.removeEventListener('focus', refreshOnReturn);
-      document.removeEventListener('visibilitychange', refreshOnReturn);
-    };
-  }, [subView]);
-  // 默认收起：展开态 268px 浮岛会盖住图谱左上角一片节点（老大 2026-12-09 指出）。
-  // 形态对齐右侧永久层：收起是胶囊按钮，展开是浮岛/侧栏。
-  //
-  // ⚠️ 折叠偏好持久化（W3C APG disclosure 的做法）：用户收起一次就该一直收着，
-  //    否则每次开页面它又弹出来挡住图谱，等于「收起」这个动作白做了。
-  //    key 带布局版本号 —— 以后改浮岛形态时，旧偏好自动作废不会错配。
   const METRICS_PREF_KEY = 'uc.memory.metricsExpanded.v1';
   const [metricsExpanded, setMetricsExpanded] = useState<boolean>(() => {
     try {
@@ -123,285 +69,179 @@ export function MemoryPage({
       return next;
     });
   };
-  const [sinkDraft, setSinkDraft] = useState(runtimeMetrics.sinkPct);
-  // ⚠️ 2026-12-09：条数输入存**文本**草稿而不是数字。
-  // 数字 state 没法表达「用户刚清空」这个中间态，只能在 onChange 里强行补值，
-  // 结果就是删一个字符就弹回 100。改成保存时才解析 + 校验。
-  const [needText, setNeedText] = useState(String(runtimeMetrics.refineNoteCount));
-  const [savingCfg, setSavingCfg] = useState(false);
-  const needParsed = Number(needText);
-  const needInvalid =
-    needText.trim() === '' || !Number.isInteger(needParsed) || needParsed < 10 || needParsed > 500;
-
-  // ⚠️ 2026-12-09 修：草稿只跟随后端值「真的变了」的那一刻，不跟随后端对象的身份。
-  // 原先依赖 [runtimeMetrics.sinkPct, refineNoteCount]：父组件每 4s 轮询都
-  // setMemoryMetrics(新对象)，一旦后端返回值跟草稿不一致（比如拖到一半还没保存、
-  // 或保存失败），effect 就会把用户正拖着的滑块静默弹回旧值。
-  // 现在记下上次同步过的后端值，只有它变了才覆盖草稿 —— 用户拖动期间后端不变 ⇒ 不冲。
-  const syncedMetricsRef = useRef({
-    sinkPct: runtimeMetrics.sinkPct,
-    refineNoteCount: runtimeMetrics.refineNoteCount,
-  });
-  useEffect(() => {
-    const prev = syncedMetricsRef.current;
-    if (prev.sinkPct !== runtimeMetrics.sinkPct) {
-      syncedMetricsRef.current.sinkPct = runtimeMetrics.sinkPct;
-      setSinkDraft(runtimeMetrics.sinkPct);
-    }
-    if (prev.refineNoteCount !== runtimeMetrics.refineNoteCount) {
-      syncedMetricsRef.current.refineNoteCount = runtimeMetrics.refineNoteCount;
-      setNeedText(String(runtimeMetrics.refineNoteCount));
-    }
-  }, [runtimeMetrics.sinkPct, runtimeMetrics.refineNoteCount]);
-
-  // Right Permanent-Layer Island
   const [permOpen, setPermOpen] = useState(true);
   const [permSharedMode, setPermSharedMode] = useState(false);
   const [selectedMemberId, setSelectedMemberId] = useState<OfficeMember['id'] | null>(
     initialPermanentMember ?? members[0]?.id ?? null,
   );
-  const [recallHostSettings, setRecallHostSettings] = useState<Record<string, boolean> | null>(null);
-  const [recallSwitchPending, setRecallSwitchPending] = useState(false);
-  const canToggleRecall = selectedMemberId !== null && ['codex', 'fish', 'antigravity'].includes(selectedMemberId);
-  useEffect(() => {
-    if (!permOpen || permSharedMode || !canToggleRecall) return;
-    let cancelled = false;
-    const load = () => {
-      void fetchRecallHostSettings().then((value) => {
-        if (!cancelled && value !== null) setRecallHostSettings(value);
-      });
+  const [recallHostSettings, setRecallHostSettings] = useState<RecallHostSettings | null>(null);
+  const [recallBusy,setRecallBusy]=useState(false);
+  const [recallReadFailed,setRecallReadFailed]=useState(false);
+  const recallGeneration=useRef(0);
+  const recallBusyRef=useRef(false);
+  const currentInstance=useRef(instanceKey);currentInstance.current=instanceKey;
+  const canToggleRecall=!!selectedMemberId && ['codex','fish','antigravity'].includes(selectedMemberId);
+  useEffect(()=>{setRecallHostSettings(null);setRecallReadFailed(false);++recallGeneration.current;},[instanceKey]);
+  useEffect(()=>{
+    if(!instanceKey||!permOpen||permSharedMode||!canToggleRecall)return;
+    let live=true;
+    const load=async()=>{
+      if(recallBusyRef.current)return;
+      const gen=++recallGeneration.current;
+      const value=await fetchRecallHostSettings();
+      if(live&&gen===recallGeneration.current){setRecallReadFailed(value===null);if(value!==null)setRecallHostSettings(value);}
     };
-    load();
-    window.addEventListener('focus', load);
-    return () => {
-      cancelled = true;
-      window.removeEventListener('focus', load);
-    };
-  }, [permOpen, permSharedMode, selectedMemberId, canToggleRecall]);
-
-  const toggleMemberRecall = async () => {
-    if (!selectedMemberId || !canToggleRecall || recallSwitchPending) return;
-    const id = selectedMemberId;
-    const currentSettings = recallHostSettings ?? (await fetchRecallHostSettings()) ?? {};
-    const nextEnabled = currentSettings[id] !== true;
-    const memberLabel = members.find((m) => m.id === id)?.name ?? id;
-    setRecallSwitchPending(true);
-    setRecallHostSettings({ ...currentSettings, [id]: nextEnabled });
-    try {
-      const result = await saveRecallHostSetting(id, nextEnabled);
-      if (result.members) {
-        setRecallHostSettings(result.members);
-        onNotify(`已${nextEnabled ? '开启' : '关闭'} ${memberLabel} 的被动召回（下一轮生效）`);
-      } else {
-        setRecallHostSettings(currentSettings);
-        onNotify(result.error ?? '被动召回设置保存失败');
-      }
-    } finally {
-      setRecallSwitchPending(false);
-    }
+    void load();window.addEventListener('focus',load);
+    return()=>{live=false;window.removeEventListener('focus',load);};
+  },[instanceKey,permOpen,permSharedMode,canToggleRecall,selectedMemberId]);
+  const toggleMemberRecall=async()=>{
+    const memberId=selectedMemberId;
+    if(!memberId||!canToggleRecall||recallBusyRef.current||!instanceKey)return;
+    const currentKey=instanceKey;
+    recallBusyRef.current=true;setRecallBusy(true);++recallGeneration.current;
+    try{
+      const settings=recallHostSettings??await fetchRecallHostSettings();
+      if(currentInstance.current!==currentKey)return;
+      if(!settings){setRecallReadFailed(true);onNotify('读取被动召回设置失败，未修改');return;}
+      const next=settings[memberId]!==true;
+      const result=await saveRecallHostSetting(memberId,next);
+      if(currentInstance.current!==currentKey)return;
+      if(result.members){setRecallHostSettings(result.members);setRecallReadFailed(false);onNotify('已'+(next?'开启':'关闭')+'被动召回（下一轮生效）');}
+      else{setRecallHostSettings(settings);onNotify(result.error??'被动召回设置保存失败');}
+    }finally{recallBusyRef.current=false;setRecallBusy(false);}
   };
-  // ⚠️ 2026-12-09：存 uid（owner:id）不用裸 id，避免跨桶撞号
-  const [historyMemoId, setHistoryMemoId] = useState<string | null>(null);
+  const pendingEpisodeJump=useRef<string|null>(null);
+  const [memoDrawer, setMemoDrawer] = useState<{ uid: string; mode: 'history' | 'edit' } | null>(null);
   const [maintOpen, setMaintOpen] = useState(false);
   const maintPresence = usePresence(maintOpen, 180);
   const [activeReaderNode, setActiveReaderNode] = useState<GraphMemoryNode | null>(null);
   const readerPresence = usePresence(activeReaderNode, 175);
   const [readerHistoryOpen, setReaderHistoryOpen] = useState(false);
-  const [readerHistoryLoading, setReaderHistoryLoading] = useState(false);
-  const [readerHistoryError, setReaderHistoryError] = useState<string | null>(null);
-  const [readerHistoryVersions, setReaderHistoryVersions] = useState<ItemHistoryEntry[]>([]);
-  const [readerHistoryCurrentVer, setReaderHistoryCurrentVer] = useState<number | null>(null);
-  const [readerHistoryExpandedId, setReaderHistoryExpandedId] = useState<number | null>(null);
-  const [readerRestoringId, setReaderRestoringId] = useState<number | null>(null);
 
+  const [epoch, reload] = useState(0);
+  const profiles = useRead<Profile[]>(instanceKey ? 'profiles' : '', {}, instanceKey);
+  const active = profiles.data?.find((p) => p.key === 'desktop');
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const scopeFilterRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!scopeOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (scopeFilterRef.current?.contains(target)) return;
+      if (target.closest('[aria-controls="uc-scope-filter-panel"]')) return;
+      if (target.closest('[role="listbox"]')) return;
+      setScopeOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    return () => window.removeEventListener('pointerdown', onPointerDown, true);
+  }, [scopeOpen]);
+  const [tick, advance] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => advance((n) => n + 1), metricsExpanded ? 15000 : 60000);
+    return () => clearInterval(timer);
+  }, [metricsExpanded]);
+  const runtime = useRead<{ totalMs: number; sessionMs: number; effectiveHours: number }>(
+    instanceKey ? 'runtime' : '',
+    {},
+    instanceKey + ':' + tick,
+  );
+  const runtimeLast=useRef<{key:string;value:typeof runtime.data}>({key:'',value:undefined});
+  if(runtime.data) runtimeLast.current={key:instanceKey,value:runtime.data};
+  const runtimeData=runtime.data??(runtimeLast.current.key===instanceKey?runtimeLast.current.value:undefined);
+  const total = typeof runtimeData?.totalMs === 'number' ? formatHours(runtimeData.totalMs / 3600000) : '—';
+  const profile = active?.key ?? '';
+  const spaces = useRead<{
+    workspaces: Space[];
+    canInspect?: boolean;
+    canWrite?: boolean;
+    canPermanent?: boolean;
+    globalOnly?: boolean;
+  }>(profile ? 'spaces' : '', { profile }, instanceKey);
+  const [ws, choose] = useState('');
+  const globalOnly = spaces.data?.globalOnly;
+  const list: Space[] = spaces.data?.workspaces.filter((w) => !w.archived) ?? [];
+  const allWorkspaces: Space = { id: '', name: '全部工作区', absPath: '全部工作区', archived: false };
+  // A desktop user is not an Agent. This selector only filters records; it never changes credentials.
+  const space = spaces.data ? (list.find((w) => w.id === ws) ?? allWorkspaces) : undefined;
+  const scope = {
+    profile,
+    workspace: space?.id ?? '',
+    path: space?.absPath ?? '',
+    selector: space?.selector ?? undefined,
+    globalOnly,
+    canInspect: spaces.data?.canInspect,
+    canWrite: spaces.data?.canWrite,
+    canPermanent: spaces.data?.canPermanent,
+  };
+  const key = JSON.stringify([scope, epoch]);
+  const lib = useLibrary(scope, subView, members, epoch, instanceKey, !!space && !!active, spaces.data?.workspaces ?? []);
+  const { permanentMemos, graphNodes, graphEdges, poolItems, handoverItems, episodicItems, eventAnchors } =
+    lib;
+  const handoverTotal = handoverItems.length;
+  const workspaceLabels=useMemo(()=>Object.fromEntries((spaces.data?.workspaces??[]).flatMap(w=>[[w.id,w.absPath||w.name],[w.absPath,w.absPath||w.name]])),[spaces.data]);
+  const graphStatus = lib.projectionError
+    ? lib.projectionError + ' · 未投影 ' + graphNodes.length + ' 条'
+    : graphNodes.length
+      ? '语义投影 ' +
+        (graphNodes.length - lib.missing) +
+        ' 条' +
+        (lib.missing ? ' · 外圈未投影 ' + lib.missing + ' 条' : '')
+      : '当前范围暂无长期记忆';
+  const problem =
+    !instanceKey ? '记忆服务尚未就绪' : subView === 'graph'
+      ? lib.error
+      : profiles.error ||
+        spaces.error ||
+        lib.error ||
+        (profiles.data && !active
+          ? '本机用户身份未就绪'
+          : spaces.data && !space
+            ? '工作区目录未就绪'
+            : '');
+  const readerRow = lib.rows.find((r) => r.id === readerPresence.value?.displayId);
+  const done = () => {
+    setActiveReaderNode(null);
+    reload((n) => n + 1);
+    onNotify('新版本已保存');
+  };
+  const memberInitialized=useRef(members.length>0||!!initialPermanentMember);
+  useEffect(() => {
+    if(!memberInitialized.current && members.length){memberInitialized.current=true;setSelectedMemberId(members[0].id);}
+  }, [members]);
+  useEffect(() => {
+    setActiveReaderNode(null);
+    setMemoDrawer(null);
+    setReaderHistoryOpen(false);
+    setExpandedPoolId(null);
+    setExpandedEpisodicId(null);
+    setExpandedEventId(null);
+    setSelectedKinds([]);
+    setPoolSearch('');
+    setHandoverSearch('');
+    setHandoverWs('all');
+    setHandoverAgent('all');
+    setEpisodicOwnerFilter(pendingEpisodeJump.current??'all');
+    pendingEpisodeJump.current=null;
+    setEpisodicSearch('');
+    setEpisodicVisFilter('all');
+    setEventStatusFilter('all');
+  }, [profile, scope.workspace]);
   useEffect(() => {
     setReaderHistoryOpen(false);
-    setReaderHistoryVersions([]);
-    setReaderHistoryError(null);
-    setReaderHistoryCurrentVer(null);
-    setReaderHistoryExpandedId(null);
-  }, [activeReaderNode?.id]);
-
-  async function loadReaderItemHistory(itemId: number) {
-    setReaderHistoryLoading(true);
-    setReaderHistoryError(null);
-    const domain = itemId >= 1_000_000 ? 'handover' : 'memory';
-    const res = await fetchItemHistory(itemId, domain, 30);
-    setReaderHistoryLoading(false);
-    if (res.ok && res.data?.ok) {
-      setReaderHistoryVersions(res.data.versions ?? []);
-      setReaderHistoryCurrentVer(res.data.current?.version ?? null);
-    } else {
-      setReaderHistoryError(res.error || '历史版本加载失败');
-    }
-  }
-
-  async function handleRestoreReaderHistory(entry: ItemHistoryEntry, restoreMergedSources: boolean) {
-    setReaderRestoringId(entry.historyId);
-    try {
-      const domain = entry.itemId >= 1_000_000 ? 'handover' : 'memory';
-      const res = await restoreItemHistory(entry.itemId, {
-        historyId: entry.historyId,
-        expectedVersion: readerHistoryCurrentVer ?? undefined,
-        restoreMergedSources,
-        domain,
-        reason: `从记忆阅读弹窗回滚至历史快照 #${entry.historyId} (v${entry.version})`,
-      });
-      if (res.ok && res.data?.ok) {
-        const revived = res.data.revivedSources?.length ?? 0;
-        onNotify(
-          `#${entry.itemId} 已恢复至旧 v${entry.version} 内容（现 v${res.data.newVersion}${revived > 0 ? `，同时恢复 ${revived} 条源记忆` : ''}）`,
-        );
-        setActiveReaderNode((prev) =>
-          prev && prev.id === entry.itemId
-            ? { ...prev, title: entry.title, markdown: entry.body, category: entry.category || prev.category }
-            : prev,
-        );
-        await loadReaderItemHistory(entry.itemId);
-      } else {
-        onNotify(`回滚失败：${res.error || res.data?.error || '版本可能已变化'}`);
-      }
-    } finally {
-      setReaderRestoringId(null);
-    }
-  }
-
-  // 维护任务列表：真实数据来自 GET /tasks，不再有硬编码演示记录。
-  const [maintTasks, setMaintTasks] = useState<MaintTask[]>([]);
-  const [maintLoading, setMaintLoading] = useState(false);
-  const [maintError, setMaintError] = useState<string | null>(null);
-
-  // 永久层历史版本：真实数据来自 GET /bucket/:which/versions。
-  const [histVersions, setHistVersions] = useState<MemoVersion[] | null>(null);
-  const [histCurrentVersion, setHistCurrentVersion] = useState<number | null>(null);
-  const [histLoading, setHistLoading] = useState(false);
-  const [histError, setHistError] = useState<string | null>(null);
-  const [pendingRestore, setPendingRestore] = useState<{ memo: PermanentMemo; version: MemoVersion } | null>(null);
-  const restorePresence = usePresence(pendingRestore, 175);
-  const [restoring, setRestoring] = useState(false);
-  // 恢复成功后后端库里已换成正文本，但父组件的 permanentMemos 不会立刻重拉，
-  // 这里用本地覆盖显示刚写进去的那份内容，避免面板继续展示旧正文。
-  // ⚠️ 2026-12-09：键用 uid（owner:id）不用裸 id —— user 桶和 agent 桶的 id 各自从 1 起，
-  //    裸 id 撞号时会把 A 桶的正文显示到 B 桶条目上。调后端仍用 memo.id（真 id）。
-  //    version 允许 null：后端 restore 响应没带版本号时如实标「未知」，不猜一个数出来。
-  const [memoOverrides, setMemoOverrides] = useState<Record<string, { content: string; version: number | null }>>({});
-
-  // 打开维护面板或展开运行仪表盘时拉取统一召回状态（只读）。
+  }, [activeReaderNode?.displayId]);
   useEffect(() => {
-    if (!maintOpen && !metricsExpanded) return;
-    let cancelled = false;
-    void fetchUnifiedRecallStatus().then((r) => {
-      if (!cancelled && r.live && r.status) setRecallStatus(r.status);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [maintOpen, metricsExpanded]);
-
-  // 打开维护面板时拉一次真实的维护任务列表（GET /tasks）。
-  useEffect(() => {
-    if (!maintOpen) {
-      return;
-    }
-    let cancelled = false;
-    setMaintLoading(true);
-    setMaintError(null);
-    void (async () => {
-      const r = await fetchMaintTasks();
-      if (cancelled) return;
-      setMaintLoading(false);
-      if (r.ok) {
-        setMaintTasks(r.tasks);
-        setMaintError(null);
-      } else {
-        // 失败不清空上一次拿到的真实列表，但要如实标出这是旧数据。
-        setMaintError(r.error ?? '维护任务读取失败');
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [maintOpen]);
-
-  async function reloadMaintTasks() {
-    setMaintLoading(true);
-    setMaintError(null);
-    const r = await fetchMaintTasks();
-    setMaintLoading(false);
-    if (r.ok) setMaintTasks(r.tasks);
-    else setMaintError(r.error ?? '维护任务读取失败');
-  }
-
-  // 展开某个永久条目的历史版本时，拉真实版本表（GET /bucket/:which/versions）。
-  useEffect(() => {
-    if (historyMemoId === null) {
-      setHistVersions(null);
-      setHistError(null);
-      setHistLoading(false);
-      setHistCurrentVersion(null);
-      return;
-    }
-    const memo = permanentMemos.find((m) => m.uid === historyMemoId);
-    if (!memo) {
-      setHistVersions(null);
-      return;
-    }
-    const which: 'user' | 'agent' = memo.owner === 'shared' ? 'user' : 'agent';
-    const ownerAgent = which === 'user' ? (members[0]?.id ?? 'unclaimed') : memo.owner;
-    let cancelled = false;
-    setHistLoading(true);
-    setHistError(null);
-    setHistVersions(null);
-    void (async () => {
-      const r = await fetchMemoVersions(which, memo.id, ownerAgent);
-      if (cancelled) return;
-      setHistLoading(false);
-      if (r.ok) {
-        setHistVersions(r.history);
-        setHistCurrentVersion(r.currentVersion ?? null);
-      } else {
-        setHistError(r.error ?? '历史版本读取失败');
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [historyMemoId, permanentMemos, members]);
-
-  async function handleConfirmRestore() {
-    if (!pendingRestore || restoring) return;
-    const { memo, version } = pendingRestore;
-    const which: 'user' | 'agent' = memo.owner === 'shared' ? 'user' : 'agent';
-    const ownerAgent = which === 'user' ? (members[0]?.id ?? 'unclaimed') : memo.owner;
-    setRestoring(true);
-    const r = await restoreMemoVersion(which, memo.id, version.version, ownerAgent);
-    setRestoring(false);
-    if (!r.ok) {
-      // ⚠️ 2026-12-09 修：失败后必须关掉确认弹窗。
-      // 原先只弹通知、弹窗留着 ⇒ 用户以为没点中会接着点「确认恢复」，
-      // 而后端 restore 是破坏性的（每次都先 archive_history 归档当前正文再写回），
-      // 反复失败会堆出一串无用的归档版本。要重试得重新从历史列表里选一遍。
-      setPendingRestore(null);
-      onNotify(`恢复失败：${r.error || '记忆库离线'}（未改动当前正文，可重新选择版本再试）`);
-      return;
-    }
-    // ⚠️ 2026-12-09 修：成功后用后端返回的版本号，不再拿 version.version+1 猜。
-    // 后端写回的是「归档当前正文之后」生成的新版本，r.version 缺失时猜出来的数会跟
-    // 界面上「当前 v?」对不上，反而让用户以为版本错乱。
-    setMemoOverrides((prev) => ({
-      ...prev,
-      [memo.uid]: { content: version.content, version: r.version ?? null },
-    }));
-    onNotify(`已将「${memo.topic}」恢复到 v${version.version}（当前 v${r.version ?? '未知'}）`);
-    setPendingRestore(null);
-    setHistoryMemoId(null);
-  }
-
+    setActiveReaderNode(null);
+    setMaintOpen(false);
+    setScopeOpen(false);
+    // Expanded mileage is a floating graph overlay; don't cover another view's controls.
+    if (subView !== 'graph') setMetricsExpanded(false);
+  }, [subView]);
   // Pool filter & sort state
   const [selectedKinds, setSelectedKinds] = useState<PoolKind[]>([]);
   const [sortBy, setSortBy] = useState<'heat' | 'time'>('heat');
   const [poolSearch, setPoolSearch] = useState('');
-  const [expandedPoolId, setExpandedPoolId] = useState<number | null>(null);
+  const [expandedPoolId, setExpandedPoolId] = useState<string | null>(null);
   const redlineRef = useRef<HTMLDivElement | null>(null);
 
   // Handover filter state (by Agent member card + workspace, sorted by time desc)
@@ -411,12 +251,12 @@ export function MemoryPage({
 
   // Episodic & Event Anchor filter state
   const [episodicMode, setEpisodicMode] = useState<'events' | 'items'>('events');
-  const [eventStatusFilter, setEventStatusFilter] = useState<'all' | 'active' | 'dormant'>('all');
+  const [eventStatusFilter, setEventStatusFilter] = useState<'all'|'active'|'archived'>('all');
   const [episodicOwnerFilter, setEpisodicOwnerFilter] = useState<string>('all');
   const [episodicVisFilter, setEpisodicVisFilter] = useState<'all' | 'shared_read' | 'private_only'>('all');
   const [episodicSearch, setEpisodicSearch] = useState('');
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
-  const [expandedEpisodicId, setExpandedEpisodicId] = useState<number | null>(null);
+  const [expandedEpisodicId, setExpandedEpisodicId] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialPermanentMember) {
@@ -426,29 +266,18 @@ export function MemoryPage({
     }
   }, [initialPermanentMember]);
 
-  // ⚠️ 2026-12-09 修：Esc 按层级只关最上层。
-  // 原先只有 activeReaderNode 挂监听、且不分层级 —— 恢复确认弹窗叠在阅读弹窗上时
-  // 按 Esc 关的是阅读弹窗（先注册的那个），确认弹窗留在屏幕上；
-  // 单独开确认弹窗时更是完全没反应（它压根没挂 Esc）。
-  // 层级：恢复确认（破坏性，要按 Esc 等同取消）> 阅读弹窗。
-  const anyModalOpen = Boolean(pendingRestore || activeReaderNode || maintOpen);
   useEffect(() => {
-    if (!anyModalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      e.preventDefault();
-      if (pendingRestore) {
-        if (!restoring) setPendingRestore(null);
-      } else if (activeReaderNode) {
-        setActiveReaderNode(null);
-      } else if (maintOpen) {
-        setMaintOpen(false);
+    const close = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (activeReaderNode) setActiveReaderNode(null);
+        else if (scopeOpen) setScopeOpen(false);
+        else if (maintOpen) setMaintOpen(false);
+        else if (metricsExpanded) toggleMetrics();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [anyModalOpen, pendingRestore, activeReaderNode, maintOpen, restoring]);
-
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [activeReaderNode, maintOpen, metricsExpanded, scopeOpen]);
   const visiblePermanentMemos = useMemo(() => {
     if (permSharedMode) return permanentMemos.filter((m) => m.owner === 'shared');
     if (!selectedMemberId) return [];
@@ -462,7 +291,9 @@ export function MemoryPage({
       if (
         q &&
         !item.text.toLowerCase().includes(q) &&
+        !item.displayId?.toLowerCase().includes(q) &&
         !item.workspace.toLowerCase().includes(q) &&
+        !item.workspaceLabel?.toLowerCase().includes(q) &&
         !item.authorName.toLowerCase().includes(q)
       ) {
         return false;
@@ -487,13 +318,8 @@ export function MemoryPage({
       if (handoverAgent !== 'all' && h.authorId !== handoverAgent) continue;
       counts.set(h.workspace, (counts.get(h.workspace) ?? 0) + 1);
     }
-    // ⚠️ 2026-12-09：成员卡数字改用后端真实 n（handoverTotals），
-    //    原来用已拉取条数 ⇒ dsh-vrchatwork 后端 146 条只显示 50。
-    //    只在「全部作者」时用真实总数；选了某个作者后后端没给按作者的总数，仍用已拉取数。
-    return Array.from(counts.entries())
-      .map(([ws, loaded]) => [ws, handoverAgent === 'all' ? (handoverTotals[ws] ?? loaded) : loaded] as [string, number])
-      .sort((a, b) => b[1] - a[1]);
-  }, [handoverItems, handoverAgent, handoverTotals]);
+    return Array.from(counts.entries()).sort((a,b)=>b[1]-a[1]);
+  }, [handoverItems,handoverAgent]);
 
   const filteredHandovers = useMemo(() => {
     const q = handoverSearch.trim().toLowerCase();
@@ -505,7 +331,10 @@ export function MemoryPage({
           q &&
           !h.title.toLowerCase().includes(q) &&
           !h.summary.toLowerCase().includes(q) &&
-          !h.workspace.toLowerCase().includes(q)
+          !h.workspace.toLowerCase().includes(q) &&
+          !h.workspaceLabel?.toLowerCase().includes(q) &&
+          !h.authorName.toLowerCase().includes(q) &&
+          !h.displayId?.toLowerCase().includes(q)
         ) {
           return false;
         }
@@ -522,6 +351,9 @@ export function MemoryPage({
         q &&
         !ev.title.toLowerCase().includes(q) &&
         !ev.workspaceKey.toLowerCase().includes(q) &&
+        !ev.workspaceLabel?.toLowerCase().includes(q) &&
+        !ev.eventSummary?.toLowerCase().includes(q) &&
+        !ev.body?.toLowerCase().includes(q) &&
         !ev.cues.some((c) => c.toLowerCase().includes(q))
       ) {
         return false;
@@ -541,6 +373,7 @@ export function MemoryPage({
         !it.body.toLowerCase().includes(q) &&
         !it.ownerAgentId.toLowerCase().includes(q) &&
         !it.workspaceKey.toLowerCase().includes(q) &&
+        !it.workspaceLabel?.toLowerCase().includes(q) &&
         !it.cues.some((c) => c.toLowerCase().includes(q))
       ) {
         return false;
@@ -549,39 +382,34 @@ export function MemoryPage({
     });
   }, [episodicItems, episodicOwnerFilter, episodicVisFilter, episodicSearch]);
 
-  async function openHandoverReader(h: HandoverItem) {
+  async function openHandoverReader(h: HandoverItem & { workspaceLabel?: string }) {
+    const wsLabel = h.workspaceLabel || workspaceLabels[h.workspace] || h.workspace;
     const baseNode: GraphMemoryNode = {
       id: h.id,
+      displayId: h.displayId,
       title: h.title,
-      category: `交接 · ${h.workspace}`,
+      category: `交接 · ${wsLabel}`,
       date: h.date,
       heat: 100,
       tier: 'hot',
       x: 0.5,
       y: 0.5,
       cluster: 0,
-      markdown: h.summary ? `# ${h.title}\n\n${h.summary}` : `# ${h.title}`,
+      markdown: h.summary,
       attachments: [],
     };
     setActiveReaderNode(baseNode);
-    const detail = await fetchMemoryItemDetail(h.id);
-    if (detail) {
-      setActiveReaderNode((prev) =>
-        prev && prev.id === h.id
-          ? {
-              ...prev,
-              markdown: detail.markdown ?? prev.markdown,
-              attachments: detail.attachments ?? prev.attachments,
-            }
-          : prev,
-      );
-    }
   }
-
-  // 用 ?? 而非 ||：后端真返回 0（沉降阈值关掉）时不能被静默当成默认 30。
-  const sinkPct = runtimeMetrics.sinkPct ?? 30;
-  const highHeatPool = useMemo(() => filteredPool.filter((i) => i.heat >= sinkPct), [filteredPool, sinkPct]);
-  const lowHeatPool = useMemo(() => filteredPool.filter((i) => i.heat < sinkPct), [filteredPool, sinkPct]);
+  // Old pool red line is a visual filter only. It never changes backend retention.
+  const sinkPct = 30;
+  const highHeatPool = useMemo(
+    () => filteredPool.filter((i) => i.heat >= sinkPct || i.heat < 0),
+    [filteredPool, sinkPct],
+  );
+  const lowHeatPool = useMemo(
+    () => filteredPool.filter((i) => i.heat >= 0 && i.heat < sinkPct),
+    [filteredPool, sinkPct],
+  );
 
   function toggleKind(k: PoolKind) {
     setSelectedKinds((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
@@ -611,7 +439,11 @@ export function MemoryPage({
           pointerEvents: 'auto',
         }}
       >
-        <div role="tablist" aria-label="记忆库视图" style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+        <div
+          role="tablist"
+          aria-label="记忆库视图"
+          style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}
+        >
           <div
             style={{
               position: 'absolute',
@@ -640,7 +472,13 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'graph'}
             className="segmented-btn composer-chip"
-            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{
+              width: 72,
+              whiteSpace: 'nowrap',
+              position: 'relative',
+              zIndex: 'var(--z-content)',
+              color: subView === 'graph' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
             onClick={() => setSubView('graph')}
           >
             向量图谱
@@ -650,17 +488,29 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'pool'}
             className="segmented-btn composer-chip"
-            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{
+              width: 72,
+              whiteSpace: 'nowrap',
+              position: 'relative',
+              zIndex: 'var(--z-content)',
+              color: subView === 'pool' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
             onClick={() => setSubView('pool')}
           >
-            竞争档
+            短期记忆
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={subView === 'handover'}
             className="segmented-btn composer-chip"
-            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{
+              width: 72,
+              whiteSpace: 'nowrap',
+              position: 'relative',
+              zIndex: 'var(--z-content)',
+              color: subView === 'handover' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
             onClick={() => setSubView('handover')}
           >
             交接
@@ -670,7 +520,13 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'episodic'}
             className="segmented-btn composer-chip"
-            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'episodic' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{
+              width: 72,
+              whiteSpace: 'nowrap',
+              position: 'relative',
+              zIndex: 'var(--z-content)',
+              color: subView === 'episodic' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
             onClick={() => setSubView('episodic')}
           >
             情景
@@ -680,74 +536,113 @@ export function MemoryPage({
             role="tab"
             aria-selected={subView === 'database'}
             className="segmented-btn composer-chip"
-            style={{ width: 72, whiteSpace: 'nowrap', position: 'relative', zIndex: 'var(--z-content)', color: subView === 'database' ? 'var(--text-primary)' : 'var(--text-secondary)' }}
+            style={{
+              width: 72,
+              whiteSpace: 'nowrap',
+              position: 'relative',
+              zIndex: 'var(--z-content)',
+              color: subView === 'database' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
             onClick={() => setSubView('database')}
           >
             数据库
           </button>
         </div>
 
+        {subView !== 'graph' && (
+          <button
+            type="button"
+            className={`icon-btn composer-chip ${scopeOpen || !!scope.workspace ? 'active' : ''}`}
+            style={{ width: 28, height: 28, borderRadius: 999, position: 'relative' }}
+            title={scope.workspace ? `当前工作区筛选：${space?.name || space?.absPath || scope.workspace}（点击切换）` : '筛选工作区（当前：全部工作区）'}
+            aria-label="筛选工作区"
+            aria-expanded={scopeOpen}
+            aria-controls="uc-scope-filter-panel"
+            onClick={() => {
+              setMaintOpen(false);
+              setScopeOpen((v) => !v);
+            }}
+          >
+            <SlidersHorizontal size={13} />
+            {!!scope.workspace && (
+              <span
+                aria-hidden
+                style={{
+                  position: 'absolute',
+                  top: 3,
+                  right: 3,
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: 'var(--accent-blue)',
+                }}
+              />
+            )}
+          </button>
+        )}
         <button
           type="button"
           className={`icon-btn composer-chip ${maintOpen ? 'active' : ''}`}
           style={{ width: 28, height: 28, borderRadius: 999 }}
-          aria-label="消化与做梦维护任务"
+          aria-label="记忆维护任务"
           aria-expanded={maintOpen}
           aria-controls="uc-maint-panel"
-          title="消化与做梦维护任务"
-          onClick={() => setMaintOpen((v) => !v)}
+          title="记忆维护任务"
+          onClick={() => { setScopeOpen(false); setMaintOpen((v) => !v); }}
         >
           <Sparkles size={13} aria-hidden />
         </button>
       </div>
 
-      {/* Compact Maintenance (Digestion & Dreaming) Popover */}
-      {maintPresence.present && (
-        <MemoryMaintenancePane
-          maintPresence={maintPresence}
-          setMaintOpen={setMaintOpen}
-          onNotify={onNotify}
-          reloadMaintTasks={reloadMaintTasks}
-          sinkDraft={sinkDraft}
-          setSinkDraft={setSinkDraft}
-          needText={needText}
-          needInvalid={needInvalid}
-          setNeedText={setNeedText}
-          savingCfg={savingCfg}
-          setSavingCfg={setSavingCfg}
-          needParsed={needParsed}
-          onUpdateRuntimeMetrics={onUpdateRuntimeMetrics}
-          runtimeMetrics={runtimeMetrics}
-          recallCfgOpen={recallCfgOpen}
-          setRecallCfgOpen={setRecallCfgOpen}
-          recallStatus={recallStatus}
-          maintLoading={maintLoading}
-          maintTasks={maintTasks}
-          maintError={maintError}
-        />
+      {scopeOpen && subView !== 'graph' && (
+        <div id="uc-scope-filter-panel" ref={scopeFilterRef} className="glass-island-strong enter-top-center r2-filters">
+          <div className="r2-filters-head">
+            <span>工作区筛选</span>
+            <button type="button" className="icon-btn" aria-label="关闭工作区筛选" style={{ width: 22, height: 22 }} onClick={() => setScopeOpen(false)}>
+              <X size={13} />
+            </button>
+          </div>
+          <div className="r2-filters-row">
+            <UcGlassSelect
+              ariaLabel="工作区"
+              value={scope.workspace}
+              options={[{ value: '', label: '全部工作区' }, ...list.map((w) => ({ value: w.id, label: w.name || w.absPath }))]}
+              disabled={!spaces.data}
+              minWidth={220}
+              onChange={(v) => {
+                choose(v);
+                setScopeOpen(false);
+              }}
+            />
+            {!!scope.workspace && (
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ whiteSpace: 'nowrap', fontSize: 12, padding: '5px 10px' }}
+                onClick={() => {
+                  choose('');
+                  setScopeOpen(false);
+                }}
+              >
+                全部
+              </button>
+            )}
+          </div>
+        </div>
       )}
-
-      {/* Sub-View 1: 60fps Physics Force-Directed Obsidian Starfield Graph */}
+      {maintPresence.present && (
+        <MemoryMaintenancePane maintPresence={maintPresence} setMaintOpen={setMaintOpen}>
+          {space && active ? (
+            <div className="r2">
+              <Browser key={key} scope={scope} member={active.member} layer="maintenance" notify={onNotify} />
+            </div>
+          ) : (
+            problem
+          )}
+        </MemoryMaintenancePane>
+      )}
       {subView === 'graph' && (
-        <VectorGraphView
-          nodes={graphNodes}
-          edges={graphEdges}
-          onOpenNode={async (node) => {
-            setActiveReaderNode(node);
-            const detail = await fetchMemoryItemDetail(node.id);
-            if (detail) {
-              setActiveReaderNode((prev) =>
-                prev && prev.id === node.id
-                  ? {
-                      ...prev,
-                      markdown: detail.markdown ?? prev.markdown,
-                      attachments: detail.attachments ?? prev.attachments,
-                    }
-                  : prev,
-              );
-            }
-          }}
-        />
+        <VectorGraphView nodes={graphNodes} edges={graphEdges} onOpenNode={setActiveReaderNode} />
       )}
 
       {/* Sub-View 2: Competition Pool — 760px Single-Column Stream with Multi-Select Tags & <30% Red Alert */}
@@ -755,6 +650,8 @@ export function MemoryPage({
         <MemoryPoolPane
           navCollapsed={navCollapsed}
           permOpen={permOpen}
+          loading={lib.viewLoading||(!space&&!problem)} error={lib.viewError} retry={lib.retryVisible}
+          availableKinds={new Set(poolItems.map((i) => i.kind))}
           selectedKinds={selectedKinds}
           toggleKind={toggleKind}
           poolSearch={poolSearch}
@@ -773,11 +670,15 @@ export function MemoryPage({
       )}
 
       {/* Sub-View 3: Handover Archive — Filter by Agent Member Cards + Workspace, Sorted by Time Desc */}
-      {subView === 'handover' && (
+      {subView === 'handover' && globalOnly && (
+        <div className="glass-island r2-global-note">交接记录暂不可用，请检查本机用户身份。</div>
+      )}
+      {subView === 'handover' && !globalOnly && (
         <MemoryHandoverPane
           navCollapsed={navCollapsed}
           permOpen={permOpen}
           members={members}
+          loading={lib.viewLoading||(!space&&!problem)} error={lib.viewError} retry={lib.retryVisible} workspaceLabels={workspaceLabels}
           handoverAgentCounts={handoverAgentCounts}
           handoverAgent={handoverAgent}
           setHandoverAgent={setHandoverAgent}
@@ -796,6 +697,8 @@ export function MemoryPage({
         <MemoryEpisodicPane
           navCollapsed={navCollapsed}
           permOpen={permOpen}
+          loading={lib.viewLoading||(!space&&!problem)} error={lib.viewError} retry={lib.retryVisible} scope={scope}
+          episodicOwnerIds={Array.from(new Set(episodicItems.map(it=>it.ownerAgentId)))}
           episodicMode={episodicMode}
           setEpisodicMode={setEpisodicMode}
           eventStatusFilter={eventStatusFilter}
@@ -818,10 +721,16 @@ export function MemoryPage({
 
       {subView === 'database' && (
         <DatabaseManagerPanel
+          refresh={() => reload((n) => n + 1)}
           navCollapsed={navCollapsed}
           permOpen={permOpen}
-          onNotify={onNotify}
-        />
+        >
+          {active && space ? (
+            <DatabaseContents scope={scope} member={active.member} notify={(msg) => { onNotify(msg); reload(n => n + 1); }} />
+          ) : (
+            <div className="r2-message">{problem || '读取中…'}</div>
+          )}
+        </DatabaseManagerPanel>
       )}
 
       {/* Right Collapsible Permanent-Layer Island with Smooth Accordion Drawers */}
@@ -892,82 +801,67 @@ export function MemoryPage({
               <SidebarMemberList
                 members={members}
                 selectedId={selectedMemberId}
-                onSelect={setSelectedMemberId}
+                onSelect={(id) => {
+                  setMemoDrawer(null);
+                  setSelectedMemberId(id);
+                }}
               />
             </div>
           </div>
 
-          {/* Selected member's second-level controls, separate from the shared memo view. */}
-          <div className="accordion-grid" data-open={!permSharedMode && canToggleRecall}>
+          <div className="accordion-grid" data-open={!permSharedMode && !!selectedMemberId}>
             <div className="accordion-inner">
-              {selectedMemberId && canToggleRecall && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '7px 10px',
-                    borderRadius: 'var(--radius-control)',
-                    background: 'var(--surface-subtle)',
-                    border: '1px solid var(--hairline)',
-                    fontSize: 12,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <span id="uc-member-passive-recall" style={{ color: 'var(--text-primary)' }}>被动召回</span>
-                    {recallHostSettings !== null && recallHostSettings[selectedMemberId] === undefined && (
-                      <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>跟随宿主</span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <button
-                      type="button"
-                      className="composer-chip"
-                      style={{
-                        padding: '2px 8px',
-                        borderRadius: 'var(--radius-pill)',
-                        fontSize: 11,
-                        background: 'var(--surface-chip)',
-                        border: '1px solid var(--hairline)',
-                        color: 'var(--text-secondary)',
-                      }}
-                      title="跳转到情景页查看该成员的私有情景"
-                      onClick={() => {
-                        setSubView('episodic');
-                        setEpisodicMode('items');
-                        setEpisodicOwnerFilter(selectedMemberId);
-                      }}
-                    >
-                      看情景
-                    </button>
-                    <button
-                      type="button"
-                      className="toggle-switch"
-                      role="switch"
-                      aria-labelledby="uc-member-passive-recall"
-                      aria-checked={recallHostSettings?.[selectedMemberId] === true}
-                      data-checked={recallHostSettings?.[selectedMemberId] === true}
-                      disabled={recallSwitchPending}
-                      title={recallHostSettings === null
-                        ? '点击可立即重试并切换被动召回'
-                        : recallHostSettings[selectedMemberId] === undefined
-                          ? '尚未在控制台覆盖（当前跟随宿主本地配置）；点击即可由控制台接管'
-                          : '下一轮对话生效'}
-                      onClick={() => void toggleMemberRecall()}
-                    />
-                  </div>
+              {selectedMemberId && <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,padding:'7px 10px',borderRadius:'var(--radius-control)',background:'var(--surface-subtle)',border:'1px solid var(--hairline)',fontSize:12}}>
+                {canToggleRecall ? <div style={{display:'flex',alignItems:'center',gap:5}}>
+                  <span id="uc-member-passive-recall" style={{color:'var(--text-primary)'}}>被动召回</span>
+                  <span style={{fontSize:10.5,color:'var(--text-muted)'}}>{recallReadFailed?'读取失败':recallHostSettings===null?'读取中':recallHostSettings[selectedMemberId]===undefined?'跟随宿主':''}</span>
+                </div> : <span style={{color:'var(--text-secondary)'}}>情景记忆</span>}
+                <div style={{display:'flex',alignItems:'center',gap:7}}>
+                  <button type="button" className="composer-chip" style={{padding:'2px 8px',fontSize:11,border:'1px solid var(--hairline)',borderRadius:'var(--radius-pill)',whiteSpace:'nowrap'}}
+                    title="跳转到该成员情景记忆" onClick={()=>{
+                      const id=selectedMemberId;
+                      if(scope.workspace) {pendingEpisodeJump.current=id;choose('');}
+                      else pendingEpisodeJump.current=null;
+                      setSubView('episodic');setEpisodicMode('items');setEpisodicOwnerFilter(id);setEpisodicVisFilter('all');setEpisodicSearch('');
+                    }}>看情景</button>
+                  {canToggleRecall && <button type="button" className="toggle-switch" role="switch" aria-labelledby="uc-member-passive-recall"
+                    aria-checked={recallHostSettings?.[selectedMemberId]===true} data-checked={recallHostSettings?.[selectedMemberId]===true}
+                    disabled={recallBusy||!instanceKey}
+                    title={recallReadFailed?'点击重试读取，不会在读取失败时修改设置':recallHostSettings?.[selectedMemberId]===undefined?'未覆盖，跟随宿主；点击后保存明确设置':'下一轮对话生效'}
+                    onClick={()=>void toggleMemberRecall()}/>}
                 </div>
-              )}
+              </div>}
             </div>
           </div>
-
+          {lib.overviewError ? (
+            <div className="r2-empty" role="alert">
+              {visiblePermanentMemos.length ? '永久层刷新失败，仍显示上次内容' : '永久层读取失败'} · {lib.overviewError}
+              <button className="ghost-btn" onClick={()=>reload(n=>n+1)}>重试</button>
+            </div>
+          ) : !visiblePermanentMemos.length && (
+            <small className="r2-empty">
+              {!instanceKey ? "记忆服务尚未就绪" :
+                (lib.loading ? '读取中…' : permSharedMode ? '暂无共享永久记忆' : '当前范围暂无个人永久记忆')}
+            </small>
+          )}
           <div className="accordion-grid" data-open={visiblePermanentMemos.length > 0}>
             <div className="accordion-inner">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {!permSharedMode && <div className="hairline" style={{ marginBottom: 2 }} />}
                 {visiblePermanentMemos.map((memo) => {
-                  const histOpen = historyMemoId === memo.uid;
+                  const drawerMode = memoDrawer?.uid === memo.uid ? memoDrawer.mode : null;
+                  const histOpen = drawerMode === 'history';
+                  const editOpen = drawerMode === 'edit';
+                  const drawerOpen = drawerMode !== null;
                   const isLocked = Boolean(memo.locked);
+                  const canEditMemo =
+                    !isLocked &&
+                    scope.canPermanent === true &&
+                    memo.row.status === 'active' &&
+                    memo.row.writable !== false &&
+                    !memo.row.pendingSemanticReview &&
+                    Number.isInteger(memo.row.version) &&
+                    Number.isInteger(memo.row.revision);
                   return (
                     <div
                       key={memo.uid}
@@ -979,15 +873,36 @@ export function MemoryPage({
                         border: isLocked ? '1px solid var(--locked-border)' : '1px solid var(--hairline)',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 4 }}>
-                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11.5, color: 'var(--accent-blue)', fontWeight: isLocked ? 600 : 500 }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          marginBottom: 4,
+                        }}
+                      >
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontSize: 11.5,
+                            color: 'var(--accent-blue)',
+                            fontWeight: isLocked ? 600 : 500,
+                          }}
+                        >
                           {isLocked && <Lock size={11} />}
                           {memo.topic}
                         </span>
                         {isLocked ? (
                           <span
                             className="mono"
-                            title={memo.source ? `Git 正本：${memo.source}（只读锁定，不计入注入预算）` : '系统内置只读'}
+                            title={
+                              memo.source
+                                ? `Git 正本：${memo.source}（只读锁定，不计入注入预算）`
+                                : '系统内置只读'
+                            }
                             style={{
                               fontSize: 10,
                               padding: '1px 6px',
@@ -1000,14 +915,28 @@ export function MemoryPage({
                             {memo.countsAgainstBudget === false ? '只读 · 不占预算' : '只读锁定'}
                           </span>
                         ) : (
-                          <button
-                            className={`icon-btn ${histOpen ? 'active' : ''}`}
-                            style={{ width: 20, height: 20 }}
-                            title="查看历史版本并恢复"
-                            onClick={() => setHistoryMemoId((cur) => (cur === memo.uid ? null : memo.uid))}
-                          >
-                            <History size={11} />
-                          </button>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3, flexShrink: 0 }}>
+                            {canEditMemo && (
+                              <button
+                                type="button"
+                                className={`icon-btn ${editOpen ? 'active' : ''}`}
+                                style={{ width: 20, height: 20 }}
+                                title={editOpen ? '关闭编辑' : '编辑此条永久记忆'}
+                                onClick={() => setMemoDrawer((cur) => (cur?.uid === memo.uid && cur.mode === 'edit' ? null : { uid: memo.uid, mode: 'edit' }))}
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className={`icon-btn ${histOpen ? 'active' : ''}`}
+                              style={{ width: 20, height: 20 }}
+                              title={histOpen ? '收起历史版本' : '查看历史版本并恢复'}
+                              onClick={() => setMemoDrawer((cur) => (cur?.uid === memo.uid && cur.mode === 'history' ? null : { uid: memo.uid, mode: 'history' }))}
+                            >
+                              <History size={11} />
+                            </button>
+                          </div>
                         )}
                       </div>
                       <div
@@ -1017,28 +946,48 @@ export function MemoryPage({
                           lineHeight: 1.55,
                           color: 'var(--text-primary)',
                           whiteSpace: isLocked ? 'pre-wrap' : undefined,
-                          maxHeight: isLocked && !histOpen ? 120 : undefined,
-                          overflow: isLocked && !histOpen ? 'hidden' : undefined,
+                          maxHeight: isLocked && !drawerOpen ? 120 : undefined,
+                          overflow: isLocked && !drawerOpen ? 'hidden' : undefined,
                         }}
                       >
-                        {memoOverrides[memo.uid]?.content ?? memo.content}
+                        {memo.content}
                       </div>
                       {isLocked && (
-                        <div style={{ marginTop: 6, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 10.5, color: 'var(--text-muted)' }}>
-                          <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={memo.source || 'prompts/opening.md'}>
+                        <div
+                          style={{
+                            marginTop: 6,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            fontSize: 10.5,
+                            color: 'var(--text-muted)',
+                          }}
+                        >
+                          <span
+                            className="mono"
+                            style={{
+                              minWidth: 0,
+                              flex: 1,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={memo.source || 'prompts/opening.md'}
+                          >
                             {memo.source || 'prompts/opening.md'}
                           </span>
                           <button
                             className="ghost-btn"
                             style={{ padding: '1px 7px', fontSize: 10.5, flexShrink: 0 }}
-                            onClick={() => setHistoryMemoId((cur) => (cur === memo.uid ? null : memo.uid))}
+                            onClick={() => setMemoDrawer((cur) => (cur?.uid === memo.uid ? null : { uid: memo.uid, mode: 'history' }))}
                           >
-                            {histOpen ? '收起' : '展开全文'}
+                            {drawerOpen ? '收起' : '展开全文'}
                           </button>
                         </div>
                       )}
                       {!isLocked && (
-                        <div className="accordion-grid" data-open={histOpen}>
+                        <div className="accordion-grid" data-open={drawerOpen}>
                           <div className="accordion-inner">
                             <div
                               style={{
@@ -1050,47 +999,20 @@ export function MemoryPage({
                                 gap: 5,
                               }}
                             >
-                              {histLoading && (
-                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>正在读取历史版本…</div>
-                              )}
-                              {!histLoading && histError && (
-                                <div style={{ fontSize: 10.5, color: 'var(--accent-red)', lineHeight: 1.5 }}>
-                                  历史版本读取失败：{histError}
+                              {drawerOpen && drawerMode && (
+                                <div className="r2 inline-version">
+                                  <Reader
+                                    key={memo.uid+':'+drawerMode+':'+(memo.row.revision??memo.row.version??'')}
+                                    embedded
+                                    start={drawerMode}
+                                    r={memo.row}
+                                    scope={sourceScope(memo.row, scope.canPermanent===true)}
+                                    member={memo.row.member ?? '本机用户'}
+                                    layer="permanent"
+                                    done={() => { setMemoDrawer(null); done(); }}
+                                  />
                                 </div>
                               )}
-                              {!histLoading && !histError && histVersions && histVersions.length === 0 && (
-                                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', lineHeight: 1.5 }}>
-                                  暂无历史版本（当前 v{histCurrentVersion ?? 1}）。改过一次之后才会出现旧归档。
-                                </div>
-                              )}
-                              {!histLoading &&
-                                !histError &&
-                                histVersions?.map((ver) => (
-                                  <div
-                                    key={ver.version}
-                                    style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      justifyContent: 'space-between',
-                                      fontSize: 11,
-                                      color: 'var(--text-secondary)',
-                                      gap: 8,
-                                    }}
-                                  >
-                                    <span className="mono" style={{ minWidth: 0, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                      v{ver.version}
-                                      {ver.reason ? ` · ${ver.reason}` : ''}
-                                      {ver.archivedAt ? ` · ${formatMaintTime(ver.archivedAt)}` : ''}
-                                    </span>
-                                    <button
-                                      className="ghost-btn"
-                                      style={{ padding: '2px 8px', fontSize: 11, flexShrink: 0 }}
-                                      onClick={() => setPendingRestore({ memo, version: ver })}
-                                    >
-                                      恢复
-                                    </button>
-                                  </div>
-                                ))}
                             </div>
                           </div>
                         </div>
@@ -1105,33 +1027,47 @@ export function MemoryPage({
       )}
 
       {/* Centered Large Frosted Markdown Reader Modal (Double-Click Graph Node) */}
-      {readerPresence.present && readerPresence.value && (
-        <MemoryReaderPane
-          readerPresence={readerPresence}
-          setActiveReaderNode={setActiveReaderNode}
-          readerHistoryOpen={readerHistoryOpen}
-          setReaderHistoryOpen={setReaderHistoryOpen}
-          loadReaderItemHistory={loadReaderItemHistory}
-          handleOpenAttachment={handleOpenAttachment}
-          readerHistoryLoading={readerHistoryLoading}
-          readerHistoryError={readerHistoryError}
-          readerHistoryVersions={readerHistoryVersions}
-          readerHistoryCurrentVer={readerHistoryCurrentVer}
-          readerHistoryExpandedId={readerHistoryExpandedId}
-          setReaderHistoryExpandedId={setReaderHistoryExpandedId}
-          readerRestoringId={readerRestoringId}
-          handleRestoreReaderHistory={handleRestoreReaderHistory}
-        />
-      )}
+      {readerPresence.present &&
+        readerPresence.value &&
+        lib.rows.some((r) => r.id === readerPresence.value?.displayId) && (
+          <MemoryReaderPane
+            readerPresence={readerPresence}
+            setActiveReaderNode={setActiveReaderNode}
+            readerHistoryOpen={readerHistoryOpen}
+            setReaderHistoryOpen={setReaderHistoryOpen}
+
+            history={
+              subView === 'graph' &&
+              readerRow && (
+                <div className="r2 inline-version" style={{ padding: '12px 22px 20px' }}>
+                  <Reader
+                    embedded
+                    start="history"
+                    r={readerRow}
+                    scope={sourceScope(readerRow, scope.canWrite===true)}
+                    member={readerRow.member ?? '本机用户'}
+                    layer="long_term"
+                    done={done}
+                  />
+                </div>
+              )
+            }
+            editor={subView==='graph' && readerRow && scope.canWrite===true && readerRow.status==='active' && readerRow.writable!==false && !readerRow.pendingSemanticReview && Number.isInteger(readerRow.version) && Number.isInteger(readerRow.revision) ? (
+              <div className="r2 inline-version" style={{ padding: '14px 22px 20px' }}><Reader key={readerRow.id+':edit'} embedded start="edit" r={readerRow} scope={sourceScope(readerRow,true)} member={readerRow.member??''} layer="long_term" done={done}/></div>
+            ) : undefined}
+            handleOpenAttachment={handleOpenAttachment}
+          />
+        )}
 
       {/* 左上角运行与沉降仪表盘浮岛（原先在左下，会跟底部控制岛挤在同一带） */}
       <div
-        className="glass-island enter-top"
+        className="glass-island enter-top r2-mileage"
+        data-open={metricsExpanded}
         style={{
           position: 'fixed',
           left: navCollapsed ? 96 : 244,
           // 与顶部切换岛同一水平线：切换岛在 top 48 上下，这里让两者顶部对齐
-          top: 52,
+          top: metricsExpanded ? 96 : 52,
           width: metricsExpanded ? 308 : 'auto',
           padding: metricsExpanded ? '12px 14px' : '5px 10px 5px 12px',
           borderRadius: metricsExpanded ? 18 : 999,
@@ -1140,7 +1076,8 @@ export function MemoryPage({
           display: 'flex',
           flexDirection: 'column',
           gap: metricsExpanded ? 10 : 0,
-          transition: 'left 0.26s var(--spring), width 0.24s var(--spring), padding 0.22s var(--spring), border-radius 0.22s var(--spring)',
+          transition:
+            'left 0.26s var(--spring), width 0.24s var(--spring), padding 0.22s var(--spring), border-radius 0.22s var(--spring)',
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -1170,10 +1107,13 @@ export function MemoryPage({
             title={metricsExpanded ? '收起运行仪表盘' : '展开运行仪表盘'}
           >
             <Activity size={13} color="var(--accent-green)" aria-hidden />
-            <span>运行里程</span>
+            <span className="mileage-title">运行里程</span>
             {!metricsExpanded && (
-              <span className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)', fontWeight: 400 }}>
-                {formatHours(runtimeMetrics.totalHours)}
+              <span
+                className="mono"
+                style={{ fontSize: 11, color: 'var(--text-secondary)', fontWeight: 400 }}
+              >
+                {total}
               </span>
             )}
             <span
@@ -1194,18 +1134,7 @@ export function MemoryPage({
               {metricsExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
             </span>
           </button>
-          {metricsExpanded && (
-            <button
-              type="button"
-              className="icon-btn"
-              style={{ width: 28, height: 28 }}
-              aria-label="调整沉降红线与提炼整理阈值"
-              title="调整沉降红线与提炼整理阈值"
-              onClick={() => setMaintOpen((v) => !v)}
-            >
-              <SlidersHorizontal size={12} aria-hidden />
-            </button>
-          )}
+
         </div>
 
         <div id="uc-metrics-panel" className="accordion-grid" data-open={metricsExpanded}>
@@ -1220,9 +1149,21 @@ export function MemoryPage({
                 }}
               >
                 {[
-                  { label: '总运行', val: formatHours(runtimeMetrics.totalHours) },
-                  { label: '本次开启', val: formatSessionDuration(runtimeMetrics.sessionMs) },
-                  { label: '有效运行', val: formatHours(runtimeMetrics.effectiveHours) },
+                  { label: '总运行', val: total },
+                  {
+                    label: '本次开启',
+                    val:
+                      typeof runtimeData?.sessionMs === 'number'
+                        ? formatSessionDuration(runtimeData.sessionMs)
+                        : '—',
+                  },
+                  {
+                    label: '有效运行',
+                    val:
+                      typeof runtimeData?.effectiveHours === 'number'
+                        ? formatHours(runtimeData.effectiveHours)
+                        : '—',
+                  },
                 ].map((m) => (
                   <div
                     key={m.label}
@@ -1266,143 +1207,28 @@ export function MemoryPage({
                 ))}
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    fontSize: 11,
-                    lineHeight: 1.3,
-                    color: 'var(--text-secondary)',
-                    whiteSpace: 'nowrap',
+              {subView === 'graph' && <div className="r2-summary">
+                <span>{lib.loading ? '读取中…' : graphStatus}</span>
+                <button
+                  className="icon-btn composer-chip"
+                  title="刷新记忆"
+                  aria-label="刷新记忆"
+                  onClick={() => {
+                    reload((n) => n + 1);
+                    advance((n) => n + 1);
                   }}
                 >
-                  <span>沉降红线 &lt;{sinkPct}% · 缓冲进度</span>
-                  <span
-                    className="mono"
-                    style={{
-                      flexShrink: 0,
-                      fontVariantNumeric: 'tabular-nums',
-                      color:
-                        runtimeMetrics.bufferTotal >= runtimeMetrics.refineNoteCount
-                          ? 'var(--accent-red)'
-                          : 'var(--text-primary)',
-                    }}
-                  >
-                    {runtimeMetrics.bufferTotal}/{runtimeMetrics.refineNoteCount}
-                  </span>
-                </div>
-                <div style={{ height: 3, borderRadius: 3, background: 'var(--surface-track)', overflow: 'hidden' }}>
-                  <div
-                    style={{
-                      width: `${Math.min(100, Math.round((runtimeMetrics.bufferTotal / Math.max(1, runtimeMetrics.refineNoteCount)) * 100))}%`,
-                      height: '100%',
-                      background:
-                        runtimeMetrics.bufferTotal >= runtimeMetrics.refineNoteCount
-                          ? 'var(--accent-red)'
-                          : 'var(--accent-blue)',
-                      transition: 'width 0.35s var(--spring)',
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  fontSize: 11,
-                  lineHeight: 1.3,
-                  color: 'var(--text-secondary)',
-                  paddingTop: 2,
-                }}
-              >
-                <span>
-                  召回：{recallStatus ? (recallStatus.config.enabled ? '已开' : '未开') : '—'}
-                </span>
-                <span className="mono" style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
-                  {recallStatus ? `${recallStatus.activeSessions} 会话` : '离线'}
-                </span>
-              </div>
+                  <RefreshCw size={13} />
+                </button>
+              </div>}
+              {runtime.error && <small>{runtime.error}</small>}
             </div>
           </div>
         </div>
       </div>
-
-      {/* 恢复历史版本的确认弹窗（破坏性操作，必须二次确认；确认后才真的调 POST /bucket/:which/restore） */}
-      {restorePresence.present && restorePresence.value && (
-        <div
-          className="backdrop-in"
-          data-closing={restorePresence.closing || undefined}
-          // ⚠️ 2026-12-09 修：补对话框语义 + 遮罩点击只判遮罩本身（原先点弹窗内容也会关）
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="uc-restore-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget && !restoring) setPendingRestore(null);
-          }}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'var(--backdrop-scrim)',
-            backdropFilter: 'blur(6px)',
-            zIndex: 'var(--z-modal)',
-            display: 'grid',
-            placeItems: 'center',
-            pointerEvents: 'auto',
-            padding: 24,
-          }}
-        >
-          <div
-            className="glass-island-strong modal-pop"
-            onClick={(e) => e.stopPropagation()}
-            style={{ width: 'min(430px, 92vw)', padding: 18, display: 'flex', flexDirection: 'column', gap: 12 }}
-          >
-            <div id="uc-restore-title" style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>确认恢复历史版本</div>
-            <div style={{ fontSize: 12, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
-              将把「{restorePresence.value.memo.topic}」的正文换回 v{restorePresence.value.version.version}
-              ，当前内容会先归档成一个新的历史版本（版本号 +1）。来源桶：{restorePresence.value.memo.owner === 'shared' ? 'user' : 'agent'}。
-            </div>
-            <div
-              className="mono"
-              style={{
-                fontSize: 11,
-                lineHeight: 1.5,
-                color: 'var(--text-muted)',
-                maxHeight: 96,
-                overflow: 'auto',
-                padding: 8,
-                borderRadius: 'var(--radius-sm)',
-                background: 'var(--surface-subtle)',
-                border: '1px solid var(--hairline)',
-                whiteSpace: 'pre-wrap',
-              }}
-            >
-              {restorePresence.value.version.content.slice(0, 400)}
-              {restorePresence.value.version.content.length > 400 ? '…' : ''}
-            </div>
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button
-                className="ghost-btn"
-                style={{ padding: '5px 12px', fontSize: 12 }}
-                disabled={restoring}
-                onClick={() => setPendingRestore(null)}
-              >
-                取消
-              </button>
-              <button
-                className="primary-btn"
-                style={{ padding: '5px 12px', fontSize: 12 }}
-                disabled={restoring}
-                onClick={() => void handleConfirmRestore()}
-              >
-                {restoring ? '恢复中…' : '确认恢复'}
-              </button>
-            </div>
-          </div>
+      {(problem || lib.skipped > 0 || lib.projectionError) && !metricsExpanded && (
+        <div className="glass-island r2-warning" style={{ left: navCollapsed ? 96 : 244 }}>
+          {problem || lib.projectionError || lib.skipped + ' 个工作区授权未匹配'}
         </div>
       )}
     </div>

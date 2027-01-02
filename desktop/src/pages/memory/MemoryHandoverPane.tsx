@@ -1,8 +1,9 @@
 import { Search, X } from 'lucide-react';
 import type { HandoverItem, OfficeMember } from '../../api/types';
 import { type Dispatch, type SetStateAction } from 'react';
+import { authorFilterIds, displayAuthor, recordKey, type HandoverViewItem, type PaneLoadState } from './memoryPaneView';
 
-interface MemoryHandoverPaneProps {
+interface MemoryHandoverPaneProps extends PaneLoadState {
   navCollapsed: boolean;
   permOpen: boolean;
   members: OfficeMember[];
@@ -14,7 +15,8 @@ interface MemoryHandoverPaneProps {
   handoverWorkspaces: [string, number][];
   handoverSearch: string;
   setHandoverSearch: Dispatch<SetStateAction<string>>;
-  filteredHandovers: HandoverItem[];
+  filteredHandovers: HandoverViewItem[];
+  workspaceLabels?: Record<string,string>;
   openHandoverReader: (h: HandoverItem) => Promise<void>;
 }
 
@@ -31,7 +33,7 @@ export function MemoryHandoverPane({
   handoverSearch,
   setHandoverSearch,
   filteredHandovers,
-  openHandoverReader,
+  openHandoverReader, workspaceLabels = {}, loading, error, retry,
 }: MemoryHandoverPaneProps) {
   return (
         <main
@@ -74,17 +76,13 @@ export function MemoryHandoverPane({
                 {(
                   [
                     { id: 'all' as const, name: '全部成员', short: '全', avatarUrl: undefined },
-                    ...members.map((m) => ({
-                      id: m.id as HandoverItem['authorId'],
-                      name: m.name,
-                      short: m.short,
-                      avatarUrl: m.avatarUrl,
-                    })),
-                    { id: 'other' as const, name: '未署名', short: '?', avatarUrl: undefined },
+                    ...authorFilterIds(members.map(m=>m.id),Object.keys(handoverAgentCounts)).map(id=>{
+                      const m=members.find(x=>x.id===id);
+                      return {id,name:displayAuthor(id,m?.name),short:m?.short??displayAuthor(id).slice(0,1),avatarUrl:m?.avatarUrl};
+                    }),
                   ]
                 ).map((card) => {
                   const count = handoverAgentCounts[card.id] ?? 0;
-                  if (card.id === 'other' && count === 0) return null;
                   const active = handoverAgent === card.id;
                   return (
                     <button
@@ -127,7 +125,7 @@ export function MemoryHandoverPane({
                       </span>
                       <span style={{ fontSize: 12.5, fontWeight: active ? 500 : 400 }}>{card.name}</span>
                       <span className="mono" style={{ fontSize: 11, color: active ? 'var(--accent-blue)' : 'var(--text-muted)' }}>
-                        {count}
+                        {loading || error ? "—" : count}
                       </span>
                     </button>
                   );
@@ -169,7 +167,7 @@ export function MemoryHandoverPane({
                           color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                         }}
                       >
-                        {ws} ({count})
+                        {workspaceLabels[ws] || ws} ({count})
                       </button>
                     );
                   })}
@@ -208,6 +206,7 @@ export function MemoryHandoverPane({
               </div>
             </div>
 
+            <small style={{color:"var(--text-muted)",padding:"0 6px"}}>此页仅显示已登记的工作区交接；未完成映射的历史归档不计入。</small>
             {/* Chronological Handover Stream (Newest First) */}
             <div
               className="enter-bottom"
@@ -220,16 +219,16 @@ export function MemoryHandoverPane({
                 paddingRight: 4,
               }}
             >
-              {filteredHandovers.length === 0 ? (
+              {loading || error || filteredHandovers.length === 0 ? (
                 <div className="glass-island fade-in" style={{ padding: 28, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
-                  当前筛选条件下暂无交接记录
+                  <span role={error?"alert":"status"}>{error || (loading?"正在读取交接记录…":"当前筛选条件下暂无已登记交接")}</span>{error && retry && <button className="ghost-btn" type="button" onClick={retry}>重新读取</button>}
                 </div>
               ) : (
                 filteredHandovers.map((h) => {
                   const memberMatch = members.find((m) => m.id === h.authorId);
                   return (
                     <article
-                      key={h.id}
+                      key={recordKey(h)}
                       className="glass-island glass-card-hover"
                       // ⚠️ 2026-12-09 修：原先是裸 article onClick —— 交接条目全靠鼠标点开，
                       // 键盘用户一条都读不了。补 role/tabIndex/Enter+Space。
@@ -254,7 +253,7 @@ export function MemoryHandoverPane({
                         gap: 8,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap:'wrap' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                           <span
                             style={{
@@ -288,15 +287,15 @@ export function MemoryHandoverPane({
                               border: '1px solid rgba(159,202,255,0.2)',
                               color: 'var(--accent-blue)',
                               fontSize: 11,
-                              whiteSpace: 'nowrap',
-                              flexShrink: 0,
+                              overflowWrap:'anywhere',
+                              minWidth:0,
                             }}
                           >
-                            {h.workspace}
+                            {h.workspaceLabel || workspaceLabels[h.workspace] || h.workspace}
                           </span>
                         </div>
                         <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
-                          {h.date} · #{h.id}
+                          {h.date} · {recordKey(h)}
                         </div>
                       </div>
 

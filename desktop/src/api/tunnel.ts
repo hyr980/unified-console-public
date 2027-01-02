@@ -10,7 +10,7 @@ export const ALLOWED_FUNNEL_PORTS: readonly TunnelPublicPort[] = [443, 8443, 100
 export const MAX_AUDIT_LOGS = 200;
 
 /** Core UC native service ports that must never be proxied directly through the tunnel. */
-export const BLOCKED_CORE_PORTS: readonly number[] = [19395, 8787, 19391];
+export const BLOCKED_CORE_PORTS: readonly number[] = [19395, 8787, 19391, 19411];
 
 export interface TunnelRouteRule {
   id: string;

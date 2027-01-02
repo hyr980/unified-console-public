@@ -11,6 +11,7 @@
 | [React / React DOM](https://react.dev/) | 19.3.1 | 桌面端界面渲染 | MIT |
 | [Lucide](https://lucide.dev/)（`lucide-react`） | 0.511.0 | 桌面端图标 | npm 包声明 ISC；图标来源见[上游许可](https://lucide.dev/license) |
 | [Three.js](https://threejs.org/)（`three` / `@types/three`） | 0.187.0 / 0.187.0 | 桌面端「向量图谱」3D WebGL 视图的按需渲染与交互 | [MIT](third-party-licenses/three-0.187.0.txt) |
+| [markdown-it](https://github.com/markdown-it/markdown-it) | 15.3.0 | 记忆正文 Markdown 渲染（禁用原始 HTML、图片请求与可执行链接） | [MIT 与传递依赖许可声明](third-party-licenses/markdown-it-15.3.0-dependencies.txt) |
 | [Vite](https://vite.dev/) / [TypeScript](https://www.typescriptlang.org/) | 6.4.6 / 5.8.3 | 前端构建与类型检查 | MIT / Apache-2.0 |
 | [Axum](https://github.com/tokio-rs/axum) / [Tokio](https://tokio.rs/) | 0.7.9 / 1.54.1 | 本机后端 HTTP 服务、远程 MCP 聚合网关与异步运行时 | 均为 MIT |
 | [Reqwest](https://github.com/seanmonstar/reqwest) / [rusqlite](https://github.com/rusqlite/rusqlite) | 0.12.28 / 0.32.1 | 本机 HTTP 客户端、SQLite 数据访问与在线备份（`bundled`、`backup` 特性） | MIT OR Apache-2.0 / MIT；SQLite 本身单独核对 |

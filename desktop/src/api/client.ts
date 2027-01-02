@@ -1,38 +1,17 @@
 import type {
   AgentWorkspaceGroup,
   AppSettings,
-  DbCleanupPayload,
-  DbCleanupResponse,
-  DbMaintenanceAction,
-  DbMaintenanceResponse,
-  DbOverviewResponse,
-  DbSnapshotManifest,
-  DbSnapshotsResponse,
   DotWakeSettings,
-  EpisodicItem,
-  EventAnchorItem,
   ExtensionSummary,
-  GraphMemoryEdge,
-  GraphMemoryNode,
-  HandoverItem,
-  ItemHistoryListResponse,
-  ItemHistoryRestoreResponse,
   LogEntry,
   MemberProfileMap,
-  MemoryRuntimeMetrics,
   OfficeAlert,
   OfficeImageAttachment,
   OfficeMember,
   OfficeMessage,
   OfficeTask,
-  PermanentMemo,
-  PoolKind,
-  PoolMemoryItem,
-  RecentHistoryResponse,
   ServiceId,
   ServiceStatusItem,
-  UnifiedRecallConfig,
-  UnifiedRecallStatus,
 } from './types';
 import { cleanDotWakeTargets, compatDotWakeTo, normalizeDotWakeRead, type RawDotWakeConfig } from './dotWakeTargets.ts';
 
@@ -487,7 +466,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
   const ports = {
     control: cfg?.controlPort ?? 19395,
     office: cfg?.officePort ?? 8787,
-    memory: cfg?.memoryPort ?? 19391,
+    memory: cfg?.memoryPort ?? 19411,
     media: cfg?.mediaPort ?? 19394,
     git: cfg?.gitPort ?? 19398,
   };
@@ -496,7 +475,7 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
   if (res.ok && res.data) {
     const rawServices = (res.data.services ?? {}) as Record<
       string,
-      { phase?: string; port?: number; pid?: number | null; enabled?: boolean }
+      { phase?: string; port?: number; pid?: number | null; backendPid?: number | null; startedAt?: string | null; enabled?: boolean }
     >;
     const rawExt = (res.data.extensions ?? {}) as { items?: Array<Record<string, unknown>> };
     const extensions: ExtensionSummary[] = Array.isArray(rawExt.items)
@@ -535,6 +514,8 @@ export async function probeBackendServices(): Promise<BootProbeResult> {
         phase: mapPhase(rawServices.memory?.phase),
         port: rawServices.memory?.port ?? ports.memory,
         pid: rawServices.memory?.pid,
+        backendPid: rawServices.memory?.backendPid,
+        startedAt: rawServices.memory?.startedAt,
       },
       {
         id: 'media',
@@ -1093,19 +1074,18 @@ export async function fetchOfficeMembers(): Promise<{
   for (const k of ovNames.keys()) if (!ignoredIds.has(k.toLowerCase())) idSet.add(k);
   for (const k of bindings.keys()) if (!ignoredIds.has(k.toLowerCase())) idSet.add(k);
   const dynamicIds = Array.from(idSet);
-  const moods = await Promise.all(dynamicIds.map((id) => fetchMemberEmotion(id)));
 
   const emptyMood = {
     valence: 0,
     arousal: 0,
     dominance: 0,
-    label: '暂无情绪记录',
+    // R2 archives legacy emotion data; there is no live emotion-state endpoint.
+    label: 'R2 暂无实时情绪数据',
     empty: true,
   };
 
-  const result: OfficeMember[] = dynamicIds.map((id, idx) => {
+  const result: OfficeMember[] = dynamicIds.map((id) => {
     const liveInfo = rawMap.get(id);
-    const emo = moods[idx];
     const resolvedName = liveInfo?.name || ovNames.get(id) || id;
     const sessionId = bindings.get(id) ?? '';
     return {
@@ -1117,7 +1097,7 @@ export async function fetchOfficeMembers(): Promise<{
       wakeMethods: liveInfo?.wakeMethods,
       workspace: liveInfo?.workspace || (sessionId ? `已绑定 ${sessionId.slice(0, 8)}` : '未绑定'),
       sessionId,
-      mood: emo ?? emptyMood,
+      mood: emptyMood,
     };
   });
 
@@ -1141,121 +1121,7 @@ export async function fetchOfficeMembers(): Promise<{
   return { live: true, members: result, agentEvidence, officeOnlineIds };
 }
 
-export async function fetchMemberEmotion(agentId: string): Promise<OfficeMember['mood'] | null> {
-  const res = await requestBackend<{
-    ok?: boolean;
-    empty?: boolean;
-    note?: string;
-    va?: { valence?: number; arousal?: number };
-    dominance?: number;
-    mood?: { v?: number; a?: number; label?: string; intensity?: number; ageMinutes?: number } | null;
-    episodes?: number | { items?: Array<{ zh?: string; causeZh?: string; intensity?: number; ageMinutes?: number }> };
-    episodeView?: {
-      empty?: boolean;
-      activeCount?: number;
-      mood?: { label?: string; intensity?: number; ageMinutes?: number };
-      items?: Array<{ zh?: string; causeZh?: string; intensity?: number; ageMinutes?: number }>;
-    };
-    state?: {
-      valence?: number;
-      arousal?: number;
-      dominance?: number;
-      intensity?: number;
-      ageMinutes?: number;
-      label?: string;
-      mood?: string;
-      v?: number;
-      a?: number;
-      d?: number;
-    };
-    valence?: number;
-    arousal?: number;
-    label?: string;
-  }>('memory', `/emotion2/state?agent=${encodeURIComponent(agentId)}&view=items&maxItems=2`, {
-    withInternalToken: true,
-    timeoutMs: 2500,
-  });
-  if (!res.ok || !res.data) return null;
 
-  const st = res.data.state ?? res.data;
-  const v =
-    typeof res.data.va?.valence === 'number'
-      ? res.data.va.valence
-      : typeof st.valence === 'number'
-        ? st.valence
-        : typeof (st as { v?: number }).v === 'number'
-          ? (st as { v: number }).v
-          : 0;
-  const a =
-    typeof res.data.va?.arousal === 'number'
-      ? res.data.va.arousal
-      : typeof st.arousal === 'number'
-        ? st.arousal
-        : typeof (st as { a?: number }).a === 'number'
-          ? (st as { a: number }).a
-          : 0;
-  const d =
-    typeof res.data.dominance === 'number'
-      ? res.data.dominance
-      : typeof st.dominance === 'number'
-        ? st.dominance
-        : typeof (st as { d?: number }).d === 'number'
-          ? (st as { d: number }).d
-          : 0;
-
-  if (res.data.episodeView) {
-    const view = res.data.episodeView;
-    const top = view.items?.[0];
-    if (view.empty || !top) {
-      return {
-        valence: 0,
-        arousal: 0,
-        dominance: 0,
-        intensity: 0,
-        label: '平静',
-        empty: true,
-      };
-    }
-    const extra = view.items?.[1]?.zh;
-    return {
-      valence: v,
-      arousal: a,
-      dominance: d,
-      intensity: typeof top.intensity === 'number' ? top.intensity : undefined,
-      ageMinutes: typeof top.ageMinutes === 'number' ? top.ageMinutes : undefined,
-      label: top.zh || view.mood?.label || '平静',
-      moodLabel: extra && extra !== top.zh ? `另有${extra}` : undefined,
-      cause: top.causeZh || undefined,
-      empty: false,
-    };
-  }
-
-  if (res.data.empty) {
-    return {
-      valence: 0,
-      arousal: 0,
-      dominance: 0,
-      label: '暂无情绪记录',
-      empty: true,
-    };
-  }
-  const legacyItems =
-    typeof res.data.episodes === 'object' && res.data.episodes !== null
-      ? res.data.episodes.items
-      : undefined;
-  const topEp = legacyItems?.[0];
-  const moodLabel = res.data.mood?.label || undefined;
-  const primaryLabel = topEp?.zh || moodLabel || String(st.label ?? '平稳');
-  return {
-    valence: v,
-    arousal: a,
-    dominance: d,
-    label: primaryLabel,
-    moodLabel: topEp?.zh && moodLabel && moodLabel !== topEp.zh ? moodLabel : undefined,
-    cause: topEp?.causeZh || undefined,
-    empty: false,
-  };
-}
 
 export async function fetchOfficeTasks(): Promise<{ live: boolean; tasks: OfficeTask[] }> {
   const res = await officeCall<{
@@ -1435,930 +1301,43 @@ export async function setOfficeDebug(enabled: boolean): Promise<{ ok: boolean; e
   return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
 }
 
-// ── Memory API ───────────────────────────────────────────────────────────────
-
-export async function fetchPermanentMemos(agentIds?: string[]): Promise<{ live: boolean; memos: PermanentMemo[] }> {
-  let agents = (agentIds ?? []).map((s) => s.trim()).filter(Boolean);
-  if (agents.length === 0) {
-    const ov = await requestBackend<{ agents?: Array<{ id?: string }> }>('control', '/overview', {
-      withInternalToken: true,
-      timeoutMs: 2500,
-    });
-    if (ov.ok && Array.isArray(ov.data?.agents)) {
-      agents = ov.data.agents
-        .map((a) => String(a?.id ?? '').trim())
-        .filter((id) => id && !['boss', 'user', 'system'].includes(id.toLowerCase()));
-    }
-  }
-  const probeAgent = agents[0] || 'unclaimed';
-  const [injectRes, userRes, ...agentResList] = await Promise.all([
-    requestBackend<{
-      builtinPrompts?: Array<{
-        id?: string;
-        title?: string;
-        source?: string;
-        locked?: boolean;
-        countsAgainstBudget?: boolean;
-        content?: string;
-      }>;
-    }>('memory', `/inject?agent=${encodeURIComponent(probeAgent)}`, { withInternalToken: true, timeoutMs: 3000 }),
-    requestBackend<{
-      ok?: boolean;
-      items?: Array<{ id?: number; topic?: string; content?: string; updated_at?: string; updatedAt?: string }>;
-    }>('memory', `/bucket/user?agent=${encodeURIComponent(probeAgent)}`, { withInternalToken: true, timeoutMs: 3000 }),
-    ...agents.map((a) =>
-      requestBackend<{
-        ok?: boolean;
-        items?: Array<{ id?: number; topic?: string; content?: string; updated_at?: string; updatedAt?: string }>;
-      }>('memory', `/bucket/agent?agent=${encodeURIComponent(a)}`, {
-        withInternalToken: true,
-        timeoutMs: 3000,
-      }),
-    ),
-  ]);
-
-  const anyOk = injectRes.ok || userRes.ok || agentResList.some((r) => r.ok);
-  if (!anyOk) return { live: false, memos: [] };
-
-  const memos: PermanentMemo[] = [];
-  if (injectRes.ok && Array.isArray(injectRes.data?.builtinPrompts)) {
-    injectRes.data.builtinPrompts.forEach((bp, idx) => {
-      if (!bp?.content) return;
-      memos.push({
-        id: -(idx + 1),
-        owner: 'shared',
-        // 内置条目用负 id，uid 加 builtin: 前缀保证跟真实桶的条目永不撞
-        uid: `builtin:${idx + 1}`,
-        topic: String(bp.title ?? '开场与协作规矩'),
-        content: String(bp.content),
-        updatedAt: '内置只读',
-        locked: bp.locked !== false,
-        source: String(bp.source ?? 'prompts/opening.md'),
-        countsAgainstBudget: bp.countsAgainstBudget === true,
-      });
-    });
-  }
-  if (userRes.ok && Array.isArray(userRes.data?.items)) {
-    for (const it of userRes.data.items) {
-      const id = Number(it.id ?? memos.length + 1);
-      memos.push({
-        id,
-        owner: 'shared',
-        // 跨桶唯一键：user 桶和 agent 桶的 id 各自从 1 起，裸 id 会撞号
-        uid: `shared:${id}`,
-        topic: String(it.topic ?? '共有条目'),
-        content: String(it.content ?? ''),
-        updatedAt: formatCompactTime(it.updatedAt ?? it.updated_at) || '最近',
-      });
-    }
-  }
-  agents.forEach((agentId, idx) => {
-    const r = agentResList[idx];
-    if (r.ok && Array.isArray(r.data?.items)) {
-      for (const it of r.data.items) {
-        const id = Number(it.id ?? (idx + 1) * 1000 + memos.length + 1);
-        memos.push({
-          id,
-          owner: agentId,
-          uid: `${agentId}:${id}`,
-          topic: String(it.topic ?? '永久条目'),
-          content: String(it.content ?? ''),
-          updatedAt: formatCompactTime(it.updatedAt ?? it.updated_at) || '最近',
-        });
-      }
-    }
-  });
-
-  return { live: true, memos };
-}
-
-// ⚠️ 2026-12-09：limit 参数已不再使用 —— 请求不带 limit，后端全给。
-//    保留形参是为了不改动调用方签名（MemoryPage 仍传 200，实际被忽略）。
-export async function fetchPoolItems(_limit = 100): Promise<{ live: boolean; items: PoolMemoryItem[] }> {
-  const [res, bufSummary] = await Promise.all([
-    requestBackend<{
-      ok?: boolean;
-      items?: Array<{
-        id?: number;
-        author_id?: string;
-        authorId?: string;
-        author_name?: string;
-        authorName?: string;
-        workspace?: string;
-        date?: string;
-        event_kind?: string;
-        kind?: string;
-        tier?: string;
-        heat?: number;
-        // ⚠️ 2026-12-09 补：/pool 实际返回的是这三个（实测），原先类型里没声明
-        //    ⇒ 读取处只能读 heat/date/created_at/updated_at，全是 undefined。
-        heatPct?: number;
-        eventAt?: number;
-        mtime?: string;
-        hits?: number;
-        created_at?: string | number;
-        updated_at?: string | number;
-        body?: string;
-        text?: string;
-      }>;
-    // ⚠️ 2026-12-09：不传 limit，让后端全给（库里实测竞争档 447 条）。
-    //    原先传 200 而后端 clamp(1,200) ⇒ 只看得到 200 条，247 条拿不到。
-    //    后端已放开上限（pool.rs 的 lim = limit.max(1)，http_api 不传 limit 时给 usize::MAX）。
-    }>('memory', `/pool`, { timeoutMs: 8000 }),
-    requestBackend<{
-      ok?: boolean;
-      total?: number;
-      sinkPct?: number;
-      groups?: Array<{ workspace?: string; kind?: string; n?: number }>;
-    }>('memory', '/buffer', { timeoutMs: 4000 }),
-  ]);
-
-  if (!res.ok && !bufSummary.ok) {
-    return { live: false, items: [] };
-  }
-
-  const validKinds: PoolKind[] = ['pitfall', 'work', 'fact', 'todo', 'rule', 'said'];
-  const items: PoolMemoryItem[] = [];
-  const seenIds = new Set<number>();
-
-  if (res.ok && Array.isArray(res.data?.items)) {
-    res.data.items.forEach((it, idx) => {
-      const id = Number(it.id ?? idx + 1);
-      if (seenIds.has(id)) return;
-      seenIds.add(id);
-      const rawKind = String(it.event_kind ?? it.kind ?? 'fact') as PoolKind;
-      const kind: PoolKind = validKinds.includes(rawKind) ? rawKind : 'fact';
-      const rawWs = String(it.workspace ?? '通用').trim();
-      // ⚠️ 2026-12-09 修：原先只留路径末段（split 后 pop），实测 pool 里同时有
-      //    `统一控制台` / `d:/统一控制台` / `d:/统一控制台-rust` —— 前两个末段相同
-      //    ⇒ 被合并成同一项，不同工作区的记录混在一起。改为保留完整路径，
-      //    只有「通用」这类无路径的值原样保留。
-      const wsShort = rawWs || '通用';
-      const authorId = String(it.authorId ?? it.author_id ?? '');
-      const authorName = String(it.authorName ?? it.author_name ?? (authorId ? formatAgentName(authorId) : wsShort));
-      // ⚠️ 2026-12-09 修：/pool 返回的键是 `heatPct`（实测 63.0），不是 `heat`。
-      //    原先只读 it.heat ⇒ 永远 undefined ⇒ 恒走兜底 50 ⇒ 热度全显示 50%、
-      //    红线分组 heat>=sinkPct 恒真、「按热度」排序等于没排。
-      //    it.heat 保留给 /buffer 那半（它确实叫 heat），两条路都要认。
-      const hasHeatPct = typeof it.heatPct === 'number';
-      const rawHeat = hasHeatPct ? it.heatPct! : typeof it.heat === 'number' ? it.heat : 50;
-      // heatPct 恒为 0..100 百分数，不得把 0.5% 误放大为 50%；仅旧字段 heat 在 (0, 1] 时按比例换算
-      const heat =
-        !hasHeatPct && rawHeat <= 1 && rawHeat > 0
-          ? Math.round(rawHeat * 100)
-          : Math.round(Math.min(100, Math.max(0, rawHeat)) * 10) / 10;
-      // ⚠️ 2026-12-09 修：/pool 只给 `mtime`（日期串）和 `eventAt`（毫秒时间戳），
-      //    没有 date / updated_at / created_at（实测键集：authorId authorName body
-      //    eventAt heatPct id kind mtime workspace）。原先三个都读不到 ⇒ time 恒为
-      //    「最近」、ts 用 Date.now()-idx*60000 伪造 ⇒ 「按时间」排序也是假的。
-      const eventAt = typeof it.eventAt === 'number' && it.eventAt > 0 ? it.eventAt : null;
-      const rawDate = it.date || formatCompactTime(it.updated_at ?? it.created_at) || (eventAt ? formatCompactTime(eventAt) : '') || String(it.mtime ?? '') || '最近';
-      const parsedTs = Date.parse(String(it.updated_at ?? it.created_at ?? it.date ?? ''));
-      const ts = !Number.isNaN(parsedTs) ? parsedTs : eventAt ?? (Number.isNaN(Date.parse(String(it.mtime ?? ''))) ? Date.now() - idx * 60000 : Date.parse(String(it.mtime)));
-      items.push({
-        id,
-        authorId: authorId || wsShort,
-        authorName,
-        workspace: wsShort,
-        kind,
-        tier: it.tier === 'buffer' ? 'buffer' : 'dynamic',
-        heat,
-        hits: typeof it.hits === 'number' ? it.hits : 0,
-        time: rawDate,
-        ts,
-        text: String(it.body ?? it.text ?? ''),
-      });
-    });
-  }
-
-  // ⚠️ 2026-12-09 放开：原先 slice(0,16) 只取前 16 组（实测有 19 组）、每组 limit=20
-  //    ⇒ 缓冲档也看不全。现在全组全量：后端 /buffer 已放开 500 上限，不传 limit 给全量。
-  const groups = Array.isArray(bufSummary.data?.groups) ? bufSummary.data!.groups : [];
-  if (groups.length > 0) {
-    const bufLists = await Promise.all(
-      groups.map((g) => {
-        const ws = encodeURIComponent(String(g.workspace ?? ''));
-        const kd = encodeURIComponent(String(g.kind ?? ''));
-        return requestBackend<{
-          ok?: boolean;
-          items?: Array<{
-            id?: number;
-            workspace?: string;
-            kind?: string;
-            body?: string;
-            text?: string;
-            event_at?: number;
-            heat?: number;
-          }>;
-        }>('memory', `/buffer?workspace=${ws}&kind=${kd}`, { timeoutMs: 8000 });
-      }),
-    );
-
-    bufLists.forEach((bl) => {
-      if (!bl.ok || !Array.isArray(bl.data?.items)) return;
-      for (const it of bl.data.items) {
-        const id = Number(it.id ?? 0);
-        if (!id || seenIds.has(id)) continue;
-        seenIds.add(id);
-        const rawKind = String(it.kind ?? 'fact') as PoolKind;
-        const kind: PoolKind = validKinds.includes(rawKind) ? rawKind : 'fact';
-        const rawWs = String(it.workspace ?? '通用').trim();
-        // 同上：保留完整路径，避免同名末段合并
-        const wsShort = rawWs || '通用';
-        const rawHeat = typeof it.heat === 'number' ? it.heat : 15;
-        const heat = Math.round(Math.min(29.9, Math.max(1, rawHeat)) * 10) / 10;
-        const ts = typeof it.event_at === 'number' && it.event_at > 0 ? it.event_at : Date.now();
-        const d = new Date(ts);
-        const dateStr = !Number.isNaN(d.getTime())
-          ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-          : '待消化';
-        items.push({
-          id,
-          authorId: wsShort,
-          authorName: wsShort,
-          workspace: wsShort,
-          kind,
-          tier: 'buffer',
-          heat,
-          hits: 0,
-          time: dateStr,
-          ts,
-          text: String(it.body ?? it.text ?? ''),
-        });
-      }
-    });
-  }
-
-  return { live: true, items };
-}
-
-export async function fetchEventAnchors(opts?: {
-  scope?: string;
-  status?: string;
-  workspace?: string;
-  q?: string;
-  limit?: number;
-}): Promise<{ live: boolean; events: EventAnchorItem[]; total: number }> {
-  const params = new URLSearchParams();
-  if (opts?.scope && opts.scope !== 'all') params.set('scope', opts.scope);
-  if (opts?.status && opts.status !== 'all') params.set('status', opts.status);
-  if (opts?.workspace && opts.workspace !== 'all') params.set('workspace', opts.workspace);
-  if (opts?.q?.trim()) params.set('q', opts.q.trim());
-  if (typeof opts?.limit === 'number' && opts.limit > 0) params.set('limit', String(opts.limit));
-  const qs = params.toString();
-  const res = await requestBackend<{
-    ok?: boolean;
-    events?: EventAnchorItem[];
-    total?: number;
-  }>('memory', `/events${qs ? `?${qs}` : ''}`, {
-    withInternalToken: true,
-    timeoutMs: 5000,
-  });
-  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.events)) {
-    return { live: false, events: [], total: 0 };
-  }
-  const events = res.data.events;
-  return {
-    live: true,
-    events,
-    total: typeof res.data.total === 'number' ? res.data.total : events.length,
-  };
-}
-
-export async function fetchEpisodicItems(opts?: {
-  owner?: string;
-  includeOthers?: boolean;
-  visibility?: string;
-  q?: string;
-  limit?: number;
-}): Promise<{ live: boolean; items: EpisodicItem[]; total: number }> {
-  const params = new URLSearchParams();
-  if (opts?.owner && opts.owner !== 'all') params.set('owner', opts.owner);
-  if (opts?.includeOthers !== undefined) params.set('includeOthers', opts.includeOthers ? '1' : '0');
-  if (opts?.visibility && opts.visibility !== 'all') params.set('visibility', opts.visibility);
-  if (opts?.q?.trim()) params.set('q', opts.q.trim());
-  if (typeof opts?.limit === 'number' && opts.limit > 0) params.set('limit', String(opts.limit));
-  const qs = params.toString();
-  const res = await requestBackend<{
-    ok?: boolean;
-    items?: EpisodicItem[];
-    total?: number;
-  }>('memory', `/episodic${qs ? `?${qs}` : ''}`, {
-    withInternalToken: true,
-    timeoutMs: 5000,
-  });
-  if (!res.ok || res.data?.ok === false || !Array.isArray(res.data?.items)) {
-    return { live: false, items: [], total: 0 };
-  }
-  const items = res.data.items;
-  return {
-    live: true,
-    items,
-    total: typeof res.data.total === 'number' ? res.data.total : items.length,
-  };
-}
-
+// ── Member passive recall (native R2 host settings) ─────────────────────
 export type RecallHostSettings = Record<string, boolean>;
 
+function validRecallSettings(response: unknown): RecallHostSettings | null {
+  if (!response || typeof response !== 'object') return null;
+  const { ok, members } = response as { ok?: unknown; members?: unknown };
+  if (ok !== true || !members || typeof members !== 'object' || Array.isArray(members)) return null;
+  if (!Object.values(members).every((v) => typeof v === 'boolean')) return null;
+  return members as RecallHostSettings;
+}
+
 export async function fetchRecallHostSettings(): Promise<RecallHostSettings | null> {
-  const res = await requestBackend<{ ok?: boolean; members?: RecallHostSettings }>(
-    'memory', '/recall/unified/host-settings', { timeoutMs: 3000 },
-  );
-  return res.ok && res.data?.ok === true && res.data.members ? res.data.members : null;
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  try {
+    return validRecallSettings(await invoke('memory_r2', { op: 'recallSettings', args: {} }));
+  } catch {
+    return null;
+  }
 }
 
 export async function saveRecallHostSetting(memberId: string, enabled: boolean): Promise<{
   members: RecallHostSettings | null; error?: string;
 }> {
-  const res = await requestBackend<{ ok?: boolean; members?: RecallHostSettings; error?: string }>(
-    'memory', '/recall/unified/host-settings',
-    { method: 'POST', body: { memberId, enabled }, withInternalToken: true, timeoutMs: 5000 },
-  );
-  if (!res.ok || res.data?.ok !== true || !res.data.members) {
-    return { members: null, error: res.data?.error ?? res.error ?? '保存失败' };
-  }
-  return { members: res.data.members };
-}
-
-export async function fetchUnifiedRecallStatus(): Promise<{
-  live: boolean;
-  status: UnifiedRecallStatus | null;
-}> {
-  const res = await requestBackend<{
-    ok?: boolean;
-    activeSessions?: number;
-    config?: Partial<UnifiedRecallConfig>;
-  }>('memory', '/recall/unified/status', { timeoutMs: 4000 });
-  if (!res.ok || res.data?.ok === false || !res.data?.config) {
-    return { live: false, status: null };
-  }
-  const c = res.data.config;
-  return {
-    live: true,
-    status: {
-      activeSessions: typeof res.data.activeSessions === 'number' ? res.data.activeSessions : 0,
-      config: {
-        enabled: Boolean(c.enabled),
-        maxPasteChars: typeof c.maxPasteChars === 'number' ? c.maxPasteChars : 600,
-        sessionStateTtlSec: typeof c.sessionStateTtlSec === 'number' ? c.sessionStateTtlSec : 7200,
-        ultraRareDfRatio: typeof c.ultraRareDfRatio === 'number' ? c.ultraRareDfRatio : 0.006,
-        ultraRareMinDf: typeof c.ultraRareMinDf === 'number' ? c.ultraRareMinDf : 5,
-        workQuota: typeof c.workQuota === 'number' ? c.workQuota : 2,
-        episodicQuota: typeof c.episodicQuota === 'number' ? c.episodicQuota : 1,
-        tauEpisodic: typeof c.tauEpisodic === 'number' ? c.tauEpisodic : 0.66,
-        tauStatic: typeof c.tauStatic === 'number' ? c.tauStatic : 0.68,
-        tauPool: typeof c.tauPool === 'number' ? c.tauPool : 0.72,
-        cooldownTurns: typeof c.cooldownTurns === 'number' ? c.cooldownTurns : 6,
-        cooldownPenalty: typeof c.cooldownPenalty === 'number' ? c.cooldownPenalty : 0.2,
-      },
-    },
-  };
-}
-
-function inferHandoverAuthor(
-  rawAuthorId?: string | null,
-  rawAuthorName?: string | null,
-  _title?: string,
-  _summary?: string,
-): { id: string; name: string } {
-  const aid = (rawAuthorId ?? '').trim().toLowerCase();
-  if (aid) return { id: aid, name: rawAuthorName?.trim() || aid };
-  return { id: 'other', name: rawAuthorName?.trim() || '未署名' };
-}
-
-// ⚠️ 2026-12-09 修：每类目只拉 limit=50 条，但后端 /list?categories=1 的 `n` 才是真实总数
-//    （实测 dsh-vrchatwork n=146、DSH-data n=79、统一控制台 n=58，都只返 50 条）。
-//    原先前端拿 items.length 当总数 ⇒ 成员卡显示 50 而实际有 146。
-//    totals 返回后端真实 n，items 仍是已拉取的那批（列表只画得动 50 条）。
-export async function fetchHandoverItems(): Promise<{
-  live: boolean;
-  items: HandoverItem[];
-  totals: Record<string, number>;
-  total: number;
-}> {
-  const catRes = await requestBackend<{
-    categories?: Array<{ category?: string; name?: string; n?: number }>;
-  }>('memory', '/list?domain=handover&categories=1', { timeoutMs: 4000 });
-
-  if (!catRes.ok || !Array.isArray(catRes.data?.categories)) {
-    return { live: false, items: [], totals: {}, total: 0 };
-  }
-
-  // 后端真实条数（key 用去掉「交接\」前缀的 workspace 名，跟 items 里的 workspace 对齐）
-  const totals: Record<string, number> = {};
-  let total = 0;
-  for (const c of catRes.data.categories) {
-    const cat = String(c.category ?? c.name ?? '');
-    if (!cat) continue;
-    const ws = cat.replace(/^交接[\\/]/, '').trim() || cat;
-    const n = typeof c.n === 'number' ? c.n : 0;
-    totals[ws] = n;
-    total += n;
-  }
-
-  const cats = catRes.data.categories
-    .map((c) => String(c.category ?? c.name ?? ''))
-    .filter(Boolean);
-
-  if (cats.length === 0) return { live: true, items: [], totals, total };
-
-  const lists = await Promise.all(
-    cats.map((cat) =>
-      requestBackend<{
-        items?: Array<{
-          id?: number;
-          title?: string;
-          category?: string;
-          summary?: string;
-          mtime?: string;
-          authorId?: string | null;
-          authorName?: string | null;
-        }>;
-      }>('memory', `/list?domain=handover&category=${encodeURIComponent(cat)}`, {
-        timeoutMs: 8000,
-      }),
-    ),
-  );
-
-  const items: HandoverItem[] = [];
-  const seen = new Set<number>();
-
-  cats.forEach((cat, idx) => {
-    const workspace = cat.replace(/^交接[\\/]/, '').trim() || cat;
-    const rawItems = lists[idx]?.data?.items ?? [];
-    for (const it of rawItems) {
-      const id = Number(it.id ?? 0);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const title = String(it.title ?? `交接 #${id}`);
-      const summary = String(it.summary ?? '');
-      const date = String(it.mtime ?? '');
-      const parsedTs = Date.parse(date);
-      const ts = !Number.isNaN(parsedTs) ? parsedTs : 0;
-      const author = inferHandoverAuthor(it.authorId, it.authorName, title, summary);
-      items.push({
-        id,
-        title,
-        workspace,
-        category: cat,
-        authorId: author.id,
-        authorName: author.name,
-        date: date || '未知日期',
-        ts,
-        summary,
-      });
-    }
-  });
-
-  // Sort strictly newest first (date desc, then id desc for same-day precision)
-  items.sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.id - a.id));
-  return { live: true, items, totals, total };
-}
-
-/**
- * 向量图谱的真实语义布局（`GET /vector-graph`）。
- *
- * ⚠️ 2026-12-08 加：原来这个函数是拿 `/list` 的类目清单，用 golden-angle 螺旋算坐标、
- *    按类目顺序和字符串前缀连边 —— 一条向量都没用上，名字叫「向量图谱」而已。
- *    现在改成走 `/vector-graph`：后端取出真实的 512 维向量做 PCA 投影当坐标，
- *    按余弦相似度连边，图上的距离和连线才真的表示语义远近。
- *
- * 返回 null 表示这条新路不可用（后端没编 `onnx` 特性、库还没建向量、
- * 或者是旧版后端没这个路由），调用方据此回退到旧的类目布局。
- */
-async function fetchVectorGraphLayout(
-  targetTotal: number,
-  dim: 2 | 3 = 2,
-): Promise<{ nodes: GraphMemoryNode[]; edges: GraphMemoryEdge[]; empty: boolean; dim: number } | null> {
-  const dimParam = dim === 3 ? '&dim=3' : '';
-  const res = await requestBackend<{
-    ok?: boolean;
-    nodes?: Array<{
-      id?: number;
-      title?: string;
-      category?: string;
-      date?: string;
-      status?: string;
-      tier?: string;
-      x?: number;
-      y?: number;
-      z?: number;
-    }>;
-    edges?: Array<{ src?: number; dst?: number; kind?: string; weight?: number }>;
-    projection?: { dim?: number; method?: string };
-  }>('memory', `/vector-graph?limit=${encodeURIComponent(String(targetTotal))}&neighbors=3&minScore=0.55${dimParam}`, {
-    // ⚠️ 后端全量 2700+ 条时实测 300~400ms（多线程算边），超时要比它宽
-    timeoutMs: 60000,
-  });
-
-  if (!res.ok || !res.data?.ok) return null;
-
-  const rawNodes = res.data.nodes ?? [];
-  const returnedDim = Number(res.data.projection?.dim ?? (dim === 3 ? 2 : 2));
-  if (rawNodes.length === 0) {
-    return { nodes: [], edges: [], empty: true, dim: returnedDim };
-  }
-  if (dim === 3) {
-    // 3D 必须来自后端真实 3D 投影（含有限 z 坐标），绝不给 2D 坐标补随机 z
-    const hasReal3D =
-      returnedDim === 3 && rawNodes.every((n) => typeof n.z === 'number' && Number.isFinite(n.z));
-    if (!hasReal3D) return null;
-  }
-
-  // 类目到 cluster 序号的映射：渲染层用 cluster 选配色，同类目同色
-  const clusterOf = new Map<string, number>();
-  const nodes: GraphMemoryNode[] = rawNodes.map((n) => {
-    const id = Number(n.id ?? 0);
-    const category = String(n.category ?? '');
-    if (!clusterOf.has(category)) clusterOf.set(category, clusterOf.size);
-    const x = Number(n.x);
-    const y = Number(n.y);
-    const z = typeof n.z === 'number' ? Number(n.z) : undefined;
-    const title = String(n.title ?? `记忆 #${id}`);
-    return {
-      id,
-      title: title.slice(0, 48),
-      category,
-      date: String(n.date ?? ''),
-      // 后端不返回 heat，统一给中等值：渲染层用它微调节点半径，
-      // 给常数不会让任何节点异常大或异常小
-      heat: 50,
-      tier: 'hot',
-      x: Number.isFinite(x) ? x : 0.5,
-      y: Number.isFinite(y) ? y : 0.5,
-      ...(dim === 3 && z !== undefined && Number.isFinite(z) ? { z } : {}),
-      cluster: clusterOf.get(category) ?? 0,
-      markdown: `# ${title}`,
-      attachments: [],
-      // 遗忘区的条目也画出来，但要让渲染层能区分颜色
-      status: typeof n.status === 'string' ? n.status : 'active',
-      // 坐标来自后端投影，是权威布局 —— 渲染层必须锁住，不能再跑力导向
-      layoutLocked: true,
-    };
-  });
-
-  const validIds = new Set(nodes.map((n) => n.id));
-  const kinds: GraphMemoryEdge['kind'][] = ['semantic', 'same_incident', 'same_cluster', 'abstract_of'];
-  const edges: GraphMemoryEdge[] = [];
-  for (const e of res.data.edges ?? []) {
-    const src = Number(e.src);
-    const dst = Number(e.dst);
-    // 边只保留两端都在节点集里的：后端 limit 截断后可能有悬空边，
-    // 渲染层的 nodeMap.get 会拿不到并直接跳过，这里先剔掉更省事
-    if (!validIds.has(src) || !validIds.has(dst) || src === dst) continue;
-    const rawKind = String(e.kind ?? 'semantic');
-    const kind = (kinds as string[]).includes(rawKind) ? (rawKind as GraphMemoryEdge['kind']) : 'semantic';
-    const w = Number(e.weight);
-    edges.push({ src, dst, kind, weight: Number.isFinite(w) ? Math.max(0, Math.min(1, w)) : 0.5 });
-  }
-
-  return { nodes, edges, empty: false, dim: returnedDim };
-}
-
-/**
- * 获取 3D 向量图谱（`GET /vector-graph?dim=3`）。
- * 按维度与 2D 独立请求；绝不给 2D 坐标伪造随机 z。
- */
-export async function fetchMemoryGraph3D(targetTotal = 20000): Promise<{
-  live: boolean;
-  nodes: GraphMemoryNode[];
-  edges: GraphMemoryEdge[];
-  reason?: string;
-}> {
-  const viaVector = await fetchVectorGraphLayout(targetTotal, 3).catch(() => null);
-  if (!viaVector) {
-    return {
-      live: false,
-      nodes: [],
-      edges: [],
-      reason: '后端暂不支持 3D 向量投影或记忆库离线',
-    };
-  }
-  return { live: true, nodes: viaVector.nodes, edges: viaVector.edges };
-}
-
-export async function fetchMemoryGraph(targetTotal = 20000): Promise<{
-  live: boolean;
-  nodes: GraphMemoryNode[];
-  edges: GraphMemoryEdge[];
-}> {
-  // 优先走真实的向量语义布局；不可用再退回原来的类目螺旋布局
-  const viaVector = await fetchVectorGraphLayout(targetTotal).catch(() => null);
-  if (viaVector && viaVector.nodes.length > 0) {
-    return { live: true, nodes: viaVector.nodes, edges: viaVector.edges };
-  }
-
-  const catRes = await requestBackend<{
-    ok?: boolean;
-    categories?: Array<{ category?: string; name?: string; count?: number; n?: number }>;
-  }>('memory', '/list?domain=memory&categories=1', { timeoutMs: 4000 });
-
-  if (!catRes.ok || !catRes.data) {
-    return { live: false, nodes: [], edges: [] };
-  }
-
-  // Skip 竞争档 (belongs to Competition Pool tab) so Vector Graph shows real static-layer knowledge clusters
-  const rawCats = (catRes.data.categories ?? [])
-    .map((c) => ({
-      name: String(c.category ?? c.name ?? ''),
-      count: Number(c.n ?? c.count ?? 1),
-    }))
-    .filter((c) => Boolean(c.name) && c.name !== '竞争档')
-    .slice(0, 20);
-
-  if (rawCats.length === 0) {
-    return { live: true, nodes: [], edges: [] };
-  }
-
-  // Allocate per-category quota proportionally by sqrt(count) with breathing room
-  const weights = rawCats.map((c) => Math.sqrt(Math.max(1, c.count)));
-  const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
-  const quotas = rawCats.map((c, idx) =>
-    Math.min(c.count, Math.max(4, Math.min(14, Math.round((weights[idx] / weightSum) * targetTotal)))),
-  );
-
-  const lists = await Promise.all(
-    rawCats.map((cat, idx) =>
-      requestBackend<{
-        ok?: boolean;
-        items?: Array<{
-          id?: number;
-          title?: string;
-          category?: string;
-          summary?: string;
-          tier?: string;
-          heat?: number;
-          body?: string;
-          text?: string;
-          mtime?: string;
-          created_at?: string;
-          updated_at?: string;
-        }>;
-      }>('memory', `/list?domain=memory&category=${encodeURIComponent(cat.name)}&limit=${quotas[idx]}`, {
-        timeoutMs: 5000,
-      }),
-    ),
-  );
-
-  const nodes: GraphMemoryNode[] = [];
-  const edges: GraphMemoryEdge[] = [];
-  const seen = new Set<number>();
-  const clusterHubs: Array<{ id: number; cat: string; topDomain: string }> = [];
-
-  // Golden-angle spiral distribution for organic galaxy layout across all categories
-  const goldenAngle = 2.399963229728653;
-
-  rawCats.forEach((cat, clusterIdx) => {
-    const items = lists[clusterIdx]?.data?.items ?? [];
-    if (items.length === 0) return;
-
-    const rNorm = 0.08 + 0.36 * Math.sqrt((clusterIdx + 0.5) / rawCats.length);
-    const theta = clusterIdx * goldenAngle;
-    const cx = 0.5 + Math.cos(theta) * rNorm * 1.15;
-    const cy = 0.5 + Math.sin(theta) * rNorm * 0.92;
-    const clusterIds: number[] = [];
-
-    items.forEach((it, idx) => {
-      const id = Number(it.id ?? clusterIdx * 10000 + idx + 1);
-      if (seen.has(id)) return;
-      seen.add(id);
-      clusterIds.push(id);
-
-      const subAngle = idx * goldenAngle;
-      const spread = idx === 0 ? 0 : 0.025 + Math.sqrt(idx) * 0.018;
-      const rawHeat = typeof it.heat === 'number' ? it.heat : Math.max(24, 92 - idx * 2);
-      const heat = rawHeat <= 1 && rawHeat > 0 ? Math.round(rawHeat * 100) : Math.round(Math.min(100, Math.max(15, rawHeat)));
-      const summary = String(it.summary ?? it.body ?? it.text ?? '');
-      const title = String(it.title ?? summary.split('\n')[0] ?? `记忆 #${id}`).slice(0, 48);
-
-      nodes.push({
-        id,
-        title,
-        category: String(it.category ?? cat.name),
-        date: String(it.mtime ?? formatCompactTime(it.updated_at ?? it.created_at) ?? '最近'),
-        heat,
-        tier: it.tier === 'cold' ? 'cold' : 'hot',
-        x: Math.min(0.95, Math.max(0.05, cx + Math.cos(subAngle) * spread)),
-        y: Math.min(0.94, Math.max(0.06, cy + Math.sin(subAngle) * spread)),
-        cluster: clusterIdx,
-        markdown: summary ? `# ${title}\n\n${summary}` : `# ${title}`,
-        attachments: [],
-      });
-    });
-
-    if (clusterIds.length > 0) {
-      const hubId = clusterIds[0];
-      const topDomain = cat.name.split(/[\\/]/)[0] || cat.name;
-      clusterHubs.push({ id: hubId, cat: cat.name, topDomain });
-
-      // Connect cluster members to hub + light ring chain for organic mesh
-      for (let i = 1; i < clusterIds.length; i++) {
-        edges.push({
-          src: hubId,
-          dst: clusterIds[i],
-          kind: i <= 3 ? 'same_incident' : 'same_cluster',
-          weight: i <= 3 ? 0.85 : 0.65,
-        });
-        if (i > 1 && i % 3 === 0) {
-          edges.push({
-            src: clusterIds[i - 1],
-            dst: clusterIds[i],
-            kind: 'same_cluster',
-            weight: 0.5,
-          });
-        }
-      }
-    }
-  });
-
-  // Semantic bridges: link categories sharing the same top domain (e.g. 外部工具\*) + spiral neighbor bridges
-  for (let i = 0; i < clusterHubs.length; i++) {
-    const a = clusterHubs[i];
-    if (i + 1 < clusterHubs.length) {
-      edges.push({ src: a.id, dst: clusterHubs[i + 1].id, kind: 'semantic', weight: 0.4 });
-    }
-    for (let j = i + 1; j < clusterHubs.length; j++) {
-      const b = clusterHubs[j];
-      if (a.topDomain === b.topDomain) {
-        edges.push({ src: a.id, dst: b.id, kind: 'abstract_of', weight: 0.72 });
-      }
-    }
-  }
-
-  return { live: true, nodes, edges };
-}
-
-export async function fetchMemoryItemDetail(id: number): Promise<{
-  markdown?: string;
-  attachments?: { name: string; path: string; size: string }[];
-} | null> {
-  const [itemRes, attachRes] = await Promise.all([
-    requestBackend<{
-      ok?: boolean;
-      item?: { body?: string; text?: string; title?: string };
-      body?: string;
-      text?: string;
-    }>('memory', `/get?id=${id}`, { timeoutMs: 3000, withInternalToken: true }),
-    requestBackend<{
-      ok?: boolean;
-      // ⚠️ 2026-12-09 修：后端返回的键是 `items`（实测 {count,itemId,items,ok}），
-      //    不是 `attachments`。原先读 attachments ⇒ 恒 undefined ⇒ 附件条永远不显示。
-      items?: Array<{ name?: string; filename?: string; path?: string; size?: number | string }>;
-      attachments?: Array<{ name?: string; filename?: string; path?: string; size?: number | string }>;
-    }>('memory', `/attach/list?item=${id}`, { timeoutMs: 2500 }),
-  ]);
-
-  if (!itemRes.ok && !attachRes.ok) return null;
-  const item = itemRes.data?.item ?? itemRes.data;
-  const markdown = item?.body ?? item?.text;
-  // 后端给 items；attachments 留着兜旧形状，两边都认
-  const rawAttach = Array.isArray(attachRes.data?.items)
-    ? attachRes.data!.items
-    : Array.isArray(attachRes.data?.attachments)
-      ? attachRes.data!.attachments
-      : null;
-  const attachments = rawAttach
-    ? rawAttach.map((a) => ({
-        name: String(a.name ?? a.filename ?? '附件'),
-        path: String(a.path ?? ''),
-        size: typeof a.size === 'number' ? `${Math.max(1, Math.round(a.size / 1024))} KB` : String(a.size ?? ''),
-      }))
-    : undefined;
-
-  return { markdown, attachments };
-}
-
-// ⚠️ 2026-12-09 修：原先硬传 `candidates: []`，而后端 tasks.rs:155-157 见空数组直接回
-//    `invalid-candidates`（「请提供已有条目作为候选」）⇒ 「触发消化」「触发做梦」两个按钮
-//    **必定失败**，等于坏的。
-//    现在自己从后端取真实候选：
-//    · digest 只能吃竞争档（tasks.rs:471 `row.5 != "pool"` 就报「消化只能使用竞争档原料」）
-//    · dream 判静态层条目存废，候选要带 version（apply 时会比对，变了报 stale）
-//    候选取不到就**不创建**，如实报错 —— 不传空数组去撞后端门禁。
-export async function triggerMemoryMaintTask(kind: 'digest' | 'dream'): Promise<{ ok: boolean; error?: string }> {
-  let candidates: Array<{ id: number; version?: number }> = [];
-
-  if (kind === 'digest') {
-    // 竞争档全量（/pool 现在不传 limit 给全量）
-    const poolRes = await requestBackend<{ ok?: boolean; items?: Array<{ id?: number }> }>('memory', '/pool', {
-      timeoutMs: 8000,
-    });
-    if (poolRes.ok && Array.isArray(poolRes.data?.items)) {
-      candidates = poolRes.data!.items
-        .map((it) => Number(it.id))
-        .filter((id) => Number.isFinite(id) && id > 0)
-        .map((id) => ({ id }));
-    }
-  } else {
-    // 静态层（domain=memory）—— dream 判的是这些条目的存废
-    const listRes = await requestBackend<{
-      ok?: boolean;
-      items?: Array<{ id?: number; version?: number }>;
-    }>('memory', '/list?domain=memory', { timeoutMs: 8000 });
-    if (listRes.ok && Array.isArray(listRes.data?.items)) {
-      candidates = listRes.data!.items
-        .map((it) => ({ id: Number(it.id), version: typeof it.version === 'number' ? it.version : undefined }))
-        .filter((c) => Number.isFinite(c.id) && c.id > 0);
-    }
-  }
-
-  if (candidates.length === 0) {
-    return {
-      ok: false,
-      error: kind === 'digest' ? '竞争档没有可消化的条目' : '静态层没有可做梦的条目',
-    };
-  }
-
-  const res = await requestBackend<{ ok?: boolean; error?: string }>('memory', '/tasks/create', {
-    method: 'POST',
-    body: { kind, candidates },
-    withInternalToken: true,
-  });
-  return { ok: res.ok && res.data?.ok !== false, error: res.data?.error ?? res.error ?? undefined };
-}
-
-const LIFECYCLE_CFG_STORAGE_KEY = 'uc.memoryLifecycleCfg.v1';
-
-export async function fetchMemoryRuntimeMetrics(): Promise<{ live: boolean; metrics: MemoryRuntimeMetrics }> {
-  const [uptimeRes, healthRes, lifecycleRes, bufferRes, cfgRes] = await Promise.all([
-    requestBackend<{ ok?: boolean; uptimeHours?: number; uptimeMs?: number }>('memory', '/uptime', { timeoutMs: 3000 }),
-    requestBackend<{ ok?: boolean; uptimeMs?: number }>('memory', '/health', { timeoutMs: 2500 }),
-    requestBackend<{ ok?: boolean; plan?: { activeHours?: number } }>('memory', '/lifecycle', { timeoutMs: 3500 }),
-    requestBackend<{ ok?: boolean; total?: number; sinkPct?: number; need?: number }>('memory', '/buffer', { timeoutMs: 3000 }),
-    requestBackend<{ ok?: boolean; config?: { sinkPct?: number; refineNoteCount?: number } }>('memory', '/lifecycle/config', {
-      timeoutMs: 2500,
-    }),
-  ]);
-
-  let localSink = 30;
-  let localNeed = 100;
+  const invoke = getTauriInvoke();
+  if (!invoke) return { members: null, error: '当前环境无法读取 UC 桌面召回设置' };
   try {
-    const raw = window.localStorage.getItem(LIFECYCLE_CFG_STORAGE_KEY);
-    if (raw) {
-      const p = JSON.parse(raw) as { sinkPct?: number; refineNoteCount?: number };
-      if (typeof p.sinkPct === 'number') localSink = p.sinkPct;
-      if (typeof p.refineNoteCount === 'number') localNeed = p.refineNoteCount;
+    const members = validRecallSettings(await invoke('memory_r2', {
+      op: 'recallSettingSave', args: { memberId, enabled },
+    }));
+    if (!members || members[memberId] !== enabled) {
+      return { members: null, error: '未收到召回设置保存后的确认' };
     }
-  } catch {
-    // ignore
+    return { members };
+  } catch (err) {
+    return { members: null, error: String(err) };
   }
-
-  const anyLive = uptimeRes.ok || healthRes.ok || lifecycleRes.ok || bufferRes.ok;
-  const sinkPct =
-    cfgRes.ok && typeof cfgRes.data?.config?.sinkPct === 'number'
-      ? cfgRes.data.config.sinkPct
-      : typeof bufferRes.data?.sinkPct === 'number'
-        ? bufferRes.data.sinkPct
-        : localSink;
-  const refineNoteCount =
-    cfgRes.ok && typeof cfgRes.data?.config?.refineNoteCount === 'number'
-      ? cfgRes.data.config.refineNoteCount
-      : typeof bufferRes.data?.need === 'number'
-        ? bufferRes.data.need
-        : localNeed;
-
-  return {
-    live: anyLive,
-    metrics: {
-      totalHours: typeof uptimeRes.data?.uptimeHours === 'number' ? uptimeRes.data.uptimeHours : 0,
-      sessionMs: typeof healthRes.data?.uptimeMs === 'number' ? healthRes.data.uptimeMs : 0,
-      effectiveHours: typeof lifecycleRes.data?.plan?.activeHours === 'number' ? lifecycleRes.data.plan.activeHours : 0,
-      bufferTotal: typeof bufferRes.data?.total === 'number' ? bufferRes.data.total : 0,
-      sinkPct,
-      refineNoteCount,
-    },
-  };
-}
-
-export async function saveMemoryLifecycleConfig(
-  sinkPct: number,
-  refineNoteCount: number,
-): Promise<{ ok: boolean; persistedToBackend: boolean; sinkPct: number; refineNoteCount: number }> {
-  const clampedSink = Math.max(5, Math.min(80, Math.round(sinkPct)));
-  const clampedNeed = Math.max(10, Math.min(500, Math.round(refineNoteCount)));
-  try {
-    window.localStorage.setItem(
-      LIFECYCLE_CFG_STORAGE_KEY,
-      JSON.stringify({ sinkPct: clampedSink, refineNoteCount: clampedNeed }),
-    );
-  } catch {
-    // ignore
-  }
-  const res = await requestBackend<{ ok?: boolean; config?: { sinkPct?: number; refineNoteCount?: number } }>(
-    'memory',
-    '/lifecycle/config',
-    {
-      method: 'POST',
-      body: { sinkPct: clampedSink, refineNoteCount: clampedNeed },
-      withInternalToken: true,
-    },
-  );
-  return {
-    ok: true,
-    persistedToBackend: Boolean(res.ok && res.data?.ok !== false),
-    sinkPct: res.data?.config?.sinkPct ?? clampedSink,
-    refineNoteCount: res.data?.config?.refineNoteCount ?? clampedNeed,
-  };
 }
 
 // ── Media (console-media 统一服务，P1) ─────────────────────────────────────────
@@ -2517,93 +1496,6 @@ export const INITIAL_TASKS: OfficeTask[] = [
 
 export const INITIAL_ALERTS: OfficeAlert[] = [];
 
-export const INITIAL_PERMANENT_MEMOS: PermanentMemo[] = [
-  { id: 1, owner: 'shared', uid: 'shared:1', topic: '协作风格', content: '结论先行，先实测验证再下判断，避免过程报账。', updatedAt: '2026-12-05' },
-  { id: 2, owner: 'shared', uid: 'shared:2', topic: '安全边界', content: '验收只用隔离副本与测试端口，绝不拿运行态生产数据做破坏性实验。', updatedAt: '2026-12-06' },
-];
-
-export const INITIAL_GRAPH_NODES: GraphMemoryNode[] = [
-  {
-    id: 4108,
-    title: 'UC 深色点阵毛玻璃设计定稿',
-    category: '桌面端',
-    date: '2026-12-06',
-    heat: 94,
-    tier: 'hot',
-    x: 0.48,
-    y: 0.46,
-    cluster: 0,
-    attachments: [
-      { name: 'desktop-readme.md', path: 'desktop/README.md', size: '4 KB' },
-      { name: 'rust-integration.md', path: 'docs/rust-integration.md', size: '6 KB' },
-    ],
-    markdown: `# UC 深色点阵毛玻璃设计定稿\n\n- **品牌标识**：圆角几何字标 **UC**，开屏双白线兼作后端启动进度条。\n- **空间秩序**：首页直进办公室；中间对话流固定居中，左右浮岛收放不偏移。`,
-  },
-  {
-    id: 4112,
-    title: '办公室唤醒通道拆分与并发去重',
-    category: '架构设计',
-    date: '2026-12-06',
-    heat: 89,
-    tier: 'hot',
-    x: 0.34,
-    y: 0.36,
-    cluster: 1,
-    attachments: [{ name: 'release-notes-2026-12-06.md', path: 'docs/release-notes-2026-12-06.md', size: '6 KB' }],
-    markdown: `# 办公室唤醒通道拆分\n\n- \`planWake(msg)\` 纯判据层与 \`deliverToTarget\` 投递层彻底解耦。`,
-  },
-  {
-    id: 4115,
-    title: '静态层向量图谱基座',
-    category: '记忆库',
-    date: '2026-12-06',
-    heat: 91,
-    tier: 'hot',
-    x: 0.62,
-    y: 0.42,
-    cluster: 2,
-    attachments: [],
-    markdown: `# 静态层向量图谱基座\n\n连接 Rust 记忆库后将自动从 \`/list\` 与 \`/get\` 拉取真实静态层条目构建星图。`,
-  },
-];
-
-export const INITIAL_GRAPH_EDGES: GraphMemoryEdge[] = [
-  { src: 4108, dst: 4112, kind: 'same_cluster', weight: 0.8 },
-  { src: 4108, dst: 4115, kind: 'semantic', weight: 0.72 },
-  { src: 4112, dst: 4115, kind: 'semantic', weight: 0.6 },
-];
-
-export const INITIAL_POOL_ITEMS: PoolMemoryItem[] = [
-  {
-    id: 4414,
-    authorId: 'fish',
-    authorName: '大肥鱼',
-    workspace: '统一控制台',
-    kind: 'work',
-    tier: 'dynamic',
-    heat: 94,
-    hits: 2,
-    time: '2026-12-06',
-    ts: 1796555023000,
-    text: 'Rust 后端 97 条记忆库路由与 31/31 接口契约全对齐，426 项测试全绿。',
-  },
-  {
-    id: 4412,
-    authorId: 'antigravity',
-    authorName: '猫猫',
-    workspace: '统一控制台',
-    kind: 'fact',
-    tier: 'dynamic',
-    heat: 82,
-    hits: 1,
-    time: '2026-12-06',
-    ts: 1796558400000,
-    text: 'UC 桌面端已入仓 desktop/ 并完成 Tauri 原生代理与内部凭条自动注入。',
-  },
-];
-
-export const INITIAL_HANDOVER_ITEMS: HandoverItem[] = [];
-
 export const INITIAL_LOGS: LogEntry[] = [
   { seq: 1, ts: '20:00:00', service: 'control', level: 'INFO', message: 'UC 桌面端已就绪，正在探测本地控制面服务…' },
 ];
@@ -2707,7 +1599,7 @@ export const INITIAL_SETTINGS: AppSettings = {
   ports: {
     control: 19395,
     office: 8787,
-    memory: 19391,
+    memory: 19411,
     media: 19394,
   },
   mcpAliveMin: 15,
@@ -2724,131 +1616,7 @@ export const INITIAL_SETTINGS: AppSettings = {
   },
 };
 
-// ── 数据库管理与库内历史快照 API ─────────────────────────────────────────────
-
-export async function fetchDbOverview(): Promise<ProxyResponse<DbOverviewResponse>> {
-  return requestBackend<DbOverviewResponse>('memory', '/db/overview', {
-    withInternalToken: true,
-    timeoutMs: 15000,
-  });
-}
-
-export async function runDbMaintenance(
-  action: DbMaintenanceAction,
-  dbId?: string,
-): Promise<ProxyResponse<DbMaintenanceResponse>> {
-  return requestBackend<DbMaintenanceResponse>('memory', '/db/check', {
-    method: 'POST',
-    body: dbId ? { action, dbId } : { action },
-    withInternalToken: true,
-    timeoutMs: 60000,
-  });
-}
-
-export async function fetchDbSnapshots(): Promise<ProxyResponse<DbSnapshotsResponse>> {
-  return requestBackend<DbSnapshotsResponse>('memory', '/db/snapshots', {
-    withInternalToken: true,
-    timeoutMs: 10000,
-  });
-}
-
-export async function createDbSnapshot(opts: {
-  label?: string;
-  scope?: 'core' | 'all';
-  maxKeep?: number;
-}): Promise<ProxyResponse<{ ok: boolean; snapshot?: DbSnapshotManifest; prunedSnapshotIds?: string[]; error?: string }>> {
-  return requestBackend('memory', '/db/snapshots', {
-    method: 'POST',
-    body: {
-      reason: 'manual',
-      label: opts.label ?? '',
-      scope: opts.scope ?? 'core',
-      ...(opts.maxKeep && opts.maxKeep >= 1 ? { maxKeep: opts.maxKeep } : {}),
-    },
-    withInternalToken: true,
-    timeoutMs: 60000,
-  });
-}
-
-export async function restoreDbSnapshot(
-  snapshotId: string,
-  dbs?: string[],
-): Promise<ProxyResponse<{ ok: boolean; snapshotId?: string; preRestoreSnapshotId?: string; restoredDbs?: string[]; error?: string }>> {
-  return requestBackend('memory', '/db/snapshots/restore', {
-    method: 'POST',
-    body: {
-      snapshotId,
-      confirm: true,
-      ...(dbs && dbs.length > 0 ? { dbs } : {}),
-    },
-    withInternalToken: true,
-    timeoutMs: 60000,
-  });
-}
-
-export async function deleteDbSnapshot(
-  snapshotId: string,
-): Promise<ProxyResponse<{ ok: boolean; deletedId?: string; freedBytes?: number; error?: string }>> {
-  return requestBackend('memory', '/db/snapshots/delete', {
-    method: 'POST',
-    body: { snapshotId },
-    withInternalToken: true,
-    timeoutMs: 15000,
-  });
-}
-
-export async function runDbCleanup(payload: DbCleanupPayload): Promise<ProxyResponse<DbCleanupResponse>> {
-  return requestBackend<DbCleanupResponse>('memory', '/db/cleanup', {
-    method: 'POST',
-    body: payload,
-    withInternalToken: true,
-    timeoutMs: 60000,
-  });
-}
-
-export async function fetchRecentItemHistory(
-  limit = 50,
-  action?: string,
-): Promise<ProxyResponse<RecentHistoryResponse>> {
-  const qs = new URLSearchParams({ limit: String(limit) });
-  if (action) qs.set('action', action);
-  return requestBackend<RecentHistoryResponse>('memory', `/db/history/recent?${qs.toString()}`, {
-    withInternalToken: true,
-    timeoutMs: 10000,
-  });
-}
-
-export async function fetchItemHistory(
-  itemId: number,
-  domain: 'memory' | 'handover' = 'memory',
-  limit = 30,
-): Promise<ProxyResponse<ItemHistoryListResponse>> {
-  const qs = new URLSearchParams({ domain, limit: String(limit) });
-  return requestBackend<ItemHistoryListResponse>('memory', `/items/${itemId}/history?${qs.toString()}`, {
-    withInternalToken: true,
-    timeoutMs: 10000,
-  });
-}
-
 // ── Office v2 API client（对齐 console-office/src/v2_http.rs）────────────────
 
 export * from './clientOfficeV2';
 export * from './officeSse';
-
-export async function restoreItemHistory(
-  itemId: number,
-  payload: {
-    historyId: number;
-    expectedVersion?: number;
-    restoreMergedSources?: boolean;
-    reason?: string;
-    domain?: 'memory' | 'handover';
-  },
-): Promise<ProxyResponse<ItemHistoryRestoreResponse>> {
-  return requestBackend<ItemHistoryRestoreResponse>('memory', `/items/${itemId}/history/restore`, {
-    method: 'POST',
-    body: payload,
-    withInternalToken: true,
-    timeoutMs: 15000,
-  });
-}

@@ -1,6 +1,8 @@
+import { UcGlassSelect } from './UcGlassSelect';
+import { usePresence } from '../hooks/usePresence';
 import { Component, lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Crosshair, Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
-import { fetchMemoryGraph3D } from '../api/client';
+import { Crosshair, Minus, Plus, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
+import { graphScopeOptions, graphSearchText, graphVisibleIds } from './graphVisibility';
 import type { GraphMemoryEdge, GraphMemoryNode, VectorGraphMode } from '../api/types';
 import {
   VectorGraphCanvas,
@@ -34,13 +36,6 @@ interface VectorGraphViewProps {
 }
 
 /** 3D 后端响应按维度独立缓存（跨组件卸载/切回复用，绝不与 2D 坐标混用）。 */
-let graph3DDataCache: {
-  sourceSig: string;
-  nodes: GraphMemoryNode[];
-  edges: GraphMemoryEdge[];
-} | null = null;
-
-/** 各模式独立记住自己的视角（跨子视图切换保留）。 */
 let rememberedCamera2D: Camera2DState | null = null;
 let rememberedCamera3D: Camera3DState | null = null;
 let rememberedMode: VectorGraphMode = '2d';
@@ -160,23 +155,14 @@ function datasetSignature(nodes: GraphMemoryNode[]): string {
   return `${nodes.length}:${nodes[0].id}:${nodes[nodes.length - 1].id}:${h >>> 0}`;
 }
 
-function filterGraph(
-  nodes: GraphMemoryNode[],
-  edges: GraphMemoryEdge[],
-  showSunk: boolean,
-): { nodes: GraphMemoryNode[]; edges: GraphMemoryEdge[] } {
-  if (showSunk) return { nodes, edges };
-  const kept = nodes.filter((n) => (n.status ?? 'active') === 'active');
-  const ids = new Set(kept.map((n) => n.id));
-  const keptEdges = edges.filter((e) => ids.has(e.src) && ids.has(e.dst));
-  return { nodes: kept, edges: keptEdges };
-}
-
 export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewProps) {
   const [mode, setMode] = useState<VectorGraphMode>(rememberedMode);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(null);
   const [showSunk, setShowSunk] = useState(true);
+  const [workspace, setWorkspace] = useState<string | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterPresence = usePresence(filterOpen, 140);
   const [zoomPct, setZoomPct] = useState(82);
   const [matchCursor, setMatchCursor] = useState(0);
   // ⚠️ 2026-12-09：重试计数放 state（模块级变量改了不会触发重渲染）。
@@ -187,103 +173,40 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
     setLazyAttempt((n) => n + 1);
   };
 
-  const [graph3D, setGraph3D] = useState<{
-    nodes: GraphMemoryNode[];
-    edges: GraphMemoryEdge[];
-    loading: boolean;
-    error: string | null;
-  }>(() => {
-    const sig = datasetSignature(nodes);
-    if (graph3DDataCache && graph3DDataCache.sourceSig === sig) {
-      return {
-        nodes: graph3DDataCache.nodes,
-        edges: graph3DDataCache.edges,
-        loading: false,
-        error: null,
-      };
-    }
-    return { nodes: [], edges: [], loading: false, error: null };
-  });
-
   const graph2DRef = useRef<VectorGraph2DHandle | null>(null);
   const graph3DRef = useRef<VectorGraph3DHandle | null>(null);
-
   const sourceSig = useMemo(() => datasetSignature(nodes), [nodes]);
-
-  // 切换到 3D 时按需拉取 /vector-graph?dim=3（按维度独立缓存）
+  const workspaceOptions = useMemo(() => graphScopeOptions(nodes, 'workspace'), [nodes]);
   useEffect(() => {
-    rememberedMode = mode;
-    if (mode !== '3d') return;
-    if (nodes.length === 0) {
-      setGraph3D({ nodes: [], edges: [], loading: false, error: null });
-      return;
-    }
-    if (graph3DDataCache && graph3DDataCache.sourceSig === sourceSig) {
-      setGraph3D({
-        nodes: graph3DDataCache.nodes,
-        edges: graph3DDataCache.edges,
-        loading: false,
-        error: null,
-      });
-      return;
-    }
-
-    let cancelled = false;
-    setGraph3D((prev) => ({ ...prev, loading: true, error: null }));
-    void fetchMemoryGraph3D(20000).then((res) => {
-      if (cancelled) return;
-      if (!res.live) {
-        setGraph3D({
-          nodes: [],
-          edges: [],
-          loading: false,
-          error: res.reason || '3D 向量投影暂不可用',
-        });
-        return;
-      }
-      graph3DDataCache = {
-        sourceSig,
-        nodes: res.nodes,
-        edges: res.edges,
-      };
-      setGraph3D({
-        nodes: res.nodes,
-        edges: res.edges,
-        loading: false,
-        error: null,
-      });
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [mode, sourceSig, nodes.length]);
-
-  const filtered2D = useMemo(() => filterGraph(nodes, edges, showSunk), [nodes, edges, showSunk]);
-  const filtered3D = useMemo(
-    () => filterGraph(graph3D.nodes, graph3D.edges, showSunk),
-    [graph3D.nodes, graph3D.edges, showSunk],
-  );
-
-  const activeNodes = mode === '3d' ? filtered3D.nodes : filtered2D.nodes;
-
+    // A genuine dataset refresh can remove a workspace; do not strand the graph on a stale filter.
+    if (nodes.length > 0 && workspace !== null && !workspaceOptions.includes(workspace)) setWorkspace(null);
+  }, [nodes.length, workspace, workspaceOptions]);
+  const visibleIds = useMemo(() => graphVisibleIds(nodes, { workspace, showSunk }), [nodes, workspace, showSunk]);
   const matchedNodes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return [];
-    return activeNodes.filter(
-      (n) => n.title.toLowerCase().includes(q) || n.category.toLowerCase().includes(q),
-    );
-  }, [activeNodes, searchQuery]);
+    return nodes.filter(n => visibleIds.has(n.id) && graphSearchText(n).some(part => part.includes(q)));
+  }, [nodes, visibleIds, searchQuery]);
+  useEffect(() => { rememberedMode = mode; }, [mode]);
+  useEffect(() => {
+    if (!filterOpen) return;
+    function close(e: KeyboardEvent) { if (e.key === 'Escape') setFilterOpen(false); }
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [filterOpen]);
+  useEffect(() => {
+    if (selectedNodeId !== null && !visibleIds.has(selectedNodeId)) setSelectedNodeId(null);
+  }, [visibleIds, selectedNodeId]);
 
   useEffect(() => {
     setMatchCursor(0);
-  }, [searchQuery, mode, showSunk]);
+  }, [searchQuery, mode, visibleIds]);
 
   function locateNextMatch() {
     if (matchedNodes.length === 0) return;
     const idx = matchCursor % matchedNodes.length;
     const target = matchedNodes[idx];
-    setMatchCursor((idx + 1) % matchedNodes.length);
+    setMatchCursor(idx + 1);
     setSelectedNodeId(target.id);
     if (mode === '3d') {
       graph3DRef.current?.focusNodeById(target.id);
@@ -312,8 +235,9 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
       {mode === '2d' ? (
         <VectorGraphCanvas
           ref={graph2DRef}
-          nodes={filtered2D.nodes}
-          edges={filtered2D.edges}
+          nodes={nodes}
+          edges={edges}
+          visibleIds={visibleIds}
           onOpenNode={onOpenNode}
           searchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
@@ -326,68 +250,6 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           onZoomPctChange={setZoomPct}
           hideControls
         />
-      ) : graph3D.loading ? (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            display: 'grid',
-            placeItems: 'center',
-            pointerEvents: 'none',
-          }}
-        >
-          <div
-            className="glass-island fade-in"
-            style={{
-              padding: '14px 20px',
-              borderRadius: 'var(--radius-card)',
-              fontSize: 12.5,
-              color: 'var(--text-secondary)',
-              pointerEvents: 'auto',
-            }}
-          >
-            正在计算 3D 向量语义布局…
-          </div>
-        </div>
-      ) : graph3D.error ? (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            display: 'grid',
-            placeItems: 'center',
-            pointerEvents: 'none',
-          }}
-        >
-          <div
-            className="glass-island-strong modal-pop"
-            style={{
-              padding: '18px 22px',
-              borderRadius: 18,
-              textAlign: 'center',
-              pointerEvents: 'auto',
-              maxWidth: 360,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-              alignItems: 'center',
-            }}
-          >
-            <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-              3D 向量图谱暂不可用
-            </div>
-            <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-              {graph3D.error}
-            </div>
-            <button
-              className="primary-btn"
-              style={{ padding: '7px 16px', fontSize: 12.5 }}
-              onClick={() => setMode('2d')}
-            >
-              切回 2D 视图
-            </button>
-          </div>
-        </div>
       ) : (
         // ErrorBoundary 必须在 Suspense 外层：懒加载 chunk 失败（import 抛错）
         // 和 three.js render 抛错都在这里被接住，否则会打白整个记忆页。
@@ -428,9 +290,9 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
             // ⚠️ 2026-12-09 性能：传完整 nodes/edges + showSunk，不再传过滤后的新数组。
             // 原先传 filtered3D（切筛选时是新数组）⇒ 3D 组件的 effect 每次都整套重建
             // WebGL 渲染器和缓冲（老大反馈的「切换卡顿」）。现在筛选只改可见性。
-            nodes={graph3D.nodes}
-            edges={graph3D.edges}
-            showSunk={showSunk}
+            nodes={nodes}
+            edges={edges}
+            visibleIds={visibleIds}
             searchQuery={searchQuery}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}
@@ -511,25 +373,55 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}
           title={
             mode === '3d'
-              ? '左键拖空白旋转 · 中键平移 · 滚轮光标锚点缩放 · 左键拖节点 · 单击详情 · 双击飞向节点'
-              : '左键拖节点 · 中键拖画布 · 滚轮缩放'
+              ? '左键拖空白旋转 · Shift + 左键可在节点上旋转 · 中键平移 · 滚轮光标锚点缩放 · 左键拖节点 · 单击选中 · 双击飞向并打开详情'
+              : '左键拖节点 · 中键拖画布 · 滚轮缩放 · 单击选中 · 双击打开详情'
           }
         >
           {mode === '3d' ? '左键旋转 · 中键平移' : '中键拖画布'}
         </span>
 
+        <div style={{ position: 'relative', flexShrink: 0 }}>
+          <button type="button" className={'icon-btn composer-chip' + (filterOpen || workspace !== null || !showSunk ? ' active' : '')}
+            aria-label="图谱显示筛选" title="图谱工作区筛选（不重算布局）" aria-expanded={filterOpen}
+            aria-controls="uc-vector-filter-panel" onClick={() => setFilterOpen(v => !v)}
+            style={{ width: 26, height: 26 }}>
+            <SlidersHorizontal size={13} />
+          </button>
+          {filterPresence.present && (
+            <div id="uc-vector-filter-panel" className="glass-island-strong enter-bottom"
+              data-closing={filterPresence.closing || undefined}
+              style={{ position: 'absolute', left: 0, bottom: 38, width: 240, padding: 12, display: 'grid', gap: 8,
+                zIndex: 'var(--z-panel)', pointerEvents: filterOpen ? 'auto' : 'none' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <span style={{ fontSize: 12, fontWeight: 600 }}>显示筛选</span>
+                <button className="icon-btn" aria-label="关闭显示筛选" onClick={() => setFilterOpen(false)}><X size={13}/></button>
+              </div>
+        <div data-testid="graph-filter-workspace">
+          <UcGlassSelect
+            ariaLabel="图谱工作区筛选"
+            value={JSON.stringify(workspace)}
+            options={[{ value: 'null', label: '全部工作区' }, ...workspaceOptions.map(v => ({ value: JSON.stringify(v), label: v || '全局' }))]}
+            onChange={v => setWorkspace(JSON.parse(v) as string | null)}
+            minWidth={180}
+          />
+        </div>
+              <button type="button" className="ghost-btn" onClick={() => { setWorkspace(null); setShowSunk(true); }}>显示全部</button>
+            </div>
+          )}
+        </div>
+        <span data-testid="graph-visible-count" style={{fontSize: 11, whiteSpace:'nowrap', color:'var(--text-muted)'}}>{visibleIds.size}/{nodes.length}</span>
         <Search size={13} color="var(--text-muted)" />
         <input
           data-testid="graph-search-input"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter') {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
               e.preventDefault();
               locateNextMatch();
             }
           }}
-          placeholder="定位节点或类目…"
+          aria-label="搜索记忆标题、正文或编号" placeholder="标题、正文或编号…"
           style={{
             width: 142,
             background: 'transparent',
@@ -559,7 +451,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
               }}
             >
               <Crosshair size={11} />
-              <span>{matchedNodes.length}</span>
+              <span>{matchCursor>0?matchCursor+'/':''}{matchedNodes.length}</span>
             </button>
             <button
               type="button"
@@ -573,7 +465,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
           </>
         )}
 
-        {/* 共用筛选图例：点击“遗忘区”在 2D/3D 同步显隐沉降条目 */}
+        {/* 共用筛选图例：点击“冷记忆”在 2D/3D 同步显隐沉降条目 */}
         <div style={{ width: 1, height: 14, background: 'var(--hairline)' }} />
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
           <span
@@ -586,13 +478,13 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
               display: 'inline-block',
             }}
           />
-          <span>在册</span>
+          <span>非冷</span>
         </div>
         <button
           type="button"
           data-testid="graph-filter-sunk"
           aria-pressed={showSunk}
-          title={showSunk ? '点击隐藏遗忘区节点' : '点击显示遗忘区节点'}
+          title={showSunk ? '点击隐藏冷记忆节点' : '点击显示冷记忆节点'}
           onClick={() => setShowSunk((v) => !v)}
           style={{
             display: 'flex',
@@ -620,7 +512,7 @@ export function VectorGraphView({ nodes, edges, onOpenNode }: VectorGraphViewPro
               display: 'inline-block',
             }}
           />
-          <span>遗忘区</span>
+          <span>冷记忆</span>
         </button>
 
         <div style={{ width: 1, height: 14, background: 'var(--hairline)' }} />

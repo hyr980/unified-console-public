@@ -1,3 +1,6 @@
+import { graphCoordinate } from './graphProjection';
+import { easingStep, wheelScale } from './graphMotion';
+import { graphSearchText, isColdGraphNode, type ScopedGraphNode } from './graphVisibility';
 import { useEffect, useImperativeHandle, useMemo, useRef, useState, forwardRef } from 'react';
 import * as THREE from 'three';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
@@ -8,6 +11,7 @@ import {
   fitCamera3D,
   getCameraBasis3D,
   intersectPlane3D,
+  interpolateCamera3D,
   orbitCamera3D,
   panCamera3D,
   projectPoint3D,
@@ -24,6 +28,7 @@ export interface VectorGraph3DHandle {
 }
 
 export interface VectorGraph3DCanvasProps {
+  visibleIds?: ReadonlySet<number>;
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];
   /**
@@ -36,7 +41,6 @@ export interface VectorGraph3DCanvasProps {
    * 现在父组件传**完整** nodes/edges + 这个布尔，筛选只改可见性（GPU 属性），
    * 渲染器不重建。
    */
-  showSunk: boolean;
   searchQuery: string;
   selectedNodeId: number | null;
   onSelectNode: (id: number | null) => void;
@@ -188,6 +192,7 @@ interface HoverTooltip {
   id: number;
   title: string;
   category: string;
+  ownerLabel: string;
   sunk: boolean;
   sx: number;
   sy: number;
@@ -196,10 +201,9 @@ interface HoverTooltip {
 interface FlyAnimation {
   startMs: number;
   durationMs: number;
-  fromPos: Vec3;
-  toPos: Vec3;
-  fromTarget: Vec3;
-  toTarget: Vec3;
+  from: Camera3DState;
+  to: Camera3DState;
+  zoom: boolean;
 }
 
 function easeOutCubic(t: number): number {
@@ -212,15 +216,15 @@ function truncateLabel(text: string, maxChars: number): string {
   return `${text.slice(0, maxChars - 1)}…`;
 }
 
-type Graph3DRenderNode = Pick<GraphMemoryNode, 'id' | 'title' | 'category' | 'heat' | 'x' | 'y' | 'cluster'> & {
+type Graph3DRenderNode = Pick<GraphMemoryNode, 'displayId'|'tier'|'id' | 'title' | 'category' | 'heat' | 'x' | 'y' | 'cluster'> & {
   z: number;
   status: string;
 };
 
 // 只序列化绘图用到的值。数组换引用但内容相同仍复用渲染器；同长度改名也会刷新。
 export function graph3DNodeKey(nodes: GraphMemoryNode[]): string {
-  return JSON.stringify(nodes.map(({ id, title, category, heat, x, y, z, cluster, status }): Graph3DRenderNode =>
-    ({ id, title, category, heat, x, y, z: z ?? 0.5, cluster, status: status ?? 'active' })));
+  return JSON.stringify(nodes.map(({ displayId,tier,id, title, category, heat, x, y, z, cluster, status }): Graph3DRenderNode =>
+    ({ displayId,tier,id, title, category, heat, x, y, z: z ?? 0.5, cluster, status: status ?? 'active' })));
 }
 
 export function graph3DEdgeKey(edges: GraphMemoryEdge[]): string {
@@ -232,7 +236,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
     {
       nodes: inputNodes,
       edges: inputEdges,
-      showSunk,
+      visibleIds,
       searchQuery,
       selectedNodeId,
       onSelectNode,
@@ -249,8 +253,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
     const [webglError, setWebglError] = useState<string | null>(null);
     const [tooltip, setTooltip] = useState<HoverTooltip | null>(null);
     // ⚠️ 2026-12-09：showSunk 用 ref 读 —— 切换筛选时不重建渲染器，只在绘制时生效
-    const showSunkRef = useRef(showSunk);
-    showSunkRef.current = showSunk;
+    const visibilityRef = useRef(visibleIds);
+    visibilityRef.current = visibleIds;
     const nodesKey = useMemo(() => graph3DNodeKey(inputNodes), [inputNodes]);
     const edgesKey = useMemo(() => graph3DEdgeKey(inputEdges), [inputEdges]);
     const nodes = useMemo(() => JSON.parse(nodesKey) as Graph3DRenderNode[], [nodesKey]);
@@ -340,13 +344,6 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       const n = nodes.length;
       const isLarge = n > 40;
       const spread = isLarge ? 560 : 280;
-      const SPREAD_POW = 0.72;
-      const spreadAt = (v: number) => {
-        const r = Math.min(1, Math.abs(v) * 2);
-        const stretched = Math.pow(r, SPREAD_POW) * 0.5;
-        return Math.sign(v || 1) * stretched;
-      };
-
       const hubIds = new Set<number>();
       const seenCluster = new Set<number>();
       for (const node of nodes) {
@@ -366,14 +363,12 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       const isHubArr = new Uint8Array(n);
       const isSunkArr = new Uint8Array(n);
       const idToIndex = new Map<number, number>();
-      const searchText: Array<[string, string]> = new Array(n);
 
       for (let i = 0; i < n; i++) {
         const node = nodes[i];
         idToIndex.set(node.id, i);
-        searchText[i] = [node.title.toLowerCase(), node.category.toLowerCase()];
         const isHub = hubIds.has(node.id);
-        const sunk = (node.status ?? 'active') !== 'active';
+        const sunk = isColdGraphNode(node);
         isHubArr[i] = isHub ? 1 : 0;
         isSunkArr[i] = sunk ? 1 : 0;
 
@@ -383,9 +378,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           zs[i] = layout3DCache!.zs[i];
           baseSizes[i] = layout3DCache!.radii[i];
         } else {
-          xs[i] = spreadAt(node.x - 0.5) * 2 * spread;
-          ys[i] = spreadAt(node.y - 0.5) * 2 * spread;
-          zs[i] = spreadAt((node.z ?? 0.5) - 0.5) * 2 * spread;
+          xs[i] = graphCoordinate(node.x, spread);
+          ys[i] = graphCoordinate(node.y, spread);
+          zs[i] = graphCoordinate(node.z ?? 0.5, spread);
           baseSizes[i] = isLarge
             ? isHub
               ? 13.5
@@ -664,6 +659,34 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         ? cloneCamera3DState(initialCameraRef.current)
         : defaultFit();
       let flyAnim: FlyAnimation | null = null;
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+      let lastFrame = 0;
+      let lastMove = 0;
+      let velocityX = 0, velocityY = 0;
+      let coast = false;
+
+      function stopMotion() {
+        flyAnim = null;
+        coast = false;
+        velocityX = velocityY = 0;
+      }
+
+      function moveCamera(to: Camera3DState, durationMs: number, zoom = false) {
+        stopMotion();
+        if (reduced.matches) {
+          camState = to;
+          syncCameraToThree();
+        } else {
+          flyAnim = { startMs: performance.now(), durationMs, from: camState, to, zoom };
+        }
+        markDirty();
+      }
+
+      function smoothZoom(sx: number, sy: number, scale: number, anchor: Vec3 | null) {
+        // Accumulate bursts, but keep the new cursor anchor on the rendered view.
+        if (flyAnim?.zoom) scale *= getCameraBasis3D(flyAnim.to).distance / getCameraBasis3D(camState).distance;
+        moveCamera(zoomCamera3DAtCursor(camState, sx, sy, W, H, scale, anchor), 165, true);
+      }
 
       let hoveredIdx: number | null = null;
       let lastQuery = '';
@@ -691,6 +714,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         offset: Vec3;
       } | null = null;
 
+      let previousPct = -1;
       function syncCameraToThree() {
         camera.fov = camState.fovDeg;
         camera.aspect = Math.max(1e-3, W / H);
@@ -700,7 +724,10 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         camera.updateMatrixWorld();
         const dist = getCameraBasis3D(camState).distance;
         const pct = Math.max(10, Math.min(2000, Math.round((baseDist / Math.max(1, dist)) * 100)));
-        onZoomPctChangeRef.current?.(pct);
+        if (previousPct !== pct) {
+          previousPct = pct;
+          onZoomPctChangeRef.current?.(pct);
+        }
         onCameraChangeRef.current?.(cloneCamera3DState(camState));
       }
 
@@ -711,7 +738,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         matchedSet = q ? new Set<number>() : null;
         if (matchedSet) {
           for (let i = 0; i < n; i++) {
-            if (searchText[i][0].includes(q) || searchText[i][1].includes(q)) {
+            if (graphSearchText(inputNodesRef.current[i]).some(part => part.includes(q))) {
               matchedSet.add(i);
             }
           }
@@ -727,10 +754,12 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
        * 当前焦点节点索引。拖拽中 > 悬浮 > 选中，三级优先级。
        * 边、脉冲点、节点高亮共用这一处判据，避免三处各算一套导致不一致。
        */
+      const visible = (i:number) => visibilityRef.current?.has(nodes[i].id) ?? true;
       function currentFocusIdx(): number | null {
-        if (interactMode === 'nodeDrag' && nodeDrag) return nodeDrag.idx;
-        if (hoveredIdx !== null) return hoveredIdx;
-        return selectedIdRef.current !== null ? (idToIndex.get(selectedIdRef.current) ?? null) : null;
+        if (interactMode === 'nodeDrag' && nodeDrag && visible(nodeDrag.idx)) return nodeDrag.idx;
+        if (hoveredIdx !== null && visible(hoveredIdx)) return hoveredIdx;
+        const i = selectedIdRef.current !== null ? idToIndex.get(selectedIdRef.current) : undefined;
+        return i !== undefined && visible(i) ? i : null;
       }
 
       function rebuildVisualAttributes() {
@@ -791,7 +820,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           else if (isNeighbor) sz *= 1.15;
           // ⚠️ 2026-12-09：关掉「显示遗忘区」时把遗忘区节点尺寸压到 0（着色器会 discard），
           // 而不是重建渲染器 —— 这样切换筛选只更新一次 GPU 属性，不卡。
-          if (sunk && !showSunkRef.current) sz = 0;
+          if (!visible(i)) sz = 0;
           sizes[i] = sz;
 
           /**
@@ -820,7 +849,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
             // 2D: base * (1 - dim * 0.5) ⇒ 焦点确立时衰减 50%
             fade = 0.5;
           }
-          alphaBase[i] = base;
+          alphaBase[i] = visible(i) ? base : 0;
           alphaFade[i] = fade;
 
           glows[i] = isFocus ? 1.0 : isMatch ? 0.85 : hub && !searchDim && !sunk ? 0.55 : 0.0;
@@ -916,7 +945,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           edgePositions[k + 5] = pos[bo + 2];
 
           const isActive = focusIdx !== null && (ai === focusIdx || bi === focusIdx);
-          if (isActive) activeEdgeList.push(e);
+          const edgeVisible = visible(ai) && visible(bi);
+          if (isActive && edgeVisible) activeEdgeList.push(e);
 
           const isSearchDim =
             matchedSet !== null && !matchedSet.has(ai) && !matchedSet.has(bi);
@@ -953,10 +983,10 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           edgeColors[co + 4] = rgb[1];
           edgeColors[co + 5] = rgb[2];
 
-          edgeAlphaBase[k / 3] = base;
-          edgeAlphaBase[k / 3 + 1] = base;
-          edgeAlphaSlope[k / 3] = slope;
-          edgeAlphaSlope[k / 3 + 1] = slope;
+          edgeAlphaBase[k / 3] = edgeVisible ? base : 0;
+          edgeAlphaBase[k / 3 + 1] = edgeVisible ? base : 0;
+          edgeAlphaSlope[k / 3] = edgeVisible ? slope : 0;
+          edgeAlphaSlope[k / 3 + 1] = edgeVisible ? slope : 0;
           k += 6;
         }
 
@@ -1050,6 +1080,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         let bestDistSq = Infinity;
 
         for (let i = 0; i < n; i++) {
+          if (!visible(i)) continue;
           const o = i * 3;
           const rx = pos[o] - camState.position.x;
           const ry = pos[o + 1] - camState.position.y;
@@ -1095,7 +1126,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       let lastTooltipPos = { sx: 0, sy: 0 };
 
       function updateHoverTooltip(idx: number | null) {
-        if (idx === null || interactMode === 'orbit' || interactMode === 'pan') {
+        if (idx === null || !visible(idx) || interactMode === 'orbit' || interactMode === 'pan') {
           if (lastTooltipKey !== '') {
             lastTooltipKey = '';
             setTooltip(null);
@@ -1112,6 +1143,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           return;
         }
         const node = nodes[idx];
+        const source: ScopedGraphNode = inputNodesRef.current[idx];
         const sunk = isSunkArr[idx] === 1;
         const key = `${node.id}:${sunk ? 1 : 0}`;
         const sx = Math.max(90, Math.min(W - 90, proj.sx));
@@ -1125,6 +1157,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           id: node.id,
           title: truncateLabel(node.title, 32),
           category: node.category,
+          ownerLabel: [source.member, source.workspace].filter(Boolean).join(" · "),
           sunk,
           sx,
           sy,
@@ -1140,16 +1173,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           y: home.y - basis.forward.y * desiredDist,
           z: home.z - basis.forward.z * desiredDist,
         };
-        flyAnim = {
-          startMs: performance.now(),
-          durationMs: 420,
-          fromPos: { ...camState.position },
-          toPos,
-          fromTarget: { ...camState.target },
-          toTarget: { ...home },
-        };
-        camState = { ...camState, fitted: false };
-        markDirty();
+        moveCamera({ ...camState, position: toPos, target: home, fitted: false }, 420);
       }
 
       function markDirty() {
@@ -1161,6 +1185,17 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
       function renderLoop(now: number) {
         rafId = 0;
+        const dt = lastFrame ? Math.min(64, Math.max(0, now - lastFrame)) : 1000 / 60;
+        lastFrame = now;
+        if (coast) {
+          const k = easingStep(dt, 76);
+          camState = orbitCamera3D(camState, velocityX * 76 * k, velocityY * 76 * k, W, H);
+          velocityX *= 1 - k;
+          velocityY *= 1 - k;
+          coast = Math.hypot(velocityX, velocityY) > 0.003;
+          syncCameraToThree();
+          dirty = true;
+        }
 
         // 1. 局部物理（仅在节点拖拽/回弹期间活跃，闲置时零耗时）
         let positionsMoved = false;
@@ -1177,21 +1212,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         if (flyAnim) {
           const elapsed = now - flyAnim.startMs;
           const t = Math.min(1, Math.max(0, elapsed / flyAnim.durationMs));
-          const k = easeOutCubic(t);
-          camState = {
-            ...camState,
-            fitted: false,
-            position: {
-              x: flyAnim.fromPos.x + (flyAnim.toPos.x - flyAnim.fromPos.x) * k,
-              y: flyAnim.fromPos.y + (flyAnim.toPos.y - flyAnim.fromPos.y) * k,
-              z: flyAnim.fromPos.z + (flyAnim.toPos.z - flyAnim.fromPos.z) * k,
-            },
-            target: {
-              x: flyAnim.fromTarget.x + (flyAnim.toTarget.x - flyAnim.fromTarget.x) * k,
-              y: flyAnim.fromTarget.y + (flyAnim.toTarget.y - flyAnim.fromTarget.y) * k,
-              z: flyAnim.fromTarget.z + (flyAnim.toTarget.z - flyAnim.fromTarget.z) * k,
-            },
-          };
+          const k = flyAnim.zoom ? easeOutCubic(t) : t * t * (3 - 2 * t);
+          camState = interpolateCamera3D(flyAnim.from, flyAnim.to, k);
           syncCameraToThree();
           dirty = true;
           if (t >= 1) {
@@ -1202,7 +1224,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         }
 
         /**
-         * 焦点淡入（2D 用 dimProgress 0.12 每帧缓动，见 VectorGraphCanvas.tsx:620-629）。
+         * 焦点淡入与 2D 使用相同的时间常数。
          * 先算 dimProgress，再重建/重算属性，否则重建用的永远是一帧之前的进度。
          */
         const focusIdxNow = currentFocusIdx();
@@ -1211,7 +1233,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         /** 这一步刚好把 dimProgress 吸附到终值：需要额外一帧把终值写进属性。 */
         let settledDim = false;
         if (fadeBusy) {
-          dimProgress += (targetDim - dimProgress) * 0.12;
+          dimProgress += (targetDim - dimProgress) * (reduced.matches ? 1 : easingStep(dt, 115));
           dirty = true;
         } else if (dimProgress !== targetDim) {
           dimProgress = targetDim;
@@ -1243,7 +1265,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
          * rawHoveredId === focusId，仅选中不跑），并且沿 activeEdgeList 的边。
          */
         const pulseActive =
-          hoveredIdx !== null && focusIdxNow === hoveredIdx && dimProgress > 0.35;
+          !reduced.matches && hoveredIdx !== null && focusIdxNow === hoveredIdx && dimProgress > 0.35;
         if (pulseActive) {
           updatePulses(now, isLightTheme(), dimProgress);
           dirty = true;
@@ -1265,9 +1287,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         }
 
         // 按需调度：没有任何动画或局部物理运动时彻底停帧
-        if (!document.hidden && (physics.hasMotion || flyBusy || dirty || pulseActive || fadeBusy)) {
+        if (!document.hidden && (physics.hasMotion || flyBusy || coast || dirty || pulseActive || fadeBusy)) {
           rafId = requestAnimationFrame(renderLoop);
-        }
+        } else lastFrame = 0;
       }
 
       function resize() {
@@ -1278,6 +1300,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         renderer.setSize(W, H, false);
         pointMat.uniforms.uPixelRatio.value = dpr;
         baseDist = getCameraBasis3D(defaultFit()).distance;
+        if (flyAnim?.to.fitted) flyAnim.to = defaultFit();
         if (camState.fitted) {
           camState = defaultFit();
         }
@@ -1303,8 +1326,9 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       }
 
       const onPointerDown = (e: PointerEvent) => {
-        if (interactMode !== 'idle') return;
-        flyAnim = null;
+        if (interactMode !== 'idle' || press || (e.button !== 0 && e.button !== 1)) return;
+        stopMotion();
+        lastMove = e.timeStamp;
 
         // 中键在任意位置（含节点上方）直接平移相机
         if (e.button === 1) {
@@ -1327,7 +1351,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
         // 左键：记录按下位置与命中节点，超过阈值才进入旋转或节点拖拽
         if (e.button === 0) {
-          const hit = pickNode3D(e.offsetX, e.offsetY);
+          const hit = e.shiftKey ? null : pickNode3D(e.offsetX, e.offsetY);
           press = {
             id: e.pointerId,
             x: e.clientX,
@@ -1339,6 +1363,25 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           canvas!.setPointerCapture(e.pointerId);
         }
       };
+
+      function rotateTo(e: PointerEvent) {
+        const dx = e.clientX - dragStartClient.x;
+        const dy = e.clientY - dragStartClient.y;
+        if (!dx && !dy) return;
+        // Incremental motion discards overtravel at the poles immediately.
+        camState = orbitCamera3D(camState, dx, dy, W, H);
+        dragStartClient = { x: e.clientX, y: e.clientY };
+        const dt = Math.max(4, e.timeStamp - lastMove);
+        lastMove = e.timeStamp;
+        const k = easingStep(dt, 28);
+        // A deliberate reversal must cancel momentum in the previous direction.
+        if (velocityX * dx < 0) velocityX = 0;
+        if (velocityY * dy < 0) velocityY = 0;
+        velocityX += (dx / dt - velocityX) * k;
+        velocityY += (dy / dt - velocityY) * k;
+        syncCameraToThree();
+        markDirty();
+      }
 
       const onPointerMove = (e: PointerEvent) => {
         if (interactMode === 'pan') {
@@ -1356,16 +1399,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
         }
 
         if (interactMode === 'orbit') {
-          if (e.pointerId !== dragPointerId || !dragStartCam) return;
-          camState = orbitCamera3D(
-            dragStartCam,
-            e.clientX - dragStartClient.x,
-            e.clientY - dragStartClient.y,
-            W,
-            H,
-          );
-          syncCameraToThree();
-          markDirty();
+          if (e.pointerId === dragPointerId) rotateTo(e);
           return;
         }
 
@@ -1405,7 +1439,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
               interactMode = 'orbit';
               dragPointerId = e.pointerId;
               dragStartClient = { x: down.x, y: down.y };
-              dragStartCam = cloneCamera3DState(camState);
+              rotateTo(e);
               hoveredIdx = null;
               updateHoverTooltip(null);
               visualDirty = true;
@@ -1432,7 +1466,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
           return;
         }
 
-        if (interactMode === 'idle') {
+        if (interactMode === 'idle' && !coast && !press) {
           const hit = pickNode3D(e.offsetX, e.offsetY);
           if (hit !== hoveredIdx) {
             hoveredIdx = hit;
@@ -1465,10 +1499,20 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
             if (interactMode === 'pan' && e.button !== 1) return;
             if (interactMode === 'orbit' && e.button !== 0) return;
           }
+          if (interactMode === 'orbit' && e.type === 'pointerup') {
+            rotateTo(e);
+            const speed = Math.hypot(velocityX, velocityY);
+            if (!reduced.matches && e.timeStamp - lastMove < 52 && speed > 0.15) {
+              const gain = Math.min(0.36, 0.34 / speed);
+              velocityX *= gain;
+              velocityY *= gain;
+              coast = true;
+            }
+          }
           interactMode = 'idle';
           dragStartCam = null;
           dragPointerId = -1;
-          const inside = e.type === 'pointerup' && e.offsetX >= 0 && e.offsetX < W && e.offsetY >= 0 && e.offsetY < H;
+          const inside = !coast && e.type === 'pointerup' && e.offsetX >= 0 && e.offsetX < W && e.offsetY >= 0 && e.offsetY < H;
           hoveredIdx = inside ? pickNode3D(e.offsetX, e.offsetY) : null;
           visualDirty = true;
           updateCursor();
@@ -1538,17 +1582,14 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
       const onWheel = (e: WheelEvent) => {
         e.preventDefault();
-        if (interactMode !== 'idle' || e.deltaY === 0) return;
-        flyAnim = null;
+        if (interactMode !== 'idle' || press || e.deltaY === 0) return;
         const rect = canvas!.getBoundingClientRect();
         const sx = ((e.clientX - rect.left) * W) / Math.max(1, rect.width);
         const sy = ((e.clientY - rect.top) * H) / Math.max(1, rect.height);
-        const scale = e.deltaY < 0 ? 1 / 1.14 : 1.14;
+        const scale = wheelScale(e.deltaY, e.deltaMode, H);
         const hitIdx = pickNode3D(sx, sy);
         const anchorDepth = hitIdx !== null ? physics.getPosition(hitIdx) : null;
-        camState = zoomCamera3DAtCursor(camState, sx, sy, W, H, scale, anchorDepth);
-        syncCameraToThree();
-        markDirty();
+        smoothZoom(sx, sy, scale, anchorDepth);
       };
 
       const onContextLost = (e: Event) => {
@@ -1572,25 +1613,21 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
       ctrlRef.current = {
         zoomBy: (factor: number) => {
-          flyAnim = null;
-          camState = zoomCamera3DAtCursor(camState, W * 0.5, H * 0.5, W, H, factor, null);
-          syncCameraToThree();
-          markDirty();
+          if (interactMode === 'idle') smoothZoom(W / 2, H / 2, factor, null);
         },
         reset: () => {
-          flyAnim = null;
-          camState = defaultFit();
-          syncCameraToThree();
-          markDirty();
+          if (interactMode === 'idle') moveCamera(defaultFit(), 390);
         },
         focusNodeById: (id: number) => {
           const idx = idToIndex.get(id);
-          if (idx === undefined) return;
+          if (idx === undefined || !visible(idx)) return;
           onSelectRef.current(id);
           visualDirty = true;
           flyToNodeIndex(idx);
         },
         refreshVisuals: () => {
+          if (hoveredIdx !== null && !visible(hoveredIdx)){hoveredIdx = null; updateHoverTooltip(null);}
+          lastQuery = "\0";
           visualDirty = true;
           markDirty();
         },
@@ -1613,6 +1650,8 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
 
       const onVisibility = () => {
         if (document.hidden) {
+          stopMotion();
+          lastFrame = 0;
           if (rafId) {
             cancelAnimationFrame(rafId);
             rafId = 0;
@@ -1665,7 +1704,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
     // 搜索词、外部选中节点 ID、或「显示遗忘区」变化时按需重绘（不重建渲染器）
     useEffect(() => {
       ctrlRef.current?.refreshVisuals();
-    }, [searchQuery, selectedNodeId, showSunk]);
+    }, [searchQuery, selectedNodeId, visibleIds, inputNodes]);
 
     if (inputNodes.length === 0) {
       return (
@@ -1746,9 +1785,11 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
       <div ref={containerRef} style={{ position: 'fixed', inset: 0, pointerEvents: 'auto' }}>
         <canvas
           ref={canvasRef}
+          className="uc-graph-canvas"
           data-testid="vector-graph-3d-canvas"
+            data-visible-node-count={visibleIds?.size ?? inputNodes.length}
           data-selected-id={selectedNodeId ?? ''}
-          aria-label="3D 向量图谱：左键拖空白旋转，中键任意位置平移，滚轮以光标为锚点缩放，左键单击锁定并打开详情，双击飞到节点，拖动节点沿屏幕平面移动"
+          aria-label="3D 向量图谱：左键拖空白旋转，Shift 加左键可在节点上旋转，中键任意位置平移，滚轮以光标为锚点缩放，左键单击选中，双击飞到节点并打开详情，拖动节点沿屏幕平面移动"
           style={{
             width: '100%',
             height: '100%',
@@ -1780,6 +1821,7 @@ export const VectorGraph3DCanvas = forwardRef<VectorGraph3DHandle, VectorGraph3D
             }}
           >
             <span>{tooltip.title}</span>
+            {tooltip.ownerLabel && <span style={{marginLeft:6,fontSize:11,color:"var(--text-secondary)"}}>{tooltip.ownerLabel}</span>}
             {tooltip.category && (
               <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--text-secondary)', fontWeight: 400 }}>
                 {tooltip.category.split(/[\\/]/).pop()}

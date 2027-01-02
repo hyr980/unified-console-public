@@ -71,7 +71,9 @@
       "bin/console-supervisor.exe": "bin/console-supervisor.exe",
       "bin/console-mcp.exe": "bin/console-mcp.exe",
       "bin/console-office.exe": "bin/console-office.exe",
-      "bin/console-memory.exe": "bin/console-memory.exe",
+      "bin/console-memory-v2-http.exe": "bin/console-memory-v2-http.exe",
+      "bin/console-memory-v2-onnx.exe": "bin/console-memory-v2-onnx.exe",
+      "bin/console-memory-v2-vector-index.exe": "bin/console-memory-v2-vector-index.exe",
       "bin/console-git.exe": "bin/console-git.exe",
       "bin/console-media.exe": "bin/console-media.exe",
       "bin/uc-tsnet.exe": "bin/uc-tsnet.exe"

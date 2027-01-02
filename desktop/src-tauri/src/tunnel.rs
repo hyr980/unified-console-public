@@ -1972,7 +1972,7 @@ async fn start_remote_mcp_locked(
         .env("CONSOLE_MODELS_ROOT", &inst.models_root)
         .env("CONSOLE_PORT", inst.control_port.to_string())
         .env("OFFICE_PORT", inst.office_port.to_string())
-        .env("MEM3_PORT", inst.memory_port.to_string())
+        .env("UC_MEMORY_V2_PORT", inst.memory_port.to_string())
         .env("MEDIA_PORT", inst.media_port.to_string())
         .env("GIT_PORT", inst.git_port.to_string())
         .env("CONSOLE_AGENT_ID", std_agent)

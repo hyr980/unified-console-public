@@ -161,3 +161,46 @@ test('3D fitCamera3D handles empty and single-node graphs safely', () => {
   assert.deepEqual(singleCam.target, { x: 12, y: -5, z: 30 });
   assert.ok(getCameraBasis3D(singleCam).distance >= 100);
 });
+
+import { interpolateCamera3D } from './graphCamera3D.ts';
+import { wheelScale, easingStep } from './graphMotion.ts';
+
+test('pole overtravel does not trap reverse movement on the next incremental drag', () => {
+  const home = fitCamera3D([], [], [], 1);
+  for (const sign of [1, -1]) {
+    const pole = orbitCamera3D(home, 0, sign * 4000, 900, 600);
+    const back = orbitCamera3D(pole, 0, -sign * 3, 900, 600);
+    assert.ok(Math.abs(back.position.y) < Math.abs(pole.position.y));
+    assert.ok(Math.abs(getCameraBasis3D(back).distance - 900) < 1e-6);
+  }
+});
+
+test('reset halfway from opposite direction preserves radius and follows short arc at yaw seam', () => {
+  const home = fitCamera3D([], [], [], 1);
+  const opposite = { ...home, position: {x:0,y:0,z:-900} };
+  const mid = interpolateCamera3D(opposite, home, .5);
+  assert.ok(Math.abs(getCameraBasis3D(mid).distance-900)<1e-6);
+  const a = orbitCamera3D(opposite, -10, 0, 900, 600);
+  const b = orbitCamera3D(opposite, 10, 0, 900, 600);
+  assert.ok(interpolateCamera3D(a,b,.5).position.z < -899);
+  assert.deepEqual(interpolateCamera3D(a,home,1),home);
+});
+
+test('zoom anchor stays under cursor throughout flight; motion timing independent of refresh rate', () => {
+  const cam = fitCamera3D([0,80],[10,100],[30,-20], 1.5);
+  const point = {x:50,y:60,z:0};
+  const p = projectPoint3D(cam, point, 900, 600);
+  const dest = zoomCamera3DAtCursor(cam,p.sx,p.sy,900,600,.55,point);
+  for (const t of [.1, .3, .5, .9]) {
+    const q = projectPoint3D(interpolateCamera3D(cam,dest,t),point,900,600);
+    assert.ok(Math.hypot(p.sx-q.sx,p.sy-q.sy)<1e-6);
+  }
+  assert.ok(Math.abs(wheelScale(1,0,600)**100-wheelScale(100,0,600))<1e-9);
+  assert.ok(Math.abs((1-easingStep(1000/60,88))**6-(1-easingStep(1000/120,88))**12)<1e-9);
+});
+
+test('wide viewport diagonal drags have equal angular scale', () => {
+  const start = fitCamera3D([], [], [], 3);
+  const { position: p } = orbitCamera3D(start, 60, 60, 1800, 600);
+  assert.ok(Math.abs(Math.atan2(-p.x, p.z) - Math.asin(p.y / 900)) < 1e-7);
+});

@@ -143,8 +143,10 @@ export function orbitCamera3D(
   const oy = state.position.y - state.target.y;
   const oz = state.position.z - state.target.z;
   const radius = Math.max(1e-3, Math.hypot(ox, oy, oz));
-  const theta = Math.atan2(ox, oz) - (deltaX / Math.max(1, width)) * Math.PI * 1.45;
-  const rawPhi = Math.acos(Math.max(-1, Math.min(1, oy / radius))) - (deltaY / Math.max(1, height)) * Math.PI * 1.25;
+  // One angular scale for both axes so diagonal drags keep their direction on wide screens.
+  const radiansPerPixel = Math.PI / Math.max(360, Math.min(width, height));
+  const theta = Math.atan2(ox, oz) - deltaX * radiansPerPixel;
+  const rawPhi = Math.acos(Math.max(-1, Math.min(1, oy / radius))) - deltaY * radiansPerPixel;
   const phi = Math.max(MIN_POLAR, Math.min(MAX_POLAR, rawPhi));
 
   const sinPhi = Math.sin(phi);
@@ -313,5 +315,32 @@ export function projectPoint3D(
     sy: (0.5 - ndcY * 0.5) * height,
     depth,
     visible: ndcX >= -1.2 && ndcX <= 1.2 && ndcY >= -1.2 && ndcY <= 1.2,
+  };
+}
+
+/** Interpolate in orbit space, so even a 180-degree reset never crosses the pivot. */
+export function interpolateCamera3D(a: Camera3DState, b: Camera3DState, t: number): Camera3DState {
+  if (t <= 0) return a;
+  if (t >= 1) return b;
+  const mix = (x: number, y: number) => x + (y - x) * t;
+  const orbit = (s: Camera3DState) => {
+    const dx = s.position.x - s.target.x;
+    const dy = s.position.y - s.target.y;
+    const dz = s.position.z - s.target.z;
+    return { yaw: Math.atan2(dx, dz), polar: Math.atan2(Math.hypot(dx, dz), dy), radius: Math.hypot(dx, dy, dz) };
+  };
+  const start = orbit(a), end = orbit(b);
+  const delta = end.yaw - start.yaw;
+  const yaw = start.yaw + Math.atan2(Math.sin(delta), Math.cos(delta)) * t;
+  const polar = mix(start.polar, end.polar);
+  const radius = mix(start.radius, end.radius);
+  const target = { x: mix(a.target.x,b.target.x), y: mix(a.target.y,b.target.y), z: mix(a.target.z,b.target.z) };
+  return {
+    fitted: false, fovDeg: mix(a.fovDeg, b.fovDeg), target,
+    position: {
+      x: target.x + radius * Math.sin(polar) * Math.sin(yaw),
+      y: target.y + radius * Math.cos(polar),
+      z: target.z + radius * Math.sin(polar) * Math.cos(yaw),
+    },
   };
 }

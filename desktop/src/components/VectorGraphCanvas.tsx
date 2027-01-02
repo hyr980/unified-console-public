@@ -1,3 +1,6 @@
+import { graphCoordinate } from './graphProjection';
+import { easingStep, wheelScale } from './graphMotion';
+import { graphSearchText, isColdGraphNode } from './graphVisibility';
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Minus, Plus, RotateCcw, Search, X } from 'lucide-react';
 import type { GraphMemoryEdge, GraphMemoryNode } from '../api/types';
@@ -18,6 +21,7 @@ export interface VectorGraph2DHandle {
 }
 
 interface VectorGraphCanvasProps {
+  visibleIds?: ReadonlySet<number>;
   nodes: GraphMemoryNode[];
   edges: GraphMemoryEdge[];
   onOpenNode: (node: GraphMemoryNode) => void;
@@ -87,6 +91,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
   {
     nodes,
     edges,
+    visibleIds,
     onOpenNode,
     searchQuery: controlledSearch,
     onSearchQueryChange,
@@ -108,6 +113,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
   };
   const [zoomPct, setZoomPct] = useState(82);
 
+  const visibilityRef = useRef(visibleIds);
+  visibilityRef.current = visibleIds;
   const searchRef = useRef(searchQuery);
   searchRef.current = searchQuery.trim().toLowerCase();
 
@@ -160,6 +167,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     // Canvas backing size and the pointer coordinates share the same CSS-pixel space.
     let rafId = 0;
     let dirty = true;
+    let lastFrame = 0;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
     let loopRef: ((now: number) => void) | null = null;
 
     function markDirty() {
@@ -181,17 +190,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     }
 
     const isLarge = nodes.length > 40;
-    const spreadX = isLarge ? 1240 : 480;
-    const spreadY = isLarge ? 820 : 340;
-
-    /**
-     * 坐标是否由后端**权威布局**给出（UMAP 投影）。
-     *
-     * ⚠️ 只要有一半以上节点带 `layoutLocked`，就认为整批坐标来自向量布局，
-     *    **不跑力导向重排**。之前没有这个判断时，后端把 512 维向量认真投到二维
-     *    （分布是好的），渲染层再拿斥力+弹簧+重力揉一遍，最后收成一个均匀球，
-     *    语义结构全丢 —— 用户看到的是一张吓人的蜘蛛网。
-     */
+    const spread = isLarge ? 1000 : 410;
+    // A projected dataset already has a layout. Fit the camera, not the axes.
     const lockedCount = nodes.filter((n) => n.layoutLocked).length;
     const layoutLocked = lockedCount * 2 >= nodes.length && nodes.length > 0;
 
@@ -203,21 +203,6 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
         hubIds.add(n.id);
       }
     }
-
-    /**
-     * ⭐ 间距放大：对 UMAP 坐标做一次**径向非线性拉伸**。
-     *
-     * UMAP 为了保住局部结构会把语义相近的点压得很近 —— 中心几百个点挤在
-     * 几十像素里。根治办法不是加硬回位（那只会让抖动更明显），而是先把它们
-     * 拉开，让每个点周围有实际空间可用。
-     * `r' = r^0.72`：指数 < 1 把小半径放得更多 ⇒ 中心拉得最开，边缘几乎不动。
-     */
-    const SPREAD_POW = 0.72;
-    const spreadAt = (v: number) => {
-      const r = Math.min(1, Math.abs(v) * 2);
-      const stretched = Math.pow(r, SPREAD_POW) * 0.5;
-      return Math.sign(v || 1) * stretched;
-    };
 
     const sig = layoutSignature(nodes, edges);
     const useCache = layoutCache !== null && layoutCache.sig === sig && layoutCache.xs.length === nodes.length;
@@ -232,13 +217,11 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
         xs[i] = layoutCache!.xs[i];
         ys[i] = layoutCache!.ys[i];
       } else {
-        // ⚠️ 不加随机抖动：随机偏移会让语义上完全重合的点散开，
-        //    而它们在向量空间里本来就该在一起。这里只做确定性拉伸。
-        xs[i] = spreadAt(n.x - 0.5) * 2 * spreadX;
-        ys[i] = spreadAt(n.y - 0.5) * 2 * spreadY;
+        xs[i] = graphCoordinate(n.x, spread);
+        ys[i] = graphCoordinate(n.y, spread);
       }
       const isHub = hubIds.has(n.id);
-      const sunk = (n.status ?? 'active') !== 'active';
+      const sunk = isColdGraphNode(n);
       simNodes[i] = {
         data: n,
         index: i,
@@ -270,17 +253,6 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       }
     }
 
-    /**
-     * 物理引擎。
-     *
-     * ⭐ 关键：`ticks = 16`，不是 60 也不是 300。
-     *   实测（2707 节点 / 6431 边）：
-     *     · 0 帧（纯投影）：189 对节点间距 < 6px，糊成一坨
-     *     · 16 帧：重叠 0 对，结构比 3.86x，耗时 60ms
-     *     · 300 帧：重叠 0 对，结构比 3.95x，耗时 1117ms
-     *   60 帧之后再加热纯属浪费：多花 18 倍时间只换 0.09x 的结构比。
-     *   跑满 16 帧后 `settled = true`，`step()` 返回 false，RAF 循环随即停止。
-     */
     const physics = new GraphPhysics({
       ids: nodes.map((n) => n.id),
       x: xs,
@@ -289,8 +261,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       ticks: 16,
       layoutLocked,
     });
-    if (useCache) {
-      // 缓存命中：直接当已收敛，一帧物理都不跑
+    if (useCache || layoutLocked) {
+      // Keep the original projection at rest. Local dragging and rebounds still run.
       physics.alpha = 0;
       physics.settled = true;
     }
@@ -372,6 +344,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       };
     }
 
+    const visible = (id: number) => visibilityRef.current?.has(id) ?? true;
+
     function pickNode(sx: number, sy: number): SimNode | null {
       const p = screenToWorld(sx, sy);
       let best: SimNode | null = null;
@@ -380,6 +354,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       const py = physics.py;
       for (let i = 0; i < simNodes.length; i++) {
         const s = simNodes[i];
+        if (!visible(s.data.id)) continue;
         const hitR = s.baseRadius + 7 / cam.zoom;
         // ⚠️ 先做单轴早退：绝大多数节点在 x 方向就已经出局，
         //    省掉一次 Math.hypot（2707 次全量 hypot 在每次 pointermove 上很浪费）。
@@ -416,6 +391,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
         pan = { id: e.pointerId, mx: e.clientX, my: e.clientY, cx: cam.x, cy: cam.y };
         cam.tx = cam.x;
         cam.ty = cam.y;
+        cam.tzoom = cam.zoom;
+        emitZoom(cam.zoom);
         settledFocusId = null;
         updateHover(null);
         canvas!.setPointerCapture(e.pointerId);
@@ -526,7 +503,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (pan || nodeDrag || e.deltaY === 0) return;
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const factor = 1 / wheelScale(e.deltaY, e.deltaMode, H);
       const nextZoom = Math.max(minZoom, Math.min(maxZoom, cam.tzoom * factor));
       if (nextZoom === cam.tzoom) return;
 
@@ -558,16 +535,23 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     cameraCtrlRef.current = {
       zoomBy: (delta: number) => {
         fitted = false;
-        cam.tzoom = Math.max(minZoom, Math.min(maxZoom, cam.tzoom + delta));
+        const next = Math.max(minZoom, Math.min(maxZoom, cam.tzoom + delta));
+        cam.tx *= next / cam.tzoom;
+        cam.ty *= next / cam.tzoom;
+        cam.tzoom = next;
         emitZoom(cam.tzoom);
         emitCamera();
         markDirty();
       },
       reset: fitGraph,
-      refresh: () => markDirty(),
+      refresh: () => {
+        if (rawHoveredId !== null && !visible(rawHoveredId)) updateHover(null);
+        if (settledFocusId !== null && !visible(settledFocusId)) settledFocusId = null;
+        markDirty();
+      },
       focusNodeById: (id: number) => {
         const idx = simNodes.findIndex((s) => s.data.id === id);
-        if (idx < 0) return;
+        if (idx < 0 || !visible(id)) return;
         selectedId = id;
         settledFocusId = id;
         fitted = false;
@@ -605,13 +589,16 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
 
     function loop(now: number) {
       rafId = 0;
+      const dt = lastFrame ? Math.min(64, Math.max(0, now - lastFrame)) : 1000 / 60;
+      lastFrame = now;
 
       // 1. 物理
       const physicsMoved = physics.step(now);
       if (physicsMoved) dirty = true;
 
       // 2. 悬停稳定化：扫过节点时 90ms 才确立焦点，避免闪烁
-      const targetFocus = pan ? null : nodeDrag?.node.data.id ?? rawHoveredId ?? selectedId;
+      const candidateFocus = pan ? null : nodeDrag?.node.data.id ?? rawHoveredId ?? selectedId;
+      const targetFocus = candidateFocus !== null && visible(candidateFocus) ? candidateFocus : null;
       const focusDelay = targetFocus === rawHoveredId && rawHoveredId !== null ? 90 : 0;
       if (settledFocusId !== targetFocus && now - rawHoverSince >= focusDelay) {
         settledFocusId = targetFocus;
@@ -622,7 +609,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       const targetDim = settledFocusId !== null ? 1 : 0;
       const fadeBusy = Math.abs(targetDim - dimProgress) > 0.004;
       if (fadeBusy) {
-        dimProgress += (targetDim - dimProgress) * 0.12;
+        dimProgress += (targetDim - dimProgress) * (reduced.matches ? 1 : easingStep(dt, 115));
         dirty = true;
       } else if (dimProgress !== targetDim) {
         dimProgress = targetDim;
@@ -635,9 +622,10 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
         Math.abs(cam.ty - cam.y) > 0.02 ||
         Math.abs(cam.tzoom - cam.zoom) > 0.0004;
       if (camBusy) {
-        cam.x += (cam.tx - cam.x) * 0.16;
-        cam.y += (cam.ty - cam.y) * 0.16;
-        cam.zoom += (cam.tzoom - cam.zoom) * 0.16;
+        const step = reduced.matches ? 1 : easingStep(dt, 88);
+        cam.x += (cam.tx - cam.x) * step;
+        cam.y += (cam.ty - cam.y) * step;
+        cam.zoom += (cam.tzoom - cam.zoom) * step;
         dirty = true;
       } else if (cam.x !== cam.tx || cam.y !== cam.ty || cam.zoom !== cam.tzoom) {
         cam.x = cam.tx;
@@ -652,7 +640,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       const hoverPending = settledFocusId !== targetFocus;
 
       // Animate on hover only. A selected node remains highlighted without a live loop.
-      const pulseActive = rawHoveredId !== null && settledFocusId === rawHoveredId && dimProgress > 0.35;
+      const pulseActive = !reduced.matches && rawHoveredId !== null && settledFocusId === rawHoveredId && dimProgress > 0.35;
 
       if (dirty || pulseActive) {
         dirty = false;
@@ -662,7 +650,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
 
       if (!document.hidden && (physics.hasMotion || camBusy || fadeBusy || pulseActive || hoverPending)) {
         rafId = requestAnimationFrame(loop);
-      }
+      } else lastFrame = 0;
     }
 
     /**
@@ -675,7 +663,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
      * 分组，每组一次 fill。绘制调用从 ~8000 次降到 ~40 次。
      */
     const indexOf = new Map(simNodes.map((node) => [node.data.id, node.index]));
-    const searchText = simNodes.map(({ data }) => [data.title.toLowerCase(), data.category.toLowerCase()]);
+    const searchText = simNodes.map(({ data }) => graphSearchText(data));
     let lastQuery = '';
     let cachedMatches: Set<number> | null = null;
     const labelLimit = 180;
@@ -708,8 +696,8 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       }
       const matchedIds = cachedMatches;
 
-      const focusId = settledFocusId;
-      const animatePulse = rawHoveredId !== null && rawHoveredId === focusId;
+      const focusId = settledFocusId !== null && visible(settledFocusId) ? settledFocusId : null;
+      const animatePulse = !reduced.matches && rawHoveredId !== null && rawHoveredId === focusId;
       let neighborIds: Set<number> | null = null;
       if (focusId !== null) {
         neighborIds = new Set<number>();
@@ -732,7 +720,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       for (const e of edges) {
         const ai = indexOf.get(e.src);
         const bi = indexOf.get(e.dst);
-        if (ai === undefined || bi === undefined) continue;
+        if (ai === undefined || bi === undefined || !visible(e.src) || !visible(e.dst)) continue;
         const isActive = focusId !== null && (e.src === focusId || e.dst === focusId);
         const isSearchDim = matchedIds !== null && !matchedIds.has(e.src) && !matchedIds.has(e.dst);
 
@@ -825,6 +813,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
 
       for (let i = 0; i < simNodes.length; i++) {
         const s = simNodes[i];
+        if (!visible(s.data.id)) continue;
         const sx = W / 2 + cam.x + px[i] * cam.zoom;
         const sy = H / 2 + cam.y + py[i] * cam.zoom;
         if (sx < -60 || sx > W + 60 || sy < -60 || sy > H + 60) continue;
@@ -930,6 +919,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
       if (!labelsHidden) {
         for (let i = 0; i < simNodes.length; i++) {
         const s = simNodes[i];
+        if (!visible(s.data.id)) continue;
         const isHovered = focusId === s.data.id;
         const isMatch = matchedIds !== null && matchedIds.has(s.data.id);
         if (isHovered) {
@@ -938,7 +928,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
           labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 18), priority: 1 });
         } else if (s.isHub && q === '') {
           const shortCat = s.data.category.split(/[\\/]/).pop() || s.data.category;
-          labelCandidates.push({ i, s, text: truncateLabel(shortCat, 12), priority: 2 });
+          labelCandidates.push({ i, s, text: truncateLabel(s.data.displayId?s.data.title:shortCat, 12), priority: 2 });
         } else if (cam.zoom >= 1.38 && q === '') {
           labelCandidates.push({ i, s, text: truncateLabel(s.data.title, 14), priority: 3 });
         }
@@ -1072,7 +1062,7 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
   // 搜索词变化要重画（匹配高亮是绘制时算的）
   useEffect(() => {
     cameraCtrlRef.current?.refresh();
-  }, [searchQuery]);
+  }, [searchQuery, visibleIds]);
 
   // 外部选中节点 ID 同步（2D/3D 切换保持选中状态）
   useEffect(() => {
@@ -1085,8 +1075,10 @@ export const VectorGraphCanvas = forwardRef<VectorGraph2DHandle, VectorGraphCanv
     <div style={{ position: 'fixed', inset: 0, pointerEvents: 'auto' }}>
       <canvas
         ref={canvasRef}
+        className="uc-graph-canvas"
         data-testid="vector-graph-2d-canvas"
         data-node-count={nodes.length}
+        data-visible-node-count={visibleIds?.size ?? nodes.length}
         aria-label="向量图谱：中键拖动画布，滚轮缩放，左键点击选中、拖动节点，双击打开记忆"
         style={{
           width: '100%',

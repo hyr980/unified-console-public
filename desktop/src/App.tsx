@@ -8,14 +8,11 @@ import {
   ensureDesktopServices,
   fetchControlLogs,
   fetchGitHubStatus,
-  fetchMemoryGraph,
-  fetchMemoryRuntimeMetrics,
   fetchOfficeAddress,
   fetchOfficeAlerts,
   fetchOfficeMembers,
   fetchOfficeMessages,
   fetchOfficeTasks,
-  fetchPermanentMemos,
   getInstanceConfig,
   INITIAL_LOGS,
   INITIAL_SETTINGS,
@@ -50,18 +47,14 @@ import type {
   AppSettings,
   ExtensionSummary,
   GitHubStatus,
-  GraphMemoryEdge,
-  GraphMemoryNode,
   LogEntry,
   MemberProfileMap,
-  MemoryRuntimeMetrics,
   NavPage,
   OfficeAlert,
   OfficeImageAttachment,
   OfficeMember,
   OfficeMessage,
   OfficeTask,
-  PermanentMemo,
   ServiceId,
   ServiceStatusItem,
 } from './api/types';
@@ -141,7 +134,7 @@ export function App() {
   const [services, setServices] = useState<ServiceStatusItem[]>([
     { id: 'control', label: '控制面', phase: 'starting', port: 19395 },
     { id: 'office', label: '办公室', phase: 'starting', port: 8787 },
-    { id: 'memory', label: '记忆库', phase: 'starting', port: 19391 },
+    { id: 'memory', label: '记忆库', phase: 'starting', port: 19411 },
     { id: 'media', label: '媒体账号', phase: 'stopped', port: 19394 },
     { id: 'git', label: 'Git', phase: 'starting', port: 19398 },
   ]);
@@ -193,17 +186,6 @@ export function App() {
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [tasks, setTasks] = useState<OfficeTask[]>([]);
   const [alerts, setAlerts] = useState<OfficeAlert[]>([]);
-  const [permanentMemos, setPermanentMemos] = useState<PermanentMemo[]>([]);
-  const [graphNodes, setGraphNodes] = useState<GraphMemoryNode[]>([]);
-  const [graphEdges, setGraphEdges] = useState<GraphMemoryEdge[]>([]);
-  const [memoryMetrics, setMemoryMetrics] = useState<MemoryRuntimeMetrics>({
-    totalHours: 0,
-    sessionMs: 0,
-    effectiveHours: 0,
-    bufferTotal: 0,
-    sinkPct: 30,
-    refineNoteCount: 100,
-  });
   const [logs, setLogs] = useState<LogEntry[]>(INITIAL_LOGS);
   const [settings, setSettings] = useState<AppSettings>(() => ({
     ...INITIAL_SETTINGS,
@@ -218,6 +200,18 @@ export function App() {
     typeof document === 'undefined' ? true : !document.hidden,
   );
   const [memoryJumpMember, setMemoryJumpMember] = useState<OfficeMember['id'] | null>(null);
+  // The Office quick jump is consumed for this visit only. Ordinary navigation
+  // back to memory must not repeatedly reopen a previously selected member.
+  useEffect(() => {
+    if (activePage !== 'memory') setMemoryJumpMember(null);
+  }, [activePage]);
+  const memoryService = services.find((service) => service.id === 'memory');
+  const memoryProcessId = memoryService?.backendPid ?? memoryService?.pid;
+  const memoryInstanceKey =
+    liveInstanceInfo.dataRoot && liveInstanceInfo.instanceId &&
+    memoryService?.phase === 'ready' && memoryProcessId != null
+      ? JSON.stringify([liveInstanceInfo.dataRoot, liveInstanceInfo.instanceId, memoryProcessId, memoryService.startedAt ?? ''])
+      : '';
   const [usageByAgent, setUsageByAgent] = useState<AgentUsageSummary[]>([]);
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'ok' | 'warn' | 'err' } | null>(null);
   const toastSeqRef = useRef(0);
@@ -590,39 +584,16 @@ export function App() {
     // 首屏可见的全局数据（成员、头像昵称、上下文环、称呼）已落位，先通知开屏进度条，不阻塞于后台全量图谱
     onFirstScreenReady?.();
 
-    // ⚠️ 2026-12-09 修：运行里程原先只在 full=true 时拉（App.tsx 原来的
-    //    fetchMemoryRuntimeMetrics 放在 if (full) 里），而 4 秒轮询走 full=false
-    //    ⇒ 「总运行 / 本次开启 / 缓冲进度」永远停在启动那一刻的快照，不自己更新。
-    //    这几个接口很轻（/uptime /health /lifecycle /buffer /lifecycle/config），
-    //    每次 hydrate 都拉，轮询时也能跟着涨。
-    const metricsRes = await fetchMemoryRuntimeMetrics();
-    if (gen !== hydrateGenRef.current) return probe;
-    if (metricsRes.live) setMemoryMetrics(metricsRes.metrics);
-
     if (full) {
-      const liveMemberIds = memRes.live ? memRes.members.map((m) => m.id) : undefined;
-      // ⚠️ 2026-12-09：readMemberProfiles 已挪到上面跟 members 一起拉（避免头像闪一下），
-      // 这里不再重复读，profs 直接复用。
-      const [permRes, graphRes, instCfg, dotCfg, winPrefs] = await Promise.all([
-        fetchPermanentMemos(liveMemberIds),
-        // ⚠️ 这里原来传的是 160（旧布局的"总预算"，按 sqrt 分给 20 个类目）。
-        //    换成向量布局后这个参数变成 limit，继续传 160 就只剩 160 个节点 ——
-        //    用户看到的就是"静态层怎么这么少"。现在传一个足够大的值让后端全给，
-        //    后端不传 limit 时本身就默认全量（见 /vector-graph），20000 只是显式表达意图。
-        fetchMemoryGraph(20000),
+      const [instCfg, dotCfg, winPrefs] = await Promise.all([
         getInstanceConfig(),
         readDotWakeConfig(),
         readWindowPrefs(),
       ]);
 
       if (gen !== hydrateGenRef.current) return probe;
-      if (permRes.live && permRes.memos.length > 0) setPermanentMemos(permRes.memos);
       // ⚠️ 2026-12-09：记下 git 端口，保存设置时要原样带回（设置页不显示它）。
       if (instCfg?.gitPort) setLiveGitPort(instCfg.gitPort);
-      if (graphRes.live && graphRes.nodes.length > 0) {
-        setGraphNodes(graphRes.nodes);
-        setGraphEdges(graphRes.edges);
-      }
 
       setSettings((prev) => ({
         ...prev,
@@ -1306,15 +1277,10 @@ export function App() {
       )}
 
       {activePage === 'memory' && (
-        <MemoryPage
-          navCollapsed={navCollapsed}
+        <MemoryPage members={members}
           initialPermanentMember={memoryJumpMember}
-          members={members}
-          permanentMemos={permanentMemos}
-          graphNodes={graphNodes}
-          graphEdges={graphEdges}
-          runtimeMetrics={memoryMetrics}
-          onUpdateRuntimeMetrics={setMemoryMetrics}
+          instanceKey={memoryInstanceKey}
+          navCollapsed={navCollapsed}
           onNotify={notify}
         />
       )}
