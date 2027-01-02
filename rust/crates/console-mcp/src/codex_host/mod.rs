@@ -7,6 +7,7 @@ pub mod config;
 pub mod crypto;
 pub mod dot;
 pub mod hooks;
+pub(crate) mod native_handover;
 pub mod office_v2;
 pub mod prompt_scope;
 pub mod queue;
@@ -236,7 +237,11 @@ async fn periodic_usage(cfg: CodexConfig) {
 
 async fn periodic_transcript(cfg: CodexConfig) {
     loop {
-        transcript::scan_once(&cfg).await;
+        // Tokio task-local request identities are not inherited by spawned tasks.
+        // Bind the collector to its own trusted native host identity on every scan.
+        crate::memory_v2_host::with_request_identity(
+            &cfg.agent_id, false, false, &cfg.data_root, transcript::scan_once(&cfg)
+        ).await;
         sleep(Duration::from_secs(30)).await;
     }
 }
@@ -406,3 +411,5 @@ async fn report(
         .await
         .is_ok_and(|r| r.status().is_success())
 }
+
+#[cfg(test)] mod periodic_capture_test;

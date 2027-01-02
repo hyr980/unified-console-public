@@ -1,0 +1,18 @@
+[package]
+name = "console-memory-v2-service"
+version = "4.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Isolated HTTP and MCP stdio service for console-memory-v2"
+
+[dependencies]
+base64 = "0.22"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+axum = "0.7"
+console-memory-v2 = { path = "../console-memory-v2" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+tempfile = "3"

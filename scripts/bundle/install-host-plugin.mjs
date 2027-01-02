@@ -73,7 +73,7 @@ const override = (name) => {
 const PORT = {
   console: 19395,
   office: 8787,
-  memory: 19391,
+  memory: 19411,
   media: 19394,
   // ⚠️ 2026-12-12 审查（M2）：原来漏了 Git。Git 板块是默认启用的，
   //    不传 GIT_PORT 时插件会去打默认端口，跟 UC 实际的不一定是同一个。
@@ -556,7 +556,7 @@ function installCodex(codexHome) {
       'CONSOLE_AGENT_ID = "codex"',
       `CONSOLE_PORT = "${PORT.console}"`,
       `OFFICE_PORT = "${PORT.office}"`,
-      `MEM3_PORT = "${PORT.memory}"`,
+      `UC_MEMORY_V2_PORT = "${PORT.memory}"`,
       `MEDIA_PORT = "${PORT.media}"`,
       `GIT_PORT = "${PORT.git}"`,
       `CONSOLE_DATA_ROOT = ${JSON.stringify(detectDataRoot())}`,

@@ -1,7 +1,7 @@
 use axum::{
     extract::State,
     http::HeaderMap,
-    routing::{get, post},
+    routing::post,
     Json, Router,
 };
 use console_mcp::server::{McpProfile, McpServer};
@@ -137,15 +137,15 @@ async fn maint_profile_with_token_exposes_static_tools_and_forwards_headers() {
     let cap = Captured::default();
     let app = Router::new()
         .route(
-            "/maint/status",
-            get(|State(c): State<Captured>, headers: HeaderMap| async move {
+            "/v2/maint-profile/maintenance_inspect",
+            post(|State(c): State<Captured>, headers: HeaderMap| async move {
                 *c.last_token.lock().unwrap() = headers
-                    .get("x-console-maintenance-token")
+                    .get("authorization")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
                 *c.last_agent.lock().unwrap() = headers
-                    .get("x-mem3-agent")
+                    .get("x-uc-member")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
@@ -206,7 +206,7 @@ async fn maint_profile_with_token_exposes_static_tools_and_forwards_headers() {
         .unwrap();
     assert_eq!(status_res["result"]["structuredContent"]["ok"], true);
     assert_eq!(*cap.last_agent.lock().unwrap(), "fish");
-    assert_eq!(*cap.last_token.lock().unwrap(), "test-maint-token-0123456789abcdef");
+    assert_eq!(*cap.last_token.lock().unwrap(), "Bearer test-maint-token-0123456789abcdef");
 
     // Call maint_category_register directly (missing dryRun defaults to true)
     let reg_res = srv

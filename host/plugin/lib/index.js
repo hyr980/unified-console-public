@@ -1,3 +1,5 @@
+import { writtenHandoverId, runNativeHandover } from './native-handover.mjs'
+import { passiveRecallV2, recordInjectedV2, configureDshMemoryContext } from '../../memory-v2-client/memory-v2-host-client.mjs'
 /**
  * @dsh/console-host —— 统一控制台接入插件（Host 侧）
  *
@@ -436,7 +438,7 @@ export function apply(ctx, rawConfig) {
         const r = await call('/ensure', { method: 'POST', timeoutMs: 40000 })
         if (r.ok && r.data) {
           st.instanceId = r.data.instanceId || ''
-          if (typeof r.data.dataRoot === 'string') st.recallDataRoot = r.data.dataRoot
+          if (typeof r.data.dataRoot === 'string') { st.recallDataRoot = r.data.dataRoot; if(ident.hasHostProof) configureDshMemoryContext(st.recallDataRoot, cfg.agentId); }
           st.services = r.data.services || {}
           st.ensureOk = r.data.allReady === true
           st.ensureError = st.ensureOk ? '' : '两路未全就绪'
@@ -517,7 +519,7 @@ export function apply(ctx, rawConfig) {
     if (st.memoryPort) return `http://127.0.0.1:${st.memoryPort}`
     const r = await call('/ensure', { method: 'POST', timeoutMs: 20000 })
     const p = r && r.data && r.data.services && r.data.services.memory && r.data.services.memory.port
-    if (typeof r?.data?.dataRoot === 'string') st.recallDataRoot = r.data.dataRoot
+    if (typeof r?.data?.dataRoot === 'string') { st.recallDataRoot = r.data.dataRoot; if(ident.hasHostProof) configureDshMemoryContext(st.recallDataRoot, cfg.agentId); }
     if (p) { st.memoryPort = Number(p); return `http://127.0.0.1:${st.memoryPort}` }
     return null
   }
@@ -555,6 +557,7 @@ export function apply(ctx, rawConfig) {
     memoryBase,
     sectionName: SECTION_NAME,
     sessionIdOf,
+    sessionWorkspace: (sid) => sessionCwd(sid),
     warn,
   })
 
@@ -589,7 +592,7 @@ export function apply(ctx, rawConfig) {
    * `tools/result` 上**只属于自动交接**的那部分：认出「本轮写过交接」，喂给连续计数。
    *
    */
-  const onBiliAutoToolResult = (exec) => {
+  const onBiliAutoToolResult = (exec, result) => {
     if (cfg.biliAutoHandover === false) return
     try {
       if (makeSubagentPromptFilter(cfg)({ agent: exec && exec.agent })) return
@@ -600,7 +603,8 @@ export function apply(ctx, rawConfig) {
       const armed = key ? biliAuto.armed.get(key) : null
       // ① 被武装过 ⇒ 这是**自动交接**那条路：只在本会话上打标记，计数等换会话时结算
       if (armed) {
-        armed.handoverWritten = true
+        const id=writtenHandoverId(result)
+        if (id) { armed.handoverWritten=true; armed.handoverId=id }
         return
       }
       // ② 没被武装 ⇒ 用户自己要求的交接，按 README §3 的断点处理：连续计数归零。
@@ -793,7 +797,7 @@ export function apply(ctx, rawConfig) {
       //    它不是一个"拦住工具"的闸门 —— 工具照常可用，人想手动换随时能换。
       //    自动交接这条路走的就是"Agent 照提醒做"，所以关掉它就等于这条路不自动换。
       const wantSwitch = cfg.biliAutoSwitch !== false
-      biliAuto.armed.set(key, { text: biliAutoReminderText({ labeled, switch: wantSwitch }), ws, wsFrom, labeled, switch: wantSwitch, sessionId, at: Date.now() })
+      biliAuto.armed.set(key, { text: biliAutoReminderText({ labeled, switch: wantSwitch }), ws, wsFrom, labeled, switch: wantSwitch, sessionId, eventId, at: Date.now() })
       biliDiag('bili_auto_armed', { sessionId, ws, wsFrom, labeled, switch: wantSwitch, percent: verdict.percent })
     } catch (e) {
       biliDiag('bili_auto_arm_error', { sessionId, error: String((e && e.message) || e) })
@@ -906,7 +910,7 @@ export function apply(ctx, rawConfig) {
 
     // ① 已经换成功过 ⇒ 直接回同一个结果（幂等）
     const done = ss.done[fromKey]
-    if (done && (now - done.at) < ss.doneTtlMs) {
+    if (done && (now - done.at) < ss.doneTtlMs && !biliAuto.armed.get(handoverSessionKey(String(fromSessionId||'')))) {
       return {
         ok: true,
         duplicate: true,
@@ -953,7 +957,7 @@ export function apply(ctx, rawConfig) {
         }
       }
     }
-    if (armedNow && !armedNow.handoverWritten) {
+    if (armedNow && (!armedNow.handoverWritten || !armedNow.handoverId)) {
       return {
         ok: false,
         code: 'handover-required',
@@ -978,7 +982,7 @@ export function apply(ctx, rawConfig) {
     ss.inflightAt = now
 
     try {
-      return await doSwitchSession({ sc, fromSessionId, workspace, purpose: wantPurpose })
+      return await doSwitchSession({ sc, fromSessionId, workspace, purpose: wantPurpose, armed: armedNow })
     } finally {
       // ⚠️ 只清自己那一把锁（并发被挡的那次不会走到这里）
       if (ss.inflight === fromKey) { ss.inflight = null; ss.inflightAt = 0 }
@@ -989,7 +993,7 @@ export function apply(ctx, rawConfig) {
    * 真正的换会话动作（不含防重）。
    * 拆出来是为了让 `switchSession` 的锁/幂等逻辑能包住它而不被 return 语句绕开。
    */
-  async function doSwitchSession({ sc, fromSessionId, workspace, purpose }) {
+  async function doSwitchSession({ sc, fromSessionId, workspace, purpose, armed }) {
     const ss = st.switchState
     // ⚠️ 2026-12-13：这里**再归一化一次**，不是重复劳动 —— 本函数也可能被别处直接调用，
     //    不能指望每个调用方都记得归一化。口径与 `switchSession` 入口一致。
@@ -1009,6 +1013,25 @@ export function apply(ctx, rawConfig) {
       //    只是措辞里还留着"办公室"（历史包袱，不改，免得动到既有判据）。
       return { ok: false, error: 'no-workspace：会话记录和办公室绑定里都没有工作区。请在调用时显式给 workspace，否则新会话不知道该开在哪' }
     }
+    if (armed) {
+      // Automatic path must use the exact incumbent Office binding, pinned HO,
+      // and native durable receipt. Manual session creation remains separate.
+      const target=await resolveTarget(wantPurpose)
+      const norm=p=>String(p||'').replace(/\\/g,'/').replace(/\/+$/,'').toLowerCase()
+      if (target?.sessionId!==String(fromSessionId)||armed.sessionId!==String(fromSessionId)||norm(armed.ws)!==norm(cwd))
+        return {ok:false,code:'native-handover-stale-binding'}
+      const result=await runNativeHandover({member:cfg.agentId,purpose:wantPurpose,workspace:cwd,oldSession:String(fromSessionId),trigger:String(armed.eventId||''),id:armed.handoverId,
+        create:async()=>{const x=await sc.create({cwd});return typeof x==='string'?x:(x?.sessionId||x?.id||x?.session?.id)},
+        prompt:async(sessionId,text,transitionId)=>sc.prompt({requestId:transitionId,sessionId,mode:'queue',content:[{type:'text',text}],clientTimeZone:Intl.DateTimeFormat().resolvedOptions().timeZone},AbortSignal.timeout(15000)),
+        register:async sessionId=>{
+          const r=await call('/sessions',{method:'POST',body:{agentId:cfg.agentId,sessionId,workspace:cwd,nick:cfg.nick,model:cfg.model,host:st.hostPort,hostName:cfg.hostName}})
+          return r.ok===true&&r.data?.ok===true&&(!r.data.session?.sessionId||r.data.session.sessionId===sessionId)
+        }
+      })
+      if (result.ok){if(wantPurpose==='office')st.biliAuto.switches+=1;ss.done[fromKey]={sessionId:result.sessionId,workspace:cwd,at:Date.now()}}
+      return {...result,workspace:cwd}
+    }
+
     const steps = { created: false, prompted: false }
 
     // ① 开新会话
@@ -1948,7 +1971,7 @@ export function apply(ctx, rawConfig) {
       const r = await fetch(`${base}/status`, { signal: AbortSignal.timeout(400) })
       if (r.ok) {
         const v = await r.json()
-        if (typeof v?.dataRoot === 'string') st.recallDataRoot = v.dataRoot
+        if (typeof v?.dataRoot === 'string') { st.recallDataRoot = v.dataRoot; if(ident.hasHostProof) configureDshMemoryContext(st.recallDataRoot, cfg.agentId); }
       }
     } catch { /* legacy local switch remains the fallback */ }
   }
@@ -2021,16 +2044,12 @@ export function apply(ctx, rawConfig) {
     entry.confirmed = true
     try {
       const timeoutMs = Math.max(300, Math.min(3000, Number(cfg.unifiedRecallTimeoutMs) || 1200))
-      await fetch(`${mb}/recall/unified/confirm`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
-        body: JSON.stringify({
-          sessionId: sid,
-          turnId: entry.turnId,
-          messageId: entry.messageId,
-          itemKeys: Array.isArray(entry.itemKeys) ? entry.itemKeys : [],
-        }),
-        signal: AbortSignal.timeout(timeoutMs),
+      await recordInjectedV2({
+        host: 'dsh',
+        sessionId: sid,
+        turnId: entry.turnId,
+        workspace: entry.workspace,
+        items: Array.isArray(entry.items) ? entry.items : entry.itemKeys,
       })
     } catch { /* best-effort confirm, fail-open */ }
   }
@@ -2081,22 +2100,18 @@ export function apply(ctx, rawConfig) {
                   const mb = await memoryBase()
                   if (mb && !signal?.aborted) {
                     const wsKey = sessionCwd(sid) || ''
-                    const r = await fetch(`${mb}/recall/unified`, {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json', 'x-mem3-agent': cfg.agentId },
-                      body: JSON.stringify({
-                        mode: 'passive',
-                        touch: false,
-                        agentId: cfg.agentId,
-                        workspaceKey: wsKey,
-                        sessionId: sid,
-                        turnId: turn.turnId,
-                        messageId: turn.messageId,
-                        text: turn.text,
-                      }),
-                      signal: AbortSignal.timeout(timeoutMs),
+                    const recalled = await passiveRecallV2({
+                      text: turn.text,
+                      sessionId: sid,
+                      host: 'dsh',
+                      turnId: turn.turnId,
+                      workspace: wsKey,
                     })
-                    const j = r.ok ? await r.json().catch(() => null) : null
+                    const j = recalled.ok ? {
+                      ok: true,
+                      formattedInjection: recalled.formattedInjection,
+                      items: recalled.items,
+                    } : null
                     const injected = (j && j.ok === true && typeof j.formattedInjection === 'string')
                       ? j.formattedInjection.trim()
                       : ''
@@ -2105,8 +2120,10 @@ export function apply(ctx, rawConfig) {
                       : []
                     entry = {
                       turnKey: turn.turnKey,
+                      workspace: wsKey,
                       text: injected,
                       itemKeys,
+                      items: (j && Array.isArray(j.items)) ? j.items : [],
                       turnId: turn.turnId,
                       messageId: turn.messageId,
                       confirmed: false,

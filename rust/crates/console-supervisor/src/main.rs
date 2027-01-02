@@ -5,6 +5,15 @@ use std::net::SocketAddr;
 #[tokio::main]
 async fn main() {
     let layout = LocalLayout::from_env();
+    // One-time migration of an existing local installation, without binding a
+    // control port or stopping its supervisor. Same code as normal memory launch.
+    if std::env::args().nth(1).as_deref() == Some("--prepare-memory-desktop") {
+        let registry = layout.control_dir().join("memory-v2-principals.json");
+        match console_supervisor::desktop_identity::ensure_desktop_identity(&layout.data_root, &registry) {
+            Ok(()) => { println!("memory desktop identity ready"); return; }
+            Err(e) => { eprintln!("{e}"); std::process::exit(1); }
+        }
+    }
     let _ = layout.ensure_dirs();
     let ports = Ports::from_env();
     let addr: SocketAddr = format!("{HOST}:{}", ports.control).parse().unwrap();

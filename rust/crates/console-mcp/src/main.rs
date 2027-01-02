@@ -1,9 +1,10 @@
 mod agy_host;
+mod memory_v2_host;
 mod codex_host;
 use console_mcp::lifecycle::{
     ensure_supervisor_running, host_lease_id, release_host_lease, send_lease_acquire,
 };
-use console_mcp::remote_gateway::{
+use console_mcp::remote_gateway::{self,
     parse_loopback_bind, serve_remote_gateway, RemoteGatewayConfig, RemoteGatewayState,
     DEFAULT_REMOTE_MCP_PORT, SCOPE_MAINT, SCOPE_STANDARD,
 };
@@ -104,15 +105,18 @@ async fn main() {
             return;
         }
         Some("--antigravity-hook") => {
-            agy_host::hooks::run_hook().await;
+            let cfg=agy_host::config::AgyConfig::load();
+            memory_v2_host::with_request_identity(&cfg.agent_id,false,false,&cfg.data_root,agy_host::hooks::run_hook()).await;
             return;
         }
         Some("--codex-opening-hook") => {
-            codex_host::hooks::run_opening_hook().await;
+            let cfg=codex_host::config::CodexConfig::load();
+            memory_v2_host::with_request_identity(&cfg.agent_id,false,false,&cfg.data_root,codex_host::hooks::run_opening_hook()).await;
             return;
         }
         Some("--codex-emotion-hook") => {
-            codex_host::hooks::run_emotion_hook().await;
+            let cfg=codex_host::config::CodexConfig::load();
+            memory_v2_host::with_request_identity(&cfg.agent_id,false,false,&cfg.data_root,codex_host::hooks::run_emotion_hook()).await;
             return;
         }
         Some("--codex-handover-hook") => {
@@ -127,7 +131,8 @@ async fn main() {
             let session = std::env::args().nth(2).unwrap_or_default();
             let turn = std::env::args().nth(3).unwrap_or_default();
             let purpose = std::env::args().nth(4).unwrap_or_default();
-            codex_host::hooks::run_switch_after_stop(session, turn, purpose).await;
+            let cfg=codex_host::config::CodexConfig::load();
+            memory_v2_host::with_request_identity(&cfg.agent_id,false,false,&cfg.data_root,codex_host::hooks::run_switch_after_stop(session, turn, purpose)).await;
             return;
         }
         Some("--codex-dot") => {
@@ -271,10 +276,12 @@ async fn main() {
         return;
     }
     if std::env::args().any(|arg| arg == "--codex-host") {
-        tokio::spawn(codex_host::run(server.agent_id.clone(), server.layout.data_root.clone()));
+        let agent=server.agent_id.clone();let root=server.layout.data_root.clone();
+        tokio::spawn(async move{memory_v2_host::with_request_identity(&agent,false,false,&root,codex_host::run(agent.clone(),root.clone())).await;});
     }
     if std::env::args().any(|arg| arg == "--antigravity-host") {
-        tokio::spawn(agy_host::run());
+        let agent=server.agent_id.clone();let root=server.layout.data_root.clone();
+        tokio::spawn(async move{memory_v2_host::with_request_identity(&agent,false,false,&root,agy_host::run()).await;});
     }
     let lease_id = host_lease_id(&server.agent_id);
     let bg_client = server.client.clone();

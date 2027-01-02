@@ -797,6 +797,7 @@ pub struct McpServer {
     /// 远程网关隔离用：`None` 沿用进程 `CONSOLE_MAINTENANCE_TOKEN`；
     /// `Some(None)` 强制禁用维护凭据；`Some(Some(tok))` 仅此实例携带指定维护凭据。
     maintenance_token_override: Option<Option<String>>,
+    memory_v2_gateway_binding: bool,
     /// supervisor 报的花园工作区路径缓存（`(取的时刻, 值)`，1 秒 TTL）。
     ///
     /// ⚠️ 为什么要缓存：`tools/list` / `tools/call` 每次都要判「在不在花园」，
@@ -818,6 +819,8 @@ impl McpServer {
         let ports = Ports::from_env();
         Self::new(agent_id, raw_agent_id, host_name, layout, ports).with_profile(profile)
     }
+
+    pub fn with_remote_memory_binding(mut self)->Self{self.memory_v2_gateway_binding=true;self}
 
     pub fn with_profile(mut self, profile: McpProfile) -> Self {
         self.profile = profile;
@@ -871,6 +874,7 @@ impl McpServer {
             cached_name: Arc::new(Mutex::new(String::new())),
             token_cache: Arc::new(Mutex::new((String::new(), String::new()))),
             maintenance_token_override: None,
+            memory_v2_gateway_binding: false,
             garden_ws_cache: Arc::new(Mutex::new(None)),
             heartbeat_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -1643,6 +1647,19 @@ impl McpServer {
     /// ⚠️ 除花园两条工具外，所有分支都是 `VisibleResult::json(...)`，`images` 恒空，
     ///    最终在 `handle_rpc` 里落回与改动前完全一致的单个 text 块。
     pub async fn dispatch_tool_result(
+        &self,name:&str,args:&Value,gctx:&GardenCtx,
+    )->Result<VisibleResult,ToolErr>{
+        let dedicated=self.profile==McpProfile::Maintenance;
+        let call=crate::memory_v2_host::with_request_identity(&self.agent_id,dedicated,self.memory_v2_gateway_binding,&self.layout.data_root,self.dispatch_tool_result_inner(name,args,gctx));
+        if dedicated && !self.memory_v2_gateway_binding && matches!(name,"maint_status"|"maint_claim"|"maint_apply") {
+            if let Some(token)=self.effective_maintenance_token(){
+                return crate::memory_v2_host::with_maint_profile(&self.agent_id,self.memory_base(),token,call).await;
+            }
+        }
+        call.await
+    }
+
+    async fn dispatch_tool_result_inner(
         &self,
         name: &str,
         args: &Value,
@@ -2102,61 +2119,42 @@ impl McpServer {
                 }
             }
             "memory_search" => {
-                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let want = args.get("topK").and_then(|v| v.as_u64()).unwrap_or(5);
-                let category = args.get("category").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
-                let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("memory");
-                let mine_param = args.get("mine").and_then(|v| v.as_bool());
-                let mine = if (domain == "handover" || domain == "all") && mine_param != Some(false) {
-                    "1"
-                } else {
-                    "0"
-                };
-                if mine == "1" && self.agent_id.is_empty() {
-                    return Ok(json!({
-                        "ok": false,
-                        "code": "no-identity",
-                        "error": "mine=true 检索交接需要配置 CONSOLE_AGENT_ID",
-                    }));
+                let domain = args.get("domain").and_then(Value::as_str).unwrap_or("memory");
+                if args.as_object().is_some_and(|m|m.keys().any(|k|!["query","topK","limit","domain","workspace","ws","session"].contains(&k.as_str()))){
+                    return Ok(json!({"ok":false,"code":"native-v2-required","error":"unsupported legacy search metadata; use exact native fields"}));
                 }
-                let req_topk = if category.is_some() { 20 } else { want };
-                let mut qs = format!(
-                    "/recall?q={}&topK={req_topk}&domain={}&mine={mine}",
-                    urlencoding::encode(query),
-                    urlencoding::encode(domain)
-                );
-                if let Some(ws) = args.get("workspace").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    qs.push_str(&format!("&workspace={}", urlencoding::encode(ws)));
+                if domain=="handover"{
+                    let ws=match crate::memory_v2_host::workspace_argument(args){Ok(v)=>v,Err(e)=>return Ok(e)};
+                    return crate::memory_v2_host::handover_read(ws,None).await
+                        .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})));
                 }
-                if let Some(m) = args.get("mode").and_then(|v| v.as_str()) {
-                    qs.push_str(&format!("&mode={}", urlencoding::encode(m)));
-                }
-                if let Some(owner) = args.get("owner").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    qs.push_str(&format!("&owner={}", urlencoding::encode(owner)));
-                }
-                if let Some(inc) = args.get("includeOthers").and_then(|v| v.as_bool()) {
-                    qs.push_str(&format!("&includeOthers={inc}"));
-                }
-                // 可选：把调用方的会话标识透传给记忆服务，用于 heat.last_seen_session。
-                if let Some(sess) = args.get("session").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    qs.push_str(&format!("&session={}", urlencoding::encode(sess)));
-                }
-                let mut r = self.http_call(&self.memory_base(), &qs, "GET", None, &self.mem_headers(), 20000).await?;
-                if let Some(cat) = category {
-                    if let Some(items) = r.get("items").and_then(|v| v.as_array()) {
-                        let kept: Vec<Value> = items
-                            .iter()
-                            .filter(|i| i.get("category").and_then(|v| v.as_str()) == Some(cat))
-                            .take(want as usize)
-                            .cloned()
-                            .collect();
-                        r["items"] = json!(kept);
-                        r["categoryFilter"] = json!(cat);
-                    }
-                }
-                Ok(r)
+                if domain!="memory"{return Ok(json!({"ok":false,"code":"memory-v2-domain-gap","error":"use native scoped memory search or explicit handover"}))}
+                let ws=match crate::memory_v2_host::workspace_argument(args){Ok(v)=>v,Err(e)=>return Ok(e)};
+                let query=args.get("query").and_then(Value::as_str).unwrap_or("");
+                let session=args.get("session").and_then(Value::as_str);
+                let lim=args.get("limit").or_else(||args.get("topK")).map(|v|v.as_u64().filter(|n|(1..=20).contains(n)));
+                if lim==Some(None){return Ok(json!({"ok":false,"code":"bad-limit","error":"limit must be 1-20"}));}
+                crate::memory_v2_host::with_workspace_hint(ws,crate::memory_v2_host::search_recall(query,session,lim.flatten())).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "memory_get" => {
+                let id = args.get("id").cloned().unwrap_or(Value::Null);
+                let session = args.get("session").and_then(|v| v.as_str());
+                if args.as_object().is_some_and(|m|m.keys().any(|k|!["id","title","session","workspace","ws"].contains(&k.as_str()))) {
+                    return Ok(json!({"ok":false,"code":"native-v2-required","error":"memory_get uses exact id or unique active title, not legacy owner/domain fields"}));
+                }
+                if args.get("id").is_some()==args.get("title").is_some(){return Ok(json!({"ok":false,"code":"bad-args","error":"exactly one of id or title is required"}));}
+                let ws=match crate::memory_v2_host::workspace_argument(args){Ok(v)=>v,Err(e)=>return Ok(e)};
+                let result=if let Some(title)=args.get("title") {
+                    let Some(title)=title.as_str() else{return Ok(json!({"ok":false,"code":"bad-title","error":"title must be a string"}));};
+                    crate::memory_v2_host::with_workspace_hint(ws,crate::memory_v2_host::expand_get_title(title,session)).await
+                }else{crate::memory_v2_host::with_workspace_hint(ws,crate::memory_v2_host::expand_get(&id,session)).await};
+                match result {
+                    Ok(v) => Ok(v),
+                    Err(e) => Ok(json!({"ok": false, "code": "memory-v2-unavailable", "error": e})),
+                }
+            }
+            "memory_get_legacy_unreachable" => {
                 let mut params = Vec::new();
                 if let Some(id) = args.get("id").and_then(|v| v.as_i64()) {
                     params.push(format!("id={id}"));
@@ -2181,29 +2179,23 @@ impl McpServer {
                 self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
             }
             "memory_list" => {
-                let mut params = Vec::new();
-                if args.get("categories").and_then(|v| v.as_bool()) == Some(true) {
-                    params.push("categories=1".to_string());
-                }
-                if let Some(c) = args.get("category").and_then(|v| v.as_str()) {
-                    params.push(format!("category={}", urlencoding::encode(c)));
-                }
-                if let Some(d) = args.get("domain").and_then(|v| v.as_str()) {
-                    params.push(format!("domain={}", urlencoding::encode(d)));
-                }
-                if let Some(l) = args.get("limit").and_then(|v| v.as_u64()) {
-                    params.push(format!("limit={l}"));
-                }
-                if let Some(mine) = args.get("mine").and_then(Value::as_bool) {
-                    params.push(format!("mine={mine}"));
-                }
-                if let Some(ws) = args.get("workspace").and_then(Value::as_str) {
-                    params.push(format!("workspace={}", urlencoding::encode(ws)));
-                }
-                let path = format!("/list?{}", params.join("&"));
-                self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
+                crate::memory_v2_host::native_memory("memory_list",args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "memory_write" => {
+                let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("memory");
+                if domain == "handover" {
+                    let ws=match crate::memory_v2_host::workspace_argument(args){Ok(v)=>v.map(str::to_string).unwrap_or_else(crate::memory_v2_host::configured_workspace),Err(e)=>return Ok(e)};
+                    let body = args.get("body").or_else(|| args.get("text")).and_then(|v| v.as_str()).unwrap_or("");
+                    return match crate::memory_v2_host::handover_publish(&ws, body).await {
+                        Ok(v) => Ok(v),
+                        Err(e) => Ok(json!({"ok": false, "code": "memory-v2-unavailable", "error": e})),
+                    };
+                }
+                return crate::memory_v2_host::write_memory(args,false).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})));
+            }
+            "memory_write_legacy_unreachable" => {
                 if self.agent_id.is_empty() {
                     return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID，不能署名写入" }));
                 }
@@ -2269,145 +2261,48 @@ impl McpServer {
                 }
             }
             "memory_edit" => {
-                let id = args.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let mut body = args.clone();
-                let explicit_ver = args.get("expectedVersion").and_then(|v| v.as_i64());
-                let mut used_ver = explicit_ver;
-                if explicit_ver.is_none() {
-                    if let Ok(cur) = self
-                        .http_call(&self.memory_base(), &format!("/get?id={id}"), "GET", None, &self.mem_headers(), 10000)
-                        .await
-                    {
-                        if let Some(v) = cur.get("version").and_then(|x| x.as_i64()) {
-                            body["expectedVersion"] = json!(v);
-                            used_ver = Some(v);
-                        }
-                    }
-                }
-                body["by"] = json!(if self.agent_id.is_empty() { "unknown" } else { &self.agent_id });
-                match self
-                    .http_call(&self.memory_base(), "/edit", "POST", Some(body), &self.mem_headers(), 20000)
-                    .await
-                {
-                    Ok(mut r) => {
-                        r["locked"] = json!(explicit_ver.is_some());
-                        r["usedVersion"] = json!(used_ver);
-                        Ok(r)
-                    }
-                    Err(e) if e.status == Some(409) => {
-                        let b = e.body.unwrap_or_else(|| json!({}));
-                        Ok(json!({
-                            "ok": false,
-                            "code": b.get("code").and_then(|v| v.as_str()).unwrap_or("version-conflict"),
-                            "error": e.message,
-                            "current": b.get("current"),
-                        }))
-                    }
-                    Err(e) => Err(e),
-                }
+                crate::memory_v2_host::native_memory("memory_edit",args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "memory_budget" => {
-                if self.agent_id.is_empty() {
-                    return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
-                }
-                let new_chars = args.get("newChars");
-                let reset = args.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-                if new_chars.is_none() && !reset {
-                    return self.http_call(&self.memory_base(), "/agent/budget", "GET", None, &self.mem_headers(), 20000).await;
-                }
-                let body = if reset { json!({ "reset": true }) } else { json!({ "chars": new_chars }) };
-                match self.http_call(&self.memory_base(), "/agent/budget", "POST", Some(body), &self.mem_headers(), 20000).await {
-                    Ok(v) => Ok(v),
-                    Err(e) if e.status == Some(400) => {
-                        let b = e.body.unwrap_or_else(|| json!({}));
-                        Ok(json!({ "ok": false, "code": b.get("code").unwrap_or(&json!("bad-budget")), "error": e.message, "range": b.get("range") }))
-                    }
-                    Err(e) => Err(e),
-                }
+                Ok(json!({"ok":false,"code":"memory-v2-budget-gap","error":"legacy budget mutation is not equivalent to native resident budgets"}))
             }
             "pool_write" => {
-                if self.agent_id.is_empty() {
-                    return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
-                }
-                let name = self.ensure_name().await;
-                let mut body = args.clone();
-                body["by"] = json!(self.agent_id);
-                let mut r = self.http_call(&self.memory_base(), "/pool", "POST", Some(body), &self.mem_headers(), 20000).await?;
-                r["authorId"] = json!(self.agent_id);
-                r["authorName"] = json!(name);
-                Ok(r)
+                crate::memory_v2_host::write_memory(args,true).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "pool_search" => {
-                let mut params = Vec::new();
-                for k in ["workspace", "kind", "q", "limit"] {
-                    if let Some(v) = args.get(k) {
-                        if let Some(s) = v.as_str() {
-                            params.push(format!("{k}={}", urlencoding::encode(s)));
-                        } else if let Some(n) = v.as_u64() {
-                            params.push(format!("{k}={n}"));
-                        }
-                    }
-                }
-                let path = format!("/pool?{}", params.join("&"));
-                self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000).await
+                crate::memory_v2_host::search_pool(args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "transcript_search" => {
-                self.http_call(
-                    &self.memory_base(),
-                    "/transcript/search",
-                    "POST",
-                    Some(args.clone()),
-                    &self.mem_headers(),
-                    20000,
-                )
-                .await
+                crate::memory_v2_host::native_memory("transcript_search",args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "transcript_context" => {
-                match self
-                    .http_call(
-                        &self.memory_base(),
-                        "/transcript/context",
-                        "POST",
-                        Some(args.clone()),
-                        &self.mem_headers(),
-                        20000,
-                    )
-                    .await
-                {
-                    Ok(v) => Ok(v),
-                    Err(e) if matches!(e.status, Some(400 | 404)) => {
-                        Ok(e.body.unwrap_or_else(|| json!({ "ok": false, "code": "bad-args", "error": e.message })))
-                    }
-                    Err(e) => Err(e),
-                }
+                Ok(json!({"ok":false,"code":"memory-v2-context-gap","error":"legacy transcript context has no native equivalent; use transcript search and exact source ID"}))
             }
             "episodic_draft" => {
-                let mut body = args.clone();
-                let example = json!({"tool":"episodic_draft","args":{"workspace":"D:/project","title":"经历","body":"第一视角记录"}});
-                let workspace = match Self::resolve_memory_shortcut_workspace(args.as_object(), &example) {
-                    Ok(v)=>v, Err(e)=>return Ok(e),
-                };
-                body["workspace"] = json!(workspace);
-                self.http_call(&self.memory_base(), "/episodic/draft", "POST", Some(body), &self.mem_headers(), 20000).await
+                crate::memory_v2_host::native_memory("episodic_draft",args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "maint_status" => {
                 if self.profile != McpProfile::Maintenance {
                     return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
                 }
-                self.http_call(
-                    &self.memory_base(),
-                    "/maint/status",
-                    "GET",
-                    None,
-                    &self.maintenance_headers(),
-                    20000,
-                )
-                .await
+
+                crate::memory_v2_host::maintain_status().await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "maint_claim" => {
                 if self.profile != McpProfile::Maintenance {
                     return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
                 }
+
+                crate::memory_v2_host::maintain_claim(args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
+            }
+            "maint_claim_legacy_unreachable" => {
                 match self
                     .http_call(
                         &self.memory_base(),
@@ -2430,90 +2325,16 @@ impl McpServer {
                 if self.profile != McpProfile::Maintenance {
                     return Ok(json!({"ok":false,"code":"maintenance-profile-required","error":"维护接口仅限维护专用 MCP（console-mcp --profile maint）调用"}));
                 }
-                match self
-                    .http_call(
-                        &self.memory_base(),
-                        "/maint/apply",
-                        "POST",
-                        Some(args.clone()),
-                        &self.maintenance_headers(),
-                        30000,
-                    )
-                    .await
-                {
-                    Ok(v) => Ok(v),
-                    Err(e) if matches!(e.status, Some(400 | 404 | 409)) => {
-                        Ok(e.body.unwrap_or_else(|| json!({ "ok": false, "code": "apply-failed", "error": e.message })))
-                    }
-                    Err(e) => Err(e),
-                }
+
+                crate::memory_v2_host::maintain_apply(args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "feel" => {
-                if self.agent_id.is_empty() {
-                    return Ok(json!({ "ok": false, "code": "no-identity", "error": "本进程没有配置 CONSOLE_AGENT_ID" }));
-                }
-                let mut s = args.get("strength").or_else(|| args.get("intensity")).and_then(|v| v.as_f64()).unwrap_or(0.55);
-                if !s.is_finite() || s <= 0.0 { s = 0.55; }
-                if s > 1.0 { s = 1.0; }
-                let scope = match args.get("scope").and_then(|v| v.as_str()) {
-                    Some("relation") => "relation",
-                    Some("self") => "self",
-                    _ => "task",
-                };
-                let reason = args
-                    .get("causeZh")
-                    .or_else(|| args.get("reason"))
-                    .and_then(|v| v.as_str());
-                let explicit_emotion = args.get("emotion").and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty());
-                let payload = if let Some(em) = explicit_emotion {
-                    json!({
-                        "emotion": em,
-                        "intensity": s,
-                        "scope": scope,
-                        "causeZh": reason,
-                        "source": "explicit_feel",
-                        "checkKey": args.get("checkKey").or_else(|| args.get("taskKey")),
-                    })
-                } else {
-                    let who = args.get("who").and_then(|v| v.as_str()).unwrap_or("");
-                    if !matches!(who, "self" | "other" | "circumstance") {
-                        return Ok(json!({ "ok": false, "code": "bad-who", "error": "需传 emotion（10种情绪之一）或 who(self/other/circumstance) + good" }));
-                    }
-                    let Some(good) = args.get("good").and_then(|v| v.as_bool()) else {
-                        return Ok(json!({ "ok": false, "code": "bad-good", "error": "good 必须是 true / false" }));
-                    };
-                    let en = if good {
-                        if who == "self" { "pride" } else { "gratitude" }
-                    } else if who == "self" {
-                        "remorse"
-                    } else if who == "other" {
-                        "anger"
-                    } else {
-                        "annoyance"
-                    };
-                    let valence = if good { s } else { -s };
-                    let arousal = if good { s * 0.5 } else { (s * 0.8).min(1.0) };
-                    json!({
-                        "en": en,
-                        "importance": s,
-                        "valence": valence,
-                        "arousal": arousal,
-                        "owner": "self",
-                        "scope": scope,
-                        "causeZh": reason.map(|r| r.chars().take(80).collect::<String>()),
-                        "cause": reason.map(|r| r.chars().take(80).collect::<String>()),
-                        "source": "explicit_feel",
-                    })
-                };
-                self.http_call(
-                    &self.memory_base(),
-                    "/emotion2/event",
-                    "POST",
-                    Some(payload),
-                    &self.mem_headers(),
-                    20000,
-                )
-                .await
+                Ok(json!({"ok":false,"code":"memory-v2-emotion-write-gap","error":"native v2 emotion write equivalent not exposed"}))
+            }
+            "handover_auto_begin"|"handover_auto_dispatch"|"handover_auto_confirm"|"handover_auto_fail"|"handover_auto_get"|"handover_auto_list"|"handover_session_get" => {
+                crate::memory_v2_host::native_maintenance(name,args).await
+                    .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
             }
             "memory_call" => {
                 let target = args.get("tool").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -2550,6 +2371,11 @@ impl McpServer {
                         "code": "maintenance-profile-required",
                         "error": "维护接口已从普通 MCP 拆分，请使用维护专用 MCP（console-mcp --profile maint）直接调用"
                     }));
+                }
+                if matches!(target,"handover_auto_begin"|"handover_auto_dispatch"|"handover_auto_confirm"|"handover_auto_fail"|"handover_auto_get"|"handover_auto_list"|"handover_session_get") {
+                    let payload=args.get("args").cloned().unwrap_or(json!({}));
+                    return crate::memory_v2_host::native_maintenance(target,&payload).await
+                        .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})));
                 }
                 let allowed = CATALOG_MEMORY_NAMES.contains(&target)
                     || (VISIBLE_CORE_ORDER.contains(&target)
@@ -2990,84 +2816,11 @@ impl McpServer {
         inner: Option<&serde_json::Map<String, Value>>,
         example: &Value,
     ) -> Result<String, Value> {
-        let arg_ws = inner.and_then(|o| o.get("workspace")).filter(|v| !v.is_null());
-        let arg_ws_alias = inner.and_then(|o| o.get("ws")).filter(|v| !v.is_null());
-        let explicit_raw = match (arg_ws, arg_ws_alias) {
-            (Some(a), Some(b)) => {
-                let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) else {
-                    return Err(json!({
-                        "ok": false,
-                        "code": "workspace-required",
-                        "field": "workspace",
-                        "error": "workspace 必须是明确的工作区绝对路径字符串",
-                        "example": example,
-                    }));
-                };
-                if Self::canonical_workspace_path(sa) != Self::canonical_workspace_path(sb) {
-                    return Err(json!({
-                        "ok": false,
-                        "code": "workspace-required",
-                        "field": "workspace",
-                        "error": "workspace 与 ws 冲突，无法确认目标工作区；请只传一个明确的绝对路径",
-                        "example": example,
-                    }));
-                }
-                Some(sa.to_string())
-            }
-            (Some(a), None) => {
-                let Some(sa) = a.as_str() else {
-                    return Err(json!({
-                        "ok": false,
-                        "code": "workspace-required",
-                        "field": "workspace",
-                        "error": "workspace 必须是明确的工作区绝对路径字符串",
-                        "example": example,
-                    }));
-                };
-                Some(sa.to_string())
-            }
-            (None, Some(b)) => {
-                let Some(sb) = b.as_str() else {
-                    return Err(json!({
-                        "ok": false,
-                        "code": "workspace-required",
-                        "field": "workspace",
-                        "error": "workspace 必须是明确的工作区绝对路径字符串",
-                        "example": example,
-                    }));
-                };
-                Some(sb.to_string())
-            }
-            (None, None) => None,
-        };
-
-        if let Some(raw) = explicit_raw {
-            if !Self::is_absolute_workspace_path(&raw) {
-                return Err(json!({
-                    "ok": false,
-                    "code": "workspace-required",
-                    "field": "workspace",
-                    "error": "workspace 必须是绝对路径（例如 D:\\project 或 /path/to/project），不接受相对路径或空值",
-                    "example": example,
-                }));
-            }
-            return Ok(Self::canonical_workspace_path(&raw));
-        }
-
-        if let Ok(env_ws) = std::env::var(garden::WORKSPACE_ENV) {
-            let trimmed = env_ws.trim();
-            if Self::is_absolute_workspace_path(trimmed) {
-                return Ok(Self::canonical_workspace_path(trimmed));
-            }
-        }
-
-        Err(json!({
-            "ok": false,
-            "code": "workspace-required",
-            "field": "workspace",
-            "error": "缺少受信任的当前工作区绝对路径（未显式传 workspace 且宿主未注入有效的 CONSOLE_WORKSPACE）；不会猜测进程 cwd 或历史绑定，请显式传入当前项目绝对路径",
-            "example": example,
-        }))
+        let args=inner.map(|v|Value::Object(v.clone())).unwrap_or_else(||json!({}));
+        let selected=crate::memory_v2_host::workspace_argument(&args)?
+            .map(str::to_string).unwrap_or_else(crate::memory_v2_host::configured_workspace);
+        if selected.is_empty(){return Err(json!({"ok":false,"code":"workspace-required","field":"workspace","error":"trusted workspace missing","example":example}))}
+        Ok(selected)
     }
 
     fn memory_shortcut_schema_lookup(
@@ -3229,6 +2982,12 @@ impl McpServer {
             },
         };
 
+        let _ = (include_body, limit);
+        let explicit=inner.is_some_and(|o|o.get("workspace").or_else(||o.get("ws")).is_some_and(|v|!v.is_null()));
+        return match crate::memory_v2_host::handover_read(explicit.then_some(ws.as_str()), None).await {
+            Ok(v) => Ok(v),
+            Err(e) => Ok(json!({"ok": false, "code": "memory-v2-unavailable", "error": e})),
+        };
         let list_path = format!(
             "/list?domain=handover&mine=true&workspace={}&limit={limit}",
             urlencoding::encode(&ws)
@@ -3492,17 +3251,10 @@ impl McpServer {
             Ok(w) => w,
             Err(err_val) => return Ok(err_val),
         };
-        let path = format!(
-            "/scoped-recall?q={}&workspace={}&limit={limit}",
-            urlencoding::encode(query),
-            urlencoding::encode(&ws)
-        );
-        let path = match inner.and_then(|o| o.get("session")).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sess) => format!("{path}&session={}", urlencoding::encode(sess)),
-            None => path,
-        };
-        self.http_call(&self.memory_base(), &path, "GET", None, &self.mem_headers(), 20000)
-            .await
+        let session=inner.and_then(|o|o.get("session")).and_then(Value::as_str);
+        let explicit=inner.is_some_and(|o|o.get("workspace").or_else(||o.get("ws")).is_some_and(|v|!v.is_null()));
+        crate::memory_v2_host::with_workspace_hint(explicit.then_some(ws.as_str()),crate::memory_v2_host::search_recall(query,session,Some(limit as u64))).await
+            .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
     }
 
     async fn memory_shortcut_remember(
@@ -3606,24 +3358,15 @@ impl McpServer {
             ));
         }
 
-        let payload = json!({
-            "workspace": ws,
+        let explicit=inner.is_some_and(|o|o.get("workspace").or_else(||o.get("ws")).is_some_and(|v|!v.is_null()));
+        let mut payload = json!({
             "kind": kind,
             "body": body_text,
             "dryRun": dry_run,
         });
-        let mut resp = self
-            .http_call(&self.memory_base(), "/pool", "POST", Some(payload), &self.mem_headers(), 20000)
-            .await?;
-        if let Some(obj) = resp.as_object_mut() {
-            obj.insert("workspace".into(), json!(ws));
-            obj.insert("storageTarget".into(), json!("pool"));
-            obj.insert("tier".into(), json!("dynamic"));
-            obj.insert("visibilityScope".into(), json!("workspace"));
-            obj.insert("promotedToPermanent".into(), json!(false));
-            obj.insert("rewroteExisting".into(), json!(false));
-        }
-        Ok(resp)
+        if explicit{payload["workspace"]=json!(ws);}
+        crate::memory_v2_host::write_memory(&payload,true).await
+            .or_else(|e|Ok(json!({"ok":false,"code":"memory-v2-unavailable","error":e})))
     }
 }
 

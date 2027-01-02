@@ -46,6 +46,7 @@ pub const CATALOG_MEMORY_NAMES: &[&str] = &[
     "transcript_search",
     "transcript_context",
     "episodic_draft",
+    "handover_auto_begin","handover_auto_dispatch","handover_auto_confirm","handover_auto_fail","handover_auto_get","handover_auto_list","handover_session_get",
 ];
 
 pub const CATALOG_CONSOLE_NAMES: &[&str] = &[
@@ -470,42 +471,15 @@ pub fn catalog_console_tool_def(name: &str) -> Option<Value> {
 /// 记忆扩展工具完整定义（走懒加载 `memory_call` 或 `console_tools`，不进常驻表）。
 pub fn extended_memory_tool_defs() -> Vec<Value> {
     vec![
-        json!({
-            "name": "memory_list",
-            "description": "列记忆库类目或条目清单（查本人交接：domain=handover + mine=true + 完整 workspace，不带 category）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "categories": { "type": "boolean", "description": "可选：为 true 时仅列类目清单" },
-                    "category": { "type": "string", "description": "可选：按类目过滤" },
-                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic", "all"], "description": "默认 memory" },
-                    "mine": { "type": "boolean", "description": "可选：交接查本人填 true" },
-                    "workspace": { "type": "string", "description": "可选：工作区绝对路径（查交接必填）" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "可选：条数上限" }
-                },
-                "required": []
-            }
-        }),
-        json!({
-            "name": "memory_edit",
-            "description": "改一条已有记忆（追加、片段替换或改标题/摘要/类目/状态），支持 expectedVersion 乐观锁。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "id": { "type": "integer", "description": "条目 ID" },
-                    "append": { "type": "string", "description": "可选：追加正文" },
-                    "replace": { "type": "object", "description": "可选：片段替换 {old, new}" },
-                    "body": { "type": "string", "description": "可选：整篇替换正文" },
-                    "newTitle": { "type": "string", "description": "可选：新标题" },
-                    "summary": { "type": "string", "description": "可选：新摘要" },
-                    "category": { "type": "string", "description": "可选：新类目" },
-                    "status": { "type": "string", "description": "可选：状态" },
-                    "expectedVersion": { "type": "integer", "description": "可选：乐观锁版本号" },
-                    "note": { "type": "string", "description": "可选：修改备注" }
-                },
-                "required": ["id"]
-            }
-        }),
+        json!({"name":"handover_auto_begin","description":"Pin an already-published handover version and declare real host capability evidence; does not open a session.","inputSchema":{"type":"object","properties":{"transitionId":{"type":"string"},"purpose":{"type":"string"},"workspace":{"type":"string"},"id":{"type":"string"},"versionNo":{"type":"integer"},"capabilities":{"type":"object"}},"required":["transitionId","purpose","workspace","id","capabilities"]}}),
+        json!({"name":"handover_auto_dispatch","description":"Record actual delivery to new session; does not rebind.","inputSchema":{"type":"object","properties":{"transitionId":{"type":"string"},"newSessionId":{"type":"string"}},"required":["transitionId","newSessionId"]}}),
+        json!({"name":"handover_auto_confirm","description":"Confirm independently evidenced delivery receipt; pinned version/protocol/source must match.","inputSchema":{"type":"object","properties":{"transitionId":{"type":"string"},"newSessionId":{"type":"string"},"id":{"type":"string"},"versionNo":{"type":"integer"},"protocolTag":{"type":"string"},"sourceIdentity":{"type":"string"}},"required":["transitionId","newSessionId","id","versionNo","protocolTag","sourceIdentity"]}}),
+        json!({"name":"handover_auto_fail","description":"Record transition failure without rebinding.","inputSchema":{"type":"object","properties":{"transitionId":{"type":"string"},"reason":{"type":"string"}},"required":["transitionId","reason"]}}),
+        json!({"name":"handover_auto_get","description":"Read a transition.","inputSchema":{"type":"object","properties":{"transitionId":{"type":"string"}},"required":["transitionId"]}}),
+        json!({"name":"handover_auto_list","description":"List current member transitions.","inputSchema":{"type":"object","properties":{"purpose":{"type":"string"}}}}),
+        json!({"name":"handover_session_get","description":"Read current binding.","inputSchema":{"type":"object","properties":{"purpose":{"type":"string"}},"required":["purpose"]}}),
+        json!({"name":"memory_list","description":"Native v2 fixed-scope list; no legacy title/category/domain filters.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"layer":{"type":"string"},"includeCold":{"type":"boolean"},"limit":{"type":"integer"},"offset":{"type":"integer"},"workspace":{"type":"string"}},"additionalProperties":false}}),
+        json!({"name":"memory_edit","description":"Native v2 edit exactly one content operation on string ID with optional revision check.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"body":{"type":"string"},"append":{"type":"string"},"replace":{"type":"object"},"expectedVersion":{"type":"integer"},"expectedRevision":{"type":"integer"},"note":{"type":"string"},"workspace":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
         json!({
             "name": "memory_budget",
             "description": "查看或调整当前成员的记忆注入字符预算（不传参数查看当前值）。",
@@ -577,27 +551,7 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
                 "required": []
             }
         }),
-        json!({
-            "name": "transcript_search",
-            "description": "检索三端宿主清洗后的真实对话原话（用户原话 + AI 正式回复），自动附带同会话前后文与 tx:<id> 来源锚点。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "检索关键词（空格分词，大小写不敏感；不传则按过滤条件列最近原话）" },
-                    "workspace": { "type": "string", "description": "可选：工作区路径过滤" },
-                    "host": { "type": "string", "enum": ["dsh", "antigravity", "codex"], "description": "可选：宿主过滤" },
-                    "agentId": { "type": "string", "description": "可选：成员 ID 过滤" },
-                    "sessionId": { "type": "string", "description": "可选：原生会话 ID 过滤" },
-                    "role": { "type": "string", "enum": ["user", "assistant"], "description": "可选：角色过滤（user 真人原话 / assistant AI 正式回复）" },
-                    "sinceMs": { "type": "integer", "description": "可选：起始毫秒时间戳" },
-                    "untilMs": { "type": "integer", "description": "可选：截止毫秒时间戳" },
-                    "contextWindow": { "type": "integer", "minimum": 0, "maximum": 10, "description": "每条命中附带同会话前后各几条消息（默认 2）" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "返回条数上限（默认 10，最大 50）" },
-                    "includeInactive": { "type": "boolean", "description": "可选：是否包含已被编辑分支覆盖或已删除的历史记录（默认 false）" }
-                },
-                "required": []
-            }
-        }),
+        json!({"name":"transcript_search","description":"Native exact scoped raw transcript search.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"},"workspace":{"type":"string"}},"additionalProperties":false}}),
         json!({
             "name": "transcript_context",
             "description": "按原话锚点 txId 或 (host + sessionId + msgSeq) 精确拉取某处对话原话及其完整前后文。",
@@ -614,63 +568,17 @@ pub fn extended_memory_tool_defs() -> Vec<Value> {
                 "required": []
             }
         }),
-        json!({
-            "name": "episodic_draft",
-            "description": "随缘记录自己的私有情景草稿（不进召回/向量/正式情景）；明确有值得记住的第一视角经历才写，不凑数。可带同成员同工作区的原话引用。",
-            "inputSchema": {"type":"object","properties": {
-                "workspace":{"type":"string","description":"明确工作区；默认当前宿主工作区"},
-                "title":{"type":"string","maxLength":120},"body":{"type":"string","maxLength":4000},
-                "cues":{"type":"array","items":{"type":"string"},"maxItems":4},
-                "sourceTxRefs":{"type":"array","items":{"type":"integer"},"maxItems":12},
-                "draftId":{"type":"integer","description":"可选，修改自己的待整理草稿"},
-                "expectedVersion":{"type":"integer","description":"修改时必填"}
-            },"required":["title","body"]}
-        }),
+        json!({"name":"episodic_draft","description":"Native v2 enqueue personal episodic draft with exact workspace/session/body.","inputSchema":{"type":"object","properties":{"workspace":{"type":"string"},"sessionId":{"type":"string"},"body":{"type":"string"}},"required":["workspace","sessionId","body"],"additionalProperties":false}}),
+
     ]
 }
 
 /// 记忆维护核心工具定义（仅供 `--profile maint` 维护专用 MCP 暴露，不进入普通公开目录）。
 pub(crate) fn maint_core_tool_defs() -> Vec<Value> {
     vec![
-        json!({
-            "name": "maint_status",
-            "description": "记忆维护双门控看盘（供 Dot 定时巡检首步调用）：毫秒级查看原话增量提炼（extract）、竞争档消化（digest）、静态层做梦（dream）闸门是否开启及在途任务。anyWorkDue=false 时可直接结束本轮巡检。",
-            "inputSchema": { "type": "object", "properties": {}, "required": [] }
-        }),
-        json!({
-            "name": "maint_claim",
-            "description": "一步建单并领取记忆维护任务（extract 原话增量提炼 / digest 竞争档消化 / dream 静态层做梦），直接返回租约 token、作业提示词与完整候选正文（noheat=1 不刷热度）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "kind": { "type": "string", "enum": ["extract", "digest", "dream"], "description": "任务类型（默认 extract）" },
-                    "taskId": { "type": "string", "description": "可选：指定已有 claimable 任务 ID" },
-                    "historicalLinkEpisodicId": {"type":"integer","minimum":1,"description":"仅专用维护身份。按已有私有情景 ID 领取单条事件挂接作业，不能与 historicalEpisodicTxIds、taskId 或 force 同用。"},
-                    "historicalEpisodicTxIds": { "type": "array", "items": {"type":"integer","minimum":1}, "minItems":1, "maxItems":60, "description":"仅严格授权维护者手动创建历史情景专项作业：指定同一会话、成员、工作区已提炼的活跃原话 ID。不重置检查点；不可同时传 taskId 或 force。" },
-                    "createIfDue": { "type": "boolean", "description": "若无现成可领任务且闸门已开，是否自动建单并领取（默认 true）" },
-                    "force": { "type": "boolean", "description": "是否无视门控阈值强制建单（默认 false，仅手动触发或测试时传 true）" },
-                    "ttlMs": { "type": "integer", "description": "可选：自定义租约毫秒时长" }
-                },
-                "required": []
-            }
-        }),
-        json!({
-            "name": "maint_apply",
-            "description": "提交并原子应用记忆维护结果（extract / digest / dream），或续租（op=renew）/ 报失败（op=fail）。应用成功后后端才推进原话提炼检查点；若报 stale 或校验错误则整批不落库，按提示重读修订后重试。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "taskId": { "type": "string", "description": "任务 ID" },
-                    "token": { "type": "string", "description": "maint_claim 返回的领取凭据 token" },
-                    "op": { "type": "string", "enum": ["apply", "renew", "fail"], "description": "默认 apply（一步提交并应用）；长任务续租用 renew；放弃重排用 fail" },
-                    "result": { "type": "object", "description": "op=apply 时必填：extract 传 {entries, skippedCount?, events?, episodics?, draftDecisions?}；历史专项 entries/draftDecisions 为空，仅可为同归属私有情景引用或新建 personal 事件。已有情景挂接传 episodics:[] 和 linkEventId，复用时 events:[]；digest 传 {groups}；dream 传 {items}" },
-                    "allowArchive": { "type": "boolean", "description": "可选：dream 任务是否直接归档而非仅记待办（默认 false）" },
-                    "error": { "type": "string", "description": "op=fail 时的失败原因" },
-                    "requeue": { "type": "boolean", "description": "op=fail 时是否放回可领队列（默认 true）" }
-                },
-                "required": ["taskId", "token"]
-            }
-        }),
+        json!({"name":"maint_status","description":"检查 R2 提取、草稿转正、整合和复核队列，不领取租约。按 inspection 中的 buckets 与 readyTasks 选择就绪任务。","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"maint_claim","description":"按就绪分组领取租约与候选。用 plan 返回的 member、workspace 和 items 的 id、itemVersion 提交，完成后用 maint_apply release 释放租约。","inputSchema":{"type":"object","properties":{"kind":{"enum":["extract","draft_fallback","consolidate","review"]},"member":{"type":"string"},"workspace":{"type":"string"},"leaseId":{"type":"string"},"fencingToken":{"type":"integer"}},"required":["kind","member","workspace"],"additionalProperties":false}}),
+        json!({"name":"maint_apply","description":"提交已领批次。extract 写 short_term 或 episodic，draft_fallback 写 episodic，consolidate 写 long_term。outputs 的 sourceIds 必须覆盖本次 items。确无保留价值的原话单独用 no_memory 并写原因，复核用 review，冲突用 conflict_hold。原样重试使用相同 batchId，核对 outputIds。续租或释放仅带 op、leaseId、fencingToken。","inputSchema":{"type":"object","properties":{"op":{"enum":["apply","renew","release"]},"batchId":{"type":"string"},"leaseId":{"type":"string"},"fencingToken":{"type":"integer"},"member":{"type":"string"},"workspace":{"type":"string"},"taskKind":{"enum":["extract","draft_fallback","consolidate","review"]},"decisionKind":{"type":"string"},"reason":{"type":"string"},"evidenceRefs":{"type":"array","items":{"type":"string"}},"items":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"itemVersion":{"type":"string"}},"required":["id","itemVersion"],"additionalProperties":false}},"outputs":{"type":"array","maxItems":64,"items":{"type":"object","properties":{"layer":{"enum":["short_term","long_term","episodic"]},"body":{"type":"string","minLength":1,"maxLength":16000},"sourceIds":{"type":"array","minItems":1,"items":{"type":"string"}}},"required":["layer","body","sourceIds"],"additionalProperties":false}}},"required":["leaseId","fencingToken"],"additionalProperties":false}}),
     ]
 }
 
@@ -1237,54 +1145,55 @@ fn core_visible_tools(agent_id: &str, _data_root: &Path, garden: &GardenCtx) -> 
         }),
         json!({
             "name": "memory_search",
-            "description": "检索知识、情景记忆或交接。续接当前工作区用 memory_call 的 resume。",
+            "description": "Native extended scoped text/semantic recall; session is informational and does not touch heat. Handover uses its dedicated read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "查什么" },
-                    "topK": { "type": "number", "description": "条数，默认 5 上限 20" },
-                    "mode": { "type": "string", "enum": ["related", "diverse", "vector"], "description": "默认 related" },
-                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic", "all"], "description": "默认 memory" },
-                    "category": { "type": "string", "description": "可选类目过滤" },
-                    "mine": { "type": "boolean", "description": "交接默认只查本人，false 仍受权限限制" },
-                    "owner": { "type": "string", "description": "可选：按归属 agent 过滤（episodic 跨看他人仅返回 shared_read）" },
-                    "includeOthers": { "type": "boolean", "description": "可选：是否纳入他人 shared_read 情景记忆（默认 false）" },
-                    "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
+                    "query": {"type": "string", "description": "搜索关键词或自然语言查询"},
+                    "topK": {"type": "integer", "minimum": 1, "maximum": 20, "description": "返回条数上限（1-20，同 limit）"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "返回条数上限（1-20）"},
+                    "domain": {"enum": ["memory", "handover"], "description": "memory（默认）或 handover"},
+                    "workspace": {"type": "string", "description": "可选工作区绝对路径或 WS-* ID"},
+                    "session": {"type": "string", "description": "当前会话 ID（信息标注）"}
                 },
-                "required": ["query"]
+                "required": ["query"],
+                "additionalProperties": false
             }
         }),
         json!({
             "name": "memory_get",
-            "description": "按 id 或标题读记忆正文（计入阅读热度；episodic 不计入 items 热度）。",
+            "description": "Read by exact v2 string display ID, or exact unique displayed title among active scoped records. Archives/history require ID; ambiguous title returns conflict.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "number", "description": "条目 id" },
-                    "title": { "type": "string", "description": "或者用标题找" },
-                    "domain": { "type": "string", "enum": ["memory", "handover", "episodic"] },
-                    "owner": { "type": "string", "description": "可选：按归属 agent 过滤（episodic 跨看他人仅返回 shared_read）" },
-                    "includeOthers": { "type": "boolean", "description": "可选：是否纳入他人 shared_read 情景记忆（默认 false）" },
-                    "session": { "type": "string", "description": "可选：调用方会话标识，用于记录「最后被哪个会话看见」" }
+                    "id": {"type": "string", "description": "精确 v2 字符串展示 ID（如 LT-... / ST-... / HO-...）"},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 80, "description": "精确唯一的活跃记录标题（归档/历史必须传 id）"},
+                    "session": {"type": "string", "description": "当前会话 ID（信息标注）"},
+                    "workspace": {"type": "string", "description": "可选工作区绝对路径或 WS-* ID"},
+                    "ws": {"type": "string", "description": "workspace 别名"}
                 },
-                "required": []
+                "required": [],
+                "oneOf": [{"required": ["id"]}, {"required": ["title"]}],
+                "additionalProperties": false
             }
         }),
         json!({
             "name": "memory_write",
-            "description": "写共享记忆（后端按身份署名）。domain=handover 仅换会话或收官时写，且必填 workspace。",
+            "description": "Write body or text to explicit v2 memory prefix (default ST); domain=handover requires workspace. Legacy title/category not supported.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string", "description": "要记的内容" },
-                    "title": { "type": "string", "description": "可选标题（默认取正文首行）" },
-                    "category": { "type": "string", "description": "可选类目" },
-                    "domain": { "type": "string", "enum": ["memory", "handover"], "description": "默认 memory" },
-                    "workspace": { "type": "string", "description": "交接必填工作区绝对路径（落入 交接\\<目录名>）" },
-                    "createCategory": { "type": "boolean", "description": "类目不存在时是否新建（默认 false）" },
-                    "requestId": { "type": "string", "description": "可选幂等请求键" }
+                    "body": {"type": "string", "description": "要写入的正文内容"},
+                    "text": {"type": "string", "description": "body 别名"},
+                    "domain": {"enum": ["memory", "handover"], "description": "memory（默认）或 handover"},
+                    "prefix": {"enum": ["PM", "ST", "LT", "EP", "EV", "TP"], "description": "显式目标记忆层前缀（默认 ST）"},
+                    "workspace": {"type": "string", "description": "工作区绝对路径或 WS-* ID（写交接必填）"},
+                    "dryRun": {"type": "boolean", "description": "仅预检不落盘"},
+                    "eventTimeMs": {"type": "integer", "description": "可选事件时间戳（毫秒）"},
+                    "note": {"type": "string", "description": "可选写入备注"}
                 },
-                "required": ["text"]
+                "required": [],
+                "additionalProperties": false
             }
         }),
         json!({

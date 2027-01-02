@@ -54,7 +54,9 @@ const required = [
   'bin/console-supervisor.exe',
   'bin/console-mcp.exe',
   'bin/console-office.exe',
-  'bin/console-memory.exe',
+  'bin/console-memory-v2-http.exe',
+  'bin/console-memory-v2-onnx.exe',
+  'bin/console-memory-v2-vector-index.exe',
   'bin/console-git.exe',
 ];
 for (const rel of required) {
@@ -106,7 +108,7 @@ if (!existsSync(startPath)) {
   const checks = [
     ['CONSOLE_PORT=', '显式设控制面端口'],
     ['OFFICE_PORT=', '显式设 office 端口'],
-    ['MEM3_PORT=', '显式设 memory 端口'],
+    ['UC_MEMORY_V2_PORT=', '显式设 memory 端口'],
     ['MEDIA_PORT=', '显式设 media 端口'],
     ['GIT_PORT=', '显式设 git 端口'],
     ['CONSOLE_ENABLE_DOUYIN=0', '禁用抖音（最小后端）'],
@@ -160,7 +162,7 @@ if (!existsSync(openPath)) {
   fail('缺 打开界面.cmd（双击 UC.exe 会连默认 19395，并跟别的 UC 抢 WebView2 数据目录）');
 } else {
   const t = readFileSync(openPath, 'latin1');
-  for (const key of ['CONSOLE_PORT=', 'OFFICE_PORT=', 'MEM3_PORT=', 'MEDIA_PORT=', 'GIT_PORT=']) {
+  for (const key of ['CONSOLE_PORT=', 'OFFICE_PORT=', 'UC_MEMORY_V2_PORT=', 'MEDIA_PORT=', 'GIT_PORT=']) {
     if (!t.includes(key)) fail(`打开界面.cmd 没设 ${key.replace('=', '')}（桌面壳也是按这组端口找服务的）`);
   }
   if (t.includes('CONSOLE_PORT=')) ok('打开界面.cmd 设了整套服务端口');

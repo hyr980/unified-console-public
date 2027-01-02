@@ -393,12 +393,111 @@ impl SupervisorState {
         (host_count, desktop_count, idle_ms)
     }
 
+    fn memory_v2_config(&self) -> Result<(PathBuf, PathBuf, PathBuf, String), String> {
+        let data = self.layout.data_root.join("memory-v2");
+        let anchor = self.layout.data_root.join("memory-v2-anchor");
+        let principals = self.layout.control_dir().join("memory-v2-principals.json");
+        let token_file = self.layout.control_dir().join("memory-v2-supervisor.token");
+        let port = self.ports.memory;
+        if [0, 1420, 8787, 19391, 19392, 19393, 19394, 19395, 19396, 19398, 19399, 29391,
+            self.ports.control, self.ports.office, self.ports.media, self.ports.git].contains(&port) {
+            return Err("memory-v2 port is reserved or collides with a UC service".into());
+        }
+        for file in [data.join("core.db"), data.join("transcript.db"), data.join("runtime.db"),
+            data.join("id-highwater.db"), data.join("id-witness.db"), principals.clone(), token_file.clone()] {
+            if !file.is_file() { return Err("memory-v2 required staged data/anchor/private configuration missing".into()); }
+        }
+        let data = data.canonicalize().map_err(|_| "memory-v2 data root unavailable")?;
+        let anchor = anchor.canonicalize().map_err(|_| "memory-v2 anchor root unavailable")?;
+        if data.starts_with(&anchor) || anchor.starts_with(&data) {
+            return Err("memory-v2 data and anchor roots must be separate".into());
+        }
+        // MemoryStore derives the exact anchor filename from the core store ID and
+        // validates its SQLite identity/integrity. Only check the native file layout here.
+        let has_anchor = std::fs::read_dir(&anchor).map_err(|_| "memory-v2 anchor directory unavailable")?
+            .filter_map(Result::ok).any(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_name().to_str().and_then(|name| name.strip_prefix("ucm2-"))
+                        .and_then(|name| name.strip_suffix(".anchor.db"))
+                        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            });
+        if !has_anchor { return Err("memory-v2 external anchor file missing".into()); }
+        let token = std::fs::read_to_string(&token_file).map_err(|_| "memory-v2 supervisor credential unavailable")?;
+        let token = token.trim().to_string();
+        if token.len() < 32 || token.chars().any(char::is_whitespace) {
+            return Err("memory-v2 supervisor credential invalid".into());
+        }
+        Ok((data, anchor, principals, token))
+    }
+
+    async fn service_probe(&self, name: &str, timeout_ms: u64) -> console_shared::probe::ProbeResult {
+        use console_shared::probe::ProbeResult;
+        let port = self.ports.for_service(name).unwrap_or(0);
+        if name != "memory" {
+            return identify(&self.client, port, service_id(name).unwrap_or(""), timeout_ms,
+                Some(&self.layout.data_root)).await;
+        }
+        let failure = |state, detail: &str| ProbeResult {state, detail: detail.into(), body: None};
+        let Ok((data, anchor, _, token)) = self.memory_v2_config() else {
+            return match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((HOST, port))).await {
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => failure(ProbeState::Down, "memory-v2 not listening; startup configuration incomplete"),
+                _ => failure(ProbeState::Foreign, "memory-v2 private startup configuration incomplete"),
+            };
+        };
+        let client = match reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build() {
+            Ok(c) => c, Err(_) => return failure(ProbeState::Foreign, "memory-v2 health client unavailable"),
+        };
+        let response = match client.get(format!("http://{HOST}:{port}/internal/supervisor/health"))
+            .bearer_auth(token).timeout(Duration::from_millis(timeout_ms)).send().await {
+            Ok(r) => r,
+            Err(_) => return match tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((HOST, port))).await {
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => failure(ProbeState::Down, "memory-v2 not listening"),
+                _ => failure(ProbeState::Foreign, "memory-v2 authenticated health unavailable"),
+            },
+        };
+        if !response.status().is_success() {
+            return failure(ProbeState::Foreign, "memory-v2 authenticated health rejected");
+        }
+        let Ok(body) = response.json::<Value>().await else {
+            return failure(ProbeState::Foreign, "memory-v2 invalid health");
+        };
+        let root_matches = |key: &str, expected: &std::path::Path| {
+            body[key].as_str().and_then(|s| std::path::Path::new(s).canonicalize().ok())
+                .is_some_and(|p| p == expected)
+        };
+        if body["ok"].as_bool() != Some(true) || body["service"].as_str() != Some("memory-v2")
+            || !body["pid"].as_u64().is_some_and(|p| p > 0 && p <= u32::MAX as u64)
+            || !root_matches("dataRoot", &data) || !root_matches("anchorRoot", &anchor)
+            || body["maintenanceActive"].as_bool().is_none() {
+            return failure(ProbeState::Foreign, "memory-v2 health identity mismatch");
+        }
+        ProbeResult { state: ProbeState::Ready, detail: String::new(), body: Some(body) }
+    }
+
+    async fn memory_shutdown(&self) -> bool {
+        let probe = self.service_probe("memory", 1500).await;
+        if probe.state == ProbeState::Down { return true; }
+        if probe.state != ProbeState::Ready { return false; }
+        if probe.body.as_ref().and_then(|b| b["maintenanceActive"].as_bool()) != Some(false) { return false; }
+        let Ok((_, _, _, token)) = self.memory_v2_config() else { return false; };
+        let Ok(client) = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build() else { return false; };
+        let Ok(response) = client.post(format!("http://{HOST}:{}/internal/supervisor/shutdown", self.ports.memory))
+            .bearer_auth(token).timeout(Duration::from_secs(5)).send().await else { return false; };
+        if !response.status().is_success() { return false; }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if self.service_probe("memory", 600).await.state == ProbeState::Down { return true; }
+            if tokio::time::Instant::now() >= deadline { return false; }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
     fn resolve_service_bin(&self, name: &str) -> Option<PathBuf> {
-        let bin_name = format!("console-{name}");
+        let bin_name = if name == "memory" { "console-memory-v2-http".to_string() } else { format!("console-{name}") };
         let exe_name = if cfg!(windows) {
             format!("{bin_name}.exe")
         } else {
-            bin_name
+            bin_name.clone()
         };
         if let Some(dir) = &self.bin_dir {
             let p = dir.join(&exe_name);
@@ -406,7 +505,7 @@ impl SupervisorState {
                 return Some(p);
             }
         }
-        resolve_binary(&format!("console-{name}"))
+        resolve_binary(&bin_name)
     }
 
     /**
@@ -437,8 +536,8 @@ impl SupervisorState {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 for &name in ALL_SERVICES {
-                    let port = state.ports.for_service(name).unwrap_or(0);
-                    let expect = match service_id(name) {
+                    let _port = state.ports.for_service(name).unwrap_or(0);
+                    let _expect = match service_id(name) {
                         Some(e) => e,
                         None => continue,
                     };
@@ -450,20 +549,14 @@ impl SupervisorState {
                             continue;
                         };
                         g.get(name)
-                            .map(|s| !s.enabled || s.phase == "stopped" || s.failures >= MAX_CONSECUTIVE_FAILURES)
+                            .map(|s| !s.enabled || s.phase == "stopped" || s.phase == "starting" || s.failures >= MAX_CONSECUTIVE_FAILURES)
                             .unwrap_or(true)
                     };
                     if manual_stop {
                         continue;
                     }
 
-                    let probe = identify(
-                        &state.client,
-                        port,
-                        expect,
-                        800,
-                        Some(&state.layout.data_root),
-                    )
+                    let probe = state.service_probe(name, 800)
                     .await;
                     if matches!(probe.state, ProbeState::Ready) {
                         let Ok(mut g) = state.services.lock() else {
@@ -562,15 +655,9 @@ impl SupervisorState {
                 }
             };
             let probe = if do_probe && enabled {
-                if let Some(expect) = service_id(name) {
+                if let Some(_expect) = service_id(name) {
                     Some(
-                        identify(
-                            &self.client,
-                            port,
-                            expect,
-                            800,
-                            Some(&self.layout.data_root),
-                        )
+                        self.service_probe(name, 800)
                         .await,
                     )
                 } else {
@@ -614,6 +701,7 @@ impl SupervisorState {
                     "failures": s.failures,
                     "totalRestarts": s.total_restarts,
                     "lastError": s.last_error,
+                    "semanticStatus": if name == "memory" { probe.as_ref().and_then(|p| p.body.as_ref()).and_then(|b| b.get("semanticStatus").or_else(|| b.get("vectorBackend"))) } else { None },
                 }),
             );
         }
@@ -652,6 +740,29 @@ impl SupervisorState {
     }
 
     pub async fn stop_service(&self, name: &str) {
+        if name == "memory" {
+            if !self.memory_shutdown().await {
+                self.logs.error(name, "memory-v2 graceful shutdown refused or not confirmed");
+                if let Ok(mut g) = self.services.lock() {
+                    if let Some(s) = g.get_mut(name) { s.last_error = "memory-v2 shutdown not confirmed".into(); }
+                }
+                return;
+            }
+            let child_handle = { self.children.lock().await.remove(name) };
+            if let Some(mut child) = child_handle {
+                if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+                    self.children.lock().await.insert(name.to_string(), child);
+                    self.logs.error(name, "memory-v2 process exit not confirmed");
+                    return;
+                }
+            }
+            if let Ok(mut g) = self.services.lock() {
+                if let Some(s) = g.get_mut(name) {
+                    s.phase = "stopped".into(); s.pid = None; s.backend_pid = None; s.epoch += 1;
+                }
+            }
+            return;
+        }
         // ⚠️ 2026-12-06 改（复审发现，阻断 C5）：先**摘出要杀的 pid 再清状态**。
         //    原顺序是"清状态 → 杀 children"，于是在没有句柄（= 认领来的进程）时
         //    状态已置 stopped、进程却没人杀，下次探活又报 ready —— 虚假就绪。
@@ -1496,22 +1607,17 @@ impl SupervisorState {
         let Some(port) = self.ports.for_service(name) else {
             return;
         };
-        let Some(expect) = service_id(name) else {
+        let Some(_expect) = service_id(name) else {
             return;
         };
 
         if force_restart {
             self.logs.info(name, "强制重启：先停掉旧实例");
             self.stop_service(name).await;
+            if name == "memory" && self.service_probe(name, 800).await.state != ProbeState::Down { return; }
             tokio::time::sleep(Duration::from_millis(200)).await;
         } else {
-            let p = identify(
-                &self.client,
-                port,
-                expect,
-                800,
-                Some(&self.layout.data_root),
-            )
+            let p = self.service_probe(name, 800)
             .await;
             match p.state {
                 ProbeState::Ready => {
@@ -1606,9 +1712,12 @@ impl SupervisorState {
             .env("CONSOLE_MODELS_ROOT", &self.layout.models_root)
             .env("CONSOLE_PORT", self.ports.control.to_string())
             .env("OFFICE_PORT", self.ports.office.to_string())
-            .env("MEM3_PORT", self.ports.memory.to_string())
+            .env("UC_MEMORY_V2_PORT", self.ports.memory.to_string())
             .env("MEDIA_PORT", self.ports.media.to_string())
             .env("GIT_PORT", self.ports.git.to_string())
+            .env_remove("UC_MEMORY_V2_SUPERVISOR_TOKEN")
+            .env_remove("UC_MEMORY_V2_SUPERVISOR_TOKEN_FILE")
+            .env_remove("UC_MEMORY_V2_PRINCIPALS_FILE")
             .env("CONSOLE_INTERNAL_TOKEN", &self.internal_token)
             .env("OFFICE_INTERNAL_TOKEN", &self.internal_token)
             // ⚠️⚠️ 2026-12-06 加（复审发现，阻断 C3）：
@@ -1620,7 +1729,7 @@ impl SupervisorState {
             //    旧 Node 的 `env.mjs:170` 是**显式覆盖** `MEM3_DATA_DIR` 的，Rust 版漏了这步。
             //    ⇒ 四个服务目录变量全部显式钉死，父环境残留一律无效。
             .env("OFFICE_DATA_DIR", self.layout.data_root.join("office"))
-            .env("MEM3_DATA_DIR", self.layout.data_root.join("memory"))
+            .env_remove("MEM3_DATA_DIR")
             // console-media 以 UC 的 data_root 为根，自身再拼 media/<platform>/webview 与 media/config.json（§9）
             .env("MEDIA_DATA_DIR", &self.layout.data_root)
             .env("GIT_DATA_DIR", self.layout.data_root.join("git"));
@@ -1628,6 +1737,40 @@ impl SupervisorState {
             cmd.env("MEDIA_INBOUND_REAL", "1")
                 .env("MEDIA_INBOUND_REAL_WAKE", "1")
                 .env("MEDIA_INBOUND_POLL_MS", "8000");
+        }
+
+        if name == "memory" {
+            let config = self.memory_v2_config().and_then(|(data, anchor, principals, _)| {
+                if let Err(err) = crate::desktop_identity::ensure_desktop_identity(&self.layout.data_root, &principals) {
+                    // Owner identity is optional for ordinary host availability. Fail closed
+                    // for desktop access, without stopping existing Agent services.
+                    self.logs.error("memory", err);
+                }
+                let worker = bin.with_file_name(if cfg!(windows) { "console-memory-v2-onnx.exe" } else { "console-memory-v2-onnx" });
+                let worker = worker.canonicalize().map_err(|_| "memory-v2 ONNX worker unavailable")?;
+                let models = self.layout.models_root.canonicalize().map_err(|_| "memory-v2 models root unavailable")?;
+                let credential = self.layout.control_dir().join("memory-v2-supervisor.token").canonicalize()
+                    .map_err(|_| "memory-v2 supervisor credential unavailable")?;
+                let principals = principals.canonicalize().map_err(|_| "memory-v2 principals file unavailable")?;
+                cmd.arg("--data-dir").arg(data).arg("--anchor-dir").arg(anchor)
+                    .arg("--bind").arg(format!("{HOST}:{port}"))
+                    .env_remove("MEM3_DATA_DIR").env_remove("MEM3_PORT")
+                    .env_remove("UC_MEMORY_V2_AUTH_TOKEN").env_remove("UC_MEMORY_V2_SUPERVISOR_TOKEN")
+                    .env("UC_MEMORY_V2_PRINCIPALS_FILE", principals)
+                    .env("UC_MEMORY_V2_SUPERVISOR_TOKEN_FILE", credential)
+                    .env("UC_MEMORY_V2_ENABLE_ISOLATED_HOST_CAPTURE", "1")
+                    .env("UC_MEMORY_V2_ONNX_MODELS_ROOT", models)
+                    .env("UC_MEMORY_V2_ONNX_WORKER", worker)
+                    .env("UC_MEMORY_V2_ONNX_PROVIDER", "directml")
+                    .env("UC_MEMORY_V2_ONNX_TIMEOUT_MS", "60000");
+                Ok(())
+            });
+            if let Err(err) = config {
+                if let Ok(mut g) = self.services.lock() {
+                    if let Some(s) = g.get_mut(name) { s.phase = "failed".into(); s.last_error = err; }
+                }
+                return;
+            }
         }
 
         match cmd.spawn() {
@@ -1654,21 +1797,22 @@ impl SupervisorState {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(if name == "memory" { 100 } else { 15 });
         while tokio::time::Instant::now() < deadline {
             let epoch_changed = self.services.lock().map(|g| g[name].epoch != my_epoch).unwrap_or(true);
             if epoch_changed {
                 return;
             }
-            let r = identify(
-                &self.client,
-                port,
-                expect,
-                600,
-                Some(&self.layout.data_root),
-            )
+            let r = self.service_probe(name, 600)
             .await;
             if r.state == ProbeState::Ready {
+                if name == "memory" {
+                    let expected_pid = self.services.lock().ok().and_then(|g| g[name].pid).map(u64::from);
+                    if r.body.as_ref().and_then(|b| b["pid"].as_u64()) != expected_pid {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                }
                 let Ok(mut g) = self.services.lock() else {
                     self.logs.error(name, "services 锁异常，无法标记 ready");
                     return;
@@ -2015,29 +2159,12 @@ async fn retry(State(st): State<SupervisorState>, Json(body): Json<Value>) -> Re
 }
 
 async fn has_active_maintenance_work(st: &SupervisorState) -> bool {
-    let url = format!("http://{HOST}:{}/maint/status", st.ports.memory);
-    let Ok(resp) = st
-        .client
-        .get(&url)
-        .timeout(Duration::from_millis(900))
-        .send()
-        .await
-    else {
-        return false;
-    };
-    let Ok(val) = resp.json::<Value>().await else {
-        return false;
-    };
-    let active_in = |section: &str| {
-        let s = &val[section];
-        s["inProgress"].as_i64().unwrap_or(0) > 0
-            || s["activeLeases"].as_i64().unwrap_or(0) > 0
-            || s["running"].as_bool().unwrap_or(false)
-    };
-    active_in("extract")
-        || active_in("digest")
-        || active_in("dream")
-        || val["activeTasks"].as_array().map(|a| !a.is_empty()).unwrap_or(false)
+    let probe = st.service_probe("memory", 1500).await;
+    match probe.state {
+        ProbeState::Ready => probe.body.as_ref().and_then(|b| b["maintenanceActive"].as_bool()) != Some(false),
+        ProbeState::Down => false,
+        ProbeState::Foreign => true,
+    }
 }
 
 async fn stop(State(st): State<SupervisorState>, body: axum::body::Bytes) -> Response {
@@ -2063,7 +2190,12 @@ async fn stop(State(st): State<SupervisorState>, body: axum::body::Bytes) -> Res
                         .into_response();
                 }
                 st.logs.info(svc, "收到单服务停止请求");
+                let stop_gate = st.service_gate(svc);
+                let _guard = stop_gate.lock().await;
                 st.stop_service(svc).await;
+                if svc == "memory" && st.service_probe("memory", 800).await.state != ProbeState::Down {
+                    return (StatusCode::CONFLICT, Json(json!({"ok":false,"error":"memory-v2 shutdown not confirmed"}))).into_response();
+                }
                 return Json(st.snapshot(false).await).into_response();
             }
         }
@@ -2080,6 +2212,9 @@ async fn stop(State(st): State<SupervisorState>, body: axum::body::Bytes) -> Res
             .into_response();
     }
     st.stop_all("api").await;
+    if st.service_probe("memory", 800).await.state != ProbeState::Down {
+        return (StatusCode::CONFLICT, Json(json!({"ok":false,"error":"memory-v2 shutdown not confirmed"}))).into_response();
+    }
     Json(st.snapshot(false).await).into_response()
 }
 
@@ -2362,7 +2497,7 @@ async fn overview(State(st): State<SupervisorState>) -> Json<Value> {
     // Probe the 4 built-in backends concurrently（媒体模块是可选单一服务，未启用时不启动、不探活）
     let (office, memory, media, git) = tokio::join!(
         probe_backend_health(&st.client, st.ports.office),
-        probe_backend_health(&st.client, st.ports.memory),
+        async { let p = st.service_probe("memory", 1500).await; p.body.unwrap_or_else(|| json!({"ok":false,"error":p.detail})) },
         probe_backend_health(&st.client, st.ports.media),
         probe_backend_health(&st.client, st.ports.git),
     );

@@ -157,7 +157,11 @@ async fn periodic_usage(cfg: AgyConfig) {
 
 async fn periodic_transcript(cfg: AgyConfig) {
     loop {
-        transcript::scan_once(&cfg).await;
+        // Tokio task-local request identities are not inherited by spawned tasks.
+        // Bind the collector to its own trusted native host identity on every scan.
+        crate::memory_v2_host::with_request_identity(
+            &cfg.agent_id, false, false, &cfg.data_root, transcript::scan_once(&cfg)
+        ).await;
         sleep(Duration::from_secs(30)).await;
     }
 }

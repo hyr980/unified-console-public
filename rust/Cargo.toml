@@ -3,12 +3,15 @@ resolver = "2"
 members = [
     "crates/console-shared",
     "crates/console-office",
-    "crates/console-memory",
+    "crates/console-memory-v2",
+    "crates/console-memory-v2-service",
     "crates/console-supervisor",
     "crates/console-mcp",
     "crates/console-git",
     "crates/console-media",
 ]
+
+exclude = ["crates/console-memory"]
 
 [workspace.package]
 version = "4.0.0"

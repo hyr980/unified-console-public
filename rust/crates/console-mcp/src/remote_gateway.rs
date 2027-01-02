@@ -83,8 +83,7 @@ pub const REMOTE_STANDARD_TOOLS: &[&str] = &[
 ];
 
 /// Strict sub-tool allowlist for `memory_call` over the remote standard toolkit.
-/// Blocks `transcript_search`, `transcript_context`, `console_switch_session`,
-/// `episodic_draft`, `memory_budget`, `feel`, and all maintenance/garden tools.
+/// Only actual native ordinary routes; unsupported legacy and maintenance operations excluded.
 pub const REMOTE_MEMORY_CALL_SUBTOOLS: &[&str] = &[
     "resume",
     "recall",
@@ -99,6 +98,7 @@ pub const REMOTE_MEMORY_CALL_SUBTOOLS: &[&str] = &[
     "pool_write",
 ];
 
+const REMOTE_NATIVE_MEMORY_SUBTOOLS: &[&str] = &["transcript_search","episodic_draft"];
 /// Strict sub-tool allowlist for `office_call` over the remote standard toolkit.
 /// Blocks administrative/session-binding/destructive operations on office-bridge.
 pub const REMOTE_OFFICE_CALL_SUBTOOLS: &[&str] = &[
@@ -903,6 +903,7 @@ impl RemoteGatewayState {
         let mut standard_server = server
             .clone()
             .with_profile(McpProfile::Standard)
+            .with_remote_memory_binding()
             .with_maintenance_token(None);
         if let Some(aid) = std_agent {
             standard_server = standard_server.with_agent_id(aid);
@@ -911,6 +912,7 @@ impl RemoteGatewayState {
         let maint_id_str = maint_agent_id.into();
         let maint_server = server
             .with_profile(McpProfile::Maintenance)
+            .with_remote_memory_binding()
             .with_agent_id(maint_id_str)
             .with_maintenance_token(maint_token);
 
@@ -1555,6 +1557,7 @@ impl RemoteGatewayState {
                 }
                 let mod_name = builtin_module_display_name(mod_id).to_string();
                 for name in &mcfg.enabled_tools {
+                    if mod_id == MOD_MEMORY && !remote_memory_direct_tool(name) { continue; }
                     if seen.contains(name) {
                         continue;
                     }
@@ -1565,6 +1568,7 @@ impl RemoteGatewayState {
                         &garden_ctx,
                     ) {
                         if def.get("name").and_then(Value::as_str) == Some(name.as_str()) {
+                            if mod_id == MOD_MEMORY { def=self.remote_memory_direct_def(name,def,&modules); }
                             if name == "office_call" {
                                 // The folded catalog only shows the first 120 characters.
                                 def["description"] = json!(format!(
@@ -1754,13 +1758,14 @@ impl RemoteGatewayState {
                         }
                     }));
                 }
+                if mod_id == MOD_MEMORY && !remote_memory_direct_tool(name) { return Some(remote_memory_denied(req_id,name)); }
                 if name == "memory_call" {
                     let sub = rpc_msg["params"]["arguments"]
                         .get("tool")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .unwrap_or("");
-                    if !REMOTE_MEMORY_CALL_SUBTOOLS.contains(&sub) {
+                    if !self.remote_memory_allowed_subtools(&modules).contains(&sub) {
                         return Some(json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
@@ -1770,6 +1775,7 @@ impl RemoteGatewayState {
                             }
                         }));
                     }
+                    if sub=="schema" {return Some(self.remote_memory_schema_reply(req_id,&rpc_msg["params"]["arguments"],&modules));}
                 } else if name == "office_call" {
                     let sub = rpc_msg["params"]["arguments"]
                         .get("tool")
@@ -1834,7 +1840,7 @@ impl RemoteGatewayState {
                     }
                 }
                 let out=self.standard_server.handle_rpc(&rpc_msg).await;
-                return match out { Some(v)=>Some(self.bridge_gemini_images(auth,name,v).await),None=>None };
+                return match out { Some(v)=>{ let v=if mod_id==MOD_MEMORY{annotate_remote_memory_read(name,&rpc_msg["params"]["arguments"],v)}else{v}; Some(self.bridge_gemini_images(auth,name,v).await) },None=>None };
             }
 
             let args_val = rpc_msg["params"]["arguments"].clone();
@@ -3488,3 +3494,5 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     }
     out
 }
+
+include!("remote_memory_catalog.inc.rs");

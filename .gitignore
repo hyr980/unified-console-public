@@ -68,6 +68,7 @@ logs/
 *.orig
 *.copy
 .release-backup/
+.codex-attachments/
 
 # ═══════════════════════════════════════════════════════════
 # 第三方模板：lepoco/wpfui 的独立 git 检出，自带 .git

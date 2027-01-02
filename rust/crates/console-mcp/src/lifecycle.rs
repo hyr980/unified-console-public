@@ -71,7 +71,7 @@ pub async fn ensure_supervisor_running(client: &reqwest::Client, ports: &Ports, 
         .env("CONSOLE_MODELS_ROOT", &layout.models_root)
         .env("CONSOLE_PORT", ports.control.to_string())
         .env("OFFICE_PORT", ports.office.to_string())
-        .env("MEM3_PORT", ports.memory.to_string())
+        .env("UC_MEMORY_V2_PORT", ports.memory.to_string())
         .env("MEDIA_PORT", ports.media.to_string())
         .env("GIT_PORT", ports.git.to_string());
 

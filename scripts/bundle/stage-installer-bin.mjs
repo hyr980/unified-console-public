@@ -22,7 +22,9 @@ const REQUIRED = [
   'console-supervisor.exe',
   'console-mcp.exe',
   'console-office.exe',
-  'console-memory.exe',
+  'console-memory-v2-http.exe',
+  'console-memory-v2-onnx.exe',
+  'console-memory-v2-vector-index.exe',
   'console-git.exe',
   'console-media.exe',
 ]
@@ -33,7 +35,7 @@ mkdirSync(destDir, { recursive: true })
 if (!tsnetOnly) {
   const targetDir = resolve(root, process.env.UC_BACKEND_TARGET_DIR || 'rust/target/installer-build')
   const build = spawnSync('cargo', [
-    'build', '--locked', '--release', '--workspace', '--features', 'console-memory/onnx',
+    'build', '--locked', '--release', '--workspace', '--features', 'console-memory-v2/onnx',
     '--manifest-path', join(root, 'rust', 'Cargo.toml'),
     '--target-dir', targetDir,
   ], { cwd: root, stdio: 'inherit' })

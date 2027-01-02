@@ -1,0 +1,35 @@
+use console_memory_v2::{MemoryStore,SystemClock,FormalCaptureInput,SourceStatus,UtteranceOrigin,PayloadExclusionKind};
+use console_memory_v2::recall_service_scope::{transcript,ServiceScope};
+use std::sync::Arc;
+use tempfile::TempDir;
+use rusqlite::params;
+#[test] fn exact_source_workspace_binding_reconciles_migrated_transcript_only() {
+ let d=TempDir::new().unwrap(); let a=TempDir::new().unwrap();
+ let mut s=MemoryStore::open_with_anchor(&d.path().join("store"),a.path(),Arc::new(SystemClock)).unwrap();
+ let pa=d.path().join("workspace"); let pb=d.path().join("other");std::fs::create_dir_all(&pa).unwrap();std::fs::create_dir_all(&pb).unwrap();
+ let w=s.create_workspace("owner",pa.to_str().unwrap(),"workspace").unwrap();let other=s.create_workspace("owner",pb.to_str().unwrap(),"other").unwrap();
+ s.add_workspace_member("owner",w.internal_id,"alice").unwrap(); s.add_workspace_member("owner",w.internal_id,"bob").unwrap();
+ let out=s.capture_formal_synthetic(&FormalCaptureInput{body:"synthetic historical user speech".into(),host:"synthetic".into(),member:"alice".into(),workspace:w.display_id.clone(),session_id:"session".into(),source_uid:"uid1".into(),role:"user".into(),sequence:None,source_offset:None,source_version:"v1".into(),source_status:SourceStatus::Active,event_time_ms:Some(1798770907000),time_source:Some("synthetic".into()),origin:UtteranceOrigin::ActualSpeech,freeze_cutoff_ms:None,payload_kind:PayloadExclusionKind::Allowed}).unwrap();
+ let id=out.transcript_internal_id;
+ let sc=|member:&str,ws:&str|ServiceScope{member:member.into(),workspace:ws.into()};
+ let own=sc("alice",&w.display_id);
+ assert!(transcript(&s,id,&own).unwrap().is_some());
+ console_memory_v2::lane4_legacy_migration::init_lane4_migration_tables(&s).unwrap();
+ s.core().execute("INSERT INTO offline_id_map(source_db,item_type,member,workspace,old_id,new_internal_id,new_display_id) VALUES('verified','transcript_messages','alice','old workspace','1',?1,?2)",params![id,out.display_id]).unwrap();
+ assert!(transcript(&s,id,&own).unwrap().is_none());
+ s.core().execute("INSERT INTO lane4_workspace_bindings VALUES('wrong-source','old workspace',?1,?2,?3,'proof')",params![w.internal_id,w.display_id,pa.to_str().unwrap()]).unwrap();
+ assert!(transcript(&s,id,&own).unwrap().is_none());
+ s.core().execute("INSERT INTO lane4_workspace_bindings VALUES('verified','old workspace',?1,?2,?3,'proof')",params![w.internal_id,w.display_id,pa.to_str().unwrap()]).unwrap();
+ assert!(transcript(&s,id,&own).unwrap().is_some());
+ assert!(transcript(&s,id,&sc("bob",&w.display_id)).unwrap().is_none());
+ assert!(transcript(&s,id,&sc("alice",&other.display_id)).unwrap().is_none());
+ assert!(transcript(&s,id,&sc("alice","old workspace")).unwrap().is_none());
+ s.core().execute("UPDATE lane4_workspace_bindings SET evidence_ref='' WHERE source_db='verified'",[]).unwrap();
+ assert!(transcript(&s,id,&own).unwrap().is_none());
+ s.core().execute("UPDATE lane4_workspace_bindings SET evidence_ref='proof' WHERE source_db='verified'",[]).unwrap();
+ s.core().execute("UPDATE offline_id_map SET item_type='items:long_term' WHERE new_internal_id=?1",[id]).unwrap();assert!(transcript(&s,id,&own).unwrap().is_none());
+ s.core().execute("UPDATE offline_id_map SET item_type='transcript_messages' WHERE new_internal_id=?1",[id]).unwrap();
+ s.transcript().execute("UPDATE formal_capture_sources SET source_status='superseded' WHERE transcript_internal_id=?1",[id]).unwrap(); assert!(transcript(&s,id,&own).unwrap().is_none());
+ s.transcript().execute("UPDATE formal_capture_sources SET source_status='active' WHERE transcript_internal_id=?1",[id]).unwrap(); assert!(transcript(&s,id,&own).unwrap().is_some());
+ s.remove_workspace_member("owner",w.internal_id,"alice").unwrap();assert!(transcript(&s,id,&own).unwrap().is_none());
+}

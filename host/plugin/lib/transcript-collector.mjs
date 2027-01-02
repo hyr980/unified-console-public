@@ -1,3 +1,4 @@
+import { captureSnapshotV2, captureStatusV2, SNAPSHOT_RAW_MAX } from '../../memory-v2-client/memory-v2-host-client.mjs'
 /**
  * DSH 原生会话增量白名单采集器（对话记忆升级 · 第一阶段，2026-12-23 老大授权派工）
  *
@@ -40,6 +41,7 @@ import {
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const HOST = 'dsh'
+const SNAPSHOT_DECODED_MAX=64*1024*1024
 
 // ── 路径小工具 ─────────────────────────────────────────────────────────────
 
@@ -81,10 +83,10 @@ function findMagicOffsets(buf, from = 0) {
 /**
  * 尝试解压 buf[start..end) 的单个 zstd 帧；成功返回 utf8 文本，失败返回 null。
  */
-function tryDecompressFrame(buf, start, end) {
+function tryDecompressFrame(buf, start, end, maxOutputLength=SNAPSHOT_DECODED_MAX) {
   if (!(end > start)) return null
   try {
-    return zlib.zstdDecompressSync(buf.subarray(start, end)).toString('utf8')
+    return zlib.zstdDecompressSync(buf.subarray(start, end), {maxOutputLength}).toString('utf8')
   } catch {
     return null
   }
@@ -111,6 +113,8 @@ function scanFramesFrom(buf, startOffset, frameIndexBase) {
   let frameIndex = frameIndexBase
   let lastGoodEnd = startOffset
   let partial = false
+  let decodedBytes=0
+  if(offsets.length>16384)return {frames,nextFrameIndex:frameIndexBase,lastGoodEnd:startOffset,partial:true,limitExceeded:true}
   while (idx < offsets.length) {
     const start = offsets[idx]
     if (start < startOffset) { idx++; continue }
@@ -118,8 +122,13 @@ function scanFramesFrom(buf, startOffset, frameIndexBase) {
     let ok = false
     for (let j = idx + 1; j <= offsets.length; j++) {
       const end = j < offsets.length ? offsets[j] : buf.length
-      const text = tryDecompressFrame(buf, start, end)
+      const remaining=SNAPSHOT_DECODED_MAX-decodedBytes
+      if(remaining<=0)return {frames,nextFrameIndex:frameIndex,lastGoodEnd,partial:true,limitExceeded:true}
+      const text = tryDecompressFrame(buf, start, end, remaining)
       if (text != null) {
+        decodedBytes+=Buffer.byteLength(text,'utf8')
+        if(decodedBytes>SNAPSHOT_DECODED_MAX)return {frames,nextFrameIndex:frameIndex,lastGoodEnd,partial:true,limitExceeded:true}
+
         frames.push({ index: frameIndex, start, end, text })
         lastGoodEnd = end
         frameIndex++
@@ -260,7 +269,7 @@ function filterEvent(ev, fileMtime) {
     const data = ev.data || {}
     const src = data.source || {}
     if (src.kind !== 'user') return out
-    if (String(src.rpcId || '').startsWith('console-')) return out
+    if (/^(console-|office-v2-)/.test(String(src.rpcId || ''))) return out
     const body = extractUserBody(data.content)
     if (body.trim().length === 0) return out
     if (isInjectionFence(body)) return out
@@ -441,8 +450,23 @@ export function createTranscriptCollector(opts = {}) {
       return { skipped: true, reason: 'unchanged' }
     }
 
-    let buf
-    try { buf = fs.readFileSync(filePath) } catch { return { skipped: true, reason: 'read-failed' } }
+    if(fileSize>SNAPSHOT_RAW_MAX)return {skipped:true,reason:'snapshot-exceeds-raw-cap'}
+    let buf,fd
+    try{
+      fd=fs.openSync(filePath,'r')
+      const before=fs.fstatSync(fd)
+      if(!before.isFile()||before.size>SNAPSHOT_RAW_MAX||before.size!==fileSize||before.mtimeMs!==fileMtime)return {skipped:true,reason:'snapshot-changed-or-too-large'}
+      buf=Buffer.allocUnsafe(before.size)
+      let off=0
+      while(off<buf.length){
+        const n=fs.readSync(fd,buf,off,buf.length-off,off)
+        if(n<=0)return {skipped:true,reason:'snapshot-short-read'}
+        off+=n
+      }
+      const after=fs.fstatSync(fd)
+      if(after.size!==before.size||after.mtimeMs!==before.mtimeMs)return {skipped:true,reason:'snapshot-changed'}
+    }catch{return {skipped:true,reason:'read-failed'}}
+    finally{if(fd!==undefined)fs.closeSync(fd)}
 
     // 首次跟踪（新建会话）或已跟踪：解析 meta（标题/工作区）
     let meta = null
@@ -472,6 +496,7 @@ export function createTranscriptCollector(opts = {}) {
 
     const scan = scanFramesFrom(buf, startOffset, startOffset === baseOffset ? (baselinePos.frameCount || 0) : (cursor.frameCount || 0))
     // 若起点错位（rewritten 后从0开始应该对齐；若仍 misaligned 说明文件头坏了）
+    if (scan.limitExceeded) return {skipped:true,reason:'snapshot-exceeds-decoded-or-frame-cap'}
     if (scan.misaligned) {
       return { skipped: true, reason: 'misaligned' }
     }
@@ -544,77 +569,26 @@ export function createTranscriptCollector(opts = {}) {
     const rec = state.sessions[sid]
 
     // 上报
-    let sent = 0
-    let batches = 0
-    let lastOkCursor = null
-    if (newMessages.length > 0 || replaces.length > 0 || isNew) {
-      // 分批（≤100）。branchReplaces 仅第 1 批携带（后续批传 []）。
-      const groups = []
-      for (let i = 0; i < Math.max(1, Math.ceil(newMessages.length / INGEST_BATCH_MAX)); i++) {
-        groups.push(newMessages.slice(i * INGEST_BATCH_MAX, (i + 1) * INGEST_BATCH_MAX))
-      }
-      for (let gi = 0; gi < groups.length; gi++) {
-        const g = groups[gi]
-        const isLast = gi === groups.length - 1
-        // 批次游标：只有该批最后一条消息是它所在帧的最后一条（或整轮最后一批）时，
-        // 才可推进到该帧末尾；否则停在「该帧起点」（保守），下轮重扫同帧由后端 msgUid 幂等去重。
-        let groupCursor
-        if (!g.length) {
-          groupCursor = latestCursor
-        } else {
-          const lastMsg = g[g.length - 1]
-          const info = lastMsg.__frameInfo
-          if (info && (info.isFrameLast || isLast)) {
-            groupCursor = info.frameEndCursor || { frameCount: info.frameIndex + 1, byteOffset: info.frameEnd, lastSeq: Number(lastMsg.msgSeq) }
-          } else if (info) {
-            groupCursor = { frameCount: info.frameIndex, byteOffset: info.frameStart, lastSeq: Number(lastMsg.msgSeq) }
-          } else {
-            groupCursor = latestCursor
-          }
-        }
-        const payload = {
-          host: HOST,
-          agentId,
-          sessionId: sid,
-          workspace,
-          title,
-          sourcePath: filePath,
-          status: statusForPayload,
-          cursor: stringifyCursor(groupCursor),
-          baselinePos: stringifyCursor(baselinePos),
-          branchReplaces: gi === 0 ? replaces : [],
-          truncateAfterSeq: null,
-          messages: g.map(({ __frameInfo, ...m }) => m),
-        }
-        const r = await postIngest({ memoryUrl, agentId, payload, fetchImpl })
-        batches++
-        if (!r.ok) {
-          // 已成功的前序批次游标已推进；失败批次不推进
-          if (lastOkCursor) {
-            rec.cursor = stringifyCursor(lastOkCursor)
-            rec.fileSize = 0 // 强制下轮重读
-            rec.fileMtimeMs = 0
-            saveState(stateFile, state)
-          }
-          return { sent, batches, error: r.error || 'ingest failed', status: r.status, lastOkCursor }
-        }
-        lastOkCursor = groupCursor
-        sent += g.length
-        // 每批成功即推进游标并落盘
-        rec.cursor = stringifyCursor(groupCursor)
-        rec.baselinePos = stringifyCursor(baselinePos)
-        rec.sourcePath = filePath
-        rec.workspace = workspace
-        rec.title = title
-        rec.status = isArchivedNow ? 'archived' : rec.status === 'deleted' ? 'deleted' : 'active'
-        saveState(stateFile, state)
-      }
-    } else if (rewritten || scan.frames.length > 0) {
-      // 无新消息/无 replace，但有新帧（如纯工具帧 tool/call 等全被过滤）：
-      // 推进游标到最新完整帧末尾，避免下轮重复解压已扫过的纯工具帧。
-      rec.cursor = stringifyCursor(latestCursor)
-      saveState(stateFile, state)
+    // V2 accepts one complete native snapshot; never upload same bytes per legacy group.
+    // Do not advance producer cursor unless both native frame scan and exact durable service
+    // receipt acknowledge the entire original snapshot. Partial prefixes may be safely replayed.
+    const batches=1
+    const r=await captureSnapshotV2({
+      host:'dsh',sessionId:sid,sourceId:sid,encoding:'zstd',
+      snapshotBytes:buf,expectedCwd:workspace||undefined,
+    },fetchImpl)
+    if(!r.ok||scan.partial||latestCursor.byteOffset!==buf.length){
+      return {sent:0,batches,error:r.error||'snapshot was not fully acknowledged',status:r.status,lastOkCursor:null}
     }
+    const lastOkCursor=latestCursor
+    const sent=Number(r.data.scan.newIngested)||0
+    rec.cursor=stringifyCursor(latestCursor)
+    rec.baselinePos=stringifyCursor(baselinePos)
+    rec.sourcePath=filePath
+    rec.workspace=workspace
+    rec.title=title
+    rec.status=isArchivedNow?'archived':rec.status==='deleted'?'deleted':'active'
+    saveState(stateFile,state)
 
     // 记录文件指纹（下次未变则跳过）—— 只有本轮无半帧/无错误时才记；
     // 半帧或失败时文件指纹保持旧值，下一轮仍会重读该文件并补采。
@@ -630,8 +604,8 @@ export function createTranscriptCollector(opts = {}) {
 
     // 归档：补采完增量后再发 session-status
     if (isArchivedNow && prevStatus !== 'archived') {
-      const r2 = await postSessionStatus({ memoryUrl, agentId, sessionId: sid, status: 'archived', host: HOST, fetchImpl })
-      if (r2.ok) {
+      const r2 = await captureStatusV2({ host: 'dsh', sessionId: sid, sourceId: sid }, fetchImpl)
+      if (false && r2.ok) {
         rec.status = 'archived'
         saveState(stateFile, state)
       }
@@ -644,22 +618,15 @@ export function createTranscriptCollector(opts = {}) {
     scanning = true
     const summary = { at: now(), incoming: 0, ingested: 0, batches: 0, errors: [], baselineCreated: false, sessions: 0 }
     try {
-      const memoryUrl = await getMemoryUrl()
+      const memoryUrl = process.env.UC_MEMORY_V2_BASE_URL || ''
       if (!memoryUrl) {
-        summary.errors.push('memoryUrl 未就绪')
+        summary.errors.push('UC_MEMORY_V2_BASE_URL 未配置；不回退旧在线记忆采集')
         return summary
       }
       let state = loadState(stateFile)
       if (!state) {
-        // 冷启动：建立基线（存量旧账不回填）
-        state = buildBaselineState()
-        state.initializedAt = now()
-        saveState(stateFile, state)
-        summary.baselineCreated = true
-        summary.sessions = Object.keys(state.sessions).length
-        last.baselineCreated = true
-        last.at = summary.at
-        return summary
+        // Formal v2 capture sends full snapshots, so cold start does not baseline-skip existing sessions.
+        state = { version: 1, sessions: {}, initializedAt: now() }
       }
       if (!state.sessions) state.sessions = {}
       if (!state.initializedAt) state.initializedAt = now()
@@ -692,12 +659,12 @@ export function createTranscriptCollector(opts = {}) {
         if (seen.has(sid)) continue
         if (rec.status === 'deleted' || rec.status === 'archived') continue
         if (archivedIds.has(sid)) {
-          const r2 = await postSessionStatus({ memoryUrl, agentId, sessionId: sid, status: 'archived', host: HOST, fetchImpl })
-          if (r2.ok) { rec.status = 'archived'; saveState(stateFile, state) }
+          const r2 = await captureStatusV2({ host: 'dsh', sessionId: sid, sourceId: sid }, fetchImpl)
+          if (false && r2.ok) { rec.status = 'archived'; saveState(stateFile, state) }
           else summary.errors.push({ sessionId: sid, error: r2.error || 'archived status failed' })
         } else {
-          const r2 = await postSessionStatus({ memoryUrl, agentId, sessionId: sid, status: 'deleted', host: HOST, fetchImpl })
-          if (r2.ok) { rec.status = 'deleted'; saveState(stateFile, state) }
+          const r2 = await captureStatusV2({ host: 'dsh', sessionId: sid, sourceId: sid }, fetchImpl)
+          if (false && r2.ok) { rec.status = 'deleted'; saveState(stateFile, state) }
           else summary.errors.push({ sessionId: sid, error: r2.error || 'deleted status failed' })
         }
       }

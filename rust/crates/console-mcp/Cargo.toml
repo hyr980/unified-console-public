@@ -24,7 +24,6 @@ urlencoding.workspace = true
 zstd = "0.14.5"
 
 [dev-dependencies]
-console-memory = { path = "../console-memory" }
 console-office = { path = "../console-office" }
 console-supervisor = { path = "../console-supervisor" }
 tempfile.workspace = true

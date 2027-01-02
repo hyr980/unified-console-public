@@ -56,7 +56,10 @@ $required = @(
   'console-supervisor.exe',
   'console-mcp.exe',
   'console-office.exe',
-  'console-memory.exe',
+  'console-memory-v2-http.exe',
+  'console-memory-v2-onnx.exe',
+  'console-memory-v2-vector-index.exe',
+  'console-media.exe',
   'console-git.exe'
 )
 $missing = @()
@@ -83,7 +86,7 @@ foreach ($base in @(18300, 18310, 18320, 18330, 18340, 18350, 18360, 18370, 1838
   $candidate = [ordered]@{
     CONSOLE_PORT = $base + 95
     OFFICE_PORT  = $base + 87
-    MEM3_PORT    = $base + 91
+    UC_MEMORY_V2_PORT    = $base + 91
     MEDIA_PORT   = $base + 94
     GIT_PORT     = $base + 98
   }
@@ -101,7 +104,7 @@ foreach ($base in @(18300, 18310, 18320, 18330, 18340, 18350, 18360, 18370, 1838
 }
 if (-not $ports) { throw '找不到一整段空闲端口，用 -Port 指定控制面端口（其余按同段推导）' }
 $controlPort = $ports.CONSOLE_PORT
-Info ("端口段：控制面 $($ports.CONSOLE_PORT) / office $($ports.OFFICE_PORT) / memory $($ports.MEM3_PORT) / media $($ports.MEDIA_PORT) / git $($ports.GIT_PORT)")
+Info ("端口段：控制面 $($ports.CONSOLE_PORT) / office $($ports.OFFICE_PORT) / memory $($ports.UC_MEMORY_V2_PORT) / media $($ports.MEDIA_PORT) / git $($ports.GIT_PORT)")
 
 # ---------------------------------------------------------------- 目录与文件
 
@@ -114,7 +117,7 @@ New-Item -ItemType Directory -Path $binTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $dataTarget -Force | Out-Null
 New-Item -ItemType Directory -Path $modelsTarget -Force | Out-Null
 
-foreach ($f in Get-ChildItem -File -Path $BinDir -Filter 'console-*.exe' | Where-Object { $_.Name -ne 'console-douyin.exe' -and $_.Name -ne 'console-bili.exe' }) {
+foreach ($f in Get-ChildItem -File -Path $BinDir | Where-Object { $_.Name -in $required }) {
   Copy-Item $f.FullName (Join-Path $binTarget $f.Name) -Force
 }
 Copy-Item $DesktopExe (Join-Path $OutDir 'UC.exe') -Force
@@ -153,7 +156,7 @@ rem 六个服务端口全要错开：只改控制面端口时子服务仍会用�
 rem 撞上正在用的实例会以「数据根不匹配」拒启（实测 allReady 永远 false）。
 set "CONSOLE_PORT=$($ports.CONSOLE_PORT)"
 set "OFFICE_PORT=$($ports.OFFICE_PORT)"
-set "MEM3_PORT=$($ports.MEM3_PORT)"
+set "UC_MEMORY_V2_PORT=$($ports.UC_MEMORY_V2_PORT)"
 set "MEDIA_PORT=$($ports.MEDIA_PORT)"
 set "GIT_PORT=$($ports.GIT_PORT)"
 set "OFFICE_DOT_WAKE_ENABLED=0"
@@ -166,7 +169,7 @@ set "GITHUB_TOKEN="
 if not exist "%GH_CONFIG_DIR%" mkdir "%GH_CONFIG_DIR%"
 if exist "%UC_HOME%bin\ucbin\git" set "UC_BIN_DIR=%UC_HOME%bin\ucbin"
 echo 数据目录: %CONSOLE_DATA_ROOT%
-echo 端口: 控制面 %CONSOLE_PORT% / office %OFFICE_PORT% / memory %MEM3_PORT% / media %MEDIA_PORT% / git %GIT_PORT%
+echo 端口: 控制面 %CONSOLE_PORT% / office %OFFICE_PORT% / memory %UC_MEMORY_V2_PORT% / media %MEDIA_PORT% / git %GIT_PORT%
 echo 内置 git/gh: %UC_BIN_DIR%
 start "" "%UC_HOME%bin\console-supervisor.exe"
 echo 控制面已拉起（看不到黑窗口是正常的）。下一步双击「打开界面.cmd」或访问 http://127.0.0.1:%CONSOLE_PORT%/health
@@ -187,13 +190,13 @@ endlocal
 # %LOCALAPPDATA%\com.hyr980.uc\EBWebView（抢到会报 WebView2 0x800700AA「资源在使用中」）。
 $openCmd = @"
 @echo off
-rem 桌面壳自己也要六个端口（lib.rs 拿 CONSOLE_PORT/OFFICE_PORT/MEM3_PORT/GIT_PORT 等），
+rem 桌面壳自己也要六个端口（lib.rs 拿 CONSOLE_PORT/OFFICE_PORT/UC_MEMORY_V2_PORT/GIT_PORT 等），
 rem 只设控制面端口的话，Git 页面会去连默认 19398（正在用的那套）——实测踩过。
 setlocal
 set "UC_HOME=%~dp0"
 set "CONSOLE_PORT=$($ports.CONSOLE_PORT)"
 set "OFFICE_PORT=$($ports.OFFICE_PORT)"
-set "MEM3_PORT=$($ports.MEM3_PORT)"
+set "UC_MEMORY_V2_PORT=$($ports.UC_MEMORY_V2_PORT)"
 set "MEDIA_PORT=$($ports.MEDIA_PORT)"
 set "GIT_PORT=$($ports.GIT_PORT)"
 set "CONSOLE_DATA_ROOT=%UC_HOME%local\data"

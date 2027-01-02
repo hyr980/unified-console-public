@@ -8,7 +8,7 @@
 use super::config::CodexConfig;
 use super::crypto::sha16_parts;
 use super::prompt_scope::should_skip_subagent_prompt;
-use super::queue::find_delivered_event;
+use super::native_handover::NativeHandover;
 use super::usage::{read_context_usage, report_codex_context};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -316,31 +316,9 @@ pub async fn run_opening_hook() {
         {
             let sid_trimmed: String = sid.chars().take(128).collect();
             let mut text = with_session_hint(&sid_trimmed, OPENING_FALLBACK);
-            if let Ok(client) = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_millis(1500))
-                .build()
-            {
-                let url = format!("{}/inject", cfg.memory_url);
-                if let Ok(resp) = client
-                    .get(&url)
-                    .header("x-mem3-agent", &cfg.agent_id)
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        if let Ok(j) = resp.json::<Value>().await {
-                            if j.get("ok").and_then(Value::as_bool) == Some(true)
-                                && j.get("agentId").and_then(Value::as_str) == Some(&cfg.agent_id)
-                            {
-                                if let Some(t) = j.get("text").and_then(Value::as_str) {
-                                    if !t.trim().is_empty() {
-                                        text = with_session_hint(&sid_trimmed, t);
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if let Ok(resident) = crate::memory_v2_host::with_host_workspace_hint(input.get("cwd").and_then(Value::as_str),crate::memory_v2_host::opening_resident()).await {
+                if !resident.trim().is_empty() {
+                    text = with_session_hint(&sid_trimmed, &resident);
                 }
             }
             output = json!({
@@ -443,70 +421,29 @@ pub async fn run_emotion_hook() {
                         .filter(|s| !s.is_empty())
                         .collect();
 
-                    let mut recalled_keys: Vec<String> = Vec::new();
+                    let mut recalled_items: Vec<Value> = Vec::new();
                     let mut recalled_block = String::new();
                     if cfg.unified_recall_enabled && !prompt.is_empty() && prompt != "看交接（自动）" {
-                        if let Some(ref c) = client {
-                            let body = json!({
-                                "mode": "passive",
-                                "touch": false,
-                                "agentId": cfg.agent_id,
-                                "sessionId": session,
-                                "turnId": if turn.is_empty() { Value::Null } else { json!(turn) },
-                                "workspaceKey": input.get("cwd").and_then(Value::as_str).unwrap_or(""),
-                                "text": prompt,
-                            });
-                            if let Ok(resp) = c
-                                .post(format!("{}/recall/unified", cfg.memory_url))
-                                .header("x-mem3-agent", &cfg.agent_id)
-                                .timeout(Duration::from_millis(1500))
-                                .json(&body)
-                                .send()
-                                .await
-                            {
-                                if resp.status().is_success() {
-                                    if let Ok(data) = resp.json::<Value>().await {
-                                        if data.get("ok").and_then(Value::as_bool) == Some(true) {
-                                            if let Some(blk) = data
-                                                .get("formattedInjection")
-                                                .and_then(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                            {
-                                                recalled_block = blk.to_string();
-                                                if let Some(items) = data.get("items").and_then(Value::as_array) {
-                                                    for it in items {
-                                                        if let Some(k) = it.get("key").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                                                            recalled_keys.push(k.to_string());
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                        let outcome = crate::memory_v2_host::with_host_workspace_hint(input.get("cwd").and_then(Value::as_str),crate::memory_v2_host::passive_recall(
+                            prompt,
+                            session,
+                            "codex",
+                            if turn.is_empty() { None } else { Some(turn) },
+                            false,
+                        )).await;
+                        if outcome.ok && !outcome.formatted.is_empty() {
+                            recalled_block = outcome.formatted;
+                            recalled_items = outcome.items;
                         }
                     }
                     if !recalled_block.is_empty() {
                         parts.push(recalled_block.clone());
                     }
                     let ctx = parts.join("\n\n");
-                    if !recalled_block.is_empty() && ctx.contains(&recalled_block) {
-                        if let Some(ref c) = client {
-                            let confirm = json!({
-                                "sessionId": session,
-                                "turnId": if turn.is_empty() { Value::Null } else { json!(turn) },
-                                "itemKeys": recalled_keys,
-                            });
-                            let _ = c
-                                .post(format!("{}/recall/unified/confirm", cfg.memory_url))
-                                .header("x-mem3-agent", &cfg.agent_id)
-                                .timeout(Duration::from_millis(800))
-                                .json(&confirm)
-                                .send()
-                                .await;
-                        }
+                    if !recalled_block.is_empty() && ctx.contains(&recalled_block) && !turn.is_empty() {
+                        // Legacy /recall/unified/confirm has no v2 equivalent.
+                        // Record the string-ID items that were included in this turn.
+                        let _ = crate::memory_v2_host::with_host_workspace_hint(input.get("cwd").and_then(Value::as_str),crate::memory_v2_host::record_injected("codex",session,turn,&recalled_items)).await;
                     }
                     if !ctx.is_empty() {
                         output = json!({
@@ -693,7 +630,7 @@ pub fn run_handover_hook() {
                         .unwrap_or(false)
                         || sc.and_then(|s| s.get("mode")).and_then(Value::as_str)
                             == Some("dry-run");
-                    let id = sc.and_then(|s| s.get("id")).and_then(Value::as_i64);
+                    let id = sc.and_then(|s| s.get("id")).and_then(Value::as_str).map(str::trim).filter(|s| s.starts_with("HO-") && crate::memory_v2_host::is_display_id(s)).map(str::to_string);
                     if !is_err && ok && !dry {
                         if let Some(handover_id) = id {
                             let ws = input
@@ -763,7 +700,7 @@ pub fn run_handover_hook() {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, Option<String>>(1)?,
-                                    r.get::<_, Option<i64>>(2)?,
+                                    r.get::<_, Option<String>>(2)?,
                                     r.get::<_, Option<String>>(3)?,
                                 ))
                             },
@@ -940,7 +877,7 @@ async fn do_switch_after_stop_with(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                 ))
             },
@@ -1006,7 +943,18 @@ async fn do_switch_after_stop_with(
     if claimed == 0 {
         return json!({"ok": false, "code": "switch-in-progress"});
     }
-    let res = spawn_handover_thread_with(cfg, &client, cwd, program, program_args, on_opened).await;
+    // A local round is only the trigger. Native R2 must pin the exact HO,
+    // version, body and old binding before we create a session.
+    let native = match NativeHandover::begin("codex", &cfg.agent_id, purpose, cwd, session,
+        turn, &r_handover, true).await {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = conn.execute("DELETE FROM handover_switch_claim WHERE session = ?1 AND until = ?2",params![session,until]);
+            return json!({"ok":false,"code":"native-handover-unavailable","error":"R2 handover not prepared; old session kept"});
+        }
+    };
+    let res = spawn_handover_thread_with(cfg, &client, cwd, program, program_args, &native, on_opened).await;
+    if res.is_err(){ native.fail("native host creation, delivery or receipt failed").await; }
     let _ = conn.execute(
         "DELETE FROM handover_switch_claim WHERE session = ?1 AND until = ?2",
         params![session, until],
@@ -1033,12 +981,27 @@ async fn do_switch_after_stop_with(
     }
 }
 
+fn exact_handover_receipt(db:&Path,thread:&str,turn:&str,prompt:&str)->bool {
+    let Ok(conn)=Connection::open_with_flags(db,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY|rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX) else{return false};
+    let Ok(mut stmt)=conn.prepare("SELECT item_id,item_json FROM thread_items WHERE thread_id=?1 AND turn_id=?2 AND item_type='userMessage'") else{return false};
+    let Ok(rows)=stmt.query_map(params![thread,turn],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))) else{return false};
+    let mut matched=0;
+    for row in rows {
+        let Ok((id,raw))=row else{return false};
+        let Ok(v)=serde_json::from_str::<Value>(&raw) else{return false};
+        if !id.is_empty()&&v["type"]=="userMessage"&&v["content"].as_array().is_some_and(|parts|
+            parts.len()==1&&parts[0]["type"]=="text"&&parts[0]["text"].as_str()==Some(prompt)) {matched+=1;}
+    }
+    matched==1
+}
+
 async fn spawn_handover_thread_with(
     cfg: &CodexConfig,
     client: &reqwest::Client,
     cwd: &str,
     program: &Path,
     program_args: &[&str],
+    native: &NativeHandover,
     on_opened: impl Fn(&str),
 ) -> Result<(String, String), String> {
     if program.as_os_str().is_empty() || !program.is_file() {
@@ -1111,7 +1074,11 @@ async fn spawn_handover_thread_with(
                 if !reg.status().is_success() {
                     return Err(format!("新会话登记失败：HTTP {}", reg.status().as_u16()));
                 }
-                let start_turn = json!({"id":3,"method":"turn/start","params":{"threadId":new_tid,"input":[{"type":"text","text":"看交接（自动）"}]}});
+                let registered=reg.json::<Value>().await.map_err(|_|"invalid native session registration")?;
+                if registered["ok"]!=true || registered["session"]["sessionId"].as_str().is_some_and(|id|id!=new_tid) {
+                    return Err("native session registration rejected".into());
+                }
+                let start_turn = json!({"id":3,"method":"turn/start","params":{"threadId":new_tid,"input":[{"type":"text","text":native.prompt}]}});
                 let _ = stdin.write_all(format!("{start_turn}\n").as_bytes()).await;
                 let _ = stdin.flush().await;
             } else if msg.get("id").and_then(Value::as_i64) == Some(3) {
@@ -1124,6 +1091,7 @@ async fn spawn_handover_thread_with(
                     return Err("App Server 未确认开场回合".into());
                 };
                 new_turn = tid.to_string();
+                native.dispatch(&new_tid).await?;
                 break;
             } else if let Some(err) = msg.get("error") {
                 return Err(err.to_string());
@@ -1135,17 +1103,18 @@ async fn spawn_handover_thread_with(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         let mut confirmed = false;
         while tokio::time::Instant::now() < deadline {
-            if let Some(ev) = find_delivered_event(&cfg.history_db, &new_tid, "看交接（自动）") {
-                if ev.found && ev.turn_id == new_turn {
-                    confirmed = true;
-                    break;
-                }
+            if exact_handover_receipt(&cfg.history_db, &new_tid, &new_turn, &native.prompt) {
+                confirmed = true;
+                break;
             }
             sleep(Duration::from_millis(100)).await;
         }
         if !confirmed {
             return Err(format!("新会话已创建，但未确认开场入库：{new_tid}"));
         }
+        // No rebind is requested until the trusted native history contains
+        // exactly the delivered pinned body in this new thread and turn.
+        native.confirm(&new_tid).await?;
         let _ = child.kill().await;
         let _ = child.wait().await;
         on_opened(&new_tid);
@@ -1426,15 +1395,15 @@ mod tests {
         let r1 = do_switch_after_stop(&cfg, "sess-active", "turn-1", "office").await;
         assert_eq!(r1["code"], "handover-required");
 
-        // Insert handover round for sess-active and stale sess-old
+        // Insert handover round for sess-active (legacy numeric) and stale sess-old (valid R2 HO ID)
         let conn = open_handover_db(&cfg.state_dir).unwrap();
         conn.execute(
-            "INSERT INTO handover_round VALUES ('sess-old', ?1, 'turn-1', 'system:sys-im-1', 100, NULL)",
+            "INSERT INTO handover_round VALUES ('sess-old', ?1, 'turn-1', 'system:sys-im-1', 'HO-202701011200-001', NULL)",
             params![ws_key],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO handover_round VALUES ('sess-active', ?1, 'turn-1', 'system:sys-im-2', 101, NULL)",
+            "INSERT INTO handover_round VALUES ('sess-active', ?1, 'turn-1', 'system:sys-im-2', 'HO-legacy-101', NULL)",
             params![ws_key],
         )
         .unwrap();
@@ -1444,9 +1413,9 @@ mod tests {
         let r2 = do_switch_after_stop(&cfg, "sess-old", "turn-1", "office").await;
         assert_eq!(r2["code"], "stale-office-binding");
 
-        // 3. Valid handover + binding but missing CLI exe -> codex-switch-failed (and claim released)
+        // 3. Numeric legacy HO is rejected before native session creation; claim released.
         let r3 = do_switch_after_stop(&cfg, "sess-active", "turn-1", "office").await;
-        assert_eq!(r3["code"], "codex-switch-failed");
+        assert_eq!(r3["code"], "native-handover-unavailable");
 
         // 4. Active switch claim blocks concurrent switch -> switch-in-progress
         let conn = open_handover_db(&cfg.state_dir).unwrap();
@@ -1462,177 +1431,9 @@ mod tests {
         srv.abort();
     }
 
-    #[tokio::test]
-    async fn switch_after_stop_success_registers_opens_desktop_and_dedupes() {
-        use axum::{routing::{get, post}, Router};
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc, Mutex,
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tmp.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
-        let ws_str = ws.to_string_lossy().into_owned();
-        let ws_key = workspace_key(&ws_str);
-        let new_tid = "01a2c957-75bd-7b01-b454-4649eb9b48e7";
-        let history_db = tmp.path().join("thread_history_1.sqlite");
-        let hconn = Connection::open(&history_db).unwrap();
-        hconn
-            .execute_batch(
-                "CREATE TABLE thread_items (thread_id TEXT, item_type TEXT, item_id TEXT, turn_id TEXT, item_json TEXT, created_at_ms INTEGER);",
-            )
-            .unwrap();
-        // Pre-seed the expected delivered opening event that the fake app-server writes upon turn/start.
-        hconn
-            .execute(
-                "INSERT INTO thread_items VALUES (?1, 'userMessage', 'item-open', 'turn-new', ?2, 1000)",
-                params![new_tid, json!({"type":"userMessage","content":[{"type":"text","text":"看交接（自动）"}]}).to_string()],
-            )
-            .unwrap();
-        drop(hconn);
 
-        let reg_hits = Arc::new(AtomicUsize::new(0));
-        let rh = reg_hits.clone();
-        let app = Router::new()
-            .route(
-                "/bindings",
-                get({
-                    let ws_str = ws_str.clone();
-                    move || {
-                        let ws_str = ws_str.clone();
-                        async move {
-                            axum::Json(json!({
-                                "bindings": [{
-                                    "agentId": "codex",
-                                    "purpose": "office",
-                                    "sessionId": "sess-old",
-                                    "workspace": ws_str
-                                }]
-                            }))
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/sessions",
-                post(move |axum::Json(body): axum::Json<Value>| {
-                    let rh = rh.clone();
-                    async move {
-                        assert_eq!(body["sessionId"], new_tid);
-                        assert_eq!(body["agentId"], "codex");
-                        rh.fetch_add(1, Ordering::SeqCst);
-                        axum::Json(json!({"ok": true}))
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-        let mut cfg = CodexConfig::load();
-        cfg.agent_id = "codex".into();
-        cfg.state_dir = tmp.path().join("state");
-        cfg.console_url = format!("http://{addr}");
-        cfg.history_db = history_db;
-
-        let conn = open_handover_db(&cfg.state_dir).unwrap();
-        conn.execute(
-            "INSERT INTO handover_round VALUES ('sess-old', ?1, 'turn-1', 'system:sys-im-9', 202, NULL)",
-            params![ws_key],
-        )
-        .unwrap();
-        drop(conn);
-
-        // Minimal fake app-server via node stdin/stdout (Windows & Unix portable).
-        let fake_script = tmp.path().join("fake-app-server.js");
-        let spawn_count_file = tmp.path().join("spawn-count.txt");
-        std::fs::write(
-            &fake_script,
-            format!(
-                r#"const fs = require('node:fs');
-fs.appendFileSync({count_path}, '1\n');
-const rl = require('node:readline').createInterface({{ input: process.stdin }});
-rl.on('line', (line) => {{
-  const m = JSON.parse(line);
-  if (m.id === 1) process.stdout.write(JSON.stringify({{ id: 1, result: {{}} }}) + '\n');
-  else if (m.id === 2) process.stdout.write(JSON.stringify({{ id: 2, result: {{ thread: {{ id: '{new_tid}' }} }} }}) + '\n');
-  else if (m.id === 3) process.stdout.write(JSON.stringify({{ id: 3, result: {{ turn: {{ id: 'turn-new' }} }} }}) + '\n');
-}});"#,
-                count_path = json!(spawn_count_file.to_string_lossy()),
-                new_tid = new_tid
-            ),
-        )
-        .unwrap();
-
-        let node_exe = std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths).find_map(|d| {
-                    let p = d.join(if cfg!(windows) { "node.exe" } else { "node" });
-                    p.is_file().then_some(p)
-                })
-            })
-            .expect("node executable required for fake app-server test");
-        let script_arg = fake_script.to_string_lossy().into_owned();
-        let opened = Arc::new(Mutex::new(Vec::<String>::new()));
-        let opened_cb = opened.clone();
-
-        let r1 = do_switch_after_stop_with(
-            &cfg,
-            "sess-old",
-            "turn-1",
-            "office",
-            &node_exe,
-            &[script_arg.as_str()],
-            move |sid| opened_cb.lock().unwrap().push(sid.to_string()),
-        )
-        .await;
-        assert_eq!(r1["ok"], true, "{r1}");
-        assert_eq!(r1["sessionId"], new_tid);
-        assert_eq!(r1["turnId"], "turn-new");
-        assert_eq!(reg_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(*opened.lock().unwrap(), vec![new_tid.to_string()]);
-
-        // Verify handover_round.switched and handover_chain incremented
-        let conn = open_handover_db(&cfg.state_dir).unwrap();
-        let switched: String = conn
-            .query_row(
-                "SELECT switched FROM handover_round WHERE session = 'sess-old'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(switched, new_tid);
-        let chain: i64 = conn
-            .query_row(
-                "SELECT count FROM handover_chain WHERE workspace = ?1",
-                params![ws_key],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(chain, 1);
-        drop(conn);
-
-        // Repeat call must skip without spawning app-server or re-registering/re-opening
-        let opened_cb2 = opened.clone();
-        let r2 = do_switch_after_stop_with(
-            &cfg,
-            "sess-old",
-            "turn-1",
-            "office",
-            &node_exe,
-            &[script_arg.as_str()],
-            move |sid| opened_cb2.lock().unwrap().push(sid.to_string()),
-        )
-        .await;
-        assert_eq!(r2["ok"], true);
-        assert_eq!(r2["skipped"], true);
-        assert_eq!(reg_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(opened.lock().unwrap().len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(&spawn_count_file).unwrap().lines().count(),
-            1
-        );
-
-        srv.abort();
-    }
 }
+
+#[cfg(test)]
+#[path = "native_handover_test.rs"]
+mod native_handover_tests;

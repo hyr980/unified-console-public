@@ -1,0 +1,1 @@
+Historical pre-R2 tests retained for source audit. These target the retired memory-v1 HTTP API and are not part of the memory-v2 runtime or compatibility layer. The active R2 tests cover the real v2 service and principal dispatch.

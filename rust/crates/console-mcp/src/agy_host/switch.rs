@@ -211,12 +211,73 @@ async fn call_new_conversation(
 }
 
 pub async fn maybe_switch_after_stop(cfg: &AgyConfig, session_id: &str, workspace: &str) -> Value {
-    let exe = if cfg.ls_exe.as_os_str().is_empty() {
-        default_ls_exe()
-    } else {
-        cfg.ls_exe.clone()
+    if !cfg.bili_auto_switch {return json!({"ok":true,"skipped":true,"reason":"disabled"});}
+    let Ok(conn)=open_handover_db(&cfg.state_dir) else{return json!({"ok":false,"code":"handover-db-unavailable"})};
+    let round=conn.query_row("SELECT workspace,turn,event,handover,switched FROM handover_round WHERE session=?1",
+        [session_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,Option<String>>(4)?))).ok();
+    let Some((ws,trigger,Some(_),Some(id),None))=round else{return json!({"ok":false,"code":"handover-required"})};
+    if norm_path(&ws)!=norm_path(workspace){return json!({"ok":false,"code":"workspace-mismatch"})}
+    let Ok(client)=reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build() else{return json!({"ok":false,"code":"binding-unavailable"})};
+    let bound=match client.get(format!("{}/bindings",cfg.console_url)).send().await {
+        Ok(r) if r.status().is_success()=>r.json::<Value>().await.ok(),_=>None
     };
-    maybe_switch_after_stop_with(cfg, session_id, workspace, &exe, &[]).await
+    let binding=bound.as_ref().and_then(|v|v["bindings"].as_array()).and_then(|a|a.iter().find(|b|
+        b["agentId"]==cfg.agent_id&&b["purpose"]=="office"&&b["sessionId"]==session_id&&
+        b["workspace"].as_str().is_some_and(|v|norm_path(v)==norm_path(workspace))));
+    if binding.is_none(){return json!({"ok":false,"code":"stale-office-binding"})}
+    let native=match crate::codex_host::native_handover::NativeHandover::begin("antigravity",&cfg.agent_id,
+        "office",workspace,session_id,&trigger,&id,true).await {
+        Ok(v)=>v,Err(_)=>return json!({"ok":false,"code":"native-handover-unavailable","error":"R2 binding or handover not verified; old session kept"})
+    };
+    let exe=if cfg.ls_exe.as_os_str().is_empty(){default_ls_exe()}else{cfg.ls_exe.clone()};
+    let res=start_new_conversation_with(cfg,workspace,&native.prompt,&exe,&[],15_000).await;
+    let new_sid=match res.get("sessionId").and_then(Value::as_str).filter(|s|res["ok"]==true&&!s.is_empty()){
+        Some(s)=>s.to_string(),None=>{native.fail("Antigravity native conversation not confirmed").await;return json!({"ok":false,"code":"native-create-unconfirmed"})}
+    };
+    if new_sid==session_id || !new_sid.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_') {
+        native.fail("Antigravity returned invalid new session identity").await;
+        return json!({"ok":false,"code":"native-session-invalid"});
+    }
+    if native.dispatch(&new_sid).await.is_err(){
+        native.fail("Antigravity native dispatch unconfirmed").await;
+        return json!({"ok":false,"code":"native-dispatch-unconfirmed","sessionId":new_sid});
+    }
+    let brain=std::env::var_os("CONSOLE_ANTIGRAVITY_BRAIN_ROOT").map(std::path::PathBuf::from)
+        .unwrap_or_else(||crate::codex_host::config::home_dir().join(".gemini/antigravity/brain"));
+    let transcript=brain.join(&new_sid).join(".system_generated/logs/transcript_full.jsonl");
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
+    while tokio::time::Instant::now()<deadline && !exact_native_receipt(&transcript,&native.prompt) {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if !exact_native_receipt(&transcript,&native.prompt) || !register_session(cfg,&new_sid,workspace).await {
+        native.fail("Antigravity exact new-session receipt or registration unavailable").await;
+        return json!({"ok":false,"code":"native-receipt-unconfirmed","sessionId":new_sid});
+    }
+    if native.confirm(&new_sid).await.is_err(){
+        native.fail("Antigravity native confirmation unavailable").await;
+        return json!({"ok":false,"code":"native-confirm-unverified","sessionId":new_sid});
+    }
+    // Native transition, not local cache, establishes authoritative success.
+    let _=conn.execute("UPDATE handover_round SET switched=?1,registered=1 WHERE session=?2 AND handover=?3 AND switched IS NULL",
+        params![new_sid,session_id,id]);
+    json!({"ok":true,"sessionId":new_sid,"transitionId":native.transition_id})
+}
+
+fn exact_native_receipt(path:&Path,prompt:&str)->bool {
+    let Ok(bytes)=crate::memory_v2_host::read_native_snapshot(path) else{return false};
+    let Ok(text)=std::str::from_utf8(&bytes) else{return false};
+    // A native conversation ID alone proves only creation. Match a unique
+    // fully written USER_EXPLICIT original request, not a model/sys quotation.
+    let wrapped=format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>");
+    let mut hits=0;
+    for l in text.split_inclusive('\n').filter(|l|l.ends_with('\n')){
+        let Ok(v)=serde_json::from_str::<Value>(l.trim_end()) else{continue};
+        if v["type"]!="USER_INPUT"||v["source"]!="USER_EXPLICIT"||v["step_index"].as_i64().is_none(){continue;}
+        let Some(body)=v["content"].as_str() else{continue};
+        if body==prompt || body==wrapped || body.strip_prefix(&wrapped).is_some_and(|tail|
+            tail.trim().starts_with("<ADDITIONAL_METADATA>")&&tail.trim().ends_with("</ADDITIONAL_METADATA>")){hits+=1;}
+    }
+    hits==1
 }
 
 async fn register_session(cfg: &AgyConfig, session_id: &str, workspace: &str) -> bool {
@@ -227,7 +288,7 @@ async fn register_session(cfg: &AgyConfig, session_id: &str, workspace: &str) ->
     else {
         return false;
     };
-    client
+    match client
         .post(format!("{}/sessions", cfg.console_url))
         .json(&json!({
             "agentId": cfg.agent_id,
@@ -238,9 +299,13 @@ async fn register_session(cfg: &AgyConfig, session_id: &str, workspace: &str) ->
         }))
         .send()
         .await
-        .is_ok_and(|r| r.status().is_success())
+    {
+      Ok(r) if r.status().is_success()=>r.json::<Value>().await.is_ok_and(|v|v["ok"]==true&&v["session"]["sessionId"].as_str().map_or(true,|id|id==session_id)),
+      _=>false,
+    }
 }
 
+#[cfg(test)]
 pub async fn maybe_switch_after_stop_with(
     cfg: &AgyConfig,
     session_id: &str,
@@ -251,6 +316,7 @@ pub async fn maybe_switch_after_stop_with(
     maybe_switch_after_stop_with_timeout(cfg, session_id, workspace, program, prefix_args, 15_000).await
 }
 
+#[cfg(test)]
 pub async fn maybe_switch_after_stop_with_timeout(
     cfg: &AgyConfig,
     session_id: &str,
@@ -270,7 +336,7 @@ pub async fn maybe_switch_after_stop_with_timeout(
 
     // Step 1: Atomically inspect round state and acquire switch claim in ONE IMMEDIATE transaction.
     let mut conn = conn;
-    let action: Result<(String, Option<String>, i64, Option<String>), Value> = (|| {
+    let action: Result<(String, Option<String>, String, Option<String>), Value> = (|| {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| json!({"ok": false, "code": "handover-db-busy"}))?;
@@ -283,7 +349,7 @@ pub async fn maybe_switch_after_stop_with_timeout(
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<String>>(2)?,
                         r.get::<_, Option<String>>(3)?,
                         r.get::<_, i64>(4)?,
                     ))
@@ -614,7 +680,7 @@ console.log(JSON.stringify({{response:{{newConversation:{{conversationId:'conv-n
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-a', ?1, 't1', 'system:sys-im-1', 77, NULL, 1)",
+                 VALUES ('sess-a', ?1, 't1', 'system:sys-im-1', 'HO-202701011200-077', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -730,7 +796,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-c', ?1, 't1', 'system:sys-im-c', 88, NULL, 1)",
+                 VALUES ('sess-c', ?1, 't1', 'system:sys-im-c', 'HO-202701011200-088', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -760,7 +826,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-to', ?1, 't2', 'system:sys-im-t', 89, NULL, 1)",
+                 VALUES ('sess-to', ?1, 't2', 'system:sys-im-t', 'HO-202701011200-089', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -785,7 +851,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-dbfail', ?1, 't3', 'system:sys-im-d', 90, NULL, 1)",
+                 VALUES ('sess-dbfail', ?1, 't3', 'system:sys-im-d', 'HO-202701011200-090', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -817,7 +883,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-crash', ?1, 't4', 'system:sys-im-x', 91, 'conv-crash-1', 0)",
+                 VALUES ('sess-crash', ?1, 't4', 'system:sys-im-x', 'HO-202701011200-091', 'conv-crash-1', 0)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -843,7 +909,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-noid', ?1, 't5', 'system:sys-im-n', 92, NULL, 1)",
+                 VALUES ('sess-noid', ?1, 't5', 'system:sys-im-n', 'HO-202701011200-092', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -862,7 +928,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         hconn
             .execute(
                 "INSERT INTO handover_round (session, workspace, turn, event, handover, switched, registered)
-                 VALUES ('sess-exit1', ?1, 't6', 'system:sys-im-e', 93, NULL, 1)",
+                 VALUES ('sess-exit1', ?1, 't6', 'system:sys-im-e', 'HO-202701011200-093', NULL, 1)",
                 params![ws.to_string_lossy()],
             )
             .unwrap();
@@ -876,3 +942,7 @@ else {{ setTimeout(() => console.log(JSON.stringify({{response:{{newConversation
         srv.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "native_handover_test.rs"]
+mod native_handover_tests;

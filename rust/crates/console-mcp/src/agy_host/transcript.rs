@@ -273,52 +273,11 @@ pub async fn scan_once_with(cfg: &AgyConfig, brain_root: &Path, state_file: &Pat
     let mut state = match load_state(state_file) {
         Some(s) => s,
         None => {
-            let mut s = CollectorState {
+            CollectorState {
                 version: 1,
                 initialized_at: Utc::now().timestamp_millis(),
                 sessions: HashMap::new(),
-            };
-            for (cid, title, ws, is_arch, killed) in rows_vec {
-                if killed {
-                    continue;
-                }
-                let path = brain_root
-                    .join(&cid)
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript_full.jsonl");
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                let off = last_complete_line_offset(&bytes);
-                let mtime_ms = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                s.sessions.insert(
-                    cid,
-                    SessionRec {
-                        cursor: fmt_offset(off),
-                        baseline_pos: fmt_offset(off),
-                        source_path: path.to_string_lossy().into_owned(),
-                        workspace: ws,
-                        title,
-                        status: if is_arch { "archived" } else { "active" }.into(),
-                        file_size: meta.len(),
-                        file_mtime_ms: mtime_ms,
-                    },
-                );
             }
-            save_state(state_file, &s);
-            return;
         }
     };
 
@@ -333,11 +292,9 @@ pub async fn scan_once_with(cfg: &AgyConfig, brain_root: &Path, state_file: &Pat
         if killed {
             if let Some(rec) = state.sessions.get_mut(&cid) {
                 if rec.status != "deleted" {
-                    let body = json!({"agentId": cfg.agent_id, "sessionId": cid, "status": "deleted", "host": "antigravity"});
-                    if post_ok(&client, &format!("{memory_base}/transcript/session-status"), &cfg.agent_id, &body).await {
-                        rec.status = "deleted".into();
-                        save_state(state_file, &state);
-                    }
+                    // Legacy session-status deleted has no v2 archive/delete equivalent.
+                    // Read host-status cursor only; do not claim deletion was persisted.
+                    let _ = crate::memory_v2_host::capture_status("antigravity", &cid, &cid).await;
                 }
             }
             continue;
@@ -367,9 +324,36 @@ pub async fn scan_once_with(cfg: &AgyConfig, brain_root: &Path, state_file: &Pat
                 continue;
             }
         }
-        let Ok(buf) = fs::read(&path) else {
+        let Ok(buf) = crate::memory_v2_host::read_native_snapshot(&path) else {
             continue;
         };
+        let captured = crate::memory_v2_host::capture_snapshot(crate::memory_v2_host::SnapshotInput {
+            host: "antigravity",
+            session_id: &cid,
+            source_id: &cid,
+            encoding: "jsonl",
+            snapshot_text: None,
+            snapshot_bytes: Some(&buf),
+            expected_cwd: if ws.trim().is_empty() { None } else { Some(ws.as_str()) },
+        }).await;
+        let ok = captured.as_ref().ok().and_then(|v| v.get("ok")).and_then(|v| v.as_bool()) == Some(true);
+        if ok {
+            state.sessions.insert(
+                cid.clone(),
+                SessionRec {
+                    cursor: fmt_offset(buf.len() as u64),
+                    baseline_pos: fmt_offset(0),
+                    source_path: path.to_string_lossy().into_owned(),
+                    workspace: ws.clone(),
+                    title: title.clone(),
+                    status: status_now.into(),
+                    file_size,
+                    file_mtime_ms: mtime_ms,
+                },
+            );
+            save_state(state_file, &state);
+        }
+        continue;
         let baseline_off = if is_new {
             0
         } else {
@@ -470,5 +454,89 @@ mod tests {
 
         let a_ok = json!({"type":"PLANNER_RESPONSE","source":"MODEL","step_index":7,"content":"done!"});
         assert_eq!(filter_agy_entry(&a_ok, 1000).unwrap()["body"], "done!");
+    }
+}
+
+#[cfg(test)]
+mod v2_capture_callsite_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    fn spawn_mock() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let body = "{\"ok\":true}";
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    #[tokio::test]
+    async fn agy_scan_posts_full_native_snapshot() {
+        let (base, seen) = spawn_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let brain = dir.path().join("brain");
+        let cid = "agy-synth";
+        let logdir = brain.join(cid).join(".system_generated").join("logs");
+        fs::create_dir_all(&logdir).unwrap();
+        let text = "{\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"step_index\":1,\"created_at\":\"2027-01-01T00:00:00Z\",\"content\":\"synthetic agy\"}\n";
+        fs::write(logdir.join("transcript_full.jsonl"), text).unwrap();
+        let db = dir.path().join("summaries.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, parent_conversation_id TEXT, killed INTEGER);").unwrap();
+        conn.execute("INSERT INTO conversation_summaries VALUES (?1, 't', ?2, '', 0)", rusqlite::params![cid, "D:\\synthetic"]).unwrap();
+        drop(conn);
+        let data_root = dir.path().join("data");
+        let ctrl_dir = data_root.join("control");
+        fs::create_dir_all(&ctrl_dir).unwrap();
+        let tok_file = ctrl_dir.join("agy.token");
+        fs::write(&tok_file, "synthetic-host-token").unwrap();
+        fs::write(
+            ctrl_dir.join("memory-v2-local-host-credentials.json"),
+            serde_json::to_string(&json!({
+                "schemaVersion": 1,
+                "hosts": {
+                    "antigravity": {
+                        "UC_MEMORY_V2_MEMBER": "antigravity",
+                        "UC_MEMORY_V2_WORKSPACE": "D:\\synthetic",
+                        "UC_MEMORY_V2_BASE_URL": &base,
+                        "UC_MEMORY_V2_TOKEN_FILE": tok_file.to_string_lossy()
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut cfg = AgyConfig::load();
+        cfg.agent_id = "antigravity".into();
+        cfg.data_root = data_root.clone();
+        cfg.summaries_db_path = db;
+        let state = dir.path().join("agy-state.json");
+        crate::memory_v2_host::with_request_identity(
+            "antigravity",
+            false,
+            false,
+            &data_root,
+            scan_once_with(&cfg, &brain, &state),
+        )
+        .await;
+        let reqs = seen.lock().unwrap().join("\n---\n");
+        assert!(reqs.contains("POST /v2/capture/host-snapshot"), "{reqs}");
+        assert!(reqs.contains("\"host\":\"antigravity\""), "{reqs}");
+        assert!(reqs.contains("USER_INPUT"), "{reqs}");
+        assert!(!reqs.contains("/transcript/ingest"), "{reqs}");
+        assert!(!reqs.contains("sourcePath"), "{reqs}");
     }
 }

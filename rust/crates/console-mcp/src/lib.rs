@@ -1,3 +1,4 @@
+pub mod memory_v2_host;
 pub mod garden;
 pub mod hub_modules;
 pub mod lifecycle;

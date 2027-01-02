@@ -79,7 +79,7 @@ impl Ports {
         Self {
             control: env_u16("CONSOLE_PORT", 19395),
             office: env_u16("OFFICE_PORT", 8787),
-            memory: env_u16("MEM3_PORT", 19391),
+            memory: env_u16("UC_MEMORY_V2_PORT", 19411),
             media: env_u16("MEDIA_PORT", 19394),
             git: env_u16("GIT_PORT", 19398),
         }
@@ -105,7 +105,7 @@ impl Ports {
 pub fn service_id(service: &str) -> Option<&'static str> {
     match service {
         "office" => Some("office-bridge"),
-        "memory" => Some("memory3"),
+        "memory" => Some("memory-v2"),
         "media" => Some("media"),
         "git" => Some("git"),
         "control" => Some("console-supervisor"),
@@ -498,21 +498,30 @@ fn restrict_new_token_file(path: &Path) -> std::io::Result<()> {
 /// Reuse existing internal token if present; otherwise atomically create a new 32-byte hex token
 /// using O_EXCL (`create_new(true)`). Never deleted on exit (matches shared/env.mjs contract).
 pub fn mint_internal_token(data_root: &Path) -> String {
-    let existing = read_internal_token(data_root);
+    mint_private_token_file(&data_root.join("control").join("internal.token"))
+}
+
+/// A distinct local desktop credential; never reuse the host/internal credential.
+pub fn mint_memory_v2_desktop_token(data_root: &Path) -> String {
+    mint_private_token_file(&data_root.join("control").join("memory-v2-desktop.token"))
+}
+
+fn mint_private_token_file(file_path: &Path) -> String {
+    let read_existing = || fs::read_to_string(file_path).map(|s| s.trim().to_string()).unwrap_or_default();
+    let existing = read_existing();
     if !existing.is_empty() {
         return existing;
     }
-    let dir = data_root.join("control");
+    let Some(dir) = file_path.parent() else { return String::new(); };
     if let Err(e) = fs::create_dir_all(&dir) {
         eprintln!("[env] 无法创建控制面目录 {}: {}", dir.display(), e);
         return String::new();
     }
-    let file_path = dir.join("internal.token");
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let token = hex::encode(bytes);
 
-    let tmp_name = format!(".internal.token.{}.{}.tmp", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+    let tmp_name = format!(".{}.{}.{}.tmp", file_path.file_name().and_then(|s| s.to_str()).unwrap_or("token"), std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
     let tmp_path = dir.join(tmp_name);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
@@ -542,14 +551,14 @@ pub fn mint_internal_token(data_root: &Path) -> String {
             drop(f);
             let published = match fs::hard_link(&tmp_path, &file_path) {
                 Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { let _ = fs::remove_file(&tmp_path); return read_internal_token(data_root); }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => { let _ = fs::remove_file(&tmp_path); return read_existing(); }
                 Err(e) => Err(e),
             };
             let _ = fs::remove_file(&tmp_path);
-            match published { Ok(()) => token, Err(e) => { eprintln!("[env] 内部凭条发布失败 {}: {}", file_path.display(), e); read_internal_token(data_root) } }
+            match published { Ok(()) => token, Err(e) => { eprintln!("[env] 内部凭条发布失败 {}: {}", file_path.display(), e); read_existing() } }
 
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_internal_token(data_root),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_existing(),
         Err(e) => {
             eprintln!("[env] 内部凭条写不进 {}: {}", file_path.display(), e);
             String::new()

@@ -1,3 +1,4 @@
+import { openingResidentV2 } from '../../memory-v2-client/memory-v2-host-client.mjs'
 /**
  * 永久层记忆注入段（`console-memory`）。
  *
@@ -23,6 +24,7 @@ export function createInjectSection({
   memoryBase,
   sectionName = 'console-memory',
   sessionIdOf,
+  sessionWorkspace,
   warn,
 }) {
   /** 注入段的缓存：会话 → 文本。**会话内绝不重算**，否则前缀缓存当场归零。 */
@@ -130,23 +132,11 @@ export function createInjectSection({
             }
           }
         }
-        const mb = await memoryBase()
-        if (!mb) return
-        // ⚠️ `since` 只在同一份已经冻过的时候才有意义；没冻过就传空串（＝首次）。
-        //    不要传"上一次请求用的版本"之类的东西 —— 那个值插件这边没有正本。
-        const since = key ? (injectFrozen.get(key)?.version || '') : (injectBootVersion || '')
-        const qs = new URLSearchParams({ budget: String(Number(cfg.injectBudget) || 8000) })
-        if (since) qs.set('since', since)
-        const r = await fetch(`${mb}/inject?${qs}`, {
-          headers: { 'x-mem3-agent': cfg.agentId },
-          signal: AbortSignal.timeout(8000),
-        })
-        const j = await r.json()
-        // 后端说"不用重注"时 `chars:0`、没有 text —— 那不是失败，
-        // 但也不能拿它覆盖已有快照（会变成用空串把好的冻掉）。
-        if (j && j.ok && j.needInject === false) return
+        // Formal opening uses GET /v2/recall-api/resident. Legacy /inject is not called.
+        const opened = await openingResidentV2(undefined, typeof sessionWorkspace==='function' ? sessionWorkspace(key) : undefined)
+        const j = { ok: opened.ok, text: opened.text }
         const text = (j && j.ok && j.text) ? String(j.text) : ''
-        const version = (j && j.ok && j.version) ? String(j.version) : ''
+        const version = ''
         if (!text) return
         // 带着当前会话 ID 追加一行提示：MCP 拿不到会话，只能靠模型在
         // memory_search / memory_get 调用里把 session 填上。
