@@ -699,12 +699,13 @@ fn execute_inner(
                 RecallScope::new(s.member.clone(), Some(&s.workspace)),
                 a.opt("query"),
             );
-            q.limit = a.int("limit", 8) as usize;
-            q.max_chars = Some(a.int("maxChars", 4000) as usize);
+            q.limit = a.range("limit", 8, 1, 20)? as usize;
+            q.max_chars = Some(a.range("maxChars", 4000, 1, 200_000)? as usize);
             q.include_cold = a.yes("includeCold", false);
             q.min_similarity = a.num("minSimilarity", q.min_similarity);
             q.emotion = a.opt("emotion").map(str::to_string);
             let mut unified_backend = None;
+            let mut fallback_reason = None;
             if let Some(v) = a.0.get("vector") {
                 q.vector = Some(CustomVector {
                     space: v["space"].as_str().unwrap_or("").to_string(),
@@ -714,9 +715,14 @@ fn execute_inner(
                         .unwrap_or_default(),
                 });
             } else if let Some(text) = a.opt("query") {
-                if let Some((vec, kind)) = crate::onnx_service::encode_query_if_ready(store, text)? {
-                    q.unified_query_vector = Some(vec);
-                    unified_backend = Some(kind);
+                match crate::onnx_service::encode_query_if_ready(store, text)? {
+                    crate::onnx_service::QueryEncodeOutcome::Ready(vec, kind) => {
+                        q.unified_query_vector = Some(vec);
+                        unified_backend = Some(kind);
+                    }
+                    crate::onnx_service::QueryEncodeOutcome::Fallback(reason) => {
+                        fallback_reason = reason;
+                    }
                 }
             }
             let hits = store.recall_extended(&q, scope::now_ms(store), &RecallPolicy::default())?;
@@ -746,6 +752,8 @@ fn execute_inner(
             let mut out = json!({"ok":true,"items":items,"mode":mode});
             if let Some(kind) = unified_backend {
                 out["vectorBackend"] = backend(&kind);
+            } else if let Some(reason) = fallback_reason {
+                out["fallbackReason"] = json!(reason);
             }
             Ok(out)
         }

@@ -149,7 +149,7 @@ fn attach_cors_headers(headers: &HeaderMap, resp: &mut Response<Body>) {
                 resp.headers_mut().insert(
                     header::ACCESS_CONTROL_ALLOW_HEADERS,
                     HeaderValue::from_static(
-                        "Content-Type, Authorization, X-UC-Member, X-UC-Workspace",
+                        "Content-Type, Authorization, X-UC-Member, X-UC-Workspace, X-UC-Workspace-B64",
                     ),
                 );
                 resp.headers_mut().insert(
@@ -673,4 +673,55 @@ pub fn serve_mcp_stdio_with_maintenance(
 
 pub fn default_loopback_addr() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+}
+
+#[cfg(test)]
+mod review_fix_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use console_memory_v2::compat::HttpRequest;
+
+    #[test]
+    fn recall_extended_rejects_out_of_range_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MemoryStore::open(dir.path()).unwrap();
+        let caller = recall_service::RecallCaller {
+            member: "alice".into(),
+            workspace: "ws-test".into(),
+            allow_write: false,
+        };
+        let req = HttpRequest {
+            method: "POST",
+            target: "/recall-api/extended",
+            body: r#"{"query":"hello","limit":-5}"#,
+        };
+        let resp = recall_service::handle_http(
+            &mut store,
+            &caller,
+            CompatCaller::read_only("alice", "ws-test").unwrap(),
+            req,
+        )
+        .unwrap();
+        assert_eq!(resp.status, 400);
+        let body: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "bad-args");
+    }
+
+    #[test]
+    fn cors_allows_workspace_b64_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:1420"),
+        );
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        attach_cors_headers(&headers, &mut resp);
+        let allow = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(allow.contains("X-UC-Workspace-B64"), "allow={allow}");
+    }
 }

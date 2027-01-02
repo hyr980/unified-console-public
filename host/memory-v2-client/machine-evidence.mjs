@@ -92,6 +92,36 @@ function persist(file,val){
  try{fd=fs.openSync(tmp,'wx',0o600);fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);fs.closeSync(fd);fd=undefined;fs.renameSync(tmp,file)}
  finally{if(fd!==undefined)fs.closeSync(fd);if(fs.existsSync(tmp))fs.unlinkSync(tmp)}
 }
+const STALE_LOCK_MS=60_000
+function pidAlive(pid){
+ if(!Number.isInteger(pid)||pid<=0)return false
+ try{process.kill(pid,0);return true}catch(e){return e?.code==='EPERM'}
+}
+function acquireLock(lock){
+ const payload=JSON.stringify({pid:process.pid,createdAtMs:Date.now()})
+ for(let attempt=0;attempt<2;attempt++){
+  try{
+   const fd=fs.openSync(lock,'wx',0o600)
+   try{fs.writeFileSync(fd,payload);fs.fsyncSync(fd)}catch{}
+   return fd
+  }catch(e){
+   if(e?.code!=='EEXIST'||attempt>0)throw e
+   let stale=false
+   try{
+    const st=fs.lstatSync(lock)
+    const raw=fs.readFileSync(lock,'utf8')
+    const meta=raw.trim()?JSON.parse(raw):null
+    const age=Date.now()-(Number.isFinite(meta?.createdAtMs)?meta.createdAtMs:st.mtimeMs)
+    stale=(meta&&Number.isInteger(meta.pid)&&!pidAlive(meta.pid))||age>STALE_LOCK_MS
+   }catch{
+    try{const st=fs.lstatSync(lock);stale=(Date.now()-st.mtimeMs)>STALE_LOCK_MS}catch{stale=false}
+   }
+   if(!stale)throw e
+   try{fs.unlinkSync(lock)}catch{}
+  }
+ }
+ fail()
+}
 export function configuredMachineEvidence(input,raw){
  const manifest=process.env.UC_MEMORY_V2_MACHINE_EVIDENCE_FILE,pin=process.env.UC_MEMORY_V2_MACHINE_EVIDENCE_SHA256
  const receipts=process.env.UC_MEMORY_V2_DSH_OFFICE_RECEIPTS_FILE, runtime=process.env.UC_MEMORY_V2_MACHINE_EVIDENCE_RUNTIME_DIR
@@ -111,7 +141,7 @@ export function configuredMachineEvidence(input,raw){
  }
  if(runtime&&host==='dsh'){
   const dir=safePath(runtime,true),file=path.join(dir,hash(host+'\0'+sid+'\0'+sourceId)+'.json'),lock=file+'.lock'
-  const fd=fs.openSync(lock,'wx',0o600)
+  const fd=acquireLock(lock)
   try {
    let state={schemaVersion:1,host,sessionId:sid,sourceId,records:[],gaps:[]}
    if(fs.existsSync(file))state=parseBound(file)
@@ -136,7 +166,10 @@ export function configuredMachineEvidence(input,raw){
    state.records.push(...next);state.gaps=[...gaps.values()]
    if(state.records.length>4096||state.gaps.length>16384)fail()
    persist(file,state)
-  }finally{fs.closeSync(fd);fs.unlinkSync(lock)}
+  }finally{
+   try{fs.closeSync(fd)}catch{}
+   try{fs.unlinkSync(lock)}catch{}
+  }
  }
  if(proofs.size>4096)fail()
  return [...proofs.values()].sort((a,b)=>a.line-b.line).map(({line,recordSha256,envelope,evidenceRef})=>({line,recordSha256,envelope,evidenceRef}))

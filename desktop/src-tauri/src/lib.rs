@@ -76,6 +76,8 @@ pub struct ShellResult {
 pub struct BackendState {
     pub config: Mutex<InstanceConfig>,
     pub client: reqwest::Client,
+    /// 记忆库专用客户端：禁代理 + 禁重定向，复用连接池并按请求单独设超时。
+    pub memory_client: reqwest::Client,
     pub workspace_root: PathBuf,
     /// 拉起控制面的串行锁：开屏阶段可能被并发触发两次（开发态 StrictMode 双挂载、
     /// 用户快速重播开屏），没锁就会同时 spawn 两个 supervisor。
@@ -3299,6 +3301,11 @@ pub fn run() {
         .no_proxy()
         .build()
         .expect("failed to build reqwest client");
+    let memory_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build memory_r2 reqwest client");
 
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
@@ -3321,6 +3328,7 @@ pub fn run() {
         .manage(BackendState {
             config: Mutex::new(cfg),
             client,
+            memory_client,
             workspace_root,
             ensure_lock: tokio::sync::Mutex::new(()),
             probe_cache: Mutex::new(None),

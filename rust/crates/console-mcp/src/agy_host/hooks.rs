@@ -5,7 +5,6 @@ use super::config::AgyConfig;
 use super::prompt_scope::should_skip_subagent_prompt;
 use super::usage::report_antigravity_context;
 use super::wake::claim_queued_for_session;
-use crate::codex_host::crypto::sha16_parts;
 use crate::codex_host::hooks::build_tool_check_event;
 use chrono::Utc;
 use console_shared::store::write_json_atomic;
@@ -32,15 +31,6 @@ fn render_session_hint(session_id: &str) -> String {
     )
 }
 
-fn hash_ws_key(ws: &str) -> String {
-    let norm = ws.trim().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-    if norm.is_empty() {
-        String::new()
-    } else {
-        format!("ws:{}", sha16_parts(&["ws", &norm]))
-    }
-}
-
 fn load_turns(cfg: &AgyConfig) -> Value {
     fs::read_to_string(cfg.turns_file())
         .ok()
@@ -51,6 +41,36 @@ fn load_turns(cfg: &AgyConfig) -> Value {
 
 fn save_turns(cfg: &AgyConfig, doc: &Value) {
     let _ = write_json_atomic(&cfg.turns_file(), doc);
+}
+
+fn update_turns<R>(cfg: &AgyConfig, mutate: impl FnOnce(&mut Value) -> R) -> R {
+    let path = cfg.turns_file();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let lock_path = path.with_extension("json.lock");
+    let _guard = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()
+        .and_then(|file| {
+            for _ in 0..20 {
+                if file.try_lock().is_ok() {
+                    return Some(file);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            None
+        });
+    let mut turns = load_turns(cfg);
+    if !turns.get("sessions").is_some_and(Value::is_object) {
+        turns["sessions"] = json!({});
+    }
+    let out = mutate(&mut turns);
+    save_turns(cfg, &turns);
+    out
 }
 
 fn get_event_name(payload: &Value) -> &str {
@@ -196,33 +216,6 @@ fn get_invocation_num(payload: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-async fn fetch_mood_text(cfg: &AgyConfig) -> Option<String> {
-    if !cfg.inject_mood {
-        return None;
-    }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(cfg.mood_wait_ms.max(400)))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(format!("{}/emotion2/state?view=items&maxItems=2", cfg.memory_url))
-        .header("x-mem3-agent", &cfg.agent_id)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let data = resp.json::<Value>().await.ok()?;
-    data.get("episodeView")
-        .and_then(|v| v.get("rendered"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &Value) -> Value {
     let ws = get_workspace(payload);
     match event {
@@ -247,15 +240,15 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                 format!("{text}\n\n{hint}")
             };
             // Mark session registered in turns.json
-            let mut turns = load_turns(cfg);
-            if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
-                let entry = sessions
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| json!({}));
-                entry["registeredAt"] = json!(Utc::now().to_rfc3339());
-                entry["openingInjected"] = json!(resident_loaded);
-            }
-            save_turns(cfg, &turns);
+            update_turns(cfg, |turns| {
+                if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
+                    let entry = sessions
+                        .entry(session_id.to_string())
+                        .or_insert_with(|| json!({}));
+                    entry["registeredAt"] = json!(Utc::now().to_rfc3339());
+                    entry["openingInjected"] = json!(resident_loaded);
+                }
+            });
 
             let mut steps = vec![system_step(full)];
             let claimed = claim_queued_for_session(cfg, session_id).await;
@@ -272,22 +265,23 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
             let now_ms = Utc::now().timestamp_millis();
             let invocation_num = get_invocation_num(payload);
             // Mark session active so concurrent wakes do not fire duplicate idle nudges.
-            let mut turns = load_turns(cfg);
-            let already_opened = turns
-                .get("sessions")
-                .and_then(|s| s.get(session_id))
-                .and_then(|e| e.get("openingInjected"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
-                let entry = sessions
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| json!({}));
-                entry["activeTurn"] = json!(true);
-                entry["activeUpdatedAt"] = json!(now_ms);
-                entry["invocationNum"] = json!(invocation_num);
-            }
-            save_turns(cfg, &turns);
+            let already_opened = update_turns(cfg, |turns| {
+                let opened = turns
+                    .get("sessions")
+                    .and_then(|s| s.get(session_id))
+                    .and_then(|e| e.get("openingInjected"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
+                    let entry = sessions
+                        .entry(session_id.to_string())
+                        .or_insert_with(|| json!({}));
+                    entry["activeTurn"] = json!(true);
+                    entry["activeUpdatedAt"] = json!(now_ms);
+                    entry["invocationNum"] = json!(invocation_num);
+                }
+                opened
+            });
 
             if !already_opened && invocation_num == 0 {
                 if let Ok(resident) = crate::memory_v2_host::with_host_workspace_hint(
@@ -304,16 +298,16 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                             format!("{resident}\n\n{hint}")
                         };
                         steps.push(system_step(full));
-                        let mut turns = load_turns(cfg);
-                        if let Some(sessions) =
-                            turns.get_mut("sessions").and_then(Value::as_object_mut)
-                        {
-                            let entry = sessions
-                                .entry(session_id.to_string())
-                                .or_insert_with(|| json!({}));
-                            entry["openingInjected"] = json!(true);
-                        }
-                        save_turns(cfg, &turns);
+                        update_turns(cfg, |turns| {
+                            if let Some(sessions) =
+                                turns.get_mut("sessions").and_then(Value::as_object_mut)
+                            {
+                                let entry = sessions
+                                    .entry(session_id.to_string())
+                                    .or_insert_with(|| json!({}));
+                                entry["openingInjected"] = json!(true);
+                            }
+                        });
                     }
                 }
             }
@@ -334,7 +328,7 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
             }
 
             // Antigravity fires PreInvocation before every model call in a turn
-            // (invocationNum = 0, 1, 2...). Only inject mood and passive recall once per turn.
+            // (invocationNum = 0, 1, 2...). Only inject passive recall once per turn.
             if invocation_num == 0 {
                 let prompt_text = payload
                     .get("lastUserInput")
@@ -345,10 +339,7 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                 let run_recall = cfg.unified_recall_enabled
                     && !prompt_text.is_empty()
                     && prompt_text != "看交接（自动）";
-                let (mood_opt, recall_opt) = tokio::join!(fetch_mood_text(cfg), async {
-                    if !run_recall {
-                        return None;
-                    }
+                if run_recall {
                     let outcome = crate::memory_v2_host::with_host_workspace_hint(
                         Some(&ws),
                         crate::memory_v2_host::passive_recall(
@@ -363,16 +354,8 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                     // AGY PreInvocation has no turnId, so /v2/recall-api/record cannot be called.
                     // Legacy /recall/unified/confirm is not sent and is not treated as equivalent.
                     if outcome.ok && !outcome.formatted.is_empty() {
-                        Some(outcome.formatted)
-                    } else {
-                        None
+                        steps.push(system_step(outcome.formatted));
                     }
-                });
-                if let Some(mood) = mood_opt {
-                    steps.push(system_step(mood));
-                }
-                if let Some(recall) = recall_opt {
-                    steps.push(system_step(recall));
                 }
             }
 
@@ -384,15 +367,15 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
         }
         "PostInvocation" => {
             let now_ms = Utc::now().timestamp_millis();
-            let mut turns = load_turns(cfg);
-            if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
-                let entry = sessions
-                    .entry(session_id.to_string())
-                    .or_insert_with(|| json!({}));
-                entry["activeTurn"] = json!(true);
-                entry["activeUpdatedAt"] = json!(now_ms);
-            }
-            save_turns(cfg, &turns);
+            update_turns(cfg, |turns| {
+                if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
+                    let entry = sessions
+                        .entry(session_id.to_string())
+                        .or_insert_with(|| json!({}));
+                    entry["activeTurn"] = json!(true);
+                    entry["activeUpdatedAt"] = json!(now_ms);
+                }
+            });
 
             let claimed = claim_queued_for_session(cfg, session_id).await;
             if !claimed.is_empty() {
@@ -467,27 +450,28 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
             }
             if cfg.emotion_report {
                 let (ck, cl) = build_tool_check_event(tool, tool_input, &ws);
-                let mut turns = load_turns(cfg);
-                if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
-                    let entry = sessions
-                        .entry(session_id.to_string())
-                        .or_insert_with(|| json!({"acc": {"steps": 0, "toolCalls": 0, "toolFails": 0, "events": []}}));
-                    let acc = entry.get_mut("acc").and_then(Value::as_object_mut);
-                    if let Some(a) = acc {
-                        let tc = a.get("toolCalls").and_then(Value::as_i64).unwrap_or(0) + 1;
-                        let tf = a.get("toolFails").and_then(Value::as_i64).unwrap_or(0)
-                            + i64::from(is_err);
-                        a.insert("steps".into(), json!(tc));
-                        a.insert("toolCalls".into(), json!(tc));
-                        a.insert("toolFails".into(), json!(tf));
-                        if let Some(evs) = a.get_mut("events").and_then(Value::as_array_mut) {
-                            if evs.len() < 32 {
-                                evs.push(json!({"tool": tool, "checkKey": ck, "checkLabel": cl, "ok": !is_err}));
+                update_turns(cfg, |turns| {
+                    if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut)
+                    {
+                        let entry = sessions.entry(session_id.to_string()).or_insert_with(|| {
+                            json!({"acc": {"steps": 0, "toolCalls": 0, "toolFails": 0, "events": []}})
+                        });
+                        let acc = entry.get_mut("acc").and_then(Value::as_object_mut);
+                        if let Some(a) = acc {
+                            let tc = a.get("toolCalls").and_then(Value::as_i64).unwrap_or(0) + 1;
+                            let tf = a.get("toolFails").and_then(Value::as_i64).unwrap_or(0)
+                                + i64::from(is_err);
+                            a.insert("steps".into(), json!(tc));
+                            a.insert("toolCalls".into(), json!(tc));
+                            a.insert("toolFails".into(), json!(tf));
+                            if let Some(evs) = a.get_mut("events").and_then(Value::as_array_mut) {
+                                if evs.len() < 32 {
+                                    evs.push(json!({"tool": tool, "checkKey": ck, "checkLabel": cl, "ok": !is_err}));
+                                }
                             }
                         }
                     }
-                }
-                save_turns(cfg, &turns);
+                });
             }
             json!({})
         }
@@ -501,53 +485,16 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                 .get("continuationActive")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut report_payload: Option<Value> = None;
-            let mut turns = load_turns(cfg);
-            if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
-                if let Some(entry) = sessions.get_mut(session_id) {
-                    entry["activeTurn"] = json!(false);
-                    entry["activeUpdatedAt"] = json!(now_ms);
-                    if cfg.emotion_report {
-                        if let Some(acc) = entry.get("acc").and_then(Value::as_object) {
-                            let tc = acc.get("toolCalls").and_then(Value::as_i64).unwrap_or(0);
-                            if tc > 0 {
-                                let tf =
-                                    acc.get("toolFails").and_then(Value::as_i64).unwrap_or(0);
-                                let evs =
-                                    acc.get("events").cloned().unwrap_or_else(|| json!([]));
-                                report_payload = Some(json!({
-                                    "roundId": format!("agy-{}", now_ms),
-                                    "sessionId": session_id,
-                                    "workspaceKey": hash_ws_key(&ws),
-                                    "steps": tc,
-                                    "toolCalls": tc,
-                                    "toolFails": tf,
-                                    "wallAt": now_ms,
-                                    "toolEvents": evs,
-                                }));
-                            }
-                        }
-                    }
-                    entry["acc"] = json!({"steps": 0, "toolCalls": 0, "toolFails": 0, "events": []});
-                }
-            }
-            save_turns(cfg, &turns);
-            if cfg.emotion_report {
-                if let Some(body) = report_payload {
-                    if let Ok(client) = reqwest::Client::builder()
-                        .no_proxy()
-                        .timeout(Duration::from_millis(1200))
-                        .build()
-                    {
-                        let _ = client
-                            .post(format!("{}/emotion2/round", cfg.memory_url))
-                            .header("x-mem3-agent", &cfg.agent_id)
-                            .json(&body)
-                            .send()
-                            .await;
+            update_turns(cfg, |turns| {
+                if let Some(sessions) = turns.get_mut("sessions").and_then(Value::as_object_mut) {
+                    if let Some(entry) = sessions.get_mut(session_id) {
+                        entry["activeTurn"] = json!(false);
+                        entry["activeUpdatedAt"] = json!(now_ms);
+                        entry["acc"] =
+                            json!({"steps": 0, "toolCalls": 0, "toolFails": 0, "events": []});
                     }
                 }
-            }
+            });
             let _ = report_antigravity_context(cfg, session_id).await;
             if cfg.bili_auto_switch {
                 let _ = super::switch::maybe_switch_after_stop(cfg, session_id, &ws).await;
@@ -565,17 +512,17 @@ async fn handle_event(cfg: &AgyConfig, event: &str, session_id: &str, payload: &
                         wake_text.push_str(&reminder);
                     }
                     if !wake_text.is_empty() {
-                        let mut turns = load_turns(cfg);
-                        if let Some(sessions) =
-                            turns.get_mut("sessions").and_then(Value::as_object_mut)
-                        {
-                            let entry = sessions
-                                .entry(session_id.to_string())
-                                .or_insert_with(|| json!({}));
-                            entry["activeTurn"] = json!(true);
-                            entry["activeUpdatedAt"] = json!(Utc::now().timestamp_millis());
-                        }
-                        save_turns(cfg, &turns);
+                        update_turns(cfg, |turns| {
+                            if let Some(sessions) =
+                                turns.get_mut("sessions").and_then(Value::as_object_mut)
+                            {
+                                let entry = sessions
+                                    .entry(session_id.to_string())
+                                    .or_insert_with(|| json!({}));
+                                entry["activeTurn"] = json!(true);
+                                entry["activeUpdatedAt"] = json!(Utc::now().timestamp_millis());
+                            }
+                        });
                         return json!({
                             "decision": "continue",
                             "reason": wake_text,
@@ -826,5 +773,37 @@ mod tests {
         .await;
 
         srv.abort();
+    }
+
+    #[test]
+    fn update_turns_preserves_concurrent_session_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AgyConfig::load();
+        cfg.state_dir = dir.path().to_path_buf();
+        let cfg = std::sync::Arc::new(cfg);
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let c = std::sync::Arc::clone(&cfg);
+                std::thread::spawn(move || {
+                    update_turns(&c, |turns| {
+                        if let Some(sessions) =
+                            turns.get_mut("sessions").and_then(Value::as_object_mut)
+                        {
+                            sessions.insert(format!("sess-{i}"), json!({"activeTurn": true}));
+                        }
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let doc = load_turns(&cfg);
+        let sessions = doc["sessions"].as_object().unwrap();
+        assert_eq!(sessions.len(), 8);
+        for i in 0..8 {
+            assert_eq!(sessions[&format!("sess-{i}")]["activeTurn"], true);
+        }
     }
 }

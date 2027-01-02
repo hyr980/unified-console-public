@@ -183,19 +183,24 @@ pub fn supervisor_backend(store: &MemoryStore) -> Result<VectorBackendKind> {
     }
 }
 
+pub enum QueryEncodeOutcome {
+    Ready(Vec<f32>, VectorBackendKind),
+    Fallback(Option<String>),
+}
+
 pub fn encode_query_if_ready(
     store: &MemoryStore,
     query: &str,
-) -> Result<Option<(Vec<f32>, VectorBackendKind)>> {
+) -> Result<QueryEncodeOutcome> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(QueryEncodeOutcome::Fallback(None));
     }
     let Some(runtime) = runtime(store)? else {
-        return Ok(None);
+        return Ok(QueryEncodeOutcome::Fallback(None));
     };
     let OnnxLoad::Ready(encoder) = &runtime.loaded else {
-        return Ok(None);
+        return Ok(QueryEncodeOutcome::Fallback(None));
     };
     match encoder.check_active_index(store, &runtime.models_root) {
         Ok(()) => {}
@@ -205,11 +210,22 @@ pub fn encode_query_if_ready(
             | MemoryError::Forbidden(_)
             | MemoryError::AllocatorUnsafe(_)),
         ) => return Err(err),
-        Err(_) => return Ok(None),
+        Err(err) => {
+            return Ok(QueryEncodeOutcome::Fallback(Some(safe_reason(
+                &err.to_string(),
+            ))));
+        }
     }
     match (encoder.encode(trimmed), encoder.backend()) {
-        (Ok(vec), Ok(kind)) if !vec.is_empty() => Ok(Some((vec, sanitize(kind)))),
-        _ => Ok(None),
+        (Ok(vec), Ok(kind)) if !vec.is_empty() => {
+            Ok(QueryEncodeOutcome::Ready(vec, sanitize(kind)))
+        }
+        (Err(err), _) | (_, Err(err)) => Ok(QueryEncodeOutcome::Fallback(Some(safe_reason(
+            &err.to_string(),
+        )))),
+        (Ok(_), Ok(_)) => Ok(QueryEncodeOutcome::Fallback(Some(
+            "ONNX query encoder returned empty vector".into(),
+        ))),
     }
 }
 

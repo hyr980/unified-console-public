@@ -148,12 +148,10 @@ pub async fn memory_r2(window:tauri::WebviewWindow,state:tauri::State<'_,Backend
     if !probe_supervisor(&state.client,&cfg,&state.probe_cache).await?{return Err("当前 UC 后台未就绪".into())}
     let token=desktop_token(&cfg.data_root)?;
     let base=format!("http://127.0.0.1:{}",cfg.memory_port);
-    let client=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(if matches!(op.as_str(),"overview"|"graph"|"runtime"){90}else{30}))
-        .build().map_err(|_|"无法连接记忆库")?;
+    let timeout=Duration::from_secs(if matches!(op.as_str(),"overview"|"graph"|"runtime"){90}else{30});
     let url=format!("{base}/v2/desktop/{path}");
-    let req=if let Some(v)=post{client.post(url).json(&v)}else{client.get(url)};
-    let resp=req.bearer_auth(token).send().await.map_err(|_|"记忆库连接中断，请刷新核对结果")?;
+    let req=if let Some(v)=post{state.memory_client.post(url).json(&v)}else{state.memory_client.get(url)};
+    let resp=req.timeout(timeout).bearer_auth(token).send().await.map_err(|_|"记忆库连接中断，请刷新核对结果")?;
     let status=resp.status();
     let data=resp.json::<Value>().await.map_err(|_|format!("记忆库响应无效 ({status})"))?;
     if !status.is_success()||data["ok"]!=true{return Err(data["error"].as_str().unwrap_or("记忆库操作失败").into())}

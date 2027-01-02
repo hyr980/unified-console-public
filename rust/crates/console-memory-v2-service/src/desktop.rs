@@ -21,7 +21,7 @@ fn failure(e:MemoryError)->HttpResponse{
 }
 #[derive(Default,Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-struct Filter {#[serde(default)] member:Option<String>,#[serde(default)] workspace:Option<String>,#[serde(default)] workspace_id:Option<String>}
+struct Filter {#[serde(default)] member:Option<String>,#[serde(default)] workspace:Option<String>,#[serde(default)] workspace_id:Option<String>,#[serde(default)] limit:Option<usize>,#[serde(default)] offset:Option<usize>}
 impl Filter {
  fn workspace(&self)->R<Option<&str>>{
    let a=self.workspace.as_deref().filter(|v|!v.is_empty());let b=self.workspace_id.as_deref().filter(|v|!v.is_empty());
@@ -54,23 +54,36 @@ fn all_spaces(store:&MemoryStore)->R<Value>{
  Ok(json!({"ok":true,"workspaces":spaces,"canInspect":true,"canWrite":true,"canPermanent":true}))
 }
 fn handovers(store:&MemoryStore,f:Filter)->R<Value>{
- let mut q=store.core().prepare("SELECT h.handover_id,h.member,h.workspace_id,h.created_at_ms FROM phase4_work_handovers h ORDER BY h.created_at_ms DESC,h.handover_id DESC")?;
- let rows=q.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+ let m_filter=f.member.as_deref().filter(|v|!v.is_empty());
+ let ws_filter_id=match f.workspace()?{
+   Some(raw)=>match workspace_id(store,raw)?{Some(id)=>Some(id),None=>return Ok(json!({"ok":true,"handovers":[],"total":0}))},
+   None=>None,
+ };
+ let mut q=store.core().prepare("SELECT h.handover_id,h.member,h.workspace_id,h.created_at_ms FROM phase4_work_handovers h WHERE (?1 IS NULL OR h.member=?1) AND (?2 IS NULL OR h.workspace_id=?2) ORDER BY h.created_at_ms DESC,h.handover_id DESC")?;
+ let rows=q.query_map(params![m_filter,ws_filter_id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+ let mut ws_cache:std::collections::HashMap<i64,(String,bool)>=std::collections::HashMap::new();
  let mut out=vec![];
  for (id,m,w,created) in rows{
-   let ws=store.get_workspace(w)?;
-   if !f.matches(store,&m,&ws.display_id)?{continue}
+   let (ws_display,ws_archived)=if let Some(hit)=ws_cache.get(&w){hit.clone()}else{
+     let ws=store.get_workspace(w)?;
+     let pair=(ws.display_id,ws.archived);
+     ws_cache.insert(w,pair.clone());
+     pair
+   };
    let Some(o)=store.get_object(id)?else{continue};if o.deleted||o.forgotten||o.body.is_none()||store.is_forgotten(id)?{continue}
-   out.push(json!({"id":o.display_id,"member":m,"workspace":ws.display_id,"workspaceId":ws.display_id,"body":o.body,"revision":o.content_revision,"createdAtMs":created,"archived":ws.archived,"writable":false}))
+   out.push(json!({"id":o.display_id,"member":m,"workspace":ws_display,"workspaceId":ws_display,"body":o.body,"revision":o.content_revision,"createdAtMs":created,"archived":ws_archived,"writable":false}))
  }
- Ok(json!({"ok":true,"handovers":out,"total":out.len()}))
+ let total=out.len();
+ let start=f.offset.unwrap_or(0).min(total);
+ let sliced=if let Some(limit)=f.limit{out.into_iter().skip(start).take(limit).collect::<Vec<_>>()}else if start>0{out.into_iter().skip(start).collect::<Vec<_>>()}else{out};
+ Ok(json!({"ok":true,"handovers":sliced,"total":total}))
 }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 struct Inspect {#[serde(default)] task_kind:Option<String>,#[serde(default)] member:Option<String>,#[serde(default)] workspace:Option<String>}
 fn inspect(store:&MemoryStore,a:Inspect)->R<Value>{
  if let Some(k)=a.task_kind.as_deref(){mt::MaintenanceTaskKind::from_str(k)?;}
- let f=Filter{member:a.member,workspace:a.workspace,workspace_id:None};
+ let f=Filter{member:a.member,workspace:a.workspace,workspace_id:None,limit:None,offset:None};
  let now=console_memory_v2::lane2_service_support::now_ms(store);
  let policy=mt::MaintenancePolicy::default();let summary=mt::inspect_maintenance_work(store,&policy,now)?;
  let mut buckets=vec![];
@@ -84,14 +97,26 @@ fn inspect(store:&MemoryStore,a:Inspect)->R<Value>{
  let m_filter=f.member.as_deref().filter(|v|!v.is_empty());
  let k_filter=a.task_kind.as_deref();
  let mut receipts=vec![];
- let mut q=store.core().prepare("SELECT request_id,actor_member,member,workspace,task_kind,created_at_ms FROM lane2_maint_manual_requests WHERE (?1 IS NULL OR member=?1) AND (?2 IS NULL OR workspace=?2) AND (?3 IS NULL OR task_kind=?3) ORDER BY created_at_ms DESC,request_id DESC LIMIT 30")?;
- let rows=q.query_map(params![m_filter,ws_filter,k_filter],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)))?;
- for row in rows{
-   let(id,actor,m,w,k,created)=row?;let kind=mt::MaintenanceTaskKind::from_str(&k)?;
-   let mut p=store.core().prepare("SELECT item_id,display_id,item_version,consumed_batch_id FROM lane2_maint_manual_items WHERE request_id=?1 ORDER BY ordinal")?;
-   let pins=p.query_map([&id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))?;
+ let req_rows:Vec<(String,String,String,String,String,i64)>={
+   let mut q=store.core().prepare("SELECT request_id,actor_member,member,workspace,task_kind,created_at_ms FROM lane2_maint_manual_requests WHERE (?1 IS NULL OR member=?1) AND (?2 IS NULL OR workspace=?2) AND (?3 IS NULL OR task_kind=?3) ORDER BY created_at_ms DESC,request_id DESC LIMIT 30")?;
+   let collected=q.query_map(params![m_filter,ws_filter,k_filter],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
+   collected
+ };
+ let mut pins_by_req:std::collections::HashMap<String,Vec<(i64,String,String,Option<String>)>>=std::collections::HashMap::new();
+ if !req_rows.is_empty(){
+   let placeholders=(1..=req_rows.len()).map(|i|format!("?{i}")).collect::<Vec<_>>().join(",");
+   let sql=format!("SELECT request_id,item_id,display_id,item_version,consumed_batch_id FROM lane2_maint_manual_items WHERE request_id IN ({placeholders}) ORDER BY request_id,ordinal");
+   let mut p=store.core().prepare(&sql)?;
+   let req_ids:Vec<&str>=req_rows.iter().map(|r|r.0.as_str()).collect();
+   let pin_rows=p.query_map(rusqlite::params_from_iter(req_ids),|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
+   for pin in pin_rows{let(rid,i,d,v,consumed)=pin?;pins_by_req.entry(rid).or_default().push((i,d,v,consumed));}
+ }
+ for (id,actor,m,w,k,created) in req_rows{
+   let kind=mt::MaintenanceTaskKind::from_str(&k)?;
    let(mut pending,mut completed,mut stale)=(0usize,0usize,0usize);
-   for pin in pins{let(i,d,v,consumed)=pin?;if consumed.is_some(){completed+=1}else if mt::manual_candidate(store,kind,&m,&w,i)?.is_some_and(|c|c.display_id==d&&c.item.item_version==v){pending+=1}else{stale+=1}}
+   if let Some(pins)=pins_by_req.get(&id){
+     for (i,d,v,consumed) in pins{if consumed.is_some(){completed+=1}else if mt::manual_candidate(store,kind,&m,&w,*i)?.is_some_and(|c|c.display_id==*d&&c.item.item_version==*v){pending+=1}else{stale+=1}}
+   }
    receipts.push(json!({"requestId":id,"actor":actor,"member":m,"workspace":w,"kind":k,"createdAtMs":created,"itemCount":pending+completed+stale,"pendingCount":pending,"completedCount":completed,"staleCount":stale}));
  }
  let mut batches=vec![];

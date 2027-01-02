@@ -739,6 +739,8 @@ pub async fn write_memory(args:&Value,pool:bool)->Result<Value,String>{
     if map.keys().any(|k|!allowed.contains(&k.as_str())) {
         return Ok(error("v2-metadata-gap","unsupported legacy metadata; use native v2 body/prefix/note explicitly"));
     }
+    // MCP `memory_write(domain="handover")` is intercepted in `server.rs` and routed to `handover_publish`;
+    // direct calls to `write_memory` only accept `domain="memory"`.
     if !pool && args.get("domain").and_then(Value::as_str).is_some_and(|d|d!="memory") {
         return Ok(error("v2-domain-gap","use explicit v2 prefix to write memory; handover uses own endpoint"));
     }

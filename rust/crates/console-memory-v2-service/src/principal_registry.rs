@@ -189,5 +189,5 @@ pub fn attach(config:&Arc<ServiceConfig>,principals:Arc<PrincipalRegistry>)->Res
     r.push((Arc::downgrade(config),principals));Ok(())
 }
 pub(crate) fn get(config:&Arc<ServiceConfig>)->Option<Arc<PrincipalRegistry>>{
-    registry().lock().expect("principal registry poisoned").iter().find(|(w,_)|std::ptr::eq(w.as_ptr(),Arc::as_ptr(config))).map(|(_,r)|r.clone())
+    registry().lock().ok()?.iter().find(|(w,_)|std::ptr::eq(w.as_ptr(),Arc::as_ptr(config))).map(|(_,r)|r.clone())
 }

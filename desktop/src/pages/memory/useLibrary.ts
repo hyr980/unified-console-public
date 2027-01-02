@@ -107,11 +107,22 @@ function useRows(scope: Scope, layers: string, epoch: number, instanceKey: strin
           return result.handovers;
         }
         const items:Row[]=[];
+        const seen=new Map<string,number>();
+        let offset=0;
         while(!stale){
-          const page=await call<{items:Row[];total:number}>('list',{...scope,layer,offset:items.length,bulk:true});
+          const page=await call<{items:Row[];total:number}>('list',{...scope,layer,offset,bulk:true});
           if(!Array.isArray(page.items)||!Number.isInteger(page.total))throw Error('列表格式不支持');
-          items.push(...page.items);
-          if(items.length>=page.total)break;
+          offset+=page.items.length;
+          for(const row of page.items){
+            const prevIdx=seen.get(row.id);
+            if(prevIdx===undefined){
+              seen.set(row.id,items.length);
+              items.push(row);
+            }else if((row.revision??0)>=(items[prevIdx].revision??0)){
+              items[prevIdx]=row;
+            }
+          }
+          if(offset>=page.total)break;
           if(!page.items.length)throw Error('列表分页中断，请刷新');
         }
         return items;

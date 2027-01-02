@@ -75,8 +75,22 @@ async function send(method, path, body, fetchImpl, timeoutMs, workspace) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   let data = null;
-  try { data = await res.json(); } catch { data = null; }
-  return { status: res.status, data };
+  let errorText = null;
+  try {
+    if (typeof res.text === 'function') {
+      const raw = await res.text();
+      if (raw) {
+        try { data = JSON.parse(raw); }
+        catch { errorText = raw.replace(/\s+/g, ' ').trim().slice(0, 256) || res.statusText || null; }
+      }
+    } else {
+      data = await res.json();
+    }
+  } catch {
+    data = null;
+    errorText = res.statusText || 'non-json response';
+  }
+  return errorText ? { status: res.status, data, errorText } : { status: res.status, data };
 }
 
 export async function openingResidentV2(fetchImpl, workspace) {
@@ -179,7 +193,8 @@ export async function captureSnapshotV2(input, fetchImpl) {
   if (input.machineEvidence !== undefined) {
     if (!Array.isArray(input.machineEvidence) || input.machineEvidence.length>4096 || input.machineEvidence.some(e =>
       !Number.isSafeInteger(e?.line) || e.line < 1 || !/^[0-9a-f]{64}$/.test(e.recordSha256 || '') ||
-      typeof e.envelope !== 'string' || !e.envelope || typeof e.evidenceRef !== 'string' || !e.evidenceRef)) {
+      typeof e.envelope !== 'string' || !e.envelope.trim() || Buffer.byteLength(e.envelope, 'utf8') > 16384 ||
+      typeof e.evidenceRef !== 'string' || !e.evidenceRef.trim() || Buffer.byteLength(e.evidenceRef, 'utf8') > 256)) {
       return {ok:false,error:'machineEvidence requires explicit original record proof'};
     }
     body.machineEvidence = input.machineEvidence.map(({line,recordSha256,envelope,evidenceRef})=>({line,recordSha256,envelope,evidenceRef}));
